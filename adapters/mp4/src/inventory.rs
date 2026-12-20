@@ -14,7 +14,7 @@ use mp4_formats::{
     fourcc::FourCC,
     header::BoxHeader,
 };
-use wire_codec::{ByteReader, WireCodecError, WireDecode};
+use wire_codec::{WireCodecError, WireDecode};
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
 use crate::{
@@ -200,8 +200,33 @@ impl Mp4MoovTrackInventory {
         payload_start: u64,
         payload: Bytes,
     ) -> Mp4AdapterResult<Self> {
-        let moov = MovieBox::decode_exact(payload.clone())?;
-        let spans = scan_moov_track_spans(&payload, payload_start)?;
+        // Use the same MOV syntax as the tolerant inventory, retaining this
+        // entry point's strict validation contract.
+        let inventory = mp4_formats::boxes::moov::MovieInventory::read(payload)?;
+        let absolute = |range: Range<usize>| -> Mp4FormatResult<Range<u64>> {
+            let offset = |n: usize| {
+                payload_start
+                    .checked_add(n as u64)
+                    .ok_or(Mp4FormatError::SizeOverflow("child box offset"))
+            };
+            Ok(offset(range.start)?..offset(range.end)?)
+        };
+        let mut spans = Vec::with_capacity(inventory.tracks.len());
+        for item in inventory.tracks {
+            if let Some(error) = item
+                .entries
+                .into_iter()
+                .find_map(|entry| entry.error)
+                .or(item.error)
+            {
+                return Err(error.into());
+            }
+            spans.push(Mp4TrackBoxSpans {
+                trak_range: Some(absolute(item.range)?),
+                stsd_range: item.stsd_range.map(absolute).transpose()?,
+            });
+        }
+        let moov = inventory.movie;
         Ok(Self {
             init_box,
             is_fragmented: moov.has_mvex(),
@@ -264,9 +289,12 @@ pub fn fragment_sample_counts(bytes: Bytes) -> Mp4AdapterResult<Vec<(u32, u64)>>
 
 pub(crate) fn counts_from_moof_payload(payload: Bytes) -> Mp4AdapterResult<Vec<(u32, u64)>> {
     let moof = decode_moof(payload, MAX_FILE_FRAGMENT_SAMPLES)?;
+    Ok(counts_from_moof(&moof))
+}
+
+pub(crate) fn counts_from_moof(moof: &mp4_formats::boxes::MovieFragmentBox) -> Vec<(u32, u64)> {
     // The shared preflight limits the sum across *all* runs in this moof.
-    Ok(moof
-        .trafs
+    moof.trafs
         .iter()
         .map(|traf| {
             let count = traf
@@ -276,7 +304,7 @@ pub(crate) fn counts_from_moof_payload(payload: Bytes) -> Mp4AdapterResult<Vec<(
                 .sum();
             (traf.tfhd.track_id, count)
         })
-        .collect())
+        .collect()
 }
 
 /// Enumerate every `moov/trak` in file order independently of playback selection and decoders.
@@ -296,6 +324,22 @@ fn inventory_moov_tracks_with(
             inventory_single_track(moov, trak, box_spans)
         })
         .collect()
+}
+
+/// Missing dinf is common in otherwise self-contained MP4 files. Only
+/// the implicit first entry can refer to this file in that case.
+pub(crate) fn local_data(track: &TrackBox, entry: &SampleEntry) -> bool {
+    let index = entry.data_reference_index();
+    let Some(slot) = index.checked_sub(1) else {
+        return false;
+    };
+    match &track.mdia.minf.dinf {
+        None => index == 1,
+        Some(dinf) => matches!(
+            dinf.dref.entries.get(usize::from(slot)),
+            Some(mp4_formats::boxes::DataReferenceEntry::Url(url)) if url.is_self_contained()
+        ),
+    }
 }
 
 fn inventory_single_track(
@@ -342,17 +386,31 @@ fn inventory_single_track(
     let (width, height) = extract_dimensions(kind, trak, primary, primary_decoded.as_ref());
     let (sample_rate, channels) = extract_audio_properties(primary, primary_decoded.as_ref());
 
-    let (demux_supported, reason) = classify_capability(
-        kind,
-        handler,
-        handler_cc,
-        stbl.stsd.entries.as_slice(),
-        primary,
-        primary_decoded.as_ref(),
-        encrypted_entry,
-        sample_count,
-        moov.has_mvex(),
-    );
+    let (demux_supported, reason) = if stbl
+        .stsd
+        .entries
+        .iter()
+        .any(|entry| !local_data(trak, entry))
+    {
+        (
+            false,
+            Some(Mp4TrackCapabilityReason::InvalidDecoderConfig {
+                code: "mp4.non_local_data".into(),
+            }),
+        )
+    } else {
+        classify_capability(
+            kind,
+            handler,
+            handler_cc,
+            stbl.stsd.entries.as_slice(),
+            primary,
+            primary_decoded.as_ref(),
+            encrypted_entry,
+            sample_count,
+            moov.has_mvex(),
+        )
+    };
 
     Mp4TrackInventory {
         track_id,
@@ -426,7 +484,7 @@ fn extract_esds_oti(entry: &SampleEntry) -> Option<u8> {
 
 /// The playback adapter wraps every parsed MPEG-4 ASC in AudioConfig::AAC. Check the
 /// actual core object type, including the one signaled inside explicit SBR or PS.
-fn unsupported_audio_object_type(decoded: &DecodedTrackConfig) -> Option<u8> {
+pub(crate) fn unsupported_audio_object_type(decoded: &DecodedTrackConfig) -> Option<u8> {
     let DecodedTrackConfig::Audio {
         config: AudioConfig::AAC(asc),
         ..
@@ -765,91 +823,4 @@ fn classify_capability(
         None
     };
     (true, reason)
-}
-
-/// Header-only scan locating every `moov/trak` and its `mdia/minf/stbl/stsd` byte range.
-/// Never builds a syntax tree or reads sample tables.
-fn scan_moov_track_spans(
-    moov_payload: &[u8],
-    moov_payload_start: u64,
-) -> Mp4FormatResult<Vec<Mp4TrackBoxSpans>> {
-    let mut out = Vec::new();
-    for_each_child_box(
-        moov_payload,
-        moov_payload_start,
-        |kind, range, base, payload| {
-            if kind == FourCC::TRAK {
-                out.push(Mp4TrackBoxSpans {
-                    trak_range: Some(range),
-                    stsd_range: find_nested_box_range(
-                        payload,
-                        base,
-                        &[FourCC::MDIA, FourCC::MINF, FourCC::STBL, FourCC::STSD],
-                    )?,
-                });
-            }
-            Ok(())
-        },
-    )?;
-    Ok(out)
-}
-
-fn find_nested_box_range(
-    parent_payload: &[u8],
-    parent_payload_start: u64,
-    path: &[FourCC],
-) -> Mp4FormatResult<Option<Range<u64>>> {
-    let Some((&target, rest)) = path.split_first() else {
-        return Ok(None);
-    };
-    let mut found = None;
-    for_each_child_box(
-        parent_payload,
-        parent_payload_start,
-        |kind, range, base, payload| {
-            if found.is_none() && kind == target {
-                found = if rest.is_empty() {
-                    Some(range)
-                } else {
-                    find_nested_box_range(payload, base, rest)?
-                };
-            }
-            Ok(())
-        },
-    )?;
-    Ok(found)
-}
-
-// Each iteration consumes at least one 8-byte header from the bounded parent.
-// Do not cap the number of siblings independently of the production parser: a
-// long run of padding boxes must not hide a later track or sample description.
-fn for_each_child_box(
-    bytes: &[u8],
-    base: u64,
-    mut visit: impl FnMut(FourCC, Range<u64>, u64, &[u8]) -> Mp4FormatResult<()>,
-) -> Mp4FormatResult<()> {
-    let absolute = |offset: usize| {
-        base.checked_add(offset as u64)
-            .ok_or(Mp4FormatError::SizeOverflow("child box offset"))
-    };
-    let mut reader = ByteReader::from_slice(bytes);
-    while reader.has_remaining() {
-        let start = bytes.len() - reader.remaining();
-        let header = BoxHeader::decode(&mut reader)?;
-        let payload_start = bytes.len() - reader.remaining();
-        let len = match header.payload_size {
-            Some(size) => usize::try_from(size)
-                .map_err(|_| Mp4FormatError::SizeOverflow("child box payload"))?,
-            None => reader.remaining(),
-        };
-        reader.advance(len)?;
-        let end = bytes.len() - reader.remaining();
-        visit(
-            header.box_type,
-            absolute(start)?..absolute(end)?,
-            absolute(payload_start)?,
-            &bytes[payload_start..end],
-        )?;
-    }
-    Ok(())
 }

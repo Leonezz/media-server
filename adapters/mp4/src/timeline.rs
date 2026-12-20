@@ -36,6 +36,24 @@ pub fn expand_track_samples(
     movie_timescale: NonZeroU32,
     file_len: Option<u64>,
 ) -> Mp4AdapterResult<Vec<IndexedSample>> {
+    expand_samples(track, movie_timescale, file_len, true)
+}
+
+/// Physical layout is still useful when an stsc run refers to a missing
+/// description. Validate each extent against its mdat once located.
+pub fn index_track_samples(
+    track: &TrackBox,
+    movie_timescale: NonZeroU32,
+) -> Mp4AdapterResult<Vec<IndexedSample>> {
+    expand_samples(track, movie_timescale, None, false)
+}
+
+fn expand_samples(
+    track: &TrackBox,
+    movie_timescale: NonZeroU32,
+    file_len: Option<u64>,
+    validate_descriptions: bool,
+) -> Mp4AdapterResult<Vec<IndexedSample>> {
     let track_id = track.tkhd.track_id;
     let stbl = &track.mdia.minf.stbl;
     let sample_count = stbl.stsz.sample_count() as usize;
@@ -59,7 +77,7 @@ pub fn expand_track_samples(
         )));
     }
     for entry in stsc {
-        if entry.sample_description_index.get() > stsd_count {
+        if validate_descriptions && entry.sample_description_index.get() > stsd_count {
             return Err(Mp4AdapterError::InvalidSampleTable(format!(
                 "track {track_id} stsc sample_description_index {} exceeds stsd entry count {stsd_count}",
                 entry.sample_description_index

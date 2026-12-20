@@ -1068,13 +1068,15 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                 sub_units,
             }
         }
-        FrameKind::Script | FrameKind::Signaling => {
-            let script = frame.kind == FrameKind::Script;
+        FrameKind::Unit | FrameKind::Script | FrameKind::Signaling => {
+            let script = frame.kind != FrameKind::Signaling;
             let codec_meta = script && session.format.is_annex_b();
             let protocol = frame.codec.short_name().to_owned();
             let headline = frame.summary.clone();
             let sections = vec![SummarySection {
-                title: if codec_meta {
+                title: if frame.kind == FrameKind::Unit {
+                    t!("stage_source_unit")
+                } else if codec_meta {
                     t!("stage_non_vcl")
                 } else if script {
                     t!("stage_script")

@@ -26,6 +26,7 @@ rtsp-client.workspace = true
 moq-client.workspace = true
 media-core.workspace = true
 mp4-adapter.workspace = true
+mp4-formats.workspace = true
 codec-common.workspace = true
 codec-opus.workspace = true
 wire-codec.workspace = true

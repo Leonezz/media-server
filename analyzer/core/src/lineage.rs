@@ -527,7 +527,12 @@ impl AnalysisSession {
         let mut stack = self
             .track_configs(tid)
             .first()
-            .or_else(|| self.track_frames(tid).first())
+            .or_else(|| {
+                self.track_frames(tid).first().filter(|&&id| {
+                    self.format != InputFormat::Mp4
+                        || self.frame(id).is_some_and(|f| f.kind != FrameKind::Unit)
+                })
+            })
             .map(|&id| self.resolve_frame_lineage(id))
             .unwrap_or_default();
         stack.select_preferred_role(LayerRole::CodecConfig);

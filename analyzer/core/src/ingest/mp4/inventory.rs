@@ -1,0 +1,1174 @@
+//! One physical sample index per logical ISO BMFF stream. Playback may
+//! select a subset. Neither delivery nor codec admission owns this index.
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
+
+use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
+use mp4_adapter::{
+    demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
+    fragment::{TrackFragmentDefaults, TrackSample, index_fragment},
+    inventory::{Mp4TrackInventory, inventory_moov_tracks},
+    timeline::{index_track_samples, ticks_to_ns},
+    track::DecodedTrackConfig,
+};
+use mp4_formats::{
+    boxes::{HandlerType, SampleEntry, TrackExtendsBox, moov::MovieInventory},
+    fourcc::FourCC,
+    header::BoxHeader,
+};
+use tokio_util::bytes::Bytes;
+use wire_codec::WireDecode;
+use yams_diagnostics::{Diagnostic, DiagnosticReport};
+
+use super::{LocatedFrame, Mp4Indexer, Mp4Record, Track, span_in};
+use crate::{
+    AnalysisSession, AnalyzerResult, ByteSource, CodecKind, DiagnosticId, DiagnosticIssue,
+    DiagnosticSeverity, FrameId, FrameKind, IndexObserver, IndexPhase, MediaFrame, MediaTrack,
+    PacketId, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackId,
+    TrackKind, ingest::IngestDraft,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mp4DescriptionStatus {
+    Supported,
+    NonLocal,
+    Unsupported,
+    Encrypted,
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mp4Description {
+    pub index: u32,
+    pub format: [u8; 4],
+    pub range: Range<usize>,
+    pub record: Option<Range<usize>>,
+    pub status: Mp4DescriptionStatus,
+    pub codec: CodecKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mp4BoxPosition {
+    pub stream: PacketId,
+    pub init: Option<PacketId>,
+    pub epoch: Option<u64>,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleSync {
+    pub is_sync: bool,
+    /// False for the implicit all-sync rule or unspecified fragment flags.
+    pub explicit: bool,
+}
+
+impl AnalysisSession {
+    pub fn mp4_box_position(&self, packet: PacketId) -> Option<Mp4BoxPosition> {
+        self.container_configs.mp4.positions.get(&packet).copied()
+    }
+
+    /// Original one-based stsd order, including damaged and unsupported entries.
+    pub fn mp4_descriptions(&self, id: TrackId) -> &[Mp4Description] {
+        self.container_configs
+            .mp4
+            .descriptions
+            .get(&id)
+            .map_or(&[], AsRef::as_ref)
+    }
+
+    pub fn mp4_description(&self, id: FrameId) -> Option<&Mp4Description> {
+        let entries = self.mp4_descriptions(self.frame(id)?.track_id);
+        let slot = self
+            .mp4_record(id)?
+            .source
+            .description_index
+            .checked_sub(1)?;
+        entries.get(slot as usize)
+    }
+}
+
+pub(super) fn issue(
+    draft: &mut IngestDraft,
+    packet: PacketId,
+    frame_id: Option<FrameId>,
+    code: &'static str,
+    detail: String,
+) {
+    let issues = &mut draft.container_configs.mp4.issues;
+    issues.push(DiagnosticIssue {
+        id: DiagnosticId(issues.len() as u32),
+        severity: if matches!(
+            code,
+            "MP4_UNSUPPORTED_DESCRIPTION"
+                | "MP4_ENCRYPTED_DESCRIPTION"
+                | "MP4_SYNC_CONFLICT"
+                | "MP4_UNSUPPORTED_TRACKS"
+                | "MP4_MISSING_INIT"
+        ) {
+            DiagnosticSeverity::Warning
+        } else {
+            DiagnosticSeverity::Error
+        },
+        title: code.replace('_', " "),
+        code: code.into(),
+        detail,
+        packet_id: Some(packet),
+        frame_id,
+        timestamp_ms: None,
+        measured_ms: None,
+        threshold_ms: None,
+    });
+}
+
+fn reason(error: &(impl Diagnostic + std::error::Error + 'static)) -> String {
+    DiagnosticReport::capture(error)
+        .with_fallback(error.diagnostic_or("mp4.inventory"))
+        .to_string()
+}
+
+fn format_fourcc(bytes: [u8; 4]) -> String {
+    mp4_formats::fourcc::FourCC::new(bytes).to_string()
+}
+
+fn map_inventory_codec(codec: &mp4_adapter::inventory::Mp4TrackCodec) -> CodecKind {
+    use mp4_adapter::inventory::Mp4TrackCodec;
+    match codec {
+        Mp4TrackCodec::H264 => CodecKind::H264,
+        Mp4TrackCodec::Hevc => CodecKind::Hevc,
+        Mp4TrackCodec::Av1 => CodecKind::Av1,
+        Mp4TrackCodec::Vp8 => CodecKind::Vp8,
+        Mp4TrackCodec::Vp9 => CodecKind::Vp9,
+        Mp4TrackCodec::Aac => CodecKind::Aac,
+        Mp4TrackCodec::Opus => CodecKind::Opus,
+        Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
+        Mp4TrackCodec::Ac3 => CodecKind::Unknown("AC-3".to_owned()),
+        Mp4TrackCodec::Eac3 => CodecKind::Unknown("E-AC-3".to_owned()),
+        Mp4TrackCodec::Encrypted { original_format } => {
+            CodecKind::Unknown(format!("Encrypted ({original_format})"))
+        }
+        Mp4TrackCodec::Unknown(name) => CodecKind::Unknown(name.clone()),
+    }
+}
+
+fn map_inventory_reason(
+    reason: &mp4_adapter::inventory::Mp4TrackCapabilityReason,
+) -> TrackCapabilityReason {
+    use mp4_adapter::inventory::Mp4TrackCapabilityReason as R;
+    match reason {
+        R::Encrypted {
+            sample_entry,
+            original_format,
+        } => TrackCapabilityReason::Encrypted {
+            sample_entry: sample_entry.to_string(),
+            original_format: original_format.map(|cc| cc.to_string()),
+        },
+        R::UnknownHandler { handler } => TrackCapabilityReason::UnknownHandler {
+            handler: handler.to_string(),
+        },
+        R::EmptySampleDescription => TrackCapabilityReason::EmptySampleDescription,
+        R::UnsupportedEsdsObjectType {
+            object_type_indication,
+        } => TrackCapabilityReason::UnsupportedEsdsObjectType {
+            object_type_indication: *object_type_indication,
+        },
+        R::UnsupportedSampleEntry { fourcc } => TrackCapabilityReason::UnsupportedSampleEntry {
+            fourcc: fourcc.to_string(),
+        },
+        R::HandlerSampleEntryMismatch {
+            handler,
+            sample_entry,
+        } => TrackCapabilityReason::HandlerSampleEntryMismatch {
+            handler: handler.to_string(),
+            sample_entry: sample_entry.to_string(),
+        },
+        R::InvalidDecoderConfig { code } => {
+            TrackCapabilityReason::InvalidDecoderConfig { code: code.clone() }
+        }
+        R::SkippedByPlaybackSelection => TrackCapabilityReason::SkippedByPlaybackSelection,
+        R::EmptyTrack => TrackCapabilityReason::EmptyTrack,
+        R::NoMediaFragmentsYet => TrackCapabilityReason::NoMediaFragmentsYet,
+    }
+}
+
+fn media_track(
+    id: TrackId,
+    init_packet: PacketId,
+    inv: &Mp4TrackInventory,
+    trak_byte_range: Range<usize>,
+    stsd_byte_range: Option<Range<usize>>,
+) -> MediaTrack {
+    let kind = match inv.kind {
+        mp4_adapter::inventory::Mp4TrackKind::Video => TrackKind::Video,
+        mp4_adapter::inventory::Mp4TrackKind::Audio => TrackKind::Audio,
+        mp4_adapter::inventory::Mp4TrackKind::Unknown => TrackKind::Unknown,
+    };
+    let codec = map_inventory_codec(&inv.codec);
+    let label = if kind == TrackKind::Unknown {
+        format!(
+            "Unknown track · Track {} · moov #{}",
+            inv.track_id, init_packet.0
+        )
+    } else {
+        format!(
+            "{} · Track {} · moov #{}",
+            codec.short_name(),
+            inv.track_id,
+            init_packet.0
+        )
+    };
+    MediaTrack {
+        id,
+        kind,
+        codec,
+        label,
+        timescale: inv.timescale,
+        decoder_config: None,
+        width: inv.width,
+        height: inv.height,
+        sample_rate: inv.sample_rate,
+        channels: inv.channels,
+        source_track_id: Some(inv.track_id),
+        init_packet: Some(init_packet),
+        container_info: Some(TrackContainerInfo {
+            handler_fourcc: format_fourcc(inv.handler_fourcc),
+            handler_name: inv.handler_name.clone(),
+            sample_entry_fourcc: inv.sample_entry_fourcc.map(format_fourcc),
+            esds_object_type_indication: inv.esds_object_type_indication,
+            language: inv.language.clone(),
+            flags: Some(TrackFlags {
+                raw: inv.flags.raw,
+                enabled: inv.flags.enabled,
+                in_movie: inv.flags.in_movie,
+                in_preview: inv.flags.in_preview,
+            }),
+            alternate_group: Some(inv.alternate_group),
+            declared_duration_ticks: inv.duration_ticks,
+            declared_duration_ms: inv.duration_ms,
+            declared_sample_count: Some(inv.sample_count),
+            encrypted: inv.encrypted,
+            capabilities: TrackCapabilities {
+                discovered: inv.capabilities.discovered,
+                demux_supported: inv.capabilities.demux_supported,
+                indexed: false,
+                syntax_inspectable: inv.capabilities.syntax_inspectable,
+                playback_supported: false,
+                reason: inv.capabilities.reason.as_ref().map(map_inventory_reason),
+            },
+            trak_byte_range: Some(trak_byte_range),
+            stsd_byte_range,
+        }),
+    }
+}
+
+fn codec_of(desc: Option<&DecodedTrackConfig>, format: FourCC) -> CodecKind {
+    match desc {
+        Some(DecodedTrackConfig::Video { codec, .. }) => (*codec).into(),
+        Some(DecodedTrackConfig::Audio { codec, .. }) => (*codec).into(),
+        None => CodecKind::Unknown(format.to_string()),
+    }
+}
+
+#[derive(Default)]
+pub struct Mp4Stream {
+    indexer: Mp4Indexer,
+    stream: Option<PacketId>,
+    init: Option<PacketId>,
+    epoch: Option<u64>,
+    defaults: HashMap<u32, TrackFragmentDefaults>,
+    readers: HashMap<u32, SampleInterpreter>,
+    non_local: HashSet<(u32, u32)>,
+    trex: Vec<TrackExtendsBox>,
+    fragment: Option<PacketId>,
+    pending: Vec<(usize, TrackSample)>,
+    shift: Option<i128>,
+    trailing_gaps: HashSet<u32>,
+}
+
+impl Mp4Stream {
+    fn open(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        init: PacketId,
+        payload: Bytes,
+        epoch: Option<u64>,
+    ) -> AnalyzerResult<()> {
+        self.finish(draft);
+        *self = Self {
+            epoch,
+            stream: self.stream,
+            ..Self::default()
+        };
+        let inventory = match MovieInventory::read(payload.clone()) {
+            Ok(movie) => movie,
+            Err(error) => {
+                issue(draft, init, None, "MP4_INVALID_INIT", reason(&error));
+                return Ok(());
+            }
+        };
+        self.init = Some(init);
+        let movie = inventory.movie;
+        let metadata = inventory_moov_tracks(&movie);
+        let first_track = draft.tracks.len();
+        let mut supported = false;
+        let packet_range = draft.packets[init.0 as usize].byte_range.clone();
+        let base = packet_range.end - payload.len();
+        let header_size = (base - packet_range.start) as u64;
+        let absolute = |r: &Range<usize>| base + r.start..base + r.end;
+        let mut ids = HashSet::new();
+        let duplicates = inventory
+            .tracks
+            .iter()
+            .filter_map(|t| t.header.as_ref())
+            .map(|h| h.track_id)
+            .filter(|&id| !ids.insert(id))
+            .collect::<HashSet<_>>();
+        let mut flat = Vec::new();
+        for item in inventory.tracks {
+            let id = TrackId(draft.tracks.len() as u32);
+            let track_id = item.header.as_ref().map(|h| h.track_id);
+            let mut descriptions = Vec::with_capacity(item.entries.len());
+            let trak = item.movie_index.map(|i| &movie.tracks[i]);
+            let (reader, failures) = match trak {
+                Some(track) => {
+                    let (reader, errors) =
+                        SampleInterpreter::new(&movie, track, &payload, header_size);
+                    (Some(reader), errors)
+                }
+                None => (None, Vec::new()),
+            };
+            for (slot, extent) in item.entries.into_iter().enumerate() {
+                let index = slot as u32 + 1;
+                let entry = trak.and_then(|t| t.mdia.minf.stbl.stsd.entries.get(slot));
+                let decoded = reader.as_ref().and_then(|r| r.description(index));
+                let status = match entry {
+                    _ if matches!(
+                        failures.get(slot),
+                        Some(Some(
+                            mp4_adapter::errors::Mp4AdapterError::NonLocalData { .. }
+                        ))
+                    ) =>
+                    {
+                        if let Some(id) = track_id {
+                            self.non_local.insert((id, index));
+                        }
+                        Mp4DescriptionStatus::NonLocal
+                    }
+                    _ if extent.error.is_some() => Mp4DescriptionStatus::Invalid,
+                    Some(SampleEntry::Encrypted { .. }) => Mp4DescriptionStatus::Encrypted,
+                    Some(SampleEntry::Unknown { .. }) => Mp4DescriptionStatus::Unsupported,
+                    Some(SampleEntry::Mp4a { esds, .. })
+                        if esds
+                            .es_descriptor
+                            .decoder_config
+                            .as_ref()
+                            .is_some_and(|dc| !dc.object_type_indication.is_aac()) =>
+                    {
+                        Mp4DescriptionStatus::Unsupported
+                    }
+                    _ if decoded.is_some() => Mp4DescriptionStatus::Supported,
+                    _ if matches!(
+                        failures.get(slot),
+                        Some(Some(
+                            mp4_adapter::errors::Mp4AdapterError::UnsupportedCodec(_)
+                        ))
+                    ) =>
+                    {
+                        Mp4DescriptionStatus::Unsupported
+                    }
+                    _ => Mp4DescriptionStatus::Invalid,
+                };
+                let code = match status {
+                    Mp4DescriptionStatus::Supported => None,
+                    Mp4DescriptionStatus::NonLocal => Some("MP4_NON_LOCAL_DATA"),
+                    Mp4DescriptionStatus::Unsupported => Some("MP4_UNSUPPORTED_DESCRIPTION"),
+                    Mp4DescriptionStatus::Encrypted => Some("MP4_ENCRYPTED_DESCRIPTION"),
+                    Mp4DescriptionStatus::Invalid => Some("MP4_INVALID_DESCRIPTION"),
+                };
+                if let Some(code) = code {
+                    let detail = extent
+                        .error
+                        .as_ref()
+                        .map(reason)
+                        .or_else(|| failures.get(slot).and_then(Option::as_ref).map(reason))
+                        .unwrap_or_default();
+                    issue(
+                        draft,
+                        init,
+                        None,
+                        code,
+                        format!(
+                            "Track {track_id:?}, stsd #{index} ({}), byte {}. {detail}",
+                            extent.format,
+                            base + extent.range.start
+                        ),
+                    );
+                }
+                let record = reader
+                    .as_ref()
+                    .and_then(|r| r.record(index))
+                    .map(|span| span_in(&draft.packets[init.0 as usize], span))
+                    .transpose()?;
+                descriptions.push(Mp4Description {
+                    index,
+                    format: extent.format.0,
+                    range: absolute(&extent.range),
+                    record,
+                    status,
+                    codec: codec_of(decoded, extent.format),
+                });
+            }
+            let number = track_id.map_or_else(|| "?".into(), |i| i.to_string());
+            // A malformed trak occupies its own UI row. Only successfully
+            // parsed tracks have an index into the compact MovieBox.
+            let track = if let Some(i) = item.movie_index {
+                media_track(
+                    id,
+                    init,
+                    &metadata[i],
+                    absolute(&item.range),
+                    item.stsd_range.as_ref().map(absolute),
+                )
+            } else {
+                let header = item.header.as_ref();
+                let handler = item.handler.as_ref();
+                let kind = match handler.map(|h| h.handler_type) {
+                    Some(HandlerType::Video) => TrackKind::Video,
+                    Some(HandlerType::Audio) => TrackKind::Audio,
+                    _ => TrackKind::Unknown,
+                };
+                let codec = descriptions
+                    .first()
+                    .map(|d| d.codec.clone())
+                    .unwrap_or_else(|| CodecKind::Unknown("Unknown".into()));
+                MediaTrack {
+                    id,
+                    kind,
+                    label: format!("{} · Track {number} · moov #{}", codec.short_name(), init.0),
+                    codec,
+                    timescale: item.media_header.as_ref().map_or(0, |m| m.timescale.get()),
+                    width: header.map(|h| u32::from(h.width_px())).filter(|&n| n > 0),
+                    height: header.map(|h| u32::from(h.height_px())).filter(|&n| n > 0),
+                    sample_rate: None,
+                    channels: None,
+                    decoder_config: None,
+                    source_track_id: track_id,
+                    init_packet: Some(init),
+                    container_info: Some(TrackContainerInfo {
+                        handler_fourcc: handler.map_or_else(
+                            || "?".into(),
+                            |h| FourCC::from(h.handler_type).to_string(),
+                        ),
+                        handler_name: handler.map(|h| h.name.clone()),
+                        sample_entry_fourcc: descriptions.first().map(|d| format_fourcc(d.format)),
+                        language: item
+                            .media_header
+                            .as_ref()
+                            .and_then(|m| std::str::from_utf8(&m.language).ok().map(str::to_owned)),
+                        declared_duration_ticks: item.media_header.as_ref().map(|m| m.duration),
+                        alternate_group: header.map(|h| h.alternate_group),
+                        stsd_byte_range: item.stsd_range.as_ref().map(absolute),
+                        trak_byte_range: Some(absolute(&item.range)),
+                        flags: None,
+                        esds_object_type_indication: None,
+                        declared_duration_ms: None,
+                        declared_sample_count: None,
+                        encrypted: descriptions
+                            .iter()
+                            .any(|d| d.status == Mp4DescriptionStatus::Encrypted),
+                        capabilities: TrackCapabilities {
+                            discovered: true,
+                            demux_supported: false,
+                            indexed: false,
+                            syntax_inspectable: true,
+                            playback_supported: false,
+                            reason: Some(TrackCapabilityReason::InvalidDecoderConfig {
+                                code: "mp4.invalid_track".into(),
+                            }),
+                        },
+                    }),
+                }
+            };
+            draft.tracks.push(track);
+            draft
+                .container_configs
+                .mp4
+                .descriptions
+                .insert(id, Arc::from(descriptions));
+            if let Some(error) = item.error {
+                issue(
+                    draft,
+                    init,
+                    None,
+                    "MP4_INVALID_TRACK",
+                    format!("Track {number}. {}", reason(&error)),
+                );
+                continue;
+            }
+            let (Some(track_id), Some(trak), Some(reader)) = (track_id, trak, reader) else {
+                continue;
+            };
+            if duplicates.contains(&track_id) || track_id == 0 {
+                issue(
+                    draft,
+                    init,
+                    None,
+                    "MP4_INVALID_TRACK_ID",
+                    format!("Ambiguous track ID {track_id}"),
+                );
+                continue;
+            }
+            supported |= draft.container_configs.mp4.descriptions[&id]
+                .iter()
+                .any(|d| d.status == Mp4DescriptionStatus::Supported);
+            self.indexer.tracks.insert((init, track_id), Track::new(id));
+            self.defaults.insert(track_id, reader.defaults().clone());
+            if let Some((source, frame)) = reader.initial_configuration() {
+                self.indexer.push(
+                    draft,
+                    bytes,
+                    LocatedFrame {
+                        init,
+                        source,
+                        discontinuity_sequence: epoch,
+                        packets: vec![init],
+                        frame,
+                    },
+                )?;
+            }
+            let table = &trak.mdia.minf.stbl;
+            let count = table.stsz.sample_count() as usize;
+            if count > ((512 * 1024 * 1024) / size_of::<TrackSample>()).saturating_sub(flat.len()) {
+                issue(
+                    draft,
+                    init,
+                    None,
+                    "MP4_SAMPLE_BUDGET",
+                    format!("Track {track_id} exceeds the expanded sample budget"),
+                );
+            } else {
+                match index_track_samples(trak, movie.mvhd.timescale) {
+                    Ok(samples) => flat.extend(samples.into_iter().map(|sample| TrackSample {
+                        track_id,
+                        sample,
+                        flags_explicit: table.stss.is_some(),
+                        after_gap: false,
+                    })),
+                    Err(err) => issue(
+                        draft,
+                        init,
+                        None,
+                        "MP4_INVALID_TABLE",
+                        format!("Track {track_id}. {}", reason(&err)),
+                    ),
+                }
+            }
+            self.readers.insert(track_id, reader);
+        }
+        if !supported {
+            issue(
+                draft,
+                init,
+                None,
+                "MP4_UNSUPPORTED_TRACKS",
+                format!(
+                    "None of the {} tracks in this initialization have a supported sample description.",
+                    draft.tracks.len() - first_track
+                ),
+            );
+        }
+        if !movie.has_mvex()
+            && let Some(duration) = declared_duration(&movie)
+        {
+            let ns = ticks_to_ns(i128::from(duration), movie.mvhd.timescale);
+            draft.container_configs.mp4.declared_duration_ns = Some(ns as u128);
+        }
+        self.trex = movie.mvex.map(|m| m.trexs).unwrap_or_default();
+        flat.sort_by_key(|s| s.sample.dts_ns);
+        self.plan(flat);
+        Ok(())
+    }
+
+    fn plan(&mut self, mut samples: Vec<TrackSample>) {
+        if !self.non_local.is_empty() {
+            // Data in another resource has no range in this ByteSource.
+            // Keep the declared count and the break in decode continuity.
+            let mut gaps = HashSet::new();
+            samples.retain_mut(|item| {
+                if self
+                    .non_local
+                    .contains(&(item.track_id, item.sample.sample_description_index))
+                {
+                    gaps.insert(item.track_id);
+                    return false;
+                }
+                item.after_gap |= gaps.remove(&item.track_id);
+                true
+            });
+            self.trailing_gaps.extend(gaps);
+        }
+        if samples.is_empty() {
+            return;
+        }
+        if self.shift.is_none() {
+            let mut first = 0i128;
+            let mut present = HashSet::new();
+            for item in &samples {
+                first = first.min(item.sample.dts_ns).min(item.sample.pts_ns);
+                present.insert(item.track_id);
+            }
+            for (id, defaults) in &self.defaults {
+                if !present.contains(id) {
+                    first = first.min(defaults.edit_shift_ns);
+                }
+            }
+            self.shift = Some(-first);
+        }
+        // Consume only the newly reachable suffix at each mdat. This also
+        // handles multiple mdats and a single outlier pointing past EOF.
+        self.pending = samples.into_iter().enumerate().collect();
+        self.pending
+            .sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.sample.file_offset));
+    }
+
+    fn invalidate(&mut self, track_id: u32) {
+        if let Some(reader) = self.readers.get_mut(&track_id) {
+            reader.invalidate();
+        }
+        if let Some(init) = self.init
+            && let Some(state) = self.indexer.tracks.get_mut(&(init, track_id))
+        {
+            state.av1.invalidate();
+        }
+    }
+
+    /// Complete a fragment without manufacturing samples for missing bytes.
+    pub fn finish(&mut self, draft: &mut IngestDraft) -> bool {
+        let changed = !self.pending.is_empty();
+        if let Some((_, first)) = self.pending.last()
+            && let Some(packet) = self.fragment.or(self.init)
+        {
+            issue(
+                draft,
+                packet,
+                None,
+                "MP4_SAMPLE_RANGE",
+                format!(
+                    "{} sample(s) lack a complete mdat extent. First track {}, offset {}, size {}.",
+                    self.pending.len(),
+                    first.track_id,
+                    first.sample.file_offset,
+                    first.sample.size
+                ),
+            );
+            self.trailing_gaps
+                .extend(self.pending.iter().map(|(_, s)| s.track_id));
+        }
+        self.pending.clear();
+        for track in std::mem::take(&mut self.trailing_gaps) {
+            self.invalidate(track);
+        }
+        self.fragment = None;
+        changed
+    }
+
+    /// Process the exact captured box. Logical offsets are those of this
+    /// demux stream, which may be interleaved in the capture byte source.
+    pub fn index_box(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        packet: PacketId,
+        position: Option<Mp4BoxPosition>,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<()> {
+        let range = draft.packets[packet.0 as usize].byte_range.clone();
+        // Even an mdat spanning many HTTP chunks needs only a box
+        // header here. Each actual sample is sliced independently.
+        let prefix = bytes.slice_bytes(range.start..range.start + range.len().min(32))?;
+        let header = match BoxHeader::decode_prefix(prefix) {
+            Ok((header, _)) if header.total_size().is_none_or(|n| n == range.len() as u64) => {
+                header
+            }
+            Ok(_) => {
+                issue(
+                    draft,
+                    packet,
+                    None,
+                    "MP4_BOX_RANGE",
+                    "Incomplete top-level box".into(),
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                issue(draft, packet, None, "MP4_BOX_RANGE", reason(&e));
+                return Ok(());
+            }
+        };
+        let stream = *self.stream.get_or_insert(packet);
+        let file_box = position.is_none();
+        let position = position.unwrap_or(Mp4BoxPosition {
+            stream,
+            init: if header.box_type == FourCC::MOOV {
+                Some(packet)
+            } else {
+                self.init
+            },
+            epoch: None,
+            offset: range.start as u64,
+        });
+        draft
+            .container_configs
+            .mp4
+            .positions
+            .insert(packet, position);
+        let Mp4BoxPosition { offset, epoch, .. } = position;
+        // An old media callback may arrive after a new moov reused all
+        // numeric track IDs. Keep its packet, never mutate the new cursor.
+        if matches!(header.box_type, FourCC::MOOF | FourCC::MDAT)
+            && (position.init != self.init
+                || position.stream != stream
+                || (header.box_type == FourCC::MDAT
+                    && self.fragment.is_some()
+                    && epoch != self.epoch))
+        {
+            issue(
+                draft,
+                packet,
+                None,
+                "MP4_STALE_INIT",
+                "Media belongs to a different initialization, stream or continuity epoch".into(),
+            );
+            return Ok(());
+        }
+        let payload = || bytes.slice_bytes(range.start + header.header_size as usize..range.end);
+        match header.box_type {
+            FourCC::MOOV => self.open(draft, bytes, packet, payload()?, epoch)?,
+            FourCC::MOOF => {
+                self.finish(draft);
+                let Some(init) = self.init else {
+                    issue(
+                        draft,
+                        packet,
+                        None,
+                        "MP4_MISSING_INIT",
+                        "No initialization for this fragment".into(),
+                    );
+                    return Ok(());
+                };
+                // HLS may provide the first sequence only on the media
+                // resource. Binding it to the init is not a discontinuity.
+                if self.epoch.is_some() && self.epoch != epoch {
+                    self.shift = None;
+                    for reader in self.readers.values_mut() {
+                        reader.invalidate();
+                    }
+                    for defaults in self.defaults.values_mut() {
+                        defaults.next_dts_ticks = None;
+                    }
+                }
+                self.epoch = epoch;
+                self.fragment = Some(packet);
+                match index_fragment(payload()?, offset, &mut self.defaults, &self.trex) {
+                    Ok(index) => {
+                        for (source, count) in index.declared_counts {
+                            if let Some(track) = self.indexer.tracks.get(&(init, source))
+                                && let Some(info) =
+                                    draft.tracks[track.id.0 as usize].container_info.as_mut()
+                            {
+                                let total = info.declared_sample_count.get_or_insert(0);
+                                *total = total.saturating_add(count);
+                                if count != 0
+                                    && matches!(
+                                        info.capabilities.reason,
+                                        Some(
+                                            TrackCapabilityReason::EmptyTrack
+                                                | TrackCapabilityReason::NoMediaFragmentsYet
+                                        )
+                                    )
+                                {
+                                    info.capabilities.reason = None;
+                                }
+                            }
+                        }
+                        for fault in index.issues {
+                            issue(
+                                draft,
+                                packet,
+                                None,
+                                "MP4_INVALID_FRAGMENT",
+                                fault.to_string(),
+                            );
+                        }
+                        self.trailing_gaps = index.trailing_gaps;
+                        self.plan(index.samples);
+                    }
+                    Err(e @ mp4_adapter::errors::Mp4AdapterError::Format(_)) if file_box => {
+                        return Err(e.into());
+                    }
+                    Err(e) => {
+                        for defaults in self.defaults.values_mut() {
+                            defaults.next_dts_ticks = None;
+                        }
+                        for reader in self.readers.values_mut() {
+                            reader.invalidate();
+                        }
+                        for track in self.indexer.tracks.values_mut() {
+                            track.av1.invalidate();
+                        }
+                        issue(draft, packet, None, "MP4_INVALID_FRAGMENT", reason(&e));
+                    }
+                }
+            }
+            FourCC::MDAT => {
+                let Some(init) = self.init else { return Ok(()) };
+                let Some(end) = offset.checked_add(range.len() as u64) else {
+                    issue(
+                        draft,
+                        packet,
+                        None,
+                        "MP4_BOX_RANGE",
+                        "Overflowing mdat extent".into(),
+                    );
+                    return Ok(());
+                };
+                let first = self
+                    .pending
+                    .partition_point(|(_, s)| s.sample.file_offset >= end);
+                let mut available = self.pending.split_off(first);
+                available.sort_unstable_by_key(|(order, _)| *order);
+                for (index, (_, item)) in available.into_iter().enumerate() {
+                    if index.is_multiple_of(128) {
+                        observer.checkpoint(IndexPhase::Reading {
+                            offset: range.start,
+                            bytes: bytes.len(),
+                        })?;
+                    }
+                    let sample = item.sample;
+                    if sample.file_offset < offset + header.header_size
+                        || sample
+                            .file_offset
+                            .checked_add(u64::from(sample.size))
+                            .is_none_or(|n| n > end)
+                    {
+                        issue(
+                            draft,
+                            packet,
+                            None,
+                            "MP4_SAMPLE_RANGE",
+                            format!(
+                                "Track {}, offset {}, size {} outside mdat payload {}..{}",
+                                item.track_id,
+                                sample.file_offset,
+                                sample.size,
+                                offset + header.header_size,
+                                end
+                            ),
+                        );
+                        self.invalidate(item.track_id);
+                        continue;
+                    }
+                    if item.after_gap {
+                        self.invalidate(item.track_id);
+                    }
+                    let span = SourceSpan {
+                        offset: sample.file_offset - offset,
+                        size: sample.size,
+                    };
+                    self.publish(draft, bytes, init, packet, item, span)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        init: PacketId,
+        packet: PacketId,
+        item: TrackSample,
+        span: SourceSpan,
+    ) -> AnalyzerResult<()> {
+        let track_id = item.track_id;
+        let mut sample = item.sample;
+        let edit = (sample.dts_ns, sample.pts_ns);
+        let shift = self.shift.unwrap_or_default();
+        sample.dts_ns += shift;
+        sample.pts_ns += shift;
+        let range = span_in(&draft.packets[packet.0 as usize], span)?;
+        let raw = bytes.slice_bytes(range.clone())?;
+        let packets: Vec<_> = self.fragment.into_iter().chain([packet]).collect();
+        let reader = self.readers.get_mut(&track_id).expect("resolved track");
+        let id = self.indexer.tracks[&(init, track_id)].id;
+        let desc = sample
+            .sample_description_index
+            .checked_sub(1)
+            .and_then(|slot| draft.container_configs.mp4.descriptions[&id].get(slot as usize));
+        let status = desc.map_or(Mp4DescriptionStatus::Invalid, |d| d.status);
+        let sync = SampleSync {
+            is_sync: sample.is_sync,
+            explicit: item.flags_explicit,
+        };
+        let mut failure = None;
+        if status == Mp4DescriptionStatus::Supported {
+            match reader.interpret(raw.clone(), sample, span, shift) {
+                Ok(parsed) => {
+                    if let Some((source, frame)) = parsed.configuration {
+                        self.indexer.push(
+                            draft,
+                            bytes,
+                            LocatedFrame {
+                                init,
+                                source,
+                                discontinuity_sequence: self.epoch,
+                                frame,
+                                packets: packets.clone(),
+                            },
+                        )?;
+                    }
+                    let frame_id = self.indexer.push(
+                        draft,
+                        bytes,
+                        LocatedFrame {
+                            init,
+                            source: parsed.source,
+                            discontinuity_sequence: self.epoch,
+                            frame: parsed.frame,
+                            packets,
+                        },
+                    )?;
+                    let record = draft
+                        .container_configs
+                        .mp4
+                        .frames
+                        .get_mut(&frame_id)
+                        .expect("just inserted");
+                    record.sync = Some(sync);
+                    record.edited_ns = Some(edit);
+                    let frame = &draft.frames[frame_id.0 as usize];
+                    if frame.is_corrupted {
+                        reader.invalidate();
+                        issue(
+                            draft,
+                            packet,
+                            Some(frame_id),
+                            "MP4_INVALID_SAMPLE",
+                            format!("Track {track_id}, sample at {}", sample.file_offset),
+                        );
+                    } else if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                        && sync.is_sync != (frame.kind == FrameKind::VideoKey)
+                    {
+                        issue(
+                            draft,
+                            packet,
+                            Some(frame_id),
+                            "MP4_SYNC_CONFLICT",
+                            format!(
+                                "Track {track_id}, sync declaration {} disagrees with the sample at {}",
+                                sync.is_sync, sample.file_offset
+                            ),
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(e) => failure = Some(e),
+            }
+        }
+        let codec = desc
+            .map(|d| d.codec.clone())
+            .unwrap_or_else(|| CodecKind::Unknown("Unknown".into()));
+        let missing = desc.is_none();
+        reader.invalidate();
+        let state = self
+            .indexer
+            .tracks
+            .get_mut(&(init, track_id))
+            .expect("resolved track");
+        state.av1.invalidate();
+        let index = draft.frames.len();
+        let frame_id = FrameId(index as u32);
+        let config = state.config.filter(|(_, c)| {
+            draft
+                .container_configs
+                .mp4
+                .frames
+                .get(c)
+                .is_some_and(|r| r.source.description_index == sample.sample_description_index)
+        });
+        let record = Mp4Record {
+            init,
+            sync: Some(sync),
+            status,
+            edited_ns: Some(edit),
+            delivered: false,
+            discontinuity_sequence: self.epoch,
+            source: SampleSource {
+                track_id,
+                description_index: sample.sample_description_index,
+                generation: config.map_or(0, |(g, _)| g),
+                payload: SamplePayload::Data {
+                    span,
+                    clock: sample.clock,
+                },
+            },
+            config: config.map(|(_, c)| c),
+            dts_ns: sample.dts_ns.clamp(0, u64::MAX.into()) as u64,
+            pts_ns: sample.pts_ns.clamp(0, u64::MAX.into()) as u64,
+            audible_samples: None,
+            presentation: None,
+        };
+        let is_corrupted = failure.is_some() || status == Mp4DescriptionStatus::Invalid;
+        let label = if is_corrupted {
+            "Damaged"
+        } else if status == Mp4DescriptionStatus::Encrypted {
+            "Encrypted"
+        } else {
+            "Unsupported"
+        };
+        let mut frame = MediaFrame {
+            id: frame_id,
+            index,
+            track_id: id,
+            codec,
+            kind: FrameKind::Unit,
+            dts_ms: (record.dts_ns / 1_000_000) as i64,
+            pts_ms: (record.pts_ns / 1_000_000) as i64,
+            cts_ms: ((edit.1 - edit.0) / 1_000_000) as i64,
+            duration_ms: record.duration_us().map(|v| (v / 1000) as i64),
+            byte_range: range.clone(),
+            payload_range: range,
+            gop_index: state.gop,
+            sub_units: Vec::new(),
+            packet_ids: packets,
+            is_corrupted,
+            is_error_propagated: false,
+            summary: format!("{label} sample · Track {track_id} · {}B", sample.size),
+        };
+        if failure.is_some() {
+            // A failed codec admission can still yield addressable syntax.
+            // Keep these ranges without committing an update or promoting
+            // the sample to a playable picture.
+            let active = record
+                .config
+                .and_then(|id| draft.container_configs.mp4.configs.get(&id));
+            super::index_units(
+                &mut frame,
+                &mut draft.sub_units,
+                active.map(AsRef::as_ref),
+                &mut super::Av1Index::default(),
+                raw,
+            );
+            frame.kind = FrameKind::Unit;
+            frame.is_corrupted = true;
+        }
+        for p in &frame.packet_ids {
+            let p = &mut draft.packets[p.0 as usize];
+            if p.frame_id.is_none() {
+                p.frame_id = Some(frame_id);
+            } else {
+                p.extra_frame_ids.push(frame_id);
+            }
+        }
+        draft.container_configs.mp4.insert(frame_id, record, None);
+        draft.frames.push(frame);
+        if let Some(error) = failure {
+            issue(
+                draft,
+                packet,
+                Some(frame_id),
+                "MP4_INVALID_SAMPLE",
+                format!(
+                    "Track {track_id}, offset {}. {}",
+                    sample.file_offset,
+                    reason(&error)
+                ),
+            );
+        } else if missing {
+            issue(
+                draft,
+                packet,
+                Some(frame_id),
+                "MP4_INVALID_DESCRIPTION",
+                format!(
+                    "Track {track_id} has no stsd #{}",
+                    sample.sample_description_index
+                ),
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn index_file(
+    draft: &mut IngestDraft,
+    bytes: &ByteSource,
+    boxes: &[Mp4BoxLocation],
+    first_init: Option<PacketId>,
+    observer: &mut dyn IndexObserver,
+) -> AnalyzerResult<()> {
+    // The first physical box identifies the stream, even when we need
+    // a trailing moov to interpret the samples in an earlier mdat.
+    let stream = PacketId(0);
+    let mut input = Mp4Stream {
+        stream: Some(stream),
+        ..Default::default()
+    };
+    if let Some(init) = first_init {
+        input.index_box(draft, bytes, init, None, observer)?;
+    }
+    let first_orphan = first_init.and_then(|init| {
+        boxes[..init.0 as usize]
+            .iter()
+            .position(|b| b.box_type == FourCC::MOOF)
+    });
+    if let Some(i) = first_orphan {
+        issue(
+            draft,
+            PacketId(i as u32),
+            None,
+            "MP4_MISSING_INIT",
+            "Fragment precedes its initialization".into(),
+        );
+    }
+    for (i, loc) in boxes.iter().enumerate() {
+        let packet = PacketId(i as u32);
+        if Some(packet) == first_init {
+            continue;
+        }
+        // A trailing moov can describe a flat mdat, never an earlier fragment.
+        if first_init.is_some_and(|id| {
+            packet > id
+                || (loc.box_type == FourCC::MDAT && first_orphan.is_none_or(|orphan| i < orphan))
+        }) && matches!(loc.box_type, FourCC::MOOV | FourCC::MOOF | FourCC::MDAT)
+        {
+            input.index_box(draft, bytes, packet, None, observer)?;
+        } else {
+            // The scan already established the extent. Do not give a
+            // leading ftyp (or a standalone segment) a future init.
+            let position = Mp4BoxPosition {
+                stream,
+                init: first_init.filter(|id| *id < packet).and(input.init),
+                epoch: None,
+                offset: loc.start,
+            };
+            draft
+                .container_configs
+                .mp4
+                .positions
+                .insert(packet, position);
+        }
+    }
+    input.finish(draft);
+    if boxes.iter().any(|b| b.box_type == FourCC::MOOF)
+        || boxes.iter().filter(|b| b.box_type == FourCC::MOOV).count() > 1
+    {
+        draft.container_configs.mp4.declared_duration_ns = None;
+    }
+    Ok(())
+}

@@ -24,6 +24,7 @@ imbl.workspace = true
 wire-codec.workspace = true
 flv-formats.workspace = true
 amf-formats.workspace = true
+ivf-formats.workspace = true
 mp4-formats.workspace = true
 mp4-adapter.workspace = true
 media-core.workspace = true

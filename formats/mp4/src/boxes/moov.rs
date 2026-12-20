@@ -1,4 +1,6 @@
-use bytes::{Buf, BytesMut};
+use std::ops::Range;
+
+use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
     WireInspectWith, WireSchema,
@@ -16,7 +18,9 @@ use crate::{
     },
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
-    header::{decode_child_boxes, encode_box, encode_raw_box, finish_exact_sub},
+    header::{
+        decode_child_boxes, decode_child_boxes_at, encode_box, encode_raw_box, finish_exact_sub,
+    },
 };
 
 /// ISO/IEC 14496-12 §8.6.5 `EditBox` (`edts`).
@@ -99,6 +103,16 @@ impl WireInspect for SampleTableBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_children(c, 0, None)
+    }
+}
+
+impl SampleTableBox {
+    fn read_children<C: ByteCursor>(
+        c: &mut C,
+        base: usize,
+        mut scan: Option<&mut MovieScan>,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let mut stsd = None;
         let mut stts = None;
@@ -111,64 +125,79 @@ impl WireInspect for SampleTableBox {
         let mut sbgp = Vec::new();
         let mut sgpd = Vec::new();
 
-        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-            let t = hdr.box_type;
-            if t == FourCC::STSD && stsd.is_none() {
-                let parsed = sub.scope(f.stsd, SampleDescriptionBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                stsd = Some(parsed);
-            } else if t == FourCC::STTS && stts.is_none() {
-                let parsed = sub.scope(f.stts, TimeToSampleBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                stts = Some(parsed);
-            } else if t == FourCC::CTTS && ctts.is_none() {
-                let parsed = sub.scope(f.ctts, CompositionOffsetBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                ctts = Some(parsed);
-            } else if t == FourCC::STSC && stsc.is_none() {
-                let parsed = sub.scope(f.stsc, SampleToChunkBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                stsc = Some(parsed);
-            } else if t == FourCC::STSZ && stsz.is_none() {
-                let parsed = sub.scope(f.stsz, SampleSizeBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                stsz = Some(parsed);
-            } else if t == FourCC::STZ2 && stsz.is_none() {
-                let compact = sub.scope(f.stz2, CompactSampleSizeBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                stsz = Some(compact.into_sample_size_box());
-            } else if t == FourCC::STCO && stco.is_none() {
-                let parsed = sub.scope(f.stco, |sc| ChunkOffsetBox::decode_wire_with(sc, false))?;
-                finish_exact_sub(sub)?;
-                stco = Some(parsed);
-            } else if t == FourCC::CO64 && stco.is_none() {
-                let parsed = sub.scope(f.stco, |sc| ChunkOffsetBox::decode_wire_with(sc, true))?;
-                finish_exact_sub(sub)?;
-                stco = Some(parsed);
-            } else if t == FourCC::STSS && stss.is_none() {
-                let parsed = sub.scope(f.stss, SyncSampleBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                stss = Some(parsed);
-            } else if t == FourCC::SDTP && sdtp.is_none() {
-                let parsed = sub.scope(f.sdtp, SampleDependencyTypeBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                sdtp = Some(parsed);
-            } else if t == FourCC::SBGP {
-                let idx = sbgp.len() as u32;
-                let parsed = sub.scope_indexed(f.sbgp, idx, SampleToGroupBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                sbgp.push(parsed);
-            } else if t == FourCC::SGPD {
-                let idx = sgpd.len() as u32;
-                let parsed =
-                    sub.scope_indexed(f.sgpd, idx, SampleGroupDescriptionBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                sgpd.push(parsed);
-            } else {
-                sub.advance(f.unknown_box, sub.remaining())?;
-            }
-            Ok(())
-        })?;
+        decode_child_boxes_at(
+            c,
+            f.child_box,
+            f.box_header,
+            f.box_payload,
+            base,
+            |hdr, sub, payload| {
+                let t = hdr.box_type;
+                if t == FourCC::STSD && stsd.is_none() {
+                    if let Some(scan) = scan.as_deref_mut() {
+                        scan.track().stsd_range =
+                            Some(payload.start - hdr.header_size as usize..payload.end);
+                    }
+                    let parsed = sub.scope(f.stsd, |sc| {
+                        SampleDescriptionBox::read_children(sc, payload.start, scan.as_deref_mut())
+                    })?;
+                    finish_exact_sub(sub)?;
+                    stsd = Some(parsed);
+                } else if t == FourCC::STTS && stts.is_none() {
+                    let parsed = sub.scope(f.stts, TimeToSampleBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    stts = Some(parsed);
+                } else if t == FourCC::CTTS && ctts.is_none() {
+                    let parsed = sub.scope(f.ctts, CompositionOffsetBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    ctts = Some(parsed);
+                } else if t == FourCC::STSC && stsc.is_none() {
+                    let parsed = sub.scope(f.stsc, SampleToChunkBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    stsc = Some(parsed);
+                } else if t == FourCC::STSZ && stsz.is_none() {
+                    let parsed = sub.scope(f.stsz, SampleSizeBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    stsz = Some(parsed);
+                } else if t == FourCC::STZ2 && stsz.is_none() {
+                    let compact = sub.scope(f.stz2, CompactSampleSizeBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    stsz = Some(compact.into_sample_size_box());
+                } else if t == FourCC::STCO && stco.is_none() {
+                    let parsed =
+                        sub.scope(f.stco, |sc| ChunkOffsetBox::decode_wire_with(sc, false))?;
+                    finish_exact_sub(sub)?;
+                    stco = Some(parsed);
+                } else if t == FourCC::CO64 && stco.is_none() {
+                    let parsed =
+                        sub.scope(f.stco, |sc| ChunkOffsetBox::decode_wire_with(sc, true))?;
+                    finish_exact_sub(sub)?;
+                    stco = Some(parsed);
+                } else if t == FourCC::STSS && stss.is_none() {
+                    let parsed = sub.scope(f.stss, SyncSampleBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    stss = Some(parsed);
+                } else if t == FourCC::SDTP && sdtp.is_none() {
+                    let parsed = sub.scope(f.sdtp, SampleDependencyTypeBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    sdtp = Some(parsed);
+                } else if t == FourCC::SBGP {
+                    let idx = sbgp.len() as u32;
+                    let parsed = sub.scope_indexed(f.sbgp, idx, SampleToGroupBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    sbgp.push(parsed);
+                } else if t == FourCC::SGPD {
+                    let idx = sgpd.len() as u32;
+                    let parsed =
+                        sub.scope_indexed(f.sgpd, idx, SampleGroupDescriptionBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    sgpd.push(parsed);
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
+                }
+                Ok(())
+            },
+        )?;
 
         let stsd = stsd.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::STBL,
@@ -275,45 +304,64 @@ impl WireInspect for MediaInformationBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_children(c, 0, None)
+    }
+}
+
+impl MediaInformationBox {
+    fn read_children<C: ByteCursor>(
+        c: &mut C,
+        base: usize,
+        mut scan: Option<&mut MovieScan>,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let mut media_header = None;
         let mut dinf = None;
         let mut stbl = None;
-        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-            let t = hdr.box_type;
-            if t == FourCC::VMHD && media_header.is_none() {
-                let parsed = sub.scope(f.media_header, VideoMediaHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                media_header = Some(MediaHeaderVariant::Video(parsed));
-            } else if t == FourCC::SMHD && media_header.is_none() {
-                let parsed = sub.scope(f.media_header, SoundMediaHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                media_header = Some(MediaHeaderVariant::Sound(parsed));
-            } else if t == FourCC::NMHD && media_header.is_none() {
-                let parsed = sub.scope(f.media_header, NullMediaHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                media_header = Some(MediaHeaderVariant::Null(parsed));
-            } else if t == FourCC::STHD && media_header.is_none() {
-                let parsed = sub.scope(f.media_header, SubtitleMediaHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                media_header = Some(MediaHeaderVariant::Subtitle(parsed));
-            } else if t == FourCC::HMHD && media_header.is_none() {
-                let parsed = sub.scope(f.media_header, HintMediaHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                media_header = Some(MediaHeaderVariant::Hint(parsed));
-            } else if t == FourCC::DINF && dinf.is_none() {
-                let parsed = sub.scope(f.dinf, DataInformationBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                dinf = Some(parsed);
-            } else if t == FourCC::STBL && stbl.is_none() {
-                let parsed = sub.scope(f.stbl, SampleTableBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                stbl = Some(parsed);
-            } else {
-                sub.advance(f.unknown_box, sub.remaining())?;
-            }
-            Ok(())
-        })?;
+        decode_child_boxes_at(
+            c,
+            f.child_box,
+            f.box_header,
+            f.box_payload,
+            base,
+            |hdr, sub, payload| {
+                let t = hdr.box_type;
+                if t == FourCC::VMHD && media_header.is_none() {
+                    let parsed = sub.scope(f.media_header, VideoMediaHeaderBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    media_header = Some(MediaHeaderVariant::Video(parsed));
+                } else if t == FourCC::SMHD && media_header.is_none() {
+                    let parsed = sub.scope(f.media_header, SoundMediaHeaderBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    media_header = Some(MediaHeaderVariant::Sound(parsed));
+                } else if t == FourCC::NMHD && media_header.is_none() {
+                    let parsed = sub.scope(f.media_header, NullMediaHeaderBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    media_header = Some(MediaHeaderVariant::Null(parsed));
+                } else if t == FourCC::STHD && media_header.is_none() {
+                    let parsed = sub.scope(f.media_header, SubtitleMediaHeaderBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    media_header = Some(MediaHeaderVariant::Subtitle(parsed));
+                } else if t == FourCC::HMHD && media_header.is_none() {
+                    let parsed = sub.scope(f.media_header, HintMediaHeaderBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    media_header = Some(MediaHeaderVariant::Hint(parsed));
+                } else if t == FourCC::DINF && dinf.is_none() {
+                    let parsed = sub.scope(f.dinf, DataInformationBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    dinf = Some(parsed);
+                } else if t == FourCC::STBL && stbl.is_none() {
+                    let parsed = sub.scope(f.stbl, |sc| {
+                        SampleTableBox::read_children(sc, payload.start, scan.as_deref_mut())
+                    })?;
+                    finish_exact_sub(sub)?;
+                    stbl = Some(parsed);
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
+                }
+                Ok(())
+            },
+        )?;
         let stbl = stbl.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::MINF,
             child: FourCC::STBL,
@@ -384,29 +432,54 @@ impl WireInspect for MediaBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_children(c, 0, None)
+    }
+}
+
+impl MediaBox {
+    fn read_children<C: ByteCursor>(
+        c: &mut C,
+        base: usize,
+        mut scan: Option<&mut MovieScan>,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let mut mdhd = None;
         let mut hdlr = None;
         let mut minf = None;
-        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-            let t = hdr.box_type;
-            if t == FourCC::MDHD && mdhd.is_none() {
-                let parsed = sub.scope(f.mdhd, MediaHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                mdhd = Some(parsed);
-            } else if t == FourCC::HDLR && hdlr.is_none() {
-                let parsed = sub.scope(f.hdlr, HandlerBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                hdlr = Some(parsed);
-            } else if t == FourCC::MINF && minf.is_none() {
-                let parsed = sub.scope(f.minf, MediaInformationBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                minf = Some(parsed);
-            } else {
-                sub.advance(f.unknown_box, sub.remaining())?;
-            }
-            Ok(())
-        })?;
+        decode_child_boxes_at(
+            c,
+            f.child_box,
+            f.box_header,
+            f.box_payload,
+            base,
+            |hdr, sub, payload| {
+                let t = hdr.box_type;
+                if t == FourCC::MDHD && mdhd.is_none() {
+                    let parsed = sub.scope(f.mdhd, MediaHeaderBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    if let Some(scan) = &mut scan {
+                        scan.track().media_header = Some(parsed.clone());
+                    }
+                    mdhd = Some(parsed);
+                } else if t == FourCC::HDLR && hdlr.is_none() {
+                    let parsed = sub.scope(f.hdlr, HandlerBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    if let Some(scan) = &mut scan {
+                        scan.track().handler = Some(parsed.clone());
+                    }
+                    hdlr = Some(parsed);
+                } else if t == FourCC::MINF && minf.is_none() {
+                    let parsed = sub.scope(f.minf, |sc| {
+                        MediaInformationBox::read_children(sc, payload.start, scan.as_deref_mut())
+                    })?;
+                    finish_exact_sub(sub)?;
+                    minf = Some(parsed);
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
+                }
+                Ok(())
+            },
+        )?;
         let mdhd = mdhd.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::MDIA,
             child: FourCC::MDHD,
@@ -465,6 +538,16 @@ impl WireInspect for TrackBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_children(c, 0, None)
+    }
+}
+
+impl TrackBox {
+    fn read_children<C: ByteCursor>(
+        c: &mut C,
+        base: usize,
+        mut scan: Option<&mut MovieScan>,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let mut tkhd = None;
         let mut tref = None;
@@ -472,37 +555,49 @@ impl WireInspect for TrackBox {
         let mut mdia = None;
         let mut udta = None;
         let mut meta = None;
-        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-            let t = hdr.box_type;
-            if t == FourCC::TKHD && tkhd.is_none() {
-                let parsed = sub.scope(f.tkhd, TrackHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                tkhd = Some(parsed);
-            } else if t == FourCC::TREF && tref.is_none() {
-                let parsed = sub.scope(f.tref, TrackReferenceBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                tref = Some(parsed);
-            } else if t == FourCC::EDTS && edts.is_none() {
-                let parsed = sub.scope(f.edts, EditBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                edts = Some(parsed);
-            } else if t == FourCC::MDIA && mdia.is_none() {
-                let parsed = sub.scope(f.mdia, MediaBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                mdia = Some(parsed);
-            } else if t == FourCC::UDTA && udta.is_none() {
-                let parsed = sub.scope(f.udta, UserDataBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                udta = Some(parsed);
-            } else if t == FourCC::META && meta.is_none() {
-                let parsed = sub.scope(f.meta, MetaBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                meta = Some(parsed);
-            } else {
-                sub.advance(f.unknown_box, sub.remaining())?;
-            }
-            Ok(())
-        })?;
+        decode_child_boxes_at(
+            c,
+            f.child_box,
+            f.box_header,
+            f.box_payload,
+            base,
+            |hdr, sub, payload| {
+                let t = hdr.box_type;
+                if t == FourCC::TKHD && tkhd.is_none() {
+                    let parsed = sub.scope(f.tkhd, TrackHeaderBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    if let Some(scan) = &mut scan {
+                        scan.track().header = Some(parsed.clone());
+                    }
+                    tkhd = Some(parsed);
+                } else if t == FourCC::TREF && tref.is_none() {
+                    let parsed = sub.scope(f.tref, TrackReferenceBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    tref = Some(parsed);
+                } else if t == FourCC::EDTS && edts.is_none() {
+                    let parsed = sub.scope(f.edts, EditBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    edts = Some(parsed);
+                } else if t == FourCC::MDIA && mdia.is_none() {
+                    let parsed = sub.scope(f.mdia, |sc| {
+                        MediaBox::read_children(sc, payload.start, scan.as_deref_mut())
+                    })?;
+                    finish_exact_sub(sub)?;
+                    mdia = Some(parsed);
+                } else if t == FourCC::UDTA && udta.is_none() {
+                    let parsed = sub.scope(f.udta, UserDataBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    udta = Some(parsed);
+                } else if t == FourCC::META && meta.is_none() {
+                    let parsed = sub.scope(f.meta, MetaBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    meta = Some(parsed);
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
+                }
+                Ok(())
+            },
+        )?;
         let tkhd = tkhd.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::TRAK,
             child: FourCC::TKHD,
@@ -578,11 +673,90 @@ impl MovieBox {
     }
 }
 
+/// Discovery retains the physical order and failures independently of
+/// the subset of tracks with usable sample tables. All ranges include the
+/// child header and are relative to the original moov **payload**.
+#[derive(Debug)]
+pub struct MovieInventory {
+    pub movie: MovieBox,
+    pub tracks: Vec<TrackInventory>,
+}
+
+#[derive(Debug, Default)]
+pub struct TrackInventory {
+    pub range: Range<usize>,
+    pub movie_index: Option<usize>,
+    pub stsd_range: Option<Range<usize>>,
+    pub header: Option<TrackHeaderBox>,
+    pub media_header: Option<MediaHeaderBox>,
+    pub handler: Option<HandlerBox>,
+    pub entries: Vec<DescriptionExtent>,
+    pub error: Option<Mp4FormatError>,
+}
+
+#[derive(Debug)]
+pub struct DescriptionExtent {
+    pub range: Range<usize>,
+    pub format: FourCC,
+    pub error: Option<Mp4FormatError>,
+}
+
+pub(crate) struct InventoryInput(pub(crate) Bytes);
+
+pub(super) struct MovieScan {
+    pub input: Bytes,
+    pub tracks: Vec<TrackInventory>,
+}
+
+impl MovieScan {
+    pub fn track(&mut self) -> &mut TrackInventory {
+        self.tracks.last_mut().expect("inside a bounded trak")
+    }
+}
+
+impl MovieInventory {
+    pub fn read(payload: Bytes) -> Mp4FormatResult<Self> {
+        let mut reader = ByteReader::from_bytes(payload.clone());
+        Self::decode_wire_with(&mut reader, InventoryInput(payload))
+    }
+
+    pub fn inspect(payload: Bytes) -> wire_codec::InspectReport<Self, Mp4FormatError> {
+        Self::inspect_bytes_with(payload.clone(), InventoryInput(payload))
+    }
+}
+
+impl WireInspectWith<InventoryInput> for MovieInventory {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &MovieBox::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, input: InventoryInput) -> Mp4FormatResult<Self> {
+        let mut scan = MovieScan {
+            input: input.0,
+            tracks: Vec::new(),
+        };
+        let movie = MovieBox::read_children(c, 0, Some(&mut scan))?;
+        Ok(Self {
+            movie,
+            tracks: scan.tracks,
+        })
+    }
+}
+
 impl WireInspect for MovieBox {
     type Error = Mp4FormatError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_children(c, 0, None)
+    }
+}
+
+impl MovieBox {
+    fn read_children<C: ByteCursor>(
+        c: &mut C,
+        base: usize,
+        mut scan: Option<&mut MovieScan>,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let mut mvhd = None;
         let mut tracks = Vec::new();
@@ -590,40 +764,72 @@ impl WireInspect for MovieBox {
         let mut udta = None;
         let mut meta = None;
         let mut pssh = Vec::new();
-        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-            let t = hdr.box_type;
-            if t == FourCC::MVHD && mvhd.is_none() {
-                let parsed = sub.scope(f.mvhd, MovieHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                mvhd = Some(parsed);
-            } else if t == FourCC::TRAK {
-                let idx = tracks.len() as u32;
-                let parsed = sub.scope_indexed(f.tracks, idx, TrackBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                tracks.push(parsed);
-            } else if t == FourCC::MVEX && mvex.is_none() {
-                let parsed = sub.scope(f.mvex, MovieExtendsBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                mvex = Some(parsed);
-            } else if t == FourCC::UDTA && udta.is_none() {
-                let parsed = sub.scope(f.udta, UserDataBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                udta = Some(parsed);
-            } else if t == FourCC::META && meta.is_none() {
-                let parsed = sub.scope(f.meta, MetaBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                meta = Some(parsed);
-            } else if t == FourCC::PSSH {
-                let idx = pssh.len() as u32;
-                let parsed =
-                    sub.scope_indexed(f.pssh, idx, ProtectionSystemSpecificHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                pssh.push(parsed);
-            } else {
-                sub.advance(f.unknown_box, sub.remaining())?;
-            }
-            Ok(())
-        })?;
+        decode_child_boxes_at(
+            c,
+            f.child_box,
+            f.box_header,
+            f.box_payload,
+            base,
+            |hdr, sub, payload| {
+                let t = hdr.box_type;
+                if t == FourCC::MVHD && mvhd.is_none() {
+                    let parsed = sub.scope(f.mvhd, MovieHeaderBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    mvhd = Some(parsed);
+                } else if t == FourCC::TRAK {
+                    let idx = scan.as_ref().map_or(tracks.len(), |s| s.tracks.len());
+                    if let Some(scan) = &mut scan {
+                        scan.tracks.push(TrackInventory {
+                            range: payload.start - hdr.header_size as usize..payload.end,
+                            ..Default::default()
+                        });
+                    }
+                    let result = sub.scope_indexed(f.tracks, idx as u32, |sc| {
+                        let parsed =
+                            TrackBox::read_children(sc, payload.start, scan.as_deref_mut())?;
+                        finish_exact_sub(sc)?;
+                        Ok(parsed)
+                    });
+                    match (result, &mut scan) {
+                        (Ok(parsed), scan) => {
+                            if let Some(scan) = scan {
+                                scan.track().movie_index = Some(tracks.len());
+                            }
+                            tracks.push(parsed);
+                        }
+                        (Err(err), Some(scan)) => {
+                            scan.track().error = Some(err);
+                            sub.advance(f.unknown_box, sub.remaining())?;
+                        }
+                        (Err(err), None) => return Err(err),
+                    }
+                } else if t == FourCC::MVEX && mvex.is_none() {
+                    let parsed = sub.scope(f.mvex, MovieExtendsBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    mvex = Some(parsed);
+                } else if t == FourCC::UDTA && udta.is_none() {
+                    let parsed = sub.scope(f.udta, UserDataBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    udta = Some(parsed);
+                } else if t == FourCC::META && meta.is_none() {
+                    let parsed = sub.scope(f.meta, MetaBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    meta = Some(parsed);
+                } else if t == FourCC::PSSH {
+                    let idx = pssh.len() as u32;
+                    let parsed = sub.scope_indexed(
+                        f.pssh,
+                        idx,
+                        ProtectionSystemSpecificHeaderBox::decode_wire,
+                    )?;
+                    finish_exact_sub(sub)?;
+                    pssh.push(parsed);
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
+                }
+                Ok(())
+            },
+        )?;
         let mvhd = mvhd.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::MOOV,
             child: FourCC::MVHD,

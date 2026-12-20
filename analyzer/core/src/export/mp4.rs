@@ -4,56 +4,176 @@
 use std::{
     io::{Seek, Write},
     num::NonZeroU64,
-    ops::RangeInclusive,
 };
 
 use codec_common::audio::{AudioConfig, AudioPresentation};
 use media_core::MediaFrame as Encoded;
 use mp4_adapter::mux::{Mp4Muxer, RemuxSample};
 
-use super::ExportRange;
+use super::{ExportPlan, ExportRange, plan::Layout};
 use crate::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, FrameId, FrameKind, TrackKind,
-    ingest::mp4::Mp4Record,
+    AnalysisSession, AnalyzerError, AnalyzerResult, CodecKind, FrameId, FrameKind, MediaFrame,
+    SnapshotVec, TrackId, TrackKind, ingest::mp4::Mp4Record,
 };
 
 fn missing() -> AnalyzerError {
     AnalyzerError::InvalidRange("MP4 sample has no source clock or effective configuration".into())
 }
 
-/// Bound preview work to indexed track ranges, even when one mdat spans the
-/// entire recording. One output track must not mix different input tracks.
-pub(super) fn plan(
-    session: &AnalysisSession,
-    range: RangeInclusive<usize>,
-) -> AnalyzerResult<usize> {
-    let mut video = false;
-    let mut audio = false;
-    let mut configs = 0;
-    for track in &session.tracks {
-        let ids = session.track_frames(track.id);
-        let begin = ids.partition_point(|id| (id.0 as usize) < *range.start());
-        let end = ids.partition_point(|id| id.0 as usize <= *range.end());
-        let mut samples = ids.range(begin..end).filter_map(|id| {
-            let f = session.frame(*id)?;
-            (f.kind != FrameKind::Config).then_some(f.id)
-        });
-        let Some(first) = samples.next() else {
-            continue;
-        };
-        let last = samples.next_back().unwrap_or(first);
-        let seen = match track.kind {
-            TrackKind::Video => &mut video,
-            TrackKind::Audio => &mut audio,
-            _ => continue,
-        };
-        if *seen {
+/// A movie contains at most one selected video and one selected audio
+/// track. An omitted kind is deliberately excluded from the output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mp4TrackSelection {
+    pub video: Option<TrackId>,
+    pub audio: Option<TrackId>,
+}
+
+impl Mp4TrackSelection {
+    fn contains(self, id: TrackId) -> bool {
+        self.video == Some(id) || self.audio == Some(id)
+    }
+}
+
+/// Preview queries visit only two binary-searched sample ranges and their
+/// description changes, even for a long interleaved recording.
+#[derive(Debug, Clone, Default)]
+pub(super) struct TrackIndex {
+    samples: SnapshotVec<(FrameId, usize)>,
+    invalid: SnapshotVec<FrameId>,
+    cuts: SnapshotVec<FrameId>,
+    previous: Option<(u64, Option<u64>, CodecKind)>,
+}
+
+impl TrackIndex {
+    pub(super) fn push(
+        &mut self,
+        frame: &MediaFrame,
+        record: Option<&Mp4Record>,
+        source_len: usize,
+    ) {
+        let bytes = self.samples.last().map_or(0, |v| v.1);
+        let total = bytes.checked_add(frame.payload_range.len());
+        self.samples.push((frame.id, total.unwrap_or(usize::MAX)));
+        if total.is_none()
+            || frame.is_corrupted
+            || frame.is_error_propagated
+            || frame.payload_range.is_empty()
+            || frame.payload_range.end > source_len
+            || !matches!(
+                frame.kind,
+                FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+            )
+            || record.is_none_or(|r| r.config.is_none() || r.clock().is_none())
+        {
+            self.invalid.push(frame.id);
+        }
+        if let Some(r) = record {
+            if let Some((dts, epoch, codec)) = &self.previous
+                && (*dts > r.dts_ns || *epoch != r.discontinuity_sequence || *codec != frame.codec)
+            {
+                self.cuts.push(frame.id);
+            }
+            self.previous = Some((r.dts_ns, r.discontinuity_sequence, frame.codec.clone()));
+        }
+    }
+
+    fn within(&self, range: ExportRange) -> Option<(FrameId, FrameId, usize)> {
+        let a = self
+            .samples
+            .partition_point(|(id, _)| (id.0 as usize) < range.start_frame);
+        let b = self
+            .samples
+            .partition_point(|(id, _)| id.0 as usize <= range.end_frame);
+        if a >= b {
+            return None;
+        }
+        let before = a.checked_sub(1).map_or(0, |i| self.samples[i].1);
+        Some((
+            self.samples[a].0,
+            self.samples[b - 1].0,
+            self.samples[b - 1].1 - before,
+        ))
+    }
+
+    fn check(&self, first: FrameId, last: FrameId) -> AnalyzerResult<()> {
+        let bad = self.invalid.partition_point(|&id| id < first);
+        if let Some(id) = self.invalid.get(bad).filter(|&&id| id <= last) {
             return Err(AnalyzerError::InvalidRange(format!(
-                "multiple {:?} tracks in this range, choose a range within one initialization",
-                track.kind
+                "MP4 sample #{} is damaged, unsupported or has no effective configuration",
+                id.0
             )));
         }
-        *seen = true;
+        let cut = self.cuts.partition_point(|&id| id <= first);
+        if let Some(id) = self.cuts.get(cut).filter(|&&id| id <= last) {
+            return Err(AnalyzerError::InvalidRange(format!(
+                "MP4 timeline or codec changes at sample #{}. Select one continuous interval",
+                id.0
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn plan(
+    session: &AnalysisSession,
+    range: ExportRange,
+    selection: Option<Mp4TrackSelection>,
+) -> AnalyzerResult<ExportPlan> {
+    let index = &session.index.export.mp4;
+    let mut output = ExportRange {
+        snap_to_gop_idr: false,
+        ..range
+    };
+    if range.snap_to_gop_idr {
+        output.start_frame = match selection {
+            None => session.export_start_frame(range.start_frame),
+            Some(tracks) => tracks
+                .video
+                .and_then(|id| {
+                    let keys = session.clean_keyframes(id);
+                    let at = keys.partition_point(|k| k.0 as usize <= range.start_frame);
+                    keys.get(at.checked_sub(1)?).map(|k| k.0 as usize)
+                })
+                .unwrap_or(range.start_frame),
+        };
+    }
+    let mut tracks = Mp4TrackSelection::default();
+    let mut total_bytes = 0usize;
+    let mut config_count = 0;
+    let mut first_picture = None;
+    for track in &session.tracks {
+        if selection.is_some_and(|s| !s.contains(track.id)) {
+            continue;
+        }
+        let Some(entries) = index.get(&track.id) else {
+            continue;
+        };
+        let Some((first, last, bytes)) = entries.within(output) else {
+            continue;
+        };
+        let slot = match track.kind {
+            TrackKind::Video => {
+                first_picture = Some(first);
+                &mut tracks.video
+            }
+            TrackKind::Audio => &mut tracks.audio,
+            _ => {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "Cannot remux track #{}. Select the audio or video tracks to include",
+                    track.id.0
+                )));
+            }
+        };
+        if let Some(other) = slot.replace(track.id) {
+            return Err(AnalyzerError::AmbiguousMp4Tracks {
+                first: other.0,
+                second: track.id.0,
+            });
+        }
+        entries.check(first, last)?;
+        total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
+            AnalyzerError::InvalidRange("MP4 sample bytes exceed platform limits".into())
+        })?;
         let config = |id| {
             session
                 .mp4_record(id)
@@ -63,15 +183,55 @@ pub(super) fn plan(
         let first_cfg = config(first)?;
         let last_cfg = config(last)?;
         let all = session.track_configs(track.id);
-        configs +=
-            all.partition_point(|&id| id <= last_cfg) - all.partition_point(|&id| id < first_cfg);
+        let begin = all.partition_point(|&id| id < first_cfg);
+        let end = all.partition_point(|&id| id <= last_cfg);
+        if begin >= end {
+            return Err(missing());
+        }
+        let mut audio_scale = None;
+        for &id in all.range(begin..end) {
+            match session.mp4_config(id).ok_or_else(missing)? {
+                Encoded::VideoConfig { config, .. } => {
+                    mp4_adapter::track::encode_video_sample_entry(config)?;
+                }
+                Encoded::AudioConfig {
+                    config,
+                    audio_format,
+                    ..
+                } => {
+                    let (_, scale) =
+                        mp4_adapter::track::encode_audio_sample_entry(track.id.0, config)?;
+                    if audio_scale.replace(scale).is_some_and(|old| old != scale) {
+                        return Err(AnalyzerError::InvalidRange(
+                            "MP4 audio timescale changes in this range".into(),
+                        ));
+                    }
+                    if id == first_cfg {
+                        clip_edit(
+                            session.mp4_record(first).ok_or_else(missing)?,
+                            audio_format.sample_rate.as_hz(),
+                        )?;
+                    }
+                }
+                _ => return Err(missing()),
+            }
+        }
+        config_count += end - begin;
     }
-    if !video && !audio {
-        return Err(AnalyzerError::InvalidRange(
-            "select at least one encoded MP4 sample".into(),
-        ));
+    if tracks == Mp4TrackSelection::default() || selection.is_some_and(|s| s != tracks) {
+        return Err(AnalyzerError::InvalidMp4Selection);
     }
-    Ok(configs)
+    Ok(ExportPlan {
+        requested_start: range.start_frame,
+        output,
+        total_bytes,
+        config_count,
+        prefix_units: 0,
+        damaged_records: 0,
+        first_damaged: None,
+        first_picture,
+        layout: Layout::Mp4(tracks),
+    })
 }
 
 #[derive(Default)]
@@ -108,12 +268,16 @@ fn clip_edit(record: &Mp4Record, rate: u32) -> AnalyzerResult<Option<AudioPresen
 pub(super) fn emit(
     session: &AnalysisSession,
     range: ExportRange,
+    tracks: Mp4TrackSelection,
     output: &mut (impl Write + Seek),
 ) -> AnalyzerResult<usize> {
     let mut mux = Mp4Muxer::new(output);
     let mut video = OutputTrack::default();
     let mut audio = OutputTrack::default();
     for frame in session.frames.range(range.start_frame..=range.end_frame) {
+        if !tracks.contains(frame.track_id) {
+            continue;
+        }
         let track = match frame.kind {
             FrameKind::VideoKey | FrameKind::VideoDelta => &mut video,
             FrameKind::Audio => &mut audio,

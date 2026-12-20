@@ -139,7 +139,7 @@ pub fn inspect_box_with_options(
     bytes: Bytes,
     options: InspectOptions,
 ) -> InspectReport<Mp4Box, Mp4FormatError> {
-    Mp4Box::inspect_bytes_with_options(bytes, options)
+    <Mp4Box as WireInspect>::inspect_bytes_with_options(bytes, options)
 }
 
 /// Inspect a top-level MP4 box, materializing the `page_size`-aligned table page covering `byte_offset`.

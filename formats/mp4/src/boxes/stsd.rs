@@ -16,7 +16,8 @@ use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{
-        FullBoxHeader, RawBox, decode_child_boxes, encode_box, encode_raw_box, finish_exact_sub,
+        FullBoxHeader, RawBox, decode_child_boxes, decode_child_boxes_at, encode_box,
+        encode_raw_box, finish_exact_sub,
     },
 };
 
@@ -630,6 +631,13 @@ impl WireInspectWith<FourCC> for SampleEntry {
             });
         }
 
+        Self::opaque(c, format)
+    }
+}
+
+impl SampleEntry {
+    fn opaque<C: ByteCursor>(c: &mut C, format: FourCC) -> Mp4FormatResult<Self> {
+        let f = &Self::F;
         if c.remaining() >= 8 {
             let reserved = c.bytes(f.reserved_6, 6)?;
             let data_reference_index = c.u16_be(f.data_reference_index)?;
@@ -655,6 +663,31 @@ impl WireInspectWith<FourCC> for SampleEntry {
 }
 
 impl SampleEntry {
+    /// One-based index into the owning track's data reference table.
+    pub fn data_reference_index(&self) -> u16 {
+        match self {
+            Self::Avc { visual, .. }
+            | Self::Hevc { visual, .. }
+            | Self::Av1 { visual, .. }
+            | Self::Vp8 { visual, .. }
+            | Self::Vp9 { visual, .. }
+            | Self::Encrypted {
+                visual: Some(visual),
+                ..
+            } => visual.data_reference_index,
+            Self::Mp4a { audio, .. }
+            | Self::Opus { audio, .. }
+            | Self::Encrypted {
+                audio: Some(audio), ..
+            } => audio.data_reference_index,
+            Self::Unknown {
+                data_reference_index,
+                ..
+            } => *data_reference_index,
+            Self::Encrypted { .. } => 0,
+        }
+    }
+
     /// The original decoder record payload, excluding box and descriptor headers.
     pub fn decoder_record(&self) -> Option<&Bytes> {
         match self {
@@ -938,11 +971,21 @@ impl WireInspect for SampleDescriptionBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_children(c, 0, None)
+    }
+}
+
+impl SampleDescriptionBox {
+    pub(super) fn read_children<C: ByteCursor>(
+        c: &mut C,
+        base: usize,
+        mut scan: Option<&mut super::moov::MovieScan>,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
         let entry_count = c.u32_be(f.entry_count)? as usize;
         let min_bytes = entry_count
-            .checked_mul(16)
+            .checked_mul(if scan.is_some() { 8 } else { 16 })
             .ok_or(Mp4FormatError::SizeOverflow("stsd entries"))?;
         if c.remaining() < min_bytes {
             return Err(Mp4FormatError::BoxTruncated {
@@ -951,17 +994,50 @@ impl WireInspect for SampleDescriptionBox {
                 actual: c.remaining() as u64,
             });
         }
+        if entry_count > (64 * 1024 * 1024) / size_of::<SampleEntry>() {
+            return Err(Mp4FormatError::SizeOverflow("expanded sample descriptions"));
+        }
         let mut entries = Vec::with_capacity(entry_count);
-        decode_child_boxes(c, f.entries, f.box_header, f.box_payload, |hdr, sub| {
-            if entries.len() < entry_count {
-                let entry = SampleEntry::decode_wire_with(sub, hdr.box_type)?;
-                finish_exact_sub(sub)?;
-                entries.push(entry);
-            } else {
-                sub.advance(f.extra_entry, sub.remaining())?;
-            }
-            Ok(())
-        })?;
+        decode_child_boxes_at(
+            c,
+            f.entries,
+            f.box_header,
+            f.box_payload,
+            base + 8,
+            |hdr, sub, payload| {
+                if entries.len() < entry_count {
+                    let parsed =
+                        SampleEntry::decode_wire_with(sub, hdr.box_type).and_then(|entry| {
+                            finish_exact_sub(sub)?;
+                            Ok(entry)
+                        });
+                    let Some(scan) = &mut scan else {
+                        entries.push(parsed?);
+                        return Ok(());
+                    };
+                    let mut extent = super::moov::DescriptionExtent {
+                        range: payload.start - hdr.header_size as usize..payload.end,
+                        format: hdr.box_type,
+                        error: None,
+                    };
+                    match parsed {
+                        Ok(entry) => entries.push(entry),
+                        Err(error) => {
+                            // Preserve the physical slot. Otherwise every later
+                            // stsc/tfhd index would address the wrong description.
+                            extent.error = Some(error);
+                            sub.advance(f.extra_entry, sub.remaining())?;
+                            let mut raw = ByteReader::from_bytes(scan.input.slice(payload));
+                            entries.push(SampleEntry::opaque(&mut raw, hdr.box_type)?);
+                        }
+                    }
+                    scan.track().entries.push(extent);
+                } else {
+                    sub.advance(f.extra_entry, sub.remaining())?;
+                }
+                Ok(())
+            },
+        )?;
         if entries.len() < entry_count {
             return Err(Mp4FormatError::BoxTruncated {
                 box_type: FourCC::STSD,

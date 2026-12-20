@@ -278,6 +278,48 @@ fn expandable_size_and_esds_roundtrip_with_flags() {
 }
 
 #[test]
+fn sample_preflight_reads_bounded_tables_and_never_descends_into_payloads() {
+    // The preflight must not expand even a maximal uniform table or
+    // confuse a byte pattern in mdat with a sample count.
+    let stsz = encode_raw_box(FourCC::STSZ, &[0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 255, 255]).unwrap();
+    let stz2 = encode_raw_box(
+        FourCC::STZ2,
+        &[0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3, 0x23, 0x40],
+    )
+    .unwrap();
+    let track = |table: Bytes| {
+        [FourCC::STBL, FourCC::MINF, FourCC::MDIA, FourCC::TRAK]
+            .into_iter()
+            .fold(table, |payload, kind| {
+                encode_raw_box(kind, &payload).unwrap()
+            })
+    };
+    let tracks = [track(stsz), track(stz2)].concat();
+    let moov = encode_raw_box(FourCC::MOOV, &tracks).unwrap();
+    assert_eq!(
+        Mp4Box::declared_samples(&moov),
+        (u32::MAX as usize).saturating_add(3)
+    );
+    assert_eq!(
+        Mp4Box::declared_samples(&encode_raw_box(FourCC::MDAT, &tracks).unwrap()),
+        0
+    );
+    let run = encode_raw_box(FourCC::TRUN, &[0, 0, 0, 0, 0, 0, 0, 4]).unwrap();
+    let traf = encode_raw_box(FourCC::TRAF, &run).unwrap();
+    let broken = [
+        traf.as_ref(),
+        &[0xff, 0xff, 0xff, 0xff, b't', b'r', b'a', b'f'],
+        &traf,
+    ]
+    .concat();
+    assert_eq!(Mp4Box::declared_samples_in(FourCC::MOOF, &broken), 4);
+    assert_eq!(
+        Mp4Box::declared_samples_in(FourCC::MOOF, &[traf.clone(), traf].concat()),
+        8
+    );
+}
+
+#[test]
 fn sample_table_boxes_ctts_stsz_stz2_stco_co64_stss_elst() {
     // ctts v0 & v1 negative offset
     let ctts_v0 = CompositionOffsetBox {
@@ -617,6 +659,128 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
     );
     assert_eq!(parsed_moov.tracks[0].tkhd.width_px(), 1280);
     assert!(!parsed_moov.has_mvex());
+    check_movie_inventory(parsed_moov, decoded_stsd.entries[1].clone());
+}
+
+fn check_movie_inventory(mut movie: MovieBox, other: SampleEntry) {
+    use mp4_formats::boxes::moov::MovieInventory;
+    // Three siblings. The first loses its decoder record, the second
+    // has a bad stts child length. The third must remain independent.
+    movie.tracks[0].mdia.minf.stbl.stsd.entries.push(other);
+    for id in [2, 3] {
+        let mut track = movie.tracks[0].clone();
+        track.tkhd.track_id = id;
+        movie.tracks.push(track);
+    }
+    let bytes = movie.encode_to_bytes().unwrap();
+    let intact = MovieInventory::read(bytes.clone()).unwrap();
+    assert_eq!(intact.movie, movie);
+    assert_eq!(intact.tracks.len(), 3);
+    for (index, item) in intact.tracks.iter().enumerate() {
+        assert_eq!(item.movie_index, Some(index));
+        assert_eq!(&bytes[item.range.start + 4..item.range.start + 8], b"trak");
+        let stsd = item.stsd_range.as_ref().unwrap();
+        assert!(item.range.start < stsd.start && stsd.end <= item.range.end);
+        assert_eq!(&bytes[stsd.start + 4..stsd.start + 8], b"stsd");
+        assert_eq!(
+            u32::from_be_bytes(bytes[stsd.start..stsd.start + 4].try_into().unwrap()) as usize,
+            stsd.len()
+        );
+        assert_eq!(item.entries.len(), 2);
+        assert_eq!(item.entries[0].range.start, stsd.start + 16);
+        assert_eq!(item.entries[1].range.end, stsd.end);
+        assert_eq!(
+            &bytes[item.entries[0].range.start + 4..item.entries[0].range.start + 8],
+            b"avc1"
+        );
+    }
+    let mut bytes = bytes.to_vec();
+    let field = |range: std::ops::Range<usize>, fourcc: &[u8]| {
+        range.start
+            + bytes[range.clone()]
+                .windows(4)
+                .position(|v| v == fourcc)
+                .unwrap()
+    };
+    let config = field(intact.tracks[0].entries[0].range.clone(), b"avcC");
+    let table = field(intact.tracks[1].range.clone(), b"stts");
+    bytes[config..config + 4].copy_from_slice(b"xxxx");
+    bytes[table - 4..table].copy_from_slice(&u32::MAX.to_be_bytes());
+    let bytes = Bytes::from(bytes);
+    assert!(matches!(
+        MovieBox::decode_exact(bytes.clone()),
+        Err(Mp4FormatError::MissingRequiredBox {
+            child: FourCC::AVCC,
+            ..
+        })
+    ));
+    let inventory = MovieInventory::read(bytes.clone()).unwrap();
+    let report = MovieInventory::inspect(bytes.clone());
+    let traced = report.parsed.unwrap();
+    assert_eq!(traced.movie, inventory.movie);
+    for (traced, normal) in traced.tracks.iter().zip(&inventory.tracks) {
+        assert_eq!(traced.range, normal.range);
+        assert_eq!(traced.stsd_range, normal.stsd_range);
+    }
+    assert!(traced.tracks[0].entries[0].error.is_some());
+    assert!(traced.tracks[1].error.is_some());
+    let last = report
+        .tree
+        .nodes
+        .iter()
+        .rfind(|n| n.name() == "track_id")
+        .unwrap();
+    assert_eq!(last.value, SyntaxValue::UInt(3));
+    assert!(
+        traced.tracks[2]
+            .range
+            .contains(&last.span.byte_range().start)
+    );
+    assert_eq!(
+        report.tree.node_at_bit(last.span.start),
+        wire_codec::BitHit::Node(last.id)
+    );
+    assert_eq!(inventory.tracks.len(), 3);
+    let first = &inventory.tracks[0];
+    assert!(matches!(
+        first.entries[0].error,
+        Some(Mp4FormatError::MissingRequiredBox {
+            child: FourCC::AVCC,
+            ..
+        })
+    ));
+    assert_eq!(first.stsd_range, intact.tracks[0].stsd_range);
+    assert_eq!(first.entries[0].range, intact.tracks[0].entries[0].range);
+    assert!(first.entries[1].error.is_none());
+    let entries = &inventory.movie.tracks[0].mdia.minf.stbl.stsd.entries;
+    let SampleEntry::Unknown { payload, .. } = &entries[0] else {
+        panic!("damaged slot")
+    };
+    assert_eq!(
+        payload,
+        &bytes[first.entries[0].range.start + 8..first.entries[0].range.end]
+    );
+    assert_eq!(entries[1], movie.tracks[0].mdia.minf.stbl.stsd.entries[1]);
+    let second = &inventory.tracks[1];
+    assert_eq!(second.header.as_ref().unwrap().track_id, 2);
+    assert_eq!(
+        second.handler.as_ref().unwrap().handler_type,
+        HandlerType::Video
+    );
+    assert_eq!(
+        second.media_header.as_ref().unwrap().timescale.get(),
+        30_000
+    );
+    assert!(matches!(
+        second.error,
+        Some(Mp4FormatError::BoxTruncated {
+            box_type: FourCC::STTS,
+            ..
+        })
+    ));
+    assert!(second.movie_index.is_none());
+    assert_eq!(inventory.tracks[2].movie_index, Some(1));
+    assert_eq!(inventory.movie.tracks[1], movie.tracks[2]);
 }
 
 #[test]

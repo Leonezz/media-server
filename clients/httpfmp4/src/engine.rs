@@ -5,8 +5,8 @@ use std::time::Instant;
 use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
-        TapDir, TapEvent, TapQosEvent, TapSampleSource, TapSequencer, TapTransportKind, TapUnitId,
-        WireTap,
+        TapBoxPosition, TapDir, TapEvent, TapQosEvent, TapSampleSource, TapSequencer,
+        TapTransportKind, TapUnitId, WireTap,
     },
 };
 use media_core::MediaFrame;
@@ -29,6 +29,7 @@ struct FrameBatch {
 pub struct HttpFmp4DemuxEngine {
     demux: Fmp4StreamDemuxEngine,
     sequencer: TapSequencer,
+    stream_unit: Option<TapUnitId>,
     init_unit: Option<TapUnitId>,
     pending_moof_unit: Option<TapUnitId>,
     sources: Vec<Option<media_core::sample::SampleSource>>,
@@ -48,6 +49,7 @@ impl HttpFmp4DemuxEngine {
         Self {
             demux: Fmp4StreamDemuxEngine::new(config),
             sequencer: TapSequencer::new(),
+            stream_unit: None,
             init_unit: None,
             pending_moof_unit: None,
             sources: Vec::new(),
@@ -128,6 +130,7 @@ impl HttpFmp4DemuxEngine {
     /// sequencer. Decoder state belongs to the candidate, totals to the session.
     pub fn adopt(&mut self, candidate: Self) {
         self.demux = candidate.demux;
+        self.stream_unit = candidate.stream_unit;
         self.init_unit = candidate.init_unit;
         self.pending_moof_unit = candidate.pending_moof_unit;
         self.saw_pending_moof = candidate.saw_pending_moof;
@@ -182,6 +185,8 @@ impl HttpFmp4DemuxEngine {
         let saw_pending_moof = &mut self.saw_pending_moof;
         let pending_moof_unit = &mut self.pending_moof_unit;
         let init_unit = &mut self.init_unit;
+        let stream_unit = &mut self.stream_unit;
+        let mut offset = self.demux.bytes_consumed();
         let raw_in_mdat = &mut self.raw_in_mdat;
         let mut frame_batches: SmallVec<[FrameBatch; 8]> = SmallVec::new();
         self.sources.clear();
@@ -208,6 +213,17 @@ impl HttpFmp4DemuxEngine {
                     return;
                 }
                 let id = sequencer.next_unit_id();
+                let position = TapBoxPosition {
+                    stream: *stream_unit.get_or_insert(id),
+                    init: if fourcc == FourCC::MOOV {
+                        Some(id)
+                    } else {
+                        *init_unit
+                    },
+                    discontinuity_sequence,
+                    offset,
+                };
+                offset = offset.saturating_add(raw_box.len() as u64);
                 tap.on_event(
                     now,
                     TapEvent::TransportUnit {
@@ -215,11 +231,12 @@ impl HttpFmp4DemuxEngine {
                         direction: TapDir::Rx,
                         kind: TapTransportKind::IsobmffBox {
                             box_type: *fourcc.as_bytes(),
+                            position: Some(position),
                         },
                         payload: raw_box.clone(),
                     },
                 );
-                if fourcc == FourCC::MOOV && !box_frames.is_empty() {
+                if fourcc == FourCC::MOOV {
                     *init_unit = Some(id);
                     *pending_moof_unit = None;
                 } else if fourcc == FourCC::MOOF {
@@ -388,18 +405,33 @@ mod tests {
         }
         engine.finish_eof().unwrap();
 
+        let mut offset = 0;
+        let mut stream = None;
+        let mut init = None;
         let unit_kinds: std::collections::HashMap<TapUnitId, [u8; 4]> = tap
             .0
             .iter()
             .filter_map(|e| match e {
                 TapEvent::TransportUnit {
                     id,
-                    kind: TapTransportKind::IsobmffBox { box_type },
+                    kind: TapTransportKind::IsobmffBox { box_type, position },
+                    payload,
                     ..
-                } => Some((*id, *box_type)),
+                } => {
+                    let position = position.expect("a demuxed box has a logical position");
+                    if box_type == b"moov" {
+                        init = Some(*id);
+                    }
+                    assert_eq!(position.stream, *stream.get_or_insert(*id));
+                    assert_eq!(position.init, init);
+                    assert_eq!(position.offset, offset);
+                    offset += payload.len() as u64;
+                    Some((*id, *box_type))
+                }
                 _ => None,
             })
             .collect();
+        assert_eq!(offset, wire.len() as u64);
         let lineages: Vec<Vec<[u8; 4]>> = tap
             .0
             .iter()

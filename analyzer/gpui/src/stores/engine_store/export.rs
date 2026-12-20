@@ -115,7 +115,10 @@ impl EngineStore {
                         return;
                     }
                 };
-                format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext)
+                format!(
+                    "slice_{}_{}.{}",
+                    range.range.start_frame, range.range.end_frame, ext
+                )
             }
             Export::Report => format!("{}_doctor.md", tab.title.replace([' ', '/', ':'], "_")),
             Export::Dependencies(graph) => {
@@ -325,7 +328,7 @@ mod tests {
         };
         let snapshot = || SaveRequest {
             session: session.clone(),
-            export: Export::Slice(range),
+            export: Export::Slice(range.into()),
         };
         let old = store.engine.begin_export();
         let current = store.engine.begin_export();
@@ -358,7 +361,7 @@ mod tests {
         );
         let failed = store.caches[&sid].retry.as_ref().unwrap();
         assert!(Arc::ptr_eq(&failed.session, &session));
-        assert!(matches!(failed.export, Export::Slice(r) if r == range));
+        assert!(matches!(failed.export, Export::Slice(r) if r == range.into()));
         let next = store.engine.begin_export();
         store.accept_export(next, "Saved".into(), false, None);
         assert!(!store.can_retry_save());

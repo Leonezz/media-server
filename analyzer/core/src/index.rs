@@ -31,7 +31,32 @@ pub struct FrameTime {
     pub denominator: u32,
 }
 
+impl InputFormat {
+    // IVF has only a presentation clock. A raw OBU stream carries neither
+    // container clock, even when the UI assigns records a nominal duration.
+    pub(crate) fn has_dts(self) -> bool {
+        !matches!(self, Self::Ivf | Self::Av1Obu)
+    }
+
+    pub(crate) fn has_pts(self, time: Option<&FrameTime>) -> bool {
+        match self {
+            Self::Av1Obu => false,
+            Self::Ivf => time.is_some_and(|t| t.checked_micros().is_some()),
+            _ => true,
+        }
+    }
+}
+
 impl FrameTime {
+    pub fn checked_micros(self) -> Option<i64> {
+        let us = self
+            .elapsed_ticks
+            .checked_mul(self.numerator.into())?
+            .checked_mul(1_000_000)?
+            .checked_div(self.denominator.into())?;
+        i64::try_from(us).ok()
+    }
+
     pub fn micros(self) -> i64 {
         let us = self
             .elapsed_ticks
@@ -67,7 +92,16 @@ struct TrackGopTracker {
 }
 
 impl TrackGopTracker {
-    fn observe(&mut self, kind: FrameKind, dts_ms: i64, clock_period: Option<u64>) {
+    fn observe(&mut self, kind: FrameKind, dts_ms: Option<i64>, clock_period: Option<u64>) {
+        if kind == FrameKind::VideoKey {
+            self.keyframe_count += 1;
+        }
+        // Presentation-only and raw sources can count keys without inventing a decode clock.
+        let Some(dts_ms) = dts_ms else {
+            self.last_video_dts_ms = None;
+            self.last_keyframe_dts_ms = None;
+            return;
+        };
         if self.clock_period.is_some_and(|prev| prev != clock_period) {
             self.last_video_dts_ms = None;
             self.last_keyframe_dts_ms = None;
@@ -78,7 +112,6 @@ impl TrackGopTracker {
         }
         self.last_video_dts_ms = Some(dts_ms);
         if kind == FrameKind::VideoKey {
-            self.keyframe_count += 1;
             if let Some(prev_key) = self.last_keyframe_dts_ms
                 && let Some(interval) = dts_ms.checked_sub(prev_key)
                 && interval >= 0
@@ -107,6 +140,8 @@ impl TrackGopTracker {
 pub(crate) struct SessionIndex {
     http: http::HttpIndex,
     pub(crate) export: crate::export::ExportIndex,
+    pub(crate) presentation: crate::presentation::PresentationIndex,
+    pub(crate) producers: crate::ingest::presentation::Producers,
     parameters: HashMap<TrackId, parameters::ParameterTimeline>,
     pub(crate) references: references::ReferenceIndex,
     frame_issues: HashMap<FrameId, Vec<DiagnosticId>>,
@@ -118,6 +153,7 @@ pub(crate) struct SessionIndex {
     clean_keys: HashMap<TrackId, SnapshotVec<FrameId>>,
     track_gop: HashMap<TrackId, TrackGopTracker>,
     track_frames: HashMap<TrackId, SnapshotVec<FrameId>>,
+    indexed_samples: HashMap<TrackId, usize>,
     // DTS order can differ from presentation order. Include the ID for equal PTS.
     by_pts: OrdSet<(TrackId, i64, FrameId)>,
     regions: SnapshotVec<Region>,
@@ -176,6 +212,17 @@ impl SessionIndex {
                     count,
                 })?;
             }
+            if let Some(header) =
+                index
+                    .producers
+                    .observe(&mut index.presentation, format, source, draft, frame)?
+            {
+                index
+                    .clean_keys
+                    .entry(frame.track_id)
+                    .or_default()
+                    .push(header);
+            }
             if matches!(frame.codec, crate::CodecKind::H264 | crate::CodecKind::Hevc) {
                 for unit in frame
                     .sub_units
@@ -220,7 +267,9 @@ impl SessionIndex {
                     || frame.dts_ms.saturating_mul(1000),
                     |r| (r.dts_ns / 1000) as i64,
                 );
-            index.by_dts.push(frame.kind, dts_us, frame.id);
+            if format.has_dts() {
+                index.by_dts.push(frame.kind, dts_us, frame.id);
+            }
             index
                 .track_frames
                 .entry(frame.track_id)
@@ -230,6 +279,18 @@ impl SessionIndex {
                 frame.kind,
                 FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
             ) {
+                *index.indexed_samples.entry(frame.track_id).or_default() += 1;
+            }
+            if format.has_pts(draft.frame_times.get(&frame.id))
+                && index.presentation.has_display(frame.id) != Some(false)
+                && matches!(
+                    frame.kind,
+                    FrameKind::VideoKey
+                        | FrameKind::VideoDelta
+                        | FrameKind::Audio
+                        | FrameKind::Unit
+                )
+            {
                 index
                     .by_pts
                     .insert((frame.track_id, frame.pts_ms, frame.id));
@@ -262,13 +323,13 @@ impl SessionIndex {
                     .and_then(|r| r.discontinuity_sequence);
                 index.track_gop.entry(frame.track_id).or_default().observe(
                     frame.kind,
-                    frame.dts_ms,
+                    format.has_dts().then_some(frame.dts_ms),
                     clock_period,
                 );
             }
             if frame.kind == FrameKind::VideoKey {
                 index.keys += 1;
-                if !frame.is_corrupted {
+                if index.presentation.restart(frame.id) == crate::presentation::Restart::Candidate {
                     index
                         .clean_keys
                         .entry(frame.track_id)
@@ -406,11 +467,19 @@ impl SessionIndex {
         total_bytes: usize,
         draft: &IngestDraft,
     ) -> SessionSummary {
-        let duration_ms = draft
-            .container_configs
-            .mp4
-            .duration_ms()
-            .unwrap_or(self.by_dts.span() / 1000);
+        let duration_ms = if format == InputFormat::Ivf {
+            // A single-track presentation span, without a fabricated tail.
+            self.by_pts
+                .get_min()
+                .zip(self.by_pts.get_max())
+                .map_or(0, |(first, last)| last.1.saturating_sub(first.1))
+        } else {
+            draft
+                .container_configs
+                .mp4
+                .duration_ms()
+                .unwrap_or(self.by_dts.span() / 1000)
+        };
         SessionSummary {
             format,
             total_bytes,
@@ -527,6 +596,12 @@ impl AnalysisSession {
 
     pub fn has_packet_issue(&self, id: PacketId) -> bool {
         self.index.packet_issues.contains_key(&id)
+    }
+
+    /// Interpreted audio and video samples, excluding configuration and
+    /// opaque source records that remain available for byte inspection.
+    pub fn indexed_samples(&self, track: TrackId) -> usize {
+        self.index.indexed_samples.get(&track).copied().unwrap_or(0)
     }
 
     pub fn track_frames(&self, track: TrackId) -> &SnapshotVec<FrameId> {

@@ -15,7 +15,7 @@ use std::{
 
 use analyzer_app::{LiveSnapshotBase, PreparedSession};
 use analyzer_core::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, ExportRange, export_doctor_json,
+    AnalysisSession, AnalyzerError, AnalyzerResult, ExportRequest, export_doctor_json,
     export_doctor_markdown,
 };
 use analyzer_decode::{AudioContext, DecodedAudioChunk, build_decodable_demo_flv_bytes};
@@ -57,7 +57,7 @@ pub fn open_example() -> FileBatch {
 /// The immutable snapshot is selected *before* opening the native save dialog.
 /// A live update or tab switch cannot change the bytes being exported.
 pub enum Export {
-    Slice(ExportRange),
+    Slice(ExportRequest),
     Report,
     Dependencies(Arc<analyzer_core::dependencies::DependencyGraph>),
     Audio {

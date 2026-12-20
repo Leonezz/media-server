@@ -181,7 +181,9 @@ impl TimelineModel {
             FrameKind::VideoKey | FrameKind::VideoDelta => TimelineItemCategory::Video,
             FrameKind::Audio => TimelineItemCategory::Audio,
             FrameKind::Config => TimelineItemCategory::Config,
-            FrameKind::Script | FrameKind::Signaling => TimelineItemCategory::Signaling,
+            FrameKind::Unit | FrameKind::Script | FrameKind::Signaling => {
+                TimelineItemCategory::Signaling
+            }
         };
         self.frame_items.push(TimelineItem {
             anchor: EntityAnchor::Frame(frame.id),
@@ -257,7 +259,8 @@ impl TimelineModel {
                     | InspectTarget::HevcNalu
                     | InspectTarget::Av1Obu
                     | InspectTarget::Vp8Frame
-                    | InspectTarget::Vp9FrameHeader => TimelineItemCategory::Video,
+                    | InspectTarget::Vp9FrameHeader
+                    | InspectTarget::Vp9SuperframeIndex => TimelineItemCategory::Video,
                     InspectTarget::IsobmffBox
                         if pkt.summary.contains("`ftyp`")
                             || pkt.summary.contains("`styp`")

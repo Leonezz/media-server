@@ -1,4 +1,5 @@
 use codec_av1::{
+    errors::Av1CodecResult,
     obu::{Av1Obu, Av1ObuStream, Av1ObuType},
     seq::Av1SequenceState,
 };
@@ -39,7 +40,7 @@ pub(super) fn ingest_av1_obu_observed(
             kind: TrackKind::Video,
             codec: CodecKind::Av1,
             label: "AV1 Low-Overhead OBU".to_owned(),
-            timescale: 1000,
+            timescale: 0,
             decoder_config: None,
             width: None,
             height: None,
@@ -55,7 +56,7 @@ pub(super) fn ingest_av1_obu_observed(
     let full_slice = source.slice_bytes(0..bytes.len())?;
     let mut reader = ByteReader::from_bytes(full_slice);
     let mut offset = 0usize;
-    let mut pts_ms = 0i64;
+    let pts_ms = 0i64;
     let mut gop_index = 0u32;
     let mut av1 = Av1Index::default();
 
@@ -131,6 +132,8 @@ pub(super) fn ingest_av1_obu_observed(
         );
         let kind = if is_config {
             FrameKind::Config
+        } else if !matches!(obu_type, Av1ObuType::Frame | Av1ObuType::FrameHeader) {
+            FrameKind::Unit
         } else if is_key {
             FrameKind::VideoKey
         } else {
@@ -159,7 +162,7 @@ pub(super) fn ingest_av1_obu_observed(
             dts_ms: pts_ms,
             pts_ms,
             cts_ms: 0,
-            duration_ms: if is_config { None } else { Some(33) },
+            duration_ms: None,
             byte_range: range.clone(),
             payload_range: range,
             gop_index,
@@ -169,24 +172,21 @@ pub(super) fn ingest_av1_obu_observed(
             is_error_propagated: av1.sequence.needs_sequence() && !is_config,
             summary,
         });
-
-        if !is_config && obu_type != Av1ObuType::TemporalDelimiter {
-            pts_ms += 33;
-        }
     }
 
     Ok(draft)
 }
 
 /// Maps codec-owned AV1 sequence state to source offsets and frame IDs.
-#[derive(Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Av1Index {
     sequence: Av1SequenceState,
 }
 
 impl Av1Index {
     /// Index low-overhead OBUs at absolute source offsets.
-    /// Returns (contains a key frame, encountered a malformed OBU).
+    /// A sample can carry only delimiters, metadata or configuration. Keep
+    /// those units and the source clock without inventing a dependent frame.
     pub fn collect_payload(
         &mut self,
         payload: Bytes,
@@ -194,8 +194,8 @@ impl Av1Index {
         frame_id: FrameId,
         sub_units: &mut crate::SnapshotVec<SubUnit>,
         out_ids: &mut Vec<SubUnitId>,
-    ) -> (bool, bool) {
-        match Av1ObuStream::visit_with_state(payload, &mut self.sequence, |range, obu| {
+    ) -> Av1CodecResult<FrameKind> {
+        let stream = Av1ObuStream::visit_with_state(payload, &mut self.sequence, |range, obu| {
             index_obu(
                 &obu,
                 payload_start + range.start..payload_start + range.end,
@@ -203,10 +203,26 @@ impl Av1Index {
                 sub_units,
                 out_ids,
             );
-        }) {
-            Ok(stream) => (stream.info.is_keyframe, false),
-            Err(_) => (false, true),
-        }
+        })?;
+        Ok(if stream.info.frame_count == 0 {
+            FrameKind::Unit
+        } else if stream.info.is_keyframe {
+            FrameKind::VideoKey
+        } else {
+            FrameKind::VideoDelta
+        })
+    }
+
+    pub fn invalidate(&mut self) {
+        self.sequence.invalidate();
+    }
+
+    pub fn needs_sequence(&self) -> bool {
+        self.sequence.needs_sequence()
+    }
+
+    pub fn install(&mut self, sequence: &codec_av1::seq::Av1SequenceHeader) {
+        self.sequence.install(sequence);
     }
 }
 

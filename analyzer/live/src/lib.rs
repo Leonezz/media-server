@@ -12,6 +12,7 @@ pub use errors::{CaptureFailure, CaptureIssue, LiveCaptureError, LiveCaptureResu
 #[cfg(test)]
 mod tests {
     mod mp4_http;
+    mod mp4_inventory;
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -122,7 +123,23 @@ mod tests {
                 apply_tap(&mut acc);
             }
             let session = acc.snapshot();
-            assert!(prefix.frames.is_empty());
+            if tap_first {
+                assert_eq!(prefix.frames.len(), session.frames.len());
+                assert!(
+                    prefix
+                        .frames
+                        .iter()
+                        .all(|f| !prefix.mp4_record(f.id).unwrap().delivered)
+                );
+            } else {
+                assert!(prefix.frames.is_empty());
+            }
+            assert!(
+                session
+                    .frames
+                    .iter()
+                    .all(|f| session.mp4_record(f.id).unwrap().delivered)
+            );
             assert_eq!(session.source.as_slice(), bytes.as_ref());
             assert_eq!(
                 session.frames.len(),
@@ -202,6 +219,16 @@ mod tests {
             .iter()
             .find(|p| standard.mp4_box_type(p.id) == Some(*b"moov"))
             .unwrap();
+        for packet in &standard.packets {
+            let pos = standard.mp4_box_position(packet.id).unwrap();
+            assert_eq!(pos.offset, packet.byte_range.start as u64);
+            assert_eq!(pos.stream, PacketId(0));
+            match standard.mp4_box_type(packet.id).unwrap() {
+                kind if kind == *b"ftyp" => assert_eq!(pos.init, None),
+                kind if kind == *b"mdat" || kind == *b"moov" => assert_eq!(pos.init, Some(moov.id)),
+                _ => {}
+            }
+        }
         assert!(
             moov.byte_range.start
                 > standard
@@ -281,6 +308,12 @@ mod tests {
         assert_eq!(media.export_capability(), ExportCapability::Unavailable);
         assert_eq!(media.diagnostics[0].code, "MP4_MISSING_INIT");
         assert_eq!(media.diagnostics[0].packet_id, Some(PacketId(0)));
+        for packet in &media.packets {
+            let pos = media.mp4_box_position(packet.id).unwrap();
+            assert_eq!(pos.stream, PacketId(0));
+            assert_eq!(pos.offset, packet.byte_range.start as u64);
+            assert_eq!(pos.init, None);
+        }
         let lineage = media.resolve_lineage(EntityAnchor::Packet(PacketId(0)));
         let view = inspect_lineage_node(&media, lineage.active_node().unwrap()).unwrap();
         assert!(view.error_message.is_none());

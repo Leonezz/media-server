@@ -28,6 +28,7 @@ pub struct SessionBuilder {
     format: InputFormat,
     revision: u64,
     frames_seen: usize,
+    mp4_issues_seen: usize,
     packets_seen: usize,
     doctor: StreamDoctor,
     issues: Vec<DiagnosticIssue>,
@@ -44,6 +45,7 @@ impl SessionBuilder {
             format,
             revision: 0,
             frames_seen: 0,
+            mp4_issues_seen: 0,
             packets_seen: 0,
             doctor: StreamDoctor::default(),
             issues: Vec::new(),
@@ -121,6 +123,7 @@ impl SessionBuilder {
     ) {
         let previous = if std::mem::take(&mut self.replay_pending) {
             self.frames_seen = 0;
+            self.mp4_issues_seen = 0;
             self.packets_seen = 0;
             self.doctor = StreamDoctor::default();
             std::mem::take(&mut self.issues)
@@ -138,9 +141,18 @@ impl SessionBuilder {
             containers: &draft.container_configs,
             frame_times: &draft.frame_times,
         };
+        // A split picture remains inspectable, but must not establish a
+        // recovery point in the doctor before its payload is known.
+        let ready = index
+            .producers
+            .pending_start(&index.presentation)
+            .unwrap_or(draft.frames.len());
         self.doctor.push_indexed_frames(
             &draft.tracks,
-            draft.frames.tail_mut(self.frames_seen),
+            draft
+                .frames
+                .tail_mut(self.frames_seen)
+                .take(ready - self.frames_seen),
             &config,
             Some(&context),
             &mut self.issues,
@@ -157,16 +169,20 @@ impl SessionBuilder {
         }
         let before_packets = self.issues.len();
         if self.packets_seen == 0 {
-            draft
-                .container_configs
-                .mp4
-                .report_index_warnings(&mut self.issues);
+            draft.container_configs.ivf.report_clock(&mut self.issues);
         }
         self.doctor
             .push_packets(draft.packets.range(self.packets_seen..), &mut self.issues);
         for issue in &mut self.issues[before_packets..] {
             issue.frame_id = None;
         }
+        let physical = &draft.container_configs.mp4.issues;
+        for issue in physical.range(self.mp4_issues_seen..) {
+            let mut issue = issue.clone();
+            issue.id = DiagnosticId(self.issues.len() as u32);
+            self.issues.push(issue);
+        }
+        self.mp4_issues_seen = physical.len();
         if !previous.is_empty() {
             // Late damage can replace a missing-reference warning with a
             // corruption error. Reserve surviving anchors before filling gaps
@@ -201,7 +217,7 @@ impl SessionBuilder {
             }
             self.issues.sort_unstable_by_key(|d| d.id);
         }
-        self.frames_seen = draft.frames.len();
+        self.frames_seen = ready;
         self.packets_seen = draft.packets.len();
         self.revision += 1;
     }
@@ -238,6 +254,7 @@ impl SessionBuilder {
         draft: &mut IngestDraft,
     ) -> Option<AnalysisSession> {
         if self.replay_pending
+            || self.mp4_issues_seen != draft.container_configs.mp4.issues.len()
             || self.frames_seen != draft.frames.len()
             || self.packets_seen != draft.packets.len()
             || self
@@ -336,7 +353,18 @@ impl SessionBuilder {
             observer,
         )?;
         observer.checkpoint(crate::IndexPhase::Diagnostics)?;
+        if finalize {
+            index.producers.finish(&mut index.presentation);
+        }
+        let diagnosed = self.frames_seen;
         self.advance(source, draft, &index, finalize);
+        if let Some(old) = base {
+            for i in diagnosed..self.frames_seen.min(old.frames.len()) {
+                index
+                    .export
+                    .reconcile_damage(&old.frames[i], &draft.frames[i]);
+            }
+        }
         // The doctor sets is_error_propagated. Full export blocks and
         // partial blocks must count exactly the same post-diagnostic flags.
         // Incremental publication processes only the newly appended suffix.
@@ -344,7 +372,12 @@ impl SessionBuilder {
             if frame.index.is_multiple_of(128) {
                 observer.checkpoint(crate::IndexPhase::Diagnostics)?;
             }
-            index.export.push(self.format, source, frame);
+            index.export.push(
+                self.format,
+                source,
+                frame,
+                draft.container_configs.mp4.frames.get(&frame.id),
+            );
         }
         Ok(index)
     }
@@ -352,18 +385,31 @@ impl SessionBuilder {
     fn publish(
         &self,
         source: ByteSource,
-        draft: IngestDraft,
+        mut draft: IngestDraft,
         mut index: SessionIndex,
         diagnostics: SnapshotVec<DiagnosticIssue>,
         base: Option<&AnalysisSession>,
         stable: bool,
     ) -> AnalysisSession {
         index.append_issues(diagnostics.range(base.map_or(0, |s| s.diagnostics.len())..));
+        // Header validation can require context supplied by earlier units.
+        // Project that damage onto this snapshot only. The next replay must
+        // still see the original units and the configuration they carried.
+        for &id in &index.presentation.rejected {
+            let frame = &mut draft.frames[id.0 as usize];
+            frame.is_corrupted = true;
+            frame.is_error_propagated = false;
+        }
         index.rebuild_groups(&diagnostics, &draft.frames, &draft.packets);
         let summary = index.summary(self.format, source.len(), &draft);
         AnalysisSession {
             stable_revisions: base
-                .filter(|_| stable)
+                .filter(|s| {
+                    stable
+                        && s.index
+                            .producers
+                            .prefix_unchanged(&s.index.presentation, &index.presentation)
+                })
                 .map_or(self.revision, |s| s.stable_revisions.start)
                 ..self.revision,
             source_id: self.source_id,

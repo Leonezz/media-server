@@ -106,7 +106,7 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                         accent: colors::config(),
                         surface: colors::bg_panel(),
                     },
-                    FrameKind::Script | FrameKind::Signaling => VisualToken {
+                    FrameKind::Unit | FrameKind::Script | FrameKind::Signaling => VisualToken {
                         badge: kind.short_badge(),
                         accent: colors::field(),
                         surface: colors::bg_panel(),
@@ -131,6 +131,7 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 | SubUnitKind::AudioSpecificConfig => ("CFG", colors::config()),
                 SubUnitKind::Vp8Frame => ("VP8", colors::keyframe()),
                 SubUnitKind::Vp9Frame => ("VP9", colors::keyframe()),
+                SubUnitKind::Vp9SuperframeIndex => ("VP9 index", colors::text_secondary()),
                 SubUnitKind::AacAdtsFrame => ("ADTS", colors::audio()),
                 SubUnitKind::OpusPacket => ("Opus", colors::audio()),
                 SubUnitKind::RtpPacket { .. } => ("RTP", colors::field()),
@@ -166,6 +167,7 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 InspectTarget::Av1SequenceHeader => "AV1-SEQ",
                 InspectTarget::Vp8Frame => "VP8",
                 InspectTarget::Vp9FrameHeader => "VP9",
+                InspectTarget::Vp9SuperframeIndex => "VP9 index",
                 InspectTarget::AacAudioSpecificConfig => "ASC",
                 InspectTarget::AacAdtsFrame => "ADTS",
                 InspectTarget::OpusHead => "OpusHead",

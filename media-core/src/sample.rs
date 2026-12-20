@@ -4,7 +4,7 @@
 use std::num::NonZeroU32;
 
 /// Source clock before any edit, session alignment or presentation offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SampleClock {
     pub timescale: NonZeroU32,
     pub dts: u64,
@@ -19,13 +19,13 @@ impl SampleClock {
 }
 
 /// Location relative to the beginning of the enclosing source unit, including its header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SourceSpan {
     pub offset: u64,
     pub size: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SamplePayload {
     /// Original decoder configuration in the initialization unit.
     Description(SourceSpan),
@@ -40,7 +40,7 @@ pub enum SamplePayload {
 
 /// A track is scoped to one initialization. Its generation advances whenever
 /// the decoder must consume a new configuration, including in-band updates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SampleSource {
     pub track_id: u32,
     pub description_index: u32,

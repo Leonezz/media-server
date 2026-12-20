@@ -13,7 +13,7 @@ use crate::{
             SampleEncryptionBox,
         },
     },
-    errors::Mp4FormatError,
+    errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{FullBoxHeader, decode_child_boxes, encode_box, finish_exact_sub},
 };
@@ -712,11 +712,8 @@ pub struct TrackRunBox {
     pub samples: Vec<TrunSample>,
 }
 
-impl WireInspect for TrackRunBox {
-    type Error = Mp4FormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+impl TrackRunBox {
+    pub(crate) fn read_prefix<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<(FullBoxHeader, u32)> {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
         if full_header.version > 1 {
@@ -725,8 +722,19 @@ impl WireInspect for TrackRunBox {
                 version: full_header.version,
             });
         }
-        let flags = full_header.flags;
         let sample_count = c.u32_be(f.sample_count)?;
+        Ok((full_header, sample_count))
+    }
+}
+
+impl WireInspect for TrackRunBox {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let (full_header, sample_count) = Self::read_prefix(c)?;
+        let flags = full_header.flags;
         let data_offset = if (flags & TrunFlags::DATA_OFFSET_PRESENT) != 0 {
             Some(c.i32_be(f.data_offset)?)
         } else {

@@ -15,8 +15,8 @@ use client_utils::{
     http::native::NativeHttp1Backend,
     sink::{ClientControl, SequencedMediaFrame, SessionOptions},
     tap::{
-        HttpBodyKind, ManifestKind, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
-        TapTransportKind, TapUnitId, WireTap,
+        HttpBodyKind, ManifestKind, TapBoxPosition, TapEvent, TapHandshakeEvent, TapQosEvent,
+        TapSignalingEvent, TapTransportKind, TapUnitId, WireTap,
     },
 };
 use codec_common::video::VideoConfig;
@@ -191,7 +191,7 @@ enum Input {
     Tap(Instant, TapEvent),
     HttpBody(Instant, HttpBodyKind, Bytes),
     HttpMedia(Range<usize>),
-    HttpBox(Instant, TapUnitId, [u8; 4], usize),
+    HttpBox(Instant, TapUnitId, [u8; 4], usize, Option<TapBoxPosition>),
     Manifest(Instant, ManifestKind, Bytes),
     Frame(SequencedMediaFrame),
 }
@@ -207,7 +207,9 @@ impl Input {
                 accumulator.begin_http_media(window);
                 return false;
             }
-            Self::HttpBox(now, id, kind, len) => accumulator.push_http_box(now, id, kind, len),
+            Self::HttpBox(now, id, kind, len, position) => {
+                accumulator.push_http_box(now, id, kind, len, position)
+            }
             Self::Manifest(now, kind, raw) => {
                 accumulator.push_manifest(recorded_at.unwrap_or(now), kind, raw)
             }
@@ -355,6 +357,10 @@ impl Feed {
     // Tap callbacks cannot return a failure. Rejection always leaves a terminal
     // result or a latched limit, which also tells the media Sink to close.
     fn try_push(&self, input: Input) -> bool {
+        self.try_push_with_samples(input, 0)
+    }
+
+    fn try_push_with_samples(&self, input: Input, samples: usize) -> bool {
         // MP4 payloads are retained in their source boxes. Charge the frame
         // and its sub-units for metadata, never charge the same bytes twice.
         let (bytes, count) = match &input {
@@ -368,6 +374,7 @@ impl Feed {
             }
             _ => input.cost(),
         };
+        let count = count.saturating_add(samples);
         let mut inbox = self.inbox.lock().unwrap();
         if inbox.full || inbox.outcome.is_some() {
             return false;
@@ -516,16 +523,21 @@ impl WireTap for IsobmffHttpTap {
         match &event {
             TapEvent::TransportUnit {
                 id,
-                kind: TapTransportKind::IsobmffBox { box_type },
+                kind: TapTransportKind::IsobmffBox { box_type, position },
                 payload,
                 ..
             } => {
-                if !self.strip {
-                    self.inner
-                        .0
-                        .try_push(Input::HttpBox(now, *id, *box_type, payload.len()));
-                    return;
-                }
+                // A tiny run can expand to many records on a track with
+                // no delivery callbacks. Charge those rows at box admission
+                // in either storage mode, before the inbox lock is taken.
+                let samples = mp4_formats::mp4_box::Mp4Box::declared_samples(payload);
+                let input = if self.strip {
+                    Input::Tap(now, event)
+                } else {
+                    Input::HttpBox(now, *id, *box_type, payload.len(), *position)
+                };
+                self.inner.0.try_push_with_samples(input, samples);
+                return;
             }
             TapEvent::Qos(TapQosEvent::FrameLineage { .. }) => {}
             _ if self.strip => return,
@@ -1401,6 +1413,50 @@ mod tests {
     }
 
     #[test]
+    fn fragment_inventory_counts_even_without_a_delivered_frame() {
+        // A zero-column trun may describe many samples with 8 bytes of
+        // payload. The capture must reject its expansion before queuing it.
+        let payload = Bytes::from_static(&[
+            0, 0, 0, 32, b'm', b'o', b'o', b'f', 0, 0, 0, 24, b't', b'r', b'a', b'f', 0, 0, 0, 16,
+            b't', b'r', b'u', b'n', 0, 0, 0, 0, 0, 0, 0, 3,
+        ]);
+        for strip in [false, true] {
+            for max_records in [3, 4] {
+                let limits = CaptureLimits {
+                    max_records,
+                    ..Default::default()
+                };
+                let feed = Arc::new(Feed::new(InputFormat::Mp4, limits, 0));
+                let mut tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()), strip);
+                tap.on_event(
+                    Instant::now(),
+                    TapEvent::TransportUnit {
+                        id: TapUnitId(0),
+                        kind: TapTransportKind::IsobmffBox {
+                            box_type: *b"moof",
+                            position: None,
+                        },
+                        direction: client_utils::tap::TapDir::Rx,
+                        payload: payload.clone(),
+                    },
+                );
+                let inbox = feed.inbox.lock().unwrap();
+                assert_eq!(inbox.full, max_records < 4);
+                assert_eq!(inbox.pending.len(), usize::from(!inbox.full));
+                assert_eq!(inbox.records, if inbox.full { 0 } else { 4 });
+                assert_eq!(
+                    inbox.bytes,
+                    if strip && !inbox.full {
+                        payload.len()
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mp4_capture_charges_media_once_and_preserves_protocol_signaling() {
         for strip in [false, true] {
             let feed = Arc::new(Feed::new(InputFormat::Mp4, CaptureLimits::default(), 0));
@@ -1416,7 +1472,10 @@ mod tests {
                 now,
                 TapEvent::TransportUnit {
                     id: TapUnitId(0),
-                    kind: TapTransportKind::IsobmffBox { box_type: *b"mdat" },
+                    kind: TapTransportKind::IsobmffBox {
+                        box_type: *b"mdat",
+                        position: None,
+                    },
                     direction: client_utils::tap::TapDir::Rx,
                     payload,
                 },
