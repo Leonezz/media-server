@@ -633,7 +633,7 @@ async fn closed_request_and_lost_reply_distinguish_the_commit_boundary() {
     let (tx, mut rx) = mpsc::channel(1);
     let call = || {
         allocation_call(&tx, "refresh", AddressFamily::IPV4, |result_tx| {
-            AllocationCommond::Refresh {
+            AllocationCommand::Refresh {
                 lifetime: None,
                 address_family: None,
                 result_tx,

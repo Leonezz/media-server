@@ -441,14 +441,7 @@ fn fmp4_stream_mux_engine_flush_deadlines_for_low_latency_and_every_keyframe() {
 
 #[test]
 fn fmp4_stream_demux_preserves_timeline_shift_across_reinit_moov_until_reset() {
-    let sps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
-    let pps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
-    let sps = Sps::try_from(&sps_nal).unwrap();
-    let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap();
-    let vcfg = VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap());
-    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
-    let bframe = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
-
+    let frames = build_h264_and_opus_test_frames();
     let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
         expect_video: true,
         expect_audio: false,
@@ -456,44 +449,9 @@ fn fmp4_stream_demux_preserves_timeline_shift_across_reinit_moov_until_reset() {
     })
     .unwrap();
     let mut chunks = Vec::new();
-    chunks.extend(
-        mux.push_frame_traced(&MediaFrame::VideoConfig {
-            timestamp_nano: 0,
-            config: Box::new(vcfg),
-            layer_id: None,
-        })
-        .unwrap()
-        .into_chunks(),
-    );
-    chunks.extend(
-        mux.push_frame_traced(&MediaFrame::Video {
-            frame_info: VideoFrameInfo::new(
-                VideoCodecCommon::AVC,
-                FrameType::KeyFrame,
-                MediaFrameTimestamp::new(1_066_666_667, 1_000_000_000),
-            ),
-            payload: VideoFrameUnit::H264 {
-                nal_units: vec![idr.clone()],
-            },
-        })
-        .unwrap()
-        .into_chunks(),
-    );
-    // Negative CTS places first presentation at 966.667ms (< base 1_000ms), forcing elst preroll.
-    chunks.extend(
-        mux.push_frame_traced(&MediaFrame::Video {
-            frame_info: VideoFrameInfo::new(
-                VideoCodecCommon::AVC,
-                FrameType::CodedFrames,
-                MediaFrameTimestamp::new(966_666_667, 1_033_333_333),
-            ),
-            payload: VideoFrameUnit::H264 {
-                nal_units: vec![bframe],
-            },
-        })
-        .unwrap()
-        .into_chunks(),
-    );
+    for frame in [&frames[0], &frames[2], &frames[5]] {
+        chunks.extend(mux.push_frame_traced(frame).unwrap().into_chunks());
+    }
     chunks.extend(mux.flush_traced().unwrap());
     let init_bytes = chunks.iter().find(|c| c.is_init).unwrap().bytes.clone();
     let frag_bytes = chunks.iter().find(|c| !c.is_init).unwrap().bytes.clone();
@@ -508,7 +466,7 @@ fn fmp4_stream_demux_preserves_timeline_shift_across_reinit_moov_until_reset() {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![mp4_formats::boxes::EditListEntry {
                 segment_duration: 0,
-                media_time: 6_000,
+                media_time: 3_000,
                 media_rate_integer: 1,
                 media_rate_fraction: 0,
             }],
@@ -576,5 +534,5 @@ fn fmp4_stream_demux_preserves_timeline_shift_across_reinit_moov_until_reset() {
         reset_dts < reinit_dts,
         "expected reset_timeline() to clear preroll shift (reset={reset_dts}, reinit={reinit_dts})"
     );
-    let _ = idr;
+    assert!(reset_dts.abs_diff(966_666_667) <= 1);
 }

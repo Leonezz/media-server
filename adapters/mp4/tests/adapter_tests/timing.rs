@@ -967,256 +967,157 @@ fn fragmented_muxers_reject_unencodable_trun_cts_without_wedging_and_split_v0_v1
     }
 }
 
-#[test]
-fn fmp4_init_timing_handles_negative_cts_without_audio_edit_and_late_video_after_primed_aac() {
+fn primed_aac_recording(video_ns: u64, fragment_ns: u64) -> Vec<u8> {
     use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
     use codec_common::audio::AudioPresentation;
 
-    let sps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
-    let pps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
-    let sps = Sps::try_from(&sps_nal).unwrap();
-    let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap();
-    let vcfg = VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap());
-    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
-    let bframe = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
-
-    let mk_video = |pts_ns, dts_ns, is_key| MediaFrame::Video {
-        frame_info: VideoFrameInfo::new(
-            VideoCodecCommon::AVC,
-            if is_key {
-                FrameType::KeyFrame
-            } else {
-                FrameType::CodedFrames
-            },
-            MediaFrameTimestamp::new(pts_ns, dts_ns),
-        ),
-        payload: VideoFrameUnit::H264 {
-            nal_units: vec![if is_key { idr.clone() } else { bframe.clone() }],
+    let mut frames = build_h264_and_opus_test_frames();
+    let mut wire = Vec::new();
+    let mut mux = Fmp4Muxer::new(
+        &mut wire,
+        Fmp4MuxConfig {
+            max_fragment_duration_ns: fragment_ns,
+            ..Default::default()
         },
-    };
-
-    // 1. Negative-CTS video paired with Opus (no audio_edit) preserves exact A/V sync.
-    let base = build_h264_and_opus_test_frames();
-    let mut opus_out = Vec::new();
-    let mut opus_mux = Fmp4Muxer::new(&mut opus_out, Fmp4MuxConfig::default());
-    opus_mux.write_frame(&base[0]).unwrap();
-    opus_mux.write_frame(&base[1]).unwrap();
-    // Audio starts at 200ms; video IDR starts at dts=200ms, pts=266.667ms; B-frame has pts=166.667ms < base=200ms!
-    let mut opus_pkt = base[3].clone();
-    if let MediaFrame::Audio { frame_info, .. } = &mut opus_pkt {
-        frame_info.timestamp_nano = 200_000_000;
-    }
-    opus_mux.write_frame(&opus_pkt).unwrap();
-    opus_mux
-        .write_frame(&mk_video(266_666_667, 200_000_000, true))
-        .unwrap();
-    opus_mux
-        .write_frame(&mk_video(166_666_667, 233_333_333, false))
-        .unwrap();
-    opus_mux.finish().unwrap();
-
-    let opus_boxes = extract_top_level_boxes(&opus_out);
-    let moov = MovieBox::decode_exact(
-        opus_boxes
-            .iter()
-            .find(|(t, _)| *t == FourCC::MOOV)
-            .unwrap()
-            .1
-            .clone(),
-    )
+    );
+    mux.write_frame(&frames[0]).unwrap();
+    let aac = AudioConfig::from(
+        AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x90])).unwrap(),
+    );
+    mux.write_frame(&MediaFrame::AudioConfig {
+        timestamp_nano: 0,
+        audio_format: aac.audio_format().unwrap(),
+        config: Box::new(aac),
+    })
     .unwrap();
-    assert!(
-        moov.tracks[1].edts.is_some(),
-        "negative-CTS video without audio_edit must emit edit list to align audio with earliest video PTS"
-    );
-    let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
-    let mut out_frames = Vec::new();
-    demux.push_bytes(&opus_out, &mut out_frames).unwrap();
-    demux.finish_eof().unwrap();
-    let audio_pts = out_frames
-        .iter()
-        .find_map(|f| match f {
-            MediaFrame::Audio { frame_info, .. } => Some(frame_info.timestamp_nano),
-            _ => None,
-        })
-        .unwrap();
-    let min_video_pts = out_frames
-        .iter()
-        .filter_map(|f| match f {
-            MediaFrame::Video { frame_info, .. } => Some(frame_info.timestamp.pts()),
-            _ => None,
-        })
-        .min()
-        .unwrap();
-    assert_eq!(min_video_pts, 0);
-    assert!(
-        audio_pts.abs_diff(33_333_333) <= 1_000_000,
-        "expected audio at ~33.33ms relative to earliest video PTS 0, got {audio_pts}ns"
-    );
-
-    // 2. Late-arriving video after AAC-primed fragment 1 stays aligned with audio (0ms drift).
-    let asc = AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x90])).unwrap();
-    let acfg = AudioConfig::from(asc);
-    let afmt = acfg.audio_format().unwrap();
-    let skip_ns = 1_024u64 * 1_000_000_000 / 48_000;
-    let mk_aac = |dts_ns, first| {
+    let MediaFrame::Video { frame_info, .. } = &mut frames[2] else {
+        unreachable!()
+    };
+    frame_info.timestamp = MediaFrameTimestamp::with_timestamp_nano(video_ns);
+    if video_ns == 0 {
+        mux.write_frame(&frames[2]).unwrap();
+    }
+    for dts in [0, 21_333_333] {
         let mut info = AudioFrameInfo::new(
             AudioCodecCommon::AAC,
             FrameType::KeyFrame,
             SampleRate::Hz48000,
             SampleFormat::S16,
             ChannelLayout::Stereo,
-            dts_ns,
+            dts,
         );
-        if first {
+        if dts == 0 {
             info.presentation = Some(AudioPresentation {
                 skip_samples: 1024,
                 play_samples: None,
             });
         }
-        MediaFrame::Audio {
+        mux.write_frame(&MediaFrame::Audio {
             frame_info: info,
             payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
-        }
+        })
+        .unwrap();
+    }
+    if video_ns != 0 {
+        mux.write_frame(&frames[2]).unwrap();
+    }
+    mux.finish().unwrap();
+    wire
+}
+
+#[test]
+fn negative_cts_reserves_decode_lead_with_and_without_untrimmed_audio() {
+    let mut inputs = build_h264_and_opus_test_frames();
+    for (index, pts, dts) in [(2, 266_666_667, 200_000_000), (5, 166_666_667, 233_333_333)] {
+        let MediaFrame::Video { frame_info, .. } = &mut inputs[index] else {
+            unreachable!()
+        };
+        frame_info.timestamp = MediaFrameTimestamp::new(pts, dts);
+    }
+    let MediaFrame::Audio { frame_info, .. } = &mut inputs[3] else {
+        unreachable!()
     };
-    let mut late_mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
-        expect_video: true,
-        expect_audio: true,
-        max_fragment_duration_ns: 20_000_000,
-        ..Default::default()
-    })
-    .unwrap();
-    let mut late_wire = Vec::new();
-    late_mux
-        .push_frame(&MediaFrame::VideoConfig {
-            timestamp_nano: 0,
-            config: Box::new(vcfg),
-            layer_id: None,
-        })
-        .unwrap();
-    late_mux
-        .push_frame(&MediaFrame::AudioConfig {
-            timestamp_nano: 0,
-            audio_format: afmt,
-            config: Box::new(acfg),
-        })
-        .unwrap();
-    // Flush Fragment 1 with primed AAC audio before any video sample arrives.
-    if let Some(b) = late_mux.push_frame(&mk_aac(0, true)).unwrap() {
-        late_wire.extend_from_slice(&b);
-    }
-    if let Some(b) = late_mux.push_frame(&mk_aac(skip_ns, false)).unwrap() {
-        late_wire.extend_from_slice(&b);
-    }
-    if let Some(b) = late_mux.push_frame(&mk_aac(skip_ns * 2, false)).unwrap() {
-        late_wire.extend_from_slice(&b);
-    }
-    // Late video starts at input timestamp 100ms.
-    if let Some(b) = late_mux
-        .push_frame(&mk_video(100_000_000, 100_000_000, true))
-        .unwrap()
-    {
-        late_wire.extend_from_slice(&b);
-    }
-    if let Some(b) = late_mux.finish_eof().unwrap() {
-        late_wire.extend_from_slice(&b);
-    }
-    let mut late_demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
-    let mut late_frames = Vec::new();
-    late_demux.push_bytes(&late_wire, &mut late_frames).unwrap();
-    late_demux.finish_eof().unwrap();
-    let a0 = late_frames
-        .iter()
-        .find_map(|f| match f {
+    frame_info.timestamp_nano = 200_000_000;
+    for audio in [false, true] {
+        let mut wire = Vec::new();
+        let mut mux = Fmp4Muxer::new(&mut wire, Default::default());
+        mux.write_frame(&inputs[0]).unwrap();
+        if audio {
+            mux.write_frame(&inputs[1]).unwrap();
+            mux.write_frame(&inputs[3]).unwrap();
+        }
+        mux.write_frame(&inputs[2]).unwrap();
+        mux.write_frame(&inputs[5]).unwrap();
+        mux.finish().unwrap();
+        let boxes = extract_top_level_boxes(&wire);
+        let moof = MovieFragmentBox::decode_exact(boxes[2].1.clone()).unwrap();
+        assert_eq!(
+            moof.trafs[0].tfdt.as_ref().unwrap().base_media_decode_time,
+            3_000
+        );
+        let mut demux = Fmp4StreamDemuxEngine::new(Default::default());
+        let mut frames = Vec::new();
+        demux.push_bytes(&wire, &mut frames).unwrap();
+        demux.finish_eof().unwrap();
+        let pts: Vec<_> = frames
+            .iter()
+            .filter_map(|f| match f {
+                MediaFrame::Video { frame_info, .. } => Some(frame_info.timestamp.pts()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pts.len(), 2);
+        assert!(pts[0].abs_diff(100_000_000) <= 1);
+        assert!(pts[1] <= 1);
+        let audio_pts = frames.iter().find_map(|f| match f {
             MediaFrame::Audio { frame_info, .. } => Some(frame_info.timestamp_nano),
             _ => None,
+        });
+        assert_eq!(audio_pts, audio.then_some(33_333_333));
+    }
+}
+
+#[test]
+fn late_video_uses_the_recordings_aac_priming_after_a_hard_cut() {
+    let wire = primed_aac_recording(100_000_000, 20_000_000);
+    let boxes = extract_top_level_boxes(&wire);
+    let moov = MovieBox::decode_exact(boxes[1].1.clone()).unwrap();
+    let first = MovieFragmentBox::decode_exact(boxes[2].1.clone()).unwrap();
+    assert_eq!(first.trafs.len(), 1);
+    assert_eq!(first.trafs[0].tfhd.track_id, moov.tracks[1].tkhd.track_id);
+    for (track, skip) in moov.tracks.iter().zip([1920, 1024]) {
+        let entries = &track.edts.as_ref().unwrap().elst.entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].media_time, skip);
+    }
+    let mut demux = Fmp4StreamDemuxEngine::new(Default::default());
+    let mut frames = Vec::new();
+    demux.push_bytes(&wire, &mut frames).unwrap();
+    demux.finish_eof().unwrap();
+    let audio: Vec<_> = frames
+        .iter()
+        .filter_map(|f| match f {
+            MediaFrame::Audio { frame_info, .. } => Some(frame_info),
+            _ => None,
         })
-        .unwrap();
-    let v0 = late_frames
+        .collect();
+    assert_eq!(audio.len(), 2);
+    assert_eq!(audio[0].presentation.unwrap().skip_samples, 1024);
+    assert_eq!(audio[0].timestamp_nano, 0);
+    assert_eq!(audio[1].timestamp_nano, 21_333_333);
+    let video = frames
         .iter()
         .find_map(|f| match f {
             MediaFrame::Video { frame_info, .. } => Some(frame_info.timestamp.pts()),
             _ => None,
         })
         .unwrap();
-    assert!(
-        v0.abs_diff(a0 + 100_000_000) <= 1_000_000,
-        "expected late video aligned at ~100ms after audio start (a0={a0}, v0={v0})"
-    );
+    assert_eq!(video, 100_000_000);
 }
 
 #[test]
 fn hybrid_mp4_includes_empty_stbl_fragmented_audio_preroll() {
-    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-    use codec_common::audio::AudioPresentation;
-
-    let sps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
-    let pps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
-    let sps = Sps::try_from(&sps_nal).unwrap();
-    let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap();
-    let vcfg = VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap());
-    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
-    let asc = AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x90])).unwrap();
-    let acfg = AudioConfig::from(asc);
-    let afmt = acfg.audio_format().unwrap();
-
-    // Build a fragmented A/V MP4 with primed AAC audio (media_time = 1024).
-    let mut src_out = Vec::new();
-    let mut mux = Fmp4Muxer::new(&mut src_out, Fmp4MuxConfig::default());
-    mux.write_frame(&MediaFrame::VideoConfig {
-        timestamp_nano: 0,
-        config: Box::new(vcfg),
-        layer_id: None,
-    })
-    .unwrap();
-    mux.write_frame(&MediaFrame::AudioConfig {
-        timestamp_nano: 0,
-        audio_format: afmt,
-        config: Box::new(acfg),
-    })
-    .unwrap();
-    mux.write_frame(&MediaFrame::Video {
-        frame_info: VideoFrameInfo::new(
-            VideoCodecCommon::AVC,
-            FrameType::KeyFrame,
-            MediaFrameTimestamp::with_timestamp_nano(0),
-        ),
-        payload: VideoFrameUnit::H264 {
-            nal_units: vec![idr],
-        },
-    })
-    .unwrap();
-    let mut a0_info = AudioFrameInfo::new(
-        AudioCodecCommon::AAC,
-        FrameType::KeyFrame,
-        SampleRate::Hz48000,
-        SampleFormat::S16,
-        ChannelLayout::Stereo,
-        0,
-    );
-    a0_info.presentation = Some(AudioPresentation {
-        skip_samples: 1024,
-        play_samples: None,
-    });
-    mux.write_frame(&MediaFrame::Audio {
-        frame_info: a0_info,
-        payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
-    })
-    .unwrap();
-    mux.write_frame(&MediaFrame::Audio {
-        frame_info: AudioFrameInfo::new(
-            AudioCodecCommon::AAC,
-            FrameType::KeyFrame,
-            SampleRate::Hz48000,
-            SampleFormat::S16,
-            ChannelLayout::Stereo,
-            21_333_333,
-        ),
-        payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
-    })
-    .unwrap();
-    mux.finish().unwrap();
-
+    let src_out = primed_aac_recording(0, 1_000_000_000);
     // Move only video sample 0 into moov/stbl while leaving AAC stbl empty and keeping moof/mdat.
     let boxes = extract_top_level_boxes(&src_out);
     let ftyp_bytes = encode_raw_box(FourCC::FTYP, &boxes[0].1).unwrap();
@@ -1291,5 +1192,6 @@ fn hybrid_mp4_includes_empty_stbl_fragmented_audio_preroll() {
         "hybrid MP4 fragmented AAC packet 0 and 1 must not collide at DTS 0: {audio_dts:?}"
     );
     assert_eq!(audio_dts[0], 0);
-    assert!(video_dts.unwrap() > 0);
+    assert_eq!(video_dts, Some(21_333_333));
+    assert_eq!(audio_dts[1], 21_333_333);
 }

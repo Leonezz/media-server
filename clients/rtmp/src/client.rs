@@ -130,7 +130,10 @@ impl<T: WireTap> RtmpClient<T> {
         sink: &mut S,
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtmpClientResult<RtmpSessionReport> {
+        media_core::delivery::validate_duration(self.config.connect_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
         let session = &self.config.session;
+        let mut delivery = DeliveryDriver::new(sink, session.delivery, true)?;
         let write_timeout = self.config.engine.write_timeout;
         let ConnectedStream {
             stream,
@@ -164,7 +167,6 @@ impl<T: WireTap> RtmpClient<T> {
         let mut active_stream_id = None;
         let mut reconnect_tc_url = None;
         let mut rx_scratch = vec![0u8; 16 * 1024];
-        let mut delivery = DeliveryDriver::new(sink, session.delivery, true)?;
         enum PlayEnd {
             Eof,
             Stopped,
@@ -340,6 +342,8 @@ impl<T: WireTap> RtmpClient<T> {
         frames_rx: &mut mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtmpClientResult<RtmpSessionReport> {
+        media_core::delivery::validate_duration(self.config.connect_timeout)
+            .map_err(|_| client_utils::errors::ClientUtilsError::InvalidTimeout)?;
         let session = &self.config.session;
         let write_timeout = self.config.engine.write_timeout;
         let ConnectedStream {

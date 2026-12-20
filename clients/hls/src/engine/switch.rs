@@ -359,6 +359,12 @@ impl HlsPullEngine {
     ) -> HlsTrackState {
         let mut track = HlsTrackState::new(role, self.demux_config.clone());
         track.media_url = Some(url);
+        track.active_discontinuity_sequence = source.active_discontinuity_sequence.or_else(|| {
+            source
+                .committed_init
+                .as_ref()
+                .map(|init| init.discontinuity_sequence)
+        });
         let video = source.may_have_video();
         track.awaiting_independent_part = video;
         track.awaiting_video_keyframe = video;
@@ -368,12 +374,16 @@ impl HlsPullEngine {
             track.next_expected_msn = source.next_expected_msn;
             track.last_consumed_part = source.last_consumed_part;
             track.next_expected_part = source.next_expected_part;
-            track.active_discontinuity_sequence = source.active_discontinuity_sequence;
             track.progress = source.progress;
             if role == HlsTrackRole::Audio
                 && let Some(progress) = &mut track.progress
             {
                 progress.samples = progress.samples.audio_only();
+            } else if role == HlsTrackRole::Primary
+                && video
+                && let Some(progress) = &mut track.progress
+            {
+                progress.samples.begin_video_switch();
             }
             if !self.require_complete || role == HlsTrackRole::Audio {
                 track.remap_partial_cursor(source, media);
@@ -409,15 +419,15 @@ impl HlsPullEngine {
 impl HlsTrackState {
     fn merge_audio_progress(&mut self, old: &Self) {
         let Some(audio) = old.progress else { return };
-        if self.next_expected_msn.is_some_and(|next| audio.msn < next) {
-            return;
-        }
-        if let Some(progress) = &mut self.progress
-            && progress.discontinuity == audio.discontinuity
+        if let Some(progress) = &mut self.progress {
+            if progress.discontinuity == audio.discontinuity {
+                progress.msn = progress.msn.max(audio.msn);
+                progress.samples.include_audio(audio.samples);
+            }
+        } else if self
+            .active_discontinuity_sequence
+            .is_none_or(|disc| disc == audio.discontinuity)
         {
-            progress.msn = progress.msn.max(audio.msn);
-            progress.samples.include_audio(audio.samples);
-        } else {
             self.progress = Some(SampleProgress {
                 samples: audio.samples.audio_only(),
                 ..audio

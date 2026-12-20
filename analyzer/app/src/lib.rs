@@ -1,3 +1,9 @@
+rust_i18n::i18n!("resources", fallback = "en");
+
+// Track changes to the files read by the procedural macro in incremental builds.
+const _: &str = include_str!("../resources/en.json");
+const _: &str = include_str!("../resources/zh-CN.json");
+
 pub mod projection;
 pub use projection::*;
 pub mod command;
@@ -517,12 +523,12 @@ mod tests {
         let frame = tab.selection.selected_frame.unwrap();
         let video = tab.session.frame(frame).unwrap().track_id;
         let session = std::sync::Arc::make_mut(&mut tab.session);
-        session.diagnostics = Default::default();
+        let mut diagnostics = analyzer_core::SnapshotVec::default();
         for (index, frame_id) in [Some(frame), Some(frame), None, None]
             .into_iter()
             .enumerate()
         {
-            session.diagnostics.push(DiagnosticIssue {
+            diagnostics.push(DiagnosticIssue {
                 id: DiagnosticId(index as u32),
                 code: format!("test-{index}"),
                 severity: DiagnosticSeverity::Warning,
@@ -531,8 +537,11 @@ mod tests {
                 frame_id,
                 packet_id: Some(PacketId(index as u32)),
                 timestamp_ms: None,
+                measured_ms: None,
+                threshold_ms: None,
             });
         }
+        session.set_diagnostics(diagnostics);
 
         engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Issue(DiagnosticId(
             0,
@@ -1181,6 +1190,7 @@ mod tests {
         let mut engine = make_demo_engine();
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "https://example.test/stream.flv".into(),
+            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
             strip_transport: true,
         });
         let AppEffect::StartLiveCapture {
@@ -1222,6 +1232,7 @@ mod tests {
         let mut engine = make_demo_engine();
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "https://example.test/live".into(),
+            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
             strip_transport: false,
         });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
@@ -1259,6 +1270,7 @@ mod tests {
         let target = engine.active_tab().selection.selected_frame;
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "https://example.test/live".into(),
+            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
             strip_transport: false,
         });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
@@ -1560,6 +1572,7 @@ mod tests {
         let mut engine = make_demo_engine();
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "https://example.test/live".into(),
+            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
             strip_transport: false,
         });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
@@ -1662,6 +1675,7 @@ mod tests {
         };
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "http://localhost/live.flv".into(),
+            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
             strip_transport: false,
         });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {

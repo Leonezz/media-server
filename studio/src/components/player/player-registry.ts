@@ -1,8 +1,8 @@
-import { MediaFailure } from '@/core/media/media-error';
-import { createAudioLevelMeter } from '@/core/media/audio-meter';
-import { PLAYERS, type PlayerHandle } from '@/core/media/playback';
-import type { PlaybackOptions, PlayProto } from '@/core/media/media-request';
-import { useStudioStore } from '@/core/store';
+import { MediaFailure } from '../../core/media/media-error.ts';
+import { createAudioLevelMeter } from '../../core/media/audio-meter.ts';
+import { PLAYERS, type PlayerHandle } from '../../core/media/playback.ts';
+import type { PlaybackOptions, PlayProto } from '../../core/media/media-request.ts';
+import { useStudioStore } from '../../core/store.ts';
 
 export interface ViewportSnapshot {
   playing: boolean;
@@ -125,7 +125,7 @@ function startStatsLoop(sess: PlayerSession, signal: AbortSignal) {
   const video = sess.videoEl;
   let previous = video.getVideoPlaybackQuality?.().totalVideoFrames;
   let last = performance.now();
-  const timer = window.setInterval(() => {
+  const timer = setInterval(() => {
     if (signal.aborted) return;
     const now = performance.now();
     const quality = video.getVideoPlaybackQuality?.();
@@ -148,7 +148,7 @@ function startStatsLoop(sess: PlayerSession, signal: AbortSignal) {
     previous = quality?.totalVideoFrames;
     last = now;
   }, 500);
-  signal.addEventListener('abort', () => window.clearInterval(timer), { once: true });
+  signal.addEventListener('abort', () => clearInterval(timer), { once: true });
 }
 
 async function close(handle: PlayerHandle | null) {
@@ -188,7 +188,9 @@ export async function selectPersistentWhepLayer(sess: PlayerSession, layer: stri
 }
 
 export async function startPersistentSession(
-  sess: PlayerSession, opts: { playback?: PlaybackOptions; preferredVideoCodec?: string } = {},
+  sess: PlayerSession,
+  opts: { playback?: PlaybackOptions; preferredVideoCodec?: string } = {},
+  open: (typeof PLAYERS)[PlayProto] = PLAYERS[sess.protocol],
 ) {
   const stopping = stopPersistentSession(sess);
   const attempt = sess.attempt = new AbortController();
@@ -202,11 +204,11 @@ export async function startPersistentSession(
     if (!signal.aborted) void stopPersistentSession(sess, MediaFailure.text(error));
   };
   const t0 = performance.now();
-  const deadline = window.setTimeout(() => fail(new MediaFailure('playbackTimeout')), 30000);
-  signal.addEventListener('abort', () => window.clearTimeout(deadline), { once: true });
+  const deadline = setTimeout(() => fail(new MediaFailure('playbackTimeout')), 30000);
+  signal.addEventListener('abort', () => clearTimeout(deadline), { once: true });
   const first = (startLabel: string) => {
     if (signal.aborted || sess.state.playing) return;
-    window.clearTimeout(deadline);
+    clearTimeout(deadline);
     update(sess, {
       playing: true, connecting: false, startLabel, ttffMs: Math.round(performance.now() - t0),
       resLabel: video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : '音频',
@@ -226,13 +228,18 @@ export async function startPersistentSession(
       else if (!frames || (opts.playback?.tracks !== 'video' && !video.videoWidth)) first('起播');
     }, { once: true, signal });
   }
-  video.addEventListener('error', () => fail(new MediaFailure('decode', { cause: video.error })), { signal });
+  // dash.js attaches its own <video> error listener before opening MediaSource,
+  // retries recoverable MEDIA_ERR_DECODE resets, and forwards terminal MediaErrors
+  // through MediaPlayer.events.ERROR -> classifyDashError.
+  if (protocol !== 'dash') {
+    video.addEventListener('error', () => fail(new MediaFailure('decode', { cause: video.error })), { signal });
+  }
   video.addEventListener('ended', () => {
     if (!signal.aborted) void stopPersistentSession(sess);
   }, { signal });
 
   try {
-    const handle = await PLAYERS[protocol]({
+    const handle = await open({
       protocol, httpBaseUrl, app, stream, options: opts.playback ?? {},
     }, {
       video, signal, preferredVideoCodec: opts.preferredVideoCodec,

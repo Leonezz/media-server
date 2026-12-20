@@ -10,6 +10,7 @@
 
 pub mod bit_cursor;
 pub mod byte_cursor;
+pub mod options;
 pub mod text_cursor;
 pub mod tree;
 
@@ -22,12 +23,13 @@ pub use bit_cursor::{
     OwnedRbspBitReader, RbspBitCursor, TracedBitSource, inspect_rbsp,
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader};
+pub use options::{DEFAULT_TABLE_INLINE_LIMIT, InspectOptions, TableSelection, TableWindow};
 pub use text_cursor::{DelimitedFields, InspectTextReader, PlainTextReader, TextCursor};
 pub use tree::{
-    BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, DisplayHint, FieldDescriptor,
-    FieldRole, FieldSpec, InspectLabel, InspectReport, NodeId, NodeStatus, ScopeSpec, ScopeTarget,
-    StructSchema, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
-    subslice_byte_range,
+    BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, Coverage, DisplayHint,
+    FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError, InspectLabel, InspectReport, NodeId,
+    NodeStatus, PendingNode, ScopeSpec, ScopeTarget, StructSchema, SyntaxAttachment,
+    SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, subslice_byte_range,
 };
 
 /// Unified byte-framed decode & on-demand syntax-tree inspection contract.
@@ -41,7 +43,16 @@ pub trait WireInspect: Sized {
 
     /// Inspect one structure while leaving the unconsumed suffix to its caller.
     fn inspect_prefix(bytes: Bytes) -> (InspectReport<Self, Self::Error>, Bytes) {
-        let mut cursor = InspectByteReader::new_root(Self::SCHEMA.root, bytes);
+        Self::inspect_prefix_with_options(bytes, InspectOptions::default())
+    }
+
+    /// Inspect one structure with custom bounded-table options, leaving the unconsumed suffix.
+    fn inspect_prefix_with_options(
+        bytes: Bytes,
+        options: InspectOptions,
+    ) -> (InspectReport<Self, Self::Error>, Bytes) {
+        let mut cursor =
+            InspectByteReader::new_root_with_options(Self::SCHEMA.root, bytes, options);
         let parsed = Self::decode_wire(&mut cursor);
         cursor.finish_prefix(parsed)
     }
@@ -51,7 +62,19 @@ pub trait WireInspect: Sized {
     where
         Self::Error: From<crate::WireCodecError>,
     {
-        let mut cursor = InspectByteReader::new_root(Self::SCHEMA.root, bytes);
+        Self::inspect_bytes_with_options(bytes, InspectOptions::default())
+    }
+
+    /// Inspect exactly one complete binary record with custom bounded-table options.
+    fn inspect_bytes_with_options(
+        bytes: Bytes,
+        options: InspectOptions,
+    ) -> InspectReport<Self, Self::Error>
+    where
+        Self::Error: From<crate::WireCodecError>,
+    {
+        let mut cursor =
+            InspectByteReader::new_root_with_options(Self::SCHEMA.root, bytes, options);
         let parsed = Self::decode_wire(&mut cursor);
         cursor.finish_exact(parsed)
     }
@@ -73,7 +96,16 @@ pub trait WireInspectWith<Ctx>: Sized {
     fn decode_wire_with<C: ByteCursor>(cursor: &mut C, ctx: Ctx) -> Result<Self, Self::Error>;
 
     fn inspect_prefix_with(bytes: Bytes, ctx: Ctx) -> (InspectReport<Self, Self::Error>, Bytes) {
-        let mut cursor = InspectByteReader::new_root(Self::SCHEMA.root, bytes);
+        Self::inspect_prefix_with_options(bytes, ctx, InspectOptions::default())
+    }
+
+    fn inspect_prefix_with_options(
+        bytes: Bytes,
+        ctx: Ctx,
+        options: InspectOptions,
+    ) -> (InspectReport<Self, Self::Error>, Bytes) {
+        let mut cursor =
+            InspectByteReader::new_root_with_options(Self::SCHEMA.root, bytes, options);
         let parsed = Self::decode_wire_with(&mut cursor, ctx);
         cursor.finish_prefix(parsed)
     }
@@ -82,7 +114,19 @@ pub trait WireInspectWith<Ctx>: Sized {
     where
         Self::Error: From<crate::WireCodecError>,
     {
-        let mut cursor = InspectByteReader::new_root(Self::SCHEMA.root, bytes);
+        Self::inspect_bytes_with_options(bytes, ctx, InspectOptions::default())
+    }
+
+    fn inspect_bytes_with_options(
+        bytes: Bytes,
+        ctx: Ctx,
+        options: InspectOptions,
+    ) -> InspectReport<Self, Self::Error>
+    where
+        Self::Error: From<crate::WireCodecError>,
+    {
+        let mut cursor =
+            InspectByteReader::new_root_with_options(Self::SCHEMA.root, bytes, options);
         let parsed = Self::decode_wire_with(&mut cursor, ctx);
         cursor.finish_exact(parsed)
     }
@@ -1013,6 +1057,225 @@ mod tests {
         assert_eq!(
             nested_rep.tree.diagnostics[0].span,
             BitSpan::empty(BitPos::new(1, 7), BitOrder::Msb0)
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq, WireSchema)]
+    #[wire(name = "demo_table_entry")]
+    struct DemoTableEntry {
+        id: u16,
+        offset: i32,
+    }
+
+    impl WireInspect for DemoTableEntry {
+        type Error = WireCodecError;
+        const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+        fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+            let id = c.try_map_u16_be(Self::F.id, |raw| {
+                if raw == 0 {
+                    Err(WireCodecError::InvalidData("entry id must be non-zero"))
+                } else {
+                    Ok(raw)
+                }
+            })?;
+            let offset = c.i32_be(Self::F.offset)?;
+            Ok(Self { id, offset })
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, WireSchema)]
+    #[wire(name = "demo_table")]
+    #[wire_transient(entry_count)]
+    #[wire_transient(tail_tag)]
+    struct DemoTable {
+        entries: Vec<DemoTableEntry>,
+        tail: u16,
+    }
+
+    impl WireInspect for DemoTable {
+        type Error = WireCodecError;
+        const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+        fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+            let f = &Self::F;
+            let count = c.u32_be(f.entry_count)? as usize;
+            let entries = c.table_entries(f.entries, count, |ec, idx| {
+                ec.scope_indexed(f.entries, idx, DemoTableEntry::decode_wire)
+            })?;
+            let tail = c.u16_be(f.tail_tag)?;
+            Ok(Self { entries, tail })
+        }
+    }
+
+    impl WireDecode for DemoTable {
+        type Error = WireCodecError;
+
+        fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+            Self::decode_wire(reader)
+        }
+    }
+
+    fn build_demo_table_bytes(count: usize, bad_idx: Option<usize>) -> Bytes {
+        let mut buf = Vec::with_capacity(4 + count * 6 + 2);
+        buf.extend_from_slice(&(count as u32).to_be_bytes());
+        for i in 0..count {
+            let id = if bad_idx == Some(i) {
+                0u16
+            } else {
+                (i as u16).wrapping_add(1)
+            };
+            buf.extend_from_slice(&id.to_be_bytes());
+            buf.extend_from_slice(&((i as i32) * -3).to_be_bytes());
+        }
+        buf.extend_from_slice(&0xCAFEu16.to_be_bytes());
+        Bytes::from(buf)
+    }
+
+    #[test]
+    fn table_entries_preserve_plain_parity_and_keep_small_tables_inline() {
+        let raw = build_demo_table_bytes(DEFAULT_TABLE_INLINE_LIMIT, None);
+        let plain = DemoTable::decode_exact(raw.clone()).unwrap();
+        let rep = DemoTable::inspect_bytes(raw);
+        assert_eq!(rep.parsed.unwrap(), plain);
+        assert!(!rep.tree.is_partial());
+        assert!(!rep.tree.has_omitted_ranges());
+        assert_eq!(rep.tree.omitted_entry_count(), 0);
+        assert!(rep.tree.find_by_path("entries[63].offset").is_some());
+        assert_eq!(
+            rep.tree.find_by_path("tail_tag").unwrap().value,
+            SyntaxValue::UInt(0xCAFE)
+        );
+    }
+
+    #[test]
+    fn oversized_table_has_contiguous_spans_windows_and_reverse_byte_lookup() {
+        let count = 200usize;
+        let raw = build_demo_table_bytes(count, None);
+        let plain = DemoTable::decode_exact(raw.clone()).unwrap();
+
+        let rep = DemoTable::inspect_bytes(raw.clone());
+        assert_eq!(rep.parsed.unwrap(), plain);
+        assert!(rep.tree.is_partial());
+        assert!(rep.tree.has_omitted_ranges());
+        assert!(!rep.tree.output_budget_exhausted);
+        assert_eq!(
+            rep.tree.omitted_entry_count(),
+            (count - DEFAULT_TABLE_INLINE_LIMIT) as u64
+        );
+
+        let omitted = rep.tree.omitted_ranges();
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(omitted[0].display_name(), "entries[64..200]");
+        assert_eq!(omitted[0].span.byte_range(), (4 + 64 * 6)..(4 + count * 6));
+
+        // Verify direct children of root partition 0..raw.len() with zero holes and zero overlaps.
+        let mut cursor = 0usize;
+        for child in rep
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(NodeId(0)))
+        {
+            let r = child.span.byte_range();
+            assert_eq!(
+                r.start,
+                cursor,
+                "gap or overlap at node {}",
+                child.display_name()
+            );
+            cursor = r.end;
+        }
+        assert_eq!(cursor, raw.len());
+
+        // First, boundary, and last explicit TableWindow selections.
+        for win in [
+            TableWindow::new(0, 64),
+            TableWindow::new(63, 65),
+            TableWindow::new(count - 51, count),
+        ] {
+            let opt =
+                InspectOptions::default().with_table_selection(TableSelection::window_at(4, win));
+            let win_rep = DemoTable::inspect_bytes_with_options(raw.clone(), opt);
+            assert_eq!(win_rep.parsed.unwrap(), plain);
+            let mut cursor = 0usize;
+            for child in win_rep
+                .tree
+                .nodes
+                .iter()
+                .filter(|n| n.parent == Some(NodeId(0)))
+            {
+                let r = child.span.byte_range();
+                assert_eq!(r.start, cursor);
+                cursor = r.end;
+            }
+            assert_eq!(cursor, raw.len());
+            assert!(
+                win_rep
+                    .tree
+                    .find_by_path(&format!("entries[{}].offset", win.start))
+                    .is_some()
+            );
+            assert!(
+                win_rep
+                    .tree
+                    .find_by_path(&format!("entries[{}].offset", win.end - 1))
+                    .is_some()
+            );
+        }
+
+        // ContainingByte materializes the aligned page containing the queried byte.
+        let last_offset_byte = 4 + (count - 1) * 6 + 3;
+        let opt = InspectOptions::default()
+            .with_table_selection(TableSelection::containing_byte(last_offset_byte, 64));
+        let byte_rep = DemoTable::inspect_bytes_with_options(raw, opt);
+        assert!(byte_rep.is_ok());
+        let BitHit::Node(hit_id) = byte_rep
+            .tree
+            .node_at_bit(BitPos::from_byte(last_offset_byte))
+        else {
+            panic!("expected hit on last entry offset");
+        };
+        assert_eq!(
+            byte_rep.tree.node_path(hit_id),
+            format!("entries[{}].offset", count - 1)
+        );
+    }
+
+    #[test]
+    fn malformed_and_truncated_entries_in_unexpanded_tail_are_traced_with_exact_spans() {
+        let count = 200usize;
+        let bad_idx = 150usize;
+        let bad_raw = build_demo_table_bytes(count, Some(bad_idx));
+        let plain_err = DemoTable::decode_exact(bad_raw.clone()).unwrap_err();
+        let rep = DemoTable::inspect_bytes(bad_raw);
+        let traced_err = rep.parsed.unwrap_err();
+        assert_eq!(plain_err.to_string(), traced_err.to_string());
+        let prefix = rep.tree.find_by_path("entries[64..150]").unwrap();
+        assert_eq!(prefix.span.byte_range(), (4 + 64 * 6)..(4 + bad_idx * 6));
+        let bad_field = rep.tree.find_by_path("entries[150].id").unwrap();
+        assert_eq!(bad_field.status, NodeStatus::Invalid);
+        assert_eq!(
+            bad_field.span.byte_range(),
+            (4 + bad_idx * 6)..(4 + bad_idx * 6 + 2)
+        );
+        assert_eq!(rep.tree.diagnostics[0].node_id, bad_field.id);
+
+        // Truncated entry in unexpanded tail preserves valid prefix and marks truncated field.
+        let full = build_demo_table_bytes(count, None);
+        let trunc_entry = 140usize;
+        let truncated = full.slice(..4 + trunc_entry * 6 + 4);
+        let plain_trunc = DemoTable::decode_prefix(&truncated[..]).unwrap_err();
+        let (trunc_rep, tail) = DemoTable::inspect_prefix(truncated.clone());
+        let traced_trunc = trunc_rep.parsed.unwrap_err();
+        assert_eq!(plain_trunc.to_string(), traced_trunc.to_string());
+        assert_eq!(&tail[..], &truncated[4 + trunc_entry * 6 + 2..]);
+        assert!(trunc_rep.tree.find_by_path("entries[64..140]").is_some());
+        let bad_off = trunc_rep.tree.find_by_path("entries[140].offset").unwrap();
+        assert_eq!(bad_off.status, NodeStatus::Truncated);
+        assert_eq!(
+            bad_off.span.byte_range(),
+            (4 + trunc_entry * 6 + 2)..truncated.len()
         );
     }
 }

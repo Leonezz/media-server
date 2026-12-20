@@ -26,23 +26,30 @@ mod snapshot;
 pub mod source;
 pub use snapshot::SnapshotVec;
 
-pub use detect::{InputFormat, detect_format};
-pub use doctor::{DiagnosticIssue, DiagnosticSeverity, DoctorConfig, StreamDoctor};
+pub use detect::{InputFormat, LiveProtocol, detect_format};
+pub use doctor::{
+    DiagnosticGroup, DiagnosticGroupKey, DiagnosticIssue, DiagnosticOccurrence, DiagnosticSeverity,
+    DoctorConfig, StreamDoctor, format_duration_range_ms, group_diagnostics,
+};
 pub use errors::{AnalyzerError, AnalyzerResult};
 pub use export::{
     ExportCapability, ExportPlan, ExportRange, export_doctor_json, export_doctor_markdown,
     export_sample_bytes,
 };
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
-pub use inspect::{InspectView, format_syntax_tree_text, inspect_lineage_node};
+pub use inspect::{
+    CoverageSummary, DecodeState, InspectView, Mp4ExpandError, format_syntax_tree_text,
+    format_view_text, inspect_lineage_node,
+};
 pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,
 };
 pub use model::{
     AnalysisSession, ClockDomain, CodecKind, DiagnosticId, FrameId, FrameKind, HttpMediaMapping,
     HttpPartKind, HttpRecord, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord,
-    SessionSummary, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId,
-    TrackKind, TransportEvent, TransportId,
+    SessionSummary, SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind,
+    TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackGopStats,
+    TrackId, TrackKind, TransportEvent, TransportId,
 };
 pub use schema::{
     FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,

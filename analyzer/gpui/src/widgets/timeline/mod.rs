@@ -13,6 +13,7 @@ use gpui_kit::component::{
     popover::Popover,
     separator::Separator,
 };
+use rust_i18n::t;
 
 use crate::{
     components::slots::LaneSlot,
@@ -34,7 +35,7 @@ fn hover_text(
         .frame_id
         .and_then(|id| analyzer_app::TimingPoint::new(session, id));
     let mut time = if let Some(arrival) = item.packet_arrival(session) {
-        format!("到达 {}", format_micros(arrival))
+        t!("timeline_arrival", time = format_micros(arrival)).into_owned()
     } else if let Some(t) = timing.as_ref()
         && let Some(pts) = t.pts
     {
@@ -46,7 +47,7 @@ fn hover_text(
             None => format!("PTS {}", format_micros(pts)),
         }
     } else {
-        "无媒体时间戳".to_string()
+        t!("stage_no_timestamp").into_owned()
     };
     if curve != TimelineCurveOverlay::None {
         let label = match curve {
@@ -88,9 +89,9 @@ fn timeline_navigation(
     };
     let viewport = services.viewport.clone();
     let reset_hint = if cfg!(target_os = "macos") {
-        "重置为 100% · 捏合或 ⌘ + 滚轮缩放"
+        t!("timeline_reset_mac")
     } else {
-        "重置为 100% · 捏合或 Ctrl + 滚轮缩放"
+        t!("timeline_reset")
     };
 
     div()
@@ -105,7 +106,7 @@ fn timeline_navigation(
                 .child(zoom_button(
                     Button::new("tl-zoom-out")
                         .icon(IconName::Minus)
-                        .tooltip("缩小时间轴"),
+                        .tooltip(t!("timeline_zoom_out")),
                     ((zoom * 4.).ceil() - 1.) / 4.,
                 ))
                 .child(zoom_button(
@@ -117,7 +118,7 @@ fn timeline_navigation(
                 .child(zoom_button(
                     Button::new("tl-zoom-in")
                         .icon(IconName::Plus)
-                        .tooltip("放大时间轴"),
+                        .tooltip(t!("timeline_zoom_in")),
                     ((zoom * 4.).floor() + 1.) / 4.,
                 )),
         )
@@ -126,12 +127,12 @@ fn timeline_navigation(
                 .xsmall()
                 .outline()
                 .icon(IconName::LocateFixed)
-                .when(width >= 900., |btn| btn.label("定位"))
+                .when(width >= 900., |btn| btn.label(t!("locate_go")))
                 .disabled(selection.is_none())
                 .tooltip(if selection.is_some() {
-                    "将当前选择居中"
+                    t!("timeline_center")
                 } else {
-                    "当前选择不在时间轴上"
+                    t!("timeline_outside")
                 })
                 .on_click(move |_, _, cx| {
                     if let Some(span) = selection {
@@ -156,16 +157,16 @@ fn effective_dimension(tab: &analyzer_app::SessionState) -> TimelineDimension {
 fn granularity(services: &AppServices, tab: &analyzer_app::SessionState) -> gpui::Div {
     let mut options = vec![];
     if !tab.timeline_model.presentation.is_empty() {
-        options.push(("时间", TimelineDimension::Time));
+        options.push((t!("locate_time"), TimelineDimension::Time));
     }
-    options.push(("帧", TimelineDimension::Frames));
+    options.push((t!("records_frame_type"), TimelineDimension::Frames));
     if !tab.session.packets.is_empty() {
-        options.push(("包", TimelineDimension::Packets));
+        options.push((t!("present_packet"), TimelineDimension::Packets));
     }
     let svc = services.clone();
     crate::components::segmented(
         "timeline-scope",
-        "时间轴",
+        t!("workbench_timeline"),
         effective_dimension(tab),
         &options,
         move |dim, window, cx| {
@@ -298,10 +299,13 @@ impl Render for Timeline {
             .map(|item| hover_text(item, &tab.session, curve))
             .unwrap_or_else(|| {
                 let (total, unit) = match dimension {
-                    TimelineDimension::Time | TimelineDimension::Frames => {
-                        (tab.timeline_model.frame_items.len(), "帧")
+                    TimelineDimension::Time | TimelineDimension::Frames => (
+                        tab.timeline_model.frame_items.len(),
+                        t!("records_frame_type"),
+                    ),
+                    TimelineDimension::Packets => {
+                        (tab.timeline_model.packet_items.len(), t!("present_packet"))
                     }
-                    TimelineDimension::Packets => (tab.timeline_model.packet_items.len(), "包"),
                 };
                 let count = if layout.rows.len() == total {
                     total.to_string()
@@ -317,9 +321,9 @@ impl Render for Timeline {
                 format!(
                     "{count} {unit} · {} {} · {}",
                     if tab.session.format == analyzer_core::InputFormat::Mp4 {
-                        "媒体时长"
+                        t!("overview_duration")
                     } else {
-                        "DTS 跨度"
+                        t!("overview_dts_span")
                     },
                     crate::components::duration(tab.session.summary.duration_ms),
                     crate::components::bytes(tab.session.summary.total_bytes)
@@ -334,15 +338,15 @@ impl Render for Timeline {
             if dimension == TimelineDimension::Frames {
                 format!("{readout} · {}", self.waveforms.hint(id))
             } else {
-                format!("{readout} · 包字节数")
+                t!("timeline_packet_bytes", position = readout).into_owned()
             }
         } else {
             readout
         };
         let readout = if let Some((a, b)) = draft {
-            format!("选区 #{a}–#{b} · 共 {} 条 · 松开鼠标选定", b - a + 1)
+            t!("timeline_range", first = a, last = b, count = b - a + 1).into_owned()
         } else if hover_idx.is_some() && width >= 1060. {
-            format!("{readout} · 拖动选择范围")
+            t!("timeline_select", position = readout).into_owned()
         } else {
             readout
         };
@@ -378,18 +382,18 @@ impl Render for Timeline {
             + usize::from(type_filter.config)
             + usize::from(type_filter.signaling);
         let curve_short = match curve {
-            TimelineCurveOverlay::None => "",
-            TimelineCurveOverlay::BitrateKbps => "码率",
-            TimelineCurveOverlay::DeltaPtsMs => "ΔPTS",
-            TimelineCurveOverlay::CtsMs => "CTS",
+            TimelineCurveOverlay::None => "".into(),
+            TimelineCurveOverlay::BitrateKbps => t!("timeline_bitrate"),
+            TimelineCurveOverlay::DeltaPtsMs => "ΔPTS".into(),
+            TimelineCurveOverlay::CtsMs => "CTS".into(),
         };
         let view_customized = enabled_cats < 4 || curve != TimelineCurveOverlay::None;
         let view_label = if enabled_cats < 4 {
-            format!("显示 ({enabled_cats}/4)")
+            t!("timeline_visible", count = enabled_cats).into_owned()
         } else if curve != TimelineCurveOverlay::None {
-            format!("显示 · {curve_short}")
+            t!("timeline_overlay", overlay = curve_short).into_owned()
         } else {
-            "显示".to_owned()
+            t!("workbench_show").into_owned()
         };
 
         let svc_view_pop = self.services.clone();
@@ -435,7 +439,7 @@ impl Render for Timeline {
                                     div()
                                         .text_color(colors::text_secondary())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child("时间轴"),
+                                        .child(t!("workbench_timeline")),
                                 )
                             })
                             .child(granularity(&self.services, tab))
@@ -448,7 +452,7 @@ impl Render for Timeline {
                                             .when(!compact, |btn| btn.label(view_label))
                                             .dropdown_caret(true)
                                             .xsmall()
-                                            .tooltip("轨道筛选和叠加曲线");
+                                            .tooltip(t!("timeline_options"));
                                         if view_customized {
                                             btn.primary()
                                         } else {
@@ -463,34 +467,46 @@ impl Render for Timeline {
                                         let cats = [
                                             (
                                                 "tl-chk-video",
-                                                "视频",
+                                                t!("action_video"),
                                                 TimelineItemCategory::Video,
                                                 cur_filter.video,
                                             ),
                                             (
                                                 "tl-chk-audio",
-                                                "音频",
+                                                t!("action_audio"),
                                                 TimelineItemCategory::Audio,
                                                 cur_filter.audio,
                                             ),
                                             (
                                                 "tl-chk-config",
-                                                "配置",
+                                                t!("map_config"),
                                                 TimelineItemCategory::Config,
                                                 cur_filter.config,
                                             ),
                                             (
                                                 "tl-chk-sig",
-                                                "信令",
+                                                t!("present_signaling"),
                                                 TimelineItemCategory::Signaling,
                                                 cur_filter.signaling,
                                             ),
                                         ];
                                         let curves = [
-                                            ("tl-c-off", "关闭", TimelineCurveOverlay::None),
-                                            ("tl-c-br", "码率", TimelineCurveOverlay::BitrateKbps),
-                                            ("tl-c-dpts", "ΔPTS", TimelineCurveOverlay::DeltaPtsMs),
-                                            ("tl-c-cts", "CTS", TimelineCurveOverlay::CtsMs),
+                                            (
+                                                "tl-c-off",
+                                                t!("open_close"),
+                                                TimelineCurveOverlay::None,
+                                            ),
+                                            (
+                                                "tl-c-br",
+                                                t!("timeline_bitrate"),
+                                                TimelineCurveOverlay::BitrateKbps,
+                                            ),
+                                            (
+                                                "tl-c-dpts",
+                                                "ΔPTS".into(),
+                                                TimelineCurveOverlay::DeltaPtsMs,
+                                            ),
+                                            ("tl-c-cts", "CTS".into(), TimelineCurveOverlay::CtsMs),
                                         ];
 
                                         div()
@@ -503,14 +519,14 @@ impl Render for Timeline {
                                                 div()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_muted())
-                                                    .child("显示轨道"),
+                                                    .child(t!("filter_bar_show_track")),
                                             )
                                             .child(div().flex().flex_col().gap_1().children(
                                                 cats.into_iter().map(|(id, lbl, cat, checked)| {
                                                     let svc = svc_view_pop.clone();
                                                     Checkbox::new(id)
                                                         .xsmall()
-                                                        .label(lbl)
+                                                        .label(gpui::SharedString::from(lbl))
                                                         .checked(checked)
                                                         .on_click(move |_checked, w, cx| {
                                                             svc.dispatch(
@@ -528,7 +544,7 @@ impl Render for Timeline {
                                                 div()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(colors::text_muted())
-                                                    .child("叠加曲线"),
+                                                    .child(t!("timeline_curve")),
                                             )
                                             .child(
                                                 ButtonGroup::new("tl-curve-group")
@@ -569,8 +585,10 @@ impl Render for Timeline {
                                 .outline()
                                 .icon(IconName::X)
                                 .when(!compact, |bttn| bttn.label(format!("#{a}–#{b}")))
-                                .accessibility_label(format!("清除选区 #{a}–#{b}"))
-                                .tooltip("清除选区 · 所选范围会预填到导出表单")
+                                .accessibility_label(
+                                    t!("timeline_clear_range", first = a, last = b).into_owned(),
+                                )
+                                .tooltip(t!("timeline_clear"))
                                 .on_click(move |_, w, cx| {
                                     svc.dispatch(AppCommand::ClearRange, Some(w), cx)
                                 }),

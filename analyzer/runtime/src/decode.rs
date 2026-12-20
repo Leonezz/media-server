@@ -683,7 +683,7 @@ mod tests {
         let mut missing = trace.clone();
         missing.filters = Err("Incomplete filter window");
         assert_eq!(
-            analyzer_app::project_filters(&missing, cb).err(),
+            analyzer_app::project_filters(&missing, cb).err().as_deref(),
             Some("Incomplete filter window")
         );
         assert!(analyzer_app::project_prediction(&input, &missing).is_some());

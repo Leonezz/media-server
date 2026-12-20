@@ -638,7 +638,7 @@ layers/low/index.m3u8\n";
                 }
                 HlsAction::FetchInit { role, init } => {
                     engine
-                        .track_input(role, MediaRequest::Init(init.discontinuity_sequence))
+                        .track_input(role, MediaRequest::Init)
                         .push(&audio_init, Instant::now(), &mut NoopTap, &mut out)
                         .unwrap();
                     engine.note_init_fetched(role, init);

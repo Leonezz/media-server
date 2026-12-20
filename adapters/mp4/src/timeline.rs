@@ -346,7 +346,7 @@ impl PresentationEdit {
 /// Shift all selected track timelines together by `-min_ts` whenever any DTS, PTS, or
 /// caller-supplied preroll floor is negative, guaranteeing `>= 0` unsigned `MediaFrame`
 /// timestamps while preserving exact inter-track sync.
-pub fn normalize_timelines_with_floor(
+pub(crate) fn normalize_timelines_with_floor(
     tracks: &mut [&mut Vec<IndexedSample>],
     floor_ns: i128,
 ) -> i128 {

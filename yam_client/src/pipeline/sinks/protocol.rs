@@ -24,9 +24,10 @@ use crate::{
         GlobalOpts, IcePolicyChoice, MoqPublishModeChoice, MoqUnderlayChoice, RtspTransportMode,
         SimulcastSpec,
     },
-    errors::ClientError,
+    errors::{ClientError, ClientResult},
     pipeline::{
-        MediaSinkHandle, SinkCompletion, SinkKind, SinkReport, spawn_cancel_bridge, with_controls,
+        MediaSinkHandle, SinkCompletion, SinkKind, SinkReport, spawn_cancel_bridge,
+        validate_timeout, with_controls,
     },
     tap::ClientTap,
     target::{
@@ -65,7 +66,12 @@ pub fn spawn_protocol_push_sink(
     cfg: ProtocolPushConfig,
     tap: ClientTap,
     cancel: CancellationToken,
-) -> MediaSinkHandle {
+) -> ClientResult<MediaSinkHandle> {
+    validate_timeout("connect_timeout", cfg.global.connect_timeout)?;
+    validate_timeout("idle_timeout", cfg.global.idle_timeout)?;
+    if let Some(d) = cfg.ice_restart_after {
+        validate_timeout("ice_restart_after", d)?;
+    }
     let (frame_tx, mut frame_rx) = mpsc::channel::<MediaFrame>(128);
     let hard_cancel = CancellationToken::new();
     let abort_handle = hard_cancel.clone();
@@ -151,10 +157,10 @@ pub fn spawn_protocol_push_sink(
                     ..Default::default()
                 };
                 let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
-                if cfg.simulcast.is_empty() && cfg.ice_restart_after.is_none() {
+                let report = if cfg.simulcast.is_empty() && cfg.ice_restart_after.is_none() {
                     let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
                     let _stopper = spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
-                    client.push(&cfg.url, frame_rx, Some(ctrl_rx)).await?;
+                    client.push(&cfg.url, frame_rx, Some(ctrl_rx)).await?
                 } else {
                     let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
                     let _stopper = spawn_cancel_bridge(
@@ -197,13 +203,13 @@ pub fn spawn_protocol_push_sink(
                     with_controls(
                         client.push_with_spec(&cfg.url, spec, frame_rx, Some(ctrl_rx)),
                         ctrl_tx, controls,
-                    ).await?;
-                }
+                    ).await?
+                };
                 Ok(SinkReport {
                     kind: "whip-push".into(),
                     target: Some(redact_url(&cfg.url)),
-                    frames_consumed: 0,
-                    bytes_sent: 0,
+                    frames_consumed: report.frames_published,
+                    bytes_sent: report.bytes_sent,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     stats: None,
                     detail: None,
@@ -238,7 +244,7 @@ pub fn spawn_protocol_push_sink(
                 let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let client = MoqClient::new(client_cfg).with_tap(tap);
-                if let Some(upstream) = cfg.keyframe_tx {
+                let report = if let Some(upstream) = cfg.keyframe_tx {
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     let forward = async move {
                         while rx.recv().await.is_some() {
@@ -253,18 +259,18 @@ pub fn spawn_protocol_push_sink(
                     tokio::select! {
                         result = &mut push => result,
                         () = forward => push.await,
-                    }?;
+                    }?
                 } else {
-                    client.push(&cfg.url, frame_rx, Some(ctrl_rx)).await?;
-                }
+                    client.push(&cfg.url, frame_rx, Some(ctrl_rx)).await?
+                };
                 Ok(SinkReport {
                     kind: match cfg.protocol {
                         ProtocolKind::MoqWebTransport => "moq-wt-push".into(),
                         _ => "moq-quic-push".into(),
                     },
                     target: Some(redact_url(&cfg.url)),
-                    frames_consumed: 0,
-                    bytes_sent: 0,
+                    frames_consumed: report.frames_published,
+                    bytes_sent: report.bytes_sent,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     stats: None,
                     detail: None,
@@ -314,11 +320,11 @@ pub fn spawn_protocol_push_sink(
         .map(SinkCompletion::Complete)
     });
 
-    MediaSinkHandle {
+    Ok(MediaSinkHandle {
         tx: frame_tx,
         task,
         kind: SinkKind::Network {
             abort: abort_handle,
         },
-    }
+    })
 }

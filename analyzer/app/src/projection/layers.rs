@@ -1,5 +1,8 @@
 //! The same per-source layer preferences apply to the syntax tree and the
 //! interleaved record strip. Filtering a projection never removes source bytes.
+use std::borrow::Cow;
+
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,11 +15,11 @@ pub enum SyntaxLayer {
 impl SyntaxLayer {
     pub const ALL: [Self; 3] = [Self::Transport, Self::Container, Self::Codec];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Transport => "Transport",
-            Self::Container => "Container",
-            Self::Codec => "Codec",
+            Self::Transport => t!("layer_transport"),
+            Self::Container => t!("layer_container"),
+            Self::Codec => t!("stage_codec"),
         }
     }
 }

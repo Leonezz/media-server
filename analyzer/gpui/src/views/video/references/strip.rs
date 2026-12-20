@@ -1,7 +1,10 @@
 //! Keep reference controls local to the stage. Changing the scope or
 //! comparing a slot never selects another record.
+use std::borrow::Cow;
+
 use super::*;
 use crate::components::{control_group, icon_button, toggle, tool};
+use rust_i18n::t;
 
 pub(in crate::views::video) fn controls(
     services: &AppServices,
@@ -14,8 +17,8 @@ pub(in crate::views::video) fn controls(
     let viewport = services.viewport.clone();
     let handler = services.clone();
     let view = window.view;
-    let button = toggle(tool("reference-graph").label("引用图"), graph_open)
-        .tooltip("选择参考来源、检查使用证据和后续使用者")
+    let button = toggle(tool("reference-graph").label(t!("ref_graph")), graph_open)
+        .tooltip(t!("ref_graph_hint"))
         .on_click(move |_, w, cx| {
             viewport.update(cx, |vp, cx| {
                 vp.video.reference_graph = (!graph_open).then_some(view);
@@ -38,13 +41,13 @@ pub(in crate::views::video) fn controls(
             el.child(
                 toggle(
                     tool("pair-reference").label(if pair.is_some() {
-                        "结束对照"
+                        t!("ref_end")
                     } else {
-                        "对照参考帧"
+                        t!("ref_compare")
                     }),
                     pair.is_some(),
                 )
-                .tooltip("并排查看参考帧。点选引用图中的槽位可以切换对照，当前帧保持不变")
+                .tooltip(t!("ref_compare_hint"))
                 .on_click(move |_, _, cx| {
                     engine.update(cx, |store, cx| {
                         if pair.is_some() {
@@ -62,7 +65,7 @@ fn pages(
     services: &AppServices,
     window: &ReferenceWindow<'_>,
     right: bool,
-    label: &'static str,
+    label: Cow<'static, str>,
 ) -> impl IntoElement {
     let count = window.count(right);
     let range = window.range(right);
@@ -85,7 +88,14 @@ fn pages(
             } else {
                 IconName::ChevronLeft
             },
-            format!("{label} · {}", if next { "下一页" } else { "上一页" }),
+            format!(
+                "{label} · {}",
+                if next {
+                    t!("ref_next")
+                } else {
+                    t!("ref_previous")
+                }
+            ),
         )
         .disabled(if next {
             range.end == count
@@ -121,7 +131,7 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
         return row.when_some(slices.first(), |el, first| {
             el.child(jump(
                 services,
-                tool("graph-first-slice").label("定位首个切片"),
+                tool("graph-first-slice").label(t!("ref_first")),
                 EntityAnchor::SubUnit(first.sub_unit_id),
             ))
         });
@@ -142,7 +152,11 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
             } else {
                 IconName::ChevronLeft
             },
-            if next { "下一切片" } else { "上一切片" },
+            if next {
+                t!("ref_next_slice")
+            } else {
+                t!("ref_prev_slice")
+            },
         );
         match target {
             Some(s) => jump(services, btn, EntityAnchor::SubUnit(s.sub_unit_id)),
@@ -150,7 +164,7 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
         }
     };
     row.child(step(false))
-        .child(format!("切片 {}/{}", index + 1, slices.len()))
+        .child(t!("ref_page", index = index + 1, count = slices.len()).into_owned())
         .child(step(true))
 }
 
@@ -163,12 +177,12 @@ pub(super) fn header(
     let svc = services.clone();
     let picker = crate::components::segmented(
         "coverage-scope",
-        "引用证据范围",
+        t!("ref_evidence"),
         scope,
         &[
-            ("所选块", ReferenceScope::Block),
-            ("当前帧", ReferenceScope::Picture),
-            ("GOP", ReferenceScope::Gop),
+            (t!("ref_block"), ReferenceScope::Block),
+            (t!("ref_frame"), ReferenceScope::Picture),
+            ("GOP".into(), ReferenceScope::Gop),
         ],
         move |scope, w, cx| svc.dispatch(AppCommand::SetReferenceScope(Some(scope)), Some(w), cx),
     );
@@ -188,9 +202,9 @@ pub(super) fn header(
             window,
             false,
             if scope == ReferenceScope::Block {
-                "块参考槽"
+                t!("ref_block_slot")
             } else {
-                "切片参考槽"
+                t!("ref_slice_slot")
             },
         ))
         .child(div().text_color(colors::text_muted()).child("→"))
@@ -199,9 +213,9 @@ pub(super) fn header(
             window,
             true,
             if window.users.is_some() {
-                "已证实使用"
+                t!("ref_confirmed")
             } else {
-                "后续候选"
+                t!("ref_later")
             },
         ))
         .child(div().flex_1())

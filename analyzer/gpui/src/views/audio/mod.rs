@@ -6,6 +6,7 @@ mod waveform;
 mod window;
 use controls::{AudioTools, view_selector};
 use gpui_kit::component::tooltip::Tooltip;
+use rust_i18n::t;
 use window::render_audio;
 pub(crate) mod context;
 
@@ -128,7 +129,7 @@ impl StagePresenter for AudioStagePresenter {
                 crate::components::icon_button(
                     "aud-track-cfg",
                     IconName::FileCode,
-                    "查看音频轨道配置",
+                    t!("audio_config"),
                 )
                 .on_click(move |_ev, window, cx| {
                     svc_cfg.dispatch(

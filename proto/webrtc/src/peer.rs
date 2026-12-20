@@ -660,14 +660,14 @@ impl TransportEngine {
             .then_some(size))
     }
 
-    pub fn send_rtcp(&mut self, now: Instant, raw: &[u8]) -> WebRtcProtoResult<()> {
+    pub fn send_rtcp(&mut self, now: Instant, raw: &[u8]) -> WebRtcProtoResult<bool> {
         if let Some(srtp) = &mut self.srtp
             && self.ice.selected_pair().is_some()
         {
             let protected = srtp.outbound.protect_rtcp(raw)?;
-            self.queue(now, Bytes::from(protected), false, None);
+            return Ok(self.queue(now, Bytes::from(protected), false, None));
         }
-        Ok(())
+        Ok(false)
     }
 
     fn queue(

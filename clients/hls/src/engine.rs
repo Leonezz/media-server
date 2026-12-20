@@ -260,7 +260,7 @@ enum PendingReload {
 }
 
 pub(crate) enum MediaRequest {
-    Init(u64),
+    Init,
     Media(u64),
 }
 
@@ -363,6 +363,7 @@ impl HlsTrackState {
             .active_discontinuity_sequence
             .is_some_and(|prev| prev != disc_seq)
         {
+            self.demux.reset_timeline();
             self.require_random_access();
         }
         self.active_discontinuity_sequence = Some(disc_seq);
@@ -780,6 +781,7 @@ impl HlsPullEngine {
                     let Some(track) = self.track_mut(role) else {
                         continue;
                     };
+                    track.note_discontinuity_sequence(init.discontinuity_sequence);
                     track.dispatched_init_msn = Some(map_msn);
                     HlsAction::FetchInit { role, init }
                 }

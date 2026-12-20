@@ -607,6 +607,9 @@ fn classify_media_or_rtsp_payload(
                     height: None,
                     sample_rate: is_audio.then_some(clock_hz),
                     channels: static_audio_pt.map(|_| 1),
+                    source_track_id: None,
+                    init_packet: None,
+                    container_info: None,
                 });
                 RtpStreamState {
                     track_id: tid,
@@ -859,6 +862,9 @@ fn ensure_sig_track(tracks: &mut Vec<MediaTrack>, slot: &mut Option<usize>) -> T
         height: None,
         sample_rate: None,
         channels: None,
+        source_track_id: None,
+        init_packet: None,
+        container_info: None,
     });
     *slot = Some(idx);
     id

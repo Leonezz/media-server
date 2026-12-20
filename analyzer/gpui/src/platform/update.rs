@@ -13,6 +13,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{StatusCode, blocking::Client, redirect};
 use ring::signature;
+use rust_i18n::t;
 use semver::Version;
 use serde::Deserialize;
 use yams_diagnostics::{
@@ -62,20 +63,18 @@ type Result<T> = std::result::Result<T, UpdateError>;
 
 impl UpdateError {
     pub(crate) fn user_message(&self) -> String {
-        use analyzer_app::messages::TEXT;
-
         match self {
-            Self::Network(_) => TEXT.update_network,
+            Self::Network(_) => t!("update_network"),
             Self::Request { status, .. } => {
-                return TEXT.update_request.replace("{status}", status.as_str());
+                t!("update_request", status = status.as_str())
             }
-            Self::Metadata(_) => TEXT.update_metadata,
-            Self::Untrusted(_) => TEXT.update_untrusted,
-            Self::Manual(_) => TEXT.update_manual,
-            Self::Package(_) => TEXT.update_package,
-            Self::File(_) => TEXT.update_file,
+            Self::Metadata(_) => t!("update_metadata"),
+            Self::Untrusted(_) => t!("update_untrusted"),
+            Self::Manual(_) => t!("update_manual"),
+            Self::Package(_) => t!("update_package"),
+            Self::File(_) => t!("update_file"),
         }
-        .to_owned()
+        .into_owned()
     }
 }
 

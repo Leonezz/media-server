@@ -27,6 +27,7 @@ use gpui_kit::component::{
     theme::ActiveTheme as _,
     tooltip::Tooltip,
 };
+use rust_i18n::t;
 use wire_codec::{FieldRole, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
 
 use crate::{
@@ -64,7 +65,11 @@ pub struct BitstreamView {
     services: AppServices,
     hex_scroll_handle: UniformListScrollHandle,
     problem_scroll: crate::components::slots::RowScroll,
-    problem_target: Option<(analyzer_app::SessionId, Option<analyzer_core::DiagnosticId>)>,
+    problem_target: Option<(
+        analyzer_app::SessionId,
+        Option<analyzer_core::DiagnosticGroupKey>,
+        Option<analyzer_core::DiagnosticId>,
+    )>,
     tree_scroll: UniformListScrollHandle,
     text_scroll: ScrollHandle,
     path_scroll: ScrollHandle,
@@ -223,22 +228,49 @@ impl BitstreamView {
         let svc = self.services.clone();
         let mut bar = toolbar("bitstream-tools");
         if problems {
-            bar = bar
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(format!("问题 · {count}")),
+            let visible_ids = tab.problem_list();
+            let visible_count = visible_ids.len();
+            let actionable = tab.session.summary.actionable_count();
+            let infos = tab.session.summary.info_count;
+            let heading = if let Some(group) = tab.active_problem_group() {
+                t!(
+                    "bitstream_group_filter",
+                    code = group.code.as_str(),
+                    count = visible_count
                 )
-                .when_some(tab.selection.selected_issue, |el, id| {
-                    el.child(format!("{} / {count}", id.0 + 1))
+                .into_owned()
+            } else if actionable == 0 && infos > 0 {
+                t!("bitstream_notes_count", count = visible_count).into_owned()
+            } else if actionable > 0 && infos > 0 {
+                t!("bitstream_diagnostics_count", count = visible_count).into_owned()
+            } else {
+                t!("bitstream_issue_count", count = visible_count).into_owned()
+            };
+            bar = bar
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(heading))
+                .when(tab.problem_group_filter.is_some(), |el| {
+                    let clear = self.services.clone();
+                    el.child(
+                        tool("problem-group-clear")
+                            .label(t!("bitstream_show_all_diagnostics", count = count).into_owned())
+                            .on_click(move |_, w, cx| {
+                                clear.dispatch(AppCommand::ClearProblemGroupFilter, Some(w), cx)
+                            }),
+                    )
                 })
-                .when(count > 0, |el| {
+                .when_some(
+                    tab.selection
+                        .selected_issue
+                        .and_then(|id| visible_ids.iter().position(|&item| item == id)),
+                    |el, pos| el.child(format!("{} / {visible_count}", pos + 1)),
+                )
+                .when(visible_count > 0, |el| {
                     el.children([false, true].map(|forward| {
                         let svc = self.services.clone();
                         let (icon, label) = if forward {
-                            (IconName::ChevronDown, "下一处问题")
+                            (IconName::ChevronDown, t!("bitstream_next_issue"))
                         } else {
-                            (IconName::ChevronUp, "上一处问题")
+                            (IconName::ChevronUp, t!("bitstream_prev_issue"))
                         };
                         icon_button(("problem-step", usize::from(forward)), icon, label).on_click(
                             move |_, w, cx| {
@@ -252,7 +284,7 @@ impl BitstreamView {
                 div()
                     .flex_none()
                     .text_color(colors::text_secondary())
-                    .child("层次"),
+                    .child(t!("bitstream_layers")),
             );
             if tab.syntax_scope.path_only {
                 let mut scope = tab.syntax_scope;
@@ -261,8 +293,8 @@ impl BitstreamView {
                 bar = bar.child(
                     tool("exit-path-view")
                         .icon(IconName::ArrowLeft)
-                        .label("返回完整树")
-                        .tooltip("恢复之前的层次筛选")
+                        .label(t!("bitstream_restore_tree"))
+                        .tooltip(t!("bitstream_restore_layers"))
                         .on_click(move |_, w, cx| {
                             back.dispatch(AppCommand::SetSyntaxScope(scope), Some(w), cx)
                         }),
@@ -286,10 +318,14 @@ impl BitstreamView {
                     analyzer_core::FrameKind::Audio => Some((
                         analyzer_app::AnalysisView::Audio,
                         IconName::AudioLines,
-                        "听音频",
+                        t!("bitstream_audio"),
                     )),
                     analyzer_core::FrameKind::VideoKey | analyzer_core::FrameKind::VideoDelta => {
-                        Some((analyzer_app::AnalysisView::Video, IconName::Film, "看画面"))
+                        Some((
+                            analyzer_app::AnalysisView::Video,
+                            IconName::Film,
+                            t!("bitstream_video"),
+                        ))
                     }
                     _ => None,
                 };
@@ -299,7 +335,7 @@ impl BitstreamView {
                         tool("inspect-media")
                             .icon(icon)
                             .label(label)
-                            .tooltip(format!("查看记录 #{} 的解码结果", frame.0))
+                            .tooltip(t!("bitstream_decode", record = frame.0).into_owned())
                             .on_click(move |_, w, cx| {
                                 jump.dispatch(
                                     AppCommand::OpenInView {
@@ -321,31 +357,34 @@ impl BitstreamView {
                         div()
                             .flex_none()
                             .text_color(colors::text_secondary())
-                            .child(format!(
-                                "记录 #{} · {} B",
-                                frame.0,
-                                tab.session.frame_byte_len(frame)
-                            )),
+                            .child(
+                                t!(
+                                    "bitstream_record",
+                                    record = frame.0,
+                                    bytes = tab.session.frame_byte_len(frame)
+                                )
+                                .into_owned(),
+                            ),
                     )
                 })
             })
-            .child(
+            .child({
+                let (icon, label) = if problems {
+                    (IconName::ArrowLeft, t!("bitstream_return").into_owned())
+                } else {
+                    diagnostics_button_content(
+                        tab.session.summary.actionable_count(),
+                        tab.session.summary.info_count,
+                    )
+                };
                 action("inspector-mode")
                     .outline()
-                    .icon(if problems {
-                        IconName::ArrowLeft
-                    } else {
-                        IconName::CircleAlert
-                    })
-                    .label(if problems {
-                        "返回语法与 Hex".into()
-                    } else {
-                        format!("问题 {count}")
-                    })
+                    .icon(icon)
+                    .label(label)
                     .on_click(move |_, w, cx| {
                         svc.dispatch(AppCommand::SetInspectorTab(target), Some(w), cx)
-                    }),
-            )
+                    })
+            })
     }
 
     fn render_syntax_and_hex(
@@ -418,10 +457,7 @@ impl BitstreamView {
                 .p_4()
                 .text_xs()
                 .text_color(colors::text_muted())
-                .child(
-                    inspect_error
-                        .unwrap_or_else(|| "当前选择没有可供查看的语法或字节。".to_owned()),
-                )
+                .child(inspect_error.unwrap_or_else(|| t!("bitstream_empty").into_owned()))
                 .into_any_element(),
         };
 
@@ -548,6 +584,35 @@ impl Render for BitstreamView {
     }
 }
 
+fn diagnostics_button_content(actionable: usize, infos: usize) -> (IconName, String) {
+    if actionable == 0 && infos > 0 {
+        (
+            IconName::Info,
+            t!("bitstream_notes_button", count = infos).into_owned(),
+        )
+    } else if actionable > 0 && infos > 0 {
+        (
+            IconName::CircleAlert,
+            t!(
+                "bitstream_diagnostics_button",
+                count = actionable,
+                notes = infos
+            )
+            .into_owned(),
+        )
+    } else if actionable > 0 {
+        (
+            IconName::CircleAlert,
+            t!("bitstream_issues", count = actionable).into_owned(),
+        )
+    } else {
+        (
+            IconName::ListChecks,
+            t!("bitstream_diagnostics_zero").into_owned(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +691,24 @@ mod tests {
         drop(previous);
         tab.id = SessionId(2);
         assert_eq!(reveal.update(&tab, row, None), Some(offset));
+    }
+
+    #[test]
+    fn diagnostics_button_distinguishes_info_notes_from_issues() {
+        let (icon, label) = diagnostics_button_content(0, 65);
+        assert!(matches!(icon, IconName::Info));
+        assert_eq!(label, "Notes 65");
+
+        let (icon, label) = diagnostics_button_content(2, 65);
+        assert!(matches!(icon, IconName::CircleAlert));
+        assert_eq!(label, "Issues 2 (+65)");
+
+        let (icon, label) = diagnostics_button_content(3, 0);
+        assert!(matches!(icon, IconName::CircleAlert));
+        assert_eq!(label, "Issues 3");
+
+        let (icon, label) = diagnostics_button_content(0, 0);
+        assert!(matches!(icon, IconName::ListChecks));
+        assert_eq!(label, "Diagnostics 0");
     }
 }

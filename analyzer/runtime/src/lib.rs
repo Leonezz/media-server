@@ -19,7 +19,9 @@ use analyzer_core::{
     export_doctor_markdown,
 };
 use analyzer_decode::{AudioContext, DecodedAudioChunk, build_decodable_demo_flv_bytes};
-use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveCaptureResult};
+use analyzer_live::{
+    CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveCaptureResult, LiveProtocol,
+};
 
 pub type OpenedSession = (String, Option<PathBuf>, PreparedSession);
 
@@ -149,17 +151,22 @@ fn wave_bytes(pcm: &DecodedAudioChunk, samples: Range<usize>) -> AnalyzerResult<
     Ok(out)
 }
 
-pub fn start_capture(url: String) -> LiveCaptureResult<(Arc<LiveCaptureHandle>, PreparedSession)> {
-    start_capture_with_options(url, false)
+pub fn start_capture(
+    url: String,
+    protocol: Option<LiveProtocol>,
+) -> LiveCaptureResult<(Arc<LiveCaptureHandle>, PreparedSession)> {
+    start_capture_with_options(url, protocol, false)
 }
 
 pub fn start_capture_with_options(
     url: String,
+    protocol: Option<LiveProtocol>,
     strip_transport: bool,
 ) -> LiveCaptureResult<(Arc<LiveCaptureHandle>, PreparedSession)> {
     let handle = LiveCaptureHandle::start_with_options(
         url,
         CaptureOptions {
+            protocol,
             strip_transport,
             ..Default::default()
         },
@@ -219,9 +226,10 @@ mod tests {
     #[test]
     fn strip_transport_rejects_non_http_schemes_before_connecting() {
         for scheme in ["rtmp", "rtmps", "rtsp", "rtsps", "moq", "moqt"] {
-            let error = start_capture_with_options(format!("{scheme}://127.0.0.1:1/secret"), true)
-                .err()
-                .expect("non-HTTP capture must reject Strip transport");
+            let error =
+                start_capture_with_options(format!("{scheme}://127.0.0.1:1/secret"), None, true)
+                    .err()
+                    .expect("non-HTTP capture must reject Strip transport");
             assert!(matches!(error, LiveCaptureError::StripTransportUnsupported));
             let message = error.public_message();
             assert!(
@@ -230,6 +238,24 @@ mod tests {
             );
             assert!(!message.contains("secret"));
         }
+
+        let error = start_capture_with_options("https://127.0.0.1:1/secret".into(), None, false)
+            .err()
+            .expect("HTTPS capture without protocol must fail upfront");
+        assert!(matches!(error, LiveCaptureError::ProtocolRequired));
+        let message = error.public_message();
+        assert!(message.contains("capture.protocol_required"));
+        assert!(!message.contains("secret"));
+
+        let error = start_capture_with_options(
+            "https://127.0.0.1:1/secret".into(),
+            Some(LiveProtocol::Moq),
+            true,
+        )
+        .err()
+        .expect("HTTPS MoQ capture must reject Strip transport");
+        assert!(matches!(error, LiveCaptureError::StripTransportUnsupported));
+        assert!(!error.public_message().contains("secret"));
     }
 
     #[test]

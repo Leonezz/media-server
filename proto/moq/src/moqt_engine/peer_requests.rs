@@ -153,25 +153,29 @@ impl MoqtSessionEngine {
     }
 
     /// Serve a peer `FETCH` request with a slice of cached objects over a dedicated `FETCH_HEADER` stream.
+    ///
+    /// Returns `true` when `FETCH_OK` and the outbound `FETCH_HEADER` data stream were accepted and
+    /// queued for transmission.
     pub fn fulfill_fetch(
         &mut self,
         request_id: RequestId,
         group_order: GroupOrder,
         end_location: Location,
         objects: &[PackagedMoqObject],
-    ) {
+    ) -> bool {
         if !self.peer_request_active(request_id) {
-            return;
+            return false;
         }
         let mut data_buf = BytesMut::with_capacity(256);
         {
             let mut writer = ByteWriter::new(&mut data_buf);
             if (FetchHeader { request_id }).encode(&mut writer).is_err() {
-                return self.reject_request(
+                self.reject_request(
                     request_id,
                     RequestErrorCode::InternalError,
                     "invalid FETCH header",
                 );
+                return false;
             }
             for obj in objects {
                 let rec = FetchObjectRecord {
@@ -187,17 +191,18 @@ impl MoqtSessionEngine {
                     || rec.encode(&mut writer).is_err()
                     || writer.len() > super::MAX_QUEUED_STREAM_BYTES
                 {
-                    return self.reject_request(
+                    self.reject_request(
                         request_id,
                         RequestErrorCode::InternalError,
                         "FETCH exceeds send budget",
                     );
+                    return false;
                 }
             }
         }
 
         let Some(req_stream) = self.peer_req_id_to_stream.remove(&request_id) else {
-            return;
+            return false;
         };
         let ok = RequestStreamMessage::FetchOk(moq_formats::transport::messages::FetchOkMessage {
             request_id,
@@ -224,6 +229,7 @@ impl MoqtSessionEngine {
                 initial_bytes: data_buf.freeze(),
                 fin: true,
             });
+        true
     }
 
     pub(super) fn process_peer_initiated_req_stream(
@@ -385,6 +391,14 @@ impl MoqtSessionEngine {
         if let Some((Some(req_id), _)) = self.peer_req_streams.remove(&stream_id)
             && self.peer_req_id_to_stream.remove(&req_id).is_some()
         {
+            if let Some((&alias, binding)) = self
+                .inbound_alias_to_track
+                .iter_mut()
+                .find(|(_, binding)| binding.request_id == Some(req_id))
+            {
+                binding.request_id = None;
+                self.evict_subgroups(Some(alias));
+            }
             self.pending_actions.push(MoqtTransportAction::WriteStream {
                 stream_id,
                 bytes: Bytes::new(),

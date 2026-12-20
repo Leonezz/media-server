@@ -258,6 +258,7 @@ impl CmafPackagerManager {
         let intent = request.payload();
         let key = PackagerKey::from(intent);
         let layer = intent.options.preferred_layer();
+        let mut expiry = crate::sessions::GrantDeadline::new(request.grant().expires_at);
         for _ in 0..MAX_DESCRIBE_RETRIES {
             let observed = {
                 let registry = self.registry();
@@ -269,7 +270,18 @@ impl CmafPackagerManager {
                 registry.revision()
             };
 
-            let desc = center.describe_layer(&intent.stream, layer).await;
+            let desc = match expiry
+                .run_control(center.describe_layer(&intent.stream, layer))
+                .await
+            {
+                crate::sessions::BoundedControl::GrantExpired => {
+                    return Err(CmafPackagerError::Forbidden);
+                }
+                crate::sessions::BoundedControl::Timeout(elapsed) => {
+                    return Err(CmafPackagerError::describe_timeout(elapsed));
+                }
+                crate::sessions::BoundedControl::Ready(desc) => desc,
+            };
             self.check_access(request)?;
             let publication = match desc {
                 Ok(desc) => desc.key(),
@@ -438,5 +450,160 @@ mod tests {
         }
         assert!(!output.contains("PRIVATE"));
         assert!(!output.contains("task.cancelled"));
+    }
+
+    #[derive(Debug)]
+    struct ExpiringGrant(Duration);
+    impl server_utils::auth::Authenticator for ExpiringGrant {
+        fn authenticate<'a>(
+            &'a self,
+            _: &'a server_utils::auth::AuthRequest<'_>,
+        ) -> server_utils::auth::AuthFuture<'a> {
+            let ttl = self.0;
+            Box::pin(async move {
+                Ok(server_utils::auth::Identity {
+                    subject: server_utils::auth::Subject::Authenticated {
+                        issuer: "test".into(),
+                        id: "u".into(),
+                    },
+                    expires_at: Some(tokio::time::Instant::now() + ttl),
+                })
+            })
+        }
+    }
+    impl server_utils::auth::AccessPolicy for ExpiringGrant {
+        fn evaluate(
+            &self,
+            _: server_utils::auth::PolicyInput<'_>,
+        ) -> Result<server_utils::auth::Decision, server_utils::auth::AuthError> {
+            Ok(server_utils::auth::Decision::Allow(Default::default()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_center_times_out_describe_with_503_and_respects_shorter_grant() {
+        use axum::response::IntoResponse;
+        use server_utils::auth::{AdmissionService, AuthCredential, RequestMeta, authorize};
+        use stream_center::stream_center::StreamCenter;
+        use yams_diagnostics::find_source;
+
+        let manager = CmafPackagerManager::default();
+        let _center = StreamCenter::new();
+        let id = StreamIdentifier::new("live".into(), "stalled_desc".into()).unwrap();
+        let auth = authorize(
+            &AdmissionService::local_development(),
+            RequestMeta::new(
+                AuthProtocol::Hls,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+            ),
+            PlayIntent {
+                stream: id.clone(),
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+
+        let (logs, _guard) = capture_logs();
+        let err = manager
+            .get_or_start(&auth, &_center.handle(), &ObservabilityHub::noop())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CmafPackagerError::ControlTimeout(_)));
+        assert!(find_source::<tokio::time::error::Elapsed>(&err).is_some());
+        let http = crate::errors::HttpServerError::from(err);
+        assert_eq!(http.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(http.reason().code(), "cmaf.describe_timeout");
+        assert_eq!(
+            http.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let output = logs.contents();
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(
+            output.contains("WARN") && output.contains("cmaf.describe_timeout"),
+            "{output}"
+        );
+
+        let short_auth = AdmissionService::new(
+            Arc::new(ExpiringGrant(Duration::from_secs(1))),
+            Arc::new(ExpiringGrant(Duration::from_secs(1))),
+        );
+        let auth = authorize(
+            &short_auth,
+            RequestMeta::new(AuthProtocol::Hls, None, None),
+            PlayIntent {
+                stream: id,
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        let err = manager
+            .get_or_start(&auth, &_center.handle(), &ObservabilityHub::noop())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CmafPackagerError::Forbidden));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_center_worker_subscribe_timeout_logs_once_without_duplicate_response_log() {
+        use axum::response::IntoResponse;
+        use stream_center::{events::PublicationId, stream_center::StreamCenter};
+        use yams_diagnostics::find_source;
+
+        let _center = StreamCenter::new();
+        let registry = Arc::new(RwLock::new(PackagerRegistry::default()));
+        let intent = PlayIntent {
+            stream: StreamIdentifier::new("live".into(), "stalled_worker".into()).unwrap(),
+            options: Default::default(),
+        };
+        let key = PackagerKey::from(&intent);
+        let publication = PublicationKey {
+            stream_id: intent.stream.clone(),
+            id: PublicationId::default(),
+        };
+        let config = CmafPackagerConfig::default();
+        let stop = CancellationToken::new();
+        let Commit::Inserted { entry, .. } = registry
+            .write()
+            .unwrap()
+            .commit(&key, &publication, 0, &config, &stop)
+            .unwrap()
+        else {
+            panic!("expected newly inserted packager entry");
+        };
+        let handle = entry.handle.clone();
+
+        let (logs, _guard) = capture_logs();
+        run_packager_loop(
+            entry,
+            intent.options,
+            _center.handle(),
+            ObservabilityHub::noop(),
+            registry,
+        )
+        .await;
+        let output = logs.contents();
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(
+            output.contains("WARN") && output.contains("cmaf.subscribe_timeout"),
+            "{output}"
+        );
+
+        let err = handle.terminal_or_default();
+        assert!(matches!(err, CmafPackagerError::SubscribeTimeout(_)));
+        assert!(find_source::<tokio::time::error::Elapsed>(&err).is_some());
+        let http = crate::errors::HttpServerError::from(err);
+        assert_eq!(http.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(http.reason().code(), "cmaf.subscribe_timeout");
+        assert_eq!(
+            http.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(logs.contents(), output);
     }
 }

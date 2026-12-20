@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{Timeline, TimelineLayout};
 use crate::stores::engine_store::render_image;
 use crate::stores::previews::Visible;
@@ -5,21 +7,21 @@ use analyzer_app::{TimelineDimension, TimelineItemCategory};
 use analyzer_core::FrameId;
 use analyzer_runtime::waveforms::{self, Envelope};
 use gpui::{Context, RenderImage, Window};
-use std::sync::Arc;
+use rust_i18n::t;
 
 pub(super) type Audio = Visible<Envelope, 1024>;
 pub(super) type Video = Visible<Arc<RenderImage>, 256>;
 impl Audio {
     pub(super) fn hint(&self, id: FrameId) -> String {
         match self.cache.get(&id) {
-            None => "正在分析音频…".into(),
-            Some(None) => "未解出采样".into(),
+            None => t!("timeline_analyzing").into(),
+            Some(None) => t!("timeline_no_samples").into(),
             Some(Some(peaks)) => {
                 let peak = peaks.iter().copied().fold(0., f32::max);
                 if peak == 0. {
-                    "PCM · 静音".into()
+                    t!("timeline_silent").into()
                 } else {
-                    format!("PCM 峰值 {:.1} dBFS", 20. * peak.log10())
+                    t!("timeline_peak_value", peak = 20. * peak.log10() : {:.1}).into_owned()
                 }
             }
         }
@@ -139,8 +141,8 @@ mod tests {
         audio.cache.insert(ids[0], None);
         audio.cache.insert(ids[1], Some([0.; waveforms::BINS]));
         assert!(audio.missing(&a, &ids, drop).is_none());
-        assert!(audio.hint(ids[0]).contains("未解出采样"));
-        assert!(audio.hint(ids[1]).contains("静音"));
+        assert!(audio.hint(ids[0]).contains("No decoded samples"));
+        assert!(audio.hint(ids[1]).contains("Silence"));
         let stop = audio.start(&ids);
         let b = fresh();
         assert!(audio.missing(&b, &ids, drop).is_none());

@@ -6,6 +6,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{Icon, Sizable as _, tooltip::Tooltip};
+use rust_i18n::t;
 
 use crate::design::{colors, metrics};
 
@@ -104,9 +105,9 @@ pub fn disclosure(id: impl Into<ElementId>, expanded: bool) -> Stateful<Div> {
         .role(gpui::Role::Button)
         .aria_expanded(expanded)
         .aria_label(if expanded {
-            "折叠分支"
+            t!("outline_collapse")
         } else {
-            "展开分支"
+            t!("outline_expand")
         })
         .flex_none()
         .size(metrics().icon + px(2.))

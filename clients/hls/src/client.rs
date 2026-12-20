@@ -264,12 +264,9 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         }
                         continue;
                     }
-                    HlsAction::FetchInit { role, ref init } => (
-                        role,
-                        &init.url,
-                        init.byte_range,
-                        MediaRequest::Init(init.discontinuity_sequence),
-                    ),
+                    HlsAction::FetchInit { role, ref init } => {
+                        (role, &init.url, init.byte_range, MediaRequest::Init)
+                    }
                     HlsAction::FetchSegment {
                         role,
                         ref url,
@@ -285,7 +282,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                     } => (role, url, byte_range, MediaRequest::Media(msn)),
                 };
                 let kind = match request {
-                    MediaRequest::Init(_) => SegmentKind::Initialization,
+                    MediaRequest::Init => SegmentKind::Initialization,
                     MediaRequest::Media(_) => SegmentKind::Media,
                 };
                 let outcome = driver

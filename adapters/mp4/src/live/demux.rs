@@ -10,7 +10,7 @@ use wire_codec::WireDecode;
 use crate::{
     demux::{DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, SampleTrace},
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    fragment::precheck_moof_sample_limit,
+    fragment::decode_moof,
 };
 
 const DEFAULT_MAX_LIVE_BOX_BYTES: usize = 32 * 1024 * 1024;
@@ -72,16 +72,48 @@ impl Fmp4StreamDemuxEngine {
         self.file_info.as_ref()
     }
 
-    /// Clear the committed timeline shift before feeding a post-discontinuity `moov`.
+    fn active_tracks(&self) -> &DemuxTracks {
+        self.pending_moof
+            .as_ref()
+            .map_or(&self.tracks, |pending| &pending.tracks)
+    }
+
+    #[inline]
+    pub fn has_committed_timeline(&self) -> bool {
+        self.active_tracks().timeline_committed()
+    }
+
+    /// Reset the committed presentation timeline across an explicit Period or
+    /// discontinuity boundary before initializing the new epoch's `moov`.
     pub fn reset_timeline(&mut self) {
+        self.pending_moof = None;
+        self.allow_optional_empty_mdat = false;
         self.tracks.reset_timeline();
+    }
+
+    /// Pair two initialized renditions on one presentation clock. Before either
+    /// demuxer starts a media fragment, recompute the maximum declared preroll;
+    /// once either has started media, inherit the committed clock.
+    pub fn pair_timelines(&mut self, peer: &mut Self) {
+        if self.file_info.is_some()
+            && peer.file_info.is_some()
+            && self.pending_moof.is_none()
+            && peer.pending_moof.is_none()
+            && !self.tracks.timeline_committed()
+            && !peer.tracks.timeline_committed()
+        {
+            self.tracks.pair_uncommitted(&mut peer.tracks);
+            return;
+        }
+        self.align_timeline_with(peer);
+        peer.align_timeline_with(self);
     }
 
     /// Bind a newly initialized rendition to a companion or previous decoder
     /// on the same timeline. Never change a clock after media has started.
     pub fn align_timeline_with(&mut self, peer: &Self) {
         if self.file_info.is_some() && peer.file_info.is_some() && self.pending_moof.is_none() {
-            self.tracks.align_timeline_with(&peer.tracks);
+            self.tracks.align_timeline_with(peer.active_tracks());
         }
     }
 
@@ -311,13 +343,13 @@ impl Fmp4StreamDemuxEngine {
             let moov = MovieBox::decode_exact(payload.clone())?;
             let (mut tracks, file_info, startup_frames) =
                 DemuxTracks::open_stream(&moov, &self.config.demux, self.ftyp_brand.clone())?;
+            if self.tracks.timeline_committed() {
+                tracks.align_timeline_with(&self.tracks);
+            }
             if let Some(sources) = sources {
                 tracks.bind_records(&moov, &payload, payload_start - box_start);
                 sources.extend(tracks.startup_sources());
             }
-            // Preserve the committed presentation clock across continuous re-initializations.
-            // Callers explicitly call `reset_timeline()` across discontinuities.
-            tracks.set_timeline_shift_ns(self.tracks.timeline_shift_ns());
             self.pending_moof = None;
             self.allow_optional_empty_mdat = false;
             self.file_info = Some(file_info);
@@ -336,8 +368,7 @@ impl Fmp4StreamDemuxEngine {
                     "encountered next moof before mdat for previous fragment".into(),
                 ));
             }
-            precheck_moof_sample_limit(&payload, self.config.max_samples_per_fragment)?;
-            let moof = MovieFragmentBox::decode_exact(payload)?;
+            let moof = decode_moof(payload, self.config.max_samples_per_fragment)?;
             let (total_samples, total_bytes) = count_moof_samples_and_bytes(
                 &moof,
                 self.tracks.trex(),

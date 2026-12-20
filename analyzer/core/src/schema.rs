@@ -253,8 +253,23 @@ impl FieldRegistry {
                         key: "frame.has_issue",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Bool,
-                        description: "True when corrupted or flagged by Stream Doctor",
+                        description: "True when corrupted or flagged with an actionable error or warning by Stream Doctor",
                         example: "frame.has_issue == true",
+                        enum_values: &["true", "false"],
+                    },
+                    eval: |frame, session| {
+                        Some(FieldValue::Bool(
+                            frame.is_corrupted || session.has_actionable_frame_issue(frame.id),
+                        ))
+                    },
+                },
+                BuiltinFieldEntry {
+                    descriptor: FieldDescriptor {
+                        key: "frame.has_diagnostic",
+                        category: FieldCategory::Frame,
+                        value_type: FieldValueType::Bool,
+                        description: "True when corrupted or associated with any Stream Doctor diagnostic (including info notes)",
+                        example: "frame.has_diagnostic == true",
                         enum_values: &["true", "false"],
                     },
                     eval: |frame, session| {
@@ -268,9 +283,9 @@ impl FieldRegistry {
                         key: "track.kind",
                         category: FieldCategory::Track,
                         value_type: FieldValueType::Enum,
-                        description: "Owning track media kind (video, audio, script, signaling)",
+                        description: "Owning track media kind (video, audio, script, signaling, unknown)",
                         example: "track.kind == \"video\"",
-                        enum_values: &["video", "audio", "script", "signaling"],
+                        enum_values: &["video", "audio", "script", "signaling", "unknown"],
                     },
                     eval: |frame, session| {
                         let k = session
@@ -280,6 +295,7 @@ impl FieldRegistry {
                                 TrackKind::Audio => "audio",
                                 TrackKind::Script => "script",
                                 TrackKind::Signaling => "signaling",
+                                TrackKind::Unknown => "unknown",
                             })
                             .unwrap_or("unknown");
                         Some(FieldValue::Str(k.to_owned()))
@@ -480,7 +496,10 @@ fn syntax_value_to_field(value: &SyntaxValue) -> Option<FieldValue> {
         SyntaxValue::Int(v) => Some(FieldValue::Int(*v)),
         SyntaxValue::Float(v) => Some(FieldValue::Str(format!("{v}"))),
         SyntaxValue::Text(s) => Some(FieldValue::Str(s.to_string())),
-        SyntaxValue::Group | SyntaxValue::Incomplete | SyntaxValue::BytesRange { .. } => None,
+        SyntaxValue::Group
+        | SyntaxValue::Incomplete
+        | SyntaxValue::BytesRange { .. }
+        | SyntaxValue::OmittedRange { .. } => None,
     }
 }
 
