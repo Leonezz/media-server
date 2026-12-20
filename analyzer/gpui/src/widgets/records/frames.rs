@@ -309,7 +309,10 @@ impl RecordList {
                 let token = cx
                     .global::<PresenterRegistry>()
                     .style
-                    .resolve(&StyleTarget::SubUnit(&unit.kind));
+                    .resolve(&StyleTarget::SubUnit(
+                        &unit.kind,
+                        tab.session.unit_profile(unit.kind),
+                    ));
                 (t!("records_unit"), token.accent)
             }
         };

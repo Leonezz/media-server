@@ -2,11 +2,8 @@
 //! block kernel. Verify each list separately, before weighting and clipping
 //! the combined prediction. Keep both branches of quarter-pel averages.
 
-use analyzer_core::{
-    FrameId,
-    dependencies::{InputKind, ReadRole, SampleRead},
-    model::PictureGeometry,
-};
+use analyzer_core::{FrameId, model::PictureGeometry};
+use analyzer_playback::dependencies::{InputKind, ReadRole, SampleRead};
 use h264r_common::frame::FrameBuf;
 
 use super::trace::Probe;

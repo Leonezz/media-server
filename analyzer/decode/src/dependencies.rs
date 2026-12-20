@@ -3,8 +3,10 @@
 
 use analyzer_core::{
     FrameId,
-    dependencies::{InputGroup, InputKind, PlaneInputs, Point, ReadRole, SampleInputs, SampleRead},
     model::{BlockRect, PictureGeometry},
+};
+use analyzer_playback::{
+    dependencies::{InputGroup, InputKind, PlaneInputs, Point, ReadRole, SampleInputs, SampleRead},
     prediction::{Decision, PredictionUnit},
     reconstruction::{Component, FilterTrace, Reconstruction},
 };

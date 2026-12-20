@@ -9,7 +9,7 @@ use crate::{
     stores::AppServices,
 };
 use analyzer_app::{FilterReport, FilterStep, ReconstructionSelection, project_filters};
-use analyzer_core::prediction::PredictionTrace;
+use analyzer_playback::prediction::PredictionTrace;
 use gpui::{
     AnyElement, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, assets::IconName, div, px,

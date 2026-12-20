@@ -3,7 +3,7 @@
 
 use std::num::TryFromIntError;
 
-use analyzer_core::model::{
+use analyzer_playback::model::{
     BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, PictureGeometry, Prediction,
     PredictionCell,
 };

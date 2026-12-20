@@ -241,7 +241,9 @@ impl Previews {
         cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
-                .spawn(async move { analyzer_runtime::thumbnails::build(&session, &ids, &stop) })
+                .spawn(async move {
+                    analyzer_runtime::thumbnails::build(crate::playback(), &session, &ids, &stop)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.pictures.finish(

@@ -3,8 +3,9 @@
 use analyzer_app::{
     AnalysisView, AppCommand, DecisionGroup, DecisionLink, PredictionReport, project_prediction,
 };
-use analyzer_core::{EntityAnchor, FrameId, prediction::PredictionTrace};
+use analyzer_core::{EntityAnchor, FrameId};
 use analyzer_decode::DecodeState;
+use analyzer_playback::prediction::PredictionTrace;
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, assets::IconName, canvas, div, outline,

@@ -13,7 +13,8 @@ use rusty_h265::pic::{AvailAt, Motion, PicState, PRED_INTER, PRED_SKIP};
 use rusty_h265::slice::PredWeightTable;
 use rusty_h265::accel;
 use crate::prediction::rect;
-use analyzer_core::{model::MotionVector, prediction::{Amvp, CandidateOrigin, Collocated, TemporalScale}};
+use analyzer_core::{model::MotionVector};
+use analyzer_playback::{prediction::{Amvp, CandidateOrigin, Collocated, TemporalScale}};
 
 /// A fixed-capacity candidate list.
 ///

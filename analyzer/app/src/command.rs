@@ -90,6 +90,7 @@ pub enum AppCommand {
 
     // Cross-Layer Selection & Stepping
     SelectAnchor(EntityAnchor),
+    SelectAnalysis(analyzer_core::AnalysisKey),
     SelectPacketFrame {
         packet: PacketId,
         frame: FrameId,

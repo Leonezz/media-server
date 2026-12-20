@@ -4,8 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod drivers;
 mod recording;
 pub use client_utils::http::redact_url;
+use drivers::{Driver, Pull};
 pub use recording::{open_recording, open_recording_observed};
 
 pub use analyzer_core::LiveProtocol;
@@ -42,14 +44,14 @@ use crate::{
 };
 
 /// Result of inspecting a raw URL string for interactive capture forms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveUrlResolution {
     Ready {
         protocol: LiveProtocol,
-        http_choices: &'static [LiveProtocol],
+        http_choices: Vec<LiveProtocol>,
     },
     NeedsHttpProtocol {
-        choices: &'static [LiveProtocol],
+        choices: Vec<LiveProtocol>,
     },
     Invalid,
 }
@@ -60,62 +62,58 @@ pub fn resolve_protocol(
     raw: &str,
     explicit: Option<LiveProtocol>,
 ) -> LiveCaptureResult<(LiveProtocol, InputFormat)> {
-    resolve_parsed(&Url::parse(raw)?, explicit)
-}
-
-fn resolve_parsed(
-    parsed: &Url,
-    explicit: Option<LiveProtocol>,
-) -> LiveCaptureResult<(LiveProtocol, InputFormat)> {
-    if let Some(protocol) = explicit {
-        if !protocol.accepts_scheme(parsed.scheme()) {
-            return Err(LiveCaptureError::ProtocolSchemeMismatch { protocol });
-        }
-        return Ok((protocol, protocol.input_format()));
-    }
-    let protocol = match parsed.scheme() {
-        "http" | "https" => return Err(LiveCaptureError::ProtocolRequired),
-        "rtmp" | "rtmps" => LiveProtocol::Rtmp,
-        "rtsp" | "rtsps" => LiveProtocol::Rtsp,
-        "moq" | "moqt" | "quic" | "wt" => LiveProtocol::Moq,
-        _ => return Err(LiveCaptureError::UnsupportedScheme),
-    };
+    let protocol = resolve_driver(&Url::parse(raw)?, explicit)?.protocol;
     Ok((protocol, protocol.input_format()))
 }
 
-/// Classify a user-entered URL for the GUI live bar without adding `url` to
-/// `analyzer-gpui`.
+pub fn available_protocols() -> impl Iterator<Item = LiveProtocol> {
+    drivers::installed().iter().map(|d| d.protocol)
+}
+
+pub fn choices_for_scheme(scheme: &str) -> Vec<LiveProtocol> {
+    available_protocols()
+        .filter(|p| p.accepts_scheme(scheme))
+        .collect()
+}
+
+fn resolve_driver(
+    parsed: &Url,
+    explicit: Option<LiveProtocol>,
+) -> LiveCaptureResult<&'static Driver> {
+    let mut choices = drivers::installed()
+        .iter()
+        .filter(|d| d.protocol.accepts_scheme(parsed.scheme()));
+    if let Some(protocol) = explicit {
+        return choices
+            .find(|d| d.protocol == protocol)
+            .ok_or(LiveCaptureError::ProtocolSchemeMismatch { protocol });
+    }
+    let first = choices.next().ok_or(LiveCaptureError::UnsupportedScheme)?;
+    if choices.next().is_some() || matches!(parsed.scheme(), "http" | "https") {
+        return Err(LiveCaptureError::ProtocolRequired);
+    }
+    Ok(first)
+}
+
+/// The same drivers feed the picker and capture admission. Changing a URL
+/// to a unique scheme discards any stale selection from the HTTP picker.
 pub fn resolve_url_for_ui(raw: &str, selected_http: Option<LiveProtocol>) -> LiveUrlResolution {
-    let trimmed = raw.trim();
-    let Ok(parsed) = Url::parse(trimmed) else {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
         return LiveUrlResolution::Invalid;
     };
     if !parsed.has_host() {
         return LiveUrlResolution::Invalid;
     }
-    let choices = match parsed.scheme() {
-        "http" => LiveProtocol::HTTP_PROTOCOLS,
-        "https" => LiveProtocol::HTTPS_PROTOCOLS,
-        "rtmp" | "rtmps" => {
-            return LiveUrlResolution::Ready {
-                protocol: LiveProtocol::Rtmp,
-                http_choices: &[],
-            };
-        }
-        "rtsp" | "rtsps" => {
-            return LiveUrlResolution::Ready {
-                protocol: LiveProtocol::Rtsp,
-                http_choices: &[],
-            };
-        }
-        "moq" | "moqt" | "quic" | "wt" => {
-            return LiveUrlResolution::Ready {
-                protocol: LiveProtocol::Moq,
-                http_choices: &[],
-            };
-        }
-        _ => return LiveUrlResolution::Invalid,
-    };
+    let choices = choices_for_scheme(parsed.scheme());
+    if choices.is_empty() {
+        return LiveUrlResolution::Invalid;
+    }
+    if choices.len() == 1 && !matches!(parsed.scheme(), "http" | "https") {
+        return LiveUrlResolution::Ready {
+            protocol: choices[0],
+            http_choices: vec![],
+        };
+    }
     match selected_http.filter(|p| choices.contains(p)) {
         Some(protocol) => LiveUrlResolution::Ready {
             protocol,
@@ -364,7 +362,7 @@ impl Feed {
         // MP4 payloads are retained in their source boxes. Charge the frame
         // and its sub-units for metadata, never charge the same bytes twice.
         let (bytes, count) = match &input {
-            Input::Frame(item) if self.format == InputFormat::Mp4 => {
+            Input::Frame(item) if self.format == analyzer_inputs::formats::MP4 => {
                 let extra = match &item.frame {
                     MediaFrame::Video { payload, .. } => payload.units_cnt(),
                     MediaFrame::VideoConfig { .. } => 3,
@@ -396,7 +394,7 @@ impl Feed {
             Input::Frame(_) => inbox.frames += 1,
             Input::HttpBox(..) | Input::Tap(_, TapEvent::TransportUnit { .. }) => {
                 inbox.packets += 1;
-                if self.format == InputFormat::Flv {
+                if self.format == analyzer_inputs::formats::FLV {
                     inbox.frames += 1;
                 }
             }
@@ -456,7 +454,7 @@ impl WireTap for CaptureWriter {
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         // In a reconstructed FLV, the core's container index establishes exact
         // tag/frame links. Other clients need the separate correlation events.
-        if matches!(&event, TapEvent::Qos(qos) if self.0.format == InputFormat::Flv || !matches!(qos, TapQosEvent::FrameLineage { .. }))
+        if matches!(&event, TapEvent::Qos(qos) if self.0.format == analyzer_inputs::formats::FLV || !matches!(qos, TapQosEvent::FrameLineage { .. }))
         {
             return;
         }
@@ -571,8 +569,8 @@ impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
         self: std::pin::Pin<&mut Self>,
         item: SequencedMediaFrame,
     ) -> ClientUtilsResult<()> {
-        if self.0.format == InputFormat::Flv
-            || (self.0.format == InputFormat::Mp4 && item.frame.is_metadata())
+        if self.0.format == analyzer_inputs::formats::FLV
+            || (self.0.format == analyzer_inputs::formats::MP4 && item.frame.is_metadata())
         {
             return Ok(());
         }
@@ -615,6 +613,25 @@ fn runtime() -> std::io::Result<tokio::runtime::Handle> {
     Ok(runtime.insert(rt).handle().clone())
 }
 
+pub fn start_capture_with_options(
+    url: String,
+    protocol: Option<LiveProtocol>,
+    strip_transport: bool,
+) -> LiveCaptureResult<(Arc<LiveCaptureHandle>, Arc<AnalysisSession>)> {
+    let handle = LiveCaptureHandle::start_with_options(
+        url,
+        CaptureOptions {
+            protocol,
+            strip_transport,
+            ..Default::default()
+        },
+    )?;
+    let (_, snapshot) = handle
+        .snapshot_if_changed(0)?
+        .ok_or(LiveCaptureError::InitialSnapshot)?;
+    Ok((handle, snapshot))
+}
+
 impl LiveCaptureHandle {
     pub fn start(url: impl Into<String>) -> LiveCaptureResult<Arc<Self>> {
         Self::start_with_options(url, CaptureOptions::default())
@@ -639,7 +656,9 @@ impl LiveCaptureHandle {
     ) -> LiveCaptureResult<Arc<Self>> {
         let url = url.into();
         let parsed_url = Url::parse(&url)?;
-        let (protocol, format) = resolve_parsed(&parsed_url, options.protocol)?;
+        let driver = resolve_driver(&parsed_url, options.protocol)?;
+        let protocol = driver.protocol;
+        let format = protocol.input_format();
         if options.strip_transport && !protocol.supports_strip() {
             return Err(LiveCaptureError::StripTransportUnsupported);
         }
@@ -664,14 +683,13 @@ impl LiveCaptureHandle {
         let rt = runtime().ctx(LiveCaptureError::Runtime, |error| {
             frame!("capture.runtime").with_reason(error.diagnostic())
         })?;
-        let worker = rt.spawn(pull_stream(
-            protocol,
+        let worker = rt.spawn((driver.run)(Pull {
             url,
             parsed_url,
-            options.strip_transport,
-            feed.clone(),
+            strip: options.strip_transport,
+            feed: feed.clone(),
             control_rx,
-        ));
+        }));
         rt.spawn(supervise(feed, protocol, worker, control_tx));
         Ok(handle)
     }
@@ -706,27 +724,35 @@ impl LiveCaptureHandle {
             .cloned()
     }
 
-    pub fn snapshot(&self) -> AnalysisSession {
-        self.publish(false)
+    pub fn snapshot(&self) -> analyzer_core::AnalyzerResult<AnalysisSession> {
+        Ok(self
+            .publish(false)?
             .expect("explicit snapshot always available")
             .as_ref()
-            .clone()
+            .clone())
     }
 
-    /// Call on a worker, passing zero on the first poll. A published revision is
-    /// shared by all readers, and idle or paused polling does no indexing work.
-    pub fn snapshot_if_changed(&self, last_revision: u64) -> Option<(u64, Arc<AnalysisSession>)> {
-        let session = self.publish(true)?;
-        (session.revision != last_revision).then_some((session.revision, session))
+    /// A paused capture or unchanged revision has no update. Indexing errors
+    /// propagate separately so readers never mistake a failed append for idle.
+    pub fn snapshot_if_changed(
+        &self,
+        last_revision: u64,
+    ) -> analyzer_core::AnalyzerResult<Option<(u64, Arc<AnalysisSession>)>> {
+        Ok(self.publish(true)?.and_then(|session| {
+            (session.revision != last_revision).then_some((session.revision, session))
+        }))
     }
 
-    fn publish(&self, respect_pause: bool) -> Option<Arc<AnalysisSession>> {
+    fn publish(
+        &self,
+        respect_pause: bool,
+    ) -> analyzer_core::AnalyzerResult<Option<Arc<AnalysisSession>>> {
         let mut publisher = self.publisher.lock().unwrap();
         let (pending, terminal) = {
             let mut inbox = self.feed.inbox.lock().unwrap();
             let terminal = inbox.outcome.is_some();
             if respect_pause && inbox.paused && !terminal {
-                return None;
+                return Ok(None);
             }
             (std::mem::take(&mut inbox.pending), terminal)
         };
@@ -739,26 +765,30 @@ impl LiveCaptureHandle {
         if terminal {
             changed |= publisher.accumulator.finish_http();
             if !publisher.finalized {
-                publisher.finalized = true;
                 let session = if changed || publisher.cached.is_none() {
-                    Some(publisher.accumulator.snapshot_final())
+                    publisher.cached = None;
+                    Some(publisher.accumulator.snapshot_final()?)
                 } else {
-                    publisher.accumulator.finish_if_changed()
+                    publisher.accumulator.finish_if_changed()?
                 };
+                publisher.finalized = true;
                 if let Some(session) = session {
                     let session = Arc::new(session);
                     publisher.cached = Some(session.clone());
-                    return Some(session);
+                    return Ok(Some(session));
                 }
-                return publisher.cached.clone();
+                return Ok(publisher.cached.clone());
             }
         }
         if !changed && let Some(session) = &publisher.cached {
-            return Some(session.clone());
+            return Ok(Some(session.clone()));
         }
-        let session = Arc::new(publisher.accumulator.snapshot());
+        // Pending inputs have already been drained. A failed append must
+        // invalidate the cache even when the next poll has no new input.
+        publisher.cached = None;
+        let session = Arc::new(publisher.accumulator.snapshot()?);
         publisher.cached = Some(session.clone());
-        Some(session)
+        Ok(Some(session))
     }
 
     pub fn is_paused(&self) -> bool {
@@ -804,106 +834,6 @@ impl LiveCaptureHandle {
 impl Drop for LiveCaptureHandle {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-async fn pull_stream(
-    protocol: LiveProtocol,
-    url: String,
-    parsed_url: Url,
-    strip: bool,
-    feed: Arc<Feed>,
-    mut control_rx: mpsc::Receiver<ClientControl>,
-) -> Result<(), CaptureFailure> {
-    let mut sink = CaptureWriter(feed.clone());
-    let tap = CaptureWriter(feed);
-    let session = SessionOptions::ordered();
-    let control = Some(&mut control_rx);
-    match protocol {
-        LiveProtocol::HttpFlv => {
-            let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig {
-                session,
-                ..Default::default()
-            });
-            let result = if strip {
-                client
-                    .with_tap(FlvTagsOnly(tap))
-                    .pull(&parsed_url, &mut sink, control)
-                    .await
-            } else {
-                client
-                    .with_tap(tap)
-                    .pull(&parsed_url, &mut sink, control)
-                    .await
-            };
-            capture_result(result, CaptureFailure::HttpFlv, strip)
-        }
-        LiveProtocol::HttpFmp4 => capture_result(
-            HttpFmp4Client::<NativeHttp1Backend>::new(HttpFmp4ClientConfig {
-                session,
-                ..Default::default()
-            })
-            .with_tap(IsobmffHttpTap::new(tap, strip))
-            .pull(&parsed_url, &mut sink, control)
-            .await,
-            CaptureFailure::HttpFmp4,
-            strip,
-        ),
-        LiveProtocol::Hls => capture_result(
-            HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
-                session,
-                ..Default::default()
-            })
-            .with_tap(IsobmffHttpTap::new(tap, strip))
-            .pull(&parsed_url, &mut sink, control)
-            .await,
-            CaptureFailure::Hls,
-            strip,
-        ),
-        LiveProtocol::Dash => capture_result(
-            DashClient::<NativeHttp1Backend>::new(DashClientConfig {
-                session,
-                ..Default::default()
-            })
-            .with_tap(IsobmffHttpTap::new(tap, strip))
-            .pull(&parsed_url, &mut sink, control)
-            .await,
-            CaptureFailure::Dash,
-            strip,
-        ),
-        LiveProtocol::Rtmp => capture_result(
-            RtmpClient::new(RtmpClientConfig {
-                session,
-                ..Default::default()
-            })
-            .with_tap(tap)
-            .pull(&url, &mut sink, control)
-            .await,
-            CaptureFailure::Rtmp,
-            strip,
-        ),
-        LiveProtocol::Rtsp => capture_result(
-            RtspClient::new(RtspClientConfig {
-                session,
-                ..Default::default()
-            })
-            .with_tap(tap)
-            .pull(&url, &mut sink, control)
-            .await,
-            CaptureFailure::Rtsp,
-            strip,
-        ),
-        LiveProtocol::Moq => capture_result(
-            MoqClient::new(MoqClientConfig {
-                session,
-                ..Default::default()
-            })
-            .with_tap(tap)
-            .pull_into_sink(&url, sink, Some(control_rx))
-            .await,
-            CaptureFailure::Moq,
-            strip,
-        ),
     }
 }
 
@@ -984,13 +914,17 @@ mod tests {
 
     fn test_handle() -> (LiveCaptureHandle, mpsc::Receiver<ClientControl>) {
         let (control_tx, control_rx) = mpsc::channel(1);
-        let feed = Arc::new(Feed::new(InputFormat::Flv, CaptureLimits::default(), 13));
+        let feed = Arc::new(Feed::new(
+            analyzer_inputs::formats::FLV,
+            CaptureLimits::default(),
+            13,
+        ));
         let handle = LiveCaptureHandle {
             display_name: "test".into(),
-            protocol: LiveProtocol::HttpFlv,
+            protocol: analyzer_inputs::protocols::HTTP_FLV,
             feed,
             publisher: Mutex::new(Publisher {
-                accumulator: LiveSessionAccumulator::new("test", InputFormat::Flv),
+                accumulator: LiveSessionAccumulator::new("test", analyzer_inputs::formats::FLV),
                 cached: None,
                 finalized: false,
             }),
@@ -1054,7 +988,7 @@ mod tests {
                 max_records: 0,
                 ..Default::default()
             };
-            let feed = Feed::new(InputFormat::Flv, limits, 13);
+            let feed = Feed::new(analyzer_inputs::formats::FLV, limits, 13);
             assert!(!feed.try_push(Input::HttpMedia(0..2)));
             feed.finish(capture_result(
                 Err::<(), _>(HttpFlvClientError::ClientUtils(source)),
@@ -1139,7 +1073,7 @@ mod tests {
         assert_eq!(Input::Frame(config()).cost(), (raw.len(), 2));
         for (max_bytes, max_records) in [(raw.len() - 1, 2), (raw.len(), 1)] {
             let feed = Feed::new(
-                InputFormat::Unknown,
+                InputFormat::UNKNOWN,
                 CaptureLimits {
                     max_bytes,
                     max_records,
@@ -1149,9 +1083,9 @@ mod tests {
             assert!(!feed.try_push(Input::Frame(config())));
             assert!(feed.inbox.lock().unwrap().pending.is_empty());
         }
-        let mut live = LiveSessionAccumulator::new("hevc", InputFormat::Rtsp);
+        let mut live = LiveSessionAccumulator::new("hevc", analyzer_inputs::formats::RTSP);
         live.push_media_frame(config());
-        let session = live.snapshot();
+        let session = live.snapshot().unwrap();
         assert_eq!(session.source.as_slice(), &raw);
         assert_eq!(session.frames.len() + session.sub_units.len(), 2);
     }
@@ -1162,7 +1096,7 @@ mod tests {
             max_bytes: 13,
             max_records: 0,
         };
-        let feed = Arc::new(Feed::new(InputFormat::Flv, limits, 13));
+        let feed = Arc::new(Feed::new(analyzer_inputs::formats::FLV, limits, 13));
         let mut writer = FlvTagsOnly(CaptureWriter(feed.clone()));
         let now = Instant::now();
         writer.on_event(
@@ -1201,7 +1135,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let feed = Arc::new(Feed::new(InputFormat::Flv, limits, 13));
+            let feed = Arc::new(Feed::new(analyzer_inputs::formats::FLV, limits, 13));
             let mut writer = CaptureWriter(feed.clone());
             let now = Instant::now();
             writer.on_http_body(
@@ -1232,26 +1166,32 @@ mod tests {
             // The final poll must still flush the chunk, without faking a CRLF.
             let handle = LiveCaptureHandle {
                 display_name: "budget".to_owned(),
-                protocol: LiveProtocol::HttpFlv,
+                protocol: analyzer_inputs::protocols::HTTP_FLV,
                 feed: feed.clone(),
                 publisher: Mutex::new(Publisher {
-                    accumulator: LiveSessionAccumulator::new("budget", InputFormat::Flv),
+                    accumulator: LiveSessionAccumulator::new(
+                        "budget",
+                        analyzer_inputs::formats::FLV,
+                    ),
                     cached: None,
                     finalized: false,
                 }),
                 control_tx: mpsc::channel(1).0,
             };
-            let prefix = handle.snapshot();
+            let prefix = handle.snapshot().unwrap();
             assert!(prefix.transport.is_empty());
             feed.finish(Ok(()));
-            let (revision, terminal) = handle.snapshot_if_changed(prefix.revision).unwrap();
+            let (revision, terminal) = handle
+                .snapshot_if_changed(prefix.revision)
+                .unwrap()
+                .unwrap();
             assert_eq!(terminal.transport.len(), 1);
             assert!(terminal.transport[0].summary.contains("truncated"));
             assert_eq!(
-                terminal.transport[0].http.as_ref().unwrap().bytes.as_ref(),
+                terminal.transport[0].wire.as_ref().unwrap().bytes.as_ref(),
                 b"4\r\nabcd"
             );
-            assert!(handle.snapshot_if_changed(revision).is_none());
+            assert!(handle.snapshot_if_changed(revision).unwrap().is_none());
         }
     }
 
@@ -1275,43 +1215,43 @@ mod tests {
         for (url, expected, format) in [
             (
                 "rtmp://127.0.0.1:1935/live/demo",
-                LiveProtocol::Rtmp,
-                InputFormat::Unknown,
+                analyzer_inputs::protocols::RTMP,
+                InputFormat::UNKNOWN,
             ),
             (
                 "rtmps://127.0.0.1:1936/live/demo",
-                LiveProtocol::Rtmp,
-                InputFormat::Unknown,
+                analyzer_inputs::protocols::RTMP,
+                InputFormat::UNKNOWN,
             ),
             (
                 "rtsp://127.0.0.1:8554/live/demo",
-                LiveProtocol::Rtsp,
-                InputFormat::Rtsp,
+                analyzer_inputs::protocols::RTSP,
+                analyzer_inputs::formats::RTSP,
             ),
             (
                 "rtsps://127.0.0.1:8555/live/demo",
-                LiveProtocol::Rtsp,
-                InputFormat::Rtsp,
+                analyzer_inputs::protocols::RTSP,
+                analyzer_inputs::formats::RTSP,
             ),
             (
                 "moq://127.0.0.1:4443/live/demo",
-                LiveProtocol::Moq,
-                InputFormat::Unknown,
+                analyzer_inputs::protocols::MOQ,
+                InputFormat::UNKNOWN,
             ),
             (
                 "moqt://127.0.0.1:4443/live/demo",
-                LiveProtocol::Moq,
-                InputFormat::Unknown,
+                analyzer_inputs::protocols::MOQ,
+                InputFormat::UNKNOWN,
             ),
             (
                 "quic://127.0.0.1:4443/live/demo",
-                LiveProtocol::Moq,
-                InputFormat::Unknown,
+                analyzer_inputs::protocols::MOQ,
+                InputFormat::UNKNOWN,
             ),
             (
                 "wt://127.0.0.1:4443/live/demo",
-                LiveProtocol::Moq,
-                InputFormat::Unknown,
+                analyzer_inputs::protocols::MOQ,
+                InputFormat::UNKNOWN,
             ),
         ] {
             assert_eq!(resolve_protocol(url, None).unwrap(), (expected, format));
@@ -1320,28 +1260,28 @@ mod tests {
         for (url, explicit, format) in [
             (
                 "http://127.0.0.1:8000/opaque/path",
-                LiveProtocol::HttpFlv,
-                InputFormat::Flv,
+                analyzer_inputs::protocols::HTTP_FLV,
+                analyzer_inputs::formats::FLV,
             ),
             (
                 "http://127.0.0.1:8000/live/demo.flv",
-                LiveProtocol::HttpFmp4,
-                InputFormat::Mp4,
+                analyzer_inputs::protocols::HTTP_FMP4,
+                analyzer_inputs::formats::MP4,
             ),
             (
                 "https://127.0.0.1:8443/cmaf/live/index.mpd",
-                LiveProtocol::Hls,
-                InputFormat::Mp4,
+                analyzer_inputs::protocols::HLS,
+                analyzer_inputs::formats::MP4,
             ),
             (
                 "https://127.0.0.1:8443/hls/live/index.m3u8",
-                LiveProtocol::Dash,
-                InputFormat::Mp4,
+                analyzer_inputs::protocols::DASH,
+                analyzer_inputs::formats::MP4,
             ),
             (
                 "https://127.0.0.1:4443/custom",
-                LiveProtocol::Moq,
-                InputFormat::Unknown,
+                analyzer_inputs::protocols::MOQ,
+                InputFormat::UNKNOWN,
             ),
         ] {
             assert_eq!(
@@ -1351,11 +1291,26 @@ mod tests {
         }
 
         for (url, explicit) in [
-            ("http://127.0.0.1:4443/moq/live/demo", LiveProtocol::Moq),
-            ("http://127.0.0.1:1935/live/demo", LiveProtocol::Rtmp),
-            ("rtmp://127.0.0.1:1935/live/demo", LiveProtocol::HttpFlv),
-            ("rtsp://127.0.0.1:8554/live/demo", LiveProtocol::Hls),
-            ("moqt://127.0.0.1:4443/live/demo", LiveProtocol::Dash),
+            (
+                "http://127.0.0.1:4443/moq/live/demo",
+                analyzer_inputs::protocols::MOQ,
+            ),
+            (
+                "http://127.0.0.1:1935/live/demo",
+                analyzer_inputs::protocols::RTMP,
+            ),
+            (
+                "rtmp://127.0.0.1:1935/live/demo",
+                analyzer_inputs::protocols::HTTP_FLV,
+            ),
+            (
+                "rtsp://127.0.0.1:8554/live/demo",
+                analyzer_inputs::protocols::HLS,
+            ),
+            (
+                "moqt://127.0.0.1:4443/live/demo",
+                analyzer_inputs::protocols::DASH,
+            ),
         ] {
             assert!(matches!(
                 resolve_protocol(url, Some(explicit)),
@@ -1366,40 +1321,76 @@ mod tests {
         assert_eq!(
             resolve_url_for_ui("http://example.org/live.flv", None),
             LiveUrlResolution::NeedsHttpProtocol {
-                choices: LiveProtocol::HTTP_PROTOCOLS
+                choices: vec![
+                    analyzer_inputs::protocols::HTTP_FLV,
+                    analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HLS,
+                    analyzer_inputs::protocols::DASH
+                ]
             }
         );
         assert_eq!(
-            resolve_url_for_ui("http://example.org/live.flv", Some(LiveProtocol::Moq)),
+            resolve_url_for_ui(
+                "http://example.org/live.flv",
+                Some(analyzer_inputs::protocols::MOQ)
+            ),
             LiveUrlResolution::NeedsHttpProtocol {
-                choices: LiveProtocol::HTTP_PROTOCOLS
+                choices: vec![
+                    analyzer_inputs::protocols::HTTP_FLV,
+                    analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HLS,
+                    analyzer_inputs::protocols::DASH
+                ]
             }
         );
         assert_eq!(
-            resolve_url_for_ui("http://example.org/live.flv", Some(LiveProtocol::HttpFlv)),
+            resolve_url_for_ui(
+                "http://example.org/live.flv",
+                Some(analyzer_inputs::protocols::HTTP_FLV)
+            ),
             LiveUrlResolution::Ready {
-                protocol: LiveProtocol::HttpFlv,
-                http_choices: LiveProtocol::HTTP_PROTOCOLS
+                protocol: analyzer_inputs::protocols::HTTP_FLV,
+                http_choices: vec![
+                    analyzer_inputs::protocols::HTTP_FLV,
+                    analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HLS,
+                    analyzer_inputs::protocols::DASH
+                ]
             }
         );
         assert_eq!(
             resolve_url_for_ui("https://example.org/moq/live/cam", None),
             LiveUrlResolution::NeedsHttpProtocol {
-                choices: LiveProtocol::HTTPS_PROTOCOLS
+                choices: vec![
+                    analyzer_inputs::protocols::HTTP_FLV,
+                    analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HLS,
+                    analyzer_inputs::protocols::DASH,
+                    analyzer_inputs::protocols::MOQ
+                ]
             }
         );
         assert_eq!(
-            resolve_url_for_ui("https://example.org/moq/live/cam", Some(LiveProtocol::Moq)),
+            resolve_url_for_ui(
+                "https://example.org/moq/live/cam",
+                Some(analyzer_inputs::protocols::MOQ)
+            ),
             LiveUrlResolution::Ready {
-                protocol: LiveProtocol::Moq,
-                http_choices: LiveProtocol::HTTPS_PROTOCOLS
+                protocol: analyzer_inputs::protocols::MOQ,
+                http_choices: vec![
+                    analyzer_inputs::protocols::HTTP_FLV,
+                    analyzer_inputs::protocols::HTTP_FMP4,
+                    analyzer_inputs::protocols::HLS,
+                    analyzer_inputs::protocols::DASH,
+                    analyzer_inputs::protocols::MOQ
+                ]
             }
         );
         assert_eq!(
             resolve_url_for_ui("rtsp://viewer:secret@[::1]:8554/live", None),
             LiveUrlResolution::Ready {
-                protocol: LiveProtocol::Rtsp,
-                http_choices: &[]
+                protocol: analyzer_inputs::protocols::RTSP,
+                http_choices: vec![]
             }
         );
         assert_eq!(
@@ -1426,7 +1417,7 @@ mod tests {
                     max_records,
                     ..Default::default()
                 };
-                let feed = Arc::new(Feed::new(InputFormat::Mp4, limits, 0));
+                let feed = Arc::new(Feed::new(analyzer_inputs::formats::MP4, limits, 0));
                 let mut tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()), strip);
                 tap.on_event(
                     Instant::now(),
@@ -1459,7 +1450,11 @@ mod tests {
     #[test]
     fn mp4_capture_charges_media_once_and_preserves_protocol_signaling() {
         for strip in [false, true] {
-            let feed = Arc::new(Feed::new(InputFormat::Mp4, CaptureLimits::default(), 0));
+            let feed = Arc::new(Feed::new(
+                analyzer_inputs::formats::MP4,
+                CaptureLimits::default(),
+                0,
+            ));
             let mut tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()), strip);
             let now = Instant::now();
             let playlist = Bytes::from_static(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
@@ -1520,8 +1515,12 @@ mod tests {
             video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
         };
 
-        let feed = Arc::new(Feed::new(InputFormat::Rtsp, CaptureLimits::default(), 0));
-        let mut acc = LiveSessionAccumulator::new("live-gap", InputFormat::Rtsp);
+        let feed = Arc::new(Feed::new(
+            analyzer_inputs::formats::RTSP,
+            CaptureLimits::default(),
+            0,
+        ));
+        let mut acc = LiveSessionAccumulator::new("live-gap", analyzer_inputs::formats::RTSP);
         for (seq, ts_ms) in [(0u64, 0u64), (1, 600)] {
             acc.push_media_frame(SequencedMediaFrame {
                 frame_seq: seq,
@@ -1544,7 +1543,7 @@ mod tests {
         }
         let handle = LiveCaptureHandle {
             display_name: "live-gap".to_owned(),
-            protocol: LiveProtocol::Rtsp,
+            protocol: analyzer_inputs::protocols::RTSP,
             feed: feed.clone(),
             publisher: Mutex::new(Publisher {
                 accumulator: acc,
@@ -1553,7 +1552,7 @@ mod tests {
             }),
             control_tx: mpsc::channel(1).0,
         };
-        let prefix = handle.snapshot();
+        let prefix = handle.snapshot().unwrap();
         assert!(
             prefix
                 .diagnostics
@@ -1564,6 +1563,7 @@ mod tests {
         feed.finish(Ok(()));
         let (revision, terminal) = handle
             .snapshot_if_changed(prefix.revision)
+            .unwrap()
             .expect("terminal flush must publish a new revision");
         assert_eq!(
             terminal
@@ -1573,8 +1573,8 @@ mod tests {
                 .count(),
             1
         );
-        assert!(handle.snapshot_if_changed(revision).is_none());
-        let repeated = handle.snapshot();
+        assert!(handle.snapshot_if_changed(revision).unwrap().is_none());
+        let repeated = handle.snapshot().unwrap();
         assert_eq!(repeated.diagnostics, terminal.diagnostics);
     }
 }

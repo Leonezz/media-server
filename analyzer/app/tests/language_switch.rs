@@ -8,7 +8,7 @@ use analyzer_app::{
     AnalysisView, AppCommand, FilterPreset, StageDataKind, WorkspaceEngine,
     messages::{Notice, analyzer_error},
 };
-use analyzer_core::{EntityAnchor, TransportId, demo};
+use analyzer_inputs::{EntityAnchor, TransportId, demo};
 
 #[test]
 fn switching_language_preserves_selection_bytes_bookmarks_and_decode_generation() {
@@ -64,7 +64,7 @@ fn switching_language_preserves_selection_bytes_bookmarks_and_decode_generation(
         handler: "meta".to_owned(),
     };
     let preview_reason = analyzer_core::TrackCapabilityReason::NoPreviewDecoder {
-        codec: analyzer_core::CodecKind::Vp9,
+        codec: analyzer_inputs::codecs::VP9,
     };
     for (language, unknown_label, oti_text, handler_text, preview_text) in [
         (

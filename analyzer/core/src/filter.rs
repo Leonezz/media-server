@@ -297,13 +297,22 @@ fn tokenize(input: &str, base: usize) -> AnalyzerResult<Vec<(usize, Token)>> {
                 i += 1;
                 while i < bytes.len() {
                     let next = bytes[i] as char;
-                    if next.is_ascii_alphanumeric() || matches!(next, '.' | '_' | '-') {
+                    if next.is_ascii_alphanumeric()
+                        || matches!(next, '.' | '_' | '-')
+                        || (matches!(next, '[' | ']') && input[start..].starts_with("syntax."))
+                    {
                         i += 1;
                     } else {
                         break;
                     }
                 }
-                Token::Ident(input[start..i].to_owned())
+                let name = &input[start..i];
+                if let Some(path) = name.strip_prefix("syntax.")
+                    && crate::schema::split_unit(path).is_none()
+                {
+                    return Err(FilterError::Field.at(offset));
+                }
+                Token::Ident(name.to_owned())
             }
             _ => return Err(FilterError::Character.at(offset)),
         };

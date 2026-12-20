@@ -3,17 +3,16 @@
 
 use std::collections::HashMap;
 
-use analyzer_core::{
-    AnalysisSession, FrameId,
+use analyzer_core::{AnalysisSession, FrameId, model::PictureGeometry};
+use analyzer_playback::{DecodeState, DecodedVideoFrame, VideoCursor};
+use analyzer_playback::{
     dependencies::{
         Address, DependencyError, DependencyGraph, DependencyResult, InputIndex, Limits, Link,
         Observation, Stage, visible_luma,
     },
-    model::PictureGeometry,
     prediction::PredictionTrace,
     reconstruction::Component,
 };
-use analyzer_decode::{DecodeState, DecodedVideoFrame, HybridVideoDecoder};
 
 use crate::reference_scan::{ScanStatus, replay_picture};
 
@@ -24,13 +23,14 @@ struct Traversal<'a, F> {
     // One ordinary frame supplies independent verification for all probes
     // in this picture. No picture buffers are retained by the graph.
     verified: Option<(FrameId, Result<DecodedVideoFrame, Link>)>,
-    decoder: HybridVideoDecoder,
+    decoder: VideoCursor,
     visited: HashMap<Address, Link>,
     remaining: usize,
     full: bool,
 }
 
 pub fn trace_dependencies(
+    playback: analyzer_playback::Playback,
     session: &AnalysisSession,
     lock: &PredictionTrace,
     component: Component,
@@ -40,7 +40,7 @@ pub fn trace_dependencies(
     let graph = DependencyGraph::start(session, lock, component, limits)?;
     let root = graph.nodes[0].address;
     let geometry = graph.nodes[0].geometry;
-    let mut job = Traversal::new(session, graph, cancelled);
+    let mut job = Traversal::new(playback, session, graph, cancelled);
     // Probe the lock first, then the rest of the region before expanding
     // anything. Every requested root has an explicit outcome even on a limit.
     for i in 1..job.graph.roots.len() {
@@ -72,6 +72,7 @@ pub fn trace_dependencies(
 /// Expand exactly one chosen edge. The prior graph stays immutable so the
 /// workbench can return to the full scan without another decoder replay.
 pub fn trace_input(
+    playback: analyzer_playback::Playback,
     session: &AnalysisSession,
     base: &DependencyGraph,
     input: InputIndex,
@@ -85,7 +86,7 @@ pub fn trace_input(
         node: graph.nodes.len() - 1,
         ..input
     };
-    let mut job = Traversal::new(session, graph, cancelled);
+    let mut job = Traversal::new(playback, session, graph, cancelled);
     job.follow(input)?;
     job.check_cancelled()?;
     // Unlike a full traversal's frontier, "deferred" may be shorter than
@@ -101,11 +102,16 @@ pub fn trace_input(
 }
 
 impl<'a, F: Fn() -> bool> Traversal<'a, F> {
-    fn new(session: &'a AnalysisSession, graph: DependencyGraph, cancelled: F) -> Self {
+    fn new(
+        playback: analyzer_playback::Playback,
+        session: &'a AnalysisSession,
+        graph: DependencyGraph,
+        cancelled: F,
+    ) -> Self {
         Self {
             session,
             cancelled,
-            decoder: HybridVideoDecoder::new(),
+            decoder: playback.video(),
             verified: None,
             visited: graph
                 .nodes
@@ -248,9 +254,12 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
             })?;
             self.verified = None;
             // Release the instrumented DPB before a cold seek in the ordinary decoder.
-            self.decoder = HybridVideoDecoder::new();
-            let state =
-                HybridVideoDecoder::new().decode_cancellable(self.session, id, &self.cancelled);
+            self.decoder = self.decoder.playback().video();
+            let state = self.decoder.playback().video().decode_cancellable(
+                self.session,
+                id,
+                &self.cancelled,
+            );
             let image = match state {
                 DecodeState::Ready(image) => Ok(image),
                 DecodeState::CorruptedBestEffort { .. } => Err(Link::Damaged),
@@ -293,17 +302,23 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
 mod tests {
     use super::*;
     use analyzer_app::project_dependencies;
-    use analyzer_core::{ByteSource, InputFormat, dependencies::InputKind};
+    use analyzer_core::ByteSource;
     use analyzer_decode::VideoDecoder;
+    use analyzer_playback::dependencies::InputKind;
     use std::{cell::Cell, sync::Arc};
 
     fn fixture(id: u32, point: (u32, u32)) -> (AnalysisSession, PredictionTrace) {
         let bytes = include_bytes!("../../decode/tests/translation.h265");
         let input = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
-        let session = AnalysisSession::from_source(input, InputFormat::AnnexBHevc).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(input, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         let id = FrameId(id);
-        let state = HybridVideoDecoder::new().decode_frame(&session, id);
-        let trace = HybridVideoDecoder::new()
+        let state = analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, id);
+        let trace = analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, id, state.frame().unwrap(), point, || false)
             .unwrap();
         (session, trace)
@@ -317,7 +332,15 @@ mod tests {
             probes: 10,
             ..Limits::default()
         };
-        let graph = trace_dependencies(&session, &trace, Component::Y, limits, || false).unwrap();
+        let graph = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Y,
+            limits,
+            || false,
+        )
+        .unwrap();
         let root = &graph.nodes[0];
         assert_eq!(root.poc, 2);
         assert_eq!(
@@ -391,15 +414,39 @@ mod tests {
             depth: 3,
             ..Limits::default()
         };
-        let graph = trace_dependencies(&session, &trace, Component::Y, limits, || false).unwrap();
+        let graph = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Y,
+            limits,
+            || false,
+        )
+        .unwrap();
         let prior = graph.json().unwrap();
         let edges = &graph.nodes[1].operations[0].edges;
         let last = edges.last().unwrap();
         assert_eq!(last.link, Link::ProbeLimit);
         let report = project_dependencies(&graph, 1).unwrap();
         let chosen = report.groups[0].rows.last().unwrap().follow.unwrap();
-        assert!(trace_input(&session, &graph, chosen, || true).is_err());
-        let focused = trace_input(&session, &graph, chosen, || false).unwrap();
+        assert!(
+            trace_input(
+                analyzer_decode::playback(),
+                &session,
+                &graph,
+                chosen,
+                || true
+            )
+            .is_err()
+        );
+        let focused = trace_input(
+            analyzer_decode::playback(),
+            &session,
+            &graph,
+            chosen,
+            || false,
+        )
+        .unwrap();
         assert!(focused.focused);
         assert_eq!(focused.nodes.len(), 3);
         assert_eq!(focused.nodes[2].value, last.read.value);
@@ -409,7 +456,14 @@ mod tests {
         assert_eq!(retained[0].link, Link::Deferred);
         let more = project_dependencies(&focused, 2).unwrap();
         let third = more.groups[0].rows[0].follow.unwrap();
-        let deep = trace_input(&session, &focused, third, || false).unwrap();
+        let deep = trace_input(
+            analyzer_decode::playback(),
+            &session,
+            &focused,
+            third,
+            || false,
+        )
+        .unwrap();
         assert_eq!(deep.nodes.len(), 4);
         assert_eq!(deep.nodes[3].depth, 3);
         assert!(
@@ -423,9 +477,15 @@ mod tests {
         assert!(deep.json().unwrap().len() <= limits.bytes);
         assert_eq!(graph.json().unwrap(), prior);
         let other = fixture(5, (32, 32)).0;
-        assert!(trace_input(&other, &graph, chosen, || false).is_err());
+        assert!(
+            trace_input(analyzer_decode::playback(), &other, &graph, chosen, || {
+                false
+            })
+            .is_err()
+        );
         assert!(
             trace_input(
+                analyzer_decode::playback(),
                 &session,
                 &graph,
                 InputIndex {
@@ -445,13 +505,28 @@ mod tests {
             side: 2,
             ..Limits::default()
         };
-        let graph = trace_dependencies(&session, &trace, Component::Y, limits, || false).unwrap();
+        let graph = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Y,
+            limits,
+            || false,
+        )
+        .unwrap();
         let chosen = InputIndex {
             node: 3,
             operation: 0,
             edge: 0,
         };
-        let path = trace_input(&session, &graph, chosen, || false).unwrap();
+        let path = trace_input(
+            analyzer_decode::playback(),
+            &session,
+            &graph,
+            chosen,
+            || false,
+        )
+        .unwrap();
         assert_eq!(path.nodes[0].address, graph.nodes[0].address);
         assert_eq!(path.roots[0].link, Link::Node(0));
         assert_eq!(path.roots[1].link, Link::Deferred);
@@ -468,17 +543,30 @@ mod tests {
     fn avc_b_slices_expand_both_lists_and_leave_zero_weight_chroma_reads_unlinked() {
         let bytes = include_bytes!("../../decode/tests/tmvp.h264");
         let input = ByteSource::from_bytes("tmvp.h264", bytes.as_slice().into());
-        let session = AnalysisSession::from_source(input, InputFormat::AnnexBH264).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(input, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
         let id = session.frames.last().unwrap().id;
-        let state = HybridVideoDecoder::new().decode_frame(&session, id);
-        let trace = HybridVideoDecoder::new()
+        let state = analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, id);
+        let trace = analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, id, state.frame().unwrap(), (32, 32), || false)
             .unwrap();
         let limits = Limits {
             depth: 1,
             ..Limits::default()
         };
-        let graph = trace_dependencies(&session, &trace, Component::Cb, limits, || false).unwrap();
+        let graph = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Cb,
+            limits,
+            || false,
+        )
+        .unwrap();
         assert_eq!(graph.nodes.len(), 3);
         let report = project_dependencies(&graph, 0).unwrap();
         assert_eq!(report.summary, "Samples: 3 · 1 layer");
@@ -503,10 +591,15 @@ mod tests {
     fn batch_bi_prediction_by_first_frame_use_without_losing_edges() {
         let bytes = include_bytes!("../../decode/tests/tmvp.h264");
         let source = ByteSource::from_bytes("tmvp.h264", bytes.as_slice().into());
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
         let id = session.frames.last().unwrap().id;
-        let state = HybridVideoDecoder::new().decode_frame(&session, id);
-        let trace = HybridVideoDecoder::new()
+        let state = analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, id);
+        let trace = analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, id, state.frame().unwrap(), (32, 32), || false)
             .unwrap();
         let limits = Limits {
@@ -514,7 +607,15 @@ mod tests {
             depth: 1,
             ..Limits::default()
         };
-        let graph = trace_dependencies(&session, &trace, Component::Cb, limits, || false).unwrap();
+        let graph = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Cb,
+            limits,
+            || false,
+        )
+        .unwrap();
         let groups: Vec<_> = graph.nodes[4..]
             .chunk_by(|a, b| a.address.frame == b.address.frame)
             .map(|group| (group[0].address.frame, group.len()))
@@ -545,7 +646,7 @@ mod tests {
         let op = &root.operations[0];
         let read = op.edges[0].read;
         let (target, geometry) = root.source(op, read);
-        let mut job = Traversal::new(&session, graph, || false);
+        let mut job = Traversal::new(analyzer_decode::playback(), &session, graph, || false);
         let mut bad = geometry;
         bad.crop.width = 0;
         assert_eq!(
@@ -587,13 +688,31 @@ mod tests {
             probes: 1,
             ..Limits::default()
         };
-        let graph = trace_dependencies(&session, &trace, Component::Y, limits, || false).unwrap();
-        let focused = trace_input(&session, &graph, input, || false).unwrap();
+        let graph = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Y,
+            limits,
+            || false,
+        )
+        .unwrap();
+        let focused = trace_input(analyzer_decode::playback(), &session, &graph, input, || {
+            false
+        })
+        .unwrap();
         assert_eq!(focused.nodes.len(), 2);
         assert_eq!(focused.limits.probes, 2);
         assert_eq!(graph.limits.probes, 1);
         let second = InputIndex { node: 1, ..input };
-        let deeper = trace_input(&session, &focused, second, || false).unwrap();
+        let deeper = trace_input(
+            analyzer_decode::playback(),
+            &session,
+            &focused,
+            second,
+            || false,
+        )
+        .unwrap();
         assert_eq!(deeper.nodes.len(), 3);
         assert_eq!(deeper.limits.probes, 3);
         let mut branch = graph.branch(input).unwrap();
@@ -608,7 +727,14 @@ mod tests {
             (10, Link::ByteLimit),
         ] {
             branch.limits.bytes = size + extra;
-            let result = trace_input(&session, &branch, input, || false).unwrap();
+            let result = trace_input(
+                analyzer_decode::playback(),
+                &session,
+                &branch,
+                input,
+                || false,
+            )
+            .unwrap();
             assert_eq!(result.nodes.len(), 1);
             assert_eq!(result.nodes[0].operations[0].edges[0].link, expected);
             assert!(result.json().unwrap().len() <= size + extra);
@@ -623,7 +749,15 @@ mod tests {
             ..Limits::default()
         };
         let check = |trace: &PredictionTrace, reason| {
-            let g = trace_dependencies(&session, trace, Component::Y, limits, || false).unwrap();
+            let g = trace_dependencies(
+                analyzer_decode::playback(),
+                &session,
+                trace,
+                Component::Y,
+                limits,
+                || false,
+            )
+            .unwrap();
             assert_eq!(g.nodes.len(), 1);
             assert_eq!(g.nodes[0].operations[0].edges[0].link, reason);
             assert!(
@@ -644,8 +778,15 @@ mod tests {
         check(&bad, Link::InputMismatch);
         bad.inputs.planes[0].issue = Some("Unverified prediction");
         check(&bad, Link::Unverified);
-        let unaffected =
-            trace_dependencies(&session, &bad, Component::Cr, limits, || false).unwrap();
+        let unaffected = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &bad,
+            Component::Cr,
+            limits,
+            || false,
+        )
+        .unwrap();
         assert!(matches!(
             unaffected.nodes[0].operations[0].edges[0].link,
             Link::Node(_)
@@ -661,7 +802,15 @@ mod tests {
                 depth: 1,
                 ..Limits::default()
             };
-            let graph = trace_dependencies(&session, &trace, c, limits, || false).unwrap();
+            let graph = trace_dependencies(
+                analyzer_decode::playback(),
+                &session,
+                &trace,
+                c,
+                limits,
+                || false,
+            )
+            .unwrap();
             assert_eq!(graph.roots.len(), 4);
             assert_eq!(graph.nodes.len(), 5);
             for root in &graph.nodes[..4] {
@@ -686,8 +835,10 @@ mod tests {
             operation: 0,
             edge: 0,
         };
-        assert!(matches!(trace_input(&session, &graph, missing, || false),
-            Err(DependencyError::InvalidInput(input)) if input == missing));
+        assert!(
+            matches!(trace_input(analyzer_decode::playback(),&session, &graph, missing, || false),
+            Err(DependencyError::InvalidInput(input)) if input == missing)
+        );
         graph.limits.bytes = 1024;
         let failure =
             DependencyGraph::start(&session, &trace, Component::Y, graph.limits).unwrap_err();
@@ -719,9 +870,15 @@ mod tests {
     #[test]
     fn byte_and_depth_limits_leave_an_exportable_frontier() {
         let (session, trace) = fixture(4, (32, 32));
-        let direct =
-            trace_dependencies(&session, &trace, Component::Y, Limits::default(), || false)
-                .unwrap();
+        let direct = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Y,
+            Limits::default(),
+            || false,
+        )
+        .unwrap();
         assert_eq!(
             direct.nodes[0].operations[0].edges[0].link,
             Link::DepthLimit
@@ -731,7 +888,15 @@ mod tests {
             bytes: direct.json().unwrap().len().max(1024) + 64,
             ..Limits::default()
         };
-        let graph = trace_dependencies(&session, &trace, Component::Y, limits, || false).unwrap();
+        let graph = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Y,
+            limits,
+            || false,
+        )
+        .unwrap();
         assert_eq!(graph.nodes.len(), 1);
         assert_eq!(graph.nodes[0].operations[0].edges[0].link, Link::ByteLimit);
         let bytes = graph.json().unwrap();
@@ -767,7 +932,14 @@ mod tests {
             Some(DependencyError::RevisionMismatch)
         ));
         assert!(matches!(
-            trace_dependencies(&other, &trace, Component::Y, limits, || false),
+            trace_dependencies(
+                analyzer_decode::playback(),
+                &other,
+                &trace,
+                Component::Y,
+                limits,
+                || false
+            ),
             Err(DependencyError::RevisionMismatch)
         ));
     }
@@ -807,16 +979,31 @@ mod tests {
             probes: 2,
             ..Limits::default()
         };
-        let graph = trace_dependencies(&session, &trace, Component::Cb, limits, || false).unwrap();
+        let graph = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Cb,
+            limits,
+            || false,
+        )
+        .unwrap();
         assert_eq!(graph.roots.len(), 16);
         assert_eq!((graph.region.x, graph.region.y), (28, 28));
         assert_eq!(graph.roots[0].at, (31, 31));
         assert!(graph.roots[2..].iter().all(|p| p.link == Link::ProbeLimit));
         let polls = Cell::new(0);
-        let result = trace_dependencies(&session, &trace, Component::Y, limits, || {
-            polls.set(polls.get() + 1);
-            polls.get() >= 3
-        });
+        let result = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Y,
+            limits,
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() >= 3
+            },
+        );
         assert!(matches!(result, Err(DependencyError::Cancelled)));
         for cfg in [
             Limits { side: 0, ..limits },
@@ -828,7 +1015,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                trace_dependencies(&session, &trace, Component::Y, cfg, || false),
+                trace_dependencies(analyzer_decode::playback(),&session, &trace, Component::Y, cfg, || false),
                 Err(DependencyError::InvalidLimits(actual)) if actual == cfg
             ));
         }

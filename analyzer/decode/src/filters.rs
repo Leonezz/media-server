@@ -1,8 +1,9 @@
 //! Native filter snapshots for one manual replay. Center a small window
 //! across edges, even when the selected transform ends exactly at the edge.
 
-use analyzer_core::{
-    model::{BlockRect, HevcSao},
+use analyzer_core::model::BlockRect;
+use analyzer_playback::{
+    model::HevcSao,
     reconstruction::{
         Component, FilterRegion, FilterSettings, FilterTrace, Reconstruction, SaoMerge,
     },
@@ -149,10 +150,10 @@ impl FilterCapture {
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::{AnalysisSession, ByteSource, FrameId, InputFormat};
+    use analyzer_core::{ByteSource, FrameId};
 
     use super::*;
-    use crate::{HybridVideoDecoder, VideoDecoder, prediction::rect};
+    use crate::{VideoDecoder, prediction::rect};
 
     #[test]
     fn tiny_crops_keep_the_last_visible_luma_and_chroma_samples() {
@@ -170,14 +171,22 @@ mod tests {
     fn reject_partial_or_inconsistent_observations_even_when_the_lock_matches() {
         let bytes = include_bytes!("../tests/translation.h265");
         let input = ByteSource::from_bytes("test.h265", bytes.as_slice().into());
-        let session = AnalysisSession::from_source(input, InputFormat::AnnexBHevc).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(input, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         let id = FrameId(4);
-        let state = HybridVideoDecoder::new().decode_frame(&session, id);
+        let state = crate::playback().video().decode_frame(&session, id);
         let frame = state.frame().unwrap();
-        let trace = HybridVideoDecoder::new()
+        let trace = crate::playback()
+            .video()
             .trace_prediction(&session, id, frame, (32, 32), || false)
             .unwrap();
-        let map = frame.blocks.as_ref().unwrap();
+        let map = frame
+            .blocks
+            .as_ref()
+            .unwrap()
+            .native::<crate::VideoBlockMap>()
+            .unwrap();
         let valid = trace.filters.unwrap();
         let check = |change: fn(&mut FilterRegion)| {
             let mut capture = FilterCapture::new(trace.coded, map.picture_geometry().crop);

@@ -1,0 +1,317 @@
+//! A checked, immutable selection of linked backends. Each job obtains its own
+//! cursors. A source declaration alone never makes a backend available.
+use crate::prediction::PredictionTrace;
+use analyzer_core::{AnalysisSession, CodecId, FrameId};
+use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
+
+use crate::{
+    AudioDecoder, AudioError, DecodeError, DecodeResult, DecodeState, DecodedAudioChunk,
+    DecodedVideoFrame, PredictionError, VideoDecoder, VideoError,
+};
+
+/// Upper bound on track records in a cold reference scan or sample trace,
+/// including intervening configuration, metadata and decoder read-ahead.
+pub const MAX_ANALYSIS_RECORDS: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DecodePurpose {
+    Thumbnail,
+    Preview,
+    Analysis,
+}
+
+pub trait VideoBackend: Send {
+    /// A scan reports the actual blocking prerequisite independently of the
+    /// requested picture. Cancellation must not be reported as a bad reference.
+    fn decode(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        purpose: DecodePurpose,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> (DecodeState, Option<FrameId>);
+
+    fn supports_thumbnail(&self, _s: &AnalysisSession, _id: FrameId) -> bool {
+        true
+    }
+
+    fn trace_prediction(
+        &mut self,
+        _s: &AnalysisSession,
+        _id: FrameId,
+        _expected: &DecodedVideoFrame,
+        _point: (u32, u32),
+        _cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<PredictionTrace, PredictionError> {
+        Err("This decoder does not expose prediction probes".into())
+    }
+}
+
+pub struct VideoProvider {
+    pub codec: CodecId,
+    pub create: fn() -> Box<dyn VideoBackend>,
+}
+pub struct AudioProvider {
+    pub codec: CodecId,
+    pub create: fn() -> Box<dyn AudioDecoder + Send>,
+    /// A coarse timestamp rounded down from a fractional sample duration cannot
+    /// determine the size of a trailing gap.
+    pub exact_duration_ms: bool,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("Conflicting playback providers for {0:?}")]
+pub struct DuplicateProvider(pub CodecId);
+
+#[derive(Clone, Copy, Default)]
+pub struct Playback {
+    videos: &'static [VideoProvider],
+    audios: &'static [AudioProvider],
+}
+
+impl Playback {
+    pub fn try_new(
+        videos: &'static [VideoProvider],
+        audios: &'static [AudioProvider],
+    ) -> Result<Self, DuplicateProvider> {
+        let ids = videos
+            .iter()
+            .map(|p| p.codec)
+            .chain(audios.iter().map(|p| p.codec));
+        for (i, id) in ids.clone().enumerate() {
+            if ids.clone().take(i).any(|prev| prev == id) {
+                return Err(DuplicateProvider(id));
+            }
+        }
+        Ok(Self { videos, audios })
+    }
+
+    /// A picture can only be reused with the immutable set that produced it.
+    pub fn same_set(self, other: Self) -> bool {
+        std::ptr::eq(self.videos, other.videos) && std::ptr::eq(self.audios, other.audios)
+    }
+
+    pub fn video(self) -> VideoCursor {
+        VideoCursor {
+            playback: self,
+            backend: None,
+        }
+    }
+    pub fn audio(self) -> AudioCursor {
+        AudioCursor {
+            playback: self,
+            backend: None,
+        }
+    }
+    pub fn video_provider(self, codec: CodecId) -> Option<&'static VideoProvider> {
+        self.videos.iter().find(|p| p.codec == codec)
+    }
+    pub fn audio_provider(self, codec: CodecId) -> Option<&'static AudioProvider> {
+        self.audios.iter().find(|p| p.codec == codec)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum MissingBackend {
+    #[error("No audio decoder for this codec")]
+    Audio,
+    #[error("No video decoder for {0}")]
+    Video(String),
+}
+impl Diagnostic for MissingBackend {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Audio => reason!("audio.unsupported"),
+            Self::Video(_) => reason!("video.unsupported"),
+        })
+    }
+}
+
+impl VideoError {
+    /// A missing provider is an installation capability, not a corrupt picture.
+    pub fn unavailable_codec(&self) -> Option<&str> {
+        match yams_diagnostics::find_source::<MissingBackend>(self)? {
+            MissingBackend::Video(name) => Some(name.as_str()),
+            MissingBackend::Audio => None,
+        }
+    }
+}
+
+pub struct VideoCursor {
+    playback: Playback,
+    backend: Option<(CodecId, Box<dyn VideoBackend>)>,
+}
+
+impl VideoCursor {
+    pub fn playback(&self) -> Playback {
+        self.playback
+    }
+    fn select(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+    ) -> Option<&mut (dyn VideoBackend + 'static)> {
+        let codec = s.frame(id)?.codec.id()?;
+        if self.backend.as_ref().is_none_or(|(key, _)| *key != codec) {
+            let provider = self.playback.video_provider(codec)?;
+            self.backend = Some((codec, (provider.create)()));
+        }
+        self.backend.as_mut().map(|(_, b)| b.as_mut())
+    }
+
+    fn decode(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        purpose: DecodePurpose,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> (DecodeState, Option<FrameId>) {
+        if let Some(b) = self.select(s, id) {
+            return b.decode(s, id, purpose, &mut cancelled);
+        }
+        let name = s
+            .frame(id)
+            .and_then(|f| f.codec.id().map(|_| f.codec.short_name()))
+            .unwrap_or("unknown codec")
+            .to_owned();
+        let issue = MissingBackend::Video(name);
+        let f = frame!("decode.video", frame_id = id.0, stage = "select")
+            .with_reason(issue.diagnostic());
+        let error = VideoError::new(
+            id,
+            "select",
+            issue.to_string(),
+            ContextError::with_frame(issue, f),
+        );
+        (
+            DecodeState::Undecodable {
+                missing_prereq: error,
+                nearest_keyframe: None,
+            },
+            None,
+        )
+    }
+    pub fn decode_cancellable(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        cancelled: impl FnMut() -> bool,
+    ) -> DecodeState {
+        self.decode(s, id, DecodePurpose::Preview, cancelled).0
+    }
+    pub fn decode_for_scan(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        cancelled: impl FnMut() -> bool,
+    ) -> (DecodeState, Option<FrameId>) {
+        self.decode(s, id, DecodePurpose::Analysis, cancelled)
+    }
+    pub fn supports_thumbnail(&mut self, s: &AnalysisSession, id: FrameId) -> bool {
+        self.select(s, id)
+            .is_some_and(|b| b.supports_thumbnail(s, id))
+    }
+    pub fn decode_thumbnail(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        cancelled: impl FnMut() -> bool,
+    ) -> DecodeState {
+        self.decode(s, id, DecodePurpose::Thumbnail, cancelled).0
+    }
+    pub fn trace_prediction(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        expected: &DecodedVideoFrame,
+        point: (u32, u32),
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<PredictionTrace, PredictionError> {
+        self.select(s, id)
+            .ok_or("No decoder for this prediction")?
+            .trace_prediction(s, id, expected, point, &mut cancelled)
+    }
+}
+impl VideoDecoder for VideoCursor {
+    fn decode_frame(&mut self, s: &AnalysisSession, id: FrameId) -> DecodeState {
+        self.decode_cancellable(s, id, || false)
+    }
+}
+pub struct AudioCursor {
+    playback: Playback,
+    backend: Option<(CodecId, Box<dyn AudioDecoder + Send>)>,
+}
+impl AudioDecoder for AudioCursor {
+    fn decode_audio(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+    ) -> DecodeResult<DecodedAudioChunk> {
+        let media = s.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
+        let Some(provider) = media
+            .codec
+            .id()
+            .and_then(|key| self.playback.audio_provider(key))
+        else {
+            let issue = MissingBackend::Audio;
+            let f = frame!(
+                "decode.audio",
+                frame_id = id.0,
+                track_id = media.track_id.0,
+                stage = "audio.select"
+            )
+            .with_reason(issue.diagnostic());
+            return Err(DecodeError::UnsupportedTrack(AudioError::new(
+                id,
+                "audio.select",
+                issue.to_string(),
+                ContextError::with_frame(issue, f),
+            )));
+        };
+        let codec = provider.codec;
+        if self.backend.as_ref().is_some_and(|(key, _)| *key != codec) {
+            self.backend = None;
+        }
+        let (_, decoder) = self
+            .backend
+            .get_or_insert_with(|| (codec, (provider.create)()));
+        decoder.decode_audio(s, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const CODEC: CodecId = CodecId::literal("example");
+    const VIDEO: VideoProvider = VideoProvider {
+        codec: CODEC,
+        create: || panic!("factory must not run at registration"),
+    };
+    const AUDIO: AudioProvider = AudioProvider {
+        codec: CODEC,
+        create: || panic!("factory must not run at registration"),
+        exact_duration_ms: false,
+    };
+    #[test]
+    fn installation_checks_ownership_without_allocating_decoders() {
+        assert!(Playback::default().video_provider(CODEC).is_none());
+        assert!(
+            Playback::try_new(&[VIDEO], &[])
+                .unwrap()
+                .video_provider(CODEC)
+                .is_some()
+        );
+        assert_eq!(
+            Playback::try_new(&[VIDEO, VIDEO], &[]).err(),
+            Some(DuplicateProvider(CODEC))
+        );
+        assert_eq!(
+            Playback::try_new(&[VIDEO], &[AUDIO]).err(),
+            Some(DuplicateProvider(CODEC))
+        );
+        assert_eq!(
+            Playback::try_new(&[], &[AUDIO, AUDIO]).err(),
+            Some(DuplicateProvider(CODEC))
+        );
+    }
+}

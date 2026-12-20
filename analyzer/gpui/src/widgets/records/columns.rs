@@ -24,7 +24,7 @@ pub(super) enum RecordClock {
 }
 impl RecordClock {
     pub(super) fn for_tab(tab: &SessionState) -> Self {
-        if tab.session.format.is_annex_b() {
+        if tab.session.format.uses_start_codes() {
             Self::Poc
         } else if tab.analysis_view == analyzer_app::AnalysisView::Timing
             && tab.session.has_decode_clock()

@@ -2,7 +2,7 @@
 //! decoder cursor. A completed graph stays readable during deeper replays.
 
 use analyzer_app::{DependencyGroup, DependencyReport, project_dependencies};
-use analyzer_core::dependencies::Limits;
+use analyzer_playback::dependencies::Limits;
 use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, assets::IconName, div, prelude::FluentBuilder, px,

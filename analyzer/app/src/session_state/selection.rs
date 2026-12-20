@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use analyzer_core::{
-    AnalysisSession, DiagnosticId, EntityAnchor, FrameId, InspectTarget, LayerRole, LineageNode,
-    LineageStack, PacketId, SignalingId, SubUnitId, inspect_lineage_node,
+    AnalysisSession, DiagnosticId, EntityAnchor, FrameId, LayerRole, LineageNode, LineageStack,
+    PacketId, SignalingId, SubUnitId, inspect_lineage_node,
 };
 use wire_codec::{BitHit, BitPos, NodeId};
 
@@ -16,6 +16,7 @@ use crate::{
 /// adjust the inspected layer within that entity.
 pub struct SelectionState {
     pub anchor: EntityAnchor,
+    pub analysis: Option<analyzer_core::AnalysisKey>,
     pub selected_frame: Option<FrameId>,
     pub selected_packet: Option<PacketId>,
     pub selected_sub_unit: Option<SubUnitId>,
@@ -69,10 +70,11 @@ impl SelectionState {
         };
         Self {
             anchor,
+            analysis: None,
             selected_frame,
             selected_packet: match anchor {
                 EntityAnchor::Packet(id) => Some(id),
-                EntityAnchor::SubUnit(_) if session.format.is_annex_b() => {
+                EntityAnchor::SubUnit(_) if session.format.uses_start_codes() => {
                     active.and_then(|n| n.packet_id)
                 }
                 _ => issue.and_then(|d| d.packet_id),
@@ -102,7 +104,7 @@ impl SelectionState {
         }
     }
 
-    pub(super) fn restore_layer(&mut self, previous: &Self) {
+    pub(super) fn restore_layer(&mut self, previous: &Self, session: &AnalysisSession) {
         let Some(active) = previous.lineage_stack.active_node() else {
             return;
         };
@@ -123,7 +125,9 @@ impl SelectionState {
                 if active.packet_id.is_some() {
                     self.selected_packet = previous.selected_packet;
                 }
-                if active.sub_unit_id.is_some() || active.target == InspectTarget::AnnexB {
+                if active.sub_unit_id.is_some()
+                    || session.syntax_profile(active.target).paired_units
+                {
                     self.selected_sub_unit = previous.selected_sub_unit;
                 }
                 break;
@@ -131,7 +135,7 @@ impl SelectionState {
         }
     }
 
-    pub(super) fn inspect_root(&self) -> Option<&LineageNode> {
+    pub(super) fn inspect_root(&self, session: &AnalysisSession) -> Option<&LineageNode> {
         let active = self.lineage_stack.active_node()?;
         Some(
             self.lineage_stack
@@ -139,7 +143,7 @@ impl SelectionState {
                 .iter()
                 .filter_map(|slot| slot.active_node())
                 .find(|outer| {
-                    outer.target.embeds_sub_units()
+                    session.syntax_profile(outer.target).embeds_units
                         && outer.byte_range.start <= active.byte_range.start
                         && active.byte_range.end <= outer.byte_range.end
                 })
@@ -229,7 +233,7 @@ impl SessionState {
     /// Hiding a retained HTTP layer changes the view only. Switch an active
     /// HTTP field to its corresponding media byte where one exists.
     pub(crate) fn set_strip_transport(&mut self, strip: bool) -> Vec<AppEffect> {
-        if !self.session.supports_http_mapping()
+        if !self.session.supports_wire_mapping()
             || self.transport_view == TransportView::NotCaptured
             || self.session.transport.is_empty()
         {
@@ -264,7 +268,7 @@ impl SessionState {
         });
         let mapped = local.and_then(|byte| {
             let packet = self.session.transport_packet_at(id, byte)?;
-            let http = self.session.transport_event(id)?.http.as_ref()?;
+            let http = self.session.transport_event(id)?.wire.as_ref()?;
             Some((
                 packet.id,
                 http.media_offset(byte)? - packet.byte_range.start,
@@ -406,7 +410,7 @@ impl SessionState {
     // Only the group and sample containing the chosen byte or field are
     // materialized. HTTP packet expansion must already have resolved its offsets.
     fn reveal_mp4(&mut self, byte: Option<usize>, path: Option<&str>) {
-        if self.session.format != analyzer_core::InputFormat::Mp4 {
+        if self.session.format.layout() != analyzer_core::RecordLayout::Samples {
             return;
         }
         let Some(view) = &mut self.inspect_view else {
@@ -419,7 +423,7 @@ impl SessionState {
                 .iter()
                 .rev()
                 .find(|n| {
-                    if !view.expandable_mp4(n.id) {
+                    if !view.expandable(n.id) {
                         return false;
                     }
                     if let Some(path) = path {
@@ -433,7 +437,7 @@ impl SessionState {
             let Some(node) = node else {
                 break;
             };
-            if !Arc::make_mut(view).expand_mp4(&self.session, node) {
+            if !Arc::make_mut(view).expand(&self.session, node) {
                 break;
             }
         }
@@ -621,7 +625,10 @@ impl SessionState {
             return;
         };
 
-        let root_node = self.selection.inspect_root().unwrap_or(&active_node);
+        let root_node = self
+            .selection
+            .inspect_root(&self.session)
+            .unwrap_or(&active_node);
         match inspect_lineage_node(&self.session, root_node) {
             Ok(view) => {
                 let mut picked = view.tree.nodes.first().map(|n| n.id);
@@ -781,32 +788,7 @@ impl SessionState {
         let Some(view) = &self.inspect_view else {
             return;
         };
-        let names: &[&str] = match view.target {
-            InspectTarget::FlvTag => &[
-                "tag_type",
-                "effective_timestamp_ms",
-                "slice_type",
-                "slice_qp_y",
-            ],
-            InspectTarget::AacAdtsFrame => &["sampling_frequency_index", "aac_frame_length"],
-            InspectTarget::OpusHead => &["output_channel_count", "pre_skip"],
-            InspectTarget::OpusPacket => &["config", "c"],
-            InspectTarget::AnnexB | InspectTarget::H264Nalu | InspectTarget::HevcNalu => &[
-                "nal_unit_type",
-                "slice_type",
-                "frame_num",
-                "slice_qp_y",
-                "slice_pic_order_cnt_lsb",
-            ],
-            InspectTarget::H264AvccConfig => &["AVCProfileIndication"],
-            InspectTarget::AacAudioSpecificConfig => {
-                &["audio_object_type", "sampling_frequency_index"]
-            }
-            InspectTarget::RtpPacket | InspectTarget::RtpH264Packet => {
-                &["sequence_number", "payload_type"]
-            }
-            _ => &[],
-        };
+        let names: &[&str] = view.profile.watches;
         for &name in names {
             if let Some(node) = view.tree.nodes.iter().find(|node| node.name() == name) {
                 self.watched_fields.push(view.tree.node_path(node.id));
@@ -839,8 +821,9 @@ impl SessionState {
 mod tests {
     use super::*;
     use crate::{SessionId, SignalingDirection, StageDataKind};
-    use analyzer_core::{
-        HttpPartKind, HttpRecord, SignalingEvent, TransportEvent, TransportId, demo,
+    use analyzer_core::InspectTarget;
+    use analyzer_inputs::{
+        HttpPartKind, SignalingEvent, TransportEvent, TransportId, WireRecord, demo,
     };
 
     #[test]
@@ -862,7 +845,7 @@ mod tests {
 
     fn assert_paired_selection(name: &str, aud: &[u8], sei: &[u8], idr: &[u8]) {
         let prefix = &[0, 0, 1][..];
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             name,
             [prefix, aud, prefix, sei, prefix, idr].concat().into(),
             Some(std::path::Path::new(name)),
@@ -873,7 +856,7 @@ mod tests {
         assert_eq!(tab.selection.selected_packet, Some(PacketId(1)));
         assert_eq!(
             tab.inspect_view.as_ref().unwrap().target,
-            InspectTarget::AnnexB
+            analyzer_inputs::targets::ANNEX_B
         );
         assert_eq!(
             tab.inspect_view.as_ref().unwrap().raw_bytes.as_ref(),
@@ -888,12 +871,12 @@ mod tests {
                 tab.selection.anchor,
                 tab.selection.preferred_role,
             );
-            restored.restore_layer(&tab.selection);
+            restored.restore_layer(&tab.selection, &tab.session);
             assert_eq!(restored.selected_packet, Some(PacketId(expected)));
             assert_eq!(restored.selected_sub_unit, unit);
             assert_eq!(restored.lineage_stack, tab.selection.lineage_stack);
-            let root = restored.inspect_root().unwrap();
-            assert_eq!(root.target, InspectTarget::AnnexB);
+            let root = restored.inspect_root(&tab.session).unwrap();
+            assert_eq!(root.target, analyzer_inputs::targets::ANNEX_B);
             assert_eq!(root.packet_id, Some(PacketId(expected)));
         }
     }
@@ -907,7 +890,7 @@ mod tests {
             0x84, 0x3a, 0x26, 0x28, 0, 0, 1, 0x65, 0x62, 0x21, 0x0e, 0x89, 0x8a, 0, 0, 1, 0x41,
             0x9a, 0x20, 0x26, 0x9c, 0, 0, 1, 0x41, 0x66, 0x88, 9, 0xa7,
         ];
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "slices.h264",
             raw.into(),
             Some(std::path::Path::new("slices.h264")),
@@ -954,7 +937,8 @@ mod tests {
     #[test]
     fn local_http_fields_and_delimiters_are_independent_of_the_flv_stream() {
         let mut session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let response = TransportId(0);
         let chunk = TransportId(1);
         let head = "HTTP/1.1 200 OK\r\nX-Sample: exact\r\n\r\n";
@@ -968,11 +952,11 @@ mod tests {
                 timestamp_us: 0,
                 direction: "Rx".into(),
                 protocol: "HTTP".into(),
-                summary: kind.label().into(),
+                summary: kind.wire().label.into(),
                 byte_range: 0..0,
-                inspect_target: InspectTarget::Http(kind),
-                http: Some(HttpRecord {
-                    kind,
+                inspect_target: kind.wire().target,
+                wire: Some(WireRecord {
+                    kind: kind.wire(),
                     chunk_number: (kind == HttpPartKind::Chunk).then_some(1),
                     bytes: raw.into(),
                     data_range,
@@ -1013,7 +997,8 @@ mod tests {
     #[test]
     fn redacted_offsets_stay_in_the_transcript_instead_of_selecting_the_flv_header() {
         let mut session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let metadata = session
             .frames
             .iter()
@@ -1032,7 +1017,7 @@ mod tests {
             byte_range: 0..0,
             frame_id: None,
             inspect_target: InspectTarget::RawBytes,
-            transcript: Some("RTSP/1.0 200\nCSeq: 11".into()),
+            evidence: analyzer_core::SignalingEvidence::Redacted("RTSP/1.0 200\nCSeq: 11".into()),
         });
         let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
         tab.select_anchor(EntityAnchor::Signaling(id), true);
@@ -1065,7 +1050,7 @@ mod tests {
             }
         ));
         let view = tab.inspect_view.as_ref().unwrap();
-        assert_eq!(view.target, InspectTarget::FlvTag);
+        assert_eq!(view.target, analyzer_inputs::targets::FLV_TAG);
         assert!(matches!(
             view.backing,
             analyzer_core::ByteBacking::StreamSlice { .. }

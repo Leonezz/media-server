@@ -1,8 +1,8 @@
 //! Probe a single partition before its predictors are overwritten. Share the
 //! public backend DPB, entropy decoders, picture state and pixel primitives.
 
-use analyzer_core::{
-    model::{BlockRect, MotionVector},
+use analyzer_core::model::{BlockRect, MotionVector};
+use analyzer_playback::{
     prediction::{
         AvcMethod, AvcPredictor, AvcRule, Collocated, Decision, Neighbor, PredictionUnit,
         TemporalScale, Weight, Weighting,

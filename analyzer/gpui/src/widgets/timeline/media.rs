@@ -84,7 +84,9 @@ impl Timeline {
             cx.spawn(async move |this, cx| {
                 let results = cx
                     .background_executor()
-                    .spawn(async move { waveforms::measure(&session, &ids, &stop) })
+                    .spawn(
+                        async move { waveforms::measure(crate::playback(), &session, &ids, &stop) },
+                    )
                     .await;
                 let _ = this.update(cx, |timeline, cx| {
                     timeline.waveforms.finish(results);
@@ -98,9 +100,14 @@ impl Timeline {
             cx.spawn(async move |this, cx| {
                 let results = cx
                     .background_executor()
-                    .spawn(
-                        async move { analyzer_runtime::thumbnails::build(&session, &ids, &stop) },
-                    )
+                    .spawn(async move {
+                        analyzer_runtime::thumbnails::build(
+                            crate::playback(),
+                            &session,
+                            &ids,
+                            &stop,
+                        )
+                    })
                     .await;
                 let _ = this.update(cx, |timeline, cx| {
                     timeline.pictures.finish(
@@ -120,7 +127,7 @@ impl Timeline {
 mod tests {
     use super::*;
     use analyzer_app::{SessionId, SessionState};
-    use analyzer_core::{AnalysisSession, demo};
+    use analyzer_inputs::demo;
     use std::sync::atomic::Ordering;
     #[test]
     fn cache_separates_missing_silent_and_cancelled_and_invalidates_on_source_change() {
@@ -130,7 +137,8 @@ mod tests {
                 "demo".into(),
                 None,
                 false,
-                AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None).unwrap(),
+                analyzer_inputs::Inputs::from_bytes("a.flv", demo::build_demo_flv_bytes(), None)
+                    .unwrap(),
             )
             .0
         };

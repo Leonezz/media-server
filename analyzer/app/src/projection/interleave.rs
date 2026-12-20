@@ -4,8 +4,8 @@
 use std::borrow::Cow;
 
 use analyzer_core::{
-    EntityAnchor, FrameId, FrameKind, HttpSegment, InputFormat, MediaFrame, PacketId, TrackKind,
-    TransportId,
+    EntityAnchor, FrameId, FrameKind, InputFormat, MediaFrame, PacketId, TrackKind, TransportId,
+    WireSegment,
 };
 use rust_i18n::t;
 
@@ -16,7 +16,7 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimingField {
-    Http(TransportId),
+    Wire(TransportId),
     Packet(PacketId),
     Media { start: usize, end: usize },
     Container,
@@ -53,9 +53,9 @@ pub struct InterleaveWindow {
 }
 
 impl SessionState {
-    pub fn frame_http_spans(&self, frame: &MediaFrame) -> Vec<HttpSegment> {
+    pub fn frame_wire_spans(&self, frame: &MediaFrame) -> Vec<WireSegment> {
         if self.transport_view == TransportView::Full {
-            self.session.http_media_spans(frame.byte_range.clone())
+            self.session.wire_media_spans(frame.byte_range.clone())
         } else {
             vec![]
         }
@@ -65,18 +65,18 @@ impl SessionState {
         if self.transport_view != TransportView::Full {
             return vec![];
         }
-        if self.session.supports_http_mapping() {
+        if self.session.supports_wire_mapping() {
             return self
-                .frame_http_spans(f)
+                .frame_wire_spans(f)
                 .into_iter()
                 .filter_map(|part| {
                     let id = part.record;
-                    let http = self.session.transport_event(id)?.http.as_ref()?;
-                    let number = http.chunk_number.unwrap_or(id.0 as usize);
+                    let wire = self.session.transport_event(id)?.wire.as_ref()?;
+                    let number = wire.chunk_number.unwrap_or(id.0 as usize);
                     Some(TransportPart {
-                        field: TimingField::Http(id),
+                        field: TimingField::Wire(id),
                         number,
-                        description: t!("interleave_http", part = number, kind = http.kind.label(), transport = id.0, bytes = part.media.len(), record = f.id.0, offset = part.wire.start : {:X}).into_owned(),
+                        description: t!("interleave_wire", protocol = wire.kind.protocol, part = number, kind = wire.kind.label, transport = id.0, bytes = part.media.len(), record = f.id.0, offset = part.wire.start : {:X}).into_owned(),
                     })
                 })
                 .collect();
@@ -109,10 +109,11 @@ impl SessionState {
     pub fn selected_timing_field(&self) -> Option<TimingField> {
         match self.selection.anchor {
             EntityAnchor::Transport(id) => {
-                return Some(TimingField::Http(self.mounted_byte_record().unwrap_or(id)));
+                return Some(TimingField::Wire(self.mounted_byte_record().unwrap_or(id)));
             }
             EntityAnchor::Packet(id)
-                if self.session.has_packet_arrivals && self.session.format != InputFormat::Mp4 =>
+                if self.session.has_packet_arrivals
+                    && self.session.format.layout() != analyzer_core::RecordLayout::Samples =>
             {
                 return Some(TimingField::Packet(id));
             }
@@ -121,13 +122,10 @@ impl SessionState {
         let view = self.inspect_view.as_ref()?;
         let node = view.tree.get(self.selection.selected_node_id?)?;
         node.parent?;
+        let profile = self.session.format.profile;
         match node.name() {
-            "source_dts"
-            | "decode_time_ns"
-            | "timestamp_low24"
-            | "timestamp_extended"
-            | "effective_timestamp_ms" => Some(TimingField::Decode),
-            "presentation_time_ns" | "composition_offset" | "composition_time" | "timestamp" => {
+            field if profile.decode_fields.contains(&field) => Some(TimingField::Decode),
+            field if profile.presentation_fields.contains(&field) => {
                 Some(TimingField::Presentation)
             }
             _ => match self.selected_syntax_layer()? {
@@ -153,16 +151,22 @@ impl SessionState {
         for f in session.frames.range(start..start + count) {
             let point = TimingPoint::new(session, f.id)?;
             let transport = self.transport_parts(f);
-            let tag = match session.format {
-                InputFormat::Flv => session.track(f.track_id).map(|t| match t.kind {
-                    TrackKind::Video => t!("action_video"),
-                    TrackKind::Audio => t!("action_audio"),
-                    TrackKind::Script => t!("present_script"),
-                    TrackKind::Signaling => t!("interleave_control"),
-                    TrackKind::Unknown => t!("overview_unknown_track"),
-                }),
-                InputFormat::Mp4 => session.mp4_sample_box(f).map(|(_, label)| label.into()),
-                InputFormat::Ivf => Some(t!("interleave_frame")),
+            let tag = match session.format.layout() {
+                analyzer_core::RecordLayout::Tags => {
+                    session.track(f.track_id).map(|t| match t.kind {
+                        TrackKind::Video => t!("action_video"),
+                        TrackKind::Audio => t!("action_audio"),
+                        TrackKind::Script => t!("present_script"),
+                        TrackKind::Signaling => t!("interleave_control"),
+                        TrackKind::Unknown => t!("overview_unknown_track"),
+                    })
+                }
+                analyzer_core::RecordLayout::Samples => {
+                    session.enclosing_packet(f).map(|(_, label)| label.into())
+                }
+                analyzer_core::RecordLayout::Frames if !session.format.profile.audio_header => {
+                    Some(t!("interleave_frame"))
+                }
                 _ => None,
             };
             let badge = frame_badge(session, f);
@@ -199,8 +203,8 @@ impl SessionState {
             records,
             selected: selected - start,
             layers,
-            transport: if session.supports_http_mapping() {
-                "HTTP".into()
+            transport: if session.supports_wire_mapping() {
+                session.wire_protocol().unwrap_or("Transport").into()
             } else {
                 t!("interleave_packets")
             },
@@ -213,7 +217,7 @@ impl SessionState {
             return Vec::new();
         };
         let format = self.session.format;
-        if !matches!(format, InputFormat::Flv | InputFormat::Mp4) {
+        if format.profile.decode_fields.is_empty() {
             return Vec::new();
         }
         let payload = f.payload_range.clone();
@@ -251,15 +255,15 @@ impl SessionState {
                 }
                 self.select_media_range(start..end)
             }
-            TimingField::Http(record) => {
+            TimingField::Wire(record) => {
                 let Some(part) = self
-                    .frame_http_spans(f)
+                    .frame_wire_spans(f)
                     .into_iter()
                     .find(|p| p.record == record)
                 else {
                     return vec![];
                 };
-                let Some((_, wire)) = self.session.http_record_span(record) else {
+                let Some((_, wire)) = self.session.wire_record_span(record) else {
                     return vec![];
                 };
                 let effects = self.select_anchor(EntityAnchor::Transport(record), false);
@@ -267,8 +271,10 @@ impl SessionState {
                 self.inspect_payload_byte(part.wire.start - wire.start);
                 effects
             }
-            TimingField::Container if self.session.format == InputFormat::Mp4 => {
-                let Some((packet, _)) = self.session.mp4_sample_box(f) else {
+            TimingField::Container
+                if self.session.format.layout() == analyzer_core::RecordLayout::Samples =>
+            {
+                let Some((packet, _)) = self.session.enclosing_packet(f) else {
                     return vec![];
                 };
                 self.byte_domain = None;
@@ -318,7 +324,7 @@ impl SessionState {
         payload: std::ops::Range<usize>,
     ) {
         use TimingField::*;
-        if format == InputFormat::Mp4
+        if format.layout() == analyzer_core::RecordLayout::Samples
             && let Some(slot) = self
                 .selection
                 .lineage_stack
@@ -332,15 +338,11 @@ impl SessionState {
         let Some(view) = &self.inspect_view else {
             return;
         };
-        let names: &[&str] = match (format, field) {
-            (InputFormat::Flv, Container) => &["tag_type"],
-            (InputFormat::Ivf, Container) => &["frame_size"],
-            (InputFormat::Flv, Decode) => &["timestamp_low24"],
-            (InputFormat::Flv, Presentation) => &["composition_time", "timestamp_low24"],
-            (InputFormat::Ivf, Presentation) => &["timestamp"],
-            (InputFormat::Mp4, Decode) => &["decode_time_ns"],
-            (InputFormat::Mp4, Presentation) => &["presentation_time_ns"],
-            (_, Codec) => {
+        let names: &[&str] = match field {
+            Container => format.profile.container_fields,
+            Decode => format.profile.decode_fields,
+            Presentation => format.profile.presentation_fields,
+            Codec => {
                 if let Some((id, ..)) = self.damaged_length() {
                     self.select_syntax_node(id);
                     return;
@@ -374,7 +376,7 @@ mod tests {
         AnalysisView, AppCommand, RecordPartKind, SyntaxScope, TimingMode, WorkspaceEngine,
         timing_window,
     };
-    use analyzer_core::demo;
+    use analyzer_inputs::demo;
 
     fn fixture() -> (WorkspaceEngine, FrameId) {
         let source = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
@@ -446,11 +448,11 @@ mod tests {
             .find(|a| a.command == AppCommand::TraceDecodeTime(frame))
             .unwrap();
         let s = &engine.active_tab().session;
-        assert_eq!(s.truncated_nalu_size(frame), Some((64, 4)));
+        assert_eq!(s.truncated_length(frame), Some((64, 4)));
         assert_eq!(
             s.frames
                 .iter()
-                .filter(|f| s.truncated_nalu_size(f.id).is_some())
+                .filter(|f| s.truncated_length(f.id).is_some())
                 .count(),
             1
         );
@@ -467,7 +469,7 @@ mod tests {
         assert_eq!(selected_name(tab), "nalu_length");
         assert_eq!(
             tab.damaged_length().map(|(_, n, k)| (n, k)),
-            tab.session.truncated_nalu_size(frame)
+            tab.session.truncated_length(frame)
         );
     }
 
@@ -502,7 +504,7 @@ mod tests {
         let previous = timing_window(tab, 7).unwrap().previous.unwrap();
         assert_ne!(previous.id.0 + 1, frame.0);
         for part in &column.transport {
-            let TimingField::Http(id) = part.field else {
+            let TimingField::Wire(id) = part.field else {
                 panic!()
             };
             engine.reduce(AppCommand::SelectTimingField {
@@ -545,7 +547,7 @@ mod tests {
         let anchor = tab.selection.anchor;
         let field = tab.selection.selected_node_id;
         let span = tab.record_map().unwrap().field_span.unwrap();
-        let parts = tab.session.http_media_spans(span);
+        let parts = tab.session.wire_media_spans(span);
         assert_eq!(parts.len(), 2);
         assert_eq!(anchor, EntityAnchor::Transport(parts[0].record));
         assert_eq!(tab.mounted_byte_record(), Some(parts[0].record));
@@ -559,7 +561,7 @@ mod tests {
             assert_eq!(tab.mounted_byte_record(), Some(parts[1].record));
             assert_eq!(
                 tab.selected_timing_field(),
-                Some(TimingField::Http(parts[1].record))
+                Some(TimingField::Wire(parts[1].record))
             );
             assert_eq!(tab.record_map().unwrap().cursor, Some(parts[1].media.start));
         }

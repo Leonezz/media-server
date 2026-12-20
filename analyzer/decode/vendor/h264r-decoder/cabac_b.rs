@@ -17,7 +17,7 @@ use crate::avc::trace::cabac_mb::{
 };
 use h264r_decoder::dpb::RefStatus;
 use crate::avc::trace::mb::PictureState;
-use analyzer_core::prediction::{AvcMethod, AvcRule, TemporalScale};
+use analyzer_playback::prediction::{AvcMethod, AvcRule, TemporalScale};
 use crate::prediction::rect;
 
 /// Decode all macroblocks of a CABAC B slice into `frame` and `state`.

@@ -637,11 +637,11 @@ mod tests {
 
     #[test]
     fn slice_steps_preserve_reverse_links_and_picture_steps_forget_both_pages() {
-        use analyzer_core::{AnalysisSession, ByteSource, InputFormat};
+        use analyzer_core::ByteSource;
         let bytes = include_bytes!("../../../decode/tests/translation.h265");
-        let session = AnalysisSession::from_source(
+        let session = analyzer_inputs::Inputs::from_source(
             ByteSource::from_bytes("translation.h265", bytes.as_slice().into()),
-            InputFormat::AnnexBHevc,
+            analyzer_inputs::formats::HEVC_ANNEX_B,
         )
         .unwrap();
         let first = Some(SubUnitId(3));
@@ -1013,9 +1013,10 @@ mod tests {
 
     #[test]
     fn timeline_drag_is_local_until_release_and_bound_to_its_source() {
-        use analyzer_core::{AnalysisSession, demo};
+        use analyzer_inputs::demo;
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
         tab.select_anchor(EntityAnchor::Frame(FrameId(3)), true);
         let start = tab.timeline_model.frame_items[9].clone();

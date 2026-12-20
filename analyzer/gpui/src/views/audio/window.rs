@@ -396,12 +396,15 @@ pub(super) fn transport(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{AnalysisSession, demo::DEMO_AAC_ADTS};
     use analyzer_decode::analyze_audio_context;
+    use analyzer_inputs::demo::DEMO_AAC_ADTS;
     #[test]
     fn playback_regions_never_cross_a_missing_packet_or_hidden_edge() {
-        let session = AnalysisSession::from_bytes("test.aac", DEMO_AAC_ADTS.into(), None).unwrap();
-        let mut data = analyze_audio_context(&session, FrameId(1), 1, &false.into()).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_bytes("test.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+        let mut data =
+            analyze_audio_context(crate::playback(), &session, FrameId(1), 1, &false.into())
+                .unwrap();
         assert_eq!(
             nearby(&data, FrameId(1), 0..data.samples(), false),
             Some(1024..2048)

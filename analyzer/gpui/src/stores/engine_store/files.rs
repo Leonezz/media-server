@@ -31,7 +31,7 @@ fn open_failure(
 ) -> Notice {
     let (kind, file) = match target {
         OpenTarget::File(index) => ("file", Some(index + 1)),
-        OpenTarget::Mp4Pair => ("mp4_pair", None),
+        OpenTarget::Pair => ("mp4_pair", None),
         OpenTarget::Example => ("example", None),
     };
     log_failure!(
@@ -48,7 +48,7 @@ fn open_failure(
         OpenTarget::File(index) => {
             t!("file_number", locale = language, number = index + 1).into_owned()
         }
-        OpenTarget::Mp4Pair => t!("mp4_pair_failed", locale = language).into_owned(),
+        OpenTarget::Pair => t!("mp4_pair_failed", locale = language).into_owned(),
         OpenTarget::Example => t!("example_file", locale = language).into_owned(),
     })
 }
@@ -76,9 +76,9 @@ impl EngineStore {
         // Start I/O while GPUI is preparing the first window frame.
         let worker = cx.background_executor().spawn(async move {
             if paths.is_empty() {
-                analyzer_runtime::open_example()
+                analyzer_runtime::open_example(analyzer_decode::demo::example())
             } else {
-                request.run(paths)
+                request.run(&analyzer_live::Recordings, paths)
             }
         });
         cx.spawn(async move |this, cx| {
@@ -152,7 +152,10 @@ fn failed_file_opens_report_the_selection_once_without_paths() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
     let dir = tempfile::tempdir().unwrap();
-    let batch = FileRequest::default().run(vec![dir.path().join("PRIVATE.flv")]);
+    let batch = FileRequest::default().run(
+        &analyzer_live::Recordings,
+        vec![dir.path().join("PRIVATE.flv")],
+    );
     let (target, error) = batch.errors.into_iter().next().unwrap();
     let message = open_failure(TaskId(23), target, error);
     for (language, prefix) in [("en", "File 1"), ("zh-CN", "第 1 个文件")] {

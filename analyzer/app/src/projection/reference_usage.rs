@@ -369,7 +369,7 @@ mod tests {
         PictureReferences {
             dpb: Default::default(),
             poc: 2,
-            details: PictureDetails::Avc {
+            details: PictureDetails::FrameNumber {
                 frame_num: 1,
                 prediction_poc: 2,
             },

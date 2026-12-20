@@ -160,7 +160,9 @@ opus = "0.4.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 
 analyzer-core = { path = "analyzer/core" }
+analyzer-inputs = { path = "analyzer/inputs" }
 analyzer-app = { path = "analyzer/app" }
+analyzer-playback = { path = "analyzer/playback" }
 analyzer-decode = { path = "analyzer/decode" }
 analyzer-live = { path = "analyzer/live" }
 analyzer-runtime = { path = "analyzer/runtime" }

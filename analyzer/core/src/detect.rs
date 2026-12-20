@@ -1,231 +1,250 @@
-use std::path::Path;
+//! Source identity is independent of the available readers and decoders.
+use crate::{FrameTime, Key};
+use serde::{Serialize, Serializer};
 
-use codec_aac::adts::AdtsHeader;
-use codec_av1::obu::{Av1ObuHeader, Av1ObuType};
-use codec_h26x::annexb::start_code_len;
-use codec_hevc::nalu::HevcNaluType;
-use serde::{Deserialize, Serialize};
-use wire_codec::{ByteReader, WireDecode};
+/// Record layout governs byte projection. Different sources can use the
+/// same layout and expose different timing fields and export capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RecordLayout {
+    Tags,
+    Samples,
+    Frames,
+    StartCodes,
+    Elementary,
+    #[default]
+    Opaque,
+}
 
-/// Detected container, elementary-bitstream, capture, or text-signaling input format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum InputFormat {
-    Flv,
-    Mp4,
-    AnnexBH264,
-    AnnexBHevc,
-    Av1Obu,
-    Ivf,
-    AacAdts,
-    Pcap,
-    PcapNg,
-    Rtsp,
-    Sdp,
-    Unknown,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Clocks {
+    #[default]
+    Both,
+    Presentation,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FormatProfile {
+    pub label: &'static str,
+    pub badge: &'static str,
+    pub layout: RecordLayout,
+    pub extension: Option<&'static str>,
+    pub clocks: Clocks,
+    pub container_fields: &'static [&'static str],
+    pub decode_fields: &'static [&'static str],
+    pub presentation_fields: &'static [&'static str],
+    pub audio_header: bool,
+}
+
+impl FormatProfile {
+    pub const fn new(label: &'static str, badge: &'static str) -> Self {
+        Self {
+            label,
+            badge,
+            layout: RecordLayout::Opaque,
+            extension: None,
+            clocks: Clocks::Both,
+            container_fields: &[],
+            decode_fields: &[],
+            presentation_fields: &[],
+            audio_header: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InputFormat {
+    pub id: Key,
+    pub profile: &'static FormatProfile,
 }
 
 impl InputFormat {
-    pub const fn is_annex_b(self) -> bool {
-        matches!(self, Self::AnnexBH264 | Self::AnnexBHevc)
+    pub const UNKNOWN: Self = Self::new("Unknown", &FormatProfile::new("Unknown", "RAW"));
+    pub const fn new(name: &'static str, profile: &'static FormatProfile) -> Self {
+        Self {
+            id: Key::literal(name),
+            profile,
+        }
     }
-
-    #[inline]
+    pub const fn layout(self) -> RecordLayout {
+        self.profile.layout
+    }
+    pub const fn uses_start_codes(self) -> bool {
+        matches!(self.layout(), RecordLayout::StartCodes)
+    }
     pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Flv => "FLV",
-            Self::Mp4 => "MP4 / fMP4",
-            Self::AnnexBH264 => "H.264 Annex-B",
-            Self::AnnexBHevc => "HEVC Annex-B",
-            Self::Av1Obu => "AV1 OBU",
-            Self::Ivf => "IVF",
-            Self::AacAdts => "AAC ADTS",
-            Self::Pcap => "PCAP",
-            Self::PcapNg => "PCAPNG",
-            Self::Rtsp => "RTSP",
-            Self::Sdp => "SDP",
-            Self::Unknown => "Unknown",
+        self.profile.label
+    }
+    pub fn has_dts(self) -> bool {
+        self.profile.clocks == Clocks::Both
+    }
+    pub fn has_pts(self, time: Option<&FrameTime>) -> bool {
+        match self.profile.clocks {
+            Clocks::Both => true,
+            Clocks::None => false,
+            Clocks::Presentation => time.is_some_and(|t| t.checked_micros().is_some()),
         }
     }
 }
-
-/// Supported live-capture transport protocols shared across analyzer crates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum LiveProtocol {
-    HttpFlv,
-    HttpFmp4,
-    Hls,
-    Dash,
-    Rtmp,
-    Rtsp,
-    Moq,
+impl Default for InputFormat {
+    fn default() -> Self {
+        Self::UNKNOWN
+    }
+}
+impl std::fmt::Debug for InputFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.id.fmt(f)
+    }
+}
+impl Serialize for InputFormat {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.id.serialize(s)
+    }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LiveProtocol {
+    pub id: Key,
+    pub name: &'static str,
+    pub schemes: &'static [&'static str],
+    pub format: InputFormat,
+    pub strip_transport: bool,
+    pub request_keyframe: bool,
+}
 impl LiveProtocol {
-    pub const HTTP_PROTOCOLS: &'static [Self] =
-        &[Self::HttpFlv, Self::HttpFmp4, Self::Hls, Self::Dash];
-    pub const HTTPS_PROTOCOLS: &'static [Self] = &[
-        Self::HttpFlv,
-        Self::HttpFmp4,
-        Self::Hls,
-        Self::Dash,
-        Self::Moq,
-    ];
-
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::HttpFlv => "HTTP-FLV",
-            Self::HttpFmp4 => "HTTP-fMP4",
-            Self::Hls => "HLS",
-            Self::Dash => "DASH",
-            Self::Rtmp => "RTMP",
-            Self::Rtsp => "RTSP",
-            Self::Moq => "MoQ",
-        }
+        self.name
     }
-
     pub const fn supports_strip(self) -> bool {
-        matches!(
-            self,
-            Self::HttpFlv | Self::HttpFmp4 | Self::Hls | Self::Dash
-        )
+        self.strip_transport
     }
-
     pub const fn input_format(self) -> InputFormat {
-        match self {
-            Self::HttpFlv => InputFormat::Flv,
-            Self::HttpFmp4 | Self::Hls | Self::Dash => InputFormat::Mp4,
-            Self::Rtsp => InputFormat::Rtsp,
-            Self::Rtmp | Self::Moq => InputFormat::Unknown,
-        }
+        self.format
     }
-
     pub fn accepts_scheme(self, scheme: &str) -> bool {
-        match self {
-            Self::HttpFlv | Self::HttpFmp4 | Self::Hls | Self::Dash => {
-                matches!(scheme, "http" | "https")
-            }
-            Self::Rtmp => matches!(scheme, "rtmp" | "rtmps"),
-            Self::Rtsp => matches!(scheme, "rtsp" | "rtsps"),
-            Self::Moq => matches!(scheme, "https" | "moq" | "moqt" | "quic" | "wt"),
-        }
+        self.schemes.contains(&scheme)
+    }
+}
+impl std::fmt::Debug for LiveProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.id.fmt(f)
+    }
+}
+impl Serialize for LiveProtocol {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.id.serialize(s)
     }
 }
 
-/// Detect the input format using magic bytes / headers first, falling back to file extension.
-pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
-    if bytes.len() >= 3 && &bytes[..3] == b"FLV" {
-        return InputFormat::Flv;
-    }
+use crate::{AnalyzerError, AnalyzerResult, ByteSource, IndexObserver};
+use std::path::Path;
 
-    if bytes.len() >= 4 && &bytes[..4] == b"DKIF" {
-        return InputFormat::Ivf;
-    }
+/// Evidence is ranked independently of installation order. A container
+/// signature can look like an elementary start code. An extension outranks
+/// a heuristic but can never override a validated signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Evidence {
+    #[default]
+    None,
+    Heuristic,
+    Extension,
+    Signature,
+}
 
-    if bytes.len() >= 4 {
-        let magic = &bytes[..4];
-        if magic == [0x0a, 0x0d, 0x0d, 0x0a] {
-            return InputFormat::PcapNg;
-        }
-        if magic == [0xd4, 0xc3, 0xb2, 0xa1]
-            || magic == [0xa1, 0xb2, 0xc3, 0xd4]
-            || magic == [0x4d, 0x3c, 0xb2, 0xa1]
-            || magic == [0xa1, 0xb2, 0x3c, 0x4d]
-        {
-            return InputFormat::Pcap;
-        }
-    }
+pub type PrefixPublisher<'a, D> =
+    dyn FnMut(usize, &mut D, &mut dyn IndexObserver) -> AnalyzerResult<()> + 'a;
+pub struct FormatReader<D> {
+    pub format: InputFormat,
+    pub signature: fn(&[u8]) -> bool,
+    pub extension: fn(&str) -> bool,
+    pub heuristic: fn(&[u8]) -> bool,
+    pub read: Read<D>,
+}
 
-    // A 32-bit box size can also look like an Annex B start code. Check the
-    // first FourCC before trying to classify the payload as a raw bitstream.
-    if mp4_adapter::demux::looks_like_mp4(bytes) {
-        return InputFormat::Mp4;
-    }
-
-    if looks_like_rtsp(bytes) {
-        return InputFormat::Rtsp;
-    }
-
-    if looks_like_sdp(bytes) {
-        return InputFormat::Sdp;
-    }
-
-    if let Some(ext) = path
-        .and_then(|p| p.extension())
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-    {
-        match ext.as_str() {
-            "flv" => return InputFormat::Flv,
-            e if mp4_adapter::Mp4FileKind::from_extension(e).is_some() => return InputFormat::Mp4,
-            "h264" | "264" | "avc" => return InputFormat::AnnexBH264,
-            "h265" | "265" | "hevc" => return InputFormat::AnnexBHevc,
-            "ivf" => return InputFormat::Ivf,
-            "obu" | "av1" => return InputFormat::Av1Obu,
-            "aac" | "adts" => return InputFormat::AacAdts,
-            "pcap" => return InputFormat::Pcap,
-            "pcapng" => return InputFormat::PcapNg,
-            "rtsp" => return InputFormat::Rtsp,
-            "sdp" => return InputFormat::Sdp,
-            _ => {}
+impl<D> FormatReader<D> {
+    pub const fn new(
+        format: InputFormat,
+        read: fn(&ByteSource, &mut dyn IndexObserver) -> AnalyzerResult<D>,
+    ) -> Self {
+        Self {
+            format,
+            signature: |_| false,
+            extension: |_| false,
+            heuristic: |_| false,
+            read: Read::Whole(read),
         }
     }
-
-    let prefix = start_code_len(bytes);
-    if prefix != 0
-        && let Some(&first) = bytes.get(prefix)
-    {
-        return if HevcNaluType::is_parameter_set_header(first) {
-            InputFormat::AnnexBHevc
+    fn probe(&self, bytes: &[u8], ext: Option<&str>) -> Evidence {
+        if (self.signature)(bytes) {
+            Evidence::Signature
+        } else if ext.is_some_and(self.extension) {
+            Evidence::Extension
+        } else if (self.heuristic)(bytes) {
+            Evidence::Heuristic
         } else {
-            InputFormat::AnnexBH264
+            Evidence::None
+        }
+    }
+}
+
+pub enum Read<D> {
+    Whole(fn(&ByteSource, &mut dyn IndexObserver) -> AnalyzerResult<D>),
+    Progressive(
+        fn(&ByteSource, &mut dyn IndexObserver, &mut PrefixPublisher<'_, D>) -> AnalyzerResult<D>,
+    ),
+}
+
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+#[error("duplicate or reserved reader ID {0}")]
+pub struct ReaderConflict(pub Key);
+
+pub struct Readers<'a, D>(&'a [FormatReader<D>]);
+impl<'a, D> Readers<'a, D> {
+    pub fn try_new(readers: &'a [FormatReader<D>]) -> Result<Self, ReaderConflict> {
+        for (i, reader) in readers.iter().enumerate() {
+            let key = reader.format.id;
+            if key == InputFormat::UNKNOWN.id || readers[..i].iter().any(|r| r.format.id == key) {
+                return Err(ReaderConflict(key));
+            }
+        }
+        Ok(Self(readers))
+    }
+    pub fn formats(&self) -> impl Iterator<Item = InputFormat> + '_ {
+        self.0.iter().map(|r| r.format)
+    }
+    pub fn detect(&self, bytes: &[u8], path: Option<&Path>) -> InputFormat {
+        let ext = path
+            .and_then(Path::extension)
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        let mut best = Evidence::None;
+        let mut candidate = InputFormat::UNKNOWN;
+        for reader in self.0 {
+            let evidence = reader.probe(bytes, ext.as_deref());
+            if evidence > best {
+                best = evidence;
+                candidate = reader.format
+            } else if evidence == best {
+                candidate = InputFormat::UNKNOWN;
+            }
+        }
+        candidate
+    }
+    pub fn read(
+        &self,
+        format: InputFormat,
+        source: &ByteSource,
+        observer: &mut dyn IndexObserver,
+        publish: &mut PrefixPublisher<'_, D>,
+    ) -> AnalyzerResult<D> {
+        let Some(reader) = self.0.iter().find(|r| r.format == format) else {
+            return Err(AnalyzerError::UnsupportedFormat(
+                "unrecognized input format".to_owned(),
+            ));
         };
+        match reader.read {
+            Read::Whole(run) => run(source, observer),
+            Read::Progressive(run) => run(source, observer, publish),
+        }
     }
-
-    if bytes.len() >= AdtsHeader::LEN && AdtsHeader::has_syncword(bytes) {
-        return InputFormat::AacAdts;
-    }
-
-    if let Ok(header) = Av1ObuHeader::decode(&mut ByteReader::new(bytes))
-        && header.has_size_field
-        && matches!(
-            header.obu_type,
-            Av1ObuType::SequenceHeader
-                | Av1ObuType::TemporalDelimiter
-                | Av1ObuType::FrameHeader
-                | Av1ObuType::Frame
-        )
-    {
-        return InputFormat::Av1Obu;
-    }
-
-    InputFormat::Unknown
-}
-
-fn looks_like_rtsp(bytes: &[u8]) -> bool {
-    let prefix = &bytes[..bytes.len().min(64)];
-    let Ok(s) = std::str::from_utf8(prefix) else {
-        return false;
-    };
-    const RTSP_STARTS: &[&str] = &[
-        "RTSP/1.0",
-        "OPTIONS ",
-        "DESCRIBE ",
-        "ANNOUNCE ",
-        "SETUP ",
-        "PLAY ",
-        "PAUSE ",
-        "TEARDOWN ",
-        "GET_PARAMETER ",
-        "SET_PARAMETER ",
-        "RECORD ",
-    ];
-    RTSP_STARTS.iter().any(|p| s.starts_with(p))
-}
-
-fn looks_like_sdp(bytes: &[u8]) -> bool {
-    let prefix = &bytes[..bytes.len().min(16)];
-    let Ok(s) = std::str::from_utf8(prefix) else {
-        return false;
-    };
-    s.starts_with("v=0\r\n") || s.starts_with("v=0\n")
 }

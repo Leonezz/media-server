@@ -1,0 +1,15 @@
+[package]
+name = "analyzer-playback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+analyzer-core.workspace = true
+symphonia-core.workspace = true
+thiserror.workspace = true
+yams-diagnostics = { workspace = true, features = ["macros"] }

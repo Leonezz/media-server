@@ -1,7 +1,7 @@
 //! Compact AVC macroblock data and motion at 4×4 sample resolution.
 //! Lookup maps visible coordinates back to the original cropped picture.
 
-use analyzer_core::model::{
+use analyzer_playback::model::{
     AvcLuma, AvcSample, BlockRect, MotionVector, PictureGeometry, Prediction, PredictionCell,
 };
 use h264r_common::{params::Pps, tables::scan::chroma_qp};

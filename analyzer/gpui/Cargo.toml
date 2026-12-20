@@ -21,6 +21,8 @@ diagnostics = [
 ]
 
 [dependencies]
+analyzer-playback.workspace = true
+analyzer-inputs.workspace = true
 yams-diagnostics = { workspace = true, features = ["macros"] }
 gpui-kit.workspace = true
 rust-i18n.workspace = true

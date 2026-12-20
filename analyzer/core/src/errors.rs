@@ -28,20 +28,18 @@ pub enum AnalyzerError {
     RecordingRuntime,
 
     #[context]
-    #[error("local HLS recording failed ({})", recording_hint(.0))]
-    LocalHls,
-    #[context]
-    #[error("local DASH recording failed ({})", recording_hint(.0))]
-    LocalDash,
+    #[error("local recording failed ({})", recording_hint(.0))]
+    Manifest,
 
-    #[error("ISO BMFF: {0}")]
-    Mp4(#[from] mp4_adapter::errors::Mp4AdapterError),
+    #[context]
+    #[error("container operation failed")]
+    Container,
 
     #[context]
     #[error("could not index a recorded media sample")]
     RecordingSample,
     #[error(
-        "sample outside its ISO BMFF box (packet {packet}, offset {offset}, size {size}, available {available})"
+        "sample outside its source record (packet {packet}, offset {offset}, size {size}, available {available})"
     )]
     SampleRange {
         packet: u32,
@@ -49,32 +47,27 @@ pub enum AnalyzerError {
         size: u32,
         available: usize,
     },
-    #[error("missing or inconsistent MP4 source box for track {track_id}")]
+    #[error("missing or inconsistent source record for track {track_id}")]
     InvalidSampleSource { track_id: u32, init: u32 },
-    #[error("sample codec differs from MP4 track {track_id}")]
+    #[error("sample codec differs from track {track_id}")]
     SampleCodecMismatch { track_id: u32, init: u32 },
 
     #[error("unsupported or unrecognized input format: {0}")]
     UnsupportedFormat(String),
 
     #[context]
-    #[error("invalid FLV header")]
-    FlvHeader,
+    #[error("invalid {} header ({})", Self::header_format(.0),.0.diagnostic_or("recording.header").code())]
+    RecordingHeader,
     #[context]
-    #[error("invalid FLV tag")]
-    FlvTag,
+    #[error("invalid media record")]
+    InvalidRecord,
     #[context]
-    #[error("invalid AAC ADTS header")]
-    AdtsHeader,
-    #[error("invalid IVF header: {0}")]
-    IvfHeader(#[from] ivf_formats::IvfHeaderError),
-    #[context]
-    #[error("invalid SDP text encoding")]
-    SdpEncoding,
+    #[error("invalid text encoding")]
+    TextEncoding,
     #[context]
     #[error("cannot encode Stream Doctor report")]
     DoctorJson,
-    #[context(from = crate::dependencies::DependencyError, diagnostic)]
+    #[context]
     #[error("cannot export dependency graph")]
     Dependency,
 
@@ -88,19 +81,19 @@ pub enum AnalyzerError {
     },
     #[error("invalid {0} magic")]
     InvalidMagic(&'static str),
-    #[error("invalid FLV DataOffset {offset} for {bytes} bytes")]
-    FlvDataOffset { offset: usize, bytes: usize },
+    #[error("invalid data offset {offset} for {bytes} bytes")]
+    InvalidDataOffset { offset: usize, bytes: usize },
     #[error("no NAL units found in {bytes} bytes of Annex-B input")]
     MissingNalUnits { bytes: usize },
 
     #[error("invalid byte or frame range: {0}")]
     InvalidRange(String),
     #[error(
-        "MP4 tracks #{first} and #{second} have the same kind. Choose one track of each kind to include"
+        "Tracks #{first} and #{second} have the same kind. Choose one track of each kind to include"
     )]
-    AmbiguousMp4Tracks { first: u32, second: u32 },
-    #[error("Select at least one MP4 audio or video track with samples in the range")]
-    InvalidMp4Selection,
+    AmbiguousTracks { first: u32, second: u32 },
+    #[error("Select at least one audio or video track with samples in the range")]
+    InvalidTrackSelection,
 
     #[error("invalid filter expression at byte {offset}: {source}")]
     FilterSyntax {
@@ -121,7 +114,7 @@ impl Diagnostic for AnalyzerError {
         Some(match self {
             Self::Cancelled => reason!("analyzer.cancelled"),
             Self::Io(error) => return error.diagnostic(),
-            Self::Mp4(error) => return error.diagnostic(),
+            Self::Container(error) => return error.diagnostic(),
             Self::RecordingSample(source) => source.diagnostic_or("recording.sample"),
             Self::SampleRange {
                 packet,
@@ -145,15 +138,11 @@ impl Diagnostic for AnalyzerError {
             Self::ExportIo(source) => source.diagnostic_or("export.io"),
             Self::ProtectedRecording => reason!("export.protected_recording"),
             Self::RecordingRuntime(_) => reason!("analyzer.runtime"),
-            Self::LocalHls(source) | Self::LocalDash(source) => {
-                source.diagnostic_or("analyzer.recording")
-            }
+            Self::Manifest(source) => source.diagnostic_or("analyzer.recording"),
             Self::UnsupportedFormat(_) => reason!("analyzer.unsupported_format"),
-            Self::FlvHeader(source) => source.diagnostic_or("flv.header"),
-            Self::FlvTag(source) => source.diagnostic_or("flv.tag"),
-            Self::AdtsHeader(source) => source.diagnostic_or("aac.header"),
-            Self::IvfHeader(error) => return error.diagnostic(),
-            Self::SdpEncoding(source) => source.diagnostic_or("sdp.invalid_utf8"),
+            Self::RecordingHeader(source) => source.diagnostic_or("recording.header"),
+            Self::InvalidRecord(source) => source.diagnostic_or("recording.record"),
+            Self::TextEncoding(source) => source.diagnostic_or("recording.text_encoding"),
             Self::DoctorJson(source) => source.diagnostic_or("analyzer.doctor_json"),
             Self::Dependency(source) => source.diagnostic_or("analyzer.dependency"),
             Self::EmptyInput(format) => reason!("analyzer.empty", format = *format),
@@ -168,17 +157,17 @@ impl Diagnostic for AnalyzerError {
                 available = *available
             ),
             Self::InvalidMagic(format) => reason!("analyzer.invalid_magic", format = *format),
-            Self::FlvDataOffset { offset, bytes } => {
+            Self::InvalidDataOffset { offset, bytes } => {
                 reason!("flv.header_offset", offset = *offset, bytes = *bytes)
             }
             Self::MissingNalUnits { bytes } => reason!("annexb.missing_units", bytes = *bytes),
             Self::InvalidRange(_) => reason!("analyzer.invalid_range"),
-            Self::AmbiguousMp4Tracks { first, second } => reason!(
+            Self::AmbiguousTracks { first, second } => reason!(
                 "analyzer.ambiguous_mp4_tracks",
                 first = *first,
                 second = *second
             ),
-            Self::InvalidMp4Selection => reason!("analyzer.invalid_mp4_selection"),
+            Self::InvalidTrackSelection => reason!("analyzer.invalid_mp4_selection"),
             Self::FilterSyntax {
                 offset,
                 origin,
@@ -191,13 +180,30 @@ impl Diagnostic for AnalyzerError {
 }
 
 impl AnalyzerError {
+    /// The reader supplies a reviewed, static format label. Never include a
+    /// file name, URL or input bytes in a diagnostic label.
+    pub fn header_format(source: &ContextError) -> &'static str {
+        source
+            .context()
+            .fields()
+            .iter()
+            .find_map(|field| match (field.key, field.value) {
+                ("format", yams_diagnostics::Value::Label(name)) => Some(name),
+                _ => None,
+            })
+            .unwrap_or("recording")
+    }
+
     /// Render operator guidance separately from untrusted file and peer text.
     pub fn public_message(&self) -> String {
         let report =
             DiagnosticReport::capture(self).with_fallback(self.diagnostic_or("analyzer.failed"));
         match self {
             Self::Io(_) => format!("file operation failed ({report})"),
-            Self::Mp4(_) => format!("ISO BMFF operation failed ({report})"),
+            Self::RecordingHeader(source) => {
+                format!("invalid {} header ({report})", Self::header_format(source))
+            }
+            Self::Container(_) => format!("container operation failed ({report})"),
             Self::FilterSyntax { .. } => format!("invalid filter expression ({report})"),
             _ => format!("{self} ({report})"),
         }

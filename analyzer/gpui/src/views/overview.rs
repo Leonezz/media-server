@@ -492,7 +492,9 @@ fn problem_row(
         .unwrap_or_else(|| t!("stage_source").into_owned());
     let (title, detail) = crate::widgets::evidence::describe(&tab.session, issue);
     let command = match (issue.code.as_str(), issue.frame_id) {
-        ("DTS_ROLLBACK", Some(frame)) if tab.session.format == analyzer_core::InputFormat::Flv => {
+        ("DTS_ROLLBACK", Some(frame))
+            if tab.session.format.layout() == analyzer_core::RecordLayout::Tags =>
+        {
             AppCommand::TraceDecodeTime(frame)
         }
         ("CORRUPTED_FRAME", Some(frame)) => AppCommand::TraceFrame { frame, http: false },

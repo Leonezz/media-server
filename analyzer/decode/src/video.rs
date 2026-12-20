@@ -1,53 +1,41 @@
-use analyzer_core::{AnalysisSession, CodecKind, FrameId, FrameKind, TrackKind};
+use crate::{errors::VideoIssue, prediction::Capture};
+use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, TrackKind};
+pub(crate) use analyzer_playback::DecodePurpose;
+use analyzer_playback::{DecodeState, DecodedVideoFrame, PredictionError, VideoError};
 
-use crate::{
-    DecodeState, VideoDecoder,
-    avc::AvcDecoder,
-    errors::{VideoError, VideoIssue},
-    hevc::HevcDecoder,
-};
-
-/// Upper bound on track records in a cold reference scan or sample trace,
-/// including intervening configuration, metadata and decoder read-ahead.
-pub const MAX_ANALYSIS_RECORDS: usize = 512;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecodePurpose {
-    Thumbnail,
-    Preview,
-    Analysis,
-}
-
-/// One prediction context per codec, owned by a single decode worker.
-#[derive(Default)]
-pub struct HybridVideoDecoder {
-    pub(crate) avc: AvcDecoder,
-    hevc: HevcDecoder,
-}
-
-impl HybridVideoDecoder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The caller can supersede a seek between access units, including midway
-    /// through replaying a long GOP. A partial replay never advances the cursor.
-    pub fn decode_cancellable(
+/// Shared replay contract for the built-in sample probes. Other playback
+/// providers can implement VideoBackend directly without a block map.
+pub(crate) trait PictureDecoder: Send + Default {
+    fn decode(
         &mut self,
         session: &AnalysisSession,
-        frame_id: FrameId,
+        target: &MediaFrame,
+        purpose: DecodePurpose,
+        capture: Option<&mut Capture>,
         cancelled: impl FnMut() -> bool,
-    ) -> DecodeState {
-        self.decode(
-            session,
-            frame_id,
-            DecodePurpose::Preview,
-            None,
-            cancelled,
-            &mut None,
-        )
+        blocked: &mut Option<FrameId>,
+    ) -> Result<DecodedVideoFrame, VideoError>;
+
+    fn repeat_probe(
+        &mut self,
+        _session: &AnalysisSession,
+        _target: &MediaFrame,
+        _expected: &DecodedVideoFrame,
+        _capture: &mut Capture,
+        _cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, PredictionError> {
+        Ok(false)
     }
 
+    fn supports_thumbnail(&self, _session: &AnalysisSession, _id: FrameId) -> bool {
+        true
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Decoder<T: PictureDecoder>(pub(crate) T);
+
+impl<T: PictureDecoder> Decoder<T> {
     /// Only a deterministic failure while replaying a *prerequisite* from
     /// scratch can stop subsequent cold seeks from this exact start. Failure
     /// to emit the target itself (or build its block map) is insufficient.
@@ -71,23 +59,6 @@ impl HybridVideoDecoder {
             &mut blocked,
         );
         (state, blocked.filter(|_| !stopped))
-    }
-
-    /// Thumbnails share the reconstruction path but never need a block map.
-    pub fn decode_thumbnail(
-        &mut self,
-        session: &AnalysisSession,
-        frame_id: FrameId,
-        cancelled: impl FnMut() -> bool,
-    ) -> DecodeState {
-        self.decode(
-            session,
-            frame_id,
-            DecodePurpose::Thumbnail,
-            None,
-            cancelled,
-            &mut None,
-        )
     }
 
     pub(crate) fn decode(
@@ -117,31 +88,19 @@ impl HybridVideoDecoder {
             };
         }
 
-        if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
-            || !frame.codec.supports_video_preview()
-        {
+        if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
             return DecodeState::Undecodable {
                 missing_prereq: VideoIssue::unsupported(frame).at(frame_id, "select"),
                 nearest_keyframe: None,
             };
         }
 
-        let decoded = if frame.codec == CodecKind::Hevc {
-            self.hevc.decode(
-                session,
-                frame,
-                purpose != DecodePurpose::Thumbnail,
-                capture,
-                cancelled,
-                blocked,
-            )
-        } else {
-            self.avc
-                .decode(session, frame, purpose, capture, cancelled, blocked)
-        };
+        let decoded = self
+            .0
+            .decode(session, frame, purpose, capture, cancelled, blocked);
         match decoded {
             Ok(pixels) if frame.is_corrupted || frame.is_error_propagated => {
-                let reason = VideoError::damaged(frame);
+                let reason = crate::errors::VideoIssue::damaged(frame);
                 DecodeState::CorruptedBestEffort {
                     frame: pixels,
                     reason,
@@ -158,8 +117,33 @@ impl HybridVideoDecoder {
     }
 }
 
-impl VideoDecoder for HybridVideoDecoder {
-    fn decode_frame(&mut self, session: &AnalysisSession, frame_id: FrameId) -> DecodeState {
-        self.decode_cancellable(session, frame_id, || false)
+impl<T: PictureDecoder> analyzer_playback::VideoBackend for Decoder<T> {
+    fn decode(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        purpose: DecodePurpose,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> (DecodeState, Option<FrameId>) {
+        if purpose == DecodePurpose::Analysis {
+            return self.decode_for_scan(s, id, cancelled);
+        }
+        (
+            self.decode(s, id, purpose, None, cancelled, &mut None),
+            None,
+        )
+    }
+    fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
+        self.0.supports_thumbnail(s, id)
+    }
+    fn trace_prediction(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        expected: &crate::DecodedVideoFrame,
+        point: (u32, u32),
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<analyzer_playback::prediction::PredictionTrace, crate::PredictionError> {
+        self.trace_prediction(s, id, expected, point, cancelled)
     }
 }

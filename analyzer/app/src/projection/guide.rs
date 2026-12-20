@@ -2,7 +2,7 @@
 //! as the five views, including fields mounted inside a transport packet.
 use std::borrow::Cow;
 
-use analyzer_core::{FrameKind, InputFormat};
+use analyzer_core::FrameKind;
 use rust_i18n::t;
 use wire_codec::SyntaxValue;
 
@@ -111,7 +111,7 @@ impl SessionState {
     }
 
     fn tag_guide(&self, node: &wire_codec::SyntaxNode) -> Option<ContextGuide> {
-        if self.session.format != InputFormat::Flv {
+        if self.session.format.layout() != analyzer_core::RecordLayout::Tags {
             return None;
         }
         Some(match (node.name(), &node.value) {
@@ -331,7 +331,7 @@ impl SessionState {
 mod tests {
     use super::*;
     use crate::{AppCommand, WorkspaceEngine};
-    use analyzer_core::{EntityAnchor, FrameId, demo};
+    use analyzer_inputs::{EntityAnchor, FrameId, demo};
 
     fn example() -> (WorkspaceEngine, FrameId) {
         let source = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
@@ -382,7 +382,6 @@ mod tests {
     #[test]
     fn signed_flv_offsets_agree_in_the_tree_timing_and_time_lookup() {
         use crate::{TimeMatch, TimingPoint};
-        use analyzer_core::AnalysisSession;
 
         for header in [b"\x27\x01".as_slice(), b"\xa1avc1", b"\xa1hvc1"] {
             let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
@@ -391,7 +390,8 @@ mod tests {
             file.extend_from_slice(&[9, 0, 0, size, 0, 0, 33, 0, 0, 0, 0]);
             file.extend_from_slice(&body);
             file.extend_from_slice(&(11 + u32::from(size)).to_be_bytes());
-            let session = AnalysisSession::from_bytes("signed.flv", file.into(), None).unwrap();
+            let session =
+                analyzer_inputs::Inputs::from_bytes("signed.flv", file.into(), None).unwrap();
             let id = FrameId(0);
             let timing = TimingPoint::new(&session, id).unwrap();
             assert_eq!(timing.dts, Some(33_000));

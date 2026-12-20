@@ -7,6 +7,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+analyzer-playback.workspace = true
+analyzer-inputs.workspace = true
 yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror.workspace = true
 tracing.workspace = true

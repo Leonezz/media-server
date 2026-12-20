@@ -19,8 +19,10 @@ fn replay_damage_changed(
     let Some(frame) = current.frame(id) else {
         return false;
     };
-    let start = match current.picture_references(id).map(|p| &p.details) {
-        Some(analyzer_core::PictureDetails::Hevc { decode_start, .. }) => *decode_start,
+    let start = match current.reference_lists(id) {
+        Some(lists) if lists.picture(id).is_some() => lists.replay_start(current, id),
+        // A damaged picture can have no lists at all. Check the enclosing GOP
+        // for late loss even though the sample cannot be replayed from lists.
         _ => current.nearest_keyframe_before(id),
     };
     let Some(start) = start else { return false };
@@ -224,7 +226,7 @@ impl SessionState {
         if let EntityAnchor::Transport(id) = selection.anchor {
             // A box can arrive before delivery associates its samples. Its
             // byte coordinates stay stable but the opened tree needs new rows.
-            if current.format == analyzer_core::InputFormat::Mp4
+            if current.format.layout() == analyzer_core::RecordLayout::Samples
                 && !current.extends_revision(previous.revision)
                 && let Some(packet) = self.inspected_packet()
                 && previous.packet(packet) != current.packet(packet)
@@ -296,11 +298,11 @@ impl SessionState {
             selection.preferred_role,
             selection.selected_frame,
         );
-        updated.restore_layer(selection);
+        updated.restore_layer(selection, current);
         let keep_inspector = !header_changed
-            && !(packet_changed && current.format == analyzer_core::InputFormat::Mp4)
+            && !(packet_changed && current.format.layout() == analyzer_core::RecordLayout::Samples)
             && updated
-                .inspect_root()
+                .inspect_root(current)
                 .zip(self.inspect_view.as_ref())
                 .is_some_and(|(root, view)| {
                     root.target == view.target && root.backing == view.backing
@@ -357,6 +359,12 @@ impl SessionState {
             self.filter
                 .append(&session, self.session.frames.len(), selected);
         }
+        self.selection.analysis = self.selection.analysis.and_then(|key| {
+            (session.source_id == key.source && session.extends_revision(key.revision))
+                .then(|| session.analysis_key(key.view, key.entity))
+                .flatten()
+                .filter(|new| new.track == key.track)
+        });
         self.session = session;
         true
     }
@@ -365,8 +373,8 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{
-        ByteSource, FrameId, FrameKind, InputFormat, PacketId, SessionBuilder, SessionOrigin, demo,
+    use analyzer_inputs::{
+        ByteSource, FrameId, FrameKind, PacketId, SessionBuilder, SessionOrigin, demo,
         ingest::{self, IngestDraft},
     };
 
@@ -396,7 +404,10 @@ mod tests {
                 source,
                 samples,
                 draft,
-                builder: SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv),
+                builder: SessionBuilder::new(
+                    analyzer_inputs::formats::FLV,
+                    SessionOrigin::Reconstructed,
+                ),
             }
         }
 
@@ -427,6 +438,7 @@ mod tests {
         fn snapshot(&mut self) -> AnalysisSession {
             self.builder
                 .snapshot_appended(self.source.clone(), &mut self.draft)
+                .unwrap()
         }
 
         fn open(&mut self) -> SessionState {
@@ -445,7 +457,7 @@ mod tests {
 
     #[test]
     fn pinned_http_tree_keeps_mounted_amf_and_hex_selection_as_more_packets_arrive() {
-        use analyzer_core::{HttpPartKind, HttpRecord, InspectTarget, TransportEvent, TransportId};
+        use analyzer_inputs::{HttpPartKind, TransportEvent, TransportId, WireRecord};
         let mut live = Capture::new();
         let media = 13..live.source.len();
         let id = TransportId(0);
@@ -457,13 +469,13 @@ mod tests {
             protocol: "HTTP".into(),
             summary: "Body".into(),
             byte_range: 0..0,
-            inspect_target: InspectTarget::Http(HttpPartKind::Body),
-            http: Some(HttpRecord {
-                kind: HttpPartKind::Body,
+            inspect_target: HttpPartKind::Body.wire().target,
+            wire: Some(WireRecord {
+                kind: HttpPartKind::Body.wire(),
                 chunk_number: None,
                 bytes: live.source.slice_bytes(media.clone()).unwrap(),
                 data_range: 0..media.len(),
-                media: Some(analyzer_core::HttpMediaMapping {
+                media: Some(analyzer_core::WireMediaMapping {
                     wire_start: 0,
                     source: media,
                 }),
@@ -672,7 +684,7 @@ mod tests {
         let mut open = |live: &mut Capture| {
             let effects = engine.reduce(AppCommand::StartLiveCapture {
                 url: "https://example.test/live".into(),
-                protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
+                protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
                 strip_transport: false,
             });
             let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
@@ -810,9 +822,13 @@ mod tests {
         let stream = include_bytes!("../../../decode/tests/open_gop.h265");
         let source = ByteSource::from_bytes("live.h265", stream.as_slice().into());
         let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
-        let mut builder =
-            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
-        let first = builder.snapshot_appended(source.clone(), &mut draft);
+        let mut builder = SessionBuilder::new(
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+            SessionOrigin::LiveTransport,
+        );
+        let first = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
         let rasl = FrameId(12);
         assert!(!first.picture_references(rasl).unwrap().skipped_rasl());
         let mut tab = SessionState::new(SessionId(1), "live".into(), None, true, first).0;
@@ -822,7 +838,7 @@ mod tests {
 
         draft.frames[4].is_corrupted = true;
         builder.reset_diagnostics();
-        let next = builder.snapshot_appended(source, &mut draft);
+        let next = builder.snapshot_appended(source, &mut draft).unwrap();
         assert_eq!(tab.session.frame(rasl), next.frame(rasl));
         assert_eq!(
             tab.session.nearest_keyframe_before(rasl),

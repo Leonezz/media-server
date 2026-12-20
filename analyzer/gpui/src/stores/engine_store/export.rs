@@ -1,6 +1,6 @@
 //! The native chooser and retries keep the exact confirmed snapshot. Recheck
 //! every open path for every attempt, including files opened after a failure.
-use analyzer_core::{AnalysisSession, InputFormat};
+use analyzer_core::AnalysisSession;
 use rust_i18n::t;
 
 use super::*;
@@ -96,24 +96,15 @@ impl EngineStore {
         }
         let suggested = match &export {
             Export::Slice(range) => {
-                let ext = match session.format {
-                    InputFormat::Flv => "flv",
-                    InputFormat::Mp4 => "mp4",
-                    InputFormat::AnnexBH264 => "h264",
-                    InputFormat::AnnexBHevc => "h265",
-                    InputFormat::Av1Obu => "obu",
-                    InputFormat::Ivf => "ivf",
-                    InputFormat::AacAdts => "aac",
-                    _ => {
-                        self.finish_export(
-                            task_id,
-                            Notice::new(|locale| t!("save_unsupported", locale = locale)),
-                            true,
-                            None,
-                            cx,
-                        );
-                        return;
-                    }
+                let Some(ext) = session.format.profile.extension else {
+                    self.finish_export(
+                        task_id,
+                        Notice::new(|locale| t!("save_unsupported", locale = locale)),
+                        true,
+                        None,
+                        cx,
+                    );
+                    return;
                 };
                 format!(
                     "slice_{}_{}.{}",
@@ -293,11 +284,13 @@ impl EngineStore {
 mod tests {
     use super::*;
     use analyzer_app::PreparedSession;
-    use analyzer_core::{ExportRange, demo};
+    use analyzer_inputs::{ExportRange, demo};
 
     #[test]
     fn update_restart_waits_for_writes_even_after_the_originating_tab_closes() {
-        let mut store = EngineStore::new(analyzer_runtime::open_example().sessions);
+        let mut store = EngineStore::new(
+            analyzer_runtime::open_example(analyzer_decode::demo::example()).sessions,
+        );
         assert!(!store.can_restart());
         let task = store.engine.begin_export();
         store.active_exports += 1;
@@ -313,9 +306,12 @@ mod tests {
     #[test]
     fn retry_keeps_the_confirmed_snapshot_per_tab_and_ignores_stale_results() {
         let source = || {
-            let session =
-                AnalysisSession::from_bytes("sample.flv", demo::build_demo_flv_bytes(), None)
-                    .unwrap();
+            let session = analyzer_inputs::Inputs::from_bytes(
+                "sample.flv",
+                demo::build_demo_flv_bytes(),
+                None,
+            )
+            .unwrap();
             ("sample".into(), None, PreparedSession::new(session))
         };
         let mut store = EngineStore::new(vec![source(), source()]);

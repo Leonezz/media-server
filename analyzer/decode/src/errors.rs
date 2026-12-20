@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc};
+use std::fmt;
 
 use analyzer_core::{AnalyzerError, CodecKind, FrameId, MediaFrame, ReferenceError};
 use thiserror::Error;
@@ -6,60 +6,7 @@ use yams_diagnostics::{
     ContextError, Diagnostic, Reason, find_source, frame, reason, with_context,
 };
 
-/// A decoder can fail while replaying a prerequisite or draining a later
-/// output. Keep the actual failure separate from the requested seek target.
-#[derive(Debug, Clone, Error)]
-#[error("Frame #{} · {stage} · {}", .frame.0, self.detail())]
-pub struct VideoError {
-    frame: FrameId,
-    stage: &'static str,
-    #[source]
-    source: Arc<ContextError>,
-}
-
-impl VideoError {
-    pub fn frame_id(&self) -> FrameId {
-        self.frame
-    }
-
-    pub fn stage(&self) -> &'static str {
-        self.stage
-    }
-
-    fn detail(&self) -> &dyn fmt::Display {
-        // Only the local, reviewed projection is suitable for the UI.
-        match find_source::<VideoIssue>(self) {
-            Some(VideoIssue::Index(source)) => match find_source::<ReferenceError>(source) {
-                Some(error) => error,
-                None => &"Video reference index unavailable",
-            },
-            Some(VideoIssue::HevcBlocks(source)) => {
-                match find_source::<crate::hevc::HevcBlockError>(source) {
-                    Some(error) => error,
-                    None => &"Invalid HEVC block data",
-                }
-            }
-            Some(issue) => issue,
-            None => &"Video decoding failed",
-        }
-    }
-
-    #[track_caller]
-    pub(crate) fn damaged(frame: &MediaFrame) -> Self {
-        if frame.is_corrupted {
-            VideoIssue::Corrupted.at(frame.id, "preview")
-        } else {
-            VideoIssue::Propagated(frame.gop_index).at(frame.id, "preview")
-        }
-    }
-}
-
-impl Diagnostic for VideoError {
-    fn diagnostic(&self) -> Option<Reason> {
-        self.source.diagnostic()
-    }
-}
-
+pub use analyzer_playback::errors::*;
 #[with_context]
 #[derive(Debug, Error)]
 pub(crate) enum VideoIssue {
@@ -101,6 +48,32 @@ pub(crate) enum VideoIssue {
 }
 
 impl VideoIssue {
+    fn detail(&self) -> &dyn fmt::Display {
+        // Only the local, reviewed projection is suitable for the UI.
+        match self {
+            VideoIssue::Index(source) => match find_source::<ReferenceError>(source) {
+                Some(error) => error,
+                None => &"Video reference index unavailable",
+            },
+            VideoIssue::HevcBlocks(source) => {
+                match find_source::<crate::hevc::HevcBlockError>(source) {
+                    Some(error) => error,
+                    None => &"Invalid HEVC block data",
+                }
+            }
+            issue => issue,
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn damaged(frame: &MediaFrame) -> VideoError {
+        if frame.is_corrupted {
+            VideoIssue::Corrupted.at(frame.id, "preview")
+        } else {
+            VideoIssue::Propagated(frame.gop_index).at(frame.id, "preview")
+        }
+    }
+
     pub(crate) fn unsupported(frame: &MediaFrame) -> Self {
         let codec = match &frame.codec {
             CodecKind::Unknown(_) => "unknown codec",
@@ -116,11 +89,12 @@ impl VideoIssue {
     pub(crate) fn at(self, frame: FrameId, stage: &'static str) -> VideoError {
         let context =
             frame!("decode.video", frame_id = frame.0, stage).with_reason(self.diagnostic());
-        VideoError {
+        VideoError::new(
             frame,
             stage,
-            source: Arc::new(ContextError::with_frame(self, context)),
-        }
+            self.detail().to_string(),
+            ContextError::with_frame(self, context),
+        )
     }
 }
 
@@ -163,134 +137,6 @@ fn hevc_failure(source: &ContextError) -> (&'static str, &'static str) {
         Some(Error::Again) => ("hevc.more_input", "HEVC decoder needs more input"),
         Some(Error::Eof) => ("hevc.eof", "HEVC decoder reached end of stream"),
         _ => ("hevc.decoder", "HEVC picture reconstruction failed"),
-    }
-}
-
-/// An optional inspection may fail on an earlier reference. Preserve that
-/// frame and its typed cause when the preview is cached or probed again.
-#[derive(Debug, Clone, Error)]
-#[error("Frame #{} · {stage} · {summary}", .frame.0)]
-pub struct BlockError {
-    frame: FrameId,
-    stage: &'static str,
-    summary: &'static str,
-    #[source]
-    source: Arc<ContextError>,
-}
-
-impl BlockError {
-    #[track_caller]
-    pub(crate) fn new(
-        frame: FrameId,
-        stage: &'static str,
-        summary: &'static str,
-        source: impl std::error::Error + Diagnostic + Send + Sync + 'static,
-    ) -> Self {
-        let context =
-            frame!("decode.blocks", frame_id = frame.0, stage).with_reason(source.diagnostic());
-        Self {
-            frame,
-            stage,
-            summary,
-            source: Arc::new(ContextError::with_frame(source, context)),
-        }
-    }
-
-    pub fn frame_id(&self) -> FrameId {
-        self.frame
-    }
-
-    pub fn stage(&self) -> &'static str {
-        self.stage
-    }
-}
-
-impl Diagnostic for BlockError {
-    fn diagnostic(&self) -> Option<Reason> {
-        self.source.diagnostic()
-    }
-}
-
-// Compare what can be observed on a decoded frame, independent of which
-// replay allocated the cause.
-impl PartialEq for BlockError {
-    fn eq(&self, other: &Self) -> bool {
-        self.frame == other.frame
-            && self.stage == other.stage
-            && self.summary == other.summary
-            && self.source.context().reason() == other.source.context().reason()
-    }
-}
-
-impl Eq for BlockError {}
-
-#[derive(Debug, Error)]
-pub enum PredictionError {
-    #[error("{0}")]
-    Blocks(#[from] BlockError),
-    #[error("{0}")]
-    Unavailable(&'static str),
-    #[error("{0}")]
-    Replay(#[from] VideoError),
-}
-
-impl From<&'static str> for PredictionError {
-    fn from(reason: &'static str) -> Self {
-        Self::Unavailable(reason)
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum DecodeError {
-    #[error("frame not found: #{0}")]
-    FrameNotFound(u32),
-
-    #[error("unsupported track kind for operation: {0}")]
-    UnsupportedTrack(#[source] AudioError),
-
-    #[error("decoder failed: {0}")]
-    DecoderFailed(#[source] AudioError),
-}
-
-impl Diagnostic for DecodeError {
-    fn diagnostic(&self) -> Option<Reason> {
-        match self {
-            Self::FrameNotFound(id) => Some(reason!("audio.frame_not_found", frame_id = *id)),
-            Self::UnsupportedTrack(error) | Self::DecoderFailed(error) => error.diagnostic(),
-        }
-    }
-}
-
-/// Retain the selected sample and the reviewed explanation across the worker/UI boundary.
-#[derive(Debug, Error)]
-#[error("Frame #{} · {stage} · {}", .frame.0, self.detail())]
-pub struct AudioError {
-    frame: FrameId,
-    stage: &'static str,
-    #[source]
-    source: ContextError,
-}
-
-impl AudioError {
-    pub fn frame_id(&self) -> FrameId {
-        self.frame
-    }
-
-    pub fn stage(&self) -> &'static str {
-        self.stage
-    }
-
-    fn detail(&self) -> &dyn fmt::Display {
-        match find_source::<AudioIssue>(self) {
-            Some(issue) => issue,
-            None => &"Audio decoding failed",
-        }
-    }
-}
-
-impl Diagnostic for AudioError {
-    fn diagnostic(&self) -> Option<Reason> {
-        self.source.diagnostic()
     }
 }
 
@@ -365,11 +211,12 @@ impl AudioIssue {
             Self::Unsupported(_) | Self::ObjectType(_) => DecodeError::UnsupportedTrack,
             _ => DecodeError::DecoderFailed,
         };
-        wrap(AudioError {
-            frame: frame.id,
+        wrap(AudioError::new(
+            frame.id,
             stage,
-            source: ContextError::with_frame(self, context),
-        })
+            self.to_string(),
+            ContextError::with_frame(self, context),
+        ))
     }
 }
 
@@ -412,8 +259,6 @@ fn aac_failure(source: &ContextError) -> (Reason, &'static str) {
         _ => (reason!("aac.decoder"), "AAC decoder failed"),
     }
 }
-
-pub type DecodeResult<T> = Result<T, DecodeError>;
 
 #[cfg(test)]
 mod tests {

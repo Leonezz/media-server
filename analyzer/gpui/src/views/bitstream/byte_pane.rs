@@ -23,10 +23,10 @@ impl BitstreamView {
                 t!("bitstream_assembled", count = source_ranges.len()).into_owned()
             }
             ByteBacking::Redacted { .. } => t!("bitstream_control").into(),
-            ByteBacking::Http { kind, .. } if show_text => format!(
+            ByteBacking::Transport { kind, .. } if show_text => format!(
                 "{} · {} · {} B",
                 domain.label(),
-                kind.label(),
+                kind.label,
                 view.raw_bytes.len()
             ),
             _ => format!(

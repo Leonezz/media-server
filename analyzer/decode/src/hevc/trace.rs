@@ -1,8 +1,8 @@
 //! Selected-slice observer over the pinned rusty_h265 traversal. All storage
 //! belongs to this call. Only the requested PU emits candidates and weights.
 
-use analyzer_core::{
-    model::{BlockRect, MotionVector},
+use analyzer_core::model::{BlockRect, MotionVector};
+use analyzer_playback::{
     prediction::{
         Amvp, CandidateOrigin, Collocated, Decision, MergeCandidate, PredictionUnit, Weight,
         Weighting,

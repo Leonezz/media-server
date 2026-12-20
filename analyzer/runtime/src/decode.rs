@@ -7,10 +7,11 @@ use std::{
 };
 
 use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
-use analyzer_core::{AnalysisSession, FrameId, SourceId, prediction::PredictionTrace};
-use analyzer_decode::{
-    AudioAnalysis, AudioDecoder, ChannelView, DecodeResult, DecodeState, HybridVideoDecoder,
-    PredictionError, SessionAudioDecoder, YuvHistogram,
+use analyzer_core::{AnalysisSession, FrameId, SourceId};
+use analyzer_playback::prediction::PredictionTrace;
+use analyzer_playback::{
+    AudioAnalysis, AudioCursor, AudioDecoder, ChannelView, DecodeResult, DecodeState, Playback,
+    PredictionError, VideoCursor, YuvHistogram,
 };
 use image::RgbaImage;
 
@@ -46,6 +47,7 @@ pub struct DecodeKey {
 
 #[derive(Clone)]
 pub struct DecodedPicture {
+    playback: Playback,
     source: SourceId,
     revision: u64,
     decoded_for: DecodeKey,
@@ -64,18 +66,21 @@ impl DecodedPicture {
         point: (u32, u32),
         cancelled: impl Fn() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
-        self.trace_prediction_with(&mut HybridVideoDecoder::new(), session, point, cancelled)
+        self.trace_prediction_with(&mut self.playback.video(), session, point, cancelled)
     }
 
     /// A workbench may keep one auxiliary cursor while the same picture
     /// remains selected. It never borrows the primary playback decoder.
     pub fn trace_prediction_with(
         &self,
-        decoder: &mut HybridVideoDecoder,
+        decoder: &mut VideoCursor,
         session: &AnalysisSession,
         point: (u32, u32),
         cancelled: impl Fn() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
+        if !self.playback.same_set(decoder.playback()) {
+            return Err("The prediction decoder has changed".into());
+        }
         if self.source != session.source_id
             || (session.revision != self.revision && !session.extends_revision(self.revision))
         {
@@ -133,10 +138,9 @@ struct Request {
     queue_wait: tracing::Span,
 }
 
-#[derive(Default)]
 struct SessionDecoders {
-    video: HybridVideoDecoder,
-    audio: SessionAudioDecoder,
+    video: VideoCursor,
+    audio: AudioCursor,
 }
 
 pub struct DecodeJob {
@@ -213,6 +217,7 @@ impl DecodeJob {
                     return None;
                 }
                 DecodedPicture {
+                    playback: self.decoders.video.playback(),
                     source: session.source_id,
                     revision: session.revision,
                     decoded_for: key,
@@ -230,7 +235,7 @@ impl DecodeJob {
                 // A best-effort preview can still have pixels. Only a verified map
                 // can distinguish an unused candidate from missing observations.
                 if matches!(&*picture.state, DecodeState::Ready(_))
-                    && let Some(map) = &frame.blocks
+                    && let Some(map) = frame.blocks.as_ref().and_then(|m| m.motion_grid())
                     && let Some(refs) = session.picture_references(key.frame_id)
                 {
                     #[cfg(feature = "diagnostics")]
@@ -288,14 +293,23 @@ impl DecodeJob {
 
 /// The scheduling side stays on the owning thread. Only a job, its cancellation
 /// flag and the immutable session cross into the worker pool.
-#[derive(Default)]
 pub struct DecodeQueue {
+    playback: Playback,
     pending: VecDeque<Request>,
     running: HashMap<SessionId, (DecodeKey, Arc<AtomicBool>)>,
     idle: HashMap<SessionId, SessionDecoders>,
 }
 
 impl DecodeQueue {
+    pub fn new(playback: Playback) -> Self {
+        Self {
+            playback,
+            pending: VecDeque::new(),
+            running: HashMap::new(),
+            idle: HashMap::new(),
+        }
+    }
+
     pub fn enqueue(
         &mut self,
         key: DecodeKey,
@@ -317,6 +331,7 @@ impl DecodeQueue {
         // source and frame IDs. Only a proven append preserves prior planes.
         let cached = cached.filter(|picture| {
             matches!(key.mode, DecodeMode::Video(_))
+                && self.playback.same_set(picture.playback)
                 && picture.source == session.source_id
                 && (picture.revision == session.revision
                     || session.extends_revision(picture.revision))
@@ -356,7 +371,10 @@ impl DecodeQueue {
         self.running.insert(id, (request.key, cancelled.clone()));
         Some(DecodeJob {
             request,
-            decoders: self.idle.remove(&id).unwrap_or_default(),
+            decoders: self.idle.remove(&id).unwrap_or_else(|| SessionDecoders {
+                video: self.playback.video(),
+                audio: self.playback.audio(),
+            }),
             cancelled,
             reference_only: false,
         })
@@ -423,10 +441,10 @@ impl Drop for DecodeQueue {
 mod tests {
     use super::*;
     use analyzer_app::{ReferenceRegion, ReferenceSlot, project_reference_point};
-    use analyzer_core::{
+    use analyzer_decode::build_decodable_demo_flv_bytes;
+    use analyzer_inputs::{
         ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
     };
-    use analyzer_decode::build_decodable_demo_flv_bytes;
 
     #[test]
     fn audio_worker_keeps_the_failed_sample_until_the_ui_consumes_it() {
@@ -439,7 +457,7 @@ mod tests {
         frame.is_corrupted = true;
         key.frame_id = frame.id;
         key.mode = DecodeMode::Audio;
-        let mut queue = DecodeQueue::default();
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
         queue.enqueue(key, session, None);
         let completed = queue.next_job(key.session_id).unwrap().run();
         let Some(DecodeOutput::Audio(result)) = queue.finish(completed) else {
@@ -458,7 +476,7 @@ mod tests {
 
     fn fixture() -> (Arc<AnalysisSession>, DecodeKey) {
         let session =
-            AnalysisSession::from_bytes("test.flv", build_decodable_demo_flv_bytes(), None)
+            analyzer_inputs::Inputs::from_bytes("test.flv", build_decodable_demo_flv_bytes(), None)
                 .unwrap();
         let frame_id = session
             .frames
@@ -487,7 +505,7 @@ mod tests {
     #[test]
     fn stale_result_waiting_for_delivery_is_discarded_and_seeks_coalesce() {
         let (session, mut key) = fixture();
-        let mut queue = DecodeQueue::default();
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
         queue.enqueue(key, session.clone(), None);
         let done = queue.next_job(key.session_id).unwrap().run();
         for generation in 2..=100 {
@@ -529,7 +547,7 @@ mod tests {
             session_id: SessionId(2),
             ..audio
         };
-        let mut queue = DecodeQueue::default();
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
         queue.enqueue(audio, session.clone(), None);
         queue.enqueue(other, session.clone(), None);
         let stale = queue.next_job(audio.session_id).unwrap().run();
@@ -566,9 +584,34 @@ mod tests {
     }
 
     #[test]
+    fn changing_playback_providers_invalidates_cached_planes_and_probes() {
+        let (session, key) = fixture();
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
+        queue.enqueue(key, session.clone(), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let picture = finish_video(&mut queue, done).picture;
+        assert!(matches!(&*picture.state, DecodeState::Ready(_)));
+        let empty = Playback::default();
+        assert!(
+            picture
+                .trace_prediction_with(&mut empty.video(), &session, (0, 0), || false)
+                .is_err()
+        );
+        let mut queue = DecodeQueue::new(empty);
+        queue.enqueue(key, session, Some(picture));
+        let job = queue.next_job(key.session_id).unwrap();
+        assert!(job.request.cached.is_none());
+        let unavailable = finish_video(&mut queue, job.run()).picture;
+        assert!(matches!(
+            &*unavailable.state,
+            DecodeState::Undecodable { .. }
+        ));
+    }
+
+    #[test]
     fn cached_planes_are_isolated_by_source_session_generation_and_frame() {
         let (session, key) = fixture();
-        let mut queue = DecodeQueue::default();
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
         queue.enqueue(key, session.clone(), None);
         let done = queue.next_job(key.session_id).unwrap().run();
         let picture = finish_video(&mut queue, done).picture;
@@ -606,7 +649,7 @@ mod tests {
 
     fn render_annex_b(bytes: &'static [u8], format: InputFormat, picture: usize) -> DecodedPicture {
         let source = ByteSource::from_bytes("test", bytes.into());
-        let session = AnalysisSession::from_source(source, format).unwrap();
+        let session = analyzer_inputs::Inputs::from_source(source, format).unwrap();
         let frame_id = session
             .frames
             .iter()
@@ -620,7 +663,7 @@ mod tests {
             decode_gen: DecodeGen(1),
             mode: DecodeMode::Video(ChannelView::Rgb),
         };
-        let mut queue = DecodeQueue::default();
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
         queue.enqueue(key, Arc::new(session), None);
         let done = queue.next_job(key.session_id).unwrap().run();
         finish_video(&mut queue, done).picture
@@ -631,10 +674,11 @@ mod tests {
         let bytes = include_bytes!("../../decode/tests/translation.h265");
         let session = || {
             let source = ByteSource::from_bytes("test.h265", bytes.as_slice().into());
-            AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap()
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap()
         };
         let input = Arc::new(session());
-        let mut primary = DecodeQueue::default();
+        let mut primary = DecodeQueue::new(analyzer_decode::playback());
         let key = DecodeKey {
             session_id: SessionId(1),
             frame_id: FrameId(4),
@@ -676,7 +720,7 @@ mod tests {
         assert_eq!(filters.matrices[0].values, filters.matrices[1].values);
         assert!(filters.matrices[2].values.iter().all(|&v| v == 0));
         let cb = analyzer_app::ReconstructionSelection::default()
-            .component(analyzer_core::reconstruction::Component::Cb);
+            .component(analyzer_playback::reconstruction::Component::Cb);
         let chroma = analyzer_app::project_filters(&trace, cb).unwrap();
         assert_eq!(chroma.sample, "Coded Cb (16, 16)");
         assert!(chroma.locked_settings.contains("SAO Off"));
@@ -721,11 +765,16 @@ mod tests {
 
         let bytes = include_bytes!("../../decode/tests/tmvp.h265");
         let source = ByteSource::from_bytes("tmvp.h265", bytes.as_slice().into());
-        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
         let current = FrameId(5);
-        let state = HybridVideoDecoder::new().decode_frame(&session, current);
+        let state = analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, current);
         let frame = state.frame().unwrap();
-        let trace = HybridVideoDecoder::new()
+        let trace = analyzer_decode::playback()
+            .video()
             .trace_prediction(&session, current, frame, (32, 32), || false)
             .unwrap();
         let report = project_prediction(&session, &trace).unwrap();
@@ -752,10 +801,12 @@ mod tests {
     fn paired_replay_preserves_the_primary_cursor_and_projects_only_selected_motion() {
         let bytes = include_bytes!("../../decode/tests/translation.h265");
         let source = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
-        let session =
-            Arc::new(AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap());
-        let mut primary = DecodeQueue::default();
-        let mut replay = DecodeQueue::default();
+        let session = Arc::new(
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap(),
+        );
+        let mut primary = DecodeQueue::new(analyzer_decode::playback());
+        let mut replay = DecodeQueue::new(analyzer_decode::playback());
         let slot = ReferenceSlot {
             slice: 0,
             list: 0,
@@ -809,7 +860,7 @@ mod tests {
     #[test]
     fn serial_replay_waits_for_cancelled_tab_and_rejects_late_delivery() {
         let (session, key) = fixture();
-        let mut queue = DecodeQueue::default();
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
         queue.enqueue(key, session.clone(), None);
         let late = queue.next_reference_job().unwrap().run();
         queue.close(key.session_id);
@@ -827,7 +878,7 @@ mod tests {
     #[test]
     fn hevc_skip_uses_the_second_slot_across_the_entire_picture() {
         let bytes = include_bytes!("../../decode/tests/translation.h265");
-        let picture = render_annex_b(bytes, InputFormat::AnnexBHevc, 2);
+        let picture = render_annex_b(bytes, analyzer_inputs::formats::HEVC_ANNEX_B, 2);
         let usage = picture.reference_usage.unwrap();
         for (slot, id, used) in [(0, FrameId(4), 0), (1, FrameId(3), 64 * 64)] {
             let coverage = usage.slot(0, 0, slot).unwrap();
@@ -843,12 +894,12 @@ mod tests {
     #[test]
     fn avc_coverage_distinguishes_unused_bipredicted_and_unavailable() {
         let bytes = include_bytes!("../../decode/tests/avc_cabac.h264");
-        let p = render_annex_b(bytes, InputFormat::AnnexBH264, 1);
+        let p = render_annex_b(bytes, analyzer_inputs::formats::AVC_ANNEX_B, 1);
         let coverage = p.reference_usage.unwrap().slot(0, 0, 0).unwrap();
         assert_eq!((coverage.used, coverage.total), (0, 62 * 46));
 
         // B-skip uses both lists, even with zero displacement. Ignore coded padding.
-        let b = render_annex_b(bytes, InputFormat::AnnexBH264, 2);
+        let b = render_annex_b(bytes, analyzer_inputs::formats::AVC_ANNEX_B, 2);
         let usage = b.reference_usage.unwrap();
         for list in 0..2 {
             let coverage = usage.slot(0, list, 0).unwrap();
@@ -858,7 +909,7 @@ mod tests {
         }
 
         let bytes = include_bytes!("../../decode/tests/avc_cavlc.h264");
-        let multi = render_annex_b(bytes, InputFormat::AnnexBH264, 2);
+        let multi = render_annex_b(bytes, analyzer_inputs::formats::AVC_ANNEX_B, 2);
         assert!(matches!(&*multi.state, DecodeState::Ready(frame) if frame.blocks.is_none()));
         assert!(multi.reference_usage.is_none());
     }
@@ -868,9 +919,11 @@ mod tests {
         let stream = include_bytes!("../../decode/tests/open_gop.h265");
         let source = ByteSource::from_bytes("live.h265", stream.as_slice().into());
         let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
-        let mut builder =
-            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
-        let mut queue = DecodeQueue::default();
+        let mut builder = SessionBuilder::new(
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+            SessionOrigin::LiveTransport,
+        );
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
         let mut render = |snapshot, channel, cached| {
             let key = DecodeKey {
                 session_id: SessionId(1),
@@ -882,7 +935,9 @@ mod tests {
             let done = queue.next_job(key.session_id).unwrap().run();
             finish_video(&mut queue, done)
         };
-        let snapshot = builder.snapshot_appended(source.clone(), &mut draft);
+        let snapshot = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
         let mut picture = render(snapshot, ChannelView::Rgb, None).picture;
         assert!(matches!(&*picture.state, DecodeState::Ready(_)));
         let original = picture.state.clone();
@@ -895,8 +950,12 @@ mod tests {
         assert_eq!((target.used, target.total), (94 * 62, 94 * 62));
         for view in [ChannelView::LumaY, ChannelView::ChromaV] {
             // The decoder may not be polled at every publication.
-            builder.snapshot_appended(source.clone(), &mut draft);
-            let snapshot = builder.snapshot_appended(source.clone(), &mut draft);
+            builder
+                .snapshot_appended(source.clone(), &mut draft)
+                .unwrap();
+            let snapshot = builder
+                .snapshot_appended(source.clone(), &mut draft)
+                .unwrap();
             picture = render(snapshot, view, Some(picture)).picture;
             assert!(Arc::ptr_eq(&original, &picture.state));
             assert!(Arc::ptr_eq(
@@ -908,8 +967,10 @@ mod tests {
         // A late report damages the IDR referenced by the selected delta picture.
         draft.frames[3].is_corrupted = true;
         builder.reset_diagnostics();
-        let repair = builder.snapshot_appended(source.clone(), &mut draft);
-        let replay = builder.snapshot_appended(source, &mut draft);
+        let repair = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
+        let replay = builder.snapshot_appended(source, &mut draft).unwrap();
         assert!(replay.extends_revision(repair.revision));
         assert!(!replay.extends_revision(picture.revision));
         let damaged = render(replay, ChannelView::Rgb, Some(picture));
@@ -923,7 +984,7 @@ mod tests {
     #[test]
     fn global_limit_and_close_during_decode() {
         let (session, key) = fixture();
-        let mut queue = DecodeQueue::default();
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
         for id in 1..=3 {
             queue.enqueue(
                 DecodeKey {

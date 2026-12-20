@@ -110,7 +110,7 @@ impl RecordList {
                     let Some(event) = tab.session.transport_event(id) else {
                         return div().into_any_element();
                     };
-                    let source = if event.http.is_some() {
+                    let source = if event.wire.is_some() {
                         t!("records_http")
                     } else if event.byte_range.is_empty() {
                         t!("metadata_only")

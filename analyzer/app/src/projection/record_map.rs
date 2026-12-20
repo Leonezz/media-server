@@ -3,7 +3,7 @@
 //! view, and each intersection retains its wire address for inspection.
 use std::ops::Range;
 
-use analyzer_core::{FrameId, FrameKind, HttpPartKind, InputFormat, MediaFrame, SubUnitKind};
+use analyzer_core::{FrameId, FrameKind, MediaFrame, SubUnitKind, WirePart};
 use rust_i18n::t;
 
 use crate::{
@@ -34,7 +34,7 @@ pub struct RecordLane {
 /// label does not fit. Keep localization and short labels in the renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordPartKind {
-    Http(HttpPartKind, usize),
+    Wire(&'static WirePart, usize),
     TagHeader,
     MediaHeader,
     Header,
@@ -124,19 +124,11 @@ fn translate(range: Range<usize>, map: impl Fn(usize) -> Option<usize>) -> Optio
 
 impl SessionState {
     pub fn can_map_record(&self) -> bool {
-        matches!(
-            self.session.format,
-            InputFormat::Flv
-                | InputFormat::Mp4
-                | InputFormat::Ivf
-                | InputFormat::AnnexBH264
-                | InputFormat::AnnexBHevc
-                | InputFormat::AacAdts
-                | InputFormat::Av1Obu
-        ) && self
-            .inspected_frame()
-            .and_then(|id| self.session.frame(id))
-            .is_some_and(|f| inside(&(0..self.session.source.len()), &f.byte_range))
+        self.session.format.layout() != analyzer_core::RecordLayout::Opaque
+            && self
+                .inspected_frame()
+                .and_then(|id| self.session.frame(id))
+                .is_some_and(|f| inside(&(0..self.session.source.len()), &f.byte_range))
     }
 
     fn media_projection(&self) -> Option<ByteProjection> {
@@ -205,27 +197,31 @@ impl SessionState {
             lanes: vec![],
             layers: SyntaxLayers::NONE,
         };
-        let http = self
-            .frame_http_spans(f)
+        let wire = self
+            .frame_wire_spans(f)
             .into_iter()
             .filter_map(|part| {
-                let http = self.session.transport_event(part.record)?.http.as_ref()?;
-                let number = http.chunk_number.unwrap_or(part.record.0 as usize);
+                let wire = self.session.transport_event(part.record)?.wire.as_ref()?;
+                let number = wire.chunk_number.unwrap_or(part.record.0 as usize);
                 Some(RecordPart {
-                    kind: RecordPartKind::Http(http.kind, number),
-                    field: TimingField::Http(part.record),
+                    kind: RecordPartKind::Wire(wire.kind, number),
+                    field: TimingField::Wire(part.record),
                     range: part.media,
                     received_at: Some(part.wire.start),
                 })
             })
             .collect();
-        map.lane(SyntaxLayer::Transport, "HTTP", http);
+        map.lane(
+            SyntaxLayer::Transport,
+            self.session.wire_protocol().unwrap_or("Transport"),
+            wire,
+        );
         let mut header_end = None;
         let mut prefixes = vec![];
         // Configuration arrays and damaged samples can have a length field
         // with no indexed NAL body. Preserve any such fields from the trace.
         let trace_lengths = f.kind == FrameKind::Config || f.is_corrupted;
-        if (self.session.format == InputFormat::Flv || trace_lengths)
+        if (self.session.format.layout() == analyzer_core::RecordLayout::Tags || trace_lengths)
             && let (Some(view), Some(p)) = (view, projection.as_ref())
         {
             for node in &view.tree.nodes {
@@ -251,7 +247,7 @@ impl SessionState {
                 }
             }
         }
-        if let Some((_, label)) = self.session.mp4_sample_box(f) {
+        if let Some((_, label)) = self.session.enclosing_packet(f) {
             map.lane(
                 SyntaxLayer::Container,
                 label,
@@ -261,7 +257,11 @@ impl SessionState {
                 )],
             );
         }
-        if matches!(self.session.format, InputFormat::Flv | InputFormat::Ivf) {
+        if matches!(
+            self.session.format.layout(),
+            analyzer_core::RecordLayout::Tags | analyzer_core::RecordLayout::Frames
+        ) && !self.session.format.profile.audio_header
+        {
             let mut parts = vec![];
             let start = f.byte_range.start;
             let payload = &f.payload_range;
@@ -291,7 +291,7 @@ impl SessionState {
                 parts,
             );
         }
-        if self.session.format.is_annex_b()
+        if self.session.format.uses_start_codes()
             || !matches!(f.kind, FrameKind::Script | FrameKind::Signaling)
         {
             map.lane(
@@ -312,8 +312,8 @@ impl SessionState {
 
     fn coded_parts(&self, f: &MediaFrame, mut parts: Vec<RecordPart>) -> Vec<RecordPart> {
         let format = self.session.format;
-        let annex = format.is_annex_b();
-        let adts = format == InputFormat::AacAdts;
+        let annex = format.uses_start_codes();
+        let adts = format.profile.audio_header;
         let data = if annex || adts {
             &f.byte_range
         } else {
@@ -343,18 +343,13 @@ impl SessionState {
             {
                 continue;
             }
+            let profile = self.session.syntax_profile(unit.inspect_target);
             let truncated = f.is_corrupted
                 && unit.kind == SubUnitKind::RawPayload
-                && matches!(
-                    unit.inspect_target,
-                    analyzer_core::InspectTarget::H264Nalu
-                        | analyzer_core::InspectTarget::H264Sps
-                        | analyzer_core::InspectTarget::H264Pps
-                        | analyzer_core::InspectTarget::HevcNalu
-                );
-            let kind = match unit.kind {
-                SubUnitKind::H264Nalu { .. } | SubUnitKind::HevcNalu { .. } => RecordPartKind::Nalu,
-                SubUnitKind::Av1Obu { .. } => RecordPartKind::Obu,
+                && profile.payload == analyzer_core::PayloadKind::EbspNal;
+            let kind = match self.session.unit_profile(unit.kind).role {
+                analyzer_core::UnitRole::Nal => RecordPartKind::Nalu,
+                analyzer_core::UnitRole::Obu => RecordPartKind::Obu,
                 _ if truncated => RecordPartKind::TruncatedNalu,
                 _ if f.kind == FrameKind::Config => RecordPartKind::Configuration,
                 _ => RecordPartKind::Payload,
@@ -371,7 +366,7 @@ impl SessionState {
         };
         // A lazily mounted sample has exactly the same framing before and
         // after expansion, including when HTTP splits a length in two.
-        let width = self.session.sample_nalu_length_size(f.id).map(usize::from);
+        let width = self.session.sample_length_width(f.id).map(usize::from);
         for part in parts {
             if part.range.start < cursor {
                 continue;
@@ -405,7 +400,7 @@ impl SessionState {
 mod tests {
     use super::*;
     use crate::{AnalysisView, AppCommand, WorkspaceEngine};
-    use analyzer_core::{AnalysisSession, ByteSource, EntityAnchor, demo};
+    use analyzer_inputs::{ByteSource, EntityAnchor, demo};
 
     #[test]
     fn every_stored_part_remains_addressable_in_a_mounted_or_plain_record() {
@@ -454,9 +449,9 @@ mod tests {
             0x84, 0x3a, 0x26, 0x28, 0, 9, 2, 0xc9, 0xe0, 0, 0, 1, 0x65, 0x62, 0x21, 0x0e, 0x89,
             0x8a, 0, 2, 0x40, 0xb2, 0x78,
         ];
-        let source = AnalysisSession::from_source(
+        let source = analyzer_inputs::Inputs::from_source(
             ByteSource::from_bytes("slices", bytes.into()),
-            InputFormat::AnnexBH264,
+            analyzer_inputs::formats::AVC_ANNEX_B,
         )
         .unwrap();
         let frame = source

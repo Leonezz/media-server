@@ -163,7 +163,9 @@ impl EngineStore {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    scan_references(&session, anchor, region, || stop.load(Ordering::Relaxed))
+                    scan_references(crate::playback(), &session, anchor, region, || {
+                        stop.load(Ordering::Relaxed)
+                    })
                 })
                 .await;
             let _ = this.update(cx, |store, cx| {
@@ -199,24 +201,26 @@ impl EngineStore {
 #[cfg(test)]
 mod tests {
     use analyzer_app::{AppCommand, PreparedSession};
-    use analyzer_core::{
-        ByteSource, EntityAnchor, InputFormat, SessionBuilder, SessionOrigin, ingest,
-    };
+    use analyzer_inputs::{ByteSource, EntityAnchor, SessionBuilder, SessionOrigin, ingest};
 
     use super::*;
 
     fn fixture() -> (
         SessionBuilder,
         ByteSource,
-        analyzer_core::ingest::IngestDraft,
+        analyzer_inputs::ingest::IngestDraft,
         EngineStore,
     ) {
         let bytes = include_bytes!("../../../../decode/tests/translation.h265");
         let source = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
         let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
-        let mut builder =
-            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
-        let session = builder.snapshot_appended(source.clone(), &mut draft);
+        let mut builder = SessionBuilder::new(
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+            SessionOrigin::LiveTransport,
+        );
+        let session = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
         let mut store =
             EngineStore::new(vec![("test".into(), None, PreparedSession::new(session))]);
         select(&mut store, FrameId(3));
@@ -235,9 +239,18 @@ mod tests {
         let (mut builder, source, mut draft, mut store) = fixture();
         let anchor = FrameId(3);
         store.scan.begin(store.engine.active_tab(), anchor).unwrap();
-        let result = scan_references(&store.active_tab().session, anchor, None, || false);
-        store.engine.active_tab_mut().session =
-            Arc::new(builder.snapshot_appended(source.clone(), &mut draft));
+        let result = scan_references(
+            crate::playback(),
+            &store.active_tab().session,
+            anchor,
+            None,
+            || false,
+        );
+        store.engine.active_tab_mut().session = Arc::new(
+            builder
+                .snapshot_appended(source.clone(), &mut draft)
+                .unwrap(),
+        );
         store.scan.finish(store.engine.active_tab(), false, result);
         assert_eq!(
             store.active_reference_scan().unwrap().users(anchor),
@@ -253,9 +266,11 @@ mod tests {
         );
         draft.frames[3].is_corrupted = true;
         builder.reset_diagnostics();
-        builder.snapshot_appended(source.clone(), &mut draft);
+        builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
         store.engine.active_tab_mut().session =
-            Arc::new(builder.snapshot_appended(source, &mut draft));
+            Arc::new(builder.snapshot_appended(source, &mut draft).unwrap());
         store.scan.reconcile(store.engine.active_tab(), false);
         assert!(store.active_reference_scan().is_none());
     }
@@ -265,7 +280,13 @@ mod tests {
         let (_, _, _, mut store) = fixture();
         let anchor = FrameId(3);
         let stop = store.scan.begin(store.engine.active_tab(), anchor).unwrap();
-        let result = scan_references(&store.active_tab().session, anchor, None, || false);
+        let result = scan_references(
+            crate::playback(),
+            &store.active_tab().session,
+            anchor,
+            None,
+            || false,
+        );
         store.scan.finish(store.engine.active_tab(), true, result);
         assert!(stop.load(Ordering::Relaxed));
         assert!(store.active_reference_scan().is_none());
@@ -279,13 +300,23 @@ mod tests {
         let stop = store.scan.begin(store.engine.active_tab(), anchor).unwrap();
         store.scan.stop(false);
         assert!(store.scan_stopping());
-        let partial = scan_references(&store.active_tab().session, anchor, None, || {
-            stop.load(Ordering::Relaxed)
-        });
+        let partial = scan_references(
+            crate::playback(),
+            &store.active_tab().session,
+            anchor,
+            None,
+            || stop.load(Ordering::Relaxed),
+        );
         store.scan.finish(store.engine.active_tab(), false, partial);
         assert!(store.active_reference_scan().unwrap().cancelled);
         let old = store.scan.begin(store.engine.active_tab(), anchor).unwrap();
-        let result = scan_references(&store.active_tab().session, anchor, None, || false);
+        let result = scan_references(
+            crate::playback(),
+            &store.active_tab().session,
+            anchor,
+            None,
+            || false,
+        );
         select(&mut store, FrameId(4));
         select(&mut store, anchor);
         assert!(old.load(Ordering::Relaxed));

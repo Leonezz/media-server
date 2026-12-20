@@ -1,9 +1,7 @@
-mod mp4;
-mod plan;
-pub use mp4::Mp4TrackSelection;
-pub(crate) use plan::ExportIndex;
-pub use plan::ExportPlan;
-use plan::Layout;
+//! Export contract. Providers prepare a validated plan and a private layout.
+//! The host alone owns destination protection and atomic publication.
+use crate::FrameId;
+use crate::TrackId;
 use std::{fmt::Write, io::Write as _};
 
 use serde::Serialize;
@@ -11,32 +9,29 @@ use tokio_util::bytes::Bytes;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
-    SessionOrigin,
-    detect::InputFormat,
     errors::{AnalyzerError, AnalyzerResult},
-    model::{AnalysisSession, FrameKind},
+    model::AnalysisSession,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportCapability {
     Original,
-    ReconstructedFlv,
-    RemuxMp4,
+    Reconstructed,
+    Remux,
     Unavailable,
 }
 
-impl AnalysisSession {
-    pub fn export_capability(&self) -> ExportCapability {
-        use ExportCapability::*;
-        use InputFormat::*;
-        match (self.origin, self.format) {
-            (SessionOrigin::Recording, Flv | AnnexBH264 | AnnexBHevc | Av1Obu | Ivf | AacAdts) => {
-                Original
-            }
-            (SessionOrigin::ReconstructedFlv, Flv) => ReconstructedFlv,
-            (_, Mp4) if self.container_configs.mp4.has_samples() => RemuxMp4,
-            _ => Unavailable,
-        }
+/// A movie contains at most one selected video and one selected audio
+/// track. An omitted kind is deliberately excluded from the output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportTracks {
+    pub video: Option<TrackId>,
+    pub audio: Option<TrackId>,
+}
+
+impl ExportTracks {
+    pub fn contains(self, id: TrackId) -> bool {
+        self.video == Some(id) || self.audio == Some(id)
     }
 }
 
@@ -52,35 +47,139 @@ pub struct ExportRange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportRequest {
     pub range: ExportRange,
-    pub mp4_tracks: Option<Mp4TrackSelection>,
+    pub selected_tracks: Option<ExportTracks>,
 }
 
 impl From<ExportRange> for ExportRequest {
     fn from(range: ExportRange) -> Self {
         Self {
             range,
-            mp4_tracks: None,
+            selected_tracks: None,
         }
     }
 }
 
 impl ExportRange {
-    pub fn with_mp4_tracks(self, tracks: Mp4TrackSelection) -> ExportRequest {
+    pub fn with_tracks(self, tracks: ExportTracks) -> ExportRequest {
         ExportRequest {
             range: self,
-            mp4_tracks: Some(tracks),
+            selected_tracks: Some(tracks),
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportPlan {
+    pub requested_start: usize,
+    /// Inclusive media records. Headers and addressable prefix units are separate.
+    pub output: ExportRange,
+    /// Exact file length for copy plans, source sample bytes for a remux.
+    /// The muxer computes the sizes of the new tables on completion.
+    pub total_bytes: usize,
+    pub config_count: usize,
+    pub prefix_units: usize,
+    pub damaged_records: usize,
+    /// First affected record within output, excluding injected headers.
+    pub first_damaged: Option<FrameId>,
+    /// The first displayable video record can follow audio and configuration.
+    pub first_picture: Option<FrameId>,
+
+    pub tracks: Option<ExportTracks>,
+    pub configurations: Vec<FrameId>,
+}
+
+impl ExportPlan {
+    pub fn is_remux(&self) -> bool {
+        self.tracks.is_some()
+    }
+    pub fn selected_tracks(&self) -> Option<ExportTracks> {
+        self.tracks
+    }
+    pub fn request(&self) -> ExportRequest {
+        ExportRequest {
+            range: self.output,
+            selected_tracks: self.tracks,
+        }
+    }
+    pub fn configurations(&self) -> &[FrameId] {
+        &self.configurations
+    }
+}
+
+pub trait Destination: std::io::Write + std::io::Seek {}
+impl<T: std::io::Write + std::io::Seek> Destination for T {}
+
+pub trait ClipWriter {
+    fn write(
+        &self,
+        session: &AnalysisSession,
+        plan: &ExportPlan,
+        output: &mut dyn Destination,
+    ) -> AnalyzerResult<usize>;
+}
+pub struct PreparedExport {
+    pub plan: ExportPlan,
+    pub writer: Box<dyn ClipWriter>,
+}
+
+pub trait ClipExporter {
+    fn capability(&self, session: &AnalysisSession) -> ExportCapability;
+    fn prepare(
+        &self,
+        session: &AnalysisSession,
+        request: ExportRequest,
+    ) -> AnalyzerResult<PreparedExport>;
+}
+
+impl AnalysisSession {
+    pub fn export_capability(&self) -> ExportCapability {
+        self.queries()
+            .exporter()
+            .map_or(ExportCapability::Unavailable, |e| e.capability(self))
+    }
+    pub fn export_plan(&self, request: impl Into<ExportRequest>) -> AnalyzerResult<ExportPlan> {
+        Ok(self.prepare_clip(request.into())?.plan)
+    }
+    fn prepare_clip(&self, request: ExportRequest) -> AnalyzerResult<PreparedExport> {
+        let Some(provider) = self.queries().exporter() else {
+            return Err(AnalyzerError::UnsupportedFormat(
+                self.format.short_label().into(),
+            ));
+        };
+        let session = self;
+        let range = request.range;
+        if session.export_capability() == ExportCapability::Unavailable {
+            return Err(AnalyzerError::UnsupportedFormat(format!(
+                "no exportable container for {:?} ({})",
+                session.origin,
+                session.format.short_label()
+            )));
+        }
+        if session.frames.is_empty() {
+            return Err(AnalyzerError::InvalidRange(
+                "session contains no frames".to_owned(),
+            ));
+        }
+        if range.start_frame > range.end_frame || range.end_frame >= session.frames.len() {
+            return Err(AnalyzerError::InvalidRange(format!(
+                "frame range {}..={} out of bounds (total {})",
+                range.start_frame,
+                range.end_frame,
+                session.frames.len()
+            )));
+        }
+
+        provider.prepare(self, request)
+    }
+}
 /// Materialize a clip in memory. File destinations use write_sample instead.
 pub fn export_sample_bytes(
     session: &AnalysisSession,
     range: impl Into<ExportRequest>,
 ) -> AnalyzerResult<Bytes> {
-    let plan = session.export_plan(range)?;
+    let PreparedExport { plan, writer } = session.prepare_clip(range.into())?;
     let mut out = std::io::Cursor::new(Vec::with_capacity(plan.total_bytes));
-    emit(session, &plan, &mut out)?;
+    writer.write(session, &plan, &mut out)?;
     Ok(out.into_inner().into())
 }
 
@@ -90,14 +189,14 @@ pub fn write_sample(
     path: &std::path::Path,
     inputs: &[std::path::PathBuf],
 ) -> AnalyzerResult<usize> {
-    let plan = session.export_plan(range)?;
+    let PreparedExport { plan, writer } = session.prepare_clip(range.into())?;
     let mut written = 0;
     write_atomic(
         path,
         inputs.iter().chain(session.source.input_files()),
         |output| {
             let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
-            written = emit(session, &plan, &mut buffered)?;
+            written = writer.write(session, &plan, &mut buffered)?;
             buffered.flush().ctx(AnalyzerError::ExportIo, |error| {
                 frame!("export.flush", bytes = written).with_reason(error.diagnostic())
             })?;
@@ -105,73 +204,6 @@ pub fn write_sample(
         },
     )?;
     Ok(written)
-}
-
-fn emit(
-    session: &AnalysisSession,
-    plan: &ExportPlan,
-    output: &mut (impl std::io::Write + std::io::Seek),
-) -> AnalyzerResult<usize> {
-    let source = &session.source;
-    let start = plan.output.start_frame;
-    let end = plan.output.end_frame;
-    let media = session.frames.range(start..=end);
-    let raw = |output: &mut dyn std::io::Write, frame: &crate::MediaFrame| -> AnalyzerResult<()> {
-        output.write_all(&source.slice_bytes(frame.byte_range.clone())?)?;
-        Ok(())
-    };
-    match &plan.layout {
-        Layout::Mp4(tracks) => return mp4::emit(session, plan.output, *tracks, output),
-        Layout::Flv { header, configs } => {
-            output.write_all(&source.slice_bytes(0..*header)?)?;
-            output.write_all(&[0; 4])?;
-            for frame in configs
-                .iter()
-                .map(|id| &session.frames[id.0 as usize])
-                .chain(media)
-            {
-                let bytes = source.slice_bytes(frame.byte_range.clone())?;
-                if !plan::valid_tag(&bytes, bytes.len()) {
-                    return Err(AnalyzerError::InvalidRange(
-                        "truncated or invalid FLV tag".into(),
-                    ));
-                }
-                output.write_all(&bytes)?;
-                output.write_all(&(bytes.len() as u32).to_be_bytes())?;
-            }
-        }
-        Layout::Ivf { header } => {
-            output.write_all(header)?;
-            for frame in media {
-                raw(output, frame)?;
-            }
-        }
-        Layout::AnnexB { prefix, span } => {
-            for frame in session
-                .frames
-                .range(..*prefix)
-                .filter(|frame| frame.kind == FrameKind::Config)
-            {
-                raw(output, frame)?;
-            }
-            output.write_all(source.slice(span.clone())?)?;
-        }
-        Layout::Raw => {
-            if plan.config_count > 0 {
-                for frame in session
-                    .frames
-                    .range(..start)
-                    .filter(|frame| frame.kind == FrameKind::Config)
-                {
-                    raw(output, frame)?;
-                }
-            }
-            for frame in media {
-                raw(output, frame)?;
-            }
-        }
-    }
-    Ok(plan.total_bytes)
 }
 
 #[derive(Serialize)]

@@ -1,0 +1,78 @@
+//! Built-in reader descriptions. These values also travel with the live
+//! media session, including when no preview backend was installed.
+use analyzer_core::{Clocks, FormatProfile, InputFormat, RecordLayout};
+pub const FLV: InputFormat = InputFormat::new(
+    "Flv",
+    &FormatProfile {
+        layout: RecordLayout::Tags,
+        extension: Some("flv"),
+        container_fields: &["tag_type"],
+        decode_fields: &[
+            "timestamp_low24",
+            "timestamp_extended",
+            "effective_timestamp_ms",
+        ],
+        presentation_fields: &["composition_time", "timestamp_low24"],
+        ..FormatProfile::new("FLV", "FLV")
+    },
+);
+pub const MP4: InputFormat = InputFormat::new(
+    "Mp4",
+    &FormatProfile {
+        layout: RecordLayout::Samples,
+        extension: Some("mp4"),
+        decode_fields: &["decode_time_ns", "source_dts"],
+        presentation_fields: &["presentation_time_ns", "composition_offset"],
+        ..FormatProfile::new("MP4 / fMP4", "MP4 / fMP4")
+    },
+);
+pub const AVC_ANNEX_B: InputFormat = InputFormat::new(
+    "AnnexBH264",
+    &FormatProfile {
+        layout: RecordLayout::StartCodes,
+        extension: Some("h264"),
+        ..FormatProfile::new("H.264 Annex-B", "H264")
+    },
+);
+pub const HEVC_ANNEX_B: InputFormat = InputFormat::new(
+    "AnnexBHevc",
+    &FormatProfile {
+        layout: RecordLayout::StartCodes,
+        extension: Some("h265"),
+        ..FormatProfile::new("HEVC Annex-B", "HEVC")
+    },
+);
+pub const AV1_OBU: InputFormat = InputFormat::new(
+    "Av1Obu",
+    &FormatProfile {
+        layout: RecordLayout::Elementary,
+        extension: Some("obu"),
+        clocks: Clocks::None,
+        ..FormatProfile::new("AV1 OBU", "AV1")
+    },
+);
+pub const IVF: InputFormat = InputFormat::new(
+    "Ivf",
+    &FormatProfile {
+        layout: RecordLayout::Frames,
+        extension: Some("ivf"),
+        clocks: Clocks::Presentation,
+        container_fields: &["frame_size"],
+        presentation_fields: &["timestamp"],
+        ..FormatProfile::new("IVF", "IVF")
+    },
+);
+pub const ADTS: InputFormat = InputFormat::new(
+    "AacAdts",
+    &FormatProfile {
+        layout: RecordLayout::Frames,
+        extension: Some("aac"),
+        audio_header: true,
+        ..FormatProfile::new("AAC ADTS", "ADTS")
+    },
+);
+pub const PCAP: InputFormat = InputFormat::new("Pcap", &FormatProfile::new("PCAP", "PCAP"));
+pub const PCAP_NG: InputFormat =
+    InputFormat::new("PcapNg", &FormatProfile::new("PCAPNG", "PCAPNG"));
+pub const RTSP: InputFormat = InputFormat::new("Rtsp", &FormatProfile::new("RTSP", "RTSP"));
+pub const SDP: InputFormat = InputFormat::new("Sdp", &FormatProfile::new("SDP", "SDP"));

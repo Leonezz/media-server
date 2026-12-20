@@ -94,7 +94,7 @@ impl SessionState {
                 ByteDomain::Local => false,
                 _ => self
                     .session
-                    .http_record_at(domain.direction()?, offset)
+                    .wire_record_at(domain.direction()?, offset)
                     .is_some(),
             })
         .then_some(Location::Byte { domain, offset })
@@ -174,7 +174,7 @@ impl SessionState {
 mod tests {
     use super::*;
     use crate::{AppCommand, WorkspaceEngine};
-    use analyzer_core::demo;
+    use analyzer_inputs::demo;
     fn engine() -> WorkspaceEngine {
         let session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
         WorkspaceEngine::new(vec![("demo".into(), None, session)]).0
@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn media_hex_walks_the_entire_file_including_back_pointers() {
-        use analyzer_core::{EntityAnchor, InspectTarget};
+        use analyzer_core::EntityAnchor;
         let mut engine = engine();
         let tab = engine.active_tab_mut();
         let len = tab.session.source.len();
@@ -206,7 +206,7 @@ mod tests {
                 Some(offset),
                 "byte {offset}"
             );
-            if view.target == InspectTarget::FlvPreviousTagSize {
+            if view.target == analyzer_inputs::targets::FLV_PREVIOUS_TAG_SIZE {
                 let start = offset - local;
                 assert_eq!(tab.selection.anchor, EntityAnchor::SourceBytes(start));
                 assert_eq!(tab.inspected_packet(), None);

@@ -188,7 +188,7 @@ impl Seek for SourceReader<'_> {
 }
 
 impl ByteSource {
-    pub(crate) fn reader(&self) -> impl Read + Seek + '_ {
+    pub fn reader(&self) -> impl Read + Seek + '_ {
         SourceReader {
             source: self,
             offset: 0,
@@ -366,7 +366,7 @@ impl ByteSource {
 
     /// Verify wire-to-source mappings without copying a packet or flattening
     /// the capture when it straddles several published chunks.
-    pub(crate) fn matches_at(&self, mut start: usize, mut expected: &[u8]) -> bool {
+    pub fn matches_at(&self, mut start: usize, mut expected: &[u8]) -> bool {
         if start > self.len() || expected.len() > self.len() - start {
             return false;
         }

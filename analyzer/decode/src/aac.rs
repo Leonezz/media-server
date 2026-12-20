@@ -1,7 +1,5 @@
 //! Selected-frame AAC-LC decoding for FLV (including reconstructed HTTP-FLV) and ADTS.
-use analyzer_core::{
-    AnalysisSession, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame, SourceId, TrackId,
-};
+use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, SourceId, TrackId};
 use codec_aac::{
     adts::AdtsFrame,
     mpeg4_configuration::audio_specific_config::{
@@ -36,12 +34,12 @@ struct Stream {
 }
 
 fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioIssue> {
-    if frame.kind != FrameKind::Audio || frame.codec != CodecKind::Aac {
+    if frame.kind != FrameKind::Audio || frame.codec != analyzer_inputs::codecs::AAC {
         return Err(AudioIssue::Unsupported("Expected an AAC audio frame"));
     }
     let damaged = frame.is_corrupted || frame.payload_range.is_empty();
     match session.format {
-        InputFormat::Flv | InputFormat::Mp4 => {
+        analyzer_inputs::formats::FLV | analyzer_inputs::formats::MP4 => {
             if damaged {
                 return Err(AudioIssue::Damaged);
             }
@@ -49,7 +47,7 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioI
             let header = session
                 .config_before(frame.track_id, frame.id)
                 .ok_or(AudioIssue::MissingHeader)?;
-            if header.codec != CodecKind::Aac {
+            if header.codec != analyzer_inputs::codecs::AAC {
                 return Err(AudioIssue::InvalidHeader(header.id.0));
             }
             let context = || {
@@ -76,7 +74,7 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioI
             }
             Ok(bytes)
         }
-        InputFormat::AacAdts => {
+        analyzer_inputs::formats::ADTS => {
             // A readable fixed header can still precede a truncated payload or bad CRC table.
             let bytes = session.source.slice(frame.byte_range.clone())?;
             let header = AdtsFrame::parse(bytes)
@@ -119,7 +117,7 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioI
 fn open_decoder(config: &[u8]) -> Result<Decoder, AudioIssue> {
     let object_type = AudioObjectType::decode_bits(&mut MsbBitReader::new(config))
         .diagnose(AudioIssue::ObjectType)?;
-    if !analyzer_core::model::supports_aac_preview_profile(object_type) {
+    if !analyzer_inputs::model::supports_aac_preview_profile(object_type) {
         return Err(AudioIssue::Unsupported("Only AAC-LC is supported"));
     }
     let mut params = AudioCodecParameters::new();
@@ -226,12 +224,13 @@ impl AudioDecoder for AacDecoder {
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::demo::{DEMO_AAC_ADTS, build_demo_flv_bytes};
+    use analyzer_inputs::demo::{DEMO_AAC_ADTS, build_demo_flv_bytes};
 
     use super::*;
 
     fn adts() -> AnalysisSession {
-        AnalysisSession::from_bytes("tone.aac", Bytes::from_static(DEMO_AAC_ADTS), None).unwrap()
+        analyzer_inputs::Inputs::from_bytes("tone.aac", Bytes::from_static(DEMO_AAC_ADTS), None)
+            .unwrap()
     }
 
     fn decode(session: &AnalysisSession, frame: FrameId) -> DecodedAudioChunk {
@@ -249,7 +248,7 @@ mod tests {
         ] {
             let asc = AudioSpecificConfig::parse(bytes).unwrap();
             assert_eq!(
-                analyzer_core::model::aac_preview_limit(&asc).is_none(),
+                analyzer_inputs::model::aac_preview_limit(&asc).is_none(),
                 supported
             );
             assert_eq!(open_decoder(bytes).is_ok(), supported);
@@ -270,7 +269,7 @@ mod tests {
             (build_demo_flv_bytes(), 5),
             (crate::build_decodable_demo_flv_bytes(), 6),
         ] {
-            let flv = AnalysisSession::from_bytes("tones.flv", bytes, None).unwrap();
+            let flv = analyzer_inputs::Inputs::from_bytes("tones.flv", bytes, None).unwrap();
             let audio: Vec<_> = flv
                 .frames
                 .iter()
@@ -364,7 +363,8 @@ mod tests {
             &[0xff, 0xf0, 0x50, 0x40, 0x01, 0xbf, 0xfc, 0, 0][..],
         ] {
             let bytes = [head, &[1, 0x18, 0x20, 7]].concat();
-            let session = AnalysisSession::from_bytes("silent.aac", bytes.into(), None).unwrap();
+            let session =
+                analyzer_inputs::Inputs::from_bytes("silent.aac", bytes.into(), None).unwrap();
             let audio = decode(&session, FrameId(0));
             assert_eq!((audio.sample_rate, audio.channels), (44_100, 1));
             assert_eq!(audio.samples, vec![0.; 1024]);
@@ -378,7 +378,8 @@ mod tests {
     fn adts_header_alone_cannot_configure_the_decoder() {
         let bytes = Bytes::from_static(&[0xff, 0xf1, 0x4c, 0x80, 0, 0xff, 0xfc]);
         let session =
-            AnalysisSession::from_bytes("empty.aac", bytes, Some("empty.aac".as_ref())).unwrap();
+            analyzer_inputs::Inputs::from_bytes("empty.aac", bytes, Some("empty.aac".as_ref()))
+                .unwrap();
         assert!(session.frames[0].is_corrupted);
         assert!(session.frames[0].payload_range.is_empty());
         let error = AacDecoder::default()
@@ -411,7 +412,7 @@ mod tests {
         ]);
         let pce = Bytes::from_static(&[0xff, 0xf1, 0x4c, 0, 1, 0x3f, 0xfc, 0xa0, 0]);
         for bytes in [protected, pce] {
-            let session = AnalysisSession::from_bytes("layout.aac", bytes, None).unwrap();
+            let session = analyzer_inputs::Inputs::from_bytes("layout.aac", bytes, None).unwrap();
             assert!(matches!(
                 config(&session, &session.frames[0]),
                 Err(AudioIssue::Unsupported(_))
@@ -431,7 +432,8 @@ mod tests {
         // Truncation can occur in the fixed header or after a complete header.
         for end in [original.start + 2, original.end - 1] {
             let bytes = Bytes::from_static(&DEMO_AAC_ADTS[..end]);
-            let truncated = AnalysisSession::from_bytes("private.aac", bytes, None).unwrap();
+            let truncated =
+                analyzer_inputs::Inputs::from_bytes("private.aac", bytes, None).unwrap();
             assert!(truncated.frames[1].is_corrupted);
             let error = decoder.decode_audio(&truncated, FrameId(1)).unwrap_err();
             assert!(matches!(error, DecodeError::DecoderFailed(_)));
@@ -452,7 +454,8 @@ mod tests {
         // A coupling channel element is valid framing but unsupported by Symphonia.
         let mut bytes = DEMO_AAC_ADTS.to_vec();
         bytes[source.frames[1].payload_range.start] = 0x40;
-        let broken = AnalysisSession::from_bytes("private.aac", bytes.into(), None).unwrap();
+        let broken =
+            analyzer_inputs::Inputs::from_bytes("private.aac", bytes.into(), None).unwrap();
         decoder.decode_audio(&broken, FrameId(0)).unwrap();
         let error = decoder.decode_audio(&broken, FrameId(1)).unwrap_err();
         assert!(matches!(
@@ -479,7 +482,8 @@ mod tests {
         use yams_diagnostics::{DiagnosticReport, find_source};
 
         let bytes = build_demo_flv_bytes();
-        let mut original = AnalysisSession::from_bytes("demo.flv", bytes.clone(), None).unwrap();
+        let mut original =
+            analyzer_inputs::Inputs::from_bytes("demo.flv", bytes.clone(), None).unwrap();
         let first = original
             .frames
             .iter()
@@ -492,7 +496,8 @@ mod tests {
         let mut damaged = bytes.to_vec();
         // Channel configuration zero requires a program config element in the ASC.
         damaged[range.clone()].copy_from_slice(&[0x11, 0x80]);
-        let source = AnalysisSession::from_bytes("private.flv", damaged.into(), None).unwrap();
+        let source =
+            analyzer_inputs::Inputs::from_bytes("private.flv", damaged.into(), None).unwrap();
         assert!(source.frame(header_id).unwrap().is_corrupted);
         let mut decoder = AacDecoder::default();
         let error = decoder.decode_audio(&source, id).unwrap_err();
@@ -555,7 +560,8 @@ mod tests {
                 2 => bytes[6] |= 1,      // multiple raw data blocks
                 _ => bytes[7] = 0xe0,    // raw_data_block with no channels
             }
-            let damaged = AnalysisSession::from_bytes("bad.aac", bytes.into(), None).unwrap();
+            let damaged =
+                analyzer_inputs::Inputs::from_bytes("bad.aac", bytes.into(), None).unwrap();
             assert!(decoder.decode_audio(&damaged, FrameId(0)).is_err());
         }
         assert!(decoder.decode_audio(&good, FrameId(999)).is_err());
@@ -565,7 +571,8 @@ mod tests {
     #[test]
     fn flv_uses_only_the_most_recent_preceding_sequence_header() {
         let bytes = build_demo_flv_bytes();
-        let original = AnalysisSession::from_bytes("demo.flv", bytes.clone(), None).unwrap();
+        let original =
+            analyzer_inputs::Inputs::from_bytes("demo.flv", bytes.clone(), None).unwrap();
         let mut audio = original
             .frames
             .iter()
@@ -580,7 +587,8 @@ mod tests {
         let mut header = bytes[config.byte_range.start..config.byte_range.end + 4].to_vec();
         header[config.payload_range.start - config.byte_range.start] = 0x09; // AAC Main
         changed.splice(next.byte_range.start..next.byte_range.start, header);
-        let updated = AnalysisSession::from_bytes("updated.flv", changed.into(), None).unwrap();
+        let updated =
+            analyzer_inputs::Inputs::from_bytes("updated.flv", changed.into(), None).unwrap();
         let mut decoder = AacDecoder::default();
         assert_eq!(
             decoder.decode_audio(&updated, first.id).unwrap(),
@@ -595,7 +603,8 @@ mod tests {
 
         let mut missing = bytes.to_vec();
         missing.drain(config.byte_range.start..config.byte_range.end + 4);
-        let no_header = AnalysisSession::from_bytes("missing.flv", missing.into(), None).unwrap();
+        let no_header =
+            analyzer_inputs::Inputs::from_bytes("missing.flv", missing.into(), None).unwrap();
         let first = no_header
             .frames
             .iter()

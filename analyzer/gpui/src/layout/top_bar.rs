@@ -325,20 +325,7 @@ fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> i
 }
 
 fn format_badge(format: InputFormat) -> &'static str {
-    match format {
-        InputFormat::Flv => "FLV",
-        InputFormat::Mp4 => "MP4 / fMP4",
-        InputFormat::AnnexBH264 => "H264",
-        InputFormat::AnnexBHevc => "HEVC",
-        InputFormat::Ivf => "IVF",
-        InputFormat::Av1Obu => "AV1",
-        InputFormat::AacAdts => "ADTS",
-        InputFormat::Pcap => "PCAP",
-        InputFormat::PcapNg => "PCAPNG",
-        InputFormat::Rtsp => "RTSP",
-        InputFormat::Sdp => "SDP",
-        InputFormat::Unknown => "RAW",
-    }
+    format.profile.badge
 }
 
 impl Render for TopBar {

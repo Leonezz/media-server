@@ -1,8 +1,6 @@
-mod audio;
 mod clocks;
-mod http;
-pub use http::{HttpDirection, HttpSegment};
-pub(crate) mod parameters;
+mod wire;
+pub use wire::{WireDirection, WireSegment};
 pub(crate) mod references;
 
 use std::{ops::Range, sync::LazyLock};
@@ -12,8 +10,8 @@ use imbl::{HashMap, OrdSet};
 
 use crate::{
     AnalysisSession, ClockDomain, DiagnosticId, DiagnosticIssue, DiagnosticSeverity, EntityAnchor,
-    FrameId, FrameKind, InputFormat, PacketId, SessionSummary, SnapshotVec, SourceId, TrackId,
-    ingest::IngestDraft,
+    FrameId, FrameKind, InputFormat, PacketId, Records, SessionSummary, SnapshotVec, SourceId,
+    TrackId,
 };
 
 /// Source timestamp and rational presentation time base, independent of packet arrival time.
@@ -26,22 +24,6 @@ pub struct FrameTime {
     pub elapsed_ticks: i128,
     pub numerator: u32,
     pub denominator: u32,
-}
-
-impl InputFormat {
-    // IVF has only a presentation clock. A raw OBU stream carries neither
-    // container clock, even when the UI assigns records a nominal duration.
-    pub(crate) fn has_dts(self) -> bool {
-        !matches!(self, Self::Ivf | Self::Av1Obu)
-    }
-
-    pub(crate) fn has_pts(self, time: Option<&FrameTime>) -> bool {
-        match self {
-            Self::Av1Obu => false,
-            Self::Ivf => time.is_some_and(|t| t.checked_micros().is_some()),
-            _ => true,
-        }
-    }
 }
 
 impl FrameTime {
@@ -78,17 +60,12 @@ struct Region {
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct SessionIndex {
-    http: http::HttpIndex,
-    pub(crate) export: crate::export::ExportIndex,
-    pub(crate) presentation: crate::presentation::PresentationIndex,
-    pub(crate) producers: crate::ingest::presentation::Producers,
-    parameters: HashMap<TrackId, parameters::ParameterTimeline>,
-    pub(crate) references: references::ReferenceIndex,
+pub struct Navigation {
+    wire: wire::WireIndex,
+    pub presentation: crate::presentation::PresentationIndex,
     frame_issues: HashMap<FrameId, Vec<DiagnosticId>>,
     packet_issues: HashMap<PacketId, Vec<DiagnosticId>>,
     configs: HashMap<TrackId, SnapshotVec<FrameId>>,
-    aac_duration: HashMap<FrameId, u64>,
     clean_keys: HashMap<TrackId, SnapshotVec<FrameId>>,
     track_frames: HashMap<TrackId, SnapshotVec<FrameId>>,
     indexed_samples: HashMap<TrackId, usize>,
@@ -105,21 +82,36 @@ pub(crate) struct SessionIndex {
 
 static NO_FRAMES: LazyLock<SnapshotVec<FrameId>> = LazyLock::new(SnapshotVec::default);
 
-fn fragmented(format: InputFormat, frame: &crate::MediaFrame) -> bool {
-    matches!(format, InputFormat::Pcap | InputFormat::PcapNg) && frame.packet_ids.len() > 1
+/// Facts contributed by the reader and track analyzers for a single record.
+/// The host, not the provider, owns ordering, interval and reverse indexes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecordPolicy {
+    pub decode_us: Option<i64>,
+    pub presentation: bool,
+    pub configuration: bool,
+    pub recovered_key: Option<FrameId>,
+    pub fragmented: bool,
 }
+impl Navigation {
+    pub fn region_anchor(&self, index: usize) -> Option<&EntityAnchor> {
+        self.regions.get(index).map(|r| &r.anchor)
+    }
 
-impl SessionIndex {
-    /// The same path builds a recording from scratch or extends a frozen live index.
-    pub(crate) fn build_media(
-        format: InputFormat,
+    pub fn configurations(&self, track: TrackId) -> Option<&SnapshotVec<FrameId>> {
+        self.configs.get(&track)
+    }
+    /// Extend a persistent prefix without modifying an already published view.
+    pub fn link<C>(
         has_packet_arrivals: bool,
-        source: &crate::ByteSource,
-        draft: &IngestDraft,
+        draft: &Records<C>,
         base: Option<&AnalysisSession>,
         observer: &mut dyn crate::IndexObserver,
+        mut observe: impl FnMut(
+            &mut crate::presentation::PresentationIndex,
+            &crate::MediaFrame,
+        ) -> crate::AnalyzerResult<RecordPolicy>,
     ) -> crate::AnalyzerResult<Self> {
-        let mut index = base.map(|s| s.index.clone()).unwrap_or_default();
+        let mut index = base.map(|s| s.navigation().clone()).unwrap_or_default();
         let count = draft.frames.len() + draft.packets.len();
         let done = base.map_or(0, |s| s.frames.len() + s.packets.len());
         observer.checkpoint(crate::IndexPhase::Linking {
@@ -149,62 +141,19 @@ impl SessionIndex {
                     count,
                 })?;
             }
-            if let Some(header) =
-                index
-                    .producers
-                    .observe(&mut index.presentation, format, source, draft, frame)?
-            {
+
+            let policy = observe(&mut index.presentation, frame)?;
+            if let Some(header) = policy.recovered_key {
                 index
                     .clean_keys
                     .entry(frame.track_id)
                     .or_default()
                     .push(header);
             }
-            if matches!(frame.codec, crate::CodecKind::H264 | crate::CodecKind::Hevc) {
-                for unit in frame
-                    .sub_units
-                    .iter()
-                    .filter_map(|id| draft.sub_units.get(id.0 as usize))
-                {
-                    if parameters::is_parameter_unit(&unit.kind) {
-                        index
-                            .parameters
-                            .entry(frame.track_id)
-                            .or_default()
-                            .observe(format, source, unit);
-                        // The record already includes the SPS/PPS sub-units exposed
-                        // for navigation. Do not apply them a second time.
-                        if matches!(
-                            unit.kind,
-                            crate::SubUnitKind::AvcDecoderConfig
-                                | crate::SubUnitKind::HevcDecoderConfig
-                        ) {
-                            break;
-                        }
-                    }
-                }
-                if !matches!(format, InputFormat::Pcap | InputFormat::PcapNg) {
-                    index.references.observe(
-                        frame,
-                        &draft.sub_units,
-                        source,
-                        index.parameters.get(&frame.track_id),
-                    );
-                }
-            }
-            if !fragmented(format, frame) {
+            if !policy.fragmented {
                 add(&frame.byte_range, EntityAnchor::Frame(frame.id));
             }
-            let dts_us = draft
-                .container_configs
-                .mp4
-                .frames
-                .get(&frame.id)
-                .map_or_else(
-                    || frame.dts_ms.saturating_mul(1000),
-                    |r| (r.dts_ns / 1000) as i64,
-                );
-            if format.has_dts() {
+            if let Some(dts_us) = policy.decode_us {
                 index.by_dts.push(frame.kind, dts_us, frame.id);
             }
             index
@@ -218,7 +167,7 @@ impl SessionIndex {
             ) {
                 *index.indexed_samples.entry(frame.track_id).or_default() += 1;
             }
-            if format.has_pts(draft.frame_times.get(&frame.id))
+            if policy.presentation
                 && index.presentation.has_display(frame.id) != Some(false)
                 && matches!(
                     frame.kind,
@@ -232,19 +181,8 @@ impl SessionIndex {
                     .by_pts
                     .insert((frame.track_id, frame.pts_ms, frame.id));
             }
-            // Keep an empty FLV AAC placeholder in the frame list, but don't let
-            // it supersede a real AudioSpecificConfig for decoding or export.
-            let placeholder = format == InputFormat::Flv
-                && frame.codec == crate::CodecKind::Aac
-                && frame.payload_range.is_empty();
-            if frame.kind == FrameKind::Config && !placeholder {
-                if matches!(format, InputFormat::Flv | InputFormat::Mp4)
-                    && frame.codec == crate::CodecKind::Aac
-                    && !frame.is_corrupted
-                    && let Some(duration) = audio::asc_duration(source, frame)
-                {
-                    index.aac_duration.insert(frame.id, duration);
-                }
+
+            if policy.configuration {
                 index
                     .configs
                     .entry(frame.track_id)
@@ -286,9 +224,9 @@ impl SessionIndex {
             .transport
             .range(base.map_or(0, |s| s.transport.len())..)
         {
-            // A captured HTTP message has local wire offsets, never source offsets.
-            if let Some(record) = &event.http {
-                index.http.append(event.id, record);
+            // A captured wire record has local wire offsets, never source offsets.
+            if let Some(record) = &event.wire {
+                index.wire.append(event.id, record);
             } else {
                 add(&event.byte_range, EntityAnchor::Transport(event.id));
             }
@@ -304,7 +242,7 @@ impl SessionIndex {
     }
 
     /// Run after the doctor has evaluated the picture lists in this index.
-    pub(crate) fn append_issues<'a>(&mut self, issues: impl Iterator<Item = &'a DiagnosticIssue>) {
+    pub fn append_issues<'a>(&mut self, issues: impl Iterator<Item = &'a DiagnosticIssue>) {
         for d in issues {
             if let Some(fid) = d.frame_id {
                 self.frame_issues.entry(fid).or_default().push(d.id);
@@ -345,25 +283,24 @@ impl SessionIndex {
         }
     }
 
-    pub(crate) fn summary(
+    pub fn summary<C>(
         &self,
         format: InputFormat,
         total_bytes: usize,
-        draft: &IngestDraft,
+        draft: &Records<C>,
+        duration_ms: Option<i64>,
+        presentation_only: bool,
     ) -> SessionSummary {
-        let duration_ms = if format == InputFormat::Ivf {
-            // A single-track presentation span, without a fabricated tail.
-            self.by_pts
-                .get_min()
-                .zip(self.by_pts.get_max())
-                .map_or(0, |(first, last)| last.1.saturating_sub(first.1))
-        } else {
-            draft
-                .container_configs
-                .mp4
-                .duration_ms()
-                .unwrap_or(self.by_dts.span() / 1000)
-        };
+        let duration_ms = duration_ms.unwrap_or_else(|| {
+            if presentation_only {
+                self.by_pts
+                    .get_min()
+                    .zip(self.by_pts.get_max())
+                    .map_or(0, |(first, last)| last.1.saturating_sub(first.1))
+            } else {
+                self.by_dts.span() / 1000
+            }
+        });
         SessionSummary {
             format,
             total_bytes,
@@ -389,19 +326,15 @@ impl AnalysisSession {
     }
 
     pub fn nearest_decode_us(&self, dts_us: i64, kind: Option<FrameKind>) -> Option<FrameId> {
-        self.index.by_dts.nearest(dts_us, kind)
+        self.navigation().by_dts.nearest(dts_us, kind)
     }
 
     pub fn decode_time_us(&self, id: FrameId) -> Option<i64> {
-        if let Some(record) = self.mp4_record(id) {
-            return Some((record.dts_ns / 1000) as i64);
-        }
-        let frame = self.frame(id)?;
-        (self.format == InputFormat::Flv).then(|| frame.dts_ms.saturating_mul(1000))
+        self.queries().decode_time_us(self, id)
     }
 
     pub fn has_decode_clock(&self) -> bool {
-        self.format == InputFormat::Flv || !self.container_configs.mp4.frames.is_empty()
+        self.queries().has_decode_clock()
     }
 
     pub fn nearest_arrival_match(
@@ -409,7 +342,7 @@ impl AnalysisSession {
         us: i64,
         kind: Option<FrameKind>,
     ) -> Option<(PacketId, FrameId)> {
-        self.index.by_arrival.nearest(us, kind)
+        self.navigation().by_arrival.nearest(us, kind)
     }
 
     pub fn nearest_arrival_packet(
@@ -434,7 +367,7 @@ impl AnalysisSession {
     }
 
     pub fn frame_diagnostics(&self, id: FrameId) -> impl Iterator<Item = &DiagnosticIssue> {
-        self.index
+        self.navigation()
             .frame_issues
             .get(&id)
             .into_iter()
@@ -443,7 +376,7 @@ impl AnalysisSession {
     }
 
     pub fn issues_for_packet(&self, id: PacketId) -> impl Iterator<Item = &DiagnosticIssue> {
-        self.index
+        self.navigation()
             .packet_issues
             .get(&id)
             .into_iter()
@@ -452,37 +385,47 @@ impl AnalysisSession {
     }
 
     pub fn track_configs(&self, track: TrackId) -> &SnapshotVec<FrameId> {
-        self.index.configs.get(&track).unwrap_or(&NO_FRAMES)
+        self.navigation().configs.get(&track).unwrap_or(&NO_FRAMES)
     }
 
     pub fn has_frame_issue(&self, id: FrameId) -> bool {
-        self.index.frame_issues.contains_key(&id)
+        self.navigation().frame_issues.contains_key(&id)
     }
 
     pub fn has_packet_issue(&self, id: PacketId) -> bool {
-        self.index.packet_issues.contains_key(&id)
+        self.navigation().packet_issues.contains_key(&id)
     }
 
     /// Interpreted audio and video samples, excluding configuration and
     /// opaque source records that remain available for byte inspection.
     pub fn indexed_samples(&self, track: TrackId) -> usize {
-        self.index.indexed_samples.get(&track).copied().unwrap_or(0)
+        self.navigation()
+            .indexed_samples
+            .get(&track)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn track_frames(&self, track: TrackId) -> &SnapshotVec<FrameId> {
-        self.index.track_frames.get(&track).unwrap_or(&NO_FRAMES)
+        self.navigation()
+            .track_frames
+            .get(&track)
+            .unwrap_or(&NO_FRAMES)
     }
 
     /// Indexed, undamaged random-access candidates in source order. Their
     /// presence does not imply that the picture decoder can render them.
     pub fn clean_keyframes(&self, track: TrackId) -> &SnapshotVec<FrameId> {
-        self.index.clean_keys.get(&track).unwrap_or(&NO_FRAMES)
+        self.navigation()
+            .clean_keys
+            .get(&track)
+            .unwrap_or(&NO_FRAMES)
     }
 
     /// Last media frame starting at or before this presentation instant.
     /// Do not choose a closer future frame across a timestamp gap.
     pub fn presentation_at_or_before(&self, track: TrackId, pts_ms: i64) -> Option<FrameId> {
-        self.index
+        self.navigation()
             .by_pts
             .get_prev(&(track, pts_ms, FrameId(u32::MAX)))
             .filter(|(id, _, _)| *id == track)
@@ -490,7 +433,7 @@ impl AnalysisSession {
     }
 
     pub fn presentation_at_or_after(&self, track: TrackId, pts_ms: i64) -> Option<FrameId> {
-        self.index
+        self.navigation()
             .by_pts
             .get_next(&(track, pts_ms, FrameId(0)))
             .filter(|(id, _, _)| *id == track)
@@ -509,7 +452,7 @@ impl AnalysisSession {
 
     pub fn nearest_presentation(&self, track: TrackId, pts_ms: i64) -> Option<FrameId> {
         let key = (track, pts_ms, FrameId(0));
-        let pts = &self.index.by_pts;
+        let pts = &self.navigation().by_pts;
         pts.get_prev(&key)
             .into_iter()
             .chain(pts.get_next(&key))
@@ -531,7 +474,7 @@ impl AnalysisSession {
         let track = frame.track_id;
         let key = (track, frame.pts_ms, from);
         let n = delta.unsigned_abs().checked_sub(1)?;
-        let ids = &self.index.by_pts;
+        let ids = &self.navigation().by_pts;
         if delta > 0 {
             ids.range((
                 Excluded(key),
@@ -551,7 +494,7 @@ impl AnalysisSession {
 
     pub fn nearest_keyframe_before(&self, frame_id: FrameId) -> Option<FrameId> {
         let track = self.frame(frame_id)?.track_id;
-        let keys = self.index.clean_keys.get(&track)?;
+        let keys = self.navigation().clean_keys.get(&track)?;
         let at = keys.partition_point(|id| *id <= frame_id);
         keys.get(at.checked_sub(1)?).copied()
     }
@@ -560,7 +503,7 @@ impl AnalysisSession {
     /// damaged access unit. A clean index entry is not a decoder success.
     pub fn next_clean_keyframe(&self, frame_id: FrameId) -> Option<FrameId> {
         let track = self.frame(frame_id)?.track_id;
-        let keys = self.index.clean_keys.get(&track)?;
+        let keys = self.navigation().clean_keys.get(&track)?;
         keys.get(keys.partition_point(|id| *id <= frame_id))
             .copied()
     }
@@ -568,7 +511,7 @@ impl AnalysisSession {
     /// Slices include all tracks, so even an audio mark rewinds to the latest
     /// clean video keyframe in capture order. Keep preview and export identical.
     pub fn export_start_frame(&self, start: usize) -> usize {
-        self.index
+        self.navigation()
             .clean_keys
             .values()
             .filter_map(|keys| {
@@ -580,30 +523,10 @@ impl AnalysisSession {
     }
 
     pub fn frame_time(&self, id: FrameId) -> Option<FrameTime> {
-        if let Some(record) = self.mp4_record(id) {
-            return Some(FrameTime {
-                domain: ClockDomain::MediaPts {
-                    timescale: 1_000_000_000,
-                },
-                ticks: record.pts_ns,
-                elapsed_ticks: record.pts_ns.into(),
-                numerator: 1,
-                denominator: 1_000_000_000,
-            });
-        }
-        if let Some(time) = self.frame_times.get(&id) {
-            return Some(*time);
-        }
-        let frame = self.frame(id)?;
-        // FLV tag DTS and composition offset are already in exact milliseconds.
-        // Raw elementary streams may carry only synthetic display spacing, not a media clock.
-        (self.format == InputFormat::Flv).then_some(FrameTime {
-            domain: ClockDomain::MediaPts { timescale: 1000 },
-            ticks: frame.dts_ms as u64,
-            elapsed_ticks: frame.pts_ms.into(),
-            numerator: 1,
-            denominator: 1000,
-        })
+        self.frame_times
+            .get(&id)
+            .copied()
+            .or_else(|| self.queries().frame_time(self, id))
     }
 
     /// A fragmented access unit owns exactly its packets. Concurrent streams and link-layer
@@ -612,7 +535,7 @@ impl AnalysisSession {
         self.frame(id)
             .into_iter()
             .flat_map(move |frame| {
-                let (whole, fragments) = if fragmented(self.format, frame) {
+                let (whole, fragments) = if self.queries().fragmented(frame) {
                     (None, frame.packet_ids.as_slice())
                 } else {
                     (Some(frame.byte_range.clone()), &[][..])
@@ -645,12 +568,12 @@ impl AnalysisSession {
     /// Bound inspection of unknown runs independently of file size. FLV
     /// back-pointers occupy exactly the four bytes after a complete header
     /// or tag. Never infer a packet from an arbitrary four-byte gap.
-    pub(crate) fn source_gap(&self, offset: usize) -> Option<(Range<usize>, Option<usize>)> {
+    pub fn source_gap(&self, offset: usize) -> Option<(Range<usize>, Option<usize>)> {
         const PAGE: usize = 4096;
         if offset >= self.source.len() {
             return None;
         }
-        let regions = &self.index.regions;
+        let regions = &self.navigation().regions;
         let next = regions.partition_point(|r| r.range.start <= offset);
         let mut start = next
             .checked_sub(1)
@@ -662,7 +585,7 @@ impl AnalysisSession {
         let end = regions
             .get(next)
             .map_or(self.source.len(), |r| r.range.start.min(self.source.len()));
-        if self.format == InputFormat::Flv && end - start >= 4 {
+        if end - start >= 4 && self.queries().has_backlinks() {
             let expected = if self
                 .container_header_range
                 .as_ref()
@@ -673,10 +596,7 @@ impl AnalysisSession {
                 let n = self.packets.partition_point(|p| p.byte_range.end <= start);
                 n.checked_sub(1)
                     .and_then(|i| self.packets.get(i))
-                    .filter(|p| {
-                        p.byte_range.end == start
-                            && p.inspect_target == crate::InspectTarget::FlvTag
-                    })
+                    .filter(|p| p.byte_range.end == start && self.queries().backlink_packet(p))
                     .map(|p| p.byte_range.len())
             };
             if expected.is_some() {
@@ -691,11 +611,8 @@ impl AnalysisSession {
     }
 
     /// Samples in storage order, independent of decode order and track interleaving.
-    pub(crate) fn frames_in_bytes(
-        &self,
-        range: Range<usize>,
-    ) -> impl Iterator<Item = &crate::MediaFrame> {
-        let regions = &self.index.regions;
+    pub fn frames_in_bytes(&self, range: Range<usize>) -> impl Iterator<Item = &crate::MediaFrame> {
+        let regions = &self.navigation().regions;
         let first = regions.partition_point(|r| r.range.start < range.start);
         let last = regions.partition_point(|r| r.range.start < range.end);
         regions.range(first..last.max(first)).filter_map(move |r| {
@@ -714,7 +631,7 @@ impl AnalysisSession {
         if offset >= self.source.len() {
             return None;
         }
-        let ranges = &self.index.regions;
+        let ranges = &self.navigation().regions;
         let end = ranges.partition_point(|r| r.range.start <= offset);
         ranges
             .range(..end)
@@ -734,188 +651,5 @@ impl AnalysisSession {
                 )
             })
             .map(|r| r.anchor)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        ByteSource, FrameKind, MediaFrame, PacketRecord, SessionBuilder, SessionOrigin, demo,
-        ingest::flv::FlvTagIndexer,
-    };
-
-    use super::*;
-
-    #[test]
-    fn incremental_flv_matches_a_fresh_parse_after_each_tag() {
-        let bytes = demo::build_demo_flv_bytes();
-        let whole = AnalysisSession::from_bytes("demo.flv", bytes.clone(), None).unwrap();
-        assert!(!whole.has_packet_arrivals);
-        assert_eq!(whole.nearest_arrival(0), None);
-        let mut tags = FlvTagIndexer::default();
-        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv);
-        let mut draft = IngestDraft {
-            container_header_range: Some(0..9),
-            ..Default::default()
-        };
-        for packet in &whole.packets {
-            let range = packet.byte_range.clone();
-            tags.push_tag(&mut draft, &bytes.slice(range.clone()), range.start)
-                .unwrap();
-            let prefix = bytes.slice(..range.end + 4);
-            let current = builder
-                .snapshot_appended(ByteSource::from_bytes("live", prefix.clone()), &mut draft);
-            let expected = AnalysisSession::from_bytes("prefix.flv", prefix, None).unwrap();
-            assert_eq!(current.summary, expected.summary);
-            assert_eq!(current.diagnostics, expected.diagnostics);
-            assert_eq!(current.frames, expected.frames);
-            for time in [i64::MIN, -1, 0, 16, 33, 65, 82, 250, i64::MAX] {
-                let expected_dts = expected
-                    .frames
-                    .iter()
-                    .min_by_key(|frame| frame.dts_ms.abs_diff(time))
-                    .map(|frame| frame.id);
-                let expected_arrival = expected
-                    .packets
-                    .iter()
-                    .filter(|packet| packet.frame_id.is_some())
-                    .min_by_key(|packet| packet.arrival_us.abs_diff(time.saturating_mul(1000)))
-                    .and_then(|packet| packet.frame_id);
-                assert_eq!(current.nearest_decode_time(time), expected_dts);
-                assert_eq!(
-                    current.nearest_arrival(time.saturating_mul(1000)),
-                    expected_arrival
-                );
-            }
-            for offset in 0..current.source.len() {
-                assert_eq!(
-                    current.anchor_at_offset(offset),
-                    expected.anchor_at_offset(offset)
-                );
-            }
-            for frame in &current.frames {
-                let expected_start = expected
-                    .frames
-                    .range(..=frame.index)
-                    .rposition(|f| f.kind == FrameKind::VideoKey && !f.is_corrupted)
-                    .unwrap_or(frame.index);
-                assert_eq!(current.export_start_frame(frame.index), expected_start);
-                assert_eq!(
-                    current.issues_for_frame(frame.id),
-                    expected.issues_for_frame(frame.id)
-                );
-                assert_eq!(
-                    current.nearest_keyframe_before(frame.id),
-                    expected.nearest_keyframe_before(frame.id)
-                );
-                assert_eq!(
-                    current.track_frames(frame.track_id),
-                    expected.track_frames(frame.track_id)
-                );
-                assert_eq!(
-                    current.track_configs(frame.track_id),
-                    expected.track_configs(frame.track_id)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn append_shares_history_and_orders_repeated_pts_and_overlapping_byte_ranges() {
-        let source = ByteSource::from_bytes("demo.flv", demo::build_demo_flv_bytes());
-        let original = crate::ingest::flv::ingest_flv(&source).unwrap();
-        let template = original
-            .frames
-            .iter()
-            .find(|f| f.kind == FrameKind::VideoKey)
-            .unwrap();
-        let track = template.track_id;
-        let mut draft = IngestDraft {
-            tracks: original.tracks.clone(),
-            ..Default::default()
-        };
-        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport);
-        for idx in 0..512 {
-            let pts = (idx / 2) as i64;
-            draft.frames.push(MediaFrame {
-                id: FrameId(idx as u32),
-                index: idx,
-                dts_ms: pts,
-                pts_ms: pts,
-                cts_ms: 0,
-                byte_range: idx..idx + 1,
-                payload_range: idx..idx + 1,
-                sub_units: Vec::new(),
-                packet_ids: Vec::new(),
-                ..template.clone()
-            });
-        }
-        let first = builder.snapshot_appended(source.clone(), &mut draft);
-        // A tag arriving later points into the published byte range and
-        // carries an earlier presentation timestamp than the current tail.
-        draft.frames.push(MediaFrame {
-            id: FrameId(512),
-            index: 512,
-            dts_ms: 256,
-            pts_ms: -2,
-            cts_ms: -258,
-            byte_range: 65..67,
-            payload_range: 65..67,
-            sub_units: Vec::new(),
-            packet_ids: Vec::new(),
-            ..template.clone()
-        });
-        draft.packets.push(PacketRecord {
-            byte_range: 64..65,
-            frame_id: None,
-            ..original.packets[0].clone()
-        });
-        let second = builder.snapshot_appended(source.clone(), &mut draft);
-        assert_eq!(second.append_base_revision(), Some(first.revision));
-        assert_eq!(second.nearest_arrival(0), None);
-        assert_eq!(second.nearest_decode_time(23), Some(FrameId(46)));
-        assert!(std::ptr::eq(&first.frames[0], &second.frames[0]));
-        assert!(std::ptr::eq(
-            &first.index.regions[0],
-            &second.index.regions[0]
-        ));
-        assert!(std::ptr::eq(
-            &first.track_frames(track)[0],
-            &second.track_frames(track)[0]
-        ));
-        assert_eq!(
-            first.anchor_at_offset(64),
-            Some(EntityAnchor::Frame(FrameId(64)))
-        );
-        assert_eq!(
-            second.anchor_at_offset(64),
-            Some(EntityAnchor::Packet(PacketId(0)))
-        );
-        assert_eq!(
-            second.anchor_at_offset(65),
-            Some(EntityAnchor::Frame(FrameId(65)))
-        );
-        assert_eq!(first.presentation_at_or_before(track, -2), None);
-        assert_eq!(
-            second.presentation_at_or_before(track, -1),
-            Some(FrameId(512))
-        );
-        assert_eq!(
-            second.presentation_at_or_before(TrackId(999), i64::MAX),
-            None
-        );
-        assert_eq!(first.nearest_presentation(track, -2), Some(FrameId(0)));
-        assert_eq!(second.nearest_presentation(track, -1), Some(FrameId(512)));
-        assert_eq!(second.nearest_presentation(track, 23), Some(FrameId(46)));
-        assert_eq!(
-            second.nearest_presentation(track, i64::MAX),
-            Some(FrameId(511))
-        );
-        assert_eq!(second.nearest_presentation(TrackId(999), 42), None);
-        draft.tracks[track.0 as usize].width = Some(123);
-        let third = builder.snapshot_appended(source, &mut draft);
-        assert_eq!(third.append_base_revision(), None);
-        assert_ne!(second.tracks, third.tracks);
-        assert_eq!(second.summary, third.summary);
     }
 }

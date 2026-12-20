@@ -4,11 +4,11 @@ use std::{
     time::Instant,
 };
 
-use analyzer_core::{
+use analyzer_inputs::{
     AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, FrameId, FrameKind,
-    FrameTime, HttpMediaMapping, HttpPartKind, HttpRecord, InputFormat, InspectTarget, MediaFrame,
-    MediaTrack, PacketId, PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId,
-    SubUnit, SubUnitId, SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId,
+    FrameTime, HttpPartKind, InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId,
+    PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId, SubUnit, SubUnitId,
+    SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId, WireMediaMapping, WireRecord,
     ingest::{
         IngestDraft,
         av1::Av1Index,
@@ -160,7 +160,7 @@ impl HttpProgress {
         bytes: &Bytes,
         data_range: Range<usize>,
         source: &mut CaptureBytes,
-    ) -> Option<HttpMediaMapping> {
+    ) -> Option<WireMediaMapping> {
         let start = self.body_offset;
         self.body_offset += data_range.len();
         if let Some(media) = &self.media {
@@ -171,7 +171,7 @@ impl HttpProgress {
             }
             let wire_start = data_range.start + (first - start);
             let selected = bytes.slice(wire_start..wire_start + (end - first));
-            return Some(HttpMediaMapping {
+            return Some(WireMediaMapping {
                 wire_start,
                 source: source.append_shared(selected),
             });
@@ -196,7 +196,7 @@ impl HttpProgress {
         // reconstructed source always starts with 9 + 4 bytes. Map the suffix
         // only, preserving offsets for packets completed in a later snapshot.
         let preamble = data_offset as usize + 4;
-        (self.body_offset > preamble).then(|| HttpMediaMapping {
+        (self.body_offset > preamble).then(|| WireMediaMapping {
             wire_start: data_range.start + preamble.saturating_sub(start),
             source: 13 + start.saturating_sub(preamble)..13 + (self.body_offset - preamble),
         })
@@ -248,7 +248,7 @@ impl LiveSessionAccumulator {
     pub(crate) fn recording(name: impl Into<String>) -> Self {
         Self {
             mp4_failures: SampleFailures::Recording(None),
-            ..Self::new(name, InputFormat::Mp4)
+            ..Self::new(name, analyzer_inputs::formats::MP4)
         }
     }
 
@@ -270,12 +270,12 @@ impl LiveSessionAccumulator {
         };
         let mut draft = IngestDraft::default();
         let mut wire_buf = CaptureBytes::default();
-        let origin = if format == InputFormat::Flv {
+        let origin = if format == analyzer_inputs::formats::FLV {
             // The HTTP client consumes the preamble. Reconstruct the standard nine-byte
             // header and PreviousTagSize0, updating the audio/video bits as tags arrive.
             wire_buf.flv_header = Some(*b"FLV\x01\x00\x00\x00\x00\x09\x00\x00\x00\x00");
             draft.container_header_range = Some(0..9);
-            SessionOrigin::ReconstructedFlv
+            SessionOrigin::Reconstructed
         } else {
             SessionOrigin::LiveTransport
         };
@@ -454,7 +454,7 @@ impl LiveSessionAccumulator {
     }
 
     fn resolve_frame(&mut self, seq: u64) {
-        if self.format == InputFormat::Mp4 {
+        if self.format == analyzer_inputs::formats::MP4 {
             self.resolve_mp4(seq);
             return;
         }
@@ -588,7 +588,7 @@ impl LiveSessionAccumulator {
     fn video_track(&mut self, codec: &CodecKind, layer: Option<String>) -> TrackId {
         // RTSP assigns a layer only to multi-video presentations. Never infer a
         // track from codec, timestamps or packet lineage (SDP configs have none).
-        if self.format == InputFormat::Rtsp
+        if self.format == analyzer_inputs::formats::RTSP
             && let Some(layer) = layer
         {
             return *self
@@ -623,7 +623,7 @@ impl LiveSessionAccumulator {
                 payload,
                 direction,
             } => {
-                if self.format == InputFormat::Flv {
+                if self.format == analyzer_inputs::formats::FLV {
                     if matches!(kind, TapTransportKind::FlvTag { .. }) {
                         self.push_flv_tag(ts_us, &payload);
                     }
@@ -660,7 +660,7 @@ impl LiveSessionAccumulator {
                     } => (
                         "FLV-Tag".to_owned(),
                         Some(self.draft.packets.len() as u32),
-                        InspectTarget::FlvTag,
+                        analyzer_inputs::targets::FLV_TAG,
                         format!("Live FLV tag type={tag_type} ts={timestamp_ms}ms"),
                     ),
                     TapTransportKind::Rtp {
@@ -672,7 +672,7 @@ impl LiveSessionAccumulator {
                     } => (
                         format!("RTP({ssrc:08x})"),
                         Some(seq as u32),
-                        InspectTarget::RtpPacket,
+                        analyzer_inputs::targets::RTP_PACKET,
                         format!(
                             "RTP PT={payload_type} seq={seq}{}",
                             if marker { " [M]" } else { "" }
@@ -681,7 +681,7 @@ impl LiveSessionAccumulator {
                     TapTransportKind::Rtcp { .. } => (
                         "RTCP".to_owned(),
                         None,
-                        InspectTarget::RtcpCompound,
+                        analyzer_inputs::targets::RTCP_COMPOUND,
                         format!("RTCP Compound ({}B)", payload.len()),
                     ),
                     TapTransportKind::RtmpChunk {
@@ -708,7 +708,7 @@ impl LiveSessionAccumulator {
                         "TURN".to_owned(),
                         None,
                         if channel_number.is_some() {
-                            InspectTarget::TurnChannelData
+                            analyzer_inputs::targets::TURN_CHANNEL_DATA
                         } else {
                             InspectTarget::RawBytes
                         },
@@ -738,8 +738,8 @@ impl LiveSessionAccumulator {
                 source,
                 missing_fragments,
                 ..
-            }) if self.format != InputFormat::Flv => {
-                if self.format == InputFormat::Mp4 && source.is_none() {
+            }) if self.format != analyzer_inputs::formats::FLV => {
+                if self.format == analyzer_inputs::formats::MP4 && source.is_none() {
                     return; // Derived stream metadata is not an encoded AMF frame.
                 }
                 for &unit in units.iter().chain(source.as_ref().map(|s| &s.init)) {
@@ -795,7 +795,7 @@ impl LiveSessionAccumulator {
                 "STUN".to_owned(),
                 format!("{direction:?}"),
                 format!("STUN peer={peer_addr} ({}B)", raw.len()),
-                Some((raw, InspectTarget::StunMessage)),
+                Some((raw, analyzer_inputs::targets::STUN_MESSAGE)),
             ),
             TapHandshakeEvent::RtmpHandshake {
                 step,
@@ -861,7 +861,7 @@ impl LiveSessionAccumulator {
                 byte_range: self.wire_buf.append(&raw),
                 frame_id: None,
                 inspect_target,
-                transcript: None,
+                evidence: analyzer_core::SignalingEvidence::Metadata,
             });
             return;
         }
@@ -875,7 +875,7 @@ impl LiveSessionAccumulator {
             summary,
             byte_range: 0..0,
             inspect_target: InspectTarget::RawBytes,
-            http: None,
+            wire: None,
         });
     }
 
@@ -996,12 +996,12 @@ impl LiveSessionAccumulator {
             ManifestKind::HlsPlaylist => (
                 "HLS".to_owned(),
                 format!("HLS Playlist ({}B)", raw.len()),
-                InspectTarget::HlsPlaylist,
+                analyzer_inputs::targets::HLS_PLAYLIST,
             ),
             ManifestKind::DashMpd => (
                 "DASH".to_owned(),
                 format!("DASH MPD ({}B)", raw.len()),
-                InspectTarget::DashMpd,
+                analyzer_inputs::targets::DASH_MPD,
             ),
         };
         let range = self.wire_buf.append_shared(raw);
@@ -1018,7 +1018,7 @@ impl LiveSessionAccumulator {
             byte_range: range,
             frame_id: None,
             inspect_target,
-            transcript: None, // Local-only URI text is borrowed from the captured bytes.
+            evidence: analyzer_core::SignalingEvidence::Metadata, // Local-only URI text is borrowed from the captured bytes.
         });
     }
 
@@ -1083,9 +1083,9 @@ impl LiveSessionAccumulator {
             protocol: "HTTP".to_owned(),
             summary,
             byte_range: 0..0,
-            inspect_target: InspectTarget::Http(kind),
-            http: Some(HttpRecord {
-                kind,
+            inspect_target: kind.wire().target,
+            wire: Some(WireRecord {
+                kind: kind.wire(),
                 chunk_number: (kind == HttpPartKind::Chunk).then_some(self.http.chunk),
                 bytes,
                 data_range,
@@ -1096,7 +1096,8 @@ impl LiveSessionAccumulator {
     }
 
     fn handle_signaling(&mut self, ts_us: i64, sig: TapSignalingEvent) {
-        let (protocol, direction, summary, bytes_opt, target, transcript) = match sig {
+        use analyzer_core::SignalingEvidence;
+        let (protocol, direction, summary, bytes_opt, target, evidence) = match sig {
             TapSignalingEvent::HttpRawHead {
                 direction,
                 status_code,
@@ -1104,7 +1105,7 @@ impl LiveSessionAccumulator {
             } => {
                 self.finish_http();
                 self.http = HttpProgress {
-                    flv_header: (self.format == InputFormat::Flv
+                    flv_header: (self.format == analyzer_inputs::formats::FLV
                         && direction == TapDir::Rx
                         && status_code == Some(200))
                     .then_some([0; 9]),
@@ -1157,8 +1158,8 @@ impl LiveSessionAccumulator {
                     format!("{direction:?}"),
                     format!("SDP ({kind})"),
                     Some(b),
-                    InspectTarget::SdpSession,
-                    None,
+                    analyzer_inputs::targets::SDP_SESSION,
+                    SignalingEvidence::Metadata,
                 )
             }
             TapSignalingEvent::RtspControl {
@@ -1175,7 +1176,7 @@ impl LiveSessionAccumulator {
                     summary,
                     None,
                     InspectTarget::RawBytes,
-                    transcript,
+                    transcript.map_or(SignalingEvidence::Withheld, SignalingEvidence::Redacted),
                 )
             }
             TapSignalingEvent::RtmpAmfCommand {
@@ -1197,7 +1198,11 @@ impl LiveSessionAccumulator {
                 },
                 (direction == TapDir::Rx).then_some(raw_payload),
                 InspectTarget::RawBytes,
-                None,
+                if direction == TapDir::Rx {
+                    SignalingEvidence::Metadata
+                } else {
+                    SignalingEvidence::Withheld
+                },
             ),
             TapSignalingEvent::MoqtControl {
                 direction,
@@ -1210,7 +1215,7 @@ impl LiveSessionAccumulator {
                 format!("MOQT {msg_kind} (stream {stream_id})"),
                 Some(raw_bytes),
                 InspectTarget::RawBytes,
-                None,
+                SignalingEvidence::Metadata,
             ),
             TapSignalingEvent::MsfCatalog { raw_json, .. } => (
                 "MSF".to_owned(),
@@ -1218,13 +1223,13 @@ impl LiveSessionAccumulator {
                 format!("MSF Catalog ({}B)", raw_json.len()),
                 Some(raw_json),
                 InspectTarget::RawBytes,
-                None,
+                SignalingEvidence::Metadata,
             ),
         };
 
         let range = bytes_opt
             .as_ref()
-            .filter(|_| self.format != InputFormat::Flv)
+            .filter(|_| self.format != analyzer_inputs::formats::FLV)
             .map(|b| self.wire_buf.append(b))
             .unwrap_or(0..0);
         let sig_id = SignalingId(self.draft.signaling.len() as u32);
@@ -1238,17 +1243,17 @@ impl LiveSessionAccumulator {
             byte_range: range,
             frame_id: None,
             inspect_target: target,
-            transcript,
+            evidence,
         });
     }
 
     pub fn push_media_frame(&mut self, item: SequencedMediaFrame) {
         // For HTTP-FLV each container tag is indexed once by the common file
         // indexer. Never concatenate demuxed bytes with the original tag data.
-        if self.format == InputFormat::Flv {
+        if self.format == analyzer_inputs::formats::FLV {
             return;
         }
-        if self.format == InputFormat::Mp4 {
+        if self.format == analyzer_inputs::formats::MP4 {
             if !item.frame.is_metadata() {
                 self.lineage.mp4_media.insert(item.frame_seq, item.frame);
                 self.resolve_mp4(item.frame_seq);
@@ -1277,7 +1282,9 @@ impl LiveSessionAccumulator {
             StreamMediaFrame::VideoConfig {
                 config, layer_id, ..
             } => {
-                let codec = CodecKind::from(VideoCodecCommon::from(config.as_ref()));
+                let codec = analyzer_inputs::ingest::mp4::video_codec(VideoCodecCommon::from(
+                    config.as_ref(),
+                ));
                 let tid = self.video_track(&codec, layer_id);
                 let state = self.video_states.entry(tid).or_default();
                 let gop_index = state.gop_index;
@@ -1322,8 +1329,8 @@ impl LiveSessionAccumulator {
                         cfg.avc_decoder_configuration_record.as_ref().and_then(|r| {
                             serialized(
                                 r.encode_to_bytes().map_err(Into::into),
-                                SubUnitKind::AvcDecoderConfig,
-                                InspectTarget::H264AvccConfig,
+                                analyzer_inputs::units::AVC_DECODER_CONFIG,
+                                analyzer_inputs::targets::H264_AVCC_CONFIG,
                                 "Live avcC",
                             )
                         })
@@ -1331,27 +1338,27 @@ impl LiveSessionAccumulator {
                     VideoConfig::Hevc(cfg) => cfg.hvcc.as_ref().and_then(|r| {
                         serialized(
                             r.encode_to_bytes().map_err(Into::into),
-                            SubUnitKind::HevcDecoderConfig,
-                            InspectTarget::HevcHvccConfig,
+                            analyzer_inputs::units::HEVC_DECODER_CONFIG,
+                            analyzer_inputs::targets::HEVC_HVCC_CONFIG,
                             "Live hvcC",
                         )
                     }),
                     VideoConfig::Av1(cfg) => serialized(
                         cfg.av1c.encode_to_bytes().map_err(Into::into),
-                        SubUnitKind::Av1DecoderConfig,
-                        InspectTarget::Av1Config,
+                        analyzer_inputs::units::AV1_DECODER_CONFIG,
+                        analyzer_inputs::targets::AV1_CONFIG,
                         "Serialized av1C",
                     ),
                     VideoConfig::Vp8(cfg) => serialized(
                         cfg.vpcc.encode_to_bytes().map_err(Into::into),
-                        SubUnitKind::VpCodecConfig,
-                        InspectTarget::VpCodecConfig,
+                        analyzer_inputs::units::VP_CODEC_CONFIG,
+                        analyzer_inputs::targets::VP_CODEC_CONFIG,
                         "Serialized VP8 configuration",
                     ),
                     VideoConfig::Vp9(cfg) => serialized(
                         cfg.vpcc.encode_to_bytes().map_err(Into::into),
-                        SubUnitKind::VpCodecConfig,
-                        InspectTarget::VpCodecConfig,
+                        analyzer_inputs::units::VP_CODEC_CONFIG,
+                        analyzer_inputs::targets::VP_CODEC_CONFIG,
                         "Serialized VP9 configuration",
                     ),
                 };
@@ -1397,7 +1404,7 @@ impl LiveSessionAccumulator {
                 frame_info,
                 payload,
             } => {
-                let codec = CodecKind::from(frame_info.codec_id);
+                let codec = analyzer_inputs::ingest::mp4::video_codec(frame_info.codec_id);
                 let tid = self.video_track(&codec, frame_info.layer_id);
                 let state = self.video_states.entry(tid).or_default();
                 let mut is_key = matches!(frame_info.frame_type, FrameType::KeyFrame);
@@ -1422,10 +1429,13 @@ impl LiveSessionAccumulator {
                                 self.draft.sub_units.push(SubUnit {
                                     id: su_id,
                                     frame_id,
-                                    kind: SubUnitKind::H264Nalu { nal_type: nt },
+                                    kind: SubUnitKind::Tagged {
+                                        schema: analyzer_inputs::units::H264_NALU,
+                                        code: nt,
+                                    },
                                     label: avc_nalu_label(nalu.header.nal_unit_type, encoded.len()),
                                     byte_range: r,
-                                    inspect_target: InspectTarget::H264Nalu,
+                                    inspect_target: analyzer_inputs::targets::H264_NALU,
                                 });
                                 sub_units.push(su_id);
                             }
@@ -1440,13 +1450,16 @@ impl LiveSessionAccumulator {
                                 self.draft.sub_units.push(SubUnit {
                                     id: su_id,
                                     frame_id,
-                                    kind: SubUnitKind::HevcNalu { nal_type: nt },
+                                    kind: SubUnitKind::Tagged {
+                                        schema: analyzer_inputs::units::HEVC_NALU,
+                                        code: nt,
+                                    },
                                     label: hevc_nalu_label(
                                         nalu.header.nal_unit_type,
                                         encoded.len(),
                                     ),
                                     byte_range: r,
-                                    inspect_target: InspectTarget::HevcNalu,
+                                    inspect_target: analyzer_inputs::targets::HEVC_NALU,
                                 });
                                 sub_units.push(su_id);
                             }
@@ -1613,15 +1626,18 @@ impl LiveSessionAccumulator {
                 }
                 let range = self.wire_buf.append(&payload);
                 let mut sub_units = Vec::new();
-                if codec == CodecKind::Opus && kind == FrameKind::Audio && !range.is_empty() {
+                if codec == analyzer_inputs::codecs::OPUS
+                    && kind == FrameKind::Audio
+                    && !range.is_empty()
+                {
                     let id = SubUnitId(self.draft.sub_units.len() as u32);
                     self.draft.sub_units.push(SubUnit {
                         id,
                         frame_id,
-                        kind: SubUnitKind::OpusPacket,
+                        kind: analyzer_inputs::units::OPUS_PACKET,
                         label: "Opus Packet".into(),
                         byte_range: range.clone(),
-                        inspect_target: InspectTarget::OpusPacket,
+                        inspect_target: analyzer_inputs::targets::OPUS_PACKET,
                     });
                     sub_units.push(id);
                 }
@@ -1707,7 +1723,7 @@ impl LiveSessionAccumulator {
                 event.summary = format!("{} ({}B)", name.display(), event.byte_range.len());
             }
         }
-        SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
+        SessionBuilder::new(analyzer_inputs::formats::MP4, SessionOrigin::Recording)
             .finish_observed(source, self.draft, observer)
     }
 
@@ -1719,17 +1735,17 @@ impl LiveSessionAccumulator {
         source
     }
 
-    pub fn snapshot(&mut self) -> AnalysisSession {
+    pub fn snapshot(&mut self) -> analyzer_core::AnalyzerResult<AnalysisSession> {
         let source = self.prepare_snapshot();
         self.builder.snapshot_appended(source, &mut self.draft)
     }
 
-    pub fn snapshot_final(&mut self) -> AnalysisSession {
+    pub fn snapshot_final(&mut self) -> analyzer_core::AnalyzerResult<AnalysisSession> {
         let source = self.prepare_snapshot();
         self.builder.snapshot_final(source, &mut self.draft)
     }
 
-    pub fn finish_if_changed(&mut self) -> Option<AnalysisSession> {
+    pub fn finish_if_changed(&mut self) -> analyzer_core::AnalyzerResult<Option<AnalysisSession>> {
         let source = self.prepare_snapshot();
         self.builder
             .finish_diagnostics_if_changed(source, &mut self.draft)
@@ -1739,7 +1755,7 @@ impl LiveSessionAccumulator {
 fn map_audio_codec(c: AudioCodecCommon, multistream: bool) -> CodecKind {
     match c {
         AudioCodecCommon::OPUS if multistream => CodecKind::Unknown("Opus multistream".into()),
-        other => other.into(),
+        other => analyzer_inputs::ingest::mp4::audio_codec(other),
     }
 }
 
@@ -1763,7 +1779,7 @@ mod tests {
             .with_writer(logs.writer())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        let mut flv = LiveSessionAccumulator::new("PRIVATE", InputFormat::Flv);
+        let mut flv = LiveSessionAccumulator::new("PRIVATE", analyzer_inputs::formats::FLV);
         let original = flv.stats();
         for ts in 0..9 {
             flv.push_flv_tag(ts, &Bytes::from_static(b"\x08\0\0"));
@@ -1814,7 +1830,7 @@ mod tests {
             }
             assert_eq!(acc.stats(), (0, 1, 8));
         };
-        let mut live = LiveSessionAccumulator::new("PRIVATE", InputFormat::Mp4);
+        let mut live = LiveSessionAccumulator::new("PRIVATE", analyzer_inputs::formats::MP4);
         fail(&mut live);
         let observed = logs.contents();
         for operation in ["analyzer.index_flv", "analyzer.index_mp4"] {
@@ -1848,7 +1864,7 @@ mod tests {
     #[test]
     fn live_av1_sequences_are_scoped_to_their_track_and_invalidated_on_damage() {
         use codec_common::{MediaFrameTimestamp, video::VideoFrameInfo};
-        let mut live = LiveSessionAccumulator::new("layers", InputFormat::Rtsp);
+        let mut live = LiveSessionAccumulator::new("layers", analyzer_inputs::formats::RTSP);
         let reduced = &[0x0a, 4, 0x18, 0, 0, 0x11][..];
         let picture = &[0x32, 1, 0x30][..];
         for (seq, (layer, data)) in [
@@ -1881,7 +1897,7 @@ mod tests {
                 },
             });
         }
-        let s = live.snapshot();
+        let s = live.snapshot().unwrap();
         assert_eq!(s.tracks.len(), 2);
         assert_eq!(s.frames[1].kind, FrameKind::VideoDelta);
         assert_eq!(s.frames[2].kind, FrameKind::VideoKey);
@@ -1893,7 +1909,7 @@ mod tests {
 
     #[test]
     fn live_opus_indexes_demuxed_payloads_and_rejects_multistream_layouts() {
-        let mut live = LiveSessionAccumulator::new("audio", InputFormat::Rtsp);
+        let mut live = LiveSessionAccumulator::new("audio", analyzer_inputs::formats::RTSP);
         let config = |channels| {
             let config = AudioConfig::Opus(OpusConfig {
                 channels,
@@ -1935,10 +1951,10 @@ mod tests {
                 frame,
             });
         }
-        let session = live.snapshot();
+        let session = live.snapshot().unwrap();
         assert!(session.frames[0].payload_range.is_empty());
         let first = &session.frames[1];
-        assert_eq!(first.codec, CodecKind::Opus);
+        assert_eq!(first.codec, analyzer_inputs::codecs::OPUS);
         assert_eq!(session.track(first.track_id).unwrap().channels, Some(1));
         assert_eq!(
             session
@@ -1953,11 +1969,11 @@ mod tests {
         assert!(session.frames[0].sub_units.is_empty());
         assert!(session.frames[3].sub_units.is_empty());
         let unit = session.sub_unit(first.sub_units[0]).unwrap();
-        assert_eq!(unit.inspect_target, InspectTarget::OpusPacket);
+        assert_eq!(unit.inspect_target, analyzer_inputs::targets::OPUS_PACKET);
         assert_eq!(unit.byte_range, first.payload_range);
         assert!(matches!(session.frames[3].codec, CodecKind::Unknown(_)));
         let last = &session.frames[5];
-        assert_eq!(last.codec, CodecKind::Opus);
+        assert_eq!(last.codec, analyzer_inputs::codecs::OPUS);
         assert_eq!(session.track(last.track_id).unwrap().channels, Some(2));
         assert_eq!(
             session.track(last.track_id).unwrap().sample_rate,
@@ -1972,7 +1988,7 @@ mod tests {
 
         let mut live = LiveSessionAccumulator::new(
             "http://127.0.0.1:8000/hls/master.m3u8",
-            InputFormat::Unknown,
+            InputFormat::UNKNOWN,
         );
         let now = Instant::now();
 
@@ -2017,9 +2033,12 @@ mod tests {
             },
         );
 
-        let session = live.snapshot();
+        let session = live.snapshot().unwrap();
         assert_eq!(session.packets.len(), 1);
-        assert_eq!(session.packets[0].inspect_target, InspectTarget::IsobmffBox);
+        assert_eq!(
+            session.packets[0].inspect_target,
+            analyzer_inputs::targets::ISOBMFF_BOX
+        );
         let pkt_lineage = session.resolve_lineage(EntityAnchor::Packet(session.packets[0].id));
         let pkt_view = inspect_lineage_node(&session, pkt_lineage.active_node().unwrap()).unwrap();
         assert_eq!(pkt_view.error_message, None);
@@ -2028,7 +2047,7 @@ mod tests {
         assert_eq!(session.signaling.len(), 1);
         assert_eq!(
             session.signaling[0].inspect_target,
-            InspectTarget::HlsPlaylist
+            analyzer_inputs::targets::HLS_PLAYLIST
         );
         let sig_lineage = session.resolve_lineage(EntityAnchor::Signaling(session.signaling[0].id));
         let sig_view = inspect_lineage_node(&session, sig_lineage.active_node().unwrap()).unwrap();

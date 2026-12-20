@@ -12,7 +12,7 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
         E::ExportIo(_) => t!("failure_write", locale = locale),
         E::ProtectedRecording => t!("failure_recording_in_use", locale = locale),
         E::RecordingRuntime(_) => t!("failure_reader", locale = locale),
-        E::LocalHls(source) | E::LocalDash(source) | E::RecordingIo(source) => {
+        E::Manifest(source) | E::RecordingIo(source) => {
             match source.context().reason().map(|reason| reason.code()) {
                 Some("hls.missing_end_list") => t!("failure_live_hls", locale = locale),
                 Some("dash.dynamic_recording") => t!("failure_live_dash", locale = locale),
@@ -30,7 +30,7 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
                 _ => t!("failure_manifest", locale = locale),
             }
         }
-        E::Mp4(_) => t!("failure_mp4", locale = locale),
+        E::Container(_) => t!("failure_mp4", locale = locale),
         E::RecordingSample(_) => t!("failure_index_sample", locale = locale),
         E::SampleRange { packet, .. } => {
             t!("failure_sample_range", locale = locale, packet = packet)
@@ -42,17 +42,13 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
             t!("failure_sample_codec", locale = locale, track = track_id)
         }
         E::UnsupportedFormat(_) => t!("failure_format", locale = locale),
-        E::FlvHeader(_) => {
-            t!("failure_header", locale = locale, format = "FLV")
-        }
-        E::FlvTag(_) => t!("failure_flv_tag", locale = locale),
-        E::AdtsHeader(_) => {
-            t!("failure_header", locale = locale, format = "AAC ADTS")
-        }
-        E::IvfHeader(_) => {
-            t!("failure_header", locale = locale, format = "IVF")
-        }
-        E::SdpEncoding(_) => t!("failure_sdp", locale = locale),
+        E::RecordingHeader(source) => t!(
+            "failure_header",
+            locale = locale,
+            format = E::header_format(source)
+        ),
+        E::InvalidRecord(_) => t!("failure_media_record", locale = locale),
+        E::TextEncoding(_) => t!("failure_text_encoding", locale = locale),
         E::DoctorJson(_) => t!("failure_report", locale = locale),
         E::Dependency(_) => t!("failure_graph", locale = locale),
         E::EmptyInput(format) => {
@@ -74,7 +70,7 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
         E::InvalidMagic(format) => {
             t!("failure_signature", locale = locale, format = format)
         }
-        E::FlvDataOffset { offset, bytes } => {
+        E::InvalidDataOffset { offset, bytes } => {
             t!(
                 "failure_data_offset",
                 locale = locale,
@@ -86,7 +82,7 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
             t!("failure_annexb", locale = locale, bytes = bytes)
         }
         E::InvalidRange(_) => t!("failure_range", locale = locale),
-        E::AmbiguousMp4Tracks { first, second } => {
+        E::AmbiguousTracks { first, second } => {
             t!(
                 "failure_mp4_tracks",
                 locale = locale,
@@ -94,7 +90,7 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
                 second = second
             )
         }
-        E::InvalidMp4Selection => t!("failure_mp4_selection", locale = locale),
+        E::InvalidTrackSelection => t!("failure_mp4_selection", locale = locale),
         E::InspectionUnavailable(_) => t!("failure_inspect", locale = locale),
         E::FilterSyntax { offset, source, .. } => {
             let reason = match source {
@@ -123,14 +119,14 @@ mod tests {
 
     #[test]
     fn mp4_selection_errors_identify_the_conflicting_tracks_in_both_languages() {
-        let conflict = AnalyzerError::AmbiguousMp4Tracks {
+        let conflict = AnalyzerError::AmbiguousTracks {
             first: 1,
             second: 4,
         };
         for (locale, select) in [("en", "Select"), ("zh-CN", "选择")] {
             let text = analyzer_error(&conflict, locale);
             assert!(text.contains("#1") && text.contains("#4") && text.contains(select));
-            assert!(analyzer_error(&AnalyzerError::InvalidMp4Selection, locale).contains(select));
+            assert!(analyzer_error(&AnalyzerError::InvalidTrackSelection, locale).contains(select));
         }
     }
 

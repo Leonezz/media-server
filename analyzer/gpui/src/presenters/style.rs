@@ -21,9 +21,9 @@ pub enum StyleTarget<'a> {
         severity: Option<DiagnosticSeverity>,
         is_propagated: bool,
     },
-    SubUnit(&'a SubUnitKind),
+    SubUnit(&'a SubUnitKind, analyzer_core::UnitProfile),
     #[allow(dead_code)]
-    Inspect(InspectTarget),
+    Inspect(InspectTarget, analyzer_core::SyntaxProfile),
 }
 
 /// Extensible rule allowing structure-specific styling overrides without modifying panels.
@@ -114,33 +114,17 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 }
             }
         }
-        StyleTarget::SubUnit(kind) => {
-            let (badge, accent) = match kind {
-                SubUnitKind::FlvHeader => ("HDR", colors::config()),
-                SubUnitKind::FlvTag => ("FLV", colors::field()),
-                SubUnitKind::H264Nalu { .. } => ("AVC", colors::keyframe()),
-                SubUnitKind::HevcNalu { .. } => ("HEVC", colors::keyframe()),
-                SubUnitKind::Av1Obu { .. } => ("AV1", colors::keyframe()),
-                SubUnitKind::Av1SequenceHeader
-                | SubUnitKind::AvcDecoderConfig
-                | SubUnitKind::HevcDecoderConfig
-                | SubUnitKind::Av1DecoderConfig
-                | SubUnitKind::OpusSpecificBox
-                | SubUnitKind::VpCodecConfig
-                | SubUnitKind::OpusHead
-                | SubUnitKind::AudioSpecificConfig => ("CFG", colors::config()),
-                SubUnitKind::Vp8Frame => ("VP8", colors::keyframe()),
-                SubUnitKind::Vp9Frame => ("VP9", colors::keyframe()),
-                SubUnitKind::Vp9SuperframeIndex => ("VP9 index", colors::text_secondary()),
-                SubUnitKind::AacAdtsFrame => ("ADTS", colors::audio()),
-                SubUnitKind::OpusPacket => ("Opus", colors::audio()),
-                SubUnitKind::RtpPacket { .. } => ("RTP", colors::field()),
-                SubUnitKind::RtcpCompound => ("RTCP", colors::warning()),
-                SubUnitKind::StunMessage => ("STUN", colors::config()),
-                SubUnitKind::TurnChannelData => ("TURN", colors::config()),
-                SubUnitKind::RtspMessage => ("RTSP", colors::field()),
-                SubUnitKind::SdpSession => ("SDP", colors::field()),
-                SubUnitKind::RawPayload => ("RAW", colors::text_muted()),
+        StyleTarget::SubUnit(_, profile) => {
+            use analyzer_core::UnitRole;
+            let badge = profile.badge;
+            let accent = match profile.role {
+                UnitRole::Configuration => colors::config(),
+                UnitRole::Nal | UnitRole::Obu | UnitRole::Video => colors::keyframe(),
+                UnitRole::Audio => colors::audio(),
+                UnitRole::Control => colors::warning(),
+                UnitRole::Packet => colors::field(),
+                UnitRole::Metadata => colors::text_secondary(),
+                UnitRole::Data => colors::text_muted(),
             };
             VisualToken {
                 badge,
@@ -148,46 +132,8 @@ fn default_visual_token(target: &StyleTarget<'_>) -> VisualToken {
                 surface: colors::bg_elevated(),
             }
         }
-        StyleTarget::Inspect(t) => {
-            let badge = match t {
-                InspectTarget::FlvHeader => "FLV-HDR",
-                InspectTarget::FlvPreviousTagSize => "FLV-SIZE",
-                InspectTarget::FlvTag => "FLV",
-                InspectTarget::AnnexB => "Annex B",
-                InspectTarget::IvfHeader => "IVF-HDR",
-                InspectTarget::IvfFrame => "IVF",
-                InspectTarget::H264Nalu => "AVC",
-                InspectTarget::H264Sps => "SPS",
-                InspectTarget::H264Pps => "PPS",
-                InspectTarget::H264AvccConfig => "avcC",
-                InspectTarget::HevcNalu => "HEVC",
-                InspectTarget::HevcHvccConfig => "hvcC",
-                InspectTarget::Av1Config => "av1C",
-                InspectTarget::Av1Obu => "OBU",
-                InspectTarget::Av1SequenceHeader => "AV1-SEQ",
-                InspectTarget::Vp8Frame => "VP8",
-                InspectTarget::Vp9FrameHeader => "VP9",
-                InspectTarget::Vp9SuperframeIndex => "VP9 index",
-                InspectTarget::AacAudioSpecificConfig => "ASC",
-                InspectTarget::AacAdtsFrame => "ADTS",
-                InspectTarget::OpusHead => "OpusHead",
-                InspectTarget::OpusSpecificBox => "dOps",
-                InspectTarget::VpCodecConfig => "vpcC",
-                InspectTarget::OpusPacket => "Opus",
-                InspectTarget::RtpPacket | InspectTarget::RtpH264Packet => "RTP",
-                InspectTarget::RtcpCompound => "RTCP",
-                InspectTarget::StunMessage => "STUN",
-                InspectTarget::TurnChannelData => "TURN",
-                InspectTarget::RtspRequest | InspectTarget::RtspResponse => "RTSP",
-                InspectTarget::RtspInterleaved => "RTSP-$",
-                InspectTarget::SdpSession => "SDP",
-                InspectTarget::IsobmffBox => "BMFF",
-                InspectTarget::Mp4Sample => "Sample",
-                InspectTarget::HlsPlaylist => "HLS",
-                InspectTarget::DashMpd => "DASH",
-                InspectTarget::Http(_) => "HTTP",
-                InspectTarget::RawBytes => "RAW",
-            };
+        StyleTarget::Inspect(_, profile) => {
+            let badge = profile.badge;
             VisualToken {
                 badge,
                 accent: colors::field(),

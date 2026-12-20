@@ -29,14 +29,14 @@ pub use types::{
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::{AnalysisSession, EntityAnchor, FrameKind, LayerRole, demo};
+    use analyzer_inputs::{AnalysisSession, EntityAnchor, FrameKind, LayerRole, demo};
 
     use super::*;
 
     fn make_demo_engine() -> WorkspaceEngine {
-        let s1 = AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None)
+        let s1 = analyzer_inputs::Inputs::from_bytes("a.flv", demo::build_demo_flv_bytes(), None)
             .expect("demo a");
-        let s2 = AnalysisSession::from_bytes("b.flv", demo::build_demo_flv_bytes(), None)
+        let s2 = analyzer_inputs::Inputs::from_bytes("b.flv", demo::build_demo_flv_bytes(), None)
             .expect("demo b");
         let (engine, _) = WorkspaceEngine::new(vec![
             ("a.flv".to_owned(), None, s1),
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn unavailable_media_and_cross_view_drill_down_are_atomic() {
-        use analyzer_core::{ByteSource, InputFormat, SessionBuilder, SessionOrigin, ingest};
+        use analyzer_inputs::{ByteSource, SessionBuilder, SessionOrigin, ingest};
         let source = ByteSource::from_bytes("only.flv", demo::build_demo_flv_bytes());
         let mut draft = ingest::flv::ingest_flv(&source).unwrap();
         for frame in &mut draft.frames {
@@ -238,8 +238,10 @@ mod tests {
                 frame.kind = FrameKind::Config;
             }
         }
-        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv)
-            .snapshot(source, &mut draft);
+        let session =
+            SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Reconstructed)
+                .snapshot(source, &mut draft)
+                .unwrap();
         let (mut engine, _) = WorkspaceEngine::new(vec![("only.flv".to_owned(), None, session)]);
         assert!(!engine.active_tab().view_available(AnalysisView::Audio));
         assert!(
@@ -612,7 +614,7 @@ mod tests {
     #[test]
     fn elementary_streams_offer_index_comparison_without_inventing_clocks() {
         let open = || {
-            AnalysisSession::from_bytes(
+            analyzer_inputs::Inputs::from_bytes(
                 "translation.h265",
                 include_bytes!("../../decode/tests/translation.h265")
                     .as_slice()
@@ -642,7 +644,7 @@ mod tests {
 
     #[test]
     fn multi_sample_packet_preserves_the_visible_sample_in_lineage_and_arrival_search() {
-        use analyzer_core::{ByteSource, InputFormat, SessionBuilder, SessionOrigin, ingest};
+        use analyzer_inputs::{ByteSource, SessionBuilder, SessionOrigin, ingest};
 
         let source = ByteSource::from_bytes("mixed.flv", demo::build_demo_flv_bytes());
         let mut draft = ingest::flv::ingest_flv(&source).unwrap();
@@ -663,8 +665,10 @@ mod tests {
         packet.arrival_us = 137;
         packet.extra_frame_ids.push(audio);
         draft.frames[audio.0 as usize].packet_ids.insert(0, pid);
-        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport)
-            .finish(source, draft);
+        let session =
+            SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::LiveTransport)
+                .finish(source, draft)
+                .unwrap();
         assert_eq!(
             session.nearest_arrival_match(137, Some(FrameKind::Audio)),
             Some((pid, audio))
@@ -703,9 +707,7 @@ mod tests {
 
     #[test]
     fn arrival_sync_uses_the_closest_fragment_for_both_delta_and_reverse_lookup() {
-        use analyzer_core::{
-            ByteSource, InputFormat, PacketId, SessionBuilder, SessionOrigin, ingest,
-        };
+        use analyzer_inputs::{ByteSource, PacketId, SessionBuilder, SessionOrigin, ingest};
 
         let source = ByteSource::from_bytes("b.flv", demo::build_demo_flv_bytes());
         let mut draft = ingest::flv::ingest_flv(&source).unwrap();
@@ -725,13 +727,15 @@ mod tests {
         let fragment = last.id;
         frame.packet_ids.push(fragment);
         draft.packets.push(last);
-        let b = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport)
-            .snapshot(source, &mut draft);
+        let b = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::LiveTransport)
+            .snapshot(source, &mut draft)
+            .unwrap();
         // This fixture defines explicit receive times for both captures.
         let source = ByteSource::from_bytes("a.flv", demo::build_demo_flv_bytes());
         let draft = ingest::flv::ingest_flv(&source).unwrap();
-        let a = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport)
-            .finish(source, draft);
+        let a = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::LiveTransport)
+            .finish(source, draft)
+            .unwrap();
         let (mut engine, _) =
             WorkspaceEngine::new(vec![("a".into(), None, a), ("b".into(), None, b)]);
         engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Packet(first)));
@@ -1013,9 +1017,7 @@ mod tests {
 
     #[test]
     fn progressive_updates_preserve_navigation_and_cancellation_retires_the_task() {
-        use analyzer_core::{
-            ByteSource, FrameId, InputFormat, SessionBuilder, SessionOrigin, ingest,
-        };
+        use analyzer_inputs::{ByteSource, FrameId, SessionBuilder, SessionOrigin, ingest};
         let mut engine = make_demo_engine();
         let original = engine.active_tab;
         let path = std::path::PathBuf::from("recording.flv");
@@ -1027,11 +1029,12 @@ mod tests {
             task_id
         };
         let raw = demo::build_demo_flv_bytes();
-        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording);
+        let mut builder =
+            SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording);
         let mut prepare = |bytes| {
             let source = ByteSource::from_bytes("recording.flv", bytes);
-            let mut draft = ingest::ingest_source(&source, InputFormat::Flv).unwrap();
-            PreparedSession::new(builder.snapshot_appended(source, &mut draft))
+            let mut draft = ingest::ingest_source(&source, analyzer_inputs::formats::FLV).unwrap();
+            PreparedSession::new(builder.snapshot_appended(source, &mut draft).unwrap())
         };
         let prefix = prepare(raw.slice(..engine.active_tab().session.frames[7].byte_range.end + 4));
         let all = prepare(raw.clone());
@@ -1118,8 +1121,12 @@ mod tests {
                     name.to_owned(),
                     None,
                     PreparedSession::new(
-                        AnalysisSession::from_bytes(name, demo::build_demo_flv_bytes(), None)
-                            .unwrap(),
+                        analyzer_inputs::Inputs::from_bytes(
+                            name,
+                            demo::build_demo_flv_bytes(),
+                            None,
+                        )
+                        .unwrap(),
                     ),
                 )],
                 errors: Vec::new(),
@@ -1155,8 +1162,12 @@ mod tests {
                     name.to_owned(),
                     None,
                     PreparedSession::new(
-                        AnalysisSession::from_bytes(name, demo::build_demo_flv_bytes(), None)
-                            .unwrap(),
+                        analyzer_inputs::Inputs::from_bytes(
+                            name,
+                            demo::build_demo_flv_bytes(),
+                            None,
+                        )
+                        .unwrap(),
                     ),
                 )],
                 errors: vec![],
@@ -1187,7 +1198,7 @@ mod tests {
         let mut engine = make_demo_engine();
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "https://example.test/stream.flv".into(),
-            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
+            protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
             strip_transport: true,
         });
         let AppEffect::StartLiveCapture {
@@ -1203,7 +1214,7 @@ mod tests {
             .session
             .as_ref()
             .clone()
-            .with_origin(analyzer_core::SessionOrigin::ReconstructedFlv);
+            .with_origin(analyzer_core::SessionOrigin::Reconstructed);
         engine.apply_event(AppEvent::LiveSessionStarted {
             task_id,
             title: "media".into(),
@@ -1229,7 +1240,7 @@ mod tests {
         let mut engine = make_demo_engine();
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "https://example.test/live".into(),
-            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
+            protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
             strip_transport: false,
         });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
@@ -1267,7 +1278,7 @@ mod tests {
         let target = engine.active_tab().selection.selected_frame;
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "https://example.test/live".into(),
-            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
+            protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
             strip_transport: false,
         });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
@@ -1554,10 +1565,11 @@ mod tests {
 
     #[test]
     fn late_packet_links_update_a_pinned_view_and_loss_invalidates_old_pixels() {
-        use analyzer_core::{ByteSource, InputFormat, SessionBuilder, SessionOrigin, ingest};
+        use analyzer_inputs::{ByteSource, SessionBuilder, SessionOrigin, ingest};
         let source = ByteSource::from_bytes("live.flv", demo::build_demo_flv_bytes());
         let mut draft = ingest::flv::ingest_flv(&source).unwrap();
-        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport);
+        let mut builder =
+            SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::LiveTransport);
         let key = draft
             .frames
             .iter_mut()
@@ -1569,7 +1581,7 @@ mod tests {
         let mut engine = make_demo_engine();
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "https://example.test/live".into(),
-            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
+            protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
             strip_transport: false,
         });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
@@ -1578,7 +1590,7 @@ mod tests {
         engine.apply_event(AppEvent::LiveSessionStarted {
             task_id,
             title: "live".into(),
-            session: PreparedSession::new(builder.snapshot(source.clone(), &mut draft)),
+            session: PreparedSession::new(builder.snapshot(source.clone(), &mut draft).unwrap()),
         });
         let session_id = engine.active_tab;
         let effects = engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Packet(pid)));
@@ -1604,7 +1616,7 @@ mod tests {
         draft.frames[fid.0 as usize].packet_ids.push(pid);
         let effects = engine.apply_event(AppEvent::LiveSnapshot {
             session_id,
-            session: PreparedSession::new(builder.snapshot(source.clone(), &mut draft)),
+            session: PreparedSession::new(builder.snapshot(source.clone(), &mut draft).unwrap()),
         });
         let tab = engine.active_tab();
         assert_eq!(tab.selection.anchor, EntityAnchor::Packet(pid));
@@ -1637,7 +1649,7 @@ mod tests {
         builder.reset_diagnostics();
         let effects = engine.apply_event(AppEvent::LiveSnapshot {
             session_id,
-            session: PreparedSession::new(builder.snapshot(source, &mut draft)),
+            session: PreparedSession::new(builder.snapshot(source, &mut draft).unwrap()),
         });
         assert!(
             matches!(effects.as_slice(), [AppEffect::DecodeFrame {frame_id, decode_gen, ..}]
@@ -1653,10 +1665,11 @@ mod tests {
 
     #[test]
     fn live_follow_uses_video_tail_and_pinning_preserves_inspector() {
-        use analyzer_core::{ByteSource, InputFormat, SessionBuilder, SessionOrigin, ingest};
+        use analyzer_inputs::{ByteSource, SessionBuilder, SessionOrigin, ingest};
         let mut engine = make_demo_engine();
         let raw = demo::build_demo_flv_bytes();
-        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv);
+        let mut builder =
+            SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Reconstructed);
         let audio_ends: Vec<_> = engine
             .active_tab()
             .session
@@ -1668,11 +1681,11 @@ mod tests {
         let mut snapshot = |n: usize| {
             let source = ByteSource::from_bytes("live.flv", raw.slice(..audio_ends[n]));
             let mut draft = ingest::flv::ingest_flv(&source).unwrap();
-            PreparedSession::new(builder.snapshot(source, &mut draft))
+            PreparedSession::new(builder.snapshot(source, &mut draft).unwrap())
         };
         let effects = engine.reduce(AppCommand::StartLiveCapture {
             url: "http://localhost/live.flv".into(),
-            protocol: Some(analyzer_core::LiveProtocol::HttpFlv),
+            protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
             strip_transport: false,
         });
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
@@ -1756,7 +1769,7 @@ mod tests {
     fn a_pin_follows_navigation_and_never_acts_as_a_prediction() {
         use analyzer_core::FrameId;
         let name = "translation.h265";
-        let s = AnalysisSession::from_bytes(
+        let s = analyzer_inputs::Inputs::from_bytes(
             name,
             include_bytes!("../../decode/tests/translation.h265")
                 .as_slice()
@@ -1818,7 +1831,7 @@ mod tests {
     #[test]
     fn following_a_real_hevc_slot_restores_the_exact_original_inspection() {
         let data = include_bytes!("../../decode/tests/translation.h265");
-        let s = AnalysisSession::from_bytes(
+        let s = analyzer_inputs::Inputs::from_bytes(
             "translation.h265",
             data.as_slice().into(),
             Some(std::path::Path::new("translation.h265")),

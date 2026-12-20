@@ -205,9 +205,7 @@ impl WorkspaceEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{
-        ByteSource, FrameId, InputFormat, SessionBuilder, SessionOrigin, demo, ingest,
-    };
+    use analyzer_inputs::{ByteSource, FrameId, SessionBuilder, SessionOrigin, demo, ingest};
 
     fn begin(engine: &mut WorkspaceEngine, names: &[&str]) -> TaskId {
         let effects = engine.reduce(AppCommand::OpenPaths(
@@ -220,7 +218,8 @@ mod tests {
     }
 
     fn recording() -> AnalysisSession {
-        AnalysisSession::from_bytes("sample.flv", demo::build_demo_flv_bytes(), None).unwrap()
+        analyzer_inputs::Inputs::from_bytes("sample.flv", demo::build_demo_flv_bytes(), None)
+            .unwrap()
     }
 
     fn failure(task_id: TaskId, name: &str) -> AppEvent {
@@ -299,11 +298,12 @@ mod tests {
         let source = recording();
         let end = |n: usize| source.frames[n].byte_range.end + 4;
         let raw = demo::build_demo_flv_bytes();
-        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording);
+        let mut builder =
+            SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording);
         let mut prepare = |len| {
             let source = ByteSource::from_bytes("b.flv", raw.slice(..len));
-            let mut draft = ingest::ingest_source(&source, InputFormat::Flv).unwrap();
-            PreparedSession::new(builder.snapshot_appended(source, &mut draft))
+            let mut draft = ingest::ingest_source(&source, analyzer_inputs::formats::FLV).unwrap();
+            PreparedSession::new(builder.snapshot_appended(source, &mut draft).unwrap())
         };
         let first = prepare(end(5));
         let middle = prepare(end(8));

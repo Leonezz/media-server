@@ -8,21 +8,20 @@ mod dependencies;
 mod diagnostic;
 pub mod errors;
 mod filters;
-pub mod frame;
+pub use analyzer_playback::{frame, spectrum, traits};
 mod hevc;
 mod opus;
 mod prediction;
 mod reconstruction;
-mod spectrum;
-pub mod traits;
 mod video;
 
 pub use aac::AacDecoder;
-pub use analyzer_core::model::{
+pub use analyzer_playback::MAX_ANALYSIS_RECORDS;
+pub use analyzer_playback::model::{
     AvcLuma, AvcSample, BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, Prediction,
 };
 pub use avc::{AvcBlock, AvcBlockMap};
-pub use blocks::{BlockDetails, VideoBlock, VideoBlockMap};
+pub use blocks::{BlockDetails, CodecBlocks, VideoBlock, VideoBlockMap};
 pub use context::{
     AudioChannelPlot, AudioContext, AudioContextError, AudioSpan, analyze_audio_context,
 };
@@ -36,37 +35,39 @@ pub use hevc::{HevcBlock, HevcBlockMap};
 pub use opus::OpusDecoder;
 pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
-pub use video::{HybridVideoDecoder, MAX_ANALYSIS_RECORDS};
 
-/// Codec state belongs to one session. Each backend validates its own input
-/// framing and restores its prediction state after non-sequential selections.
-#[derive(Default)]
-pub struct SessionAudioDecoder {
-    aac: AacDecoder,
-    opus: OpusDecoder,
-}
-
-impl AudioDecoder for SessionAudioDecoder {
-    fn decode_audio(
-        &mut self,
-        session: &analyzer_core::AnalysisSession,
-        id: analyzer_core::FrameId,
-    ) -> DecodeResult<DecodedAudioChunk> {
-        let frame = session.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
-        match &frame.codec {
-            analyzer_core::CodecKind::Aac => self.aac.decode_audio(session, id),
-            analyzer_core::CodecKind::Opus => self.opus.decode_audio(session, id),
-            _ => Err(
-                errors::AudioIssue::Unsupported("No audio decoder for this codec")
-                    .at(frame, "audio.select"),
-            ),
-        }
-    }
+/// This installation is explicit and local to the binary that links it.
+pub fn playback() -> analyzer_playback::Playback {
+    use analyzer_inputs::codecs::{AAC_ID, AVC_ID, HEVC_ID, OPUS_ID};
+    use analyzer_playback::{AudioProvider, Playback, VideoProvider};
+    static VIDEOS: &[VideoProvider] = &[
+        VideoProvider {
+            codec: AVC_ID,
+            create: || Box::<video::Decoder<avc::AvcDecoder>>::default(),
+        },
+        VideoProvider {
+            codec: HEVC_ID,
+            create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
+        },
+    ];
+    static AUDIOS: &[AudioProvider] = &[
+        AudioProvider {
+            codec: AAC_ID,
+            create: || Box::<AacDecoder>::default(),
+            exact_duration_ms: false,
+        },
+        AudioProvider {
+            codec: OPUS_ID,
+            create: || Box::<OpusDecoder>::default(),
+            exact_duration_ms: true,
+        },
+    ];
+    Playback::try_new(VIDEOS, AUDIOS).expect("built-in decoder identities must be unique")
 }
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::{AnalysisSession, FrameKind, demo};
+    use analyzer_inputs::{AnalysisSession, FrameKind, demo};
     use openh264::{encoder::Encoder, formats::YUVSlices};
     use tokio_util::bytes::Bytes;
 
@@ -76,7 +77,7 @@ mod tests {
     #[test]
     fn test_yuv_bt709_conversion_probe_and_histogram() {
         let raw = demo::build_demo_flv_bytes();
-        let session = AnalysisSession::from_bytes("demo.flv", raw, None).unwrap();
+        let session = analyzer_inputs::Inputs::from_bytes("demo.flv", raw, None).unwrap();
         let mut decoder = DiagnosticSoftwareDecoder::new();
 
         let idr = session
@@ -109,7 +110,7 @@ mod tests {
     #[test]
     fn test_decode_corrupted_and_undecodable_states() {
         let raw = demo::build_demo_flv_bytes();
-        let session = AnalysisSession::from_bytes("demo.flv", raw, None).unwrap();
+        let session = analyzer_inputs::Inputs::from_bytes("demo.flv", raw, None).unwrap();
         let mut decoder = DiagnosticSoftwareDecoder::new();
 
         let prop_frame = session
@@ -164,13 +165,13 @@ mod tests {
             bs.write_vec(&mut annexb);
         }
 
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "real.h264",
             Bytes::from(annexb),
             Some(std::path::Path::new("real.h264")),
         )
         .unwrap();
-        let mut hybrid = HybridVideoDecoder::new();
+        let mut hybrid = crate::playback().video();
 
         // Decode IDR and trailing P-frame via incremental GOP decode
         let video_frames: Vec<_> = session
@@ -218,7 +219,7 @@ mod tests {
             let planes = YUVSlices::new((&y, &uv, &uv), (w, h), (w, w / 2, w / 2));
             encoder.encode(&planes).unwrap().write_vec(&mut stream);
         }
-        let session = AnalysisSession::from_bytes(
+        let session = analyzer_inputs::Inputs::from_bytes(
             "changing.h264",
             Bytes::from(stream),
             Some(std::path::Path::new("changing.h264")),
@@ -230,7 +231,7 @@ mod tests {
             .filter(|frame| frame.kind == FrameKind::VideoKey)
             .collect();
         assert_eq!(keys.len(), 2);
-        let mut decoder = HybridVideoDecoder::new();
+        let mut decoder = crate::playback().video();
         for (key, dimensions) in [(keys[1], (320, 192)), (keys[0], (160, 96))] {
             let DecodeState::Ready(frame) = decoder.decode_frame(&session, key.id) else {
                 panic!("expected picture for keyframe {}", key.id.0);
@@ -245,7 +246,7 @@ mod tests {
     #[test]
     fn test_decodable_demo_flv_real_openh264_decode() {
         let raw = build_decodable_demo_flv_bytes();
-        let session = AnalysisSession::from_bytes("demo.flv", raw, None).unwrap();
+        let session = analyzer_inputs::Inputs::from_bytes("demo.flv", raw, None).unwrap();
 
         let first_idr = session
             .frames
@@ -289,7 +290,7 @@ mod tests {
             );
         }
 
-        let mut hybrid = HybridVideoDecoder::new();
+        let mut hybrid = crate::playback().video();
 
         let DecodeState::Ready(f0) = hybrid.decode_frame(&session, first_idr.id) else {
             panic!("expected Ready decode for real OpenH264 demo IDR");
@@ -316,7 +317,10 @@ mod tests {
         assert!(f_rec.label.contains("OpenH264"));
         for frame in [&f0, &fp, &f_rec] {
             assert!(
-                matches!(frame.blocks.as_deref(), Some(VideoBlockMap::Avc(_))),
+                matches!(
+                    frame.blocks.as_ref().and_then(|m| m.native()),
+                    Some(VideoBlockMap::Avc(_))
+                ),
                 "{:?}",
                 frame.block_error
             );
@@ -330,7 +334,7 @@ mod tests {
         use tokio_util::bytes::BufMut;
 
         let source =
-            AnalysisSession::from_bytes("demo.flv", build_decodable_demo_flv_bytes(), None)
+            analyzer_inputs::Inputs::from_bytes("demo.flv", build_decodable_demo_flv_bytes(), None)
                 .unwrap();
         let key = source
             .frames
@@ -339,8 +343,13 @@ mod tests {
             .unwrap();
         let mut stap = vec![0x78];
         for sub in &source.sub_units {
-            if matches!(sub.kind, SubUnitKind::H264Nalu { nal_type: 7 | 8 })
-                && sub.frame_id < key.id
+            if matches!(
+                sub.kind,
+                SubUnitKind::Tagged {
+                    schema: analyzer_inputs::units::H264_NALU,
+                    code: 7 | 8
+                }
+            ) && sub.frame_id < key.id
             {
                 let nal = source.source.slice(sub.byte_range.clone()).unwrap();
                 stap.put_u16(nal.len() as u16);
@@ -350,7 +359,15 @@ mod tests {
         let idr = source
             .sub_units_of(key.id)
             .into_iter()
-            .find(|sub| matches!(sub.kind, SubUnitKind::H264Nalu { nal_type: 5 }))
+            .find(|sub| {
+                matches!(
+                    sub.kind,
+                    SubUnitKind::Tagged {
+                        schema: analyzer_inputs::units::H264_NALU,
+                        code: 5
+                    }
+                )
+            })
             .unwrap();
         let nal = source.source.slice(idr.byte_range.clone()).unwrap();
         let split = nal.len() / 2;
@@ -366,7 +383,7 @@ mod tests {
             (2, 7, 90000, false, &[0x41, 0xde, 0xad, 0xbe, 0xef]),
             (1, 2, 90000, true, &end),
         ]);
-        let mut decoder = HybridVideoDecoder::new();
+        let mut decoder = crate::playback().video();
         let original = decoder.decode_frame(&source, key.id);
         let decoded = decoder.decode_frame(&capture, FrameId(0));
         assert_eq!(capture.frames[0].packet_ids.len(), 3);
@@ -406,7 +423,7 @@ mod tests {
             pcap.put_u32(ssrc);
             pcap.extend_from_slice(payload);
         }
-        AnalysisSession::from_bytes("test.pcap", pcap.freeze(), None).unwrap()
+        analyzer_inputs::Inputs::from_bytes("test.pcap", pcap.freeze(), None).unwrap()
     }
 
     fn single_packet_pcapng(pcap: &AnalysisSession) -> AnalysisSession {
@@ -430,8 +447,9 @@ mod tests {
         block(0x0a0d_0d0a, &[0x1a2b_3c4d, 1, u32::MAX, u32::MAX], &[]);
         block(1, &[101, 65535], &[]); // LINKTYPE_RAW
         block(6, &[0, 0, 0, ip.len() as u32, ip.len() as u32], ip);
-        let session = AnalysisSession::from_bytes("test.pcapng", wire.freeze(), None).unwrap();
-        assert_eq!(session.format, analyzer_core::InputFormat::PcapNg);
+        let session =
+            analyzer_inputs::Inputs::from_bytes("test.pcapng", wire.freeze(), None).unwrap();
+        assert_eq!(session.format, analyzer_inputs::formats::PCAP_NG);
         session
     }
 
@@ -463,7 +481,7 @@ mod tests {
                 ),
             ] {
                 assert_eq!(capture.frames.len(), 1);
-                let mut decoder = HybridVideoDecoder::new();
+                let mut decoder = crate::playback().video();
                 for result in [
                     decoder.decode_frame(&capture, FrameId(0)),
                     decoder.decode_thumbnail(&capture, FrameId(0), || false),
@@ -502,7 +520,7 @@ mod tests {
                     &stream[166..],
                 ),
             ]);
-            let mut decoder = HybridVideoDecoder::new();
+            let mut decoder = crate::playback().video();
             assert!(decoder.decode_frame(&capture, FrameId(0)).frame().is_some());
             let id = capture.frames.last().unwrap().id;
             let result = decoder.decode_frame(&capture, id);
@@ -519,16 +537,19 @@ mod tests {
 
     #[test]
     fn production_decoder_refuses_synthetic_video_and_audio() {
-        let mut session =
-            AnalysisSession::from_bytes("sample.flv", build_decodable_demo_flv_bytes(), None)
-                .unwrap();
-        let mut decoder = HybridVideoDecoder::new();
+        let mut session = analyzer_inputs::Inputs::from_bytes(
+            "sample.flv",
+            build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
+        let mut decoder = crate::playback().video();
         let frame = session
             .frames
             .iter_mut()
             .find(|f| f.kind == FrameKind::VideoKey)
             .unwrap();
-        frame.codec = analyzer_core::CodecKind::Vp9;
+        frame.codec = analyzer_inputs::codecs::VP9;
         let id = frame.id;
         let DecodeState::Undecodable { missing_prereq, .. } = decoder.decode_frame(&session, id)
         else {
@@ -545,13 +566,14 @@ mod tests {
             yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
             "video.unsupported"
         );
+        assert_eq!(missing_prereq.unavailable_codec(), Some("unknown codec"));
         assert!(!format!("{missing_prereq} {missing_prereq:?}").contains("private-codec"));
         let audio = session
             .frames
             .iter_mut()
             .find(|f| f.kind == FrameKind::Audio)
             .unwrap();
-        audio.codec = analyzer_core::CodecKind::Opus;
+        audio.codec = analyzer_inputs::codecs::OPUS;
         let id = audio.id;
         assert!(matches!(
             AacDecoder::default().decode_audio(&session, id),
@@ -562,7 +584,8 @@ mod tests {
     #[test]
     fn unsupported_audio_does_not_render_an_untrusted_codec_name() {
         let mut session =
-            AnalysisSession::from_bytes("sample.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("sample.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let frame = session
             .frames
             .iter_mut()
@@ -570,7 +593,8 @@ mod tests {
             .unwrap();
         frame.codec = analyzer_core::CodecKind::Unknown("private-codec".into());
         let id = frame.id;
-        let error = SessionAudioDecoder::default()
+        let error = crate::playback()
+            .audio()
             .decode_audio(&session, id)
             .unwrap_err();
         assert!(matches!(error, DecodeError::UnsupportedTrack(_)));
@@ -581,9 +605,12 @@ mod tests {
 
     #[test]
     fn missing_target_output_never_reuses_an_earlier_picture() {
-        let mut session =
-            AnalysisSession::from_bytes("sample.flv", build_decodable_demo_flv_bytes(), None)
-                .unwrap();
+        let mut session = analyzer_inputs::Inputs::from_bytes(
+            "sample.flv",
+            build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
         let frame = session
             .frames
             .iter_mut()
@@ -591,7 +618,7 @@ mod tests {
             .unwrap();
         frame.sub_units.clear();
         let id = frame.id;
-        let mut decoder = HybridVideoDecoder::new();
+        let mut decoder = crate::playback().video();
         assert!(matches!(
             decoder.decode_frame(&session, id),
             DecodeState::Undecodable { .. }
@@ -600,16 +627,19 @@ mod tests {
 
     #[test]
     fn cancelled_gop_can_be_restarted() {
-        let session =
-            AnalysisSession::from_bytes("sample.flv", build_decodable_demo_flv_bytes(), None)
-                .unwrap();
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "sample.flv",
+            build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
         let id = session
             .frames
             .iter()
             .find(|f| f.kind == FrameKind::VideoDelta)
             .unwrap()
             .id;
-        let mut decoder = HybridVideoDecoder::new();
+        let mut decoder = crate::playback().video();
         let mut steps = 0;
         let result = decoder.decode_cancellable(&session, id, || {
             steps += 1;

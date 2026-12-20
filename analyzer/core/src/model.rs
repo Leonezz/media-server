@@ -1,20 +1,9 @@
-use std::{ops::Range, path::Path};
-
-use codec_aac::mpeg4_configuration::audio_specific_config::{
-    AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
+use crate::{
+    ByteSource, FrameTime, InputFormat, SessionOrigin, SessionQueries, SnapshotVec, SourceId,
 };
 use serde::{Deserialize, Serialize};
+use std::{ops::Range, sync::Arc};
 use tokio_util::bytes::Bytes;
-
-use crate::{
-    FrameTime, SessionBuilder, SessionOrigin, SnapshotVec, SourceId,
-    detect::{InputFormat, detect_format},
-    doctor::DiagnosticIssue,
-    errors::AnalyzerResult,
-    index::SessionIndex,
-    ingest,
-    source::ByteSource,
-};
 
 /// Half-open sample rectangle. Block probes use visible luma coordinates.
 /// Reconstruction blocks use coded coordinates in their own component.
@@ -63,106 +52,6 @@ pub struct PredictionCell {
     pub motion: [Option<MotionVector>; 2],
 }
 
-/// Luma information with the granularity retained by the AVC entropy decoder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AvcLuma {
-    /// An inter macroblock without coded luma or a transform size.
-    Uncoded,
-    FourByFour {
-        nonzero: u8,
-    },
-    EightByEight {
-        coded: bool,
-    },
-    /// AC belongs to the selected 4×4, DC to the entire macroblock.
-    Intra16x16 {
-        ac_nonzero: u8,
-        dc_coded: bool,
-    },
-}
-
-/// AVC probe data for a non-PCM, non-skipped macroblock. Chroma pairs are
-/// ordered Cb, Cr. Each chroma 4×4 covers 8×8 visible or cropped luma samples.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AvcSample {
-    /// Derived Intra_4x4 or Intra_8x8 direction. I16 direction is not retained.
-    pub intra_mode: Option<u8>,
-    pub luma: Option<AvcLuma>,
-    pub chroma_intra_mode: Option<u8>,
-    pub chroma_qp: [u8; 2],
-    pub chroma_ac: [u8; 2],
-    /// Coded DC groups for the entire macroblock, unavailable for CAVLC.
-    pub chroma_dc: Option<[bool; 2]>,
-}
-
-/// Boundary strengths on the coded 4×4 grid. A zero also covers absent edges.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HevcDeblock {
-    pub left_bs: u8,
-    pub top_bs: u8,
-    pub beta_offset_div2: i8,
-    pub tc_offset_div2: i8,
-}
-
-/// Resolved sample adaptive offset parameters after CTU merges and scaling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HevcSao {
-    #[default]
-    Off,
-    Band {
-        start: u8,
-        offsets: [i16; 4],
-    },
-    Edge {
-        class: u8,
-        offsets: [i16; 4],
-    },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HevcFilters {
-    /// Local bypass is independent of the surrounding CTU's parameters.
-    pub bypass: bool,
-    pub deblock: Option<HevcDeblock>,
-    /// CTU parameters in Y, Cb, Cr order.
-    pub sao: [HevcSao; 3],
-}
-
-/// One decoded probe sample shared by the decoder and headless projections.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockDetails {
-    Avc {
-        transform_8x8: Option<bool>,
-        cbp: Option<u8>,
-        cabac: bool,
-        sample: Option<AvcSample>,
-    },
-    Hevc {
-        tile_id: u32,
-        intra_mode: Option<u8>,
-        luma_cbf: Option<bool>,
-        filters: HevcFilters,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VideoBlock {
-    /// Raster grid (MB or CTU) and actual coding unit, clipped to the preview.
-    pub grid: BlockRect,
-    pub grid_size: u32,
-    pub address: u32,
-    pub unit: BlockRect,
-    pub unit_size: u32,
-    /// Visible portion of the coded 4×4 sampling grid, independent of partitions.
-    pub cell: BlockRect,
-    pub slice_index: usize,
-    pub qp_y: i8,
-    pub slice_qp_y: i8,
-    pub mode: Prediction,
-    pub motion: [Option<MotionVector>; 2],
-    pub details: BlockDetails,
-}
-
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -185,6 +74,36 @@ pub struct SignalingId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DiagnosticId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl DiagnosticSeverity {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Error => "ERROR",
+            Self::Warning => "WARN",
+            Self::Info => "INFO",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticIssue {
+    pub id: DiagnosticId,
+    pub code: String,
+    pub severity: DiagnosticSeverity,
+    pub title: String,
+    pub detail: String,
+    pub frame_id: Option<FrameId>,
+    pub packet_id: Option<PacketId>,
+    pub timestamp_ms: Option<i64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrackKind {
@@ -234,19 +153,40 @@ pub enum TrackCapabilityReason {
     NoPreviewDecoder {
         codec: CodecKind,
     },
-    UnsupportedAacProfile,
-    UnsupportedAacChannels {
-        configuration: u8,
-    },
-    UnsupportedAacFrameLength,
-    UnsupportedAvcFormat,
-    UnsupportedAvcProfile {
-        profile_idc: u8,
-    },
-    UnsupportedHevcFormat,
-    UnsupportedOpusMapping {
-        family: u8,
-    },
+    /// The provider owns its constraint and its stable report fields.
+    #[serde(untagged)]
+    PreviewLimit(PreviewLimit),
+}
+
+/// A codec can explain a configuration restriction without extending the
+/// session model. Keep the machine-readable attributes in the track report.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PreviewLimit {
+    kind: crate::Key,
+    #[serde(flatten)]
+    fields: std::collections::BTreeMap<crate::Key, u32>,
+    #[serde(skip)]
+    summary: String,
+}
+
+impl PreviewLimit {
+    pub fn new(kind: crate::Key, summary: impl Into<String>) -> Self {
+        Self {
+            kind,
+            fields: Default::default(),
+            summary: summary.into(),
+        }
+    }
+    pub fn with_field(mut self, key: crate::Key, value: u32) -> Self {
+        self.fields.insert(key, value);
+        self
+    }
+    pub fn kind(&self) -> crate::Key {
+        self.kind
+    }
+    pub fn fields(&self) -> impl Iterator<Item = (crate::Key, u32)> + '_ {
+        self.fields.iter().map(|(k, v)| (*k, *v))
+    }
 }
 
 impl TrackCapabilityReason {
@@ -281,25 +221,8 @@ impl TrackCapabilityReason {
             Self::NoPreviewDecoder { codec } => {
                 format!("No preview decoder for {}", codec.short_name())
             }
-            Self::UnsupportedAacProfile => "Preview requires AAC-LC".to_owned(),
-            Self::UnsupportedAacChannels { configuration } => format!(
-                "AAC preview requires mono or stereo (channelConfiguration {configuration})"
-            ),
-            Self::UnsupportedAacFrameLength => {
-                "AAC preview requires 1024 samples per frame".to_owned()
-            }
-            Self::UnsupportedAvcFormat => {
-                "H.264 preview requires progressive 8-bit monochrome or 4:2:0".to_owned()
-            }
-            Self::UnsupportedAvcProfile { profile_idc } => {
-                format!("H.264 preview does not support profile_idc {profile_idc}")
-            }
-            Self::UnsupportedHevcFormat => {
-                "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component".to_owned()
-            }
-            Self::UnsupportedOpusMapping { family } => {
-                format!("Preview does not support Opus mapping family {family}")
-            }
+            Self::PreviewLimit(limit) if limit.summary.is_empty() => limit.kind.to_string(),
+            Self::PreviewLimit(limit) => limit.summary.clone(),
         }
     }
 }
@@ -404,67 +327,41 @@ impl TrackContainerInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct KnownCodec {
+    id: crate::CodecId,
+    /// A linked provider may add a display name. Report readers with no such
+    /// provider can always show the stable ID without a codec name table.
+    #[serde(skip)]
+    label: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CodecKind {
-    H264,
-    Hevc,
-    Av1,
-    Vp8,
-    Vp9,
-    Aac,
-    Opus,
     Unknown(String),
+    #[serde(untagged)]
+    Known(KnownCodec),
 }
 
 impl CodecKind {
-    pub fn supports_video_preview(&self) -> bool {
-        matches!(self, Self::H264 | Self::Hevc)
+    pub const fn known(id: crate::CodecId, label: &'static str) -> Self {
+        Self::Known(KnownCodec {
+            id,
+            label: Some(label),
+        })
     }
-
+    pub fn id(&self) -> Option<crate::CodecId> {
+        match self {
+            Self::Known(known) => Some(known.id),
+            Self::Unknown(_) => None,
+        }
+    }
     pub fn short_name(&self) -> &str {
         match self {
-            Self::H264 => "H.264",
-            Self::Hevc => "HEVC",
-            Self::Av1 => "AV1",
-            Self::Vp8 => "VP8",
-            Self::Vp9 => "VP9",
-            Self::Aac => "AAC",
-            Self::Opus => "Opus",
+            Self::Known(known) => known.label.unwrap_or_else(|| known.id.0.as_str()),
             Self::Unknown(name) => name.as_str(),
         }
     }
-}
-
-/// Shared with the HEVC reconstruction path, which reads the active SPS independently.
-pub fn supports_hevc_preview_format(chroma_idc: u8, luma_depth: u8, chroma_depth: u8) -> bool {
-    chroma_idc == 1 && luma_depth == chroma_depth && matches!(luma_depth, 8 | 10 | 12)
-}
-
-pub fn supports_aac_preview_profile(object_type: AudioObjectType) -> bool {
-    object_type == AudioObjectType::AACLC
-}
-
-/// Mirror Symphonia's configuration checks without constructing a decoder during indexing.
-pub fn aac_preview_limit(asc: &AudioSpecificConfig) -> Option<TrackCapabilityReason> {
-    // An explicit SBR/PS wrapper can contain an AAC-LC core.
-    if asc.extension_audio_object_type == AudioObjectType::SBR
-        || !supports_aac_preview_profile(asc.audio_object_type)
-    {
-        return Some(TrackCapabilityReason::UnsupportedAacProfile);
-    }
-    // Configuration 0 requires a program config element, unsupported even for stereo.
-    if !matches!(asc.channel_configuration, 1 | 2) {
-        return Some(TrackCapabilityReason::UnsupportedAacChannels {
-            configuration: asc.channel_configuration,
-        });
-    }
-    if matches!(&asc.specific_config, SpecificConfig::Ga(ga) if ga.frame_length_flag) {
-        return Some(TrackCapabilityReason::UnsupportedAacFrameLength);
-    }
-    None
-}
-
-pub fn supports_opus_preview(mapping_family: u8) -> bool {
-    mapping_family == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,93 +427,37 @@ impl FrameKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InspectTarget {
-    FlvHeader,
-    FlvPreviousTagSize,
-    FlvTag,
-    AnnexB,
-    IvfHeader,
-    IvfFrame,
-    H264Nalu,
-    H264Sps,
-    H264Pps,
-    H264AvccConfig,
-    HevcNalu,
-    HevcHvccConfig,
-    Av1Config,
-    Av1Obu,
-    Av1SequenceHeader,
-    Vp8Frame,
-    Vp9FrameHeader,
-    Vp9SuperframeIndex,
-    AacAudioSpecificConfig,
-    AacAdtsFrame,
-    OpusHead,
-    OpusSpecificBox,
-    VpCodecConfig,
-    OpusPacket,
-    RtpPacket,
-    RtpH264Packet,
-    RtcpCompound,
-    StunMessage,
-    TurnChannelData,
-    RtspRequest,
-    RtspResponse,
-    RtspInterleaved,
-    SdpSession,
-    IsobmffBox,
-    Mp4Sample,
-    HlsPlaylist,
-    DashMpd,
+    Schema(crate::Key),
     RawBytes,
-    Http(HttpPartKind),
 }
 
 impl InspectTarget {
-    /// The outer inspector already mounts the syntax of enclosed codec units.
-    pub fn embeds_sub_units(self) -> bool {
-        matches!(
-            self,
-            Self::FlvTag
-                | Self::Mp4Sample
-                | Self::AnnexB
-                | Self::IvfFrame
-                | Self::H264AvccConfig
-                | Self::H264Nalu
-                | Self::HevcHvccConfig
-                | Self::HevcNalu
-                | Self::Av1Config
-                | Self::Av1Obu
-        )
+    pub const fn named(id: &'static str) -> Self {
+        Self::Schema(crate::Key::literal(id))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A schema is open-ended. Only the storage shape of its compact selector
+/// is shared. Tag numbers are interpreted by the owning analyzer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubUnitKind {
-    FlvHeader,
-    FlvTag,
-    H264Nalu { nal_type: u8 },
-    HevcNalu { nal_type: u8 },
-    Av1Obu { obu_type: u8 },
-    Av1SequenceHeader,
-    Vp8Frame,
-    Vp9Frame,
-    Vp9SuperframeIndex,
-    AacAdtsFrame,
-    OpusHead,
-    OpusSpecificBox,
-    VpCodecConfig,
-    OpusPacket,
-    AvcDecoderConfig,
-    HevcDecoderConfig,
-    Av1DecoderConfig,
-    AudioSpecificConfig,
-    RtpPacket { seq: u16, pt: u8 },
-    RtcpCompound,
-    StunMessage,
-    TurnChannelData,
-    RtspMessage,
-    SdpSession,
+    Named(crate::Key),
+    Tagged {
+        schema: crate::Key,
+        code: u8,
+    },
+    Packet {
+        schema: crate::Key,
+        seq: u16,
+        pt: u8,
+    },
     RawPayload,
+}
+
+impl SubUnitKind {
+    pub const fn named(id: &'static str) -> Self {
+        Self::Named(crate::Key::literal(id))
+    }
 }
 
 /// Inner codec/protocol structure nested inside a [`MediaFrame`].
@@ -685,31 +526,28 @@ impl PacketRecord {
     }
 }
 
-/// An HTTP/1 head, a chunk including its framing, or an unchunked body fragment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum HttpPartKind {
-    Request,
-    Response,
-    Chunk,
-    Body,
+/// What can be shown from a captured record without knowing its protocol.
+/// Framing bytes are independent of the media payload and of source offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WireLayout {
+    Text,
+    Framed { header_suffix: &'static str },
+    Payload,
 }
 
-impl HttpPartKind {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Request => "Request",
-            Self::Response => "Response",
-            Self::Chunk => "Chunk",
-            Self::Body => "Body",
-        }
-    }
-
-    pub const fn is_text(self) -> bool {
-        matches!(self, Self::Request | Self::Response)
-    }
-
-    pub fn payload_kind(self, bytes: &[u8]) -> crate::PayloadKind {
-        if self.is_text() && std::str::from_utf8(bytes).is_ok_and(|text| !text.trim().is_empty()) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WirePart {
+    pub protocol: &'static str,
+    pub label: &'static str,
+    pub target: InspectTarget,
+    pub direction: crate::WireDirection,
+    pub layout: WireLayout,
+}
+impl WirePart {
+    pub fn payload_kind(&self, bytes: &[u8]) -> crate::PayloadKind {
+        if self.layout == WireLayout::Text
+            && std::str::from_utf8(bytes).is_ok_and(|text| !text.trim().is_empty())
+        {
             crate::PayloadKind::TextUtf8
         } else {
             crate::PayloadKind::Binary
@@ -717,29 +555,28 @@ impl HttpPartKind {
     }
 }
 
-/// A contiguous part of one HTTP record consumed by the media reader.
-/// Servers may ignore Range and return bytes both before and after the requested span.
+/// A contiguous part of one captured record consumed by the media reader.
+/// A peer can send bytes outside the requested span.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpMediaMapping {
+pub struct WireMediaMapping {
     pub wire_start: usize,
     pub source: Range<usize>,
 }
 
-/// Local HTTP bytes can contain credentials. Do not put them into session
+/// Local wire bytes can contain credentials. Do not put them into session
 /// reports, debug logs or the reconstructed media source.
 #[derive(Clone, PartialEq, Eq)]
-pub struct HttpRecord {
-    pub kind: HttpPartKind,
-    /// One-based position within this response. TransportId, on the other
-    /// hand, also counts request, response and connection events.
+pub struct WireRecord {
+    pub kind: &'static WirePart,
+    /// Optional sequence within the enclosing message, independent of TransportId.
     pub chunk_number: Option<usize>,
     pub bytes: Bytes,
     /// Available payload in local wire coordinates, excluding all chunk framing.
     pub data_range: Range<usize>,
-    pub media: Option<HttpMediaMapping>,
+    pub media: Option<WireMediaMapping>,
 }
 
-impl HttpRecord {
+impl WireRecord {
     /// Local wire extent of the mapping, excluding framing and skipped body bytes.
     pub fn mapped_data(&self) -> Option<Range<usize>> {
         let mapping = self.media.as_ref()?;
@@ -774,9 +611,9 @@ impl HttpRecord {
     }
 }
 
-impl std::fmt::Debug for HttpRecord {
+impl std::fmt::Debug for WireRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpRecord")
+        f.debug_struct("WireRecord")
             .field("kind", &self.kind)
             .field("chunk_number", &self.chunk_number)
             .field("len", &self.bytes.len())
@@ -784,7 +621,7 @@ impl std::fmt::Debug for HttpRecord {
     }
 }
 
-/// A connection event or a captured HTTP record, independent of protocol signaling.
+/// A connection event or a captured wire record, independent of protocol signaling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportEvent {
     pub id: TransportId,
@@ -793,18 +630,18 @@ pub struct TransportEvent {
     pub direction: String,
     pub protocol: String,
     pub summary: String,
-    /// Source offsets only. HTTP records use their own local byte coordinates.
+    /// Source offsets only. Wire records use their own local byte coordinates.
     pub byte_range: Range<usize>,
     pub inspect_target: InspectTarget,
     #[serde(skip)]
-    pub http: Option<HttpRecord>,
+    pub wire: Option<WireRecord>,
 }
 
 impl TransportEvent {
-    /// HTTP bytes include framing and live in the record's local coordinates.
+    /// Wire bytes include framing and live in the record's local coordinates.
     /// An empty source range alone does not mean the wire bytes are missing.
     pub fn wire_len(&self) -> Option<usize> {
-        match &self.http {
+        match &self.wire {
             Some(record) => Some(record.bytes.len()),
             None if !self.byte_range.is_empty() => Some(self.byte_range.len()),
             None => None,
@@ -815,10 +652,25 @@ impl TransportEvent {
         if self.wire_len().is_some() {
             return None;
         }
-        Some(if self.protocol == "HTTP" {
-            "This event has no attached HTTP bytes. Raw messages stay in the capture."
-        } else {
-            "Connection metadata only. The client did not capture packet bytes for this event."
+        Some("Connection metadata only. No packet bytes are attached to this event.")
+    }
+}
+
+/// The capture driver decides which evidence may be retained. A display
+/// label cannot authorize reading a control message or a transcript.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub enum SignalingEvidence {
+    #[default]
+    Metadata,
+    Withheld,
+    Redacted(String),
+}
+impl std::fmt::Debug for SignalingEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Metadata => "Metadata",
+            Self::Withheld => "Withheld",
+            Self::Redacted(_) => "Redacted",
         })
     }
 }
@@ -834,20 +686,19 @@ pub struct SignalingEvent {
     pub byte_range: Range<usize>,
     pub frame_id: Option<FrameId>,
     pub inspect_target: InspectTarget,
-    /// Sanitized transcript for a live RTSP event without retained bytes.
     /// Never duplicate file, manifest or handshake contents in this record.
     #[serde(skip)]
-    pub transcript: Option<String>,
+    pub evidence: SignalingEvidence,
 }
 
 impl SignalingEvent {
-    /// Live RTSP control messages retain only a sanitized transcript. A nonempty
-    /// source range always takes precedence, including RTSP imported from a file.
+    /// A nonempty source range takes precedence over a local transcript.
     pub fn redacted_transcript(&self) -> Option<&str> {
-        if self.byte_range.is_empty() && self.protocol == "RTSP" {
-            self.transcript.as_deref().filter(|text| !text.is_empty())
-        } else {
-            None
+        match &self.evidence {
+            SignalingEvidence::Redacted(text) if self.byte_range.is_empty() && !text.is_empty() => {
+                Some(text)
+            }
+            _ => None,
         }
     }
 
@@ -855,16 +706,18 @@ impl SignalingEvent {
         if !self.byte_range.is_empty() || self.redacted_transcript().is_some() {
             return None;
         }
-        Some(match self.protocol.as_str() {
-            "RTSP" | "RTMP-AMF" => {
+        Some(match self.evidence {
+            SignalingEvidence::Withheld | SignalingEvidence::Redacted(_) => {
                 "Summary only. Message bytes were omitted to protect credentials and stream keys."
             }
-            _ => "Metadata only. No message bytes were captured for this event.",
+            SignalingEvidence::Metadata => {
+                "Metadata only. No message bytes were captured for this event."
+            }
         })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSummary {
     pub format: InputFormat,
     pub total_bytes: usize,
@@ -889,9 +742,8 @@ pub struct AnalysisSession {
     /// Only capture timestamps are arrival measurements. File demuxers may
     /// populate packet time from the media clock for ordering.
     pub has_packet_arrivals: bool,
-    pub(crate) index: SessionIndex,
     pub(crate) frame_times: imbl::HashMap<FrameId, FrameTime>,
-    pub(crate) container_configs: crate::ingest::ContainerConfigs,
+    pub(crate) queries: Arc<dyn SessionQueries>,
     pub source: ByteSource,
     pub name: String,
     pub format: InputFormat,
@@ -919,57 +771,6 @@ impl AnalysisSession {
     /// The caller must also match the source ID. Replays start a new chain.
     pub fn extends_revision(&self, revision: u64) -> bool {
         self.revision == self.stable_revisions.end && self.stable_revisions.contains(&revision)
-    }
-
-    /// Open and index a media recording or capture from disk via `memmap2`.
-    pub fn open_file(path: impl AsRef<Path>) -> AnalyzerResult<Self> {
-        let path = path.as_ref();
-        let source = ByteSource::from_file(path)?;
-        let format = detect_format(source.as_slice(), Some(path));
-        Self::from_source(source, format)
-    }
-
-    /// Analyze an in-memory buffer.
-    pub fn from_bytes(
-        name: impl Into<String>,
-        bytes: Bytes,
-        hint_path: Option<&Path>,
-    ) -> AnalyzerResult<Self> {
-        let source = ByteSource::from_bytes(name, bytes);
-        let format = detect_format(source.as_slice(), hint_path);
-        Self::from_source(source, format)
-    }
-
-    pub fn from_source(source: ByteSource, format: InputFormat) -> AnalyzerResult<Self> {
-        let draft = ingest::ingest_source(&source, format)?;
-        Ok(SessionBuilder::new(format, SessionOrigin::Recording).finish(source, draft))
-    }
-
-    /// Construct a complete [`AnalysisSession`] from pre-assembled tracks, frames, packets, and
-    /// signaling (used by both offline ingesters and [`analyzer_live`] incremental accumulators).
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_assembled(
-        source: ByteSource,
-        format: InputFormat,
-        container_header_range: Option<Range<usize>>,
-        tracks: Vec<MediaTrack>,
-        frames: Vec<MediaFrame>,
-        sub_units: Vec<SubUnit>,
-        packets: Vec<PacketRecord>,
-        signaling: Vec<SignalingEvent>,
-    ) -> Self {
-        SessionBuilder::new(format, SessionOrigin::LiveTransport).finish(
-            source,
-            ingest::IngestDraft {
-                container_header_range,
-                tracks,
-                frames: frames.into(),
-                sub_units: sub_units.into(),
-                packets: packets.into(),
-                signaling: signaling.into(),
-                ..Default::default()
-            },
-        )
     }
 
     pub fn with_origin(mut self, origin: SessionOrigin) -> Self {
@@ -1002,24 +803,20 @@ impl AnalysisSession {
         self.transport.get(id.0 as usize)
     }
 
-    pub fn supports_http_mapping(&self) -> bool {
-        matches!(
-            (self.origin, self.format),
-            (SessionOrigin::ReconstructedFlv, InputFormat::Flv)
-                | (SessionOrigin::LiveTransport, InputFormat::Mp4)
-        )
+    pub fn supports_wire_mapping(&self) -> bool {
+        self.queries().maps_transport_bytes(self.origin)
     }
 
     /// Tags and top-level boxes are disjoint in source byte order. Resolve in
     /// the current snapshot as later chunks may have completed more packets.
     pub fn transport_packet_range(&self, id: TransportId) -> Range<usize> {
-        if !self.supports_http_mapping() {
+        if !self.supports_wire_mapping() {
             return 0..0;
         }
         let Some(range) = self
             .transport_event(id)
-            .and_then(|event| event.http.as_ref())
-            .and_then(HttpRecord::media_range)
+            .and_then(|event| event.wire.as_ref())
+            .and_then(WireRecord::media_range)
         else {
             return 0..0;
         };
@@ -1032,18 +829,18 @@ impl AnalysisSession {
         if first < end { first..end } else { 0..0 }
     }
 
-    /// Resolve a picked HTTP byte to a complete tag or box. Framing, the FLV
+    /// Resolve a picked wire byte to a complete tag or box. Framing, the FLV
     /// preamble, PreviousTagSize fields and incomplete tags have no packet.
     pub fn transport_packet_at(
         &self,
         id: TransportId,
         local_offset: usize,
     ) -> Option<&PacketRecord> {
-        if !self.supports_http_mapping() {
+        if !self.supports_wire_mapping() {
             return None;
         }
-        let http = self.transport_event(id)?.http.as_ref()?;
-        let media = http.media_offset(local_offset)?;
+        let wire = self.transport_event(id)?.wire.as_ref()?;
+        let media = wire.media_offset(local_offset)?;
         let index = self
             .packets
             .partition_point(|packet| packet.byte_range.end <= media);
@@ -1051,7 +848,7 @@ impl AnalysisSession {
             .packets
             .get(index)
             .filter(|packet| packet.byte_range.contains(&media))?;
-        self.verified_packet_overlap(http, packet)?;
+        self.verified_packet_overlap(wire, packet)?;
         Some(packet)
     }
 
@@ -1059,13 +856,13 @@ impl AnalysisSession {
     /// attribute the next tag's fields to different bytes at the same offset.
     pub(crate) fn verified_packet_overlap(
         &self,
-        http: &HttpRecord,
+        wire: &WireRecord,
         packet: &PacketRecord,
     ) -> Option<Range<usize>> {
-        let local = http.packet_overlap(packet)?;
-        let start = http.media_offset(local.start)?;
+        let local = wire.packet_overlap(packet)?;
+        let start = wire.media_offset(local.start)?;
         self.source
-            .matches_at(start, http.bytes.get(local.clone())?)
+            .matches_at(start, wire.bytes.get(local.clone())?)
             .then_some(local)
     }
 
@@ -1085,14 +882,8 @@ impl AnalysisSession {
         if event.byte_range.is_empty() {
             return event.redacted_transcript();
         }
-        if matches!(
-            event.inspect_target,
-            InspectTarget::HlsPlaylist
-                | InspectTarget::DashMpd
-                | InspectTarget::SdpSession
-                | InspectTarget::RtspRequest
-                | InspectTarget::RtspResponse
-        ) || event.protocol == "MSF"
+        if self.syntax_profile(event.inspect_target).payload == crate::PayloadKind::TextUtf8
+            || self.queries().is_text_event(event)
         {
             return std::str::from_utf8(self.source.slice(event.byte_range.clone()).ok()?).ok();
         }
@@ -1119,35 +910,5 @@ impl AnalysisSession {
             .iter()
             .filter_map(|id| self.packets.get(id.0 as usize))
             .collect()
-    }
-}
-
-pub const fn sub_unit_badge(kind: &SubUnitKind) -> &'static str {
-    match kind {
-        SubUnitKind::FlvHeader => "HDR",
-        SubUnitKind::FlvTag => "FLV",
-        SubUnitKind::H264Nalu { .. } => "AVC",
-        SubUnitKind::HevcNalu { .. } => "HEVC",
-        SubUnitKind::Av1Obu { .. } => "AV1",
-        SubUnitKind::Av1SequenceHeader => "SEQ",
-        SubUnitKind::Vp8Frame => "VP8",
-        SubUnitKind::Vp9Frame => "VP9",
-        SubUnitKind::Vp9SuperframeIndex => "VP9 index",
-        SubUnitKind::AacAdtsFrame => "ADTS",
-        SubUnitKind::OpusHead => "OpusHead",
-        SubUnitKind::OpusSpecificBox => "dOps",
-        SubUnitKind::VpCodecConfig => "vpcC",
-        SubUnitKind::OpusPacket => "Opus",
-        SubUnitKind::AvcDecoderConfig => "avcC",
-        SubUnitKind::HevcDecoderConfig => "hvcC",
-        SubUnitKind::Av1DecoderConfig => "av1C",
-        SubUnitKind::AudioSpecificConfig => "ASC",
-        SubUnitKind::RtpPacket { .. } => "RTP",
-        SubUnitKind::RtcpCompound => "RTCP",
-        SubUnitKind::StunMessage => "STUN",
-        SubUnitKind::TurnChannelData => "TURN",
-        SubUnitKind::RtspMessage => "RTSP",
-        SubUnitKind::SdpSession => "SDP",
-        SubUnitKind::RawPayload => "RAW",
     }
 }

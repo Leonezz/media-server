@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use analyzer_core::{
-    DiagnosticIssue, EntityAnchor, FrameId, FrameKind, HttpDirection, InputFormat, MediaTrack,
-    SessionOrigin, SessionSummary, TrackCapabilityReason, TrackKind,
+    DiagnosticIssue, EntityAnchor, FrameId, FrameKind, MediaTrack, SessionOrigin, SessionSummary,
+    TrackCapabilityReason, TrackKind, WireDirection,
 };
 use rust_i18n::t;
 
@@ -112,30 +112,16 @@ pub fn format_track_capability_reason(reason: &TrackCapabilityReason) -> String 
             codec = codec.short_name()
         )
         .into_owned(),
-        TrackCapabilityReason::UnsupportedAacProfile => {
-            t!("overview_track_reason_aac_profile").into_owned()
-        }
-        TrackCapabilityReason::UnsupportedAacChannels { configuration } => t!(
-            "overview_track_reason_aac_channels",
-            configuration = configuration
-        )
-        .into_owned(),
-        TrackCapabilityReason::UnsupportedAacFrameLength => {
-            t!("overview_track_reason_aac_length").into_owned()
-        }
-        TrackCapabilityReason::UnsupportedAvcFormat => {
-            t!("overview_track_reason_avc_format").into_owned()
-        }
-        TrackCapabilityReason::UnsupportedAvcProfile { profile_idc } => t!(
-            "overview_track_reason_avc_profile",
-            profile_idc = profile_idc
-        )
-        .into_owned(),
-        TrackCapabilityReason::UnsupportedHevcFormat => {
-            t!("overview_track_reason_hevc_format").into_owned()
-        }
-        TrackCapabilityReason::UnsupportedOpusMapping { family } => {
-            t!("overview_track_reason_opus_mapping", family = family).into_owned()
+        TrackCapabilityReason::PreviewLimit(limit) => {
+            let key = format!("overview_track_reason_{}", limit.kind());
+            let mut text = t!(key.as_str()).into_owned();
+            if text == key {
+                return reason.summary();
+            }
+            for (name, value) in limit.fields() {
+                text = text.replace(&format!("%{{{name}}}"), &value.to_string());
+            }
+            text
         }
     }
 }
@@ -240,8 +226,8 @@ impl SessionState {
         } else {
             match session.origin {
                 SessionOrigin::LiveTransport => OverviewSource::Captured,
-                SessionOrigin::ReconstructedFlv => OverviewSource::Reconstructed,
-                SessionOrigin::Recording if session.format.is_annex_b() => {
+                SessionOrigin::Reconstructed => OverviewSource::Reconstructed,
+                SessionOrigin::Recording if session.format.uses_start_codes() => {
                     OverviewSource::Elementary
                 }
                 SessionOrigin::Recording => OverviewSource::Recording,
@@ -347,8 +333,7 @@ impl SessionState {
                     initialization: if multiple || many_inits {
                         records
                             .first()
-                            .and_then(|id| session.mp4_record(*id))
-                            .map(|r| r.init)
+                            .and_then(|id| session.queries().container()?.initialization(*id))
                             .or(track.init_packet)
                     } else {
                         None
@@ -423,7 +408,7 @@ impl SessionState {
                 None,
             );
         } else if self.can_browse(ListViewTab::Transport) {
-            let title = if session.origin == SessionOrigin::ReconstructedFlv {
+            let title = if session.origin == SessionOrigin::Reconstructed {
                 t!("overview_http_transport")
             } else {
                 t!("layer_transport")
@@ -452,13 +437,21 @@ impl SessionState {
     }
 
     fn overview_clock(&self) -> OverviewClock {
-        if self.session.format == InputFormat::Flv && !self.session.frames.is_empty() {
+        if self.session.format.layout() == analyzer_core::RecordLayout::Tags
+            && !self.session.frames.is_empty()
+        {
             return OverviewClock::DecodeMillis(self.session.summary.duration_ms);
         }
-        if self.session.format == InputFormat::Mp4 && self.session.has_decode_clock() {
+        if self.session.format.layout() == analyzer_core::RecordLayout::Samples
+            && self.session.has_decode_clock()
+        {
             return OverviewClock::MediaDuration {
                 millis: self.session.summary.duration_ms,
-                presentations: self.session.mp4_presentation_count(),
+                presentations: self
+                    .session
+                    .queries()
+                    .container()
+                    .map_or(0, |c| c.presentations()),
             };
         }
         let mut extent: Option<(i64, i64)> = None;
@@ -491,10 +484,10 @@ impl SessionState {
             command: AppCommand::TraceFrame { frame, http: false },
         });
         if self.transport_view == TransportView::Full
-            && session.http_stream(HttpDirection::Rx).is_some()
+            && session.wire_stream(WireDirection::Rx).is_some()
             && !record.payload_range.is_empty()
             && !session
-                .http_media_spans(record.payload_range.start..record.payload_range.start + 1)
+                .wire_media_spans(record.payload_range.start..record.payload_range.start + 1)
                 .is_empty()
         {
             actions.push(EvidenceAction {
@@ -513,9 +506,7 @@ impl SessionState {
                     t!("action_timing")
                 }
                 .into(),
-                command: if rollback
-                    && matches!(self.session.format, InputFormat::Flv | InputFormat::Mp4)
-                {
+                command: if rollback && !self.session.format.profile.decode_fields.is_empty() {
                     AppCommand::TraceDecodeTime(frame)
                 } else {
                     AppCommand::OpenInView {
@@ -544,9 +535,25 @@ impl SessionState {
 mod tests {
     use super::*;
     use crate::{FileCoverage, SessionId, TaskId};
-    use analyzer_core::{
+    use analyzer_inputs::{
         AnalysisSession, ByteSource, ClockDomain, FrameTime, SessionBuilder, TrackId, demo, ingest,
     };
+
+    #[test]
+    fn preview_limit_localizes_fields_and_falls_back_to_the_provider_summary() {
+        use analyzer_core::{Key, model::PreviewLimit};
+
+        let known = PreviewLimit::new(Key::literal("unsupported_avc_profile"), "fallback")
+            .with_field(Key::literal("profile_idc"), 244);
+        let text = format_track_capability_reason(&TrackCapabilityReason::PreviewLimit(known));
+        assert!(text.contains("244") && !text.contains("%{"), "{text}");
+
+        let extension = PreviewLimit::new(Key::literal("custom_limit"), "unsupported mode");
+        assert_eq!(
+            format_track_capability_reason(&TrackCapabilityReason::PreviewLimit(extension)),
+            "unsupported mode"
+        );
+    }
 
     fn tab(session: AnalysisSession) -> SessionState {
         SessionState::new(SessionId(1), "test".into(), None, false, session).0
@@ -583,9 +590,12 @@ mod tests {
 
     #[test]
     fn overview_samples_the_keyframe_index_without_duplicates_or_damaged_records() {
-        let tab = tab(
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap(),
-        );
+        let tab = tab(analyzer_inputs::Inputs::from_bytes(
+            "demo.flv",
+            demo::build_demo_flv_bytes(),
+            None,
+        )
+        .unwrap());
         let pictures = tab.overview_pictures();
         assert!(!pictures.is_empty() && pictures.len() <= 6);
         assert!(pictures.windows(2).all(|p| p[0] < p[1]));
@@ -669,15 +679,16 @@ mod tests {
         }
         let project = |format, input: &mut ingest::IngestDraft| {
             let session = SessionBuilder::new(format, SessionOrigin::Recording)
-                .snapshot(source.clone(), input);
+                .snapshot(source.clone(), input)
+                .unwrap();
             tab(session).overview_clock()
         };
         assert_eq!(
-            project(InputFormat::Flv, &mut draft),
+            project(analyzer_inputs::formats::FLV, &mut draft),
             OverviewClock::DecodeMillis(0)
         );
         assert_eq!(
-            project(InputFormat::Pcap, &mut draft),
+            project(analyzer_inputs::formats::PCAP, &mut draft),
             OverviewClock::Unavailable
         );
         for (frame, ticks) in [(FrameId(3), 0), (FrameId(5), 1501)] {
@@ -695,7 +706,7 @@ mod tests {
             );
         }
         assert_eq!(
-            project(InputFormat::Ivf, &mut draft),
+            project(analyzer_inputs::formats::IVF, &mut draft),
             OverviewClock::PresentationMicros(1501)
         );
         for id in [FrameId(3), FrameId(5)] {
@@ -703,7 +714,7 @@ mod tests {
                 ClockDomain::RtpClock { clock_rate: 90_000 };
         }
         assert_eq!(
-            project(InputFormat::Pcap, &mut draft),
+            project(analyzer_inputs::formats::PCAP, &mut draft),
             OverviewClock::TrackLocal
         );
     }
@@ -729,10 +740,12 @@ mod tests {
         frame.track_id = track;
         frame.pts_ms = 0;
         let id = frame.id;
-        let mut tab = tab(
-            SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
-                .snapshot(source, &mut draft),
-        );
+        let mut tab = tab(SessionBuilder::new(
+            analyzer_inputs::formats::FLV,
+            SessionOrigin::Recording,
+        )
+        .snapshot(source, &mut draft)
+        .unwrap());
         let open = |tab: &SessionState| tab.overview().tracks.last().unwrap().open.clone();
         for (pts_us, expected) in [
             (0, EntityAnchor::Frame(id)),
@@ -760,12 +773,13 @@ mod tests {
 
     #[test]
     fn overview_opens_config_only_tracks_at_the_container_and_reports_missing_preview() {
-        use analyzer_core::{CodecKind, TrackCapabilities, TrackContainerInfo};
+        use analyzer_core::{TrackCapabilities, TrackContainerInfo};
 
         let source = ByteSource::from_bytes("video.mp4", demo::build_demo_flv_bytes());
         let mut demo = ingest::flv::ingest_flv(&source).unwrap();
-        let plain = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
-            .snapshot(source.clone(), &mut demo);
+        let plain = SessionBuilder::new(analyzer_inputs::formats::FLV, SessionOrigin::Recording)
+            .snapshot(source.clone(), &mut demo)
+            .unwrap();
         let mut track = demo
             .tracks
             .iter()
@@ -786,7 +800,7 @@ mod tests {
             crate::project_stage_data(&plain, EntityAnchor::Frame(config.id))
         );
         track.id = TrackId(0);
-        track.codec = CodecKind::Vp9;
+        track.codec = analyzer_inputs::codecs::VP9;
         track.container_info = Some(TrackContainerInfo {
             handler_fourcc: "vide".into(),
             handler_name: None,
@@ -825,8 +839,9 @@ mod tests {
         };
         let snapshot = |draft: &mut ingest::IngestDraft| {
             tab(
-                SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
-                    .snapshot(source.clone(), draft),
+                SessionBuilder::new(analyzer_inputs::formats::MP4, SessionOrigin::Recording)
+                    .snapshot(source.clone(), draft)
+                    .unwrap(),
             )
         };
         let init = snapshot(&mut draft);
@@ -866,7 +881,7 @@ mod tests {
             .capabilities;
         capabilities.indexed = true;
         capabilities.reason = Some(TrackCapabilityReason::NoPreviewDecoder {
-            codec: CodecKind::Vp9,
+            codec: analyzer_inputs::codecs::VP9,
         });
         let indexed = snapshot(&mut draft);
         assert_track_status(&indexed, "Indexed · No preview decoder for VP9");
@@ -968,10 +983,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let state = tab(
-            SessionBuilder::new(InputFormat::Mp4, SessionOrigin::Recording)
-                .snapshot(source, &mut draft),
-        );
+        let state = tab(SessionBuilder::new(
+            analyzer_inputs::formats::MP4,
+            SessionOrigin::Recording,
+        )
+        .snapshot(source, &mut draft)
+        .unwrap());
         let en = state.overview();
         assert_eq!(en.tracks.len(), 2);
         assert_eq!(en.tracks[0].declared_samples, Some(12));

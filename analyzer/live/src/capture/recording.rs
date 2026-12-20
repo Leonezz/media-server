@@ -10,9 +10,7 @@ use std::{
     time::Instant,
 };
 
-use analyzer_core::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, IndexObserver, IndexPhase, InputFormat,
-};
+use analyzer_core::{AnalysisSession, AnalyzerError, AnalyzerResult, IndexObserver, IndexPhase};
 use client_utils::{
     errors::ClientUtilsResult, http::native::NativeHttp1Backend, sink::SessionOptions, tap::WireTap,
 };
@@ -207,7 +205,7 @@ pub fn open_recording_observed(
     let hls = match path.extension().and_then(|s| s.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("m3u8") => true,
         Some(ext) if ext.eq_ignore_ascii_case("mpd") => false,
-        _ => return AnalysisSession::open_observed(path, observer),
+        _ => return analyzer_inputs::Inputs::open_observed(path, observer),
     };
     observer.checkpoint(IndexPhase::Opening)?;
     let selected = fs::canonicalize(path).ctx(AnalyzerError::RecordingIo, |error| {
@@ -229,7 +227,7 @@ pub fn open_recording_observed(
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let at = Instant::now();
     let mut recording = LiveSessionAccumulator::recording(name);
-    let feed = Arc::new(Feed::new(InputFormat::Mp4, LIMITS, 0));
+    let feed = Arc::new(Feed::new(analyzer_inputs::formats::MP4, LIMITS, 0));
     let mut sink = CaptureWriter(feed.clone());
     let tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()), true);
     {
@@ -249,7 +247,7 @@ pub fn open_recording_observed(
                 .with_tap(tap)
                 .pull_with_source(&url, &mut files, &mut sink, None)
                 .await
-                .ctx(AnalyzerError::LocalHls, |e| files.failure(e))?;
+                .ctx(AnalyzerError::Manifest, |e| files.failure(e))?;
             } else {
                 DashClient::<NativeHttp1Backend>::new(DashClientConfig {
                     session: SessionOptions::ordered(),
@@ -259,7 +257,7 @@ pub fn open_recording_observed(
                 .with_tap(tap)
                 .pull_with_source(&url, &mut files, &mut sink, None)
                 .await
-                .ctx(AnalyzerError::LocalDash, |e| files.failure(e))?;
+                .ctx(AnalyzerError::Manifest, |e| files.failure(e))?;
             }
             AnalyzerResult::Ok(())
         });

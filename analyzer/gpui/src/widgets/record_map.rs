@@ -38,7 +38,7 @@ fn ink(layer: SyntaxLayer) -> Hsla {
 fn part_label(kind: analyzer_app::RecordPartKind, compact: bool) -> String {
     use analyzer_app::RecordPartKind::*;
     match kind {
-        Http(kind, number) => return format!("{} #{number}", kind.label()),
+        Wire(kind, number) => return format!("{} #{number}", kind.label),
         TagHeader => t!("map_tag"),
         MediaHeader if compact => t!("map_header"),
         MediaHeader => t!("map_media"),
@@ -131,7 +131,7 @@ fn lane(
                 .map(|v| format!(" · Rx 0x{v:X}"))
                 .unwrap_or_default();
             let transport = match part.field {
-                analyzer_app::TimingField::Http(id) => t!("map_transport", record = id.0).into_owned(),
+                analyzer_app::TimingField::Wire(id) => t!("map_transport", record = id.0).into_owned(),
                 _ => String::new(),
             };
             let status = if selected { t!("timing_selected") } else { "".into() };

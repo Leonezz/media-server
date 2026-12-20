@@ -19,9 +19,8 @@ pub fn describe<'a>(
     issue: &'a analyzer_core::DiagnosticIssue,
 ) -> (Cow<'a, str>, String) {
     if issue.code == "CORRUPTED_FRAME"
-        && let Some((declared, present)) = issue
-            .frame_id
-            .and_then(|id| session.truncated_nalu_size(id))
+        && let Some((declared, present)) =
+            issue.frame_id.and_then(|id| session.truncated_length(id))
     {
         return (
             t!("evidence_nal"),

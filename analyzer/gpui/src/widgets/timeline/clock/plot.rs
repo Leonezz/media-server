@@ -504,9 +504,10 @@ mod tests {
 
     #[test]
     fn compact_readout_shares_the_visible_frame_filter_with_its_columns() {
-        use analyzer_core::{AnalysisSession, demo};
+        use analyzer_inputs::demo;
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let (tab, _) = SessionState::new(
             analyzer_app::SessionId(1),
             "demo".into(),

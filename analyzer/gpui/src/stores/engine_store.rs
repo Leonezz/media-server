@@ -15,9 +15,7 @@ use analyzer_app::{
     SessionState, StageDataKind, TaskId, VideoComparison, WorkspaceEngine, messages::Notice,
 };
 use analyzer_core::{FrameId, SourceId};
-use analyzer_decode::{
-    AudioAnalysis, ChannelView, DecodeError, DecodeState, HybridVideoDecoder, YuvHistogram,
-};
+use analyzer_decode::{AudioAnalysis, ChannelView, DecodeError, DecodeState, YuvHistogram};
 use analyzer_live::{
     CaptureFailure, LiveCaptureError, LiveCaptureHandle, LiveProtocol, LiveStatus,
 };
@@ -73,6 +71,7 @@ struct SessionCache {
 pub(crate) fn capture_reason(language: &str, issue: &analyzer_live::CaptureIssue) -> String {
     use analyzer_live::CaptureIssue;
     match issue {
+        CaptureIssue::Indexing => t!("capture_indexing", locale = language),
         CaptureIssue::MissingInit => t!("capture_init", locale = language),
         CaptureIssue::MissingFragment => t!("capture_fragment", locale = language),
         CaptureIssue::HttpStatus(code) => {
@@ -110,6 +109,9 @@ fn start_failure(error: &LiveCaptureError) -> Notice {
         }
         LiveCaptureError::ControlClosed(_) => {
             Notice::new(|locale| t!("capture_queue_closed", locale = locale))
+        }
+        LiveCaptureError::Indexing(_) => {
+            Notice::new(|locale| t!("capture_indexing", locale = locale))
         }
         LiveCaptureError::InitialSnapshot => {
             Notice::new(|locale| t!("capture_snapshot", locale = locale))
@@ -152,7 +154,7 @@ pub struct EngineStore {
     scan: scan::ScanState,
     prediction: Option<PredictionView>,
     // One parked pre-picture DPB for this workbench, never one per tab.
-    prediction_replay: Option<(DecodeKey, HybridVideoDecoder)>,
+    prediction_replay: Option<(DecodeKey, analyzer_playback::VideoCursor)>,
     caches: HashMap<SessionId, SessionCache>,
     live_handles: HashMap<SessionId, Arc<LiveCaptureHandle>>,
     // Closing a tab invalidates callbacks but cannot cancel a disk write.
@@ -173,8 +175,8 @@ impl EngineStore {
             single_keys: true,
             files: Default::default(),
             initial_effects,
-            decode: DecodeQueue::default(),
-            pair_decode: DecodeQueue::default(),
+            decode: DecodeQueue::new(crate::playback()),
+            pair_decode: DecodeQueue::new(crate::playback()),
             pair: None,
             scan: Default::default(),
             prediction: None,
@@ -681,7 +683,14 @@ impl EngineStore {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    analyzer_runtime::start_capture_with_options(url, protocol, strip_transport)
+                    analyzer_live::capture::start_capture_with_options(
+                        url,
+                        protocol,
+                        strip_transport,
+                    )
+                    .map(|(handle, snapshot)| {
+                        (handle, analyzer_app::PreparedSession::from_arc(snapshot))
+                    })
                 })
                 .await;
             let _ = this.update(cx, |store, cx| {
@@ -747,8 +756,11 @@ impl EngineStore {
                     .spawn(async move {
                         // Read status first to guarantee one final snapshot after the collector exits.
                         let status = worker.status();
-                        let update =
-                            analyzer_runtime::poll_capture(&worker, base, status.is_terminal());
+                        let update = analyzer_runtime::poll_capture(
+                            |rev| worker.snapshot_if_changed(rev),
+                            base,
+                            status.is_terminal(),
+                        );
                         (status, update)
                     })
                     .await;
@@ -765,6 +777,31 @@ impl EngineStore {
                             .engine
                             .tab_by_id(sid)
                             .is_some_and(|tab| tab.live.paused);
+                        let (next, snapshot) = match snapshot {
+                            Ok(update) => (next, update),
+                            Err(error) => {
+                                handle.stop();
+                                log_failure!(
+                                    ERROR,
+                                    "analyzer.capture.index",
+                                    &error,
+                                    error.diagnostic_or("capture.indexing"),
+                                    "Could not publish the capture index",
+                                    session_id = sid.0
+                                );
+                                // End the tab on its last accepted revision. No failed
+                                // candidate can replace the user's current selection.
+                                let Some(tab) = store.engine.tab_by_id(sid) else {
+                                    return false;
+                                };
+                                let accepted =
+                                    tab.live_snapshot_base().prepare(tab.session.clone());
+                                (
+                                    LiveStatus::Failed(analyzer_live::CaptureIssue::Indexing),
+                                    Some(accepted),
+                                )
+                            }
+                        };
                         let changed = next != status;
                         status = next;
                         if let Some(session) = snapshot
@@ -851,9 +888,8 @@ impl Drop for EngineStore {
 mod tests {
     use super::*;
     use analyzer_app::PreparedSession;
-    use analyzer_core::{
-        AnalysisSession, ByteSource, EntityAnchor, FrameKind, InputFormat, SessionBuilder,
-        SessionOrigin, demo, ingest,
+    use analyzer_inputs::{
+        ByteSource, EntityAnchor, FrameKind, SessionBuilder, SessionOrigin, demo, ingest,
     };
 
     #[test]
@@ -865,7 +901,11 @@ mod tests {
                     .as_slice()
                     .into(),
             );
-            let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+            let session = analyzer_inputs::Inputs::from_source(
+                source,
+                analyzer_inputs::formats::HEVC_ANNEX_B,
+            )
+            .unwrap();
             ("video".into(), None, PreparedSession::new(session))
         };
         let mut store = EngineStore::new(vec![open(), open()]);
@@ -911,9 +951,13 @@ mod tests {
         let bytes = include_bytes!("../../../decode/tests/open_gop.h265");
         let source = ByteSource::from_bytes("live.h265", bytes.as_slice().into());
         let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
-        let mut builder =
-            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
-        let snapshot = builder.snapshot_appended(source.clone(), &mut draft);
+        let mut builder = SessionBuilder::new(
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+            SessionOrigin::LiveTransport,
+        );
+        let snapshot = builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
         let mut store =
             EngineStore::new(vec![("live".into(), None, PreparedSession::new(snapshot))]);
         let frame_id = FrameId(4);
@@ -955,8 +999,11 @@ mod tests {
         assert_eq!(waiting.comparison, VideoComparison::Reference(second));
         assert_eq!(waiting.target, FrameId(3));
         assert!(waiting.state.is_none() && waiting.image.is_none());
-        store.engine.active_tab_mut().session =
-            Arc::new(builder.snapshot_appended(source.clone(), &mut draft));
+        store.engine.active_tab_mut().session = Arc::new(
+            builder
+                .snapshot_appended(source.clone(), &mut draft)
+                .unwrap(),
+        );
         let Some(DecodeOutput::Video(result)) = store.pair_decode.finish(done) else {
             panic!()
         };
@@ -984,9 +1031,11 @@ mod tests {
         let done = store.pair_decode.next_reference_job().unwrap().run();
         draft.frames[3].is_corrupted = true;
         builder.reset_diagnostics();
-        builder.snapshot_appended(source.clone(), &mut draft);
+        builder
+            .snapshot_appended(source.clone(), &mut draft)
+            .unwrap();
         store.engine.active_tab_mut().session =
-            Arc::new(builder.snapshot_appended(source, &mut draft));
+            Arc::new(builder.snapshot_appended(source, &mut draft).unwrap());
         let Some(DecodeOutput::Video(stale)) = store.pair_decode.finish(done) else {
             panic!()
         };
@@ -1001,7 +1050,8 @@ mod tests {
     fn audio_errors_are_bound_to_the_current_tab_frame_and_request() {
         let open = |name: &str| {
             let session =
-                AnalysisSession::from_bytes(name, demo::build_demo_flv_bytes(), None).unwrap();
+                analyzer_inputs::Inputs::from_bytes(name, demo::build_demo_flv_bytes(), None)
+                    .unwrap();
             (name.to_owned(), None, PreparedSession::new(session))
         };
         let mut store = EngineStore::new(vec![open("a.flv"), open("b.flv")]);

@@ -29,58 +29,16 @@ pub struct SyntaxRow {
 }
 
 fn root_layer(view: &InspectView) -> SyntaxLayer {
-    match view.target {
-        InspectTarget::Http(_)
-        | InspectTarget::RtpPacket
-        | InspectTarget::RtpH264Packet
-        | InspectTarget::RtcpCompound
-        | InspectTarget::RtspInterleaved
-        | InspectTarget::TurnChannelData
-        | InspectTarget::StunMessage => SyntaxLayer::Transport,
-        InspectTarget::IsobmffBox
-        | InspectTarget::Mp4Sample
-        | InspectTarget::FlvHeader
-        | InspectTarget::FlvPreviousTagSize
-        | InspectTarget::FlvTag
-        | InspectTarget::IvfHeader
-        | InspectTarget::IvfFrame
-        | InspectTarget::AnnexB
-        | InspectTarget::RtspRequest
-        | InspectTarget::RtspResponse
-        | InspectTarget::SdpSession
-        | InspectTarget::RawBytes => SyntaxLayer::Container,
-        _ => SyntaxLayer::Codec,
+    use analyzer_core::inspect::SyntaxScope as Layer;
+    match view.profile.scope {
+        Layer::Transport => SyntaxLayer::Transport,
+        Layer::Container => SyntaxLayer::Container,
+        Layer::Codec => SyntaxLayer::Codec,
     }
 }
 
-fn codec_root(node: &wire_codec::SyntaxNode) -> bool {
-    matches!(
-        node.name(),
-        "sample_data"
-            | "avcc_nalu_stream"
-            | "hvcc_nalu_stream"
-            | "avc_decoder_configuration_record"
-            | "hevc_decoder_configuration_record"
-            | "audio_specific_config"
-            | "aac_audio_specific_config"
-            | "av1_codec_configuration_record"
-            | "av1_obu"
-            | "obu"
-            | "av1_obu_stream"
-            | "nalu"
-            | "nal_unit"
-            | "opus_packet"
-            | "opus_head"
-            | "opus_specific_box"
-            | "vpcc_record"
-            | "vpcc_full_box"
-            | "vp9_superframe"
-            | "vp9_frame_header"
-            | "vp8_frame"
-            | "aac_raw_data_block"
-            | "avc_nalu"
-            | "hevc_nalu"
-    )
+fn codec_root(view: &InspectView, node: &wire_codec::SyntaxNode) -> bool {
+    view.profile.codec_roots.contains(&node.name())
 }
 
 impl SessionState {
@@ -97,7 +55,7 @@ impl SessionState {
         let nested = self.inspect_view.as_ref().and_then(|view| {
             let mut id = self.selection.selected_node_id?;
             loop {
-                if let Some(sample) = view.mp4_sample(id) {
+                if let Some(sample) = view.sample_at(id) {
                     return Some(sample);
                 }
                 id = view.tree.get(id)?.parent?;
@@ -180,10 +138,10 @@ impl SessionState {
         {
             let local = node.span.byte_range();
             let media = layer_range.start + local.start..layer_range.start + local.end;
-            if let Some(segment) = self.session.http_media_spans(media).first()
+            if let Some(segment) = self.session.wire_media_spans(media).first()
                 && let Some((record, byte)) = self
                     .session
-                    .http_record_at(analyzer_core::HttpDirection::Rx, segment.wire.start)
+                    .wire_record_at(analyzer_core::WireDirection::Rx, segment.wire.start)
             {
                 effects.extend(self.select_anchor(EntityAnchor::Transport(record), false));
                 self.byte_domain = Some(crate::ByteDomain::Received);
@@ -220,8 +178,8 @@ impl SessionState {
         let Some(view) = &mut self.inspect_view else {
             return false;
         };
-        if view.expandable_mp4(id) {
-            if !Arc::make_mut(view).expand_mp4(&self.session, id) {
+        if view.expandable(id) {
+            if !Arc::make_mut(view).expand(&self.session, id) {
                 return false;
             }
             self.collapsed_paths
@@ -251,10 +209,7 @@ impl SessionState {
             let Some(root) = child.tree.root().map(|node| node.id) else {
                 return false;
             };
-            if !matches!(
-                child.target,
-                InspectTarget::FlvTag | InspectTarget::IsobmffBox
-            ) {
+            if !child.profile.packet_envelope {
                 return false;
             }
             self.collapsed_paths
@@ -292,7 +247,7 @@ impl SessionState {
         let Some(view) = &self.inspect_view else {
             return;
         };
-        if let ByteBacking::Http { transport_id, .. } = view.backing
+        if let ByteBacking::Transport { transport_id, .. } = view.backing
             && let Some(packet) = self.session.transport_packet_at(transport_id, local)
             && let Some(node) = {
                 view.transport_packet_nodes()
@@ -301,7 +256,7 @@ impl SessionState {
             && let Some(media) = self
                 .session
                 .transport_event(transport_id)
-                .and_then(|e| e.http.as_ref())
+                .and_then(|e| e.wire.as_ref())
                 .and_then(|h| h.media_offset(local))
         {
             let offset = media - packet.byte_range.start;
@@ -362,7 +317,7 @@ impl SessionState {
             {
                 layers = layers.with(SyntaxLayer::Container, true);
             }
-            if view.tree.nodes.iter().any(codec_root) {
+            if view.tree.nodes.iter().any(|node| codec_root(view, node)) {
                 layers = layers.with(SyntaxLayer::Codec, true);
             }
         }
@@ -376,7 +331,7 @@ impl SessionState {
         for id in view.tree.ancestors_and_self(id) {
             if view.transport_packet(id).is_some() {
                 layer = SyntaxLayer::Container;
-            } else if view.tree.get(id).is_some_and(codec_root) {
+            } else if view.tree.get(id).is_some_and(|node| codec_root(view, node)) {
                 layer = SyntaxLayer::Codec;
             }
         }
@@ -500,7 +455,7 @@ impl SessionState {
             let packet = view.transport_packet(id).is_some();
             if packet {
                 layer = SyntaxLayer::Container;
-            } else if codec_root(node) {
+            } else if codec_root(view, node) {
                 layer = SyntaxLayer::Codec;
             }
             let mounted = branch.is_some_and(|b| b.node == id);
@@ -555,7 +510,7 @@ impl SessionState {
         let path = view.tree.node_path(row.id);
         if expand
             && !row.has_children
-            && (view.transport_packet(row.id).is_some() || view.expandable_mp4(row.id))
+            && (view.transport_packet(row.id).is_some() || view.expandable(row.id))
         {
             self.expand_syntax_node(row.id);
             return self.selection.selected_node_id;
@@ -597,8 +552,8 @@ impl SessionState {
 mod tests {
     use super::*;
     use crate::{AnalysisView, ByteDomain, SessionId};
-    use analyzer_core::{
-        FrameId, HttpDirection, TransportId,
+    use analyzer_inputs::{
+        FrameId, TransportId, WireDirection,
         demo::{build_demo_flv_bytes, http_flv_demo},
     };
 
@@ -618,7 +573,7 @@ mod tests {
     #[test]
     fn tree_arrows_fold_descend_and_return_from_split_packets() {
         let (mut tab, start) = fixture();
-        let record = tab.session.http_media_spans(start..start + 4)[0].record;
+        let record = tab.session.wire_media_spans(start..start + 4)[0].record;
         tab.select_anchor(EntityAnchor::Transport(record), true);
         let view = tab.inspect_view.clone().unwrap();
         let root = view.tree.root().unwrap().id;
@@ -648,7 +603,7 @@ mod tests {
     #[test]
     fn hex_arrows_visit_framing_in_wire_order_and_skip_it_in_media_order() {
         let (mut tab, start) = fixture();
-        let parts = tab.session.http_media_spans(start..start + 4);
+        let parts = tab.session.wire_media_spans(start..start + 4);
         tab.select_anchor(EntityAnchor::Transport(parts[0].record), true);
         let end = parts[0].wire.end;
         tab.select_display_byte(end - 1);
@@ -662,7 +617,7 @@ mod tests {
     #[test]
     fn split_packet_keeps_http_path_selection_and_history() {
         let (mut tab, start) = fixture();
-        let parts = tab.session.http_media_spans(start..start + 4);
+        let parts = tab.session.wire_media_spans(start..start + 4);
         let chunk = EntityAnchor::Transport(parts[0].record);
         tab.select_anchor(chunk, true);
         tab.select_display_byte(parts[0].wire.start);
@@ -722,7 +677,7 @@ mod tests {
     #[test]
     fn framing_resolves_to_its_own_record_instead_of_a_media_field() {
         let (mut tab, start) = fixture();
-        let parts = tab.session.http_media_spans(start..start + 4);
+        let parts = tab.session.wire_media_spans(start..start + 4);
         tab.select_anchor(EntityAnchor::Transport(parts[1].record), true);
         tab.select_display_byte(parts[1].wire.start);
         tab.select_display_byte(parts[0].wire.end);
@@ -744,7 +699,7 @@ mod tests {
             tab.selection.anchor,
             EntityAnchor::Transport(TransportId(1))
         );
-        let tx = tab.session.http_record_at(HttpDirection::Tx, 1).unwrap();
+        let tx = tab.session.wire_record_at(WireDirection::Tx, 1).unwrap();
         assert_eq!(tx.0, TransportId(0));
     }
     #[test]
@@ -775,7 +730,7 @@ mod tests {
     fn lazy_packet(tab: &mut SessionState, frame: FrameId) -> NodeId {
         let f = tab.session.frame(frame).unwrap();
         let packet = f.packet_ids[0];
-        let chunk = tab.frame_http_spans(f)[0].record;
+        let chunk = tab.frame_wire_spans(f)[0].record;
         tab.select_anchor(EntityAnchor::Transport(chunk), true);
         tab.reveal_transport_payload();
         let node = tab
@@ -802,7 +757,7 @@ mod tests {
     #[test]
     fn wire_history_restores_a_split_field_after_visiting_its_own_chunk_delimiter() {
         let (mut tab, start) = fixture();
-        let fragment = tab.session.http_media_spans(start..start + 4)[0].clone();
+        let fragment = tab.session.wire_media_spans(start..start + 4)[0].clone();
         let initial = tab.current_position();
         tab.select_anchor(EntityAnchor::Transport(fragment.record), true);
         tab.select_display_byte(fragment.wire.start);
@@ -866,7 +821,7 @@ mod tests {
     #[test]
     fn opening_a_packet_preserves_an_explicit_http_field_in_both_directions() {
         let (mut tab, start) = fixture();
-        let fragment = tab.session.http_media_spans(start..start + 4)[0].clone();
+        let fragment = tab.session.wire_media_spans(start..start + 4)[0].clone();
         let chunk = EntityAnchor::Transport(fragment.record);
         tab.select_anchor(chunk, true);
         tab.list_tab = crate::ListViewTab::Transport;

@@ -1,12 +1,10 @@
 //! One block per component, scoped to the same replay as the selected PU.
 //! A missing observation must never turn into an inferred all-zero transform.
 
-use analyzer_core::{
-    model::BlockRect,
-    reconstruction::{
-        Component, DcGroup, Reconstruction, ReconstructionBlock, ResidualSource, Transform,
-        TransformKind,
-    },
+use analyzer_core::model::BlockRect;
+use analyzer_playback::reconstruction::{
+    Component, DcGroup, Reconstruction, ReconstructionBlock, ResidualSource, Transform,
+    TransformKind,
 };
 
 use crate::prediction::rect;
@@ -224,7 +222,7 @@ fn valid_scan(scan: &[u16], len: usize, separate_dc: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::reconstruction::Scan;
+    use analyzer_playback::reconstruction::Scan;
 
     fn transform() -> Transform {
         Transform {

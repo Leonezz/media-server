@@ -85,12 +85,13 @@ impl<T: Default> PanelCache<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{AnalysisSession, demo};
+    use analyzer_inputs::demo;
 
     #[test]
     fn switching_reuses_panels_and_closing_releases_entries() {
         let session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let (mut engine, _) = WorkspaceEngine::new(vec![
             ("one".into(), None, session.clone()),
             ("two".into(), None, session),

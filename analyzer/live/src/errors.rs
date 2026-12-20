@@ -16,6 +16,8 @@ pub const MISSING_FRAGMENT: &str = "Media data (mdat) without a fragment header 
 /// in a tab after the collector and its inspector buffers are released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum CaptureIssue {
+    #[error("The latest records could not be indexed")]
+    Indexing,
     #[error(
         "Capture limit reached ({max_bytes} bytes / {max_records} records). Retained the captured prefix."
     )]
@@ -46,6 +48,9 @@ pub enum CaptureIssue {
 #[with_context]
 #[derive(Debug, Error)]
 pub enum LiveCaptureError {
+    #[context(from = analyzer_core::AnalyzerError, diagnostic)]
+    #[error("could not index the capture")]
+    Indexing,
     #[context(from = url::ParseError)]
     #[error("invalid stream URL")]
     InvalidUrl,
@@ -91,6 +96,7 @@ impl Diagnostic for LiveCaptureError {
             Self::StripTransportUnsupported => reason!("capture.strip_unsupported"),
             Self::ControlFull(_) => reason!("capture.control_full"),
             Self::ControlClosed(_) => reason!("capture.control_closed"),
+            Self::Indexing(error) => error.diagnostic_or("capture.indexing"),
             Self::InitialSnapshot => reason!("capture.initial_snapshot"),
             Self::StopTimeout => reason!("capture.stop_timeout"),
             Self::ProtocolRequired => reason!("capture.protocol_required"),

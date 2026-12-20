@@ -592,6 +592,16 @@ impl WorkspaceEngine {
                     self.active_tab_mut().export_status = None;
                 }
             }
+            AppCommand::SelectAnalysis(key) => {
+                if let Some(anchor) = self.active_tab().session.resolve_analysis(key) {
+                    let tab = self.active_tab_mut();
+                    effects.extend(tab.select_anchor(anchor, true));
+                    if tab.selection.anchor == anchor {
+                        tab.selection.analysis = Some(key);
+                    }
+                    self.scroll_to_selection(&mut effects);
+                }
+            }
             AppCommand::SelectAnchor(anchor)
             | AppCommand::ExecuteSemanticAction(ViewTarget::SelectAnchor(anchor)) => {
                 effects.extend(self.active_tab_mut().select_anchor(anchor, true));

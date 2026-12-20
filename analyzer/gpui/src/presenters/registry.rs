@@ -169,7 +169,7 @@ impl PresenterRegistry {
 
 #[cfg(test)]
 mod tests {
-    use analyzer_core::{FrameKind, InspectTarget};
+    use analyzer_core::FrameKind;
     use gpui::div;
 
     use super::*;
@@ -183,7 +183,7 @@ mod tests {
     impl VisualStyleRule for StubH264ColorRule {
         fn resolve(&self, target: &StyleTarget<'_>) -> Option<VisualToken> {
             match target {
-                StyleTarget::Inspect(InspectTarget::H264Nalu) => Some(VisualToken {
+                StyleTarget::Inspect(analyzer_inputs::targets::H264_NALU, _) => Some(VisualToken {
                     badge: "NALU*",
                     accent: colors::escape(),
                     surface: colors::escape_dim(),
@@ -299,9 +299,10 @@ mod tests {
         }
 
         reg.register_style_rule(Arc::new(StubH264ColorRule));
-        let overridden = reg
-            .style
-            .resolve(&StyleTarget::Inspect(InspectTarget::H264Nalu));
+        let overridden = reg.style.resolve(&StyleTarget::Inspect(
+            analyzer_inputs::targets::H264_NALU,
+            analyzer_core::SyntaxProfile::default(),
+        ));
         assert_eq!(overridden.badge, "NALU*");
 
         // Extension hooks register cleanly without touching panel shells

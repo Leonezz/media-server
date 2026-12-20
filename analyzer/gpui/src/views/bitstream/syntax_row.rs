@@ -23,7 +23,7 @@ pub(super) fn render_syntax_row(
     let path = view.tree.node_path(nid);
     let name = node.display_name().into_owned();
     let packet = view.transport_packet(nid);
-    let lazy_node = !row.has_children && (packet.is_some() || view.expandable_mp4(nid));
+    let lazy_node = !row.has_children && (packet.is_some() || view.expandable(nid));
     let expanded = if mounted {
         Some(true)
     } else if lazy_node {
@@ -50,7 +50,7 @@ pub(super) fn render_syntax_row(
     let offset = format!("@{}:{}", node.span.start.byte, node.span.start.bit);
     let is_payload = view.transport_payload() == Some(nid) && row.has_children;
     let value = if is_payload {
-        let unit = if tab.session.format == analyzer_core::InputFormat::Mp4 {
+        let unit = if tab.session.format.layout() == analyzer_core::RecordLayout::Samples {
             "MP4 box".into()
         } else {
             t!("bitstream_flv")
@@ -87,7 +87,12 @@ pub(super) fn render_syntax_row(
     let svc_ctx = services.clone();
     let pin_path = path.clone();
     let ctx_path = path;
-    let ctx_actions = actions_for_syntax_node(node);
+    let unit = tab.selection.lineage_stack.active_node().and_then(|n| {
+        let id = n.sub_unit_id?;
+        let frame = tab.session.frame(n.frame_id?)?;
+        frame.sub_units.iter().position(|u| *u == id)
+    });
+    let ctx_actions = actions_for_syntax_node(node, &ctx_path, unit);
     let row_id = nid.index() * 2 + usize::from(enclosing);
     let show_len = !compact || value.is_empty();
     outline::item(("syn-node", row_id), hint, is_selected, row.depth, expanded)

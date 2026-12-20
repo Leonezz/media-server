@@ -59,7 +59,9 @@ impl GuideStrip {
                     && store
                         .active_decode_state()
                         .and_then(DecodeState::frame)
-                        .is_some_and(|f| f.blocks.is_some())
+                        .is_some_and(|f| {
+                            f.blocks.as_ref().is_some_and(|m| m.motion_grid().is_some())
+                        })
                     && let Some(note) = overlay_note(self.overlay)
                 {
                     return Some(note);

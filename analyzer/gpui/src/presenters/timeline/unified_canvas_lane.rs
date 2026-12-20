@@ -816,7 +816,7 @@ fn paint_rect_border(
 mod tests {
     use super::*;
     use analyzer_app::{SessionId, SessionState};
-    use analyzer_core::demo;
+    use analyzer_inputs::demo;
 
     #[test]
     fn filmstrip_fits_whole_values_and_distinguishes_b_frames() {
@@ -855,7 +855,8 @@ mod tests {
     #[test]
     fn range_highlights_an_aggregate_packet_but_not_its_unmarked_frames() {
         let mut session =
-            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
         let packet = session.frames[3].packet_ids[0].0 as usize;
         session.packets[packet].extra_frame_ids.push(FrameId(4));
         let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
