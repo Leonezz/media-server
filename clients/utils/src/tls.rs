@@ -37,18 +37,65 @@ pub struct ClientTlsConfig {
     pub enable_env_keylog: bool,
 }
 
-#[derive(Debug, Clone)]
+fn collect_root_store(
+    certs: Vec<CertificateDer<'static>>,
+    load_errors: usize,
+) -> Result<Arc<RootCertStore>, (usize, usize)> {
+    let mut roots = RootCertStore::empty();
+    let mut rejected = 0usize;
+    for cert in certs {
+        if roots.add(cert).is_err() {
+            rejected += 1;
+        }
+    }
+    if roots.is_empty() {
+        Err((load_errors, rejected))
+    } else {
+        Ok(Arc::new(roots))
+    }
+}
+
+static DEFAULT_ROOT_STORE: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
+
+/// Load and cache the operating system's native TLS root certificates.
+///
+/// Fails closed with [`ClientUtilsError::EmptySystemRootStore`] (without poisoning the
+/// cache on transient failures) when zero valid trust anchors can be loaded.
+pub fn try_system_root_store() -> ClientUtilsResult<Arc<RootCertStore>> {
+    if let Some(roots) = DEFAULT_ROOT_STORE.get() {
+        return Ok(roots.clone());
+    }
+    let loaded = rustls_native_certs::load_native_certs();
+    let roots = collect_root_store(loaded.certs, loaded.errors.len()).map_err(
+        |(load_errors, rejected)| ClientUtilsError::EmptySystemRootStore {
+            load_errors,
+            rejected,
+        },
+    )?;
+    Ok(DEFAULT_ROOT_STORE.get_or_init(|| roots).clone())
+}
+
+/// Return the cached operating system root store when available, or an empty store when
+/// the host has no native roots (e.g. minimal containers supplying explicit `--ca-cert` PEMs).
+pub fn system_root_store_or_empty() -> Arc<RootCertStore> {
+    try_system_root_store().unwrap_or_else(|_| Arc::new(RootCertStore::empty()))
+}
+
+#[derive(Debug, Clone, Default)]
 pub enum TlsCertVerification {
+    /// Verify server certificate against the operating system's native root store.
+    #[default]
+    SystemRoots,
     /// Verify server certificate against the provided `RootCertStore`.
     RootStore(Arc<RootCertStore>),
-    /// Accept any server certificate (useful for local E2E testing and diagnostic stream probing).
+    /// Accept any server certificate (explicit opt-in for local E2E testing and diagnostic probing).
     InsecureSkipVerify,
 }
 
 impl Default for ClientTlsConfig {
     fn default() -> Self {
         Self {
-            verification: TlsCertVerification::InsecureSkipVerify,
+            verification: TlsCertVerification::SystemRoots,
             alpn_protocols: Vec::new(),
             enable_env_keylog: false,
         }
@@ -65,7 +112,11 @@ impl ClientTlsConfig {
     }
 
     pub fn insecure() -> Self {
-        Self::default()
+        Self {
+            verification: TlsCertVerification::InsecureSkipVerify,
+            alpn_protocols: Vec::new(),
+            enable_env_keylog: false,
+        }
     }
 
     pub fn with_alpn(mut self, alpn_protocols: Vec<Vec<u8>>) -> Self {
@@ -74,13 +125,16 @@ impl ClientTlsConfig {
     }
 
     #[allow(deprecated)]
-    pub fn build_rustls_config(&self) -> Arc<ClientConfig> {
+    pub fn build_rustls_config(&self) -> ClientUtilsResult<Arc<ClientConfig>> {
         let provider = Arc::new(ring_provider::default_provider());
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("ring provider supports TLS 1.2 and 1.3");
 
         let mut cfg = match &self.verification {
+            TlsCertVerification::SystemRoots => builder
+                .with_root_certificates(try_system_root_store()?)
+                .with_no_client_auth(),
             TlsCertVerification::RootStore(roots) => builder
                 .with_root_certificates(roots.clone())
                 .with_no_client_auth(),
@@ -94,7 +148,7 @@ impl ClientTlsConfig {
         if self.enable_env_keylog {
             cfg.key_log = Arc::new(rustls::KeyLogFile::new());
         }
-        Arc::new(cfg)
+        Ok(Arc::new(cfg))
     }
 }
 
@@ -372,5 +426,154 @@ impl<S: AsyncWrite + AsyncRead + Unpin> AsyncWrite for RustlsClientStream<S> {
         self.conn.send_close_notify();
         std::task::ready!(self.poll_flush_tls_tx(cx))?;
         Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tap::NoopTap;
+    use rustls::{ServerConfig, ServerConnection};
+    use rustls_pki_types::PrivateKeyDer;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    #[allow(deprecated)]
+    #[tokio::test]
+    async fn default_tls_rejects_self_signed_while_roots_and_insecure_accept() {
+        use p256::{
+            ecdsa::{Signature, SigningKey as P256SigningKey, signature::Signer as _},
+            pkcs8::EncodePrivateKey as _,
+        };
+        use rand::RngCore as _;
+        use rcgen::{
+            CertificateParams, PKCS_ECDSA_P256_SHA256, PublicKeyData, SignatureAlgorithm,
+            SigningKey as RcgenSigningKey,
+        };
+        use rustls_pki_types::PrivatePkcs8KeyDer;
+
+        struct EphemeralP256 {
+            sk: P256SigningKey,
+            pub_sec1: Vec<u8>,
+        }
+        impl PublicKeyData for EphemeralP256 {
+            fn der_bytes(&self) -> &[u8] {
+                &self.pub_sec1
+            }
+            fn algorithm(&self) -> &'static SignatureAlgorithm {
+                &PKCS_ECDSA_P256_SHA256
+            }
+        }
+        impl RcgenSigningKey for EphemeralP256 {
+            fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+                let sig: Signature = self.sk.sign(msg);
+                Ok(sig.to_der().as_bytes().to_vec())
+            }
+        }
+
+        let mut raw_sk = [0u8; 32];
+        let sk = loop {
+            rand::rng().fill_bytes(&mut raw_sk);
+            if let Ok(k) = P256SigningKey::from_bytes(&raw_sk.into()) {
+                break k;
+            }
+        };
+        let pub_sec1 = sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+        let pkcs8_der = sk.to_pkcs8_der().unwrap();
+        let rcgen_key = EphemeralP256 { sk, pub_sec1 };
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]));
+        let cert = params.self_signed(&rcgen_key).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.as_bytes().to_vec()));
+        let provider = Arc::new(ring_provider::default_provider());
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+
+        let cases = [
+            (ClientTlsConfig::default(), false),
+            (ClientTlsConfig::with_roots(Arc::new(roots)), true),
+            (ClientTlsConfig::insecure(), true),
+        ];
+
+        for (tls_cfg, should_succeed) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let scfg = server_cfg.clone();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut conn = ServerConnection::new(scfg).unwrap();
+                let mut buf = [0u8; 4096];
+                while conn.is_handshaking() {
+                    if conn.wants_read() {
+                        let Ok(n) = socket.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let mut slice = &buf[..n];
+                        let _ = conn.read_tls(&mut slice);
+                        if conn.process_new_packets().is_err() {
+                            while conn.wants_write() {
+                                let mut out = Vec::new();
+                                let _ = conn.write_tls(&mut out);
+                                let _ = socket.write_all(&out).await;
+                            }
+                            return;
+                        }
+                    }
+                    while conn.wants_write() {
+                        let mut out = Vec::new();
+                        let _ = conn.write_tls(&mut out);
+                        if socket.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut tap = NoopTap;
+            let result = RustlsClientStream::connect_with_tap(
+                tcp,
+                "localhost",
+                tls_cfg.build_rustls_config().unwrap(),
+                &mut tap,
+            )
+            .await;
+            server.await.unwrap();
+
+            assert_eq!(result.is_ok(), should_succeed, "tls_cfg={tls_cfg:?}");
+            if !should_succeed {
+                assert!(matches!(result, Err(ClientUtilsError::TlsHandshake(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_or_unparseable_native_certs_fail_closed_with_diagnostic_counts() {
+        assert_eq!(collect_root_store(Vec::new(), 0).unwrap_err(), (0, 0));
+        assert_eq!(collect_root_store(Vec::new(), 3).unwrap_err(), (3, 0));
+
+        let bad_der = vec![CertificateDer::from(vec![0xde, 0xad, 0xbe, 0xef])];
+        assert_eq!(collect_root_store(bad_der, 2).unwrap_err(), (2, 1));
+
+        let err = ClientUtilsError::EmptySystemRootStore {
+            load_errors: 2,
+            rejected: 1,
+        };
+        assert_eq!(err.reason().code(), "client.system_roots_empty");
     }
 }

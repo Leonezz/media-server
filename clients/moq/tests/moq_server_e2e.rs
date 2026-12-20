@@ -1392,6 +1392,63 @@ async fn empty_input_push_reports_zero_frames_and_nonzero_quic_bytes_on_both_und
 }
 
 #[tokio::test]
+async fn default_moq_client_rejects_self_signed_cert_while_pinned_and_insecure_accept() {
+    let env = TestMoqEnv::start(None).await;
+
+    for url in [
+        env.raw_quic_url("live", "tls-default"),
+        env.webtransport_url("live", "tls-wt-default"),
+    ] {
+        let (tx, _rx) = mpsc::channel(1);
+        let err = MoqClient::default()
+            .pull(&url, tx, None)
+            .await
+            .expect_err("default MoqClientConfig must reject self-signed cert");
+        assert!(
+            matches!(
+                err,
+                MoqClientError::ConnectionClosed(ConnectionClose::Transport(0x0100..=0x01ff))
+            ),
+            "expected QUIC CRYPTO_ERROR alert, got {err:?}"
+        );
+    }
+
+    for (stream_name, config) in [
+        (
+            "tls-pinned",
+            MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+        ),
+        ("tls-insecure", MoqClientConfig::default().insecure()),
+    ] {
+        let push_url = env.raw_quic_url("live", stream_name);
+        let client = MoqClient::new(config);
+        let (frames, rx) = mpsc::channel(4);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(1);
+        let task = tokio::spawn(async move { client.push(&push_url, rx, Some(ctrl_rx)).await });
+        let (cfg, video) = build_video_generator(VideoCodecCommon::AVC);
+        frames
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(cfg),
+                layer_id: None,
+            })
+            .await
+            .unwrap();
+        frames.send(video(0)).await.unwrap();
+        env.wait_stream_ready("live", stream_name).await;
+        ctrl_tx.send(ClientControl::Stop).await.unwrap();
+        drop(frames);
+        tokio::time::timeout(Duration::from_secs(4), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    env.tasks.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_moq_incremental_catalog_preserves_initial_audio_without_gap() {
     let env = TestMoqEnv::start(None).await;
     let stream_name = "incremental_catalog_audio";

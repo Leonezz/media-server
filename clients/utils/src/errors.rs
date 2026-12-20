@@ -92,6 +92,10 @@ pub enum ClientUtilsError {
     #[context]
     #[error("TLS initialization failed")]
     TlsInit,
+    #[error(
+        "system TLS root certificate store is empty (load_errors={load_errors}, rejected={rejected})"
+    )]
+    EmptySystemRootStore { load_errors: usize, rejected: usize },
     #[context]
     #[error("TLS handshake failed")]
     TlsHandshake,
@@ -141,6 +145,14 @@ impl ClientUtilsError {
             Self::TlsInit(_) | Self::TlsHandshake(_) | Self::ServerName(_) => {
                 reason!("client.tls")
             }
+            Self::EmptySystemRootStore {
+                load_errors,
+                rejected,
+            } => reason!(
+                "client.system_roots_empty",
+                load_errors = *load_errors,
+                rejected = *rejected
+            ),
             Self::HttpProtocol(err) => match err {
                 HttpProtocolError::AmbiguousLocation => reason!("http.ambiguous_location"),
                 HttpProtocolError::BodyLimit { limit } => {
