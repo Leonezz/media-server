@@ -9,7 +9,7 @@ use crate::{
 };
 use analyzer_core::{
     AnalysisSession, FrameId, MediaFrame, SubUnitId, SubUnitKind,
-    presentation::{ActionKind, ConfigurationId, DecodeAction, PictureId},
+    presentation::{ActionKind, ConfigurationId, DecodeAction, MissingDependency, PictureId},
 };
 use analyzer_inputs::units;
 use analyzer_playback::{
@@ -57,7 +57,7 @@ struct Map {
 
 fn sequence(s: &AnalysisSession, id: ConfigurationId) -> Result<&Av1SequenceHeader, VideoIssue> {
     analyzer_inputs::ingest::av1::sequence(s, id)
-        .ok_or_else(|| "Missing AV1 sequence configuration".into())
+        .ok_or_else(|| MissingDependency::Configuration.into())
 }
 
 fn activate<'a, T>(
@@ -66,7 +66,9 @@ fn activate<'a, T>(
     action: &DecodeAction,
     create: impl FnOnce(Av1SequenceHeader) -> Result<T, VideoIssue>,
 ) -> Result<&'a mut T, VideoIssue> {
-    let id = action.configuration.ok_or("Missing AV1 sequence header")?;
+    let id = action
+        .configuration
+        .ok_or(MissingDependency::Configuration)?;
     if active.as_ref().is_none_or(|(previous, _)| *previous != id) {
         *active = Some((id, create(sequence(s, id)?.clone())?));
     }
@@ -175,7 +177,7 @@ impl State {
             )?
             .picture;
         }
-        let unit = completed.ok_or("AV1 picture is missing a complete tile group")?;
+        let unit = completed.ok_or(MissingDependency::MissingPayload)?;
         let h = &unit.header;
         if (h.show_frame || unit.redisplay.is_some()) != a.display.is_some() {
             return Err("AV1 display disagrees with the action index".into());

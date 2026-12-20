@@ -506,12 +506,30 @@ fn unsupported_chroma_and_missing_slots_do_not_replace_the_selected_image() {
     // Entropy and reference syntax are readable without a 4:4:4 renderer.
     let coded = *s.frames[0].sub_units.last().unwrap();
     let inspect = playback().unit_inspector(&s, coded).unwrap();
-    let view = inspect(&s, s.sub_unit(coded).unwrap(), None, &mut || false).unwrap();
-    assert_eq!(view.error_message, None);
+    let unit = s.sub_unit(coded).unwrap();
+    let first = inspect(&s, unit, None, &mut || false).unwrap();
+    assert_eq!(first.error_message, None);
     assert!(
-        view.tree
-            .find_by_path("tile[0].tile_data.symbols.trailing_one_bit")
+        first
+            .tree
+            .find_by_path("tile[0].tile_data.symbols")
             .is_some()
+    );
+
+    // This packet ends in 0x90. Its last set bit is the arithmetic stop
+    // bit, which can live beyond the first page of coded blocks.
+    let focus = wire_codec::InspectFocus::Byte(unit.byte_range.len() - 1);
+    let view = inspect(&s, unit, Some(focus), &mut || false).unwrap();
+    assert_eq!(view.error_message, None);
+    assert_eq!(view.raw_bytes, first.raw_bytes);
+    let bit = view
+        .tree
+        .find_by_path("tile[0].tile_data.symbols.trailing_one_bit")
+        .unwrap();
+    assert_eq!(bit.span.start, wire_codec::BitPos::new(539, 3));
+    assert_eq!(
+        view.tree.node_at_bit(bit.span.start),
+        wire_codec::BitHit::Node(bit.id)
     );
 
     let empty = ivf(&[&[0x12, 0, 0x1a, 1, 0xc8]]);
