@@ -91,7 +91,7 @@ pub struct Transform {
     pub before_modification: Option<Vec<i32>>,
 }
 
-/// Separately coded AVC Intra16×16 luma (4×4) or chroma (2×2) DC group.
+/// Separately coded DC group. Each matrix records the output of its named step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DcGroup {
     pub scan_to_raster: Vec<u16>,

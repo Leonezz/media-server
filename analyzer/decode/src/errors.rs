@@ -37,6 +37,9 @@ pub(crate) enum VideoIssue {
     Allocation,
     #[error("OpenH264 {summary} ({status:#x})")]
     OpenH264 { status: i32, summary: &'static str },
+    #[context(from = vp8_decoder::DecodeError)]
+    #[error("{}", vp8_failure(.0).1)]
+    Vp8,
     #[context(from = rusty_h265::Error)]
     #[error("{}", hevc_failure(.0).1)]
     Hevc,
@@ -121,10 +124,24 @@ impl Diagnostic for VideoIssue {
             Self::InputLimit(_) => reason!("avc.input_limit"),
             Self::Allocation(_) => reason!("avc.allocation"),
             Self::OpenH264 { status, .. } => reason!("avc.decoder_status", status = *status),
+            Self::Vp8(source) => reason!(vp8_failure(source).0),
             Self::Hevc(source) => reason!(hevc_failure(source).0),
             Self::HevcBlocks(source) => source.diagnostic_or("hevc.blocks"),
             Self::MissingCtu(address) => reason!("hevc.missing_ctu", address = *address),
         })
+    }
+}
+
+fn vp8_failure(source: &ContextError) -> (&'static str, &'static str) {
+    use vp8_decoder::DecodeError;
+    match find_source::<DecodeError>(source) {
+        Some(DecodeError::NeedKeyframe) => ("vp8.keyframe", "Missing VP8 reference picture"),
+        Some(DecodeError::Truncated) => ("vp8.truncated", "Truncated VP8 partition"),
+        Some(DecodeError::Unsupported(_)) => (
+            "vp8.unsupported",
+            "Unsupported VP8 version, color space or dimensions",
+        ),
+        _ => ("vp8.decoder", "Invalid VP8 picture data"),
     }
 }
 

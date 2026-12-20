@@ -41,6 +41,28 @@ pub struct YuvHistogram {
     pub v_bins: [u32; 64],
 }
 
+/// Limited-range conversion applied uniformly to the preview, pixel probe and thumbnails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvMatrix {
+    Bt601,
+    Bt709,
+}
+
+impl YuvMatrix {
+    #[inline]
+    pub fn rgb(self, y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+        let c = (y as i32 - 16).max(0);
+        let d = u as i32 - 128;
+        let e = v as i32 - 128;
+        let (rv, gu, gv, bu) = match self {
+            Self::Bt601 => (409, 100, 208, 516),
+            Self::Bt709 => (459, 55, 136, 541),
+        };
+        let channel = |delta: i32| ((298 * c + delta + 128) >> 8).clamp(0, 255) as u8;
+        (channel(rv * e), channel(-gu * d - gv * e), channel(bu * d))
+    }
+}
+
 /// Decoded YUV 4:2:0 planar video frame ready for channel isolation, pixel probe, and GPU upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedVideoFrame {
@@ -50,6 +72,7 @@ pub struct DecodedVideoFrame {
     pub block_error: Option<crate::BlockError>,
     /// Precision before the conversion to 8-bit preview planes, including probes.
     pub source_bit_depth: u8,
+    pub matrix: YuvMatrix,
     pub width: u32,
     pub height: u32,
     pub y_plane: Vec<u8>,
@@ -77,7 +100,7 @@ impl DecodedVideoFrame {
 
     pub fn probe_pixel(&self, x: u32, y: u32) -> Option<PixelSample> {
         let [luma_y, chroma_u, chroma_v] = self.yuv_at(x, y)?;
-        let (r, g, b) = yuv_bt709_to_rgb(luma_y, chroma_u, chroma_v);
+        let (r, g, b) = self.matrix.rgb(luma_y, chroma_u, chroma_v);
         Some(PixelSample {
             x,
             y,
@@ -117,7 +140,7 @@ impl DecodedVideoFrame {
                 let cr = self.v_plane.get(uv_idx).copied().unwrap_or(128);
 
                 let (r, g, b) = match channel {
-                    ChannelView::Rgb => yuv_bt709_to_rgb(luma, cb, cr),
+                    ChannelView::Rgb => self.matrix.rgb(luma, cb, cr),
                     ChannelView::LumaY => (luma, luma, luma),
                     ChannelView::ChromaU => (
                         128u8.saturating_sub(cb / 2),
@@ -173,19 +196,7 @@ impl DecodedVideoFrame {
 /// ITU-R BT.709 limited-range `[16..235]` / `[16..240]` YCbCr -> RGB8 conversion.
 #[inline]
 pub fn yuv_bt709_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
-    let c = (y as i32 - 16).max(0);
-    let d = u as i32 - 128;
-    let e = v as i32 - 128;
-
-    let r = (298 * c + 459 * e + 128) >> 8;
-    let g = (298 * c - 55 * d - 136 * e + 128) >> 8;
-    let b = (298 * c + 541 * d + 128) >> 8;
-
-    (
-        r.clamp(0, 255) as u8,
-        g.clamp(0, 255) as u8,
-        b.clamp(0, 255) as u8,
-    )
+    YuvMatrix::Bt709.rgb(y, u, v)
 }
 
 #[derive(Debug, Clone, PartialEq)]

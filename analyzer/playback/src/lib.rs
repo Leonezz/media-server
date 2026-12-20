@@ -6,6 +6,7 @@ pub mod dependencies;
 pub mod model;
 pub mod prediction;
 pub mod reconstruction;
+pub mod regions;
 use model::{PictureGeometry, PredictionCell, VideoBlock};
 
 mod context;
@@ -58,6 +59,9 @@ pub trait BlockProbe: Any + Debug + Send + Sync {
     fn picture_geometry(&self) -> PictureGeometry;
     fn region_at(&self, x: u32, y: u32) -> Option<CodingRegion>;
     fn motion_grid(&self) -> Option<&dyn MotionGrid> {
+        None
+    }
+    fn regions(&self) -> Option<&dyn regions::RegionProbe> {
         None
     }
     fn same_map(&self, other: &dyn BlockProbe) -> bool;

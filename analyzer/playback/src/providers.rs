@@ -31,6 +31,17 @@ pub trait VideoBackend: Send {
         cancelled: &mut dyn FnMut() -> bool,
     ) -> (DecodeState, Option<FrameId>);
 
+    /// A provider with picture-level reference evidence can scan hidden
+    /// reconstructions without ever turning them into preview frames.
+    fn scan_pictures(
+        &mut self,
+        _s: &AnalysisSession,
+        _id: FrameId,
+        _cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<crate::regions::PictureUses> {
+        None
+    }
+
     fn supports_thumbnail(&self, _s: &AnalysisSession, _id: FrameId) -> bool {
         true
     }
@@ -207,6 +218,15 @@ impl VideoCursor {
     ) -> (DecodeState, Option<FrameId>) {
         self.decode(s, id, DecodePurpose::Analysis, cancelled)
     }
+    pub fn scan_pictures(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<crate::regions::PictureUses> {
+        self.select(s, id)?.scan_pictures(s, id, &mut cancelled)
+    }
+
     pub fn supports_thumbnail(&mut self, s: &AnalysisSession, id: FrameId) -> bool {
         self.select(s, id)
             .is_some_and(|b| b.supports_thumbnail(s, id))

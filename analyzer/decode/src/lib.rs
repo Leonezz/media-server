@@ -14,6 +14,7 @@ mod opus;
 mod prediction;
 mod reconstruction;
 mod video;
+mod vp8;
 
 pub use aac::AacDecoder;
 pub use analyzer_playback::MAX_ANALYSIS_RECORDS;
@@ -38,7 +39,7 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
-    use analyzer_inputs::codecs::{AAC_ID, AVC_ID, HEVC_ID, OPUS_ID};
+    use analyzer_inputs::codecs::{AAC_ID, AVC_ID, HEVC_ID, OPUS_ID, VP8_ID};
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
@@ -48,6 +49,10 @@ pub fn playback() -> analyzer_playback::Playback {
         VideoProvider {
             codec: HEVC_ID,
             create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
+        },
+        VideoProvider {
+            codec: VP8_ID,
+            create: || Box::<video::Decoder<vp8::Vp8Decoder>>::default(),
         },
     ];
     static AUDIOS: &[AudioProvider] = &[

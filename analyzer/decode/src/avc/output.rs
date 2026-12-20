@@ -238,6 +238,7 @@ fn process(
         image: Some(DecodedVideoFrame {
             blocks: None,
             block_error: None,
+            matrix: analyzer_playback::frame::YuvMatrix::Bt709,
             source_bit_depth: 8,
             width: w as u32,
             height: h as u32,

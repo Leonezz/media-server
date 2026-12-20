@@ -18,6 +18,7 @@ openh264-sys2.workspace = true
 h264r-common.workspace = true
 h264r-decoder.workspace = true
 rusty_h265.workspace = true
+vp8-decoder.workspace = true
 symphonia-core.workspace = true
 symphonia-codec-aac.workspace = true
 opus.workspace = true

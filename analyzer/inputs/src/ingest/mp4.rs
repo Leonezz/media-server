@@ -889,10 +889,10 @@ mod tests {
 
     #[test]
     fn preview_is_limited_to_analyzer_video_decoders() {
-        for codec in [crate::codecs::AVC, crate::codecs::HEVC] {
+        for codec in [crate::codecs::AVC, crate::codecs::HEVC, crate::codecs::VP8] {
             assert_eq!(preview_limit(&codec, None), None);
         }
-        for codec in [crate::codecs::VP8, crate::codecs::VP9, crate::codecs::AV1] {
+        for codec in [crate::codecs::VP9, crate::codecs::AV1] {
             let reason = preview_limit(&codec, None).unwrap();
             assert_eq!(reason, TrackCapabilityReason::NoPreviewDecoder { codec });
             assert_eq!(

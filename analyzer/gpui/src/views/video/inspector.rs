@@ -18,7 +18,10 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
             Some(DecodeState::Undecodable { missing_prereq, .. }) => missing_prereq.to_string(),
             _ => t!("pixel_decoding").into_owned(),
         };
-        return group().child(note(reason));
+        let panel = group().child(note(reason));
+        return panel.when_some(super::regions::hidden(services, id, cx), |el, users| {
+            el.child(users)
+        });
     };
     let video = &services.viewport.read(cx).video;
     let locked = video.locked.is_some();
@@ -89,7 +92,16 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                         .flex_1(),
                     ),
             )
-            .child(note(t!("pixel_rgb")));
+            .child(note(
+                t!(
+                    "pixel_rgb",
+                    matrix = match frame.matrix {
+                        analyzer_playback::frame::YuvMatrix::Bt601 => "BT.601",
+                        analyzer_playback::frame::YuvMatrix::Bt709 => "BT.709",
+                    }
+                )
+                .into_owned(),
+            ));
         content = content.child(probe);
         if let Some(block) = frame.blocks.as_ref().and_then(|m| m.at(pixel.x, pixel.y)) {
             content = content.child(block_details(
@@ -139,6 +151,17 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                 );
             }
             content = content.child(section);
+            if let Some(map) = frame.blocks.as_ref()
+                && let Some(regions) = map.regions()
+            {
+                content = content.child(super::regions::inspect(
+                    services,
+                    id,
+                    regions,
+                    (pixel.x, pixel.y),
+                    cx,
+                ));
+            }
         }
     } else {
         content = content.child(probe.child(note(if interactive {
