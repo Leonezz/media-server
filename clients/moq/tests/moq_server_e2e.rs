@@ -1255,14 +1255,24 @@ async fn stop_interrupts_a_blocked_media_sink() {
 #[tokio::test]
 async fn default_moq_client_rejects_self_signed_cert_while_pinned_and_insecure_accept() {
     let env = TestMoqEnv::start(None).await;
-    let url = env.raw_quic_url("live", "tls-default");
 
-    let (tx, _rx) = mpsc::channel(1);
-    let err = MoqClient::default()
-        .pull(&url, tx, None)
-        .await
-        .expect_err("default MoqClientConfig must reject self-signed cert");
-    assert!(!matches!(err, MoqClientError::Timeout(_)), "{err:?}");
+    for url in [
+        env.raw_quic_url("live", "tls-default"),
+        env.webtransport_url("live", "tls-wt-default"),
+    ] {
+        let (tx, _rx) = mpsc::channel(1);
+        let err = MoqClient::default()
+            .pull(&url, tx, None)
+            .await
+            .expect_err("default MoqClientConfig must reject self-signed cert");
+        assert!(
+            matches!(
+                err,
+                MoqClientError::ConnectionClosed(ConnectionClose::Transport(0x0100..=0x01ff))
+            ),
+            "expected QUIC CRYPTO_ERROR alert, got {err:?}"
+        );
+    }
 
     for (stream_name, config) in [
         (

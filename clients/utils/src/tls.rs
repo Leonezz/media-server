@@ -37,19 +37,48 @@ pub struct ClientTlsConfig {
     pub enable_env_keylog: bool,
 }
 
+fn collect_root_store(
+    certs: Vec<CertificateDer<'static>>,
+    load_errors: usize,
+) -> Result<Arc<RootCertStore>, (usize, usize)> {
+    let mut roots = RootCertStore::empty();
+    let mut rejected = 0usize;
+    for cert in certs {
+        if roots.add(cert).is_err() {
+            rejected += 1;
+        }
+    }
+    if roots.is_empty() {
+        Err((load_errors, rejected))
+    } else {
+        Ok(Arc::new(roots))
+    }
+}
+
+static DEFAULT_ROOT_STORE: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
+
 /// Load and cache the operating system's native TLS root certificates.
-/// Returns an empty store if none are available so verification fails closed.
-pub fn system_root_store() -> Arc<RootCertStore> {
-    static DEFAULT_ROOT_STORE: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
-    DEFAULT_ROOT_STORE
-        .get_or_init(|| {
-            let mut roots = RootCertStore::empty();
-            for cert in rustls_native_certs::load_native_certs().certs {
-                let _ = roots.add(cert);
-            }
-            Arc::new(roots)
-        })
-        .clone()
+///
+/// Fails closed with [`ClientUtilsError::EmptySystemRootStore`] (without poisoning the
+/// cache on transient failures) when zero valid trust anchors can be loaded.
+pub fn try_system_root_store() -> ClientUtilsResult<Arc<RootCertStore>> {
+    if let Some(roots) = DEFAULT_ROOT_STORE.get() {
+        return Ok(roots.clone());
+    }
+    let loaded = rustls_native_certs::load_native_certs();
+    let roots = collect_root_store(loaded.certs, loaded.errors.len()).map_err(
+        |(load_errors, rejected)| ClientUtilsError::EmptySystemRootStore {
+            load_errors,
+            rejected,
+        },
+    )?;
+    Ok(DEFAULT_ROOT_STORE.get_or_init(|| roots).clone())
+}
+
+/// Return the cached operating system root store when available, or an empty store when
+/// the host has no native roots (e.g. minimal containers supplying explicit `--ca-cert` PEMs).
+pub fn system_root_store_or_empty() -> Arc<RootCertStore> {
+    try_system_root_store().unwrap_or_else(|_| Arc::new(RootCertStore::empty()))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,7 +125,7 @@ impl ClientTlsConfig {
     }
 
     #[allow(deprecated)]
-    pub fn build_rustls_config(&self) -> Arc<ClientConfig> {
+    pub fn build_rustls_config(&self) -> ClientUtilsResult<Arc<ClientConfig>> {
         let provider = Arc::new(ring_provider::default_provider());
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -104,7 +133,7 @@ impl ClientTlsConfig {
 
         let mut cfg = match &self.verification {
             TlsCertVerification::SystemRoots => builder
-                .with_root_certificates(system_root_store())
+                .with_root_certificates(try_system_root_store()?)
                 .with_no_client_auth(),
             TlsCertVerification::RootStore(roots) => builder
                 .with_root_certificates(roots.clone())
@@ -119,7 +148,7 @@ impl ClientTlsConfig {
         if self.enable_env_keylog {
             cfg.key_log = Arc::new(rustls::KeyLogFile::new());
         }
-        Arc::new(cfg)
+        Ok(Arc::new(cfg))
     }
 }
 
@@ -488,7 +517,9 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 while conn.is_handshaking() {
                     if conn.wants_read() {
-                        let n = socket.read(&mut buf).await.unwrap();
+                        let Ok(n) = socket.read(&mut buf).await else {
+                            return;
+                        };
                         if n == 0 {
                             return;
                         }
@@ -518,16 +549,31 @@ mod tests {
             let result = RustlsClientStream::connect_with_tap(
                 tcp,
                 "localhost",
-                tls_cfg.build_rustls_config(),
+                tls_cfg.build_rustls_config().unwrap(),
                 &mut tap,
             )
             .await;
-            let _ = server.await;
+            server.await.unwrap();
 
             assert_eq!(result.is_ok(), should_succeed, "tls_cfg={tls_cfg:?}");
             if !should_succeed {
                 assert!(matches!(result, Err(ClientUtilsError::TlsHandshake(_))));
             }
         }
+    }
+
+    #[test]
+    fn empty_or_unparseable_native_certs_fail_closed_with_diagnostic_counts() {
+        assert_eq!(collect_root_store(Vec::new(), 0).unwrap_err(), (0, 0));
+        assert_eq!(collect_root_store(Vec::new(), 3).unwrap_err(), (3, 0));
+
+        let bad_der = vec![CertificateDer::from(vec![0xde, 0xad, 0xbe, 0xef])];
+        assert_eq!(collect_root_store(bad_der, 2).unwrap_err(), (2, 1));
+
+        let err = ClientUtilsError::EmptySystemRootStore {
+            load_errors: 2,
+            rejected: 1,
+        };
+        assert_eq!(err.reason().code(), "client.system_roots_empty");
     }
 }

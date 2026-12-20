@@ -44,11 +44,11 @@ pub(super) struct Session<'a, T: WireTap> {
 impl<T: WireTap> MoqClient<T> {
     pub(super) async fn bind_and_connect(
         &self,
-        url: &str,
+        target: MoqTargetUrl,
         mode: MoqSessionMode,
+        cert_verification: moq_proto::tls::MoqCertVerification,
         setup_deadline: Instant,
     ) -> MoqClientResult<Session<'_, T>> {
-        let target = MoqTargetUrl::parse(url)?;
         let resolved_underlay = self.config.underlay.resolve(target.default_underlay);
         let alpns = match resolved_underlay {
             MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec(), ALPN_MOQT_DRAFT23.to_vec()],
@@ -57,7 +57,7 @@ impl<T: WireTap> MoqClient<T> {
 
         let quic_cfg = build_quic_client_config(
             &alpns,
-            self.config.cert_verification.clone(),
+            cert_verification,
             if matches!(mode, MoqSessionMode::Push { .. }) {
                 // QUIC transport parameters cover the handshake too. The
                 // publication drain below owns the shorter media idle limit.

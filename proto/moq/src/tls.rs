@@ -20,27 +20,9 @@ use yams_diagnostics::{ResultExt, frame, reason};
 
 use crate::errors::{MoqProtoError, MoqProtoResult};
 
-/// Load and cache the operating system's native TLS root certificates.
-/// Returns an empty store if none are available so verification fails closed.
-pub fn system_root_store() -> Arc<RootCertStore> {
-    static DEFAULT_ROOT_STORE: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
-    DEFAULT_ROOT_STORE
-        .get_or_init(|| {
-            let mut roots = RootCertStore::empty();
-            for cert in rustls_native_certs::load_native_certs().certs {
-                let _ = roots.add(cert);
-            }
-            Arc::new(roots)
-        })
-        .clone()
-}
-
 /// Server certificate verification policy for outbound QUIC / WebTransport connections.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub enum MoqCertVerification {
-    /// Standard X.509 chain verification against the operating system's native root store.
-    #[default]
-    SystemRoots,
     /// Standard X.509 chain verification against the supplied [`RootCertStore`].
     RootStore(Arc<RootCertStore>),
     /// Pin the server leaf certificate's SHA-256 digest against one or more lowercase/uppercase
@@ -211,9 +193,6 @@ pub fn build_quic_client_config(
         })?;
 
     let mut tls_cfg = match verification {
-        MoqCertVerification::SystemRoots => builder
-            .with_root_certificates(system_root_store())
-            .with_no_client_auth(),
         MoqCertVerification::RootStore(roots) => {
             builder.with_root_certificates(roots).with_no_client_auth()
         }
