@@ -79,13 +79,27 @@ pub(crate) fn preview_limit(
     if codec.id() == Some(VP8_ID) {
         return None;
     }
-    if matches!(codec.id(), Some(AVC_ID | HEVC_ID | VP9_ID)) {
+    if matches!(codec.id(), Some(AVC_ID | HEVC_ID | VP9_ID | AV1_ID)) {
         // avc3/hev1 can supply parameter sets in-band. Check known restrictions
         // only when this sample has an effective sequence configuration.
         let Encoded::VideoConfig { config, .. } = config? else {
             return None;
         };
         return match config.as_ref() {
+            VideoConfig::Av1(av1) => {
+                let c = &av1.av1c;
+                (c.seq_profile != codec_av1::seq::Av1Profile::Main
+                    || c.mono_chrome
+                    || !c.chroma_subsampling_x
+                    || !c.chroma_subsampling_y
+                    || c.bit_depth == codec_av1::seq::Av1BitDepth::Bit12)
+                    .then(|| {
+                        TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+                            Key::literal("unsupported_av1_format"),
+                            "AV1 preview requires Main profile, 4:2:0 at 8 or 10 bits",
+                        ))
+                    })
+            }
             VideoConfig::Vp9(vp9) => (!matches!(vp9.vpcc.profile.as_u8(), 0 | 2)).then(|| {
                 TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
                     Key::literal("unsupported_vp9_format"),

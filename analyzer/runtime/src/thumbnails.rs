@@ -251,11 +251,13 @@ mod tests {
     }
 
     #[test]
-    fn vp9_card_poster_and_timeline_resolve_redisplay_to_the_source_picture() {
+    fn card_poster_and_timeline_resolve_redisplay_to_the_source_picture() {
+        check_redisplay(include_bytes!("../../decode/tests/vp9-refs.ivf"), 4, 5);
+        check_redisplay(include_bytes!("../../decode/tests/av1-ref.ivf"), 2, 0);
+    }
+    fn check_redisplay(bytes: &'static [u8], trigger: u32, repeat: u32) {
         use analyzer_playback::{ChannelView, VideoDecoder};
-        let bytes = include_bytes!("../../decode/tests/vp9-refs.ivf");
-        let s =
-            analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.as_slice().into(), None).unwrap();
+        let s = analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.into(), None).unwrap();
         let playback = analyzer_decode::playback();
         let requests = [
             ThumbnailRequest::Timeline,
@@ -263,7 +265,7 @@ mod tests {
             ThumbnailRequest::Poster,
         ]
         .into_iter()
-        .flat_map(|request| [0, 1, 4, 5].map(|i| request(FrameId(i))))
+        .flat_map(|request| [0, 1, trigger, repeat].map(|i| request(FrameId(i))))
         .collect::<Vec<_>>();
         let images = build(playback, &s, &requests, &AtomicBool::new(false));
         assert_eq!(images.len(), 12);
@@ -272,7 +274,7 @@ mod tests {
             assert_eq!(group[0].1, group[3].1);
             assert_ne!(group[1].1, group[2].1);
         }
-        let preview = playback.video().decode_frame(&s, FrameId(4));
+        let preview = playback.video().decode_frame(&s, FrameId(trigger));
         assert_eq!(
             images[6].1.as_ref().unwrap().as_raw(),
             &preview.frame().unwrap().to_bgra(ChannelView::Rgb)

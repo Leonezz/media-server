@@ -6,8 +6,66 @@ use crate::frame::FrameBuf;
 use crate::frame_header::FrameHeader;
 use crate::tables::UPSCALE_FILTER;
 
+/// Fixed-point phase and source support shared by the decoder and probes.
+/// The nearest column anchors the block overlay, while all eight taps
+/// determine the displayed sample.
+#[derive(Clone, Copy, Debug)]
+pub struct Upscale {
+    pub input: u32,
+    pub output: u32,
+    pub last: i64,
+    initial: i64,
+    step: i64,
+}
+
+impl Upscale {
+    pub fn new(h: &FrameHeader, sub_x: u32) -> Self {
+        let down_w = i64::from(round2(h.frame_width as i32, sub_x));
+        let up_w = i64::from(round2(h.upscaled_width as i32, sub_x));
+        let step = ((down_w << 14) + up_w / 2) / up_w;
+        let err = up_w * step - (down_w << 14);
+        let initial =
+            ((-((up_w - down_w) << 13) + up_w / 2) / up_w + (1 << 7) - err / 2) & ((1 << 14) - 1);
+        Self {
+            input: down_w as u32,
+            output: up_w as u32,
+            last: ((h.mi_cols >> sub_x) * 4) as i64 - 1,
+            initial: initial - (1 << 14),
+            step,
+        }
+    }
+
+    pub fn kernel(self, x: u32) -> (i64, usize, &'static [i32; 8]) {
+        let src_x = self.initial + i64::from(x) * self.step;
+        let phase = ((src_x & ((1 << 14) - 1)) >> 8) as usize;
+        (src_x >> 14, phase, &UPSCALE_FILTER[phase])
+    }
+
+    pub fn coded(self, x: u32) -> u32 {
+        let (base, phase, _) = self.kernel(x);
+        (base + i64::from(phase >= 32)).clamp(0, i64::from(self.input) - 1) as u32
+    }
+
+    /// First visible column whose anchor is at or beyond the coded edge.
+    pub fn edge(self, column: u32) -> u32 {
+        if column == 0 {
+            return 0;
+        }
+        if column >= self.input {
+            return self.output;
+        }
+        let threshold = (i64::from(column) << 14) - (1 << 13) - self.initial;
+        ((threshold + self.step - 1) / self.step).clamp(0, i64::from(self.output)) as u32
+    }
+}
+
 /// The upscaling process: `input` (FrameWidth across) stretched to UpscaledWidth.
-pub fn upscale(input: &FrameBuf, h: &FrameHeader, sb: usize) -> FrameBuf {
+pub fn upscale(
+    input: &FrameBuf,
+    h: &FrameHeader,
+    sb: usize,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<FrameBuf, crate::Av1Error> {
     let num_planes = input.planes.len();
     let mut out = FrameBuf::new(
         h.upscaled_width as usize,
@@ -25,24 +83,17 @@ pub fn upscale(input: &FrameBuf, h: &FrameHeader, sb: usize) -> FrameBuf {
         } else {
             (0, 0)
         };
-        let down_w = round2(h.frame_width as i32, sx) as i64;
-        let up_w = round2(h.upscaled_width as i32, sx) as i64;
+        let scale = Upscale::new(h, sx);
+        let max_x = scale.last;
+        let up_w = scale.output;
         let plane_h = round2(h.frame_height as i32, sy) as usize;
-        let step = ((down_w << 14) + up_w / 2) / up_w;
-        let err = up_w * step - (down_w << 14);
-        let initial =
-            ((-((up_w - down_w) << 13) + up_w / 2) / up_w + (1 << 7) - err / 2) & ((1 << 14) - 1);
-        let mi_w = (h.mi_cols >> sx) as i64;
-        let max_x = mi_w * 4 - 1;
         let src = &input.planes[plane];
         let dst = &mut out.planes[plane];
         for y in 0..plane_h.min(src.height).min(dst.height) {
+            crate::inspect::check(cancelled)?;
             let row = &src.data[y * src.stride..];
             for x in 0..(up_w as usize).min(dst.width) {
-                let src_x = -(1i64 << 14) + initial + x as i64 * step;
-                let px = src_x >> 14;
-                let phase = ((src_x & ((1 << 14) - 1)) >> 8) as usize;
-                let filt = &UPSCALE_FILTER[phase];
+                let (px, _, filt) = scale.kernel(x as u32);
                 let mut sum = 0i32;
                 for (k, &tap) in filt.iter().enumerate() {
                     let sxp =
@@ -53,7 +104,7 @@ pub fn upscale(input: &FrameBuf, h: &FrameHeader, sb: usize) -> FrameBuf {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -71,7 +122,7 @@ mod tests {
             mi_cols: 16,
             ..Default::default()
         };
-        let out = upscale(&input, &h, 64);
+        let out = upscale(&input, &h, 64, &mut || false).unwrap();
         assert_eq!(out.planes[0].width, 128);
         for y in 0..16 {
             for x in 0..128 {
@@ -95,7 +146,7 @@ mod tests {
             mi_cols: 8,
             ..Default::default()
         };
-        let out = upscale(&input, &h, 64);
+        let out = upscale(&input, &h, 64, &mut || false).unwrap();
         // Away from the edges, each output sample sits between its neighbours
         for x in 8..56 {
             let (a, b) = (out.planes[0].at(x, 0), out.planes[0].at(x + 1, 0));

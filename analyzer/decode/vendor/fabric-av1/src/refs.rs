@@ -11,7 +11,7 @@ use crate::frame_header::{
 
 /// What a decoded frame keeps that's too big to copy into each slot it's saved in.
 pub struct SavedFrame {
-    pub buf: FrameBuf,
+    pub buf: Arc<FrameBuf>,
     /// `SavedRefFrames` and `SavedMvs`, per 4x4 block (`mi_cols` across).
     pub mf_ref_frames: Vec<i8>,
     pub mf_mvs: Vec<Mv>,

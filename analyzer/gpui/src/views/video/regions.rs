@@ -10,7 +10,7 @@ use gpui::Div;
 
 use super::{matrix::Grid, *};
 use crate::{
-    components::{heading, segmented},
+    components::{heading, readout, segmented},
     stores::viewport::BlockOverlay,
     widgets::inspector::{group, note, value},
 };
@@ -275,7 +275,7 @@ pub(super) fn inspect(
         return panel;
     };
     let crop = map.picture_geometry().crop;
-    let coded = (point.0 + crop.x, point.1 + crop.y);
+    let coded = probe.coded_luma((point.0 + crop.x, point.1 + crop.y));
     let viewport = services.viewport.clone();
     let component = video.region_component;
     let mut sample = group()
@@ -294,17 +294,38 @@ pub(super) fn inspect(
                 ("Cb", Component::Cb),
                 ("Cr", Component::Cr),
             ],
-            move |c, _, cx| update_video(&viewport, cx, |v| v.region_component = c),
+            move |c, _, cx| {
+                update_video(&viewport, cx, |v| {
+                    v.region_component = c;
+                    v.region_input_page = 0;
+                })
+            },
         ));
     match probe.sample(point, component) {
         Ok(trace) => {
-            let position = component.point(coded);
+            let rect = trace.block.rect;
+            let stride = rect.width.max(1);
+            let position = (
+                rect.x + trace.selected as u32 % stride,
+                rect.y + trace.selected as u32 / stride,
+            );
+            for (key, text) in &trace.fields {
+                sample = sample.child(value(*key, text.clone()));
+            }
+            if trace.resampling.is_some() {
+                let out = component.point((point.0 + crop.x, point.1 + crop.y));
+                sample = sample.child(value(
+                    t!("region_output_position"),
+                    format!("{}, {}", out.0, out.1),
+                ));
+            }
             sample = sample.child(value(
                 format!("{component:?} · X, Y"),
                 format!("{}, {}", position.0, position.1),
             ));
             panel.child(sample).child(samples(
                 services,
+                &store.active_tab().session,
                 &video,
                 crop,
                 frame.source_bit_depth,
@@ -319,8 +340,84 @@ pub(super) fn inspect(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Surface {
+    Samples,
+    Coefficients,
+    Dc,
+    Stage(usize),
+}
+
+/// Matrices before and after horizontal resampling have different cell
+/// positions. A padded column or row is readable but cannot move the lock.
+fn visible_sample(
+    rect: BlockRect,
+    crop: BlockRect,
+    component: Component,
+    columns: Option<&[std::ops::Range<u32>]>,
+    index: usize,
+) -> Option<Point> {
+    let stride = rect.width as usize;
+    if stride == 0 || index / stride >= rect.height as usize {
+        return None;
+    }
+    let col = index % stride;
+    let x = if let Some(columns) = columns {
+        let span = columns.get(col)?;
+        if span.is_empty() {
+            return None;
+        }
+        span.start
+    } else {
+        rect.x.checked_add(col as u32)?
+    };
+    let y = rect.y.checked_add((index / stride) as u32)?;
+    let scale = if component == Component::Y { 1 } else { 2 };
+    let x = x.checked_mul(scale)?.checked_sub(crop.x)?;
+    let y = y.checked_mul(scale)?.checked_sub(crop.y)?;
+    (x < crop.width && y < crop.height).then_some((x, y))
+}
+
+fn reading(read: &analyzer_playback::dependencies::SampleRead) -> Div {
+    let mut at = format!("({}, {})", read.at.0, read.at.1);
+    if let Some((x, y)) = read.extended_from {
+        at = format!("({x}, {y}) → {at}");
+    }
+    let role = match read.role {
+        ReadRole::Fir([a, b]) => format!("{a} × {b}"),
+        other => format!("{other:?}"),
+    };
+    note(format!("{at}  ·  {}   [{role}]", read.value))
+}
+
+const PAGE: usize = 64;
+
+fn pages(services: &AppServices, page: usize, count: usize) -> Div {
+    let mut row = div().flex().gap_1().items_center();
+    for (id, label, next) in [
+        ("region-prev", "←", page.checked_sub(1)),
+        ("region-next", "→", (page + 1 < count).then_some(page + 1)),
+    ] {
+        let viewport = services.viewport.clone();
+        row = row.child(
+            Button::new(id)
+                .xsmall()
+                .ghost()
+                .label(label)
+                .disabled(next.is_none())
+                .on_click(move |_, _, cx| {
+                    if let Some(n) = next {
+                        update_video(&viewport, cx, |v| v.region_input_page = n);
+                    }
+                }),
+        );
+    }
+    row.child(note(format!("{} / {count}", page + 1)))
+}
+
 fn samples(
     services: &AppServices,
+    session: &AnalysisSession,
     video: &VideoViewport,
     crop: BlockRect,
     depth: u8,
@@ -337,7 +434,11 @@ fn samples(
         || block.predictor.len() != area
         || block.residual.len() != area
         || block.pre_filter.len() != area
-        || trace.stages.iter().any(|s| s.values.len() != area)
+        || trace.stages.iter().enumerate().any(|(n, s)| {
+            let (r, index) = trace.stage_grid(n);
+            r.width.checked_mul(r.height).map(|a| a as usize) != Some(s.values.len())
+                || index >= s.values.len()
+        })
     {
         return panel.child(note(t!("region_unverified")));
     }
@@ -355,8 +456,8 @@ fn samples(
     if trace.stages.is_empty() {
         panel = panel.child(note(t!("region_no_filter")));
     }
-    for stage in &trace.stages {
-        let after = get(&stage.values);
+    for (n, stage) in trace.stages.iter().enumerate() {
+        let after = stage.values[trace.stage_grid(n).1];
         panel = panel.child(value(
             t!(
                 "region_changed",
@@ -369,7 +470,10 @@ fn samples(
         current = after;
     }
     let component = video.region_component;
-    if rect.width > 8 || rect.height > 8 {
+    if rect.width > 8
+        || rect.height > 8
+        || trace.resampling.as_ref().is_some_and(|r| r.rect.width > 8)
+    {
         let viewport = services.viewport.clone();
         panel = panel.child(segmented(
             "region-zoom",
@@ -380,15 +484,32 @@ fn samples(
         ));
     }
     let selected_coefficient = video.region_coefficient;
-    let scale = if component == Component::Y { 1 } else { 2 };
-    let grid =
-        |title: String, values: Vec<i32>, signed: bool, coeff: bool, marker: Option<usize>| {
+    // A matrix may share its caption with a scalar or another prediction input.
+    // Identify the rendered cells independently of translated labels.
+    let mut grid_count = 0usize;
+    let mut grid =
+        |title: String, values: Vec<i32>, signed: bool, surface: Surface, marker: Option<usize>| {
             let viewport = services.viewport.clone();
-            let side = values.len().isqrt();
+            let coeff = matches!(surface, Surface::Coefficients | Surface::Dc);
+            let output = match surface {
+                Surface::Stage(n) => trace.resampling.as_ref().filter(|s| n >= s.first_stage),
+                _ => None,
+            };
+            let columns = if !coeff && output.is_none() {
+                trace.resampling.as_ref().map(|r| r.columns.clone())
+            } else {
+                None
+            };
+            let (rect, index) = output.map_or((rect, i), |s| (s.rect, s.selected));
+            let side = if matches!(surface, Surface::Dc) {
+                values.len().isqrt()
+            } else {
+                rect.width as usize
+            };
             let selected = if coeff {
                 selected_coefficient.min(values.len().saturating_sub(1))
             } else {
-                i
+                index
             };
             let detail = values
                 .get(selected)
@@ -397,13 +518,15 @@ fn samples(
             let native = Grid {
                 width: 128.,
                 height: 104.,
-                side,
+                columns: side,
                 values,
                 selected,
                 marker,
-                zoom: side > 8 && video.region_zoom,
+                zoom: (side > 8 || rect.height > 8) && video.region_zoom,
                 separate_dc: false,
             };
+            grid_count += 1;
+            let caption = format!("{title} · {detail}");
             div()
                 .flex_none()
                 .w(px(128.))
@@ -411,10 +534,10 @@ fn samples(
                 .flex_col()
                 .gap_1()
                 .child(
-                    div()
+                    readout(("region-matrix", grid_count), caption.clone())
                         .text_xs()
                         .text_color(colors::text_secondary())
-                        .child(format!("{title} · {detail}")),
+                        .child(caption),
                 )
                 .child(native.render(signed, depth, move |index, cx| {
                     update_video(&viewport, cx, |v| {
@@ -422,20 +545,28 @@ fn samples(
                             v.region_coefficient = index;
                             return;
                         }
-                        let x = (rect.x + (index % side) as u32) * scale;
-                        let y = (rect.y + (index / side) as u32) * scale;
-                        if x >= crop.x
-                            && x - crop.x < crop.width
-                            && y >= crop.y
-                            && y - crop.y < crop.height
+                        if let Some(at) =
+                            visible_sample(rect, crop, component, columns.as_deref(), index)
                         {
-                            v.locked = Some((x - crop.x, y - crop.y));
+                            v.locked = Some(at);
+                            v.region_input_page = 0;
                         }
                     })
                 }))
         };
     let unsigned = |v: &[u16]| v.iter().copied().map(i32::from).collect();
     let matrices = || div().flex_none().flex().flex_wrap().gap_2().py_1();
+    if let Some(error) = trace.input_error {
+        panel = panel
+            .child(heading(t!("region_taps")))
+            .child(note(match error {
+                EvidenceError::Budget => t!("region_budget"),
+                EvidenceError::MissingReference => t!("pixel_no_source"),
+                EvidenceError::Unverified | EvidenceError::OutsidePicture => {
+                    t!("region_inputs_unverified")
+                }
+            }));
+    }
     for (index, input) in trace.inputs.iter().enumerate() {
         let mut source = div()
             .id(("region-input", index))
@@ -444,7 +575,18 @@ fn samples(
             .flex_col()
             .gap_1();
         if let Some(id) = input.picture {
-            source = source.child(heading(format!("{} · P{}", t!("region_source"), id.0)));
+            source = source.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(heading(t!("region_source")))
+                    .child(picture_link(services, session, Some(id), index)),
+            );
+        }
+        if let Some(text) = &input.note {
+            source =
+                source.child(readout("predictor-details", text.clone()).child(note(text.clone())));
         }
         if let Some(v) = input.prediction {
             source = source.child(value(t!("recon_prediction"), v.to_string()));
@@ -463,38 +605,46 @@ fn samples(
                         t!("region_source").into_owned(),
                         unsigned(patch),
                         false,
-                        false,
+                        Surface::Samples,
                         None,
                     ))
                     .child(grid(
                         t!("region_output").into_owned(),
                         unsigned(output),
                         false,
-                        false,
+                        Surface::Stage(trace.stages.len().saturating_sub(1)),
                         None,
                     )),
             );
         }
-        source = source.child(heading(t!("region_taps")));
+        if !input.reads.is_empty() || !input.defaults.is_empty() {
+            source = source.child(heading(format!(
+                "{} · {:?}",
+                t!("region_taps"),
+                input.component
+            )));
+        }
         if !input.reads.is_empty() {
             source = source.child(note(t!("region_taps_note")));
         }
-        let limit = if video.expand_inputs {
-            input.reads.len()
+        let count = input.reads.len().div_ceil(PAGE);
+        let page = if video.expand_inputs {
+            video.region_input_page.min(count.saturating_sub(1))
         } else {
-            4
+            0
         };
-        for read in input.reads.iter().take(limit) {
-            let mut at = format!("({}, {})", read.at.0, read.at.1);
-            if let Some((x, y)) = read.extended_from {
-                at = format!("({x}, {y}) → {at}");
-            }
-            let role = match read.role {
-                ReadRole::Fir([a, b]) => format!("{a} × {b}"),
-                other => format!("{other:?}"),
-            };
-            source = source.child(note(format!("{at}  ·  {}   [{role}]", read.value)));
+        if video.expand_inputs && count > 1 {
+            source = source.child(pages(services, page, count));
         }
+        let limit = if video.expand_inputs { PAGE } else { 4 };
+        source = source.children(
+            input
+                .reads
+                .iter()
+                .skip(page * PAGE)
+                .take(limit)
+                .map(reading),
+        );
         for (role, sample) in &input.defaults {
             source = source.child(note(format!(
                 "{}  ·  {role:?}  ·  {sample}",
@@ -513,11 +663,20 @@ fn samples(
                         t!("region_extended", count = input.reads.len()).into_owned()
                     })
                     .on_click(move |_, _, cx| {
-                        update_video(&viewport, cx, |v| v.expand_inputs = !v.expand_inputs)
+                        update_video(&viewport, cx, |v| {
+                            v.expand_inputs = !v.expand_inputs;
+                            v.region_input_page = 0;
+                        })
                     }),
             );
         }
         panel = panel.child(source);
+    }
+    if let Some(mapping) = &trace.resampling {
+        panel = panel
+            .child(heading(t!("region_resample")))
+            .child(note(t!("region_taps_note")))
+            .children(mapping.reads.iter().map(reading));
     }
     if let Some(dc) = &block.dc {
         panel = panel.child(heading(t!("recon_dc"))).child(
@@ -526,21 +685,21 @@ fn samples(
                     t!("region_coefficients").into_owned(),
                     dc.levels.clone(),
                     true,
-                    true,
+                    Surface::Dc,
                     None,
                 ))
                 .child(grid(
                     t!("recon_dequantized").into_owned(),
                     dc.dequantized.clone(),
                     true,
-                    true,
+                    Surface::Dc,
                     None,
                 ))
                 .child(grid(
                     t!("region_dc_output").into_owned(),
                     dc.hadamard.clone(),
                     true,
-                    true,
+                    Surface::Dc,
                     Some(dc.selected),
                 )),
         );
@@ -551,7 +710,7 @@ fn samples(
                 t!("region_coefficients").into_owned(),
                 tx.levels.clone(),
                 true,
-                true,
+                Surface::Coefficients,
                 None,
             ));
             if let Some(dq) = &tx.dequantized {
@@ -559,7 +718,7 @@ fn samples(
                     t!("recon_dequantized").into_owned(),
                     dq.clone(),
                     true,
-                    true,
+                    Surface::Coefficients,
                     None,
                 ));
             }
@@ -585,31 +744,79 @@ fn samples(
             t!("recon_prediction").into_owned(),
             unsigned(&block.predictor),
             false,
-            false,
+            Surface::Samples,
             None,
         ))
         .child(grid(
             t!("recon_residual").into_owned(),
             block.residual.clone(),
             true,
-            false,
+            Surface::Samples,
             None,
         ))
         .child(grid(
             t!("region_before").into_owned(),
             unsigned(&block.pre_filter),
             false,
-            false,
+            Surface::Samples,
             None,
         ));
-    for stage in &trace.stages {
+    for (n, stage) in trace.stages.iter().enumerate() {
         stages = stages.child(grid(
             stage.name.into(),
             unsigned(&stage.values),
             false,
-            false,
+            Surface::Stage(n),
             None,
         ));
     }
     panel.child(stages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_resize_matrix_cells_map_to_visible_columns_and_never_padding() {
+        let crop = BlockRect {
+            x: 0,
+            y: 0,
+            width: 11,
+            height: 8,
+        };
+        let rect = BlockRect {
+            x: 4,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let spans = [6..8, 8..9, 9..11, 11..11];
+        assert_eq!(
+            visible_sample(rect, crop, Component::Y, Some(&spans), 6),
+            Some((9, 1))
+        );
+        assert_eq!(
+            visible_sample(rect, crop, Component::Y, Some(&spans), 7),
+            None
+        );
+        assert_eq!(
+            visible_sample(rect, crop, Component::Y, Some(&spans), 16),
+            None
+        );
+        let out = BlockRect {
+            x: 6,
+            width: 5,
+            ..rect
+        };
+        assert_eq!(
+            visible_sample(out, crop, Component::Y, None, 9),
+            Some((10, 1))
+        );
+        assert_eq!(
+            visible_sample(rect, crop, Component::Cb, None, 5),
+            Some((10, 2))
+        );
+        assert_eq!(visible_sample(rect, crop, Component::Cr, None, 6), None);
+    }
 }

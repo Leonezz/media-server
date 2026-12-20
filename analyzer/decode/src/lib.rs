@@ -1,4 +1,5 @@
 mod aac;
+mod av1;
 mod avc;
 mod blocks;
 mod context;
@@ -31,6 +32,12 @@ pub const DECODER_NOTICES: &str = concat!(
     include_str!("../vendor/fabric-vp9/LICENSE-VP9"),
     "\n",
     include_str!("../vendor/fabric-vp9/PATENTS-VP9"),
+    "\nfabric_av1 (instrumented)\n",
+    include_str!("../vendor/fabric-av1/LICENSE-MIT"),
+    "\n",
+    include_str!("../vendor/fabric-av1/LICENSE-AV1"),
+    "\n",
+    include_str!("../vendor/fabric-av1/PATENTS-AV1"),
     "\nrusty_h265 (instrumented)\n",
     include_str!("../vendor/rusty_h265/LICENSE"),
 );
@@ -58,7 +65,7 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
-    use analyzer_inputs::codecs::{AAC_ID, AVC_ID, HEVC_ID, OPUS_ID, VP8_ID, VP9_ID};
+    use analyzer_inputs::codecs::{AAC_ID, AV1_ID, AVC_ID, HEVC_ID, OPUS_ID, VP8_ID, VP9_ID};
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
@@ -72,6 +79,10 @@ pub fn playback() -> analyzer_playback::Playback {
         VideoProvider {
             codec: VP8_ID,
             create: || Box::<video::Decoder<vp8::Vp8Decoder>>::default(),
+        },
+        VideoProvider {
+            codec: AV1_ID,
+            create: || Box::<video::Decoder<av1::Av1Decoder>>::default(),
         },
         VideoProvider {
             codec: VP9_ID,

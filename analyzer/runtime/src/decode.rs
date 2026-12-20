@@ -508,26 +508,28 @@ mod tests {
     }
 
     #[test]
-    fn vp9_hidden_selection_cannot_reuse_a_visible_sibling_or_its_pending_job() {
-        let bytes = include_bytes!("../../decode/tests/vp9-refs.ivf");
-        let session = Arc::new(
-            analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.as_slice().into(), None).unwrap(),
-        );
+    fn hidden_selection_cannot_reuse_a_visible_sibling_or_its_pending_job() {
+        check_siblings(include_bytes!("../../decode/tests/vp9-refs.ivf"));
+        check_siblings(include_bytes!("../../decode/tests/av1-ref.ivf"));
+    }
+    fn check_siblings(bytes: &'static [u8]) {
+        let session =
+            Arc::new(analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.into(), None).unwrap());
         let frame_id = FrameId(1);
         let ids: Vec<_> = session
             .presentation()
             .actions_for_record(frame_id)
-            .map(|a| a.id)
+            .map(|a| (a.id, a.display.is_some()))
             .collect();
         let key = DecodeKey {
             session_id: SessionId(1),
             frame_id,
-            action: Some(ids[1]),
+            action: Some(ids.iter().find(|a| a.1).unwrap().0),
             decode_gen: DecodeGen(1),
             mode: DecodeMode::Video(ChannelView::Rgb),
         };
         let hidden = DecodeKey {
-            action: Some(ids[0]),
+            action: Some(ids.iter().find(|a| !a.1).unwrap().0),
             ..key
         };
         let mut queue = DecodeQueue::new(analyzer_decode::playback());

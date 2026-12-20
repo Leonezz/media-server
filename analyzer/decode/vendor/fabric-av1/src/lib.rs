@@ -34,6 +34,7 @@ mod default_cdfs;
 mod film_grain;
 mod frame;
 mod frame_header;
+pub mod inspect;
 mod inter;
 mod intra;
 mod loop_filter;
@@ -61,6 +62,7 @@ use cdfs::Cdfs;
 use consts::*;
 use frame::{FrameBuf, FrameState, LrUnit};
 use frame_header::{FrameHeader, ObuIds};
+use inspect::{Capture, Inspection, Request, Unit, check};
 pub use obu::{Av1Config, read_av1c};
 pub use picture::{Picture, Samples};
 use refs::{RefSlot, SavedFrame};
@@ -78,6 +80,7 @@ const MOST_SHOWN: usize = 8;
 /// Why a temporal unit couldn't be decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Av1Error {
+    Cancelled,
     /// The data ends before what it says it holds.
     Truncated,
     /// A frame came before any sequence header.
@@ -86,7 +89,10 @@ pub enum Av1Error {
     NoKeyFrame,
     /// A frame larger than this decoder makes (16384 a side, [`MOST_PIXELS`] in all) or than the stream's level
     /// allows.
-    TooLarge { width: u32, height: u32 },
+    TooLarge {
+        width: u32,
+        height: u32,
+    },
     /// Something this decoder doesn't do: what, in words.
     Unsupported(&'static str),
     /// Something that can't be right: what, in words.
@@ -96,6 +102,7 @@ pub enum Av1Error {
 impl fmt::Display for Av1Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Av1Error::Cancelled => write!(f, "AV1 decode cancelled"),
             Av1Error::Truncated => write!(f, "The AV1 video ends in the middle of a frame."),
             Av1Error::NoSequenceHeader => write!(
                 f,
@@ -135,6 +142,62 @@ pub struct Decoder {
     have_key_frame: bool,
 }
 
+/// A sequence accepted by the indexed inspection path. A capability
+/// query can validate it without allocating a decoder or reference slots.
+pub struct Configuration(SequenceHeader);
+
+impl Configuration {
+    pub fn parse(mut data: &[u8], av1c: bool) -> Result<Self, Av1Error> {
+        let config = if av1c { Some(read_av1c(data)?) } else { None };
+        if let Some(ref c) = config {
+            data = c.config_obus;
+        }
+        let mut header = None;
+        while !data.is_empty() {
+            let (obu, used) = obu::read(data)?;
+            data = &data[used..];
+            match obu.kind {
+                obu::OBU_SEQUENCE_HEADER if header.is_none() => {
+                    let seq = SequenceHeader::parse(obu.payload)?;
+                    let color = &seq.color;
+                    if seq.profile != 0
+                        || color.mono_chrome
+                        || !color.subsampling_x
+                        || !color.subsampling_y
+                        || !matches!(color.bit_depth, 8 | 10)
+                    {
+                        return Err(Av1Error::Unsupported(
+                            "only Main 4:2:0 at 8 or 10 bits is enabled for preview",
+                        ));
+                    }
+                    if let Some(c) = &config
+                        && (c.profile != seq.profile
+                            || c.bit_depth != color.bit_depth
+                            || c.monochrome != color.mono_chrome
+                            || c.subsampling_x != color.subsampling_x
+                            || c.subsampling_y != color.subsampling_y)
+                    {
+                        return Err(Av1Error::Corrupt("sequence differs from av1C"));
+                    }
+                    header = Some(seq);
+                }
+                obu::OBU_METADATA | obu::OBU_PADDING => {}
+                _ => return Err(Av1Error::Corrupt("unexpected configuration OBU")),
+            }
+        }
+        header.map(Self).ok_or(Av1Error::NoSequenceHeader)
+    }
+}
+
+impl From<Configuration> for Decoder {
+    fn from(config: Configuration) -> Self {
+        Self {
+            seq: Some(config.0),
+            ..Self::new()
+        }
+    }
+}
+
 impl Default for Decoder {
     fn default() -> Decoder {
         Decoder::new()
@@ -172,7 +235,16 @@ impl Decoder {
         while pos < temporal_unit.len() {
             let (obu, used) = obu::read(&temporal_unit[pos..])?;
             pos += used;
-            let mut done = self.obu(&obu, &mut pictures);
+            let mut request = Request {
+                capture: Capture::Off,
+                render: true,
+                cancelled: &mut || false,
+                unit: None,
+            };
+            let mut done = self.obu(&obu, &mut request);
+            if let Some(picture) = request.unit.and_then(|u| u.display) {
+                pictures.push(picture);
+            }
             // (A header that shows a frame again is three bytes, so without this a unit of them would give a
             // picture for every three of its bytes)
             if done.is_ok() && pictures.len() > MOST_SHOWN {
@@ -189,7 +261,40 @@ impl Decoder {
         Ok(pictures)
     }
 
-    fn obu(&mut self, o: &obu::Obu, pictures: &mut Vec<Picture>) -> Result<(), Av1Error> {
+    /// Feed exactly one indexed OBU. A header starts a reconstruction, and
+    /// only the final tile group (or a redisplay) completes it. The caller
+    /// discards the decoder and all pending observations on any error.
+    pub fn decode_obu(
+        &mut self,
+        data: &[u8],
+        capture: Capture,
+        render: bool,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Unit>, Av1Error> {
+        check(cancelled)?;
+        let (obu, n) = obu::read(data)?;
+        if n != data.len()
+            || !matches!(
+                obu.kind,
+                obu::OBU_FRAME
+                    | obu::OBU_FRAME_HEADER
+                    | obu::OBU_TILE_GROUP
+                    | obu::OBU_REDUNDANT_FRAME_HEADER
+            )
+        {
+            return Err(Av1Error::Corrupt("expected one frame or tile group OBU"));
+        }
+        let mut req = Request {
+            capture,
+            render,
+            cancelled,
+            unit: None,
+        };
+        self.obu(&obu, &mut req)?;
+        Ok(req.unit)
+    }
+
+    fn obu(&mut self, o: &obu::Obu, request: &mut Request<'_>) -> Result<(), Av1Error> {
         if let Some(seq) = &self.seq
             && o.kind != obu::OBU_SEQUENCE_HEADER
             && o.kind != obu::OBU_TEMPORAL_DELIMITER
@@ -221,17 +326,17 @@ impl Decoder {
             obu::OBU_TEMPORAL_DELIMITER => self.seen_frame_header = false,
             obu::OBU_FRAME_HEADER | obu::OBU_REDUNDANT_FRAME_HEADER => {
                 if !self.seen_frame_header {
-                    self.frame_header(o.payload, &ids, pictures)?;
+                    self.frame_header(o.payload, &ids, request)?;
                 }
             }
             obu::OBU_FRAME => {
-                let Some(bits) = self.frame_header(o.payload, &ids, pictures)? else {
+                let Some(bits) = self.frame_header(o.payload, &ids, request)? else {
                     return Err(Av1Error::Corrupt("a frame OBU shows an existing frame"));
                 };
                 let start = bits.div_ceil(8).min(o.payload.len());
-                self.tile_group(&o.payload[start..], pictures)?;
+                self.tile_group(&o.payload[start..], request)?;
             }
-            obu::OBU_TILE_GROUP => self.tile_group(o.payload, pictures)?,
+            obu::OBU_TILE_GROUP => self.tile_group(o.payload, request)?,
             // Metadata (HDR, timecodes, ...), padding, the tile lists of large scale tile decoding, and OBU types
             // reserved for later are skipped
             obu::OBU_METADATA | obu::OBU_PADDING | obu::OBU_TILE_LIST => {}
@@ -245,7 +350,7 @@ impl Decoder {
         &mut self,
         data: &[u8],
         ids: &ObuIds,
-        pictures: &mut Vec<Picture>,
+        request: &mut Request<'_>,
     ) -> Result<Option<usize>, Av1Error> {
         let Some(seq) = &self.seq else {
             return Err(Av1Error::NoSequenceHeader);
@@ -263,14 +368,28 @@ impl Decoder {
             let Some(saved) = &slot.frame else {
                 return Err(Av1Error::Corrupt("it shows a frame that was never decoded"));
             };
-            pictures.push(output(
-                seq,
-                &saved.buf,
-                slot.upscaled_width as usize,
-                slot.frame_height as usize,
-                &h.film_grain,
-            ));
-            if h.frame_type == KEY_FRAME {
+            let display = request
+                .render
+                .then(|| {
+                    output(
+                        seq,
+                        &saved.buf,
+                        slot.upscaled_width as usize,
+                        slot.frame_height as usize,
+                        &h.film_grain,
+                        request.cancelled,
+                    )
+                })
+                .transpose()?;
+            check(request.cancelled)?;
+            request.unit = Some(Unit {
+                header: h,
+                reference: saved.buf.clone(),
+                display,
+                used_slots: 0,
+                inspection: None,
+            });
+            if slot.frame_type == KEY_FRAME {
                 // The reference frame loading process, then every slot refreshed with it
                 slot.showable = false;
                 for r in self.refs.iter_mut() {
@@ -285,6 +404,15 @@ impl Decoder {
             self.have_key_frame = true;
         }
         let sb = if seq.use_128x128_superblock { 128 } else { 64 };
+        let padded_area = (h.upscaled_width as usize).next_multiple_of(sb)
+            * (h.frame_height as usize).next_multiple_of(sb);
+        if padded_area > 4096 * 2304 {
+            return Err(Av1Error::TooLarge {
+                width: h.upscaled_width,
+                height: h.frame_height,
+            });
+        }
+        check(request.cancelled)?;
         let (sx, sy) = (
             usize::from(seq.color.subsampling_x),
             usize::from(seq.color.subsampling_y),
@@ -299,6 +427,15 @@ impl Decoder {
             seq.color.bit_depth,
         );
         let mut st = FrameState::new(cur, h.mi_rows, h.mi_cols, sb / 4);
+        if request.capture != Capture::Off {
+            st.inspection = Some(Inspection::begin(
+                request.capture,
+                sb,
+                &st.cur,
+                &h,
+                &self.refs,
+            ));
+        }
         for plane in 0..seq.color.num_planes() {
             if h.frame_restoration_type[plane] != RESTORE_NONE {
                 let (px, py) = if plane > 0 {
@@ -336,7 +473,7 @@ impl Decoder {
             c
         };
         if h.use_ref_frame_mvs {
-            motion_field::estimate(&mut st, &h, seq, &self.refs);
+            motion_field::estimate(&mut st, &h, seq, &self.refs, request.cancelled)?;
         }
         self.frame = Some(Box::new(InProgress {
             hdr: h,
@@ -349,7 +486,7 @@ impl Decoder {
         Ok(Some(bits))
     }
 
-    fn tile_group(&mut self, data: &[u8], pictures: &mut Vec<Picture>) -> Result<(), Av1Error> {
+    fn tile_group(&mut self, data: &[u8], request: &mut Request<'_>) -> Result<(), Av1Error> {
         let Some(seq) = &self.seq else {
             return Err(Av1Error::NoSequenceHeader);
         };
@@ -401,10 +538,13 @@ impl Decoder {
                 col_end: t.mi_col_starts[col + 1],
             };
             let mut cdf = f.cdfs.clone();
+            if let Some(trace) = &mut f.st.inspection {
+                trace.tile = tile_num as u16;
+            }
             let mut tile = TileDecoder::new(
                 seq, &f.hdr, &mut f.st, &self.refs, tile_data, &mut cdf, bounds,
             );
-            tile.decode_tile()?;
+            tile.decode_tile(request.cancelled)?;
             if !tile.sd.valid_end() {
                 return Err(Av1Error::Corrupt("invalid tile trailing bits"));
             }
@@ -412,19 +552,22 @@ impl Decoder {
                 f.saved_cdfs = Some(cdf);
             }
         }
+        if let Some(trace) = &mut f.st.inspection {
+            trace.group += 1;
+        }
         f.next_tile = end + 1;
         if end == num_tiles - 1 {
             let Some(f) = self.frame.take() else {
                 return Ok(());
             };
             self.seen_frame_header = false;
-            self.finish_frame(*f, pictures)?;
+            self.finish_frame(*f, request)?;
         }
         Ok(())
     }
 
     /// The decode frame wrapup process: the loop filters, then the reference slots, then the output.
-    fn finish_frame(&mut self, f: InProgress, pictures: &mut Vec<Picture>) -> Result<(), Av1Error> {
+    fn finish_frame(&mut self, f: InProgress, request: &mut Request<'_>) -> Result<(), Av1Error> {
         let Some(seq) = &self.seq else {
             return Err(Av1Error::NoSequenceHeader);
         };
@@ -435,24 +578,40 @@ impl Decoder {
             saved_cdfs,
             ..
         } = f;
+        let mut trace = st.inspection.take();
+        let mut samples = trace.as_mut().and_then(|i| i.samples.as_mut());
+        if let Some(s) = &mut samples {
+            s.before = st.cur.clone();
+        }
         if h.loop_filter_level[0] != 0 || h.loop_filter_level[1] != 0 {
-            loop_filter::filter_frame(&mut st, &h, seq);
+            loop_filter::filter_frame(&mut st, &h, seq, request.cancelled)?;
+            if let Some(s) = &mut samples {
+                s.deblocked = Some(st.cur.clone());
+            }
         }
         let sb = if seq.use_128x128_superblock { 128 } else { 64 };
-        let cdef = cdef::cdef_frame(&st, &h, seq);
+        let cdef = cdef::cdef_frame(&st, &h, seq, request.cancelled)?;
+        if let Some(s) = &mut samples {
+            s.enhanced = cdef.clone();
+        }
         let final_frame = if h.use_superres || h.uses_lr {
             let up_cur = if h.use_superres {
-                superres::upscale(&st.cur, &h, sb)
+                superres::upscale(&st.cur, &h, sb, request.cancelled)?
             } else {
                 st.cur.clone()
             };
             let up_cdef = match &cdef {
-                Some(c) if h.use_superres => superres::upscale(c, &h, sb),
+                Some(c) if h.use_superres => superres::upscale(c, &h, sb, request.cancelled)?,
                 Some(c) => c.clone(),
                 None => up_cur.clone(),
             };
+            if h.use_superres
+                && let Some(s) = &mut samples
+            {
+                s.upscaled = Some(up_cdef.clone());
+            }
             let mut lr = up_cdef.clone();
-            restoration::restore_frame(&st, &h, &up_cdef, &up_cur, &mut lr);
+            restoration::restore_frame(&st, &h, &up_cdef, &up_cur, &mut lr, request.cancelled)?;
             lr
         } else {
             match cdef {
@@ -460,7 +619,8 @@ impl Decoder {
                 None => st.cur.clone(),
             }
         };
-        let (mf_ref_frames, mf_mvs) = motion_field::store(&st, &h, seq, &self.refs);
+        let (mf_ref_frames, mf_mvs) =
+            motion_field::store(&st, &h, seq, &self.refs, request.cancelled)?;
         if h.segmentation_enabled && !h.segmentation_update_map {
             st.segment_ids.copy_from_slice(&st.prev_segment_ids);
         }
@@ -477,11 +637,23 @@ impl Decoder {
         }
         let width = h.upscaled_width as usize;
         let height = h.frame_height as usize;
-        if h.show_frame {
-            pictures.push(output(seq, &final_frame, width, height, &h.film_grain));
-        }
+        check(request.cancelled)?;
+        let display = (request.render && h.show_frame)
+            .then(|| {
+                output(
+                    seq,
+                    &final_frame,
+                    width,
+                    height,
+                    &h.film_grain,
+                    request.cancelled,
+                )
+            })
+            .transpose()?;
+        check(request.cancelled)?;
+        let reference = Arc::new(final_frame);
         let saved = Arc::new(SavedFrame {
-            buf: final_frame,
+            buf: reference.clone(),
             mf_ref_frames,
             mf_mvs,
             segment_ids,
@@ -516,6 +688,20 @@ impl Decoder {
                 self.refs[i] = RefSlot::default();
             }
         }
+        if let Some(i) = &mut trace {
+            i.cdef_idx = st.cdef_idx;
+            i.cdef_stride = st.cdef_stride;
+            i.restoration = st.lr;
+            i.lr_cols = st.lr_cols;
+            i.lr_rows = st.lr_rows;
+        }
+        request.unit = Some(Unit {
+            header: h,
+            reference,
+            display,
+            used_slots: st.used_slots,
+            inspection: trace,
+        });
         Ok(())
     }
 }
@@ -527,7 +713,8 @@ fn output(
     width: usize,
     height: usize,
     grain: &frame_header::FilmGrainParams,
-) -> Picture {
+    request_cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Picture, Av1Error> {
     let matrix = seq.color.matrix_coefficients;
     let full = seq.color.color_range;
     let strides = [
@@ -550,12 +737,20 @@ fn output(
             bit_depth: u32::from(f.bit_depth),
             matrix_coefficients: matrix,
         };
-        film_grain::apply(grain, &mut t);
-        return Picture::from_planes([&y, &u, &v], strides, f, width, height, matrix, full);
+        film_grain::apply(grain, &mut t, request_cancelled)?;
+        return Ok(Picture::from_planes(
+            [&y, &u, &v],
+            strides,
+            f,
+            width,
+            height,
+            matrix,
+            full,
+        ));
     }
     let empty: &[u16] = &[];
     let plane = |i: usize| f.planes.get(i).map_or(empty, |p| &p.data[..]);
-    Picture::from_planes(
+    Ok(Picture::from_planes(
         [plane(0), plane(1), plane(2)],
         strides,
         f,
@@ -563,7 +758,7 @@ fn output(
         height,
         matrix,
         full,
-    )
+    ))
 }
 
 #[cfg(test)]

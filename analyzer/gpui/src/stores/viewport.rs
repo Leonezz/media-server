@@ -299,6 +299,7 @@ pub struct VideoViewport {
     pub(crate) region_coefficient: usize,
     pub(crate) region_zoom: bool,
     pub(crate) expand_inputs: bool,
+    pub(crate) region_input_page: usize,
     pan: Point<Pixels>,
     pointer: Option<Point<Pixels>>,
     pub locked: Option<(u32, u32)>,

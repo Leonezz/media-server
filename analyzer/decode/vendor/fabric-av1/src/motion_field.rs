@@ -14,11 +14,13 @@ pub fn store(
     h: &FrameHeader,
     seq: &SequenceHeader,
     refs: &[RefSlot; 8],
-) -> (Vec<i8>, Vec<Mv>) {
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(Vec<i8>, Vec<Mv>), crate::Av1Error> {
     let n = st.mi_rows * st.mi_cols;
     let mut ref_frames = vec![NONE; n];
     let mut mvs = vec![[0, 0]; n];
     for row in 0..st.mi_rows {
+        crate::inspect::check(cancelled)?;
         for col in 0..st.mi_cols {
             let m = st.mi(row, col);
             let i = row * st.mi_cols + col;
@@ -39,7 +41,7 @@ pub fn store(
             }
         }
     }
-    (ref_frames, mvs)
+    Ok((ref_frames, mvs))
 }
 
 fn mv_projection(mv: Mv, numerator: i32, denominator: i32) -> Mv {
@@ -72,7 +74,13 @@ fn project(v8: i32, delta: i32, dst_sign: i32, max8: i32, max_off8: i32) -> Opti
 }
 
 /// The motion field estimation process: `MotionFieldMvs`, per reference frame, per 8x8 block.
-pub fn estimate(st: &mut FrameState, h: &FrameHeader, seq: &SequenceHeader, refs: &[RefSlot; 8]) {
+pub fn estimate(
+    st: &mut FrameState,
+    h: &FrameHeader,
+    seq: &SequenceHeader,
+    refs: &[RefSlot; 8],
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(), crate::Av1Error> {
     let w8 = st.mi_cols >> 1;
     let h8 = st.mi_rows >> 1;
     let mut field = vec![vec![[INVALID_MV; 2]; w8 * h8]; 8];
@@ -80,76 +88,80 @@ pub fn estimate(st: &mut FrameState, h: &FrameHeader, seq: &SequenceHeader, refs
     let last_idx = h.ref_frame_idx[0];
     let cur_gold_hint = h.order_hints[GOLDEN_FRAME as usize];
     let last_alt_hint = refs[last_idx].saved_order_hints[ALTREF_FRAME as usize];
-    let projection = |src: i8, dst_sign: i32, field: &mut Vec<Vec<Mv>>| -> bool {
-        let src_idx = h.ref_frame_idx[(src - LAST_FRAME) as usize];
-        let slot = &refs[src_idx];
-        if slot.mi_rows != st.mi_rows
-            || slot.mi_cols != st.mi_cols
-            || slot.frame_type == INTRA_ONLY_FRAME
-            || slot.frame_type == KEY_FRAME
-        {
-            return false;
-        }
-        let Some(saved) = slot.frame.as_ref() else {
-            return false;
-        };
-        for y8 in 0..h8 {
-            for x8 in 0..w8 {
-                let row = 2 * y8 + 1;
-                let col = 2 * x8 + 1;
-                let i = row * st.mi_cols + col;
-                let src_ref = saved.mf_ref_frames.get(i).copied().unwrap_or(NONE);
-                if src_ref > INTRA_FRAME {
-                    let ref_to_cur = dist(h.order_hints[src as usize], h.order_hint);
-                    let ref_offset = dist(
-                        h.order_hints[src as usize],
-                        slot.saved_order_hints[src_ref as usize],
-                    );
-                    let pos_valid = ref_to_cur.abs() <= MAX_FRAME_DISTANCE
-                        && ref_offset.abs() <= MAX_FRAME_DISTANCE
-                        && ref_offset > 0;
-                    if pos_valid {
-                        let mv = saved.mf_mvs[i];
-                        let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
-                        let py = project(y8 as i32, proj[0], dst_sign, h8 as i32, 0);
-                        let px = project(x8 as i32, proj[1], dst_sign, w8 as i32, 8);
-                        if let (Some(py), Some(px)) = (py, px) {
-                            for dst in LAST_FRAME..=ALTREF_FRAME {
-                                let ref_to_dst = dist(h.order_hint, h.order_hints[dst as usize]);
-                                let proj = mv_projection(mv, ref_to_dst, ref_offset);
-                                field[dst as usize][py as usize * w8 + px as usize] = proj;
+    let mut projection =
+        |src: i8, dst_sign: i32, field: &mut Vec<Vec<Mv>>| -> Result<bool, crate::Av1Error> {
+            let src_idx = h.ref_frame_idx[(src - LAST_FRAME) as usize];
+            let slot = &refs[src_idx];
+            if slot.mi_rows != st.mi_rows
+                || slot.mi_cols != st.mi_cols
+                || slot.frame_type == INTRA_ONLY_FRAME
+                || slot.frame_type == KEY_FRAME
+            {
+                return Ok(false);
+            }
+            let Some(saved) = slot.frame.as_ref() else {
+                return Ok(false);
+            };
+            for y8 in 0..h8 {
+                crate::inspect::check(cancelled)?;
+                for x8 in 0..w8 {
+                    let row = 2 * y8 + 1;
+                    let col = 2 * x8 + 1;
+                    let i = row * st.mi_cols + col;
+                    let src_ref = saved.mf_ref_frames.get(i).copied().unwrap_or(NONE);
+                    if src_ref > INTRA_FRAME {
+                        let ref_to_cur = dist(h.order_hints[src as usize], h.order_hint);
+                        let ref_offset = dist(
+                            h.order_hints[src as usize],
+                            slot.saved_order_hints[src_ref as usize],
+                        );
+                        let pos_valid = ref_to_cur.abs() <= MAX_FRAME_DISTANCE
+                            && ref_offset.abs() <= MAX_FRAME_DISTANCE
+                            && ref_offset > 0;
+                        if pos_valid {
+                            let mv = saved.mf_mvs[i];
+                            let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
+                            let py = project(y8 as i32, proj[0], dst_sign, h8 as i32, 0);
+                            let px = project(x8 as i32, proj[1], dst_sign, w8 as i32, 8);
+                            if let (Some(py), Some(px)) = (py, px) {
+                                for dst in LAST_FRAME..=ALTREF_FRAME {
+                                    let ref_to_dst =
+                                        dist(h.order_hint, h.order_hints[dst as usize]);
+                                    let proj = mv_projection(mv, ref_to_dst, ref_offset);
+                                    field[dst as usize][py as usize * w8 + px as usize] = proj;
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        true
-    };
+            Ok(true)
+        };
     if last_alt_hint != cur_gold_hint {
-        projection(LAST_FRAME, -1, &mut field);
+        projection(LAST_FRAME, -1, &mut field)?;
     }
     let mut ref_stamp = 3 - 2i32;
     if dist(h.order_hints[BWDREF_FRAME as usize], h.order_hint) > 0
-        && projection(BWDREF_FRAME, 1, &mut field)
+        && projection(BWDREF_FRAME, 1, &mut field)?
     {
         ref_stamp -= 1;
     }
     if dist(h.order_hints[ALTREF2_FRAME as usize], h.order_hint) > 0
-        && projection(ALTREF2_FRAME, 1, &mut field)
+        && projection(ALTREF2_FRAME, 1, &mut field)?
     {
         ref_stamp -= 1;
     }
     if dist(h.order_hints[ALTREF_FRAME as usize], h.order_hint) > 0
         && ref_stamp >= 0
-        && projection(ALTREF_FRAME, 1, &mut field)
+        && projection(ALTREF_FRAME, 1, &mut field)?
     {
         ref_stamp -= 1;
     }
     if ref_stamp >= 0 {
-        projection(LAST2_FRAME, -1, &mut field);
+        projection(LAST2_FRAME, -1, &mut field)?;
     }
     st.motion_field = field;
+    Ok(())
 }
 
 #[cfg(test)]

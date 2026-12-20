@@ -187,9 +187,14 @@ fn filter_block(
 }
 
 /// The CDEF process: gives the filtered frame (`CdefFrame`), or `None` when nothing in the frame is filtered.
-pub fn cdef_frame(st: &FrameState, h: &FrameHeader, seq: &SequenceHeader) -> Option<FrameBuf> {
+pub fn cdef_frame(
+    st: &FrameState,
+    h: &FrameHeader,
+    seq: &SequenceHeader,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Option<FrameBuf>, crate::Av1Error> {
     if !seq.enable_cdef || h.coded_lossless || h.allow_intrabc {
-        return None;
+        return Ok(None);
     }
     let n = 1usize << h.cdef_bits;
     let any = (0..n).any(|i| {
@@ -199,7 +204,7 @@ pub fn cdef_frame(st: &FrameState, h: &FrameHeader, seq: &SequenceHeader) -> Opt
             || h.cdef_uv_sec_strength[i] != 0
     });
     if !any {
-        return None;
+        return Ok(None);
     }
     let src = &st.cur;
     let mut dst = src.clone();
@@ -208,6 +213,7 @@ pub fn cdef_frame(st: &FrameState, h: &FrameHeader, seq: &SequenceHeader) -> Opt
     let num_planes = seq.color.num_planes();
     let mut r = 0;
     while r < st.mi_rows {
+        crate::inspect::check(cancelled)?;
         let mut c = 0;
         while c < st.mi_cols {
             let idx = st.cdef_idx_at(r, c);
@@ -260,7 +266,7 @@ pub fn cdef_frame(st: &FrameState, h: &FrameHeader, seq: &SequenceHeader) -> Opt
         }
         r += 2;
     }
-    Some(dst)
+    Ok(Some(dst))
 }
 
 #[cfg(test)]

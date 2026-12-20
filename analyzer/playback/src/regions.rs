@@ -43,6 +43,10 @@ pub struct RegionDetails {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredictorInputs {
+    /// Per-contributor facts such as a blend weight, precision or palette index.
+    pub note: Option<String>,
+    /// Can differ from the selected component for cross-plane predictors.
+    pub component: Component,
     /// Native precision at the selected point before blending.
     pub prediction: Option<u16>,
     pub picture: Option<PictureId>,
@@ -62,8 +66,26 @@ pub struct SampleStage {
     pub values: Vec<u16>,
 }
 
+/// A horizontal resampling boundary. Stages starting at first_stage
+/// use the output rectangle and index. Each coded column maps back to
+/// its visible span, so matrix selection never guesses an inverse scale.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resampling {
+    pub first_stage: usize,
+    pub rect: BlockRect,
+    pub selected: usize,
+    pub columns: Vec<std::ops::Range<u32>>,
+    pub reads: Vec<SampleRead>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SampleEvidence {
+    pub resampling: Option<Resampling>,
+    /// Additional measurements for this component and sample only.
+    pub fields: Vec<(&'static str, String)>,
+    /// Keep reconstruction and filter observations even if the prediction
+    /// inputs themselves could not be verified.
+    pub input_error: Option<EvidenceError>,
     pub selected: usize,
     pub block: ReconstructionBlock,
     pub inputs: Vec<PredictorInputs>,
@@ -88,7 +110,20 @@ pub struct PictureUse {
 }
 pub type PictureUses = Result<Vec<PictureUse>, crate::VideoError>;
 
+impl SampleEvidence {
+    pub fn stage_grid(&self, stage: usize) -> (BlockRect, usize) {
+        match &self.resampling {
+            Some(r) if stage >= r.first_stage => (r.rect, r.selected),
+            _ => (self.block.rect, self.selected),
+        }
+    }
+}
+
 pub trait RegionProbe: Send + Sync {
+    /// Map a cropped luma position into the pre-filter picture.
+    fn coded_luma(&self, point: Point) -> Point {
+        point
+    }
     fn layout(&self, point: Point) -> Option<RegionLayout>;
     /// Allocation-free traversal for a sampled motion field.
     fn visit_motion(&self, point: Point, emit: &mut dyn FnMut(Displacement));

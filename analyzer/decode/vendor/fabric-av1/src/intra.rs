@@ -10,7 +10,67 @@ use crate::tile::{COLOR_MAP_STRIDE, TileDecoder};
 const OFF: usize = 16;
 const EDGE_LEN: usize = OFF + 2 * 128 + 64;
 
-fn sm_weights(log2: u32) -> &'static [i32] {
+/// A directional projection on the prepared top or left edge. The
+/// interpolation weights are (32 - shift, shift).
+#[derive(Clone, Copy)]
+pub struct Direction {
+    pub angle: i32,
+    dx: i32,
+    dy: i32,
+    up_above: u32,
+    up_left: u32,
+    limit: i32,
+}
+
+impl Direction {
+    pub fn new(angle: i32, up_above: u32, up_left: u32, w: usize, h: usize) -> Self {
+        let derivative = |a: i32| DR_INTRA_DERIVATIVE[a.clamp(0, 89) as usize];
+        let (dx, dy) = match angle {
+            ..=89 => (derivative(angle), 0),
+            91..=179 => (derivative(180 - angle), derivative(angle - 90)),
+            181..=i32::MAX => (0, derivative(270 - angle)),
+            _ => (0, 0),
+        };
+        Self {
+            angle,
+            dx,
+            dy,
+            up_above,
+            up_left,
+            limit: ((w + h - 1) << up_above) as i32,
+        }
+    }
+
+    pub fn project(self, i: i32, j: i32) -> (bool, i32, i32) {
+        let split = |idx: i32, up: u32| (idx >> (6 - up), ((idx << up) >> 1) & 31);
+        if self.angle < 90 {
+            let (base, shift) = split((i + 1) * self.dx, self.up_above);
+            let x = base + (j << self.up_above);
+            if x >= self.limit {
+                (true, self.limit, 0)
+            } else {
+                (true, x, shift)
+            }
+        } else if self.angle == 90 {
+            (true, j, 0)
+        } else if self.angle < 180 {
+            let (base, shift) = split((j << 6) - (i + 1) * self.dx, self.up_above);
+            if base >= -(1 << self.up_above) {
+                (true, base, shift)
+            } else {
+                let (base, shift) = split((i << 6) - (j + 1) * self.dy, self.up_left);
+                (false, base, shift)
+            }
+        } else if self.angle == 180 {
+            (false, i, 0)
+        } else {
+            let (base, shift) = split((j + 1) * self.dy, self.up_left);
+            (false, base + (i << self.up_left), shift)
+        }
+    }
+}
+
+pub fn sm_weights(log2: u32) -> &'static [i32] {
     match log2 {
         2 => &SM_WEIGHTS_TX_4X4,
         3 => &SM_WEIGHTS_TX_8X8,
@@ -20,7 +80,7 @@ fn sm_weights(log2: u32) -> &'static [i32] {
     }
 }
 
-fn edge_filter_strength(w: usize, h: usize, filter_type: bool, delta: i32) -> usize {
+pub fn edge_filter_strength(w: usize, h: usize, filter_type: bool, delta: i32) -> usize {
     let d = delta.abs();
     let blk_wh = w + h;
     let mut s = 0;
@@ -78,7 +138,7 @@ fn edge_filter_strength(w: usize, h: usize, filter_type: bool, delta: i32) -> us
     s
 }
 
-fn use_upsample(w: usize, h: usize, filter_type: bool, delta: i32) -> bool {
+pub fn use_upsample(w: usize, h: usize, filter_type: bool, delta: i32) -> bool {
     let d = delta.abs();
     let blk_wh = w + h;
     if d <= 0 || d >= 40 {
@@ -141,7 +201,7 @@ impl TileDecoder<'_> {
         matches!(mode, SMOOTH_PRED | SMOOTH_V_PRED | SMOOTH_H_PRED)
     }
 
-    fn filter_type(&self, plane: usize) -> bool {
+    pub(crate) fn filter_type(&self, plane: usize) -> bool {
         let b = &self.b;
         let mut above_smooth = false;
         let mut left_smooth = false;
@@ -338,66 +398,15 @@ impl TileDecoder<'_> {
             let at = |buf: &[i32; EDGE_LEN], i: i32| {
                 buf[(OFF as i32 + i).clamp(0, EDGE_LEN as i32 - 1) as usize]
             };
-            let dx = if p_angle < 90 {
-                DR_INTRA_DERIVATIVE[p_angle.clamp(0, 89) as usize]
-            } else if p_angle > 90 && p_angle < 180 {
-                DR_INTRA_DERIVATIVE[(180 - p_angle).clamp(0, 89) as usize]
-            } else {
-                0
-            };
-            let dy = if p_angle > 90 && p_angle < 180 {
-                DR_INTRA_DERIVATIVE[(p_angle - 90).clamp(0, 89) as usize]
-            } else if p_angle > 180 {
-                DR_INTRA_DERIVATIVE[(270 - p_angle).clamp(0, 89) as usize]
-            } else {
-                0
-            };
+            let projection = Direction::new(p_angle, up_above, up_left, w, h);
             for i in 0..h as i32 {
                 for j in 0..w as i32 {
-                    let v = if p_angle < 90 {
-                        let idx = (i + 1) * dx;
-                        let base = (idx >> (6 - up_above)) + (j << up_above);
-                        let shift = ((idx << up_above) >> 1) & 0x1f;
-                        let max_base_x = ((w + h - 1) << up_above) as i32;
-                        if base < max_base_x {
-                            round2(
-                                at(&above, base) * (32 - shift) + at(&above, base + 1) * shift,
-                                5,
-                            )
-                        } else {
-                            at(&above, max_base_x)
-                        }
-                    } else if p_angle > 90 && p_angle < 180 {
-                        let idx = (j << 6) - (i + 1) * dx;
-                        let base = idx >> (6 - up_above);
-                        if base >= -(1 << up_above) {
-                            let shift = ((idx << up_above) >> 1) & 0x1f;
-                            round2(
-                                at(&above, base) * (32 - shift) + at(&above, base + 1) * shift,
-                                5,
-                            )
-                        } else {
-                            let idx = (i << 6) - (j + 1) * dy;
-                            let base = idx >> (6 - up_left);
-                            let shift = ((idx << up_left) >> 1) & 0x1f;
-                            round2(
-                                at(&left, base) * (32 - shift) + at(&left, base + 1) * shift,
-                                5,
-                            )
-                        }
-                    } else if p_angle > 180 {
-                        let idx = (j + 1) * dy;
-                        let base = (idx >> (6 - up_left)) + (i << up_left);
-                        let shift = ((idx << up_left) >> 1) & 0x1f;
-                        round2(
-                            at(&left, base) * (32 - shift) + at(&left, base + 1) * shift,
-                            5,
-                        )
-                    } else if p_angle == 90 {
-                        above[OFF + j as usize]
-                    } else {
-                        left[OFF + i as usize]
-                    };
+                    let (top, base, shift) = projection.project(i, j);
+                    let edge = if top { &above } else { &left };
+                    let v = round2(
+                        at(edge, base) * (32 - shift) + at(edge, base + 1) * shift,
+                        5,
+                    );
                     pred[i as usize * ps + j as usize] = v;
                 }
             }
@@ -580,6 +589,11 @@ impl TileDecoder<'_> {
                     break;
                 }
                 let idx = usize::from(map[my * COLOR_MAP_STRIDE + mx]) & 7;
+                if let Some(samples) = self.f.inspection.as_mut().and_then(|s| s.samples.as_mut()) {
+                    let cell = &mut samples.cells[plane][(start_y + i) * p.stride + start_x + j];
+                    cell.palette_index = idx as u8;
+                    cell.palette_value = palette[idx];
+                }
                 p.set(start_x + j, start_y + i, palette[idx]);
             }
         }

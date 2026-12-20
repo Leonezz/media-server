@@ -220,6 +220,70 @@ impl WedgeMasks {
     }
 }
 
+pub(crate) struct Warp {
+    pub ix: i64,
+    pub iy: i64,
+    sx: i32,
+    sy: i32,
+    shear: [i32; 4],
+}
+
+impl Warp {
+    pub fn new(wp: &[i32; 6], x: usize, y: usize, sx: u32, sy: u32) -> Self {
+        let src_x = ((x + 4) << sx) as i64;
+        let src_y = ((y + 4) << sy) as i64;
+        let dst_x = i64::from(wp[2]) * src_x + i64::from(wp[3]) * src_y + i64::from(wp[0]);
+        let dst_y = i64::from(wp[4]) * src_x + i64::from(wp[5]) * src_y + i64::from(wp[1]);
+        let x4 = dst_x >> sx;
+        let y4 = dst_y >> sy;
+        Self {
+            ix: x4 >> WARPEDMODEL_PREC_BITS,
+            iy: y4 >> WARPEDMODEL_PREC_BITS,
+            sx: (x4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as i32,
+            sy: (y4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as i32,
+            shear: setup_shear(wp).1,
+        }
+    }
+    pub fn horizontal(&self, x: i32, y: i32) -> &'static [i32; 8] {
+        let sxv = self.sx + self.shear[0] * x + self.shear[1] * y;
+        &WARPED_FILTERS[(round2(sxv, 10) + 64).clamp(0, 192) as usize]
+    }
+    pub fn vertical(&self, x: i32, y: i32) -> &'static [i32; 8] {
+        let syv = self.sy + self.shear[2] * x + self.shear[3] * y;
+        &WARPED_FILTERS[(round2(syv, 10) + 64).clamp(0, 192) as usize]
+    }
+}
+
+pub(crate) fn overlap_mask(size: usize) -> &'static [i32] {
+    match size {
+        2 => &OBMC_MASK_2,
+        4 => &OBMC_MASK_4,
+        8 => &OBMC_MASK_8,
+        16 => &OBMC_MASK_16,
+        _ => &OBMC_MASK_32,
+    }
+}
+
+pub(crate) fn effective_filters(w: usize, h: usize, filters: [u8; 2]) -> [usize; 2] {
+    let mut fx = filters[1];
+    if w <= 4 {
+        if fx == EIGHTTAP || fx == EIGHTTAP_SHARP {
+            fx = 4;
+        } else if fx == EIGHTTAP_SMOOTH {
+            fx = 5;
+        }
+    }
+    let mut fy = filters[0];
+    if h <= 4 {
+        if fy == EIGHTTAP || fy == EIGHTTAP_SHARP {
+            fy = 4;
+        } else if fy == EIGHTTAP_SMOOTH {
+            fy = 5;
+        }
+    }
+    [usize::from(fx.min(5)), usize::from(fy.min(5))]
+}
+
 /// The block inter prediction process: the 8-tap filters, in two passes, from `refp` at `(x, y)` in 1/1024ths
 /// with steps `(xs, ys)`, into `out` (w by h, stride w).
 #[allow(clippy::too_many_arguments)]
@@ -239,24 +303,9 @@ fn block_inter(
     out: &mut [i32],
 ) {
     let inter_h = ((((h as i64 - 1) * ys + (1 << 10) - 1) >> 10) + 8) as usize;
-    let mut fx = filters[1];
-    if w <= 4 {
-        if fx == EIGHTTAP || fx == EIGHTTAP_SHARP {
-            fx = 4;
-        } else if fx == EIGHTTAP_SMOOTH {
-            fx = 5;
-        }
-    }
-    let mut fy = filters[0];
-    if h <= 4 {
-        if fy == EIGHTTAP || fy == EIGHTTAP_SHARP {
-            fy = 4;
-        } else if fy == EIGHTTAP_SMOOTH {
-            fy = 5;
-        }
-    }
-    let fx = &SUBPEL_FILTERS[usize::from(fx.min(5))];
-    let fy = &SUBPEL_FILTERS[usize::from(fy.min(5))];
+    let [fx, fy] = effective_filters(w, h, filters);
+    let fx = &SUBPEL_FILTERS[fx];
+    let fy = &SUBPEL_FILTERS[fy];
     let r0 = rnd.r0;
     let add0 = (1i32 << r0) >> 1;
     let stride = refp.stride;
@@ -483,21 +532,42 @@ impl TileDecoder<'_> {
             } else {
                 Some(self.hdr.ref_frame_idx[(rf.max(1) - 1).min(6)])
             };
+            if let Some(slot) = ref_idx {
+                self.f.used_slots |= 1 << slot;
+            }
             let (last_x, last_y, ref_w, ref_h) = self.ref_dims(ref_idx, plane);
             let (start_x, start_y, step_x, step_y) = self.scale_mv(plane, ref_w, ref_h, x, y, mv);
+            let warp = if use_warp == 0 {
+                None
+            } else if use_warp == 1 {
+                Some(self.b.local_warp_params)
+            } else {
+                let rf_block = self.b.ref_frame[ref_list].clamp(0, 7) as usize;
+                Some(self.hdr.gm_params[rf_block])
+            };
+            if let Some(trace) = &mut self.f.inspection {
+                trace.prediction(crate::inspect::Prediction {
+                    plane: plane as u8,
+                    slot: ref_idx.map(|i| i as u8),
+                    mv,
+                    origin: [x, y],
+                    extent: [w, h],
+                    start: [start_x, start_y],
+                    step: [step_x, step_y],
+                    last: [last_x, last_y],
+                    filters: cand.interp_filter,
+                    warp,
+                    shifts: [rnd.r0, rnd.r1, rnd.post],
+                    overlap: None,
+                });
+            }
             let Some(refp) = self.ref_plane(ref_idx, plane) else {
                 return Err(Av1Error::Corrupt(
                     "a block refers to a frame that isn't there",
                 ));
             };
             let out = &mut s.preds[ref_list];
-            if use_warp != 0 {
-                let wp = if use_warp == 1 {
-                    self.b.local_warp_params
-                } else {
-                    let rf_block = self.b.ref_frame[ref_list].clamp(0, 7) as usize;
-                    self.hdr.gm_params[rf_block]
-                };
+            if let Some(wp) = warp {
                 for i8 in 0..=((h - 1) >> 3) {
                     for j8 in 0..=((w - 1) >> 3) {
                         self.block_warp(
@@ -571,6 +641,25 @@ impl TileDecoder<'_> {
         let (pw, ph, stride) = (p.width, p.height, p.stride);
         let hh = h.min(ph.saturating_sub(y));
         let ww = w.min(pw.saturating_sub(x));
+        let mut samples = self.f.inspection.as_mut().and_then(|t| t.samples.as_mut());
+        if let Some(samples) = &mut samples {
+            for i in 0..hh {
+                for j in 0..ww {
+                    let idx = (y + i) * stride + x + j;
+                    let cell = &mut samples.cells[plane][idx];
+                    cell.inter[0] = s.preds[0][i * w + j];
+                    if is_compound {
+                        cell.inter[1] = s.preds[1][i * w + j];
+                    }
+                    if is_inter_intra {
+                        cell.inter[1] = i32::from(p.data[idx]);
+                    }
+                    if ctype == COMPOUND_DISTANCE {
+                        cell.weight = fwd as u8;
+                    }
+                }
+            }
+        }
         if !is_compound && !is_inter_intra {
             for i in 0..hh {
                 let row = &mut p.data[(y + i) * stride + x..];
@@ -617,6 +706,9 @@ impl TileDecoder<'_> {
                         )
                     };
                     let idx = (y + yy) * stride + x + xx;
+                    if let Some(s) = &mut samples {
+                        s.cells[plane][idx].weight = m as u8;
+                    }
                     if interintra {
                         let pred0 = round2(s.preds[0][yy * w + xx], rnd.post).clamp(0, pmax);
                         let pred1 = i32::from(p.data[idx]);
@@ -686,25 +778,14 @@ impl TileDecoder<'_> {
         } else {
             (0, 0)
         };
-        let src_x = ((x + j8 * 8 + 4) << sx) as i64;
-        let src_y = ((y + i8 * 8 + 4) << sy) as i64;
-        let dst_x = i64::from(wp[2]) * src_x + i64::from(wp[3]) * src_y + i64::from(wp[0]);
-        let dst_y = i64::from(wp[4]) * src_x + i64::from(wp[5]) * src_y + i64::from(wp[1]);
-        let (_, [alpha, beta, gamma, delta]) = setup_shear(wp);
-        let x4 = dst_x >> sx;
-        let y4 = dst_y >> sy;
-        let ix4 = x4 >> WARPEDMODEL_PREC_BITS;
-        let sx4 = (x4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as i32;
-        let iy4 = y4 >> WARPEDMODEL_PREC_BITS;
-        let sy4 = (y4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as i32;
+        let warp = Warp::new(wp, x + j8 * 8, y + i8 * 8, sx, sy);
+        let (ix4, iy4) = (warp.ix, warp.iy);
         let mut inter = [[0i32; 8]; 15];
         for i1 in -7i32..8 {
             let ry = (iy4 + i64::from(i1)).clamp(0, last_y) as usize;
             let row = &refp.data[ry * refp.stride..];
             for i2 in -4i32..4 {
-                let sxv = sx4 + alpha * i2 + beta * i1;
-                let offs = (round2(sxv, 10) + 64).clamp(0, 192) as usize;
-                let filt = &WARPED_FILTERS[offs];
+                let filt = warp.horizontal(i2, i1);
                 let mut s = 0i32;
                 for i3 in 0..8 {
                     let cx = (ix4 + i64::from(i2) - 3 + i3 as i64).clamp(0, last_x) as usize;
@@ -717,9 +798,7 @@ impl TileDecoder<'_> {
         let lim_x = 4.min(w as i32 - j8 as i32 * 8 - 4);
         for i1 in -4..lim_y {
             for i2 in -4..lim_x {
-                let syv = sy4 + gamma * i2 + delta * i1;
-                let offs = (round2(syv, 10) + 64).clamp(0, 192) as usize;
-                let filt = &WARPED_FILTERS[offs];
+                let filt = warp.vertical(i2, i1);
                 let mut s = 0i32;
                 for i3 in 0..8 {
                     s += filt[i3] * inter[(i1 + i3 as i32 + 4) as usize][(i2 + 4) as usize];
@@ -895,12 +974,30 @@ impl TileDecoder<'_> {
         };
         let cand = *self.f.mi(cand_row, cand_col);
         let mv = cand.mv[0];
-        let ref_idx = Some(self.hdr.ref_frame_idx[(cand.ref_frame[0].clamp(1, 7) - 1) as usize]);
+        let slot = self.hdr.ref_frame_idx[(cand.ref_frame[0].clamp(1, 7) - 1) as usize];
+        self.f.used_slots |= 1 << slot;
+        let ref_idx = Some(slot);
         let pred_x = (x4 * 4) >> sx;
         let pred_y = (y4 * 4) >> sy;
         let (last_x, last_y, ref_w, ref_h) = self.ref_dims(ref_idx, plane);
         let (start_x, start_y, step_x, step_y) =
             self.scale_mv(plane, ref_w, ref_h, pred_x, pred_y, mv);
+        if let Some(trace) = &mut self.f.inspection {
+            trace.prediction(crate::inspect::Prediction {
+                plane: plane as u8,
+                slot: Some(slot as u8),
+                mv,
+                origin: [pred_x, pred_y],
+                extent: [pred_w, pred_h],
+                start: [start_x, start_y],
+                step: [step_x, step_y],
+                last: [last_x, last_y],
+                filters: cand.interp_filter,
+                warp: None,
+                shifts: [rnd.r0, rnd.r1, rnd.post],
+                overlap: Some(pass),
+            });
+        }
         let Some(refp) = self.ref_plane(ref_idx, plane) else {
             return;
         };
@@ -919,13 +1016,7 @@ impl TileDecoder<'_> {
             &mut s.intermediate,
             &mut s.obmc,
         );
-        let mask: &[i32] = match if pass == 0 { pred_h } else { pred_w } {
-            2 => &OBMC_MASK_2,
-            4 => &OBMC_MASK_4,
-            8 => &OBMC_MASK_8,
-            16 => &OBMC_MASK_16,
-            _ => &OBMC_MASK_32,
-        };
+        let mask = overlap_mask(if pass == 0 { pred_h } else { pred_w });
         let pmax = (1i32 << self.bit_depth) - 1;
         let p = &mut self.f.cur.planes[plane];
         for i in 0..pred_h {

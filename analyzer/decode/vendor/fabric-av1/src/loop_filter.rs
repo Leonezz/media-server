@@ -222,7 +222,12 @@ fn filter_size(prev_tx: u8, tx: u8, pass: usize, plane: usize) -> usize {
 }
 
 /// The loop filter process over the whole frame.
-pub fn filter_frame(st: &mut FrameState, h: &FrameHeader, seq: &SequenceHeader) {
+pub fn filter_frame(
+    st: &mut FrameState,
+    h: &FrameHeader,
+    seq: &SequenceHeader,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(), crate::Av1Error> {
     let num_planes = seq.color.num_planes();
     let (ssx, ssy) = (
         usize::from(seq.color.subsampling_x),
@@ -239,6 +244,7 @@ pub fn filter_frame(st: &mut FrameState, h: &FrameHeader, seq: &SequenceHeader) 
             let col_step = 1 << sx;
             let mut row = 0;
             while row < st.mi_rows {
+                crate::inspect::check(cancelled)?;
                 let mut col = 0;
                 while col < st.mi_cols {
                     edge(st, h, plane, pass, row, col, sx, sy, bd);
@@ -248,6 +254,7 @@ pub fn filter_frame(st: &mut FrameState, h: &FrameHeader, seq: &SequenceHeader) 
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

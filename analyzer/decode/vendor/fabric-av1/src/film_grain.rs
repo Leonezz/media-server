@@ -71,7 +71,11 @@ fn scale_lut(lut: &[i32; 256], index: i32, bd: u32) -> i32 {
 }
 
 /// Adds film grain to a frame.
-pub fn apply(p: &FilmGrainParams, t: &mut GrainTarget) {
+pub fn apply(
+    p: &FilmGrainParams,
+    t: &mut GrainTarget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(), crate::Av1Error> {
     let bd = t.bit_depth;
     let mono = t.num_planes == 1;
     let (sx, sy) = (t.sub_x, t.sub_y);
@@ -193,6 +197,7 @@ pub fn apply(p: &FilmGrainParams, t: &mut GrainTarget) {
     let mut noise_stripe: Vec<[Vec<i32>; 3]> = Vec::with_capacity(stripes);
     let stripe_w = [w + 34, (w >> sx) + 34, (w >> sx) + 34];
     for luma_num in 0..stripes {
+        crate::inspect::check(cancelled)?;
         let mut planes: [Vec<i32>; 3] = [
             vec![0; 34 * stripe_w[0]],
             vec![0; 34 * stripe_w[1]],
@@ -315,6 +320,7 @@ pub fn apply(p: &FilmGrainParams, t: &mut GrainTarget) {
         let (up, vp) = rest.split_at_mut(1);
         let (ys, us, vs) = (t.strides[0], t.strides[1], t.strides[2]);
         for y in 0..(h + sy) >> sy {
+            crate::inspect::check(cancelled)?;
             for x in 0..(w + sx) >> sx {
                 let luma_x = x << sx;
                 let luma_y = y << sy;
@@ -371,6 +377,7 @@ pub fn apply(p: &FilmGrainParams, t: &mut GrainTarget) {
     if p.num_y_points > 0 {
         let ys = t.strides[0];
         for y in 0..h {
+            crate::inspect::check(cancelled)?;
             for x in 0..w {
                 let orig = i32::from(t.planes[0][y * ys + x]);
                 let noise = round2(
@@ -381,6 +388,7 @@ pub fn apply(p: &FilmGrainParams, t: &mut GrainTarget) {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -455,7 +463,7 @@ mod tests {
                 bit_depth: 8,
                 matrix_coefficients: 1,
             };
-            apply(&params, &mut t);
+            apply(&params, &mut t, &mut || false).unwrap();
             (y, u)
         };
         let (y, u) = run();

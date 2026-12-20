@@ -1,0 +1,715 @@
+// Testsrc2 at 24 fps, aomenc --ivf --passes=1 --cq-level=32 --end-usage=q
+// --cpu-used=3 --threads=1 --row-mt=0. Lag 0 except -ref (18 with ALTREF).
+// -sr uses denominators 12. -grain uses --film-grain-test=1. Compare
+// FFmpeg/libdav1d -fps_mode passthrough with aomdec --rawvideo at native depth.
+// -grain-ref was also decoded with dav1d --filmgrain 0.
+use analyzer_core::{
+    AnalysisSession, FrameId,
+    presentation::{ActionKind, PictureId},
+};
+use analyzer_decode::{DecodeState, DecodedVideoFrame, VideoDecoder, playback};
+use analyzer_inputs::Inputs;
+use analyzer_playback::{
+    model::BlockRect,
+    reconstruction::{Component, ResidualSource, TransformKind},
+    regions::SampleEvidence,
+};
+use tokio_util::bytes::Bytes;
+
+const VIDEO: &[u8] = include_bytes!("av1.ivf");
+const PLANES: &[u8] = include_bytes!("av1.yuv");
+const REFS: &[u8] = include_bytes!("av1-ref.ivf");
+const REF_PLANES: &[u8] = include_bytes!("av1-ref.yuv");
+
+fn open(data: impl Into<Bytes>) -> AnalysisSession {
+    Inputs::from_bytes("test.ivf", data.into(), None).unwrap()
+}
+fn ready(state: DecodeState) -> DecodedVideoFrame {
+    let DecodeState::Ready(frame) = state else {
+        panic!("Expected an exact display, got {state:?}")
+    };
+    frame
+}
+fn check(
+    frame: &DecodedVideoFrame,
+    index: usize,
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    depth: u8,
+) {
+    assert_eq!(
+        (frame.width, frame.height, frame.source_bit_depth),
+        (width, height, depth)
+    );
+    let n = (width * height) as usize;
+    let step = if depth == 8 { 1 } else { 2 };
+    let mut expected = bytes[index * n * 3 / 2 * step..][..n * 3 / 2 * step]
+        .chunks_exact(step)
+        .map(|pair| {
+            if step == 1 {
+                pair[0]
+            } else {
+                (u16::from_le_bytes([pair[0], pair[1]]) >> (depth - 8)) as u8
+            }
+        });
+    for (data, size) in [
+        (&frame.y_plane, n),
+        (&frame.u_plane, n / 4),
+        (&frame.v_plane, n / 4),
+    ] {
+        assert_eq!(data.len(), size);
+        assert!(
+            data.iter().copied().eq(expected.by_ref().take(size)),
+            "frame {index}, depth {depth}"
+        );
+    }
+    assert_eq!(
+        frame.yuv_at(width - 1, height - 1),
+        Some([
+            frame.y_plane[n - 1],
+            frame.u_plane[n / 4 - 1],
+            frame.v_plane[n / 4 - 1]
+        ])
+    );
+}
+#[test]
+fn previews_and_thumbnails_match_all_displays_after_random_access() {
+    let mut c = playback().video();
+    for (data, bytes, w, h, depth, count) in [
+        (VIDEO, PLANES, 66, 50, 8, 7),
+        (
+            include_bytes!("av1-10.ivf"),
+            include_bytes!("av1-10.yuv"),
+            80,
+            64,
+            10,
+            4,
+        ),
+        (
+            include_bytes!("av1-sr.ivf"),
+            include_bytes!("av1-sr.yuv"),
+            128,
+            96,
+            8,
+            3,
+        ),
+        (
+            include_bytes!("av1-grain.ivf"),
+            include_bytes!("av1-grain.yuv"),
+            96,
+            80,
+            8,
+            3,
+        ),
+        (REFS, REF_PLANES, 128, 96, 8, 18),
+    ] {
+        let s = open(data);
+        assert_eq!(s.frames.len(), count);
+        for i in (0..count).chain([0, count - 1, 2, 1]) {
+            let id = FrameId(i as u32);
+            let preview = ready(c.decode_frame(&s, id));
+            check(&preview, i, bytes, w, h, depth);
+            assert_eq!(preview.pts_ms, s.frame(id).unwrap().pts_ms);
+            assert!(c.supports_thumbnail(&s, id));
+            let thumb = ready(c.decode_thumbnail(&s, id, || false));
+            check(&thumb, i, bytes, w, h, depth);
+            assert!(thumb.blocks.is_none());
+        }
+    }
+}
+
+#[test]
+fn hidden_update_is_not_displayed_until_requested() {
+    let mut c = playback().video();
+    let s = open(REFS);
+    let graph = s.presentation();
+    let actions: Vec<_> = graph.actions_for_record(FrameId(1)).collect();
+    let hidden = actions
+        .iter()
+        .find(|a| a.display.is_none() && matches!(a.kind, ActionKind::Reconstruct(_)))
+        .unwrap();
+    assert!(actions.iter().any(|a| a.display.is_some()));
+    assert!(matches!(
+        c.decode_selection(&s, FrameId(1), Some(hidden.id), || false),
+        DecodeState::Undecodable { .. }
+    ));
+    let f = ready(c.decode_frame(&s, FrameId(1)));
+    check(&f, 1, REF_PLANES, 128, 96, 8);
+    let uses = c.scan_pictures(&s, FrameId(1), || false).unwrap().unwrap();
+    assert_eq!(uses.len(), 5);
+    assert_eq!(
+        uses[4].references,
+        [PictureId(0), PictureId(1), PictureId(3), PictureId(4)]
+    );
+    let (analysis, blocked) = c.decode_for_scan(&s, FrameId(1), || false);
+    assert!(blocked.is_none());
+    let frame = ready(analysis);
+    let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+    assert!(probe.details((81, 66)).is_some());
+    assert_eq!(
+        probe.sample((81, 66), Component::Y).unwrap_err(),
+        analyzer_playback::regions::EvidenceError::Budget
+    );
+    let trigger = graph.actions_for_record(FrameId(2)).next().unwrap();
+    assert!(matches!(trigger.kind, ActionKind::ShowExisting { .. }));
+    let f = ready(c.decode_frame(&s, FrameId(2)));
+    check(&f, 2, REF_PLANES, 128, 96, 8);
+    assert_eq!(f.pts_ms, s.frame(FrameId(2)).unwrap().pts_ms);
+}
+
+fn final_sample(trace: &SampleEvidence) -> u16 {
+    if let Some((n, stage)) = trace.stages.iter().enumerate().next_back() {
+        stage.values[trace.stage_grid(n).1]
+    } else {
+        trace.block.pre_filter[trace.selected]
+    }
+}
+
+fn sample(data: &[u8], index: usize, depth: u8) -> u16 {
+    if depth == 8 {
+        data[index].into()
+    } else {
+        u16::from_le_bytes(data[2 * index..2 * index + 2].try_into().unwrap())
+    }
+}
+
+fn native(data: &'static [u8], planes: &[u8], frames: std::ops::Range<u32>) {
+    let s = open(data);
+    let mut c = playback().video();
+    let filter_oracle = data == REFS;
+    let mut count = 0;
+    let mut rectangular = 0;
+
+    for i in frames {
+        let frame = ready(c.decode_frame(&s, FrameId(i)));
+        let map = frame.blocks.as_ref().unwrap();
+        let probe = map.regions().unwrap();
+        let n = (frame.width * frame.height) as usize;
+        let depth = frame.source_bit_depth;
+        for component in Component::ALL {
+            let step = if component == Component::Y { 1 } else { 2 };
+            let offset = match component {
+                Component::Y => 0,
+                Component::Cb => n,
+                Component::Cr => n + n / 4,
+            };
+            for y in 0..frame.height / step {
+                for x in 0..frame.width / step {
+                    let point = (x * step, y * step);
+                    let tr = probe.sample(point, component).unwrap_or_else(|e| {
+                        panic!(
+                            "#{i} {component:?} {point:?} {e:?} {:?}",
+                            probe.details(point)
+                        )
+                    });
+                    assert!(
+                        tr.input_error.is_none() && !tr.inputs.is_empty(),
+                        "#{i} {component:?} {point:?} {:?}",
+                        tr.fields
+                    );
+                    let b = &tr.block;
+                    let r = b.rect;
+                    let j = tr.selected;
+                    let raw =
+                        i as usize * n * 3 / 2 + offset + (y * (frame.width / step) + x) as usize;
+                    assert_eq!(b.rect.y + j as u32 / r.width, y);
+                    assert_eq!(
+                        (i32::from(b.predictor[j]) + b.residual[j]).clamp(0, (1 << depth) - 1),
+                        i32::from(b.pre_filter[j])
+                    );
+                    if let Some(scale) = &tr.resampling {
+                        assert!(scale.columns[j % r.width as usize].contains(&x));
+                        assert_eq!(scale.reads.len(), 8);
+                    } else {
+                        assert_eq!(b.rect.x + j as u32 % r.width, x);
+                    }
+                    assert_eq!(
+                        final_sample(&tr),
+                        sample(planes, raw, depth),
+                        "#{i} {component:?} {point:?}"
+                    );
+                    if let ResidualSource::Coded(tx) = &b.source {
+                        assert_eq!(tx.levels.len(), (r.width * r.height) as usize);
+                        assert_eq!(tx.levels.len(), tx.dequantized.as_ref().unwrap().len());
+                        rectangular += usize::from(r.width != r.height);
+                    }
+                    if filter_oracle && i == 0 {
+                        assert_eq!(
+                            b.pre_filter[j],
+                            u16::from(include_bytes!("av1-before.yuv")[raw])
+                        );
+                        for (pos, stage) in tr.stages.iter().enumerate() {
+                            let expected = match stage.name {
+                                "Deblock" => include_bytes!("av1-deblock.yuv")[raw],
+                                "CDEF" => include_bytes!("av1-cdef.yuv")[raw],
+                                "Loop restoration" => REF_PLANES[raw],
+                                _ => panic!("unexpected {}", stage.name),
+                            };
+                            assert_eq!(
+                                stage.values[tr.stage_grid(pos).1],
+                                u16::from(expected),
+                                "{} #{i} {component:?} {point:?}",
+                                stage.name
+                            );
+                        }
+                    }
+                    if let Some(mapping) = &tr.resampling
+                        && i == 0
+                    {
+                        let stage = mapping.first_stage;
+                        assert_eq!(
+                            tr.stages[stage].values[tr.stage_grid(stage).1],
+                            u16::from(include_bytes!("av1-upscaled.yuv")[raw])
+                        );
+                    }
+                    if let Some(grain) = tr
+                        .stages
+                        .iter()
+                        .position(|st| st.name.starts_with("Film grain"))
+                    {
+                        let ungrained = if grain == 0 {
+                            b.pre_filter[j]
+                        } else {
+                            tr.stages[grain - 1].values[tr.stage_grid(grain - 1).1]
+                        };
+                        assert_eq!(
+                            ungrained,
+                            u16::from(include_bytes!("av1-grain-ref.yuv")[raw])
+                        );
+                    }
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert!(count > 0 && rectangular > 0);
+}
+
+#[test]
+fn native_samples_reconcile_at_eight_and_ten_bits() {
+    native(VIDEO, PLANES, 0..7);
+    native(
+        include_bytes!("av1-10.ivf"),
+        include_bytes!("av1-10.yuv"),
+        0..4,
+    );
+}
+
+#[test]
+fn native_samples_reconcile_before_and_after_resampling_and_display_grain() {
+    native(
+        include_bytes!("av1-grain.ivf"),
+        include_bytes!("av1-grain.yuv"),
+        0..3,
+    );
+    native(
+        include_bytes!("av1-sr.ivf"),
+        include_bytes!("av1-sr.yuv"),
+        0..3,
+    );
+}
+
+#[test]
+fn native_samples_reconcile_on_hidden_updates_and_redisplay() {
+    native(REFS, REF_PLANES, 0..9);
+}
+#[test]
+fn native_samples_reconcile_on_the_second_half_of_the_prediction_chain() {
+    native(REFS, REF_PLANES, 9..18);
+}
+
+// Wrap controlled action sequences without changing the bytes inside any OBU.
+fn ivf(payloads: &[&[u8]]) -> AnalysisSession {
+    let mut stream = VIDEO[..32].to_vec();
+    stream[24..28].copy_from_slice(&(payloads.len() as u32).to_le_bytes());
+    for (i, raw) in payloads.iter().enumerate() {
+        stream.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&(i as u64).to_le_bytes());
+        stream.extend_from_slice(raw);
+    }
+    open(stream)
+}
+
+#[test]
+fn fresh_sequences_do_not_inherit_old_slots_or_bit_depth() {
+    let source = open(VIDEO);
+    let ten = include_bytes!("av1-10.ivf");
+    let next = open(ten.as_slice());
+    let a = |i: usize| &VIDEO[source.frames[i].payload_range.clone()];
+    let b = |i: usize| &ten[next.frames[i].payload_range.clone()];
+    let s = ivf(&[a(0), a(1), b(0), b(1), a(0), a(1)]);
+    let mut c = playback().video();
+    for i in [0, 1, 2, 3, 4, 5, 3, 1] {
+        let id = FrameId(i);
+        let f = ready(c.decode_frame(&s, id));
+        assert!(c.supports_thumbnail(&s, id));
+        if i == 2 || i == 3 {
+            check(
+                &f,
+                (i % 2) as usize,
+                include_bytes!("av1-10.yuv"),
+                80,
+                64,
+                10,
+            );
+        } else {
+            check(&f, (i % 2) as usize, PLANES, 66, 50, 8);
+        }
+    }
+    let invalid = [&b(0)[..14], &a(1)[2..]].concat();
+    let broken = ivf(&[a(0), &invalid, b(0)]);
+    ready(c.decode_frame(&broken, FrameId(0)));
+    assert!(!c.supports_thumbnail(&broken, FrameId(1)));
+    assert!(matches!(
+        c.decode_frame(&broken, FrameId(1)),
+        DecodeState::Undecodable { .. }
+    ));
+    check(
+        &ready(c.decode_frame(&broken, FrameId(2))),
+        0,
+        include_bytes!("av1-10.yuv"),
+        80,
+        64,
+        10,
+    );
+}
+
+#[test]
+fn separate_tile_groups_link_to_their_own_bytes_in_ivf_and_raw_obu() {
+    // aomenc --tile-columns=1 --num-tile-groups=2 --sb-size=64
+    let data = include_bytes!("av1-tiles.ivf");
+    let planes = include_bytes!("av1-tiles.yuv");
+    let wrapped = open(data.as_slice());
+    let raw = wrapped
+        .frames
+        .iter()
+        .flat_map(|f| data[f.payload_range.clone()].iter().copied())
+        .collect::<Vec<_>>();
+    let elementary = Inputs::from_bytes("test.obu", raw.into(), None).unwrap();
+    let mut c = playback().video();
+    for s in [&wrapped, &elementary] {
+        let graph = s.presentation();
+        assert_eq!(graph.displays().len(), 2);
+        for i in [1, 0, 1] {
+            let a = graph.action(graph.displays()[i].trigger).unwrap();
+            assert_eq!(a.units.len(), 3);
+            assert!(c.supports_thumbnail(s, a.record));
+            let f = ready(c.decode_frame(s, a.record));
+            check(&f, i, planes, 192, 64, 8);
+            let map = f.blocks.as_ref().unwrap();
+            for (x, n) in [(0, 1), (127, 1), (128, 2), (191, 2)] {
+                let u = map.region_at(x, 32).unwrap().unit.unwrap();
+                assert_eq!(u, a.units[n]);
+                assert_eq!(graph.action_for_unit(u).unwrap().id, a.id);
+                let raw = s
+                    .source
+                    .slice(s.sub_unit(u).unwrap().byte_range.clone())
+                    .unwrap();
+                assert_eq!(raw[0] >> 3, 4);
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_displays_in_one_record_stop_at_the_requested_trigger() {
+    let s = open(REFS);
+    let raw = |i: usize| &REFS[s.frames[i].payload_range.clone()];
+    let pair = [raw(1), raw(2)].concat();
+    let merged = ivf(&[raw(0), &pair, raw(3)]);
+    let id = FrameId(1);
+    let actions = merged
+        .presentation()
+        .displays_for_record(id)
+        .map(|d| d.trigger)
+        .collect::<Vec<_>>();
+    assert_eq!(actions.len(), 2);
+    let mut c = playback().video();
+    for (action, i) in [
+        (Some(actions[0]), 1),
+        (Some(actions[1]), 2),
+        (None, 2),
+        (Some(actions[0]), 1),
+    ] {
+        let f = ready(c.decode_selection(&merged, id, action, || false));
+        check(&f, i, REF_PLANES, 128, 96, 8);
+        check(
+            &ready(c.decode_frame(&merged, FrameId(2))),
+            3,
+            REF_PLANES,
+            128,
+            96,
+            8,
+        );
+    }
+}
+
+#[test]
+fn cancellation_and_damage_discard_advanced_state_and_recover_at_a_key() {
+    let s = open(VIDEO);
+    let mut c = playback().video();
+    let mut polls = 0;
+    let state = c.decode_cancellable(&s, FrameId(3), || {
+        polls += 1;
+        polls >= 10
+    });
+    assert!(matches!(state, DecodeState::Undecodable { .. }));
+    check(&ready(c.decode_frame(&s, FrameId(3))), 3, PLANES, 66, 50, 8);
+    let mut corrupt = VIDEO.to_vec();
+    let r = s.frames[1].payload_range.clone();
+    corrupt[r.end - 1] = 0;
+    let damaged = open(corrupt);
+    for i in [1, 2, 3] {
+        assert!(matches!(
+            c.decode_frame(&damaged, FrameId(i)),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+    check(
+        &ready(c.decode_frame(&damaged, FrameId(5))),
+        5,
+        PLANES,
+        66,
+        50,
+        8,
+    );
+}
+
+#[test]
+fn unsupported_chroma_and_missing_slots_do_not_replace_the_selected_image() {
+    use analyzer_core::EntityAnchor;
+    use analyzer_inputs::inspect_lineage_node;
+    // A 34×26 high-profile 4:4:4 frame from aomenc.
+    let s = open(include_bytes!("av1-high.ivf").as_slice());
+    let id = FrameId(0);
+    let mut c = playback().video();
+    assert!(!c.supports_thumbnail(&s, id));
+    let DecodeState::Undecodable { missing_prereq, .. } = c.decode_frame(&s, id) else {
+        panic!("unsupported profile");
+    };
+    assert!(
+        missing_prereq.to_string().contains("Main"),
+        "{missing_prereq}"
+    );
+    let unit = s.frames[0].sub_units[1];
+    let lineage = s.resolve_lineage(EntityAnchor::SubUnit(unit));
+    let v = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
+    assert!(v.error_message.is_none());
+    assert!(!v.tree.nodes.is_empty());
+    assert_eq!(
+        s.source
+            .slice(s.sub_unit(unit).unwrap().byte_range.clone())
+            .unwrap(),
+        &include_bytes!("av1-high.ivf")[46..58]
+    );
+    let empty = ivf(&[&[0x12, 0, 0x1a, 1, 0xc8]]);
+    assert!(!c.supports_thumbnail(&empty, id));
+    assert!(matches!(
+        c.decode_frame(&empty, id),
+        DecodeState::Undecodable { .. }
+    ));
+}
+
+#[test]
+fn a_chroma_point_uses_the_reconstructed_luma_plane_and_its_own_dc_neighbors() {
+    use analyzer_playback::dependencies::ReadRole;
+    let s = open(REFS);
+    let f = ready(playback().video().decode_frame(&s, FrameId(0)));
+    let map = f.blocks.as_ref().unwrap();
+    let probe = map.regions().unwrap();
+    assert_eq!(probe.details((49, 2)).unwrap().mode, "Palette");
+    let trace = probe.sample((49, 2), Component::Cb).unwrap();
+    let b = &trace.block;
+    assert_eq!(
+        b.rect,
+        BlockRect {
+            x: 24,
+            y: 0,
+            width: 8,
+            height: 8
+        }
+    );
+    let [dc, y] = trace.inputs.as_slice() else {
+        panic!("missing CfL sources");
+    };
+    assert_eq!((dc.component, y.component), (Component::Cb, Component::Y));
+    assert_eq!(dc.reads.len(), 8);
+    assert_eq!(dc.reads[0].at, (23, 0));
+    assert_eq!(dc.reads[0].value, 16);
+    assert_eq!(y.reads.len(), 256);
+    let before = include_bytes!("av1-before.yuv");
+    for read in &y.reads {
+        let (x, y) = read.at;
+        assert_eq!(read.value, u16::from(before[(y * 128 + x) as usize]));
+    }
+    let center: Vec<_> = y
+        .reads
+        .iter()
+        .filter(|v| v.role == ReadRole::Center)
+        .map(|v| v.at)
+        .collect();
+    assert_eq!(center, [(48, 2), (49, 2), (48, 3), (49, 3)]);
+    let j = trace.selected;
+    assert_eq!(
+        (
+            b.predictor[j],
+            b.residual[j],
+            b.pre_filter[j],
+            final_sample(&trace)
+        ),
+        (108, -7, 101, 100)
+    );
+
+    let tr = probe.sample((89, 62), Component::Y).unwrap();
+    assert_eq!(
+        tr.block.rect,
+        BlockRect {
+            x: 88,
+            y: 60,
+            width: 4,
+            height: 4
+        }
+    );
+    assert_eq!(tr.inputs[0].reads.len(), 8);
+    let ResidualSource::Coded(tx) = &tr.block.source else {
+        panic!("missing levels");
+    };
+    assert_eq!(tx.kind, TransformKind::Named("DCT_ADST"));
+    assert_eq!(
+        (tx.levels[0], tx.dequantized.as_ref().unwrap()[0]),
+        (4, 420)
+    );
+    assert_eq!(tr.block.predictor[tr.selected], 119);
+    assert_eq!(tr.block.residual[tr.selected], -4);
+}
+
+#[test]
+fn hidden_sources_blend_in_fixed_point_before_residual_and_cdef() {
+    let s = open(REFS);
+    let mut c = playback().video();
+    let f = ready(c.decode_frame(&s, FrameId(1)));
+    let map = f.blocks.as_ref().unwrap();
+    let probe = map.regions().unwrap();
+    let point = (81, 66);
+    let rect = BlockRect {
+        x: 80,
+        y: 64,
+        width: 16,
+        height: 16,
+    };
+    assert_eq!(map.region_at(point.0, point.1).unwrap().rect, rect);
+    let detail = probe.details(point).unwrap();
+    assert_eq!(detail.picture, PictureId(5));
+    let used = detail
+        .slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.motion.map(|_| i))
+        .collect::<Vec<_>>();
+    assert_eq!(used, [0, 4]);
+    let tr = probe.sample(point, Component::Y).unwrap();
+    assert_eq!(tr.block.rect, rect);
+    let [a, b] = tr.inputs.as_slice() else {
+        panic!("missing sources");
+    };
+    assert_eq!(
+        (a.picture, b.picture),
+        (Some(PictureId(0)), Some(PictureId(4)))
+    );
+    assert_eq!((a.reads[0].at, b.reads[0].at), (point, point));
+    assert_eq!((a.reads[0].value, b.reads[0].value), (62, 82));
+    let i = tr.selected;
+    assert_eq!(b.source_patch.as_ref().unwrap()[i], 82);
+    assert_eq!(
+        (
+            tr.block.predictor[i],
+            tr.block.residual[i],
+            tr.block.pre_filter[i]
+        ),
+        (72, 43, 115)
+    );
+    assert_eq!(
+        tr.stages
+            .iter()
+            .map(|st| (st.name, st.values[i]))
+            .collect::<Vec<_>>(),
+        [("Deblock", 115), ("CDEF", 114)]
+    );
+    let sub = probe.sample((85, 10), Component::Y).unwrap();
+    let input = &sub.inputs[0];
+    let mv = input.motion.unwrap();
+    assert_eq!((mv.delta, mv.denominator.get()), ([-2, -13], 8));
+    assert_eq!(input.reads.len(), 16);
+    assert_eq!((input.reads[0].at, input.reads[0].value), ((83, 7), 23));
+    assert_eq!(input.picture, Some(PictureId(3)));
+    assert_eq!(sub.block.predictor[sub.selected], 168);
+    // The eighth trigger shows P2, not the last reconstruction in its record.
+    let redisplayed = ready(c.decode_frame(&s, FrameId(8)));
+    let map = redisplayed.blocks.as_ref().unwrap();
+    let p = map.regions().unwrap();
+    let d = p.details((121, 66)).unwrap();
+    assert_eq!(d.picture, PictureId(2));
+    assert!(
+        d.fields
+            .iter()
+            .any(|(key, _)| *key == "show_existing_frame")
+    );
+    let tr = p.sample((121, 66), Component::Y).unwrap();
+    assert_eq!(tr.inputs[0].note.as_deref(), Some("1407 × 38/64 · Q4"));
+    assert_eq!(tr.inputs[1].note.as_deref(), Some("1344 × 26/64 · Q4"));
+    assert_eq!(tr.block.predictor[tr.selected], 86);
+    let edge = p.sample((125, 66), Component::Y).unwrap();
+    assert!(
+        edge.inputs[0]
+            .reads
+            .iter()
+            .any(|r| r.extended_from.is_some() && r.at.0 == 127)
+    );
+    assert_eq!(final_sample(&edge), 83);
+}
+
+// 194×142 testsrc2, yuv420p10le, aomenc --cpu-used=2 --enable-qm=1
+// --sb-size=128. Native sample oracles agree in aomdec and FFmpeg/libdav1d.
+#[test]
+fn quantizer_matrices_overlap_warp_and_wedge_keep_their_distinct_inputs() {
+    use analyzer_playback::dependencies::ReadRole;
+    let s = open(include_bytes!("av1-qm.ivf").as_slice());
+    let mut c = playback().video();
+    let mut trace = |i, at| {
+        let f = ready(c.decode_frame(&s, FrameId(i)));
+        let map = f.blocks.as_ref().unwrap();
+        let probe = map.regions().unwrap();
+        let tr = probe.sample(at, Component::Y).unwrap();
+        assert_eq!(tr.input_error, None);
+        tr
+    };
+    let pal = trace(0, (20, 10));
+    assert!(pal.fields.iter().any(|(k, v)| *k == "QM level" && v == "5"));
+    assert_eq!(pal.block.predictor[pal.selected], 201);
+    assert_eq!(final_sample(&pal), 208);
+    let overlap = trace(1, (25, 0));
+    assert_eq!(overlap.inputs.len(), 2);
+    assert!(overlap.inputs[1].note.as_ref().unwrap().contains("50/64"));
+    assert_eq!(final_sample(&overlap), 324);
+    let warp = trace(1, (50, 25));
+    let taps = &warp.inputs[0].reads;
+    assert_eq!(taps.len(), 4);
+    assert_eq!(
+        (taps[0].at, taps[0].role),
+        ((50, 24), ReadRole::Fir([127, 1]))
+    );
+    assert_eq!(final_sample(&warp), 221);
+    let wedge = trace(2, (170, 70));
+    let [a, b] = wedge.inputs.as_slice() else {
+        panic!("expected two wedge predictors")
+    };
+    assert_eq!(
+        (a.picture, b.picture),
+        (Some(PictureId(1)), Some(PictureId(0)))
+    );
+    assert_eq!((a.reads[0].value, b.reads[0].value), (397, 392));
+    assert_eq!(a.note.as_deref(), Some("6352 × 7/64 · Q4"));
+    assert_eq!(b.note.as_deref(), Some("6272 × 57/64 · Q4"));
+    assert_eq!(final_sample(&wedge), 393);
+}

@@ -1,7 +1,7 @@
 //! A probe always refers to the visible luma origin, including for cropped pictures.
 use super::*;
 use crate::{
-    components::heading,
+    components::{heading, readout},
     widgets::inspector::{group, note, value},
 };
 use analyzer_app::{AnalysisView, ReferenceSlot};
@@ -54,9 +54,8 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
             format!("{} × {}", frame.width, frame.height),
         ));
     if frame.source_bit_depth != 8 {
-        probe = probe.child(note(
-            t!("pixel_depth", depth = frame.source_bit_depth).into_owned(),
-        ));
+        let depth = t!("pixel_depth", depth = frame.source_bit_depth).into_owned();
+        probe = probe.child(readout("pixel-depth", depth.clone()).child(note(depth)));
     }
     if matches!(state, Some(DecodeState::CorruptedBestEffort { .. })) {
         probe = probe.child(note(t!("pixel_damaged")));

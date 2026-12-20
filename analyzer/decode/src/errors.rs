@@ -43,6 +43,9 @@ pub(crate) enum VideoIssue {
     #[context(from = codec_vp8::errors::Vp8CodecError)]
     #[error("Invalid VP codec configuration")]
     VpConfig,
+    #[context(from = fabric_av1::Av1Error)]
+    #[error("{}", av1_failure(.0).1)]
+    Av1,
     #[context(from = fabric_vp9::Vp9Error)]
     #[error("{}", vp9_failure(.0).1)]
     Vp9,
@@ -141,12 +144,29 @@ impl Diagnostic for VideoIssue {
             Self::OpenH264 { status, .. } => reason!("avc.decoder_status", status = *status),
             Self::Missing(_) => reason!("video.missing_dependency"),
             Self::VpConfig(_) => reason!("vp.config"),
+            Self::Av1(source) => reason!(av1_failure(source).0),
             Self::Vp9(source) => reason!(vp9_failure(source).0),
             Self::Vp8(source) => reason!(vp8_failure(source).0),
             Self::Hevc(source) => reason!(hevc_failure(source).0),
             Self::HevcBlocks(source) => source.diagnostic_or("hevc.blocks"),
             Self::MissingCtu(address) => reason!("hevc.missing_ctu", address = *address),
         })
+    }
+}
+
+fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
+    use fabric_av1::Av1Error;
+    match find_source::<Av1Error>(source) {
+        Some(Av1Error::NoSequenceHeader) => ("av1.config", "Missing AV1 sequence header"),
+        Some(Av1Error::NoKeyFrame) => ("av1.keyframe", "Missing AV1 reference picture"),
+        Some(Av1Error::Truncated) => ("av1.truncated", "Truncated AV1 frame or tile group"),
+        Some(Av1Error::Unsupported(_)) => (
+            "av1.unsupported",
+            "AV1 preview requires Main profile, 4:2:0 at 8 or 10 bits",
+        ),
+        Some(Av1Error::TooLarge { .. }) => ("av1.size", "AV1 dimensions exceed the decode limit"),
+        Some(Av1Error::Cancelled) => ("video.cancelled", "Video seek cancelled"),
+        _ => ("av1.decoder", "Invalid AV1 picture data"),
     }
 }
 

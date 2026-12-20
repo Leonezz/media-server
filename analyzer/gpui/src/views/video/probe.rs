@@ -1,4 +1,5 @@
 use super::*;
+use crate::components::readout;
 use rust_i18n::t;
 
 pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElement {
@@ -46,8 +47,13 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                 .text_xs()
                 .when_some(sample, |el, pixel| {
                     let swatch = u32::from_be_bytes([0, pixel.r, pixel.g, pixel.b]);
+                    let planes = if decoded.is_some_and(|frame| frame.source_bit_depth > 8) {
+                        "YUV (8 bit)"
+                    } else {
+                        "YUV"
+                    };
                     let values = format!(
-                        "#{swatch:06X} · YUV {} {} {} · RGB ≈ {} {} {}",
+                        "#{swatch:06X} · {planes} {} {} {} · RGB ≈ {} {} {}",
                         pixel.luma_y, pixel.chroma_u, pixel.chroma_v, pixel.r, pixel.g, pixel.b
                     );
                     el.child(
@@ -70,8 +76,7 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                             .child(format!("({}, {})", pixel.x, pixel.y)),
                     )
                     .child(
-                        div()
-                            .id("probe-values")
+                        readout("probe-values", values.clone())
                             .flex_1()
                             .min_w(px(76.))
                             .truncate()

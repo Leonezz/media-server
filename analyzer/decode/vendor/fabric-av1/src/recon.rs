@@ -103,6 +103,7 @@ impl TileDecoder<'_> {
             self.bit_depth,
         );
         let pmax = (1i32 << self.bit_depth) - 1;
+        let mut samples = self.f.inspection.as_mut().and_then(|i| i.samples.as_mut());
         let p = &mut self.f.cur.planes[plane];
         let stride = p.stride;
         for i in 0..h {
@@ -115,6 +116,16 @@ impl TileDecoder<'_> {
                 let xx = if flip_lr { w - j - 1 } else { j };
                 if x + xx >= p.width {
                     continue;
+                }
+                if let Some(s) = &mut samples {
+                    // Coefficients are in transform order, including the implied
+                    // zero bands. Residuals follow the output flips exactly.
+                    let cell = &mut s.cells[plane][row + xx];
+                    if yy < th && xx < tw {
+                        cell.level = self.quant[yy * tw + xx];
+                    }
+                    cell.dequantized = coeffs[yy * w + xx];
+                    cell.residual = residual[i * w + j];
                 }
                 let s = &mut p.data[row + xx];
                 *s = (i32::from(*s) + residual[i * w + j]).clamp(0, pmax) as u16;

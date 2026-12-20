@@ -229,9 +229,10 @@ pub fn restore_frame(
     cdef: &FrameBuf,
     deblocked: &FrameBuf,
     lr: &mut FrameBuf,
-) {
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<(), crate::Av1Error> {
     if !h.uses_lr {
-        return;
+        return Ok(());
     }
     let bd = u32::from(cdef.bit_depth);
     for plane in 0..cdef.planes.len() {
@@ -258,6 +259,7 @@ pub fn restore_frame(
         let luma_rows = (h.frame_height as usize).div_ceil(4);
         let mut row = 0;
         while row < luma_rows {
+            crate::inspect::check(cancelled)?;
             let stripe = (row * 4 + 8) / 64;
             let stripe_start = (-8 + 64 * stripe as i32) >> sy;
             let stripe_end = stripe_start + (64 >> sy) - 1;
@@ -311,6 +313,7 @@ pub fn restore_frame(
             row = next;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

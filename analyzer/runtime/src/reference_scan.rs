@@ -566,6 +566,21 @@ mod tests {
     }
 
     #[test]
+    fn av1_hidden_references_are_counted_once_even_on_later_redisplay() {
+        let bytes = include_bytes!("../../decode/tests/av1-ref.ivf");
+        let s =
+            analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.as_slice().into(), None).unwrap();
+        let scan = scan_references(analyzer_decode::playback(), &s, FrameId(2), None, || false);
+        assert_eq!(scan.frames.len(), 18);
+        assert!(scan.frames.iter().all(|r| r.status.is_verified()));
+        // P4 is hidden in record 1 and used by P5 in the same record.
+        assert!(scan.picture_users(PictureId(4)).contains(&PictureId(5)));
+        assert!(scan.picture_users(PictureId(4)).contains(&PictureId(6)));
+        assert_eq!(scan.frames[2].status, ScanStatus::NoReferences);
+        assert!(!scan.users(FrameId(1)).contains(&FrameId(2)));
+    }
+
+    #[test]
     fn vp9_picture_edges_distinguish_superframes_from_redisplay() {
         let bytes = include_bytes!("../../decode/tests/vp9-refs.ivf");
         let s = analyzer_inputs::Inputs::from_bytes("motion.ivf", bytes.as_slice().into(), None)

@@ -93,6 +93,8 @@ pub struct MiInfo {
 
 /// The per-frame state built up while decoding tiles and read by the loop filters.
 pub struct FrameState {
+    pub used_slots: u8,
+    pub inspection: Option<crate::inspect::Inspection>,
     pub cur: FrameBuf,
     pub mi_rows: usize,
     pub mi_cols: usize,
@@ -136,6 +138,8 @@ impl FrameState {
         let n = mi_stride * mi_alloc_rows;
         let cdef_stride = mi_stride / 16 + 1;
         FrameState {
+            used_slots: 0,
+            inspection: None,
             cur,
             mi_rows,
             mi_cols,

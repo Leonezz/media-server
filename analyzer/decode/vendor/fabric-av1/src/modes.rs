@@ -1878,7 +1878,7 @@ mod random_frames {
                     };
                 }
                 slot.frame = Some(Arc::new(SavedFrame {
-                    buf,
+                    buf: Arc::new(buf),
                     mf_ref_frames: (0..n).map(|_| r.range(-1, 7) as i8).collect(),
                     mf_mvs: (0..n)
                         .map(|_| [r.range(-4095, 4095) as i32, r.range(-4095, 4095) as i32])
@@ -2058,7 +2058,7 @@ mod random_frames {
             *v = r.below(8) as u8;
         }
         if h.use_ref_frame_mvs {
-            crate::motion_field::estimate(&mut st, &h, &seq, &refs);
+            crate::motion_field::estimate(&mut st, &h, &seq, &refs, &mut || false).unwrap();
         }
         // Tiles
         let sb4 = sb / 4;
@@ -2114,7 +2114,7 @@ mod random_frames {
                     .collect();
                 let mut cdf = cdfs.clone();
                 let res = TileDecoder::new(&seq, &h, &mut st, &refs, &data, &mut cdf, bounds)
-                    .decode_tile();
+                    .decode_tile(&mut || false);
                 if res.is_err() {
                     ok = false;
                     break 'tiles;
@@ -2125,22 +2125,25 @@ mod random_frames {
             return false;
         }
         if h.loop_filter_level[0] != 0 || h.loop_filter_level[1] != 0 {
-            crate::loop_filter::filter_frame(&mut st, &h, &seq);
+            crate::loop_filter::filter_frame(&mut st, &h, &seq, &mut || false).unwrap();
         }
-        let cdef = crate::cdef::cdef_frame(&st, &h, &seq);
+        let cdef = crate::cdef::cdef_frame(&st, &h, &seq, &mut || false).unwrap();
         if h.use_superres || h.uses_lr {
             let up_cur = if h.use_superres {
-                crate::superres::upscale(&st.cur, &h, sb)
+                crate::superres::upscale(&st.cur, &h, sb, &mut || false).unwrap()
             } else {
                 st.cur.clone()
             };
             let up_cdef = match &cdef {
-                Some(c) if h.use_superres => crate::superres::upscale(c, &h, sb),
+                Some(c) if h.use_superres => {
+                    crate::superres::upscale(c, &h, sb, &mut || false).unwrap()
+                }
                 Some(c) => c.clone(),
                 None => up_cur.clone(),
             };
             let mut lr = up_cdef.clone();
-            crate::restoration::restore_frame(&st, &h, &up_cdef, &up_cur, &mut lr);
+            crate::restoration::restore_frame(&st, &h, &up_cdef, &up_cur, &mut lr, &mut || false)
+                .unwrap();
             assert!(
                 lr.planes
                     .iter()
@@ -2155,7 +2158,7 @@ mod random_frames {
                 .all(|p| p.data.iter().all(|&v| u64::from(v) <= pmax)),
             "sample range"
         );
-        let _ = crate::motion_field::store(&st, &h, &seq, &refs);
+        let _ = crate::motion_field::store(&st, &h, &seq, &refs, &mut || false).unwrap();
         true
     }
 

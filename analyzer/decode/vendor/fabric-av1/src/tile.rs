@@ -223,7 +223,7 @@ impl<'a> TileDecoder<'a> {
     }
 
     /// `decode_tile`.
-    pub fn decode_tile(&mut self) -> Result<(), Av1Error> {
+    pub fn decode_tile(&mut self, cancelled: &mut dyn FnMut() -> bool) -> Result<(), Av1Error> {
         for p in 0..3 {
             self.above_level_ctx[p].fill(0);
             self.above_dc_ctx[p].fill(0);
@@ -249,6 +249,7 @@ impl<'a> TileDecoder<'a> {
             self.left_seg_pred_ctx.fill(0);
             let mut c = self.t.col_start;
             while c < self.t.col_end {
+                crate::inspect::check(cancelled)?;
                 self.read_deltas = self.hdr.delta_q_present;
                 // clear_cdef
                 self.f.set_cdef_idx(r, c, -1);
@@ -380,6 +381,9 @@ impl<'a> TileDecoder<'a> {
                 "a block is split into sizes that can't be",
             ));
         }
+        if let Some(trace) = &mut self.f.inspection {
+            trace.partition(num4x4 * 4, partition);
+        }
         match partition {
             PARTITION_NONE => self.decode_block(r, c, sub_size)?,
             PARTITION_HORZ => {
@@ -477,6 +481,13 @@ impl<'a> TileDecoder<'a> {
             self.reset_block_context();
         }
         self.store_block_info();
+        if let Some(trace) = &mut self.f.inspection {
+            trace.block(
+                &self.b,
+                self.hdr
+                    .qindex(false, self.b.segment_id, self.current_q_index),
+            );
+        }
         self.compute_prediction()?;
         self.residual()?;
         Ok(())
@@ -793,6 +804,7 @@ impl<'a> TileDecoder<'a> {
         if start_x >= max_x || start_y >= max_y {
             return Ok(());
         }
+        let mut edges = crate::inspect::Edges::default();
         if !self.b.is_inter {
             if (plane == 0 && self.b.palette_size_y > 0)
                 || (plane != 0 && self.b.palette_size_uv > 0)
@@ -824,6 +836,15 @@ impl<'a> TileDecoder<'a> {
                     (sub_row >> sy) + step_y as isize,
                     (sub_col >> sx) - 1,
                 );
+                edges = crate::inspect::Edges {
+                    left: al || x > 0,
+                    above: au || y > 0,
+                    above_right: have_ar,
+                    below_left: have_bl,
+                    enabled: self.seq.enable_intra_edge_filter,
+                    filter_type: self.f.inspection.is_some() && self.filter_type(plane),
+                    max_luma: [self.b.max_luma_w as u16, self.b.max_luma_h as u16],
+                };
                 self.predict_intra(
                     plane,
                     start_x,
@@ -845,11 +866,26 @@ impl<'a> TileDecoder<'a> {
                 self.b.max_luma_h = start_y + step_y * 4;
             }
         }
-        if !self.b.skip {
-            let eob = self.coeffs(plane, start_x, start_y, tx_sz)?;
-            if eob > 0 {
-                self.reconstruct(plane, start_x, start_y, tx_sz);
-            }
+        if let Some(samples) = self.f.inspection.as_mut().and_then(|i| i.samples.as_mut()) {
+            samples.predictor(&self.f.cur, plane, start_x, start_y, tx_sz);
+        }
+        let eob = if self.b.skip {
+            0
+        } else {
+            self.coeffs(plane, start_x, start_y, tx_sz)?
+        };
+        if let Some(trace) = &mut self.f.inspection {
+            trace.transform(
+                plane,
+                (start_x, start_y),
+                tx_sz,
+                (eob > 0).then_some(self.plane_tx_type),
+                eob,
+                edges,
+            );
+        }
+        if eob > 0 {
+            self.reconstruct(plane, start_x, start_y, tx_sz);
         }
         let stride = self.f.mi_stride;
         for i in 0..step_y {
@@ -1142,7 +1178,7 @@ mod tests {
         let mut td = TileDecoder::new(
             &s.seq, &s.hdr, &mut s.st, &s.refs, &data, &mut s.cdf, bounds,
         );
-        let result = td.decode_tile();
+        let result = td.decode_tile(&mut || false);
         // Zeros read as some blocks; either they fit in the data or the tile is found to end too soon
         assert!(result.is_ok() || result == Err(Av1Error::Corrupt("a tile's data ends too soon")));
         assert!(s.st.mi(0, 0).written);

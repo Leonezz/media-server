@@ -87,8 +87,13 @@ impl Scale {
     }
 }
 
-fn hit(bounds: Bounds<Pixels>, position: Point<Pixels>, n: usize) -> Option<usize> {
-    if bounds.is_empty() || n == 0 {
+fn hit(
+    bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+    columns: usize,
+    rows: usize,
+) -> Option<usize> {
+    if bounds.is_empty() || columns == 0 || rows == 0 {
         return None;
     }
     let col = f32::from(position.x - bounds.origin.x) / f32::from(bounds.size.width);
@@ -96,7 +101,7 @@ fn hit(bounds: Bounds<Pixels>, position: Point<Pixels>, n: usize) -> Option<usiz
     if !(0.0..1.0).contains(&col) || !(0.0..1.0).contains(&row) {
         return None;
     }
-    Some((row * n as f32) as usize * n + (col * n as f32) as usize)
+    Some((row * rows as f32) as usize * columns + (col * columns as f32) as usize)
 }
 
 /// A zoomed grid follows the selected 4×4 tile. Cursors always keep their
@@ -104,35 +109,38 @@ fn hit(bounds: Bounds<Pixels>, position: Point<Pixels>, n: usize) -> Option<usiz
 #[derive(Clone, Copy)]
 struct GridWindow {
     stride: usize,
-    side: usize,
+    columns: usize,
+    rows: usize,
     start: usize,
 }
 
 impl GridWindow {
     fn new(stride: usize, count: usize, selected: usize, zoom: bool) -> Option<Self> {
-        let pixels = stride.checked_mul(stride)?;
-        if selected >= pixels || count < pixels {
+        if stride == 0 || selected >= count || !count.is_multiple_of(stride) {
             return None;
         }
-        let side = if zoom { stride.min(4) } else { stride };
-        let origin = |i: usize| (i / side * side).min(stride - side);
-        let x = origin(selected % stride);
-        let y = origin(selected / stride);
+        let axis = |length: usize, index: usize| {
+            let n = if zoom { length.min(4) } else { length };
+            ((index / n * n).min(length - n), n)
+        };
+        let (x, columns) = axis(stride, selected % stride);
+        let (y, rows) = axis(count / stride, selected / stride);
         Some(Self {
             stride,
-            side,
+            columns,
+            rows,
             start: y * stride + x,
         })
     }
 
     fn raster(self, i: usize) -> usize {
-        self.start + i / self.side * self.stride + i % self.side
+        self.start + i / self.columns * self.stride + i % self.columns
     }
 
     fn local(self, i: usize) -> Option<usize> {
         let offset = i.checked_sub(self.start)?;
         let (x, y) = (offset % self.stride, offset / self.stride);
-        (x < self.side && y < self.side).then(|| y * self.side + x)
+        (x < self.columns && y < self.rows).then(|| y * self.columns + x)
     }
 }
 
@@ -172,7 +180,7 @@ fn draw_label(
 pub(super) struct Grid {
     pub width: f32,
     pub height: f32,
-    pub side: usize,
+    pub columns: usize,
     pub values: Vec<i32>,
     pub selected: usize,
     pub marker: Option<usize>,
@@ -194,7 +202,7 @@ impl Grid {
             .bg(colors::bg_canvas());
         let (Some(scale), Some(view)) = (
             Scale::new(signed, &self.values, depth),
-            GridWindow::new(self.side, self.values.len(), self.selected, self.zoom),
+            GridWindow::new(self.columns, self.values.len(), self.selected, self.zoom),
         ) else {
             return panel
                 .text_color(colors::warning())
@@ -202,13 +210,15 @@ impl Grid {
         };
         let bounds = Rc::new(Cell::new(None));
         let target = bounds.clone();
-        let n = view.side;
+        let n = view.columns.max(view.rows);
         let values = self.values;
         let separate_dc = self.separate_dc;
         let marker = self.marker.and_then(|i| view.local(i));
         let selected = view.local(self.selected).unwrap();
         let inspect = move |position, cx: &mut App| {
-            if let Some(i) = target.get().and_then(|b| hit(b, position, n))
+            if let Some(i) = target
+                .get()
+                .and_then(|b| hit(b, position, view.columns, view.rows))
                 && i != selected
             {
                 on_select(view.raster(i), cx);
@@ -227,17 +237,17 @@ impl Grid {
                 canvas(
                     move |area, _, _| bounds.set(Some(area)),
                     move |area, _, window, cx| {
-                        let w = area.size.width / n as f32;
-                        let h = area.size.height / n as f32;
+                        let w = area.size.width / view.columns as f32;
+                        let h = area.size.height / view.rows as f32;
                         let cell_bounds = |i: usize| {
                             let origin = point(
-                                area.origin.x + w * (i % n) as f32,
-                                area.origin.y + h * (i / n) as f32,
+                                area.origin.x + w * (i % view.columns) as f32,
+                                area.origin.y + h * (i / view.columns) as f32,
                             );
                             Bounds::new(origin, size(w, h))
                         };
                         let gap = if n <= 16 { px(0.5) } else { px(0.) };
-                        for i in 0..n * n {
+                        for i in 0..view.columns * view.rows {
                             let index = view.raster(i);
                             let value = values[index];
                             let (bg, fg) = scale.color(value);
@@ -316,15 +326,35 @@ mod tests {
     #[test]
     fn matrix_hit_testing_respects_half_open_edges_and_scroll_offsets() {
         let wide = Bounds::new(point(px(60.), px(10.)), size(px(224.), px(176.)));
-        assert_eq!(hit(wide, point(px(172.), px(98.)), 8), Some(36));
-        assert_eq!(hit(wide, point(px(283.), px(185.)), 8), Some(63));
+        assert_eq!(hit(wide, point(px(172.), px(98.)), 8, 8), Some(36));
+        assert_eq!(hit(wide, point(px(283.), px(185.)), 8, 8), Some(63));
         let bounds = Bounds::new(point(px(51.), px(-13.)), size(px(GRID), px(GRID)));
         for n in [2, 4, 8, 16, 32, 64] {
-            assert_eq!(hit(bounds, bounds.origin, n), Some(0));
-            assert_eq!(hit(bounds, point(px(210.9), px(146.9)), n), Some(n * n - 1));
-            assert_eq!(hit(bounds, point(px(211.), px(140.)), n), None);
-            assert_eq!(hit(bounds, point(px(52.), px(147.)), n), None);
-            assert_eq!(hit(bounds, point(px(50.), px(3.)), n), None);
+            assert_eq!(hit(bounds, bounds.origin, n, n), Some(0));
+            assert_eq!(
+                hit(bounds, point(px(210.9), px(146.9)), n, n),
+                Some(n * n - 1)
+            );
+            assert_eq!(hit(bounds, point(px(211.), px(140.)), n, n), None);
+            assert_eq!(hit(bounds, point(px(52.), px(147.)), n, n), None);
+            assert_eq!(hit(bounds, point(px(50.), px(3.)), n, n), None);
+        }
+    }
+
+    #[test]
+    fn rectangular_matrices_keep_raster_positions_across_zoom_and_expanded_edges() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(128.), px(104.)));
+        assert_eq!(hit(bounds, point(px(64.), px(52.)), 8, 4), Some(20));
+        assert_eq!(hit(bounds, point(px(127.), px(103.)), 13, 8), Some(103));
+        assert_eq!(hit(bounds, point(px(128.), px(103.)), 13, 8), None);
+        for (cols, rows) in [(4, 16), (16, 4), (2, 8), (51, 32), (13, 8)] {
+            for selected in 0..cols * rows {
+                for zoom in [false, true] {
+                    let view = GridWindow::new(cols, cols * rows, selected, zoom).unwrap();
+                    assert_eq!(view.raster(view.local(selected).unwrap()), selected);
+                    assert!(view.raster(view.columns * view.rows - 1) < cols * rows);
+                }
+            }
         }
     }
 
@@ -344,7 +374,7 @@ mod tests {
             for selected in 0..n * n {
                 let view = GridWindow::new(n, n * n, selected, true).unwrap();
                 assert_eq!(view.raster(view.local(selected).unwrap()), selected);
-                for i in 0..view.side * view.side {
+                for i in 0..view.columns * view.rows {
                     assert!(view.raster(i) < n * n);
                     assert_eq!(view.local(view.raster(i)), Some(i));
                 }
