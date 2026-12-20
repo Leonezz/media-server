@@ -65,10 +65,14 @@ struct Partition {
 
 enum Focus {
     Byte(usize),
+    Adjacent,
     OtherPartition,
     Seeking(ScopeSpec, u32),
     SelectedGroup,
 }
+
+// Bound both the prefix while seeking and the combined neighboring pages.
+const MAX_UNFOCUSED_NODES: usize = SyntaxTree::MAX_NODES / 4;
 
 /// Retain only the open path, its direct sibling counts and the last
 /// decision. A later error can then be shown at its original path.
@@ -144,12 +148,13 @@ impl ArithmeticTrace {
             Some(InspectFocus::Byte(byte)) if (start..start + len).contains(&byte) => {
                 Focus::Byte((byte - start).saturating_mul(8))
             }
-            Some(InspectFocus::Byte(byte))
-                if byte < input_len && owner.arithmetic_page_size.is_none() =>
-            {
-                Focus::OtherPartition
+            Some(InspectFocus::Byte(byte)) if byte < input_len => {
+                if owner.arithmetic_page_size.is_some() {
+                    Focus::Adjacent
+                } else {
+                    Focus::OtherPartition
+                }
             }
-            // A paged view also includes the first page of adjacent partitions.
             _ => Focus::Byte(0),
         };
         Self(Some(Box::new(Partition {
@@ -271,13 +276,18 @@ impl ArithmeticTrace {
         self.0.as_ref().is_none_or(|p| Arc::ptr_eq(&p.owner, owner))
     }
 
-    pub(super) fn finish(self) -> Option<(NodeId, u32, SyntaxTree)> {
+    pub(super) fn finish(self, mounted: usize) -> Option<(NodeId, u32, SyntaxTree)> {
         let mut p = *self.0?;
         p.flush_later();
-        if matches!(p.focus, Focus::OtherPartition | Focus::Seeking(..))
-            && p.failure.is_none()
-            && !p.builder.output_omitted()
-        {
+        // Interactive pages include small neighboring partitions. Their
+        // combined previews must leave room for the requested group, even
+        // when the codec finishes partitions in a different order.
+        let fold = match p.focus {
+            Focus::Adjacent => mounted + p.builder.node_count() > MAX_UNFOCUSED_NODES,
+            Focus::OtherPartition | Focus::Seeking(..) => true,
+            _ => false,
+        };
+        if fold && p.failure.is_none() && !p.builder.output_omitted() {
             // A different tile must not consume the selected tile's budget.
             p.fold_prefix();
         }
@@ -327,10 +337,15 @@ impl Partition {
             return false;
         }
         let used = self.builder.last_id().index();
+        // A single group may exceed the page target before the top-level
+        // scope closes. Fold it while its enclosing path is still intact.
+        if matches!(self.focus, Focus::Adjacent) && used >= MAX_UNFOCUSED_NODES {
+            self.focus = Focus::OtherPartition;
+        }
         let (before, after) = match self.focus {
             Focus::Byte(bit) => (self.pos < bit, self.pos >= bit.saturating_add(8)),
             Focus::Seeking(..) | Focus::OtherPartition => (true, false),
-            Focus::SelectedGroup => (false, true),
+            Focus::Adjacent | Focus::SelectedGroup => (false, true),
         };
         if let Some(page) = self.owner.arithmetic_page_size
             && self.builder.scope_path().0.len() == 1
@@ -349,7 +364,7 @@ impl Partition {
                 return true;
             }
         }
-        if before && used >= super::tree::MAX_NODES / 4 {
+        if before && used >= MAX_UNFOCUSED_NODES {
             self.fold_prefix();
         }
         true
@@ -1072,6 +1087,56 @@ mod tests {
         assert_eq!(tree.diagnostics.len(), 1);
         assert_eq!(tree.diagnostics[0].node_id, bad.id);
         assert_eq!(tree.diagnostics[0].span, bad.span);
+    }
+
+    #[test]
+    fn adjacent_first_pages_share_a_budget_even_when_groups_exceed_the_page() {
+        let f = Packet::F;
+        // A top-level coding group can be much larger than the page target.
+        // Try both one oversized group and many individually small partitions.
+        for (parts, len) in [
+            (1, SyntaxTree::MAX_NODES / 8 + 1),
+            (8, SyntaxTree::MAX_NODES / 48),
+        ] {
+            let byte = parts * len;
+            let mut c = InspectByteReader::new_root_with_options(
+                Packet::SCHEMA.root,
+                Bytes::from(vec![0; byte + 1]),
+                crate::InspectOptions::new().with_arithmetic_page(byte, 64),
+            );
+            for i in 0..parts {
+                let (_, mut a) = c.take_partition(f.data, Some(i as u32), len).unwrap();
+                let block = a.enter(f.block, Some(i as u32));
+                for end in 1..=len * 8 {
+                    a.symbol(f.token, SyntaxValue::Bool(false), end, false);
+                }
+                a.exit(block);
+                c.finish_partition(a);
+            }
+            let (_, mut a) = c.take_partition(f.data, Some(parts as u32), 1).unwrap();
+            a.symbol(f.token, SyntaxValue::UInt(42), 8, false);
+            c.finish_partition(a);
+            let report = c.finish_exact(Ok::<_, WireCodecError>(()));
+            report.parsed.unwrap();
+            let t = report.tree;
+            assert!(!t.output_budget_exhausted);
+            assert!(t.diagnostics.is_empty());
+            assert!(t.has_omitted_ranges());
+            let selected = t
+                .find_by_path(&format!("data[{parts}].symbols.token"))
+                .unwrap();
+            assert_eq!(selected.value, SyntaxValue::UInt(42));
+            assert_eq!(selected.span.byte_range(), byte..byte + 1);
+            assert_eq!(
+                t.node_at_bit(BitPos::from_byte(byte)),
+                BitHit::Node(selected.id)
+            );
+            let visible = t.nodes.iter().filter(|n| n.name() == "token").count();
+            assert_eq!(
+                visible as u64 + t.omitted_entry_count(),
+                (byte * 8 + 1) as u64
+            );
+        }
     }
 
     #[test]
