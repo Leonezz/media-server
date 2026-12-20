@@ -416,7 +416,7 @@ impl SessionState {
             if !view.can_expand_mp4_path(path) {
                 return;
             }
-            Arc::make_mut(view).expand_mp4_path(&self.session, path)
+            Arc::make_mut(view).restore_mp4_path(&self.session, path)
         } else if let Some(byte) = byte
             && view.can_expand_mp4_byte(byte)
         {
@@ -426,6 +426,9 @@ impl SessionState {
         } else {
             return;
         };
+        // A drill-down may have committed several groups before a later
+        // page hit its budget. Reconcile pins with the tree we actually have.
+        self.refresh_watches();
         if let Err(err) = result {
             super::inspection::report_mp4_expand_failure("inspect.reveal_mp4", &err);
         }
@@ -1071,225 +1074,9 @@ mod tests {
         ));
     }
 
-    fn build_large_ctts_mp4(ctts_count: usize) -> (Vec<u8>, usize) {
-        use mp4_formats::{
-            boxes::{
-                AudioSampleEntryHeader, AvcSampleEntryKind, ChunkOffsetBox, CompositionOffsetBox,
-                CttsEntries, CttsEntryV1, FileTypeBox, HandlerBox, MediaBox, MediaDataBox,
-                MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox,
-                SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleSizeMode, SampleTableBox,
-                SampleToChunkBox, StscEntry, SttsEntry, TimeToSampleBox, TrackBox, TrackHeaderBox,
-                VisualSampleEntryHeader, VisualSampleExtensions,
-            },
-            descriptors::EsdsBox,
-            fourcc::FourCC,
-            header::{FullBoxHeader, encode_box},
-            mp4_box::Mp4Box,
-        };
-        use std::num::NonZeroU32;
-        use wire_codec::WireInspect;
-
-        let ftyp = encode_box(
-            FourCC::FTYP,
-            &FileTypeBox {
-                major_brand: FourCC::ISOM,
-                minor_version: 512,
-                compatible_brands: vec![FourCC::ISOM],
-            },
-        )
-        .unwrap();
-        let make_audio = |track_id: u32| TrackBox {
-            tkhd: TrackHeaderBox::default_audio(track_id, 2000),
-            tref: None,
-            edts: None,
-            mdia: MediaBox {
-                mdhd: MediaHeaderBox {
-                    timescale: NonZeroU32::new(48_000).unwrap(),
-                    duration: 96_000,
-                    ..Default::default()
-                },
-                hdlr: HandlerBox::audio("SoundHandler"),
-                minf: MediaInformationBox {
-                    media_header: None,
-                    dinf: None,
-                    stbl: SampleTableBox {
-                        stsd: SampleDescriptionBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            entries: vec![SampleEntry::Mp4a {
-                                audio: AudioSampleEntryHeader::new(2, 48_000),
-                                esds: EsdsBox::from_aac_audio_specific_config(
-                                    track_id as u16,
-                                    vec![0x11, 0x90].into(),
-                                    128_000,
-                                ),
-                                btrt: None,
-                                chnl: None,
-                            }],
-                        },
-                        stts: TimeToSampleBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            entries: vec![SttsEntry {
-                                sample_count: 1,
-                                sample_delta: 1024,
-                            }],
-                        },
-                        ctts: None,
-                        stsc: SampleToChunkBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            entries: vec![StscEntry {
-                                first_chunk: NonZeroU32::new(1).unwrap(),
-                                samples_per_chunk: 1,
-                                sample_description_index: NonZeroU32::new(1).unwrap(),
-                            }],
-                        },
-                        stsz: SampleSizeBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            mode: SampleSizeMode::Uniform {
-                                sample_size: NonZeroU32::new(4).unwrap(),
-                                sample_count: 1,
-                            },
-                        },
-                        stco: ChunkOffsetBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            offsets: vec![0],
-                        },
-                        stss: None,
-                        sdtp: None,
-                        sbgp: Vec::new(),
-                        sgpd: Vec::new(),
-                    },
-                },
-            },
-            udta: None,
-            meta: None,
-        };
-        let mut moov = MovieBox {
-            mvhd: MovieHeaderBox {
-                duration: 2000,
-                next_track_id: 4,
-                ..Default::default()
-            },
-            tracks: vec![
-                TrackBox {
-                    tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
-                    tref: None,
-                    edts: None,
-                    mdia: MediaBox {
-                        mdhd: MediaHeaderBox {
-                            timescale: NonZeroU32::new(30_000).unwrap(),
-                            duration: 60_000,
-                            ..Default::default()
-                        },
-                        hdlr: HandlerBox::video("VideoHandler"),
-                        minf: MediaInformationBox {
-                            media_header: None,
-                            dinf: None,
-                            stbl: SampleTableBox {
-                                stsd: SampleDescriptionBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    entries: vec![SampleEntry::Avc {
-                                        kind: AvcSampleEntryKind::Avc1,
-                                        visual: VisualSampleEntryHeader::new(1280, 720),
-                                        avcc: vec![1, 100, 0, 31, 0xff].into(),
-                                        pasp: None,
-                                        btrt: None,
-                                        visual_ext: VisualSampleExtensions::default(),
-                                    }],
-                                },
-                                stts: TimeToSampleBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    entries: vec![SttsEntry {
-                                        sample_count: ctts_count as u32,
-                                        sample_delta: 1000,
-                                    }],
-                                },
-                                ctts: Some(CompositionOffsetBox {
-                                    full_header: FullBoxHeader::new(1, 0),
-                                    entries: CttsEntries::V1(
-                                        (0..ctts_count)
-                                            .map(|i| CttsEntryV1 {
-                                                sample_count: 1,
-                                                sample_offset: if i == ctts_count - 1 {
-                                                    -777
-                                                } else {
-                                                    i as i32
-                                                },
-                                            })
-                                            .collect(),
-                                    ),
-                                }),
-                                stsc: SampleToChunkBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    entries: vec![StscEntry {
-                                        first_chunk: NonZeroU32::new(1).unwrap(),
-                                        samples_per_chunk: ctts_count as u32,
-                                        sample_description_index: NonZeroU32::new(1).unwrap(),
-                                    }],
-                                },
-                                stsz: SampleSizeBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    mode: SampleSizeMode::Uniform {
-                                        sample_size: NonZeroU32::new(4).unwrap(),
-                                        sample_count: ctts_count as u32,
-                                    },
-                                },
-                                stco: ChunkOffsetBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    offsets: vec![0],
-                                },
-                                stss: None,
-                                sdtp: None,
-                                sbgp: Vec::new(),
-                                sgpd: Vec::new(),
-                            },
-                        },
-                    },
-                    udta: None,
-                    meta: None,
-                },
-                make_audio(2),
-                make_audio(3),
-            ],
-            mvex: None,
-            udta: None,
-            meta: None,
-            pssh: Vec::new(),
-        };
-        let moov_len = encode_box(FourCC::MOOV, &moov).unwrap().len();
-        let mdat_payload_offset = (ftyp.len() + moov_len + 8) as u64;
-        for track in &mut moov.tracks {
-            track.mdia.minf.stbl.stco.offsets = vec![mdat_payload_offset];
-        }
-        let moov_bytes = encode_box(FourCC::MOOV, &moov).unwrap();
-        assert_eq!(moov_bytes.len(), moov_len);
-        let probe = Mp4Box::inspect_bytes(moov_bytes.clone());
-        let last_offset_byte = probe
-            .tree
-            .find_by_path(&format!("ctts.entries[64..{ctts_count}]"))
-            .unwrap()
-            .span
-            .byte_range()
-            .end
-            - 2;
-        let mdat = encode_box(
-            FourCC::MDAT,
-            &MediaDataBox {
-                data: vec![0u8; ctts_count * 4].into(),
-            },
-        )
-        .unwrap();
-        let mut out = Vec::with_capacity(ftyp.len() + moov_bytes.len() + mdat.len());
-        out.extend_from_slice(&ftyp);
-        out.extend_from_slice(&moov_bytes);
-        out.extend_from_slice(&mdat);
-        (out, last_offset_byte)
-    }
-
-    #[test]
-    fn reveal_mp4_drills_through_nested_omitted_ranges_for_byte_and_path_restore() {
-        let (mp4_bytes, last_offset_byte) = build_large_ctts_mp4(16_243);
-        let session =
-            AnalysisSession::from_bytes("large_ctts.mp4", mp4_bytes.into(), None).unwrap();
+    fn large_ctts_tab() -> (SessionState, PacketId, usize) {
+        let (mp4_bytes, last_offset_byte) = demo::build_three_track_large_ctts_mp4(16_243);
+        let session = AnalysisSession::from_bytes("large_ctts.mp4", mp4_bytes, None).unwrap();
         let moov_packet = session
             .packets
             .iter()
@@ -1299,6 +1086,87 @@ mod tests {
         let (mut tab, _) = SessionState::new(SessionId(1), "mp4".into(), None, false, session);
         tab.select_anchor(EntityAnchor::Packet(moov_packet), true);
 
+        (tab, moov_packet, last_offset_byte)
+    }
+
+    #[test]
+    fn history_restores_an_intermediate_group_without_expanding_its_entries() {
+        let (mut tab, _, _) = large_ctts_tab();
+        let root = tab.inspect_view.as_ref().unwrap().tree.omitted_ranges()[0].id;
+        assert!(tab.expand_syntax_node(root));
+        let tree = &tab.inspect_view.as_ref().unwrap().tree;
+        let group = tree.find_by_path("ctts.entries[64..4160]").unwrap().id;
+        let before = tree.coverage();
+        tab.select_syntax_node(group);
+        let saved = tab.current_position();
+        tab.select_anchor(EntityAnchor::Packet(PacketId(0)), true);
+        tab.navigate_back();
+        assert_eq!(tab.current_position().field, saved.field);
+        let tree = &tab.inspect_view.as_ref().unwrap().tree;
+        assert_eq!(tree.coverage(), before);
+        assert!(tree.find_by_path("ctts.entries[64]").is_none());
+    }
+
+    fn full_budget_tab() -> (SessionState, PacketId, usize, NodeId) {
+        let (mut tab, moov, last_byte) = large_ctts_tab();
+        tab.analysis_view = AnalysisView::Bitstream;
+        let view = Arc::make_mut(tab.inspect_view.as_mut().unwrap());
+        let range = view.tree.omitted_ranges()[0].id;
+        // Fill the node budget without changing which entries are omitted.
+        let template = view.tree.nodes[1].clone();
+        while view.tree.nodes.len() < 32 * 1024 {
+            let mut n = template.clone();
+            n.id = NodeId(view.tree.nodes.len() as u32);
+            view.tree.nodes.push(n);
+        }
+        (tab, moov, last_byte, range)
+    }
+
+    #[test]
+    fn automatic_reveal_remembers_budget_rejections_for_byte_and_path() {
+        let path = "ctts.entries[16242].sample_offset";
+        for by_byte in [true, false] {
+            let (mut tab, _, last_byte, range) = full_budget_tab();
+            let view = tab.inspect_view.as_ref().unwrap();
+            assert!(view.can_expand_mp4_byte(last_byte) && view.can_expand_mp4_path(path));
+            let old = view.tree.coverage();
+            if by_byte {
+                tab.reveal_mp4(Some(last_byte), None);
+            } else {
+                tab.reveal_mp4(None, Some(path));
+            }
+            let view = tab.inspect_view.as_ref().unwrap();
+            assert!(view.mp4_range_blocked(range));
+            assert_eq!(view.tree.coverage(), old);
+            assert!(!view.can_expand_mp4_byte(last_byte));
+            assert!(!view.can_expand_mp4_path(path));
+        }
+    }
+
+    #[test]
+    fn expansion_budget_is_visible_and_rejected_range_is_disabled_until_reopen() {
+        let (mut tab, moov, last_byte, range) = full_budget_tab();
+        let old = tab.inspect_view.as_ref().unwrap().tree.coverage();
+        assert!(!tab.expand_syntax_node(range));
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(view.tree.coverage(), old);
+        assert!(view.mp4_expansion_limited() && view.mp4_range_blocked(range));
+        assert!(!view.expandable_mp4(range));
+        assert!(view.error_message.is_none());
+        tab.select_syntax_node(range);
+        assert_eq!(
+            tab.context_guide().body,
+            rust_i18n::t!("bitstream_expand_budget")
+        );
+        tab.select_anchor(EntityAnchor::Packet(PacketId(0)), false);
+        tab.select_anchor(EntityAnchor::Packet(moov), false);
+        assert!(!tab.inspect_view.as_ref().unwrap().mp4_expansion_limited());
+        assert!(tab.select_byte_offset(last_byte).is_some());
+    }
+
+    #[test]
+    fn reveal_mp4_drills_through_nested_omitted_ranges_for_byte_and_path_restore() {
+        let (mut tab, moov_packet, last_offset_byte) = large_ctts_tab();
         let selected = tab
             .select_byte_offset(last_offset_byte)
             .expect("selected node");
@@ -1316,9 +1184,14 @@ mod tests {
                 .contains("entries[16242]")
         );
 
+        let pin = saved.field.unwrap().path;
+        tab.toggle_watch_path(pin.clone());
+        assert!(tab.watched_fields.contains(&pin));
+
         // Navigate away and back -> restores exact field inside nested OmittedRange.
         tab.select_anchor(EntityAnchor::Packet(PacketId(0)), true);
         tab.navigate_back();
+        assert!(tab.watched_fields.contains(&pin));
         let restored = tab.selection.selected_node_id.unwrap();
         let view = tab.inspect_view.as_ref().unwrap();
         assert_eq!(
@@ -1329,6 +1202,10 @@ mod tests {
         // Fresh moov view -> restore using logical path without wrapper segments.
         tab.select_anchor(EntityAnchor::Packet(PacketId(0)), false);
         tab.select_anchor(EntityAnchor::Packet(moov_packet), false);
+        assert!(!tab.watched_fields.contains(&pin));
+        tab.select_byte_offset(last_offset_byte).unwrap();
+        assert!(tab.watched_fields.contains(&pin));
+        tab.refresh_inspect_view();
         let logical_field = crate::FieldPosition {
             target: InspectTarget::IsobmffBox,
             path: "ctts.entries[16242].sample_offset".to_owned(),

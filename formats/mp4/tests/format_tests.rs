@@ -2750,6 +2750,65 @@ fn mp4_malformed_and_truncated_table_tails_match_wire_decode() {
 }
 
 #[test]
+fn packed_stz2_uses_sample_indices_and_exact_nibble_spans() {
+    use mp4_formats::inspect::{
+        DEFAULT_PAGE_SIZE, expand_omitted_ranges_for_byte, expand_omitted_ranges_for_path,
+    };
+    use std::num::NonZeroUsize;
+    use wire_codec::{BitHit, BitPos, InspectOptions, TableSelection, TableWindow};
+
+    for count in [0usize, 1, 63, 64, 65, 149, 150, 151] {
+        let stz2 = CompactSampleSizeBox {
+            full_header: FullBoxHeader::new(0, 0),
+            field_size: 4,
+            sample_sizes: (0..count).map(|i| (i % 16) as u16).collect(),
+        };
+        let bytes = stz2.encode_to_bytes().unwrap();
+        let report = CompactSampleSizeBox::inspect_bytes(bytes.clone());
+        assert_eq!(report.parsed.unwrap(), stz2);
+        assert_eq!(
+            CompactSampleSizeBox::decode_exact(bytes.clone()).unwrap(),
+            stz2
+        );
+        let mut tree = report.tree;
+        assert_eq!(tree.omitted_entry_count(), count.saturating_sub(64) as u64);
+        let pos = |idx: usize| BitPos::new(12 + (idx / 2) as u32, (idx % 2 * 4) as u8);
+        let padding = tree.find_by_path("padding");
+        assert_eq!(padding.is_some(), count % 2 == 1);
+        if let Some(padding) = padding {
+            assert_eq!(padding.span.start, pos(count));
+            assert_eq!(padding.span.end, pos(count + 1));
+        }
+        if count <= 64 {
+            continue;
+        }
+        let omitted = tree.omitted_ranges()[0];
+        assert_eq!(omitted.span.start, pos(64));
+        assert_eq!(omitted.span.end, pos(count));
+        let last = count - 1;
+        let path = format!("sample_sizes[{last}]");
+        expand_omitted_ranges_for_path(&mut tree, &bytes, &path, DEFAULT_PAGE_SIZE).unwrap();
+        let sample = tree.find_by_path(&path).unwrap();
+        assert_eq!(sample.value, SyntaxValue::UInt((last % 16) as u64));
+        assert_eq!(sample.span.start, pos(last));
+        assert_eq!(sample.span.end, pos(count));
+        assert_eq!(tree.node_at_bit(pos(last)), BitHit::Node(sample.id));
+
+        // Both ends of a custom window can share a byte with omitted samples.
+        let opt = InspectOptions::new()
+            .with_table_selection(TableSelection::window_at(12, TableWindow::new(61, 63)));
+        let mut tree = CompactSampleSizeBox::inspect_bytes_with_options(bytes.clone(), opt).tree;
+        assert_eq!(tree.omitted_entry_count(), (count - 2) as u64);
+        let page = NonZeroUsize::new(3).unwrap();
+        expand_omitted_ranges_for_byte(&mut tree, &bytes, pos(63).byte as usize, page).unwrap();
+        let low = tree.find_by_path("sample_sizes[63]").unwrap();
+        assert_eq!(low.span.start, pos(63));
+        assert_eq!(low.value, SyntaxValue::UInt(15));
+        assert_eq!(tree.node_at_bit(pos(63)), BitHit::Node(low.id));
+    }
+}
+
+#[test]
 fn remaining_migrated_mp4_tables_bound_oversized_and_keep_small_inline() {
     use wire_codec::DEFAULT_TABLE_INLINE_LIMIT;
 
@@ -3089,7 +3148,10 @@ fn review_lazy_expansion_stops_at_the_shared_output_budget() {
     }
     assert!(matches!(
         rejected,
-        Some(ExpandError::Graft(GraftError::Budget))
+        Some(ExpandError::Graft {
+            source: GraftError::Budget,
+            ..
+        })
     ));
     assert!(tree.nodes.len() <= 32 * 1024);
     assert!(
@@ -3107,6 +3169,29 @@ fn review_query_resolver_rejects_unmaterialized_ambiguous_and_missing_targets() 
 
     let (moov, _) = build_oversized_three_track_moov(16_243, false);
     let mut tree = Mp4Box::inspect_bytes(moov.clone()).tree;
+
+    // A single-table query must reject an untrusted endpoint before allocating.
+    assert_eq!(
+        resolve_table_query(&tree, "ctts.entries[0..4294967295]"),
+        Err(TableQueryError::OutOfRange {
+            start: 0,
+            end: u32::MAX,
+            total: 16_243
+        })
+    );
+    let mut sparse = tree.clone();
+    let id = sparse.find_by_path("ctts.entries[64..16243]").unwrap().id;
+    sparse.nodes[id.index()].value = SyntaxValue::OmittedRange {
+        start_index: 64,
+        end_index: u32::MAX,
+        total: u32::MAX,
+    };
+    let huge = "ctts.entries[0..4294967295]";
+    assert_eq!(resolve_table_query(&sparse, huge).unwrap().pending, [id]);
+    assert!(matches!(
+        expand_omitted_ranges_for_path(&mut sparse, &moov, huge, DEFAULT_PAGE_SIZE),
+        Err(PathExpandError::RangeTooLarge { .. })
+    ));
 
     // A range matching an omitted wrapper's own name is not materialized (review #6).
     let q = resolve_table_query(&tree, "ctts.entries[64..90]").unwrap();

@@ -164,6 +164,14 @@ impl BitstreamView {
         let partial_msg = view.coverage_summary().map(|summary| {
             let entries = summary.coverage.omitted_entries;
             let ranges = summary.coverage.omitted_ranges;
+            if view.mp4_expansion_limited() {
+                return t!(
+                    "bitstream_partial_limited",
+                    entries = entries,
+                    ranges = ranges
+                )
+                .into_owned();
+            }
             let failed = summary.decode == analyzer_core::DecodeState::Failed;
             match (ranges > 0, summary.coverage.budget_exhausted, failed) {
                 (true, true, false) => {

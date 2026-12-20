@@ -22,5 +22,5 @@ observability = { workspace = true, features = ["host-logging"] }
 wire-codec.workspace = true
 
 [dev-dependencies]
-mp4-formats.workspace = true
+analyzer-core = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true

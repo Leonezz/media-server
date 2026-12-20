@@ -447,6 +447,7 @@ impl WireEncode for SampleSizeBox {
 /// ISO/IEC 14496-12 §8.7.3.3 `CompactSampleSizeBox` (`stz2` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "stz2")]
+#[wire_transient(padding)]
 #[wire_transient(reserved)]
 #[wire_transient(sample_count)]
 pub struct CompactSampleSizeBox {
@@ -497,17 +498,7 @@ impl WireInspect for CompactSampleSizeBox {
             });
         }
         let sample_sizes = if field_size == 4 {
-            let packed = c.table_entries(f.sample_sizes, byte_len, |ec, pair_idx| {
-                Ok::<_, Mp4FormatError>(ec.u8_indexed(f.sample_sizes, pair_idx)?)
-            })?;
-            let mut sample_sizes = Vec::with_capacity(sample_count);
-            for b in packed {
-                sample_sizes.push(u16::from(b >> 4));
-                if sample_sizes.len() < sample_count {
-                    sample_sizes.push(u16::from(b & 0xf));
-                }
-            }
-            sample_sizes
+            c.packed_u4_table(f.sample_sizes, f.padding, sample_count as u32)?
         } else {
             c.table_entries(f.sample_sizes, sample_count, |ec, idx| {
                 Ok::<_, Mp4FormatError>(if field_size == 8 {

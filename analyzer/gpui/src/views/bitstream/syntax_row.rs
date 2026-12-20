@@ -85,7 +85,9 @@ pub(super) fn render_syntax_row(
         ctx_val.clone()
     };
     let meaning = if is_omitted_range {
-        if lazy_node {
+        if view.mp4_range_blocked(nid) {
+            t!("bitstream_expand_blocked").into_owned()
+        } else if lazy_node {
             t!("bitstream_expand_range").into_owned()
         } else {
             String::new()

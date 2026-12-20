@@ -423,6 +423,39 @@ impl InspectByteReader {
     {
         let start_pos = self.pos;
         let options = Arc::clone(&self.options);
+        Self::select_window(&options, start_pos, self.limit, count, |byte_offset| {
+            let saved_pos = self.pos;
+            let saved_logical = self.logical_bits;
+            self.silent = true;
+            let mut hit = None;
+            for idx in 0..count {
+                let e_start = self.pos;
+                if decode_entry(self, idx as u32).is_err() {
+                    break;
+                }
+                let e_end = self.pos;
+                if e_start <= byte_offset && byte_offset < e_end {
+                    hit = Some(idx);
+                    break;
+                }
+                if e_start > byte_offset {
+                    break;
+                }
+            }
+            self.pos = saved_pos;
+            self.logical_bits = saved_logical;
+            self.silent = false;
+            hit
+        })
+    }
+
+    fn select_window(
+        options: &InspectOptions,
+        start_pos: usize,
+        limit: usize,
+        count: usize,
+        mut locate: impl FnMut(usize) -> Option<usize>,
+    ) -> Option<TableWindow> {
         for &selection in &options.table_selections {
             if let TableSelection::WindowAt {
                 table_start_byte,
@@ -439,44 +472,19 @@ impl InspectByteReader {
                 page_size,
             } = selection
                 && start_pos <= byte_offset
-                && byte_offset < self.limit
+                && byte_offset < limit
+                && let Some(hit_idx) = locate(byte_offset)
             {
-                let saved_pos = self.pos;
-                let saved_logical = self.logical_bits;
-                self.silent = true;
-                let mut hit = None;
-                for idx in 0..count {
-                    let e_start = self.pos;
-                    if decode_entry(self, idx as u32).is_err() {
-                        break;
-                    }
-                    let e_end = self.pos;
-                    if e_start <= byte_offset && byte_offset < e_end {
-                        hit = Some(idx);
-                        break;
-                    }
-                    if e_start > byte_offset {
-                        break;
-                    }
-                }
-                self.pos = saved_pos;
-                self.logical_bits = saved_logical;
-                self.silent = false;
-                if let Some(hit_idx) = hit {
-                    let page = page_size.max(1);
-                    let win_start = (hit_idx / page) * page;
-                    let win_end = win_start.saturating_add(page).min(count);
-                    return Some(TableWindow::new(win_start, win_end));
-                }
+                let page = page_size.max(1);
+                let win_start = (hit_idx / page) * page;
+                let win_end = win_start.saturating_add(page).min(count);
+                return Some(TableWindow::new(win_start, win_end));
             }
         }
-        if count <= self.options.table_inline_limit {
+        if count <= options.table_inline_limit {
             None
         } else {
-            Some(TableWindow::new(
-                0,
-                self.options.table_inline_limit.min(count),
-            ))
+            Some(TableWindow::new(0, options.table_inline_limit.min(count)))
         }
     }
 
@@ -486,8 +494,7 @@ impl InspectByteReader {
         start_index: usize,
         end_index: usize,
         total: u32,
-        start_byte: usize,
-        end_byte: usize,
+        span: BitSpan,
     ) {
         if self.builder.output_omitted() {
             return;
@@ -498,7 +505,7 @@ impl InspectByteReader {
         self.builder.push_node(
             desc,
             None,
-            BitSpan::from_byte_range(start_byte, end_byte),
+            span,
             BitCoding::Group,
             SyntaxValue::OmittedRange {
                 start_index,
@@ -543,8 +550,7 @@ impl InspectByteReader {
                             omitted_start,
                             idx,
                             total,
-                            omitted_start_byte,
-                            entry_start_pos,
+                            BitSpan::from_byte_range(omitted_start_byte, entry_start_pos),
                         );
                     }
                     let traced_value = decode_entry(self, idx as u32)?;
@@ -560,8 +566,7 @@ impl InspectByteReader {
                 omitted_start,
                 range_end,
                 total,
-                omitted_start_byte,
-                self.pos,
+                BitSpan::from_byte_range(omitted_start_byte, self.pos),
             );
         }
         Ok(())

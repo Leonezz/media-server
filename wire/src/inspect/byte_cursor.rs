@@ -16,6 +16,17 @@ use crate::{
 
 pub use traced::InspectByteReader;
 
+fn unpack_u4(bytes: &[u8], count: usize) -> Vec<u16> {
+    let mut values = Vec::with_capacity(count);
+    for &byte in bytes {
+        values.push(u16::from(byte >> 4));
+        if values.len() < count {
+            values.push(u16::from(byte & 0xf));
+        }
+    }
+    values
+}
+
 /// Zero-overhead byte-level cursor contract accepting ONLY compile-time [`FieldSpec`],
 /// [`ScopeTarget`], and [`ComputedSpec`] handles declared via `#[derive(WireSchema)]`.
 pub trait ByteCursor {
@@ -158,6 +169,19 @@ pub trait ByteCursor {
         Sc: ScopeTarget,
         E: fmt::Display,
         F: FnOnce(&mut Self) -> Result<T, E>;
+
+    /// Read high-nibble-first packed values, with a trailing padding nibble for odd counts.
+    /// Table windows, spans and indices refer to individual four-bit values.
+    fn packed_u4_table(
+        &mut self,
+        field: FieldSpec,
+        _padding: FieldSpec,
+        count: u32,
+    ) -> WireCodecResult<Vec<u16>> {
+        let count = count as usize;
+        let bytes = self.bytes(field, count.div_ceil(2))?;
+        Ok(unpack_u4(&bytes, count))
+    }
 
     /// Decode `count` repeated table entries while allowing traced cursors to materialize only
     /// a bounded window and represent skipped valid ranges as [`SyntaxValue::OmittedRange`] nodes.

@@ -537,6 +537,73 @@ impl ByteCursor for InspectByteReader {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
     }
 
+    fn packed_u4_table(
+        &mut self,
+        field: FieldSpec,
+        padding: FieldSpec,
+        count: u32,
+    ) -> WireCodecResult<Vec<u16>> {
+        let len = count as usize;
+        let start = self.slice_raw(field.descriptor(), None, BitCoding::Blob, len.div_ceil(2))?;
+        self.logical_bits = self
+            .logical_bits
+            .saturating_add(count.div_ceil(2).saturating_mul(8));
+        let bytes = &self.root[start..self.pos];
+        let values = super::super::unpack_u4(bytes, len);
+        if self.silent || len == 0 {
+            return Ok(values);
+        }
+        let pad = bytes.last().copied().unwrap_or_default() & 0xf;
+        let window = Self::select_window(&self.options, start, self.pos, len, |byte| {
+            Some((byte - start) * 2)
+        })
+        .unwrap_or(crate::TableWindow::new(0, len));
+        let pos = |i: usize| BitPos::new((start + i / 2) as u32, (i % 2 * 4) as u8);
+        let span = |lo: usize, hi: usize| BitSpan {
+            start: pos(lo),
+            end: pos(hi),
+            bit_order: BitOrder::Msb0,
+            effective_bits: ((hi - lo) as u32).saturating_mul(4),
+        };
+        let (lo, hi) = if window.is_empty() {
+            (0, 0)
+        } else {
+            (window.start, window.end)
+        };
+        if lo > 0 {
+            self.push_omitted_range(field.descriptor(), 0, lo, count, span(0, lo));
+        }
+        for (i, &value) in values.iter().enumerate().take(hi).skip(lo) {
+            if self.builder.output_omitted() {
+                break;
+            }
+            self.builder.push_node(
+                field.descriptor(),
+                Some(i as u32),
+                span(i, i + 1),
+                BitCoding::Bits(4),
+                SyntaxValue::UInt(value.into()),
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        if hi < len {
+            self.push_omitted_range(field.descriptor(), hi, len, count, span(hi, len));
+        }
+        if len % 2 == 1 {
+            self.builder.push_node(
+                padding.descriptor(),
+                None,
+                span(len, len + 1),
+                BitCoding::Bits(4),
+                SyntaxValue::UInt(pad.into()),
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        Ok(values)
+    }
+
     fn table_entries<Sc, T, E, F>(
         &mut self,
         entry_target: Sc,

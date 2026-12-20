@@ -326,6 +326,30 @@ fn append_samples(
     }
 }
 
+fn is_sample_node(n: &SyntaxNode) -> bool {
+    n.coding == BitCoding::Group
+        && (n.desc == Samples::F.sample.descriptor()
+            || n.desc == Samples::F.sample_group.descriptor())
+}
+
+/// Find the last matching unexpanded sample or group in one pass.
+/// Grafted children always follow their parents in arena order.
+fn pending_sample_in<'a>(
+    nodes: impl DoubleEndedIterator<Item = &'a SyntaxNode> + ExactSizeIterator,
+    matches: impl Fn(&SyntaxNode) -> bool,
+) -> Option<NodeId> {
+    let mut has_children = vec![false; nodes.len()];
+    for node in nodes.rev() {
+        if let Some(parent) = node.parent {
+            has_children[parent.index()] = true;
+        }
+        if !has_children[node.id.index()] && is_sample_node(node) && matches(node) {
+            return Some(node.id);
+        }
+    }
+    None
+}
+
 impl InspectView {
     /// Resolve the actual selected sample even inside an HTTP-mounted box.
     pub fn mp4_sample(&self, node: NodeId) -> Option<FrameId> {
@@ -333,16 +357,39 @@ impl InspectView {
         (n.desc == Samples::F.sample.descriptor()).then_some(FrameId(n.index?))
     }
 
+    pub fn mp4_range_blocked(&self, node: NodeId) -> bool {
+        self.blocked_mp4_ranges.contains(&node)
+    }
+
+    pub fn mp4_expansion_limited(&self) -> bool {
+        !self.blocked_mp4_ranges.is_empty()
+    }
+
+    fn record_expansion<T>(
+        &mut self,
+        result: Result<T, Mp4ExpandError>,
+    ) -> Result<T, Mp4ExpandError> {
+        if let Err(Mp4ExpandError::Range(err) | Mp4ExpandError::Path(PathExpandError::Expand(err))) =
+            &result
+            && let mp4_inspect::ExpandError::Graft {
+                node,
+                source: wire_codec::GraftError::Depth | wire_codec::GraftError::Budget,
+            } = err
+        {
+            self.blocked_mp4_ranges.insert(*node);
+        }
+        result
+    }
+
     pub fn expandable_mp4(&self, node: NodeId) -> bool {
         let Some(n) = self.tree.get(node) else {
             return false;
         };
         if matches!(n.value, SyntaxValue::OmittedRange { .. }) {
-            return mp4_inspect::can_expand_omitted_range(&self.tree, &self.raw_bytes, node);
+            return !self.mp4_range_blocked(node)
+                && mp4_inspect::can_expand_omitted_range(&self.tree, &self.raw_bytes, node);
         }
-        n.coding == BitCoding::Group
-            && (n.desc == Samples::F.sample.descriptor()
-                || n.desc == Samples::F.sample_group.descriptor())
+        is_sample_node(n)
     }
 
     /// Expand one omitted table range or `mdat` sample node.
@@ -362,12 +409,13 @@ impl InspectView {
             .get(node)
             .is_some_and(|n| matches!(n.value, SyntaxValue::OmittedRange { .. }))
         {
-            mp4_inspect::expand_omitted_range(
+            let result = mp4_inspect::expand_omitted_range(
                 &mut self.tree,
                 &self.raw_bytes,
                 node,
                 mp4_inspect::DEFAULT_PAGE_SIZE,
-            )?;
+            );
+            self.record_expansion(result.map_err(Into::into))?;
             return Ok(true);
         }
         Ok(self.expand_mp4_sample(session, node))
@@ -410,19 +458,8 @@ impl InspectView {
         }
     }
 
-    /// Unexpanded `mdat` sample groups or samples matching `matches`, deepest last.
     fn pending_sample_node(&self, matches: impl Fn(&SyntaxNode) -> bool) -> Option<NodeId> {
-        self.tree
-            .nodes
-            .iter()
-            .rev()
-            .find(|n| {
-                !matches!(n.value, SyntaxValue::OmittedRange { .. })
-                    && self.expandable_mp4(n.id)
-                    && !self.tree.nodes.iter().any(|c| c.parent == Some(n.id))
-                    && matches(n)
-            })
-            .map(|n| n.id)
+        pending_sample_in(self.tree.nodes.iter(), matches)
     }
 
     fn sample_path_matches(&self, n: &SyntaxNode, path: &str) -> bool {
@@ -432,7 +469,17 @@ impl InspectView {
 
     /// True if `byte_offset` falls inside an unexpanded MP4 table range or sample group.
     pub fn can_expand_mp4_byte(&self, byte_offset: usize) -> bool {
-        mp4_inspect::can_expand_omitted_ranges_for_byte(&self.tree, &self.raw_bytes, byte_offset)
+        let blocked = self.blocked_mp4_ranges.iter().any(|&id| {
+            self.tree
+                .get(id)
+                .is_some_and(|n| n.span.byte_range().contains(&byte_offset))
+        });
+        (!blocked
+            && mp4_inspect::can_expand_omitted_ranges_for_byte(
+                &self.tree,
+                &self.raw_bytes,
+                byte_offset,
+            ))
             || self
                 .pending_sample_node(|n| n.span.byte_range().contains(&byte_offset))
                 .is_some()
@@ -440,10 +487,14 @@ impl InspectView {
 
     /// True if `path` names table entries or a sample that still need expansion.
     pub fn can_expand_mp4_path(&self, path: &str) -> bool {
-        mp4_inspect::can_expand_omitted_ranges_for_path(&self.tree, path)
-            || self
-                .pending_sample_node(|n| self.sample_path_matches(n, path))
-                .is_some()
+        mp4_inspect::resolve_table_query(&self.tree, path).is_ok_and(|query| {
+            query
+                .pending
+                .first()
+                .is_some_and(|&node| !self.mp4_range_blocked(node))
+        }) || self
+            .pending_sample_node(|n| self.sample_path_matches(n, path))
+            .is_some()
     }
 
     /// The MP4 table box scope owning `node`, skipping omitted-range wrappers.
@@ -469,12 +520,13 @@ impl InspectView {
         if self.source != session.source_id {
             return Err(Mp4ExpandError::SourceMismatch);
         }
-        let mut expanded = mp4_inspect::expand_omitted_ranges_for_byte(
+        let result = mp4_inspect::expand_omitted_ranges_for_byte(
             &mut self.tree,
             &self.raw_bytes,
             byte_offset,
             mp4_inspect::DEFAULT_PAGE_SIZE,
-        )?;
+        );
+        let mut expanded = self.record_expansion(result.map_err(Into::into))?;
         for _ in 0..8 {
             let Some(node) =
                 self.pending_sample_node(|n| n.span.byte_range().contains(&byte_offset))
@@ -487,6 +539,47 @@ impl InspectView {
             expanded = true;
         }
         Ok(expanded)
+    }
+
+    /// A history position naming a range row is a structural selection, not
+    /// a request for all its entries. Rebuild only missing ancestor groups.
+    pub fn restore_mp4_path(
+        &mut self,
+        session: &AnalysisSession,
+        path: &str,
+    ) -> Result<(), Mp4ExpandError> {
+        if self.source != session.source_id {
+            return Err(Mp4ExpandError::SourceMismatch);
+        }
+        if !path
+            .rsplit_once('[')
+            .is_some_and(|(_, tail)| tail.ends_with(']') && tail.contains(".."))
+        {
+            return self.expand_mp4_path(session, path);
+        }
+        loop {
+            if self
+                .tree
+                .find_by_path(path)
+                .is_some_and(|n| self.tree.node_path(n.id) == path)
+            {
+                return Ok(());
+            }
+            let parent = self
+                .tree
+                .omitted_ranges()
+                .into_iter()
+                .find(|n| {
+                    matches!(n.value, SyntaxValue::OmittedRange { start_index, end_index, .. }
+                    if (end_index - start_index) as usize > mp4_inspect::DEFAULT_PAGE_SIZE.get())
+                        && path
+                            .strip_prefix(&self.tree.node_path(n.id))
+                            .is_some_and(|rest| rest.starts_with('.'))
+                })
+                .ok_or(Mp4ExpandError::NoMatch)?
+                .id;
+            self.expand_mp4(session, parent)?;
+        }
     }
 
     /// Materialize everything `path` names, then confirm it exists.
@@ -510,7 +603,7 @@ impl InspectView {
         ) {
             Ok(_) => return Ok(()),
             Err(PathExpandError::Query(TableQueryError::NotATableQuery)) => {}
-            Err(err) => return Err(err.into()),
+            Err(err) => return self.record_expansion(Err(err.into())),
         }
         for _ in 0..8 {
             let Some(node) = self.pending_sample_node(|n| self.sample_path_matches(n, path)) else {
@@ -553,221 +646,52 @@ impl Diagnostic for Mp4ExpandError {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
-
-    use mp4_formats::{
-        boxes::{
-            AudioSampleEntryHeader, AvcSampleEntryKind, ChunkOffsetBox, CompositionOffsetBox,
-            CttsEntries, CttsEntryV1, FileTypeBox, HandlerBox, MediaBox, MediaDataBox,
-            MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox, SampleDescriptionBox,
-            SampleEntry, SampleSizeBox, SampleSizeMode, SampleTableBox, SampleToChunkBox,
-            StscEntry, SttsEntry, TimeToSampleBox, TrackBox, TrackHeaderBox,
-            VisualSampleEntryHeader, VisualSampleExtensions,
-        },
-        descriptors::EsdsBox,
-        fourcc::FourCC,
-        header::{FullBoxHeader, encode_box},
-    };
+    use crate::demo::build_three_track_large_ctts_mp4;
     use wire_codec::{BitHit, BitPos, SyntaxValue};
 
     use super::*;
     use crate::{EntityAnchor, PacketId, inspect::format_syntax_tree_text, inspect_lineage_node};
 
-    fn build_three_track_large_ctts_mp4(ctts_count: usize) -> (Bytes, usize) {
-        let ftyp = encode_box(
-            FourCC::FTYP,
-            &FileTypeBox {
-                major_brand: FourCC::ISOM,
-                minor_version: 512,
-                compatible_brands: vec![FourCC::ISOM],
-            },
-        )
-        .unwrap();
-        let make_audio = |track_id: u32| TrackBox {
-            tkhd: TrackHeaderBox::default_audio(track_id, 2000),
-            tref: None,
-            edts: None,
-            mdia: MediaBox {
-                mdhd: MediaHeaderBox {
-                    timescale: NonZeroU32::new(48_000).unwrap(),
-                    duration: 96_000,
-                    ..Default::default()
-                },
-                hdlr: HandlerBox::audio("SoundHandler"),
-                minf: MediaInformationBox {
-                    media_header: None,
-                    dinf: None,
-                    stbl: SampleTableBox {
-                        stsd: SampleDescriptionBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            entries: vec![SampleEntry::Mp4a {
-                                audio: AudioSampleEntryHeader::new(2, 48_000),
-                                esds: EsdsBox::from_aac_audio_specific_config(
-                                    track_id as u16,
-                                    Bytes::from_static(&[0x11, 0x90]),
-                                    128_000,
-                                ),
-                                btrt: None,
-                                chnl: None,
-                            }],
-                        },
-                        stts: TimeToSampleBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            entries: vec![SttsEntry {
-                                sample_count: 1,
-                                sample_delta: 1024,
-                            }],
-                        },
-                        ctts: None,
-                        stsc: SampleToChunkBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            entries: vec![StscEntry {
-                                first_chunk: NonZeroU32::new(1).unwrap(),
-                                samples_per_chunk: 1,
-                                sample_description_index: NonZeroU32::new(1).unwrap(),
-                            }],
-                        },
-                        stsz: SampleSizeBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            mode: SampleSizeMode::Uniform {
-                                sample_size: NonZeroU32::new(4).unwrap(),
-                                sample_count: 1,
-                            },
-                        },
-                        stco: ChunkOffsetBox {
-                            full_header: FullBoxHeader::new(0, 0),
-                            offsets: vec![0],
-                        },
-                        stss: None,
-                        sdtp: None,
-                        sbgp: Vec::new(),
-                        sgpd: Vec::new(),
-                    },
-                },
-            },
-            udta: None,
-            meta: None,
-        };
-        let mut moov = MovieBox {
-            mvhd: MovieHeaderBox {
-                duration: 2000,
-                next_track_id: 4,
-                ..Default::default()
-            },
-            tracks: vec![
-                TrackBox {
-                    tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
-                    tref: None,
-                    edts: None,
-                    mdia: MediaBox {
-                        mdhd: MediaHeaderBox {
-                            timescale: NonZeroU32::new(30_000).unwrap(),
-                            duration: 60_000,
-                            ..Default::default()
-                        },
-                        hdlr: HandlerBox::video("VideoHandler"),
-                        minf: MediaInformationBox {
-                            media_header: None,
-                            dinf: None,
-                            stbl: SampleTableBox {
-                                stsd: SampleDescriptionBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    entries: vec![SampleEntry::Avc {
-                                        kind: AvcSampleEntryKind::Avc1,
-                                        visual: VisualSampleEntryHeader::new(1280, 720),
-                                        avcc: Bytes::from_static(&[1, 100, 0, 31, 0xff]),
-                                        pasp: None,
-                                        btrt: None,
-                                        visual_ext: VisualSampleExtensions::default(),
-                                    }],
-                                },
-                                stts: TimeToSampleBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    entries: vec![SttsEntry {
-                                        sample_count: ctts_count as u32,
-                                        sample_delta: 1000,
-                                    }],
-                                },
-                                ctts: Some(CompositionOffsetBox {
-                                    full_header: FullBoxHeader::new(1, 0),
-                                    entries: CttsEntries::V1(
-                                        (0..ctts_count)
-                                            .map(|i| CttsEntryV1 {
-                                                sample_count: 1,
-                                                sample_offset: if i == ctts_count - 1 {
-                                                    -777
-                                                } else {
-                                                    i as i32
-                                                },
-                                            })
-                                            .collect(),
-                                    ),
-                                }),
-                                stsc: SampleToChunkBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    entries: vec![StscEntry {
-                                        first_chunk: NonZeroU32::new(1).unwrap(),
-                                        samples_per_chunk: ctts_count as u32,
-                                        sample_description_index: NonZeroU32::new(1).unwrap(),
-                                    }],
-                                },
-                                stsz: SampleSizeBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    mode: SampleSizeMode::Uniform {
-                                        sample_size: NonZeroU32::new(4).unwrap(),
-                                        sample_count: ctts_count as u32,
-                                    },
-                                },
-                                stco: ChunkOffsetBox {
-                                    full_header: FullBoxHeader::new(0, 0),
-                                    offsets: vec![0],
-                                },
-                                stss: None,
-                                sdtp: None,
-                                sbgp: Vec::new(),
-                                sgpd: Vec::new(),
-                            },
-                        },
-                    },
-                    udta: None,
-                    meta: None,
-                },
-                make_audio(2),
-                make_audio(3),
-            ],
-            mvex: None,
-            udta: None,
-            meta: None,
-            pssh: Vec::new(),
-        };
-        let moov_len = encode_box(FourCC::MOOV, &moov).unwrap().len();
-        let mdat_payload_offset = (ftyp.len() + moov_len + 8) as u64;
-        for track in &mut moov.tracks {
-            track.mdia.minf.stbl.stco.offsets = vec![mdat_payload_offset];
-        }
-        let moov_bytes = encode_box(FourCC::MOOV, &moov).unwrap();
-        assert_eq!(moov_bytes.len(), moov_len);
-        let probe = Mp4Box::inspect_bytes(moov_bytes.clone());
-        let last_offset_byte = probe
+    #[test]
+    fn mdat_lookup_skips_expanded_groups_and_finds_the_first_sample_in_one_pass() {
+        use std::cell::Cell;
+        let (bytes, _) = crate::demo::build_three_track_mp4(129, 16_243);
+        let session = AnalysisSession::from_bytes("groups.mp4", bytes, None).unwrap();
+        let stack = session.resolve_lineage(EntityAnchor::Packet(PacketId(2)));
+        let mut view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        let first = view
             .tree
-            .find_by_path(&format!("ctts.entries[64..{ctts_count}]"))
-            .unwrap()
-            .span
-            .byte_range()
-            .end
-            - 2;
-        let mdat = encode_box(
-            FourCC::MDAT,
-            &MediaDataBox {
-                data: Bytes::from(vec![0u8; ctts_count * 4]),
-            },
-        )
-        .unwrap();
-        let mut out = Vec::with_capacity(ftyp.len() + moov_bytes.len() + mdat.len());
-        out.extend_from_slice(&ftyp);
-        out.extend_from_slice(&moov_bytes);
-        out.extend_from_slice(&mdat);
-        (Bytes::from(out), last_offset_byte)
+            .nodes
+            .iter()
+            .find(|n| n.name() == "sample_group")
+            .expect("large mdat should be grouped");
+        let group = first.id;
+        let byte = first.span.byte_range().start;
+        let total = view
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.name() == "sample_group")
+            .count();
+        assert!(total > 100);
+        let visits = Cell::new(0);
+        let nodes = view
+            .tree
+            .nodes
+            .iter()
+            .inspect(|_| visits.set(visits.get() + 1));
+        assert_eq!(
+            pending_sample_in(nodes, |n| n.span.byte_range().contains(&byte)),
+            Some(group)
+        );
+        assert_eq!(visits.get(), view.tree.nodes.len() - group.index());
+        assert!(view.expand_mp4(&session, group).unwrap());
+        assert_eq!(view.pending_sample_node(|n| n.id == group), None);
+        let sample = view
+            .pending_sample_node(|n| n.span.byte_range().contains(&byte))
+            .unwrap();
+        assert!(view.mp4_sample(sample).is_some());
+        assert_eq!(view.tree.get(sample).unwrap().parent, Some(group));
     }
 
     #[test]

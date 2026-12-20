@@ -1,8 +1,8 @@
 //! Bounded MP4 box inspection and lazy expansion of omitted sample-table ranges.
 //!
 //! Expansion is split into a pure plan and a commit. [`can_expand_omitted_range`] and
-//! [`expand_omitted_range`] share the same plan, so a range is only offered as expandable when
-//! the commit can run. Every write goes through [`SyntaxTree::try_graft`], which enforces the
+//! [`expand_omitted_range`] share the same structural checks. The actual cost of a leaf is
+//! known after decoding. Every write goes through [`SyntaxTree::try_graft`], which enforces the
 //! same output budgets as the initial inspection.
 //!
 //! Path queries (`"ctts.entries[16242]"`, `"tracks[1]...stsz.entry_size[10..20].x"`) are
@@ -13,7 +13,7 @@ use std::{borrow::Cow, num::NonZeroUsize, ops::Range};
 
 use bytes::Bytes;
 use wire_codec::{
-    BitCoding, BitSpan, DEFAULT_TABLE_INLINE_LIMIT, FieldDescriptor, Graft, GraftError,
+    BitCoding, BitPos, BitSpan, DEFAULT_TABLE_INLINE_LIMIT, FieldDescriptor, Graft, GraftError,
     InspectOptions, InspectReport, NodeId, NodeStatus, PendingNode, SyntaxTree, SyntaxValue,
     TableSelection, TableWindow, WireInspect, WireInspectWith,
 };
@@ -185,7 +185,11 @@ pub enum ExpandError {
         source: Option<Mp4FormatError>,
     },
     #[error("expansion rejected by the syntax tree budget")]
-    Graft(#[from] GraftError),
+    Graft {
+        node: NodeId,
+        #[source]
+        source: GraftError,
+    },
 }
 
 impl Diagnostic for ExpandError {
@@ -201,7 +205,7 @@ impl Diagnostic for ExpandError {
                 }
                 reason!("mp4.expand.window_incomplete", start = *start, end = *end)
             }
-            Self::Graft(err) => return err.diagnostic(),
+            Self::Graft { source, .. } => return source.diagnostic(),
         })
     }
 }
@@ -318,7 +322,7 @@ fn declared_table_range(tree: &SyntaxTree, table_scope: NodeId, raw_len: usize) 
     span.start..end.unwrap_or(span.end).min(raw_len)
 }
 
-fn is_co64_scope(tree: &SyntaxTree, table_scope: NodeId, stride: usize) -> bool {
+fn is_co64_scope(tree: &SyntaxTree, table_scope: NodeId, stride_bits: u64) -> bool {
     enclosing_box(tree, table_scope)
         .and_then(|id| {
             tree.nodes[id.index()]
@@ -326,7 +330,7 @@ fn is_co64_scope(tree: &SyntaxTree, table_scope: NodeId, stride: usize) -> bool 
                 .as_deref()
                 .map(|m| m == "co64")
         })
-        .unwrap_or(stride == 8)
+        .unwrap_or(stride_bits == 64)
 }
 
 fn plan_expansion(
@@ -352,10 +356,11 @@ fn plan_expansion(
         return Err(ExpandError::OutOfBounds);
     }
     let count = (end_index - start_index) as usize;
-    if range.is_empty() || !range.len().is_multiple_of(count) {
+    let bits = node.span.wire_bits();
+    if bits == 0 || !bits.is_multiple_of(count as u64) {
         return Err(ExpandError::IrregularStride);
     }
-    let stride = range.len() / count;
+    let stride_bits = bits / count as u64;
     let (table_scope, kind) =
         enclosing_table_scope(tree, node_id).ok_or(ExpandError::UnknownTable)?;
 
@@ -365,9 +370,13 @@ fn plan_expansion(
     if table.start > range.start || range.end > table.end {
         return Err(ExpandError::OutOfBounds);
     }
-    let entries_start_rel = (start_index as usize)
-        .checked_mul(stride)
-        .and_then(|prefix| range.start.checked_sub(prefix))
+    // Packed stz2 ranges can start halfway through a byte. Only the first
+    // entry of the whole table has to be byte aligned.
+    let entries_start_rel = u64::from(start_index)
+        .checked_mul(stride_bits)
+        .and_then(|prefix| node.span.start.to_wire_bits().checked_sub(prefix))
+        .filter(|bits| bits.is_multiple_of(8))
+        .and_then(|bits| usize::try_from(bits / 8).ok())
         .and_then(|abs| abs.checked_sub(table.start))
         .ok_or(ExpandError::IrregularStride)?;
     u32::try_from(table.start).map_err(|_| ExpandError::OutOfBounds)?;
@@ -386,11 +395,19 @@ fn plan_expansion(
             let len = group.min(count - offset);
             let g_start = start_index + offset as u32;
             let g_end = g_start + len as u32;
-            let byte_start = range.start + offset * stride;
+            let at = |idx: usize| {
+                let bits = node.span.start.to_wire_bits() + idx as u64 * stride_bits;
+                BitPos::new((bits / 8) as u32, (bits % 8) as u8)
+            };
             groups.push(PendingNode {
                 desc: node.desc,
                 index: None,
-                span: BitSpan::from_byte_range(byte_start, byte_start + len * stride),
+                span: BitSpan {
+                    start: at(offset),
+                    end: at(offset + len),
+                    effective_bits: u32::try_from(len as u64 * stride_bits).unwrap_or(u32::MAX),
+                    bit_order: node.span.bit_order,
+                },
                 coding: BitCoding::Group,
                 value: SyntaxValue::OmittedRange {
                     start_index: g_start,
@@ -410,7 +427,7 @@ fn plan_expansion(
     Ok(Plan::Materialize(Materialize {
         kind,
         desc: node.desc,
-        is_co64: kind == Mp4TableKind::ChunkOffset && is_co64_scope(tree, table_scope, stride),
+        is_co64: kind == Mp4TableKind::ChunkOffset && is_co64_scope(tree, table_scope, stride_bits),
         table,
         entries_start_rel,
         start: start_index,
@@ -425,6 +442,10 @@ fn window_roots(
     start: u32,
     end: u32,
 ) -> Vec<NodeId> {
+    // A caller-selected page can be larger than the entire inspection budget.
+    if (end - start) as usize > sub.nodes.len() {
+        return Vec::new();
+    }
     let mut seen = vec![false; (end - start) as usize];
     let mut roots = Vec::with_capacity(seen.len());
     for n in &sub.nodes {
@@ -462,9 +483,14 @@ pub fn expand_omitted_range(
     node_id: NodeId,
     page: NonZeroUsize,
 ) -> Result<ExpandOutcome, ExpandError> {
+    let rejected = |source| ExpandError::Graft {
+        node: node_id,
+        source,
+    };
     match plan_expansion(tree, raw_bytes.len(), node_id, page)? {
         Plan::Split(groups) => {
-            tree.try_graft(node_id, Graft::Nodes(&groups))?;
+            tree.try_graft(node_id, Graft::Nodes(&groups))
+                .map_err(rejected)?;
             Ok(ExpandOutcome::Split {
                 groups: groups.len(),
             })
@@ -493,7 +519,8 @@ pub fn expand_omitted_range(
                     roots: &roots,
                     byte_shift,
                 },
-            )?;
+            )
+            .map_err(rejected)?;
             Ok(ExpandOutcome::Materialized {
                 entries: roots.len(),
             })
@@ -769,45 +796,6 @@ fn check_query(
     entries: Range<u32>,
     tail: &[&str],
 ) -> Result<TableQuery, TableQueryError> {
-    let children = child_index(tree);
-    let len = entries.len();
-    let mut found: Vec<Option<NodeId>> = vec![None; len];
-    let mut covered = vec![false; len];
-    let mut pending = Vec::new();
-    for n in &tree.nodes {
-        if n.name() != field || !is_entry_like(n) {
-            continue;
-        }
-        if enclosing_table_scope(tree, n.id).map(|(s, _)| s) != Some(scope) {
-            continue;
-        }
-        match n.value {
-            SyntaxValue::OmittedRange {
-                start_index,
-                end_index,
-                ..
-            } => {
-                if children[n.id.index()].is_empty()
-                    && start_index < entries.end
-                    && entries.start < end_index
-                {
-                    pending.push(n.id);
-                    let lo = start_index.max(entries.start);
-                    let hi = end_index.min(entries.end);
-                    for idx in lo..hi {
-                        covered[(idx - entries.start) as usize] = true;
-                    }
-                }
-            }
-            _ => {
-                let Some(idx) = n.index else { continue };
-                if entries.contains(&idx) {
-                    found[(idx - entries.start) as usize] = Some(n.id);
-                    covered[(idx - entries.start) as usize] = true;
-                }
-            }
-        }
-    }
     let total = table_len(tree, scope, field);
     if entries.end > total {
         return Err(TableQueryError::OutOfRange {
@@ -816,24 +804,53 @@ fn check_query(
             total,
         });
     }
-    if let Some(offset) = covered.iter().position(|&ok| !ok) {
-        return Err(TableQueryError::Unavailable {
-            index: entries.start + offset as u32,
-        });
-    }
-    if pending.is_empty() {
-        for (offset, slot) in found.iter().enumerate() {
-            let index = entries.start + offset as u32;
-            let Some(entry) = *slot else {
-                return Err(TableQueryError::Unavailable { index });
-            };
-            if !tail.is_empty() && descend(tree, &children, entry, tail).is_none() {
-                return Err(TableQueryError::MissingField {
-                    index,
-                    field: tail.join("."),
-                });
-            }
+
+    // The query may span billions of indices. Store one interval per visible
+    // node, never one slot per requested index. Grafts append out of order.
+    let children = child_index(tree);
+    let mut intervals = Vec::new();
+    for n in &tree.nodes {
+        if n.name() != field
+            || !is_entry_like(n)
+            || enclosing_table_scope(tree, n.id).map(|(s, _)| s) != Some(scope)
+        {
+            continue;
         }
+        let range = match n.value {
+            SyntaxValue::OmittedRange {
+                start_index,
+                end_index,
+                ..
+            } if children[n.id.index()].is_empty() => start_index..end_index,
+            SyntaxValue::OmittedRange { .. } => continue,
+            _ => {
+                let Some(idx) = n.index else { continue };
+                idx..idx.saturating_add(1)
+            }
+        };
+        if range.start < entries.end && entries.start < range.end {
+            intervals.push((range, n));
+        }
+    }
+    intervals.sort_unstable_by_key(|(range, _)| range.start);
+    let mut cursor = entries.start;
+    let mut pending = Vec::new();
+    for (range, node) in intervals {
+        if range.start > cursor {
+            return Err(TableQueryError::Unavailable { index: cursor });
+        }
+        if matches!(node.value, SyntaxValue::OmittedRange { .. }) {
+            pending.push(node.id);
+        } else if !tail.is_empty() && descend(tree, &children, node.id, tail).is_none() {
+            return Err(TableQueryError::MissingField {
+                index: range.start,
+                field: tail.join("."),
+            });
+        }
+        cursor = cursor.max(range.end);
+    }
+    if cursor < entries.end {
+        return Err(TableQueryError::Unavailable { index: cursor });
     }
     Ok(TableQuery {
         scope,

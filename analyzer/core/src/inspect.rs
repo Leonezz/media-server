@@ -66,6 +66,8 @@ pub struct InspectView {
     pub error_message: Option<String>,
     source: crate::SourceId,
     transport: Option<http::Payload>,
+    // Grafts only append. A rejected page cannot fit later in this view.
+    blocked_mp4_ranges: std::collections::HashSet<wire_codec::NodeId>,
 }
 
 /// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
@@ -234,6 +236,7 @@ fn inspect_target_bytes(
     let mut view = InspectView {
         source: session.source_id,
         transport: http::Payload::new(target, &tree),
+        blocked_mp4_ranges: Default::default(),
         target,
         label: label.to_owned(),
         backing,
