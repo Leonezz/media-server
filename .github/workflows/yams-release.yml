@@ -6,7 +6,10 @@ on:
     paths:
       - .github/workflows/yams-release.yml
       - .github/workflows/yams-packages.yml
+      - analyzer/gpui/assets/analyzer.svg
       - analyzer/gpui/packaging/**
+      - analyzer/gpui/src/platform/update.rs
+      - analyzer/gpui/src/platform/update/**
       - studio/scripts/packages.mjs
   push:
     tags: ["v[0-9]*"]
@@ -30,6 +33,9 @@ jobs:
       ANALYZER_NOTARY_KEY_BASE64: ${{ github.event_name == 'push' && secrets.ANALYZER_NOTARY_KEY_BASE64 || '' }}
       ANALYZER_NOTARY_KEY_ID: ${{ github.event_name == 'push' && secrets.ANALYZER_NOTARY_KEY_ID || '' }}
       ANALYZER_NOTARY_ISSUER: ${{ github.event_name == 'push' && secrets.ANALYZER_NOTARY_ISSUER || '' }}
+      ANALYZER_NOTARY_APPLE_ID: ${{ github.event_name == 'push' && secrets.ANALYZER_NOTARY_APPLE_ID || '' }}
+      ANALYZER_NOTARY_TEAM_ID: ${{ github.event_name == 'push' && secrets.ANALYZER_NOTARY_TEAM_ID || '' }}
+      ANALYZER_NOTARY_APP_PASSWORD: ${{ github.event_name == 'push' && secrets.ANALYZER_NOTARY_APP_PASSWORD || '' }}
 
   assemble:
     runs-on: ubuntu-24.04
@@ -79,8 +85,8 @@ jobs:
           tar -xzf "dist/$site" -C "$tmp"
           diff -qr studio/dist/pages "$tmp"
           test -s "$tmp/index.html" && test -s "$tmp/en/index.html" && test -s "$tmp/studio/index.html"
-          mv packages/*.tar.gz packages/*.zip dist/
-          (cd dist && sha256sum *.tar.gz *.zip | LC_ALL=C sort -k2 > SHA256SUMS)
+          mv packages/*.tar.gz packages/*.dmg packages/*.deb packages/*.zip dist/
+          (cd dist && sha256sum *.tar.gz *.dmg *.deb *.zip | LC_ALL=C sort -k2 > SHA256SUMS)
           LC_ALL=C sort -k2 packages/SHA256SUMS-* | diff -u - <(awk -v site="$site" '$2 != site' dist/SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -110,7 +116,7 @@ jobs:
           PUBLIC_KEY: ${{ needs.packages.outputs.public_key }}
         run: |
           set -euo pipefail
-          sha256sum *.tar.gz *.zip | LC_ALL=C sort -k2 | diff -u SHA256SUMS -
+          sha256sum *.tar.gz *.dmg *.deb *.zip | LC_ALL=C sort -k2 | diff -u SHA256SUMS -
           test "$(wc -c < SHA256SUMS)" -le 8192
           test ! -e SHA256SUMS.sig
           if [[ -z "$SIGNING_KEY" && -z "$PUBLIC_KEY" ]]; then exit 0; fi
@@ -130,7 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
-          assets=(*.tar.gz *.zip SHA256SUMS)
+          assets=(*.tar.gz *.dmg *.deb *.zip SHA256SUMS)
           note='Analyzer 支持手动安装。本版本未提供应用内更新签名。'
           if [[ -f SHA256SUMS.sig ]]; then
             assets+=(SHA256SUMS.sig)
@@ -138,10 +144,10 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "YAMS $GITHUB_REF_NAME" --generate-notes --notes-file - "${assets[@]}" <<EOF
-          按系统和架构选择压缩包，解压前用同版本的 SHA256SUMS 校验。
+          按系统和架构选择安装包，使用同版本的 SHA256SUMS 校验。
 
           - **Client** · \`yam_client\` 可直接测试推拉流。运行 \`./yam_client pipe -i synthetic -o stats --max-frames 60\`。
-          - **Analyzer** · \`yams-analyzer\` 是桌面端。macOS 解压后移入应用程序，Linux x86_64 解压后在 yams-analyzer 目录运行 \`./install.sh\`。命令行版使用 \`./yams-probe doctor --demo\`。
+          - **Analyzer** · macOS 打开已公证的 DMG，将 YAMS Analyzer 拖入「应用程序」。Ubuntu / Debian x86_64 可安装 DEB。ZIP 用于免安装试用和应用内更新。命令行版使用 \`./yams-probe doctor --demo\`。
           - **Server** · 在解压目录执行 \`./yam_server -c config/config.example.ini\`，在[在线 Studio](https://yams.zhuwenq.cc/studio/) 连接本机。
           - **Pages** · \`yams-pages\` 包含中英文官网和 Studio，可解压到同一静态站点根目录。
 

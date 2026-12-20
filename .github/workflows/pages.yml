@@ -5,6 +5,8 @@ on:
     paths:
       - 'landing/**'
       - 'studio/**'
+      - 'analyzer/gpui/assets/analyzer.svg'
+      - 'analyzer/gpui/packaging/**'
       - 'config/config.example.ini'
       - '.github/workflows/pages.yml'
       - '.github/workflows/yams-packages.yml'
@@ -14,6 +16,8 @@ on:
     paths:
       - 'landing/**'
       - 'studio/**'
+      - 'analyzer/gpui/assets/analyzer.svg'
+      - 'analyzer/gpui/packaging/**'
       - 'config/config.example.ini'
       - '.github/workflows/pages.yml'
       - '.github/workflows/yams-packages.yml'

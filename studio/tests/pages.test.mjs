@@ -54,7 +54,10 @@ async function fixture(t) {
   const sums = [];
   for (const platform of ['macos-aarch64', 'macos-x86_64', 'linux-aarch64', 'linux-x86_64']) {
     const names = ['yam_server', 'yam_client', 'yams-probe'].map(bin => `${bin}-v${version}-${platform}.tar.gz`);
-    if (platform !== 'linux-aarch64') names.push(`yams-analyzer-v${version}-${platform}.zip`);
+    if (platform !== 'linux-aarch64') {
+      const desktop = `yams-analyzer-v${version}-${platform}`;
+      names.push(desktop + '.zip', desktop + (platform.startsWith('macos-') ? '.dmg' : '.deb'));
+    }
     const lines = [];
     for (const name of names) {
       const bytes = Buffer.from(name);
@@ -67,29 +70,39 @@ async function fixture(t) {
   return { out, dir, sums, env: { YAMS_PACKAGES: dir, YAMS_VERSION: version, YAMS_CHANNEL: 'release' } };
 }
 
-test('local builds need no downloads, previews serve verified gzip bytes and desktop ZIPs', async t => {
+test('previews serve verified installers, portable ZIPs and command-line archives', async t => {
   const { out, env } = await fixture(t);
   assert.equal(await packageCatalog(out, {}), null);
   const preview = await packageCatalog(out, { ...env, YAMS_CHANNEL: 'preview' });
   assert.equal(preview.base, './downloads/');
   const sums = (await readFile(join(out, 'downloads/SHA256SUMS'), 'utf8')).trimEnd().split('\n');
-  assert.equal(sums.length, 15);
-  for (const products of Object.values(preview.entries)) {
-    for (const { file, sha256 } of Object.values(products)) {
-      assert.match(file, /\.(tgz|zip)$/);
-      const bytes = await readFile(join(out, 'downloads', file));
-      assert.equal(createHash('sha256').update(bytes).digest('hex'), sha256);
-      assert.ok(sums.includes(`${sha256}  ${file}`));
+  assert.equal(sums.length, 18);
+  for (const [product, entries] of Object.entries(preview.entries)) {
+    for (const [platform, pkg] of Object.entries(entries)) {
+      if (product === 'yams-analyzer') {
+        assert.match(pkg.file, platform.startsWith('macos-') ? /\.dmg$/ : /\.deb$/);
+        assert.equal(pkg.portable.file, pkg.file.replace(/\.(dmg|deb)$/, '.zip'));
+      } else {
+        assert.match(pkg.file, /\.tgz$/);
+        assert.equal(pkg.portable, undefined);
+      }
+      for (const { file, sha256 } of pkg.portable ? [pkg, pkg.portable] : [pkg]) {
+        const bytes = await readFile(join(out, 'downloads', file));
+        assert.equal(createHash('sha256').update(bytes).digest('hex'), sha256);
+        assert.ok(sums.includes(`${sha256}  ${file}`));
+      }
     }
   }
   assert.equal(preview.entries['yams-analyzer']['linux-aarch64'], undefined);
 });
 
-test('a tagged Pages archive and the hosted site pin the same 15 release URLs and digests', async t => {
+test('a tagged Pages archive and the hosted site pin the same release URLs and digests', async t => {
   const { dir, out, env, sums } = await fixture(t);
   const release = await packageCatalog(out, env);
   assert.equal(release.base, repository + '/releases/download/v1.3.7/');
   assert.equal(release.entries.yam_client['linux-x86_64'].file, 'yam_client-v1.3.7-linux-x86_64.tar.gz');
+  assert.equal(release.entries['yams-analyzer']['macos-x86_64'].file, 'yams-analyzer-v1.3.7-macos-x86_64.dmg');
+  assert.equal(release.entries['yams-analyzer']['linux-x86_64'].file, 'yams-analyzer-v1.3.7-linux-x86_64.deb');
   await assert.rejects(access(join(out, 'downloads')), { code: 'ENOENT' });
   const production = { ...env, YAMS_CHANNEL: 'published' };
   await writeFile(join(dir, 'SHA256SUMS'), sums.join('\n') + '\n');
@@ -100,6 +113,20 @@ test('a tagged Pages archive and the hosted site pin the same 15 release URLs an
     const html = landingPage(template, locale, release);
     const data = html.match(/<script type="application\/json" id="packages">(.+?)<\/script>/)[1];
     assert.deepEqual(JSON.parse(data), release);
+  }
+});
+
+test('each installer and its matching updater ZIP must be present and independently verified', async t => {
+  const { out, dir, env, sums } = await fixture(t);
+  for (const suffix of ['macos-aarch64.dmg', 'macos-x86_64.zip', 'linux-x86_64.deb', 'linux-x86_64.zip']) {
+    const file = `yams-analyzer-v${version}-${suffix}`;
+    await writeFile(join(dir, file), 'corrupt');
+    await assert.rejects(packageCatalog(out, env), { message: `Unverified package ${file}` });
+    await writeFile(join(dir, file), file);
+    const incomplete = sums.filter(line => !line.endsWith(file));
+    await writeFile(join(dir, 'SHA256SUMS'), incomplete.join('\n') + '\n');
+    await assert.rejects(packageCatalog(out, { ...env, YAMS_CHANNEL: 'published' }),
+      { message: `Missing checksum for ${file}` });
   }
 });
 

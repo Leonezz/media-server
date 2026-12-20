@@ -78,21 +78,41 @@ async function checkToolSelection(page, site) {
   await page.locator('[data-product="yams-analyzer"][aria-current]').waitFor();
   assert.match(await page.locator('#source-start code').textContent(), /--bin yams-analyzer/);
   if (await page.locator('#platform').isVisible()) {
-    await page.locator('#platform').selectOption('macos-aarch64');
-    const url = await page.locator('#download').getAttribute('href');
-    const instructions = await page.locator('#agent-text').textContent();
-    assert.match(url, /yams-analyzer-v\d+\.\d+\.\d+-macos-aarch64\.zip/);
-    assert.ok(instructions.includes(url));
-    assert.match(instructions, /hash=[a-f0-9]{64} &&\n.*shasum -a 256 -c -/);
+    const catalog = JSON.parse(await page.locator('#packages').textContent());
+    for (const platform of ['macos-aarch64', 'macos-x86_64', 'linux-x86_64']) {
+      await page.locator('#platform').selectOption(platform);
+      const mac = platform.startsWith('macos-');
+      const pkg = catalog.entries['yams-analyzer'][platform];
+      const url = new URL(await page.locator('#download').getAttribute('href'));
+      assert.ok(url.pathname.endsWith('/' + pkg.file));
+      assert.ok(url.pathname.endsWith(platform + (mac ? '.dmg' : '.deb')));
+      assert.equal(await page.locator('#download span').textContent(), mac ? 'Download DMG' : 'Download DEB');
+      assert.equal(await page.locator('#mac-install').isVisible(), mac);
+      assert.equal(await page.locator('#deb-install').isVisible(), !mac);
+      assert.equal(await page.locator('#mac-preview').isVisible(), mac && catalog.preview);
+      assert.equal(await page.locator('#binary-start').isVisible(), false);
+      const check = await page.locator('#installer-check').textContent();
+      assert.ok(check.includes(pkg.file) && check.includes(pkg.sha256));
+      assert.doesNotMatch(check, /unzip|sudo/);
+      const portable = await page.locator('#portable-download').getAttribute('href');
+      const instructions = await page.locator('#agent-text').textContent();
+      assert.ok(instructions.includes(portable) && instructions.includes(pkg.portable.sha256));
+      assert.ok(!instructions.includes(pkg.file));
+      assert.match(instructions, mac ? /shasum -a 256 -c -/ : /sha256sum -c -/);
+      assert.match(instructions, /unzip -q/);
+    }
     await page.locator('#platform').selectOption('linux-aarch64');
     assert.equal(await page.locator('#download').isVisible(), false);
     assert.equal(await page.locator('#download').getAttribute('href'), null);
+    assert.equal(await page.locator('#portable-download').getAttribute('href'), null);
+    assert.equal(await page.locator('#installer-start').isVisible(), false);
     assert.equal(await page.locator('#copy-agent').isVisible(), false);
     await page.locator('#no-desktop a').click();
   } else {
     await page.locator('[data-product="yams-probe"]').click();
   }
   await page.locator('[data-product="yams-probe"][aria-current]').waitFor();
+  assert.equal(await page.locator('#portable-option').isVisible(), false);
   assert.match(await page.locator('#agent-text').textContent(), /doctor --demo --format json/);
   assert.doesNotMatch(await page.locator('#agent-text').textContent(), /server-info|yam_server/);
   await page.locator('.languages summary').click();

@@ -41,7 +41,17 @@ pub(super) fn replace(reader: impl Read, checksum: &str, version: &Version) -> R
     replace_at(&exe, reader, checksum, version)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn user_managed(exe: &Path) -> bool {
+    // dpkg owns the system executable, including when running as root.
+    !exe.starts_with("/usr/bin") && !exe.starts_with("/bin")
+}
+
 fn replace_at(exe: &Path, reader: impl Read, checksum: &str, version: &Version) -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if !user_managed(exe) {
+        return Err(ValidationError::UnsupportedInstall).diagnose(UpdateError::Manual);
+    }
     if !exe.ends_with(BINARY) {
         return Err(ValidationError::UnsupportedInstall).diagnose(UpdateError::Manual);
     }
@@ -242,6 +252,22 @@ mod tests {
     use yams_diagnostics::{DiagnosticReport, find_source};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_packages_are_left_to_the_package_manager() {
+        for path in ["/usr/bin/yams-analyzer", "/bin/yams-analyzer"] {
+            let exe = Path::new(path);
+            assert!(!user_managed(exe));
+            assert!(matches!(
+                replace_at(exe, io::empty(), "", &Version::new(1, 0, 0)),
+                Err(UpdateError::Manual(_))
+            ));
+        }
+        assert!(user_managed(Path::new(
+            "/home/test/.local/bin/yams-analyzer"
+        )));
+    }
+
     /// Run from the release matrix. The installation target is always a
     /// disposable copy, never the build tree or an existing application.
     #[test]
@@ -252,9 +278,29 @@ mod tests {
         let target = std::env::var("YAMS_TEST_TARGET_VERSION").unwrap_or_else(|_| VERSION.into());
         let version = Version::parse(&target).unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let exe = temp.path().join("Test App.app").join(BINARY);
-        fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        fs::copy(binary, &exe).unwrap();
+        #[cfg(target_os = "macos")]
+        let exe = {
+            // Hardened runtime binds the executable to Info.plist. Copying
+            // just the Mach-O makes macOS kill it before --version can run.
+            let app = binary.ancestors().nth(3).unwrap();
+            assert_eq!(app.join(BINARY), binary);
+            let installed = temp.path().join("Test App.app");
+            assert!(
+                Command::new("/usr/bin/ditto")
+                    .arg(app)
+                    .arg(&installed)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            installed.join(BINARY)
+        };
+        #[cfg(target_os = "linux")]
+        let exe = {
+            let installed = temp.path().join(BINARY);
+            fs::copy(binary, &installed).unwrap();
+            installed
+        };
         check_version(&exe, VERSION).unwrap();
 
         // The release matrix checks its own package before the publish job

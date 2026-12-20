@@ -1,4 +1,4 @@
-// The release workflow and Pages agree on this exact set of native archives.
+// The release workflow and Pages agree on this exact set of native packages.
 // Published sites link directly to the immutable, versioned GitHub asset names.
 // Before the first release we serve checked preview packages alongside the site.
 import { createHash } from 'node:crypto';
@@ -35,30 +35,36 @@ export async function packageCatalog(out, env) {
   const downloads = join(out, 'downloads');
   const previewHashes = [];
   if (preview) await mkdir(downloads);
+  async function verified(archive) {
+    const sha256 = hashes.get(archive);
+    if (!sha256) throw new Error(`Missing checksum for ${archive}`);
+    hashes.delete(archive);
+    // Static hosts may decode .gz and invalidate the checksum.
+    const file = preview ? archive.replace(/\.tar\.gz$/, '.tgz') : archive;
+    if (!published) {
+      const bytes = await readFile(join(dir, archive));
+      if (!bytes.length || createHash('sha256').update(bytes).digest('hex') !== sha256) {
+        throw new Error(`Unverified package ${archive}`);
+      }
+      if (preview) {
+        await writeFile(join(downloads, file), bytes);
+        previewHashes.push(`${sha256}  ${file}`);
+      }
+    }
+    return { file, sha256 };
+  }
   for (const product of products) {
     const desktop = product === 'yams-analyzer';
     entries[product] = {};
     for (const platform of platforms) {
       if (desktop && platform === 'linux-aarch64') continue;
       const name = `${product}-v${version}-${platform}`;
-      const archive = name + (desktop ? '.zip' : '.tar.gz');
-      const sha256 = hashes.get(archive);
-      if (!sha256) throw new Error(`Missing checksum for ${archive}`);
-      hashes.delete(archive);
-      // Avoid static hosts treating .gz as Content-Encoding: gzip and changing
-      // the bytes delivered to browsers and command-line checksum tools.
-      const file = preview && !desktop ? name + '.tgz' : archive;
-      if (!published) {
-        const bytes = await readFile(join(dir, archive));
-        if (!bytes.length || createHash('sha256').update(bytes).digest('hex') !== sha256) {
-          throw new Error(`Unverified package ${archive}`);
-        }
-        if (preview) {
-          await writeFile(join(downloads, file), bytes);
-          previewHashes.push(`${sha256}  ${file}`);
-        }
-      }
-      entries[product][platform] = { file, sha256 };
+      const ext = desktop ? (platform.startsWith('macos-') ? '.dmg' : '.deb') : '.tar.gz';
+      const pkg = await verified(name + ext);
+      // An agent can run the same build in a temporary directory without
+      // mounting a disk image or asking for system package privileges.
+      if (desktop) pkg.portable = await verified(name + '.zip');
+      entries[product][platform] = pkg;
     }
   }
   if (published && !hashes.delete(`yams-pages-v${version}.tar.gz`)) throw new Error('Missing Pages archive');
