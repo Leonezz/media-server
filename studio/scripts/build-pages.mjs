@@ -23,4 +23,7 @@ ${pages.join('\n')}
 `);
 await writeFile(join(out, 'robots.txt'), `User-agent: *\nAllow: /\nSitemap: ${origin}sitemap.xml\n`);
 await Promise.all(assets.map(name => cp(join('../landing', name), join(out, name))));
-await build({ mode: 'pages', base: './', build: { outDir: join(out, 'studio') } });
+// Release assembly downloads the exact Studio bundle exercised with the server.
+if (!process.argv.includes('--landing-only')) {
+  await build({ mode: 'pages', base: './', build: { outDir: join(out, 'studio') } });
+}

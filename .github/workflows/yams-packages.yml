@@ -2,6 +2,13 @@ name: Build and smoke-test YAMS packages
 
 on:
   workflow_call:
+    inputs:
+      test_studio:
+        type: boolean
+        default: false
+      intel_jobs:
+        type: string
+        default: '4'
     secrets:
       ANALYZER_UPDATE_PRIVATE_KEY:
         required: false
@@ -152,7 +159,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
       CARGO_PROFILE_RELEASE_STRIP: symbols
-      CARGO_BUILD_JOBS: "3"
+      CARGO_BUILD_JOBS: ${{ matrix.runner == 'macos-15-intel' && inputs.intel_jobs || '3' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -215,6 +222,34 @@ jobs:
           kill -TERM "$server"
           wait "$server"
           trap - EXIT
+      # The real packaged server is ready long before the desktop matrix.
+      # Start the browser tests here and pass their static build to assembly.
+      - uses: actions/setup-node@v4
+        if: inputs.test_studio && matrix.platform == 'linux-x86_64'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - name: Exercise the packaged server and Studio before publishing
+        if: inputs.test_studio && matrix.platform == 'linux-x86_64'
+        env:
+          STUDIO_CHROME_CHANNEL: chrome
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          app="yam_server-v$VERSION-$PLATFORM"
+          tar -xzf "dist/$app.tar.gz" -C "$RUNNER_TEMP"
+          npm --prefix studio ci
+          npm --prefix studio test
+          npm --prefix studio run build
+          npm --prefix studio run build:pages
+          YAM_SERVER="$RUNNER_TEMP/$app/yam_server" npm --prefix studio run test:browser -- --pages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.test_studio && matrix.platform == 'linux-x86_64'
+        with:
+          name: yams-tested-studio
+          path: studio/dist/pages/studio
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yams-packages-${{ matrix.platform }}
@@ -239,6 +274,7 @@ jobs:
     uses: ./.github/workflows/yams-desktop.yml
     with:
       runner: ${{ matrix.runner }}
+      intel_jobs: ${{ inputs.intel_jobs }}
       platform: ${{ matrix.platform }}
       version: ${{ needs.prepare.outputs.version }}
       public_key: ${{ needs.prepare.outputs.public_key }}

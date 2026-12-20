@@ -381,6 +381,12 @@ awk -v file="$file" '$2 == file' SHA256SUMS | shasum -a 256 -c - &&
 
 [发布工作流](../.github/workflows/yams-release.yml) 接受稳定标签 `vMAJOR.MINOR.PATCH` 和预发布标签 `vMAJOR.MINOR.PATCH-alpha.N`（N 为 1–255）。所有产品用同一份工作区版本和锁文件执行[原生平台打包与冒烟测试](../.github/workflows/yams-packages.yml)。Alpha 在 GitHub 标为 Pre-release，不占用 Latest，也不切换官网默认版本。手动运行和相关 PR 仅生成预览产物。标签构建的 Pages 包直接链接同版本的 GitHub Release。预览包将下载文件放在 `downloads/`，命令行归档后缀使用 `.tgz`，避免静态服务器自动解压破坏校验。
 
+桌面端按平台分成编译与打包两个任务。标签构建先校验 PKCS#12 导出密码。签名或公证失败时，在同一次运行选择 **Re-run failed jobs**，可在中间产物保留的 7 天内复用已编译的程序和 ZIP 更新测试程序。打包前会核对编译任务传出的 SHA-256。发布任务照常检查所有安装包、更新签名和标签指向。
+
+[打包用 Rust 工具链](../.github/actions/yams-rust/action.yml) 单独固定 nightly，升级时同时检查四种原生平台。依赖按产品、平台、编译器和依赖清单缓存。手动在 `master` 运行 **YAMS release** 可以预热默认分支的依赖，不会创建 Release。手动预览可对照 Intel Mac 的 3 路与 4 路编译。比较运行时核对各任务摘要中的编译器、锁文件摘要和缓存命中状态。
+
+首个稳定版前，仅改动官网、Studio 或文档时，Pages 会尝试复用同仓库 `master` 上已验证、原生输入未变化的预览包，并再次检查下载内容。手动运行 **GitHub Pages** 可强制重新生成预览包。已有稳定版时官网始终使用稳定版清单。
+
 以 `v0.1.0-alpha.1` 为例，程序和文件名保留完整版本。macOS 的短版本为 `0.1.0`，构建版本为 `0.1.0a1`。DEB 版本为 `0.1.0~alpha.1`，安装稳定版时可正常升级。Analyzer 稳定版仅提示新稳定版。Alpha 还可接收同一主、次、补丁版本的后续 Alpha，升级到稳定版后即回到稳定通道。
 
 Analyzer 有两条独立的签名链。应用内更新使用可选的 Actions secret `ANALYZER_UPDATE_PRIVATE_KEY`（专用 Ed25519 PEM 私钥）。构建流程将公钥编入桌面端，签署最终的 `SHA256SUMS`。更新器只下载匹配平台的 ZIP，验证签名、包名、版本和校验值。未配置时仅支持手动安装，配置无效会阻止发布。通过 DEB 安装到 `/usr/bin` 的程序由系统包管理器负责升级。
