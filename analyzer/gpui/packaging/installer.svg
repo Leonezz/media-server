@@ -17,12 +17,12 @@
   <rect width="640" height="360" fill="url(#paper)"/>
   <rect width="640" height="360" fill="url(#grid)"/>
   <g stroke="url(#ink)" fill="none" stroke-linejoin="round" stroke-width="1.7" opacity=".58">
-    <use href="#wave" transform="translate(-8 59)"/>
-    <use href="#wave" transform="translate(648 59) scale(-1 1)"/>
+    <use href="#wave" transform="translate(-8 54)"/>
+    <use href="#wave" transform="translate(648 54) scale(-1 1)"/>
   </g>
   <g text-anchor="middle" font-family="Helvetica Neue,Arial,sans-serif">
-    <text x="320" y="68" fill="#0b3545" font-size="30" font-weight="700" letter-spacing="-1">YAMS Analyzer</text>
-    <text x="320" y="317" fill="#245b66" font-size="15" font-weight="500">Drag to Applications   ·   拖至「应用程序」</text>
+    <text x="320" y="53" fill="#0b3545" font-size="30" font-weight="700" letter-spacing="-1">YAMS Analyzer</text>
+    <text x="320" y="84" fill="#245b66" font-size="15" font-weight="500">Drag to Applications   ·   拖至「应用程序」</text>
   </g>
   <!-- The app and Applications are real Finder items at (156, 174) and (484, 174). -->
   <g fill="none" stroke="url(#ink)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">

@@ -32,6 +32,12 @@ on:
 permissions:
   contents: read
 
+# Use the minimal nightly installed by the action. Otherwise rustup also
+# installs rust-toolchain.toml's lint components during the first cargo call,
+# which can conflict with cargo-fmt on hosted macOS images.
+env:
+  RUSTUP_TOOLCHAIN: nightly
+
 defaults:
   run:
     shell: bash
