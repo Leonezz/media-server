@@ -156,6 +156,7 @@ fn synthesize_yuv420_test_frame(
     DecodedVideoFrame {
         blocks: None,
         block_error: None,
+        matrix: analyzer_playback::frame::YuvMatrix::Bt709,
         source_bit_depth: 8,
         width: W,
         height: H,

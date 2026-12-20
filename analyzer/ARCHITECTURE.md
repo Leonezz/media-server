@@ -231,10 +231,8 @@ comparison instead projects the locked position through its motion vector.
    [Paired references](#paired-references) use a separate serial queue on demand.
    The worker can cancel a superseded seek during GOP replay.
    A [worker cursor](playback/src/providers.rs) selects the registered decoder by codec ID.
-   The [desktop build](decode/src/lib.rs) routes H.264 to
-   [OpenH264](decode/src/avc.rs) and HEVC to
-   the [HEVC replay adapter](decode/src/hevc.rs). Both return `Ready`,
-   `CorruptedBestEffort` or `Undecodable`.
+   The [desktop build](decode/src/lib.rs) installs the available providers.
+   Each returns `Ready`, `CorruptedBestEffort` or `Undecodable`.
 4. For H.264, OpenH264 owns the preview. The [output queue](decode/src/avc/output.rs)
    tags each access unit with its frame ID, matches reordered output by that tag
    and copies the visible I420 rows. B pictures may require decoding ahead. The
@@ -271,9 +269,10 @@ comparison instead projects the locked position through its motion vector.
    the pixels and sends `FrameDecoded(DecodeSummary)` to the engine for the pending
    request. A slow decode cannot replace a newer selection.
 7. The selected picture can carry a [block map](decode/src/blocks.rs). Its backing
-   storage belongs to the [AVC](decode/src/avc/blocks.rs) and [HEVC](decode/src/hevc/blocks.rs)
-   adapters. Replay intermediates and thumbnails skip map allocation. A probe projects
-   one block into the [shared value types](core/src/model.rs) in cropped preview coordinates.
+   storage belongs to the decoder. Replay intermediates and thumbnails skip map
+   allocation. A probe locates a region in visible luma coordinates and can expose
+   [partition, reference and sample evidence](playback/src/regions.rs) or a
+   [motion grid](playback/src/lib.rs).
 
 ### Inspecting a coding block
 

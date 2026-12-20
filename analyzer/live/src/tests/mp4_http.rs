@@ -70,8 +70,29 @@ fn chunked(bytes: &Bytes, split: Option<usize>, strip_transport: bool) -> Analys
     session
 }
 
-#[test]
-fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
+fn check_vp8_planes(session: &AnalysisSession) {
+    use analyzer_decode::{DecodeState, VideoDecoder};
+    let planes = include_bytes!("../../../decode/tests/vp8.yuv");
+    let mut cursor = analyzer_decode::playback().video();
+    let samples = session.presentation().samples();
+    assert_eq!(samples.len(), 4);
+    for i in [0, 1, 2, 3, 1] {
+        let id = samples[i].record;
+        let state = cursor.decode_frame(session, id);
+        let DecodeState::Ready(picture) = state else {
+            panic!("frame {id:?}: {state:?}")
+        };
+        assert_eq!((picture.width, picture.height), (50, 34));
+        assert_eq!(picture.pts_ms, session.frame(id).unwrap().pts_ms);
+        let expected = &planes[i * 2550..][..2550];
+        assert_eq!(picture.y_plane, &expected[..1700]);
+        assert_eq!(picture.u_plane, &expected[1700..2125]);
+        assert_eq!(picture.v_plane, &expected[2125..]);
+    }
+}
+
+#[tokio::test]
+async fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
     use analyzer_core::presentation::PictureId;
     use codec_common::{
         FrameType, MediaFrameTimestamp,
@@ -83,7 +104,7 @@ fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
     use media_core::MediaFrame;
     use wire_codec::WireDecode;
 
-    // Complete black frames from libvpx (16x16 VP8 and 64x64 VP9) and
+    // Use the first GOP of the libvpx color fixture and black 64x64 VP9 and
     // SVT-AV1 (64x64), 25 fps. The third AV1 sample shows slot 5, which
     // the third of four pictures in the preceding sample refreshed.
     let av1 = Av1VideoConfig::from_av1c(
@@ -94,13 +115,18 @@ fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
         .unwrap(),
     )
     .unwrap();
-    let vp8: &[&[u8]] = &[
-        VP8_KEY,
-        &[
-            0xb1, 0x01, 0x00, 0x01, 0x10, 0x10, 0x00, 0x18, 0x00, 0x18, 0x58, 0x2f, 0xf4, 0x00,
-            0x08, 0x00, 0x00,
-        ],
-    ];
+    let color = analyzer_inputs::Inputs::from_bytes(
+        "vp8.ivf",
+        Bytes::from_static(include_bytes!("../../../decode/tests/vp8.ivf")),
+        None,
+    )
+    .unwrap();
+    let vp8 = color
+        .frames
+        .iter()
+        .take(4)
+        .map(|f| color.source.slice(f.payload_range.clone()).unwrap())
+        .collect::<Vec<_>>();
     let vp9: &[&[u8]] = &[
         &[
             0x82, 0x49, 0x83, 0x42, 0x00, 0x03, 0xf0, 0x03, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18,
@@ -131,12 +157,12 @@ fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
     for (config, samples, pictures) in [
         (
             VideoConfig::from(Vp8VideoConfig {
-                width: Some(16),
-                height: Some(16),
+                width: Some(50),
+                height: Some(34),
                 ..Default::default()
             }),
-            vp8,
-            2,
+            vp8.as_slice(),
+            4,
         ),
         (
             VideoConfig::from(Vp9VideoConfig {
@@ -181,6 +207,18 @@ fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
         let local = analyzer_inputs::Inputs::from_bytes("video.mp4", bytes.clone(), None).unwrap();
         let graph = local.presentation();
         assert_eq!(graph.samples().len(), samples.len());
+        if codec == VideoCodecCommon::VP8 {
+            check_vp8_planes(&local);
+            let whole = ExportRange {
+                start_frame: 0,
+                end_frame: local.frames.len() - 1,
+                snap_to_gop_idr: false,
+            };
+            let standard = export_sample_bytes(&local, whole).unwrap();
+            let file = analyzer_inputs::Inputs::from_bytes("plain.mp4", standard, None).unwrap();
+            check_vp8_planes(&file);
+            check_manifest_delivery(bytes.clone(), check_vp8_planes).await;
+        }
         assert_eq!(graph.pictures().len(), pictures);
         assert_eq!(graph.displays().len(), samples.len());
         if codec == VideoCodecCommon::AV1 {
@@ -200,6 +238,9 @@ fn vp_and_av1_picture_origins_survive_chunking_and_transport_stripping() {
                 assert_eq!(pos.offset, packet.byte_range.start as u64);
                 assert_eq!(pos.stream, PacketId(0));
                 assert_eq!(live.mp4_box_position(packet.id), Some(pos));
+            }
+            if codec == VideoCodecCommon::VP8 {
+                check_vp8_planes(&live);
             }
             let captured = live.presentation();
             assert!(graph.actions().iter().eq(captured.actions().iter()));
@@ -704,7 +745,10 @@ fn manifests(local: &AnalysisSession, size: usize) -> (usize, String, &'static s
 
 #[tokio::test]
 async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
-    let bytes = sample_fmp4();
+    check_manifest_delivery(sample_fmp4(), |_| {}).await;
+}
+
+async fn check_manifest_delivery(bytes: Bytes, verify: impl Fn(&AnalysisSession)) {
     let local = analyzer_inputs::Inputs::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
     let (boundary, hls, dash) = manifests(&local, bytes.len());
     // This origin serves the entire file for both Range requests. The media
@@ -769,6 +813,7 @@ async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
             let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
             assert!(view.error_message.is_none(), "{:?}", view.error_message);
             assert_eq!(session.transport.is_empty(), strip_transport);
+            verify(&session);
             assert_eq!(session.packets.len(), local.packets.len());
             assert_eq!(session.frames.len(), local.frames.len());
             for (p, expected) in session.packets.iter().zip(local.packets.iter()) {

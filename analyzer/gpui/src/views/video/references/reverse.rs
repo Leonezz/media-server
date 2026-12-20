@@ -157,7 +157,7 @@ pub(super) fn controls(
     })
 }
 
-fn extent(scan: &ReferenceScan) -> String {
+pub(crate) fn extent(scan: &ReferenceScan) -> String {
     let mut label = match (scan.frames.first(), scan.frames.last()) {
         (Some(first), Some(last)) => {
             t!("ref_range", first = first.id.0, last = last.id.0).into_owned()

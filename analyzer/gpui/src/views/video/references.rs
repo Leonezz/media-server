@@ -3,6 +3,7 @@
 
 mod diagram;
 mod reverse;
+pub(super) use reverse::extent;
 mod strip;
 use std::borrow::Cow;
 

@@ -27,6 +27,15 @@ pub(crate) trait PictureDecoder: Send + Default {
         Ok(false)
     }
 
+    fn scan_pictures(
+        &mut self,
+        _session: &AnalysisSession,
+        _id: FrameId,
+        _cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<analyzer_playback::regions::PictureUses> {
+        None
+    }
+
     fn supports_thumbnail(&self, _session: &AnalysisSession, _id: FrameId) -> bool {
         true
     }
@@ -133,6 +142,15 @@ impl<T: PictureDecoder> analyzer_playback::VideoBackend for Decoder<T> {
             None,
         )
     }
+    fn scan_pictures(
+        &mut self,
+        s: &AnalysisSession,
+        id: FrameId,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<analyzer_playback::regions::PictureUses> {
+        self.0.scan_pictures(s, id, cancelled)
+    }
+
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
         self.0.supports_thumbnail(s, id)
     }

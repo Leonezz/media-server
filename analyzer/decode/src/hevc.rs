@@ -209,6 +209,7 @@ impl crate::video::PictureDecoder for HevcDecoder {
                 return Ok(DecodedVideoFrame {
                     width: preview.width,
                     height: preview.height,
+                    matrix: analyzer_playback::frame::YuvMatrix::Bt709,
                     source_bit_depth: preview.bit_depth,
                     blocks: preview
                         .blocks

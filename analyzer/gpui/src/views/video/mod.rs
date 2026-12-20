@@ -15,6 +15,7 @@ use rust_i18n::t;
 mod prediction;
 mod reconstruction;
 mod references;
+mod regions;
 mod scan_lane;
 
 use analyzer_app::AppCommand;
@@ -335,6 +336,8 @@ fn render_video_stage(
             &vp.video,
             size.width < crate::design::metrics().small * 69.,
         ));
+    } else if decoded.is_some_and(|f| f.blocks.as_ref().is_some_and(|m| m.regions().is_some())) {
+        stage = stage.header_left(regions::controls(services, &vp.video));
     } else if let Some(reason) = decoded.and_then(|f| f.block_error.as_ref()) {
         let reason = reason.to_string();
         stage = stage.header_left(

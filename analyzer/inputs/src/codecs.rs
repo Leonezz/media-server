@@ -75,6 +75,10 @@ pub(crate) fn preview_limit(
     codec: &CodecKind,
     config: Option<&Encoded>,
 ) -> Option<TrackCapabilityReason> {
+    // vpcC validation admits only profile 0, 8-bit 4:2:0 for VP8.
+    if codec.id() == Some(VP8_ID) {
+        return None;
+    }
     if matches!(codec.id(), Some(AVC_ID | HEVC_ID)) {
         // avc3/hev1 can supply parameter sets in-band. Check known restrictions
         // only when this sample has an effective sequence configuration.

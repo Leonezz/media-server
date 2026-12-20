@@ -7,11 +7,12 @@ use std::{
 };
 
 use analyzer_app::{ReferenceCoverage, ReferenceSlot, ReferenceUsage, project_reference_point};
+use analyzer_core::presentation::{ActionKind, PictureId};
 use analyzer_core::{
     AnalysisSession, FrameId, FrameKind, PictureReferences, SubUnitId,
     model::{BlockRect, PictureGeometry, PredictionCell},
 };
-use analyzer_playback::{DecodeState, MAX_ANALYSIS_RECORDS};
+use analyzer_playback::{DecodeState, MAX_ANALYSIS_RECORDS, VideoCursor};
 
 pub const MAX_PICTURES: usize = 128;
 
@@ -73,9 +74,16 @@ pub struct ReferenceScan {
     pub cancelled: bool,
     pub truncated: bool,
     users: BTreeMap<FrameId, Vec<FrameId>>,
+    picture_users: BTreeMap<PictureId, Vec<PictureId>>,
 }
 
 impl ReferenceScan {
+    /// Picture-level links keep distinct subframes and invisible frames
+    /// identifiable even when several of them share a single record.
+    pub fn picture_users(&self, id: PictureId) -> &[PictureId] {
+        self.picture_users.get(&id).map_or(&[], Vec::as_slice)
+    }
+
     pub fn frame(&self, id: FrameId) -> Option<&ScanFrame> {
         let i = self.frames.binary_search_by_key(&id, |f| f.id).ok()?;
         self.frames.get(i)
@@ -310,9 +318,114 @@ pub fn scan_references(
     cancelled: impl Fn() -> bool,
 ) -> ReferenceScan {
     let mut decoder = playback.video();
+    if session.picture_references(anchor).is_none()
+        && let Some(scan) = scan_pictures(&mut decoder, session, anchor, &cancelled)
+    {
+        return scan;
+    }
     scan_with(session, anchor, region, &cancelled, |id| {
         decoder.decode_for_scan(session, id, &cancelled)
     })
+}
+
+/// Direct observations from a picture-oriented decoder. Never synthesize
+/// reference lists or interpret a redisplay as inter prediction.
+fn scan_pictures(
+    decoder: &mut VideoCursor,
+    session: &AnalysisSession,
+    anchor: FrameId,
+    cancelled: &impl Fn() -> bool,
+) -> Option<ReferenceScan> {
+    let (ids, truncated) = window(session, anchor);
+    let graph = session.presentation();
+    let producer = |id| graph.action(graph.picture(id)?.producer);
+    let mut scan = ReferenceScan {
+        anchor,
+        region: None,
+        truncated,
+        cancelled: false,
+        frames: ids.into_iter().map(|id| candidates(session, id)).collect(),
+        users: BTreeMap::new(),
+        picture_users: BTreeMap::new(),
+    };
+    let mut blocked = None;
+    for row in &mut scan.frames {
+        if cancelled() {
+            scan.cancelled = true;
+            break;
+        }
+        let id = row.id;
+        let frame = session.frame(id)?;
+        let key = session.nearest_keyframe_before(id);
+        if frame.is_corrupted || frame.is_error_propagated {
+            row.status = ScanStatus::Damaged;
+            continue;
+        }
+        if let Some(key) = key {
+            let track = session.track_frames(frame.track_id);
+            let start = track.partition_point(|&f| f < key);
+            if track.partition_point(|&f| f < id).saturating_sub(start) >= MAX_ANALYSIS_RECORDS {
+                row.status = ScanStatus::ReplayLimit;
+                scan.truncated = true;
+                continue;
+            }
+            if blocked == Some(key) {
+                row.status = ScanStatus::Unavailable;
+                continue;
+            }
+        }
+        let result = decoder.scan_pictures(session, id, cancelled)?;
+        if cancelled() {
+            scan.cancelled = true;
+            break;
+        }
+        let Ok(uses) = result else {
+            row.status = if key.is_none() {
+                ScanStatus::MissingReferences
+            } else {
+                ScanStatus::Unavailable
+            };
+            blocked = key;
+            continue;
+        };
+        // Publish a row atomically and only if it covers all reconstructions
+        // in indexed order. A stale response cannot alias a different sample.
+        let expected = graph
+            .actions_for_record(id)
+            .filter_map(|action| match action.kind {
+                ActionKind::Reconstruct(picture) => Some(picture),
+                _ => None,
+            });
+        let valid = expected.eq(uses.iter().map(|u| u.picture))
+            && uses.iter().all(|u| {
+                u.references.iter().all(|&p| {
+                    p < u.picture && producer(p).is_some_and(|a| a.track == frame.track_id)
+                })
+            });
+        if !valid {
+            row.status = ScanStatus::Unavailable;
+            continue;
+        }
+        let mut targets = BTreeSet::new();
+        for usage in uses {
+            for target in usage.references {
+                let users = scan.picture_users.entry(target).or_default();
+                if users.last() != Some(&usage.picture) {
+                    users.push(usage.picture);
+                }
+                targets.insert(producer(target)?.record);
+            }
+        }
+        row.status = if targets.is_empty() {
+            ScanStatus::NoReferences
+        } else {
+            ScanStatus::Verified
+        };
+        for target in targets {
+            scan.users.entry(target).or_default().push(id);
+        }
+    }
+    Some(scan)
 }
 
 fn scan_with(
@@ -330,6 +443,7 @@ fn scan_with(
         cancelled: false,
         frames: ids.into_iter().map(|id| candidates(session, id)).collect(),
         users: BTreeMap::new(),
+        picture_users: BTreeMap::new(),
     };
     let mut area = None;
     // Cold seeks from a CRA skip leading RASLs. Their own replay may
@@ -449,6 +563,30 @@ mod tests {
     fn stream(bytes: &'static [u8], format: InputFormat) -> AnalysisSession {
         analyzer_inputs::Inputs::from_source(ByteSource::from_bytes("sample", bytes.into()), format)
             .unwrap()
+    }
+
+    #[test]
+    fn verified_picture_users_include_real_invisible_references() {
+        let bytes = include_bytes!("../../decode/tests/vp8-altref.ivf");
+        let s = analyzer_inputs::Inputs::from_bytes("motion.ivf", bytes.as_slice().into(), None)
+            .unwrap();
+        let scan = scan_references(analyzer_decode::playback(), &s, FrameId(2), None, || false);
+        assert!(scan.frames.iter().all(|r| r.status.is_verified()));
+        assert!(scan.users(FrameId(1)).contains(&FrameId(2)));
+        assert!(scan.picture_users(PictureId(1)).contains(&PictureId(2)));
+        assert!(scan.picture_users(PictureId(4)).is_empty());
+        let n = Cell::new(0);
+        let scan = scan_references(analyzer_decode::playback(), &s, FrameId(2), None, || {
+            n.set(n.get() + 1);
+            n.get() > 3
+        });
+        assert!(scan.cancelled);
+        assert!(
+            scan.frames
+                .iter()
+                .all(|r| r.status == ScanStatus::Unscanned)
+        );
+        assert!(scan.picture_users(PictureId(1)).is_empty());
     }
 
     #[test]

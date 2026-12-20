@@ -223,6 +223,34 @@ mod tests {
     }
 
     #[test]
+    fn vp8_surfaces_share_real_pixels_and_skip_invisible_updates() {
+        use analyzer_decode::{ChannelView, VideoDecoder};
+        let mut bytes = include_bytes!("../../decode/tests/vp8.ivf").to_vec();
+        let original =
+            analyzer_inputs::Inputs::from_bytes("vp8.ivf", bytes.clone().into(), None).unwrap();
+        bytes[original.frames[1].payload_range.start] &= !0x10;
+        let s = analyzer_inputs::Inputs::from_bytes("vp8.ivf", bytes.into(), None).unwrap();
+        let playback = analyzer_decode::playback();
+        let target = FrameId(2);
+        let preview = playback.video().decode_frame(&s, target);
+        let bgra = preview.frame().unwrap().to_bgra(ChannelView::Rgb);
+        let requests = [
+            ThumbnailRequest::Timeline,
+            ThumbnailRequest::Card,
+            ThumbnailRequest::Poster,
+        ]
+        .into_iter()
+        .flat_map(|request| [request(FrameId(1)), request(target)])
+        .collect::<Vec<_>>();
+        let images = build(playback, &s, &requests, &AtomicBool::new(false));
+        assert_eq!(images.len(), 6);
+        for pair in images.as_chunks::<2>().0 {
+            assert!(pair[0].1.is_none());
+            assert_eq!(pair[1].1.as_ref().unwrap().as_raw(), &bgra);
+        }
+    }
+
+    #[test]
     fn thumbnails_require_real_decode_and_honor_cancellation() {
         let mut session = analyzer_inputs::Inputs::from_bytes(
             "demo.flv",
@@ -241,7 +269,7 @@ mod tests {
                 .all(|(_, image)| image.width() <= 96 && image.height() <= 54)
         );
         for frame in &mut session.frames {
-            frame.codec = analyzer_inputs::codecs::VP8;
+            frame.codec = analyzer_core::CodecKind::Unknown("no-decoder".into());
         }
         assert!(all(&session, &token).is_empty());
     }

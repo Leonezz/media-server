@@ -359,6 +359,126 @@ fn cu_edges(
     .flatten()
 }
 
+/// Bound both axes uniformly. A hard stop in raster order makes the
+/// bottom half of a large picture look as though no blocks were decoded.
+fn region_step(area: BlockRect, scale: f32) -> u32 {
+    let visual = (5. / scale.max(0.001)).ceil() as u32;
+    let budget = area.width.max(area.height).div_ceil(256);
+    visual.max(budget).max(4).next_power_of_two()
+}
+
+/// Visit both clipped edges of the viewport. The previous sample lets a
+/// variable-size region draw only once, even with an unaligned crop.
+fn region_samples(start: u32, length: u32, step: u32) -> impl Iterator<Item = (u32, u32)> {
+    let last = start.saturating_add(length.saturating_sub(1));
+    (start..last)
+        .step_by(step as usize)
+        .chain((length > 0).then_some(last))
+        .scan(start, |first, point| {
+            let interval = (*first, point);
+            *first = point.saturating_add(1);
+            Some(interval)
+        })
+}
+
+fn paint_regions(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    video: &VideoViewport,
+    image: &VideoGeometry,
+    map: &analyzer_playback::BlockMap,
+    probe: &dyn analyzer_playback::regions::RegionProbe,
+) {
+    let Some(area) = image.visible_pixels(bounds) else {
+        return;
+    };
+    let clip = bounds.intersect(&image.bounds);
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        let draw_motion = |window: &mut Window, p| {
+            let Some(center) = image.pixel_center(p) else {
+                return;
+            };
+            probe.visit_motion(p, &mut |mv| {
+                let k = image.scale / f32::from(mv.denominator.get());
+                arrow(
+                    window,
+                    center,
+                    point(px(mv.delta[0] as f32 * k), px(mv.delta[1] as f32 * k)),
+                    colors::warning(),
+                );
+            });
+        };
+        if video.blocks == BlockOverlay::Motion {
+            let step = motion_step(area, image.scale);
+            let crop = map.picture_geometry().crop;
+            for y in motion_samples(area.y, area.height, crop.height, step) {
+                for x in motion_samples(area.x, area.width, crop.width, step) {
+                    draw_motion(window, (x, y));
+                }
+            }
+        }
+        if video.blocks == BlockOverlay::Grid {
+            let step = region_step(area, image.scale);
+            for (top, y) in region_samples(area.y, area.height, step) {
+                for (left, x) in region_samples(area.x, area.width, step) {
+                    let draw = |window: &mut Window, rect: BlockRect, color: Hsla| {
+                        if rect.x.max(area.x) >= left
+                            && rect.y.max(area.y) >= top
+                            && rect.width.min(rect.height) >= step
+                        {
+                            window.paint_quad(outline(
+                                image.block_bounds(rect),
+                                color,
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    };
+                    if image.scale >= 1.5
+                        && let Some(layout) = probe.layout((x, y))
+                    {
+                        if image.scale >= 3. {
+                            draw(
+                                window,
+                                layout.transform,
+                                colors::text_secondary().opacity(0.32),
+                            );
+                        }
+                        draw(window, layout.prediction, colors::field().opacity(0.6));
+                    }
+                    if let Some(unit) = map.region_at(x, y) {
+                        draw(window, unit.rect, colors::accent().opacity(0.8));
+                    }
+                }
+            }
+        }
+        let Some(p) = video.probe() else {
+            return;
+        };
+        if let Some(region) = map.region_at(p.0, p.1) {
+            window.paint_quad(outline(
+                image.block_bounds(region.rect),
+                colors::accent(),
+                BorderStyle::Solid,
+            ));
+        }
+        if let Some(layout) = probe.layout(p) {
+            window.paint_quad(outline(
+                image.block_bounds(layout.prediction),
+                colors::field(),
+                BorderStyle::Solid,
+            ));
+            window.paint_quad(outline(
+                image.block_bounds(layout.transform),
+                colors::warning(),
+                BorderStyle::Solid,
+            ));
+            if video.blocks == BlockOverlay::Motion {
+                draw_motion(window, p);
+            }
+        }
+    });
+}
+
 pub(super) fn paint(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -368,6 +488,9 @@ pub(super) fn paint(
     depth: u8,
     overview: Option<Arc<RenderImage>>,
 ) {
+    if let Some(probe) = map.regions() {
+        return paint_regions(window, bounds, video, image, map, probe);
+    }
     if video.blocks == BlockOverlay::Off {
         return;
     }
@@ -686,6 +809,31 @@ pub(super) fn readout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoomed_out_region_overlay_reaches_the_last_row_and_column() {
+        let area = BlockRect {
+            x: 13,
+            y: 11,
+            width: 3827,
+            height: 2149,
+        };
+        let step = region_step(area, 0.35);
+        assert_eq!(step, 16);
+        for (start, length) in [(area.x, area.width), (area.y, area.height)] {
+            let mut next = start;
+            let mut count = 0;
+            for (first, sample) in region_samples(start, length, step) {
+                assert_eq!(first, next);
+                assert!((first..first + step).contains(&sample));
+                next = sample + 1;
+                count += 1;
+            }
+            assert!(count <= 257);
+            assert_eq!(next, start + length);
+        }
+        assert_eq!(region_samples(0, 0, step).count(), 0);
+    }
 
     #[test]
     fn sampled_motion_is_bounded_and_uses_cell_aligned_steps() {

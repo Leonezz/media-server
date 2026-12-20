@@ -17,7 +17,7 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
     let locked = vp.video.locked.is_some();
     let trace_point = vp.video.locked.filter(|_| {
         store.engine.secondary_tab().is_none()
-            && matches!(store.active_decode_state(), Some(DecodeState::Ready(frame)) if frame.blocks.is_some())
+            && matches!(store.active_decode_state(), Some(DecodeState::Ready(frame)) if frame.blocks.as_ref().is_some_and(|map| map.motion_grid().is_some()))
     });
     let engine = services.engine.clone();
     let vp_unlock = services.viewport.clone();
