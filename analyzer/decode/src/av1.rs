@@ -4,21 +4,22 @@ use std::sync::Arc;
 
 use crate::{
     errors::VideoIssue,
-    replay::{Display, Replay, Seek, start},
+    replay::{Display, Replay, ReplayGoal, Seek, start},
     video::{DecodePurpose, PictureDecoder},
 };
 use analyzer_core::{
     AnalysisSession, FrameId, MediaFrame, SubUnitId, SubUnitKind,
     presentation::{ActionKind, ConfigurationId, DecodeAction, PictureId},
 };
-use analyzer_inputs::units;
+use analyzer_inputs::{DecoderParameters, units};
 use analyzer_playback::{
     DecodedVideoFrame, VideoError,
     frame::YuvMatrix,
     regions::{PictureUse, PictureUses},
 };
-use fabric_av1::{
-    Configuration, Decoder, Picture, Samples,
+use codec_av1::av1c::Av1SequenceConfig;
+use codec_av1::decode::{
+    Decoder, Picture, Samples,
     inspect::{Capture, FrameBuf, FrameHeader, Inspection, Unit},
 };
 
@@ -50,31 +51,37 @@ struct Map {
     inspection: Inspection,
 }
 
-fn configuration(s: &AnalysisSession, id: ConfigurationId) -> Result<Configuration, VideoIssue> {
-    let config = s
-        .presentation()
-        .configuration(id)
-        .ok_or("Missing AV1 sequence configuration")?;
-    let origin = config
-        .units
-        .iter()
-        .filter_map(|&id| s.sub_unit(id))
-        .find(|u| {
-            matches!(
-                u.kind,
-                units::AV1_DECODER_CONFIG
-                    | SubUnitKind::Tagged {
-                        schema: units::AV1_OBU,
-                        ..
-                    }
-            )
-        })
-        .ok_or("Missing AV1 configuration bytes")?;
-    let bytes = s.source.slice_bytes(origin.byte_range.clone())?;
-    Ok(Configuration::parse(
-        &bytes,
-        origin.kind == units::AV1_DECODER_CONFIG,
-    )?)
+fn configuration(
+    s: &AnalysisSession,
+    id: ConfigurationId,
+) -> Result<&Av1SequenceConfig, VideoIssue> {
+    s.av1_sequence_config(id)
+        .ok_or_else(|| VideoIssue::from("Missing AV1 sequence configuration"))
+}
+
+// The native decoder also understands 4:4:4 and monochrome pictures.
+// The preview pixel adapter currently accepts only Main 4:2:0.
+fn preview_configuration(
+    s: &AnalysisSession,
+    id: ConfigurationId,
+) -> Result<&Av1SequenceConfig, VideoIssue> {
+    use codec_av1::seq::Av1Profile;
+
+    let config = configuration(s, id)?;
+    let seq = config.sequence();
+    let color = &seq.color_config;
+    if seq.seq_profile != Av1Profile::Main
+        || color.mono_chrome
+        || !color.subsampling_x
+        || !color.subsampling_y
+        || !matches!(color.bit_depth.as_u8(), 8 | 10)
+    {
+        return Err(codec_av1::decode::Av1Error::Unsupported(
+            "only Main 4:2:0 at 8 or 10 bits is enabled for preview",
+        )
+        .into());
+    }
+    Ok(config)
 }
 
 // A separate frame header owns no partition bits. Tile group n maps
@@ -101,6 +108,20 @@ fn tile_units(s: &AnalysisSession, a: &DecodeAction) -> Vec<SubUnitId> {
 }
 
 impl State {
+    fn configure<'a>(
+        &mut self,
+        a: &DecodeAction,
+        load: impl FnOnce(ConfigurationId) -> Result<&'a Av1SequenceConfig, VideoIssue>,
+    ) -> Result<(), VideoIssue> {
+        let sequence = a.configuration.ok_or("Missing AV1 sequence header")?;
+        if self.sequence != Some(sequence) {
+            self.decoder = Decoder::try_from(load(sequence)?)?;
+            self.sequence = Some(sequence);
+            self.slots = [None; 8];
+        }
+        Ok(())
+    }
+
     fn read(
         &mut self,
         s: &AnalysisSession,
@@ -109,12 +130,7 @@ impl State {
         render: bool,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Unit, VideoIssue> {
-        let sequence = a.configuration.ok_or("Missing AV1 sequence header")?;
-        if self.sequence != Some(sequence) {
-            self.decoder = configuration(s, sequence)?.into();
-            self.sequence = Some(sequence);
-            self.slots = [None; 8];
-        }
+        self.configure(a, |id| preview_configuration(s, id))?;
         let mut completed = None;
         for &id in &a.units {
             if completed.is_some() {
@@ -137,7 +153,7 @@ impl State {
                 return Err("Invalid AV1 tile group record".into());
             }
             let bytes = s.source.slice_bytes(u.byte_range.clone())?;
-            completed = self.decoder.decode_obu(&bytes, capture, render, stop)?;
+            completed = self.decoder.decode_obu(bytes, capture, render, stop)?;
         }
         let unit = completed.ok_or("AV1 picture is missing a complete tile group")?;
         let h = &unit.header;
@@ -168,6 +184,22 @@ impl State {
     }
 }
 
+pub(super) fn inspect_unit(
+    session: &AnalysisSession,
+    unit: &analyzer_core::SubUnit,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<analyzer_core::InspectView, VideoError> {
+    crate::replay::inspect_unit::<State>(session, unit, cancelled, |state, action, input, stop| {
+        state.configure(action, |id| configuration(session, id))?;
+        input.read::<codec_av1::decode::DecodedObu, _, _>(codec_av1::decode::ObuRequest {
+            decoder: &mut state.decoder,
+            capture: Capture::Off,
+            render: false,
+            cancelled: stop,
+        })
+    })
+}
+
 impl PictureDecoder for Av1Decoder {
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
         if !s
@@ -183,7 +215,9 @@ impl PictureDecoder for Av1Decoder {
         s.presentation()
             .action(d.producer)
             .and_then(|a| a.configuration)
-            .is_some_and(|c| configuration(s, c).is_ok())
+            .is_some_and(|c| {
+                preview_configuration(s, c).is_ok_and(|config| config.validate_decode().is_ok())
+            })
     }
 
     fn decode(
@@ -244,7 +278,9 @@ impl Av1Decoder {
             observe_from: display
                 .filter(|_| capture != Capture::Off)
                 .map_or(target.id, |d| d.record),
-            bounded: selection.is_none_or(|(_, p)| p == DecodePurpose::Analysis),
+            goal: ReplayGoal::Picture(
+                selection.map_or(DecodePurpose::Analysis, |(_, purpose)| purpose),
+            ),
         };
         let mut output = Output::default();
         let mut observation = None;

@@ -14,33 +14,41 @@ use crate::{
     seq::{Av1SequenceHeader, Av1SequenceState, Av1TemporalUnitInfo},
 };
 
-/// AV1 §5.3.4 applies at the actual OBU boundary. The consuming
-/// grammar provides its own field handles for Inspect.
+#[derive(WireSchema)]
+#[wire(name = "trailing_padding")]
+#[wire_transient(trailing_zero_bit)]
+#[wire_transient(trailing_zero_bytes)]
+struct TrailingPadding;
+
+/// AV1 §5.3.4. Give each alignment bit its own index and exact diagnostic.
+/// At a byte boundary, validate long zero tails in bounded chunks.
 pub(crate) fn trailing_bits<C: BitCursor>(
     b: &mut C,
     one: wire_codec::FieldSpec,
-    zero: wire_codec::FieldSpec,
 ) -> Av1CodecResult<()> {
     b.try_map_bit(one, |v| {
         v.then_some(v).ok_or(Av1CodecError::InvalidTrailingBits {
             field: "trailing_one_bit",
         })
     })?;
+    let f = TrailingPadding::F;
+    let mut index = 0;
     while b.has_bits(1) {
-        let n = if b.has_bits(64) {
-            64
-        } else if b.has_bits(8) {
-            8
-        } else {
-            1
-        };
-        b.try_map_bits(zero, n, |v| {
-            (v == 0)
-                .then_some(v)
-                .ok_or(Av1CodecError::InvalidTrailingBits {
-                    field: "trailing_zero_bit",
-                })
+        b.scope_indexed(TrailingPadding::SCHEMA.root, index, |b| {
+            let (field, n) = if b.is_byte_aligned() && b.has_bits(8) {
+                (f.trailing_zero_bytes, if b.has_bits(64) { 64 } else { 8 })
+            } else {
+                (f.trailing_zero_bit, 1)
+            };
+            b.try_map_bits(field, n, |v| {
+                (v == 0)
+                    .then_some(v)
+                    .ok_or(Av1CodecError::InvalidTrailingBits {
+                        field: field.descriptor().name,
+                    })
+            })
         })?;
+        index += 1;
     }
     Ok(())
 }
@@ -99,6 +107,11 @@ pub enum Av1ObuType {
 }
 
 impl Av1ObuType {
+    /// Starts a new frame, as distinct from a copy of a pending header.
+    pub const fn starts_frame(self) -> bool {
+        matches!(self, Self::Frame | Self::FrameHeader)
+    }
+
     pub fn try_from_u8(val: u8) -> Av1CodecResult<Self> {
         if val > 15 {
             return Err(Av1CodecError::InvalidObuType(val));
@@ -501,23 +514,30 @@ impl WireInspect for Av1Obu {
 }
 
 impl Av1Obu {
-    fn decode_framing<C: ByteCursor>(c: &mut C) -> Av1CodecResult<Self> {
-        let f = &Self::F;
+    /// Shared low-overhead OBU envelope. Callers choose the bounded payload
+    /// grammar after reading the header and the optional size exactly once.
+    pub(crate) fn read_envelope<C: ByteCursor>(c: &mut C) -> Av1CodecResult<(Av1ObuHeader, usize)> {
+        let f = Self::F;
         let header = c.scope(f.header, Av1ObuHeader::decode_wire)?;
-        let payload = if header.has_size_field {
+        let len = if header.has_size_field {
             let raw = c.uleb128_bounded(f.obu_size, 8)?;
-            let size = u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))?
-                as usize;
-            let remaining = c.remaining();
-            c.bytes(f.payload, size)
+            u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))? as usize
+        } else {
+            c.remaining()
+        };
+        Ok((header, len))
+    }
+
+    fn decode_framing<C: ByteCursor>(c: &mut C) -> Av1CodecResult<Self> {
+        let (header, size) = Self::read_envelope(c)?;
+        let remaining = c.remaining();
+        let payload =
+            c.bytes(Self::F.payload, size)
                 .map_err(|source| Av1CodecError::TruncatedObu {
                     declared_len: size,
                     remaining,
                     source,
-                })?
-        } else {
-            c.remaining_bytes(f.payload)
-        };
+                })?;
         Ok(Self { header, payload })
     }
 

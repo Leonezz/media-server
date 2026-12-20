@@ -7,7 +7,7 @@ use analyzer_playback::{
     },
     regions::{EvidenceError, SampleEvidence, SampleStage},
 };
-use fabric_vp9::inspect::{self, Cell};
+use codec_vp9::decode::inspect::{self, Cell};
 
 use super::{Map, mode, transform};
 

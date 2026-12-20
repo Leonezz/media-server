@@ -51,6 +51,39 @@ pub struct Av1CodecConfigurationRecord {
     pub config_obus: Bytes,
 }
 
+/// An in-band sequence or the effective sequence from a complete av1C.
+/// Only codec parsers construct this snapshot. Some legal configOBUs
+/// carry additional state that a sequence-only decoder cannot reproduce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Av1SequenceConfig {
+    sequence: Av1SequenceHeader,
+    requires_replay: bool,
+}
+
+impl Av1SequenceConfig {
+    pub fn from_obu(obu: &Av1Obu) -> Av1CodecResult<Self> {
+        Ok(Self {
+            sequence: Av1SequenceHeader::from_obu(obu)?,
+            requires_replay: false,
+        })
+    }
+
+    pub fn from_payload(payload: &[u8]) -> Av1CodecResult<Self> {
+        Ok(Self {
+            sequence: Av1SequenceHeader::parse_payload(payload)?,
+            requires_replay: false,
+        })
+    }
+
+    pub fn sequence(&self) -> &Av1SequenceHeader {
+        &self.sequence
+    }
+
+    pub fn requires_replay(&self) -> bool {
+        self.requires_replay
+    }
+}
+
 impl Default for Av1CodecConfigurationRecord {
     fn default() -> Self {
         Self {
@@ -91,9 +124,20 @@ impl Av1CodecConfigurationRecord {
     /// The raw record can preserve damaged payloads for inspection. A consumer
     /// installing a decoder configuration must check the complete OBU stream.
     pub fn parse_sequence_header(&self) -> Av1CodecResult<Option<Av1SequenceHeader>> {
+        Ok(self.sequence_config()?.map(|config| config.sequence))
+    }
+
+    /// Read the configuration once, keeping the same admission rules for
+    /// indexing and decoding. Other OBUs remain available on the record.
+    pub fn sequence_config(&self) -> Av1CodecResult<Option<Av1SequenceConfig>> {
         let mut invalid = None;
+        let mut requires_replay = false;
         let mut index = 0;
         let stream = Av1ObuStream::visit(self.config_obus.clone(), |range, obu| {
+            requires_replay |= !matches!(
+                obu.header.obu_type,
+                Av1ObuType::SequenceHeader | Av1ObuType::Metadata | Av1ObuType::Padding
+            );
             let reason = if !obu.header.has_size_field {
                 Some("missing size field")
             } else if obu.header.obu_type == Av1ObuType::SequenceHeader && index != 0 {
@@ -116,7 +160,13 @@ impl Av1CodecConfigurationRecord {
         if let Some(seq) = &stream.info.sequence_header {
             self.validate_sequence(seq)?;
         }
-        Ok(stream.info.sequence_header)
+        Ok(stream
+            .info
+            .sequence_header
+            .map(|sequence| Av1SequenceConfig {
+                sequence,
+                requires_replay,
+            }))
     }
 
     /// Initial presentation delay is container metadata, independent of

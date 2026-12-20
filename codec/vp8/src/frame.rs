@@ -316,6 +316,11 @@ pub struct Vp8KeyFrameHeader {
 }
 
 impl Vp8KeyFrameHeader {
+    pub(crate) fn read_color<B: AsRef<[u8]>>(&mut self, bd: &mut Vp8BoolDecoder<B>) {
+        self.color_space = Some(Vp8ColorSpace::from_bool(bd.bit(Self::F.color_space)));
+        self.clamping = Some(Vp8Clamping::from_bool(bd.bit(Self::F.clamping)));
+    }
+
     #[inline]
     pub const fn coded_dimensions(&self) -> (u16, u16) {
         (self.width.get(), self.height.get())
@@ -379,7 +384,19 @@ impl Vp8FrameHeader {
         Self::decode_wire(&mut reader)
     }
 
-    fn decode_header<C: ByteCursor>(c: &mut C) -> Vp8CodecResult<Self> {
+    pub(crate) fn control_partition(
+        &self,
+        c: &mut impl ByteCursor,
+    ) -> wire_codec::WireCodecResult<Vp8BoolDecoder<Bytes>> {
+        let (data, trace) = c.take_partition(
+            Vp8Frame::F.control_partition,
+            None,
+            self.first_partition_size.as_usize(),
+        )?;
+        Ok(Vp8BoolDecoder::from_partition(data, trace))
+    }
+
+    pub(crate) fn decode_uncompressed<C: ByteCursor>(c: &mut C) -> Vp8CodecResult<Self> {
         if !c.has_remaining() {
             return Err(Vp8CodecError::EmptyFrame);
         }
@@ -438,29 +455,13 @@ impl Vp8FrameHeader {
                     },
                 )?;
 
-                let (color_space, clamping) =
-                    if first_partition_size.get() > 0 && kc.has_remaining() {
-                        let mut scratch = [0u8; 2];
-                        let limit = first_partition_size.as_usize().min(scratch.len());
-                        let peek_len = kc.peek_up_to(&mut scratch[..limit]);
-                        if let Some(mut bd) = Vp8BoolDecoder::new(&scratch[..peek_len]) {
-                            let cs = Vp8ColorSpace::from_bool(bd.read_bool(128));
-                            let cl = Vp8Clamping::from_bool(bd.read_bool(128));
-                            (Some(cs), Some(cl))
-                        } else {
-                            (None, None)
-                        }
-                    } else {
-                        (None, None)
-                    };
-
                 let kf = Vp8KeyFrameHeader {
                     width,
                     horizontal_scale,
                     height,
                     vertical_scale,
-                    color_space,
-                    clamping,
+                    color_space: None,
+                    clamping: None,
                 };
                 kc.computed(kf_fields.display_dimensions, || {
                     let (dw, dh) = kf.display_dimensions();
@@ -519,6 +520,8 @@ impl Vp8FrameHeader {
 /// Zero-copy parsed RFC 6386 VP8 compressed frame (`header` + compressed partition payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "vp8_frame")]
+#[wire_transient(control_partition)]
+#[wire_transient(token_partitions, doc = "Token partition sizes and coefficient data")]
 pub struct Vp8Frame {
     #[wire(skip)]
     pub header: Vp8FrameHeader,
@@ -578,7 +581,18 @@ impl WireInspect for Vp8FrameHeader {
 
     #[inline]
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        Self::decode_header(c)
+        let mut header = Self::decode_uncompressed(c)?;
+        if let Vp8FrameKind::Key(key) = &mut header.kind {
+            // Indexing may only have the first RTP fragment. Do not commit
+            // the compressed partition when probing its first two decisions.
+            let mut scratch = [0; 2];
+            let limit = header.first_partition_size.as_usize().min(scratch.len());
+            let n = c.peek_up_to(&mut scratch[..limit]);
+            if let Some(mut bd) = Vp8BoolDecoder::new(&scratch[..n]) {
+                key.read_color(&mut bd);
+            }
+        }
+        Ok(header)
     }
 }
 
@@ -587,13 +601,25 @@ impl WireInspect for Vp8Frame {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        let header = Vp8FrameHeader::decode_header(c)?;
+        let mut header = Vp8FrameHeader::decode_uncompressed(c)?;
         let declared = header.first_partition_size.as_usize();
         let actual = c.remaining();
         // A bounded sample must contain partition 0. Attribute a short
         // read to the partition and keep its available prefix in the trace.
-        let compressed_data = c
-            .bytes(Self::F.compressed_data, actual.max(declared))
+        let (compressed_data, ()) = c
+            .sub_bytes_with_raw(Self::F.compressed_data, actual.max(declared), |payload| {
+                if declared != 0 {
+                    let mut control = header.control_partition(payload)?;
+                    if let Vp8FrameKind::Key(key) = &mut header.kind {
+                        key.read_color(&mut control);
+                    }
+                    control.finish(payload);
+                }
+                if payload.has_remaining() {
+                    payload.remaining_bytes(Self::F.token_partitions);
+                }
+                Ok::<_, wire_codec::WireCodecError>(())
+            })
             .map_err(|source| Vp8CodecError::TruncatedPartition0 {
                 source: Some(source),
                 header_len: header.uncompressed_header_len(),

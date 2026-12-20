@@ -43,13 +43,13 @@ pub(crate) enum VideoIssue {
     #[context(from = codec_vp8::errors::Vp8CodecError)]
     #[error("Invalid VP codec configuration")]
     VpConfig,
-    #[context(from = fabric_av1::Av1Error)]
+    #[context(from = codec_av1::decode::Av1Error)]
     #[error("{}", av1_failure(.0).1)]
     Av1,
-    #[context(from = fabric_vp9::Vp9Error)]
+    #[context(from = codec_vp9::decode::Vp9Error)]
     #[error("{}", vp9_failure(.0).1)]
     Vp9,
-    #[context(from = vp8_decoder::DecodeError)]
+    #[context(from = codec_vp8::decode::DecodeError)]
     #[error("{}", vp8_failure(.0).1)]
     Vp8,
     #[context(from = rusty_h265::Error)]
@@ -155,11 +155,24 @@ impl Diagnostic for VideoIssue {
 }
 
 fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
-    use fabric_av1::Av1Error;
+    use codec_av1::decode::Av1Error;
     match find_source::<Av1Error>(source) {
         Some(Av1Error::NoSequenceHeader) => ("av1.config", "Missing AV1 sequence header"),
+        Some(Av1Error::UnsupportedConfiguration) => (
+            "av1.config",
+            "AV1 configuration requires replay of additional OBUs",
+        ),
         Some(Av1Error::NoKeyFrame) => ("av1.keyframe", "Missing AV1 reference picture"),
-        Some(Av1Error::Truncated) => ("av1.truncated", "Truncated AV1 frame or tile group"),
+        Some(
+            Av1Error::Truncated
+            | Av1Error::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+            | Av1Error::Syntax(
+                codec_av1::errors::Av1CodecError::TruncatedObu { .. }
+                | codec_av1::errors::Av1CodecError::Wire(wire_codec::WireCodecError::UnexpectedEof {
+                    ..
+                }),
+            ),
+        ) => ("av1.truncated", "Truncated AV1 frame or tile group"),
         Some(Av1Error::Unsupported(_)) => (
             "av1.unsupported",
             "AV1 preview requires Main profile, 4:2:0 at 8 or 10 bits",
@@ -171,10 +184,16 @@ fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
 }
 
 fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
-    use fabric_vp9::Vp9Error;
+    use codec_vp9::decode::Vp9Error;
     match find_source::<Vp9Error>(source) {
         Some(Vp9Error::NoKeyFrame) => ("vp9.keyframe", "Missing VP9 reference picture"),
-        Some(Vp9Error::Truncated) => ("vp9.truncated", "Truncated VP9 frame"),
+        Some(
+            Vp9Error::Truncated
+            | Vp9Error::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+            | Vp9Error::Header(codec_vp9::errors::Vp9CodecError::Wire(
+                wire_codec::WireCodecError::UnexpectedEof { .. },
+            )),
+        ) => ("vp9.truncated", "Truncated VP9 frame"),
         Some(Vp9Error::Unsupported(_)) => {
             ("vp9.unsupported", "Unsupported VP9 profile or dimensions")
         }
@@ -184,10 +203,20 @@ fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
 }
 
 fn vp8_failure(source: &ContextError) -> (&'static str, &'static str) {
-    use vp8_decoder::DecodeError;
+    use codec_vp8::decode::DecodeError;
     match find_source::<DecodeError>(source) {
         Some(DecodeError::NeedKeyframe) => ("vp8.keyframe", "Missing VP8 reference picture"),
-        Some(DecodeError::Truncated) => ("vp8.truncated", "Truncated VP8 partition"),
+        Some(DecodeError::Cancelled) => ("video.cancelled", "Video seek cancelled"),
+        Some(
+            DecodeError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+            | DecodeError::Truncated
+            | DecodeError::Header(
+                codec_vp8::errors::Vp8CodecError::TruncatedPartition0 { .. }
+                | codec_vp8::errors::Vp8CodecError::Wire(wire_codec::WireCodecError::UnexpectedEof {
+                    ..
+                }),
+            ),
+        ) => ("vp8.truncated", "Truncated VP8 partition"),
         Some(DecodeError::Unsupported(_)) => (
             "vp8.unsupported",
             "Unsupported VP8 version, color space or dimensions",

@@ -7,7 +7,7 @@ use analyzer_playback::{
     reconstruction::Component,
     regions::{EvidenceError, PredictorInputs},
 };
-use fabric_vp9::inspect::{
+use codec_vp9::decode::inspect::{
     BLOCK_8X8, Cell, D45_PRED, D63_PRED, D117_PRED, D135_PRED, D153_PRED, D207_PRED, FramePlane,
     H_PRED, Leaf, Prediction, SUBPEL_FILTERS, TM_PRED, V_PRED,
 };

@@ -12,15 +12,15 @@ use analyzer_playback::{
     regions::{PictureUse, PictureUses},
 };
 use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
-use codec_vp9::header::Vp9FrameHeader;
-use fabric_vp9::{
+use codec_vp9::decode::{
     Decoder,
     inspect::{Capture, Frame, FrameHeader, Inspection},
 };
+use codec_vp9::header::Vp9FrameHeader;
 
 use crate::{
     errors::VideoIssue,
-    replay::{Display, Replay, Seek, start},
+    replay::{Display, Replay, ReplayGoal, Seek, start},
     video::{DecodePurpose, PictureDecoder},
 };
 
@@ -89,6 +89,20 @@ fn configuration(
 }
 
 const FORMAT: &str = "VP9 preview requires profile 0 or 2, 4:2:0 at 8, 10 or 12 bits";
+
+pub(super) fn inspect_unit(
+    session: &AnalysisSession,
+    unit: &analyzer_core::SubUnit,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<analyzer_core::InspectView, VideoError> {
+    crate::replay::inspect_unit::<Decoder>(session, unit, cancelled, |decoder, _, input, stop| {
+        input.read::<codec_vp9::decode::inspect::Unit, _, _>(codec_vp9::decode::FrameRequest {
+            decoder,
+            capture: Capture::Off,
+            cancelled: stop,
+        })
+    })
+}
 
 impl PictureDecoder for Vp9Decoder {
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
@@ -169,7 +183,9 @@ impl Vp9Decoder {
             observe_from: display
                 .filter(|_| capture != Capture::Off)
                 .map_or(target.id, |d| d.record),
-            bounded: selection.is_none_or(|(_, p)| p == DecodePurpose::Analysis),
+            goal: ReplayGoal::Picture(
+                selection.map_or(DecodePurpose::Analysis, |(_, purpose)| purpose),
+            ),
         };
         let mut output = Output::default();
         let mut observation = None;
@@ -191,14 +207,9 @@ impl Vp9Decoder {
                         return Err(reason.into());
                     }
                     let (unit, raw) = payload(s, a)?;
-                    if Vp9FrameHeader::inspect(&raw)
-                        .is_ok_and(|h| !matches!(h.profile.as_u8(), 0 | 2))
-                    {
-                        return Err(FORMAT.into());
-                    }
                     let observe = display.is_some_and(|d| d.producer == a.id);
                     let read = state.decoder.decode_unit(
-                        &raw,
+                        raw,
                         if observe { capture } else { Capture::Off },
                         stop,
                     )?;

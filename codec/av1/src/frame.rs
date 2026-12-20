@@ -1,13 +1,17 @@
 //! AV1 §5.9.2. Only the presentation and reference update prefix is
 //! decoded here. A valid prefix is not proof of a complete coded frame.
 
+use std::ops::Range;
+
+use tokio_util::bytes::Bytes;
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, MsbBitReader, StructSchema, WireInspectWith, WireSchema,
+    BitCursor, ByteCursor, ByteReader, Graft, MsbBitReader, NodeStatus, StructSchema, SyntaxTree,
+    WireCodecError, WireDecode, WireInspectWith, WireSchema,
 };
 
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
-    obu::{Av1Obu, Av1ObuExtensionHeader, Av1ObuType, trailing_bits},
+    obu::{Av1Obu, Av1ObuExtensionHeader, Av1ObuHeader, Av1ObuStream, Av1ObuType, trailing_bits},
     seq::{Av1SequenceHeader, Av1ToolChoice},
 };
 
@@ -30,11 +34,57 @@ pub enum Av1FrameAction {
         show_frame: bool,
         showable_frame: bool,
         error_resilient_mode: bool,
+        disable_cdf_update: bool,
+        allow_screen_content_tools: bool,
+        force_integer_mv: bool,
+        frame_size_override_flag: bool,
+        primary_ref_frame: Option<u8>,
         current_frame_id: Option<u16>,
         order_hint: Option<u8>,
         refresh_frame_flags: u8,
         ref_order_hints: Option<[u8; 8]>,
     },
+}
+
+impl Av1FrameAction {
+    /// mark_ref_frames and error-resilient order-hint invalidation (§5.9.2).
+    /// Both the index and the decoder evaluate this before refreshing slots.
+    pub fn retains_reference(
+        &self,
+        seq: &Av1SequenceHeader,
+        slot: usize,
+        frame_id: Option<u16>,
+        order_hint: Option<u8>,
+    ) -> bool {
+        let Self::Coded {
+            kind,
+            show_frame,
+            current_frame_id,
+            ref_order_hints,
+            ..
+        } = self
+        else {
+            return true;
+        };
+        if *kind == Av1FrameType::Key && *show_frame {
+            return false;
+        }
+        if let (Some(current), Some(id), Some(lengths)) =
+            (current_frame_id, frame_id, seq.tools.frame_id_lengths)
+        {
+            let bits = u32::from(lengths.delta) + u32::from(lengths.additional);
+            if !(3..=16).contains(&bits) {
+                return false;
+            }
+            let distance = u32::from(current.wrapping_sub(id)) & ((1u32 << bits) - 1);
+            if distance > 1u32 << lengths.delta {
+                return false;
+            }
+        }
+        ref_order_hints
+            .as_ref()
+            .is_none_or(|hints| hints.get(slot).copied() == order_hint)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -62,7 +112,6 @@ pub enum Av1FrameAction {
 #[wire_transient(ref_order_hint)]
 #[wire_transient(unparsed_header_bits)]
 #[wire_transient(trailing_one_bit)]
-#[wire_transient(trailing_zero_bit)]
 #[wire_transient(trailing_zero_bytes)]
 pub struct Av1FrameHeaderPrefix {
     #[wire(skip)]
@@ -75,6 +124,16 @@ pub struct Av1FrameContext<'a> {
     pub sequence: &'a Av1SequenceHeader,
     pub obu_type: Av1ObuType,
     pub extension: Option<Av1ObuExtensionHeader>,
+}
+
+impl<'a> Av1FrameContext<'a> {
+    pub(crate) fn new(sequence: &'a Av1SequenceHeader, header: Av1ObuHeader) -> Self {
+        Self {
+            sequence,
+            obu_type: header.obu_type,
+            extension: header.extension,
+        }
+    }
 }
 
 enum FrameStart {
@@ -121,15 +180,82 @@ impl Av1FrameHeaderPrefix {
     pub fn from_obu(obu: &Av1Obu, sequence: &Av1SequenceHeader) -> Av1CodecResult<Self> {
         Self::decode_wire_with(
             &mut ByteReader::from_slice(&obu.payload),
-            Av1FrameContext {
-                sequence,
-                obu_type: obu.header.obu_type,
-                extension: obu.header.extension,
-            },
+            Av1FrameContext::new(sequence, obu.header),
         )
     }
 
-    fn decode_bits<C: BitCursor>(b: &mut C, ctx: Av1FrameContext<'_>) -> Av1CodecResult<Self> {
+    /// Enrich an existing OBU or sample trace. Only the caller knows
+    /// which sequence was active for each OBU in a containing record.
+    /// The record and the tree must have the same byte origin.
+    pub fn mount_in_obus<'a>(
+        bytes: &Bytes,
+        tree: &mut SyntaxTree,
+        mut sequence_at: impl FnMut(Range<usize>) -> Option<&'a Av1SequenceHeader>,
+    ) -> Av1CodecResult<()> {
+        let mut failure = None;
+        for index in 0..tree.nodes.len() {
+            let field = &tree.nodes[index];
+            if field.desc != Av1Obu::F.payload.descriptor() || field.status != NodeStatus::Ok {
+                continue;
+            }
+            let Some(parent) = field.parent.and_then(|id| tree.get(id)) else {
+                continue;
+            };
+            if parent.desc != Av1ObuStream::F.obu.descriptor()
+                && parent.desc != Av1Obu::SCHEMA.root.descriptor()
+            {
+                continue;
+            }
+            let range = parent.span.byte_range();
+            let Some(sequence) = sequence_at(range.clone()) else {
+                continue;
+            };
+            let payload = field.span.byte_range();
+            if range.end > bytes.len() || payload.start < range.start || payload.end != range.end {
+                return Err(WireCodecError::InvalidData("OBU trace outside its record").into());
+            }
+            let obu = Av1Obu::decode_exact(bytes.slice(range))?;
+            if obu.payload.len() != payload.len() {
+                return Err(WireCodecError::InvalidData("OBU payload does not match trace").into());
+            }
+            if !obu.header.obu_type.starts_frame() {
+                continue;
+            }
+            let (report, _) =
+                Self::inspect_prefix_with(obu.payload, Av1FrameContext::new(sequence, obu.header));
+            if let Err(error) = report.parsed {
+                failure.get_or_insert(error);
+            }
+            let root = report.tree.root().expect("a wire inspection has a root").id;
+            tree.try_graft(
+                field.id,
+                Graft::Selected {
+                    tree: &report.tree,
+                    roots: &[root],
+                    byte_shift: field.span.start.byte,
+                },
+            )?;
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn trailing_bytes(c: &mut impl ByteCursor) -> Av1CodecResult<()> {
+        if c.has_remaining() {
+            c.try_map_bytes(Self::F.trailing_zero_bytes, c.remaining(), |bytes| {
+                bytes.iter().all(|&v| v == 0).then_some(true).ok_or(
+                    Av1CodecError::InvalidTrailingBits {
+                        field: "trailing_zero_bytes",
+                    },
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_bits<C: BitCursor>(
+        b: &mut C,
+        ctx: Av1FrameContext<'_>,
+    ) -> Av1CodecResult<Self> {
         use Av1FrameType::{IntraOnly, Key, Switch};
         let f = &Self::F;
         let seq = ctx.sequence;
@@ -177,7 +303,7 @@ impl Av1FrameHeaderPrefix {
             let display_frame_id = id_bits
                 .map(|n| b.u16_bits(f.display_frame_id, n))
                 .transpose()?;
-            trailing_bits(b, f.trailing_one_bit, f.trailing_zero_bit)?;
+            trailing_bits(b, f.trailing_one_bit)?;
             return Ok(Self {
                 action: Av1FrameAction::ShowExisting {
                     slot,
@@ -194,28 +320,41 @@ impl Av1FrameHeaderPrefix {
         };
         let refresh_all = kind == Switch || (kind == Key && show_frame);
         let error_resilient_mode = refresh_all || b.bit(f.error_resilient_mode)?;
-        b.bit(f.disable_cdf_update)?;
-        let screen = match tools.screen_content_tools {
+        let disable_cdf_update = b.bit(f.disable_cdf_update)?;
+        // In reduced still-picture sequences both tools are SELECT (§5.5.1).
+        let choose = |setting| {
+            if seq.reduced_still_picture_header {
+                Av1ToolChoice::PerFrame
+            } else {
+                setting
+            }
+        };
+        let allow_screen_content_tools = match choose(tools.screen_content_tools) {
             Av1ToolChoice::Disabled => false,
             Av1ToolChoice::Enabled => true,
             Av1ToolChoice::PerFrame => b.bit(f.allow_screen_content_tools)?,
         };
-        if screen && tools.integer_mv == Av1ToolChoice::PerFrame {
-            b.bit(f.force_integer_mv)?;
-        }
+        let integer = if allow_screen_content_tools {
+            match choose(tools.integer_mv) {
+                Av1ToolChoice::Disabled => false,
+                Av1ToolChoice::Enabled => true,
+                Av1ToolChoice::PerFrame => b.bit(f.force_integer_mv)?,
+            }
+        } else {
+            false
+        };
         let current_frame_id = id_bits
             .map(|n| b.u16_bits(f.current_frame_id, n))
             .transpose()?;
-        if kind != Switch && !seq.reduced_still_picture_header {
-            b.bit(f.frame_size_override_flag)?;
-        }
+        let frame_size_override_flag = kind == Switch
+            || (!seq.reduced_still_picture_header && b.bit(f.frame_size_override_flag)?);
         let order_hint = (hint_bits > 0)
             .then(|| b.u8_bits(f.order_hint, hint_bits))
             .transpose()?;
         let intra = matches!(kind, Key | IntraOnly);
-        if !intra && !error_resilient_mode {
-            b.u8_bits(f.primary_ref_frame, 3)?;
-        }
+        let primary_ref_frame = (!intra && !error_resilient_mode)
+            .then(|| b.u8_bits(f.primary_ref_frame, 3))
+            .transpose()?;
         if let Some(model) = model
             && b.bit(f.buffer_removal_time_present_flag)?
         {
@@ -258,6 +397,11 @@ impl Av1FrameHeaderPrefix {
                 show_frame,
                 showable_frame,
                 error_resilient_mode,
+                disable_cdf_update,
+                allow_screen_content_tools,
+                force_integer_mv: intra || integer,
+                frame_size_override_flag,
+                primary_ref_frame,
                 current_frame_id,
                 order_hint,
                 refresh_frame_flags,
@@ -277,7 +421,7 @@ impl WireInspectWith<Av1FrameContext<'_>> for Av1FrameHeaderPrefix {
     ) -> Av1CodecResult<Self> {
         // 32 operating points with 32-bit removal times, 8 reference hints
         // and all conditional fields fit in this fixed speculative window.
-        if !matches!(ctx.obu_type, Av1ObuType::Frame | Av1ObuType::FrameHeader) {
+        if !ctx.obu_type.starts_frame() {
             return Err(Av1CodecError::UnexpectedObuType {
                 expected: Av1ObuType::FrameHeader,
                 actual: ctx.obu_type,
@@ -293,13 +437,7 @@ impl WireInspectWith<Av1FrameContext<'_>> for Av1FrameHeaderPrefix {
         // A show instruction ends the header. Even padding beyond the
         // fixed lookahead window must be zero in this bounded OBU.
         if matches!(result.action, Av1FrameAction::ShowExisting { .. }) && c.has_remaining() {
-            c.try_map_bytes(Self::F.trailing_zero_bytes, c.remaining(), |bytes| {
-                bytes.iter().all(|&v| v == 0).then_some(true).ok_or(
-                    Av1CodecError::InvalidTrailingBits {
-                        field: "trailing_zero_bytes",
-                    },
-                )
-            })?;
+            Self::trailing_bytes(c)?;
         }
         Ok(result)
     }
@@ -310,7 +448,6 @@ mod tests {
     use super::*;
     use crate::seq::{Av1BufferDelay, Av1DecoderModel, Av1TimingInfo};
     use std::collections::VecDeque;
-    use tokio_util::bytes::Bytes;
     use wire_codec::{BitHit, BitPos, SyntaxValue};
     use yams_diagnostics::Diagnostic;
 
@@ -415,8 +552,67 @@ mod tests {
     }
 
     #[test]
+    fn mounted_prefixes_use_the_owning_obu_and_keep_failed_field_offsets() {
+        use wire_codec::WireInspect;
+
+        let seq = sequence();
+        let bytes = Bytes::from_static(&[0x12, 0, 0x1a, 1, 0xf8, 0x1a, 1, 0xf0]);
+        let mut trace = Av1ObuStream::inspect_bytes(bytes.clone());
+        trace.parsed.unwrap();
+        let res = Av1FrameHeaderPrefix::mount_in_obus(&bytes, &mut trace.tree, |range| {
+            (range.start >= 2).then_some(&seq)
+        });
+        assert!(matches!(
+            res,
+            Err(Av1CodecError::InvalidTrailingBits { .. })
+        ));
+        let slot = trace
+            .tree
+            .find_by_path(
+                "obu[1].payload.av1_frame_header_prefix.header_bits.frame_to_show_map_idx",
+            )
+            .unwrap();
+        assert_eq!(slot.value, SyntaxValue::UInt(7));
+        assert_eq!(slot.span.byte_range(), 4..5);
+        assert_eq!(
+            trace.tree.node_at_bit(slot.span.start),
+            BitHit::Node(slot.id)
+        );
+        let bad = trace
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == "trailing_one_bit" && n.status == NodeStatus::Invalid)
+            .unwrap();
+        assert_eq!(bad.span.byte_range(), 7..8);
+        assert!(
+            trace
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.node_id == bad.id && d.span == bad.span)
+        );
+
+        let single = bytes.slice(2..5);
+        let mut one = Av1Obu::inspect_bytes(single.clone());
+        one.parsed.unwrap();
+        Av1FrameHeaderPrefix::mount_in_obus(&single, &mut one.tree, |range| {
+            assert_eq!(range, 0..3);
+            Some(&seq)
+        })
+        .unwrap();
+        assert_eq!(
+            one.tree
+                .find_by_path("frame_to_show_map_idx")
+                .unwrap()
+                .span
+                .byte_range(),
+            2..3
+        );
+    }
+
+    #[test]
     fn show_existing_requires_a_standalone_header_and_exact_trailing_bits() {
-        use wire_codec::WireDecode;
         let seq = sequence();
         for (kind, payload) in [
             (0x32, 0xf8), // OBU_FRAME cannot show an existing picture.
@@ -450,6 +646,20 @@ mod tests {
                     .name(),
                 expected
             );
+            if payload == 0xf9 {
+                let zero = traced
+                    .tree
+                    .find_by_path("trailing_padding[2].trailing_zero_bit")
+                    .unwrap();
+                assert_eq!(zero.status, NodeStatus::Invalid);
+                assert_eq!(zero.value, SyntaxValue::UInt(1));
+                assert_eq!(zero.span.start, BitPos::new(0, 7));
+                assert_eq!(traced.tree.diagnostics[0].node_id, zero.id);
+                assert_eq!(
+                    traced.tree.node_at_bit(zero.span.start),
+                    BitHit::Node(zero.id)
+                );
+            }
         }
         let ctx = Av1FrameContext {
             sequence: &seq,
@@ -458,8 +668,16 @@ mod tests {
         };
         let mut padded = vec![0u8; 167];
         padded[0] = 0xf8;
-        assert!(
-            Av1FrameHeaderPrefix::inspect_bytes_with(Bytes::copy_from_slice(&padded), ctx).is_ok()
+        let report = Av1FrameHeaderPrefix::inspect_bytes_with(Bytes::copy_from_slice(&padded), ctx);
+        assert!(report.is_ok());
+        let chunk = report
+            .tree
+            .find_by_path("trailing_padding[3].trailing_zero_bytes")
+            .unwrap();
+        assert_eq!(chunk.span.byte_range(), 1..9);
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(8, 7)),
+            BitHit::Node(chunk.id)
         );
         padded[166] = 1;
         let trace = Av1FrameHeaderPrefix::inspect_bytes_with(Bytes::from(padded), ctx);

@@ -6,28 +6,20 @@ use analyzer_core::{
 };
 use analyzer_playback::regions::{PictureUse, PictureUses};
 use analyzer_playback::{BlockMap, DecodedVideoFrame, VideoError, frame::YuvMatrix};
-use vp8_decoder::Picture;
+use codec_vp8::decode::{CaptureMode, Decoder, Picture, inspect::Capture};
 
 use crate::{
     errors::VideoIssue,
-    replay::{Replay, Seek, start},
+    replay::{Replay, ReplayGoal, Seek, start},
     video::{DecodePurpose, PictureDecoder},
 };
 
 mod blocks;
 use blocks::Observation;
 
-// The upstream decoder does not expose macroblock decisions. Share its
-// tables, transforms, predictors and loop filters. The instrumented driver
-// and boolean reader are tied to the exact workspace dependency version.
-#[path = "../vendor/vp8-decoder/driver.rs"]
-mod driver;
-#[path = "../vendor/vp8-decoder/residual.rs"]
-mod inverse;
-
 #[derive(Default)]
 pub(crate) struct Vp8Decoder {
-    replay: Option<Box<Replay<driver::Decoder>>>,
+    replay: Option<Box<Replay<Decoder<Origin>>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +29,28 @@ struct Origin {
     unit: SubUnitId,
     key: bool,
     shown: bool,
+}
+
+pub(super) fn inspect_unit(
+    session: &AnalysisSession,
+    unit: &analyzer_core::SubUnit,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<analyzer_core::InspectView, VideoError> {
+    crate::replay::inspect_unit::<Decoder<()>>(
+        session,
+        unit,
+        cancelled,
+        |decoder, _, input, stop| {
+            input.read::<codec_vp8::decode::Decoded<'_, ()>, _, _>(
+                codec_vp8::decode::FrameRequest {
+                    decoder,
+                    origin: (),
+                    capture: CaptureMode::None,
+                    cancelled: stop,
+                },
+            )
+        },
+    )
 }
 
 impl PictureDecoder for Vp8Decoder {
@@ -121,10 +135,10 @@ impl Vp8Decoder {
             session,
             target,
             observe_from: target.id,
-            bounded: matches!(
-                request,
-                Request::References | Request::Display(DecodePurpose::Analysis)
-            ),
+            goal: ReplayGoal::Picture(match request {
+                Request::Display(purpose) => purpose,
+                Request::References => DecodePurpose::Analysis,
+            }),
         };
         let mut output = Output::default();
         seek.run(
@@ -141,7 +155,7 @@ impl Vp8Decoder {
     }
 
     fn push(
-        decoder: &mut driver::Decoder,
+        decoder: &mut Decoder<Origin>,
         s: &AnalysisSession,
         record: &MediaFrame,
         selected: Option<Request>,
@@ -168,27 +182,31 @@ impl Vp8Decoder {
             shown: action.display.is_some(),
         };
         let bytes = s.source.slice_bytes(unit.byte_range.clone())?;
-        let mut observation = match selected {
-            Some(Request::References) => Some(Observation::new(origin, false)),
+        let capture = match selected {
+            Some(Request::References) => CaptureMode::Blocks,
+            Some(Request::Display(DecodePurpose::Preview(_))) if origin.shown => {
+                CaptureMode::Samples
+            }
             Some(Request::Display(purpose))
                 if origin.shown && purpose != DecodePurpose::Thumbnail =>
             {
-                Some(Observation::new(
-                    origin,
-                    matches!(purpose, DecodePurpose::Preview(_)),
-                ))
+                CaptureMode::Blocks
             }
-            _ => None,
+            _ => CaptureMode::None,
         };
-        let output = decoder.decode(&bytes, origin, &mut observation, cancelled)?;
+        let decoded = decoder.decode(bytes, origin, capture, cancelled)?;
+        if decoded.header.is_keyframe() != origin.key || decoded.header.show_frame != origin.shown {
+            return Err("Inconsistent VP8 presentation index".into());
+        }
+        let observation = decoded.capture;
         if selected == Some(Request::References) {
             let map = observation.ok_or("Missing VP8 reference evidence")?;
             return Ok(Output {
                 display: None,
-                usage: Some(map.usage()?),
+                usage: Some(Observation::usage(&map)?),
             });
         }
-        let display = match (output, selected) {
+        let display = match (decoded.picture, selected) {
             (Some(picture), Some(Request::Display(_))) => {
                 Some(display(record, picture, observation))
             }
@@ -204,7 +222,7 @@ impl Vp8Decoder {
 fn display(
     record: &MediaFrame,
     picture: Picture<'_>,
-    observation: Option<Observation>,
+    observation: Option<Capture<Origin>>,
 ) -> DecodedVideoFrame {
     fn plane(src: &[u8], stride: usize, width: u32, height: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity(width as usize * height as usize);
@@ -216,7 +234,7 @@ fn display(
     let (width, height) = (picture.width, picture.height);
     let (cw, ch) = (picture.chroma_width(), picture.chroma_height());
     DecodedVideoFrame {
-        blocks: observation.map(|o| BlockMap::new(o.into_map(width, height))),
+        blocks: observation.map(|o| BlockMap::new(Observation::new(o, width, height))),
         block_error: None,
         source_bit_depth: 8,
         matrix: YuvMatrix::Bt601,

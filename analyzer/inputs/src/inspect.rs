@@ -1,4 +1,4 @@
-use crate::index::BuiltinSession;
+use crate::DecoderParameters;
 use crate::index::parameters::ParameterQuery;
 use crate::ingest::flv::FlvSession;
 mod framing;
@@ -11,8 +11,8 @@ use codec_aac::adts::AdtsFrame;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
-    frame::{Av1FrameContext, Av1FrameHeaderPrefix},
-    obu::{Av1Obu, Av1ObuStream, Av1ObuType},
+    frame::Av1FrameHeaderPrefix,
+    obu::{Av1Obu, Av1ObuStream},
     seq::Av1SequenceHeader,
 };
 use codec_h264::{
@@ -45,7 +45,7 @@ use stun_formats::message::Message as StunMessage;
 use tokio_util::bytes::Bytes;
 use turn_formats::channel_data::ChannelData as TurnChannelData;
 use wire_codec::{
-    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireDecode, WireInspect,
+    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireInspect,
     WireInspectWith, WireSchema,
 };
 
@@ -308,71 +308,20 @@ fn mount_frame_headers(
     raw: &Bytes,
     tree: &mut SyntaxTree,
 ) -> Option<String> {
-    let payloads: std::collections::HashMap<_, _> = tree
-        .nodes
+    let sequences: std::collections::HashMap<_, _> = frame
+        .sub_units
         .iter()
-        .filter(|n| n.name() == "payload")
-        .map(|n| (n.span.byte_range(), n.id))
+        .filter_map(|&id| {
+            let unit = session.sub_unit(id)?;
+            let range = &unit.byte_range;
+            let local = range.start.checked_sub(base)?..range.end.checked_sub(base)?;
+            let config = session.presentation().action_for_unit(id)?.configuration?;
+            Some((local, session.av1_sequence_config(config)?.sequence()))
+        })
         .collect();
-    let mut error = None;
-    for &id in &frame.sub_units {
-        let Some(unit) = session.sub_unit(id) else {
-            continue;
-        };
-        if !matches!(
-            unit.kind,
-            crate::SubUnitKind::Tagged {
-                schema: crate::units::AV1_OBU,
-                code: 3 | 6
-            }
-        ) || unit.byte_range.start < base
-            || unit.byte_range.end - base > raw.len()
-        {
-            continue;
-        }
-        let Some(seq) = session
-            .presentation()
-            .action_for_unit(id)
-            .and_then(|a| a.configuration)
-            .and_then(|c| {
-                session
-                    .builtin()?
-                    .video(crate::codecs::AV1_ID)?
-                    .producers
-                    .sequence(c)
-            })
-        else {
-            continue;
-        };
-        let end = unit.byte_range.end - base;
-        let Ok(obu) = Av1Obu::decode_exact(raw.slice(unit.byte_range.start - base..end)) else {
-            // The outer OBU inspector owns a framing failure.
-            continue;
-        };
-        if !matches!(
-            obu.header.obu_type,
-            Av1ObuType::Frame | Av1ObuType::FrameHeader
-        ) {
-            continue;
-        }
-        let start = end - obu.payload.len();
-        let Some(&parent) = payloads.get(&(start..end)) else {
-            continue;
-        };
-        let (report, _) = Av1FrameHeaderPrefix::inspect_prefix_with(
-            obu.payload,
-            Av1FrameContext {
-                sequence: seq,
-                obu_type: obu.header.obu_type,
-                extension: obu.header.extension,
-            },
-        );
-        if let Err(e) = report.parsed {
-            error.get_or_insert_with(|| e.to_string());
-        }
-        tree.mount_subtree(parent, start as u32, report.tree);
-    }
-    error
+    Av1FrameHeaderPrefix::mount_in_obus(raw, tree, |range| sequences.get(&range).copied())
+        .err()
+        .map(|error| error.to_string())
 }
 
 fn inspect_flv_tag_tree(

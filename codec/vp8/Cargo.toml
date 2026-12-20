@@ -9,7 +9,12 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+default = []
+decode = ["dep:vp8-decoder"]
+
 [dependencies]
+vp8-decoder = { workspace = true, optional = true }
 yams-diagnostics = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true }

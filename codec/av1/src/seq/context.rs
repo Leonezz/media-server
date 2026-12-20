@@ -54,6 +54,9 @@ pub struct Av1FrameIdLengths {
 /// directly on the sequence. Use `operating_points` to iterate all points.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Av1SequenceTools {
+    /// Widths explicitly signalled with more bits than the maxima require.
+    /// A subsequent frame_size_override_flag uses these exact bit counts.
+    pub frame_size_bits: Option<(u8, u8)>,
     pub timing: Option<Av1TimingInfo>,
     pub operating_point_idc_0: u16,
     pub buffer_delay_0: Option<Av1BufferDelay>,

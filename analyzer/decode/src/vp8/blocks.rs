@@ -1,8 +1,7 @@
 //! Snapshot of the selected reconstruction. No macroblock or coefficient
 //! history is retained for thumbnails or for pictures decoded just to seek.
-use std::{any::Any, fmt, sync::Arc};
+use std::{any::Any, fmt};
 
-use super::driver::chroma_mvs;
 use analyzer_playback::{
     BlockProbe, CodingRegion,
     model::{BlockRect, PictureGeometry},
@@ -14,165 +13,48 @@ use analyzer_playback::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
     },
 };
-use vp8_decoder::{modes::MbInfo, tables::*};
+use codec_vp8::decode::chroma_mvs;
+use codec_vp8::decode::{modes::MbInfo, tables::*};
 mod evidence;
 mod predict;
 
-use super::{
-    Origin,
-    driver::{Dequant, FrameBuf},
+use super::Origin;
+use codec_vp8::decode::{
+    Dequant,
+    inspect::{Block, Capture, Samples},
 };
 
-type Slots = [Option<Origin>; 3];
-
-struct Block {
-    mb: MbInfo,
-    skip: Option<bool>,
-    partition: Option<u8>,
-    level: u8,
-}
-
-struct Samples {
-    raw: Vec<[i16; 400]>,
-    before: FrameBuf,
-    references: [Arc<FrameBuf>; 3],
-    filtered: Option<Arc<FrameBuf>>,
-}
-
 pub(super) struct Observation {
-    origin: Origin,
-    detail: bool,
+    native: Capture<Origin>,
     geometry: PictureGeometry,
-    version: u8,
-    filter: bool,
-    simple: bool,
-    sharpness: u8,
-    segmentation: bool,
-    quant: [Dequant; 4],
-    prior: Slots,
-    next: Slots,
-    blocks: Vec<Block>,
-    samples: Option<Samples>,
 }
 
 impl Observation {
-    pub(super) fn new(origin: Origin, detail: bool) -> Self {
-        Self {
-            origin,
-            detail,
-            geometry: PictureGeometry {
-                crop: BlockRect {
-                    x: 0,
-                    y: 0,
-                    width: 0,
-                    height: 0,
-                },
-                coded_width: 0,
-                coded_height: 0,
+    pub(super) fn new(native: Capture<Origin>, width: u32, height: u32) -> Self {
+        let geometry = PictureGeometry {
+            crop: BlockRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
             },
-            version: 0,
-            filter: false,
-            simple: false,
-            sharpness: 0,
-            segmentation: false,
-            quant: Default::default(),
-            prior: [None; 3],
-            next: [None; 3],
-            blocks: Vec::new(),
-            samples: None,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn begin(
-        &mut self,
-        cols: usize,
-        rows: usize,
-        version: u8,
-        filter: bool,
-        simple: bool,
-        sharpness: u8,
-        segmentation: bool,
-        quant: [Dequant; 4],
-        prior: Slots,
-        references: [Arc<FrameBuf>; 3],
-    ) {
-        self.geometry.coded_width = (cols * 16) as u32;
-        self.geometry.coded_height = (rows * 16) as u32;
-        self.version = version;
-        self.filter = filter;
-        self.simple = simple;
-        self.sharpness = sharpness;
-        self.segmentation = segmentation;
-        self.quant = quant;
-        self.prior = prior;
-        let count = rows * cols;
-        self.blocks.reserve_exact(count);
-        // Three source pictures, the reconstructed and filtered planes, and
-        // 25 coefficient blocks per macroblock. Keep the map over budget.
-        const MAX_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
-        if self.detail && count <= MAX_SAMPLE_BYTES / (5 * 384 + size_of::<[i16; 400]>()) {
-            self.samples = Some(Samples {
-                raw: Vec::with_capacity(count),
-                before: FrameBuf::new(cols, rows),
-                references,
-                filtered: None,
-            });
-        }
-    }
-
-    pub(super) fn tokens(&mut self) -> Option<&mut [i16; 400]> {
-        let samples = self.samples.as_mut()?;
-        samples.raw.push([0; 400]);
-        samples.raw.last_mut()
-    }
-
-    pub(super) fn block(
-        &mut self,
-        mb: MbInfo,
-        skip: Option<bool>,
-        partition: Option<u8>,
-        level: u8,
-    ) {
-        self.blocks.push(Block {
-            mb,
-            skip,
-            partition,
-            level,
-        });
-    }
-
-    pub(super) fn before_filter(&mut self, frame: &FrameBuf, row: usize) {
-        let Some(samples) = &mut self.samples else {
-            return;
+            coded_width: native.coded_width,
+            coded_height: native.coded_height,
         };
-        let dst = &mut samples.before;
-        for (from, to, step) in [
-            (&frame.y, &mut dst.y, 16),
-            (&frame.u, &mut dst.u, 8),
-            (&frame.v, &mut dst.v, 8),
-        ] {
-            let range = row * step * from.w..(row + 1) * step * from.w;
-            to.data[range.clone()].copy_from_slice(&from.data[range]);
-        }
+        Self { native, geometry }
     }
 
-    pub(super) fn finish(&mut self, next: Slots, filtered: Arc<FrameBuf>) {
-        self.next = next;
-        if let Some(samples) = &mut self.samples {
-            samples.filtered = Some(filtered);
-        }
-    }
-
-    pub(super) fn usage(&self) -> Result<analyzer_playback::regions::PictureUse, &'static str> {
+    pub(super) fn usage(
+        native: &Capture<Origin>,
+    ) -> Result<analyzer_playback::regions::PictureUse, &'static str> {
         let mut used = [false; 3];
-        for block in &self.blocks {
+        for block in &native.blocks {
             if let Some(i) = block.mb.ref_frame.checked_sub(1) {
                 used[i as usize] = true;
             }
         }
         let mut references = Vec::new();
-        for (slot, used) in self.prior.iter().zip(used) {
+        for (slot, used) in native.prior.iter().zip(used) {
             if used {
                 let id = slot.ok_or("Missing VP8 prediction reference")?.picture;
                 if !references.contains(&id) {
@@ -181,24 +63,18 @@ impl Observation {
             }
         }
         Ok(analyzer_playback::regions::PictureUse {
-            picture: self.origin.picture,
+            picture: native.origin.picture,
             references,
         })
-    }
-
-    pub(super) fn into_map(mut self, width: u32, height: u32) -> Self {
-        self.geometry.crop.width = width;
-        self.geometry.crop.height = height;
-        self
     }
 }
 
 impl fmt::Debug for Observation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VP8")
-            .field("origin", &self.origin)
+            .field("origin", &self.native.origin)
             .field("geometry", &self.geometry)
-            .field("macroblocks", &self.blocks.len())
+            .field("macroblocks", &self.native.blocks.len())
             .finish_non_exhaustive()
     }
 }
@@ -212,7 +88,7 @@ impl BlockProbe for Observation {
             return None;
         }
         let index = (y / 16) * (self.geometry.coded_width / 16) + x / 16;
-        self.blocks.get(index as usize)?;
+        self.native.blocks.get(index as usize)?;
         Some(CodingRegion {
             label: "Macroblock",
             index,
@@ -222,7 +98,7 @@ impl BlockProbe for Observation {
                 width: 16,
                 height: 16,
             },
-            unit: Some(self.origin.unit),
+            unit: Some(self.native.origin.unit),
         })
     }
     fn regions(&self) -> Option<&dyn RegionProbe> {
@@ -239,13 +115,13 @@ impl Observation {
     fn at(&self, (x, y): Point) -> Option<(&Block, usize)> {
         let region = self.region_at(x, y)?;
         Some((
-            self.blocks.get(region.index as usize)?,
+            self.native.blocks.get(region.index as usize)?,
             region.index as usize,
         ))
     }
 
     fn quantizer(&self, mb: &MbInfo) -> Dequant {
-        self.quant[if self.segmentation {
+        self.native.quant[if self.native.segmentation {
             mb.segment as usize
         } else {
             0
@@ -259,7 +135,7 @@ impl Observation {
         } else {
             let (x, y) = component.point(point);
             let index = ((y % 8) / 4 * 2 + (x % 8) / 4) as usize;
-            let (dx, dy) = chroma_mvs(mb, self.version == 3)[index];
+            let (dx, dy) = chroma_mvs(mb, self.native.version == 3)[index];
             ([dx, dy], 8)
         };
         Displacement {
@@ -346,7 +222,7 @@ impl RegionProbe for Observation {
         let mut fields = vec![
             (
                 "segment_id",
-                if self.segmentation {
+                if self.native.segmentation {
                     mb.segment.to_string()
                 } else {
                     "—".into()
@@ -365,11 +241,16 @@ impl RegionProbe for Observation {
             ),
             (
                 "filter_type",
-                if self.simple { "simple" } else { "normal" }.into(),
+                if self.native.simple {
+                    "simple"
+                } else {
+                    "normal"
+                }
+                .into(),
             ),
             (
                 "level / sharpness",
-                format!("{} / {}", block.level, self.sharpness),
+                format!("{} / {}", block.level, self.native.sharpness),
             ),
         ];
         if mb.ref_frame == INTRA_FRAME {
@@ -384,7 +265,7 @@ impl RegionProbe for Observation {
         } else {
             fields.push((
                 "interpolation",
-                match self.version {
+                match self.native.version {
                     0 => "6-tap",
                     3 => "full-pel",
                     _ => "bilinear",
@@ -397,14 +278,14 @@ impl RegionProbe for Observation {
             .enumerate()
             .map(|(i, name)| Slot {
                 name: name.to_owned(),
-                before: self.prior[i].map(|p| p.picture),
-                after: self.next[i].map(|p| p.picture),
+                before: self.native.prior[i].map(|p| p.picture),
+                after: self.native.next[i].map(|p| p.picture),
                 motion: (mb.ref_frame as usize == i + 1)
                     .then(|| self.motion(mb, point, Component::Y)),
             })
             .collect();
         Some(RegionDetails {
-            picture: self.origin.picture,
+            picture: self.native.origin.picture,
             mode: mode_name(mb.y_mode),
             fields,
             slots,
@@ -414,39 +295,4 @@ impl RegionProbe for Observation {
     fn sample(&self, point: Point, component: Component) -> Result<SampleEvidence, EvidenceError> {
         self.trace(point, component)
     }
-}
-
-#[test]
-fn vp8_budget_keeps_blocks_without_inventing_reconstruction_samples() {
-    use analyzer_core::{FrameId, SubUnitId, presentation::PictureId};
-    let mut capture = Observation::new(
-        Origin {
-            record: FrameId(0),
-            picture: PictureId(0),
-            unit: SubUnitId(0),
-            key: true,
-            shown: true,
-        },
-        true,
-    );
-    capture.begin(
-        240,
-        135,
-        0,
-        false,
-        false,
-        0,
-        false,
-        Default::default(),
-        [None; 3],
-        Default::default(),
-    );
-    assert!(capture.tokens().is_none());
-    capture.block(MbInfo::default(), None, None, 0);
-    let map = capture.into_map(3840, 2160);
-    assert!(map.region_at(0, 0).is_some());
-    assert!(matches!(
-        map.sample((0, 0), Component::Y),
-        Err(EvidenceError::Budget)
-    ));
 }

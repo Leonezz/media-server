@@ -401,7 +401,6 @@ impl Default for Av1ColorConfig {
 #[wire_transient(enable_cdef)]
 #[wire_transient(enable_restoration)]
 #[wire_transient(trailing_one_bit)]
-#[wire_transient(trailing_zero_bit)]
 #[wire_computed(resolution, doc = "Maximum coded frame resolution")]
 pub struct Av1SequenceHeader {
     pub seq_profile: Av1Profile,
@@ -420,7 +419,21 @@ pub struct Av1SequenceHeader {
     pub tools: Av1SequenceTools,
 }
 
+fn minimum_bits(size: NonZeroU32) -> u8 {
+    (32 - (size.get() - 1).leading_zeros()).max(1) as u8
+}
+
 impl Av1SequenceHeader {
+    /// Coded lengths of frame_width_minus_1 and frame_height_minus_1.
+    pub fn frame_size_bits(&self) -> (u8, u8) {
+        self.tools.frame_size_bits.unwrap_or_else(|| {
+            (
+                minimum_bits(self.max_frame_width),
+                minimum_bits(self.max_frame_height),
+            )
+        })
+    }
+
     pub fn from_obu(obu: &Av1Obu) -> Av1CodecResult<Self> {
         if obu.header.obu_type != Av1ObuType::SequenceHeader {
             return Err(Av1CodecError::UnexpectedObuType {
@@ -563,13 +576,22 @@ impl Av1SequenceHeader {
             Ok::<_, Av1CodecError>(NonZeroU32::new((v as u32).saturating_add(1)).unwrap())
         })?;
 
+        let declared = (frame_width_bits as u8, frame_height_bits as u8);
+        if declared
+            != (
+                minimum_bits(max_frame_width),
+                minimum_bits(max_frame_height),
+            )
+        {
+            tools.frame_size_bits = Some(declared);
+        }
         tools.read_tools(b, reduced_still_picture_header)?;
 
         let color_config = b.scope(f.color_config, |cb| {
             Self::parse_color_config_cursor(cb, seq_profile)
         })?;
         let film_grain_params_present = b.bit(f.film_grain_params_present)?;
-        crate::obu::trailing_bits(b, f.trailing_one_bit, f.trailing_zero_bit)?;
+        crate::obu::trailing_bits(b, f.trailing_one_bit)?;
 
         b.computed(f.resolution, || {
             (
@@ -765,8 +787,16 @@ impl Av1SequenceHeader {
 
         let w_minus_1 = self.max_frame_width.get() - 1;
         let h_minus_1 = self.max_frame_height.get() - 1;
-        let w_bits = (32 - w_minus_1.leading_zeros()).clamp(1, 16);
-        let h_bits = (32 - h_minus_1.leading_zeros()).clamp(1, 16);
+        let (w_bits, h_bits) = self.frame_size_bits();
+        if !(minimum_bits(self.max_frame_width)..=16).contains(&w_bits)
+            || !(minimum_bits(self.max_frame_height)..=16).contains(&h_bits)
+        {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "frame_size_bits",
+                reason: "frame dimension does not fit its declared bit width".into(),
+            });
+        }
+        let (w_bits, h_bits) = (u32::from(w_bits), u32::from(h_bits));
         bw.write_bits(4, u64::from(w_bits - 1))?;
         bw.write_bits(4, u64::from(h_bits - 1))?;
         bw.write_bits(w_bits, u64::from(w_minus_1))?;

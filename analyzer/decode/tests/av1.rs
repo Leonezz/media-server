@@ -503,6 +503,17 @@ fn unsupported_chroma_and_missing_slots_do_not_replace_the_selected_image() {
             .unwrap(),
         &include_bytes!("av1-high.ivf")[46..58]
     );
+    let graph = s.presentation();
+    let id_444 = graph.action(graph.displays()[0].trigger).unwrap().units[0];
+    let inspect = playback().unit_inspector(&s, id_444).unwrap();
+    let view = inspect(&s, s.sub_unit(id_444).unwrap(), &mut || false).unwrap();
+    assert!(view.error_message.is_none(), "{:?}", view.error_message);
+    assert!(
+        view.tree
+            .find_by_path("payload.tile_data[0].symbols")
+            .is_some()
+    );
+
     let empty = ivf(&[&[0x12, 0, 0x1a, 1, 0xc8]]);
     assert!(!c.supports_thumbnail(&empty, id));
     assert!(matches!(
@@ -712,4 +723,50 @@ fn quantizer_matrices_overlap_warp_and_wedge_keep_their_distinct_inputs() {
     assert_eq!(a.note.as_deref(), Some("6352 × 7/64 · Q4"));
     assert_eq!(b.note.as_deref(), Some("6272 × 57/64 · Q4"));
     assert_eq!(final_sample(&wedge), 393);
+}
+
+#[test]
+fn wire_inspection_uses_the_selected_obu_and_its_owning_action() {
+    let data = include_bytes!("av1-tiles.ivf");
+    let wrapped = open(&data[..]);
+    let raw: Vec<u8> = wrapped
+        .frames
+        .iter()
+        .flat_map(|f| &data[f.payload_range.clone()])
+        .copied()
+        .collect();
+    let elementary = Inputs::from_bytes("test.obu", raw.into(), None).unwrap();
+    for s in [&wrapped, &elementary] {
+        let graph = s.presentation();
+        let a = graph.action(graph.displays()[1].trigger).unwrap();
+        for (i, id) in a.units.iter().copied().enumerate() {
+            let u = s.sub_unit(id).unwrap();
+            let inspect = playback().unit_inspector(s, id).unwrap();
+            let v = inspect(s, u, &mut || false).unwrap();
+            assert!(v.error_message.is_none(), "{:?}", v.error_message);
+            assert_eq!(
+                &v.raw_bytes[..],
+                s.source.slice(u.byte_range.clone()).unwrap()
+            );
+            if i == 0 {
+                assert!(
+                    v.tree
+                        .find_by_path("payload.frame_header.tile_info")
+                        .is_some()
+                );
+            } else {
+                assert!(v.tree.find_by_path("payload.frame_header").is_none());
+                let start = v
+                    .tree
+                    .find_by_path("payload.tile_group_header.tg_start")
+                    .unwrap();
+                assert_eq!(start.value, wire_codec::SyntaxValue::UInt((i - 1) as u64));
+                let tile = v
+                    .tree
+                    .find_by_path(&format!("payload.tile_data[{}].symbols", i - 1))
+                    .unwrap();
+                assert!(tile.span.byte_range().end <= v.raw_bytes.len());
+            }
+        }
+    }
 }

@@ -8,6 +8,7 @@
 //!    arena-allocated [`SyntaxTree`] backed by 8-byte static [`FieldDescriptor`] pointers, exact physical
 //!    & logical [`BitSpan`]s, `0x03` escape maps, and automatic partial-tree recovery on error.
 
+mod arithmetic;
 pub mod bit_cursor;
 pub mod byte_cursor;
 pub mod options;
@@ -18,6 +19,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
+pub use arithmetic::{ArithmeticTrace, SymbolScope};
 pub use bit_cursor::{
     BitCursor, BitReadCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader,
     OwnedRbspBitReader, RbspBitCursor, TracedBitSource, inspect_rbsp,

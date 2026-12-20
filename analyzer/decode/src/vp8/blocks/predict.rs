@@ -7,13 +7,14 @@ use analyzer_playback::{
     reconstruction::Component,
     regions::{Displacement, EvidenceError, PredictorInputs},
 };
-use vp8_decoder::{
+use codec_vp8::decode::{
+    Plane,
     modes::MbInfo,
     predict::{BILINEAR_FILTERS, SIXTAP_FILTERS},
     tables::*,
 };
 
-use super::{super::driver::Plane, Observation, Samples, evidence::plane, luma_block};
+use super::{Observation, Samples, evidence::plane, luma_block};
 
 impl Observation {
     pub(super) fn predict(
@@ -55,7 +56,7 @@ impl Observation {
             }
         } else {
             let slot = mb.ref_frame as usize - 1;
-            let origin = self.prior[slot].ok_or(EvidenceError::MissingReference)?;
+            let origin = self.native.prior[slot].ok_or(EvidenceError::MissingReference)?;
             let source = plane(&samples.references[slot], component);
             let motion = self.motion(mb, point, component);
             inputs.picture = Some(origin.picture);
@@ -65,7 +66,7 @@ impl Observation {
                 let (value, integer) = inter(
                     source,
                     motion,
-                    self.version,
+                    self.native.version,
                     p,
                     (p == selected).then_some(&mut inputs),
                 );

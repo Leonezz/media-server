@@ -9,7 +9,7 @@ use analyzer_playback::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
     },
 };
-use fabric_vp9::inspect::{BLOCK_8X8, Leaf, MiInfo, Mv};
+use codec_vp9::decode::inspect::{BLOCK_8X8, Leaf, MiInfo, Mv};
 
 use super::Map;
 mod evidence;

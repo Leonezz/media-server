@@ -9,7 +9,7 @@ use analyzer_playback::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
     },
 };
-use fabric_av1::inspect::{self, Leaf, Mv, Transform, Upscale};
+use codec_av1::decode::inspect::{self, Leaf, Mv, Transform, Upscale};
 
 use super::Map;
 mod evidence;

@@ -505,6 +505,14 @@ fn profile_one_and_empty_slots_preserve_syntax_without_substitute_pixels() {
             .unwrap(),
         &include_bytes!("vp9-p1.ivf")[44..]
     );
+    let inspect = playback().unit_inspector(&s, unit).unwrap();
+    let view = inspect(&s, s.sub_unit(unit).unwrap(), &mut || false).unwrap();
+    assert!(view.error_message.is_none(), "{:?}", view.error_message);
+    assert!(
+        view.tree
+            .find_by_path("compressed_header.symbols")
+            .is_some()
+    );
     let mut bytes = REFS[..32].to_vec();
     bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
     bytes.extend_from_slice(&1u32.to_le_bytes());
@@ -519,4 +527,32 @@ fn profile_one_and_empty_slots_preserve_syntax_without_substitute_pixels() {
         "video.missing_dependency"
     );
     assert!(!c.supports_thumbnail(&s, id));
+}
+
+#[test]
+fn wire_inspection_selects_superframe_members_and_the_redisplay_instruction() {
+    let s = open(REFS);
+    for i in [1, 4] {
+        for a in s.presentation().actions_for_record(FrameId(i)) {
+            let unit = s.sub_unit(a.units[0]).unwrap();
+            let inspect = playback().unit_inspector(&s, unit.id).unwrap();
+            let v = inspect(&s, unit, &mut || false).unwrap();
+            assert!(v.error_message.is_none(), "{:?}", v.error_message);
+            assert_eq!(
+                &v.raw_bytes[..],
+                s.source.slice(unit.byte_range.clone()).unwrap()
+            );
+            if i == 4 {
+                assert!(v.tree.find_by_path("frame_to_show_map_idx").is_some());
+                assert!(v.tree.find_by_path("compressed_header").is_none());
+            } else {
+                let show = v.tree.find_by_path("show_frame").unwrap();
+                assert_eq!(
+                    show.value,
+                    wire_codec::SyntaxValue::Bool(a.display.is_some())
+                );
+                assert!(v.tree.find_by_path("compressed_header.symbols").is_some());
+            }
+        }
+    }
 }

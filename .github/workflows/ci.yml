@@ -85,14 +85,21 @@ jobs:
           check_deps moq-proto 'rustls-native-certs|stream-center'
           # A reader or decoder belongs to the binary that installs it. Test
           # normal dependencies only so fixtures may exercise real integrations.
-          ANALYZER_BACKENDS='analyzer-(inputs|decode|live|gpui)|codec-[a-z0-9-]+|[a-z0-9-]+-(formats|adapter|client)|media-core|stream-center|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|opus|symphonia-codec-[a-z0-9-]+'
+          ANALYZER_BACKENDS='analyzer-(inputs|decode|live|gpui)|codec-[a-z0-9-]+|[a-z0-9-]+-(formats|adapter|client)|media-core|stream-center|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|opus|symphonia-codec-[a-z0-9-]+'
           for crate in analyzer-core analyzer-app analyzer-playback analyzer-runtime; do
             check_deps "$crate" "$ANALYZER_BACKENDS"
             check_deps "$crate" "$ANALYZER_BACKENDS" --no-default-features
           done
-          check_deps analyzer-cli 'analyzer-(decode|playback|runtime|gpui)|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|symphonia-codec-[a-z0-9-]+'
-          for crate in yam_server ivf-formats mp4-formats codec-vp8; do
-            check_deps "$crate" 'vp8-decoder|fabric_av1|fabric_vp9'
+          check_deps analyzer-cli 'analyzer-(decode|playback|runtime|gpui)|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|symphonia-codec-[a-z0-9-]+'
+          for crate in yam_server ivf-formats mp4-formats analyzer-cli codec-vp8 codec-vp9 codec-av1; do
+            check_deps "$crate" 'vp8-decoder'
+            graph=$(cargo tree -p "$crate" -e normal --prefix none --format '{p} {f}')
+            while IFS= read -r line; do
+              if [[ "$line" =~ ^codec-(vp8|vp9|av1)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
+                echo "Unexpected full video decoder in $crate"
+                exit 1
+              fi
+            done <<< "$graph"
           done
           cargo test -p analyzer-core --no-default-features --test host
           check_deps analyzer-gpui 'fxprof-processed-profile|pprof'

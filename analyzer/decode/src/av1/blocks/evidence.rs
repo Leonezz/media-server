@@ -6,7 +6,7 @@ use analyzer_playback::{
     },
     regions::{EvidenceError, Resampling, SampleEvidence, SampleStage},
 };
-use fabric_av1::inspect::{
+use codec_av1::decode::inspect::{
     self, Cell, FrameBuf, Leaf, RESTORE_NONE, RESTORE_SGRPROJ, RESTORE_WIENER, Samples, Upscale,
 };
 

@@ -158,6 +158,7 @@ impl BitstreamView {
                 )
                 .into_owned()
             })
+            .or_else(|| tab.inspect_error.clone())
             .or_else(|| view.error_message.clone())
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
         // One coverage summary drives every view. A failed parse never claims validation.

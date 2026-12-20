@@ -9,18 +9,12 @@ use analyzer_playback::{
     },
     regions::{EvidenceError, SampleEvidence, SampleStage},
 };
-use vp8_decoder::{
-    idct,
+use codec_vp8::decode::{
+    FrameBuf, Plane, idct, residual,
     tables::{B_PRED, SPLITMV, ZIGZAG},
 };
 
-use super::{
-    super::{
-        driver::{FrameBuf, Plane},
-        inverse::residual,
-    },
-    Observation,
-};
+use super::Observation;
 
 pub(super) fn plane(frame: &FrameBuf, c: Component) -> &Plane {
     match c {
@@ -52,7 +46,7 @@ impl Observation {
         component: Component,
     ) -> Result<SampleEvidence, EvidenceError> {
         let (block, index) = self.at(point).ok_or(EvidenceError::OutsidePicture)?;
-        let samples = self.samples.as_ref().ok_or(EvidenceError::Budget)?;
+        let samples = self.native.samples.as_ref().ok_or(EvidenceError::Budget)?;
         let raw = samples.raw.get(index).ok_or(EvidenceError::Unverified)?;
         let mb = &block.mb;
         let dq = self.quantizer(mb);
@@ -121,9 +115,9 @@ impl Observation {
         let mut stages = Vec::new();
         // An adjacent macroblock can also filter the boundary. Use the
         // frame-level switch rather than assuming a local zero means bypass.
-        if self.filter && (!self.simple || component == Component::Y) {
+        if self.native.filter && (!self.native.simple || component == Component::Y) {
             stages.push(SampleStage {
-                name: if self.simple {
+                name: if self.native.simple {
                     "Simple loop filter"
                 } else {
                     "Normal loop filter"

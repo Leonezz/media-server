@@ -4,13 +4,12 @@ use std::sync::Arc;
 
 use analyzer_core::{RecordContext, SampleDescription};
 use codec_av1::{
-    av1c::Av1CodecConfigurationRecord,
+    av1c::{Av1CodecConfigurationRecord, Av1SequenceConfig},
     frame::{Av1FrameAction, Av1FrameHeaderPrefix, Av1FrameType},
     obu::{Av1Obu, Av1ObuType},
-    seq::Av1SequenceHeader,
 };
 use codec_vp8::frame::Vp8FrameHeader;
-use codec_vp9::header::{Vp9FrameHeader, Vp9FrameHeaderKind};
+use codec_vp9::header::{Vp9FrameAction, Vp9FrameHeader};
 use imbl::HashMap;
 use wire_codec::WireDecode;
 
@@ -45,7 +44,7 @@ struct OpenPicture {
 struct TrackState {
     epoch: Option<u64>,
     config: Option<ConfigurationId>,
-    sequence: Option<Arc<Av1SequenceHeader>>,
+    sequence: Option<Arc<Av1SequenceConfig>>,
     slots: [Option<Reference>; 8],
     open: Option<OpenPicture>,
     pending_configuration: bool,
@@ -76,27 +75,12 @@ impl TrackState {
             }
         }
     }
-
-    fn invalidate_ids(&mut self, current: u16, seq: &Av1SequenceHeader) {
-        let Some(lengths) = seq.tools.frame_id_lengths else {
-            return;
-        };
-        let modulus = 1u32 << (lengths.delta + lengths.additional);
-        let window = 1u32 << lengths.delta;
-        for slot in &mut self.slots {
-            if let Some(id) = slot.and_then(|r| r.frame_id)
-                && (modulus + u32::from(current) - u32::from(id)) % modulus > window
-            {
-                *slot = None;
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Producers {
     tracks: HashMap<TrackId, TrackState>,
-    sequences: HashMap<ConfigurationId, Arc<Av1SequenceHeader>>,
+    sequences: HashMap<ConfigurationId, Arc<Av1SequenceConfig>>,
 }
 
 impl Producers {
@@ -134,7 +118,7 @@ impl Producers {
         })
     }
 
-    pub(crate) fn sequence(&self, id: ConfigurationId) -> Option<&Av1SequenceHeader> {
+    pub(crate) fn sequence(&self, id: ConfigurationId) -> Option<&Av1SequenceConfig> {
         self.sequences.get(&id).map(AsRef::as_ref)
     }
 
@@ -221,20 +205,22 @@ impl Producers {
             };
             let id = producer.configure(cause, origins);
             if frame.codec == crate::codecs::AV1 {
+                // A nested sequence is not evidence that the enclosing
+                // configuration is valid. Prefer the whole bounded record.
                 if let Some(unit) =
-                    units().find(|unit| unit.kind == crate::units::AV1_SEQUENCE_HEADER)
-                {
-                    let raw = source.slice_bytes(unit.byte_range.clone())?;
-                    if let Ok(sequence) = Av1SequenceHeader::parse_payload(&raw) {
-                        producer.install(id, sequence);
-                    }
-                } else if let Some(unit) =
                     units().find(|unit| unit.kind == crate::units::AV1_DECODER_CONFIG)
                 {
                     let raw = source.slice_bytes(unit.byte_range.clone())?;
                     if let Ok(Some(sequence)) = Av1CodecConfigurationRecord::decode_exact(raw)
-                        .and_then(|record| record.parse_sequence_header())
+                        .and_then(|record| record.sequence_config())
                     {
+                        producer.install(id, sequence);
+                    }
+                } else if let Some(unit) =
+                    units().find(|unit| unit.kind == crate::units::AV1_SEQUENCE_HEADER)
+                {
+                    let raw = source.slice_bytes(unit.byte_range.clone())?;
+                    if let Ok(sequence) = Av1SequenceConfig::from_payload(&raw) {
                         producer.install(id, sequence);
                     }
                 }
@@ -270,7 +256,7 @@ impl Producers {
 pub(crate) struct RecordProducer<'a> {
     state: &'a mut TrackState,
     graph: &'a mut PresentationIndex,
-    sequences: &'a mut HashMap<ConfigurationId, Arc<Av1SequenceHeader>>,
+    sequences: &'a mut HashMap<ConfigurationId, Arc<Av1SequenceConfig>>,
     frame: &'a MediaFrame,
     metadata: Option<SampleDescription>,
     source: &'a ByteSource,
@@ -325,7 +311,7 @@ impl RecordProducer<'_> {
         id
     }
 
-    fn install(&mut self, id: ConfigurationId, sequence: Av1SequenceHeader) {
+    fn install(&mut self, id: ConfigurationId, sequence: Av1SequenceConfig) {
         let sequence = Arc::new(sequence);
         self.sequences.insert(id, sequence.clone());
         self.state.sequence = Some(sequence);
@@ -355,22 +341,14 @@ impl RecordProducer<'_> {
             self.damage(vec![unit.id]);
             return Ok(());
         };
-        let (show, flags) = match header.kind {
-            Vp9FrameHeaderKind::ShowExistingFrame {
-                frame_to_show_map_idx,
-            } => {
-                self.existing(unit.id, frame_to_show_map_idx, None);
+        let (show, flags) = match header.action() {
+            Vp9FrameAction::ShowExisting { slot } => {
+                self.existing(unit.id, slot, None);
                 return Ok(());
             }
-            Vp9FrameHeaderKind::KeyFrame { show_frame, .. } => (show_frame, 0xff),
-            Vp9FrameHeaderKind::IntraOnly {
-                refresh_frame_flags,
-                ..
-            } => (false, refresh_frame_flags),
-            Vp9FrameHeaderKind::InterFrame {
+            Vp9FrameAction::Coded {
                 show_frame,
                 refresh_frame_flags,
-                ..
             } => (show_frame, refresh_frame_flags),
         };
         let picture = self.graph.reconstruct(
@@ -427,7 +405,7 @@ impl RecordProducer<'_> {
         match obu.header.obu_type {
             Av1ObuType::SequenceHeader => {
                 self.state.end_picture(self.graph);
-                match Av1SequenceHeader::from_obu(&obu) {
+                match Av1SequenceConfig::from_obu(&obu) {
                     Ok(sequence) if self.state.sequence.as_deref() != Some(&sequence) => {
                         self.state.reset_references(self.graph);
                         let id = self.configure(ConfigurationCause::SequenceHeader, vec![unit.id]);
@@ -488,7 +466,7 @@ impl RecordProducer<'_> {
             );
             return;
         };
-        let Ok(prefix) = Av1FrameHeaderPrefix::from_obu(obu, sequence) else {
+        let Ok(prefix) = Av1FrameHeaderPrefix::from_obu(obu, sequence.sequence()) else {
             self.damage(vec![unit]);
             return;
         };
@@ -534,19 +512,16 @@ impl RecordProducer<'_> {
             current_frame_id,
             order_hint,
             refresh_frame_flags,
-            ref_order_hints,
             ..
         } = header
         else {
             unreachable!("coded header")
         };
-        if let Some(current) = current_frame_id {
-            let sequence = self.state.sequence.clone().expect("validated sequence");
-            self.state.invalidate_ids(current, &sequence);
-        }
-        if let Some(hints) = ref_order_hints {
-            for (slot, hint) in self.state.slots.iter_mut().zip(hints) {
-                if slot.is_some_and(|r| r.order_hint != Some(hint)) {
+        if let Some(sequence) = self.state.sequence.as_ref() {
+            for (i, slot) in self.state.slots.iter_mut().enumerate() {
+                if slot.is_some_and(|r| {
+                    !header.retains_reference(sequence.sequence(), i, r.frame_id, r.order_hint)
+                }) {
                     *slot = None;
                 }
             }

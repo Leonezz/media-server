@@ -107,6 +107,7 @@ pub struct SessionState {
 
     pub inspect_view: Option<Arc<InspectView>>,
     pub packet_branch: Option<PacketBranch>,
+    unit_branch: Option<inspection::UnitBranch>,
     pub syntax_scope: SyntaxScope,
     pub byte_domain: Option<crate::ByteDomain>,
     pub inspect_error: Option<String>,
@@ -229,6 +230,7 @@ impl SessionState {
             timeline_model,
             inspect_view: None,
             packet_branch: None,
+            unit_branch: None,
             syntax_scope: SyntaxScope::default(),
             byte_domain: None,
             inspect_error: None,

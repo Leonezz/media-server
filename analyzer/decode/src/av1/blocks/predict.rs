@@ -7,7 +7,7 @@ use analyzer_playback::{
     reconstruction::Component,
     regions::{EvidenceError, PredictorInputs},
 };
-use fabric_av1::inspect::{self, Cell, Leaf, Prediction, Samples, Transform, round2};
+use codec_av1::decode::inspect::{self, Cell, Leaf, Prediction, Samples, Transform, round2};
 
 pub(super) struct Probe<'a> {
     pub map: &'a Map,

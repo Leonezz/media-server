@@ -3,6 +3,7 @@ mod export;
 mod files;
 mod prediction;
 mod scan;
+mod unit_syntax;
 
 use comparison::FramePair;
 pub(crate) use comparison::ReferenceWindow;
@@ -152,6 +153,7 @@ pub struct EngineStore {
     pair_decode: DecodeQueue,
     pair: Option<FramePair>,
     scan: scan::ScanState,
+    unit_syntax: Option<unit_syntax::Pending>,
     prediction: Option<PredictionView>,
     // One parked pre-picture DPB for this workbench, never one per tab.
     prediction_replay: Option<(DecodeKey, analyzer_playback::VideoCursor)>,
@@ -179,6 +181,7 @@ impl EngineStore {
             pair_decode: DecodeQueue::new(crate::playback()),
             pair: None,
             scan: Default::default(),
+            unit_syntax: None,
             prediction: None,
             prediction_replay: None,
             caches: HashMap::new(),
@@ -456,6 +459,7 @@ impl EngineStore {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.reconcile_unit_syntax();
         if !self.engine.tabs.is_empty() {
             self.scan.reconcile(
                 self.engine.active_tab(),

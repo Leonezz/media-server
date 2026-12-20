@@ -7,7 +7,7 @@ use analyzer_playback::{
     reconstruction::Component,
     regions::{EvidenceError, PredictorInputs},
 };
-use fabric_av1::inspect::{
+use codec_av1::decode::inspect::{
     D67_PRED, DC_PRED, Direction, Edges, H_PRED, II_DC_PRED, II_H_PRED, II_V_PRED,
     INTRA_EDGE_KERNEL, INTRA_FILTER_TAPS, MODE_TO_ANGLE, SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED,
     UV_CFL_PRED, V_PRED, edge_filter_strength, round2, round2_signed, sm_weights, use_upsample,

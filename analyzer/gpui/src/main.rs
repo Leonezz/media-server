@@ -36,11 +36,10 @@ fn main() -> ExitCode {
             "YAMS Analyzer {}",
             platform::update::VERSION
         )),
-        Some("--decoder-notices") => Some(
-            io::stdout()
-                .lock()
-                .write_all(analyzer_decode::DECODER_NOTICES.as_bytes()),
-        ),
+        Some("--decoder-notices") => {
+            let text = analyzer_decode::DECODER_NOTICES.join("\n");
+            Some(io::stdout().lock().write_all(text.as_bytes()))
+        }
         _ => None,
     };
     if let Some(result) = output {

@@ -21,26 +21,15 @@ mod vp9;
 
 /// Notices for decoder source distributed in-tree, kept with the binary
 /// even when an updater installs the executable without a resource folder.
-pub const DECODER_NOTICES: &str = concat!(
-    "vp8-decoder (instrumented)\n",
-    include_str!("../vendor/vp8-decoder/LICENSE-MIT"),
-    "\n",
-    include_str!("../vendor/vp8-decoder/NOTICE"),
-    "\nfabric_vp9 (instrumented)\n",
-    include_str!("../vendor/fabric-vp9/LICENSE-MIT"),
-    "\n",
-    include_str!("../vendor/fabric-vp9/LICENSE-VP9"),
-    "\n",
-    include_str!("../vendor/fabric-vp9/PATENTS-VP9"),
-    "\nfabric_av1 (instrumented)\n",
-    include_str!("../vendor/fabric-av1/LICENSE-MIT"),
-    "\n",
-    include_str!("../vendor/fabric-av1/LICENSE-AV1"),
-    "\n",
-    include_str!("../vendor/fabric-av1/PATENTS-AV1"),
-    "\nrusty_h265 (instrumented)\n",
-    include_str!("../vendor/rusty_h265/LICENSE"),
-);
+pub const DECODER_NOTICES: &[&str] = &[
+    codec_vp8::decode::NOTICES,
+    codec_vp9::decode::NOTICES,
+    codec_av1::decode::NOTICES,
+    concat!(
+        "rusty_h265 (instrumented)\n",
+        include_str!("../vendor/rusty_h265/LICENSE")
+    ),
+];
 
 pub use aac::AacDecoder;
 pub use analyzer_playback::MAX_ANALYSIS_RECORDS;
@@ -70,22 +59,27 @@ pub fn playback() -> analyzer_playback::Playback {
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
             codec: AVC_ID,
+            inspect_unit: None,
             create: || Box::<video::Decoder<avc::AvcDecoder>>::default(),
         },
         VideoProvider {
             codec: HEVC_ID,
+            inspect_unit: None,
             create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
         },
         VideoProvider {
             codec: VP8_ID,
+            inspect_unit: Some(vp8::inspect_unit),
             create: || Box::<video::Decoder<vp8::Vp8Decoder>>::default(),
         },
         VideoProvider {
             codec: AV1_ID,
+            inspect_unit: Some(av1::inspect_unit),
             create: || Box::<video::Decoder<av1::Av1Decoder>>::default(),
         },
         VideoProvider {
             codec: VP9_ID,
+            inspect_unit: Some(vp9::inspect_unit),
             create: || Box::<video::Decoder<vp9::Vp9Decoder>>::default(),
         },
     ];

@@ -402,6 +402,12 @@ fn frame_lists(lists: [Vec<Option<u32>>; 2]) -> [Vec<Option<FrameId>>; 2] {
 }
 
 pub trait DecoderParameters {
+    /// The configuration belongs to an action, not necessarily to the start
+    /// of its record. A later sequence must not affect earlier units.
+    fn av1_sequence_config(
+        &self,
+        id: crate::presentation::ConfigurationId,
+    ) -> Option<&codec_av1::av1c::Av1SequenceConfig>;
     fn has_multiple_avc_pictures(&self, id: FrameId) -> bool;
     fn avc_decoder_parameters(&self, id: FrameId) -> Option<&codec_h264::slice::AvcParameterSets>;
     fn hevc_decoder_parameters(
@@ -411,6 +417,17 @@ pub trait DecoderParameters {
 }
 
 impl DecoderParameters for AnalysisSession {
+    fn av1_sequence_config(
+        &self,
+        id: crate::presentation::ConfigurationId,
+    ) -> Option<&codec_av1::av1c::Av1SequenceConfig> {
+        use crate::index::BuiltinSession;
+        self.builtin()?
+            .video(crate::codecs::AV1_ID)?
+            .producers
+            .sequence(id)
+    }
+
     /// A successful picture index has already verified every slice identity.
     /// If the DPB could not be reconstructed, compare only parseable VCL
     /// headers against the parameter sets active at each NAL. An unsupported

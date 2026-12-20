@@ -59,7 +59,16 @@ pub trait VideoBackend: Send {
     }
 }
 
+/// Restore the codec state on a private cursor and inspect one physical
+/// unit. No prerequisite trees or display pixels are retained by the host.
+pub type UnitInspector = fn(
+    &AnalysisSession,
+    &analyzer_core::SubUnit,
+    &mut dyn FnMut() -> bool,
+) -> Result<analyzer_core::InspectView, VideoError>;
+
 pub struct VideoProvider {
+    pub inspect_unit: Option<UnitInspector>,
     pub codec: CodecId,
     pub create: fn() -> Box<dyn VideoBackend>,
 }
@@ -117,6 +126,22 @@ impl Playback {
     }
     pub fn video_provider(self, codec: CodecId) -> Option<&'static VideoProvider> {
         self.videos.iter().find(|p| p.codec == codec)
+    }
+    pub fn unit_inspector(
+        self,
+        s: &AnalysisSession,
+        id: analyzer_core::SubUnitId,
+    ) -> Option<UnitInspector> {
+        let unit = s.sub_unit(id)?;
+        let action = s.presentation().action_for_unit(id)?;
+        if matches!(
+            action.kind,
+            analyzer_core::presentation::ActionKind::Configure(_)
+        ) {
+            return None;
+        }
+        self.video_provider(s.frame(unit.frame_id)?.codec.id()?)?
+            .inspect_unit
     }
     pub fn audio_provider(self, codec: CodecId) -> Option<&'static AudioProvider> {
         self.audios.iter().find(|p| p.codec == codec)
@@ -317,6 +342,7 @@ mod tests {
     use super::*;
     const CODEC: CodecId = CodecId::literal("example");
     const VIDEO: VideoProvider = VideoProvider {
+        inspect_unit: None,
         codec: CODEC,
         create: || panic!("factory must not run at registration"),
     };

@@ -9,6 +9,8 @@ use crate::obu::Av1ObuType;
 pub enum Av1CodecError {
     #[error("wire codec error: {0}")]
     Wire(#[from] WireCodecError),
+    #[error("AV1 frame inspection: {0}")]
+    FrameInspection(#[from] wire_codec::GraftError),
     #[error("AV1 OBU forbidden_bit must be 0")]
     NonZeroObuForbiddenBit,
     #[error("invalid AV1 4-bit OBU type: {0}")]
@@ -73,6 +75,7 @@ impl Diagnostic for Av1CodecError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
             Self::Wire(ref e) => return e.diagnostic(),
+            Self::FrameInspection(ref e) => return e.diagnostic(),
             Self::InvalidCodecString(ref e) => {
                 return e.diagnostic().map(|r| r.field("codec", "av1"));
             }

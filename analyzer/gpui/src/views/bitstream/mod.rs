@@ -217,7 +217,7 @@ impl BitstreamView {
         self.hex_layout.columns as isize
     }
 
-    fn heading(&self, tab: &SessionState) -> gpui::Stateful<gpui::Div> {
+    fn heading(&self, tab: &SessionState, inspecting: bool) -> gpui::Stateful<gpui::Div> {
         let count = tab.session.diagnostics.len();
         let problems = tab.inspector_tab == InspectorTab::Problems;
         let target = if problems {
@@ -305,6 +305,44 @@ impl BitstreamView {
                     tab.syntax_scope,
                     tab.syntax_layers(),
                 ));
+            }
+            let detail = tab.detailed_unit().is_some();
+            if inspecting
+                || detail
+                || tab
+                    .syntax_unit()
+                    .and_then(|id| crate::playback().unit_inspector(&tab.session, id))
+                    .is_some()
+            {
+                let engine = self.services.engine.clone();
+                let (icon, label, tip) = if inspecting {
+                    (
+                        IconName::X,
+                        t!("bitstream_unit_cancel"),
+                        t!("bitstream_unit_cancel_tip"),
+                    )
+                } else if detail {
+                    (
+                        IconName::ArrowLeft,
+                        t!("bitstream_unit_back"),
+                        t!("bitstream_unit_back_tip"),
+                    )
+                } else {
+                    (
+                        IconName::Binary,
+                        t!("bitstream_unit_inspect"),
+                        t!("bitstream_unit_inspect_tip"),
+                    )
+                };
+                bar = bar.child(
+                    tool("unit-syntax")
+                        .icon(icon)
+                        .label(label)
+                        .tooltip(tip)
+                        .on_click(move |_, _, cx| {
+                            engine.update(cx, |store, cx| store.toggle_unit_syntax(cx))
+                        }),
+                );
             }
             if tab.can_map_record() {
                 bar = bar
@@ -532,7 +570,7 @@ impl Render for BitstreamView {
         let tab = self.services.engine.read(cx).active_tab();
         let active_tab = tab.inspector_tab;
         let show_map = tab.can_map_record() && tab.record_map_open;
-        let bar = self.heading(tab);
+        let bar = self.heading(tab, self.services.engine.read(cx).inspecting_unit());
         let area_width = self.area_width;
         let stacked = self.stacked;
         let compact = self.compact;

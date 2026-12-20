@@ -4,6 +4,8 @@
 //! - **AV1-ISOBMFF v1.2.0 §2.3 & §2.4**: [`av1c::Av1CodecConfigurationRecord`] (`av1C`) and [`av1c::Av01CodecStringParams`] (`av01.<profile>.<level><tier>.<bitDepth>...`)
 
 pub mod av1c;
+#[cfg(feature = "decode")]
+pub mod decode;
 pub mod errors;
 pub mod frame;
 pub mod obu;
@@ -259,6 +261,17 @@ mod tests {
             if cut == raw.len() {
                 let trailing = traced.tree.find_by_path("trailing_one_bit").unwrap();
                 assert_eq!(trailing.span.start, BitPos::new(10, 5));
+                for i in 0..2 {
+                    let path = format!("trailing_padding[{i}].trailing_zero_bit");
+                    let zero = traced.tree.find_by_path(&path).unwrap();
+                    assert_eq!(zero.span.start, BitPos::new(10, 6 + i));
+                    assert_eq!(zero.span.effective_bits, 1);
+                    assert_eq!(zero.value, wire_codec::SyntaxValue::UInt(0));
+                    assert_eq!(
+                        traced.tree.node_at_bit(zero.span.start),
+                        BitHit::Node(zero.id)
+                    );
+                }
                 assert_eq!(
                     traced.tree.node_at_bit(trailing.span.start),
                     BitHit::Node(trailing.id)

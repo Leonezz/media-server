@@ -310,6 +310,8 @@ pub enum Vp9FrameHeaderKind {
     /// `frame_type == NON_KEY_FRAME` (`1`) with `intra_only == 1` (`show_frame == 0`).
     IntraOnly {
         error_resilient_mode: bool,
+        /// Two-bit probability context reset, inferred zero in resilient mode.
+        reset_frame_context: u8,
         refresh_frame_flags: u8,
         info: Vp9IntraFrameInfo,
     },
@@ -317,6 +319,21 @@ pub enum Vp9FrameHeaderKind {
     InterFrame {
         show_frame: bool,
         error_resilient_mode: bool,
+        /// Two-bit probability context reset, inferred zero in resilient mode.
+        reset_frame_context: u8,
+        refresh_frame_flags: u8,
+    },
+}
+
+/// Reference-slot effect of a §6.2 frame. An invisible coded frame still
+/// refreshes references. Redisplay reads a slot without reconstructing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vp9FrameAction {
+    ShowExisting {
+        slot: u8,
+    },
+    Coded {
+        show_frame: bool,
         refresh_frame_flags: u8,
     },
 }
@@ -356,6 +373,36 @@ pub struct Vp9FrameHeader {
 }
 
 impl Vp9FrameHeader {
+    pub const fn action(&self) -> Vp9FrameAction {
+        use Vp9FrameHeaderKind::*;
+        match self.kind {
+            ShowExistingFrame {
+                frame_to_show_map_idx,
+            } => Vp9FrameAction::ShowExisting {
+                slot: frame_to_show_map_idx,
+            },
+            KeyFrame { show_frame, .. } => Vp9FrameAction::Coded {
+                show_frame,
+                refresh_frame_flags: 0xff,
+            },
+            IntraOnly {
+                refresh_frame_flags,
+                ..
+            } => Vp9FrameAction::Coded {
+                show_frame: false,
+                refresh_frame_flags,
+            },
+            InterFrame {
+                show_frame,
+                refresh_frame_flags,
+                ..
+            } => Vp9FrameAction::Coded {
+                show_frame,
+                refresh_frame_flags,
+            },
+        }
+    }
+
     /// Inspect the leading uncompressed header of a single VP9 raw frame in O(1) without allocating.
     pub fn inspect(raw: &[u8]) -> Vp9CodecResult<Self> {
         if raw.is_empty() {
@@ -429,9 +476,11 @@ impl Vp9FrameHeader {
         } else {
             false
         };
-        if !error_resilient_mode {
-            let _reset_frame_context = b.u8_bits(f.reset_frame_context, 2)?;
-        }
+        let reset_frame_context = if error_resilient_mode {
+            0
+        } else {
+            b.u8_bits(f.reset_frame_context, 2)?
+        };
 
         if intra_only {
             verify_sync_code_cursor(b)?;
@@ -453,6 +502,7 @@ impl Vp9FrameHeader {
                 profile,
                 kind: Vp9FrameHeaderKind::IntraOnly {
                     error_resilient_mode,
+                    reset_frame_context,
                     refresh_frame_flags,
                     info: Vp9IntraFrameInfo {
                         color_config,
@@ -470,6 +520,7 @@ impl Vp9FrameHeader {
             kind: Vp9FrameHeaderKind::InterFrame {
                 show_frame,
                 error_resilient_mode,
+                reset_frame_context,
                 refresh_frame_flags: b.u8_bits(f.refresh_frame_flags, 8)?,
             },
         })
@@ -522,6 +573,7 @@ impl Vp9FrameHeader {
             }
             Vp9FrameHeaderKind::IntraOnly {
                 error_resilient_mode,
+                reset_frame_context,
                 refresh_frame_flags,
                 info,
             } => {
@@ -530,9 +582,7 @@ impl Vp9FrameHeader {
                 bw.write_bit(false); // show_frame = 0 (required for intra_only)
                 bw.write_bit(*error_resilient_mode);
                 bw.write_bit(true); // intra_only = 1
-                if !*error_resilient_mode {
-                    bw.write_bits(2, 0)?;
-                }
+                write_reset(&mut bw, *error_resilient_mode, *reset_frame_context)?;
                 write_sync_code(&mut bw)?;
                 if self.profile != Vp9Profile::Profile0 {
                     write_color_config(&mut bw, self.profile, &info.color_config)?;
@@ -543,6 +593,7 @@ impl Vp9FrameHeader {
             Vp9FrameHeaderKind::InterFrame {
                 show_frame,
                 error_resilient_mode,
+                reset_frame_context,
                 refresh_frame_flags,
             } => {
                 bw.write_bit(false);
@@ -552,9 +603,7 @@ impl Vp9FrameHeader {
                 if !*show_frame {
                     bw.write_bit(false); // intra_only = 0
                 }
-                if !*error_resilient_mode {
-                    bw.write_bits(2, 0)?;
-                }
+                write_reset(&mut bw, *error_resilient_mode, *reset_frame_context)?;
                 bw.write_bits(8, u64::from(*refresh_frame_flags))?;
             }
         }
@@ -596,6 +645,16 @@ fn verify_sync_code_cursor<C: BitCursor>(b: &mut C) -> Vp9CodecResult<()> {
     Ok(())
 }
 
+fn write_reset(bw: &mut MsbBitWriter, resilient: bool, reset: u8) -> Vp9CodecResult<()> {
+    if reset > 3 || (resilient && reset != 0) {
+        return Err(Vp9CodecError::InvalidContextReset(reset));
+    }
+    if !resilient {
+        bw.write_bits(2, u64::from(reset))?;
+    }
+    Ok(())
+}
+
 fn write_sync_code(bw: &mut MsbBitWriter) -> Vp9CodecResult<()> {
     bw.write_bytes(&VP9_FRAME_SYNC_CODE)?;
     Ok(())
@@ -622,7 +681,12 @@ fn read_color_config_cursor<C: BitCursor>(
         let color_range = Vp9ColorRange::from_bool(b.bit(f.color_range)?);
         let (subsampling_x, subsampling_y) = if profile.allows_non_420() {
             let sx = b.bit(f.subsampling_x)?;
-            let sy = b.bit(f.subsampling_y)?;
+            let sy = b.try_map_bit(f.subsampling_y, |sy| {
+                if sx && sy {
+                    return Err(Vp9CodecError::InvalidSubsampling(profile.as_u8()));
+                }
+                Ok(sy)
+            })?;
             let _res = b.try_map_bit(f.reserved_zero, |bit| {
                 if bit {
                     return Err(Vp9CodecError::NonZeroReservedBit {
@@ -676,6 +740,9 @@ fn write_color_config(
     if cc.color_space != Vp9ColorSpace::Srgb {
         bw.write_bit(cc.color_range.is_full_range());
         if profile.allows_non_420() {
+            if cc.subsampling_x && cc.subsampling_y {
+                return Err(Vp9CodecError::InvalidSubsampling(profile.as_u8()));
+            }
             bw.write_bit(cc.subsampling_x);
             bw.write_bit(cc.subsampling_y);
             bw.write_bit(false);
@@ -689,20 +756,34 @@ fn write_color_config(
     Ok(())
 }
 
-fn read_frame_and_render_size_cursor<C: BitCursor>(
+pub(crate) fn read_frame_and_render_size_cursor<C: BitCursor>(
     b: &mut C,
 ) -> Vp9CodecResult<(NonZeroU32, NonZeroU32, NonZeroU32, NonZeroU32)> {
     let f = &Vp9FrameHeader::F;
     let w = NonZeroU32::new(u32::from(b.u16_bits(f.frame_width_minus_1, 16)?) + 1).unwrap();
     let h = NonZeroU32::new(u32::from(b.u16_bits(f.frame_height_minus_1, 16)?) + 1).unwrap();
-    let (rw, rh) = if b.bit(f.render_and_frame_size_different)? {
-        let rw = NonZeroU32::new(u32::from(b.u16_bits(f.render_width_minus_1, 16)?) + 1).unwrap();
-        let rh = NonZeroU32::new(u32::from(b.u16_bits(f.render_height_minus_1, 16)?) + 1).unwrap();
+    let (rw, rh) = read_render_size_cursor(b, w.get(), h.get())?;
+    Ok((
+        w,
+        h,
+        NonZeroU32::new(rw).unwrap(),
+        NonZeroU32::new(rh).unwrap(),
+    ))
+}
+
+pub(crate) fn read_render_size_cursor<C: BitCursor>(
+    b: &mut C,
+    w: u32,
+    h: u32,
+) -> Vp9CodecResult<(u32, u32)> {
+    let f = &Vp9FrameHeader::F;
+    Ok(if b.bit(f.render_and_frame_size_different)? {
+        let rw = u32::from(b.u16_bits(f.render_width_minus_1, 16)?) + 1;
+        let rh = u32::from(b.u16_bits(f.render_height_minus_1, 16)?) + 1;
         (rw, rh)
     } else {
         (w, h)
-    };
-    Ok((w, h, rw, rh))
+    })
 }
 
 fn write_frame_and_render_size(

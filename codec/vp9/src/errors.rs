@@ -35,6 +35,10 @@ pub enum Vp9CodecError {
 
     #[error("sRGB color space (7) is invalid in VP9 Profile {0} (requires Profile 1 or Profile 3)")]
     InvalidSrgbProfile(u8),
+    #[error("VP9 profile {0} cannot carry 4:2:0")]
+    InvalidSubsampling(u8),
+    #[error("invalid VP9 reset_frame_context {0} for this frame")]
+    InvalidContextReset(u8),
 
     #[error("vpcC cannot represent VP9 4:4:0 chroma subsampling")]
     UnrepresentableChroma440,
@@ -80,6 +84,8 @@ impl Diagnostic for Vp9CodecError {
             Self::InvalidFrameMarker(marker) => reason!("vp9.frame_marker", marker),
             Self::NonZeroReservedBit { .. } => reason!("vp9.reserved_bit"),
             Self::InvalidSyncCode(..) => reason!("vp9.sync_code"),
+            Self::InvalidSubsampling(profile) => reason!("vp9.subsampling", profile),
+            Self::InvalidContextReset(value) => reason!("vp9.context_reset", value),
             Self::InvalidSrgbProfile(profile) => reason!("vp9.srgb_profile", profile),
             Self::UnrepresentableChroma440 => reason!("vp9.chroma_440"),
             Self::InvalidProfile(profile) => reason!("vp9.profile", profile),
