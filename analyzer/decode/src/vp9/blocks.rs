@@ -9,7 +9,7 @@ use analyzer_playback::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
     },
 };
-use fabric_vp9::inspect::{BLOCK_8X8, Leaf, MiInfo, Mv};
+use codec_vp9::decode::{BLOCK_8X8, Block, Mv};
 
 use super::Map;
 mod evidence;
@@ -19,12 +19,12 @@ impl fmt::Debug for Map {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VP9")
             .field("picture", &self.picture)
-            .field("blocks", &self.inspection.leaves.len())
+            .field("blocks", &self.inspection.blocks.len())
             .finish_non_exhaustive()
     }
 }
 
-fn bounds(leaf: &Leaf, x: u32, y: u32) -> BlockRect {
+fn bounds(leaf: &Block, x: u32, y: u32) -> BlockRect {
     let (w, h) = leaf.size();
     let (width, height) = (w as u32, h as u32);
     let (left, top) = if leaf.mode.size < BLOCK_8X8 {
@@ -58,7 +58,7 @@ impl BlockProbe for Map {
         if x as usize >= self.frame.width || y as usize >= self.frame.height {
             return None;
         }
-        let (idx, leaf) = self.inspection.leaf(x as usize, y as usize)?;
+        let (idx, leaf) = self.inspection.block(x as usize, y as usize)?;
         Some(CodingRegion {
             label: "VP9 · Block",
             index: idx as u32,
@@ -94,18 +94,6 @@ const MODES: [&str; 14] = [
 ];
 const REFERENCES: [&str; 3] = ["LAST", "GOLDEN", "ALTREF"];
 
-fn subblock((x, y): Point) -> usize {
-    ((y % 8) / 4 * 2 + (x % 8) / 4) as usize
-}
-
-fn mode(mi: &MiInfo, point: Point) -> u8 {
-    if mi.size < BLOCK_8X8 {
-        mi.sub_modes[subblock(point)]
-    } else {
-        mi.y_mode
-    }
-}
-
 fn motion(mv: Mv, denominator: u8) -> Displacement {
     Displacement {
         delta: [mv.col, mv.row],
@@ -124,17 +112,17 @@ fn transform((x, y): Point, tx: u8) -> BlockRect {
 }
 
 impl Map {
-    fn leaf(&self, (x, y): Point) -> Option<&Leaf> {
+    fn leaf(&self, (x, y): Point) -> Option<&Block> {
         if x as usize >= self.frame.width || y as usize >= self.frame.height {
             return None;
         }
-        Some(self.inspection.leaf(x as usize, y as usize)?.1)
+        Some(self.inspection.block(x as usize, y as usize)?.1)
     }
 
-    fn vectors(&self, mi: &MiInfo, point: Point, mut emit: impl FnMut(usize, Displacement)) {
-        for (i, &r) in mi.ref_frame.iter().enumerate().filter(|(_, v)| **v > 0) {
-            let slot = self.header.ref_frame_idx[r as usize - 1] as usize;
-            emit(slot, motion(mi.mv[i][subblock(point)], 8))
+    fn vectors(&self, block: &Block, point: Point, mut emit: impl FnMut(usize, Displacement)) {
+        for (r, mv) in block.motion_at(point.0 as usize, point.1 as usize) {
+            let slot = self.inspection.ref_frame_idx[r as usize - 1] as usize;
+            emit(slot, motion(mv, 8))
         }
     }
 }
@@ -161,7 +149,7 @@ impl RegionProbe for Map {
 
     fn visit_motion(&self, point: Point, emit: &mut dyn FnMut(Displacement)) {
         if let Some(leaf) = self.leaf(point) {
-            self.vectors(&leaf.mode, point, |_, m| emit(m))
+            self.vectors(leaf, point, |_, m| emit(m))
         }
     }
 
@@ -193,11 +181,11 @@ impl RegionProbe for Map {
             ("Partition", path),
             (
                 "TX · Y / UV",
-                format!("{} / {}", 4 << mi.tx_size, 4 << mi.uv_tx_size(1, 1)),
+                format!("{} / {}", 4 << mi.tx_size, 4 << mi.uv_tx_size()),
             ),
             (
                 "segment_id",
-                if self.inspection.segmentation.enabled {
+                if self.inspection.segmented {
                     segment.to_string()
                 } else {
                     "—".into()
@@ -211,11 +199,11 @@ impl RegionProbe for Map {
             ("skip", mi.skip.to_string()),
             (
                 "loop_filter_level",
-                self.inspection.filter.level.to_string(),
+                self.inspection.filter_level.to_string(),
             ),
             (
                 "refresh_frame_flags",
-                format!("0x{:02X}", h.refresh_frame_flags),
+                format!("0x{:02X}", h.refresh_frame_flags()),
             ),
         ];
         if let Some(slot) = self.redisplay {
@@ -254,8 +242,8 @@ impl RegionProbe for Map {
         let mut slots: Vec<_> = (0..8)
             .map(|i| {
                 let mut name = i.to_string();
-                if !h.is_intra() {
-                    for (r, &slot) in h.ref_frame_idx.iter().enumerate() {
+                if h.intra_info().is_none() {
+                    for (r, &slot) in self.inspection.ref_frame_idx.iter().enumerate() {
                         if i == slot as usize {
                             name.push(' ');
                             name.push_str(REFERENCES[r]);
@@ -270,10 +258,10 @@ impl RegionProbe for Map {
                 }
             })
             .collect();
-        self.vectors(mi, point, |i, m| slots[i].motion = Some(m));
+        self.vectors(leaf, point, |i, m| slots[i].motion = Some(m));
         Some(RegionDetails {
             picture: self.picture,
-            mode: MODES[mode(mi, point) as usize],
+            mode: MODES[leaf.mode_at(point.0 as usize, point.1 as usize) as usize],
             fields,
             slots,
         })

@@ -28,7 +28,10 @@ use codec_vp8::{
     frame::Vp8Frame,
     vpcc::{VpCodec, VpCodecConfigurationRecord},
 };
-use codec_vp9::superframe::{Vp9Superframe, Vp9SuperframeIndex};
+use codec_vp9::{
+    header::Vp9Frame,
+    superframe::{Vp9Superframe, Vp9SuperframeIndex},
+};
 use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
@@ -87,7 +90,13 @@ impl Inspector for crate::index::SessionIndex {
         crate::syntax::profile(target)
     }
     fn contextual_unit(&self, node: &wire_codec::SyntaxNode) -> Option<crate::SubUnitKind> {
-        (node.desc == Vp8Frame::F.compressed_data.descriptor()).then_some(crate::units::VP8_FRAME)
+        if node.desc == Vp8Frame::F.compressed_data.descriptor() {
+            Some(crate::units::VP8_FRAME)
+        } else if node.desc == Vp9Frame::F.coded_frame.descriptor() {
+            Some(crate::units::VP9_FRAME)
+        } else {
+            None
+        }
     }
     fn unit(&self, kind: crate::SubUnitKind) -> UnitProfile {
         crate::syntax::unit(kind)

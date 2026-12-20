@@ -7,9 +7,9 @@ use analyzer_playback::{
     },
     regions::{EvidenceError, SampleEvidence, SampleStage},
 };
-use fabric_vp9::inspect::{self, Cell};
+use codec_vp9::decode::{self, Cell};
 
-use super::{Map, mode, transform};
+use super::{Map, transform};
 
 impl Map {
     pub(super) fn trace(
@@ -28,7 +28,7 @@ impl Map {
         let tx = if plane == 0 {
             mi.tx_size
         } else {
-            mi.uv_tx_size(1, 1)
+            mi.uv_tx_size()
         };
         let (x, y) = component.point(point);
         let rect = transform((x, y), tx);
@@ -40,7 +40,7 @@ impl Map {
         let cells: Vec<Cell> = indices.clone().map(|i| samples.planes[plane][i]).collect();
         let pre_filter: Vec<_> = indices.clone().map(|i| p.data[i]).collect();
         let output: Vec<_> = indices.map(|i| self.frame.planes[plane].data[i]).collect();
-        let max = (1i64 << self.frame.color.bit_depth) - 1;
+        let max = (1i64 << self.frame.color.bit_depth.as_u8()) - 1;
         if !cells.iter().zip(&pre_filter).all(|(c, &v)| {
             (i64::from(c.prediction) + i64::from(c.residual)).clamp(0, max) == i64::from(v)
         }) {
@@ -51,8 +51,14 @@ impl Map {
         } else if cells.iter().all(|c| c.level == 0) {
             ResidualSource::Uncoded
         } else {
-            let lossless = self.header.lossless;
-            let kind = inspect::transform_type(plane, tx, lossless, mi.is_inter(), mode(mi, point));
+            let lossless = self.inspection.lossless;
+            let kind = decode::transform_type(
+                plane,
+                tx,
+                lossless,
+                mi.is_inter(),
+                leaf.mode_at(point.0 as usize, point.1 as usize),
+            );
             let segment = mi.segment_id as usize;
             let name = if lossless {
                 "WHT_WHT"
@@ -74,15 +80,15 @@ impl Map {
                     2 => Scan::Vertical,
                     _ => Scan::Diagonal,
                 },
-                scan_to_raster: inspect::scan(tx, kind).to_vec(),
+                scan_to_raster: decode::scan(tx, kind).to_vec(),
                 levels: cells.iter().map(|c| c.level).collect(),
                 dequantized: Some(cells.iter().map(|c| c.dequantized).collect()),
                 before_modification: None,
             }))
         };
-        let inputs = self.inputs(leaf, point, component, rect, &cells[selected])?;
+        let inputs = self.inputs(point, component)?;
         let mut stages = Vec::new();
-        if self.inspection.filter.level > 0 {
+        if self.inspection.filter_level > 0 {
             stages.push(SampleStage {
                 name: "VP9 loop filter",
                 values: output,

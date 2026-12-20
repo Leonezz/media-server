@@ -10,7 +10,7 @@ use codec_av1::{
     seq::Av1SequenceHeader,
 };
 use codec_vp8::frame::Vp8FrameHeader;
-use codec_vp9::header::{Vp9FrameHeader, Vp9FrameHeaderKind};
+use codec_vp9::header::{Vp9Frame, Vp9FrameHeaderKind};
 use imbl::HashMap;
 use wire_codec::WireDecode;
 
@@ -351,38 +351,27 @@ impl RecordProducer<'_> {
 
     fn vp9(&mut self, unit: &SubUnit) -> AnalyzerResult<()> {
         let raw = self.source.slice_bytes(unit.byte_range.clone())?;
-        let Ok(header) = Vp9FrameHeader::inspect(&raw) else {
+        let Ok(Vp9Frame { header }) = Vp9Frame::decode_exact(raw) else {
             self.damage(vec![unit.id]);
             return Ok(());
         };
-        let (show, flags) = match header.kind {
-            Vp9FrameHeaderKind::ShowExistingFrame {
-                frame_to_show_map_idx,
-            } => {
-                self.existing(unit.id, frame_to_show_map_idx, None);
-                return Ok(());
-            }
-            Vp9FrameHeaderKind::KeyFrame { show_frame, .. } => (show_frame, 0xff),
-            Vp9FrameHeaderKind::IntraOnly {
-                refresh_frame_flags,
-                ..
-            } => (false, refresh_frame_flags),
-            Vp9FrameHeaderKind::InterFrame {
-                show_frame,
-                refresh_frame_flags,
-                ..
-            } => (show_frame, refresh_frame_flags),
-        };
+        if let Vp9FrameHeaderKind::ShowExistingFrame {
+            frame_to_show_map_idx,
+        } = header.kind
+        {
+            self.existing(unit.id, frame_to_show_map_idx, None);
+            return Ok(());
+        }
         let picture = self.graph.reconstruct(
             self.frame.id,
             self.frame.track_id,
             self.state.config,
             unit.id,
             None,
-            show,
+            header.shown(),
         );
         self.state.refresh(
-            flags,
+            header.refresh_frame_flags(),
             Reference {
                 picture: picture.id,
                 showable: true,

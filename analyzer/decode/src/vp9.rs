@@ -12,11 +12,11 @@ use analyzer_playback::{
     regions::{PictureUse, PictureUses},
 };
 use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
-use codec_vp9::header::Vp9FrameHeader;
-use fabric_vp9::{
-    Decoder,
-    inspect::{Capture, Frame, FrameHeader, Inspection},
+use codec_vp9::{
+    decode::{Capture, Decoded, Decoder, Frame, FrameRequest, Inspection},
+    header::{Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind},
 };
+use wire_codec::WireDecodeWith;
 
 use crate::{
     errors::VideoIssue,
@@ -28,15 +28,36 @@ mod blocks;
 
 #[derive(Default)]
 pub(crate) struct Vp9Decoder {
-    replay: Option<Box<Replay<State>>>,
+    replay: Option<Box<Replay<Decoder<PictureId>>>>,
 }
 
 type Slots = [Option<PictureId>; 8];
 
-#[derive(Default)]
-struct State {
-    decoder: Decoder,
-    slots: Slots,
+pub(super) fn inspect_unit(
+    session: &AnalysisSession,
+    unit: &analyzer_core::SubUnit,
+    focus: Option<wire_codec::InspectFocus>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<analyzer_core::InspectView, VideoError> {
+    if unit.kind != analyzer_inputs::units::VP9_FRAME {
+        return Err(
+            VideoIssue::Invalid("Expected an indexed VP9 frame").at(unit.frame_id, "vp9.inspect")
+        );
+    }
+    crate::replay::inspect_unit::<Decoder<()>>(
+        session,
+        unit,
+        focus,
+        cancelled,
+        |decoder, _, input, stop| {
+            input.read::<Decoded<()>, _, _>(FrameRequest {
+                decoder,
+                origin: (),
+                capture: Capture::Off,
+                cancelled: stop,
+            })
+        },
+    )
 }
 
 struct Map {
@@ -45,7 +66,7 @@ struct Map {
     before: Slots,
     after: Slots,
     redisplay: Option<u8>,
-    header: FrameHeader,
+    header: Vp9FrameHeader,
     frame: Arc<Frame>,
     inspection: Inspection,
 }
@@ -88,7 +109,7 @@ fn configuration(
     Ok(Some(v))
 }
 
-const FORMAT: &str = "VP9 preview requires profile 0 or 2, 4:2:0 at 8, 10 or 12 bits";
+pub(super) const FORMAT: &str = "VP9 preview requires profile 0 or 2, 4:2:0 at 8, 10 or 12 bits";
 
 impl PictureDecoder for Vp9Decoder {
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
@@ -179,7 +200,7 @@ impl Vp9Decoder {
             &mut self.replay,
             cancelled,
             blocked,
-            |state, record, stop| {
+            |decoder, record, stop| {
                 let graph = s.presentation();
                 let mut actions = graph
                     .actions_for_record(record.id)
@@ -189,40 +210,45 @@ impl Vp9Decoder {
                     return Err("Missing VP9 picture actions".into());
                 }
                 while let Some(a) = actions.next() {
-                    if let ActionKind::Unresolved(reason) = a.kind {
-                        return Err(reason.into());
-                    }
+                    let origin = match a.kind {
+                        ActionKind::Reconstruct(picture) => picture,
+                        ActionKind::ShowExisting { slot } => decoder
+                            .origin(slot)
+                            .copied()
+                            .ok_or(codec_vp9::decode::DecodeError::MissingReference(slot))?,
+                        ActionKind::Unresolved(reason) => return Err(reason.into()),
+                        ActionKind::Configure(_) => unreachable!("filtered configuration"),
+                    };
                     let (unit, raw) = payload(s, a)?;
-                    if Vp9FrameHeader::inspect(&raw)
-                        .is_ok_and(|h| !matches!(h.profile.as_u8(), 0 | 2))
-                    {
-                        return Err(FORMAT.into());
-                    }
                     let observe = display.is_some_and(|d| d.producer == a.id);
-                    let read = state.decoder.decode_unit(
-                        &raw,
-                        if observe { capture } else { Capture::Off },
-                        stop,
+                    let read = Decoded::decode_with_exact(
+                        raw,
+                        FrameRequest {
+                            decoder,
+                            origin,
+                            capture: if observe { capture } else { Capture::Off },
+                            cancelled: stop,
+                        },
                     )?;
                     let h = &read.header;
                     let color = read.frame.color;
-                    if !matches!((h.profile, color.bit_depth), (0, 8) | (2, 10 | 12))
-                        || (color.ss_x, color.ss_y) != (1, 1)
-                    {
-                        return Err(FORMAT.into());
-                    }
                     if config.as_ref().is_some_and(|c| {
-                        c.profile.as_u8() != h.profile || c.bit_depth.as_u8() != color.bit_depth
+                        c.profile.as_u8() != h.profile.as_u8() || c.bit_depth != color.bit_depth
                     }) {
                         return Err("VP9 picture disagrees with the effective vpcC".into());
                     }
-                    if read.shown() != a.display.is_some() {
+                    if h.shown() != a.display.is_some() {
                         return Err("VP9 display disagrees with the action index".into());
                     }
-                    let repeated = h.show_existing_frame;
-                    let picture = match (a.kind, repeated) {
+                    let repeated = match h.kind {
+                        Vp9FrameHeaderKind::ShowExistingFrame {
+                            frame_to_show_map_idx,
+                        } => Some(frame_to_show_map_idx),
+                        _ => None,
+                    };
+                    match (a.kind, repeated) {
                         (ActionKind::Reconstruct(picture), None) => {
-                            let before = state.slots;
+                            let before = read.before;
                             if display.is_none() && record.id == target.id {
                                 let mut references = Vec::new();
                                 for (i, slot) in before.iter().enumerate() {
@@ -238,38 +264,29 @@ impl Vp9Decoder {
                                     references,
                                 });
                             }
-                            for (i, slot) in state.slots.iter_mut().enumerate() {
-                                if h.refresh_frame_flags & (1 << i) != 0 {
-                                    *slot = Some(picture)
-                                }
-                            }
                             if let Some(inspection) = read.inspection {
                                 observation = Some(Map {
                                     picture,
                                     unit,
                                     before,
-                                    after: state.slots,
+                                    after: read.after,
                                     redisplay: None,
                                     header: read.header,
                                     frame: read.frame.clone(),
                                     inspection,
                                 });
                             }
-                            picture
                         }
-                        (ActionKind::ShowExisting { slot }, Some(decoded)) if decoded == slot => {
-                            state.slots[slot as usize]
-                                .ok_or("VP9 redisplay refers to an empty slot")?
-                        }
+                        (ActionKind::ShowExisting { slot }, Some(decoded)) if decoded == slot => {}
                         _ => {
                             return Err("VP9 reconstruction disagrees with the action index".into());
                         }
                     };
                     if let Some(d) = display.filter(|d| d.trigger == a.id) {
-                        if picture != d.picture
+                        if origin != d.picture
                             || (capture != Capture::Off
                                 && !observation.as_ref().is_some_and(|m| {
-                                    m.picture == picture && Arc::ptr_eq(&m.frame, &read.frame)
+                                    m.picture == origin && Arc::ptr_eq(&m.frame, &read.frame)
                                 }))
                         {
                             return Err("VP9 display and reconstruction identities differ".into());
@@ -300,32 +317,28 @@ fn preview(
     map: Option<Map>,
 ) -> DecodedVideoFrame {
     let color = frame.color;
+    let depth = color.bit_depth.as_u8();
     let plane = |p: usize| {
         let p = &frame.planes[p];
         let mut out = Vec::with_capacity(p.width * p.height);
-        for row in p.data.chunks_exact(p.stride).take(p.height) {
-            out.extend(
-                row[..p.width]
-                    .iter()
-                    .map(|v| (v >> (color.bit_depth - 8)) as u8),
-            );
+        for row in p.visible() {
+            out.extend(row.iter().map(|v| (v >> (depth - 8)) as u8));
         }
         out
     };
     let matrix = match color.color_space {
-        2 => 1,
-        5 => 9,
-        4 => 7,
-        0 => config.map_or(2, |c| c.matrix_coefficients.as_u8()),
-        _ => 6,
+        Vp9ColorSpace::Unknown => config.map_or(2, |c| c.matrix_coefficients.as_u8()),
+        space => space.to_cicp_triplet().2.as_u8(),
     };
     DecodedVideoFrame {
         blocks: map.map(BlockMap::new),
         block_error: None,
-        source_bit_depth: color.bit_depth,
+        source_bit_depth: depth,
         matrix: YuvMatrix::from_cicp(
             matrix,
-            config.map_or(color.full_range, |c| c.video_full_range_flag),
+            config.map_or(color.color_range.is_full_range(), |c| {
+                c.video_full_range_flag
+            }),
         ),
         width: frame.width as u32,
         height: frame.height as u32,

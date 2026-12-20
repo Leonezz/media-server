@@ -474,6 +474,52 @@ mod tests {
     }
 
     #[test]
+    fn vp9_expansion_and_comparison_replay_the_selected_record_and_its_peers() {
+        let mut store = open(include_bytes!("../../../../decode/tests/vp9.ivf"));
+        let unit = store.active_tab().session.frames[1].sub_units[0];
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(unit)));
+        let tab = store.active_tab();
+        let before = tab.inspect_view.clone().unwrap();
+        let branch = before.tree.find_by_path("coded_frame").unwrap().id;
+        assert!(
+            tab.syntax_rows()
+                .iter()
+                .any(|r| r.id == branch && r.deferred)
+        );
+        assert!(tab.unit_job().is_none());
+        store.engine.reduce(AppCommand::ExpandSyntaxNode(branch));
+        complete(&mut store);
+        let tab = store.active_tab();
+        let view = tab.inspect_view.clone().unwrap();
+        assert_eq!(view.raw_bytes, before.raw_bytes);
+        assert_eq!(view.target, before.target);
+        assert!(view.unit_loaded(unit));
+        assert!(
+            view.tree
+                .find_by_path("tile[0].symbols.superblock[0]")
+                .is_some()
+        );
+        let level = view
+            .tree
+            .find_by_path("loop_filter_params.loop_filter_level")
+            .unwrap();
+        store.engine.reduce(AppCommand::SelectSyntaxNode(level.id));
+        let tab = store.active_tab();
+        let position = tab.current_position();
+        let report = tab.field_query().unwrap().run(|| false).unwrap();
+        assert_eq!(report.current, "5");
+        assert_eq!(report.readings[0].value.as_deref(), Some("1"));
+        assert_eq!(report.readings[1].value.as_deref(), Some("1"));
+        assert_eq!(tab.current_position(), position);
+        assert!(std::sync::Arc::ptr_eq(
+            tab.inspect_view.as_ref().unwrap(),
+            &view
+        ));
+    }
+
+    #[test]
     fn comparing_contextual_fields_uses_each_peers_own_frame() {
         let mut store = open(VIDEO);
         let branch = select(&mut store, 1);
@@ -907,34 +953,6 @@ mod tests {
         engine.reduce(AppCommand::SelectBit(start));
         assert_eq!(engine.active_tab().selection.selected_node_id, Some(id));
         assert!(engine.active_tab().unit_job().is_none());
-
-        for (bytes, frame) in [
-            (
-                include_bytes!("../../../../decode/tests/av1.ivf").as_slice(),
-                0,
-            ),
-            (
-                include_bytes!("../../../../decode/tests/vp9-refs.ivf").as_slice(),
-                1,
-            ),
-        ] {
-            let mut store = open(bytes);
-            let units = store.active_tab().session.frames[frame].sub_units.clone();
-            assert!(units.len() > 1);
-            for unit in units {
-                store
-                    .engine
-                    .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(unit)));
-                let tab = store.active_tab();
-                assert!(!tab.syntax_rows().iter().any(|r| r.deferred));
-                assert!(
-                    crate::playback()
-                        .unit_inspector(&tab.session, unit)
-                        .is_none()
-                );
-                assert!(tab.unit_job().is_none());
-            }
-        }
     }
 
     #[test]

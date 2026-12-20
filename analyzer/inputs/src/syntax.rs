@@ -265,7 +265,7 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
             "vpcc_record",
             "vpcc_full_box",
             "vp9_superframe",
-            "vp9_frame_header",
+            "vp9_frame",
             "vp8_frame",
             "aac_raw_data_block",
             "avc_nalu",
