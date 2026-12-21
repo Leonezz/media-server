@@ -302,3 +302,140 @@ fn failure_and_cancellation_do_not_install_a_partial_picture() {
         );
     }
 }
+
+// Fourteen pixels of right crop and two rows of bottom crop, two slices
+// per frame. libx264: 34x30, qp=24, bframes=1, b-adapt=0, b-pyramid=none,
+// ref=1, direct=spatial, weightp=0, weightb=0, no-deblock=1.
+const CROPPED: &[u8] = &[
+    0, 0, 0, 1, 103, 77, 64, 10, 246, 107, 196, 84, 32, 0, 0, 3, 0, 32, 0, 0, 6, 65, 226, 68, 167,
+    0, 0, 0, 1, 104, 238, 11, 44, 128, 0, 0, 1, 101, 136, 132, 3, 175, 254, 109, 11, 204, 178, 58,
+    169, 146, 208, 146, 150, 163, 46, 74, 232, 159, 0, 0, 1, 101, 32, 136, 64, 58, 254, 109, 11,
+    204, 178, 58, 169, 146, 208, 146, 150, 163, 46, 74, 232, 159, 0, 0, 0, 1, 65, 154, 40, 53, 252,
+    174, 83, 224, 122, 254, 105, 205, 9, 44, 41, 79, 25, 125, 201, 220, 0, 0, 1, 65, 33, 162, 131,
+    95, 252, 174, 83, 224, 122, 254, 105, 205, 9, 44, 41, 79, 25, 125, 201, 220, 0, 0, 0, 1, 1,
+    158, 69, 18, 47, 180, 129, 0, 0, 1, 1, 33, 228, 81, 34, 180, 129,
+];
+
+#[test]
+fn coded_and_display_order_are_independent_across_multislice_b_and_drain() {
+    let units = stream(Bytes::from_static(CROPPED));
+    assert_eq!(units.len(), 3);
+    let mut plain = Decoder::default();
+    let mut traced = Decoder::default();
+    let mut output = Vec::new();
+    for (i, au) in units.iter().enumerate() {
+        let slices = au.slices();
+        assert_eq!(slices.len(), 2);
+        let id = [43, 23, 81][i];
+        let image = plain
+            .decode(id, &slices, Capture::default(), || false)
+            .unwrap();
+        let report = traced.inspect(
+            id,
+            &slices,
+            1,
+            Capture {
+                blocks: true,
+                point: Some((33, 29)),
+            },
+            || false,
+        );
+        let observed = report.parsed.unwrap();
+        assert_eq!(image.pixels, observed.pixels);
+        assert_eq!(image.ready, observed.ready);
+        assert_eq!(image.id, id);
+        assert_eq!(image.picture.poc, [0, 4, 2][i]);
+        assert_eq!(image.slices[1].first_mb, 3);
+        let map = observed.blocks.unwrap();
+        for (address, block) in map.iter().enumerate() {
+            assert_eq!(block.slice_index, address as u32 / 3);
+        }
+        assert_eq!(
+            image.pixels.geometry.crop,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 34,
+                height: 30
+            }
+        );
+        for (c, plane) in image.pixels.planes.iter().enumerate() {
+            let value = [[16, 176, 96][i], 92, 168][c];
+            assert_eq!(plane.visible_rows().count(), if c == 0 { 30 } else { 15 });
+            for row in plane.visible_rows() {
+                assert_eq!(row.len(), if c == 0 { 34 } else { 17 });
+                assert!(row.iter().all(|&v| v == value));
+            }
+        }
+        let field = report
+            .tree
+            .find_by_path("slice_header.first_mb_in_slice")
+            .unwrap();
+        assert_eq!(field.value, wire_codec::SyntaxValue::UInt(3));
+        assert!(
+            report
+                .tree
+                .find_by_path("slice_data.macroblock[5]")
+                .is_some()
+        );
+        if i == 2 {
+            let probe = observed.sample.unwrap();
+            assert_eq!(map[5].mode, Mode::Skip);
+            assert!(
+                probe
+                    .unit
+                    .motion
+                    .iter()
+                    .all(|m| m.is_some_and(|v| v.difference.is_none() && !v.index_coded))
+            );
+            for inputs in probe.planes {
+                assert_eq!(
+                    inputs
+                        .inputs
+                        .iter()
+                        .filter_map(|g| match g.source {
+                            Source::Inter { picture, .. } => Some(picture),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                    [43, 23]
+                );
+            }
+        }
+        output.extend(image.ready);
+    }
+    assert_eq!(output, [43, 81]);
+    assert_eq!(plain.drain(), [23]);
+    assert_eq!(traced.drain(), [23]);
+    assert!(plain.drain().is_empty());
+}
+
+#[test]
+fn incomplete_and_overlapping_slices_clear_prior_references() {
+    let units = stream(Bytes::from_static(CROPPED));
+    for duplicate in [false, true] {
+        let mut decoder = Decoder::default();
+        decoder
+            .decode(0, &units[0].slices(), Capture::default(), || false)
+            .unwrap();
+        let mut slices = units[1].slices();
+        if duplicate {
+            slices[1] = slices[0];
+        } else {
+            slices.truncate(1);
+        }
+        let error = decoder
+            .decode(1, &slices, Capture::default(), || false)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DecodeError::Invalid("missing macroblocks" | "overlapping slices")
+        ));
+        assert!(decoder.tracker.retained_references().next().is_none());
+        assert!(matches!(
+            decoder.decode(2, &units[2].slices(), Capture::default(), || false),
+            Err(DecodeError::Header(_))
+        ));
+        assert!(decoder.drain().is_empty());
+    }
+}

@@ -6,6 +6,7 @@ use super::{
     DecodeError::{self, Invalid},
     Filter, Macroblock, Method, Mode, Pixels, Rect, Result, SliceInfo, Unit, check_cancelled,
     entropy::{Entropy, Syntax},
+    inter::Inter,
     intra,
     neighbours::Location,
     probe::Probe,
@@ -168,6 +169,7 @@ impl SliceData<'_> {
                 pcm(c, at, self.pixels, probe.as_deref_mut())?;
                 return entropy.restart_after_pcm(c);
             }
+            let mut large_inter = false;
             if mb.mode.intra() {
                 if mb.mode == Mode::IntraNxN && enabled {
                     mb.transform_8x8 = Some(entropy.transform_8x8(c, size_context())?);
@@ -182,11 +184,24 @@ impl SliceData<'_> {
                     probe.as_deref_mut(),
                 )?;
             } else {
-                return Err(DecodeError::Unsupported("inter prediction"));
+                large_inter = Inter {
+                    at,
+                    address,
+                    header: h,
+                    refs: &self.picture.slices[self.index as usize],
+                    store: self.store,
+                    poc: self.picture.prediction_poc,
+                    direct_8x8: self.sps.direct_8x8_inference_flag,
+                    weighted_bipred_idc: pps.weighted_bipred_idc,
+                }
+                .predict(c, entropy, &mut mb, self.pixels, probe.as_deref_mut())?;
             }
             if !skip && !matches!(mb.mode, Mode::Intra16(_)) {
                 let adjacent = [at.left, at.top].map(|m| m.map(|b| b.pattern));
                 mb.pattern = entropy.pattern(c, mb.mode.intra(), colour, adjacent)?;
+            }
+            if enabled && large_inter && mb.pattern & 15 != 0 {
+                mb.transform_8x8 = Some(entropy.transform_8x8(c, size_context())?);
             }
             if mb.pattern != 0 || matches!(mb.mode, Mode::Intra16(_)) {
                 let delta = entropy.delta(c)?;
@@ -206,6 +221,21 @@ impl SliceData<'_> {
                 probe: probe.as_deref_mut(),
             }
             .read(c)?;
+            if !mb.mode.intra() {
+                for (component, plane) in self.pixels.planes.iter_mut().enumerate() {
+                    let shift = usize::from(component != 0);
+                    let size = 16 >> shift;
+                    let rect = Rect::square(at.x >> shift, at.y >> shift, size);
+                    intra::add(
+                        plane,
+                        rect,
+                        size,
+                        &residual[component],
+                        probe.as_mut().map(|p| &mut p.planes[component]),
+                    );
+                }
+                return Ok(());
+            }
             intra::reconstruct(
                 at,
                 &mb,

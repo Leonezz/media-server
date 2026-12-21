@@ -5,6 +5,7 @@
 
 mod deblock;
 mod entropy;
+mod inter;
 mod intra;
 mod model;
 mod neighbours;

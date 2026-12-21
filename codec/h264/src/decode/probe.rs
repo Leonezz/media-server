@@ -198,6 +198,7 @@ pub enum Role {
     Horizontal(i16),
     Vertical(i16),
     Diagonal([i16; 2]),
+    Shared([i16; 2]),
     Bilinear([i16; 2]),
     LoadedOnly,
     Top,

@@ -317,6 +317,8 @@ pub struct Cell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Motion {
     pub index: u8,
+    /// True only if a ref_idx syntax element selected this slot.
+    pub index_coded: bool,
     /// Quarter-luma-sample units.
     pub vector: [i16; 2],
     /// None for skip and direct even when their displacement is nonzero.

@@ -19,9 +19,11 @@ struct CoLocatedMb {
     fields: [Field; 16],
 }
 
+type InputLists = [Vec<Option<(u32, i64)>>; 2];
+
 struct Grid {
     blocks: Vec<CoLocatedMb>,
-    inputs: Vec<[Vec<Option<(u32, i64)>>; 2]>,
+    inputs: Vec<InputLists>,
 }
 
 #[derive(Clone)]
@@ -54,6 +56,7 @@ impl Reference {
             .flatten()?;
         let motion = Motion {
             index: field.index,
+            index_coded: false,
             vector: field.vector,
             difference: None,
         };
