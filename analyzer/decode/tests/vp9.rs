@@ -958,6 +958,7 @@ fn native_capture_budget_is_distinct_from_a_scan_and_from_a_decode_limit() {
     let s = open(include_bytes!("vp9-p1.ivf").as_slice());
     let scan = ready(cursor.decode_for_scan(&s, id, || false).0);
     let map = scan.blocks.as_ref().unwrap().regions().unwrap();
+    assert_eq!(map.origin((0, 0)).unwrap().bits, 171..2826);
     assert!(matches!(
         map.sample((0, 0), Component::Cb),
         Err(EvidenceError::NotCaptured)
@@ -970,6 +971,7 @@ fn native_capture_budget_is_distinct_from_a_scan_and_from_a_decode_limit() {
     assert_eq!(f.yuv_at(3071, 1536), Some([127, 128, 128]));
     let map = f.blocks.as_ref().unwrap().regions().unwrap();
     assert!(map.details((3071, 1536)).is_some());
+    assert_eq!(map.origin((0, 0)).unwrap().bits, 249..254);
     assert!(matches!(
         map.sample((3071, 1536), Component::Cb),
         Err(EvidenceError::Budget)
@@ -1075,4 +1077,73 @@ fn high_depth_redisplay_uses_the_hidden_superframe_members_probes() {
         assert_eq!(report.error_message, None);
         assert_eq!(&report.raw_bytes[..], &data[u.byte_range.clone()]);
     }
+}
+
+#[test]
+fn locked_points_resolve_to_the_producers_exact_wire_block_even_on_redisplay() {
+    use wire_codec::{BitHit, BitPos, InspectFocus};
+    let foreign = open(include_bytes!("vp9-10.ivf").as_slice());
+    for (data, display, producer, point, index, expected) in [
+        (VIDEO, 0, 0, (0, 0), 0, 641..992),
+        (VIDEO, 0, 0, (65, 49), 44, 9945..9951),
+        (REFS, 4, 1, (0, 0), 0, 537..720),
+        (
+            include_bytes!("vp9-440-refs.ivf").as_slice(),
+            3,
+            1,
+            (129, 96),
+            220,
+            22184..22224,
+        ),
+    ] {
+        let s = open(data);
+        let mut cursor = playback().video();
+        let frame = ready(cursor.decode_frame(&s, FrameId(display)));
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let origin = probe.origin(point).unwrap();
+        assert_eq!(origin.bits, expected);
+        assert!(probe.origin((frame.width, 0)).is_none());
+        assert!(origin.resolve(&foreign).is_none());
+        let mut newer = origin.clone();
+        newer.revision = s.revision + 1;
+        assert!(newer.resolve(&s).is_none());
+        let unit = origin.resolve(&s).unwrap();
+        assert_eq!(unit.id, s.frames[producer].sub_units[0]);
+        let focus = InspectFocus::Byte((origin.bits.start / 8) as usize);
+        let inspect = playback().unit_inspector(&s, unit.id).unwrap();
+        let view = inspect(&s, unit, Some(focus), &mut || false).unwrap();
+        assert_eq!(view.error_message, None);
+        assert_eq!(&view.raw_bytes[..], &data[unit.byte_range.clone()]);
+        let block = view.tree.find_by_path(&format!("block[{index}]")).unwrap();
+        assert_eq!(
+            block.span.start.to_wire_bits()..block.span.end.to_wire_bits(),
+            origin.bits
+        );
+        let BitHit::Node(mut id) = view
+            .tree
+            .node_at_bit(BitPos::from_total_bits(0, origin.bits.start as usize))
+        else {
+            panic!("the block's first bit should resolve inside its wire scope");
+        };
+        while id != block.id {
+            id = view.tree.nodes[id.index()].parent.unwrap();
+        }
+    }
+}
+
+#[test]
+fn unshifted_arithmetic_decisions_never_borrow_the_next_blocks_bits() {
+    let s = open(VIDEO);
+    let mut cursor = playback().video();
+    let frame = ready(cursor.decode_frame(&s, FrameId(1)));
+    let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+    let point = (32, 16);
+    assert!(probe.details(point).is_some());
+    assert!(probe.sample(point, Component::Y).is_ok());
+    assert!(probe.origin(point).is_none());
+    let unit = s.sub_unit(s.frames[1].sub_units[0]).unwrap();
+    let inspect = playback().unit_inspector(&s, unit.id).unwrap();
+    let view = inspect(&s, unit, None, &mut || false).unwrap();
+    let node = view.tree.find_by_path("block[22]").unwrap();
+    assert_eq!(node.span.start, node.span.end);
 }

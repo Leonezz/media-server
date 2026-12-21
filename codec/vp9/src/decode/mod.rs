@@ -165,6 +165,7 @@ impl<Id: Copy> WireInspectWith<FrameRequest<'_, '_, Id>> for Decoded<Id> {
         let render = Render {
             frames: &d.frames,
             capture: ctx.capture,
+            unit_bytes: c.remaining(),
         };
         let (parsed, output) = d.reader.read(c, Some(render), ctx.cancelled)?;
         let Output { frame, inspection } = output.expect("decoding requested a surface");
@@ -230,6 +231,7 @@ impl WireInspectWith<SyntaxRequest<'_, '_>> for ParsedFrame {
 struct Render<'a> {
     frames: &'a [Option<Arc<Frame>>; 8],
     capture: Capture,
+    unit_bytes: usize,
 }
 
 struct Output {

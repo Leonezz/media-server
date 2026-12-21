@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use analyzer_core::{
-    AnalysisSession, FrameId, MediaFrame, SubUnitId,
+    AnalysisSession, FrameId, MediaFrame, SourceId, SubUnitId,
     presentation::{ActionKind, DecodeAction, PictureId},
 };
 use analyzer_playback::{
@@ -62,6 +62,8 @@ pub(super) fn inspect_unit(
 }
 
 struct Map {
+    source_id: SourceId,
+    revision: u64,
     picture: PictureId,
     unit: SubUnitId,
     before: Slots,
@@ -279,6 +281,8 @@ impl Vp9Decoder {
                             }
                             if let Some(inspection) = read.inspection {
                                 observation = Some(Map {
+                                    source_id: s.source_id,
+                                    revision: s.revision,
                                     picture,
                                     unit,
                                     before,

@@ -392,6 +392,33 @@ fn four_tiles_use_big_endian_sizes_and_reset_the_boolean_interval() {
     }
     let t = report.tree;
     check_coverage(&t, TILES.len());
+    // Plain block observation and full tracing must agree across every
+    // tile size prefix and every independently initialized interval.
+    let mut other = Decoder::new();
+    let plain = Decoded::decode_with_exact(
+        TILES,
+        FrameRequest {
+            capture: Capture::Map,
+            ..request(&mut other, 1, &mut || false)
+        },
+    )
+    .unwrap();
+    let blocks = plain.inspection.unwrap().blocks;
+    let traced = decoded.inspection.unwrap().blocks;
+    assert_eq!(blocks.len(), traced.len());
+    let scopes = t
+        .nodes
+        .iter()
+        .filter(|node| node.desc == Syntax::F.block.descriptor())
+        .count();
+    assert_eq!(blocks.len(), scopes);
+    for (block, observed) in blocks.iter().zip(&traced) {
+        let index = block.y / 8 * 64 + block.x / 8;
+        let node = t.find_by_path(&format!("block[{index}]")).unwrap();
+        let bits = node.span.start.to_wire_bits()..node.span.end.to_wire_bits();
+        assert_eq!(block.syntax_bits(), observed.syntax_bits());
+        assert_eq!(block.syntax_bits(), (!bits.is_empty()).then_some(bits));
+    }
     for (i, range) in [24..35, 39..50, 54..57, 57..60].into_iter().enumerate() {
         let tile = t.find_by_path(&format!("tile[{i}]")).unwrap();
         assert_eq!(tile.span.byte_range(), range);

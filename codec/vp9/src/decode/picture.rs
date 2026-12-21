@@ -1,7 +1,9 @@
 //! Reconstructed pictures and optional observations. The coded grid uses
 //! 8×8 mode-info cells. Transforms and inter prediction can write into
 //! the padded bottom/right of a superblock, outside the display rectangle.
-use std::sync::Arc;
+use std::{num::NonZeroU32, ops::Range, sync::Arc};
+
+use wire_codec::BitPos;
 
 use crate::header::{Vp9ColorConfig, Vp9Profile};
 
@@ -117,7 +119,7 @@ pub(super) struct Surface {
 impl Surface {
     pub fn new(h: &Header, render: Render<'_>) -> Self {
         let frame = Frame::new(h);
-        let recording = Recording::new(h, &frame, render.capture);
+        let recording = Recording::new(h, &frame, render.capture, render.unit_bytes);
         let refs = h.ref_frame_idx.map(|i| {
             if h.intra {
                 None
@@ -204,9 +206,19 @@ pub struct Block {
     /// Partition type from 64×64 down to the leaf. 255 ends a short path.
     pub path: [u8; 4],
     pub(super) have_left: bool,
+    pub(super) syntax: Option<(BitPos, NonZeroU32)>,
 }
 
 impl Block {
+    /// Physical extent of this block scope in its own VP9 frame, in
+    /// Wire Inspect coordinates. An arithmetic decision can consume no
+    /// independent bits. It then has no location to navigate to.
+    pub fn syntax_bits(&self) -> Option<Range<u64>> {
+        let (pos, width) = self.syntax?;
+        let start = pos.to_wire_bits();
+        Some(start..start + u64::from(width.get()))
+    }
+
     pub fn size(&self) -> (usize, usize) {
         self.mode.dimensions()
     }
@@ -288,11 +300,13 @@ impl Inspection {
 
 pub(super) struct Recording {
     map: Option<Inspection>,
+    unit_bytes: usize,
+    tile_start: usize,
     pub cells: Option<[Vec<Cell>; 3]>,
 }
 
 impl Recording {
-    pub fn new(h: &Header, frame: &Frame, capture: Capture) -> Self {
+    pub fn new(h: &Header, frame: &Frame, capture: Capture, unit_bytes: usize) -> Self {
         let count = h.width.div_ceil(8) * h.height.div_ceil(8);
         let cells = if capture == Capture::Samples {
             Self::capture_cells(frame)
@@ -313,7 +327,24 @@ impl Recording {
             height: h.height,
             owners: vec![0; count],
         });
-        Self { map, cells }
+        Self {
+            map,
+            cells,
+            unit_bytes,
+            tile_start: 0,
+        }
+    }
+
+    /// Called immediately before the cursor takes the tile, after any
+    /// size prefix. This is independent of header length and tile order.
+    pub fn start_tile(&mut self, remaining: usize) {
+        self.tile_start = self.unit_bytes - remaining;
+    }
+
+    fn block_span(tile_start: usize, bits: Range<usize>) -> Option<(BitPos, NonZeroU32)> {
+        let width = NonZeroU32::new(u32::try_from(bits.len()).ok()?)?;
+        let byte = u32::try_from(tile_start.checked_add(bits.start / 8)?).ok()?;
+        Some((BitPos::new(byte, (bits.start % 8) as u8), width))
     }
 
     fn capture_cells(frame: &Frame) -> Option<[Vec<Cell>; 3]> {
@@ -330,8 +361,9 @@ impl Recording {
         Some(cells)
     }
 
-    pub fn record(&mut self, block: Block) {
+    pub fn record(&mut self, mut block: Block, bits: Range<usize>) {
         let Some(map) = &mut self.map else { return };
+        block.syntax = Self::block_span(self.tile_start, bits);
         let cols = map.width.div_ceil(8);
         let rows = map.height.div_ceil(8);
         let (w, h) = block.mode.mi_size();
