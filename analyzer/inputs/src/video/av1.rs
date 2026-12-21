@@ -27,18 +27,12 @@ pub(super) const AV1: Binding = Binding {
         let VideoConfig::Av1(av1) = config else {
             return None;
         };
-        let c = &av1.av1c;
-        (c.seq_profile != codec_av1::seq::Av1Profile::Main
-            || c.mono_chrome
-            || !c.chroma_subsampling_x
-            || !c.chroma_subsampling_y
-            || c.bit_depth == codec_av1::seq::Av1BitDepth::Bit12)
-            .then(|| {
-                TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
-                    Key::literal("unsupported_av1_format"),
-                    "AV1 preview requires Main profile, 4:2:0 at 8 or 10 bits",
-                ))
-            })
+        (!av1.av1c.has_valid_sampling()).then(|| {
+            TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+                Key::literal("unsupported_av1_format"),
+                "Unsupported AV1 profile, bit depth or chroma sampling",
+            ))
+        })
     },
     configuration: Some(Syntax {
         embeds_units: true,
