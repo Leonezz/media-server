@@ -75,9 +75,10 @@ fn verify(
             .checked_sub(picture.poc)
             .filter(|shift| {
                 *shift == 0
-                    || decoded
-                        .cold_cra_period
-                        .is_some_and(|period| shift % period == 0)
+                    || (!index.dpb.marking.is_random_access_reset()
+                        && decoded
+                            .cold_cra_period
+                            .is_some_and(|period| shift % period == 0))
             })
             .ok_or("HEVC random access picture order disagrees with the index")?
     } else {
@@ -164,6 +165,13 @@ impl Reconstructor {
             return Ok(None);
         };
         let segments = segments(session, id, picture)?;
+        // EOS/EOB close the preceding sequence outside the VCL units we
+        // feed this decoder. The index accounts for these layer-specific
+        // markers. A CRA following one is a fresh access point even during
+        // continuous playback, unlike a CRA within the same open GOP.
+        if picture.dpb.marking.is_random_access_reset() {
+            *self = Self::default();
+        }
         let mut receive;
         let (blocks, mut probe, inspect) = match request {
             Request::Reference => (false, None, None),

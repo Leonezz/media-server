@@ -1514,6 +1514,56 @@ fn skipped_cus_can_select_the_second_reference() {
 }
 
 #[test]
+fn eos_before_cra_discards_warm_references_and_skips_the_same_leading_pictures_as_a_cold_seek() {
+    let (base, pictures) = stream(OPEN_GOP);
+    let boundary = base.frame(pictures[4]).unwrap().byte_range.end;
+    // EOS_NUT closes the preceding coded video sequence. The next CRA is
+    // a reset even though the parameter sets happen to be identical.
+    let mut bytes = OPEN_GOP.to_vec();
+    bytes.splice(boundary..boundary, [0, 0, 0, 1, 0x48, 1]);
+    let session = analyzer_inputs::Inputs::from_source(
+        ByteSource::from_bytes("eos.h265", bytes.into()),
+        analyzer_inputs::formats::HEVC_ANNEX_B,
+    )
+    .unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| session.picture_references(f.id).is_some())
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 10);
+    assert!(
+        session
+            .picture_references(ids[5])
+            .unwrap()
+            .dpb
+            .marking
+            .is_random_access_reset()
+    );
+    assert!(
+        ids[6..9]
+            .iter()
+            .all(|&id| session.picture_references(id).unwrap().skipped_rasl())
+    );
+    let mut warm = analyzer_decode::playback().video();
+    check_picture(&mut warm, &session, ids[4], POCS[4]);
+    check_picture(&mut warm, &session, ids[5], POCS[5]);
+    let actual = warm.decode_frame(&session, ids[9]);
+    let cold = analyzer_decode::playback()
+        .video()
+        .decode_frame(&session, ids[9]);
+    assert!(cold.frame().is_some());
+    assert_eq!(actual.frame(), cold.frame());
+    for &id in &ids[6..9] {
+        assert!(matches!(
+            warm.decode_frame(&session, id),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+}
+
+#[test]
 fn sequential_cra_rasl_and_trailing_pictures_reuse_the_previous_gop() {
     let (session, ids) = stream(OPEN_GOP);
     let mut decoder = analyzer_decode::playback().video();
