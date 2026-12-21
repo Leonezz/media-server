@@ -425,6 +425,10 @@ impl WireEncode for Av1ObuHeader {
 /// Zero-copy AV1 Open Bitstream Unit (`Av1ObuHeader` + OBU payload [`Bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av1_obu")]
+#[wire_transient(frame_payload, rename = "payload")]
+#[wire_transient(header_payload, rename = "payload")]
+#[wire_transient(tile_payload, rename = "payload")]
+#[wire_transient(redundant_payload, rename = "payload")]
 #[wire_transient(
     obu_size,
     unit = "bytes",
@@ -501,24 +505,66 @@ impl WireInspect for Av1Obu {
 }
 
 impl Av1Obu {
-    fn decode_framing<C: ByteCursor>(c: &mut C) -> Av1CodecResult<Self> {
+    fn payload_field(kind: Av1ObuType) -> wire_codec::FieldSpec {
+        match kind {
+            Av1ObuType::Frame => Self::F.frame_payload,
+            Av1ObuType::FrameHeader => Self::F.header_payload,
+            Av1ObuType::TileGroup => Self::F.tile_payload,
+            Av1ObuType::RedundantFrameHeader => Self::F.redundant_payload,
+            _ => Self::F.payload,
+        }
+    }
+
+    fn envelope<C: ByteCursor>(c: &mut C) -> Av1CodecResult<(Av1ObuHeader, usize)> {
         let f = &Self::F;
         let header = c.scope(f.header, Av1ObuHeader::decode_wire)?;
-        let payload = if header.has_size_field {
+        let size = if header.has_size_field {
             let raw = c.uleb128_bounded(f.obu_size, 8)?;
-            let size = u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))?
-                as usize;
+            u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))? as usize
+        } else {
+            c.remaining()
+        };
+        if size > c.remaining() {
             let remaining = c.remaining();
-            c.bytes(f.payload, size)
+            // Attribute the failed read to this OBU before any payload parser
+            // runs. A subsequent OBU cannot complete the bounded child.
+            c.bytes(Self::payload_field(header.obu_type), size)
                 .map_err(|source| Av1CodecError::TruncatedObu {
                     declared_len: size,
                     remaining,
                     source,
-                })?
-        } else {
-            c.remaining_bytes(f.payload)
-        };
+                })?;
+        }
+        Ok((header, size))
+    }
+
+    fn decode_framing<C: ByteCursor>(c: &mut C) -> Av1CodecResult<Self> {
+        let (header, size) = Self::envelope(c)?;
+        let payload = c.bytes(Self::payload_field(header.obu_type), size)?;
         Ok(Self { header, payload })
+    }
+
+    /// Decode one OBU and inspect its contents within its declared byte limit.
+    /// `read` consumes the entire payload and may borrow additional frame state.
+    pub fn decode_with_payload<C: ByteCursor, T, E>(
+        c: &mut C,
+        read: impl FnOnce(Av1ObuHeader, &mut C::Sub) -> Result<T, E>,
+    ) -> Result<(Self, T), E>
+    where
+        E: From<wire_codec::WireCodecError> + From<Av1CodecError> + std::fmt::Display,
+    {
+        let (header, size) = Self::envelope(c)?;
+        let field = Self::payload_field(header.obu_type);
+        let (payload, value) = c.sub_bytes_with_raw(field, size, |payload| {
+            let value = read(header, payload)?;
+            if payload.has_remaining() {
+                return Err(E::from(wire_codec::WireCodecError::TrailingBytes(
+                    payload.remaining(),
+                )));
+            }
+            Ok(value)
+        })?;
+        Ok((Self { header, payload }, value))
     }
 
     fn decode_sequence<C: ByteCursor>(&self, c: &mut C) -> Av1CodecResult<Av1SequenceHeader> {

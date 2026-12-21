@@ -420,7 +420,27 @@ pub struct Av1SequenceHeader {
     pub tools: Av1SequenceTools,
 }
 
+fn dimension_width(maximum: NonZeroU32) -> u8 {
+    (u32::BITS - (maximum.get() - 1).leading_zeros()).max(1) as u8
+}
+
 impl Av1SequenceHeader {
+    pub(crate) fn dimension_bits(&self) -> Av1CodecResult<[u8; 2]> {
+        let min = [self.max_frame_width, self.max_frame_height].map(dimension_width);
+        let widths = self.tools.dimension_bits.unwrap_or(min);
+        if widths
+            .iter()
+            .zip(min)
+            .any(|(width, min)| !(min..=16).contains(width))
+        {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "frame_size_bits",
+                reason: "widths must represent the declared maxima in 1..=16 bits".to_owned(),
+            });
+        }
+        Ok(widths)
+    }
+
     pub fn from_obu(obu: &Av1Obu) -> Av1CodecResult<Self> {
         if obu.header.obu_type != Av1ObuType::SequenceHeader {
             return Err(Av1CodecError::UnexpectedObuType {
@@ -562,6 +582,10 @@ impl Av1SequenceHeader {
         let max_frame_height = b.try_map_bits(f.max_frame_height, frame_height_bits, |v| {
             Ok::<_, Av1CodecError>(NonZeroU32::new((v as u32).saturating_add(1)).unwrap())
         })?;
+        let widths = [frame_width_bits as u8, frame_height_bits as u8];
+        if widths != [max_frame_width, max_frame_height].map(dimension_width) {
+            tools.dimension_bits = Some(widths);
+        }
 
         tools.read_tools(b, reduced_still_picture_header)?;
 
@@ -765,8 +789,7 @@ impl Av1SequenceHeader {
 
         let w_minus_1 = self.max_frame_width.get() - 1;
         let h_minus_1 = self.max_frame_height.get() - 1;
-        let w_bits = (32 - w_minus_1.leading_zeros()).clamp(1, 16);
-        let h_bits = (32 - h_minus_1.leading_zeros()).clamp(1, 16);
+        let [w_bits, h_bits] = self.dimension_bits()?.map(u32::from);
         bw.write_bits(4, u64::from(w_bits - 1))?;
         bw.write_bits(4, u64::from(h_bits - 1))?;
         bw.write_bits(w_bits, u64::from(w_minus_1))?;

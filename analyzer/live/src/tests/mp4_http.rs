@@ -98,6 +98,42 @@ fn check_planes(session: &AnalysisSession, width: usize, height: usize, planes: 
         let display = graph.displays_for_record(id).last().unwrap();
         let producer = graph.picture(display.target.unwrap()).unwrap().producer;
         assert_eq!(graph.action_for_unit(origin).unwrap().id, producer);
+        if i == samples.len() - 1 {
+            // A redisplay points back to a coded unit in a different sample.
+            // The selected block must still open on its original media bytes,
+            // independently of chunk headers, manifests and transport stripping.
+            use wire_codec::{BitCoding, BitHit, SyntaxValue};
+            let unit = session.sub_unit(origin).unwrap();
+            let chain = session.resolve_lineage(EntityAnchor::SubUnit(origin));
+            let view = inspect_lineage_node(session, chain.active_node().unwrap()).unwrap();
+            let region = view.region_for_unit(session, origin).unwrap();
+            let inspect = analyzer_decode::playback()
+                .unit_inspector(session, origin)
+                .unwrap();
+            let detail = inspect(session, unit, None, &mut || false).unwrap();
+            assert_eq!(detail.error_message, None);
+            let enriched = view.with_unit_page(session, region, detail).unwrap();
+            let bytes = session.source.slice(unit.byte_range.clone()).unwrap();
+            let start = region.start as usize;
+            assert_eq!(&enriched.raw_bytes[start..start + bytes.len()], bytes);
+            let field = enriched
+                .tree
+                .nodes
+                .iter()
+                .find(|node| {
+                    node.coding == BitCoding::Arithmetic
+                        && node.span.wire_bits() > 0
+                        && !matches!(
+                            node.value,
+                            SyntaxValue::Group | SyntaxValue::OmittedRange { .. }
+                        )
+                })
+                .unwrap();
+            assert_eq!(
+                enriched.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+        }
     }
 }
 

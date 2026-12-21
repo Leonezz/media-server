@@ -22,13 +22,7 @@ mod vp9;
 /// Notices for decoder source distributed in-tree, kept with the binary
 /// even when an updater installs the executable without a resource folder.
 pub const DECODER_NOTICES: &str = concat!(
-    "fabric_av1 (instrumented)\n",
-    include_str!("../vendor/fabric-av1/LICENSE-MIT"),
-    "\n",
-    include_str!("../vendor/fabric-av1/LICENSE-AV1"),
-    "\n",
-    include_str!("../vendor/fabric-av1/PATENTS-AV1"),
-    "\nrusty_h265 (instrumented)\n",
+    "rusty_h265 (instrumented)\n",
     include_str!("../vendor/rusty_h265/LICENSE"),
 );
 
@@ -74,7 +68,7 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<video::Decoder<vp8::Vp8Decoder>>::default(),
         },
         VideoProvider {
-            inspect_unit: None,
+            inspect_unit: Some(av1::inspect_unit),
             codec: AV1_ID,
             create: || Box::<video::Decoder<av1::Av1Decoder>>::default(),
         },

@@ -176,7 +176,10 @@ impl SessionState {
         let node = view.tree.get(id)?;
         let region = match node.value {
             SyntaxValue::OmittedRange { .. } => self.containing_unit(view, id)?,
-            SyntaxValue::Group => {
+            // Some readers can only identify a bounded byte range until
+            // its reference state is available. Require the same exact
+            // indexed unit and registered provider as for a parsed group.
+            SyntaxValue::Group | SyntaxValue::BytesRange { .. } => {
                 let region = view.unit_region(&self.session, id)?;
                 // A broken reference must not hide fields the ordinary reader
                 // already knows. Keep its children and ordinary disclosure.

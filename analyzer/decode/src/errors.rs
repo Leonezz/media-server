@@ -43,7 +43,7 @@ pub(crate) enum VideoIssue {
     #[context(from = codec_vp8::errors::Vp8CodecError)]
     #[error("Invalid VP codec configuration")]
     VpConfig,
-    #[context(from = fabric_av1::Av1Error)]
+    #[context(from = codec_av1::decode::DecodeError)]
     #[error("{}", av1_failure(.0).1)]
     Av1,
     #[context(from = codec_vp9::decode::DecodeError)]
@@ -155,17 +155,31 @@ impl Diagnostic for VideoIssue {
 }
 
 fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
-    use fabric_av1::Av1Error;
-    match find_source::<Av1Error>(source) {
-        Some(Av1Error::NoSequenceHeader) => ("av1.config", "Missing AV1 sequence header"),
-        Some(Av1Error::NoKeyFrame) => ("av1.keyframe", "Missing AV1 reference picture"),
-        Some(Av1Error::Truncated) => ("av1.truncated", "Truncated AV1 frame or tile group"),
-        Some(Av1Error::Unsupported(_)) => (
+    use codec_av1::{
+        decode::{DecodeError, tiles::TileError},
+        errors::Av1CodecError,
+    };
+    use wire_codec::WireCodecError;
+    match find_source::<DecodeError>(source) {
+        Some(
+            DecodeError::Tile(TileError::Truncated { .. })
+            | DecodeError::Header(Av1CodecError::TruncatedObu { .. })
+            | DecodeError::Header(Av1CodecError::Wire(WireCodecError::UnexpectedEof { .. }))
+            | DecodeError::Wire(WireCodecError::UnexpectedEof { .. }),
+        ) => ("av1.truncated", "Truncated AV1 frame or tile group"),
+        Some(DecodeError::Header(Av1CodecError::MissingReference { .. })) => {
+            ("av1.keyframe", "Missing AV1 reference picture")
+        }
+        Some(DecodeError::Unsupported) => (
             "av1.unsupported",
             "AV1 preview requires Main profile, 4:2:0 at 8 or 10 bits",
         ),
-        Some(Av1Error::TooLarge { .. }) => ("av1.size", "AV1 dimensions exceed the decode limit"),
-        Some(Av1Error::Cancelled) => ("video.cancelled", "Video seek cancelled"),
+        Some(DecodeError::Tile(TileError::Limit)) => {
+            ("av1.size", "AV1 picture exceeds the decode limit")
+        }
+        Some(DecodeError::Tile(TileError::Cancelled)) => {
+            ("video.cancelled", "Video seek cancelled")
+        }
         _ => ("av1.decoder", "Invalid AV1 picture data"),
     }
 }
@@ -414,6 +428,59 @@ mod tests {
             Some(WireCodecError::UnexpectedEof { .. })
         ));
         assert_eq!(DiagnosticReport::capture(&error).code(), "vp9.truncated");
+    }
+
+    #[test]
+    fn av1_replay_distinguishes_short_obus_from_empty_reference_slots() {
+        use codec_av1::{
+            decode::{ParsedObu, SyntaxReader, SyntaxRequest},
+            errors::Av1CodecError,
+            seq::Av1SequenceHeader,
+        };
+        use wire_codec::{WireCodecError, WireDecodeWith};
+
+        let ivf = include_bytes!("../tests/av1-tiles.ivf");
+        let seq = Av1SequenceHeader::parse_payload(&ivf[48..58]).unwrap();
+        let mut reader = SyntaxReader::new(seq);
+        let mut fail = |bytes: &[u8]| {
+            let Err(cause) = ParsedObu::decode_with_exact(
+                bytes,
+                SyntaxRequest {
+                    reader: &mut reader,
+                    cancelled: &mut || false,
+                },
+            ) else {
+                panic!("accepted an incomplete AV1 instruction")
+            };
+            VideoIssue::from(cause).at(FrameId(3), "picture.inspect")
+        };
+        let truncated = fail(&ivf[58..71]);
+        assert_eq!(truncated.frame_id(), FrameId(3));
+        assert_eq!(truncated.stage(), "picture.inspect");
+        assert!(matches!(
+            find_source::<Av1CodecError>(&truncated),
+            Some(Av1CodecError::TruncatedObu {
+                declared_len: 12,
+                remaining: 11,
+                ..
+            })
+        ));
+        assert!(matches!(
+            find_source::<WireCodecError>(&truncated),
+            Some(WireCodecError::UnexpectedEof { .. })
+        ));
+        assert_eq!(
+            DiagnosticReport::capture(&truncated).code(),
+            "av1.truncated"
+        );
+
+        let empty = fail(&[0x1a, 1, 0xc8]);
+        assert!(matches!(
+            find_source::<Av1CodecError>(&empty),
+            Some(Av1CodecError::MissingReference { slot: 4 })
+        ));
+        assert_eq!(DiagnosticReport::capture(&empty).code(), "av1.keyframe");
+        assert_eq!(empty.summary(), "Missing AV1 reference picture");
     }
 
     #[test]

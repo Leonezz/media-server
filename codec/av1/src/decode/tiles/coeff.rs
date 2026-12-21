@@ -1,0 +1,347 @@
+//! Transform type and level-map syntax (§§5.11.39–41, 5.11.47–48, 8.3.2).
+//! Magnitudes are decoded in reverse scan order, signs and the Golomb
+//! extensions in forward order. Probability contexts use the bounded
+//! magnitudes available during the first pass.
+use wire_codec::WireSchema;
+
+use super::{
+    Leaf, Result, Transform,
+    cdf::Model,
+    entropy::Entropy,
+    scan,
+    state::{CoeffContext, Reader},
+    tx_class,
+};
+
+#[derive(WireSchema)]
+#[wire_transient(all_zero)]
+#[wire_transient(intra_tx_type)]
+#[wire_transient(inter_tx_type)]
+#[wire_transient(eob_pt_16)]
+#[wire_transient(eob_pt_32)]
+#[wire_transient(eob_pt_64)]
+#[wire_transient(eob_pt_128)]
+#[wire_transient(eob_pt_256)]
+#[wire_transient(eob_pt_512)]
+#[wire_transient(eob_pt_1024)]
+#[wire_transient(eob_extra)]
+#[wire_transient(eob_extra_bit)]
+#[wire_transient(coeff_base_eob)]
+#[wire_transient(coeff_base)]
+#[wire_transient(coeff_br)]
+#[wire_transient(dc_sign)]
+#[wire_transient(sign_bit)]
+#[wire_transient(golomb_length_bit)]
+#[wire_transient(golomb_data_bit)]
+struct Coeff;
+
+struct Map {
+    w: usize,
+    h: usize,
+    class: u8,
+    /// Combined txSzCtx / plane-type index.
+    table: usize,
+    /// Context selection uses the nominal, not the capped dimensions.
+    aspect: std::cmp::Ordering,
+}
+
+impl Reader<'_> {
+    pub(super) fn coeffs(&mut self, b: &Leaf, tx: &mut Transform) -> Result<CoeffContext> {
+        let p = usize::from(tx.plane != 0);
+        let size_ctx = ((tx.width.ilog2() + tx.height.ilog2() - 4).div_ceil(2)) as usize;
+        let (zero_ctx, dc_ctx) = self.coeff_context(b, tx);
+        if self
+            .r
+            .flag(Coeff::F.all_zero, Model::TxbSkip, size_ctx * 13 + zero_ctx)?
+        {
+            return Ok(CoeffContext::default());
+        }
+        let kind = self.transform_type(b, tx)?;
+        tx.kind = Some(kind);
+        let map = Map {
+            w: tx.width.min(32) as usize,
+            h: tx.height.min(32) as usize,
+            class: tx_class(kind),
+            table: 2 * size_ctx + p,
+            aspect: tx.width.cmp(&tx.height),
+        };
+        let positions = scan(tx.size, kind);
+        let eob = map.end_of_block(&mut self.r)?;
+        tx.eob = eob as u16;
+        self.charge::<i32>(positions.len())?;
+        let start = self.out.levels.len();
+        self.out.levels.resize(start + positions.len(), 0);
+        tx.levels = start..self.out.levels.len();
+        let levels = &mut self.out.levels[tx.levels.clone()];
+        map.magnitudes(&mut self.r, &positions[..eob], levels)?;
+        signs(&mut self.r, &positions[..eob], levels, 3 * p + dc_ctx)
+    }
+
+    fn coeff_context(&self, b: &Leaf, tx: &Transform) -> (usize, usize) {
+        let p = tx.plane as usize;
+        let (sx, sy) = self.subsampling(p);
+        let (x, y) = (tx.x as usize / 4, tx.y as usize / 4);
+        let (w, h) = (tx.width as usize / 4, tx.height as usize / 4);
+        let above = &self.above[p][x..(x + w).min(self.h.mi_cols >> sx)];
+        let left = &self.left[p][y..(y + h).min(self.h.mi_rows >> sy)];
+        let sum: i32 = above.iter().chain(left).map(|c| i32::from(c.dc)).sum();
+        let sign = if sum < 0 {
+            1
+        } else if sum > 0 {
+            2
+        } else {
+            0
+        };
+        let full = (b.w4() >> sx).max(1) == w && (b.h4() >> sy).max(1) == h;
+        let index = if p != 0 {
+            let present =
+                |edge: &[CoeffContext]| usize::from(edge.iter().any(|c| c.level != 0 || c.dc != 0));
+            7 + 3 * usize::from(!full) + present(above) + present(left)
+        } else if full {
+            0
+        } else {
+            let level = |edge: &[CoeffContext]| edge.iter().map(|c| c.level).max().unwrap_or(0);
+            let a = level(above);
+            let l = level(left);
+            match (a.min(l), a.max(l)) {
+                (0, 0) => 1,
+                (0, max) => 2 + usize::from(max > 3),
+                (min, max) => 4 + usize::from(max > 3) + usize::from(min > 3),
+            }
+        };
+        (index, sign)
+    }
+
+    fn transform_type(&mut self, b: &Leaf, tx: &Transform) -> Result<u8> {
+        const INTRA_1: &[u8] = &[9, 0, 10, 11, 3, 1, 2];
+        const INTRA_2: &[u8] = &[9, 0, 3, 1, 2];
+        const INTER_1: &[u8] = &[9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 4, 5, 3, 6, 7, 8];
+        const INTER_2: &[u8] = &[9, 10, 11, 0, 1, 2, 4, 5, 3, 6, 7, 8];
+        const INTER_3: &[u8] = &[9, 0];
+        const UV_TYPE: [u8; 14] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3, 0];
+        let long = tx.width.max(tx.height);
+        if b.lossless || long > 32 || (!b.inter && long == 32) {
+            return Ok(0);
+        }
+        let reduced = self.h.reduced_tx_set;
+        let square = (tx.width.min(tx.height).ilog2() - 2) as usize;
+        let (table, set, ctx) = if b.inter {
+            if reduced || long == 32 {
+                (Model::InterTxTypeSet3, INTER_3, square)
+            } else if square == 2 {
+                (Model::InterTxTypeSet2, INTER_2, 0)
+            } else {
+                (Model::InterTxTypeSet1, INTER_1, square)
+            }
+        } else {
+            let mode = b
+                .filter_intra
+                .map_or(b.modes[0], |m| [0, 1, 2, 6, 0][m as usize]);
+            let index = 13 * square + mode as usize;
+            if reduced || square == 2 {
+                (Model::IntraTxTypeSet2, INTRA_2, index)
+            } else {
+                (Model::IntraTxTypeSet1, INTRA_1, index)
+            }
+        };
+        let x = tx.x as usize / 4;
+        let y = tx.y as usize / 4;
+        if tx.plane != 0 {
+            let candidate = if b.inter {
+                self.cell((x << self.sx).max(b.col()), (y << self.sy).max(b.row()))
+                    .map_or(0, |c| c.kind)
+            } else {
+                UV_TYPE[b.modes[1] as usize]
+            };
+            return Ok(if set.contains(&candidate) {
+                candidate
+            } else {
+                0
+            });
+        }
+        let base = self
+            .h
+            .segmentation
+            .qindex(b.segment as usize, self.h.quant.base_q_idx);
+        if base == 0 {
+            return Ok(0);
+        }
+        let field = if b.inter {
+            Coeff::F.inter_tx_type
+        } else {
+            Coeff::F.intra_tx_type
+        };
+        let kind = set[self.r.symbol(field, table, ctx)? as usize];
+        self.fill(
+            x,
+            y,
+            tx.width as usize / 4,
+            tx.height as usize / 4,
+            |cell| cell.kind = kind,
+        );
+        Ok(kind)
+    }
+}
+
+impl Map {
+    fn end_of_block(&self, r: &mut Entropy<'_>) -> Result<usize> {
+        let f = &Coeff::F;
+        let size = (self.w * self.h).ilog2() as usize - 4;
+        let (field, model) = [
+            (f.eob_pt_16, Model::EobPt16),
+            (f.eob_pt_32, Model::EobPt32),
+            (f.eob_pt_64, Model::EobPt64),
+            (f.eob_pt_128, Model::EobPt128),
+            (f.eob_pt_256, Model::EobPt256),
+            (f.eob_pt_512, Model::EobPt512),
+            (f.eob_pt_1024, Model::EobPt1024),
+        ][size];
+        let plane = self.table % 2;
+        let context = if size >= 5 {
+            plane
+        } else {
+            plane * 2 + usize::from(self.class != 0)
+        };
+        let token = r.symbol(field, model, context)? as usize;
+        if token < 2 {
+            return Ok(token + 1);
+        }
+        let n = token - 2;
+        let extra = r.flag(f.eob_extra, Model::EobExtra, self.table * 9 + n)?;
+        let mut end = 1 + (1 << (n + 1)) + (usize::from(extra) << n);
+        for i in (0..n).rev() {
+            end += usize::from(r.bit(f.eob_extra_bit)?) << i;
+        }
+        Ok(end)
+    }
+
+    fn magnitudes(&self, r: &mut Entropy<'_>, order: &[u16], levels: &mut [i32]) -> Result<()> {
+        let f = &Coeff::F;
+        let last = order.len() - 1;
+        let eob_context = usize::from(last > 0)
+            + usize::from(last > levels.len() / 8)
+            + usize::from(last > levels.len() / 4);
+        for (i, &raster) in order.iter().enumerate().rev() {
+            let pos = raster as usize;
+            let x = pos % self.w;
+            let y = pos / self.w;
+            let mut level = if i == last {
+                1 + r.symbol(
+                    f.coeff_base_eob,
+                    Model::CoeffBaseEob,
+                    4 * self.table + eob_context,
+                )?
+            } else {
+                let context = self.base_context(levels, x, y);
+                r.symbol(f.coeff_base, Model::CoeffBase, 42 * self.table + context)?
+            };
+            if level == 3 {
+                let context = self.range_context(levels, x, y);
+                let table = (self.table / 2).min(3) * 2 + self.table % 2;
+                for _ in 0..4 {
+                    let extra = r.symbol(f.coeff_br, Model::CoeffBr, 21 * table + context)?;
+                    level += extra;
+                    if extra < 3 {
+                        break;
+                    }
+                }
+            }
+            levels[pos] = level.into();
+        }
+        Ok(())
+    }
+
+    fn magnitude(&self, levels: &[i32], x: usize, y: usize, n: usize, max: i32) -> usize {
+        const OFFSETS: [[(usize, usize); 5]; 3] = [
+            [(1, 0), (0, 1), (1, 1), (2, 0), (0, 2)],
+            [(1, 0), (0, 1), (2, 0), (3, 0), (4, 0)],
+            [(1, 0), (0, 1), (0, 2), (0, 3), (0, 4)],
+        ];
+        let mut sum = 0usize;
+        for &(dx, dy) in &OFFSETS[self.class as usize][..n] {
+            if x + dx < self.w && y + dy < self.h {
+                sum += levels[(y + dy) * self.w + x + dx].min(max) as usize;
+            }
+        }
+        sum.div_ceil(2)
+    }
+
+    fn base_context(&self, levels: &[i32], x: usize, y: usize) -> usize {
+        if self.class == 0 && x + y == 0 {
+            return 0;
+        }
+        // The 19 coefficient offset maps in §8.3.2 have just three shapes.
+        // The long side of a rectangle contributes a two-row/column band.
+        let offset = match self.class {
+            1 => 26 + 5 * x.min(2),
+            2 => 26 + 5 * y.min(2),
+            _ if self.aspect.is_lt() && y < 2 => 11,
+            _ if self.aspect.is_gt() && x < 2 => 16,
+            _ if x + y == 1 => 1,
+            _ if x + y <= 3 => 6,
+            _ => 21,
+        };
+        offset + self.magnitude(levels, x, y, 5, 3).min(4)
+    }
+
+    fn range_context(&self, levels: &[i32], x: usize, y: usize) -> usize {
+        let near = match self.class {
+            1 => x == 0,
+            2 => y == 0,
+            _ => x < 2 && y < 2,
+        };
+        let offset = if x + y == 0 {
+            0
+        } else if near {
+            7
+        } else {
+            14
+        };
+        offset + self.magnitude(levels, x, y, 3, 15).min(6)
+    }
+}
+
+fn signs(
+    r: &mut Entropy<'_>,
+    order: &[u16],
+    levels: &mut [i32],
+    dc_context: usize,
+) -> Result<CoeffContext> {
+    let f = &Coeff::F;
+    let mut context = CoeffContext::default();
+    for &raster in order {
+        let value = &mut levels[raster as usize];
+        if *value == 0 {
+            continue;
+        }
+        let negative = if raster == 0 {
+            let neg = r.flag(f.dc_sign, Model::DcSign, dc_context)?;
+            context.dc = if neg { -1 } else { 1 };
+            neg
+        } else {
+            r.bit(f.sign_bit)?
+        };
+        if *value == 15 {
+            let mut zeros = 0;
+            while !r.bit(f.golomb_length_bit)? {
+                zeros += 1;
+                if zeros == 20 {
+                    return Err(r.invalid(
+                        f.golomb_length_bit,
+                        "AV1 coefficient Golomb code exceeds 20 bits",
+                    ));
+                }
+            }
+            let mut suffix = 1;
+            for _ in 0..zeros {
+                suffix = 2 * suffix + i32::from(r.bit(f.golomb_data_bit)?);
+            }
+            *value = (14 + suffix) & 0xfffff;
+        }
+        context.level = (i32::from(context.level) + *value).min(63) as u8;
+        if negative {
+            *value = -*value;
+        }
+    }
+    Ok(context)
+}

@@ -113,6 +113,164 @@ mod tests {
     const SEQUENCE: &[u8] = &[0x0a, 11, 2, 0, 0, 5, 0x5d, 0xff, 0xe3, 0xc6, 0xaf, 0x98, 4];
     const SHOW_SEVEN: &[u8] = &[0x12, 0, 0x1a, 1, 0xf8];
 
+    // aomenc --tile-columns=1 --num-tile-groups=2. Sample 0 has an
+    // independent key header at 58..72. Its groups end at 1006 and 1531.
+    // Sample 1 uses that reference and its first group ends at 1780.
+    const TILED: &[u8] = include_bytes!("../../decode/tests/av1-tiles.ivf");
+
+    #[test]
+    fn split_key_is_pending_until_the_last_declared_tile_arrives() {
+        let source = ByteSource::from_bytes("groups.obu", Bytes::from_static(&TILED[44..1531]));
+        let mut builder = SessionBuilder::new(crate::formats::AV1_OBU, SessionOrigin::Recording);
+        let mut draft = ingest::av1::ingest_av1_obu(&source).unwrap();
+        let last = draft.frames.split_off(4);
+        let partial = builder.snapshot(source.clone(), &mut draft).unwrap();
+        let header = FrameId(2);
+        let action = partial
+            .presentation()
+            .actions_for_record(header)
+            .next()
+            .unwrap();
+        assert_eq!(
+            action.kind,
+            ActionKind::Unresolved(MissingDependency::MissingPayload)
+        );
+        assert_eq!(action.units.len(), 2);
+        assert_eq!(partial.presentation().restart(header), Restart::Unknown);
+        assert_eq!(partial.presentation().has_display(header), Some(false));
+        assert!(partial.presentation().pictures().is_empty());
+        assert!(partial.presentation().displays().is_empty());
+        assert!(partial.clean_keyframes(TrackId(0)).is_empty());
+        assert!(partial.diagnostics.is_empty());
+        for frame in last {
+            draft.frames.push(frame);
+        }
+        let ready = builder.snapshot_appended(source, &mut draft).unwrap();
+        assert!(!ready.extends_revision(partial.revision));
+        assert_eq!(ready.presentation().pictures().len(), 1);
+        assert_eq!(ready.presentation().displays()[0].trigger, action.id);
+        assert_eq!(ready.presentation().restart(header), Restart::Candidate);
+        assert_eq!(ready.presentation().has_display(header), Some(true));
+        assert_eq!(ready.clean_keyframes(TrackId(0)).first(), Some(&header));
+        assert_eq!(ready.action_spans(action.id).count(), 3);
+        assert_eq!(partial.action_spans(action.id).count(), 2);
+    }
+
+    #[test]
+    fn an_incomplete_grid_is_damaged_at_the_sample_boundary_including_inter_frames() {
+        for records in [
+            vec![&TILED[44..1006]],
+            vec![&TILED[44..1531], &TILED[1543..1780]],
+        ] {
+            let session = ivf(*b"AV01", &records);
+            let graph = session.presentation();
+            let last = FrameId(records.len() as u32 - 1);
+            let pending = graph.actions_for_record(last).next_back().unwrap();
+            assert_eq!(
+                pending.kind,
+                ActionKind::Unresolved(MissingDependency::MissingPayload)
+            );
+            assert_eq!(pending.units.len(), 2);
+            assert_eq!(graph.restart(last), Restart::Damaged);
+            assert!(session.frame(last).unwrap().is_corrupted);
+            assert_eq!(graph.has_display(last), Some(false));
+            let time = session.frame(last).unwrap().pts_ms;
+            assert_eq!(session.presentation_at_or_after(TrackId(0), time), None);
+            assert_eq!(session.frame_time(last).unwrap().ticks, u64::from(last.0));
+            assert_eq!(graph.pictures().len(), records.len() - 1);
+            assert_eq!(graph.displays().len(), records.len() - 1);
+            assert_eq!(session.clean_keyframes(TrackId(0)).len(), records.len() - 1);
+        }
+    }
+
+    #[test]
+    fn redundant_header_copy_keeps_group_progress_and_the_original_action() {
+        let mut copy = TILED[58..72].to_vec();
+        copy[0] = 0x3a;
+        copy[1] += 2;
+        copy.extend([0, 0]);
+        let data = [&TILED[44..1006], &copy, &TILED[1006..1531]].concat();
+        let session = ivf(*b"AV01", &[&data]);
+        let graph = session.presentation();
+        let action = graph.actions_for_record(FrameId(0)).next_back().unwrap();
+        assert_eq!(action.kind, ActionKind::Reconstruct(PictureId(0)));
+        assert_eq!(graph.displays().len(), 1);
+        assert_eq!(graph.restart(FrameId(0)), Restart::Candidate);
+        assert_eq!(
+            session.presentation_at_or_after(TrackId(0), 0),
+            Some(FrameId(0))
+        );
+        let spans = session
+            .action_spans(action.id)
+            .map(|s| session.source.slice(s.range).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            spans,
+            [&TILED[58..72], &TILED[72..1006], &copy, &TILED[1006..1531]]
+        );
+        // Padding on the original header must not affect identity either.
+        let mut original = copy.clone();
+        original[0] = 0x1a;
+        copy[1] -= 2;
+        copy.truncate(14);
+        let data = [&TILED[44..58], &original, &copy, &TILED[72..1531]].concat();
+        let padded = ivf(*b"AV01", &[&data]);
+        assert_eq!(padded.presentation().pictures().len(), 1);
+        assert_eq!(
+            padded.presentation().restart(FrameId(0)),
+            Restart::Candidate
+        );
+        copy[4] ^= 1;
+        let bad = [&TILED[44..1006], &copy].concat();
+        let session = ivf(*b"AV01", &[&bad]);
+        assert_eq!(session.presentation().restart(FrameId(0)), Restart::Damaged);
+        assert!(session.presentation().pictures().is_empty());
+        assert!(session.clean_keyframes(TrackId(0)).is_empty());
+    }
+
+    #[test]
+    fn bad_tile_extensions_cannot_complete_or_reopen_the_grid() {
+        let first = &TILED[72..1006];
+        let last = &TILED[1006..1531];
+        let layered = [&[0x26, 0x20][..], &last[1..]].concat();
+        for tail in [
+            vec![last],                    // gap
+            vec![first, first],            // duplicate
+            vec![first, &layered],         // wrong layer
+            vec![first, &[0x22, 1, 0xe0]], // no tile bytes
+            vec![first, &[0x3a, 1, 0]],    // no trailing one in a copy
+            vec![first, &[0x3a, 0]],       // empty copy
+        ] {
+            let data = [&TILED[44..72], &tail.concat()].concat();
+            let session = ivf(*b"AV01", &[&data]);
+            let graph = session.presentation();
+            assert_eq!(graph.restart(FrameId(0)), Restart::Damaged);
+            assert!(graph.pictures().is_empty());
+            assert!(graph.displays().is_empty());
+            assert_eq!(
+                graph
+                    .actions_for_record(FrameId(0))
+                    .next_back()
+                    .unwrap()
+                    .kind,
+                ActionKind::Unresolved(MissingDependency::DamagedInput)
+            );
+        }
+        for extra in [last, &[0x3a, 1, 0x80]] {
+            let data = [&TILED[44..1531], extra].concat();
+            let session = ivf(*b"AV01", &[&data]);
+            let graph = session.presentation();
+            let mut actions = graph.actions_for_record(FrameId(0));
+            assert_eq!(graph.restart(FrameId(0)), Restart::Damaged);
+            assert_eq!(
+                actions.next_back().unwrap().kind,
+                ActionKind::Unresolved(MissingDependency::MissingHeader)
+            );
+            assert_eq!(actions.next_back().unwrap().units.len(), 3);
+            assert!(session.clean_keyframes(TrackId(0)).is_empty());
+        }
+    }
+
     #[test]
     fn presentation_navigation_skips_hidden_pictures_but_keeps_their_sample_clocks() {
         let vp9 = ivf(

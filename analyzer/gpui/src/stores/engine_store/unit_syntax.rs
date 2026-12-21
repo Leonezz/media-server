@@ -1030,6 +1030,122 @@ mod tests {
     }
 
     #[test]
+    fn av1_follows_the_same_picture_field_across_configuration_and_delimiter_obus() {
+        let mut store = open(include_bytes!("../../../../decode/tests/av1.ivf"));
+        let s = &store.active_tab().session;
+        let units = s.frames[1].sub_units.clone();
+        assert_eq!(units.len(), 2);
+        assert!(crate::playback().unit_inspector(s, units[0]).is_none());
+        assert!(
+            crate::playback()
+                .unit_inspector(s, s.frames[0].sub_units[1])
+                .is_none()
+        );
+        let id = units[1];
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(id)));
+        let tab = store.active_tab();
+        let before = tab.inspect_view.clone().unwrap();
+        let region = before.region_for_unit(&tab.session, id).unwrap();
+        assert!(
+            tab.syntax_rows()
+                .iter()
+                .any(|r| r.id == region.branch && r.deferred)
+        );
+        assert!(tab.unit_job().is_none());
+        let order = before
+            .tree
+            .find_by_path("uncompressed_header.order_hint")
+            .unwrap();
+        let (path, span) = (before.tree.node_path(order.id), order.span);
+        store
+            .engine
+            .reduce(AppCommand::Locate(analyzer_app::Location::Field {
+                target: before.target,
+                id: order.id,
+            }));
+        complete(&mut store);
+        let tab = store.active_tab();
+        let view = tab.inspect_view.clone().unwrap();
+        assert_eq!(tab.unit_problem(region.branch), None);
+        assert_eq!(view.raw_bytes, before.raw_bytes);
+        assert_eq!(view.target, before.target);
+        assert_eq!(
+            view.tree.node_path(tab.selection.selected_node_id.unwrap()),
+            path
+        );
+        assert_eq!(view.tree.find_by_path(&path).unwrap().span, span);
+        let q = view
+            .tree
+            .find_by_path("uncompressed_header.quantization_params.base_q_idx")
+            .unwrap();
+        store.engine.reduce(AppCommand::SelectSyntaxNode(q.id));
+        let tab = store.active_tab();
+        let position = tab.current_position();
+        let result = tab.field_query().unwrap().run(|| false).unwrap();
+        // FFmpeg trace_headers. The previous coded OBU is third, the
+        // next is second. Both comparisons must use their own references.
+        assert_eq!(result.current, "128");
+        assert_eq!(result.readings[0].value.as_deref(), Some("15"));
+        assert_eq!(result.readings[1].value.as_deref(), Some("128"));
+        assert_eq!(tab.current_position(), position);
+        assert!(std::sync::Arc::ptr_eq(
+            tab.inspect_view.as_ref().unwrap(),
+            &view
+        ));
+    }
+
+    #[test]
+    fn av1_expands_both_tile_groups_from_their_own_hex_ranges() {
+        let mut store = open(include_bytes!("../../../../decode/tests/av1-tiles.ivf"));
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(0))));
+        // The record also indexes the sequence header nested inside the
+        // configuration OBU. Only the picture action owns the three coded OBUs.
+        let graph = store.active_tab().session.presentation();
+        let action = graph.action(graph.displays()[0].trigger).unwrap();
+        let [header, left, right]: [_; 3] = action.units.as_slice().try_into().unwrap();
+        let original = store.active_tab().inspect_view.clone().unwrap();
+        for (tile, unit, byte) in [(1, right, 1496), (0, left, 970)] {
+            let tab = store.active_tab();
+            let pre = tab.inspect_view.as_ref().unwrap();
+            let region = pre.region_for_unit(&tab.session, unit).unwrap();
+            assert!(
+                tab.syntax_rows()
+                    .iter()
+                    .any(|r| r.id == region.branch && r.deferred)
+            );
+            let pos = BitPos::new(byte, 4);
+            assert!(pre.tree.get(region.branch).unwrap().span.contains_bit(pos));
+            store.engine.reduce(AppCommand::SelectBit(pos));
+            complete(&mut store);
+            let tab = store.active_tab();
+            let after = tab.inspect_view.as_ref().unwrap();
+            assert_eq!(after.raw_bytes, original.raw_bytes);
+            assert!(after.unit_loaded(unit));
+            assert_eq!(after.unit_error(unit), None);
+            assert!(!after.unit_loaded(header));
+            assert_eq!(after.unit_loaded(left), tile == 0);
+            let selected = after
+                .tree
+                .get(tab.selection.selected_node_id.unwrap())
+                .unwrap();
+            assert_eq!(selected.coding, BitCoding::Arithmetic);
+            assert!(selected.span.contains_bit(pos));
+            assert!(
+                after
+                    .tree
+                    .node_path(selected.id)
+                    .contains(&format!("tile[{tile}].tile_data.symbols"))
+            );
+        }
+        let view = store.active_tab().inspect_view.as_ref().unwrap();
+        assert!(view.unit_loaded(left) && view.unit_loaded(right));
+    }
+
+    #[test]
     fn locating_an_existing_field_inside_a_folded_partition_reveals_its_exact_path() {
         let mut store = open(VIDEO);
         let branch = select(&mut store, 0);

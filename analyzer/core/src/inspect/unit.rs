@@ -165,7 +165,9 @@ impl InspectView {
         if let Some(transport) = &mut next.transport {
             transport.remap(&ids);
         }
-        next.tree.nodes[region.branch.index()].status = branch.status;
+        let mounted = &mut next.tree.nodes[region.branch.index()];
+        mounted.value = SyntaxValue::Group;
+        mounted.status = branch.status;
         for d in source.diagnostics.iter().filter(|d| d.node_id == branch.id) {
             let mut diag = d.clone();
             diag.node_id = region.branch;

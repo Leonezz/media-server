@@ -39,7 +39,7 @@ pub enum Av1FrameAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av1_frame_header_prefix")]
-#[wire_scope(header_bits)]
+#[wire_scope(uncompressed_header)]
 #[wire_scope(operating_point)]
 #[wire_scope(reference)]
 #[wire_transient(show_existing_frame)]
@@ -80,6 +80,16 @@ pub struct Av1FrameContext<'a> {
 enum FrameStart {
     Existing,
     Coded(Av1FrameType, bool),
+}
+
+/// Additional choices required when continuing past the lightweight index.
+#[derive(Default)]
+pub(crate) struct PrefixFlags {
+    pub disable_cdf_update: bool,
+    pub allow_screen_content_tools: bool,
+    pub force_integer_mv: bool,
+    pub frame_size_override_flag: bool,
+    pub primary_ref_frame: u8,
 }
 
 fn start<C: BitCursor>(
@@ -129,7 +139,11 @@ impl Av1FrameHeaderPrefix {
         )
     }
 
-    fn decode_bits<C: BitCursor>(b: &mut C, ctx: Av1FrameContext<'_>) -> Av1CodecResult<Self> {
+    pub(crate) fn decode_bits<C: BitCursor>(
+        b: &mut C,
+        ctx: Av1FrameContext<'_>,
+        flags: &mut PrefixFlags,
+    ) -> Av1CodecResult<Self> {
         use Av1FrameType::{IntraOnly, Key, Switch};
         let f = &Self::F;
         let seq = ctx.sequence;
@@ -142,6 +156,9 @@ impl Av1FrameHeaderPrefix {
         // Public callers can also construct a sequence directly.
         if hint_bits > 8
             || id_bits.is_some_and(|v| !(3..=16).contains(&v))
+            || tools
+                .frame_id_lengths
+                .is_some_and(|l| l.delta < 2 || l.additional == 0)
             || tools.additional_operating_points.len() > 31
             || model.is_some_and(|m| {
                 !(1..=32).contains(&m.buffer_removal_time_length)
@@ -194,28 +211,42 @@ impl Av1FrameHeaderPrefix {
         };
         let refresh_all = kind == Switch || (kind == Key && show_frame);
         let error_resilient_mode = refresh_all || b.bit(f.error_resilient_mode)?;
-        b.bit(f.disable_cdf_update)?;
-        let screen = match tools.screen_content_tools {
+        flags.disable_cdf_update = b.bit(f.disable_cdf_update)?;
+        // Reduced still-picture headers omit both sequence choices. §5.5.1
+        // infers SELECT_SCREEN_CONTENT_TOOLS and SELECT_INTEGER_MV.
+        let choice = |v| {
+            if seq.reduced_still_picture_header {
+                Av1ToolChoice::PerFrame
+            } else {
+                v
+            }
+        };
+        flags.allow_screen_content_tools = match choice(tools.screen_content_tools) {
             Av1ToolChoice::Disabled => false,
             Av1ToolChoice::Enabled => true,
             Av1ToolChoice::PerFrame => b.bit(f.allow_screen_content_tools)?,
         };
-        if screen && tools.integer_mv == Av1ToolChoice::PerFrame {
-            b.bit(f.force_integer_mv)?;
-        }
+        let intra = matches!(kind, Key | IntraOnly);
+        let integer_mv = flags.allow_screen_content_tools
+            && match choice(tools.integer_mv) {
+                Av1ToolChoice::Disabled => false,
+                Av1ToolChoice::Enabled => true,
+                Av1ToolChoice::PerFrame => b.bit(f.force_integer_mv)?,
+            };
+        flags.force_integer_mv = intra || integer_mv;
         let current_frame_id = id_bits
             .map(|n| b.u16_bits(f.current_frame_id, n))
             .transpose()?;
-        if kind != Switch && !seq.reduced_still_picture_header {
-            b.bit(f.frame_size_override_flag)?;
-        }
+        flags.frame_size_override_flag = kind == Switch
+            || (!seq.reduced_still_picture_header && b.bit(f.frame_size_override_flag)?);
         let order_hint = (hint_bits > 0)
             .then(|| b.u8_bits(f.order_hint, hint_bits))
             .transpose()?;
-        let intra = matches!(kind, Key | IntraOnly);
-        if !intra && !error_resilient_mode {
-            b.u8_bits(f.primary_ref_frame, 3)?;
-        }
+        flags.primary_ref_frame = if !intra && !error_resilient_mode {
+            b.u8_bits(f.primary_ref_frame, 3)?
+        } else {
+            7
+        };
         if let Some(model) = model
             && b.bit(f.buffer_removal_time_present_flag)?
         {
@@ -283,26 +314,38 @@ impl WireInspectWith<Av1FrameContext<'_>> for Av1FrameHeaderPrefix {
                 actual: ctx.obu_type,
             });
         }
-        let result = c.msb_prefix::<160, _, _, Av1CodecError, _>(Self::F.header_bits, |b| {
-            let result = Self::decode_bits(b, ctx)?;
-            if matches!(result.action, Av1FrameAction::Coded { .. }) {
-                b.align_byte(Self::F.unparsed_header_bits);
-            }
-            Ok(result)
-        })?;
+        let result =
+            c.msb_prefix::<160, _, _, Av1CodecError, _>(Self::F.uncompressed_header, |b| {
+                let result = Self::decode_bits(b, ctx, &mut PrefixFlags::default())?;
+                if matches!(result.action, Av1FrameAction::Coded { .. }) {
+                    b.align_byte(Self::F.unparsed_header_bits);
+                }
+                Ok(result)
+            })?;
         // A show instruction ends the header. Even padding beyond the
         // fixed lookahead window must be zero in this bounded OBU.
-        if matches!(result.action, Av1FrameAction::ShowExisting { .. }) && c.has_remaining() {
-            c.try_map_bytes(Self::F.trailing_zero_bytes, c.remaining(), |bytes| {
+        if matches!(result.action, Av1FrameAction::ShowExisting { .. }) {
+            trailing_bytes(c)?;
+        }
+        Ok(result)
+    }
+}
+
+pub(crate) fn trailing_bytes<C: ByteCursor>(c: &mut C) -> Av1CodecResult<()> {
+    if c.has_remaining() {
+        c.try_map_bytes(
+            Av1FrameHeaderPrefix::F.trailing_zero_bytes,
+            c.remaining(),
+            |bytes| {
                 bytes.iter().all(|&v| v == 0).then_some(true).ok_or(
                     Av1CodecError::InvalidTrailingBits {
                         field: "trailing_zero_bytes",
                     },
                 )
-            })?;
-        }
-        Ok(result)
+            },
+        )?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -346,7 +389,7 @@ mod tests {
         ));
         let flags = report
             .tree
-            .find_by_path("header_bits.refresh_frame_flags")
+            .find_by_path("uncompressed_header.refresh_frame_flags")
             .unwrap();
         assert_eq!(flags.value, SyntaxValue::UInt(128));
         assert_eq!(flags.span.start, BitPos::new(2, 3));
@@ -401,7 +444,7 @@ mod tests {
         assert_eq!(
             existing
                 .tree
-                .find_by_path("header_bits.frame_to_show_map_idx")
+                .find_by_path("uncompressed_header.frame_to_show_map_idx")
                 .unwrap()
                 .value,
             SyntaxValue::UInt(7)
@@ -409,7 +452,7 @@ mod tests {
         assert!(
             existing
                 .tree
-                .find_by_path("header_bits.refresh_frame_flags")
+                .find_by_path("uncompressed_header.refresh_frame_flags")
                 .is_none()
         );
     }
@@ -526,13 +569,13 @@ mod tests {
         assert!(
             report
                 .tree
-                .find_by_path("header_bits.operating_point[0]")
+                .find_by_path("uncompressed_header.operating_point[0]")
                 .is_none()
         );
         assert_eq!(
             report
                 .tree
-                .find_by_path("header_bits.operating_point[1].buffer_removal_time")
+                .find_by_path("uncompressed_header.operating_point[1].buffer_removal_time")
                 .unwrap()
                 .value,
             SyntaxValue::UInt(9)
