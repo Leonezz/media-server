@@ -526,6 +526,31 @@ mod tests {
     }
 
     #[test]
+    fn a_redisplayed_vp9_pixel_opens_the_hidden_producers_block() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+        let mut store = open(include_bytes!("../../../../decode/tests/vp9-440-refs.ivf"));
+        let display = FrameId(3);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(display)));
+        let session = &store.active_tab().session;
+        let DecodeState::Ready(frame) = crate::playback().video().decode_frame(session, display)
+        else {
+            panic!("expected a redisplayed picture");
+        };
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let origin = probe.origin((129, 96)).unwrap();
+        assert_eq!(origin.bits, 22184..22224);
+        assert_eq!(origin.resolve(session).unwrap().frame_id, FrameId(1));
+        let path = reveal_origin(&mut store, origin);
+        assert_eq!(
+            store.active_tab().selection.selected_frame,
+            Some(FrameId(1))
+        );
+        assert!(path.contains("block[220]"), "{path}");
+    }
+
+    #[test]
     fn vp9_expansion_and_comparison_replay_the_selected_record_and_its_peers() {
         let mut store = open(include_bytes!("../../../../decode/tests/vp9.ivf"));
         let unit = store.active_tab().session.frames[1].sub_units[0];
