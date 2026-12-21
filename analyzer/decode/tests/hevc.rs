@@ -450,8 +450,7 @@ fn filtered_references_survive_cross_slice_windows_and_out_of_order_seeks() {
     }
 }
 
-#[test]
-fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
+fn pcm_idr(first_y: u8) -> (AnalysisSession, [[u8; 3]; 2]) {
     // A 32×16 IDR with two 16×16 PCM CTUs, QP 26. The second segment
     // inherits the first segment's header and updated split_cu context.
     // FFmpeg trace_headers confirms dependent_slice_segment_flag=1 at CTU 1.
@@ -463,14 +462,23 @@ fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
         0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x64, 0x20, 0x00, 0x00, 0x00, 0x01,
         0x44, 0x01, 0xe1, 0x71, 0x81, 0xa4, 0x80,
     ];
-    let samples = [[44, 96, 128], [181, 145, 161]];
+    let samples = [[first_y, 96, 128], [181, 145, 161]];
     for (header, [y, cb, cr]) in [
         ([0xaf, 0x86, 0x80], samples[0]),
         ([0x3c, 0x8d, 0], samples[1]),
     ] {
         data.extend([0, 0, 0, 1, 0x28, 1]);
         data.extend(header);
-        data.extend([y; 256]);
+        if y == 0 {
+            // 256 zero luma samples. The first pair follows a nonzero
+            // alignment byte. Every subsequent pair requires an EPB.
+            data.extend([0, 0]);
+            for _ in 1..128 {
+                data.extend([3, 0, 0]);
+            }
+        } else {
+            data.extend([y; 256]);
+        }
         data.extend([cb; 64]);
         data.extend([cr; 64]);
         data.extend([0xfe, 0x80]);
@@ -480,10 +488,17 @@ fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
         analyzer_inputs::formats::HEVC_ANNEX_B,
     )
     .unwrap();
+    (session, samples)
+}
+
+#[test]
+fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
+    let (session, samples) = pcm_idr(44);
     let id = session.frames.last().unwrap().id;
     let picture = session.picture_references(id).unwrap();
     assert_eq!(picture.slices.len(), 2);
     assert!(!picture.slices[0].dependent && picture.slices[1].dependent);
+    let mut origins = Vec::new();
     for (segment, samples) in samples.iter().enumerate() {
         let unit = session
             .sub_unit(picture.slices[segment].sub_unit_id)
@@ -496,6 +511,7 @@ fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
         let tree = &view.tree;
         let root = format!("coding_tree_unit[{segment}].coding_unit[{}]", segment * 4);
         let cu = tree.find_by_path(&root).unwrap();
+        origins.push(cu.span.start.to_wire_bits()..cu.span.end.to_wire_bits());
         let selected = tree.arithmetic_group(cu.id).unwrap();
         let page = inspect(&session, unit, Some(selected), &mut || false).unwrap();
         assert_eq!(page.tree.find_by_path(&root).unwrap().span, cu.span);
@@ -531,6 +547,21 @@ fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
         assert_eq!(trace.slice, picture.slices[slice].sub_unit_id);
         assert_eq!(trace.unit.decision, Decision::Pcm);
         assert_eq!(trace.block.mode, Prediction::Pcm);
+        assert_eq!(trace.block.evidence.intra_mode, None);
+        assert_eq!(trace.block.evidence.luma_coded, None);
+        let origin = trace.origin.as_ref().unwrap();
+        assert_eq!(origin.bits, origins[slice]);
+        assert_eq!(origin.resolve(&session).unwrap().id, trace.slice);
+        assert_eq!(
+            frame
+                .blocks
+                .as_ref()
+                .unwrap()
+                .region_at(x, 15)
+                .unwrap()
+                .unit,
+            Some(trace.slice)
+        );
         for (c, v) in samples[slice].into_iter().enumerate() {
             let block = trace.reconstruction.planes[c].as_ref().unwrap();
             assert_eq!(block.source, ResidualSource::Pcm);
@@ -1621,4 +1652,101 @@ fn damaged_segment_still_returns_its_own_prefix_and_wire_diagnostic() {
         view.tree.node_at_bit(preload.span.start),
         BitHit::Node(preload.id)
     );
+}
+
+#[test]
+fn pcm_origin_includes_physical_escapes_and_reopens_the_same_cu() {
+    let (session, _) = pcm_idr(0);
+    let id = session.frames.last().unwrap().id;
+    let playback = analyzer_decode::playback();
+    let state = playback.video().decode_frame(&session, id);
+    let trace = playback
+        .video()
+        .trace_prediction(&session, id, state.frame().unwrap(), (2, 0), || false)
+        .unwrap();
+    let origin = trace.origin.as_ref().unwrap();
+    let unit = origin.resolve(&session).unwrap();
+    assert_eq!(unit.id, trace.slice);
+    let inspect = playback.unit_inspector(&session, unit.id).unwrap();
+    let page = inspect(
+        &session,
+        unit,
+        Some(InspectFocus::Byte((origin.bits.start / 8) as usize)),
+        &mut || false,
+    )
+    .unwrap();
+    let tree = &page.tree;
+    assert_eq!(
+        tree.ebsp_escapes,
+        (0..127).map(|i| 7 + 3 * i).collect::<Vec<_>>()
+    );
+    let cu = tree
+        .find_by_path("coding_tree_unit[0].coding_unit[0]")
+        .unwrap();
+    assert_eq!(
+        origin.bits,
+        cu.span.start.to_wire_bits()..cu.span.end.to_wire_bits()
+    );
+    assert_eq!(
+        origin.bits.end - origin.bits.start,
+        u64::from(cu.span.effective_bits) + 127 * 8
+    );
+    let cb = tree
+        .find_by_path("pcm_sample[256].pcm_sample_chroma")
+        .unwrap();
+    assert_eq!(cb.span.byte_range(), 388..389);
+    assert_eq!(cb.value, SyntaxValue::UInt(96));
+    assert_eq!(
+        tree.node_at_bit(BitPos::from_byte(388)),
+        BitHit::Node(cb.id)
+    );
+    assert!(matches!(
+        tree.node_at_bit(BitPos::from_byte(7)),
+        BitHit::EmulationPreventionByte { .. }
+    ));
+}
+
+#[test]
+fn a_cu_with_no_cabac_refill_keeps_its_slice_without_claiming_adjacent_bits() {
+    let (session, ids) = stream(TRANSLATION);
+    let playback = analyzer_decode::playback();
+    let mut replay = playback.video();
+    let mut saw_empty = false;
+    let mut saw_nonempty = false;
+    for id in ids {
+        let state = playback.video().decode_frame(&session, id);
+        let frame = state.frame().unwrap();
+        let map = frame.blocks.as_ref().unwrap();
+        let slice = session.picture_references(id).unwrap().slices[0].sub_unit_id;
+        let unit = session.sub_unit(slice).unwrap();
+        let inspect = playback.unit_inspector(&session, slice).unwrap();
+        let view = inspect(&session, unit, None, &mut || false).unwrap();
+        for (x, y) in [(0, 0), (32, 32)] {
+            let trace = replay
+                .trace_prediction(&session, id, frame, (x, y), || false)
+                .unwrap();
+            assert_eq!(trace.slice, slice);
+            assert_eq!(map.region_at(x, y).unwrap().unit, Some(slice));
+            let index = trace.block.unit.y / 4 * 16 + trace.block.unit.x / 4;
+            let cu = view
+                .tree
+                .find_by_path(&format!(
+                    "coding_tree_unit[{}].coding_unit[{index}]",
+                    trace.block.address
+                ))
+                .unwrap();
+            let bits = cu.span.start.to_wire_bits()..cu.span.end.to_wire_bits();
+            if bits.is_empty() {
+                saw_empty = true;
+                assert_eq!(cu.span.effective_bits, 0);
+                assert_eq!(trace.origin, None);
+            } else {
+                saw_nonempty = true;
+                let origin = trace.origin.unwrap();
+                assert_eq!(origin.resolve(&session), Some(unit));
+                assert_eq!(origin.bits, bits);
+            }
+        }
+    }
+    assert!(saw_empty && saw_nonempty);
 }

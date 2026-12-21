@@ -66,7 +66,10 @@ impl<'a> Probe<'a> {
         {
             return Err("HEVC coding unit disagrees with the selected segment".into());
         }
-        capture.origin = Some(start..end);
+        // A complete CU may be decided entirely from the existing CABAC
+        // registers. Its slice still owns the result, but a bit jump would
+        // point at another CU's refill or the following termination flag.
+        capture.origin = (start < end).then_some(start..end);
         capture.filters.sao_merge = ctu.merge.map(|source| match source {
             Merge::Left(i) => SaoMerge::Left(i as u32),
             Merge::Above(i) => SaoMerge::Above(i as u32),
