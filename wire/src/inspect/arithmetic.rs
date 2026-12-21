@@ -58,6 +58,7 @@ struct Partition {
     parent: NodeId,
     start_byte: u32,
     limit: usize,
+    prefix_bits: usize,
     pos: usize,
     escapes: Vec<u32>,
     builder: SyntaxTreeBuilder,
@@ -167,6 +168,7 @@ impl ArithmeticTrace {
             parent,
             start_byte: start as u32,
             limit: len.saturating_mul(8),
+            prefix_bits: 0,
             pos: 0,
             escapes: Vec::new(),
             builder: SyntaxTreeBuilder::with_root(Symbols::SCHEMA.root, BitOrder::Msb0),
@@ -179,6 +181,21 @@ impl ArithmeticTrace {
         self.0
             .as_deref_mut()
             .filter(|p| p.failure.is_none() && !p.builder.output_omitted())
+    }
+
+    /// Resume at the end of a separately inspected, possibly unaligned
+    /// prefix of this same byte field. Keep all subsequent positions relative
+    /// to the original field. The symbol subtree and even its folded pages
+    /// must not obscure the prefix when navigating from a bit to a field.
+    pub fn start_after_prefix(&mut self, end_bits: usize) {
+        if let Some(p) = self.active() {
+            if p.pos != 0 || p.builder.node_count() != 1 || end_bits > p.limit {
+                p.trace_error("invalid arithmetic partition prefix");
+                return;
+            }
+            p.prefix_bits = end_bits;
+            p.pos = end_bits;
+        }
     }
 
     /// Register an emulation-prevention byte skipped by an RBSP reader.
@@ -364,6 +381,8 @@ impl ArithmeticTrace {
             None => Ok(()),
         };
         let mut tree = p.builder.finish(pos(p.limit), width(p.limit), result).tree;
+        tree.nodes[0].span.start = pos(p.prefix_bits);
+        tree.nodes[0].span.effective_bits = width(p.limit - p.prefix_bits);
         // Repeated syntax elements (e.g. a run of coefficient decisions)
         // have unambiguous paths, including the first occurrence.
         index_repetitions(&mut tree, p.earlier, p.gaps);
@@ -553,7 +572,11 @@ impl Partition {
                     item.1 = item.1.saturating_add(1);
                 }
             }
-            let start = scope.span.start;
+            let start = if depth == 0 {
+                pos(self.prefix_bits)
+            } else {
+                scope.span.start
+            };
             let end = nodes.get(stop).map_or(pos(self.pos), |n| n.span.start);
             let span = BitSpan {
                 start,
@@ -1208,6 +1231,46 @@ mod tests {
                 assert_eq!(end, node.span.end, "{}", tree.node_path(node.id));
             }
         }
+    }
+
+    #[test]
+    fn folded_pages_start_at_the_bit_after_the_header() {
+        let bytes = Bytes::from_static(&[0, 0, 3, 1, 2, 3, 4, 5]);
+        let mut cursor = InspectByteReader::new_root_with_options(
+            Packet::SCHEMA.root,
+            bytes,
+            crate::InspectOptions::new().with_arithmetic_page(7, 1),
+        );
+        let (body, mut part) = cursor.take_partition(Packet::F.data, None, 8).unwrap();
+        let (header, _) = crate::inspect_rbsp_prefix(Packet::SCHEMA.root, &body, |c| {
+            crate::BitCursor::u16_bits(c, Packet::F.header, 11)
+        });
+        assert_eq!(header.parsed.unwrap(), 0);
+        cursor.mount_subtree_here(0, header.tree);
+        part.start_after_prefix(11);
+        part.rbsp_escape(2);
+        for end in [16, 32, 40, 48, 56, 64] {
+            part.symbol(Packet::F.token, SyntaxValue::UInt(end as u64), end, false);
+        }
+        cursor.finish_partition(part);
+        let report = cursor.finish_exact(Ok::<_, WireCodecError>(42));
+        assert_eq!(report.parsed.unwrap(), 42);
+        let tree = report.tree;
+        assert!(tree.diagnostics.is_empty());
+        assert_eq!(tree.root().unwrap().span.effective_bits, 56);
+        let header = tree.find_by_path("header").unwrap();
+        assert_eq!(tree.node_at_bit(BitPos::new(1, 2)), BitHit::Node(header.id));
+        let symbols = tree.find_by_path("data.symbols").unwrap();
+        assert_eq!(symbols.span.start, BitPos::new(1, 3));
+        assert_eq!(symbols.span.effective_bits, 45);
+        let earlier = tree
+            .omitted_ranges()
+            .into_iter()
+            .find(|node| node.name() == "earlier_symbols")
+            .unwrap();
+        assert_eq!(earlier.span.start, symbols.span.start);
+        let last = tree.find_by_path("symbols.token[5]").unwrap();
+        assert_eq!(tree.node_at_bit(BitPos::new(7, 0)), BitHit::Node(last.id));
     }
 
     #[test]

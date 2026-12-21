@@ -385,7 +385,13 @@ impl SyntaxTreeBuilder {
         mut tree: SyntaxTree,
     ) {
         if !self.tree.get(parent).is_some_and(|node| {
-            node.span.start.byte == start && node.span.wire_bits() == tree.nodes[0].span.wire_bits()
+            // A separately inspected prefix may end in the middle of the
+            // first symbol byte. The partition still belongs to this exact
+            // field and ends at its declared physical end.
+            let span = tree.nodes[0].span;
+            node.span.start.byte == start
+                && span.start.to_wire_bits() <= span.end.to_wire_bits()
+                && node.span.wire_bits() == span.end.to_wire_bits()
         }) {
             self.push_diagnostic(
                 NodeId(0),
