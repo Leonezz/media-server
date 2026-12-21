@@ -59,16 +59,11 @@ impl Resolver<'_> {
                     return LineageStack::default();
                 };
                 let mut stack = self.resolve_frame_lineage(sub.frame_id);
-                if matches!(
-                    sub.kind,
-                    SubUnitKind::Packet {
-                        schema: crate::units::RTP_PACKET,
-                        ..
-                    }
-                ) && let Some(slot) = stack
-                    .slots
-                    .iter_mut()
-                    .find(|s| s.role == LayerRole::Transport)
+                if matches!(sub.kind, SubUnitKind::Packet { .. })
+                    && let Some(slot) = stack
+                        .slots
+                        .iter_mut()
+                        .find(|s| s.role == LayerRole::Transport)
                     && let Some(n) = slot
                         .siblings
                         .iter_mut()
@@ -109,6 +104,7 @@ impl Resolver<'_> {
                             slot.active_idx = sib_idx;
                             stack.active_slot = slot_idx;
                             stack.align_packet_units();
+                            select_transport(&mut stack);
                             return stack;
                         }
                     }
@@ -496,7 +492,10 @@ impl Resolver<'_> {
                     }],
                 });
             }
-            crate::formats::PCAP | crate::formats::PCAP_NG => {
+            _ if self
+                .builtin()
+                .is_some_and(|s| s.container_configs.packet_units.is_some()) =>
+            {
                 let pkts = self.packets_of(frame_id);
                 if !pkts.is_empty() {
                     let siblings: Vec<LineageNode> = pkts
@@ -548,52 +547,72 @@ impl Resolver<'_> {
                 );
             }
         }
-        if let Some(units) = crate::ingest::pcap::avc::reassembled(self, frame_id) {
+        let projection = crate::ingest::projected_units(self, frame);
+        let physical_only = projection.is_none();
+        if let Some(Ok(units)) = projection
+            && !units.is_empty()
+        {
+            let role = if frame.kind == FrameKind::Config {
+                LayerRole::CodecConfig
+            } else {
+                LayerRole::CodecUnit
+            };
+            let active_idx = self
+                .picture_references(frame_id)
+                .and_then(|picture| picture.slices.first())
+                .and_then(|slice| {
+                    units
+                        .iter()
+                        .position(|unit| unit.unit == Some(slice.sub_unit_id))
+                })
+                .unwrap_or(0);
             let siblings = units
                 .into_iter()
                 .enumerate()
-                .map(|(i, backing)| {
-                    let byte_range = match &backing {
+                .map(|(i, unit)| {
+                    let indexed = unit.unit.and_then(|id| self.sub_unit(id));
+                    let syntax = self.syntax_profile(unit.target);
+                    let byte_range = match &unit.backing {
                         ByteBacking::StreamSlice { layer_range, .. } => layer_range.clone(),
                         ByteBacking::Reassembled { bytes, .. }
                         | ByteBacking::Decoded { bytes }
                         | ByteBacking::Redacted { bytes }
                         | ByteBacking::Transport { bytes, .. } => 0..bytes.len(),
                     };
+                    let badge =
+                        indexed.map_or(syntax.badge, |sub| self.unit_profile(sub.kind).badge);
                     LineageNode {
-                        label: format!("H.264 NAL #{} ({}B)", i, byte_range.len()),
-                        badge: "AVC".into(),
-                        role: LayerRole::CodecUnit,
+                        label: indexed.map_or_else(
+                            || format!("{badge} #{i} ({}B)", byte_range.len()),
+                            |s| s.label.clone(),
+                        ),
+                        badge: badge.to_owned(),
+                        role,
                         byte_range,
-                        backing,
-                        target: crate::targets::H264_NALU,
-                        payload_kind: PayloadKind::EbspNal,
+                        backing: unit.backing,
+                        target: unit.target,
+                        payload_kind: syntax.payload,
                         frame_id: Some(frame_id),
-                        packet_id: None,
-                        sub_unit_id: None,
+                        packet_id: unit.packet,
+                        sub_unit_id: unit.unit,
                     }
                 })
                 .collect();
             slots.push(LineageSlot {
-                role: LayerRole::CodecUnit,
-                active_idx: 0,
+                role,
+                active_idx,
                 siblings,
             });
         }
         // Packet records already appear in the transport slot.
 
-        let inner_subs: Vec<_> = self
-            .sub_units_of(frame_id)
+        let inner_subs: Vec<_> = physical_only
+            .then(|| self.sub_units_of(frame_id))
             .into_iter()
+            .flatten()
             .filter(|s| {
                 s.inspect_target != crate::targets::FLV_TAG
-                    && !matches!(
-                        s.kind,
-                        SubUnitKind::Packet {
-                            schema: crate::units::RTP_PACKET,
-                            ..
-                        }
-                    )
+                    && !matches!(s.kind, SubUnitKind::Packet { .. })
             })
             .collect();
         // A raw frame and its sole indexed unit describe the same bytes.
@@ -629,54 +648,24 @@ impl Resolver<'_> {
             let siblings = inner_subs
                 .into_iter()
                 .enumerate()
-                .map(|(i, sub)| {
-                    // Capture packets are in physical order even when other
-                    // flows are interleaved. Several NALs can share one packet.
-                    let packet = if self.format.profile.boundary == crate::RecordBoundary::Fragment
-                        && sub.inspect_target == crate::targets::H264_NALU
-                    {
-                        let owner = frame.packet_ids.partition_point(|&id| {
-                            self.packet(id)
-                                .is_some_and(|p| p.byte_range.end <= sub.byte_range.start)
-                        });
-                        frame
-                            .packet_ids
-                            .get(owner)
-                            .and_then(|&id| self.packet(id))
-                            .filter(|p| {
-                                p.frame_id == Some(frame_id)
-                                    && p.byte_range.start <= sub.byte_range.start
-                                    && p.byte_range.end >= sub.byte_range.end
-                            })
+                .map(|(i, sub)| LineageNode {
+                    label: sub.label.clone(),
+                    badge: self.unit_profile(sub.kind).badge.to_owned(),
+                    role,
+                    byte_range: sub.byte_range.clone(),
+                    backing: ByteBacking::StreamSlice {
+                        outer_range: outer.clone(),
+                        layer_range: sub.byte_range.clone(),
+                    },
+                    target: sub.inspect_target,
+                    payload_kind: self.syntax_profile(sub.inspect_target).payload,
+                    frame_id: Some(frame_id),
+                    packet_id: if grouped_annex_b {
+                        frame.packet_ids.get(i).copied()
                     } else {
                         None
-                    };
-                    LineageNode {
-                        label: sub.label.clone(),
-                        badge: self.unit_profile(sub.kind).badge.to_owned(),
-                        role,
-                        byte_range: sub.byte_range.clone(),
-                        backing: self
-                            .builtin()
-                            .and_then(|s| s.container_configs.pcap.audio(frame_id))
-                            .filter(|_| sub.byte_range == frame.payload_range)
-                            .map_or_else(
-                                || ByteBacking::StreamSlice {
-                                    outer_range: packet.map_or(&outer, |p| &p.byte_range).clone(),
-                                    layer_range: sub.byte_range.clone(),
-                                },
-                                |record| record.backing.clone(),
-                            ),
-                        target: sub.inspect_target,
-                        payload_kind: self.syntax_profile(sub.inspect_target).payload,
-                        frame_id: Some(frame_id),
-                        packet_id: if grouped_annex_b {
-                            frame.packet_ids.get(i).copied()
-                        } else {
-                            packet.map(|p| p.id)
-                        },
-                        sub_unit_id: Some(sub.id),
-                    }
+                    },
+                    sub_unit_id: Some(sub.id),
                 })
                 .collect();
             slots.push(LineageSlot {
@@ -705,7 +694,27 @@ impl Resolver<'_> {
 }
 
 fn select_transport(stack: &mut LineageStack) {
-    if let Some(packet) = stack.active_node().and_then(|node| node.packet_id)
+    if let Some(selected) = stack.active_node()
+        && selected.role == LayerRole::Transport
+        && let Some(packet) = selected.packet_id
+    {
+        let range = selected.byte_range.clone();
+        let belongs = |node: &LineageNode| {
+            node.packet_id == Some(packet)
+                || matches!(&node.backing,
+                ByteBacking::Reassembled { source_ranges, .. } if source_ranges.iter().any(|part|
+                    range.start <= part.start && part.end <= range.end))
+        };
+        if let Some(units) = stack
+            .slots
+            .iter_mut()
+            .find(|slot| matches!(slot.role, LayerRole::CodecUnit | LayerRole::CodecConfig))
+            && !units.active_node().is_some_and(belongs)
+            && let Some(index) = units.siblings.iter().position(belongs)
+        {
+            units.active_idx = index;
+        }
+    } else if let Some(packet) = stack.active_node().and_then(|node| node.packet_id)
         && let Some(transport) = stack
             .slots
             .iter_mut()

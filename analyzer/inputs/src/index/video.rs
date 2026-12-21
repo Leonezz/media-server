@@ -39,10 +39,7 @@ impl Lists {
             frame,
             ..
         } = record;
-        if frame.codec == crate::codecs::AVC
-            && format.profile.boundary == crate::RecordBoundary::Fragment
-        {
-            use crate::ingest::pcap::avc;
+        if let Some(projection) = record.projected {
             if let Some(epoch) = record.epoch
                 && self
                     .epochs
@@ -54,15 +51,19 @@ impl Lists {
                     timeline.discontinuity(frame.id);
                 }
             }
-            let fragments = avc::fragments(record);
-            let assembled = fragments.is_some();
             let timeline = self.parameters.entry(frame.track_id).or_default();
-            if let Err(error) = timeline.observe_captured_avc(record, fragments) {
+            let Ok(units) = projection else {
+                timeline.discontinuity(frame.id);
+                self.references
+                    .reject(frame, crate::ReferenceError::Damaged { frame: frame.id });
+                return;
+            };
+            if let Err(error) = timeline.observe_projected(record, units) {
                 timeline.discontinuity(frame.id);
                 self.references.reject(frame, error);
                 return;
             }
-            if assembled {
+            if units.iter().any(|unit| unit.unit.is_none()) {
                 // A synthetic slice header has no physical unit ID. Keep its
                 // parameter history, but never publish a partial slice list.
                 if frame.kind != crate::FrameKind::Config {

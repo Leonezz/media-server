@@ -24,7 +24,7 @@ use crate::{
     source::ByteSource,
 };
 
-pub(crate) mod avc;
+mod avc;
 mod mpa;
 
 #[cfg(test)]
@@ -49,7 +49,7 @@ struct Streams<'a> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PcapRecords {
     audio: HashMap<FrameId, AudioRecord>,
-    avc_epochs: HashMap<FrameId, u64>,
+    avc: HashMap<FrameId, avc::Record>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +61,44 @@ pub(crate) struct AudioRecord {
 }
 
 impl PcapRecords {
+    fn install(draft: &mut IngestDraft) {
+        draft.container_configs.project = Some(|configs, id| {
+            let records = &configs.pcap;
+            records
+                .avc
+                .get(&id)
+                .map(|record| record.epoch)
+                .or_else(|| records.audio(id).map(|record| record.epoch))
+                .map(crate::ingest::RecordMetadata::epoch)
+        });
+        draft.container_configs.packet_units = Some(|configs, input| {
+            let records = &configs.pcap;
+            if let Some(avc) = records.avc.get(&input.frame.id) {
+                return Some(avc.project(input));
+            }
+            let audio = records.audio(input.frame.id)?;
+            let frame = input.frame;
+            let Some(unit) = frame
+                .sub_units
+                .first()
+                .and_then(|id| input.units.get(id.0 as usize))
+                .filter(|unit| unit.byte_range == frame.payload_range && unit.frame_id == frame.id)
+            else {
+                return Some(Err(AnalyzerError::InvalidRange(
+                    "Incomplete captured audio".into(),
+                )));
+            };
+            Some(Ok(vec![crate::SourceUnit {
+                unit: Some(unit.id),
+                packet: None,
+                target: unit.inspect_target,
+                backing: audio.backing.clone(),
+                before: unit.byte_range.start,
+                after: unit.byte_range.end,
+            }]))
+        });
+    }
+
     pub(crate) fn audio(&self, id: FrameId) -> Option<&AudioRecord> {
         self.audio.get(&id)
     }
@@ -1163,6 +1201,176 @@ mod tests {
         assert_eq!(draft.frames[1].kind, FrameKind::VideoKey);
         assert_eq!(draft.frames[2].pts_ms, 100);
         assert_eq!(draft.frame_times[&FrameId(2)].denominator, 90_000);
+    }
+
+    fn fragmented_access_unit() -> (ByteSource, IngestDraft) {
+        let packets = [
+            packet(0, &[0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4]),
+            packet(1, &[0x68, 0xce, 0x3c, 0x80]),
+            packet(2, &[0x7c, 0x85, 0x88]),
+            packet(3, &[0x7c, 0x45, 0x80]),
+        ];
+        let source = ByteSource::from_bytes("fragments", packets.concat().into());
+        let mut draft = IngestDraft::default();
+        let mut offset = 0;
+        let mut streams = Streams::default();
+        for packet in packets {
+            let range = offset..offset + packet.len();
+            offset = range.end;
+            classify_media_or_rtsp_payload(
+                &source,
+                Flow::default(),
+                range,
+                0,
+                0,
+                &mut draft,
+                &mut None,
+                &mut streams,
+            );
+        }
+        avc::index(&source, &mut draft, &mut ()).unwrap();
+        (source, draft)
+    }
+
+    const OTHER_FRAGMENTS: crate::InputFormat = crate::InputFormat::new(
+        "test.fragments",
+        &crate::FormatProfile {
+            boundary: crate::RecordBoundary::Fragment,
+            ..crate::FormatProfile::new("Other fragments", "FRAG")
+        },
+    );
+
+    #[test]
+    fn fragment_boundary_alone_does_not_install_a_packet_reader() {
+        use crate::{EntityAnchor, FrameId, LayerRole, SessionBuilder, SessionOrigin};
+        for format in [OTHER_FRAGMENTS, crate::formats::PCAP] {
+            let (source, mut draft) = fragmented_access_unit();
+            draft.container_configs = Default::default();
+            let session = SessionBuilder::new(format, SessionOrigin::Recording)
+                .finish(source, draft)
+                .unwrap();
+            let stack = session.resolve_lineage(EntityAnchor::Frame(FrameId(0)));
+            assert!(stack.slots.iter().all(|s| s.role != LayerRole::CodecUnit));
+            assert_eq!(crate::avc_units(&session, FrameId(0)).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn projection_rejects_replaced_owners_and_timestamps_without_falling_back() {
+        use crate::{EntityAnchor, LayerRole, SessionBuilder, SessionOrigin};
+        let (source, draft) = fragmented_access_unit();
+        let original = SessionBuilder::with_analyzers(
+            crate::formats::PCAP,
+            SessionOrigin::Recording,
+            crate::TrackAnalyzers::default(),
+        )
+        .finish(source, draft)
+        .unwrap();
+        let id = FrameId(0);
+        let units: Vec<_> = crate::avc_units(&original, id)
+            .unwrap()
+            .collect::<AnalyzerResult<_>>()
+            .unwrap();
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[2].bytes.as_ref(), &[0x65, 0x88, 0x80]);
+        assert!(units.iter().all(|unit| unit.unit.is_none()));
+        let stack = original.resolve_lineage(EntityAnchor::Packet(PacketId(3)));
+        assert_eq!(stack.slots.len(), 2);
+        assert_eq!(stack.slots[0].siblings.len(), 4);
+        assert_eq!(stack.slots[1].siblings.len(), 3);
+        assert_eq!(stack.slots[1].active_idx, 2);
+        for mutation in 0..3 {
+            let mut session = original.clone();
+            match mutation {
+                0 => session.packets[2].frame_id = Some(FrameId(1)),
+                1 => {
+                    let (source, mut wrong_timestamp) = fragmented_access_unit();
+                    wrong_timestamp.frame_times.get_mut(&id).unwrap().ticks += 1;
+                    session = SessionBuilder::new(crate::formats::PCAP, SessionOrigin::Recording)
+                        .finish(source, wrong_timestamp)
+                        .unwrap();
+                }
+                _ => session.frames[0].track_id = TrackId(1),
+            }
+            assert!(matches!(
+                crate::avc_units(&session, id),
+                Err(AnalyzerError::InvalidRange(_))
+            ));
+            let stack = session.resolve_lineage(EntityAnchor::Frame(id));
+            assert!(stack.slots.iter().all(|s| s.role != LayerRole::CodecUnit));
+        }
+    }
+
+    #[test]
+    fn independent_fragment_reader_owns_order_and_installs_after_an_empty_prefix() {
+        use crate::{EntityAnchor, SessionBuilder, SessionOrigin, SourceUnit};
+        let (_, mut draft) = fragmented_access_unit();
+        // This reader carries a picture before its headers in storage, but
+        // presents them first in decoding order. It has no RTP packets.
+        let source = ByteSource::from_bytes(
+            "other",
+            Bytes::from_static(&[
+                0x65, 0x88, 0x80, 0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4, 0x68, 0xce, 0x3c, 0x80,
+            ]),
+        );
+        draft.container_configs = Default::default();
+        draft.sub_units = Default::default();
+        draft.packets = Default::default();
+        draft.frame_times.clear();
+        let frame = &mut draft.frames[0];
+        frame.byte_range = 0..source.len();
+        frame.payload_range = frame.byte_range.clone();
+        frame.sub_units.clear();
+        frame.packet_ids.clear();
+        draft.container_configs.packet_units = Some(|_, input| {
+            Some(Ok([3..11, 11..15, 0..3]
+                .into_iter()
+                .enumerate()
+                .map(|(i, layer_range)| SourceUnit {
+                    unit: None,
+                    packet: None,
+                    target: crate::targets::H264_NALU,
+                    backing: ByteBacking::StreamSlice {
+                        outer_range: input.frame.byte_range.clone(),
+                        layer_range,
+                    },
+                    before: 10 + i,
+                    after: 11 + i,
+                })
+                .collect()))
+        });
+        let mut builder = SessionBuilder::with_analyzers(
+            OTHER_FRAGMENTS,
+            SessionOrigin::LiveTransport,
+            crate::analyzers(),
+        );
+        let empty = builder
+            .snapshot_appended(
+                ByteSource::from_bytes("other", Bytes::new()),
+                &mut IngestDraft::default(),
+            )
+            .unwrap();
+        assert!(empty.frames.is_empty());
+        let session = builder.snapshot_appended(source, &mut draft).unwrap();
+        let units: Vec<_> = crate::avc_units(&session, FrameId(0))
+            .unwrap()
+            .collect::<AnalyzerResult<_>>()
+            .unwrap();
+        assert_eq!(units.len(), 3);
+        assert!(units[0].parameters.decoder_ebsp(0).is_none());
+        assert!(units[1].parameters.decoder_ebsp(0).is_none());
+        assert!(units[2].parameters.decoder_ebsp(0).is_some());
+        assert_eq!(units[2].bytes.as_ref(), &[0x65, 0x88, 0x80]);
+        let stack = session.resolve_lineage(EntityAnchor::Frame(FrameId(0)));
+        let layer = stack.slots.last().unwrap();
+        assert_eq!(layer.siblings.len(), 3);
+        assert_eq!(layer.siblings[2].byte_range, 0..3);
+        assert_eq!(
+            crate::inspect_lineage_node(&session, &layer.siblings[2])
+                .unwrap()
+                .raw_bytes,
+            units[2].bytes
+        );
     }
 
     #[test]

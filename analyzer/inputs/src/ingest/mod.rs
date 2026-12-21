@@ -35,6 +35,9 @@ pub struct ContainerConfigs {
     /// Optional reader-owned lookup into its existing record table. A snapshot
     /// retains the table and this stateless projection together.
     project: Option<fn(&ContainerConfigs, FrameId) -> Option<RecordMetadata>>,
+    /// Installed by the reader. Fragmentation alone says nothing about how
+    /// packets must be assembled, validated or mapped to their original bytes.
+    pub(crate) packet_units: Option<fn(&ContainerConfigs, UnitInput<'_>) -> Projection>,
     pub(crate) video: crate::video::Bindings,
     pub(crate) video_metadata: imbl::HashSet<FrameId>,
     pub(crate) flv: flv::FlvConfigs,
@@ -74,6 +77,53 @@ impl ContainerConfigs {
 }
 
 pub type IngestDraft = analyzer_core::Records<ContainerConfigs>;
+
+/// Project one record at a time. Indexing and published queries supply the
+/// same facts. A reader can decline a record, or report that it is damaged.
+pub(crate) type Projection = Option<AnalyzerResult<Vec<crate::SourceUnit>>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct UnitInput<'a> {
+    pub source: &'a ByteSource,
+    pub frame: &'a crate::MediaFrame,
+    pub units: &'a crate::SnapshotVec<SubUnit>,
+    pub packets: &'a crate::SnapshotVec<crate::PacketRecord>,
+    pub time: Option<crate::FrameTime>,
+}
+
+impl<'a> UnitInput<'a> {
+    pub(crate) fn draft(
+        source: &'a ByteSource,
+        draft: &'a IngestDraft,
+        frame: &'a crate::MediaFrame,
+    ) -> Self {
+        Self {
+            source,
+            frame,
+            units: &draft.sub_units,
+            packets: &draft.packets,
+            time: draft.frame_times.get(&frame.id).copied(),
+        }
+    }
+}
+
+pub(crate) fn projected_units(
+    session: &crate::AnalysisSession,
+    frame: &crate::MediaFrame,
+) -> Projection {
+    use crate::index::BuiltinSession;
+    let configs = &session.builtin()?.container_configs;
+    configs.packet_units?(
+        configs,
+        UnitInput {
+            source: &session.source,
+            frame,
+            units: &session.sub_units,
+            packets: &session.packets,
+            time: session.frame_time(frame.id),
+        },
+    )
+}
 
 pub fn ingest_source(source: &ByteSource, format: InputFormat) -> AnalyzerResult<IngestDraft> {
     ingest_observed(source, format, &mut ())

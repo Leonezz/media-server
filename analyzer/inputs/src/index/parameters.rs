@@ -104,71 +104,52 @@ impl ParameterTimeline {
         self.record_frame(frame, 0, &VideoParameters::Missing);
     }
 
-    /// A packet loss may have hidden a replacement SPS or PPS. Never publish
-    /// a partial snapshot from a broken access unit, or reuse its predecessor.
-    pub(super) fn observe_captured_avc(
+    /// Do not publish part of a failed parameter update or reuse the old
+    /// snapshot when a packet may have replaced a parameter set.
+    pub(super) fn observe_projected(
         &mut self,
         record: crate::RecordContext<'_>,
-        fragments: Option<Vec<crate::ByteBacking>>,
+        units: &[crate::SourceUnit],
     ) -> Result<(), crate::ReferenceError> {
-        use crate::{ByteBacking, ReferenceError};
+        use crate::ReferenceError;
         let frame = record.frame;
         let mut trial = self.clone();
-        let mut observe =
-            |id, start, end, bytes: crate::AnalyzerResult<tokio_util::bytes::Bytes>| {
-                let bytes = bytes.map_err(|error| {
+        for unit in units {
+            if !matches!(
+                unit.target,
+                crate::targets::H264_NALU | crate::targets::H264_SPS | crate::targets::H264_PPS
+            ) {
+                continue;
+            }
+            let bytes = unit.backing.source_bytes(record.source).map_err(|error| {
+                ReferenceError::at(
+                    frame,
+                    "references.read",
+                    unit.unit,
+                    "Parameter set unavailable",
+                    error,
+                )
+            })?;
+            if !matches!(
+                bytes.first().map(|&b| NALUType::from_header_byte(b)),
+                Some(NALUType::SPS | NALUType::PPS)
+            ) {
+                continue;
+            }
+            let mut sets = trial.at_frame(frame.id, unit.before).avc().clone();
+            if codec_h264::nalu::NalUnit::decode_exact(bytes)
+                .and_then(|nal| sets.try_observe(&nal))
+                .map_err(|error| {
                     ReferenceError::at(
                         frame,
-                        "references.read",
-                        id,
-                        "Parameter set unavailable",
+                        "references.avc_parameter",
+                        unit.unit,
+                        "Invalid AVC parameter set",
                         error,
                     )
-                })?;
-                if !matches!(
-                    bytes.first().map(|&b| NALUType::from_header_byte(b)),
-                    Some(NALUType::SPS | NALUType::PPS)
-                ) {
-                    return Ok(());
-                }
-                let mut sets = trial.at_frame(frame.id, start).avc().clone();
-                if codec_h264::nalu::NalUnit::decode_exact(bytes)
-                    .and_then(|nal| sets.try_observe(&nal))
-                    .map_err(|error| {
-                        ReferenceError::at(
-                            frame,
-                            "references.avc_parameter",
-                            id,
-                            "Invalid AVC parameter set",
-                            error,
-                        )
-                    })?
-                {
-                    trial.record_frame(frame.id, end, &VideoParameters::Avc(Arc::new(sets)));
-                }
-                Ok(())
-            };
-        if let Some(nals) = fragments {
-            for nal in nals {
-                let (start, end) = crate::ingest::pcap::avc::arrival(&nal);
-                let bytes = match nal {
-                    ByteBacking::StreamSlice { layer_range, .. } => {
-                        record.source.slice_bytes(layer_range)
-                    }
-                    ByteBacking::Reassembled { bytes, .. } => Ok(bytes),
-                    _ => unreachable!("only contiguous or assembled NALs"),
-                };
-                observe(None, start, end, bytes)?;
-            }
-        } else {
-            for unit in record.children().filter(|s| is_parameter_unit(&s.kind)) {
-                let range = &unit.byte_range;
-                observe(
-                    Some(unit.id),
-                    range.start,
-                    range.end,
-                    record.source.slice_bytes(range.clone()),
-                )?;
+                })?
+            {
+                trial.record_frame(frame.id, unit.after, &VideoParameters::Avc(Arc::new(sets)));
             }
         }
         *self = trial;

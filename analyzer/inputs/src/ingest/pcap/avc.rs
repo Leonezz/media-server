@@ -15,10 +15,9 @@ use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireDecode;
 
 use crate::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, ByteSource, FrameId, FrameKind,
-    MediaFrame, RecordContext, SnapshotVec, SubUnit, SubUnitId, SubUnitKind, TrackId,
-    index::BuiltinSession,
-    ingest::{IngestDraft, index_nalu},
+    AnalyzerError, AnalyzerResult, ByteBacking, ByteSource, FrameKind, MediaFrame, SnapshotVec,
+    SourceUnit, SubUnit, SubUnitId, SubUnitKind, TrackId,
+    ingest::{IngestDraft, UnitInput, index_nalu},
 };
 
 const MAX_AU_BYTES: usize = 64 << 20;
@@ -149,23 +148,58 @@ fn packets<'a>(
     })
 }
 
-fn assemble(
-    source: &ByteSource,
-    frame: &MediaFrame,
-    units: &SnapshotVec<SubUnit>,
-) -> Option<Vec<ByteBacking>> {
-    if frame.packet_ids.len() > MAX_AU_PACKETS {
+fn assemble(input: UnitInput<'_>) -> Option<Vec<ByteBacking>> {
+    let UnitInput {
+        source,
+        frame,
+        units,
+        packets: owners,
+        time,
+    } = input;
+    if frame.packet_ids.len() > MAX_AU_PACKETS
+        || frame.sub_units.len() > MAX_AU_PACKETS + MAX_AU_NALS
+    {
+        return None;
+    }
+    let time = time?;
+    if !matches!(time.domain, crate::ClockDomain::RtpClock { .. }) {
         return None;
     }
     let mut au = RtpH264AccessUnit::default();
-    let mut count = 0;
-    for packet in packets(frame, units) {
-        let range = packet.byte_range.clone();
+    let mut ids = frame.packet_ids.iter();
+    for unit in packets(frame, units) {
+        let &id = ids.next()?;
+        let owner = owners.get(id.0 as usize)?;
+        let SubUnitKind::Packet { seq, pt, .. } = unit.kind else {
+            return None;
+        };
+        if owner.id != id
+            || owner.frame_id != Some(frame.id)
+            || unit.frame_id != frame.id
+            || owner.byte_range != unit.byte_range
+            || owner.seq != Some(u32::from(seq))
+        {
+            return None;
+        }
+        let range = owner.byte_range.clone();
         au.push(range.clone(), source.slice_bytes(range).ok()?)?;
-        count += 1;
+        let (_, timestamp, payload, next) = au.next?;
+        if u64::from(timestamp) != time.ticks || payload != pt || next != seq.wrapping_add(1) {
+            return None;
+        }
     }
-    (count == frame.packet_ids.len()).then_some(())?;
+    ids.next().is_none().then_some(())?;
     au.finish()
+}
+
+/// A compact binding to the original group, without a second copy of the
+/// encoded video. A different or shortened group cannot replace this frame.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Record {
+    pub(super) epoch: u64,
+    track: TrackId,
+    packets: usize,
+    complete: bool,
 }
 
 #[derive(Default)]
@@ -207,13 +241,17 @@ pub(super) fn index(
         if gap {
             stream.epoch += 1;
         }
-        let complete = assemble(source, frame, &draft.sub_units);
+        let complete = assemble(UnitInput::draft(source, draft, frame));
         let frame = &mut draft.frames[i];
-        draft
-            .container_configs
-            .pcap
-            .avc_epochs
-            .insert(frame.id, stream.epoch);
+        draft.container_configs.pcap.avc.insert(
+            frame.id,
+            Record {
+                epoch: stream.epoch,
+                track: frame.track_id,
+                packets: frame.packet_ids.len(),
+                complete: complete.is_some(),
+            },
+        );
         frame.gop_index = stream.gop;
         let Some(nals) = complete else {
             frame.is_corrupted = true;
@@ -257,108 +295,92 @@ pub(super) fn index(
         frame.gop_index = stream.gop;
         frame.is_corrupted |= gap && kind == FrameKind::VideoDelta;
     }
-    if !streams.is_empty() {
-        draft.container_configs.project = Some(|configs, id| {
-            let records = &configs.pcap;
-            records
-                .avc_epochs
-                .get(&id)
-                .copied()
-                .or_else(|| records.audio(id).map(|audio| audio.epoch))
-                .map(crate::ingest::RecordMetadata::epoch)
-        });
-    }
+    super::PcapRecords::install(draft);
     Ok(())
 }
 
-pub(crate) fn fragments(record: RecordContext<'_>) -> Option<Vec<ByteBacking>> {
-    let frame = record.frame;
-    if !frame.is_corrupted
-        && frame.codec == crate::codecs::AVC
-        && frame.packet_ids.len() == frame.sub_units.len()
-    {
-        return assemble(record.source, frame, record.units);
+impl Record {
+    pub(super) fn project(&self, input: UnitInput<'_>) -> AnalyzerResult<Vec<SourceUnit>> {
+        self.checked(input)
+            .ok_or_else(|| AnalyzerError::InvalidRange("Incomplete AVC access unit".into()))
     }
-    None
-}
 
-/// Recheck packet ownership on a published session. In particular, a
-/// partial or replaced list cannot borrow bytes from another access unit.
-fn validate(session: &AnalysisSession, frame: &MediaFrame) -> AnalyzerResult<()> {
-    let mut children = packets(frame, &session.sub_units);
-    let valid = !frame.packet_ids.is_empty()
-        && frame.packet_ids.iter().all(|&id| {
-            session
-                .packet(id)
-                .zip(children.next())
-                .is_some_and(|(p, unit)| {
-                    p.frame_id == Some(frame.id)
-                        && unit.frame_id == frame.id
-                        && p.byte_range == unit.byte_range
-                })
-        })
-        && children.next().is_none();
-    if valid {
-        Ok(())
-    } else {
-        Err(AnalyzerError::InvalidRange(
-            "Incomplete AVC access unit".into(),
-        ))
-    }
-}
-
-/// Repeated parameter sets can restore a configuration, but only a new
-/// random access point can replace the pictures lost at a sequence gap.
-pub(crate) fn for_decode(
-    session: &AnalysisSession,
-    frame: &MediaFrame,
-) -> AnalyzerResult<Option<Vec<ByteBacking>>> {
-    let Some(index) = session.builtin() else {
-        return Ok(None);
-    };
-    let epochs = &index.container_configs.pcap.avc_epochs;
-    let Some(epoch) = epochs.get(&frame.id) else {
-        return Ok(None);
-    };
-    if frame.kind == FrameKind::VideoDelta
-        && let Some(key) = session.nearest_keyframe_before(frame.id)
-        && epochs.get(&key) != Some(epoch)
-    {
-        return Err(AnalyzerError::InvalidRange(
-            "Missing AVC reference after packet loss".into(),
-        ));
-    }
-    validate(session, frame)?;
-    if frame.sub_units.len() == frame.packet_ids.len() {
-        return assemble(&session.source, frame, &session.sub_units)
-            .map(Some)
-            .ok_or_else(|| AnalyzerError::InvalidRange("Incomplete AVC access unit".into()));
-    }
-    Ok(None)
-}
-
-pub(crate) fn reassembled(session: &AnalysisSession, id: FrameId) -> Option<Vec<ByteBacking>> {
-    let frame = session.frame(id)?;
-    if frame.codec != crate::codecs::AVC
-        || frame.packet_ids.len() != frame.sub_units.len()
-        || frame.packet_ids.is_empty()
-        || session.format.profile.boundary != crate::RecordBoundary::Fragment
-    {
-        return None;
-    }
-    validate(session, frame).ok()?;
-    assemble(&session.source, frame, &session.sub_units)
-}
-
-/// Order snapshots by physical arrival. The first/last fragment boundaries
-/// are timeline keys only, never the byte range of a reconstructed NAL.
-pub(crate) fn arrival(backing: &ByteBacking) -> (usize, usize) {
-    match backing {
-        ByteBacking::StreamSlice { layer_range, .. } => (layer_range.start, layer_range.end),
-        ByteBacking::Reassembled { source_ranges, .. } => (
-            source_ranges.first().expect("FU-A start").start,
-            source_ranges.last().expect("FU-A end").end,
-        ),
-        _ => unreachable!("only RTP units from assemble"),
+    fn checked(&self, input: UnitInput<'_>) -> Option<Vec<SourceUnit>> {
+        let frame = input.frame;
+        if !self.complete
+            || frame.track_id != self.track
+            || frame.codec != crate::codecs::AVC
+            || self.packets != frame.packet_ids.len()
+        {
+            return None;
+        }
+        let nals = assemble(input)?;
+        let physical = nals
+            .iter()
+            .all(|b| matches!(b, ByteBacking::StreamSlice { .. }));
+        if frame.sub_units.len() != self.packets + if physical { nals.len() } else { 0 } {
+            return None;
+        }
+        let mut owners = frame.packet_ids.iter().copied().peekable();
+        let mut units = Vec::with_capacity(nals.len());
+        for (index, backing) in nals.into_iter().enumerate() {
+            let (packet, before, after) = match &backing {
+                ByteBacking::StreamSlice {
+                    outer_range,
+                    layer_range,
+                } => {
+                    // A STAP-A packet can own several consecutive units.
+                    let packet = loop {
+                        let id = *owners.peek()?;
+                        let owner = input.packets.get(id.0 as usize)?;
+                        if owner.byte_range == *outer_range {
+                            break id;
+                        }
+                        owners.next();
+                    };
+                    (Some(packet), layer_range.start, layer_range.end)
+                }
+                ByteBacking::Reassembled { source_ranges, .. } => {
+                    // Fragment endpoints order snapshots only. The backing
+                    // remains disjoint and the reconstructed header has no ID.
+                    (
+                        None,
+                        source_ranges.first()?.start,
+                        source_ranges.last()?.end,
+                    )
+                }
+                _ => return None,
+            };
+            let (unit, target) = if physical {
+                let id = frame.sub_units[self.packets + index];
+                let child = input.units.get(id.0 as usize)?;
+                let header = *input.source.slice(before..after).ok()?.first()?;
+                if child.id != id
+                    || child.frame_id != frame.id
+                    || child.byte_range != (before..after)
+                    || !matches!(
+                        child.kind,
+                        SubUnitKind::Tagged {
+                            schema: crate::units::H264_NALU,
+                            code,
+                        } if code == u8::from(NALUType::from_header_byte(header))
+                    )
+                {
+                    return None;
+                }
+                (Some(id), child.inspect_target)
+            } else {
+                (None, crate::targets::H264_NALU)
+            };
+            units.push(SourceUnit {
+                unit,
+                packet,
+                target,
+                backing,
+                before,
+                after,
+            });
+        }
+        Some(units)
     }
 }

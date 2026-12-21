@@ -33,33 +33,58 @@ pub fn avc_units(
     session: &crate::AnalysisSession,
     id: crate::FrameId,
 ) -> crate::AnalyzerResult<impl Iterator<Item = crate::AnalyzerResult<AvcUnit<'_>>>> {
-    use crate::{index::parameters::ParameterQuery, ingest::pcap::avc};
+    use crate::index::parameters::ParameterQuery;
     let frame = session
         .frame(id)
         .filter(|frame| frame.codec == codecs::AVC)
         .ok_or_else(|| crate::AnalyzerError::InvalidRange("Missing AVC access unit".into()))?;
-    let extra = avc::for_decode(session, frame)?;
-    let indexed = frame.sub_units.iter().filter_map(|&id| {
-        let unit = session.sub_unit(id)?;
-        matches!(
-            unit.kind,
-            SubUnitKind::Tagged {
-                schema: u::H264_NALU,
-                ..
-            }
-        )
-        .then(|| {
-            (
-                Some(id),
-                unit.byte_range.start,
-                session.source.slice_bytes(unit.byte_range.clone()),
-            )
-        })
-    });
-    let assembled = extra
+    let projection = crate::ingest::projected_units(session, frame).transpose()?;
+    if projection.is_some()
+        && frame.kind == FrameKind::VideoDelta
+        && let Some(key) = session.nearest_keyframe_before(id)
+        && let Some(index) = session.builtin()
+    {
+        // Repeating parameter sets does not recover reference pictures lost
+        // when the reader crossed a discontinuity.
+        let epoch = |frame| {
+            index
+                .container_configs
+                .metadata(frame)
+                .binding
+                .and_then(|binding| binding.discontinuity)
+        };
+        if epoch(key) != epoch(id) {
+            return Err(crate::AnalyzerError::InvalidRange(
+                "Missing AVC reference after a discontinuity".into(),
+            ));
+        }
+    }
+    let indexed = projection
+        .is_none()
+        .then_some(&frame.sub_units)
         .into_iter()
         .flatten()
-        .map(|backing| (None, avc::arrival(&backing).0, backing.bytes(session)));
+        .filter_map(|&id| {
+            let unit = session.sub_unit(id)?;
+            matches!(
+                unit.kind,
+                SubUnitKind::Tagged {
+                    schema: u::H264_NALU,
+                    ..
+                }
+            )
+            .then(|| {
+                (
+                    Some(id),
+                    unit.byte_range.start,
+                    session.source.slice_bytes(unit.byte_range.clone()),
+                )
+            })
+        });
+    let assembled = projection
+        .into_iter()
+        .flatten()
+        .map(|unit| (unit.unit, unit.before, unit.backing.bytes(session)));
     Ok(indexed.chain(assembled).map(move |(unit, start, bytes)| {
         Ok(AvcUnit {
             unit,
