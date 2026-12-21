@@ -9,7 +9,7 @@
 use super::*;
 use crate::header::{Vp9ColorSpace, Vp9Profile};
 
-fn packets(ivf: &[u8]) -> [&[u8]; 3] {
+fn packets<const N: usize>(ivf: &[u8]) -> [&[u8]; N] {
     let mut data = &ivf[32..];
     let frames = std::array::from_fn(|_| {
         let size = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
@@ -25,7 +25,7 @@ fn compare(ivf: &[u8], depth: u8, chroma: (usize, usize), rgb: bool, expected: [
     let mut decoder = Decoder::new();
     let mut reader = SyntaxReader::default();
     let mut sums = [0u64; 3];
-    for (id, raw) in packets(ivf).into_iter().enumerate() {
+    for (id, raw) in packets::<3>(ivf).into_iter().enumerate() {
         let symbols = ParsedFrame::inspect_slice_with(
             raw,
             SyntaxRequest {
@@ -180,7 +180,7 @@ fn non_420_planes_and_srgb_match_native_libvpx_samples() {
 
 #[test]
 fn high_depth_hidden_refresh_survives_a_cancelled_or_truncated_inter_tile() {
-    let [key, inter, _] = packets(include_bytes!("../../../tests/data/440-12.ivf"));
+    let [key, inter, _] = packets::<3>(include_bytes!("../../../tests/data/440-12.ivf"));
     let mut hidden = key.to_vec();
     hidden[0] &= !1; // profile 3: show_frame follows reserved_zero and frame_type
     let mut decoder = Decoder::new();
@@ -275,7 +275,7 @@ fn surface_limits_charge_both_native_chroma_dimensions() {
     assert!(Frame::fits(4096, 4352, color));
     assert!(!Frame::fits(4097, 4352, color));
 
-    let [key, ..] = packets(include_bytes!("../../../tests/data/444-8.ivf"));
+    let [key, ..] = packets::<3>(include_bytes!("../../../tests/data/444-8.ivf"));
     let mut header = Vp9FrameHeader::inspect(key).unwrap();
     let Vp9FrameHeaderKind::KeyFrame { ref mut info, .. } = header.kind else {
         unreachable!()
@@ -292,4 +292,65 @@ fn surface_limits_charge_both_native_chroma_dimensions() {
         })
     ));
     assert!(decoder.origin(0).is_none());
+}
+
+// Replace the independently encoded error-resilient frame's found_ref
+// with explicit 47×51 dimensions, and use a hidden 35×29 reference.
+// Both libvpx and FFmpeg's native VP9 decoder produced these checksums.
+#[test]
+fn scaled_prediction_samples_each_axis_on_the_referenced_plane() {
+    for (data, uv_size, expected) in [
+        (
+            include_bytes!("../../../tests/data/scaled-422-10.ivf").as_slice(),
+            (24, 51),
+            [0x091d0ddb630287f9, 0xdf1dc8d28d1b9fee, 0xd75930a7f7eabc6a],
+        ),
+        (
+            include_bytes!("../../../tests/data/scaled-440-12.ivf").as_slice(),
+            (47, 26),
+            [0xdb8e5097396bab5b, 0x87353e9b80228b95, 0x96a4430ff18a0545],
+        ),
+    ] {
+        let [key, inter] = packets(data);
+        let mut decoder = Decoder::new();
+        let reference =
+            Decoded::decode_with_exact(key, request(&mut decoder, 0, &mut || false)).unwrap();
+        assert!(!reference.header.shown());
+        let next =
+            Decoded::decode_with_exact(inter, request(&mut decoder, 1, &mut || false)).unwrap();
+        assert_eq!(next.used_slots, 1);
+        let map = next.inspection.unwrap();
+        for (i, plane) in next.frame.planes.iter().enumerate() {
+            assert_eq!(
+                (plane.width, plane.height),
+                if i == 0 { (47, 51) } else { uv_size }
+            );
+            let checksum = plane.visible().flatten().fold(0u64, |sum, &v| {
+                sum.wrapping_mul(31).wrapping_add(u64::from(v))
+            });
+            assert_eq!(checksum, expected[i]);
+            let source = &reference.frame.planes[i];
+            let mut observed = false;
+            for y in (0..plane.height).step_by(4) {
+                for x in (0..plane.width).step_by(4) {
+                    for prediction in map.prediction(i, x, y).unwrap() {
+                        if prediction.source.is_some() {
+                            for read in prediction.reads {
+                                let (x, y) = read.at.unwrap();
+                                assert!(
+                                    (x as usize) < source.width && (y as usize) < source.height
+                                );
+                                assert_eq!(
+                                    read.value,
+                                    source.data[y as usize * source.stride + x as usize]
+                                );
+                                observed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(observed);
+        }
+    }
 }
