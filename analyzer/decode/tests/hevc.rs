@@ -1680,6 +1680,55 @@ fn sequential_cra_rasl_and_trailing_pictures_reuse_the_previous_gop() {
 }
 
 #[test]
+fn thumbnail_selection_follows_the_active_hevc_format() {
+    // libx265 4:4:4, a 32×32 red IDR with no informational SEI.
+    // All three sequences reuse parameter set IDs on one track.
+    const CHROMA_444: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03,
+        0x00, 0x9e, 0x28, 0x00, 0x00, 0x03, 0x00, 0x00, 0x1e, 0xba, 0x02, 0x40, 0x00, 0x00, 0x00,
+        0x01, 0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x28, 0x00, 0x00, 0x03,
+        0x00, 0x00, 0x1e, 0x90, 0x08, 0x41, 0x0b, 0x2d, 0xd5, 0xc9, 0x95, 0xe0, 0x2d, 0x01, 0x00,
+        0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x19, 0x08, 0x00, 0x00, 0x00, 0x01, 0x44,
+        0x01, 0xc1, 0x73, 0x18, 0x30, 0x08, 0x90, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf, 0x78, 0xf7,
+        0x04, 0x03, 0xff, 0xdb, 0xa3, 0xff, 0xed, 0x27, 0xd2, 0xf6, 0xc5, 0x0c,
+    ];
+    let (session, _) = stream([TRANSLATION, CHROMA_444, TRANSLATION].concat());
+    let keys: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert!(keys.iter().all(|f| f.track_id == keys[0].track_id));
+    let playback = analyzer_decode::playback();
+    let mut decoder = playback.video();
+    let middle = keys[1].id;
+    assert!(!decoder.supports_thumbnail(&session, middle));
+    assert!(decoder.decode_frame(&session, middle).frame().is_none());
+    let slice = session.picture_references(middle).unwrap().slices[0].sub_unit_id;
+    let unit = session.sub_unit(slice).unwrap();
+    let inspect = playback.unit_inspector(&session, slice).unwrap();
+    let view = inspect(&session, unit, None, &mut || false).unwrap();
+    assert!(
+        view.tree
+            .find_by_path("slice_segment_header.slice_type")
+            .is_some()
+    );
+    assert_eq!(
+        view.raw_bytes.as_ref(),
+        session.source.slice(unit.byte_range.clone()).unwrap()
+    );
+    for key in [keys[2], keys[0]] {
+        assert!(decoder.supports_thumbnail(&session, key.id));
+        assert!(matches!(
+            decoder.decode_thumbnail(&session, key.id, || false),
+            DecodeState::Ready(_)
+        ));
+    }
+    assert!(!decoder.supports_thumbnail(&session, middle));
+}
+
+#[test]
 fn unit_inspection_keeps_complete_nal_coordinates_through_cra_and_cancellation() {
     let (session, ids) = stream(OPEN_GOP);
     let playback = analyzer_decode::playback();

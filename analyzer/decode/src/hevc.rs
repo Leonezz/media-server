@@ -80,6 +80,13 @@ impl crate::video::PictureDecoder for HevcDecoder {
     fn supports_thumbnail(&self, session: &AnalysisSession, id: FrameId) -> bool {
         session.picture_references(id).is_some_and(|p| {
             decode_start(p).is_some() && !p.skipped_rasl() && p.missing_slot_count() == 0
+        }) && session.hevc_decoder_parameters(id).is_some_and(|params| {
+            let sps = params.sequence;
+            analyzer_inputs::model::supports_hevc_preview_format(
+                sps.chroma_format_idc.as_u8(),
+                sps.bit_depth_luma.get(),
+                sps.bit_depth_chroma.get(),
+            )
         })
     }
 
