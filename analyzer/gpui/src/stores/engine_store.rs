@@ -168,6 +168,12 @@ pub struct EngineStore {
 pub(crate) struct RecordsRequested(pub SessionId);
 impl gpui::EventEmitter<RecordsRequested> for EngineStore {}
 
+/// Emitted even when the originating tab no longer accepts the export result.
+pub(crate) struct ExportFinished {
+    pub failed: bool,
+}
+impl gpui::EventEmitter<ExportFinished> for EngineStore {}
+
 impl EngineStore {
     pub fn new(initial_sessions: Vec<OpenedSession>) -> Self {
         let (engine, initial_effects) = WorkspaceEngine::from_prepared(initial_sessions);
@@ -190,11 +196,9 @@ impl EngineStore {
     }
 
     pub fn can_restart(&self) -> bool {
-        self.engine.tabs.is_empty()
-            && !self.engine.live_start_pending()
-            && self.files.is_empty()
-            && self.live_handles.is_empty()
-            && self.active_exports == 0
+        // Quitting cancels reads and stops captures. A disk write must finish
+        // in this process before the platform can hand off to the new one.
+        self.active_exports == 0
     }
 
     pub fn start_background_tasks(&mut self, cx: &mut Context<Self>) {

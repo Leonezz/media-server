@@ -1,11 +1,11 @@
-//! One window-lifetime sampler and updater. Only this element and the open
-//! details dialog observe new readings, never the media views or their stores.
+//! One window-lifetime sampler and updater. Only the status bar and open
+//! settings or details panels observe new readings, never the media views.
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    assets::IconName, div, prelude::FluentBuilder, px,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, assets::IconName, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use rust_i18n::t;
@@ -22,8 +22,45 @@ use crate::{
         resources::{Sampler, Usage},
         update::{self, Update},
     },
-    stores::EngineStore,
+    stores::{EngineStore, engine_store::ExportFinished},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restart {
+    Ready,
+    AfterExports,
+    ExportFailed,
+}
+
+enum RestartEvent {
+    Request,
+    Cancel,
+    ExportFinished { failed: bool },
+}
+
+impl Restart {
+    /// Request the platform handoff only once, on a click or the last successful write.
+    fn should_restart(&mut self, event: RestartEvent, can_restart: bool) -> bool {
+        match (*self, event) {
+            (Self::Ready | Self::ExportFailed, RestartEvent::Request)
+            | (Self::AfterExports, RestartEvent::ExportFinished { failed: false }) => {
+                *self = if can_restart {
+                    Self::Ready
+                } else {
+                    Self::AfterExports
+                };
+                return can_restart;
+            }
+            (Self::AfterExports, RestartEvent::Cancel) => *self = Self::Ready,
+            // Keep the session available for retry, even if other writes succeed.
+            (Self::AfterExports, RestartEvent::ExportFinished { failed: true }) => {
+                *self = Self::ExportFailed;
+            }
+            _ => {}
+        }
+        false
+    }
+}
 
 enum UpdateState {
     Idle,
@@ -31,7 +68,11 @@ enum UpdateState {
     Current,
     Available(Update),
     Installing(Arc<update::Progress>),
-    Installed { path: PathBuf, version: String },
+    Installed {
+        path: PathBuf,
+        version: String,
+        restart: Restart,
+    },
     Failed(update::UpdateError),
 }
 
@@ -53,6 +94,7 @@ pub(super) struct SystemStatus {
     engine: Entity<EngineStore>,
     usage: Usage,
     update: UpdateState,
+    _exports: Subscription,
     _poll: Task<()>,
 }
 
@@ -87,6 +129,14 @@ impl SystemStatus {
             }
         });
         let mut status = Self {
+            _exports: cx.subscribe(&engine, |status, _, event: &ExportFinished, cx| {
+                status.restart(
+                    RestartEvent::ExportFinished {
+                        failed: event.failed,
+                    },
+                    cx,
+                );
+            }),
             engine,
             usage: Usage::default(),
             update: UpdateState::Idle,
@@ -123,6 +173,7 @@ impl SystemStatus {
                             .map(|path| UpdateState::Installed {
                                 path,
                                 version: release.version.to_string(),
+                                restart: Restart::Ready,
                             })
                     } else {
                         update::check()
@@ -140,43 +191,77 @@ impl SystemStatus {
         .detach();
     }
 
-    fn activate_update(&mut self, cx: &mut Context<Self>) {
-        match &self.update {
-            UpdateState::Available(release) if release.installable => {
+    fn restart(&mut self, event: RestartEvent, cx: &mut Context<Self>) {
+        let UpdateState::Installed { path, restart, .. } = &mut self.update else {
+            return;
+        };
+        if restart.should_restart(event, self.engine.read(cx).can_restart()) {
+            cx.set_restart_path(path.clone());
+            cx.restart();
+        }
+        cx.notify();
+    }
+
+    fn activate_update(&mut self, action: UpdateAction, cx: &mut Context<Self>) {
+        // A check or a write may have completed since this button was drawn.
+        // Never turn a stale click into permission to install or restart.
+        match (action, &self.update) {
+            (UpdateAction::Check, _) => self.run(None, cx),
+            (UpdateAction::Install, UpdateState::Available(release)) if release.installable => {
                 self.run(Some(release.clone()), cx)
             }
-            UpdateState::Available(release) => cx.open_url(&release.page()),
-            UpdateState::Installed { path, .. } if self.engine.read(cx).can_restart() => {
-                cx.set_restart_path(path.clone());
-                cx.restart();
+            (UpdateAction::Download, UpdateState::Available(release)) => {
+                cx.open_url(&release.page())
             }
-            _ => self.run(None, cx),
+            (UpdateAction::Restart, _) => self.restart(RestartEvent::Request, cx),
+            (UpdateAction::CancelRestart, _) => self.restart(RestartEvent::Cancel, cx),
+            _ => {}
         }
+    }
+
+    pub(super) fn panels(
+        owner: Entity<Self>,
+        cx: &mut App,
+    ) -> (Entity<UpdatePanel>, Entity<ProcessPanel>) {
+        let updates = cx.new(|cx: &mut Context<UpdatePanel>| UpdatePanel {
+            _observe: cx.observe(&owner, |_, _, cx| cx.notify()),
+            owner: owner.clone(),
+        });
+        let process = cx.new(|cx: &mut Context<ProcessPanel>| ProcessPanel {
+            _observe: cx.observe(&owner, |_panel, _, cx| {
+                #[cfg(feature = "diagnostics")]
+                {
+                    _panel.latency = None;
+                }
+                cx.notify();
+            }),
+            #[cfg(feature = "diagnostics")]
+            latency: None,
+            owner,
+        });
+        (updates, process)
     }
 
     pub(super) fn details(&self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
-        let owner = cx.entity();
-        let details = cx.new(|cx: &mut Context<Details>| Details {
-            #[cfg(not(feature = "diagnostics"))]
-            _observe: cx.observe(&owner, |_, _, cx| cx.notify()),
-            #[cfg(feature = "diagnostics")]
-            _observe: cx.observe_in(&owner, window, |this, _, window, cx| {
-                this.latency = window_latency(window);
-                cx.notify();
-            }),
-            #[cfg(feature = "diagnostics")]
-            latency: window_latency(window),
-            owner,
-        });
+        let (updates, process) = Self::panels(cx.entity(), cx);
         window.open_dialog(cx, move |dialog, window, _| {
+            let scale = design::current().text_size.factor();
+            // Reserve the title and margins, leaving a short window scrollable.
+            let body_height = window.viewport_size().height - px(128.) * scale;
             dialog
                 .title(t!("system_about"))
-                .w((window.viewport_size().width - px(32.))
-                    .min(px(458.) * design::current().text_size.factor()))
-                .child(details.clone())
+                .w((window.viewport_size().width - px(32.)).min(px(576.) * scale))
+                .child(
+                    div()
+                        .id("system-details")
+                        .max_h(body_height.max(px(0.)))
+                        .overflow_y_scroll()
+                        .child(updates.clone())
+                        .child(process.clone()),
+                )
         });
     }
 
@@ -223,6 +308,10 @@ impl Render for SystemStatus {
         let badge = match self.update {
             UpdateState::Available(_) => Some(t!("system_available")),
             UpdateState::Installing(_) => Some(t!("system_installing")),
+            UpdateState::Installed {
+                restart: Restart::AfterExports,
+                ..
+            } => Some(t!("system_restart_queued")),
             UpdateState::Installed { .. } => Some(t!("system_installed")),
             _ => None,
         };
@@ -293,15 +382,195 @@ impl Render for SystemStatus {
     }
 }
 
-struct Details {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateAction {
+    Check,
+    Checking,
+    Install,
+    Installing,
+    Download,
+    Restart,
+    CancelRestart,
+}
+
+impl UpdateAction {
+    fn label(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Check => t!("action_check_update"),
+            Self::Checking => t!("system_check_progress"),
+            Self::Install => t!("system_install"),
+            Self::Installing => t!("system_install_progress"),
+            Self::Download => t!("system_download"),
+            Self::Restart => t!("system_restart"),
+            Self::CancelRestart => t!("system_cancel_restart"),
+        }
+    }
+}
+
+impl UpdateState {
+    fn controls(&self) -> (String, UpdateAction) {
+        match self {
+            Self::Idle => (
+                if update::automatic() {
+                    t!("prefs_check_off")
+                } else {
+                    t!("system_manual")
+                }
+                .into_owned(),
+                UpdateAction::Check,
+            ),
+            Self::Checking => (t!("system_checking").into(), UpdateAction::Checking),
+            Self::Current => (t!("system_latest").into(), UpdateAction::Check),
+            Self::Available(release) if release.installable => (
+                t!("system_download_hint", version = release.version).into_owned(),
+                UpdateAction::Install,
+            ),
+            Self::Available(release) => (
+                t!("system_manual_hint", version = release.version).into_owned(),
+                UpdateAction::Download,
+            ),
+            Self::Installing(progress) => {
+                let (received, total) = progress.bytes();
+                let message = if received == 0 {
+                    t!("system_verify").into()
+                } else if total == 0 {
+                    t!("system_downloaded", size = memory(Some(received))).into_owned()
+                } else if received < total {
+                    t!(
+                        "system_downloading",
+                        received = memory(Some(received)),
+                        total = memory(Some(total))
+                    )
+                    .into_owned()
+                } else {
+                    t!("system_install_hint").into()
+                };
+                (message, UpdateAction::Installing)
+            }
+            Self::Installed {
+                version, restart, ..
+            } => match restart {
+                Restart::Ready => (
+                    t!("system_restart_hint", version = version).into_owned(),
+                    UpdateAction::Restart,
+                ),
+                Restart::AfterExports => (
+                    t!("system_restart_pending", version = version).into_owned(),
+                    UpdateAction::CancelRestart,
+                ),
+                Restart::ExportFailed => (
+                    t!("system_restart_export_failed", version = version).into_owned(),
+                    UpdateAction::Restart,
+                ),
+            },
+            Self::Failed(error) => (error.user_message(), UpdateAction::Check),
+        }
+    }
+}
+
+/// Each dialog observes the same window-owned operation, so navigating away
+/// or closing settings neither cancels a download nor starts a second check.
+pub(super) struct UpdatePanel {
+    owner: Entity<SystemStatus>,
+    _observe: Subscription,
+}
+
+impl Render for UpdatePanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = &self.owner.read(cx).update;
+        let (message, button) = state.controls();
+        let (link, page) = match state {
+            UpdateState::Available(release) if release.installable => {
+                (t!("system_notes"), release.page())
+            }
+            _ => (t!("system_releases"), update::RELEASES.to_owned()),
+        };
+        let owner = self.owner.clone();
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                action("release-page")
+                    .label(link)
+                    .icon(IconName::ArrowUpRight)
+                    .on_click(move |_, _, cx| cx.open_url(&page)),
+            )
+            .when(matches!(state, UpdateState::Available(_)), |el| {
+                let owner = self.owner.clone();
+                el.child(
+                    action("recheck-update")
+                        .label(t!("system_recheck"))
+                        .on_click(move |_, _, cx| {
+                            owner.update(cx, |status, cx| {
+                                status.activate_update(UpdateAction::Check, cx)
+                            })
+                        }),
+                )
+            })
+            .child(
+                primary("check-update")
+                    .label(button.label())
+                    .disabled(matches!(
+                        button,
+                        UpdateAction::Checking | UpdateAction::Installing
+                    ))
+                    .on_click(move |_, _, cx| {
+                        owner.update(cx, |status, cx| status.activate_update(button, cx))
+                    }),
+            );
+        let failed = matches!(
+            state,
+            UpdateState::Failed(_)
+                | UpdateState::Installed {
+                    restart: Restart::ExportFailed,
+                    ..
+                }
+        );
+        div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .py_3()
+            .border_b_1()
+            .border_color(colors::rule())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(heading(
+                        t!("system_updates", version = update::VERSION).into_owned(),
+                    ))
+                    .child(actions),
+            )
+            .child(
+                readout("update-state", message.clone())
+                    .text_size(metrics().small)
+                    .text_color(if failed {
+                        colors::danger()
+                    } else {
+                        colors::text_secondary()
+                    })
+                    .child(message),
+            )
+    }
+}
+
+pub(super) struct ProcessPanel {
     owner: Entity<SystemStatus>,
     _observe: Subscription,
     #[cfg(feature = "diagnostics")]
-    latency: String,
+    latency: Option<String>,
 }
 
-impl Render for Details {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for ProcessPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.owner.read(cx);
         let [cpu, _, ram] = status.readings();
         let threads = status
@@ -324,108 +593,19 @@ impl Render for Details {
             (t!("system_peak"), memory(status.usage.peak)),
             (t!("system_threads"), threads),
         ];
-        let (message, button) = match &status.update {
-            UpdateState::Idle => (
-                if update::automatic() {
-                    t!("prefs_check_off")
-                } else {
-                    t!("system_manual")
-                }
-                .into_owned(),
-                t!("action_check_update"),
-            ),
-            UpdateState::Checking => (t!("system_checking").into(), t!("system_check_progress")),
-            UpdateState::Current => (t!("system_latest").into(), t!("system_recheck")),
-            UpdateState::Available(release) if release.installable => (
-                t!("system_download_hint", version = release.version).into_owned(),
-                t!("system_install"),
-            ),
-            UpdateState::Available(release) => (
-                t!("system_manual_hint", version = release.version).into_owned(),
-                t!("system_download"),
-            ),
-            UpdateState::Installing(progress) => {
-                let (received, total) = progress.bytes();
-                let message = if received == 0 {
-                    t!("system_verify").into()
-                } else if total == 0 {
-                    t!("system_downloaded", size = memory(Some(received))).into_owned()
-                } else if received < total {
-                    t!(
-                        "system_downloading",
-                        received = memory(Some(received)),
-                        total = memory(Some(total))
-                    )
-                    .into_owned()
-                } else {
-                    t!("system_install_hint").into()
-                };
-                (message, t!("system_install_progress"))
-            }
-            UpdateState::Installed { version, .. } => (
-                t!("system_restart_hint", version = version).into_owned(),
-                t!("system_restart"),
-            ),
-            UpdateState::Failed(error) => (error.user_message(), t!("system_recheck")),
-        };
-        let disabled = match status.update {
-            UpdateState::Checking | UpdateState::Installing(_) => true,
-            UpdateState::Installed { .. } => !status.engine.read(cx).can_restart(),
-            _ => false,
-        };
-        let (link, page) = match &status.update {
-            UpdateState::Available(release) if release.installable => {
-                (t!("system_notes"), release.page())
-            }
-            _ => (t!("system_releases"), update::RELEASES.to_owned()),
-        };
-        let owner = self.owner.clone();
-        let actions = div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                primary("check-update")
-                    .label(button)
-                    .disabled(disabled)
-                    .on_click(move |_, _, cx| owner.update(cx, SystemStatus::activate_update)),
-            )
-            .child(
-                action("release-page")
-                    .label(link)
-                    .icon(IconName::ArrowUpRight)
-                    .on_click(move |_, _, cx| cx.open_url(&page)),
-            );
-        // Reserve the dialog title and margins. A fixed fraction hides the
-        // last row even when a short window has room for the entire panel.
-        let body_height =
-            window.viewport_size().height - px(128.) * design::current().text_size.factor();
         let body = div()
-            .id("system-details")
-            .max_h(body_height.max(px(0.)))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
+            .pt_3()
             .text_size(metrics().font)
-            .text_color(colors::text_secondary())
-            .child(heading(
-                t!("system_updates", version = update::VERSION).into_owned(),
-            ))
-            .child(
-                readout("update-state", message.clone())
-                    .flex_none()
-                    .when(matches!(status.update, UpdateState::Failed(_)), |d| {
-                        d.text_color(colors::danger())
-                    })
-                    .child(message),
-            )
-            .child(actions);
+            .text_color(colors::text_secondary());
         #[cfg(feature = "diagnostics")]
-        let body = body.child(profile_controls(window, &self.latency, cx));
-        body.child(div().flex_none().w_full().h(px(1.)).bg(colors::border()))
-            .child(heading(t!("system_process")))
+        let body = {
+            let latency = self.latency.get_or_insert_with(|| window_latency(_window));
+            body.child(profile_controls(_window, latency, cx))
+        };
+        body.child(heading(t!("system_process")))
             .child(
                 div()
                     .flex_none()
@@ -453,8 +633,8 @@ impl Render for Details {
 
 #[cfg(feature = "diagnostics")]
 fn window_latency(window: &Window) -> String {
-    // GPUI snapshots clone histograms. Only read them while the panel is open,
-    // on the existing status tick, never from a per-frame render callback.
+    // GPUI snapshots clone histograms. Read once per status tick, and only
+    // when the process panel is actually visible.
     let draw = window.frame_duration_snapshot().draw_duration_histogram;
     let input = window.input_latency_snapshot().latency_histogram;
     let millis = |ns| format!("{:.1} ms", ns as f64 / 1_000_000.);
@@ -475,7 +655,7 @@ fn window_latency(window: &Window) -> String {
 fn profile_controls(
     window: &Window,
     latency: &str,
-    cx: &Context<Details>,
+    cx: &Context<ProcessPanel>,
 ) -> impl IntoElement + use<> {
     use gpui::DebugFrameOverlayMode;
 
@@ -567,6 +747,73 @@ fn profile_controls(
 }
 
 #[test]
+fn update_controls_distinguish_manual_check_download_and_restart() {
+    for state in [UpdateState::Idle, UpdateState::Current] {
+        let (_, button) = state.controls();
+        assert_eq!(button, UpdateAction::Check);
+        assert_eq!(button.label(), t!("action_check_update"));
+    }
+    assert_eq!(UpdateState::Checking.controls().1, UpdateAction::Checking);
+    for (installable, expected) in [
+        (false, UpdateAction::Download),
+        (true, UpdateAction::Install),
+    ] {
+        let available = UpdateState::Available(Update {
+            version: semver::Version::new(1, 2, 3),
+            installable,
+        });
+        let (message, button) = available.controls();
+        assert_eq!(button, expected);
+        assert!(message.contains("1.2.3"));
+    }
+    let installing = UpdateState::Installing(Arc::default());
+    assert_eq!(installing.controls().1, UpdateAction::Installing);
+    for (restart, expected) in [
+        (Restart::Ready, UpdateAction::Restart),
+        (Restart::AfterExports, UpdateAction::CancelRestart),
+        (Restart::ExportFailed, UpdateAction::Restart),
+    ] {
+        let installed = UpdateState::Installed {
+            path: "Analyzer.app".into(),
+            version: "1.2.3".into(),
+            restart,
+        };
+        let (message, button) = installed.controls();
+        assert_eq!(button, expected);
+        assert!(message.contains("1.2.3"));
+    }
+}
+
+#[test]
+fn update_restart_runs_once_after_the_last_write_and_never_after_a_failure() {
+    use RestartEvent::{Cancel, ExportFinished, Request};
+
+    let success = || ExportFinished { failed: false };
+    let mut restart = Restart::Ready;
+    assert!(restart.should_restart(Request, true));
+    assert!(!restart.should_restart(success(), true));
+
+    assert!(!restart.should_restart(Request, false));
+    assert!(!restart.should_restart(Cancel, false));
+    assert_eq!(restart, Restart::Ready);
+    assert!(!restart.should_restart(success(), true));
+
+    assert!(!restart.should_restart(Request, false));
+    assert!(!restart.should_restart(success(), false));
+    assert_eq!(restart, Restart::AfterExports);
+    assert!(restart.should_restart(success(), true));
+    assert!(!restart.should_restart(success(), true));
+
+    for last in [true, false] {
+        assert!(!restart.should_restart(Request, false));
+        assert!(!restart.should_restart(ExportFinished { failed: true }, last));
+        assert_eq!(restart, Restart::ExportFailed);
+        assert!(!restart.should_restart(success(), true));
+        assert!(restart.should_restart(Request, true));
+    }
+}
+
+#[test]
 fn update_owner_reports_once_per_failure_and_only_displays_reviewed_fields() {
     use std::io;
 
@@ -608,7 +855,9 @@ fn update_owner_reports_once_per_failure_and_only_displays_reviewed_fields() {
         resource: "releases",
         origin: SourceLocation::caller(),
     };
-    let UpdateState::Failed(message) = UpdateState::failed("check", error) else {
+    let failed = UpdateState::failed("check", error);
+    assert_eq!(failed.controls().1, UpdateAction::Check);
+    let UpdateState::Failed(message) = failed else {
         panic!("expected a failed release check");
     };
     let message = message.user_message();

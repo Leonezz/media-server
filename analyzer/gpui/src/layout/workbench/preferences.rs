@@ -202,8 +202,9 @@ fn switch(
     setting(title, description, control).when(value.is_none(), |el| el.opacity(0.55))
 }
 
-fn general(settings: &DesktopSettings, cx: &App) -> Div {
+fn general(settings: &DesktopSettings, updates: impl IntoElement, cx: &App) -> Div {
     div()
+        .child(updates)
         .child(
             div()
                 .flex()
@@ -314,22 +315,22 @@ fn workspace(
         .child(layout_note(view))
 }
 
-fn about(system: Entity<SystemStatus>, settings: &DesktopSettings) -> Div {
+fn about(settings: &DesktopSettings, updates: impl IntoElement, process: impl IntoElement) -> Div {
     div()
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_3()
-                .py_3()
+                .pt_3()
                 .child(brand(true))
                 .child(div().text_color(colors::text_secondary()).child(format!(
-                    "v{}  ·  {} / {}",
-                    update::VERSION,
+                    "{} / {}",
                     std::env::consts::OS,
                     std::env::consts::ARCH
                 ))),
         )
+        .child(updates)
         .when(update::automatic(), |el| {
             el.child(switch(
                 "preferences-updates",
@@ -339,21 +340,7 @@ fn about(system: Entity<SystemStatus>, settings: &DesktopSettings) -> Div {
                 |s, value| s.check_updates = value,
             ))
         })
-        .child(setting(
-            t!("prefs_version_details"),
-            if update::automatic() {
-                t!("prefs_update_details")
-            } else {
-                t!("system_manual")
-            },
-            action("preferences-system")
-                .outline()
-                .label(t!("prefs_open_details"))
-                .on_click(move |_, w, cx| {
-                    w.close_dialog(cx);
-                    system.update(cx, |status, cx| status.details(w, cx));
-                }),
-        ))
+        .child(process)
 }
 
 pub(in crate::layout) fn open_preferences(
@@ -369,6 +356,7 @@ pub(in crate::layout) fn open_preferences(
     }
     let section = Rc::new(Cell::new(Section::General));
     let layout = Rc::new(Cell::new(view));
+    let (updates, process) = SystemStatus::panels(system, cx);
     window.open_dialog(cx, move |dialog, window, cx| {
         let settings = cx.global::<DesktopSettings>();
         let active = section.get();
@@ -429,14 +417,14 @@ pub(in crate::layout) fn open_preferences(
                 }),
             );
         let content = match active {
-            Section::General => general(settings, cx),
+            Section::General => general(settings, updates.clone(), cx),
             Section::Appearance => appearance_picker(|appearance, cx| {
                 DesktopSettings::change(cx, |settings| settings.appearance = appearance);
             }),
             Section::Workspace => {
                 workspace(layout.clone(), geometry.clone(), owner.clone(), settings)
             }
-            Section::About => about(system.clone(), settings),
+            Section::About => about(settings, updates.clone(), process.clone()),
         };
         let page = div()
             .id(("preferences-scroll", active as usize))

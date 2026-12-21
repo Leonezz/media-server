@@ -222,7 +222,9 @@ impl EngineStore {
             };
             let _ = this.update(cx, |store, cx| {
                 store.active_exports -= 1;
-                store.finish_export(task_id, message, retry.is_some(), retry, cx)
+                let failed = retry.is_some();
+                store.finish_export(task_id, message, failed, retry, cx);
+                cx.emit(ExportFinished { failed });
             });
         })
         .detach();
@@ -287,13 +289,15 @@ mod tests {
     use analyzer_inputs::{ExportRange, demo};
 
     #[test]
-    fn update_restart_waits_for_writes_even_after_the_originating_tab_closes() {
+    fn update_restart_allows_open_sources_but_waits_for_writes_even_after_tab_close() {
         let mut store = EngineStore::new(
             analyzer_runtime::open_example(analyzer_decode::demo::example()).sessions,
         );
-        assert!(!store.can_restart());
+        assert!(store.engine.try_active_tab().is_some());
+        assert!(store.can_restart());
         let task = store.engine.begin_export();
         store.active_exports += 1;
+        assert!(!store.can_restart());
         store
             .engine
             .reduce(AppCommand::CloseTab(store.engine.active_tab));
