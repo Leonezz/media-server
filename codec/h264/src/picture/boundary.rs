@@ -13,12 +13,18 @@ use crate::{
 #[derive(Default)]
 pub struct PictureBoundary {
     sets: AvcParameterSets,
-    previous: Option<SliceHeader>,
+    previous: Option<(SliceHeader, (u32, u32))>,
     prefix: bool,
     suffix_allowed: bool,
 }
 
 impl PictureBoundary {
+    /// Visible luma size selected by the most recently parsed slice. Merely
+    /// receiving an SPS does not make it the active sequence for a picture.
+    pub fn picture_dimensions(&self) -> Option<(u32, u32)> {
+        self.previous.as_ref().map(|(_, size)| *size)
+    }
+
     /// Consume a NAL without its length or start code. A missing NAL breaks
     /// grouping without discarding the stream's parameter sets.
     pub fn observe(&mut self, nal: Bytes) -> NalPlacement {
@@ -46,9 +52,11 @@ impl PictureBoundary {
             IDRSlice | NonIDRSlice => {
                 self.suffix_allowed = true;
                 // Never guess picture identity from first_mb_in_slice alone.
-                if let Ok((slice, _)) = self.sets.parse_slice(&nal) {
-                    let same = previous.is_some_and(|prev| prev.same_picture(&slice));
-                    self.previous = Some(slice);
+                if let Ok((slice, sps)) = self.sets.parse_slice(&nal) {
+                    let same = previous.is_some_and(|(prev, _)| prev.same_picture(&slice));
+                    // The parameter-set store bounds both macroblock counts.
+                    let size = (sps.get_video_width() as u32, sps.get_video_height() as u32);
+                    self.previous = Some((slice, size));
                     if same {
                         return SamePicture;
                     }

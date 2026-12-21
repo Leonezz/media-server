@@ -32,6 +32,12 @@ enum UnitState {
 }
 
 impl PictureBoundary {
+    /// Visible luma size selected by the active first slice segment.
+    pub fn picture_dimensions(&self) -> Option<(u32, u32)> {
+        let sps = &self.first.as_ref()?.sps.sps;
+        Some((sps.cropped_width(), sps.cropped_height()))
+    }
+
     /// Consume one complete NAL without its length or start code. Only a
     /// parsed first slice segment can start a group of consecutive segments.
     pub fn observe(&mut self, nal: Bytes) -> NalPlacement {
