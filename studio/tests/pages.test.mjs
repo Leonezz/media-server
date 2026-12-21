@@ -12,15 +12,71 @@ import { packageCatalog, repository } from '../scripts/packages.mjs';
 const version = '1.3.7';
 const template = await readFile(new URL('../../landing/index.html', import.meta.url), 'utf8');
 
+function elementsOf(html) {
+  const elements = [];
+  function collect(node) {
+    if (node.attrs) elements.push({ tag: node.tagName, ...Object.fromEntries(node.attrs.map(a => [a.name, a.value])) });
+    node.childNodes?.forEach(collect);
+  }
+  collect(parse(html));
+  return elements;
+}
+
+test('Analyzer keeps localized media and downloads within the same site under a subpath', async () => {
+  const source = await readFile(new URL('../../landing/analyzer.html', import.meta.url), 'utf8');
+  const base = origin + 'media-server/';
+  for (const locale of locales) {
+    const url = base + locale.path + 'analyzer/';
+    const html = landingPage(source, locale, null, 'analyzer/');
+    const nodes = elementsOf(html);
+    const canonical = origin + locale.path + 'analyzer/';
+    const lang = locale.lang === 'en' ? 'en' : 'zh';
+    const media = base + 'media/analyzer/' + lang + '/';
+    assert.doesNotMatch(html, / data-en(?:-alt)?=/);
+    assert.equal(nodes.find(n => n.rel === 'canonical').href, canonical);
+    assert.equal(nodes.find(n => n.property === 'og:url').content, canonical);
+    assert.deepEqual(nodes.filter(n => n.rel === 'alternate').map(n => n.href),
+      [origin + 'analyzer/', origin + 'en/analyzer/', origin + 'analyzer/']);
+    const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])['@graph'];
+    assert.equal(graph.find(n => n['@type'] === 'SoftwareApplication').video.contentUrl,
+      origin + 'media/analyzer/' + lang + '/promo.mp4');
+    const links = nodes.filter(n => n.tag === 'a').map(n => new URL(n.href, url).href);
+    assert.ok(links.includes(base + locale.path + '#download-analyzer'));
+    assert.ok(links.includes(base + locale.path + '#download-probe'));
+    assert.ok(links.includes(base + 'media/analyzer/train-passage.mp4'));
+    const video = nodes.find(n => n.tag === 'video');
+    assert.equal(video.preload, 'none');
+    assert.ok('controls' in video && !('autoplay' in video));
+    assert.equal(new URL(video.src, url).href, media + 'promo.mp4');
+    assert.equal(new URL(video.poster, url).href, media + 'motion.webp');
+    const track = nodes.find(n => n.tag === 'track');
+    assert.equal(track.srclang, locale.lang);
+    assert.equal(new URL(track.src, url).href, media + 'promo.vtt');
+    const pages = nodes.filter(n => n.tag === 'figure');
+    assert.deepEqual(nodes.filter(n => n['aria-controls']).map(n => n['aria-controls']), pages.map(n => n.id));
+    for (const figure of pages) {
+      assert.ok(!('hidden' in figure), 'All screenshots are readable without JavaScript');
+      const src = media + figure.id + '.webp';
+      assert.ok(links.includes(src));
+      assert.ok(nodes.some(n => n.tag === 'img' && n.alt && new URL(n.src, url).href === src));
+    }
+    for (const name of ['share.jpg', 'preview.webp', 'motion.webp', 'promo.vtt', 'promo.mp4', ...pages.map(n => n.id + '.webp')]) {
+      await access(new URL('../../landing/media/analyzer/' + lang + '/' + name, import.meta.url));
+    }
+  }
+});
+
+test('the downloadable clip matches the documented record numbers and bit offset', async () => {
+  const clip = await readFile(new URL('../../landing/media/analyzer/train-passage.mp4', import.meta.url));
+  assert.equal(createHash('sha256').update(clip).digest('hex'),
+    '86ed2a4dc80b184722cb1d5f941515fa35205845cb05d3a97be73b2dd266c518');
+  assert.equal(clip[0x2e7beb], 0x9e);
+});
+
 test('both locales render complete, linked pages without JavaScript', () => {
   for (const locale of locales) {
     const html = landingPage(template, locale, null);
-    const elements = [];
-    function collect(node) {
-      if (node.attrs) elements.push({ tag: node.tagName, ...Object.fromEntries(node.attrs.map(a => [a.name, a.value])) });
-      node.childNodes?.forEach(collect);
-    }
-    collect(parse(html));
+    const elements = elementsOf(html);
     const url = origin + locale.path;
     const ids = elements.flatMap(el => el.id ? [el.id] : []);
     assert.equal(ids.length, new Set(ids).size);
@@ -35,6 +91,8 @@ test('both locales render complete, linked pages without JavaScript', () => {
     assert.match(html, locale.lang === 'en' ? /Which frame went wrong\?/ : /如何定位异常帧/);
     assert.match(html, /yam_client --format json pipe -i synthetic/);
     assert.match(html, /yams-probe doctor --demo/);
+    assert.equal(new URL(elements.find(el => el.class?.includes('trace-sample')).href, url).href,
+      url + 'analyzer/#film');
     for (const link of elements.filter(el => el.tag === 'a' && el.href)) {
       if (link.href.startsWith('#')) assert.ok(ids.includes(link.href.slice(1)), link.href);
       if (link.hreflang) assert.equal(new URL(link.href, url).href, link.lang === 'en' ? origin + 'en/' : origin);
@@ -180,6 +238,7 @@ test('Pages only reuses complete master previews with unchanged native inputs', 
     })[path.split('?')[0]], repo, 'new');
   }
   assert.equal(select(), 41);
+  assert.equal(select({ files: [{ filename: 'README.en.md' }, { filename: 'analyzer/ARCHITECTURE.md' }] }), 41);
   assert.equal(select({ meta: { event: 'workflow_dispatch' } }), 41);
   for (const meta of [{ event: 'pull_request' }, { event: 'workflow_run' }, { head_branch: 'topic' },
     { path: '.github/workflows/yams-release.yml' }, { head_repository: { full_name: 'another/repo' } },

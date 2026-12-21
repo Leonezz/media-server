@@ -62,8 +62,8 @@ const products = {
   },
   'yams-analyzer': {
     name: 'YAMS Analyzer',
-    hint: en ? 'Choose Open example in YAMS Analyzer to explore the built-in HTTP-FLV sample.'
-      : '打开 YAMS Analyzer，点击「打开示例」，查看内置的 HTTP-FLV 样本。',
+    hint: en ? 'In Analyzer, open train-passage.mp4, press G and go to record 453. Press 4 to inspect the video.'
+      : '在 Analyzer 打开 train-passage.mp4，按 G 定位到记录 453，再按 4 查看视频。',
   },
   yam_server: {
     name: 'YAMS Server',
@@ -139,6 +139,7 @@ function updateQuickStart() {
     : pkg ? (en ? 'Verify and run' : '校验并运行')
     : (en ? 'Build and run' : '构建并运行');
   document.querySelector('#run-hint').textContent = hint;
+  document.querySelector('#analyzer-start').hidden = !desktop;
   sourceStart.querySelector('code').textContent = source;
   sourceStart.open = !pkg;
   const missing = Boolean(packages && !pkg);
@@ -191,6 +192,10 @@ function updateQuickStart() {
       ? `Keep it running. Report the actual address (default http://127.0.0.1:8000), PID and how to stop only this process. Ask me to open ${studioUrl}, enter that address, click Connect and allow local network access if prompted. No local web project is needed.`
       : `保持服务运行，告诉我实际 HTTP 地址（默认 http://127.0.0.1:8000）、进程号和只停止该进程的方法。引导我打开 ${studioUrl} ，填写该地址，点击连接，并按浏览器提示允许访问本地网络。无需启动前端。`);
   } else {
+    if (desktop) {
+      const sample = document.querySelector('#analyzer-start a[download]').href;
+      instructions.push(en ? `Download ${sample} to the temporary directory.` : `将列车样片 ${sample} 下载到临时目录。`);
+    }
     instructions.push(hint, en ? 'Report what you verified. Do not start a server.' : '告诉我验证结果。无需启动服务端。');
   }
   agentText.textContent = instructions.join('\n\n');

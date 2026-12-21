@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-en="YAMS Analyzer — Trace a frame back to its bits">YAMS Analyzer — 从一帧画面，追到原始比特</title>
+  <meta name="description" content="用 YAMS Analyzer 对照参考帧、解码时序、码流和声音，导出可复现的片段。看 36 秒产品短片，下载同一份列车实拍 MP4，在 macOS 或 Linux 上跟着试。" data-en="Inspect reference frames, timestamps, bitstreams and sound in YAMS Analyzer. Watch the 36-second film and try the same MP4 on macOS or Linux.">
+  <link rel="icon" type="image/svg+xml" href="./analyzer.svg">
+  <link rel="stylesheet" href="./analyzer.css">
+  <script src="./analyzer.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#film" data-en="Skip to the film">跳到影片</a>
+  <header class="wrap">
+    <a class="brand" href="../"><img src="./analyzer.svg" width="38" height="38" alt="">YAMS <b>Analyzer</b></a>
+    <nav>
+      <a class="views-link" href="#explore" data-en="Explore the views">查看界面</a>
+      <a href="https://github.com/Leonezz/media-server">GitHub</a>
+      <span class="locales">
+        <a lang="zh-CN" hreflang="zh-Hans" href="./analyzer/" aria-current="page">中文</a>
+        <a lang="en" hreflang="en" href="./en/analyzer/">EN</a>
+      </span>
+    </nav>
+  </header>
+  <main>
+    <section class="wrap lead" id="film">
+      <div class="pitch">
+        <p class="kicker" data-en="Open-source media inspector">开源音视频分析工具</p>
+        <h1><span data-en="Trace a frame">从一帧画面，</span> <em data-en="back to its bits.">追到原始比特。</em></h1>
+        <p class="intro" data-en="Pick a moment in a file or live stream. See how the picture was built, hear what happened and share a clip your team can replay.">从文件或直播流里选一帧，查看画面如何解码，听听同一时刻的声音。截取这一段，交给同事复现。</p>
+        <div class="actions">
+          <a class="primary" href="../#download-analyzer" data-en="Get Analyzer ↓">下载 Analyzer ↓</a>
+          <a href="#try" data-en="Try this clip →">试试这段视频 →</a>
+        </div>
+        <p class="systems">macOS · Linux x86_64 · Rust / GPUI</p>
+        <a class="release" href="https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2" data-en="Download the version shown · v0.1.0-alpha.2 ↗">下载片中版本 · v0.1.0-alpha.2 ↗</a>
+      </div>
+      <div class="cinema">
+        <div class="player">
+          <video controls playsinline preload="none" width="1440" height="810" poster="./media/analyzer/zh/motion.webp"
+                 src="./media/analyzer/zh/promo.mp4" aria-labelledby="film-name">
+            <track kind="captions" src="./media/analyzer/zh/promo.vtt" srclang="zh-CN" label="简体中文">
+          </video>
+          <button class="play" type="button" hidden>
+            <svg width="17" height="18" viewBox="0 0 17 18" fill="currentColor" aria-hidden="true"><path d="M1 1.6a1 1 0 0 1 1.5-.9l13 7.4a1 1 0 0 1 0 1.8l-13 7.4a1 1 0 0 1-1.5-.9Z"/></svg>
+            <span data-en="Watch the film">播放短片</span><span>0:36</span>
+          </button>
+        </div>
+        <div class="credits">
+          <span id="film-name" data-en="YAMS Analyzer in action · macOS">YAMS Analyzer 实机录屏 · macOS</span>
+          <a href="./media/analyzer/zh/promo.mp4" download="YAMS-Analyzer.mp4" data-en="Save MP4 ↓">保存 MP4 ↓</a>
+        </div>
+        <details class="transcript">
+          <summary data-en="Read the film transcript">阅读影片文字版</summary>
+          <p data-en="A freight train approaches. The picture freezes inside Analyzer. Motion vectors appear over the cab. A point on the windshield leads to a matching location in the reference picture.">列车驶入画面，视频定格在 Analyzer 中。车头上出现运动矢量。点选挡风玻璃上的像素，在并排的参考帧上找到它的预测位置。</p>
+          <p data-en="Lines connect decode and display positions. Selecting slice_type reveals five bits. The music dips as the selected train sound plays. Export extends the selection back to a keyframe. The train moves again.">连线把解码顺序和显示顺序对应起来。选中 slice_type，原始字节中的5 个比特同时高亮。配乐减弱，选中的一段列车声响起。导出起点回到前一个关键帧，列车继续驶过。</p>
+        </details>
+      </div>
+    </section>
+    <section id="explore">
+      <div class="wrap">
+        <p class="kicker">train-passage.mp4 &nbsp;/&nbsp; #453</p>
+        <h2 data-en="Follow one frame across five views.">同一帧，五个观察角度。</h2>
+        <div class="tabs" aria-labelledby="tab-label" hidden>
+          <span id="tab-label" hidden data-en="Analysis views">分析视图</span>
+          <button type="button" id="tab-reference" aria-controls="reference" data-en="References">参考帧</button>
+          <button type="button" id="tab-timing" aria-controls="timing" data-en="Timing">时序</button>
+          <button type="button" id="tab-bitstream" aria-controls="bitstream" data-en="Bits">码流</button>
+          <button type="button" id="tab-audio" aria-controls="audio" data-en="Audio">音频</button>
+          <button type="button" id="tab-export" aria-controls="export" data-en="Export">导出</button>
+        </div>
+        <figure id="reference">
+          <a class="zoom" href="./media/analyzer/zh/reference.webp">
+            <img loading="lazy" width="2048" height="1192" src="./media/analyzer/zh/reference.webp"
+                 alt="参考帧图中 #453 连向 #443 和 #451，下方并排显示两帧列车画面" data-en-alt="The reference graph for #453 and two side-by-side pictures of the train">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>H.264  /  #453 → #451</small>
+            <h3 data-en="Which frame supplied this pixel?">像素取自哪一帧？</h3>
+            <p data-en="Compare the current picture with its references to see how this block was predicted.">对比当前帧和参考帧，确认编码器如何预测这块画面。</p>
+            <p class="how" data-en="At record #453 press 4, open Reference graph and choose #451. Click the windshield on the left to see where its motion vector lands on the right.">定位到 #453 后按 4，打开引用图。选择 #451，对照两张画面。点击左侧挡风玻璃，右侧标出运动矢量指向的位置。</p>
+          </figcaption>
+        </figure>
+        <figure id="timing">
+          <a class="zoom" href="./media/analyzer/zh/timing.webp">
+            <img loading="lazy" width="2048" height="1192" src="./media/analyzer/zh/timing.webp"
+                 alt="时序视图中的交叉连线连接记录对应的解码位置和显示位置" data-en-alt="Crossing lines connect decode and presentation positions for each record">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>DTS → PTS  /  66.7 ms</small>
+            <h3 data-en="Why does a decoded frame wait?">为什么先解码的帧反而后显示？</h3>
+            <p data-en="Compare decode and presentation times to distinguish B-frame reordering from timestamp errors.">对照解码时间与显示时间，区分正常的 B 帧重排和时间戳异常。</p>
+            <p class="how" data-en="Press 2 and follow the lines in the PTS view. #451 decodes first but appears about 67 ms after #453. That order is expected for this clip.">按 2 切到时序，在 PTS 图上跟随同一条连线。#451 先解码，却比 #453 晚显示约 67 毫秒。这段视频的顺序正常。</p>
+          </figcaption>
+        </figure>
+        <figure id="bitstream">
+          <a class="zoom" href="./media/analyzer/zh/bitstream.webp">
+            <img loading="lazy" width="2048" height="1192" src="./media/analyzer/zh/bitstream.webp"
+                 alt="H.264 语法树中的 slice_type 与十六进制面板里的五个比特同步高亮" data-en-alt="The H.264 slice_type field and its five corresponding bits highlighted in the hex view">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>0x2E7BEB  /  00111</small>
+            <h3 data-en="Which bits identify a B slice?">哪个字段说明它是 B 切片？</h3>
+            <p data-en="Select a syntax field and check it against the source bytes.">在语法树中点选字段，直接核对文件里的原始字节。</p>
+            <p class="how" data-en="Press 3, then J to go to 0x2E7BEB. Select slice_type. The five highlighted bits, 00111, decode to 6 and identify a B slice.">按 3 进入码流，按 J 跳到 0x2E7BEB，再点选 slice_type。高亮的 5 位是 00111，解码为 6，表示 B 切片。</p>
+          </figcaption>
+        </figure>
+        <figure id="audio">
+          <a class="zoom" href="./media/analyzer/zh/audio.webp">
+            <img loading="lazy" width="2048" height="1192" src="./media/analyzer/zh/audio.webp"
+                 alt="双声道波形和时频图上选中了列车经过的一段声音" data-en-alt="A selected interval across the stereo waveform and spectrogram">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>AAC  /  48 kHz  /  2 ch</small>
+            <h3 data-en="What does this moment sound like?">画面里这几秒，听起来怎样？</h3>
+            <p data-en="Match the picture to the sound at the same instant and listen to just the part you need.">把画面和同一时刻的声音对上，单独试听你关心的部分。</p>
+            <p class="how" data-en="From #453 press 5. Analyzer selects audio record #452 at that time. Drag across the waveform and press Space to hear the train pass.">回到 #453，按 5。Analyzer 会选中覆盖这个时刻的音频记录 #452。在波形上拖选列车经过的一段，按空格试听。</p>
+          </figcaption>
+        </figure>
+        <figure id="export">
+          <a class="zoom" href="./media/analyzer/zh/export.webp">
+            <img loading="lazy" width="2048" height="1192" src="./media/analyzer/zh/export.webp"
+                 alt="导出对话框对照选定范围、关键帧和包含音视频的实际导出范围" data-en-alt="The export dialog compares the selected range with the keyframe-aligned range for both tracks">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>MP4  /  #310–570</small>
+            <h3 data-en="How much footage does a teammate need?">同事需要整段视频吗？</h3>
+            <p data-en="Share a small, reproducible clip with the original encoding intact.">只发送能复现问题的片段，保留原始编码。</p>
+            <p class="how" data-en="Select #428 through #570 in Timing and open Export. The start moves back to keyframe #310. Check the actual range and export an MP4 with audio.">在时序中选取 #428 到 #570，打开导出。起点会向前对齐到关键帧 #310。核对实际范围，导出带音频的 MP4。</p>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section class="wrap try" id="try">
+      <div>
+        <p class="kicker" data-en="Try it yourself">亲手试一次</p>
+        <h2 data-en="Start with the same clip.">用同一段列车视频试试。</h2>
+        <p data-en="Open the MP4 in Analyzer. Press G, enter 453 and press Return. Switch views using the number keys 2–5. Record numbers and byte offsets belong to this exact file.">用 Analyzer 打开这份 MP4。按 G，输入 453 后回车，按数字键 2 到 5 切换视图。记录号和字节偏移只对应这份文件。</p>
+        <div class="actions">
+          <a class="primary" href="./media/analyzer/train-passage.mp4" download data-en="Get the sample · 7.1 MiB ↓">下载样片 · 7.1 MiB ↓</a>
+          <a href="../#download-analyzer" data-en="Install Analyzer →">安装 Analyzer →</a>
+        </div>
+        <p class="credit"><span data-en="12.012 s excerpt · H.264 + AAC · Filmed by">12.012 秒节选 · H.264 + AAC · 拍摄</span>
+          <a href="https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm">Benoît Prieur</a> · <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>
+        </p>
+      </div>
+      <div class="terminal">
+        <h3 data-en="Repeat the check in a terminal.">在命令行复查。</h3>
+        <p data-en="Run yams-probe in the download directory. Check the file, inspect #453, then extract a clip aligned to a keyframe.">在下载目录运行 yams-probe，检查文件、查看记录 #453，再导出从关键帧开始的片段。</p>
+        <pre tabindex="0"><code>./yams-probe doctor train-passage.mp4 --format json
+./yams-probe inspect train-passage.mp4 --frame 453
+./yams-probe extract train-passage.mp4 \
+  --start 428 --end 570 --output train-clip.mp4</code></pre>
+        <a href="../#download-probe" data-en="Get yams-probe →">下载 yams-probe →</a>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a href="../" data-en="← All YAMS tools">← 全部 YAMS 工具</a>
+      <span><span data-en="Recorded with">录制版本</span> <a href="https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2">v0.1.0-alpha.2</a></span>
+      <a href="https://github.com/Leonezz/media-server/blob/master/docs/reference.md#analyzer" data-en="Usage guide (中文) ↗">使用指南 ↗</a>
+    </div>
+  </footer>
+</body>
+</html>

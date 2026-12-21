@@ -108,10 +108,11 @@ jobs:
       - name: Check static site
         working-directory: landing
         run: |
+          node --check analyzer.js
           node --check app.js
           node --check quickstart.js
           node --check scene.js
-          for file in index.html style.css yams.svg media-server.webp studio.webp; do
+          for file in index.html analyzer.html analyzer.css style.css yams.svg media-server.webp studio.webp; do
             test -s "$file"
           done
       - uses: actions/setup-node@v4
