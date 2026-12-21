@@ -66,7 +66,8 @@ pub enum DecodeError {
     #[error("VP8 picture {width}×{height} exceeds the decoded sample limit")]
     Dimensions { width: u16, height: u16 },
     #[error(
-        "VP8 macroblock {macroblock}, subblock {subblock:?}: {component:?} motion {value} outside quarter-pixel range"
+        "VP8 macroblock {macroblock}{} has {component:?} motion {value} outside the quarter-pixel range",
+        .subblock.map_or_else(String::new, |n| format!(", subblock {n}"))
     )]
     MotionVector {
         macroblock: u32,
@@ -202,13 +203,16 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
                     b.invalid(Vp8KeyFrameHeader::F.color_space, "reserved VP8 color space");
                     return Err(DecodeError::ColorSpace);
                 }
-                Geometry::new(key.width.get(), key.height.get())?
+                Geometry::new(key.width.get(), key.height.get())
             }
-            Vp8FrameKind::Inter => previous.ok_or(DecodeError::NeedKeyframe)?.size,
+            Vp8FrameKind::Inter => Ok(previous.ok_or(DecodeError::NeedKeyframe)?.size),
         };
         let initial = previous.map(|h| h.context).unwrap_or_default();
         let mut context = initial;
         let ctl = Control::read(b, header.is_keyframe(), &mut context)?;
+        // The compressed header is bounded and independent of plane
+        // storage. Keep it inspectable even when the picture is too large.
+        let size = size?;
         c.scope(Vp8Frame::F.token_partitions, |c| {
             read_partitions(c, ctl.partitions, streams)
         })?;
@@ -237,10 +241,8 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
             recording,
             ..
         } = frame;
-        let before = recording
-            .as_ref()
-            .and_then(|r| r.levels.as_ref())
-            .map(|_| pixels.clone());
+        let mut inspection =
+            recording.map(|r| r.before_filter(&header, ctl.filter, size, sources, &pixels));
         ctl.filter.apply(
             &mut pixels,
             size,
@@ -252,8 +254,11 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
             return Err(DecodeError::Cancelled);
         }
         let picture = Arc::new(pixels);
-        let inspection = recording
-            .map(|r| r.finish(header.version, ctl.filter, size, sources, before, &picture));
+        if ctl.filter.enabled
+            && let Some(inspection) = &mut inspection
+        {
+            inspection.after_filter(&picture);
+        }
         let prior = previous.map_or([None; 3], |h| h.origins.map(Some));
         let mut next = [self.origin; 3];
         let mut slots = std::array::from_fn(|_| picture.clone());
@@ -306,6 +311,7 @@ impl Frame<'_> {
     ) -> Result<Block, DecodeError> {
         let f = Syntax::F;
         let ctl = self.ctl;
+        let start = b.shifted_bits() as u32;
         if let Some([split, low, high]) = ctl.map_update {
             let upper = b.flag(f.segment_id_msb, split);
             let bit = b.flag(f.segment_id_lsb, if upper { high } else { low });
@@ -317,6 +323,7 @@ impl Frame<'_> {
         let prediction =
             neighbors.read(b, ctl, &self.context.probabilities, self.size.at(index))?;
         Ok(Block {
+            control: [start, b.shifted_bits() as u32],
             segment,
             skip,
             prediction,
@@ -378,10 +385,7 @@ impl Frame<'_> {
                     });
                 }
                 if let Some(r) = &mut self.recording {
-                    r.blocks.push(block);
-                    if let Some(raw) = &mut r.levels {
-                        raw.push(levels);
-                    }
+                    r.record(index, block, &levels);
                 }
             }
         }

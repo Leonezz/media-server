@@ -4,7 +4,7 @@ use super::parameters::FACTORS;
 
 pub const SCAN: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quantizer {
     pub index: u8,
     pub luma: [i16; 2],

@@ -154,10 +154,13 @@ fn alternate_copy_precedes_golden_copy_and_both_precede_refresh() {
         }
         if id == 3 {
             assert_eq!(frame.references.used, [false, true, false]);
-            for picture in [plain.picture.unwrap(), frame.picture.unwrap()] {
-                for component in Component::ALL {
-                    assert!(picture.visible(component).flatten().all(|&v| v == 128));
-                }
+        }
+        // libvpx's decoded I420 planes. FFmpeg's native VP8 decoder
+        // instead reads the pre-copy Altref for the last prediction.
+        let values = if id == 0 { [81, 90, 240] } else { [128; 3] };
+        for picture in [plain.picture.unwrap(), frame.picture.unwrap()] {
+            for (component, value) in Component::ALL.into_iter().zip(values) {
+                assert!(picture.visible(component).flatten().all(|&v| v == value));
             }
         }
     }
@@ -336,8 +339,11 @@ fn reserved_color_and_oversize_keyframes_are_rejected_before_picture_allocation(
 fn capture_budget_keeps_the_block_map_and_never_fabricates_samples() {
     let large = Geometry::new(3840, 2160).unwrap();
     let budget = Recording::start(CaptureMode::Samples, large).unwrap();
-    assert!(budget.levels.is_none());
-    assert!(budget.blocks.capacity() >= large.count());
+    let Recording::Map { blocks, levels } = budget else {
+        panic!("missing block map")
+    };
+    assert_eq!(levels.unwrap_err(), ProbeError::Budget);
+    assert!(blocks.capacity() >= large.count());
     for capture in [CaptureMode::None, CaptureMode::Blocks, CaptureMode::Samples] {
         let mut decoder = Decoder::<()>::new();
         let decoded = Decoded::decode_with_exact(
@@ -532,4 +538,152 @@ fn only_newmv_applies_the_secondary_picture_edge_clamp() {
             assert!(picture.visible(c).flatten().all(|&v| v == value));
         }
     }
+}
+
+#[test]
+fn padded_picture_budget_is_independent_of_capture_and_visible_area() {
+    let limit = 138_240;
+    for (w, h, expected) in [
+        (8176, 4320, limit - 270),
+        (8192, 4320, limit),
+        (8191, 4319, limit),
+        (16383, 2160, limit),
+    ] {
+        let size = Geometry::new(w, h).unwrap();
+        assert_eq!(size.count(), expected);
+        assert!(
+            matches!(Recording::start(CaptureMode::Point(w as u32-1,h as u32-1),size),Some(Recording::Point{index:Some(i),target:None,..}) if i+1==expected)
+        );
+    }
+    // The visible area fits. Padding each dimension first adds one column.
+    assert!(8201 * 4305 < limit * 256);
+    for (w, h) in [(8201, 4305), (8193, 4320), (8192, 4321), (16383, 2161)] {
+        assert!(
+            matches!(Geometry::new(w,h),Err(DecodeError::Dimensions{width,height}) if width==w && height==h)
+        );
+    }
+}
+
+#[test]
+fn selected_replay_keeps_one_macroblock_and_releases_all_source_planes() {
+    let mut full = Decoder::new();
+    let mut point = Decoder::new();
+    for (id, input) in [(0, KEY), (1, INTER)] {
+        let mut never = || false;
+        let mut ordinary = request(&mut full, id, &mut never);
+        ordinary.capture = CaptureMode::Samples;
+        let expected = Decoded::decode_with_exact(input, ordinary).unwrap();
+        let mut selected = request(&mut point, id, &mut never);
+        selected.capture = CaptureMode::Point(13, 14);
+        let report = Decoded::inspect_slice_with(input, selected);
+        assert!(report.tree.diagnostics.is_empty());
+        let decoded = report.parsed.unwrap();
+        assert_eq!(expected.references, decoded.references);
+        let map = decoded.inspection.unwrap();
+        let all = expected.inspection.unwrap();
+        assert!(map.blocks().is_empty());
+        assert_eq!(map.block_at(13, 14), all.block_at(13, 14));
+        assert_eq!(map.sample(12, 14, Component::Y), Err(ProbeError::NoSamples));
+        assert_eq!(map.sample(16, 14, Component::Y), Err(ProbeError::Outside));
+        for plane in Component::ALL {
+            let expected_sample = all.sample(13, 14, plane).unwrap();
+            assert_eq!(map.sample(13, 14, plane).unwrap(), expected_sample);
+            assert_eq!(
+                expected.picture.as_ref().unwrap().plane(plane).samples(),
+                decoded.picture.as_ref().unwrap().plane(plane).samples()
+            );
+        }
+        let frame = decoded.picture.unwrap();
+        drop(point.history.take());
+        assert_eq!(Arc::strong_count(&frame), 1);
+        // Prime the next interframe with a fresh, unobserved copy of the key.
+        if id == 0 {
+            Decoded::decode_with_exact(KEY, request(&mut point, 0, &mut || false)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn edge_adjustment_never_changes_a_later_predictor_or_a_nearby_fractional_tap() {
+    // 32×16, two skipped-coefficient inter macroblocks. These test vectors
+    // pair independently encoded ramps with explicit motion decisions.
+    // The top row is from both libvpx and FFmpeg. Each remaining row
+    // has the same left edge and keeps its original right macroblock.
+    let check = |key: &[u8], inter: &[u8], expected: [u8; 32]| {
+        let mut decoder = Decoder::new();
+        let source = Decoded::decode_with_exact(key, request(&mut decoder, 0, &mut || false))
+            .unwrap()
+            .picture
+            .unwrap();
+        let mut never = || false;
+        let mut selected = request(&mut decoder, 1, &mut never);
+        selected.capture = CaptureMode::Point(15, 0);
+        let frame = Decoded::inspect_slice_with(inter, selected).parsed.unwrap();
+        let picture = frame.picture.unwrap();
+        assert_eq!(picture.visible(Component::Y).next().unwrap(), expected);
+        for (row, reference) in picture
+            .visible(Component::Y)
+            .zip(source.visible(Component::Y))
+        {
+            assert_eq!(&row[..16], &expected[..16]);
+            assert_eq!(&row[16..], &reference[16..]);
+        }
+        for component in [Component::U, Component::V] {
+            assert!(picture.visible(component).eq(source.visible(component)));
+        }
+        let evidence = frame.inspection.unwrap();
+        let sample = evidence.sample(15, 0, Component::Y).unwrap();
+        assert_eq!(sample.prediction[sample.selected], expected[15]);
+        evidence
+    };
+    // The first vector is -1023. At the second macroblock the predictor
+    // is limited to -128 and a +128 delta therefore yields zero.
+    let map = check(
+        &[
+            240, 3, 0, 157, 1, 42, 32, 0, 16, 0, 0, 71, 8, 133, 133, 136, 133, 132, 136, 2, 2, 1,
+            216, 4, 169, 3, 248, 3, 94, 7, 79, 247, 122, 223, 59, 123, 108, 74, 142, 8, 64, 254,
+            255, 254, 178, 138, 82, 144, 145, 153, 31, 221, 144, 95, 255, 247, 32, 31, 246, 64, 63,
+            236, 128, 127, 9, 255, 252, 91, 20, 134, 222, 217, 180, 249, 161, 219, 54, 69, 0, 0,
+        ],
+        &[
+            145, 2, 0, 0, 0, 160, 0, 16, 0, 48, 176, 95, 232, 0, 229, 255, 255, 252, 37, 186, 208,
+            0, 0, 0, 0,
+        ],
+        [
+            30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 126, 131, 139, 144,
+            150, 155, 163, 168, 174, 179, 187, 192, 198, 203, 211, 216,
+        ],
+    );
+    assert_eq!(
+        map.motion(15, 0, Component::Y),
+        Some(Vector { x: -64, y: 0 })
+    );
+    assert!(matches!(
+        map.block_at(15, 0).unwrap().1.prediction,
+        Prediction::Inter {
+            motion: Motion::New(Vector { x: -1023, y: 0 }),
+            ..
+        }
+    ));
+    // Just one quarter-pixel outside the one-MB boundary the positive
+    // tail of a six-tap phase still reads the second source pixel.
+    let map = check(
+        &[
+            208, 2, 0, 157, 1, 42, 32, 0, 16, 0, 0, 71, 8, 133, 133, 136, 133, 132, 136, 2, 2, 2,
+            117, 170, 2, 9, 145, 132, 131, 127, 47, 64, 254, 255, 42, 95, 253, 192, 243, 255, 234,
+            79, 255, 247, 17, 11, 79, 253, 200, 7, 253, 144, 15, 251, 32, 31, 194, 127, 197, 177,
+            72, 106, 64,
+        ],
+        &[
+            17, 2, 0, 0, 0, 160, 0, 16, 0, 48, 176, 95, 232, 0, 206, 221, 144, 0, 0, 0, 0,
+        ],
+        [
+            33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 36, 215, 215, 215, 215,
+            215, 215, 215, 215, 215, 215, 215, 215, 215, 215, 215, 215,
+        ],
+    );
+    assert_eq!(
+        map.motion(15, 0, Component::Y),
+        Some(Vector { x: -65, y: 0 })
+    );
 }

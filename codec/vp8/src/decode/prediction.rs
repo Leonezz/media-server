@@ -31,7 +31,7 @@ pub enum Direction {
     HorizontalUp,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Luma {
     Whole(Intra),
     Subblocks([Direction; 16]),
@@ -71,11 +71,12 @@ pub struct Vector {
     pub y: i32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
     Zero,
     Nearest(Vector),
     Near(Vector),
+    /// Validated displacement, before adjustment to a reference plane.
     New(Vector),
     Split(Split, [Vector; 16]),
 }
@@ -115,7 +116,7 @@ impl Motion {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prediction {
     Intra {
         luma: Luma,
@@ -404,7 +405,9 @@ impl Neighbors {
             5 => Motion::Nearest(pos.inferred(b, candidates.first)?),
             6 => Motion::Near(pos.inferred(b, candidates.second)?),
             7 => Motion::Zero,
-            8 => Motion::New(pos.clamp(pos.offset(b, probs, candidates.best, None)?)),
+            // Later macroblocks need the reconstructed vector. Clipping
+            // it for this macroblock would change their differential base.
+            8 => Motion::New(pos.offset(b, probs, candidates.best, None)?),
             _ => self.split(b, probs, candidates.best, pos)?,
         };
         Ok(Prediction::Inter { reference, motion })

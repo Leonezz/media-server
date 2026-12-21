@@ -76,6 +76,12 @@ impl VideoIssue {
                 Some(error) => error,
                 None => &"Video reference index unavailable",
             },
+            VideoIssue::Vp8(source) => {
+                match find_source::<codec_vp8::decode::DecodeError>(source) {
+                    Some(error @ codec_vp8::decode::DecodeError::MotionVector { .. }) => error,
+                    _ => self,
+                }
+            }
             VideoIssue::HevcBlocks(source) => {
                 match find_source::<crate::hevc::HevcBlockError>(source) {
                     Some(error) => error,
