@@ -3,6 +3,8 @@
 
 mod bsi;
 mod config;
+#[cfg(feature = "decode")]
+pub mod decode;
 mod error;
 mod frame;
 

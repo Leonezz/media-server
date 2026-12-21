@@ -187,6 +187,10 @@ fn ffmpeg_mono_frame_crc_boundaries_and_split_input() {
     assert_eq!(frame.bsi().primary.dialnorm, 31);
     assert!(frame.bsi().secondary.is_none());
     coverage(&report.tree, 128);
+    let body = report.tree.find_by_path("body").unwrap();
+    assert_eq!(body.parent, Some(report.tree.root().unwrap().id));
+    assert_eq!(body.desc, Ac3Frame::F.body.descriptor());
+    assert_eq!(body.span.byte_range(), 6..126);
     for (name, start, bits, value) in [
         ("syncword", 0, 16, 0x0b77),
         ("crc1", 16, 16, 0x96b9),
