@@ -11,7 +11,7 @@ use h264r_decoder::{
     slice::{SliceHeader, SliceType},
 };
 
-use crate::blocks::{motion_vectors, visible_square};
+use crate::blocks::{motion_vector, visible_square};
 
 /// One 16×16 macroblock and the motion sampled at the queried 4×4 location.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,10 +241,12 @@ impl AvcBlockMap {
             cell: visible_square(self.crop, x, y, 4),
             slice_index: 0,
             mode: self.mbs[address].mode,
-            motion: self
-                .motion
-                .get(i)
-                .map_or([None; 2], |m| motion_vectors(m.indices, m.vectors)),
+            motion: self.motion.get(i).map_or([None; 2], |m| {
+                std::array::from_fn(|list| {
+                    let index = u8::try_from(m.indices[list]).ok()?;
+                    Some(motion_vector(index, m.vectors[list]))
+                })
+            }),
         };
         Some((prediction, address, i))
     }

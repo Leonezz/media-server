@@ -16,7 +16,7 @@ use rusty_h265::{
 use yams_diagnostics::{ContextError, ContextFrame, Diagnostic, Reason, frame, reason};
 
 use crate::{
-    blocks::{motion_vectors, visible_square},
+    blocks::{motion_vector, visible_square},
     errors::VideoIssue,
 };
 
@@ -374,7 +374,10 @@ impl HevcBlockMap {
             cell: visible_square(crop, x, y, 4),
             slice_index: usize::from(ctu.slice_index),
             mode: cell.mode,
-            motion: motion_vectors(cell.ref_idx, cell.mv),
+            motion: std::array::from_fn(|list| {
+                let index = u8::try_from(cell.ref_idx[list]).ok()?;
+                Some(motion_vector(index, cell.mv[list]))
+            }),
         };
         Some((prediction, address, cell))
     }
