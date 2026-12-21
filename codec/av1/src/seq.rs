@@ -50,6 +50,27 @@ impl Av1Profile {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
+
+    // §5.5.2 color_config() fixes the exponents when they are not signaled.
+    // Monochrome still signals (1, 1) in av1C even though it has no UV planes.
+    pub(crate) fn accepts_sampling(
+        self,
+        depth: Av1BitDepth,
+        mono: bool,
+        sx: bool,
+        sy: bool,
+    ) -> bool {
+        if mono && (!sx || !sy) {
+            return false;
+        }
+        let twelve = depth == Av1BitDepth::Bit12;
+        match self {
+            Self::Main => !twelve && sx && sy,
+            Self::High => !twelve && !mono && !sx && !sy,
+            Self::Professional if twelve => sx || !sy,
+            Self::Professional => mono || (sx && !sy),
+        }
+    }
 }
 
 impl TryFrom<u8> for Av1Profile {
@@ -341,7 +362,6 @@ impl Av1ColorConfig {
     /// constructed directly, where the syntax-implied values can disagree.
     pub(crate) fn valid_for_profile(self, profile: Av1Profile) -> bool {
         let (sx, sy) = (self.subsampling_x, self.subsampling_y);
-        let twelve = self.bit_depth == Av1BitDepth::Bit12;
         if self.matrix_coefficients == CicpMatrixCoefficients::Identity
             && (sx
                 || sy
@@ -350,15 +370,8 @@ impl Av1ColorConfig {
         {
             return false;
         }
-        if self.mono_chrome && (!sx || !sy || self.separate_uv_delta_q) {
-            return false;
-        }
-        match profile {
-            Av1Profile::Main => !twelve && sx && sy,
-            Av1Profile::High => !twelve && !self.mono_chrome && !sx && !sy,
-            Av1Profile::Professional if twelve => sx || !sy,
-            Av1Profile::Professional => self.mono_chrome || (sx && !sy),
-        }
+        !(self.mono_chrome && self.separate_uv_delta_q)
+            && profile.accepts_sampling(self.bit_depth, self.mono_chrome, sx, sy)
     }
 
     fn is_srgb_identity(self) -> bool {
