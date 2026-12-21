@@ -237,7 +237,7 @@ pub(crate) fn read_tags(
                     &mut draft.tracks,
                     &mut indexer.video_track_idx,
                     TrackKind::Video,
-                    crate::codecs::AVC,
+                    CodecKind::Unknown("Unidentified FLV video".to_owned()),
                     "Video Track #0",
                 ),
                 FLVTagType::Audio => ensure_track(
@@ -303,6 +303,9 @@ pub(crate) fn read_tags(
 
         let tag_bytes = source.slice_bytes(tag_range.clone())?;
         if let Err(err) = indexer.push_tag(&mut draft, &tag_bytes, tag_start) {
+            if tag_hdr.tag_type == FLVTagType::Video {
+                indexer.video.invalidate();
+            }
             let code = err.diagnostic_or("flv.tag").code();
             let (track_id, kind) = match tag_hdr.tag_type {
                 FLVTagType::Video => (
@@ -310,7 +313,7 @@ pub(crate) fn read_tags(
                         &mut draft.tracks,
                         &mut indexer.video_track_idx,
                         TrackKind::Video,
-                        crate::codecs::AVC,
+                        CodecKind::Unknown("Unidentified FLV video".to_owned()),
                         "Video Track #0",
                     ),
                     FrameKind::VideoDelta,
@@ -697,6 +700,19 @@ pub(crate) fn classify_video_header(
 mod tests {
     use super::*;
     use codec_opus::head::OpusHead;
+
+    #[test]
+    fn missing_video_header_cannot_identify_the_codec() {
+        for length in [0, 1] {
+            let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+            file.extend_from_slice(&[9, 0, 0, length, 0, 0, 0, 0, 0, 0, 0]);
+            let draft = ingest_flv(&ByteSource::from_bytes("damaged.flv", file.into())).unwrap();
+            assert_eq!(draft.tracks.len(), 1);
+            assert_eq!(draft.tracks[0].kind, TrackKind::Video);
+            assert!(matches!(draft.tracks[0].codec, CodecKind::Unknown(_)));
+            assert!(draft.frames[0].is_corrupted);
+        }
+    }
 
     fn audio_tag(body: &[u8]) -> Bytes {
         let mut tag = vec![

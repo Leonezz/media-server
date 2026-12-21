@@ -218,10 +218,7 @@ fn inspect_builtin(
                 .configuration
                 .as_ref()
                 .is_none_or(|config| config.target != target)
-            || matches!(
-                target,
-                crate::targets::MP4_SAMPLE | crate::targets::IVF_FRAME | crate::targets::FLV_TAG
-            ))
+            || crate::syntax::profile(bindings, target).embeds_units)
         && let ByteBacking::StreamSlice { layer_range, .. } = &backing
     {
         let failure = mount(session, frame, layer_range.start, &raw_bytes, &mut tree);
