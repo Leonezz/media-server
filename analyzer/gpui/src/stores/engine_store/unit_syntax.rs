@@ -200,6 +200,58 @@ mod tests {
         }
     }
 
+    fn reveal_origin(
+        store: &mut EngineStore,
+        origin: analyzer_playback::prediction::UnitOrigin,
+    ) -> String {
+        store
+            .engine
+            .reduce(AppCommand::RevealUnitSource(origin.clone()));
+        complete(store);
+        let tab = store.active_tab();
+        let view = tab.inspect_view.as_ref().unwrap();
+        let unit = origin.resolve(&tab.session).unwrap();
+        let region = view.region_for_unit(&tab.session, unit.id).unwrap();
+        let local = (origin.bits.start / 8) as usize;
+        let byte = region.start as usize + local;
+        assert_eq!(
+            view.raw_bytes[byte],
+            tab.session.source.as_slice()[unit.byte_range.start + local]
+        );
+        assert_eq!(tab.selection.selected_byte_offset, Some(byte));
+        let selected = tab.selection.selected_node_id.unwrap();
+        assert!(tab.visible_syntax_nodes().contains(&selected));
+        let pos = BitPos::new(byte as u32, (origin.bits.start % 8) as u8);
+        assert!(view.tree.get(selected).unwrap().span.contains_bit(pos));
+        view.tree.node_path(selected)
+    }
+
+    #[test]
+    fn a_unit_relative_bit_can_open_a_late_page_from_another_record() {
+        let mut store = open(LARGE);
+        let session = &store.active_tab().session;
+        let unit = session.sub_unit(session.frames[0].sub_units[0]).unwrap();
+        let bit = ((unit.byte_range.len() - 16) * 8 + 5) as u64;
+        let origin = analyzer_playback::prediction::UnitOrigin {
+            source_id: session.source_id,
+            revision: session.revision,
+            unit: unit.id,
+            bits: bit..bit + 1,
+        };
+        select(&mut store, 1);
+        let path = reveal_origin(&mut store, origin);
+        assert!(path.contains("token_partition"), "{path}");
+        assert!(
+            store
+                .active_tab()
+                .inspect_view
+                .as_ref()
+                .unwrap()
+                .tree
+                .has_omitted_ranges()
+        );
+    }
+
     #[test]
     fn a_late_bit_opens_the_right_page_in_record_coordinates() {
         let mut store = open(LARGE);
