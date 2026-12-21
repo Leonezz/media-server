@@ -95,6 +95,12 @@ impl HevcParameterSets {
     /// Parse one complete base-layer VCL NAL (including its two-byte header,
     /// without framing). Only the segment header is read, never the CABAC data.
     pub fn parse_slice(&self, nal: &[u8]) -> HevcCodecResult<SliceSegment> {
+        self.slice_and_data(nal).map(|(header, _)| header)
+    }
+
+    /// The offset is in physical NAL bytes, including the two header bytes
+    /// and all emulation-prevention bytes within the segment header.
+    pub fn slice_and_data(&self, nal: &[u8]) -> HevcCodecResult<(SliceSegment, usize)> {
         let (&bytes, body) = nal
             .split_first_chunk::<2>()
             .ok_or(HevcCodecError::TruncatedNalHeader)?;
@@ -105,8 +111,9 @@ impl HevcParameterSets {
         let mut reader = OwnedRbspBitReader::new(body);
         let parsed = decode_header(&mut reader, header, self)?
             .ok_or(WireCodecError::InvalidData("missing HEVC PPS or SPS"))?;
-        validate_header_escape(&body[..reader.wire_pos(0).byte as usize])?;
-        Ok(parsed)
+        let header_end = reader.wire_pos(0).byte as usize;
+        validate_header_escape(&body[..header_end])?;
+        Ok((parsed, HevcNaluHeader::LEN + header_end))
     }
 
     pub fn from_hvcc(record: &HevcDecoderConfigurationRecord) -> Self {
@@ -272,6 +279,46 @@ pub struct SliceSegment {
     /// Dependent segments inherit their preceding independent header.
     pub independent: Option<IndependentSlice>,
     pub(crate) sps: Arc<SliceSps>,
+    pub(crate) pps: Arc<SlicePps>,
+    /// Substream sizes are measured in EBSP bytes, per §7.4.7.1.
+    pub entry_sizes: Vec<u64>,
+    pub(crate) coding: Option<SliceCoding>,
+}
+
+/// Resolved weights and offsets in the native sample domain (§§7.4.7.3 and 8.5.3.3.4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Weight {
+    pub log2_denom: u8,
+    pub weight: i16,
+    pub offset: i32,
+}
+
+impl Weight {
+    fn identity(log2_denom: u8) -> Self {
+        Self {
+            log2_denom,
+            weight: 1 << log2_denom,
+            offset: 0,
+        }
+    }
+}
+
+type Weights = [Vec<[Weight; 3]>; 2];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SliceCoding {
+    pub output: bool,
+    pub sao: [bool; 2],
+    pub qp: i8,
+    pub chroma_offsets: [i8; 2],
+    pub chroma_qp_enabled: bool,
+    pub deblock: Option<[i8; 2]>,
+    pub loop_across_slices: bool,
+    pub mvd_l1_zero: bool,
+    pub cabac_init: bool,
+    pub collocated: Option<(usize, usize)>,
+    pub weights: Option<Weights>,
+    pub max_merge: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -406,7 +453,7 @@ fn decode_header<C: BitCursor>(
         .pps
         .as_ref()
         .and_then(|t| t[usize::from(id.get())].as_ref())
-        .map(|set| set.parsed.as_ref())
+        .map(|set| &set.parsed)
     else {
         b.computed(f.missing_parameter_set, || {
             (SyntaxValue::Text(format!("PPS {}", id.get()).into()), None)
@@ -424,8 +471,8 @@ fn decode_header<C: BitCursor>(
             None,
         )
     };
-    let finish = |b: &mut C, sps: &Arc<SliceSps>, address, independent| {
-        finish_header(b, sps, pps)?;
+    let finish = |b: &mut C, sps: &Arc<SliceSps>, address, independent, coding| {
+        let entry_sizes = finish_header(b, sps, pps)?;
         if temporal_id > sps.sps.max_sub_layers_minus1.get() || (ty.is_irap() && temporal_id != 0) {
             return Err(WireCodecError::InvalidData("invalid HEVC slice temporal ID").into());
         }
@@ -436,6 +483,9 @@ fn decode_header<C: BitCursor>(
             address,
             independent,
             sps: Arc::clone(sps),
+            pps: Arc::clone(pps),
+            entry_sizes,
+            coding,
         }))
     };
     let mut address = 0;
@@ -457,7 +507,7 @@ fn decode_header<C: BitCursor>(
             Ok(address)
         })?;
         if dependent {
-            return finish(b, sps, address, None);
+            return finish(b, sps, address, None, None);
         }
     }
     for i in 0..u32::from(pps.pps.num_extra_slice_header_bits.get()) {
@@ -474,9 +524,7 @@ fn decode_header<C: BitCursor>(
         )),
         _ => Err(WireCodecError::InvalidData("invalid HEVC slice_type")),
     })?;
-    if pps.pps.output_flag_present_flag {
-        b.bit(f.pic_output_flag)?;
-    }
+    let output = !pps.pps.output_flag_present_flag || b.bit(f.pic_output_flag)?;
     let Some(sps) = sps else {
         b.computed(f.missing_parameter_set, missing_sps);
         return Ok(None);
@@ -525,11 +573,16 @@ fn decode_header<C: BitCursor>(
         active_refs: [0; 2],
         modifications: Default::default(),
     };
+    let mut coding = SliceCoding {
+        output,
+        sao: [sao_luma, sao_chroma],
+        ..Default::default()
+    };
     if slice_type != SliceType::I {
-        prediction(b, &mut independent, pps, sps, temporal_mvp)?;
+        prediction(b, &mut independent, pps, sps, temporal_mvp, &mut coding)?;
     }
-    quantization_and_filters(b, sps, pps, sao_luma || sao_chroma)?;
-    finish(b, sps, address, Some(independent))
+    quantization_and_filters(b, sps, pps, &mut coding)?;
+    finish(b, sps, address, Some(independent), Some(coding))
 }
 
 pub(crate) fn ue(b: &mut impl BitCursor, field: FieldSpec, max: u64) -> WireCodecResult<u64> {
@@ -569,6 +622,7 @@ fn prediction(
     pps: &SlicePps,
     sps: &SliceSps,
     temporal_mvp: bool,
+    coding: &mut SliceCoding,
 ) -> HevcCodecResult<()> {
     let f = SliceHeader::F;
     let bi = slice.slice_type == SliceType::B;
@@ -627,39 +681,46 @@ fn prediction(
             Ok(())
         })?;
     }
-    if bi {
-        b.bit(f.mvd_l1_zero_flag)?;
-    }
-    if pps.cabac_init_present_flag {
-        b.bit(f.cabac_init_flag)?;
-    }
+    coding.mvd_l1_zero = bi && b.bit(f.mvd_l1_zero_flag)?;
+    coding.cabac_init = pps.cabac_init_present_flag && b.bit(f.cabac_init_flag)?;
     if temporal_mvp {
         let from_l0 = !bi || b.bit(f.collocated_from_l0_flag)?;
         let count = counts[usize::from(!from_l0)];
-        if count > 1 {
-            ue(b, f.collocated_ref_idx, u64::from(count - 1))?;
-        }
+        let index = if count > 1 {
+            ue(b, f.collocated_ref_idx, u64::from(count - 1))? as usize
+        } else {
+            0
+        };
+        coding.collocated = Some((usize::from(!from_l0), index));
     }
     if (bi && pps.weighted_bipred_flag) || (!bi && pps.weighted_pred_flag) {
-        b.scope(f.pred_weight_table, |c| weights(c, sps, lists))?;
+        coding.weights = Some(b.scope(f.pred_weight_table, |c| weights(c, sps, lists))?);
     }
-    ue(b, f.five_minus_max_num_merge_cand, 4)?;
+    coding.max_merge = 5 - ue(b, f.five_minus_max_num_merge_cand, 4)? as u8;
     Ok(())
 }
 
 // The two flag arrays precede the weight values for each list. Keep the
 // original order so every flag and offset can be located on the wire.
-fn weights(b: &mut impl BitCursor, sps: &SliceSps, lists: &[u8]) -> WireCodecResult<()> {
+fn weights(b: &mut impl BitCursor, sps: &SliceSps, lists: &[u8]) -> WireCodecResult<Weights> {
     let f = SliceHeader::F;
     let chroma = !sps.sps.separate_colour_plane_flag
         && sps.sps.chroma_format_idc != HevcChromaFormatIdc::Monochrome;
     let denom = ue(b, f.luma_log2_weight_denom, 7)? as i64;
-    if chroma {
-        se(b, f.delta_chroma_log2_weight_denom, -denom, 7 - denom)?;
-    }
-    // High-precision offsets may use the full coded bit depth.
-    let y_range = 1i64 << (sps.sps.bit_depth_luma.get() - 1);
-    let c_range = 4i64 << (sps.sps.bit_depth_chroma.get() - 1);
+    let chroma_denom = if chroma {
+        denom + se(b, f.delta_chroma_log2_weight_denom, -denom, 7 - denom)?
+    } else {
+        0
+    };
+    let [y, c] = [sps.sps.bit_depth_luma.get(), sps.sps.bit_depth_chroma.get()];
+    let [sy, sc] = if sps.range.high_precision_offsets {
+        [0, 0]
+    } else {
+        [y - 8, c - 8]
+    };
+    let y_range = 1i64 << (y - sy - 1);
+    let c_range = 1i64 << (c - sc - 1);
+    let mut result = Weights::default();
     for (list, &count) in lists.iter().enumerate() {
         let (y_scope, c_scope, scope, y_flag, c_flag, dy, oy, dc, oc) = if list == 0 {
             (
@@ -696,20 +757,31 @@ fn weights(b: &mut impl BitCursor, sps: &SliceSps, lists: &[u8]) -> WireCodecRes
                 *present = b.scope_indexed(c_scope, i as u32, |c| c.bit(c_flag))?;
             }
         }
+        let neutral = [
+            Weight::identity(denom as u8),
+            Weight::identity(chroma_denom as u8),
+            Weight::identity(chroma_denom as u8),
+        ];
+        result[list].resize(refs.len(), neutral);
         for (i, &(luma, colour)) in refs.iter().enumerate() {
             if !luma && !colour {
                 continue;
             }
             b.scope_indexed(scope, i as u32, |c| -> WireCodecResult<()> {
                 if luma {
-                    se(c, dy, -128, 127)?;
-                    se(c, oy, -y_range, y_range - 1)?;
+                    let w = &mut result[list][i][0];
+                    w.weight += se(c, dy, -128, 127)? as i16;
+                    w.offset = (se(c, oy, -y_range, y_range - 1)? << sy) as i32;
                 }
                 if colour {
                     for j in 0..2 {
                         c.scope_indexed(f.chroma, j, |c| -> WireCodecResult<()> {
-                            se(c, dc, -128, 127)?;
-                            se(c, oc, -c_range, c_range - 1)?;
+                            let w = &mut result[list][i][j as usize + 1];
+                            w.weight += se(c, dc, -128, 127)? as i16;
+                            let delta = se(c, oc, -4 * c_range, 4 * c_range - 1)?;
+                            let center = (c_range * i64::from(w.weight)) >> chroma_denom;
+                            w.offset = ((c_range + delta - center).clamp(-c_range, c_range - 1)
+                                << sc) as i32;
                             Ok(())
                         })?;
                     }
@@ -718,48 +790,60 @@ fn weights(b: &mut impl BitCursor, sps: &SliceSps, lists: &[u8]) -> WireCodecRes
             })?;
         }
     }
-    Ok(())
+    Ok(result)
 }
 
 fn quantization_and_filters(
     b: &mut impl BitCursor,
     sps: &SliceSps,
     pps: &SlicePps,
-    sao: bool,
+    coding: &mut SliceCoding,
 ) -> WireCodecResult<()> {
     let f = SliceHeader::F;
     let initial = 26 + pps.init_qp_minus26;
     let min = -6 * i64::from(sps.sps.bit_depth_luma.minus8());
     let delta = se(b, f.slice_qp_delta, min - initial, 51 - initial)?;
     b.computed(f.slice_qp_y, || (SyntaxValue::Int(initial + delta), None));
-    if pps.pps_slice_chroma_qp_offsets_present_flag {
-        for (field, offset) in [
-            (f.slice_cb_qp_offset, pps.pps_cb_qp_offset),
-            (f.slice_cr_qp_offset, pps.pps_cr_qp_offset),
-        ] {
-            se(b, field, (-12 - offset).max(-12), (12 - offset).min(12))?;
-        }
+    coding.qp = (initial + delta) as i8;
+    for (value, (field, offset)) in coding.chroma_offsets.iter_mut().zip([
+        (f.slice_cb_qp_offset, pps.pps_cb_qp_offset),
+        (f.slice_cr_qp_offset, pps.pps_cr_qp_offset),
+    ]) {
+        let delta = if pps.pps_slice_chroma_qp_offsets_present_flag {
+            se(b, field, (-12 - offset).max(-12), (12 - offset).min(12))?
+        } else {
+            0
+        };
+        *value = (offset + delta) as i8;
     }
-    if pps.chroma_qp_offset_list_enabled_flag {
-        b.bit(f.cu_chroma_qp_offset_enabled_flag)?;
-    }
+    coding.chroma_qp_enabled =
+        pps.chroma_qp_offset_list_enabled_flag && b.bit(f.cu_chroma_qp_offset_enabled_flag)?;
+    let mut limits = [pps.pps_beta_offset_div2, pps.pps_tc_offset_div2];
     let mut disabled = pps.pps_deblocking_filter_disabled_flag;
     if pps.deblocking_filter_override_enabled_flag && b.bit(f.deblocking_filter_override_flag)? {
         disabled = b.bit(f.slice_deblocking_filter_disabled_flag)?;
         if !disabled {
-            se(b, f.slice_beta_offset_div2, -6, 6)?;
-            se(b, f.slice_tc_offset_div2, -6, 6)?;
+            limits = [
+                se(b, f.slice_beta_offset_div2, -6, 6)? as i8,
+                se(b, f.slice_tc_offset_div2, -6, 6)? as i8,
+            ];
         }
     }
-    if pps.pps_loop_filter_across_slices_enabled_flag && (sao || !disabled) {
-        b.bit(f.slice_loop_filter_across_slices_enabled_flag)?;
-    }
+    coding.deblock = (!disabled).then_some(limits);
+    coding.loop_across_slices = pps.pps_loop_filter_across_slices_enabled_flag
+        && ((!coding.sao.contains(&true) && disabled)
+            || b.bit(f.slice_loop_filter_across_slices_enabled_flag)?);
     Ok(())
 }
 
 // Dependent segments inherit prediction and QP, but still have their own
 // entry points, extension bytes and alignment before the entropy-coded data.
-fn finish_header(b: &mut impl BitCursor, sps: &SliceSps, pps: &SlicePps) -> HevcCodecResult<()> {
+fn finish_header(
+    b: &mut impl BitCursor,
+    sps: &SliceSps,
+    pps: &SlicePps,
+) -> HevcCodecResult<Vec<u64>> {
+    let mut sizes = Vec::new();
     let f = SliceHeader::F;
     if pps.tiles_enabled_flag || pps.entropy_coding_sync_enabled_flag {
         let columns = u64::from(pps.num_tile_columns_minus1) + 1;
@@ -774,9 +858,10 @@ fn finish_header(b: &mut impl BitCursor, sps: &SliceSps, pps: &SlicePps) -> Hevc
         if count != 0 {
             let width = ue(b, f.offset_len_minus1, 31)? as u32 + 1;
             for i in 0..count {
-                b.scope_indexed(f.entry_point, i, |c| {
+                let size = b.scope_indexed(f.entry_point, i, |c| {
                     c.bits(f.entry_point_offset_minus1, width)
                 })?;
+                sizes.push(size + 1);
             }
         }
     }
@@ -811,7 +896,7 @@ fn finish_header(b: &mut impl BitCursor, sps: &SliceSps, pps: &SlicePps) -> Hevc
         }
         Ok(())
     })?;
-    Ok(())
+    Ok(sizes)
 }
 
 #[cfg(test)]
@@ -1349,7 +1434,19 @@ mod tests {
             report.tree.diagnostics
         );
         let field = |path| report.tree.find_by_path(path).unwrap();
-        let slice = sets.parse_slice(&raw).unwrap().independent.unwrap();
+        let (segment, start) = sets.slice_and_data(&raw).unwrap();
+        assert_eq!(start, 21);
+        let slice = segment.independent.unwrap();
+        let coding = segment.coding.unwrap();
+        assert_eq!(coding.qp, 34);
+        assert!(coding.sao[1]);
+        let weights = coding.weights.unwrap();
+        for (list, delta) in weights.iter().zip([31, -11]) {
+            assert!(
+                list.iter()
+                    .any(|entry| entry[0].weight == (1 << entry[0].log2_denom) + delta)
+            );
+        }
         assert_eq!(slice.slice_type, SliceType::B);
         assert_eq!(slice.rps.num_pic_total_curr(), 4);
         assert_eq!(
@@ -1401,6 +1498,9 @@ mod tests {
         let inspect = |data| HevcNalUnit::inspect_bytes_with(data, &sets).tree;
         let tree = inspect(raw.clone());
         assert!(tree.diagnostics.is_empty(), "{:?}", tree.diagnostics);
+        let (segment, start) = sets.slice_and_data(&raw).unwrap();
+        assert_eq!(start, 10);
+        assert_eq!(segment.entry_sizes, [1251, 743, 632]);
         for (i, expected) in [1250, 742, 631].into_iter().enumerate() {
             let offset = tree
                 .find_by_path(&format!("entry_point[{i}].entry_point_offset_minus1"))
