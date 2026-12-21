@@ -5,7 +5,7 @@ use crate::codecs::{avc_format, avc_profile, hevc_format};
 use crate::{
     codecs,
     index::video::NalVideo,
-    ingest::{extract_avcc_ps_subunits, split_length_prefixed_sub_units},
+    ingest::{extract_avcc_ps_subunits, index_nalu, split_length_prefixed_sub_units},
     targets as t, units as u,
 };
 use codec_h264::{
@@ -214,10 +214,17 @@ fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     ))
     .then(hevc_format)
 }
-fn length_prefixed(packet: Packet<'_>, hevc: bool) -> Outcome {
+fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
     let mut damaged = false;
-    if let Some(width) = packet.width {
-        split_length_prefixed_sub_units(
+    match packet.framing {
+        Framing::Unit if !packet.bytes.is_empty() => {
+            let child = SubUnitId(packet.units.len() as u32);
+            let (unit, kind) = index_nalu(child, packet.id, packet.start, &packet.bytes, hevc);
+            packet.units.push(unit);
+            packet.children.push(child);
+            return Outcome::new(kind, false);
+        }
+        Framing::Sample(Some(width)) => split_length_prefixed_sub_units(
             packet.start,
             &packet.bytes,
             width,
@@ -226,9 +233,8 @@ fn length_prefixed(packet: Packet<'_>, hevc: bool) -> Outcome {
             packet.units,
             packet.children,
             &mut damaged,
-        );
-    } else {
-        damaged = true;
+        ),
+        Framing::Unit | Framing::Sample(None) => damaged = true,
     }
     Outcome::new(packet.kind, damaged)
 }
@@ -237,7 +243,7 @@ struct Avc;
 impl AccessUnits for Avc {
     fn read(&mut self, mut packet: Packet<'_>) -> Outcome {
         if packet.kind != FrameKind::Config {
-            return length_prefixed(packet, false);
+            return index_sample(packet, false);
         }
         packet.append(u::AVC_DECODER_CONFIG, t::H264_AVCC_CONFIG, "avcC");
         extract_avcc_ps_subunits(
@@ -265,7 +271,7 @@ struct Hevc;
 impl AccessUnits for Hevc {
     fn read(&mut self, mut packet: Packet<'_>) -> Outcome {
         if packet.kind != FrameKind::Config {
-            return length_prefixed(packet, true);
+            return index_sample(packet, true);
         }
         packet.append(u::HEVC_DECODER_CONFIG, t::HEVC_HVCC_CONFIG, "hvcC");
         let mut result = Outcome::new(packet.kind, false);

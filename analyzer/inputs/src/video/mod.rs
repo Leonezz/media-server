@@ -206,7 +206,7 @@ pub(crate) struct Packet<'a> {
     pub start: usize,
     pub id: FrameId,
     pub kind: FrameKind,
-    pub width: Option<u8>,
+    pub framing: Framing,
     pub truncated: bool,
     pub units: &'a mut SnapshotVec<SubUnit>,
     pub children: &'a mut Vec<SubUnitId>,

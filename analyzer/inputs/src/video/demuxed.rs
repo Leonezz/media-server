@@ -12,7 +12,7 @@ use codec_common::{
 use wire_codec::{ByteReader, WireDecode, WireEncode};
 
 use super::*;
-use crate::ingest::{IngestDraft, index_nalu};
+use crate::ingest::IngestDraft;
 
 #[derive(Debug, Default)]
 pub struct DemuxedVideo {
@@ -152,16 +152,25 @@ impl DemuxedVideo {
         let mut configuration = None;
         let mut units = Vec::new();
         let mut range = 0..0;
+        let mismatched = matches!(input, VideoInput::Sample(info, payload) if payload.codec_id() != info.codec_id);
         let mut read = |bytes: Bytes, kind: FrameKind, truncated: bool| {
-            range = append(&bytes);
+            let span = append(&bytes);
+            if range.is_empty() {
+                range.start = span.start;
+            }
+            range.end = span.end;
+            if mismatched {
+                self.reader.invalidate();
+                return Outcome::new(FrameKind::VideoDelta, true);
+            }
             self.reader.index(
                 binding,
                 Packet {
                     bytes,
-                    start: range.start,
+                    start: span.start,
                     id,
                     kind,
-                    width: None,
+                    framing: Framing::Unit,
                     truncated,
                     units: &mut draft.sub_units,
                     children: &mut units,
@@ -198,41 +207,35 @@ impl DemuxedVideo {
                 result
             }
             VideoInput::Sample(info, payload) => {
-                let mismatched = payload.codec_id() != info.codec_id;
                 let key = info.frame_type == FrameType::KeyFrame;
                 match payload {
                     VideoFrameUnit::Av1 { frame }
                     | VideoFrameUnit::Vp8 { frame }
                     | VideoFrameUnit::Vp9 { frame } => {
-                        if mismatched {
-                            range = append(frame);
-                            self.reader.invalidate();
-                            Outcome::new(FrameKind::VideoDelta, true)
-                        } else {
-                            read(frame.clone(), FrameKind::VideoDelta, frame.is_empty())
-                        }
+                        read(frame.clone(), FrameKind::VideoDelta, frame.is_empty())
                     }
                     VideoFrameUnit::H264 { .. } | VideoFrameUnit::Hevc { .. } => {
-                        let mut damaged = mismatched || payload.units_cnt() == 0;
-                        let hevc = matches!(payload, VideoFrameUnit::Hevc { .. });
+                        let mut sample = Outcome::new(
+                            if key {
+                                FrameKind::VideoKey
+                            } else {
+                                FrameKind::VideoDelta
+                            },
+                            payload.units_cnt() == 0,
+                        );
+                        // These units already have boundaries. The binding owns
+                        // the grammar, including random access classification.
                         let mut next = |encoded: CodecCommonResult<Bytes>| {
                             let Ok(bytes) = encoded else {
-                                damaged = true;
+                                sample.damaged = true;
                                 return;
                             };
-                            let span = append(&bytes);
-                            if range.is_empty() {
-                                range.start = span.start;
+                            let unit = read(bytes, FrameKind::Unit, false);
+                            sample.damaged |= unit.damaged;
+                            if unit.kind == FrameKind::VideoKey {
+                                sample.kind = FrameKind::VideoKey;
                             }
-                            range.end = span.end;
-                            if mismatched || bytes.is_empty() {
-                                damaged = true;
-                                return;
-                            }
-                            let child = SubUnitId(draft.sub_units.len() as u32);
-                            let (unit, _) = index_nalu(child, id, span.start, &bytes, hevc);
-                            draft.sub_units.push(unit);
-                            units.push(child);
+                            sample.dimensions = unit.dimensions.or(sample.dimensions);
                         };
                         match payload {
                             VideoFrameUnit::H264 { nal_units } => {
@@ -247,15 +250,10 @@ impl DemuxedVideo {
                             }
                             _ => unreachable!(),
                         }
-                        self.reader = Track::default();
-                        Outcome::new(
-                            if key || payload.is_random_access() {
-                                FrameKind::VideoKey
-                            } else {
-                                FrameKind::VideoDelta
-                            },
-                            damaged,
-                        )
+                        if sample.damaged {
+                            self.reader.invalidate();
+                        }
+                        sample
                     }
                 }
             }

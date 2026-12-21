@@ -197,7 +197,7 @@ pub(crate) fn read(
                 start: payload_start,
                 id: frame_id,
                 kind: FrameKind::Unit,
-                width: None,
+                framing: video::Framing::Sample(None),
                 truncated,
                 units: &mut draft.sub_units,
                 children: &mut sub_units,
