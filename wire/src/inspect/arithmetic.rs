@@ -81,7 +81,7 @@ const MAX_UNFOCUSED_NODES: usize = super::tree::MAX_NODES / 4;
 struct FoldedSuffix {
     start: usize,
     count: u32,
-    last: Option<(FieldSpec, SyntaxValue, usize)>,
+    last: Option<(FieldSpec, SyntaxValue, BitCoding, usize)>,
     scopes: Vec<FoldedScope>,
     names: Counts,
 }
@@ -262,8 +262,39 @@ impl ArithmeticTrace {
         end_bits: usize,
         exhausted: bool,
     ) {
+        self.field(field, value, BitCoding::Arithmetic, end_bits, exhausted);
+    }
+
+    /// Record a directly coded field in a paged partition. In particular,
+    /// headers, PCM samples and alignment bits retain their original coding
+    /// even when interleaved with arithmetic symbols. As for symbol(), end_bits
+    /// is cumulative and includes any physical emulation-prevention bytes.
+    #[inline]
+    pub fn field(
+        &mut self,
+        field: FieldSpec,
+        value: SyntaxValue,
+        coding: BitCoding,
+        end_bits: usize,
+        exhausted: bool,
+    ) {
         if let Some(p) = self.active() {
-            p.record(field, value, end_bits, exhausted);
+            p.record(field, value, coding, end_bits, exhausted);
+        }
+    }
+
+    /// Expose a derived value at the current normalized position without
+    /// advancing the partition or attributing a codeword to an inference.
+    #[inline]
+    pub fn computed(&mut self, spec: crate::ComputedSpec, value: SyntaxValue) {
+        if let Some(p) = self.active() {
+            p.record(
+                FieldSpec::from_static(spec.descriptor()),
+                value,
+                BitCoding::Computed,
+                p.pos,
+                false,
+            );
         }
     }
 
@@ -272,14 +303,14 @@ impl ArithmeticTrace {
         if let Some(p) = self.active() {
             let mut target = field;
             if let Some(later) = &mut p.later {
-                if let Some((last, value, start)) = later.last.take()
+                if let Some((last, value, coding, start)) = later.last.take()
                     && std::ptr::eq(last.descriptor(), field.descriptor())
                 {
                     later.count -= 1;
                     *later.occurrences(field.descriptor().name) -= 1;
                     let end = std::mem::replace(&mut p.pos, start);
                     p.flush_later();
-                    p.push_symbol(field, value, end, false);
+                    p.push_symbol(field, value, coding, end, false);
                 } else {
                     // A validation of an older folded value can only be
                     // attributed to its enclosing range.
@@ -563,7 +594,14 @@ impl Partition {
         }
     }
 
-    fn record(&mut self, field: FieldSpec, value: SyntaxValue, end: usize, exhausted: bool) {
+    fn record(
+        &mut self,
+        field: FieldSpec,
+        value: SyntaxValue,
+        coding: BitCoding,
+        end: usize,
+        exhausted: bool,
+    ) {
         if end < self.pos {
             self.trace_error("non-monotonic arithmetic symbol position");
             return;
@@ -574,17 +612,24 @@ impl Partition {
                 later.count = later.count.saturating_add(1);
                 let n = later.occurrences(field.descriptor().name);
                 *n = n.saturating_add(1);
-                later.last = Some((field, value, self.pos));
+                later.last = Some((field, value, coding, self.pos));
                 self.pos = end;
                 return;
             }
             // A short read is evidence even when it follows a folded page.
             self.flush_later();
         }
-        self.push_symbol(field, value, end, truncated);
+        self.push_symbol(field, value, coding, end, truncated);
     }
 
-    fn push_symbol(&mut self, field: FieldSpec, value: SyntaxValue, end: usize, truncated: bool) {
+    fn push_symbol(
+        &mut self,
+        field: FieldSpec,
+        value: SyntaxValue,
+        coding: BitCoding,
+        end: usize,
+        truncated: bool,
+    ) {
         let end = if truncated { self.limit } else { end };
         let span = self.span(end);
         self.pos = end;
@@ -593,15 +638,9 @@ impl Partition {
         } else {
             (value, NodeStatus::Ok)
         };
-        let id = self.builder.push_node(
-            field.descriptor(),
-            None,
-            span,
-            BitCoding::Arithmetic,
-            value,
-            None,
-            status,
-        );
+        let id =
+            self.builder
+                .push_node(field.descriptor(), None, span, coding, value, None, status);
         if truncated {
             self.failure = Some(status);
             self.builder
@@ -657,6 +696,7 @@ mod tests {
     #[wire_transient(data)]
     #[wire_scope(block)]
     #[wire_transient(token)]
+    #[wire_computed(result)]
     struct Packet;
 
     fn read(c: &mut impl ByteCursor, end: usize) -> Result<u8, WireCodecError> {
@@ -1168,6 +1208,50 @@ mod tests {
                 assert_eq!(end, node.span.end, "{}", tree.node_path(node.id));
             }
         }
+    }
+
+    #[test]
+    fn mixed_partition_fields_keep_their_coding_across_an_escape_and_a_folded_error() {
+        let mut cursor = InspectByteReader::new_root_with_options(
+            Packet::SCHEMA.root,
+            Bytes::from_static(&[0, 0, 3, 1, 0xff, 0xff]),
+            crate::InspectOptions::new().with_arithmetic_page(0, 3),
+        );
+        let (_, mut part) = cursor.take_partition(Packet::F.data, None, 6).unwrap();
+        part.symbol(Packet::F.token, SyntaxValue::UInt(0), 16, false);
+        part.computed(Packet::F.result, SyntaxValue::Int(-3));
+        part.rbsp_escape(2);
+        for (i, byte) in [1, 255, 255].into_iter().enumerate() {
+            part.field(
+                Packet::F.token,
+                SyntaxValue::UInt(byte),
+                BitCoding::Bits(8),
+                (4 + i) * 8,
+                false,
+            );
+        }
+        part.invalid(Packet::F.token, "invalid alignment");
+        cursor.finish_partition(part);
+        let report =
+            cursor.finish_exact(Err::<(), _>(WireCodecError::InvalidData("bad alignment")));
+        assert!(report.parsed.is_err());
+        let tree = report.tree;
+        assert_eq!(tree.ebsp_escapes, [2]);
+        let first = tree.find_by_path("data.symbols.token[0]").unwrap();
+        assert_eq!(first.coding, BitCoding::Arithmetic);
+        let result = tree.find_by_path("data.symbols.result").unwrap();
+        assert_eq!(result.coding, BitCoding::Computed);
+        assert_eq!(result.value, SyntaxValue::Int(-3));
+        assert_eq!(result.span.effective_bits, 0);
+        let raw = tree.find_by_path("data.symbols.token[1]").unwrap();
+        assert_eq!(raw.coding, BitCoding::Bits(8));
+        assert_eq!(raw.span, BitSpan::from_byte_range(3, 4));
+        assert_eq!(tree.node_at_bit(BitPos::new(3, 2)), BitHit::Node(raw.id));
+        let invalid = tree.get(tree.diagnostics[0].node_id).unwrap();
+        assert_eq!(tree.node_path(invalid.id), "data.symbols.token[3]");
+        assert_eq!(invalid.coding, BitCoding::Bits(8));
+        assert_eq!(invalid.span, BitSpan::from_byte_range(5, 6));
+        assert_eq!(invalid.status, NodeStatus::Invalid);
     }
 
     #[test]
