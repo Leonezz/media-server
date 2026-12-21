@@ -21,13 +21,6 @@ mod video;
 mod vp8;
 mod vp9;
 
-/// Notices for decoder source distributed in-tree, kept with the binary
-/// even when an updater installs the executable without a resource folder.
-pub const DECODER_NOTICES: &str = concat!(
-    "rusty_h265 (instrumented)\n",
-    include_str!("../vendor/rusty_h265/LICENSE"),
-);
-
 pub use aac::AacDecoder;
 pub use ac3::Ac3Decoder;
 pub use analyzer_playback::MAX_ANALYSIS_RECORDS;
