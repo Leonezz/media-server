@@ -199,15 +199,30 @@ fn inherited_segment_map_survives_merged_then_split_blocks() {
     for (key, has_map, sample) in [(segmented, true, 184), (plain, false, 156)] {
         let mut full = decoder(seq);
         let mut symbols = SyntaxReader::new(full.sequence().clone());
+        let mut untraced = SyntaxReader::new(full.sequence().clone());
+        let parse = |reader: &mut SyntaxReader, bytes: &[u8]| {
+            ParsedObu::decode_with_exact(
+                bytes,
+                SyntaxRequest {
+                    reader,
+                    cancelled: &mut || false,
+                },
+            )
+        };
         for (index, bytes) in [key, merge, split].into_iter().enumerate() {
             if index == 2 {
                 // A failed replacement key must not erase the refreshed map.
                 let extra = [plain, &[0]].concat();
                 assert!(matches!(
+                    parse(&mut untraced, &extra),
+                    Err(DecodeError::Wire(WireCodecError::TrailingBytes(1)))
+                ));
+                assert!(matches!(
                     read(&mut full, &extra),
                     Err(DecodeError::Wire(WireCodecError::TrailingBytes(1)))
                 ));
             }
+            let parsed = parse(&mut untraced, bytes).unwrap().picture.unwrap();
             let traced = ParsedObu::inspect_slice_with(
                 bytes,
                 SyntaxRequest {
@@ -217,6 +232,9 @@ fn inherited_segment_map_survives_merged_then_split_blocks() {
             );
             let syntax = traced.parsed.unwrap().picture.unwrap();
             let picture = read(&mut full, bytes).unwrap().unwrap();
+            assert_eq!(parsed.header, syntax.header);
+            assert_eq!(parsed.tiles, syntax.tiles);
+            assert_eq!(syntax.header, picture.header);
             assert_eq!(syntax.tiles, picture.inspection.unwrap().tiles);
             let map = traced.tree.find_by_path(
                 "payload.uncompressed_header.segmentation_params.segmentation_update_map",
