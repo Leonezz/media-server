@@ -6,6 +6,22 @@ use wire_codec::{BitCursor, FieldSpec};
 use super::{SliceHeader, invalid, se, ue};
 use crate::{errors::H264CodecResult, sps::Sps};
 
+/// One luma or chroma prediction entry from H.264 §7.4.3.2.
+/// Absence in the weight table means the inferred unit weight and zero offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Weight {
+    pub scale: i8,
+    pub offset: i8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredictionWeights {
+    pub luma_denom: u8,
+    pub chroma_denom: Option<u8>,
+    /// List, active reference index, then Y, Cb and Cr.
+    pub lists: [Vec<[Option<Weight>; 3]>; 2],
+}
+
 /// Reference list modifications in bitstream order. Differences include
 /// the implicit +1, while the syntax tree retains the coded minus-one value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,12 +136,14 @@ impl SliceHeader {
         c: &mut impl BitCursor,
         refs: &[u8],
         chroma: bool,
-    ) -> H264CodecResult<()> {
+    ) -> H264CodecResult<PredictionWeights> {
         let f = &Self::F;
-        ue(c, f.luma_log2_weight_denom, 7)?;
-        if chroma {
-            ue(c, f.chroma_log2_weight_denom, 7)?;
-        }
+        let luma_denom = ue(c, f.luma_log2_weight_denom, 7)? as u8;
+        let chroma_denom = chroma
+            .then(|| ue(c, f.chroma_log2_weight_denom, 7))
+            .transpose()?
+            .map(|n| n as u8);
+        let mut lists = [Vec::new(), Vec::new()];
         for (list, &count) in refs.iter().enumerate() {
             let (scope, luma_flag, lw, lo, chroma_flag, cw, co) = if list == 0 {
                 (
@@ -149,39 +167,42 @@ impl SliceHeader {
                 )
             };
             for i in 0..count {
+                let mut entry = [None; 3];
                 c.scope_indexed(scope, i.into(), |c| -> H264CodecResult<()> {
                     if c.bit(luma_flag)? {
-                        se(c, lw, -128, 127)?;
-                        se(c, lo, -128, 127)?;
+                        entry[0] = Some(Weight {
+                            scale: se(c, lw, -128, 127)? as i8,
+                            offset: se(c, lo, -128, 127)? as i8,
+                        });
                     }
                     if chroma && c.bit(chroma_flag)? {
                         for j in 0..2 {
                             c.scope_indexed(f.chroma, j, |c| -> H264CodecResult<()> {
-                                se(c, cw, -128, 127)?;
-                                se(c, co, -128, 127)?;
+                                entry[j as usize + 1] = Some(Weight {
+                                    scale: se(c, cw, -128, 127)? as i8,
+                                    offset: se(c, co, -128, 127)? as i8,
+                                });
                                 Ok(())
                             })?;
                         }
                     }
                     Ok(())
                 })?;
+                lists[list].push(entry);
             }
         }
-        Ok(())
+        Ok(PredictionWeights {
+            luma_denom,
+            chroma_denom,
+            lists,
+        })
     }
 
-    pub(super) fn marking(
+    pub(super) fn non_idr_marking(
         c: &mut impl BitCursor,
-        idr: bool,
         limits: &RefLimits,
     ) -> H264CodecResult<RefMarking> {
         let f = &Self::F;
-        if idr {
-            c.bit(f.no_output_of_prior_pics_flag)?;
-            return Ok(RefMarking::Idr {
-                long_term: c.bit(f.long_term_reference_flag)?,
-            });
-        }
         if !c.bit(f.adaptive_ref_pic_marking_mode_flag)? {
             return Ok(RefMarking::Sliding);
         }

@@ -121,6 +121,34 @@ fn idr_p_b_and_non_idr_i_stop_before_slice_data() {
         assert_eq!(slice.delta_pic_order_cnt_bottom, 0);
         assert_eq!(slice.delta_pic_order_cnt, [0; 2]);
         assert_eq!(slice.bottom_field_flag, None);
+        assert_eq!(slice.cabac_init_idc, (kind < 2).then_some(2));
+        assert_eq!(
+            slice.direct_spatial_mv_pred_flag,
+            (kind == 1).then_some(true)
+        );
+        assert_eq!(
+            slice.no_output_of_prior_pics_flag,
+            (kind == 7).then_some(false)
+        );
+        if kind == 1 {
+            let weights = slice.prediction_weights.as_ref().unwrap();
+            assert_eq!((weights.luma_denom, weights.chroma_denom), (0, Some(0)));
+            for list in &weights.lists {
+                assert_eq!(
+                    list,
+                    &[[
+                        Some(Weight {
+                            scale: 1,
+                            offset: -1
+                        }),
+                        None,
+                        None
+                    ]]
+                );
+            }
+        } else {
+            assert!(slice.prediction_weights.is_none());
+        }
         let report = NalUnit::inspect_bytes_with(raw, &sets);
         assert!(
             report.tree.diagnostics.is_empty(),

@@ -145,6 +145,7 @@ impl PictureTracker {
             let (slice, active) = next?;
             if !first.same_picture(&slice)
                 || first.marking != slice.marking
+                || first.no_output_of_prior_pics_flag != slice.no_output_of_prior_pics_flag
                 || (!std::ptr::eq(sps, active) && !same_sequence(sps, active))
             {
                 return Err(invalid("inconsistent AVC slices in one access unit"));
