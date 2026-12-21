@@ -117,29 +117,22 @@ mod tests {
         let origin = trace.origin.unwrap();
         let slices = &session.picture_references(id).unwrap().slices;
         let first = slices[0].sub_unit_id;
-        assert_eq!(origin.unit, slices[1].sub_unit_id);
+        let second = slices[1].sub_unit_id;
+        assert_eq!(origin.unit, second);
         let mut store =
             EngineStore::new(vec![("test".into(), None, PreparedSession::new(session))]);
         store
             .engine
             .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(first)));
-        store
-            .engine
-            .reduce(AppCommand::RevealUnitSource(origin.clone()));
-        complete(&mut store);
-        let tab = store.active_tab();
-        let view = tab.inspect_view.as_ref().unwrap();
-        assert!(view.unit_loaded(origin.unit));
-        let region = view.region_for_unit(&tab.session, origin.unit).unwrap();
-        let byte = region.start as usize + (origin.bits.start / 8) as usize;
-        let offset = origin.resolve(&tab.session).unwrap().byte_range.start;
-        assert_eq!(
-            view.raw_bytes[byte],
-            tab.session.source.as_slice()[offset + (origin.bits.start / 8) as usize]
+        let path = reveal_origin(&mut store, origin);
+        assert!(
+            store
+                .active_tab()
+                .inspect_view
+                .as_ref()
+                .unwrap()
+                .unit_loaded(second)
         );
-        assert_eq!(tab.selection.selected_byte_offset, Some(byte));
-        let selected = tab.selection.selected_node_id.unwrap();
-        let path = view.tree.node_path(selected);
         assert!(path.contains("macroblock[8]"), "{path}");
     }
 
