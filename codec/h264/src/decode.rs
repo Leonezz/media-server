@@ -244,9 +244,11 @@ impl Decoder {
         if first.syntax.idr_pic_id.is_none() && self.store.by_id(id).is_some() {
             return Err(Invalid("duplicate reference identity"));
         }
-        let picture = self.tracker.push(
+        let mut ready = Vec::new();
+        let picture = self.tracker.push_with_gaps(
             id,
             headers.iter().map(|(h, _)| Ok((h.syntax.clone(), h.sps))),
+            |tracker| self.output.bump(tracker, &limits, &mut ready),
         )?;
         let mut probe = capture.point.map(|p| Probe::new(geometry, p)).transpose()?;
         check_cancelled(cancel)?;
@@ -304,9 +306,9 @@ impl Decoder {
         let pixels = Arc::new(pixels);
         self.store
             .update(&self.tracker, id, &picture, &pixels, &blocks);
-        let (ready, discarded) = self
-            .output
-            .push(id, &picture, &self.tracker, limits, discard)?;
+        let (ready, discarded) =
+            self.output
+                .push(id, &picture, &self.tracker, limits, discard, ready)?;
         check_cancelled(cancel)?;
         Ok(DecodedPicture {
             id,

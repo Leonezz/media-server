@@ -130,6 +130,105 @@ fn pcm_observation_uses_physical_nal_positions() {
     );
 }
 
+// One 16×16 Baseline I_PCM IDR. The SPS allows frame_num gaps and the
+// VUI limits both reordering and DPB capacity to three frames.
+fn frame_num_gap(p: &[u8]) -> Vec<AccessUnit> {
+    let mut bytes = vec![
+        0, 0, 1, 103, 66, 192, 10, 217, 62, 128, 109, 14, 28, 66, 64, 0, 0, 1, 104, 206, 56, 128,
+        0, 0, 1, 101, 184, 72, 104,
+    ];
+    bytes.extend([74; 256]);
+    bytes.extend([96; 64]);
+    bytes.extend([147; 64]);
+    bytes.extend([128, 0, 0, 1]);
+    bytes.extend(p);
+    stream(bytes.into())
+}
+
+#[test]
+fn inferred_frames_never_acquire_pixels_or_output_identities() {
+    // A skipped P macroblock, frame_num 2. Subtracting 2 selects the IDR
+    // past the inferred slot. FFmpeg also produces two identical I420 frames.
+    let units = frame_num_gap(&[0x41, 0xe4, 0xd1, 0x15]);
+    let mut decoder = Decoder::default();
+    let first = decoder
+        .decode(42, &units[0].slices(), Capture::default(), || false)
+        .unwrap();
+    let capture = Capture {
+        blocks: true,
+        point: Some((0, 0)),
+    };
+    let mut trace = decoder.clone();
+    let slices = units[1].slices();
+    let second = decoder.decode(7, &slices, capture, || false).unwrap();
+    let report = trace.inspect(7, &slices, 0, capture, || false);
+    let observed = report.parsed.unwrap();
+    assert!(report.tree.diagnostics.is_empty());
+    assert_eq!(second.picture.prediction_poc, 4);
+    assert_eq!(second.picture.slices[0].lists[0], [Some(42)]);
+    assert_eq!(second.pixels, first.pixels);
+    assert_eq!(second.pixels, observed.pixels);
+    assert_eq!(second.sample, observed.sample);
+    assert_eq!(second.blocks.unwrap()[0].mode, Mode::Skip);
+    for (plane, expected) in second.pixels.planes.iter().zip([74, 96, 147]) {
+        assert!(plane.visible_rows().flatten().all(|&v| v == expected));
+    }
+    assert_eq!(
+        first
+            .ready
+            .into_iter()
+            .chain(second.ready)
+            .chain(decoder.drain())
+            .collect::<Vec<_>>(),
+        [42, 7]
+    );
+
+    // No modification would read the inferred L0[0]. Explicitly selecting
+    // that slot (subtract 1) is itself forbidden by §8.2.5.2.
+    for (suffix, explicit) in [
+        (&[0x41, 0xe4, 0x2a][..], false),
+        (&[0x41, 0xe4, 0xe4, 0x54], true),
+    ] {
+        let units = frame_num_gap(suffix);
+        decoder
+            .decode(42, &units[0].slices(), Capture::default(), || false)
+            .unwrap();
+        let error = decoder
+            .decode(7, &units[1].slices(), capture, || false)
+            .unwrap_err();
+        if explicit {
+            assert!(matches!(error, DecodeError::Header(_)));
+        } else {
+            assert!(
+                matches!(error, DecodeError::Macroblock { address: 0, source, .. } if matches!(*source, DecodeError::MissingReference { list: 0, index: 0 }))
+            );
+        }
+        assert!(decoder.tracker.retained_references().next().is_none());
+        assert!(decoder.drain().is_empty());
+    }
+}
+
+#[test]
+fn gap_storage_bumps_pending_output_before_the_current_picture_marks_references() {
+    // Non-reference P (frame_num 1), then reference P (frame_num 3).
+    // Two inferred short-term frames force output of 0 and 1. The current
+    // picture then forgets both inferred entries with MMCO 1.
+    let units = frame_num_gap(&[1, 226, 84, 0, 0, 1, 65, 230, 217, 42, 150, 160]);
+    let mut decoder = Decoder::default();
+    let mut decode = |id: usize| {
+        decoder
+            .decode(id as u32, &units[id].slices(), Capture::default(), || false)
+            .unwrap()
+    };
+    assert!(decode(0).ready.is_empty());
+    assert!(decode(1).ready.is_empty());
+    let third = decode(2);
+    assert_eq!(third.picture.poc, 6);
+    assert_eq!(third.ready, [0, 1]);
+    assert_eq!(decoder.tracker.reference_count(), 2);
+    assert_eq!(decoder.drain(), [2]);
+}
+
 fn compare(path: &Path) {
     let stream = stream(fs::read(path).unwrap().into());
     let expected = fs::read(path.with_extension("yuv")).unwrap();

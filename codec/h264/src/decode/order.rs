@@ -77,27 +77,34 @@ impl Output {
         tracker: &PictureTracker,
         limits: Limits,
         discard: bool,
+        mut ready: Vec<u32>,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
-        let mut ready = Vec::new();
         let mut discarded = Vec::new();
         if discard {
             discarded = self.drain();
         } else if matches!(picture.marking, RefMarking::Idr { .. })
             || matches!(&picture.marking,RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset))
         {
-            ready = self.drain();
+            ready.extend(self.drain());
         }
         if self.pending.iter().any(|&(_, other)| other == id) {
             return Err(Invalid("duplicate pending picture identity"));
         }
         let pos = self.pending.partition_point(|&(poc, _)| poc > picture.poc);
         self.pending.insert(pos, (picture.poc, id));
+        self.bump(tracker, &limits, &mut ready);
+        Ok((ready, discarded))
+    }
+
+    pub fn bump(&mut self, tracker: &PictureTracker, limits: &Limits, ready: &mut Vec<u32>) {
         while !self.pending.is_empty() {
-            // A picture can be both a reference and waiting for output.
-            let reference_only = tracker
+            // Inferred references count towards DPB fullness but never
+            // appear in the pending output queue.
+            let shared = tracker
                 .retained_references()
-                .filter(|(id, _)| !self.pending.iter().any(|(_, x)| x == id))
+                .filter(|(id, _)| self.pending.iter().any(|(_, x)| x == id))
                 .count();
+            let reference_only = tracker.reference_count() - shared;
             if self.pending.len() <= limits.reorder
                 && self.pending.len() + reference_only <= limits.capacity
             {
@@ -107,6 +114,5 @@ impl Output {
                 ready.push(id);
             }
         }
-        Ok((ready, discarded))
     }
 }

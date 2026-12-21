@@ -60,6 +60,7 @@ fn same_sequence(a: &Sps, b: &Sps) -> bool {
         && a.log2_max_pic_order_cnt_lsb_minus4 == b.log2_max_pic_order_cnt_lsb_minus4
         && a.pic_order_cnt_type_1 == b.pic_order_cnt_type_1
         && a.max_num_ref_frames == b.max_num_ref_frames
+        && a.gaps_in_frame_num_value_allowed_flag == b.gaps_in_frame_num_value_allowed_flag
         && a.pic_width_in_mbs_minus1 == b.pic_width_in_mbs_minus1
         && a.pic_height_in_map_units_minus1 == b.pic_height_in_map_units_minus1
         && a.frame_mbs_only() == b.frame_mbs_only()
@@ -92,7 +93,24 @@ impl PictureTracker {
         id: u32,
         slices: impl IntoIterator<Item = H264CodecResult<(SliceHeader, &'a Sps)>>,
     ) -> H264CodecResult<Picture> {
-        let result = self.advance(id, slices.into_iter());
+        self.push_with_gaps(id, slices, |_| {})
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn reference_count(&self) -> usize {
+        self.dpb.len()
+    }
+
+    /// Annex C.4.2 can bump earlier output before the current picture's
+    /// marking operations. Publish this intermediate state only to the
+    /// decoder's transaction, never as a captured picture.
+    pub(crate) fn push_with_gaps<'a>(
+        &mut self,
+        id: u32,
+        slices: impl IntoIterator<Item = H264CodecResult<(SliceHeader, &'a Sps)>>,
+        on_gap: impl FnOnce(&Self),
+    ) -> H264CodecResult<Picture> {
+        let result = self.advance(id, slices.into_iter(), on_gap);
         if result.is_err() {
             *self = Self::default();
         }
@@ -103,6 +121,7 @@ impl PictureTracker {
         &mut self,
         id: u32,
         mut slices: impl Iterator<Item = H264CodecResult<(SliceHeader, &'a Sps)>>,
+        on_gap: impl FnOnce(&Self),
     ) -> H264CodecResult<Picture> {
         let (first, sps) = slices.next().ok_or_else(|| invalid("no AVC slices"))??;
         if first.redundant_pic_cnt != 0 {
@@ -127,6 +146,9 @@ impl PictureTracker {
             };
             if !same_sequence(previous, sps) {
                 return Err(invalid("AVC sequence changed without IDR"));
+            }
+            if self.order.fill_gap(first.frame_num, sps, &mut self.dpb)? {
+                on_gap(self);
             }
         }
         let (prediction_poc, poc) = self.order.next(&first, sps)?;
@@ -180,6 +202,100 @@ struct OrderState {
 }
 
 impl OrderState {
+    fn field(n: i128) -> H264CodecResult<i64> {
+        i32::try_from(n)
+            .map(i64::from)
+            .map_err(|_| invalid("AVC POC out of range"))
+    }
+
+    fn type_one(
+        sps: &Sps,
+        number: i128,
+        reference: bool,
+        delta: [i64; 2],
+    ) -> H264CodecResult<(i128, i128)> {
+        let params = sps
+            .pic_order_cnt_type_1
+            .as_ref()
+            .ok_or_else(|| invalid("missing AVC POC cycle"))?;
+        let offsets = &params.offset_for_ref_frame;
+        let absolute = (number - i128::from(!reference)).max(0);
+        let mut expected = 0i128;
+        if !offsets.is_empty() && absolute > 0 {
+            let period = offsets.len() as i128;
+            let sum = |a: &[i64]| a.iter().copied().map(i128::from).sum::<i128>();
+            let cycles = (absolute - 1) / period;
+            let last = ((absolute - 1) % period) as usize;
+            expected = cycles
+                .checked_mul(sum(offsets))
+                .and_then(|n| n.checked_add(sum(&offsets[..=last])))
+                .ok_or_else(|| invalid("AVC POC cycle overflow"))?;
+        }
+        if !reference {
+            expected += i128::from(params.offset_for_non_ref_pic);
+        }
+        let top = expected + i128::from(delta[0]);
+        Ok((
+            top,
+            top + i128::from(params.offset_for_top_to_bottom_field) + i128::from(delta[1]),
+        ))
+    }
+
+    /// §8.2.5.2. Only the final reference window can survive a long gap.
+    /// For POC type 1, every cycle adds a fixed offset to each position,
+    /// so its first and last occurrences suffice to check field extrema
+    /// and preserve the high-water mark used by MMCO 5.
+    fn fill_gap(&mut self, current: u16, sps: &Sps, dpb: &mut Dpb) -> H264CodecResult<bool> {
+        let modulus = max_frame_num(sps)?;
+        if u32::from(current) >= modulus {
+            return Err(invalid("AVC frame_num exceeds SPS width"));
+        }
+        let first = (u32::from(self.previous_reference) + 1) % modulus;
+        if u32::from(current) == first || current == self.previous_reference {
+            return Ok(false);
+        }
+        if !sps.gaps_in_frame_num_value_allowed_flag {
+            return Err(invalid("unexpected AVC frame_num gap"));
+        }
+        let count = (u32::from(current) + modulus - first) % modulus;
+        dpb.check_gap(first, count, modulus)?;
+        let mut start = self.frame_offset + i64::from(first);
+        if u32::from(self.previous_frame) > first {
+            start += i64::from(modulus);
+        }
+        let period = sps
+            .pic_order_cnt_type_1
+            .as_ref()
+            .map_or(1, |p| p.offset_for_ref_frame.len().max(1) as u32);
+        let keep = count.saturating_sub(sps.max_num_ref_frames.max(1) as u32);
+        let tail = keep.min(count.saturating_sub(period));
+        for i in (0..period.min(tail)).chain(tail..count) {
+            let number = i128::from(start) + i128::from(i);
+            let poc = match sps.pic_order_cnt_type {
+                0 => None,
+                1 => {
+                    let (top, bottom) = Self::type_one(sps, number, true, [0, 0])?;
+                    Some(Self::field(top)?.min(Self::field(bottom)?))
+                }
+                2 => Some(Self::field(2 * number)?),
+                _ => return Err(invalid("invalid AVC pic_order_cnt_type")),
+            };
+            if let Some(poc) = poc {
+                self.highest_poc = self.highest_poc.max(poc);
+            }
+            if i >= keep {
+                dpb.infer(((first + i) % modulus) as u16, sps, poc)?;
+            }
+        }
+        let last = start + i64::from(count) - 1;
+        self.previous_reference = (last % i64::from(modulus)) as u16;
+        self.previous_frame = self.previous_reference;
+        if sps.pic_order_cnt_type != 0 {
+            self.frame_offset = Self::field(i128::from(last - i64::from(self.previous_reference)))?;
+        }
+        Ok(true)
+    }
+
     /// Return order counts before and after MMCO 5. Use wider intermediates
     /// for signed Exp-Golomb offsets and check the resulting field counts.
     fn next(&mut self, h: &SliceHeader, sps: &Sps) -> H264CodecResult<(i64, i64)> {
@@ -192,20 +308,11 @@ impl OrderState {
                 return Err(invalid("AVC frame_num repeats the previous reference"));
             }
             if u32::from(h.frame_num) != expected {
-                // Do not infer a slot from a captured frame when a non-existing
-                // picture would have been inserted by §8.2.5.2.
-                return Err(invalid(if sps.gaps_in_frame_num_value_allowed_flag {
-                    "AVC frame_num gaps with non-existing pictures are unsupported"
-                } else {
-                    "unexpected AVC frame_num gap"
-                }));
+                return Err(invalid("unexpected AVC frame_num gap"));
             }
         }
-        if self.previous_frame > h.frame_num {
-            self.frame_offset = self
-                .frame_offset
-                .checked_add(i64::from(modulus))
-                .ok_or_else(|| invalid("AVC frame number overflow"))?;
+        if sps.pic_order_cnt_type != 0 && self.previous_frame > h.frame_num {
+            self.frame_offset = Self::field(i128::from(self.frame_offset) + i128::from(modulus))?;
         }
         let number = i128::from(self.frame_offset) + i128::from(h.frame_num);
         let (top, bottom) = match sps.pic_order_cnt_type {
@@ -235,34 +342,7 @@ impl OrderState {
                 let top = i128::from(msb + lsb);
                 (top, top + i128::from(h.delta_pic_order_cnt_bottom))
             }
-            1 => {
-                let params = sps
-                    .pic_order_cnt_type_1
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing AVC POC cycle"))?;
-                let offsets = &params.offset_for_ref_frame;
-                let absolute = (number - i128::from(!reference)).max(0);
-                let mut expected = 0i128;
-                if !offsets.is_empty() && absolute > 0 {
-                    let period = offsets.len() as i128;
-                    let sum = |a: &[i64]| a.iter().copied().map(i128::from).sum::<i128>();
-                    let cycles = (absolute - 1) / period;
-                    let last = ((absolute - 1) % period) as usize;
-                    expected = cycles
-                        .checked_mul(sum(offsets))
-                        .and_then(|n| n.checked_add(sum(&offsets[..=last])))
-                        .ok_or_else(|| invalid("AVC POC cycle overflow"))?;
-                }
-                if !reference {
-                    expected += i128::from(params.offset_for_non_ref_pic);
-                }
-                let top = expected + i128::from(h.delta_pic_order_cnt[0]);
-                (
-                    top,
-                    top + i128::from(params.offset_for_top_to_bottom_field)
-                        + i128::from(h.delta_pic_order_cnt[1]),
-                )
-            }
+            1 => Self::type_one(sps, number, reference, h.delta_pic_order_cnt)?,
             2 => {
                 if !reference && self.previous_frame == h.frame_num {
                     return Err(invalid(
@@ -274,13 +354,8 @@ impl OrderState {
             }
             _ => return Err(invalid("invalid AVC pic_order_cnt_type")),
         };
-        let field = |n| {
-            i32::try_from(n)
-                .map(i64::from)
-                .map_err(|_| invalid("AVC POC out of range"))
-        };
-        let top = field(top)?;
-        let before = top.min(field(bottom)?);
+        let top = Self::field(top)?;
+        let before = top.min(Self::field(bottom)?);
         if idr && before != 0 {
             return Err(invalid("nonzero AVC IDR picture order count"));
         }
@@ -484,9 +559,7 @@ mod tests {
         assert!(order.next(&h, &s).is_err());
     }
 
-    #[test]
-    fn type_one_cycles_non_reference_deltas_and_field_minimum() {
-        let (mut h, mut s) = fixture();
+    fn cycle() -> PicOrderCntType1 {
         let mut w = MsbBitWriter::new();
         w.write_bit(false);
         w.write_se(-1).unwrap();
@@ -495,11 +568,124 @@ mod tests {
         w.write_se(2).unwrap();
         w.write_se(4).unwrap();
         w.write_rbsp_trailing_bits();
+        PicOrderCntType1::decode_bits_cursor(&mut RbspBitReader::new(&w.into_ebsp_bytes())).unwrap()
+    }
+
+    #[test]
+    fn a_gap_before_a_non_reference_picture_advances_once_and_keeps_list_indices() {
+        use Mmco::{AssignLong, ForgetShort, SetMaxLongPlusOne};
+        for kind in 0..=2 {
+            let (mut h, mut s) = fixture();
+            s.gaps_in_frame_num_value_allowed_flag = true;
+            s.max_num_ref_frames = 3;
+            s.pic_order_cnt_type = kind;
+            if kind == 1 {
+                s.pic_order_cnt_type_1 = Some(cycle());
+            }
+            let mut tracker = PictureTracker::default();
+            let id = u32::MAX;
+            tracker.push(id, [Ok((h.clone(), &s))]).unwrap();
+            h.idr_pic_id = None;
+            h.frame_num = 2;
+            h.nal_ref_idc = 0;
+            h.slice_type = SliceType::B;
+            h.active_refs = [2, 2];
+            h.marking = RefMarking::None;
+            h.pic_order_cnt_lsb = Some(1);
+            let b = tracker.push(20, [Ok((h.clone(), &s))]).unwrap();
+            let present = vec![Some(id), None];
+            let gap = vec![None, Some(id)];
+            let expected = match kind {
+                0 => [present.clone(), present],
+                1 => [present, gap],
+                _ => [gap, present],
+            };
+            assert_eq!(b.slices[0].lists, expected);
+            assert_eq!(
+                tracker.retained_references().collect::<Vec<_>>(),
+                [(id, ReferenceSlot::Short(0))]
+            );
+
+            h.nal_ref_idc = 1;
+            h.slice_type = SliceType::P;
+            h.active_refs = [2, 0];
+            h.pic_order_cnt_lsb = Some(4);
+            // MMCO 3 cannot promote an inferred frame, but MMCO 1 may remove it.
+            h.marking = RefMarking::Adaptive(vec![
+                SetMaxLongPlusOne(1),
+                AssignLong {
+                    difference: 1,
+                    index: 0,
+                },
+            ]);
+            assert!(tracker.clone().push(21, [Ok((h.clone(), &s))]).is_err());
+            h.marking = RefMarking::Adaptive(vec![ForgetShort(1)]);
+            let p = tracker.push(21, [Ok((h, &s))]).unwrap();
+            assert_eq!(p.slices[0].lists[0], [None, Some(id)]);
+            assert_eq!(tracker.retained_references().count(), 2);
+        }
+    }
+
+    #[test]
+    fn reset_compares_poc_against_inferred_frames_using_zero_deltas() {
+        let (mut h, mut s) = fixture();
+        s.gaps_in_frame_num_value_allowed_flag = true;
         s.pic_order_cnt_type = 1;
-        s.pic_order_cnt_type_1 = Some(
-            PicOrderCntType1::decode_bits_cursor(&mut RbspBitReader::new(&w.into_ebsp_bytes()))
-                .unwrap(),
+        s.pic_order_cnt_type_1 = Some(cycle());
+        s.max_num_ref_frames = 1;
+        let mut tracker = PictureTracker::default();
+        tracker.push(1, [Ok((h.clone(), &s))]).unwrap();
+        h.idr_pic_id = None;
+        h.frame_num = 4;
+        h.marking = RefMarking::Adaptive(vec![Mmco::Reset]);
+        // §8.2.1 includes inferred POCs 2, 6 and 8 in listD. A reset at
+        // 4 would precede earlier pictures, even though only 0 was coded.
+        h.delta_pic_order_cnt = [-8, 0];
+        assert!(tracker.clone().push(2, [Ok((h.clone(), &s))]).is_err());
+        h.delta_pic_order_cnt = [0; 2];
+        let picture = tracker.push(2, [Ok((h, &s))]).unwrap();
+        assert_eq!((picture.prediction_poc, picture.poc), (12, 0));
+    }
+
+    #[test]
+    fn long_gaps_keep_the_short_term_window_across_wrap_and_preserve_long_term() {
+        let (mut h, mut s) = fixture();
+        s.gaps_in_frame_num_value_allowed_flag = true;
+        s.log2_max_frame_num_minus4 = 12;
+        s.max_num_ref_frames = 4;
+        s.pic_order_cnt_type = 1;
+        s.pic_order_cnt_type_1 = Some(cycle());
+        h.marking = RefMarking::Idr { long_term: true };
+        let mut tracker = PictureTracker::default();
+        tracker.push(10, [Ok((h.clone(), &s))]).unwrap();
+        h.idr_pic_id = None;
+        h.frame_num = 65_534;
+        h.slice_type = SliceType::P;
+        h.active_refs = [4, 0];
+        h.marking = RefMarking::Sliding;
+        let p = tracker.push(20, [Ok((h.clone(), &s))]).unwrap();
+        assert_eq!(p.poc, 196_602);
+        assert_eq!(p.slices[0].lists[0], [None, None, None, Some(10)]);
+        // A gap may not pass over an already retained short-term number.
+        h.frame_num = 65_533;
+        assert!(tracker.clone().push(30, [Ok((h.clone(), &s))]).is_err());
+        h.frame_num = 1;
+        let p = tracker.push(30, [Ok((h, &s))]).unwrap();
+        assert_eq!(p.poc, 196_610);
+        assert_eq!(p.slices[0].lists[0], [None, None, Some(20), Some(10)]);
+        let mut retained = tracker.retained_references().collect::<Vec<_>>();
+        retained.sort_unstable_by_key(|&(id, _)| id);
+        assert_eq!(
+            retained,
+            [(10, ReferenceSlot::Long(0)), (30, ReferenceSlot::Short(1))]
         );
+    }
+
+    #[test]
+    fn type_one_cycles_non_reference_deltas_and_field_minimum() {
+        let (mut h, mut s) = fixture();
+        s.pic_order_cnt_type = 1;
+        s.pic_order_cnt_type_1 = Some(cycle());
         let mut order = OrderState::default();
         for (frame, r, delta, poc) in [
             (0, 1, [0, 0], 0),
