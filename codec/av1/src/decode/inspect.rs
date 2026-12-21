@@ -140,6 +140,7 @@ pub struct Inspection {
     pub superblock: usize,
     pub tiles: Vec<Tile>,
     pub samples: Option<Samples>,
+    samples_limited: bool,
     color: Av1ColorConfig,
     sizes: [(usize, usize); 3],
     map: [Vec<Location>; 3],
@@ -154,6 +155,7 @@ impl Inspection {
         width: usize,
         height: usize,
         tiles: Vec<Tile>,
+        capture: Capture,
         samples: Option<Samples>,
     ) -> Self {
         let color = seq.color_config;
@@ -209,6 +211,7 @@ impl Inspection {
                 64
             },
             tiles,
+            samples_limited: capture == Capture::Samples && samples.is_none(),
             samples,
             color,
             sizes,
@@ -217,6 +220,13 @@ impl Inspection {
             cdef,
             restoration,
         }
+    }
+
+    /// The decoder reconstructed the picture, but the requested sample
+    /// recording exceeded its budget or could not be allocated. Block-only
+    /// requests never report a limit.
+    pub fn samples_limited(&self) -> bool {
+        self.samples_limited
     }
 
     pub fn block_count(&self) -> usize {
@@ -290,6 +300,16 @@ impl Inspection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_recordings_are_distinct_from_unrequested_samples() {
+        let seq = crate::headers::tests::sequence();
+        for request in [Capture::Blocks, Capture::Samples] {
+            let inspected = Inspection::new(&seq, 66, 50, Vec::new(), request, None);
+            assert_eq!(inspected.samples_limited(), request == Capture::Samples);
+            assert!(inspected.samples.is_none());
+        }
+    }
 
     #[test]
     fn samples_and_wider_output_leave_only_the_remaining_budget_for_predictions() {

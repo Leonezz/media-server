@@ -451,7 +451,7 @@ fn reconstruct_picture(
                     references,
                     reconstruction,
                 });
-            Inspection::new(seq, header.width, header.height, tiles, samples)
+            Inspection::new(seq, header.width, header.height, tiles, capture, samples)
         });
         (reference, reconstructed.used, inspection)
     };

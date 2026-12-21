@@ -134,6 +134,7 @@ fn main_monochrome_has_one_native_plane_in_every_stage() {
             assert_eq!(display.planes[0].rows().flatten().count(), 256);
             assert!(display.planes[0].rows().flatten().all(|&v| v == value));
             let inspection = picture.inspection.unwrap();
+            assert!(!inspection.samples_limited());
             let samples = inspection.samples.as_ref().unwrap();
             assert_eq!(samples.before.planes.len(), 1);
             assert_eq!(samples.reconstruction.cells.len(), 1);
