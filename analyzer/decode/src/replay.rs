@@ -36,6 +36,22 @@ fn sample(session: &AnalysisSession, id: FrameId) -> Option<Sample> {
     Some(sample)
 }
 
+fn video_metadata(session: &AnalysisSession, record: &MediaFrame) -> bool {
+    if record.kind != analyzer_core::FrameKind::Signaling
+        || record.is_corrupted
+        || record.is_error_propagated
+    {
+        return false;
+    }
+    let graph = session.presentation();
+    graph.sample_for_record(record.id).is_none()
+        && graph.actions_for_record(record.id).next().is_none()
+        && session
+            .queries()
+            .container()
+            .is_some_and(|c| c.is_video_metadata(record.id))
+}
+
 fn continuous(a: Option<Sample>, b: Option<Sample>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => same_stream(&a, &b),
@@ -309,7 +325,8 @@ impl Seek<'_> {
                         )
                         && {
                             let current = sample(session, id);
-                            (f.kind == analyzer_core::FrameKind::Config && current.is_none())
+                            video_metadata(session, f)
+                                || (f.kind == analyzer_core::FrameKind::Config && current.is_none())
                                 || continuous(current, key_sample)
                         }
                 })
@@ -345,6 +362,11 @@ impl Seek<'_> {
                     && !(syntax && id == target.id)
                 {
                     return Err("Damaged data. A new restart point is required".into());
+                }
+                // Keep metadata in the physical replay window and poll for
+                // cancellation, but never pass it to an access-unit decoder.
+                if record.codec == target.codec && video_metadata(session, record) {
+                    return Ok(true);
                 }
                 // A standalone sequence header is a record, not a sample.
                 // It still consumes the replay budget. The next coded unit
@@ -525,6 +547,177 @@ mod tests {
         TrackId,
         presentation::{ConfigurationId, SampleId},
     };
+
+    const COLOR_INFO: &[u8] = b"\x02\x00\x0bonColorInfo\x03\x00\x00\x09";
+    const VP9: &[u8] = include_bytes!("../tests/vp9.ivf");
+
+    // Keep a key and its dependent picture on the same video track.
+    fn flv(video: &'static [u8], fourcc: &[u8; 4], middle: u8, count: usize) -> AnalysisSession {
+        use analyzer_inputs::Inputs;
+        use tokio_util::bytes::{BufMut, BytesMut};
+
+        let source = Inputs::from_bytes("source.ivf", video.into(), None).unwrap();
+        let mut file = BytesMut::from(&b"FLV\x01\x01\0\0\0\x09\0\0\0\0"[..]);
+        let mut tag = |kind, payload: &[u8]| {
+            let length = 5 + payload.len();
+            file.put_u8(9);
+            file.put_uint(length as u64, 3);
+            file.put_bytes(0, 7);
+            file.put_u8(kind);
+            file.extend_from_slice(fourcc);
+            file.extend_from_slice(payload);
+            file.put_u32((length + 11) as u32);
+        };
+        tag(0x93, &video[source.frames[0].payload_range.clone()]);
+        for _ in 0..count {
+            tag(middle, if middle == 0x94 { COLOR_INFO } else { &[] });
+        }
+        tag(0xa3, &video[source.frames[1].payload_range.clone()]);
+        Inputs::from_bytes("metadata.flv", file.freeze(), None).unwrap()
+    }
+
+    #[test]
+    fn video_metadata_preserves_preview_references_and_lazy_syntax() {
+        use crate::{DecodeState, VideoDecoder, playback};
+        for (video, fourcc) in [
+            (VP9, b"vp09"),
+            (include_bytes!("../tests/vp8.ivf").as_slice(), b"vp08"),
+            (include_bytes!("../tests/av1.ivf").as_slice(), b"av01"),
+        ] {
+            let base = flv(video, fourcc, 0x94, 0);
+            let s = flv(video, fourcc, 0x94, 1);
+            let meta = &s.frames[1];
+            assert_eq!(meta.kind, analyzer_core::FrameKind::Signaling);
+            assert_eq!(
+                s.source.slice(meta.payload_range.clone()).unwrap(),
+                COLOR_INFO
+            );
+            assert!(s.presentation().sample_for_record(meta.id).is_none());
+            let id = FrameId(2);
+            let mut decoder = playback().video();
+            let DecodeState::Ready(expected) = decoder.decode_frame(&base, FrameId(1)) else {
+                panic!("missing reference output");
+            };
+            let preview = decoder.decode_frame(&s, id);
+            let DecodeState::Ready(actual) = preview else {
+                panic!("metadata interrupted playback for {fourcc:?}: {preview:?}");
+            };
+            assert_eq!(expected.y_plane, actual.y_plane);
+            assert_eq!(expected.u_plane, actual.u_plane);
+            assert_eq!(expected.v_plane, actual.v_plane);
+            let uses = |s, id| {
+                playback()
+                    .video()
+                    .scan_pictures(s, id, || false)
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(uses(&s, id), uses(&base, FrameId(1)));
+            let (unit, inspect) = s
+                .sub_units_of(id)
+                .into_iter()
+                .find_map(|unit| Some((unit, playback().unit_inspector(&s, unit.id)?)))
+                .unwrap();
+            let view = inspect(&s, unit, None, &mut || false).unwrap();
+            assert_eq!(view.error_message, None);
+            assert_eq!(
+                view.raw_bytes.as_ref(),
+                s.source.slice(unit.byte_range.clone()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn video_metadata_counts_towards_replay_and_cannot_hide_damage() {
+        use crate::{DecodeState, VideoDecoder, playback};
+        let mut decoder = playback().video();
+        let limit = MAX_ANALYSIS_RECORDS;
+        for count in [limit - 2, limit - 1] {
+            let session = flv(VP9, b"vp09", 0x94, count);
+            let id = session.frames.last().unwrap().id;
+            let uses = decoder.scan_pictures(&session, id, || false).unwrap();
+            if count == limit - 2 {
+                assert_eq!(uses.unwrap().len(), 1);
+            } else {
+                assert!(uses.unwrap_err().is_replay_limit());
+            }
+            assert!(matches!(
+                decoder.decode_frame(&session, id),
+                DecodeState::Ready(_)
+            ));
+        }
+
+        let mut damaged = flv(VP9, b"vp09", 0x94, 1);
+        damaged.frames[1].is_corrupted = true;
+        let (state, blocked) = decoder.decode_for_scan(&damaged, FrameId(2), || false);
+        assert!(matches!(state, DecodeState::Undecodable { .. }));
+        assert_eq!(blocked, Some(FrameId(1)));
+    }
+
+    #[test]
+    fn video_sequence_end_rejects_a_warm_reference_until_the_next_key() {
+        use crate::{DecodeState, VideoDecoder, playback};
+        let end = flv(VP9, b"vp09", 0x92, 1);
+        // Append the original key, including its PreviousTagSize.
+        let mut file = end.source.as_slice().to_vec();
+        file.extend_from_within(end.frames[0].byte_range.start..end.frames[1].byte_range.start);
+        let s = analyzer_inputs::Inputs::from_bytes("end.flv", file.into(), None).unwrap();
+        assert_eq!(s.frames[1].kind, analyzer_core::FrameKind::Signaling);
+        let mut decoder = playback().video();
+        let DecodeState::Ready(first) = decoder.decode_frame(&s, FrameId(0)) else {
+            panic!("missing first key");
+        };
+        assert_eq!(s.nearest_restart_before(FrameId(2)), None);
+        assert!(!decoder.supports_thumbnail(&s, FrameId(2)));
+        let (state, blocked) = decoder.decode_for_scan(&s, FrameId(2), || false);
+        assert!(matches!(state, DecodeState::Undecodable { .. }));
+        assert_eq!(blocked, None);
+        let DecodeState::Ready(next) = decoder.decode_frame(&s, FrameId(3)) else {
+            panic!("new sequence could not restart");
+        };
+        assert_eq!(first.y_plane, next.y_plane);
+        assert_eq!(first.u_plane, next.u_plane);
+        assert_eq!(first.v_plane, next.v_plane);
+    }
+
+    #[test]
+    fn cancelling_between_metadata_records_discards_the_partial_cursor() {
+        let session = flv(VP9, b"vp09", 0x94, 3);
+        let target = session.frames.last().unwrap();
+        let mut cursor = None;
+        let mut polls = 0;
+        let mut visited = vec![];
+        let mut blocked = None;
+        let error = Seek {
+            session: &session,
+            target,
+            observe_from: target.id,
+            goal: ReplayGoal::Picture(DecodePurpose::Analysis),
+        }
+        .run_from(
+            ReplayPlan {
+                configuration: Configuration::PerUnit,
+                anchor: Some(FrameId(0)),
+                fork: None,
+            },
+            &mut cursor,
+            || {
+                polls += 1;
+                polls == 5
+            },
+            &mut blocked,
+            |_: &mut (), frame, _| {
+                visited.push(frame.id);
+                Ok(true)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.frame_id(), FrameId(2));
+        assert_eq!(error.stage(), "picture.replay");
+        assert_eq!(visited, [FrameId(0)]);
+        assert!(cursor.is_none());
+        assert_eq!(blocked, None);
+    }
 
     #[test]
     fn probes_fork_whole_records_and_only_cache_the_successful_prefix() {

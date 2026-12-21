@@ -19,12 +19,30 @@ pub struct SampleDescription {
     pub supported: bool,
 }
 
+/// One complete unit supplied in decoding order by the record reader.
+/// A reconstructed header has no physical sub-unit ID. The backing retains
+/// the original fragments and owns only this projection's temporary bytes.
+#[derive(Debug)]
+pub struct SourceUnit {
+    pub unit: Option<crate::SubUnitId>,
+    pub packet: Option<crate::PacketId>,
+    pub target: crate::InspectTarget,
+    pub backing: crate::ByteBacking,
+    /// Positions for querying and committing record-local configuration.
+    /// They order updates. Only the backing describes physical byte ranges.
+    pub before: usize,
+    pub after: usize,
+}
+
 #[derive(Clone, Copy)]
 pub struct RecordContext<'a> {
     pub format: InputFormat,
     pub source: &'a ByteSource,
     pub frame: &'a MediaFrame,
     pub units: &'a SnapshotVec<SubUnit>,
+    /// None selects the indexed children. A failed reader projection is an
+    /// unavailable record and must never fall back to individual fragments.
+    pub projected: Option<Result<&'a [SourceUnit], &'a crate::AnalyzerError>>,
     pub sample: bool,
     pub epoch: Option<u64>,
     pub description: Option<SampleDescription>,

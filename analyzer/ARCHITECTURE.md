@@ -155,10 +155,15 @@ flowchart TD
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range
   can include unrelated packets. `ByteBacking::StreamSlice` retains outer and layer ranges,
   while `Reassembled` carries logical bytes and their contributing source ranges.
+  For fragmented input the reader can lend [complete units](core/src/analysis.rs)
+  to the track analyzer for one record. Configuration order and physical offsets
+  are independent. A failed assembly keeps the packet links and blocks decoding
+  of the incomplete unit.
 - **Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
-  and the parameter sets needed for decoding. Trailing zero bytes belong to the packet.
+  and the parameter sets needed for decoding. The first resolved picture supplies
+  the track's visible dimensions. Trailing zero bytes belong to the packet.
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
   `checked_micros()` converts elapsed presentation ticks and reports overflow. Choose presentation time for display
   alignment, DTS for decode order and packet `arrival_us` for transport timing.
