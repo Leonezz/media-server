@@ -6,6 +6,8 @@
 //! - **ITU-T H.265 Annexes D & E**: Prefix SEI recovery and timing with SPS VUI/HRD context
 //! - **ISO/IEC 14496-15 §8.3.3.1.2 & Annex E.3**: [`hvcc::HevcDecoderConfigurationRecord`] (`hvcC`) and RFC 6381 `hvc1.*` / `hev1.*` codec suffix formatting & parsing
 
+#[cfg(feature = "decode")]
+pub mod decode;
 pub mod errors;
 pub mod hvcc;
 pub mod nalu;

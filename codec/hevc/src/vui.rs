@@ -1,5 +1,5 @@
-//! H.265 Annex E. Trace the complete SPS VUI and retain the portion of the
-//! timing model needed to interpret later buffering-period and picture SEIs.
+//! H.265 Annex E. Trace the SPS VUI, retaining the sample colour declaration
+//! and the timing model needed for buffering-period and picture SEIs.
 
 use wire_codec::{BitCursor, WireCodecError, WireCodecResult, WireSchema};
 
@@ -16,11 +16,9 @@ const MAX_UE: u64 = u32::MAX as u64 - 1;
 #[wire_transient(overscan_appropriate_flag)]
 #[wire_transient(video_signal_type_present_flag)]
 #[wire_transient(video_format)]
-#[wire_transient(video_full_range_flag)]
 #[wire_transient(colour_description_present_flag)]
 #[wire_transient(colour_primaries)]
 #[wire_transient(transfer_characteristics)]
-#[wire_transient(matrix_coeffs)]
 #[wire_transient(chroma_loc_info_present_flag)]
 #[wire_transient(chroma_sample_loc_type_top_field)]
 #[wire_transient(chroma_sample_loc_type_bottom_field)]
@@ -48,6 +46,8 @@ const MAX_UE: u64 = u32::MAX as u64 - 1;
 #[wire_transient(log2_max_mv_length_horizontal)]
 #[wire_transient(log2_max_mv_length_vertical)]
 pub(crate) struct Vui {
+    pub(crate) video_full_range_flag: bool,
+    pub(crate) matrix_coeffs: Option<u8>,
     pub(crate) frame_field_info_present_flag: bool,
     #[wire(skip)]
     pub(crate) hrd: Option<Hrd>,
@@ -63,13 +63,15 @@ impl Vui {
         if b.bit(f.overscan_info_present_flag)? {
             b.bit(f.overscan_appropriate_flag)?;
         }
+        let mut video_full_range_flag = false;
+        let mut matrix_coeffs = None;
         if b.bit(f.video_signal_type_present_flag)? {
             b.bits(f.video_format, 3)?;
-            b.bit(f.video_full_range_flag)?;
+            video_full_range_flag = b.bit(f.video_full_range_flag)?;
             if b.bit(f.colour_description_present_flag)? {
                 b.bits(f.colour_primaries, 8)?;
                 b.bits(f.transfer_characteristics, 8)?;
-                b.bits(f.matrix_coeffs, 8)?;
+                matrix_coeffs = Some(b.u8_bits(f.matrix_coeffs, 8)?);
             }
         }
         if b.bit(f.chroma_loc_info_present_flag)? {
@@ -112,6 +114,8 @@ impl Vui {
             ue(b, f.log2_max_mv_length_vertical, 15)?;
         }
         Ok(Self {
+            video_full_range_flag,
+            matrix_coeffs,
             frame_field_info_present_flag,
             hrd,
         })
@@ -310,6 +314,8 @@ mod tests {
         let bytes = b.into_ebsp_bytes();
         let report = inspect_rbsp(SliceSps::F.vui_parameters, &bytes, |b| Vui::decode(b, 0));
         let vui = report.parsed.unwrap();
+        assert!(vui.video_full_range_flag);
+        assert_eq!(vui.matrix_coeffs, Some(9));
         assert!(vui.frame_field_info_present_flag);
         assert!(vui.hrd.is_none());
         let tree = report.tree;

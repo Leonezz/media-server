@@ -1,7 +1,7 @@
 //! Base-layer slice segment headers (ITU-T H.265 §7.3.6).
 //! Only header syntax is traced. CABAC data remains on the enclosing NAL.
 
-mod parameters;
+pub(crate) mod parameters;
 mod references;
 
 pub(crate) use parameters::{SlicePps, SliceSps};
