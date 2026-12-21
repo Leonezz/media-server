@@ -9,7 +9,12 @@
 use analyzer_core::{AnalysisSession, FrameId, presentation::PictureId};
 use analyzer_decode::{DecodeState, DecodedVideoFrame, VideoDecoder, playback};
 use analyzer_inputs::Inputs;
-use analyzer_playback::reconstruction::{Component, ResidualSource};
+use analyzer_playback::{
+    PlaneLayout,
+    frame::YuvMatrix,
+    reconstruction::{Component, ResidualSource},
+    regions::EvidenceError,
+};
 use tokio_util::bytes::Bytes;
 
 const VIDEO: &[u8] = include_bytes!("vp9.ivf");
@@ -777,18 +782,23 @@ fn segmentation_changes_the_quantizer_per_block() {
 }
 
 #[test]
-fn profile_one_and_empty_slots_preserve_syntax_without_substitute_pixels() {
+fn profile_one_keeps_its_samples_and_syntax_while_empty_slots_stay_unavailable() {
     use analyzer_core::EntityAnchor;
     use analyzer_inputs::inspect_lineage_node;
     let mut c = playback().video();
     // Single 34x26 testsrc2 frame, libvpx-vp9 profile 1, yuv444p.
     let s = open(include_bytes!("vp9-p1.ivf").as_slice());
     let id = FrameId(0);
-    assert!(!c.supports_thumbnail(&s, id));
-    let DecodeState::Undecodable { missing_prereq, .. } = c.decode_frame(&s, id) else {
-        panic!("unsupported chroma")
-    };
-    assert!(missing_prereq.to_string().contains("profile 0 or 2"));
+    assert!(c.supports_thumbnail(&s, id));
+    let frame = ready(c.decode_frame(&s, id));
+    assert_eq!(frame.layout, PlaneLayout::Yuv444);
+    assert_eq!(
+        (frame.u_plane.len(), frame.v_plane.len()),
+        (34 * 26, 34 * 26)
+    );
+    assert_eq!(frame.yuv_at(33, 25), Some([54, 137, 100]));
+    let thumbnail = ready(c.decode_thumbnail(&s, id, || false));
+    assert_eq!(thumbnail.yuv_at(28, 9), Some([145, 63, 193]));
     let unit = s.frames[0].sub_units[0];
     let lineage = s.resolve_lineage(EntityAnchor::SubUnit(unit));
     let v = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
@@ -814,4 +824,255 @@ fn profile_one_and_empty_slots_preserve_syntax_without_substitute_pixels() {
         "video.missing_dependency"
     );
     assert!(!c.supports_thumbnail(&s, id));
+}
+
+// Same three-frame 35×29 libvpx streams as the codec's per-plane
+// regressions. Values below are the bottom-right native samples from
+// libvpx, before the preview's 8-bit conversion.
+#[test]
+fn asymmetric_chroma_and_gbr_use_native_probe_coordinates_after_a_seek() {
+    for (data, layout, depth, matrix, expected) in [
+        (
+            include_bytes!("../../../codec/vp9/tests/data/422-8.ivf").as_slice(),
+            PlaneLayout::Yuv422,
+            8,
+            YuvMatrix::Bt709,
+            [[99, 84, 187], [99, 121, 173], [155, 87, 59]],
+        ),
+        (
+            include_bytes!("../../../codec/vp9/tests/data/440-10.ivf").as_slice(),
+            PlaneLayout::Yuv440,
+            10,
+            YuvMatrix::Bt709,
+            [[340, 613, 784], [533, 423, 195], [569, 644, 197]],
+        ),
+        (
+            include_bytes!("../../../codec/vp9/tests/data/444-12.ivf").as_slice(),
+            PlaneLayout::Yuv444,
+            12,
+            YuvMatrix::Bt709,
+            [[1802, 2251, 1053], [1946, 3093, 996], [1826, 2870, 1755]],
+        ),
+        (
+            include_bytes!("../../../codec/vp9/tests/data/gbr-12.ivf").as_slice(),
+            PlaneLayout::Yuv444,
+            12,
+            YuvMatrix::Identity,
+            [[1625, 2386, 1036], [1741, 3280, 751], [1895, 2867, 1731]],
+        ),
+    ] {
+        let s = open(data);
+        let mut cursor = playback().video();
+        for i in [2, 0, 1] {
+            let id = FrameId(i);
+            assert!(cursor.supports_thumbnail(&s, id));
+            let f = ready(cursor.decode_frame(&s, id));
+            assert_eq!(
+                (f.layout, f.source_bit_depth, f.matrix),
+                (layout, depth, matrix)
+            );
+            assert_eq!((f.width, f.height), (35, 29));
+            let map = f.blocks.as_ref().unwrap().regions().unwrap();
+            assert_eq!(map.plane_layout(), layout);
+            let expected = expected[i as usize];
+            let preview = expected.map(|value: u16| (value >> (depth - 8)) as u8);
+            assert_eq!(f.yuv_at(34, 28), Some(preview));
+            if matrix == YuvMatrix::Identity {
+                let pixel = f.probe_pixel(34, 28).unwrap();
+                assert_eq!(
+                    [pixel.r, pixel.g, pixel.b],
+                    [preview[2], preview[0], preview[1]]
+                );
+            }
+            for component in Component::ALL {
+                let (w, h) = layout.dimensions(component, (35, 29)).unwrap();
+                let plane = [&f.y_plane, &f.u_plane, &f.v_plane][component as usize];
+                assert_eq!(plane.len(), (w * h) as usize);
+                for point in [(0, 0), (7, 11), (20, 15), (33, 27), (34, 28)] {
+                    let trace = map.sample(point, component).unwrap();
+                    let rect = trace.block.rect;
+                    let at = trace.selected;
+                    let native = (
+                        rect.x + at as u32 % rect.width,
+                        rect.y + at as u32 / rect.width,
+                    );
+                    assert_eq!(Some(native), layout.point(component, point));
+                    let value = trace
+                        .stages
+                        .last()
+                        .map_or(trace.block.pre_filter[at], |stage| stage.values[at]);
+                    if point == (34, 28) {
+                        assert_eq!(value, expected[component as usize]);
+                    }
+                    assert_eq!(
+                        Some((value >> (depth - 8)) as u8),
+                        f.component_at(component, point.0, point.1)
+                    );
+                    assert!(!trace.inputs.is_empty());
+                }
+            }
+            let thumb = ready(cursor.decode_thumbnail(&s, id, || false));
+            assert_eq!(thumb.layout, layout);
+            assert_eq!(thumb.yuv_at(34, 28), Some(preview));
+            let u = s.sub_unit(s.frames[i as usize].sub_units[0]).unwrap();
+            let view =
+                playback().unit_inspector(&s, u.id).unwrap()(&s, u, None, &mut || false).unwrap();
+            assert!(view.error_message.is_none());
+            assert!(view.tree.find_by_path("tile[0].symbols.marker").is_some());
+            assert_eq!(&view.raw_bytes[..], &data[u.byte_range.clone()]);
+        }
+    }
+}
+
+#[test]
+fn invalid_sampling_marks_the_original_field_without_losing_source_bytes() {
+    let mut bad = include_bytes!("vp9-p1.ivf").to_vec();
+    bad[48] |= 0x0c; // profile 1 with both subsampling flags set
+    let s = open(bad.clone());
+    let u = s.sub_unit(s.frames[0].sub_units[0]).unwrap();
+    let inspect = playback().unit_inspector(&s, u.id).unwrap();
+    let view = inspect(&s, u, None, &mut || false).unwrap();
+    assert_eq!(
+        view.error_message.as_deref(),
+        Some("Unsupported VP9 profile or color configuration")
+    );
+    assert_eq!(&view.raw_bytes[..], &bad[44..]);
+    let node = view
+        .tree
+        .find_by_path("uncompressed_header.color_config.subsampling_y")
+        .unwrap();
+    assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+    assert_eq!(node.span.byte_range(), 4..5);
+    let mut cursor = playback().video();
+    assert!(!cursor.supports_thumbnail(&s, FrameId(0)));
+    assert!(matches!(
+        cursor.decode_frame(&s, FrameId(0)),
+        DecodeState::Undecodable { .. }
+    ));
+}
+
+#[test]
+fn native_capture_budget_is_distinct_from_a_scan_and_from_a_decode_limit() {
+    let id = FrameId(0);
+    let mut cursor = playback().video();
+    let s = open(include_bytes!("vp9-p1.ivf").as_slice());
+    let scan = ready(cursor.decode_for_scan(&s, id, || false).0);
+    let map = scan.blocks.as_ref().unwrap().regions().unwrap();
+    assert!(matches!(
+        map.sample((0, 0), Component::Cb),
+        Err(EvidenceError::NotCaptured)
+    ));
+
+    // libvpx-vp9 3072×1537 yuv444p, constant Y=127, U=V=128.
+    // All three padded planes fit decoding but exceed sample recording.
+    let large = open(include_bytes!("vp9-budget.ivf").as_slice());
+    let f = ready(cursor.decode_frame(&large, id));
+    assert_eq!(f.yuv_at(3071, 1536), Some([127, 128, 128]));
+    let map = f.blocks.as_ref().unwrap().regions().unwrap();
+    assert!(map.details((3071, 1536)).is_some());
+    assert!(matches!(
+        map.sample((3071, 1536), Component::Cb),
+        Err(EvidenceError::Budget)
+    ));
+
+    let mut huge = include_bytes!("vp9-budget.ivf").to_vec();
+    // Profile 1 starts frame_width_minus_1 at bit 39. Both dimensions
+    // are 65536, well beyond the decoded surface budget.
+    huge[48] |= 1;
+    huge[49..52].fill(255);
+    huge[52] |= 0xfe;
+    let huge = open(huge);
+    let DecodeState::Undecodable { missing_prereq, .. } = cursor.decode_frame(&huge, id) else {
+        panic!("oversized VP9 surface")
+    };
+    assert_eq!(
+        yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
+        "vp9.size"
+    );
+}
+
+#[test]
+fn mp4_accepts_profile_one_but_rejects_a_disagreeing_chroma_declaration() {
+    // ffmpeg -i 422-8.ivf -c:v copy -tag:v vp09 vp9-422.mp4
+    let mut data = include_bytes!("vp9-422.mp4").to_vec();
+    let open_mp4 = |data: Vec<u8>| Inputs::from_bytes("video.mp4", data.into(), None).unwrap();
+    let s = open_mp4(data.clone());
+    assert!(playback().can_preview(&s.tracks[0]));
+    let id = s.frames.last().unwrap().id;
+    let mut cursor = playback().video();
+    assert!(cursor.supports_thumbnail(&s, id));
+    let f = ready(cursor.decode_frame(&s, id));
+    assert_eq!(f.layout, PlaneLayout::Yuv422);
+    assert_eq!(f.yuv_at(34, 28), Some([155, 87, 59]));
+
+    let v = data.windows(4).position(|w| w == b"vpcC").unwrap();
+    assert_eq!(data[v + 10], 0x84);
+    data[v + 10] = 0x86; // still a valid profile 1 entry, now declaring 4:4:4
+    let invalid = open_mp4(data);
+    assert!(!cursor.supports_thumbnail(&invalid, id));
+    let DecodeState::Undecodable { missing_prereq, .. } = cursor.decode_frame(&invalid, id) else {
+        panic!("disagreeing VP9 sampling")
+    };
+    assert!(missing_prereq.to_string().contains("vpcC"));
+}
+
+#[test]
+fn high_depth_redisplay_uses_the_hidden_superframe_members_probes() {
+    // First three packets of a two-pass libvpx-vp9 130×97 10-bit
+    // 4:4:0 stream (-auto-alt-ref 1 -lag-in-frames 15), followed by
+    // profile 3 show_existing_frame(2). libvpx and FFmpeg's native VP9
+    // decoder agree on all three planes of the four displayed frames.
+    let data = include_bytes!("vp9-440-refs.ivf");
+    let s = open(data.as_slice());
+    let graph = s.presentation();
+    let producer = graph.actions_for_record(FrameId(1)).next().unwrap();
+    assert!(producer.display.is_none());
+    let trigger = graph.displays_for_record(FrameId(3)).next().unwrap();
+    assert_eq!(trigger.target, Ok(PictureId(1)));
+    let mut c = playback().video();
+    for index in [3, 1, 2, 3] {
+        let id = FrameId(index);
+        let frame = ready(c.decode_frame(&s, id));
+        assert_eq!(frame.layout, PlaneLayout::Yuv440);
+        assert_eq!(frame.source_bit_depth, 10);
+        assert_eq!(frame.pts_ms, 100 * i64::from(index));
+        let values = [
+            [600, 625, 654],
+            [544, 515, 548],
+            [438, 710, 731],
+            [474, 757, 801],
+        ][index as usize];
+        assert_eq!(
+            frame.yuv_at(129, 96),
+            Some(values.map(|v: u16| (v >> 2) as u8))
+        );
+        let map = frame.blocks.as_ref().unwrap();
+        if index == 3 {
+            assert_eq!(map.region_at(0, 0).unwrap().unit, Some(producer.units[0]));
+        }
+        let probe = map.regions().unwrap();
+        for component in Component::ALL {
+            let trace = probe.sample((129, 96), component).unwrap();
+            let final_value = trace
+                .stages
+                .last()
+                .map_or(trace.block.pre_filter[trace.selected], |s| {
+                    s.values[trace.selected]
+                });
+            assert_eq!(final_value, values[component as usize]);
+        }
+    }
+    let uses = c.scan_pictures(&s, FrameId(2), || false).unwrap().unwrap();
+    assert_eq!(uses.len(), 1);
+    assert!(uses[0].references.contains(&PictureId(1)));
+    let hidden = s.sub_unit(producer.units[0]).unwrap();
+    let display = s
+        .sub_unit(graph.action(trigger.trigger).unwrap().units[0])
+        .unwrap();
+    for u in [hidden, display] {
+        let inspect = playback().unit_inspector(&s, u.id).unwrap();
+        let report = inspect(&s, u, None, &mut || false).unwrap();
+        assert_eq!(report.error_message, None);
+        assert_eq!(&report.raw_bytes[..], &data[u.byte_range.clone()]);
+    }
 }

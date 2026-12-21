@@ -199,7 +199,17 @@ fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
                 Vp9CodecError::EmptyFrame | Vp9CodecError::Wire(UnexpectedEof { .. }),
             ),
         ) => ("vp9.truncated", "Truncated VP9 frame"),
-        Some(DecodeError::UnsupportedProfile(_)) => ("vp9.unsupported", crate::vp9::FORMAT),
+        Some(DecodeError::Header(
+            Vp9CodecError::InvalidProfile(_)
+            | Vp9CodecError::InvalidSrgbProfile(_)
+            | Vp9CodecError::InvalidColorSpace(_)
+            | Vp9CodecError::InvalidDepth { .. }
+            | Vp9CodecError::InvalidSampling { .. }
+            | Vp9CodecError::InvalidSrgbFormat,
+        )) => (
+            "vp9.unsupported",
+            "Unsupported VP9 profile or color configuration",
+        ),
         Some(DecodeError::Dimensions { .. }) => {
             ("vp9.size", "VP9 dimensions exceed the decode limit")
         }

@@ -11,12 +11,9 @@ use super::{Map, motion};
 impl Map {
     pub(super) fn inputs(
         &self,
-        point: Point,
+        (x, y): Point,
         component: Component,
     ) -> Result<Vec<PredictorInputs>, EvidenceError> {
-        let (x, y) = analyzer_playback::regions::RegionProbe::plane_layout(self)
-            .point(component, point)
-            .ok_or(EvidenceError::OutsidePicture)?;
         let predictions = self
             .inspection
             .prediction(component as usize, x as usize, y as usize)

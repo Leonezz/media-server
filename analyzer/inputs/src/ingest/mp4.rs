@@ -901,10 +901,16 @@ mod tests {
         use codec_vp8::vpcc::{VpBitDepth::*, VpChromaSubsampling::*, VpProfile::*};
         for (profile, depth, chroma, supported) in [
             (Profile0, Bit8, Yuv420Vertical, true),
-            (Profile1, Bit8, Yuv444, false),
+            (Profile1, Bit8, Yuv422, true),
+            (Profile1, Bit8, Yuv444, true),
             (Profile2, Bit10, Yuv420Colocated, true),
             (Profile2, Bit12, Yuv420Vertical, true),
-            (Profile3, Bit10, Yuv422, false),
+            (Profile3, Bit10, Yuv422, true),
+            (Profile3, Bit12, Yuv444, true),
+            (Profile3, Bit8, Yuv444, false),
+            (Profile1, Bit8, Yuv420Colocated, false),
+            (Profile0, Bit8, Yuv422, false),
+            (Profile2, Bit10, Yuv444, false),
         ] {
             let mut vp9 = Vp9VideoConfig::default();
             vp9.vpcc.profile = profile;
