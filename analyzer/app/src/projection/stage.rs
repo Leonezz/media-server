@@ -184,7 +184,11 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
 }
 
 /// Project an [`EntityAnchor`] into the primary stage presentation model.
-pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> StageDataKind {
+pub fn project_stage_data(
+    playback: analyzer_playback::Playback,
+    session: &AnalysisSession,
+    anchor: EntityAnchor,
+) -> StageDataKind {
     match anchor {
         EntityAnchor::ContainerHeader => project_container_header_stage(session),
         EntityAnchor::TrackTime { .. } => StageDataKind::Empty {
@@ -193,7 +197,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
         EntityAnchor::SourceBytes(_) => StageDataKind::Empty {
             hint: t!("stage_inspect_source"),
         },
-        EntityAnchor::TrackConfig(tid) => project_track_config_stage(session, tid),
+        EntityAnchor::TrackConfig(tid) => project_track_config_stage(playback, session, tid),
         EntityAnchor::Frame(fid) => project_frame_stage(session, fid),
         EntityAnchor::SubUnit(su_id) => project_sub_unit_stage(session, su_id),
         EntityAnchor::Packet(pkt_id) => {
@@ -324,7 +328,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
             if let Some(fid) = issue.frame_id {
                 project_frame_stage(session, fid)
             } else if let Some(pkt_id) = issue.packet_id {
-                project_stage_data(session, EntityAnchor::Packet(pkt_id))
+                project_stage_data(playback, session, EntityAnchor::Packet(pkt_id))
             } else {
                 StageDataKind::Empty {
                     hint: t!("stage_select_issue"),
@@ -426,7 +430,11 @@ fn audio_format(rate: u32, channels: Option<u16>) -> String {
     )
 }
 
-fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> StageDataKind {
+fn project_track_config_stage(
+    playback: analyzer_playback::Playback,
+    session: &AnalysisSession,
+    track_id: TrackId,
+) -> StageDataKind {
     let Some(track) = session.track(track_id) else {
         return StageDataKind::Empty {
             hint: t!("stage_missing_track"),
@@ -503,10 +511,7 @@ fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> S
         });
         for (label, supported) in [
             (t!("stage_track_demux"), info.capabilities.demux_supported),
-            (
-                t!("stage_track_preview"),
-                info.capabilities.playback_supported,
-            ),
+            (t!("stage_track_preview"), playback.can_preview(track)),
         ] {
             rows.push(SummaryRow {
                 key: label.into_owned(),
@@ -991,9 +996,13 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
         },
         FrameKind::Audio => {
             let duration_us = session.audio_duration_us(frame_id);
-            let approx_kbps = duration_us.filter(|&d| d > 0).and_then(|d| {
-                u32::try_from((session.frame_byte_len(frame.id) as u64).saturating_mul(8000) / d)
-                    .ok()
+            let properties = session.audio_properties(frame_id).unwrap_or_default();
+            let approx_kbps = properties.bit_rate.map(|bps| bps / 1000).or_else(|| {
+                let duration = duration_us.filter(|&d| d > 0)?;
+                u32::try_from(
+                    (session.sample_byte_len(frame) as u64).saturating_mul(8000) / duration,
+                )
+                .ok()
             });
             let nearest = session
                 .has_decode_clock()
@@ -1005,10 +1014,10 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                 frame_id,
                 params: AudioMetaSummary {
                     codec: frame.codec.short_name().to_owned(),
-                    sample_rate: track.and_then(|t| t.sample_rate),
-                    channels: track.and_then(|t| t.channels),
+                    sample_rate: properties.sample_rate,
+                    channels: properties.channels,
                     duration_us,
-                    byte_len: session.frame_byte_len(frame.id),
+                    byte_len: session.sample_byte_len(frame),
                     approx_kbps,
                 },
                 av_offset_ms,
@@ -1036,7 +1045,7 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                     value: t!(
                         "stage_payload",
                         bytes = session.frame_byte_len(frame.id),
-                        payload = frame.payload_range.len()
+                        payload = session.sample_byte_len(frame)
                     )
                     .into_owned(),
                 },

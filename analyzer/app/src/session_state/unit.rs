@@ -3,7 +3,7 @@
 use std::sync::{Arc, Weak};
 
 use analyzer_core::{AnalysisSession, ExpansionError, InspectView, inspect::UnitRegion};
-use analyzer_playback::{UnitInspector, VideoError};
+use analyzer_playback::{FrameError, UnitInspector};
 use wire_codec::{BitHit, BitPos, InspectFocus, NodeId, SyntaxValue};
 
 use super::SessionState;
@@ -76,7 +76,7 @@ pub struct UnitJob {
 }
 
 pub(super) enum Failure {
-    Read(VideoError),
+    Read(FrameError),
     Expand(ExpansionError),
 }
 
@@ -195,8 +195,7 @@ impl SessionState {
             }
             _ => return None,
         };
-        self.unit_inspectors
-            .unit_inspector(&self.session, region.unit)?;
+        self.playback.unit_inspector(&self.session, region.unit)?;
         Some(region)
     }
 
@@ -309,10 +308,7 @@ impl SessionState {
     }
 
     fn request_unit(&mut self, region: UnitRegion, node: NodeId, reveal: Reveal) -> bool {
-        let Some(inspect) = self
-            .unit_inspectors
-            .unit_inspector(&self.session, region.unit)
-        else {
+        let Some(inspect) = self.playback.unit_inspector(&self.session, region.unit) else {
             return false;
         };
         self.select_syntax_node(node);
@@ -378,6 +374,16 @@ impl SessionState {
         let r = self.unit_request.take().expect("matched request");
         match result.page {
             Ok(view) => {
+                let attachment = matches!(r.reveal, Reveal::Open)
+                    .then(|| {
+                        view.tree.attachments.iter().find_map(|item| {
+                            view.tree
+                                .get(item.parent_node)
+                                .filter(|n| n.parent == Some(r.region.branch))
+                                .map(|n| n.id)
+                        })
+                    })
+                    .flatten();
                 let selection = r.reveal.resolve(&view);
                 let byte = self.selection.selected_byte_offset;
                 self.inspect_view = Some(Arc::new(view));
@@ -385,6 +391,9 @@ impl SessionState {
                 self.selection.selected_byte_offset = byte;
                 self.ensure_field_visible();
                 self.refresh_watches();
+                if let Some(node) = attachment {
+                    self.open_syntax_attachment(node, 0);
+                }
             }
             Err(failure) => {
                 let mut restore = None;

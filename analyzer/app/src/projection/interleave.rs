@@ -168,9 +168,7 @@ impl SessionState {
                 analyzer_core::RecordLayout::Samples => {
                     session.enclosing_packet(f).map(|(_, label)| label.into())
                 }
-                analyzer_core::RecordLayout::Frames if !session.format.profile.audio_header => {
-                    Some(t!("interleave_frame"))
-                }
+                analyzer_core::RecordLayout::Frames => Some(t!("interleave_frame")),
                 _ => None,
             };
             let badge = frame_badge(session, f);

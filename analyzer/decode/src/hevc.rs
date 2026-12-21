@@ -13,7 +13,7 @@ use analyzer_core::{
 };
 use codec_hevc::picture::Reference;
 
-use crate::{DecodedVideoFrame, VideoError, errors::VideoIssue};
+use crate::{DecodedVideoFrame, FrameError, errors::VideoIssue};
 pub(crate) use blocks::HevcBlockError;
 pub use blocks::{HevcBlock, HevcBlockMap};
 use reconstruct::{AccessUnit, CodedSegment, Output, Reconstructor};
@@ -70,7 +70,7 @@ impl crate::video::PictureDecoder for HevcDecoder {
         mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<DecodedVideoFrame, VideoError> {
+    ) -> Result<DecodedVideoFrame, FrameError> {
         let picture = session.picture_references(target.id).ok_or_else(|| {
             match session.reference_error(target.id) {
                 Some(error) => VideoIssue::from(error.clone()),

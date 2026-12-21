@@ -16,7 +16,10 @@ use crate::{
         timeline::{TimelineLanePresenter, UnifiedCanvasLane},
     },
     stores::AppServices,
-    views::{audio::AudioStagePresenter, video::VideoStagePresenter},
+    views::{
+        audio::{AudioEvidenceContributor, AudioStagePresenter},
+        video::VideoStagePresenter,
+    },
 };
 
 /// Context passed into any injected [`StagePresenter`] or [`StageContributor`].
@@ -93,6 +96,7 @@ impl PresenterRegistry {
         let mut reg = Self::new();
         reg.register_stage(Arc::new(VideoStagePresenter));
         reg.register_stage(Arc::new(AudioStagePresenter));
+        reg.register_stage_contributor(Arc::new(AudioEvidenceContributor));
         reg.register_stage(Arc::new(ConfigStagePresenter));
         reg.register_stage(Arc::new(MessageStagePresenter::Metadata));
         reg.register_stage(Arc::new(MessageStagePresenter::Transport));
@@ -117,7 +121,6 @@ impl PresenterRegistry {
         self.timeline_lanes.push(lane);
     }
 
-    #[allow(dead_code)]
     pub fn register_stage_contributor(&mut self, contributor: Arc<dyn StageContributor>) {
         self.stage_contributors.push(contributor);
     }
@@ -306,9 +309,11 @@ mod tests {
         assert_eq!(overridden.badge, "NALU*");
 
         // Extension hooks register cleanly without touching panel shells
+        assert_eq!(reg.stage_contributors().len(), 1);
+        assert_eq!(reg.stage_contributors()[0].id(), "audio.evidence");
         reg.register_stage_contributor(Arc::new(StubContributor));
         reg.register_timeline_lane(Arc::new(StubLane));
-        assert_eq!(reg.stage_contributors().len(), 1);
+        assert_eq!(reg.stage_contributors().len(), 2);
         assert_eq!(reg.timeline_lanes().len(), 2);
     }
 }

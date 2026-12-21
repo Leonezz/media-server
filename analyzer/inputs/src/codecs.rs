@@ -1,6 +1,6 @@
 //! Identities exported by the built-in track analyzers.
 use analyzer_core::{CodecKind, Key, TrackCapabilityReason, model::PreviewLimit};
-use codec_common::{audio::AudioConfig, video::VideoConfig};
+use codec_common::video::VideoConfig;
 use codec_h264::sps::chroma_format_idc::ChromaFormatIdc;
 use media_core::MediaFrame as Encoded;
 
@@ -18,6 +18,11 @@ pub const AAC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Aac"
 pub const AAC: CodecKind = CodecKind::known(AAC_ID, "AAC");
 pub const OPUS_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Opus");
 pub const OPUS: CodecKind = CodecKind::known(OPUS_ID, "Opus");
+
+pub const MP3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Mp3");
+pub const MP3: CodecKind = CodecKind::known(MP3_ID, "MP3");
+pub const AC3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Ac3");
+pub const AC3: CodecKind = CodecKind::known(AC3_ID, "AC-3");
 
 pub(crate) fn aac_profile() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
@@ -136,28 +141,17 @@ pub(crate) fn preview_limit(
             _ => None,
         };
     }
-    if !matches!(codec.id(), Some(AAC_ID | OPUS_ID)) {
+    let Some(audio) = crate::audio::binding(codec) else {
         return Some(TrackCapabilityReason::NoPreviewDecoder {
             codec: codec.clone(),
         });
-    }
+    };
     let Some(Encoded::AudioConfig { config, .. }) = config else {
         return Some(TrackCapabilityReason::InvalidDecoderConfig {
             code: "missing_audio_config".to_owned(),
         });
     };
-    match config.as_ref() {
-        AudioConfig::AAC(asc) => crate::model::aac_preview_limit(asc),
-        AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => {
-            Some(TrackCapabilityReason::NoPreviewDecoder {
-                codec: codec.clone(),
-            })
-        }
-        AudioConfig::Opus(opus) => {
-            let family = opus.channel_mapping.as_ref().map_or(0, |m| m.family());
-            (!crate::model::supports_opus_preview(family)).then(|| opus_mapping(family))
-        }
-    }
+    audio.preview_limit(config)
 }
 
 #[cfg(test)]

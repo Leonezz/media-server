@@ -105,6 +105,18 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             })
         },
         FormatReader {
+            signature: |b| audio::recognize(b, &crate::codecs::MP3, true),
+            extension: |e| e == "mp3",
+            ..FormatReader::new(MP3, |s, o| audio::read(s, o, MP3, crate::codecs::MP3, true))
+        },
+        FormatReader {
+            signature: |b| audio::recognize(b, &crate::codecs::AC3, false),
+            extension: |e| e == "ac3",
+            ..FormatReader::new(AC3, |s, o| {
+                audio::read(s, o, AC3, crate::codecs::AC3, false)
+            })
+        },
+        FormatReader {
             heuristic: |b| b.len() >= AdtsHeader::LEN && AdtsHeader::has_syncword(b),
             extension: |e| matches!(e, "aac" | "adts"),
             ..FormatReader::new(ADTS, adts::ingest_aac_adts_observed)

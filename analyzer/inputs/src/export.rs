@@ -19,7 +19,9 @@ impl ClipExporter for SessionIndex {
                 | crate::formats::HEVC_ANNEX_B
                 | crate::formats::AV1_OBU
                 | crate::formats::IVF
-                | crate::formats::ADTS,
+                | crate::formats::ADTS
+                | crate::formats::MP3
+                | crate::formats::AC3,
             ) => Original,
             (SessionOrigin::Reconstructed, crate::formats::FLV) => Reconstructed,
             (_, crate::formats::MP4) if self.container_configs.mp4.has_samples() => Remux,
@@ -55,11 +57,16 @@ impl ClipWriter for Layout {
             Layout::Flv { header, configs } => {
                 output.write_all(&source.slice_bytes(0..*header)?)?;
                 output.write_all(&[0; 4])?;
+                let mut last = None;
                 for frame in configs
                     .iter()
                     .map(|id| &session.frames[id.0 as usize])
                     .chain(media)
                 {
+                    if last == Some(&frame.byte_range) {
+                        continue;
+                    }
+                    last = Some(&frame.byte_range);
                     let bytes = source.slice_bytes(frame.byte_range.clone())?;
                     if !plan::valid_tag(&bytes, bytes.len()) {
                         return Err(AnalyzerError::InvalidRange(

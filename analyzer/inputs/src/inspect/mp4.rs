@@ -4,7 +4,6 @@ use crate::Movie;
 use crate::SampleFraming;
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
-use codec_opus::packet::OpusPacket;
 use mp4_formats::{
     boxes::{SampleDescriptionBox, TrackBox},
     errors::Mp4FormatError,
@@ -124,14 +123,14 @@ pub(super) fn inspect_sample(
     if frame.kind == FrameKind::Unit && record.status != Mp4DescriptionStatus::Supported {
         return (raw, tree, error);
     }
-    let parsed = match frame.codec {
-        crate::codecs::OPUS => Some(super::trace(OpusPacket::inspect_bytes(slice.clone()))),
-        crate::codecs::AAC => None, // An MP4 AAC access unit does not have an ADTS header.
-        _ => {
-            // An absent AVC/HEVC configuration must never imply a four-byte length.
-            let width = session.sample_nalu_length_size(frame.id).unwrap_or(0);
-            super::inspect_video_sample(frame.codec.clone(), slice.clone(), width, parameters)
-        }
+    let parsed = if let Some(audio) = crate::audio::binding(&frame.codec) {
+        audio
+            .mp4_syntax(frame.kind, session.mp4_config(frame.id))
+            .map(|syntax| (syntax.trace)(slice.clone()))
+    } else {
+        // An absent AVC/HEVC configuration must never imply a four-byte length.
+        let width = session.sample_nalu_length_size(frame.id).unwrap_or(0);
+        super::inspect_video_sample(frame.codec.clone(), slice.clone(), width, parameters)
     };
     if let Some((subtree, codec_error)) = parsed {
         tree.mount_subtree(parent, 0, subtree);

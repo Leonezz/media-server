@@ -12,7 +12,7 @@ use gpui::{App, Entity, Window};
 
 pub use audio_context::AudioContextStore;
 pub use engine_store::EngineStore;
-pub(crate) use playback::{ListenChannel, PlaybackStatus};
+pub(crate) use playback::{ListenChannel, MonitorMode, PlaybackStatus};
 pub use viewport::ViewportStore;
 
 /// Shared command dispatcher bundle injected into GPUI panels and presenters.

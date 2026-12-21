@@ -9,15 +9,16 @@ use std::{
     time::Duration,
 };
 
-use analyzer_app::{SessionId, StageDataKind};
+use analyzer_app::{AnalysisView, AudioScope, SessionId, StageDataKind};
 use analyzer_core::{AnalysisSession, FrameId, SourceId, TrackId};
-use analyzer_decode::{AudioContext, AudioContextError, DecodeError, analyze_audio_context};
+use analyzer_playback::{AudioContext, ChannelLayout, DecodeError};
+use analyzer_runtime::context::{AudioContextError, analyze_audio_context};
 use gpui::{App, Context, Entity, FocusHandle, RenderImage, Task};
 use yams_diagnostics::{Diagnostic, find_source, log_failure};
 
 use super::{
     engine_store::{EngineStore, render_image},
-    playback::{ListenChannel, Playback, PlaybackError, PlaybackStatus},
+    playback::{ListenChannel, MonitorMode, Playback, PlaybackError, PlaybackStatus},
 };
 use crate::views::audio::context::spectrogram_image;
 
@@ -38,9 +39,7 @@ impl Target {
         let StageDataKind::Audio { frame_id, .. } = tab.stage_data else {
             return None;
         };
-        if tab.analysis_view != analyzer_app::AnalysisView::Audio
-            || store.engine.secondary_tab().is_some()
-        {
+        if tab.analysis_view != AnalysisView::Audio || store.engine.secondary_tab().is_some() {
             return None;
         }
         Some(Self {
@@ -63,7 +62,7 @@ impl Target {
         if cancel.load(Ordering::Relaxed) {
             return Err(AudioContextError::Cancelled);
         }
-        let pixels = spectrogram_image(&data);
+        let pixels = spectrogram_image(&data, None);
         Ok((data, pixels))
     }
 
@@ -154,6 +153,11 @@ impl Drop for Request {
 pub(crate) struct ContextPlot {
     pub data: Arc<AudioContext>,
     pub image: Arc<RenderImage>,
+    /// None pools the peak across channels. The rendered texture remains
+    /// authoritative until the replacement for this exact window is ready.
+    pub heat_channel: Option<usize>,
+    pub requested_channel: Option<usize>,
+    heat_task: Option<Task<()>>,
     pub visible: Range<usize>,
     pub selection: Option<Range<usize>>,
     /// Exact time and nearest frequency bin in this particular window.
@@ -212,6 +216,59 @@ impl ContextPlot {
     }
 }
 
+/// Inspecting the source bytes releases the PCM, texture and player. Keep only
+/// the frame-local coordinates, since Back can decode a differently centered window.
+struct ReturnProbe {
+    target: Target,
+    revision: u64,
+    sample: usize,
+    bin: Option<usize>,
+    bins: usize,
+    sample_rate: u32,
+    layout: ChannelLayout,
+}
+
+impl ReturnProbe {
+    fn capture(request: &Request, plot: &ContextPlot) -> Option<Self> {
+        let (at, bin) = plot.probe?;
+        let (frame, sample) = plot.data.frame_sample(at)?;
+        (frame == request.target.anchor).then(|| Self {
+            target: request.target,
+            revision: request.revision,
+            sample,
+            bin,
+            bins: plot.data.bins,
+            sample_rate: plot.data.pcm.sample_rate,
+            layout: plot.data.pcm.layout.clone(),
+        })
+    }
+
+    fn restore(
+        &self,
+        target: Target,
+        session: &AnalysisSession,
+        data: &AudioContext,
+    ) -> Option<(usize, Option<usize>)> {
+        if self.target != target
+            || session.source_id != target.source
+            || (self.revision != session.revision && !session.extends_revision(self.revision))
+            || self.sample_rate != data.pcm.sample_rate
+            || self.layout != data.pcm.layout
+            || self
+                .bin
+                .is_some_and(|i| self.bins != data.bins || i >= data.bins)
+        {
+            return None;
+        }
+        let span = data.spans.iter().find(|s| s.frame_id == target.anchor)?;
+        let at = span
+            .samples
+            .start
+            .checked_add(self.sample.checked_sub(span.first_sample)?)?;
+        (span.samples.contains(&at) && at < data.samples()).then_some((at, self.bin))
+    }
+}
+
 /// Dropping the preview stops both the output and the UI refresh task.
 struct Preview {
     output: Playback,
@@ -224,13 +281,14 @@ pub struct AudioContextStore {
     engine: Entity<EngineStore>,
     pub(crate) focus: FocusHandle,
     request: Option<Request>,
-    pub(crate) plot: Option<ContextPlot>,
+    return_probe: Option<ReturnProbe>,
+    plot: Option<ContextPlot>,
     pub(crate) error: Option<AudioContextError>,
     pub(crate) appended: bool,
     preview: Option<Preview>,
     pub(crate) playback_error: Option<Arc<PlaybackError>>,
     pub(crate) repeat: bool,
-    pub(crate) channel: ListenChannel,
+    pub(crate) channel: Option<ListenChannel>,
 }
 
 impl AudioContextStore {
@@ -248,13 +306,14 @@ impl AudioContextStore {
             engine,
             focus: cx.focus_handle(),
             request: None,
+            return_probe: None,
             plot: None,
             error: None,
             appended: false,
             preview: None,
             playback_error: None,
             repeat: false,
-            channel: ListenChannel::Both,
+            channel: None,
         }
     }
 
@@ -278,15 +337,32 @@ impl AudioContextStore {
         let engine = self.engine.read(cx);
         let target = Target::active(engine).filter(|_| !self.needs_pin(cx));
         let Some(target) = target else {
+            if let Some(request) = &self.request {
+                self.return_probe = self
+                    .plot
+                    .as_ref()
+                    .and_then(|p| ReturnProbe::capture(request, p));
+            }
+            if !engine.engine.try_active_tab().is_some_and(|tab| {
+                tab.analysis_view == AnalysisView::Bitstream
+                    && tab.audio_focus.scope == AudioScope::Context
+                    && self
+                        .return_probe
+                        .as_ref()
+                        .is_some_and(|p| p.target.tab == tab.id)
+            }) {
+                self.return_probe = None;
+            }
             if self.request.is_some() {
                 self.clear(cx);
                 cx.notify();
             }
             return;
         };
+        let return_probe = self.return_probe.take();
         // A short visit to Frame keeps the same decoded window and range.
         // Never keep an output stream alive when the player is hidden.
-        if engine.active_tab().audio_focus.scope != analyzer_app::AudioScope::Context {
+        if engine.active_tab().audio_focus.scope != AudioScope::Context {
             self.stop_preview();
             if self.request.as_ref().is_some_and(|request| {
                 !request.matches(
@@ -332,9 +408,15 @@ impl AudioContextStore {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let flag = cancel.clone();
-            let result = cx
+            let (result, probe) = cx
                 .background_executor()
-                .spawn(async move { target.analyze(&session, &flag) })
+                .spawn(async move {
+                    let result = target.analyze(&session, &flag);
+                    let probe = result.as_ref().ok().and_then(|(data, _)| {
+                        return_probe.and_then(|p| p.restore(target, &session, data))
+                    });
+                    (result, probe)
+                })
                 .await;
             // A dropped entity also owns no cache or image to update.
             let _ = this.update(cx, |store, cx| {
@@ -343,15 +425,20 @@ impl AudioContextStore {
                 };
                 match result {
                     Ok((data, pixels)) => {
-                        if data.pcm.channels == 1 {
-                            store.channel = ListenChannel::Both;
-                        }
+                        // A new window can have a different channel order. Never
+                        // carry a numeric solo across a layout or track change.
+                        store.channel = MonitorMode::for_layout(&data.pcm.layout)
+                            .can_mix()
+                            .then_some(ListenChannel::Mix);
                         store.plot = Some(ContextPlot {
                             visible: 0..data.samples(),
                             data: Arc::new(data),
                             image: render_image(pixels),
+                            heat_channel: None,
+                            requested_channel: None,
+                            heat_task: None,
                             selection: None,
-                            probe: None,
+                            probe,
                         });
                     }
                     Err(error) => store.error = Some(error),
@@ -371,6 +458,44 @@ impl AudioContextStore {
             });
             cx.notify();
         }
+    }
+
+    /// Switching the displayed plane never restarts playback, transforms PCM,
+    /// or changes the sample selection. Keep a single texture and pending job.
+    pub(crate) fn show_spectrum(&mut self, channel: Option<usize>, cx: &mut Context<Self>) {
+        let Some(plot) = &mut self.plot else { return };
+        if channel.is_some_and(|i| i >= plot.data.channels.len())
+            || channel == plot.requested_channel
+        {
+            return;
+        }
+        plot.heat_task = None;
+        plot.requested_channel = channel;
+        cx.notify();
+        if channel == plot.heat_channel {
+            return;
+        }
+        let data = plot.data.clone();
+        plot.heat_task = Some(cx.spawn(async move |this, cx| {
+            let source = data.clone();
+            let pixels = cx
+                .background_executor()
+                .spawn(async move { spectrogram_image(&source, channel) })
+                .await;
+            // Closing the tab owns cancellation and may drop the entity.
+            let _ = this.update(cx, |store, cx| {
+                let Some(current) = &mut store.plot else {
+                    return;
+                };
+                if !Arc::ptr_eq(&data, &current.data) || channel != current.requested_channel {
+                    return;
+                }
+                let old = std::mem::replace(&mut current.image, render_image(pixels));
+                cx.drop_image(old, None);
+                current.heat_channel = channel;
+                cx.notify();
+            });
+        }));
     }
 
     pub(crate) fn measure(&mut self, sample: usize, bin: Option<usize>, cx: &mut Context<Self>) {
@@ -437,15 +562,27 @@ impl AudioContextStore {
     }
 
     pub(crate) fn listen(&mut self, channel: ListenChannel, cx: &mut Context<Self>) {
-        self.channel = channel;
-        if let Some(preview) = &self.preview {
-            preview.output.set_channel(channel);
+        if !self
+            .plot
+            .as_ref()
+            .is_some_and(|plot| channel.valid(&plot.data.pcm.layout))
+        {
+            return;
         }
+        if let Some(preview) = &self.preview
+            && !preview.output.set_channel(channel)
+        {
+            return;
+        }
+        self.channel = Some(channel);
         cx.notify();
     }
 
     pub(crate) fn toggle_playback(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((_, plot)) = self.current_plot(cx) else {
+            return false;
+        };
+        let Some(channel) = self.channel.filter(|c| c.valid(&plot.data.pcm.layout)) else {
             return false;
         };
         if let Some(preview) = &self.preview {
@@ -466,7 +603,7 @@ impl AudioContextStore {
         // A retry can arrive before the next 33 ms poll. Retire that attempt
         // here so a completed failure is still observed exactly once.
         self.finish_preview(cx);
-        let output = Playback::start(data, samples, self.channel, self.repeat);
+        let output = Playback::start(data, samples, channel, self.repeat);
         self.playback_error = None;
         // Read the output cursor. The UI clock never advances the PCM position
         // or changes the frame being inspected.
@@ -511,13 +648,28 @@ impl AudioContextStore {
         Some(plot.data.start_us.saturating_add(i64::try_from(us).ok()?))
     }
 
+    /// Rendering and delayed input callbacks must follow the same source,
+    /// selection, and revision checks as playback and WAV export.
+    pub(crate) fn visible_plot(&self, cx: &App) -> Option<&ContextPlot> {
+        self.active_plot(cx).map(|(_, plot)| plot)
+    }
+
+    pub(crate) fn owns_window(&self, owner: &std::sync::Weak<AudioContext>, cx: &App) -> bool {
+        self.visible_plot(cx)
+            .is_some_and(|plot| owner.ptr_eq(&Arc::downgrade(&plot.data)))
+    }
+
     fn current_plot(&self, cx: &App) -> Option<(Target, &ContextPlot)> {
+        self.active_plot(cx)
+            .filter(|(_, plot)| plot.covered_samples() > 0)
+    }
+
+    fn active_plot(&self, cx: &App) -> Option<(Target, &ContextPlot)> {
         let plot = self.plot.as_ref()?;
         let engine = self.engine.read(cx);
         let target = Target::active(engine)?;
-        (engine.active_tab().audio_focus.scope == analyzer_app::AudioScope::Context
+        (engine.active_tab().audio_focus.scope == AudioScope::Context
             && !self.needs_pin(cx)
-            && plot.covered_samples() > 0
             && self.request.as_ref()?.matches(
                 target,
                 &engine.active_tab().session,
@@ -573,7 +725,7 @@ mod tests {
         let (logs, _guard) = capture_logs();
         let samples = 17..17;
         // An empty range fails synchronously before the device worker starts.
-        let attempt = || Playback::start(data.clone(), samples.clone(), ListenChannel::Both, false);
+        let attempt = || Playback::start(data.clone(), samples.clone(), ListenChannel::Mix, false);
         let output = attempt();
         for _ in 0..3 {
             assert_eq!(output.status(), PlaybackStatus::Failed);
@@ -706,7 +858,10 @@ mod tests {
         .unwrap();
         let gap = data.spans.remove(1).samples;
         let mut plot = ContextPlot {
-            image: render_image(spectrogram_image(&data)),
+            image: render_image(spectrogram_image(&data, None)),
+            heat_channel: None,
+            requested_channel: None,
+            heat_task: None,
             data: Arc::new(data),
             visible: gap.start - 20..gap.end + 10,
             selection: None,
@@ -726,6 +881,89 @@ mod tests {
         plot.follow(FrameId(3));
         assert_eq!(*plot.range(), 0..plot.data.samples());
         assert!(plot.selection.is_none());
+    }
+
+    #[test]
+    fn returning_from_bytes_remaps_the_probe_without_retaining_pcm_or_crossing_epochs() {
+        let mut session =
+            analyzer_inputs::Inputs::from_bytes("audio.aac", DEMO_AAC_ADTS.into(), None).unwrap();
+        let target = Target {
+            tab: SessionId(1),
+            source: session.source_id,
+            track: session.frames[0].track_id,
+            anchor: FrameId(0),
+            seconds: 1,
+        };
+        let request = Request {
+            target,
+            revision: session.revision,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let mut data = analyze_audio_context(
+            crate::playback(),
+            &session,
+            target.anchor,
+            target.seconds,
+            &request.cancel,
+        )
+        .unwrap();
+        let mut plot = ContextPlot {
+            image: render_image(spectrogram_image(&data, None)),
+            heat_channel: None,
+            requested_channel: None,
+            heat_task: None,
+            visible: 0..data.samples(),
+            data: Arc::new(data.clone()),
+            selection: None,
+            probe: Some((data.spans[0].samples.start + 500, Some(20))),
+        };
+        let pcm = Arc::downgrade(&plot.data);
+        let mark = ReturnProbe::capture(&request, &plot).unwrap();
+        plot.probe = Some((data.spans[1].samples.start, None));
+        assert!(ReturnProbe::capture(&request, &plot).is_none());
+        drop(plot);
+        assert!(pcm.upgrade().is_none());
+
+        data.spans[0].samples = 100..940;
+        data.spans[0].first_sample = 150;
+        assert_eq!(mark.restore(target, &session, &data), Some((450, Some(20))));
+        assert_eq!(data.frame_sample(450), Some((target.anchor, 500)));
+        for other in [
+            Target {
+                tab: SessionId(2),
+                ..target
+            },
+            Target {
+                source: SourceId::allocate(),
+                ..target
+            },
+            Target {
+                track: TrackId(99),
+                ..target
+            },
+            Target {
+                seconds: 5,
+                ..target
+            },
+            Target {
+                anchor: FrameId(1),
+                ..target
+            },
+        ] {
+            assert!(mark.restore(other, &session, &data).is_none());
+        }
+        data.spans[0].first_sample = 501;
+        assert!(mark.restore(target, &session, &data).is_none());
+        data.spans[0].first_sample = 150;
+        data.bins += 1;
+        assert!(mark.restore(target, &session, &data).is_none());
+        data.bins -= 1;
+        let layout = data.pcm.layout.clone();
+        data.pcm.layout = ChannelLayout::discrete(layout.len() as u16);
+        assert!(mark.restore(target, &session, &data).is_none());
+        data.pcm.layout = layout;
+        session.revision += 1;
+        assert!(mark.restore(target, &session, &data).is_none());
     }
 
     #[test]

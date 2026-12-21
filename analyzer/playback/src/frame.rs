@@ -245,7 +245,8 @@ pub fn yuv_bt709_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedAudioChunk {
     pub sample_rate: u32,
-    pub channels: u16,
+    pub layout: crate::ChannelLayout,
+    pub probe: Option<std::sync::Arc<crate::AudioProbe>>,
     /// Interleaved PCM, with 1.0 representing full scale.
     pub samples: Vec<f32>,
 }
@@ -255,6 +256,8 @@ pub struct DecodedAudioChunk {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioAnalysis {
     pub sample_rate: u32,
+    pub layout: crate::ChannelLayout,
+    pub probe: Option<std::sync::Arc<crate::AudioProbe>>,
     pub samples_per_channel: usize,
     pub channels: Vec<ChannelAnalysis>,
 }
@@ -272,7 +275,7 @@ pub struct ChannelAnalysis {
 
 impl DecodedAudioChunk {
     pub fn analysis(&self) -> AudioAnalysis {
-        let stride = usize::from(self.channels);
+        let stride = self.layout.len();
         let frames = self.samples.len().checked_div(stride).unwrap_or(0);
         let mut fft = crate::spectrum::SpectrumAnalyzer::new(frames);
         let channels = (0..stride)
@@ -298,6 +301,8 @@ impl DecodedAudioChunk {
             .collect();
         AudioAnalysis {
             sample_rate: self.sample_rate,
+            layout: self.layout.clone(),
+            probe: self.probe.clone(),
             samples_per_channel: frames,
             channels,
         }

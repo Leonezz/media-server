@@ -342,6 +342,9 @@ impl SessionState {
     /// Store semantic identifiers only. A regenerated tree can assign new
     /// node ids, and HTTP packet contents may need to be expanded again.
     pub fn current_position(&self) -> NavEntry {
+        if let Some(parent) = self.attachments.first() {
+            return parent.entry.clone();
+        }
         let selection = &self.selection;
         let field = self
             .inspect_view
@@ -369,6 +372,7 @@ impl SessionState {
     }
 
     pub(super) fn restore_position(&mut self, entry: &NavEntry) -> Vec<AppEffect> {
+        self.close_attachments();
         self.live.pin();
         let effects = if self.selection.anchor == entry.anchor
             && self.selection.selected_frame == entry.frame
@@ -621,6 +625,7 @@ impl SessionState {
     }
 
     pub fn refresh_inspect_view(&mut self) {
+        self.close_attachments();
         self.cancel_unit_request();
         self.unit_failure = None;
         self.packet_branch = None;
@@ -734,6 +739,73 @@ impl SessionState {
         self.selection.selected_node_id = Some(id);
         self.selection.selected_byte_offset = None;
         Some(id)
+    }
+
+    pub(crate) fn reveal_audio_source(
+        &mut self,
+        origin: analyzer_playback::AudioOrigin,
+    ) -> Vec<AppEffect> {
+        let Some(current) = self
+            .selection
+            .selected_frame
+            .and_then(|id| self.session.frame(id))
+        else {
+            return Vec::new();
+        };
+        let Some(frame) = self.session.frame(origin.frame_id) else {
+            return Vec::new();
+        };
+        if origin.bits.is_empty()
+            || frame.kind != analyzer_core::FrameKind::Audio
+            || current.track_id != frame.track_id
+            || current.codec != frame.codec
+            || self.session.sample_binding(frame) != self.session.sample_binding(current)
+            || current.kind != analyzer_core::FrameKind::Audio
+            || !self.session.sample_ranges(frame).iter().any(|range| {
+                range.start as u64 * 8 <= origin.bits.start
+                    && origin.bits.end <= range.end as u64 * 8
+            })
+        {
+            return Vec::new();
+        }
+        let first = (origin.bits.start / 8) as usize;
+        let last = ((origin.bits.end - 1) / 8) as usize;
+        let anchor = EntityAnchor::Frame(frame.id);
+        let stack = self.session.resolve_lineage(anchor);
+        let local = |backing: &analyzer_core::ByteBacking| {
+            let offset = backing.local_byte(first)?;
+            (backing.local_byte(last)? == offset.checked_add(last - first)?).then_some(offset)
+        };
+        let Some((slot, sibling)) = stack.slots.iter().enumerate().rev().find_map(|(i, slot)| {
+            slot.siblings
+                .iter()
+                .position(|node| local(&node.backing).is_some())
+                .map(|j| (i, j))
+        }) else {
+            return Vec::new();
+        };
+        let effects = self.open_in_view(AnalysisView::Bitstream, anchor);
+        if self.selection.anchor != anchor || self.analysis_view != AnalysisView::Bitstream {
+            return effects;
+        }
+        if let Some(layer) = self.selection.lineage_stack.slots.get_mut(slot) {
+            layer.active_idx = sibling;
+            self.select_lineage_slot(slot);
+            // A codec subtree may be mounted under a larger record. The hex
+            // cursor is relative to the displayed root, even for a sibling AU.
+            let Some(byte) = self
+                .inspect_view
+                .as_ref()
+                .and_then(|view| local(&view.backing))
+                .and_then(|offset| u32::try_from(offset).ok())
+            else {
+                return effects;
+            };
+            self.select_bit(BitPos::new(byte, (origin.bits.start % 8) as u8));
+            self.inspector_data_mode = InspectorDataMode::ForceHex;
+            self.ensure_field_visible();
+        }
+        effects
     }
 
     pub fn select_byte_offset(&mut self, byte_idx: usize) -> Option<NodeId> {

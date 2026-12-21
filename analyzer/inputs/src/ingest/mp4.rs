@@ -13,7 +13,7 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use crate::codecs::preview_limit;
 use codec_common::{
-    audio::{AudioCodecCommon, AudioConfig, AudioPresentation},
+    audio::{AudioCodecCommon, AudioPresentation},
     video::{VideoCodecCommon, VideoConfig},
 };
 use media_core::{
@@ -232,13 +232,8 @@ pub fn video_codec(c: VideoCodecCommon) -> CodecKind {
     }
 }
 
-pub fn audio_codec(c: AudioCodecCommon) -> CodecKind {
-    match c {
-        AudioCodecCommon::AAC => crate::codecs::AAC,
-        AudioCodecCommon::OPUS => crate::codecs::OPUS,
-        AudioCodecCommon::AC3 => CodecKind::Unknown("AC-3".to_owned()),
-        other => CodecKind::Unknown(other.get_codec_name().to_owned()),
-    }
+fn audio_codec(c: AudioCodecCommon) -> CodecKind {
+    crate::audio::identify(c)
 }
 
 /// Files and live captures feed the same sample indexer. The adapter owns
@@ -327,7 +322,6 @@ struct Track {
     gop: u32,
     av1: Av1Index,
     presentation: Option<AudioPresentation>,
-    pre_skip: u16,
     seen_audio: bool,
 }
 
@@ -339,7 +333,6 @@ impl Track {
             gop: 0,
             av1: Av1Index::default(),
             presentation: None,
-            pre_skip: 0,
             seen_audio: false,
         }
     }
@@ -609,18 +602,17 @@ impl Mp4Indexer {
             } => {
                 track.sample_rate = Some(audio_format.sample_rate.as_hz());
                 track.channels = Some(u16::from(audio_format.channels.count()));
-                // An MPEG Audio OTI alone does not identify the layer. Only the
-                // adapter's validated sample can refine the track's identity.
-                // Keep the stsd label unchanged for unverified or damaged units.
+                // Only an in-band configuration confirmed by the adapter can
+                // refine the identity of a single declared description.
                 if !state.seen_audio
-                    && matches!(config.as_ref(), AudioConfig::Mp3(_))
+                    && matches!(source.payload, SamplePayload::InBand)
                     && draft.container_configs.mp4.descriptions[&state.id].len() == 1
                 {
                     track.codec = codec.clone();
                     track.label = inventory::track_label(codec.short_name(), source.track_id, init);
                 }
-                if let AudioConfig::Opus(opus) = config.as_ref() {
-                    state.pre_skip = opus.pre_skip;
+                if !state.seen_audio {
+                    state.presentation = mp4_adapter::track::audio_config_presentation(config);
                 }
             }
             Encoded::Audio { frame_info, .. } => {
@@ -628,13 +620,12 @@ impl Mp4Indexer {
                 let rate = frame_info.format.sample_rate.as_hz();
                 track.sample_rate = Some(rate);
                 track.channels = Some(u16::from(frame_info.format.channels.count()));
-                if !state.seen_audio && clock.dts == 0 {
-                    state.presentation = frame_info.presentation.or_else(|| {
-                        (state.pre_skip != 0).then_some(AudioPresentation {
-                            skip_samples: u64::from(state.pre_skip),
-                            play_samples: None,
-                        })
-                    });
+                if !state.seen_audio {
+                    state.presentation = if clock.dts == 0 {
+                        frame_info.presentation.or(state.presentation)
+                    } else {
+                        None
+                    };
                 }
                 state.seen_audio = true;
                 record.presentation = state.presentation;
@@ -693,7 +684,7 @@ impl Mp4Indexer {
                 capabilities.reason = preview_limit(&indexed.codec, config);
             }
             capabilities.indexed = true;
-            capabilities.playback_supported =
+            capabilities.preview_compatible =
                 capabilities.demux_supported && capabilities.reason.is_none();
         }
         if indexed.kind == FrameKind::VideoKey {
@@ -786,6 +777,18 @@ fn index_units(
         });
         frame.sub_units.push(unit);
     };
+    if let Some(audio) = crate::audio::binding(&frame.codec) {
+        if let Some(syntax) = audio.mp4_syntax(frame.kind, config) {
+            one(syntax.kind, syntax.target, syntax.label);
+        } else if frame.kind == FrameKind::Audio {
+            one(
+                SubUnitKind::RawPayload,
+                InspectTarget::RawBytes,
+                "Audio access unit",
+            );
+        }
+        return;
+    }
     let video = match config {
         Some(Encoded::VideoConfig { config, .. }) => Some(config.as_ref()),
         _ => None,
@@ -830,16 +833,6 @@ fn index_units(
             crate::targets::VP_CODEC_CONFIG,
             "vpcC",
         ),
-        (&crate::codecs::AAC, FrameKind::Config) => one(
-            crate::units::AUDIO_SPECIFIC_CONFIG,
-            crate::targets::AAC_AUDIO_SPECIFIC_CONFIG,
-            "AudioSpecificConfig",
-        ),
-        (&crate::codecs::OPUS, FrameKind::Config) => one(
-            crate::units::OPUS_SPECIFIC_BOX,
-            crate::targets::OPUS_SPECIFIC_BOX,
-            "dOps",
-        ),
         (&crate::codecs::AVC | &crate::codecs::HEVC, _) => {
             if let Some(width) = video.and_then(VideoConfig::nalu_length_size) {
                 split_length_prefixed_sub_units(
@@ -876,16 +869,6 @@ fn index_units(
                 FrameKind::VideoDelta
             };
         }
-        (&crate::codecs::OPUS, _) => one(
-            crate::units::OPUS_PACKET,
-            crate::targets::OPUS_PACKET,
-            "Opus Packet",
-        ),
-        (&crate::codecs::AAC, _) => one(
-            SubUnitKind::RawPayload,
-            InspectTarget::RawBytes,
-            "AAC access unit",
-        ),
         _ => {}
     }
 }
@@ -1060,6 +1043,7 @@ mod tests {
     #[test]
     fn preview_checks_the_signalled_aac_profile_and_opus_mapping() {
         use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        use codec_common::audio::AudioConfig;
         use codec_opus::head::OpusHead;
 
         let limit = |codec, config: AudioConfig| {

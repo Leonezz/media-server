@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use super::spectrum::{frequency_axis, peak_frequency, spectrum_control, spectrum_trace};
 use super::waveform::{pcm_level, waveform};
 use super::*;
-use analyzer_decode::{AudioAnalysis, ChannelAnalysis};
+use analyzer_playback::{AudioAnalysis, ChannelAnalysis, ChannelLayout, Speaker};
 use rust_i18n::t;
 pub(super) fn dbfs(value: f32) -> String {
     if !value.is_finite() || value < 0. {
@@ -96,6 +96,7 @@ fn render_channels(
     if analysis.sample_rate == 0
         || analysis.samples_per_channel == 0
         || analysis.channels.is_empty()
+        || analysis.channels.len() != analysis.layout.len()
         || analysis.channels.iter().any(|ch| {
             ch.samples.len() != analysis.samples_per_channel
                 || !ch.rms.is_finite()
@@ -203,13 +204,30 @@ struct ChannelPlot<'a> {
     meter_width: gpui::Rems,
 }
 
-pub(super) fn channel_name(count: usize, i: usize) -> String {
-    match (count, i) {
-        (1, _) => t!("audio_mono").into_owned(),
-        (2, 0) => t!("audio_left").into_owned(),
-        (2, 1) => t!("audio_right").into_owned(),
-        _ => t!("audio_channel_n", channel = i + 1).into_owned(),
+pub(super) fn channel_name(layout: &ChannelLayout, i: usize) -> String {
+    match layout.speakers().get(i) {
+        Some(Speaker::Mono) => t!("audio_mono").into_owned(),
+        Some(Speaker::FrontLeft) => t!("audio_left").into_owned(),
+        Some(Speaker::FrontRight) => t!("audio_right").into_owned(),
+        Some(Speaker::DualMonoLeft) => t!("audio_program_a").into_owned(),
+        Some(Speaker::DualMonoRight) => t!("audio_program_b").into_owned(),
+        Some(Speaker::FrontCenter) => t!("audio_front_center").into_owned(),
+        Some(Speaker::Lfe) => t!("audio_lfe").into_owned(),
+        Some(Speaker::SideLeft) => t!("audio_side_left").into_owned(),
+        Some(Speaker::SideRight) => t!("audio_side_right").into_owned(),
+        Some(Speaker::BackCenter) => t!("audio_back_center").into_owned(),
+        Some(Speaker::Discrete(n)) => {
+            t!("audio_channel_n", channel = u32::from(*n) + 1).into_owned()
+        }
+        None => t!("audio_channel_n", channel = i.saturating_add(1)).into_owned(),
     }
+}
+
+pub(super) fn layout_name(layout: &ChannelLayout) -> String {
+    (0..layout.len())
+        .map(|i| layout.label(i))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 const SCALE_WIDTH: f32 = 2.75;
@@ -239,7 +257,7 @@ impl ChannelPlot<'_> {
 
     fn row(&self, i: usize, ch: &ChannelAnalysis, cx: &App) -> gpui::Div {
         let count = self.analysis.channels.len();
-        let label = channel_name(count, i);
+        let label = channel_name(&self.analysis.layout, i);
         let color = if i.is_multiple_of(2) {
             colors::audio()
         } else {
@@ -270,7 +288,7 @@ impl ChannelPlot<'_> {
                 .justify_center()
                 .bg(colors::bg_surface())
         };
-        let channel = div().text_color(color).child(label.clone());
+        let channel = div().text_color(color).child(self.analysis.layout.label(i));
         let header = div().flex().items_center().justify_between().child(channel);
         let value = |text| {
             div()
@@ -383,6 +401,25 @@ impl ChannelPlot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_names_follow_roles_instead_of_assuming_two_channels_are_stereo() {
+        let channels = ChannelLayout::new([Speaker::DualMonoLeft, Speaker::DualMonoRight]);
+        assert_eq!(layout_name(&channels), "M1 · M2");
+        assert_ne!(
+            channel_name(&channels, 0),
+            channel_name(&ChannelLayout::stereo(), 0)
+        );
+        let unknown = ChannelLayout::discrete(2);
+        assert_ne!(
+            channel_name(&unknown, 1),
+            channel_name(&ChannelLayout::stereo(), 1)
+        );
+        assert_eq!(
+            layout_name(&ChannelLayout::surround_5_1()),
+            "FL · FR · FC · LFE · SL · SR"
+        );
+    }
 
     #[test]
     fn dbfs_is_relative_to_full_scale_amplitude() {

@@ -166,7 +166,11 @@ mod tests {
         stack.step_sibling(1, 1);
         assert!(read(&stack).ends_with("Slice 2/2 · I"));
         assert!(matches!(
-            project_stage_data(&session, EntityAnchor::Frame(FrameId(3))),
+            project_stage_data(
+                Default::default(),
+                &session,
+                EntityAnchor::Frame(FrameId(3))
+            ),
             StageDataKind::Metadata {
                 kind: MetadataKind::Codec,
                 ..
@@ -258,7 +262,8 @@ mod tests {
         assert!(tl.packet_items.iter().all(|i| i.bitrate_kbps().is_none()));
 
         // Container Header -> Config card
-        let hdr_stage = project_stage_data(&session, EntityAnchor::ContainerHeader);
+        let hdr_stage =
+            project_stage_data(Default::default(), &session, EntityAnchor::ContainerHeader);
         assert!(matches!(hdr_stage, StageDataKind::Config { .. }));
 
         // Video Keyframe -> Video stage
@@ -268,7 +273,7 @@ mod tests {
             .find(|f| f.kind == FrameKind::VideoKey)
             .unwrap();
         assert!(matches!(
-            project_stage_data(&session, EntityAnchor::Frame(vkey.id)),
+            project_stage_data(Default::default(), &session, EntityAnchor::Frame(vkey.id)),
             StageDataKind::Video { .. }
         ));
 
@@ -278,7 +283,7 @@ mod tests {
             .iter()
             .find(|f| f.kind == FrameKind::Audio)
             .unwrap();
-        match project_stage_data(&session, EntityAnchor::Frame(aud.id)) {
+        match project_stage_data(Default::default(), &session, EntityAnchor::Frame(aud.id)) {
             StageDataKind::Audio {
                 frame_id, params, ..
             } => {
@@ -296,7 +301,7 @@ mod tests {
             .find(|f| f.kind == FrameKind::Script)
             .unwrap();
         assert!(matches!(
-            project_stage_data(&session, EntityAnchor::Frame(script.id)),
+            project_stage_data(Default::default(), &session, EntityAnchor::Frame(script.id)),
             StageDataKind::Metadata {
                 kind: MetadataKind::Container,
                 ..

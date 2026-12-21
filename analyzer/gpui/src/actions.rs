@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::LazyLock};
 
 use gpui::{Action, KeyBinding, assets::IconName};
 use rust_i18n::t;
@@ -85,6 +85,21 @@ fn item(
     }
 }
 
+/// Include each installed reader, including raw tracks that do not need a
+/// container. Keep aliases for playlists and file sets alongside their reader.
+static OPEN_KEYWORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut words = vec![
+        "open", "file", "fmp4", "m4s", "cmaf", "m3u8", "mpd", "hls", "dash",
+    ];
+    for format in analyzer_inputs::detect::readers().formats() {
+        words.extend(format.profile.extension);
+        words.extend([format.profile.badge, format.profile.label]);
+    }
+    words.sort_unstable();
+    words.dedup();
+    words
+});
+
 pub(crate) fn palette(single_keys: bool) -> Vec<(Cow<'static, str>, Vec<PaletteItem>)> {
     let key_label = if single_keys {
         t!("action_disable_single")
@@ -99,10 +114,7 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(Cow<'static, str>, Vec<PaletteI
                     OpenFile,
                     t!("action_open"),
                     IconName::FolderOpen,
-                    &[
-                        "open", "file", "flv", "mp4", "fmp4", "m4s", "cmaf", "m3u8", "mpd", "hls",
-                        "dash", "pcap", "h264",
-                    ],
+                    &OPEN_KEYWORDS,
                 ),
                 item(
                     CloseSource,
@@ -413,6 +425,24 @@ mod tests {
     use gpui::{KeyBindingContextPredicate, KeyContext};
 
     use super::*;
+
+    #[test]
+    fn file_palette_exposes_registered_input_formats_and_playlist_aliases() {
+        let open = palette(false)
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .find(|item| item.action.partial_eq(&OpenFile))
+            .unwrap();
+        for format in analyzer_inputs::detect::readers().formats() {
+            assert!(open.keywords.contains(&format.profile.label));
+            if let Some(ext) = format.profile.extension {
+                assert!(open.keywords.contains(&ext));
+            }
+        }
+        for word in ["mp3", "ac3", "aac", "AC-3", "m3u8", "mpd"] {
+            assert!(open.keywords.contains(&word), "{word}");
+        }
+    }
 
     #[test]
     fn commands_do_not_write_export_endpoints_or_clear_fields_on_escape() {

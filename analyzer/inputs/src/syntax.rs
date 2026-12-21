@@ -11,6 +11,8 @@ pub mod targets {
     pub const HTTP_RESPONSE: InspectTarget = InspectTarget::named("HttpResponse");
     pub const HTTP_CHUNK: InspectTarget = InspectTarget::named("HttpChunk");
     pub const HTTP_BODY: InspectTarget = InspectTarget::named("HttpBody");
+    pub const ID3V2: InspectTarget = InspectTarget::named("Id3v2");
+    pub const ID3V1: InspectTarget = InspectTarget::named("Id3v1");
     pub const FLV_HEADER: InspectTarget = InspectTarget::named("FlvHeader");
     pub const FLV_PREVIOUS_TAG_SIZE: InspectTarget = InspectTarget::named("FlvPreviousTagSize");
     pub const FLV_TAG: InspectTarget = InspectTarget::named("FlvTag");
@@ -31,6 +33,10 @@ pub mod targets {
     pub const VP9_SUPERFRAME_INDEX: InspectTarget = InspectTarget::named("Vp9SuperframeIndex");
     pub const AAC_AUDIO_SPECIFIC_CONFIG: InspectTarget =
         InspectTarget::named("AacAudioSpecificConfig");
+    pub const AAC_RAW_DATA_BLOCK: InspectTarget = InspectTarget::named("AacRawDataBlock");
+    pub const MP3_FRAME: InspectTarget = InspectTarget::named("Mp3Frame");
+    pub const AC3_FRAME: InspectTarget = InspectTarget::named("Ac3Syncframe");
+    pub const AC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ac3SpecificBox");
     pub const AAC_ADTS_FRAME: InspectTarget = InspectTarget::named("AacAdtsFrame");
     pub const OPUS_HEAD: InspectTarget = InspectTarget::named("OpusHead");
     pub const OPUS_SPECIFIC_BOX: InspectTarget = InspectTarget::named("OpusSpecificBox");
@@ -61,6 +67,10 @@ pub mod units {
     pub const VP8_FRAME: SubUnitKind = SubUnitKind::named("Vp8Frame");
     pub const VP9_FRAME: SubUnitKind = SubUnitKind::named("Vp9Frame");
     pub const VP9_SUPERFRAME_INDEX: SubUnitKind = SubUnitKind::named("Vp9SuperframeIndex");
+    pub const AAC_RAW_DATA_BLOCK: SubUnitKind = SubUnitKind::named("AacRawDataBlock");
+    pub const MP3_FRAME: SubUnitKind = SubUnitKind::named("Mp3Frame");
+    pub const AC3_FRAME: SubUnitKind = SubUnitKind::named("Ac3Syncframe");
+    pub const AC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ac3SpecificBox");
     pub const AAC_ADTS_FRAME: SubUnitKind = SubUnitKind::named("AacAdtsFrame");
     pub const OPUS_HEAD: SubUnitKind = SubUnitKind::named("OpusHead");
     pub const OPUS_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("OpusSpecificBox");
@@ -79,6 +89,9 @@ pub mod units {
 }
 
 pub fn profile(target: InspectTarget) -> SyntaxProfile {
+    if let Some(syntax) = crate::audio::by_target(target) {
+        return syntax.profile();
+    }
     let scope = match target {
         targets::HTTP_REQUEST
         | targets::HTTP_RESPONSE
@@ -90,7 +103,9 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
         | crate::targets::RTSP_INTERLEAVED
         | crate::targets::TURN_CHANNEL_DATA
         | crate::targets::STUN_MESSAGE => SyntaxScope::Transport,
-        crate::targets::ISOBMFF_BOX
+        crate::targets::ID3V2
+        | crate::targets::ID3V1
+        | crate::targets::ISOBMFF_BOX
         | crate::targets::MP4_SAMPLE
         | crate::targets::FLV_HEADER
         | crate::targets::FLV_PREVIOUS_TAG_SIZE
@@ -114,11 +129,7 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
         | crate::targets::AV1_CONFIG
         | crate::targets::AV1_SEQUENCE_HEADER
         | crate::targets::IVF_HEADER
-        | crate::targets::OPUS_HEAD
-        | crate::targets::OPUS_SPECIFIC_BOX
-        | crate::targets::VP_CODEC_CONFIG
-        | crate::targets::AAC_AUDIO_SPECIFIC_CONFIG => RecordRole::Configuration,
-        crate::targets::AAC_ADTS_FRAME | crate::targets::OPUS_PACKET => RecordRole::Audio,
+        | crate::targets::VP_CODEC_CONFIG => RecordRole::Configuration,
         crate::targets::RTSP_REQUEST
         | crate::targets::RTSP_RESPONSE
         | crate::targets::SDP_SESSION
@@ -145,9 +156,6 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
             "slice_type",
             "slice_qp_y",
         ],
-        crate::targets::AAC_ADTS_FRAME => &["sampling_frequency_index", "aac_frame_length"],
-        crate::targets::OPUS_HEAD => &["output_channel_count", "pre_skip"],
-        crate::targets::OPUS_PACKET => &["config", "c"],
         crate::targets::ANNEX_B | crate::targets::H264_NALU | crate::targets::HEVC_NALU => &[
             "nal_unit_type",
             "slice_type",
@@ -156,9 +164,7 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
             "slice_pic_order_cnt_lsb",
         ],
         crate::targets::H264_AVCC_CONFIG => &["AVCProfileIndication"],
-        crate::targets::AAC_AUDIO_SPECIFIC_CONFIG => {
-            &["audio_object_type", "sampling_frequency_index"]
-        }
+
         crate::targets::RTP_PACKET | crate::targets::RTP_H264_PACKET => {
             &["sequence_number", "payload_type"]
         }
@@ -209,12 +215,7 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
         crate::targets::VP8_FRAME => "VP8",
         crate::targets::VP9_FRAME_HEADER => "VP9",
         crate::targets::VP9_SUPERFRAME_INDEX => "VP9 index",
-        crate::targets::AAC_AUDIO_SPECIFIC_CONFIG => "ASC",
-        crate::targets::AAC_ADTS_FRAME => "ADTS",
-        crate::targets::OPUS_HEAD => "OpusHead",
-        crate::targets::OPUS_SPECIFIC_BOX => "dOps",
         crate::targets::VP_CODEC_CONFIG => "vpcC",
-        crate::targets::OPUS_PACKET => "Opus",
         crate::targets::RTP_PACKET | crate::targets::RTP_H264_PACKET => "RTP",
         crate::targets::RTCP_COMPOUND => "RTCP",
         crate::targets::STUN_MESSAGE => "STUN",
@@ -268,6 +269,9 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
             "vp9_frame",
             "vp8_frame",
             "aac_raw_data_block",
+            "mp3_frame",
+            "ac3_syncframe",
+            "ac3_specific_box",
             "avc_nalu",
             "hevc_nalu",
         ],
@@ -275,6 +279,9 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
 }
 
 pub fn unit(kind: SubUnitKind) -> UnitProfile {
+    if let Some(syntax) = crate::audio::by_unit(&kind) {
+        return syntax.unit_profile();
+    }
     let (badge, role) = match kind {
         crate::units::FLV_HEADER => ("HDR", UnitRole::Configuration),
         crate::units::FLV_TAG => ("FLV", UnitRole::Packet),
@@ -294,15 +301,10 @@ pub fn unit(kind: SubUnitKind) -> UnitProfile {
         crate::units::VP8_FRAME => ("VP8", UnitRole::Video),
         crate::units::VP9_FRAME => ("VP9", UnitRole::Video),
         crate::units::VP9_SUPERFRAME_INDEX => ("VP9 index", UnitRole::Metadata),
-        crate::units::AAC_ADTS_FRAME => ("ADTS", UnitRole::Audio),
-        crate::units::OPUS_HEAD => ("OpusHead", UnitRole::Configuration),
-        crate::units::OPUS_SPECIFIC_BOX => ("dOps", UnitRole::Configuration),
         crate::units::VP_CODEC_CONFIG => ("vpcC", UnitRole::Configuration),
-        crate::units::OPUS_PACKET => ("Opus", UnitRole::Audio),
         crate::units::AVC_DECODER_CONFIG => ("avcC", UnitRole::Configuration),
         crate::units::HEVC_DECODER_CONFIG => ("hvcC", UnitRole::Configuration),
         crate::units::AV1_DECODER_CONFIG => ("av1C", UnitRole::Configuration),
-        crate::units::AUDIO_SPECIFIC_CONFIG => ("ASC", UnitRole::Configuration),
         SubUnitKind::Packet {
             schema: crate::units::RTP_PACKET,
             ..

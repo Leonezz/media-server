@@ -39,7 +39,7 @@ impl AudioContext {
         self.pcm
             .samples
             .len()
-            .checked_div(usize::from(self.pcm.channels))
+            .checked_div(self.pcm.layout.len())
             .unwrap_or(0)
     }
 
@@ -66,7 +66,7 @@ impl AudioContext {
     /// includes the synthetic samples used for playback across a gap.
     pub fn span_rms(&self, id: FrameId, channel: usize) -> Option<f32> {
         let range = self.span(id)?;
-        let stride = usize::from(self.pcm.channels);
+        let stride = self.pcm.layout.len();
         if channel >= stride || range.is_empty() || range.end > self.samples() {
             return None;
         }

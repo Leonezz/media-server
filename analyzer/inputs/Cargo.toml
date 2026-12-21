@@ -24,10 +24,14 @@ imbl.workspace = true
 
 wire-codec.workspace = true
 flv-formats.workspace = true
+flv-adapter.workspace = true
 amf-formats.workspace = true
+id3-formats.workspace = true
 ivf-formats.workspace = true
 mp4-formats.workspace = true
 mp4-adapter.workspace = true
+rtp-adapter.workspace = true
+iana-formats.workspace = true
 media-core.workspace = true
 codec-common.workspace = true
 hls-formats.workspace = true
@@ -40,6 +44,8 @@ codec-vp8.workspace = true
 codec-vp9.workspace = true
 codec-aac.workspace = true
 codec-opus.workspace = true
+codec-mp3.workspace = true
+codec-ac3.workspace = true
 rtp-formats = { workspace = true, features = ["codecs"] }
 rtsp-formats.workspace = true
 sdp-formats.workspace = true

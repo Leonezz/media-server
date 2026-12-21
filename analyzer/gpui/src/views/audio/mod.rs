@@ -1,4 +1,7 @@
 mod controls;
+mod evidence;
+mod series;
+pub(crate) use evidence::AudioEvidenceContributor;
 pub(crate) mod frame;
 pub(crate) mod inspector;
 mod spectrum;
@@ -12,7 +15,7 @@ pub(crate) mod context;
 
 use analyzer_app::{AnalysisView, AppCommand, AudioPlot, AudioScope, StageDataKind};
 use analyzer_core::{EntityAnchor, FrameId};
-use analyzer_decode::Spectrum;
+use analyzer_playback::Spectrum;
 use gpui::{
     AnyElement, App, Bounds, Context, ElementId, Hsla, InteractiveElement, IntoElement,
     ParentElement, PathBuilder, StatefulInteractiveElement as _, Styled, TextAlign, Window,
@@ -57,7 +60,7 @@ impl StagePresenter for AudioStagePresenter {
         };
 
         let tab = ctx.services.engine.read(cx).active_tab();
-        let track_id = tab.session.frame(*frame_id).map(|f| f.track_id);
+        let configuration = tab.session.audio_configuration(*frame_id);
         let summary = tab.session.frame_time(*frame_id).map_or_else(
             || format!("{} B", params.byte_len),
             |at| {
@@ -123,19 +126,29 @@ impl StagePresenter for AudioStagePresenter {
         if ctx_view && let Some(actions) = window::transport(ctx.services, *frame_id, tools, cx) {
             shell = shell.footer(actions);
         }
-        if let Some(tid) = track_id {
+        if let Some(config_frame) = configuration {
             let svc_cfg = ctx.services.clone();
+            let source = tab.session.source_id;
+            let selected = *frame_id;
             shell = shell.header_right(
                 crate::components::icon_button(
                     "aud-track-cfg",
                     IconName::FileCode,
-                    t!("audio_config"),
+                    t!("audio_config", frame = config_frame.0).into_owned(),
                 )
                 .on_click(move |_ev, window, cx| {
+                    let engine = &svc_cfg.engine.read(cx).engine;
+                    if !engine.try_active_tab().is_some_and(|tab| {
+                        tab.session.source_id == source
+                            && matches!(tab.stage_data, StageDataKind::Audio { frame_id, .. } if frame_id == selected)
+                            && tab.session.audio_configuration(selected) == Some(config_frame)
+                    }) {
+                        return;
+                    }
                     svc_cfg.dispatch(
                         AppCommand::OpenInView {
                             view: analyzer_app::AnalysisView::Bitstream,
-                            anchor: EntityAnchor::TrackConfig(tid),
+                            anchor: EntityAnchor::Frame(config_frame),
                         },
                         Some(window),
                         cx,

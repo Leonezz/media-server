@@ -369,6 +369,7 @@ impl SessionState {
         if self.analysis_view == view || !self.view_available(view) {
             return Vec::new();
         }
+        self.close_attachments();
         let target = self.view_frame(view);
         let original = self.current_position();
         self.navigation.history.push(original);
@@ -495,6 +496,9 @@ impl SessionState {
     }
 
     pub fn navigate_back(&mut self) -> Vec<AppEffect> {
+        if self.leave_syntax_attachment() {
+            return Vec::new();
+        }
         let current = self.current_position();
         let Some(prev) = self.navigation.history.step_back(current) else {
             return Vec::new();

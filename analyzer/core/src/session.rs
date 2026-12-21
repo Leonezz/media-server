@@ -76,6 +76,11 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     fn frame_time(&self, _session: &AnalysisSession, _id: FrameId) -> Option<FrameTime> {
         None
     }
+    /// Ordered, disjoint source ranges forming one sample payload. Omission
+    /// means the frame already carries a single contiguous payload range.
+    fn sample_fragments(&self, _id: FrameId) -> Option<&[Range<usize>]> {
+        None
+    }
     fn fragmented(&self, _frame: &MediaFrame) -> bool {
         false
     }
@@ -115,6 +120,27 @@ impl AnalysisSession {
     pub fn reference_lists(&self, id: FrameId) -> Option<&dyn ReferenceLists> {
         self.queries().references(self.frame(id)?.codec.id()?)
     }
+    pub fn audio_properties(&self, id: FrameId) -> Option<crate::AudioProperties> {
+        let frame = self.frame(id)?;
+        if frame.kind != FrameKind::Audio {
+            return None;
+        }
+        if let Some(properties) = frame
+            .codec
+            .id()
+            .and_then(|id| self.queries().analyzers()?.audio(id))
+            .and_then(|analyzer| analyzer.properties(self, frame))
+        {
+            return Some(properties);
+        }
+        let track = self.track(frame.track_id)?;
+        Some(crate::AudioProperties {
+            sample_rate: track.sample_rate,
+            channels: track.channels,
+            bit_rate: None,
+        })
+    }
+
     pub fn audio_duration_us(&self, id: FrameId) -> Option<u64> {
         self.queries().audio_duration_us(self, id)
     }
@@ -172,9 +198,22 @@ impl Publication {
     }
 }
 
+/// Identity of the history that may be used to reconstruct a sample.
+/// Keep the configuration ID even when its bytes are carried in-band.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SampleBinding {
+    pub configuration: Option<FrameId>,
+    pub generation: Option<u64>,
+    pub description: Option<u32>,
+    pub discontinuity: Option<u64>,
+}
+
 /// Optional per-sample facts. Presence means a reader has evidence for
 /// the value. An unknown duration stays unknown even for a known codec.
 pub trait ContainerProjection {
+    fn sample_binding(&self, _id: FrameId) -> Option<SampleBinding> {
+        None
+    }
     fn presentations(&self) -> usize {
         0
     }
@@ -203,6 +242,84 @@ pub trait ContainerProjection {
 }
 
 impl AnalysisSession {
+    pub fn sample_ranges<'a>(&'a self, frame: &'a MediaFrame) -> &'a [Range<usize>] {
+        self.queries()
+            .sample_fragments(frame.id)
+            .unwrap_or_else(|| std::slice::from_ref(&frame.payload_range))
+    }
+
+    pub fn sample_byte_len(&self, frame: &MediaFrame) -> usize {
+        self.sample_ranges(frame)
+            .iter()
+            .map(|range| range.len())
+            .sum()
+    }
+
+    /// Read only the bytes owned by the sample, skipping intervening packet
+    /// headers and unrelated streams. Bound the allocation before gathering.
+    pub fn sample_bytes(
+        &self,
+        frame: &MediaFrame,
+        limit: usize,
+    ) -> AnalyzerResult<tokio_util::bytes::Bytes> {
+        let ranges = self.sample_ranges(frame);
+        let invalid =
+            || AnalyzerError::InvalidRange("Invalid or oversized sample fragments".into());
+        let size = ranges.iter().try_fold(0_usize, |sum, range| {
+            if range.end > self.source.len() || range.start > range.end {
+                return Err(invalid());
+            }
+            sum.checked_add(range.len())
+                .filter(|&total| total <= limit)
+                .ok_or_else(invalid)
+        })?;
+        if let [range] = ranges {
+            return self.source.slice_bytes(range.clone());
+        }
+        let mut bytes = Vec::with_capacity(size);
+        for range in ranges {
+            bytes.extend_from_slice(self.source.slice(range.clone())?);
+        }
+        Ok(bytes.into())
+    }
+
+    pub fn sample_binding(&self, frame: &MediaFrame) -> SampleBinding {
+        self.queries()
+            .container()
+            .and_then(|reader| reader.sample_binding(frame.id))
+            .unwrap_or_else(|| SampleBinding {
+                configuration: self
+                    .config_before(frame.track_id, frame.id)
+                    .filter(|header| header.codec == frame.codec)
+                    .map(|header| header.id),
+                ..SampleBinding::default()
+            })
+    }
+
+    /// Link to the actual declaration, or the sample carrying an in-band
+    /// declaration. A synthetic zero-byte record has no inspectable fields.
+    pub fn audio_configuration(&self, id: FrameId) -> Option<FrameId> {
+        let frame = self.frame(id)?;
+        if frame.kind != FrameKind::Audio {
+            return None;
+        }
+        if let Some(config) = self.sample_binding(frame).configuration {
+            let header = self.frame(config)?;
+            if header.track_id != frame.track_id || header.codec != frame.codec {
+                return None;
+            }
+            if !header.payload_range.is_empty() {
+                return Some(config);
+            }
+        }
+        self.queries()
+            .analyzers()?
+            .audio(frame.codec.id()?)?
+            .configuration_in_sample(self.format)
+            .then_some(id)
+            .filter(|_| !frame.is_corrupted && !frame.payload_range.is_empty())
+    }
+
     pub fn enclosing_packet(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)> {
         self.queries().container()?.enclosing_packet(self, frame)
     }

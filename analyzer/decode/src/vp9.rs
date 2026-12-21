@@ -7,7 +7,7 @@ use analyzer_core::{
     presentation::{ActionKind, DecodeAction, PictureId},
 };
 use analyzer_playback::{
-    BlockMap, DecodedVideoFrame, VideoError,
+    BlockMap, DecodedVideoFrame, FrameError,
     frame::YuvMatrix,
     regions::{PictureUse, PictureUses},
 };
@@ -41,7 +41,7 @@ pub(super) fn inspect_unit(
     unit: &analyzer_core::SubUnit,
     focus: Option<wire_codec::InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Result<analyzer_core::InspectView, VideoError> {
+) -> Result<analyzer_core::InspectView, FrameError> {
     if unit.kind != analyzer_inputs::units::VP9_FRAME {
         return Err(
             VideoIssue::Invalid("Expected an indexed VP9 frame").at(unit.frame_id, "vp9.inspect")
@@ -141,7 +141,7 @@ impl PictureDecoder for Vp9Decoder {
         _capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<DecodedVideoFrame, VideoError> {
+    ) -> Result<DecodedVideoFrame, FrameError> {
         let display =
             Display::resolve(s, target.id, purpose).map_err(|e| e.at(target.id, "vp9.display"))?;
         self.advance(s, target, Some((display, purpose)), &mut cancelled, blocked)?
@@ -177,7 +177,7 @@ impl Vp9Decoder {
         selection: Option<(Display, DecodePurpose)>,
         cancelled: &mut dyn FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<Output, VideoError> {
+    ) -> Result<Output, FrameError> {
         let config = configuration(s, target.id).map_err(|e| e.at(target.id, "vp9.config"))?;
         let capture = match selection {
             Some((_, DecodePurpose::Preview(_))) => Capture::Samples,

@@ -33,6 +33,7 @@ impl analyzer_core::RecordingReader for Recordings {
 #[cfg(test)]
 mod tests {
     use analyzer_inputs::{DecoderParameters, Movie, MovieInventory};
+    mod audio;
     mod mp4_http;
     mod mp4_inventory;
     use std::{

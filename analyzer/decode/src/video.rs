@@ -1,7 +1,7 @@
 use crate::{errors::VideoIssue, prediction::Capture};
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, TrackKind};
 pub(crate) use analyzer_playback::DecodePurpose;
-use analyzer_playback::{DecodeState, DecodedVideoFrame, PredictionError, VideoError};
+use analyzer_playback::{DecodeState, DecodedVideoFrame, FrameError, PredictionError};
 
 /// Shared replay contract for the built-in sample probes. Other playback
 /// providers can implement VideoBackend directly without a block map.
@@ -14,7 +14,7 @@ pub(crate) trait PictureDecoder: Send + Default {
         capture: Option<&mut Capture>,
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<DecodedVideoFrame, VideoError>;
+    ) -> Result<DecodedVideoFrame, FrameError>;
 
     fn repeat_probe(
         &mut self,

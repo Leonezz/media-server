@@ -67,6 +67,8 @@ pub enum AppCommand {
     SetAudioWindow(u32),
     SetSpectrumBin(Option<usize>),
     SetAudioSample(Option<usize>),
+    /// Follow one physical fragment of the evidence for a decoded sample.
+    RevealAudioSource(analyzer_playback::AudioOrigin),
     SetVideoComparison(Option<crate::VideoComparison>),
     SwapPinnedFrame {
         from: FrameId,
@@ -131,6 +133,11 @@ pub enum AppCommand {
     RevealSyntaxField,
     FoldSyntaxRoots,
     LeavePacket,
+    OpenSyntaxAttachment {
+        node: NodeId,
+        index: usize,
+    },
+    LeaveSyntaxAttachment,
     /// Expand a packet across HTTP chunks, an MP4 sample group or a codec access unit.
     ExpandSyntaxNode(NodeId),
     MoveWithinTree {

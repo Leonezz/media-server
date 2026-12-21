@@ -1,4 +1,4 @@
-use gpui::{App, Window};
+use gpui::{AnyElement, App, Window};
 
 use crate::{components::slots::StageSlotContribution, presenters::registry::StageRenderContext};
 
@@ -8,6 +8,12 @@ use crate::{components::slots::StageSlotContribution, presenters::registry::Stag
 pub trait StageContributor: Send + Sync {
     #[allow(dead_code)]
     fn id(&self) -> &'static str;
+
+    /// Optional detail for the same selection. A provider can expose
+    /// frame-level facts even when it has no navigation controls to add.
+    fn inspect(&self, _ctx: &StageRenderContext<'_>, _cx: &App) -> Option<AnyElement> {
+        None
+    }
 
     fn contribute(
         &self,

@@ -10,7 +10,7 @@ mod reconstruct;
 mod trace;
 
 use crate::{
-    BlockError, DecodedVideoFrame, MAX_ANALYSIS_RECORDS, PredictionError, VideoError,
+    BlockError, DecodedVideoFrame, FrameError, MAX_ANALYSIS_RECORDS, PredictionError,
     errors::VideoIssue, video::DecodePurpose,
 };
 use analyzer_inputs::{
@@ -118,7 +118,7 @@ impl crate::video::PictureDecoder for AvcDecoder {
         mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<DecodedVideoFrame, VideoError> {
+    ) -> Result<DecodedVideoFrame, FrameError> {
         self.probe = None;
         let key = session.nearest_keyframe_before(target.id).ok_or_else(|| {
             VideoIssue::Invalid("Missing preceding AVC keyframe (IDR)").at(target.id, "avc.seek")
@@ -297,7 +297,7 @@ impl Replay {
         &mut self,
         request: &mut ReadRequest<'_>,
         cancelled: &mut impl FnMut() -> bool,
-    ) -> Result<(FrameId, DecodedVideoFrame), VideoError> {
+    ) -> Result<(FrameId, DecodedVideoFrame), FrameError> {
         let session = request.session;
         let target = request.target;
         let ids = session.track_frames(self.track);
@@ -482,7 +482,9 @@ fn append_access_unit(
                     session.source.slice_bytes(layer_range)?
                 }
                 ByteBacking::Reassembled { bytes, .. } => bytes,
-                ByteBacking::Redacted { .. } | ByteBacking::Transport { .. } => {
+                ByteBacking::Decoded { .. }
+                | ByteBacking::Redacted { .. }
+                | ByteBacking::Transport { .. } => {
                     return Err("Unavailable AVC RTP payload".into());
                 }
             };

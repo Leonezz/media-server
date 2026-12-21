@@ -1,7 +1,7 @@
 use analyzer_core::{AnalysisSession, FrameId};
 
 use crate::{
-    errors::{DecodeResult, VideoError},
+    errors::{DecodeResult, FrameError},
     frame::{DecodedAudioChunk, DecodedVideoFrame},
 };
 
@@ -11,10 +11,10 @@ pub enum DecodeState {
     Ready(DecodedVideoFrame),
     CorruptedBestEffort {
         frame: DecodedVideoFrame,
-        reason: VideoError,
+        reason: FrameError,
     },
     Undecodable {
-        missing_prereq: VideoError,
+        missing_prereq: FrameError,
         nearest_keyframe: Option<FrameId>,
     },
 }
@@ -32,10 +32,28 @@ pub trait VideoDecoder {
     fn decode_frame(&mut self, session: &AnalysisSession, frame_id: FrameId) -> DecodeState;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPurpose {
+    /// No probe allocation for the timeline, listening or context windows.
+    Pcm,
+    /// Retain evidence for this single selected access unit.
+    Analysis,
+}
+
 pub trait AudioDecoder {
+    fn decode_request(
+        &mut self,
+        session: &AnalysisSession,
+        frame_id: FrameId,
+        purpose: AudioPurpose,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> DecodeResult<DecodedAudioChunk>;
+
     fn decode_audio(
         &mut self,
         session: &AnalysisSession,
         frame_id: FrameId,
-    ) -> DecodeResult<DecodedAudioChunk>;
+    ) -> DecodeResult<DecodedAudioChunk> {
+        self.decode_request(session, frame_id, AudioPurpose::Analysis, &mut || false)
+    }
 }

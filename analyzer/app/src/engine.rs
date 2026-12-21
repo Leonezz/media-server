@@ -48,7 +48,7 @@ pub struct WorkspaceEngine {
     pub status_message: Option<(Notice, bool)>,
     pub filter_sync_rev: u64,
     pub scroll_seq: u64,
-    unit_inspectors: analyzer_playback::Playback,
+    playback: analyzer_playback::Playback,
     next_session_id: u64,
     next_task_id: u64,
     pending: HashMap<TaskId, PendingTask>,
@@ -82,7 +82,7 @@ impl WorkspaceEngine {
             status_message: None,
             filter_sync_rev: 1,
             scroll_seq: 0,
-            unit_inspectors: Default::default(),
+            playback: Default::default(),
             next_session_id: 1,
             next_task_id: 1,
             pending: HashMap::new(),
@@ -100,18 +100,20 @@ impl WorkspaceEngine {
         (engine, effects)
     }
 
-    /// The host chooses which contextual syntax readers are installed.
-    /// Parser-only hosts keep the entire ordinary tree available.
-    pub fn with_unit_inspectors(mut self, readers: analyzer_playback::Playback) -> Self {
-        self.unit_inspectors = readers;
+    /// One installed set supplies contextual readers and preview availability.
+    /// Parser-only hosts keep the ordinary tree and track metadata available.
+    pub fn with_playback(mut self, playback: analyzer_playback::Playback) -> Self {
+        self.playback = playback;
         for tab in &mut self.tabs {
-            tab.unit_inspectors = readers;
+            tab.playback = playback;
+            tab.refresh_stage_data();
         }
         self
     }
 
     fn push_tab(&mut self, mut tab: SessionState) {
-        tab.unit_inspectors = self.unit_inspectors;
+        tab.playback = self.playback;
+        tab.refresh_stage_data();
         self.tabs.push(tab);
     }
 
@@ -424,6 +426,10 @@ impl WorkspaceEngine {
                 effects.extend(self.active_tab_mut().open_in_view(view, anchor));
                 self.scroll_to_selection(&mut effects);
             }
+            AppCommand::RevealAudioSource(origin) => {
+                effects.extend(self.active_tab_mut().reveal_audio_source(origin));
+                self.scroll_to_selection(&mut effects);
+            }
             AppCommand::Locate(location) => {
                 effects.extend(self.active_tab_mut().locate(location));
                 if !effects
@@ -728,6 +734,16 @@ impl WorkspaceEngine {
                 self.scroll_to_selection(&mut effects);
             }
             AppCommand::LeavePacket => self.active_tab_mut().leave_packet(),
+            AppCommand::OpenSyntaxAttachment { node, index } => {
+                if self.active_tab_mut().open_syntax_attachment(node, index) {
+                    self.scroll_to_selection(&mut effects);
+                }
+            }
+            AppCommand::LeaveSyntaxAttachment => {
+                if self.active_tab_mut().leave_syntax_attachment() {
+                    self.scroll_to_selection(&mut effects);
+                }
+            }
             AppCommand::ExpandSyntaxNode(id) => {
                 if self.active_tab_mut().expand_syntax_node(id) {
                     self.scroll_to_selection(&mut effects);

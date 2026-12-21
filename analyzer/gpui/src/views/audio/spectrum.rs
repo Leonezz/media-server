@@ -120,7 +120,7 @@ fn bin_at(fraction: f32, bin_hz: f32, last: usize) -> usize {
 
 /// The shared cursor follows one measured bin across all channels. The
 /// interpolated peak for each channel remains a separate estimate.
-pub(super) fn dominant(analysis: &analyzer_decode::AudioAnalysis) -> Option<usize> {
+pub(super) fn dominant(analysis: &analyzer_playback::AudioAnalysis) -> Option<usize> {
     analysis
         .channels
         .iter()

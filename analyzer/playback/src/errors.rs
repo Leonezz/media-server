@@ -8,7 +8,7 @@ use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
 /// output. Keep the actual failure separate from the requested seek target.
 #[derive(Debug, Clone, Error)]
 #[error("Frame #{} · {stage} · {summary}", .frame.0)]
-pub struct VideoError {
+pub struct FrameError {
     summary: String,
     frame: FrameId,
     stage: &'static str,
@@ -16,7 +16,7 @@ pub struct VideoError {
     source: Arc<ContextError>,
 }
 
-impl VideoError {
+impl FrameError {
     pub fn summary(&self) -> &str {
         &self.summary
     }
@@ -40,7 +40,7 @@ impl VideoError {
     }
 }
 
-impl Diagnostic for VideoError {
+impl Diagnostic for FrameError {
     fn diagnostic(&self) -> Option<Reason> {
         self.source.diagnostic()
     }
@@ -111,7 +111,7 @@ pub enum PredictionError {
     #[error("{0}")]
     Unavailable(&'static str),
     #[error("{0}")]
-    Replay(#[from] VideoError),
+    Replay(#[from] FrameError),
 }
 
 impl From<&'static str> for PredictionError {
@@ -122,59 +122,26 @@ impl From<&'static str> for PredictionError {
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
+    #[error("Audio decoding cancelled")]
+    Cancelled,
+
     #[error("frame not found: #{0}")]
     FrameNotFound(u32),
 
     #[error("unsupported track kind for operation: {0}")]
-    UnsupportedTrack(#[source] AudioError),
+    UnsupportedTrack(#[source] FrameError),
 
     #[error("decoder failed: {0}")]
-    DecoderFailed(#[source] AudioError),
+    DecoderFailed(#[source] FrameError),
 }
 
 impl Diagnostic for DecodeError {
     fn diagnostic(&self) -> Option<Reason> {
         match self {
+            Self::Cancelled => Some(reason!("audio.cancelled")),
             Self::FrameNotFound(id) => Some(reason!("audio.frame_not_found", frame_id = *id)),
             Self::UnsupportedTrack(error) | Self::DecoderFailed(error) => error.diagnostic(),
         }
-    }
-}
-
-/// Retain the selected sample and the reviewed explanation across the worker/UI boundary.
-#[derive(Debug, Error)]
-#[error("Frame #{} · {stage} · {summary}", .frame.0)]
-pub struct AudioError {
-    summary: String,
-    frame: FrameId,
-    stage: &'static str,
-    #[source]
-    source: ContextError,
-}
-
-impl AudioError {
-    pub fn frame_id(&self) -> FrameId {
-        self.frame
-    }
-
-    pub fn stage(&self) -> &'static str {
-        self.stage
-    }
-
-    /// The summary is reviewed UI text. Retain the typed backend error for diagnostics.
-    pub fn new(frame: FrameId, stage: &'static str, summary: String, source: ContextError) -> Self {
-        Self {
-            frame,
-            stage,
-            summary,
-            source,
-        }
-    }
-}
-
-impl Diagnostic for AudioError {
-    fn diagnostic(&self) -> Option<Reason> {
-        self.source.diagnostic()
     }
 }
 

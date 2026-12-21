@@ -43,7 +43,76 @@ fn codec_root(view: &InspectView, node: &wire_codec::SyntaxNode) -> bool {
     view.profile.codec_roots.contains(&node.name())
 }
 
+pub(super) struct AttachmentParent {
+    pub(super) entry: crate::NavEntry,
+    view: Arc<InspectView>,
+    packet: Option<PacketBranch>,
+    node: NodeId,
+    byte: Option<usize>,
+    domain: Option<crate::ByteDomain>,
+    mode: crate::InspectorDataMode,
+    scope: SyntaxScope,
+}
+
 impl SessionState {
+    pub fn attachment_depth(&self) -> usize {
+        self.attachments.len()
+    }
+
+    /// Keep the physical tree alive for Back, including any contextual
+    /// pages and the exact byte offset selected before the disclosure.
+    pub(crate) fn open_syntax_attachment(&mut self, node: NodeId, index: usize) -> bool {
+        let Some(parent) = self.inspect_view.clone() else {
+            return false;
+        };
+        let Some(view) = parent.attachment(node, index) else {
+            return false;
+        };
+        let byte = self
+            .selection
+            .selected_byte_offset
+            .filter(|_| self.selection.selected_node_id == Some(node));
+        self.select_syntax_node(node);
+        self.selection.selected_byte_offset = byte;
+        self.attachments.push(AttachmentParent {
+            entry: self.current_position(),
+            view: parent,
+            packet: self.packet_branch.take(),
+            node,
+            byte,
+            domain: self.byte_domain,
+            mode: self.inspector_data_mode,
+            scope: self.syntax_scope,
+        });
+        self.selection.selected_node_id = view.tree.root().map(|n| n.id);
+        self.selection.selected_byte_offset = None;
+        self.inspect_view = Some(Arc::new(view));
+        self.inspector_data_mode = crate::InspectorDataMode::ForceHex;
+        self.byte_domain = Some(crate::ByteDomain::Local);
+        self.syntax_scope.layers = self.syntax_scope.layers.with(SyntaxLayer::Codec, true);
+        self.refresh_watches();
+        true
+    }
+
+    pub(crate) fn leave_syntax_attachment(&mut self) -> bool {
+        let Some(parent) = self.attachments.pop() else {
+            return false;
+        };
+        self.inspect_view = Some(parent.view);
+        self.packet_branch = parent.packet;
+        self.selection.selected_node_id = Some(parent.node);
+        self.selection.selected_byte_offset = parent.byte;
+        self.byte_domain = parent.domain;
+        self.syntax_scope = parent.scope;
+        self.inspector_data_mode = parent.mode;
+        self.refresh_watches();
+        true
+    }
+
+    pub(super) fn close_attachments(&mut self) {
+        while self.leave_syntax_attachment() {}
+    }
+
     /// The navigation anchor remains the HTTP record while a nested sample
     /// supplies the frame for timing, playback and diagnostic evidence.
     pub fn inspected_frame(&self) -> Option<analyzer_core::FrameId> {
@@ -177,7 +246,7 @@ impl SessionState {
     /// Expand packets and samples inside their original tree. For split packets,
     /// retain the enclosing row and insert a second tree with its own addresses.
     pub(crate) fn expand_syntax_node(&mut self, id: NodeId) -> bool {
-        if self.expand_unit_node(id) {
+        if self.open_syntax_attachment(id, 0) || self.expand_unit_node(id) {
             return true;
         }
         let Some(view) = &mut self.inspect_view else {
@@ -475,7 +544,10 @@ impl SessionState {
             let mounted = branch.is_some_and(|b| b.node == id);
             let show = (path.is_empty() || path.contains(&id)) && visible.contains(layer);
             levels.push((layer, depth + usize::from(show)));
-            let deferred = show && !enclosing && self.deferred_node(view, id).is_some();
+            let deferred = show
+                && !enclosing
+                && (self.deferred_node(view, id).is_some()
+                    || (!parent[id.index()] && view.tree.attachments_for(id).next().is_some()));
             if show {
                 rows.push(SyntaxRow {
                     deferred,

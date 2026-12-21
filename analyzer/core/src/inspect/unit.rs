@@ -26,7 +26,9 @@ impl InspectView {
             }
             let root = self.tree.get(node.parent?)?;
             let range = root.span.byte_range();
-            if range.len() != unit.byte_range.len() {
+            if !matches!(self.backing, ByteBacking::Reassembled { .. })
+                && range.len() != unit.byte_range.len()
+            {
                 return None;
             }
             if let ByteBacking::StreamSlice { layer_range, .. } = &self.backing
@@ -38,8 +40,8 @@ impl InspectView {
         })
     }
 
-    /// Only an exact indexed unit with a contiguous physical mapping can be
-    /// enriched in place. Never infer an owner from the tab's last selection.
+    /// Require the exact indexed range or a verified ordered list of physical
+    /// fragments. Never infer an owner from the tab's last selection.
     pub fn unit_region(&self, session: &AnalysisSession, branch: NodeId) -> Option<UnitRegion> {
         let field = self.tree.get(branch)?;
         let kind = session.queries().inspector()?.contextual_unit(field)?;
@@ -53,6 +55,29 @@ impl InspectView {
         {
             return None;
         }
+        if let ByteBacking::Reassembled {
+            bytes,
+            source_ranges,
+        } = &self.backing
+        {
+            let frame = session.frame(self.source_frame?)?;
+            if local != (0..bytes.len())
+                || source_ranges.is_empty()
+                || source_ranges.as_slice() != session.sample_ranges(frame)
+            {
+                return None;
+            }
+            let unit = frame.sub_units.iter().copied().find(|&id| {
+                session
+                    .sub_unit(id)
+                    .is_some_and(|u| u.kind == kind && u.byte_range == frame.payload_range)
+            })?;
+            return Some(UnitRegion {
+                unit,
+                branch,
+                start: 0,
+            });
+        }
         let start = match &self.backing {
             ByteBacking::StreamSlice { layer_range, .. } => {
                 layer_range.start.checked_add(local.start)?
@@ -65,20 +90,37 @@ impl InspectView {
             _ => return None,
         };
         let range = start..start.checked_add(local.len())?;
-        let frame = self
+        let owner = |id| {
+            session.frame(id)?.sub_units.iter().find_map(|&id| {
+                let unit = session.sub_unit(id)?;
+                (unit.kind == kind && unit.byte_range == range).then_some(id)
+            })
+        };
+        let unit = self
             .tree
             .ancestors_and_self(root.id)
             .into_iter()
             .find_map(|id| self.sample_at(id))
-            .or_else(|| match session.anchor_at_offset(start)? {
-                EntityAnchor::Frame(id) => Some(id),
-                EntityAnchor::Packet(id) => session.packet(id)?.frame_id,
-                _ => None,
+            .or(self.source_frame)
+            .and_then(owner)
+            .or_else(|| {
+                let packet = match session.anchor_at_offset(start)? {
+                    EntityAnchor::Frame(id) => {
+                        if let Some(found) = owner(id) {
+                            return Some(found);
+                        }
+                        let frame = session.frame(id)?;
+                        session.packet(*frame.packet_ids.first()?)?
+                    }
+                    EntityAnchor::Packet(id) => session.packet(id)?,
+                    _ => return None,
+                };
+                packet
+                    .frame_id
+                    .into_iter()
+                    .chain(packet.extra_frame_ids.iter().copied())
+                    .find_map(owner)
             })?;
-        let unit = session.frame(frame)?.sub_units.iter().find_map(|&id| {
-            let unit = session.sub_unit(id)?;
-            (unit.kind == kind && unit.byte_range == range).then_some(id)
-        })?;
         Some(UnitRegion {
             unit,
             branch,
@@ -118,16 +160,30 @@ impl InspectView {
         let unit = session
             .sub_unit(region.unit)
             .ok_or(ExpansionError::NoMatch)?;
-        let ByteBacking::StreamSlice { layer_range, .. } = &detail.backing else {
-            return Err(ExpansionError::NoMatch);
+        let length = match (&self.backing, &detail.backing) {
+            (
+                ByteBacking::Reassembled { source_ranges, .. },
+                ByteBacking::Reassembled {
+                    source_ranges: other,
+                    bytes,
+                },
+            ) if source_ranges == other
+                && !source_ranges.is_empty()
+                && detail.raw_bytes == *bytes =>
+            {
+                bytes.len()
+            }
+            (_, ByteBacking::StreamSlice { layer_range, .. })
+                if unit.byte_range == *layer_range =>
+            {
+                layer_range.len()
+            }
+            _ => return Err(ExpansionError::NoMatch),
         };
         let start = region.start as usize;
-        let end = start
-            .checked_add(layer_range.len())
-            .ok_or(ExpansionError::NoMatch)?;
+        let end = start.checked_add(length).ok_or(ExpansionError::NoMatch)?;
         if unit.inspect_target != detail.target
-            || unit.byte_range != *layer_range
-            || detail.raw_bytes.len() != layer_range.len()
+            || detail.raw_bytes.len() != length
             || self.raw_bytes.get(start..end) != Some(&detail.raw_bytes[..])
         {
             return Err(ExpansionError::NoMatch);

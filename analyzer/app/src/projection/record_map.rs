@@ -41,8 +41,6 @@ pub enum RecordPartKind {
     ScriptData,
     Payload,
     Stored,
-    AdtsHeader,
-    AacPayload,
     NaluLength,
     Nalu,
     TruncatedNalu,
@@ -260,31 +258,47 @@ impl SessionState {
         if matches!(
             self.session.format.layout(),
             analyzer_core::RecordLayout::Tags | analyzer_core::RecordLayout::Frames
-        ) && !self.session.format.profile.audio_header
-        {
+        ) {
             let mut parts = vec![];
             let start = f.byte_range.start;
-            let payload = &f.payload_range;
+            let packet = f.packet_ids.first().and_then(|&id| self.session.packet(id));
+            let siblings = packet
+                .filter(|p| !p.extra_frame_ids.is_empty() && p.byte_range == f.byte_range)
+                .into_iter()
+                .flat_map(|p| p.all_frame_ids())
+                .filter_map(|id| self.session.frame(id))
+                .filter(|sibling| {
+                    sibling.byte_range == f.byte_range
+                        && inside(&f.byte_range, &sibling.payload_range)
+                })
+                .map(|sibling| sibling.payload_range.clone());
+            let mut payloads: Vec<_> = siblings.collect();
+            if payloads.is_empty() {
+                payloads.push(f.payload_range.clone());
+            }
+            let first_payload = payloads[0].start;
             if let Some(end) = header_end {
                 parts.push(RecordPart::media(RecordPartKind::TagHeader, start..end));
                 parts.push(RecordPart::media(
                     RecordPartKind::MediaHeader,
-                    end..payload.start,
+                    end..first_payload,
                 ));
             } else {
                 parts.push(RecordPart::media(
                     RecordPartKind::Header,
-                    start..payload.start,
+                    start..first_payload,
                 ));
             }
-            parts.push(RecordPart::media(
-                if f.kind == FrameKind::Script {
-                    RecordPartKind::ScriptData
-                } else {
-                    RecordPartKind::Payload
-                },
-                payload.clone(),
-            ));
+            let kind = if f.kind == FrameKind::Script {
+                RecordPartKind::ScriptData
+            } else {
+                RecordPartKind::Payload
+            };
+            parts.extend(
+                payloads
+                    .into_iter()
+                    .map(|range| RecordPart::media(kind, range)),
+            );
             map.lane(
                 SyntaxLayer::Container,
                 self.session.format.short_label(),
@@ -313,8 +327,10 @@ impl SessionState {
     fn coded_parts(&self, f: &MediaFrame, mut parts: Vec<RecordPart>) -> Vec<RecordPart> {
         let format = self.session.format;
         let annex = format.uses_start_codes();
-        let adts = format.profile.audio_header;
-        let data = if annex || adts {
+        let prefixed = format.layout() == analyzer_core::RecordLayout::Elementary
+            && f.kind == FrameKind::Audio
+            && f.payload_range.start > f.byte_range.start;
+        let data = if annex || prefixed {
             &f.byte_range
         } else {
             &f.payload_range
@@ -322,13 +338,10 @@ impl SessionState {
         if !inside(&f.byte_range, data) {
             return vec![];
         }
-        if adts {
+        if prefixed {
             return vec![
-                RecordPart::media(
-                    RecordPartKind::AdtsHeader,
-                    data.start..f.payload_range.start,
-                ),
-                RecordPart::media(RecordPartKind::AacPayload, f.payload_range.clone()),
+                RecordPart::media(RecordPartKind::Header, data.start..f.payload_range.start),
+                RecordPart::media(RecordPartKind::Payload, f.payload_range.clone()),
             ];
         }
         for id in &f.sub_units {
@@ -401,6 +414,80 @@ mod tests {
     use super::*;
     use crate::{AnalysisView, AppCommand, WorkspaceEngine};
     use analyzer_inputs::{ByteSource, EntityAnchor, demo};
+
+    #[test]
+    fn aggregate_shows_each_payload_but_only_the_selected_samples_analysis() {
+        use crate::{StageDataKind, project_stage_data};
+        use analyzer_playback::AudioOrigin;
+
+        let sample = include_bytes!("../../../../codec/ac3/tests/surround.ac3");
+        let mut data = b"FLV\x01\x04\0\0\0\x09\0\0\0\0".to_vec();
+        let len = (5 + 2 * sample.len()) as u32;
+        data.push(8);
+        data.extend_from_slice(&len.to_be_bytes()[1..]);
+        data.extend_from_slice(&[0; 7]);
+        data.extend_from_slice(b"\x91ac-3");
+        let start = data.len();
+        data.extend_from_slice(sample);
+        let split = data.len();
+        data.extend_from_slice(sample);
+        let end = data.len();
+        data.extend_from_slice(&(len + 11).to_be_bytes());
+
+        let source = analyzer_inputs::Inputs::from_bytes("audio.flv", data.into(), None).unwrap();
+        let id = FrameId(1);
+        let anchor = EntityAnchor::Frame(id);
+        let StageDataKind::Audio { params, .. } =
+            project_stage_data(Default::default(), &source, anchor)
+        else {
+            panic!("missing audio stage")
+        };
+        assert_eq!(params.byte_len, sample.len());
+        assert_eq!(
+            (params.channels, params.sample_rate),
+            (Some(6), Some(48_000))
+        );
+        assert_eq!(
+            (params.approx_kbps, params.duration_us),
+            (Some(96), Some(32_000))
+        );
+        let (mut engine, _) = WorkspaceEngine::new(vec![("case".into(), None, source)]);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor,
+        });
+        let map = engine.active_tab().record_map().unwrap();
+        let payloads = |layer| {
+            map.lanes
+                .iter()
+                .filter(|lane| lane.layer == layer)
+                .flat_map(|lane| &lane.parts)
+                .filter(|part| part.kind == RecordPartKind::Payload)
+                .map(|part| part.range.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            payloads(SyntaxLayer::Container),
+            vec![start..split, split..end]
+        );
+        assert_eq!(payloads(SyntaxLayer::Codec), vec![split..end]);
+        let jump = |at: usize| {
+            AppCommand::RevealAudioSource(AudioOrigin {
+                frame_id: id,
+                bits: at as u64 * 8 + 1..at as u64 * 8 + 4,
+            })
+        };
+        let before = engine.active_tab().selection.selected_byte_offset;
+        for outside in [start - 1, start, split - 1, end] {
+            engine.reduce(jump(outside));
+            assert_eq!(engine.active_tab().selection.selected_byte_offset, before);
+        }
+        engine.reduce(jump(split + 3));
+        assert_eq!(
+            engine.active_tab().record_map().unwrap().cursor,
+            Some(split + 3)
+        );
+    }
 
     #[test]
     fn every_stored_part_remains_addressable_in_a_mounted_or_plain_record() {

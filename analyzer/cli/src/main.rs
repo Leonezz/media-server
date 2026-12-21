@@ -533,6 +533,7 @@ fn render_inspect_report(
         ByteBacking::Reassembled { source_ranges, .. } => {
             format!("reassembled from {} fragments", source_ranges.len())
         }
+        ByteBacking::Decoded { .. } => "decoded data, local offsets".to_owned(),
         ByteBacking::Redacted { .. } => "redacted transcript, local offsets".to_owned(),
         ByteBacking::Transport { kind, .. } => {
             format!("{} {}, local offsets", kind.protocol, kind.label)

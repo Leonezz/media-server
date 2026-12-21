@@ -15,7 +15,7 @@ fn waveform_columns(samples: &[f32], width: usize) -> impl ExactSizeIterator<Ite
     })
 }
 
-fn sample_at(fraction: f32, count: usize) -> Option<usize> {
+pub(super) fn sample_at(fraction: f32, count: usize) -> Option<usize> {
     let last = count.checked_sub(1)?;
     fraction
         .is_finite()

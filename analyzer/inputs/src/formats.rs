@@ -65,10 +65,27 @@ pub const IVF: InputFormat = InputFormat::new(
 pub const ADTS: InputFormat = InputFormat::new(
     "AacAdts",
     &FormatProfile {
-        layout: RecordLayout::Frames,
+        layout: RecordLayout::Elementary,
         extension: Some("aac"),
-        audio_header: true,
         ..FormatProfile::new("AAC ADTS", "ADTS")
+    },
+);
+pub const MP3: InputFormat = InputFormat::new(
+    "MpegLayer3",
+    &FormatProfile {
+        layout: RecordLayout::Elementary,
+        extension: Some("mp3"),
+        clocks: Clocks::Presentation,
+        ..FormatProfile::new("MPEG Audio Layer III", "MP3")
+    },
+);
+pub const AC3: InputFormat = InputFormat::new(
+    "Ac3",
+    &FormatProfile {
+        layout: RecordLayout::Elementary,
+        extension: Some("ac3"),
+        clocks: Clocks::Presentation,
+        ..FormatProfile::new("AC-3", "AC-3")
     },
 );
 pub const PCAP: InputFormat = InputFormat::new("Pcap", &FormatProfile::new("PCAP", "PCAP"));

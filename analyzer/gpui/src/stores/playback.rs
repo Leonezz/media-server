@@ -5,14 +5,14 @@ use std::{
     ops::Range,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
     thread,
     time::Duration,
 };
 
-use analyzer_decode::AudioContext;
+use analyzer_playback::{AudioContext, ChannelLayout, Speaker};
 use rodio::{
     ChannelCount, CpalError, CpalErrorKind, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink,
     SampleRate, Source,
@@ -31,8 +31,8 @@ pub(crate) enum PlaybackError {
         end: usize,
         available: usize,
     },
-    #[error("Audio preview requires valid mono or stereo samples")]
-    InvalidPcm { sample_rate: u32, channels: u16 },
+    #[error("Audio preview requires a valid PCM layout and monitor route")]
+    InvalidPcm { sample_rate: u32, channels: usize },
     #[context(from = std::io::Error, diagnostic)]
     #[error("Could not start the audio preview worker")]
     Spawn,
@@ -122,12 +122,101 @@ fn open_context(error: &DeviceSinkError) -> ContextFrame {
     frame!("audio.playback.open", stage).with_reason(reason)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Only the monitor path is mixed. Analysis and export retain all native samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ListenChannel {
-    #[default]
-    Both,
-    Left,
-    Right,
+    Mix,
+    Solo(usize),
+}
+
+impl ListenChannel {
+    // One atomic choice is held for both output samples and all resampling taps.
+    fn code(self) -> usize {
+        match self {
+            Self::Mix => 0,
+            Self::Solo(i) => i.saturating_add(1),
+        }
+    }
+
+    fn from_code(code: usize) -> Self {
+        code.checked_sub(1).map_or(Self::Mix, Self::Solo)
+    }
+
+    pub(crate) fn valid(self, layout: &ChannelLayout) -> bool {
+        match self {
+            Self::Mix => MonitorMode::for_layout(layout).can_mix(),
+            Self::Solo(i) => i < layout.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MonitorMode {
+    Mono,
+    Stereo,
+    Downmix,
+    DualMono,
+    Discrete,
+}
+
+impl MonitorMode {
+    pub(crate) fn for_layout(layout: &ChannelLayout) -> Self {
+        use Speaker::*;
+        match layout.speakers() {
+            [Mono] => Self::Mono,
+            [FrontLeft, FrontRight] => Self::Stereo,
+            speakers
+                if speakers
+                    .iter()
+                    .any(|s| matches!(s, DualMonoLeft | DualMonoRight)) =>
+            {
+                Self::DualMono
+            }
+            speakers
+                if speakers.iter().any(|s| matches!(s, Discrete(_)))
+                    || speakers.iter().all(|s| matches!(s, Lfe)) =>
+            {
+                Self::Discrete
+            }
+            _ => Self::Downmix,
+        }
+    }
+
+    pub(crate) fn can_mix(self) -> bool {
+        matches!(self, Self::Mono | Self::Stereo | Self::Downmix)
+    }
+}
+
+/// Relative gains before a common normalization for both sides. This is a
+/// listening preset, independent of decoder gain and of the device layout.
+fn stereo_matrix(layout: &ChannelLayout) -> Vec<[f32; 2]> {
+    use Speaker::*;
+    use std::f32::consts::FRAC_1_SQRT_2 as SIDE;
+    if !MonitorMode::for_layout(layout).can_mix() {
+        return Vec::new();
+    }
+    let mut gains: Vec<_> = layout
+        .speakers()
+        .iter()
+        .map(|s| match s {
+            Mono => [1.; 2],
+            FrontLeft => [1., 0.],
+            FrontRight => [0., 1.],
+            FrontCenter => [SIDE; 2],
+            SideLeft => [SIDE, 0.],
+            SideRight => [0., SIDE],
+            BackCenter => [0.5; 2],
+            Lfe | DualMonoLeft | DualMonoRight | Discrete(_) => [0.; 2],
+        })
+        .collect();
+    let [left, right] = gains
+        .iter()
+        .fold([0_f32; 2], |[l, r], g| [l + g[0], r + g[1]]);
+    let scale = left.max(right).max(1.);
+    for gain in gains.iter_mut().flatten() {
+        *gain /= scale;
+    }
+    gains
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -143,7 +232,7 @@ pub(crate) enum PlaybackStatus {
 struct Controls {
     paused: AtomicBool,
     repeat: AtomicBool,
-    channel: AtomicU8,
+    channel: AtomicUsize,
     position: AtomicUsize,
     ended: AtomicBool,
     ready: AtomicBool,
@@ -165,26 +254,37 @@ impl Controls {
     }
 }
 
-pub(crate) struct Playback(Arc<Controls>);
+pub(crate) struct Playback {
+    controls: Arc<Controls>,
+    layout: ChannelLayout,
+}
 
 impl Playback {
+    fn new(layout: &ChannelLayout) -> Self {
+        Self {
+            controls: Arc::default(),
+            layout: layout.clone(),
+        }
+    }
+
     pub(crate) fn start(
         data: Arc<AudioContext>,
         samples: Range<usize>,
         channel: ListenChannel,
         repeat: bool,
     ) -> Self {
-        let this = Self(Arc::default());
-        this.set_channel(channel);
+        let this = Self::new(&data.pcm.layout);
+        // Queue validation turns a bad initial choice into a typed failure.
+        this.controls.channel.store(channel.code(), Relaxed);
         this.set_repeat(repeat);
-        this.0.position.store(samples.start, Relaxed);
+        this.controls.position.store(samples.start, Relaxed);
         let clip = Clip {
             data,
             samples,
-            controls: this.0.clone(),
+            controls: this.controls.clone(),
         };
         if let Err(error) = clip.queue() {
-            this.0.fail(error);
+            this.controls.fail(error);
         }
         this
     }
@@ -192,21 +292,21 @@ impl Playback {
     // Polling and rendering only read the status. The owner takes the cause
     // once, when this particular audition is retired.
     pub(crate) fn into_failure(self) -> Option<Arc<PlaybackError>> {
-        self.0.error.get().cloned()
+        self.controls.error.get().cloned()
     }
 
     pub(crate) fn status(&self) -> PlaybackStatus {
-        if self.0.error.get().is_some() {
+        if self.controls.error.get().is_some() {
             return PlaybackStatus::Failed;
         }
-        if self.0.done() {
+        if self.controls.done() {
             return PlaybackStatus::Ended;
         }
-        if !self.0.ready.load(Relaxed) {
+        if !self.controls.ready.load(Relaxed) {
             return PlaybackStatus::Opening;
         }
-        let position = self.0.position.load(Relaxed);
-        if self.0.paused.load(Relaxed) {
+        let position = self.controls.position.load(Relaxed);
+        if self.controls.paused.load(Relaxed) {
             PlaybackStatus::Paused(position)
         } else {
             PlaybackStatus::Playing(position)
@@ -214,21 +314,27 @@ impl Playback {
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {
-        self.0.paused.store(paused, Relaxed);
+        self.controls.paused.store(paused, Relaxed);
     }
 
     pub(crate) fn set_repeat(&self, repeat: bool) {
-        self.0.repeat.store(repeat, Relaxed);
+        self.controls.repeat.store(repeat, Relaxed);
     }
 
-    pub(crate) fn set_channel(&self, channel: ListenChannel) {
-        self.0.channel.store(channel as u8, Relaxed);
+    /// Validate against the live clip, even if the UI is already displaying
+    /// a different layout. The audio callback can then index without a branch.
+    pub(crate) fn set_channel(&self, channel: ListenChannel) -> bool {
+        if !channel.valid(&self.layout) {
+            return false;
+        }
+        self.controls.channel.store(channel.code(), Relaxed);
+        true
     }
 }
 
 impl Drop for Playback {
     fn drop(&mut self) {
-        self.0.stop();
+        self.controls.stop();
     }
 }
 
@@ -240,19 +346,26 @@ struct Clip {
 
 impl Clip {
     fn queue(self) -> Result<(), Arc<PlaybackError>> {
+        let pcm = &self.data.pcm;
+        let channels = pcm.layout.len();
+        let route = ListenChannel::from_code(self.controls.channel.load(Relaxed));
+        if channels == 0
+            || pcm.sample_rate == 0
+            || !pcm.samples.len().is_multiple_of(channels)
+            || !route.valid(&pcm.layout)
+        {
+            return Err(PlaybackError::InvalidPcm {
+                sample_rate: pcm.sample_rate,
+                channels,
+            }
+            .into());
+        }
         let available = self.data.samples();
         if self.samples.is_empty() || self.samples.end > available {
             return Err(PlaybackError::InvalidRange {
                 start: self.samples.start,
                 end: self.samples.end,
                 available,
-            }
-            .into());
-        }
-        if !(1..=2).contains(&self.data.pcm.channels) || self.data.pcm.sample_rate == 0 {
-            return Err(PlaybackError::InvalidPcm {
-                sample_rate: self.data.pcm.sample_rate,
-                channels: self.data.pcm.channels,
             }
             .into());
         }
@@ -267,14 +380,6 @@ impl Clip {
         sender
             .send(self)
             .map_err(|_| Arc::new(PlaybackError::WorkerClosed))
-    }
-
-    fn frame(&self, position: usize) -> [f32; 2] {
-        let pcm = &self.data.pcm;
-        if pcm.channels == 1 {
-            return [pcm.samples[position]; 2];
-        }
-        [pcm.samples[position * 2], pcm.samples[position * 2 + 1]]
     }
 }
 
@@ -414,6 +519,7 @@ fn run(rx: mpsc::Receiver<Clip>) {
 struct Preview {
     clip: Arc<Clip>,
     lowpass: Option<[f32; 49]>,
+    matrix: Vec<[f32; 2]>,
     rate: SampleRate,
     channels: ChannelCount,
     // Offset in input samples times the output rate. Integer phase prevents
@@ -441,6 +547,7 @@ impl Preview {
             taps.map(|tap| tap / gain)
         });
         Self {
+            matrix: stereo_matrix(&clip.data.pcm.layout),
             clip: Arc::new(clip),
             lowpass,
             rate,
@@ -450,9 +557,23 @@ impl Preview {
         }
     }
 
-    fn frame(&self, position: usize, repeat: bool) -> [f32; 2] {
+    fn monitor(&self, position: usize, route: ListenChannel) -> [f32; 2] {
+        let pcm = &self.clip.data.pcm;
+        let stride = pcm.layout.len();
+        let start = position * stride;
+        let samples = &pcm.samples[start..start + stride];
+        match route {
+            ListenChannel::Solo(i) => [samples[i]; 2],
+            ListenChannel::Mix => samples
+                .iter()
+                .zip(&self.matrix)
+                .fold([0.; 2], |[l, r], (v, g)| [l + v * g[0], r + v * g[1]]),
+        }
+    }
+
+    fn frame(&self, position: usize, repeat: bool, route: ListenChannel) -> [f32; 2] {
         let Some(taps) = &self.lowpass else {
-            return self.clip.frame(position);
+            return self.monitor(position, route);
         };
         let range = &self.clip.samples;
         let mut frame = [0.; 2];
@@ -466,7 +587,7 @@ impl Preview {
             } else {
                 index.clamp(range.start as isize, range.end as isize - 1) as usize
             };
-            let [l, r] = self.clip.frame(sample);
+            let [l, r] = self.monitor(sample, route);
             frame[0] += tap * l;
             frame[1] += tap * r;
         }
@@ -504,7 +625,8 @@ impl Iterator for Preview {
             }
             return Some(0.);
         }
-        let mut frame = self.frame(position, repeat);
+        let route = ListenChannel::from_code(controls.channel.load(Relaxed));
+        let mut frame = self.frame(position, repeat, route);
         let fraction = self.phase % rate;
         if fraction != 0 && (position + 1 < samples.end || repeat) {
             let next = self.frame(
@@ -514,6 +636,7 @@ impl Iterator for Preview {
                     samples.start
                 },
                 repeat,
+                route,
             );
             let t = fraction as f32 / rate as f32;
             for (sample, next) in frame.iter_mut().zip(next) {
@@ -521,12 +644,6 @@ impl Iterator for Preview {
             }
         }
         self.phase += u64::from(self.clip.data.pcm.sample_rate);
-        let channel = controls.channel.load(Relaxed);
-        if channel == ListenChannel::Left as u8 {
-            frame[1] = frame[0];
-        } else if channel == ListenChannel::Right as u8 {
-            frame[0] = frame[1];
-        }
         // Codec gain may exceed full scale. Limit only the monitor output,
         // leaving the analyzed samples and float WAV export untouched.
         if self.channels.get() == 1 {
@@ -556,7 +673,7 @@ impl Source for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_decode::DecodedAudioChunk;
+    use analyzer_playback::DecodedAudioChunk;
     use rodio::mixer::{MixerSource, mixer};
     use yams_diagnostics::{DiagnosticReport, find_source};
 
@@ -565,7 +682,12 @@ mod tests {
             start_us: 0,
             pcm: DecodedAudioChunk {
                 sample_rate: 24_000,
-                channels,
+                layout: match channels {
+                    1 => ChannelLayout::mono(),
+                    2 => ChannelLayout::stereo(),
+                    n => ChannelLayout::discrete(n),
+                },
+                probe: None,
                 samples: vec![1., -1., 0.25, -0.5, 0.75, -0.25, 1., -1.],
             },
             spans: vec![],
@@ -578,17 +700,17 @@ mod tests {
 
     // Only an in-memory mixer consumes samples. No OS output is opened.
     fn memory(data: Arc<AudioContext>, rate: u32, channels: u16) -> (Playback, MixerSource) {
-        let handle = Playback(Arc::default());
+        let handle = Playback::new(&data.pcm.layout);
         let clip = Clip {
             data,
             samples: 1..3,
-            controls: handle.0.clone(),
+            controls: handle.controls.clone(),
         };
         let rate = SampleRate::new(rate).unwrap();
         let channels = ChannelCount::new(channels).unwrap();
         let (mix, out) = mixer(channels, rate);
         mix.add(Preview::new(clip, rate, channels));
-        handle.0.ready.store(true, Relaxed);
+        handle.controls.ready.store(true, Relaxed);
         (handle, out)
     }
 
@@ -610,16 +732,92 @@ mod tests {
     fn repeat_and_channel_solo_change_without_restarting_the_selection() {
         let (player, mut out) = memory(context(2), 24_000, 2);
         player.set_repeat(true);
-        player.set_channel(ListenChannel::Left);
+        player.set_channel(ListenChannel::Solo(0));
         assert_eq!(
             out.by_ref().take(4).collect::<Vec<_>>(),
             [0.25, 0.25, 0.75, 0.75]
         );
-        player.set_channel(ListenChannel::Right);
+        player.set_channel(ListenChannel::Solo(1));
         assert_eq!(out.by_ref().take(2).collect::<Vec<_>>(), [-0.5, -0.5]);
         player.set_repeat(false);
         assert_eq!(out.by_ref().take(2).collect::<Vec<_>>(), [-0.25, -0.25]);
         assert_eq!(out.next(), None);
+    }
+
+    #[test]
+    fn surround_preview_normalizes_routes_omits_lfe_and_preserves_original_samples() {
+        let mut data = context(2);
+        let pcm = &mut Arc::make_mut(&mut data).pcm;
+        pcm.layout = ChannelLayout::surround_5_1();
+        pcm.samples = vec![
+            0., 0., 0., 0., 0., 0., 1., 0., 0.5, 0.75, 0., -0.25, 0., 0., 0., -0.75, 0., 0.,
+        ];
+        let original = pcm.samples.clone();
+        let (player, mut out) = memory(data.clone(), 24_000, 2);
+        player.set_repeat(true);
+        let side = std::f32::consts::FRAC_1_SQRT_2;
+        let scale = 1. + 2. * side;
+        assert!((out.next().unwrap() - (1. + 0.5 * side) / scale).abs() < 1e-6);
+        assert!((out.next().unwrap() - 0.25 * side / scale).abs() < 1e-6);
+        assert_eq!(out.by_ref().take(2).collect::<Vec<_>>(), [0., 0.]);
+        player.set_channel(ListenChannel::Solo(3));
+        // Switch between the two samples of a stereo output pair. The
+        // second sample still belongs to the previously selected route.
+        assert_eq!(out.next(), Some(0.75));
+        player.set_channel(ListenChannel::Solo(5));
+        assert_eq!(out.next(), Some(0.75));
+        assert_eq!(
+            out.by_ref().take(4).collect::<Vec<_>>(),
+            [0., 0., -0.25, -0.25]
+        );
+        assert_eq!(data.pcm.samples, original);
+    }
+
+    #[test]
+    fn monitor_uses_speaker_positions_even_when_front_right_precedes_front_left() {
+        use Speaker::*;
+        let layout = ChannelLayout::new([FrontRight, BackCenter, FrontLeft, Lfe]);
+        let gains = stereo_matrix(&layout);
+        assert_eq!(gains[0], [0., 1. / 1.5]);
+        assert_eq!(gains[1], [0.5 / 1.5; 2]);
+        assert_eq!(gains[2], [1. / 1.5, 0.]);
+        assert_eq!(gains[3], [0., 0.]);
+    }
+
+    #[test]
+    fn independent_or_unknown_channels_require_explicit_valid_solo() {
+        for (layout, mode) in [
+            (
+                ChannelLayout::new([Speaker::DualMonoLeft, Speaker::DualMonoRight]),
+                MonitorMode::DualMono,
+            ),
+            (ChannelLayout::discrete(2), MonitorMode::Discrete),
+            (
+                ChannelLayout::new([Speaker::FrontCenter, Speaker::Discrete(1)]),
+                MonitorMode::Discrete,
+            ),
+        ] {
+            assert_eq!(MonitorMode::for_layout(&layout), mode);
+            assert!(!mode.can_mix());
+            assert!(stereo_matrix(&layout).is_empty());
+            let mut data = context(2);
+            Arc::make_mut(&mut data).pcm.layout = layout;
+            for route in [ListenChannel::Mix, ListenChannel::Solo(2)] {
+                let output = Playback::start(data.clone(), 1..3, route, false);
+                assert!(matches!(
+                    output.into_failure().as_deref(),
+                    Some(PlaybackError::InvalidPcm { .. })
+                ));
+            }
+            let (player, mut out) = memory(data, 24_000, 2);
+            assert!(player.set_channel(ListenChannel::Solo(0)));
+            assert!(!player.set_channel(ListenChannel::Mix));
+            assert!(!player.set_channel(ListenChannel::Solo(5)));
+            assert!(!player.set_channel(ListenChannel::Solo(usize::MAX)));
+            assert_eq!(out.by_ref().take(2).collect::<Vec<_>>(), [0.25, 0.25]);
+            player.set_channel(ListenChannel::Solo(1));
+            assert_eq!(out.by_ref().take(2).collect::<Vec<_>>(), [-0.25, -0.25]);
+        }
     }
 
     #[test]
@@ -708,7 +906,7 @@ mod tests {
     #[test]
     fn invalid_ranges_and_pcm_fail_before_device_access() {
         for samples in [1..1, 3..5] {
-            let player = Playback::start(context(2), samples.clone(), ListenChannel::Both, false);
+            let player = Playback::start(context(2), samples.clone(), ListenChannel::Mix, false);
             assert_eq!(player.status(), PlaybackStatus::Failed);
             let error = player.into_failure().unwrap();
             assert!(
@@ -716,7 +914,7 @@ mod tests {
                 if (*start..*end) == samples)
             );
         }
-        let player = Playback::start(context(3), 0..1, ListenChannel::Both, false);
+        let player = Playback::start(context(3), 0..1, ListenChannel::Mix, false);
         let error = player.into_failure().unwrap();
         assert!(matches!(
             error.as_ref(),
@@ -727,18 +925,18 @@ mod tests {
 
     #[test]
     fn a_closed_worker_does_not_retain_the_returned_clip_or_its_controls() {
-        let player = Playback(Arc::default());
         let data = context(2);
+        let player = Playback::new(&data.pcm.layout);
         let window = Arc::downgrade(&data);
-        let controls = Arc::downgrade(&player.0);
+        let controls = Arc::downgrade(&player.controls);
         let clip = Clip {
             data,
             samples: 0..2,
-            controls: player.0.clone(),
+            controls: player.controls.clone(),
         };
         let (tx, rx) = mpsc::channel();
         drop(rx);
-        player.0.fail(clip.send_to(&tx).unwrap_err());
+        player.controls.fail(clip.send_to(&tx).unwrap_err());
         assert!(window.upgrade().is_none());
         let error = player.into_failure().unwrap();
         assert!(matches!(error.as_ref(), PlaybackError::WorkerClosed));
@@ -788,7 +986,7 @@ mod tests {
     #[test]
     fn only_the_first_terminal_callback_stops_an_active_audition() {
         let (player, mut out) = memory(context(2), 24_000, 2);
-        let mut active = Some(player.0.clone());
+        let mut active = Some(player.controls.clone());
         let stream = StreamFailure::default();
         for kind in [CpalErrorKind::Xrun, CpalErrorKind::RealtimeDenied] {
             stream.record(CpalError::new(kind));
@@ -819,8 +1017,8 @@ mod tests {
         assert!(!format!("{failure:?} {report}").contains("PRIVATE"));
 
         let (stopped, _out) = memory(context(2), 24_000, 2);
-        let mut active = Some(stopped.0.clone());
-        stopped.0.stop();
+        let mut active = Some(stopped.controls.clone());
+        stopped.controls.stop();
         assert!(stream.stop_failed_output(&mut active));
         assert!(active.is_none());
         assert_eq!(stopped.status(), PlaybackStatus::Ended);

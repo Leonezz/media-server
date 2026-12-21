@@ -10,7 +10,7 @@ use openh264::decoder::Decoder;
 use openh264_sys2::{SBufferInfo, videoFormatI420};
 
 use super::DecodedVideoFrame;
-use crate::{VideoError, errors::VideoIssue};
+use crate::{FrameError, errors::VideoIssue};
 
 struct Output {
     id: FrameId,
@@ -73,7 +73,7 @@ impl OutputQueue {
         input: Option<(&[u8], bool)>,
         retain: impl Fn(FrameId) -> bool,
         mut permanent: impl FnMut(),
-    ) -> Result<(), VideoError> {
+    ) -> Result<(), FrameError> {
         if let Some((_, true)) = input {
             self.pending.push_back((id, None));
         }
@@ -122,7 +122,7 @@ fn process(
     id: FrameId,
     input: Option<&[u8]>,
     permanent: &mut impl FnMut(),
-) -> Result<Option<Output>, VideoError> {
+) -> Result<Option<Output>, FrameError> {
     let mut dst = [ptr::null_mut(); 3];
     let mut info = SBufferInfo {
         uiInBsTimeStamp: u64::from(id.0) + 1,

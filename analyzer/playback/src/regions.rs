@@ -108,7 +108,7 @@ pub struct PictureUse {
     pub picture: PictureId,
     pub references: Vec<PictureId>,
 }
-pub type PictureUses = Result<Vec<PictureUse>, crate::VideoError>;
+pub type PictureUses = Result<Vec<PictureUse>, crate::FrameError>;
 
 impl SampleEvidence {
     pub fn stage_grid(&self, stage: usize) -> (BlockRect, usize) {

@@ -65,7 +65,7 @@ impl EngineStore {
 
     pub(in crate::stores) fn export_audio(
         &mut self,
-        context: Arc<analyzer_decode::AudioContext>,
+        context: Arc<analyzer_playback::AudioContext>,
         samples: std::ops::Range<usize>,
         cx: &mut Context<Self>,
     ) {

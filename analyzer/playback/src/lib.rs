@@ -9,6 +9,8 @@ pub mod reconstruction;
 pub mod regions;
 use model::{PictureGeometry, PredictionCell, VideoBlock};
 
+mod audio;
+pub use audio::{AudioOrigin, AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker};
 mod context;
 pub use context::{AudioChannelPlot, AudioContext, AudioSpan};
 mod providers;
@@ -21,13 +23,13 @@ pub mod errors;
 pub mod frame;
 pub mod spectrum;
 pub mod traits;
-pub use errors::{AudioError, BlockError, DecodeError, DecodeResult, PredictionError, VideoError};
+pub use errors::{BlockError, DecodeError, DecodeResult, FrameError, PredictionError};
 pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
     YuvHistogram, yuv_bt709_to_rgb,
 };
 pub use spectrum::Spectrum;
-pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
+pub use traits::{AudioDecoder, AudioPurpose, DecodeState, VideoDecoder};
 
 /// A region in visible luma coordinates. Providers can name and locate a
 /// coding region without describing a slice, reference list or motion field.

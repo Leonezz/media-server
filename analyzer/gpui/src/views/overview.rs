@@ -947,6 +947,117 @@ mod tests {
     }
 
     #[test]
+    fn audio_track_badges_configuration_and_the_opened_stage_agree_with_playback() {
+        use analyzer_app::{PreparedSession, StageDataKind, project_stage_data};
+        use analyzer_inputs::Inputs;
+        use analyzer_playback::AudioDecoder;
+
+        let bytes = include_bytes!("../../../decode/tests/audio.mp4").as_slice();
+        let session = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
+        let mut store = crate::stores::EngineStore::new(vec![(
+            "audio".into(),
+            None,
+            PreparedSession::new(session),
+        )]);
+        for source in [1, 2, 3] {
+            let tab = store.active_tab();
+            let overview = tab.overview();
+            let row = overview
+                .tracks
+                .iter()
+                .find(|row| row.track.source_track_id == Some(source))
+                .unwrap();
+            if source == 3 {
+                // The unsupported sibling must remain discoverable with a reason.
+                assert!(row.status.is_some() && row.status_reason.is_some());
+                continue;
+            }
+            let track = row.track.id;
+            assert!(
+                row.status.is_none(),
+                "track {source}: {:?} {:?}",
+                row.status,
+                row.status_reason
+            );
+            assert!(row.status_reason.is_none());
+            let StageDataKind::Config { sections, .. } = project_stage_data(
+                crate::playback(),
+                &tab.session,
+                EntityAnchor::TrackConfig(track),
+            ) else {
+                panic!("missing track details")
+            };
+            assert!(
+                sections
+                    .iter()
+                    .flat_map(|part| &part.rows)
+                    .any(|row| row.key == t!("stage_track_preview")
+                        && row.value == t!("stage_track_supported"))
+            );
+            store.engine.reduce(row.open.clone());
+            let tab = store.active_tab();
+            assert_eq!(tab.analysis_view, AnalysisView::Audio);
+            let StageDataKind::Audio { frame_id, .. } = tab.stage_data else {
+                panic!("missing audio stage for track {source}")
+            };
+            assert_eq!(tab.session.frame(frame_id).unwrap().track_id, track);
+            assert!(
+                crate::playback()
+                    .audio()
+                    .decode_audio(&tab.session, frame_id)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn raw_audio_uses_the_reader_and_opens_with_its_own_configuration_and_probe() {
+        use analyzer_app::{PreparedSession, StageDataKind};
+        use analyzer_core::FrameKind;
+        use analyzer_inputs::{Inputs, formats};
+        use analyzer_playback::AudioDecoder;
+
+        let bytes = include_bytes!("../../../decode/tests/audio.mp4").as_slice();
+        let movie = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
+        for (source, format) in [(1, formats::MP3), (2, formats::AC3)] {
+            let track = movie
+                .tracks
+                .iter()
+                .find(|t| t.source_track_id == Some(source))
+                .unwrap();
+            let mut raw = Vec::new();
+            for frame in movie
+                .frames
+                .iter()
+                .filter(|f| f.track_id == track.id && f.kind == FrameKind::Audio)
+                .take(2)
+            {
+                raw.extend_from_slice(&movie.sample_bytes(frame, 4096).unwrap());
+            }
+            let name = format!("track.{}", format.profile.extension.unwrap());
+            let session = Inputs::from_bytes(&name, raw.into(), None).unwrap();
+            assert_eq!(session.format, format);
+            let mut store =
+                crate::stores::EngineStore::new(vec![(name, None, PreparedSession::new(session))]);
+            let row = &store.active_tab().overview().tracks[0];
+            assert!(row.status.is_none() && row.status_reason.is_none());
+            store.engine.reduce(row.open.clone());
+            let tab = store.active_tab();
+            assert_eq!(tab.analysis_view, AnalysisView::Audio);
+            let StageDataKind::Audio { frame_id, .. } = tab.stage_data else {
+                panic!("raw audio did not open");
+            };
+            assert_eq!(tab.session.audio_configuration(frame_id), Some(frame_id));
+            let pcm = crate::playback()
+                .audio()
+                .decode_audio(&tab.session, frame_id)
+                .unwrap();
+            assert!(pcm.probe.is_some());
+            assert_eq!(pcm.layout.len(), usize::from(track.channels.unwrap()));
+        }
+    }
+
+    #[test]
     fn the_poster_always_identifies_its_actual_frame() {
         assert_eq!(
             poster_caption(Some(FrameId(9)), FrameId(3)),

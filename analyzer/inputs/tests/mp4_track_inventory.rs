@@ -327,7 +327,7 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert_eq!(i0.sample_entry_fourcc.as_deref(), Some("avc1"));
     assert_eq!(i0.declared_sample_count, Some(1));
     assert!(i0.capabilities.indexed);
-    assert!(i0.capabilities.playback_supported);
+    assert!(i0.capabilities.preview_compatible);
     assert!(i0.capabilities.syntax_inspectable);
     assert_eq!(i0.capabilities.reason, None);
 
@@ -343,7 +343,7 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert_eq!(i1.esds_object_type_indication, Some(0xC0));
     assert_eq!(i1.declared_sample_count, Some(1));
     assert!(!i1.capabilities.indexed);
-    assert!(!i1.capabilities.playback_supported);
+    assert!(!i1.capabilities.preview_compatible);
     assert!(i1.capabilities.syntax_inspectable);
     assert_eq!(
         i1.capabilities.reason,
@@ -365,7 +365,7 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert_eq!(i2.language.as_deref(), Some("fra"));
     assert_eq!(i2.declared_sample_count, Some(1));
     assert!(!i2.capabilities.indexed);
-    assert!(!i2.capabilities.playback_supported);
+    assert!(!i2.capabilities.preview_compatible);
     assert!(i2.capabilities.syntax_inspectable);
     assert_eq!(
         i2.capabilities.reason,
@@ -513,7 +513,7 @@ fn self_describing_audio_tracks_require_a_valid_sample_before_indexing() {
         assert_eq!(description.status, Mp4DescriptionStatus::Supported);
         assert_eq!(description.codec.short_name(), declared_codec);
         assert!(info.capabilities.syntax_inspectable);
-        assert!(!info.capabilities.playback_supported);
+        assert_eq!(info.capabilities.preview_compatible, i < 3);
         assert_eq!(
             &session.source.as_slice()[sample.payload_range.clone()],
             *bytes
@@ -553,12 +553,45 @@ fn self_describing_audio_tracks_require_a_valid_sample_before_indexing() {
         assert_eq!(track.sample_rate, Some(*rate));
         assert!(info.capabilities.demux_supported);
         assert!(info.capabilities.indexed);
+        assert_eq!(info.capabilities.reason, None);
+        let (expected, target, field) = if i == 2 {
+            (
+                analyzer_inputs::codecs::AC3,
+                analyzer_inputs::targets::AC3_FRAME,
+                "acmod",
+            )
+        } else {
+            (
+                analyzer_inputs::codecs::MP3,
+                analyzer_inputs::targets::MP3_FRAME,
+                "main_data_begin",
+            )
+        };
+        assert_eq!(track.codec, expected);
         assert_eq!(
-            info.capabilities.reason,
-            Some(TrackCapabilityReason::NoPreviewDecoder {
-                codec: track.codec.clone(),
-            })
+            session.audio_configuration(sample.id),
+            Some(if i == 2 { frames[0] } else { sample.id })
         );
+        assert_eq!(
+            session.audio_duration_us(sample.id),
+            Some(if i == 2 { 32_000 } else { 24_000 })
+        );
+        let unit = session.sub_unit(sample.sub_units[0]).unwrap();
+        assert_eq!(unit.byte_range, sample.payload_range);
+        assert_eq!(unit.inspect_target, target);
+        for anchor in [
+            EntityAnchor::SubUnit(unit.id),
+            EntityAnchor::Frame(sample.id),
+        ] {
+            let stack = session.resolve_lineage(anchor);
+            let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+            assert_eq!(view.error_message, None);
+            assert!(
+                view.tree.nodes.iter().any(|n| n.name() == field),
+                "{field} in {}",
+                view.tree
+            );
+        }
         assert_eq!(session.indexed_samples(track.id), 1);
         assert_eq!(frames.len(), 2);
         assert_eq!(sample.kind, FrameKind::Audio);
@@ -568,7 +601,13 @@ fn self_describing_audio_tracks_require_a_valid_sample_before_indexing() {
         let config = session.frame(frames[0]).unwrap();
         assert_eq!(config.kind, FrameKind::Config);
         let source = session.mp4_record(config.id).unwrap().source;
+        let stack = session.resolve_lineage(EntityAnchor::TrackConfig(track.id));
+        let node = stack.active_node().unwrap();
+        let view = inspect_lineage_node(&session, node).unwrap();
+        assert_eq!(view.error_message, None);
         if i == 2 {
+            assert_eq!(node.frame_id, Some(config.id));
+            assert_eq!(&view.raw_bytes[..], &dac3[..]);
             assert!(matches!(source.payload, SamplePayload::Description(_)));
             assert_eq!(description.record.as_ref(), Some(&config.payload_range));
             assert_eq!(
@@ -579,6 +618,24 @@ fn self_describing_audio_tracks_require_a_valid_sample_before_indexing() {
             assert_eq!(source.payload, SamplePayload::InBand);
             assert!(config.payload_range.is_empty());
             assert!(description.record.is_none());
+            // MPEG audio has no separate decoder-specific record. Inspect the
+            // header from the sample that established the configuration and
+            // keep the signalled object type accessible on the stsd layer.
+            assert_eq!(node.frame_id, Some(sample.id));
+            assert_eq!(node.byte_range, sample.payload_range);
+            assert_eq!(&view.raw_bytes[..], *bytes);
+            assert!(view.tree.nodes.iter().any(|n| n.name() == field));
+            let stsd = stack
+                .slots
+                .iter()
+                .filter_map(|s| s.active_node())
+                .find(|n| n.badge == "STSD")
+                .unwrap();
+            let entry = inspect_lineage_node(&session, stsd).unwrap();
+            assert!(entry.tree.nodes.iter().any(|n| {
+                n.name() == "object_type_indication"
+                    && n.value == SyntaxValue::UInt(oti.unwrap().into())
+            }));
         }
     }
 }
@@ -700,7 +757,7 @@ fn two_supported_audio_tracks_preserve_both_without_duplicates_or_phantom_frames
     assert!(info0.capabilities.indexed);
     assert!(info1.capabilities.indexed);
     assert!(info1.capabilities.demux_supported);
-    assert!(info1.capabilities.playback_supported);
+    assert!(info1.capabilities.preview_compatible);
     assert_eq!(info1.capabilities.reason, None);
 
     let stack = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(1)));
