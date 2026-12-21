@@ -3,12 +3,46 @@
 //! The decoder consumes complete, explicitly identified access units, each
 //! with its own parameter-set snapshot. It does not own a demuxer or clock.
 
+mod deblock;
 mod entropy;
+mod intra;
+mod model;
+mod neighbours;
+mod order;
+mod probe;
+mod reference;
+mod residual;
+mod slice_data;
+#[cfg(test)]
+mod tests;
+mod transform;
+
+pub use model::*;
+pub use probe::*;
+
+use std::sync::Arc;
 
 use thiserror::Error;
-use wire_codec::WireCodecError;
+use wire_codec::{
+    BitCursor, InspectReport, RbspBitCursor, WireCodecError, inspect::OwnedRbspBitReader,
+    inspect_rbsp,
+};
 
-use crate::errors::H264CodecError;
+use self::{
+    entropy::Syntax,
+    order::{Limits, Output},
+    probe::Probe,
+    reference::Store,
+    slice_data::SliceData,
+};
+use crate::{
+    errors::H264CodecError,
+    nalu_header::NaluHeader,
+    picture::PictureTracker,
+    pps::Pps,
+    slice::{SliceHeader, SliceType, invalid_escape},
+    sps::Sps,
+};
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
@@ -36,3 +70,239 @@ pub enum DecodeError {
 }
 
 type Result<T> = std::result::Result<T, DecodeError>;
+
+/// One coded video sequence. Cloning a cursor shares immutable reference
+/// planes, never a partially reconstructed macroblock.
+#[derive(Clone, Default)]
+pub struct Decoder {
+    tracker: PictureTracker,
+    store: Store,
+    output: Output,
+}
+
+struct Header<'a> {
+    syntax: SliceHeader,
+    pps: &'a Pps,
+    sps: &'a Sps,
+}
+
+fn header<'a>(c: &mut impl BitCursor, input: Slice<'a>) -> Result<Header<'a>> {
+    let raw = input
+        .nal
+        .first()
+        .copied()
+        .ok_or(DecodeError::Invalid("empty slice NAL"))?;
+    let nal = c.scope(Syntax::F.nal_header, |c| NaluHeader::read_fields(c, raw))?;
+    let (syntax, sps) = c.scope(Syntax::F.slice_header, |c| {
+        SliceHeader::read(c, nal, Some(input.parameters))
+    })?;
+    let pps = input
+        .parameters
+        .picture(syntax.pic_parameter_set_id)
+        .ok_or(DecodeError::Invalid("missing PPS"))?;
+    if pps.num_slice_groups_minus1 != 0 {
+        return Err(DecodeError::Unsupported("slice groups"));
+    }
+    if syntax.redundant_pic_cnt != 0 {
+        return Err(DecodeError::Unsupported("redundant slice"));
+    }
+    if !matches!(
+        syntax.slice_type,
+        SliceType::I | SliceType::P | SliceType::B
+    ) {
+        return Err(DecodeError::Unsupported("switching slice"));
+    }
+    Ok(Header { syntax, pps, sps })
+}
+
+fn check_cancelled(cancel: &mut dyn FnMut() -> bool) -> Result<()> {
+    if cancel() {
+        Err(DecodeError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+impl Decoder {
+    /// Consume one complete picture in decoding order. Pixels are returned
+    /// immediately under the input identity, even when display is delayed.
+    /// Use ready and drain() when presentation order is required.
+    pub fn decode(
+        &mut self,
+        id: u32,
+        slices: &[Slice<'_>],
+        capture: Capture,
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<DecodedPicture> {
+        self.transaction::<OwnedRbspBitReader<&[u8]>>(id, slices, capture, &mut cancel, None)
+    }
+
+    /// As decode(), tracing exactly one selected NAL. Bit zero is the
+    /// forbidden_zero_bit of that NAL, including all original EBSP escapes.
+    /// A failed operation still returns its committed syntax prefix.
+    pub fn inspect(
+        &mut self,
+        id: u32,
+        slices: &[Slice<'_>],
+        index: usize,
+        capture: Capture,
+        mut cancel: impl FnMut() -> bool,
+    ) -> InspectReport<DecodedPicture, DecodeError> {
+        let nal = slices.get(index).map_or(&[][..], |s| s.nal);
+        inspect_rbsp(Syntax::SCHEMA.root, nal, |c| {
+            if index >= slices.len() {
+                return Err(DecodeError::Invalid("inspection slice index"));
+            }
+            self.transaction(id, slices, capture, &mut cancel, Some((index, c)))
+        })
+    }
+
+    /// Finish this stream. Release every buffered display identity once,
+    /// then forget reference pictures and POC state.
+    pub fn drain(&mut self) -> Vec<u32> {
+        let ready = self.output.drain();
+        *self = Self::default();
+        ready
+    }
+
+    fn transaction<C: RbspBitCursor>(
+        &mut self,
+        id: u32,
+        slices: &[Slice<'_>],
+        capture: Capture,
+        cancel: &mut dyn FnMut() -> bool,
+        inspect: Option<(usize, &mut C)>,
+    ) -> Result<DecodedPicture> {
+        let mut candidate = self.clone();
+        match candidate.picture(id, slices, capture, cancel, inspect) {
+            Ok(frame) => {
+                *self = candidate;
+                Ok(frame)
+            }
+            Err(error) => {
+                // Cancellation can retry the same input. Damage invalidates the
+                // dependency chain, so the next picture must be an IDR.
+                if !matches!(error, DecodeError::Cancelled) {
+                    *self = Self::default();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn picture<C: RbspBitCursor>(
+        &mut self,
+        id: u32,
+        slices: &[Slice<'_>],
+        capture: Capture,
+        cancel: &mut dyn FnMut() -> bool,
+        mut inspect: Option<(usize, &mut C)>,
+    ) -> Result<DecodedPicture> {
+        use DecodeError::{Invalid, Limit};
+        check_cancelled(cancel)?;
+        if slices.is_empty() {
+            return Err(Invalid("empty access unit"));
+        }
+        if slices.len() > 16384 {
+            return Err(Limit("slice count"));
+        }
+        let mut bytes_left = 64usize << 20;
+        let mut headers = Vec::with_capacity(slices.len());
+        for (i, &slice) in slices.iter().enumerate() {
+            bytes_left = bytes_left
+                .checked_sub(slice.nal.len())
+                .ok_or(Limit("access unit bytes"))?;
+            let mut plain = OwnedRbspBitReader::new(slice.nal);
+            let parsed = if let Some((_, c)) = inspect.as_mut().filter(|(j, _)| *j == i) {
+                header(*c, slice)?
+            } else {
+                header(&mut plain, slice)?
+            };
+            headers.push((parsed, plain));
+        }
+
+        let first = &headers[0].0;
+        let geometry = Geometry::from_sps(first.sps)?;
+        if slices.len() > geometry.count() {
+            return Err(Invalid("slice count exceeds macroblocks"));
+        }
+        let limits = Limits::new(first.sps, geometry.count())?;
+        let discard = first.syntax.no_output_of_prior_pics_flag.unwrap_or(false);
+        if first.syntax.idr_pic_id.is_none() && self.store.by_id(id).is_some() {
+            return Err(Invalid("duplicate reference identity"));
+        }
+        let picture = self.tracker.push(
+            id,
+            headers.iter().map(|(h, _)| Ok((h.syntax.clone(), h.sps))),
+        )?;
+        let mut probe = capture.point.map(|p| Probe::new(geometry, p)).transpose()?;
+        check_cancelled(cancel)?;
+        let mut pixels = Pixels::new(geometry);
+        let mut blocks = vec![Macroblock::new(u32::MAX); geometry.count()];
+        let mut infos = Vec::with_capacity(slices.len());
+        for (index, (h, mut plain)) in headers.into_iter().enumerate() {
+            check_cancelled(cancel)?;
+            if Geometry::from_sps(h.sps)? != geometry {
+                return Err(Invalid("slice geometry changed within a picture"));
+            }
+            let mut data = SliceData {
+                header: &h.syntax,
+                pps: h.pps,
+                sps: h.sps,
+                index: index as u32,
+                picture: &picture,
+                store: &self.store,
+                pixels: &mut pixels,
+                blocks: &mut blocks,
+                probe: probe.as_mut(),
+                cancel,
+            };
+            let info = if let Some((_, c)) = inspect.as_mut().filter(|(j, _)| *j == index) {
+                data.read(*c)?
+            } else {
+                data.read(&mut plain)?
+            };
+            let body = &slices[index].nal[1..];
+            if let Some(pos) = invalid_escape(body)
+                && !(info.cabac && pos + 1 == body.len() && body[pos] == 3)
+            {
+                return Err(Invalid("emulation prevention sequence"));
+            }
+            infos.push(info);
+        }
+        if blocks.iter().any(|m| m.slice_index == u32::MAX) {
+            return Err(Invalid("missing macroblocks"));
+        }
+        check_cancelled(cancel)?;
+        if let Some(p) = &mut probe {
+            p.before_filter(&pixels);
+        }
+        check_cancelled(cancel)?;
+        deblock::picture(
+            &mut pixels,
+            &blocks,
+            &picture,
+            &infos,
+            probe.as_mut(),
+            cancel,
+        )?;
+        let sample = probe.map(|p| p.finish(&pixels)).transpose()?;
+        let pixels = Arc::new(pixels);
+        self.store
+            .update(&self.tracker, id, &picture, &pixels, &blocks);
+        let (ready, discarded) = self
+            .output
+            .push(id, &picture, &self.tracker, limits, discard)?;
+        check_cancelled(cancel)?;
+        Ok(DecodedPicture {
+            id,
+            picture,
+            ready,
+            discarded,
+            pixels,
+            slices: infos,
+            blocks: capture.blocks.then_some(blocks),
+            sample,
+        })
+    }
+}

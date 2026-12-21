@@ -1,0 +1,295 @@
+//! Frame-coded slice_data(), macroblock_layer(), PCM and RBSP termination.
+
+use wire_codec::{BitCursor, RbspBitCursor, SyntaxValue};
+
+use super::{
+    DecodeError::{self, Invalid},
+    Filter, Macroblock, Method, Mode, Pixels, Rect, Result, SliceInfo, Unit, check_cancelled,
+    entropy::{Entropy, Syntax},
+    intra,
+    neighbours::Location,
+    probe::Probe,
+    reference::Store,
+    residual::Blocks,
+    transform::{Scaling, component_qp},
+};
+use crate::{
+    picture::Picture,
+    pps::Pps,
+    slice::{SliceHeader, SliceType},
+    sps::Sps,
+};
+
+pub(super) struct SliceData<'a> {
+    pub header: &'a SliceHeader,
+    pub pps: &'a Pps,
+    pub sps: &'a Sps,
+    pub index: u32,
+    pub picture: &'a Picture,
+    pub store: &'a Store,
+    pub pixels: &'a mut Pixels,
+    pub blocks: &'a mut [Macroblock],
+    pub probe: Option<&'a mut Probe>,
+    pub cancel: &'a mut dyn FnMut() -> bool,
+}
+
+struct State {
+    qp: u8,
+    address: usize,
+    entropy: Entropy,
+    scaling: Scaling,
+}
+
+impl SliceData<'_> {
+    pub fn read(&mut self, c: &mut impl RbspBitCursor) -> Result<SliceInfo> {
+        let f = Syntax::F;
+        let h = self.header;
+        let cabac = self.pps.entropy_coding_mode_flag;
+        let inter = h.slice_type != SliceType::I;
+        let qp = (26 + i64::from(self.pps.pic_init_qp_minus26) + h.slice_qp_delta) as u8;
+        let mut state = State {
+            qp,
+            address: h.first_mb_in_slice as usize,
+            entropy: Entropy::default(),
+            scaling: Scaling::new(self.sps, self.pps),
+        };
+        c.scope(f.slice_data, |c| -> Result<()> {
+            if cabac {
+                state.entropy = Entropy::cabac(c, qp, h.cabac_init_idc)?;
+            }
+            loop {
+                if !cabac && inter {
+                    let left = self.blocks.len().saturating_sub(state.address);
+                    let run = c.try_map_ue(f.mb_skip_run, |v| {
+                        if v <= left as u64 {
+                            Ok(v)
+                        } else {
+                            Err(Invalid("mb_skip_run"))
+                        }
+                    })?;
+                    for _ in 0..run {
+                        self.one(c, &mut state, true)?;
+                    }
+                    if run != 0 && !c.more_rbsp_data() {
+                        break;
+                    }
+                }
+                self.one(c, &mut state, false)?;
+                let end = if cabac {
+                    state.entropy.end_flag(c)?
+                } else {
+                    !c.more_rbsp_data()
+                };
+                if end {
+                    break;
+                }
+            }
+            Ok(())
+        })?;
+        let nonzero_cabac_alignment = trailing(c, cabac)?;
+        Ok(SliceInfo {
+            kind: h.slice_type,
+            cabac,
+            first_mb: h.first_mb_in_slice as u32,
+            macroblocks: state.address as u32 - h.first_mb_in_slice as u32,
+            initial_qp: qp,
+            nonzero_cabac_alignment,
+            filter: Filter::from(h),
+        })
+    }
+
+    fn one(&mut self, c: &mut impl BitCursor, state: &mut State, skipped: bool) -> Result<()> {
+        let address = state.address;
+        if address >= self.blocks.len() {
+            return Err(Invalid("macroblock address"));
+        }
+        if self.blocks[address].slice_index != u32::MAX {
+            return Err(Invalid("overlapping slices"));
+        }
+        let geometry = self.pixels.geometry;
+        if address.is_multiple_of(geometry.stride()) {
+            check_cancelled(self.cancel)?;
+        }
+        let at = Location::new(geometry, self.blocks, self.index, address);
+        let f = Syntax::F;
+        let mut mb = Macroblock::new(self.index);
+        let mut probe = self
+            .probe
+            .as_deref_mut()
+            .filter(|p| Rect::square(at.x, at.y, 16).contains(p.point));
+        let h = self.header;
+        let pps = self.pps;
+        let cabac = pps.entropy_coding_mode_flag;
+        let colour = geometry.plane_count() > 1;
+        let b = h.slice_type == SliceType::B;
+        let enabled = pps.more_data.as_ref().is_some_and(|v| v.transform_8x8_flag);
+        let size_context = || at.count(|m| m.transform_8x8 == Some(true));
+        let entropy = &mut state.entropy;
+        c.scope_indexed(f.macroblock, address as u32, |c| -> Result<()> {
+            c.computed(f.mb_addr, || (SyntaxValue::UInt(address as u64), None));
+            c.computed(f.mb_origin_x, || (SyntaxValue::UInt(at.x as u64), None));
+            c.computed(f.mb_origin_y, || (SyntaxValue::UInt(at.y as u64), None));
+            let skip = skipped
+                || (cabac
+                    && h.slice_type != SliceType::I
+                    && entropy.skip_flag(c, b, at.count(|m| m.mode != Mode::Skip))?);
+            c.computed(f.skipped, || (SyntaxValue::Bool(skip), None));
+            if !skip {
+                let inc = match h.slice_type {
+                    SliceType::I => at.count(|m| m.mode != Mode::IntraNxN),
+                    SliceType::B => at.count(|m| !matches!(m.mode, Mode::Skip | Mode::Direct)),
+                    _ => 0,
+                };
+                let code = entropy.mb_type(c, h.slice_type, inc)?;
+                mb.mb_type = Some(code);
+                let offset = match h.slice_type {
+                    SliceType::I => 0,
+                    SliceType::P => 5,
+                    _ => 23,
+                };
+                mb.mode = match code.checked_sub(offset) {
+                    Some(0) => Mode::IntraNxN,
+                    Some(25) => Mode::Pcm,
+                    Some(n) => {
+                        let v = n - 1;
+                        mb.pattern = (v / 12) * 15 + ((v / 4) % 3) * 16;
+                        Mode::Intra16(v % 4)
+                    }
+                    None if b && code == 0 => Mode::Direct,
+                    None => Mode::Inter,
+                };
+            }
+            if mb.mode == Mode::Pcm {
+                entropy.no_delta();
+                mb.pattern = 47;
+                mb.luma.fill(16);
+                mb.chroma_ac.fill([16; 4]);
+                mb.dc.fill(16);
+                pcm(c, at, self.pixels, probe.as_deref_mut())?;
+                return entropy.restart_after_pcm(c);
+            }
+            if mb.mode.intra() {
+                if mb.mode == Mode::IntraNxN && enabled {
+                    mb.transform_8x8 = Some(entropy.transform_8x8(c, size_context())?);
+                }
+                intra::modes(
+                    c,
+                    entropy,
+                    at,
+                    &mut mb,
+                    pps.constrained_intra_pred_flag,
+                    colour,
+                    probe.as_deref_mut(),
+                )?;
+            } else {
+                return Err(DecodeError::Unsupported("inter prediction"));
+            }
+            if !skip && !matches!(mb.mode, Mode::Intra16(_)) {
+                let adjacent = [at.left, at.top].map(|m| m.map(|b| b.pattern));
+                mb.pattern = entropy.pattern(c, mb.mode.intra(), colour, adjacent)?;
+            }
+            if mb.pattern != 0 || matches!(mb.mode, Mode::Intra16(_)) {
+                let delta = entropy.delta(c)?;
+                state.qp = (i16::from(state.qp) + i16::from(delta)).rem_euclid(52) as u8;
+            } else {
+                entropy.no_delta();
+            }
+            mb.qp = component_qp(state.qp, pps);
+            c.computed(f.qp_y, || (SyntaxValue::UInt(u64::from(state.qp)), None));
+            let residual = Blocks {
+                at,
+                entropy,
+                mb: &mut mb,
+                scaling: &state.scaling,
+                cabac,
+                colour,
+                probe: probe.as_deref_mut(),
+            }
+            .read(c)?;
+            intra::reconstruct(
+                at,
+                &mb,
+                pps.constrained_intra_pred_flag,
+                self.pixels,
+                &residual,
+                probe,
+            )
+        })
+        .map_err(|source| DecodeError::Macroblock {
+            slice: self.index,
+            address,
+            source: Box::new(source),
+        })?;
+        self.blocks[address] = mb;
+        state.address += 1;
+        Ok(())
+    }
+}
+
+fn pcm(
+    c: &mut impl BitCursor,
+    at: Location<'_>,
+    pixels: &mut Pixels,
+    mut probe: Option<&mut Probe>,
+) -> Result<()> {
+    let f = Syntax::F;
+    while !c.is_byte_aligned() {
+        if c.bit(f.pcm_alignment_zero_bit)? {
+            return Err(c.field_error(f.pcm_alignment_zero_bit, Invalid("pcm_alignment_zero_bit")));
+        }
+    }
+    if let Some(p) = &mut probe {
+        p.unit = Some(Unit::new(Rect::square(at.x, at.y, 16), 0, Method::Pcm));
+    }
+    for (component, plane) in pixels.planes.iter_mut().enumerate() {
+        let shift = usize::from(component != 0);
+        let x = at.x >> shift;
+        let y = at.y >> shift;
+        let size = 16 >> shift;
+        c.scope_indexed(f.pcm_plane, component as u32, |c| -> Result<()> {
+            for row in y..y + size {
+                let start = row * plane.width + x;
+                for sample in &mut plane.samples[start..start + size] {
+                    *sample = c.u8_bits(f.pcm_sample, 8)?;
+                }
+            }
+            Ok(())
+        })?;
+        if let Some(p) = &mut probe {
+            let rect = Rect::square(x, y, size);
+            p.planes[component].rect = rect;
+            p.planes[component].pre_filter = plane.region(rect);
+        }
+    }
+    Ok(())
+}
+
+fn trailing(c: &mut impl BitCursor, cabac: bool) -> Result<bool> {
+    let f = Syntax::F;
+    let mut nonzero = false;
+    if !cabac && !c.bit(f.rbsp_stop_one_bit)? {
+        return Err(c.field_error(f.rbsp_stop_one_bit, Invalid("rbsp_stop_one_bit")));
+    }
+    while !c.is_byte_aligned() {
+        if c.bit(f.rbsp_alignment_zero_bit)? {
+            if cabac {
+                nonzero = true;
+                continue;
+            }
+            return Err(c.field_error(
+                f.rbsp_alignment_zero_bit,
+                Invalid("rbsp_alignment_zero_bit"),
+            ));
+        }
+    }
+    if cabac {
+        while c.has_bits(1) {
+            if c.u16_bits(f.cabac_zero_word, 16)? != 0 {
+                return Err(c.field_error(f.cabac_zero_word, Invalid("cabac_zero_word")));
+            }
+        }
+    } else if c.has_bits(1) {
+        return Err(Invalid("trailing slice data"));
+    }
+    Ok(nonzero)
+}

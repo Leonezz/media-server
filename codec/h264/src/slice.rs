@@ -33,7 +33,7 @@ fn invalid(message: impl Into<String>) -> H264CodecError {
 
 // Return the first malformed start-code emulation sequence. Only inspect
 // parameter sets or the bounded header prefix, never scan the coded picture.
-fn invalid_escape(body: &[u8]) -> Option<usize> {
+pub(crate) fn invalid_escape(body: &[u8]) -> Option<usize> {
     let mut zeros = 0;
     for (i, &v) in body.iter().enumerate() {
         if zeros == 2 && (v < 3 || (v == 3 && body.get(i + 1).is_none_or(|&next| next > 3))) {
