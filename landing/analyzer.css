@@ -110,6 +110,11 @@ figcaption p { font-size: 17px; }
 .terminal h3 { margin-top: 0; }
 .terminal a { color: var(--accent); font-size: 15px; }
 pre { font: 14px/1.8 var(--mono); margin: 20px auto 14px; overflow: auto; background: #0b1e2a; padding: 20px; border-radius: 9px; }
+.press { background: var(--panel); border-top: 1px solid var(--line); }
+.press .wrap { padding-block: 38px; display: flex; gap: 20px 36px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.press h2 { margin: 0 0 6px; font-size: 23px; }
+.press p { font-size: 15px; color: var(--muted); }
+.press .actions { margin: 0; color: var(--accent); }
 footer { border-bottom: 0; color: var(--muted); font-size: 14px; }
 footer .wrap { padding-block: 28px; flex-wrap: wrap; gap: 18px; }
 @media (max-width: 1120px) {

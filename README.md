@@ -32,7 +32,7 @@
 
 画面里的一个像素用到了哪张参考帧？为什么先解码的帧反而后显示？跟着这趟列车，对照两帧画面、时间戳和原始比特，再导出一段能让同事复现的 MP4。
 
-**[观看 36 秒短片](https://yams.zhuwenq.cc/analyzer/#film)** · [下载短片](landing/media/analyzer/zh/promo.mp4?raw=1) · [English film](https://yams.zhuwenq.cc/en/analyzer/#film) · [下载实拍样片](landing/media/analyzer/train-passage.mp4?raw=1) · [查看五个分析视图](https://yams.zhuwenq.cc/analyzer/#explore) · [下载 Analyzer](https://yams.zhuwenq.cc/#download-analyzer)
+**[观看 36 秒短片](https://yams.zhuwenq.cc/analyzer/#film)** · [下载短片](landing/media/analyzer/zh/promo.mp4?raw=1) · [English film](https://yams.zhuwenq.cc/en/analyzer/#film) · [下载实拍样片](landing/media/analyzer/train-passage.mp4?raw=1) · [查看五个分析视图](https://yams.zhuwenq.cc/analyzer/#explore) · [下载 Analyzer](https://yams.zhuwenq.cc/#download-analyzer) · [媒体素材](https://yams.zhuwenq.cc/analyzer/#press)
 
 ## 系统架构全景
 

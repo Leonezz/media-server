@@ -374,7 +374,10 @@
           <div id="installer-start" hidden>
             <p class="step-help" id="mac-install" data-en="Open the DMG, drag YAMS Analyzer to Applications, then launch it from Applications. Requires macOS 12 or later.">打开 DMG，将 YAMS Analyzer 拖入「应用程序」，再从「应用程序」启动。需要 macOS 12 或更高版本。</p>
             <p class="step-help" id="deb-install" data-en="On Ubuntu or Debian with X11, open the DEB in your software installer. Launch YAMS Analyzer from the app menu. For other distributions, try the ZIP.">Ubuntu 或 Debian 的 X11 桌面可用软件安装器打开 DEB，安装后在应用菜单启动 YAMS Analyzer。其他发行版可试用 ZIP。</p>
-            <p class="step-help" id="mac-preview" data-en="This preview uses an ad hoc signature. macOS may block it. For a notarized app, use a signed release.">此预览版使用临时签名，macOS 可能阻止打开。需要公证版本时请使用已签名的正式版。</p>
+            <p class="step-help" id="mac-preview">
+              <span data-en="macOS may block this ad hoc signed preview.">此预览版使用临时签名，macOS 可能阻止打开。</span>
+              <a href="https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2" data-en="Download the notarized v0.1.0-alpha.2 DMG instead ↗">下载已公证的 v0.1.0-alpha.2 DMG ↗</a>
+            </p>
             <details id="verify-installer">
               <summary data-en="Verify the installer in the download directory">在下载目录校验安装包</summary>
               <div class="command"><pre><code id="installer-check"></code></pre></div>

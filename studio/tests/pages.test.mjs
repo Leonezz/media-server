@@ -43,7 +43,10 @@ test('Analyzer keeps localized media and downloads within the same site under a 
     const links = nodes.filter(n => n.tag === 'a').map(n => new URL(n.href, url).href);
     assert.ok(links.includes(base + locale.path + '#download-analyzer'));
     assert.ok(links.includes(base + locale.path + '#download-probe'));
-    assert.ok(links.includes(base + 'media/analyzer/train-passage.mp4'));
+    for (const name of ['train-passage.mp4', 'gallery.mp4', 'press.zip']) {
+      assert.ok(links.includes(base + 'media/analyzer/' + name));
+    }
+    assert.ok(links.includes(repository + '/releases/tag/v0.1.0-alpha.2'));
     const video = nodes.find(n => n.tag === 'video');
     assert.equal(video.preload, 'none');
     assert.ok('controls' in video && !('autoplay' in video));

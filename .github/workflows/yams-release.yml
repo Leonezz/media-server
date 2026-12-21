@@ -102,6 +102,9 @@ jobs:
             test -s "$tmp/media/analyzer/$lang/promo.vtt"
           done
           test -s "$tmp/media/analyzer/train-passage.mp4"
+          test -s "$tmp/media/analyzer/gallery.mp4"
+          unzip -q "$tmp/media/analyzer/press.zip" -d "$tmp/press"
+          (cd "$tmp/press/YAMS-Analyzer-Press" && sha256sum -c SHA256SUMS)
           mv packages/*.tar.gz packages/*.dmg packages/*.deb packages/*.zip dist/
           (cd dist && sha256sum *.tar.gz *.dmg *.deb *.zip | LC_ALL=C sort -k2 > SHA256SUMS)
           LC_ALL=C sort -k2 packages/SHA256SUMS-* | diff -u - <(awk -v site="$site" '$2 != site' dist/SHA256SUMS)

@@ -8,7 +8,7 @@ YAMS is an open-source media toolkit written in Rust. Use **Client** to check a 
 
 [![YAMS Analyzer compares the train windshield in a B picture and its reference. Watch the 36-second film.](landing/media/analyzer/en/preview.webp)](https://yams.zhuwenq.cc/en/analyzer/#film)
 
-**[Watch the 36-second film](https://yams.zhuwenq.cc/en/analyzer/#film)** · [Download the film](landing/media/analyzer/en/promo.mp4?raw=1) · [Try the same MP4](landing/media/analyzer/train-passage.mp4?raw=1) · [Get the desktop app](https://yams.zhuwenq.cc/en/#download-analyzer)
+**[Watch the 36-second film](https://yams.zhuwenq.cc/en/analyzer/#film)** · [Download the film](landing/media/analyzer/en/promo.mp4?raw=1) · [Try the same MP4](landing/media/analyzer/train-passage.mp4?raw=1) · [Get the desktop app](https://yams.zhuwenq.cc/en/#download-analyzer) · [Press kit](https://yams.zhuwenq.cc/en/analyzer/#press)
 
 One frame of a passing train raises a useful question. How can a decoder use a picture you have yet to see? Open `train-passage.mp4` in Analyzer. Press **G**, enter record **453** and press Return. The record numbers and offsets below apply to this file.
 
