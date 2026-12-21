@@ -11,7 +11,7 @@ use analyzer_core::{
     PictureReferences, SubUnit, SubUnitKind,
 };
 use analyzer_inputs::DecoderParameters;
-use analyzer_playback::DecodePurpose;
+use analyzer_playback::{DecodePurpose, MAX_ANALYSIS_RECORDS};
 use codec_hevc::{decode::DecodeError, nalu::HevcNalUnit};
 use wire_codec::{InspectFocus, WireInspectWith};
 
@@ -33,6 +33,39 @@ fn decode_start(picture: &PictureReferences) -> Option<FrameId> {
         PictureDetails::ReferenceSet { decode_start, .. } => decode_start,
         _ => None,
     }
+}
+
+fn required_anchor(picture: &PictureReferences, id: FrameId) -> Result<FrameId, FrameError> {
+    decode_start(picture).ok_or_else(|| {
+        VideoIssue::Invalid("HEVC RASL skipped at random access: preceding GOP unavailable")
+            .at(id, "hevc.seek")
+    })
+}
+
+/// A continuous decoder would reconstruct the remaining RASLs, whereas a
+/// restart at the target CRA skips them. Do not let a damaged leading picture
+/// become an extra prerequisite just because the previous GOP is cached.
+fn crosses_unread_rasl(
+    session: &AnalysisSession,
+    target: &MediaFrame,
+    anchor: FrameId,
+    cursor: &Replay<Reconstructor>,
+) -> bool {
+    let (start, last) = cursor.record_bounds();
+    if start >= anchor || last.max(anchor) >= target.id {
+        return false;
+    }
+    let track = session.track_frames(target.track_id);
+    let first = track.partition_point(|&id| id <= last.max(anchor));
+    let end = track.partition_point(|&id| id < target.id);
+    // For a long preview jump, prefer the declared restart to scanning the GOP.
+    end - first > MAX_ANALYSIS_RECORDS
+        || track.range(first..end).any(|&id| {
+            session
+                .picture_references(id)
+                .and_then(decode_start)
+                .is_some_and(|key| key < anchor)
+        })
 }
 
 fn plan(anchor: FrameId, probe: bool) -> ReplayPlan<Reconstructor> {
@@ -66,10 +99,14 @@ impl crate::video::PictureDecoder for HevcDecoder {
             }
             .at(target.id, "hevc.index")
         })?;
-        let anchor = decode_start(picture).ok_or_else(|| {
-            VideoIssue::Invalid("HEVC RASL skipped at random access: preceding GOP unavailable")
-                .at(target.id, "hevc.seek")
-        })?;
+        let anchor = required_anchor(picture, target.id)?;
+        if self
+            .replay
+            .as_deref()
+            .is_some_and(|cursor| crosses_unread_rasl(session, target, anchor, cursor))
+        {
+            self.replay = None;
+        }
         let mut result = None;
         let seek = Seek {
             session,
@@ -147,7 +184,6 @@ pub(super) fn inspect_unit(
     let mut error = None;
     if let Some(picture) = session.picture_references(id)
         && let Some(segment) = picture.slices.iter().position(|s| s.sub_unit_id == unit.id)
-        && let Some(anchor) = decode_start(picture)
     {
         let seek = Seek {
             session,
@@ -155,25 +191,27 @@ pub(super) fn inspect_unit(
             observe_from: id,
             goal: ReplayGoal::UnitSyntax,
         };
-        let result = seek.run_from(
-            plan(anchor, false),
-            &mut None,
-            &mut stop,
-            &mut None,
-            |decoder, frame, check| {
-                let request = if frame.id == id {
-                    Request::Syntax {
-                        segment,
-                        focus: focus.unwrap_or(InspectFocus::Byte(0)),
-                        tree: &mut inspected,
-                    }
-                } else {
-                    Request::Reference
-                };
-                decoder.push(session, frame, request, check)?;
-                Ok(true)
-            },
-        );
+        let result = required_anchor(picture, id).and_then(|anchor| {
+            seek.run_from(
+                plan(anchor, false),
+                &mut None,
+                &mut stop,
+                &mut None,
+                |decoder, frame, check| {
+                    let request = if frame.id == id {
+                        Request::Syntax {
+                            segment,
+                            focus: focus.unwrap_or(InspectFocus::Byte(0)),
+                            tree: &mut inspected,
+                        }
+                    } else {
+                        Request::Reference
+                    };
+                    decoder.push(session, frame, request, check)?;
+                    Ok(true)
+                },
+            )
+        });
         if stop() {
             return Err(fail(VideoIssue::Cancelled));
         }

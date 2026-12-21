@@ -40,8 +40,8 @@ const SPLIT: &[u8] = include_bytes!("split.h265");
 // Translation (4*i, 2*i) with bframes=1:b-adapt=0:b-pyramid=0:weightb=1:weightp=0.
 const TEMPORAL: &[u8] = include_bytes!("tmvp.h265");
 
-fn stream(bytes: &'static [u8]) -> (AnalysisSession, Vec<FrameId>) {
-    let source = ByteSource::from_bytes("sample.h265", Bytes::from_static(bytes));
+fn stream(bytes: impl Into<Bytes>) -> (AnalysisSession, Vec<FrameId>) {
+    let source = ByteSource::from_bytes("sample.h265", bytes.into());
     let session =
         analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
             .unwrap();
@@ -667,11 +667,30 @@ fn starting_at_cra_skips_rasl_but_keeps_trailing_pictures_decodable() {
     let mut decoder = analyzer_decode::playback().video();
     check_picture(&mut decoder, &session, ids[0], 8);
     for &id in &ids[1..4] {
-        assert!(session.picture_references(id).unwrap().skipped_rasl());
-        assert!(matches!(
-            decoder.decode_frame(&session, id),
-            DecodeState::Undecodable { .. }
-        ));
+        let picture = session.picture_references(id).unwrap();
+        assert!(picture.skipped_rasl());
+        let DecodeState::Undecodable { missing_prereq, .. } = decoder.decode_frame(&session, id)
+        else {
+            panic!("random access cannot display a RASL without the previous GOP");
+        };
+        assert_eq!(missing_prereq.stage(), "hevc.seek");
+        for slice in &picture.slices {
+            let unit = session.sub_unit(slice.sub_unit_id).unwrap();
+            let inspect = analyzer_decode::playback()
+                .unit_inspector(&session, unit.id)
+                .unwrap();
+            let view = inspect(&session, unit, None, &mut || false).unwrap();
+            assert_eq!(
+                view.error_message.as_deref(),
+                Some(missing_prereq.summary())
+            );
+            assert!(view.tree.find_by_path("slice_segment_header").is_some());
+            assert!(view.tree.find_by_path("slice_segment_data").is_none());
+            assert_eq!(
+                view.tree.root().unwrap().span.byte_range(),
+                0..unit.byte_range.len()
+            );
+        }
     }
     check_picture(&mut decoder, &session, ids[4], 9);
 }
@@ -1560,6 +1579,77 @@ fn eos_before_cra_discards_warm_references_and_skips_the_same_leading_pictures_a
             warm.decode_frame(&session, id),
             DecodeState::Undecodable { .. }
         ));
+    }
+}
+
+#[test]
+fn damaged_rasl_only_blocks_pictures_that_need_the_previous_gop() {
+    let (source, frames) = stream(OPEN_GOP);
+    // The reference RASL's last CABAC byte is missing. Both segment headers
+    // are intact, so a seek from the CRA can still pass the leading pictures.
+    let segment = source.picture_references(frames[6]).unwrap().slices[1].sub_unit_id;
+    let mut bytes = OPEN_GOP.to_vec();
+    bytes.remove(source.sub_unit(segment).unwrap().byte_range.end - 1);
+    let (session, ids) = stream(bytes);
+    assert_eq!(ids, frames);
+    let playback = analyzer_decode::playback();
+    let trailing = ids[9];
+    let cold = playback.video().decode_frame(&session, trailing);
+    let expected = cold.frame().unwrap();
+    for prefix in [&[4][..], &[4, 5]] {
+        let mut warm = playback.video();
+        for &i in prefix {
+            check_picture(&mut warm, &session, ids[i], POCS[i]);
+        }
+        check_picture(&mut warm, &session, trailing, POCS[9]);
+    }
+    let mut probe = playback.video();
+    check_picture(&mut probe, &session, ids[4], POCS[4]);
+    check_picture(&mut probe, &session, ids[5], POCS[5]);
+    let trace = probe
+        .trace_prediction(&session, trailing, expected, (93, 61), || false)
+        .unwrap();
+    let slice = session.picture_references(trailing).unwrap().slices[1].sub_unit_id;
+    assert_eq!(trace.slice, slice);
+    let inspect = playback.unit_inspector(&session, slice).unwrap();
+    let view = inspect(
+        &session,
+        session.sub_unit(slice).unwrap(),
+        None,
+        &mut || false,
+    )
+    .unwrap();
+    assert!(view.error_message.is_none());
+    assert!(view.tree.find_by_path("slice_segment_data").is_some());
+
+    check_picture(&mut probe, &session, ids[4], POCS[4]);
+    let mut polls = 0;
+    let (stopped, blocked) = probe.decode_for_scan(&session, trailing, || {
+        polls += 1;
+        polls == 5
+    });
+    let DecodeState::Undecodable { missing_prereq, .. } = stopped else {
+        panic!("a cancelled restart cannot produce a picture");
+    };
+    assert_eq!(
+        DiagnosticReport::capture(&missing_prereq).code(),
+        "video.cancelled"
+    );
+    assert_eq!(blocked, None);
+    check_picture(&mut probe, &session, trailing, POCS[9]);
+    // Requesting the damaged picture or a dependent RASL must still fail
+    // on the damaged record. Neither failure may poison the next seek.
+    for &id in &ids[6..9] {
+        let DecodeState::Undecodable { missing_prereq, .. } = probe.decode_frame(&session, id)
+        else {
+            panic!("the missing RASL data was ignored");
+        };
+        assert_eq!(missing_prereq.frame_id(), ids[6]);
+        assert!(matches!(
+            find_source::<wire_codec::WireCodecError>(&missing_prereq),
+            Some(wire_codec::WireCodecError::UnexpectedEof { .. })
+        ));
+        check_picture(&mut probe, &session, trailing, POCS[9]);
     }
 }
 
