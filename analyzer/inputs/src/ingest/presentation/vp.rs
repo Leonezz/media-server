@@ -41,6 +41,9 @@ impl Algorithm for Vp8 {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Vp9 {
+    // A stream can start without a vpcC. Once a sequence header is
+    // declared, a rejected replacement cannot become an implicit default.
+    requires_vpcc: bool,
     started: bool,
     slots: [Option<PictureId>; 8],
 }
@@ -51,6 +54,9 @@ impl Algorithm for Vp9 {
         title: "Superframe and display order",
         kind: ViewKind::Presentation,
     }];
+    fn discard_configuration(&mut self) {
+        self.requires_vpcc = true;
+    }
     fn reset(&mut self, _: &mut PresentationIndex) {
         self.started = false;
         self.slots.fill(None);
@@ -73,6 +79,18 @@ impl RecordProducer<'_, Vp9> {
             self.damage(vec![unit.id]);
             return Ok(());
         };
+        if self.state.requires_vpcc && self.config.is_none() {
+            self.graph
+                .set_restart(self.frame.id, Restart::MissingConfiguration);
+            let reason = MissingDependency::Configuration;
+            let action = self.push(ActionKind::Unresolved(reason), vec![unit.id]);
+            if header.shown() {
+                self.graph.present(action, Err(reason));
+            } else {
+                self.graph.no_display(self.frame.id);
+            }
+            return Ok(());
+        }
         // Replay starts at record boundaries. Keep an earlier anchor when
         // a partial refresh may still depend on its slots or contexts.
         if first
