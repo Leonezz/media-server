@@ -7,16 +7,9 @@ use std::fmt::Debug;
 
 use crate::{BlockRect, MotionVector};
 
-/// Both backends keep signed list indices with -1 denoting an unused list.
-pub(crate) fn motion_vectors(
-    indices: [i8; 2],
-    vectors: [[i16; 2]; 2],
-) -> [Option<MotionVector>; 2] {
-    std::array::from_fn(|i| {
-        let ref_idx = u8::try_from(indices[i]).ok()?;
-        let [dx, dy] = vectors[i];
-        Some(MotionVector { dx, dy, ref_idx })
-    })
+/// Map one active reference. Each decoder owns its absent-list encoding.
+pub(crate) fn motion_vector(ref_idx: u8, [dx, dy]: [i16; 2]) -> MotionVector {
+    MotionVector { dx, dy, ref_idx }
 }
 
 /// Clip the square containing a coded pixel to the displayed viewport. The
