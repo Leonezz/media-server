@@ -1157,7 +1157,7 @@
   "overview_track_reason_encrypted_orig": "已加密（%{sample_entry} · %{original}）",
   "overview_track_reason_handler_mismatch": "处理器 %{handler} 与 %{sample_entry} 不匹配",
   "overview_track_reason_unsupported_av1_format": "AV1 预览支持 Main 档次的 8 或 10 位 4:2:0 视频",
-  "overview_track_reason_unsupported_vp9_format": "VP9 预览支持 Profile 0、2 的 8、10 或 12 位 4:2:0 视频",
+  "overview_track_reason_unsupported_vp9_format": "vpcC 中的 VP9 档次、位深和色度采样组合不受支持",
   "overview_track_reason_unsupported_hevc_format": "HEVC 预览仅支持 8、10 或 12 位的 4:2:0 视频",
   "overview_track_reason_invalid_config": "无效的解码配置（%{code}）",
   "overview_track_reason_no_decoder": "暂无 %{codec} 预览解码器",

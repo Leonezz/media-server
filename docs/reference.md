@@ -252,7 +252,7 @@
 | [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs) | 可以检查解码器保留的 CTU、CU、帧内预测和滤波信息。边界强度描述滤波输入，不能单凭它断定某个像素已经改变。详见[解码架构与限制](../analyzer/ARCHITECTURE.md) |
 | [AAC-LC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs) | 桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。Opus 预览支持单声道和立体声。遇到缺口时查看时间戳与提示，区分上下文补齐和原始声音 |
 | [VP8 画面](../analyzer/decode/src/vp8.rs) | 桌面端支持 8 位 4:2:0，MP4 的 vpcC 限 Profile 0。IVF 中不可见的参考帧参与解码，不生成缩略图。锁定像素后可查看分区、运动、量化、参考槽和 Y、Cb、Cr 重建过程。超出采集预算时仍可查看预览和宏块信息。 |
-| [VP9 画面](../analyzer/decode/src/vp9.rs) | 支持 Profile 0（8 位）和 Profile 2（10、12 位）4:2:0。预览和缩略图用 8 位，像素重建保留原位深。超帧默认显示最后一次展示，可按子帧选择。隐藏图更新参考槽，重显示沿用原图的分区、量化、预测和环路滤波证据。按 64 对齐后最多 4096 × 2304 个像素，超过 128 MiB 样本采集预算时保留预览和块图。 |
+| [VP9 画面](../analyzer/decode/src/vp9.rs) | 支持 Profile 0–3 的有效位深和采样组合。原生 VP9 和 IVF 可用 4:4:0，MP4 的 vpcC 无法表示该采样。预览和缩略图使用 8 位，锁定像素可查看原位深的预测、重建及滤波。超帧可选择子帧，重显示可回到原图的编码块和参考槽。超过样本采集预算时保留预览和块图。 |
 | [AV1 画面](../analyzer/decode/src/av1.rs) | 支持 Main Profile 的 8、10 位 4:2:0。预览和缩略图用 8 位，锁定像素可查看原位深的预测、残差、去块滤波、CDEF、超分辨率和环路恢复。胶片颗粒只作用于显示。重显示可回查原始隐藏图和参考槽。按超级块对齐后最多 4096 × 2304 个像素，超过 192 MiB 样本采集预算时保留预览和块图。 |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |

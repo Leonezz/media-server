@@ -1157,7 +1157,7 @@
   "overview_track_reason_encrypted_orig": "Encrypted (%{sample_entry} · %{original})",
   "overview_track_reason_handler_mismatch": "Handler %{handler} mismatches %{sample_entry}",
   "overview_track_reason_unsupported_av1_format": "AV1 preview requires Main profile with 4:2:0 at 8 or 10 bits",
-  "overview_track_reason_unsupported_vp9_format": "VP9 preview requires profile 0 or 2 with 4:2:0 at 8, 10 or 12 bits",
+  "overview_track_reason_unsupported_vp9_format": "Unsupported VP9 profile, bit depth or chroma sampling in vpcC",
   "overview_track_reason_unsupported_hevc_format": "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component",
   "overview_track_reason_invalid_config": "Invalid decoder configuration (%{code})",
   "overview_track_reason_no_decoder": "No preview decoder for %{codec}",
