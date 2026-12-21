@@ -298,8 +298,10 @@ pub struct Observation {
     pub address: Address,
     pub poc: i64,
     pub slice: SubUnitId,
-    /// Half-open range of the owning slice in the analyzed source. An
-    /// arithmetic operation cannot be assigned an individual syntax span.
+    /// When available, locate the coded block inside its owning unit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::prediction::UnitOrigin>,
+    /// Half-open range of the owning slice in the analyzed source.
     pub slice_bytes: std::ops::Range<usize>,
     pub geometry: PictureGeometry,
     pub bit_depth: u8,
@@ -444,6 +446,7 @@ impl Observation {
             },
             poc: picture.poc,
             slice: trace.slice,
+            origin: trace.origin.clone(),
             slice_bytes: slice.byte_range.clone(),
             geometry: trace.inputs.geometry,
             bit_depth: trace.reconstruction.bit_depth,

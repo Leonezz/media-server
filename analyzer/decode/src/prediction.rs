@@ -380,7 +380,21 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         let inputs = capture
             .inputs
             .finish(&unit, &reconstruction, filters.as_deref().ok());
+        let origin = capture
+            .origin
+            .map(|bits| analyzer_playback::prediction::UnitOrigin {
+                source_id: session.source_id,
+                revision: session.revision,
+                unit: slice.sub_unit_id,
+                bits,
+            });
+        if let Some(link) = &origin
+            && link.resolve(session).is_none_or(|s| s.frame_id != frame)
+        {
+            return Err("Block origin is outside the selected coded unit".into());
+        }
         Ok(PredictionTrace {
+            origin,
             source_id: session.source_id,
             revision: session.revision,
             frame,

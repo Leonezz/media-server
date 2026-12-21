@@ -69,6 +69,7 @@ pub enum AppCommand {
     SetAudioSample(Option<usize>),
     /// Follow one physical fragment of the evidence for a decoded sample.
     RevealAudioSource(analyzer_playback::AudioOrigin),
+    RevealUnitSource(analyzer_playback::prediction::UnitOrigin),
     SetVideoComparison(Option<crate::VideoComparison>),
     SwapPinnedFrame {
         from: FrameId,
