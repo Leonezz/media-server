@@ -497,3 +497,39 @@ fn empty_partitions_are_valid_only_when_no_symbol_reads_them() {
     );
     assert!(decoder.history.is_none());
 }
+
+#[test]
+fn only_newmv_applies_the_secondary_picture_edge_clamp() {
+    // One 16×16 macroblock. Both frames code (+1023, -1023) in row,
+    // column order with no residual. In the horizontal split the lower
+    // half uses the unmodified vector from its top neighbor.
+    const NEW: &[u8] = &[
+        177, 2, 0, 0, 0, 160, 0, 16, 0, 48, 176, 95, 232, 3, 47, 255, 255, 214, 127, 255, 255, 68,
+        0, 0, 0, 0,
+    ];
+    const SPLIT: &[u8] = &[
+        209, 2, 0, 0, 0, 160, 0, 16, 0, 48, 176, 95, 232, 5, 48, 255, 255, 255, 89, 255, 255, 253,
+        138, 0, 0, 0, 0,
+    ];
+    for (data, displacement) in [(NEW, 64), (SPLIT, 1023)] {
+        let mut decoder = Decoder::new();
+        Decoded::decode_with_exact(KEY, request(&mut decoder, 0, &mut || false)).unwrap();
+        let report = Decoded::inspect_slice_with(data, request(&mut decoder, 1, &mut || false));
+        let frame = report.parsed.unwrap();
+        assert!(report.tree.diagnostics.is_empty());
+        let map = frame.inspection.unwrap();
+        for y in [0, 8, 15] {
+            assert_eq!(
+                map.motion(0, y, Component::Y),
+                Some(Vector {
+                    x: -displacement,
+                    y: displacement
+                })
+            );
+        }
+        let picture = frame.picture.unwrap();
+        for (c, value) in [(Component::Y, 81), (Component::U, 90), (Component::V, 240)] {
+            assert!(picture.visible(c).flatten().all(|&v| v == value));
+        }
+    }
+}

@@ -38,7 +38,7 @@ use syntax::Syntax;
 
 pub use inspect::{Block, CaptureMode, Inspection, ProbeError, References, Sample, SecondOrder};
 pub use picture::{Component, Picture, Plane};
-pub use prediction::{Direction, Intra, Luma, Motion, Prediction, Split, Vector};
+pub use prediction::{Direction, Intra, Luma, Motion, MotionComponent, Prediction, Split, Vector};
 pub use predictor::{Read, Tap};
 pub use transform::{Quantizer, SCAN};
 
@@ -65,6 +65,15 @@ pub enum DecodeError {
     ColorSpace,
     #[error("VP8 picture {width}×{height} exceeds the decoded sample limit")]
     Dimensions { width: u16, height: u16 },
+    #[error(
+        "VP8 macroblock {macroblock}, subblock {subblock:?}: {component:?} motion {value} outside quarter-pixel range"
+    )]
+    MotionVector {
+        macroblock: u32,
+        subblock: Option<u8>,
+        component: MotionComponent,
+        value: i32,
+    },
     #[error("reserved VP8 copy mode for {0:?}")]
     InvalidCopy(Reference),
     #[error("VP8 decode cancelled")]
@@ -289,7 +298,12 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    fn block(&mut self, index: usize, neighbors: &Neighbors, b: &mut Bool) -> Block {
+    fn block(
+        &mut self,
+        index: usize,
+        neighbors: &Neighbors,
+        b: &mut Bool,
+    ) -> Result<Block, DecodeError> {
         let f = Syntax::F;
         let ctl = self.ctl;
         if let Some([split, low, high]) = ctl.map_update {
@@ -300,14 +314,15 @@ impl Frame<'_> {
         let segment = ctl.segmentation.then_some(self.segments[index]);
         let group = usize::from(segment.unwrap_or(0));
         let skip = ctl.skip.map(|rate| b.flag(f.mb_skip_coeff, rate));
-        let prediction = neighbors.read(b, ctl, &self.context.probabilities, self.size.at(index));
-        Block {
+        let prediction =
+            neighbors.read(b, ctl, &self.context.probabilities, self.size.at(index))?;
+        Ok(Block {
             segment,
             skip,
             prediction,
             quantizer: ctl.quantizers[group],
             level: ctl.filter.level(group, prediction),
-        }
+        })
     }
 
     fn rows(
@@ -331,7 +346,7 @@ impl Frame<'_> {
                 neighbors.above = above[x];
                 let block = b.scope(Syntax::F.macroblock, address, |b| {
                     self.block(index, &neighbors, b)
-                });
+                })?;
                 if b.exhausted() {
                     return Err(DecodeError::Truncated);
                 }

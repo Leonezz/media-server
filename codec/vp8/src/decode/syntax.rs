@@ -6,6 +6,7 @@ use wire_codec::WireSchema;
 #[wire(name = "vp8_frame")]
 #[wire_scope(macroblock)]
 #[wire_scope(transform)]
+#[wire_scope(subblock)]
 #[wire_scope(motion_vector)]
 #[wire_scope(segmentation)]
 #[wire_scope(loop_filter)]

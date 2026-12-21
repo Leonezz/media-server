@@ -1,7 +1,7 @@
 //! Prediction syntax (§§11, 16 and 17). The row cache contains only the
 //! modes needed by the next macroblock. Frame-level history lives separately.
 use super::{
-    Bool, Reference,
+    Bool, DecodeError, Reference,
     control::{Control, Probabilities},
     parameters::KEY_DIRECTIONS,
     syntax::Syntax,
@@ -54,6 +54,13 @@ impl Split {
             Self::Sixteen => (4, 4),
         }
     }
+}
+
+/// RFC 6386 §17 decodes the row before the column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionComponent {
+    Row,
+    Column,
 }
 
 /// Stored in quarter-luma units. A chroma vector has one eighth of a
@@ -301,7 +308,13 @@ impl Neighbors {
         }
     }
 
-    fn split(&self, b: &mut Bool, probs: &Probabilities, base: Vector) -> Motion {
+    fn split(
+        &self,
+        b: &mut Bool,
+        probs: &Probabilities,
+        base: Vector,
+        pos: Position,
+    ) -> Result<Motion, DecodeError> {
         let f = Syntax::F;
         let layout = [
             Split::Horizontal,
@@ -336,12 +349,16 @@ impl Neighbors {
                     _ if left == top => [223, 1, 34],
                     _ => [147, 136, 18],
                 };
-                let vector = match b.choice(f.sub_mv_ref, &rates, &[[0, 1], [-1, 2], [-2, -3]]) {
-                    0 => left,
-                    1 => top,
-                    2 => zero,
-                    _ => offset(b, probs, base),
-                };
+                // SPLITMV uses the same absolute range as NEWMV, but
+                // does not apply the secondary picture-edge clamp (§18.1).
+                let vector = b.scope(f.subblock, Some(i as u32), |b| {
+                    match b.choice(f.sub_mv_ref, &rates, &[[0, 1], [-1, 2], [-2, -3]]) {
+                        0 => Ok(left),
+                        1 => Ok(top),
+                        2 => Ok(zero),
+                        _ => pos.offset(b, probs, base, Some(i as u8)),
+                    }
+                })?;
                 for row in vectors
                     .as_chunks_mut::<4>()
                     .0
@@ -353,7 +370,7 @@ impl Neighbors {
                 }
             }
         }
-        Motion::Split(layout, vectors)
+        Ok(Motion::Split(layout, vectors))
     }
 
     pub fn read(
@@ -362,13 +379,13 @@ impl Neighbors {
         ctl: &Control,
         probs: &Probabilities,
         pos: Position,
-    ) -> Prediction {
+    ) -> Result<Prediction, DecodeError> {
         let f = Syntax::F;
         let Some([intra, last, golden]) = ctl.inter else {
-            return self.intra(b, true, probs);
+            return Ok(self.intra(b, true, probs));
         };
         if !b.flag(f.is_inter, intra) {
-            return self.intra(b, false, probs);
+            return Ok(self.intra(b, false, probs));
         }
         let reference = if !b.flag(f.not_last, last) {
             Reference::Last
@@ -384,13 +401,13 @@ impl Neighbors {
             &[[-7, 1], [-5, 2], [-6, 3], [-8, -9]],
         );
         let motion = match mode {
-            5 => Motion::Nearest(candidates.first),
-            6 => Motion::Near(candidates.second),
+            5 => Motion::Nearest(pos.inferred(b, candidates.first)?),
+            6 => Motion::Near(pos.inferred(b, candidates.second)?),
             7 => Motion::Zero,
-            8 => Motion::New(offset(b, probs, candidates.best)),
-            _ => self.split(b, probs, candidates.best),
+            8 => Motion::New(pos.clamp(pos.offset(b, probs, candidates.best, None)?)),
+            _ => self.split(b, probs, candidates.best, pos)?,
         };
-        Prediction::Inter { reference, motion }
+        Ok(Prediction::Inter { reference, motion })
     }
 }
 
@@ -419,46 +436,140 @@ impl Position {
             y: limit(v.y, self.row, self.rows),
         }
     }
+
+    fn checked(
+        self,
+        b: &mut Bool,
+        field: wire_codec::FieldSpec,
+        subblock: Option<u8>,
+        component: MotionComponent,
+        value: i32,
+    ) -> Result<i32, DecodeError> {
+        if b.exhausted() {
+            return Err(DecodeError::Truncated);
+        }
+        // §18.1 bounds the integer part to -4096..=4095 pixels.
+        // §18.2 obtains it with a signed shift, preserving two low
+        // fractional bits here. Validate before scaling or edge clamping.
+        if !(-4096..=4095).contains(&(value >> 2)) {
+            b.invalid(field, "VP8 motion vector exceeds the full-pixel range");
+            return Err(DecodeError::MotionVector {
+                macroblock: (self.row * self.columns + self.column) as u32,
+                subblock,
+                component,
+                value,
+            });
+        }
+        Ok(value)
+    }
+
+    fn inferred(self, b: &mut Bool, vector: Vector) -> Result<Vector, DecodeError> {
+        // Changing sign bias can turn the lowest legal negative value
+        // into a positive displacement that no longer fits.
+        for (component, value) in [
+            (MotionComponent::Row, vector.y),
+            (MotionComponent::Column, vector.x),
+        ] {
+            self.checked(b, Syntax::F.mv_mode, None, component, value)?;
+        }
+        Ok(vector)
+    }
+
+    fn offset(
+        self,
+        b: &mut Bool,
+        probs: &Probabilities,
+        base: Vector,
+        subblock: Option<u8>,
+    ) -> Result<Vector, DecodeError> {
+        let f = Syntax::F;
+        let mut read = |axis: MotionComponent, predictor: i32| {
+            b.scope(f.motion_vector, Some(axis as u32), |b| {
+                let p = &probs.motion[axis as usize];
+                let n = if b.flag(f.mv_is_long, p[0]) {
+                    let mut bits = 0;
+                    for i in [0, 1, 2, 9, 8, 7, 6, 5, 4] {
+                        bits |= i32::from(b.flag(f.mv_magnitude_bit, p[9 + i])) << i;
+                    }
+                    if bits < 16 || b.flag(f.mv_magnitude_bit, p[12]) {
+                        bits |= 8;
+                    }
+                    bits
+                } else {
+                    i32::from(b.choice(
+                        f.mv_short,
+                        &p[2..9],
+                        &[
+                            [1, 4],
+                            [2, 3],
+                            [0, -1],
+                            [-2, -3],
+                            [5, 6],
+                            [-4, -5],
+                            [-6, -7],
+                        ],
+                    ))
+                };
+                let delta = if n != 0 && b.flag(f.mv_sign, p[1]) {
+                    -n
+                } else {
+                    n
+                };
+                let field = if n == 0 { f.mv_short } else { f.mv_sign };
+                self.checked(b, field, subblock, axis, predictor + delta)
+            })
+        };
+        let y = read(MotionComponent::Row, base.y)?;
+        let x = read(MotionComponent::Column, base.x)?;
+        Ok(Vector { x, y })
+    }
 }
 
-fn offset(b: &mut Bool, probs: &Probabilities, base: Vector) -> Vector {
-    let f = Syntax::F;
-    let [dy, dx] = std::array::from_fn(|axis| {
-        b.scope(f.motion_vector, None, |b| {
-            let p = &probs.motion[axis];
-            let n = if b.flag(f.mv_is_long, p[0]) {
-                let mut bits = 0;
-                for i in [0, 1, 2, 9, 8, 7, 6, 5, 4] {
-                    bits |= i32::from(b.flag(f.mv_magnitude_bit, p[9 + i])) << i;
-                }
-                if bits < 16 || b.flag(f.mv_magnitude_bit, p[12]) {
-                    bits |= 8;
-                }
-                bits
-            } else {
-                i32::from(b.choice(
-                    f.mv_short,
-                    &p[2..9],
-                    &[
-                        [1, 4],
-                        [2, 3],
-                        [0, -1],
-                        [-2, -3],
-                        [5, 6],
-                        [-4, -5],
-                        [-6, -7],
-                    ],
-                ))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::bytes::Bytes;
+
+    #[test]
+    fn motion_component_bounds_precede_edge_clipping_and_column_decoding() {
+        let pos = Position {
+            column: 1,
+            row: 2,
+            columns: 300,
+            rows: 300,
+        };
+        // Boolean-coded (row, column) deltas (+1,+1) and (-1,-1) with
+        // the default probability tables. Each pair consumes seven shifts.
+        for (bytes, last, step) in [
+            ([0x38, 0x30, 0, 0], 16_383, 1),
+            ([0x46, 0xa0, 0, 0], -16_384, -1),
+        ] {
+            let input = || Bool::new(Bytes::copy_from_slice(&bytes)).unwrap();
+            let previous = Vector {
+                x: last - step,
+                y: last - step,
             };
-            if n != 0 && b.flag(f.mv_sign, p[1]) {
-                -n
-            } else {
-                n
+            let mut b = input();
+            let v = pos
+                .offset(&mut b, &Probabilities::default(), previous, None)
+                .unwrap();
+            assert_eq!(v, Vector { x: last, y: last });
+            assert_eq!(b.shifted_bits(), 7);
+            for (base, axis) in [
+                (v, MotionComponent::Row),
+                (Vector { y: previous.y, ..v }, MotionComponent::Column),
+            ] {
+                let mut b = input();
+                assert!(matches!(
+                    pos.offset(&mut b, &Probabilities::default(), base, Some(8)),
+                    Err(DecodeError::MotionVector {
+                        macroblock: 601, subblock: Some(8), component, value,
+                    }) if value == last + step && component == axis
+                ));
+                if axis == MotionComponent::Row {
+                    assert!(b.shifted_bits() < 7);
+                }
             }
-        })
-    });
-    Vector {
-        x: base.x + dx,
-        y: base.y + dy,
+        }
     }
 }

@@ -500,3 +500,158 @@ fn wire_inspection_replays_hidden_units_without_replacing_a_preview() {
     assert!(inspect(&s, unit, None, &mut || true).is_err());
     check(cursor.decode_frame(&s, FrameId(2)), 2);
 }
+
+// 522×1 macroblocks. The libvpx key is a horizontal ramp (31..203),
+// U=98 and V=145. The following hand-coded, all-skip interframes retain
+// all three slots. Accumulate sixteen ±1023 quarter-sample deltas, then
+// code the last legal step or one step beyond it. In the sign-bias case
+// GOLDEN negates a LAST predictor. The last four records are invalid.
+// FFmpeg and libvpx agree on every legal plane. Each luma row repeats,
+// so the independent raw fixture stores one row per displayed picture.
+const MOTION: &[u8] = include_bytes!("vp8-motion.ivf");
+const MOTION_ROWS: &[u8] = include_bytes!("vp8-motion.y");
+
+#[test]
+fn vp8_motion_boundaries_keep_the_first_failing_decision_and_prior_slots() {
+    use codec_vp8::decode::{
+        CaptureMode, Component, DecodeError, Decoded, Decoder, FrameRequest, MotionComponent,
+    };
+    use wire_codec::{ByteReader, NodeStatus, WireDecodeWith, WireInspectWith};
+
+    let session = open(MOTION);
+    assert_eq!(session.frames.len(), 9);
+    let mut ordinary = Decoder::new();
+    let mut traced = Decoder::new();
+    let mut video = playback().video();
+    let width = 8352;
+    for (i, frame) in session.frames.iter().enumerate() {
+        let id = frame.sub_units[0];
+        let indexed = session.sub_unit(id).unwrap();
+        let bytes = session
+            .source
+            .slice_bytes(indexed.byte_range.clone())
+            .unwrap();
+        let mut input = ByteReader::new(bytes.clone());
+        let plain = Decoded::decode_with(
+            &mut input,
+            FrameRequest {
+                decoder: &mut ordinary,
+                origin: i,
+                capture: CaptureMode::None,
+                cancelled: &mut || false,
+            },
+        );
+        let (report, suffix) = Decoded::inspect_prefix_with(
+            bytes.clone(),
+            FrameRequest {
+                decoder: &mut traced,
+                origin: i,
+                capture: CaptureMode::Blocks,
+                cancelled: &mut || false,
+            },
+        );
+        assert_eq!(input.into_inner(), suffix);
+        assert!(suffix.is_empty());
+        if i >= 5 {
+            let (address, sub, value, field) = [
+                (16, None, 16_384, "motion_vector[1].mv_sign"),
+                (256, None, -16_385, "motion_vector[1].mv_sign"),
+                (16, Some(2), 16_384, "subblock[2].motion_vector[1].mv_sign"),
+                (257, None, 16_384, "mv_mode"),
+            ][i - 5];
+            for result in [plain, report.parsed] {
+                assert!(
+                    matches!(result, Err(DecodeError::MotionVector {
+                    macroblock, subblock, component:MotionComponent::Column, value:actual
+                }) if (macroblock, subblock, actual) == (address, sub, value)),
+                    "record {i}: {:?}",
+                    result.err()
+                );
+            }
+            let tree = report.tree;
+            let bad = tree.get(tree.diagnostics[0].node_id).unwrap();
+            assert_eq!(bad.status, NodeStatus::Invalid);
+            assert_eq!(bad.span, tree.diagnostics[0].span);
+            assert_eq!(
+                tree.node_path(bad.id),
+                format!(
+                    "compressed_partitions.control_partition.symbols.macroblock[{address}].{field}"
+                )
+            );
+            continue;
+        }
+        let plain = plain.unwrap();
+        let result = report.parsed.unwrap();
+        assert!(report.tree.diagnostics.is_empty());
+        let inspection = result.inspection.unwrap();
+        let expected = &MOTION_ROWS[i * width..][..width];
+        for decoded in [plain.picture.unwrap(), result.picture.unwrap()] {
+            assert!(
+                decoded.visible(Component::Y).all(|row| row == expected),
+                "record {i}"
+            );
+            for (c, value) in [(Component::U, 98), (Component::V, 145)] {
+                assert!(decoded.visible(c).flatten().all(|&v| v == value));
+            }
+        }
+        assert_eq!(plain.references.next, [0; 3]);
+        assert_eq!(result.references.next, [0; 3]);
+        let DecodeState::Ready(preview) = video.decode_frame(&session, frame.id) else {
+            panic!("record {i}")
+        };
+        assert!(
+            preview
+                .y_plane
+                .chunks_exact(width)
+                .all(|row| row == expected)
+        );
+        if i != 0 {
+            let (x, value) = [
+                (16 * 16, 16_383),
+                (256 * 16, -16_384),
+                (16 * 16 + 8, 16_383),
+                (257 * 16, 16_383),
+            ][i - 1];
+            assert_eq!(inspection.motion(x, 0, Component::Y).unwrap().x, value);
+            let details = preview
+                .blocks
+                .as_ref()
+                .unwrap()
+                .regions()
+                .unwrap()
+                .details((x, 0))
+                .unwrap();
+            let slot = &details.slots[usize::from(i == 4)];
+            assert_eq!(slot.before, Some(analyzer_core::presentation::PictureId(0)));
+            let vector = slot.motion.unwrap();
+            assert_eq!((vector.delta, vector.denominator.get()), ([value, 0], 4));
+        }
+    }
+
+    // No damaged update may poison the prior references.
+    let frame = &session.frames[1];
+    let follow = session
+        .source
+        .slice_bytes(frame.payload_range.clone())
+        .unwrap();
+    for decoder in [&mut ordinary, &mut traced] {
+        let retry = Decoded::decode_with_exact(
+            follow.clone(),
+            FrameRequest {
+                decoder,
+                origin: 9,
+                capture: CaptureMode::None,
+                cancelled: &mut || false,
+            },
+        )
+        .unwrap();
+        assert_eq!(retry.references.prior, [Some(0); 3]);
+        assert!(
+            retry
+                .picture
+                .unwrap()
+                .visible(Component::Y)
+                .all(|row| row == &MOTION_ROWS[width..2 * width])
+        );
+    }
+}
