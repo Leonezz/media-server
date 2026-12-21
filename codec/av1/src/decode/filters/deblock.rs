@@ -47,11 +47,11 @@ impl Grid {
         header: &FrameHeader,
         tiles: &[Tile],
         plane: usize,
+        (sx, sy): (usize, usize),
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Self, TileError> {
-        let sub = usize::from(plane != 0);
-        let cols = header.mi_cols >> sub;
-        let rows = header.mi_rows >> sub;
+        let cols = header.mi_cols >> sx;
+        let rows = header.mi_rows >> sy;
         let mut cells = vec![Cell::default(); cols * rows];
         for tile in tiles {
             for (n, leaf) in tile.blocks.iter().enumerate() {
@@ -63,7 +63,7 @@ impl Grid {
                 } else {
                     [strength(header, leaf, plane + 1); 2]
                 };
-                let prediction = [(leaf.width >> sub).max(4), (leaf.height >> sub).max(4)];
+                let prediction = [(leaf.width >> sx).max(4), (leaf.height >> sy).max(4)];
                 let transforms = tile
                     .transforms
                     .get(leaf.transforms.clone())
@@ -252,7 +252,13 @@ pub(super) fn run(
         if plane != 0 && header.loop_filter.level[plane + 1] == 0 {
             continue;
         }
-        let map = Grid::build(header, tiles, plane, cancelled)?;
+        let map = Grid::build(
+            header,
+            tiles,
+            plane,
+            frame.color.subsampling(plane),
+            cancelled,
+        )?;
         let config = Config {
             chroma: plane != 0,
             shift: frame.bit_depth - 8,

@@ -24,7 +24,7 @@ use crate::{
         validate_header_copy,
     },
     obu::{Av1Obu, Av1ObuExtensionHeader, Av1ObuHeader, Av1ObuType},
-    seq::{Av1BitDepth, Av1ColorConfig, Av1Profile, Av1SequenceHeader},
+    seq::{Av1ColorConfig, Av1SequenceHeader},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -122,11 +122,9 @@ pub struct Unit {
 
 impl Decoder {
     pub fn supports(sequence: &Av1SequenceHeader) -> bool {
-        let color = sequence.color_config;
-        sequence.seq_profile == Av1Profile::Main
-            && color.subsampling_x
-            && color.subsampling_y
-            && color.bit_depth != Av1BitDepth::Bit12
+        sequence
+            .color_config
+            .valid_for_profile(sequence.seq_profile)
     }
 
     pub fn new(sequence: Av1SequenceHeader) -> Result<Self> {

@@ -337,6 +337,36 @@ pub struct Av1ColorConfig {
 }
 
 impl Av1ColorConfig {
+    /// §6.4.1 and §6.4.2. These constraints also apply to configurations
+    /// constructed directly, where the syntax-implied values can disagree.
+    pub(crate) fn valid_for_profile(self, profile: Av1Profile) -> bool {
+        let (sx, sy) = (self.subsampling_x, self.subsampling_y);
+        let twelve = self.bit_depth == Av1BitDepth::Bit12;
+        if self.matrix_coefficients == CicpMatrixCoefficients::Identity
+            && (sx
+                || sy
+                || !self.color_description_present
+                || (self.is_srgb_identity() && !self.color_range))
+        {
+            return false;
+        }
+        if self.mono_chrome && (!sx || !sy || self.separate_uv_delta_q) {
+            return false;
+        }
+        match profile {
+            Av1Profile::Main => !twelve && sx && sy,
+            Av1Profile::High => !twelve && !self.mono_chrome && !sx && !sy,
+            Av1Profile::Professional if twelve => sx || !sy,
+            Av1Profile::Professional => self.mono_chrome || (sx && !sy),
+        }
+    }
+
+    fn is_srgb_identity(self) -> bool {
+        self.color_primaries == CicpColorPrimaries::Bt709
+            && self.transfer_characteristics == CicpTransferCharacteristics::Srgb
+            && self.matrix_coefficients == CicpMatrixCoefficients::Identity
+    }
+
     /// Number of independently coded planes (§5.5.2).
     pub const fn plane_count(self) -> usize {
         if self.mono_chrome { 1 } else { 3 }
@@ -797,6 +827,12 @@ impl Av1SequenceHeader {
                 reason: "High profile (1) does not allow mono_chrome=1".to_owned(),
             });
         }
+        if !cc.valid_for_profile(self.seq_profile) {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "color_config",
+                reason: "inconsistent profile, bit depth, matrix or chroma subsampling".to_owned(),
+            });
+        }
         let mut bw = MsbBitWriter::with_capacity(16);
         bw.write_bits(3, u64::from(self.seq_profile.as_u8()))?;
         bw.write_bit(self.still_picture);
@@ -832,10 +868,7 @@ impl Av1SequenceHeader {
         if cc.mono_chrome {
             bw.write_bit(cc.color_range);
         } else {
-            let is_srgb_identity = cc.color_primaries == CicpColorPrimaries::Bt709
-                && cc.transfer_characteristics == CicpTransferCharacteristics::Srgb
-                && cc.matrix_coefficients == CicpMatrixCoefficients::Identity;
-            if !is_srgb_identity {
+            if !cc.is_srgb_identity() {
                 bw.write_bit(cc.color_range);
                 if self.seq_profile == Av1Profile::Professional
                     && cc.bit_depth == Av1BitDepth::Bit12

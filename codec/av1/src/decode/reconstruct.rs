@@ -134,8 +134,10 @@ impl Context<'_> {
         predictor: &mut [i32],
         residual: &mut [i32],
     ) -> Result<(), TileError> {
-        let area = Area::transform(tx);
-        let Area { plane, x, y, w, h } = area;
+        let area = Area::transform(tx, self.seq.color_config);
+        let Area {
+            plane, x, y, w, h, ..
+        } = area;
         let picture = &mut self.result.frame;
         let depth = picture.bit_depth;
         let capture = &mut self.result.recording;

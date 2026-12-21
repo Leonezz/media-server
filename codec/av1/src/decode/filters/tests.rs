@@ -169,6 +169,41 @@ fn superres_uses_native_phase_and_accounts_for_padded_columns_at_the_right_edge(
 }
 
 #[test]
+fn self_guided_restoration_preserves_twelve_bit_intermediates() {
+    let mut h = frame_header(8, 8);
+    h.restoration.unit_size = [64, 32, 32];
+    h.restoration.frame_restoration_type = [2, 0, 0];
+    let mut t = tile(&h);
+    t.restoration.push(Restoration {
+        plane: 0,
+        row: 0,
+        col: 0,
+        kind: 2,
+        wiener: [[0; 3]; 2],
+        sgr_set: 0,
+        sgr_xqd: [0; 2],
+    });
+    let mut src = Frame::new(
+        8,
+        8,
+        crate::seq::Av1ColorConfig {
+            bit_depth: Av1BitDepth::Bit12,
+            ..sequence().color_config
+        },
+    )
+    .unwrap();
+    src.planes[0].data.fill(3072);
+    // A flat neighborhood has slope 1. The Q12 reciprocal products
+    // exceed i32::MAX for both radii, before rounding to 783169 / 784125.
+    for (weights, expected) in [([0, 0], 3071), ([31, 97], 3073)] {
+        t.restoration[0].sgr_xqd = weights;
+        let out =
+            restoration::run(&h, std::slice::from_ref(&t), &src, &src, &mut || false).unwrap();
+        assert!(out.planes[0].rows().flatten().all(|&v| v == expected));
+    }
+}
+
+#[test]
 fn restoration_uses_pre_cdef_rows_only_when_a_kernel_crosses_a_stripe() {
     let mut h = frame_header(8, 64);
     h.restoration.unit_size = [64, 32, 32];

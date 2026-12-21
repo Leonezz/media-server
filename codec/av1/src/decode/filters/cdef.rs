@@ -78,7 +78,7 @@ impl Strength {
 struct Block {
     origin: [usize; 2],
     bounds: [i32; 2],
-    extent: usize,
+    extent: [usize; 2],
     dir: usize,
     primary: Strength,
     secondary: Strength,
@@ -96,8 +96,8 @@ impl Block {
             ((self.dir + 6) & 7, self.secondary, [2, 1]),
         ];
         let [x0, y0] = self.origin;
-        for y in y0..y0 + self.extent {
-            for x in x0..x0 + self.extent {
+        for y in y0..y0 + self.extent[1] {
+            for x in x0..x0 + self.extent[0] {
                 let center = i32::from(src.at(x, y));
                 let mut low = center;
                 let mut high = center;
@@ -186,19 +186,28 @@ pub(super) fn run(
                     0
                 };
                 for plane in 0..src.planes.len() {
-                    let sub = usize::from(plane != 0);
-                    let extent = 8 >> sub;
+                    let (sx, sy) = src.color.subsampling(plane);
+                    let (width, height) = (8 >> sx, 8 >> sy);
                     let (initial, primary, secondary) = if plane == 0 {
                         (yp, adjusted, ys)
                     } else {
                         (uvp, uvp, uvs)
                     };
-                    let damping = cdef.damping + shift - sub as u8;
+                    let damping = cdef.damping + shift - u8::from(plane != 0);
+                    // §7.15.1: 4:2:2 halves horizontal distances only,
+                    // changing the nearest directional stencil for chroma.
+                    let dir = if initial == 0 {
+                        0
+                    } else if sx != sy {
+                        [7, 0, 2, 4, 5, 6, 6, 6][dir]
+                    } else {
+                        dir
+                    };
                     let block = Block {
-                        origin: [col * extent, row * extent],
-                        bounds: [(cols * extent) as i32, (rows * extent) as i32],
-                        extent,
-                        dir: if initial == 0 { 0 } else { dir },
+                        origin: [col * width, row * height],
+                        bounds: [(cols * width) as i32, (rows * height) as i32],
+                        extent: [width, height],
+                        dir,
                         primary: Strength::new(primary, damping),
                         secondary: Strength::new(secondary, damping),
                         parity: ((primary >> shift) & 1) as usize,

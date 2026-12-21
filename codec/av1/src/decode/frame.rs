@@ -126,6 +126,8 @@ impl Frame {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Area {
     pub plane: usize,
+    pub sx: usize,
+    pub sy: usize,
     pub x: usize,
     pub y: usize,
     pub w: usize,
@@ -133,20 +135,26 @@ pub(super) struct Area {
 }
 
 impl Area {
-    pub fn block(b: &super::tiles::Leaf, plane: usize) -> Self {
-        let sub = usize::from(plane > 0);
+    pub fn block(b: &super::tiles::Leaf, plane: usize, color: Av1ColorConfig) -> Self {
+        let (sx, sy) = color.subsampling(plane);
         Self {
             plane,
-            x: (usize::from(b.x) >> (2 + sub)) * 4,
-            y: (usize::from(b.y) >> (2 + sub)) * 4,
-            w: (usize::from(b.width) >> sub).max(4),
-            h: (usize::from(b.height) >> sub).max(4),
+            sx,
+            sy,
+            x: (usize::from(b.x) >> (2 + sx)) * 4,
+            y: (usize::from(b.y) >> (2 + sy)) * 4,
+            w: (usize::from(b.width) >> sx).max(4),
+            h: (usize::from(b.height) >> sy).max(4),
         }
     }
 
-    pub fn transform(tx: &super::tiles::Transform) -> Self {
+    pub fn transform(tx: &super::tiles::Transform, color: Av1ColorConfig) -> Self {
+        let plane = usize::from(tx.plane);
+        let (sx, sy) = color.subsampling(plane);
         Self {
-            plane: tx.plane.into(),
+            plane,
+            sx,
+            sy,
             x: tx.x.into(),
             y: tx.y.into(),
             w: tx.width.into(),
