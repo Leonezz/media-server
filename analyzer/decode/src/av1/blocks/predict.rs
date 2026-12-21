@@ -109,7 +109,11 @@ impl Map {
                     }
                     None => self.picture,
                 });
-                input.motion = Some(motion(source.motion, prediction.plane));
+                let sampling = self
+                    .layout
+                    .sampling(input.component)
+                    .ok_or(EvidenceError::Unverified)?;
+                input.motion = Some(motion(source.motion, sampling));
                 input.source_patch = Some(source.patch);
             }
             for read in prediction.reads {

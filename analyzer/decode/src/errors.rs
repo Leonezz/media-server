@@ -172,7 +172,7 @@ fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
         }
         Some(DecodeError::Unsupported) => (
             "av1.unsupported",
-            "AV1 preview requires Main profile, 4:2:0 at 8 or 10 bits",
+            "Unsupported AV1 profile, bit depth or color configuration",
         ),
         Some(DecodeError::Tile(TileError::Limit)) => {
             ("av1.size", "AV1 picture exceeds the decode limit")

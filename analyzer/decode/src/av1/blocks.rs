@@ -1,7 +1,7 @@
 use std::{any::Any, fmt, num::NonZeroU8};
 
 use analyzer_playback::{
-    BlockProbe, CodingRegion,
+    BlockProbe, CodingRegion, PlaneLayout,
     dependencies::Point,
     model::{BlockRect, PictureGeometry},
     reconstruction::Component,
@@ -73,10 +73,13 @@ fn transform(tx: &Transform) -> BlockRect {
     }
 }
 
-fn motion([row, col]: Mv, plane: usize) -> Displacement {
+fn motion([row, col]: Mv, (sx, sy): (u8, u8)) -> Displacement {
+    // Motion vectors use eighths of a luma sample. Express both axes in
+    // native plane samples with one denominator, including 4:2:2.
+    let sub = sx.max(sy);
     Displacement {
-        delta: [col, row].map(i32::from),
-        denominator: NonZeroU8::new(if plane == 0 { 8 } else { 16 }).unwrap(),
+        delta: [i32::from(col) << (sub - sx), i32::from(row) << (sub - sy)],
+        denominator: NonZeroU8::new(8 << sub).unwrap(),
     }
 }
 
@@ -107,8 +110,9 @@ impl fmt::Debug for Map {
 }
 
 impl Map {
-    fn scale(&self, plane: usize) -> Option<Upscale> {
-        (self.header.superres_denom != 8).then(|| Upscale::new(&self.header, u32::from(plane > 0)))
+    fn scale(&self, component: Component) -> Option<Upscale> {
+        let (sx, _) = self.layout.sampling(component)?;
+        (self.header.superres_denom != 8).then(|| Upscale::new(&self.header, u32::from(sx)))
     }
 
     fn at(&self, (x, y): Point) -> Option<(usize, &Leaf, &Transform)> {
@@ -120,7 +124,7 @@ impl Map {
     }
 
     fn visible(&self, mut rect: BlockRect) -> BlockRect {
-        if let Some(scale) = self.scale(0) {
+        if let Some(scale) = self.scale(Component::Y) {
             let left = scale.edge(rect.x);
             rect.width = scale.edge(rect.x + rect.width) - left;
             rect.x = left;
@@ -140,7 +144,7 @@ impl Map {
                 if logical > 0 {
                     emit(
                         usize::from(self.header.ref_frame_idx[logical as usize - 1]),
-                        motion(b.mv[n], 0),
+                        motion(b.mv[n], (0, 0)),
                     );
                 }
             }
@@ -182,8 +186,12 @@ impl BlockProbe for Map {
 }
 
 impl RegionProbe for Map {
+    fn plane_layout(&self) -> PlaneLayout {
+        self.layout
+    }
+
     fn coded_luma(&self, (x, y): Point) -> Point {
-        (self.scale(0).map_or(x, |s| s.coded(x)), y)
+        (self.scale(Component::Y).map_or(x, |s| s.coded(x)), y)
     }
 
     fn layout(&self, point: Point) -> Option<RegionLayout> {
@@ -321,5 +329,18 @@ impl RegionProbe for Map {
 
     fn sample(&self, point: Point, component: Component) -> Result<SampleEvidence, EvidenceError> {
         self.trace(point, component)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::motion;
+
+    #[test]
+    fn chroma_displacement_keeps_vertical_precision_in_422() {
+        let mv = motion([-3, 5], (1, 0));
+        assert_eq!((mv.delta, mv.denominator.get()), ([5, -6], 16));
+        let mv = motion([-3, 5], (0, 0));
+        assert_eq!((mv.delta, mv.denominator.get()), ([5, -3], 8));
     }
 }
