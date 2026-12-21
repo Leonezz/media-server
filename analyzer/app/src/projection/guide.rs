@@ -66,7 +66,7 @@ impl SessionState {
     }
 
     fn clock_guide(&self) -> ContextGuide {
-        let Some(window) = timing_window(self, 1) else {
+        let Some(window) = timing_window(self, 1, None) else {
             return guide(t!("guide_select_media"), t!("guide_media"));
         };
         let p = window.selected();

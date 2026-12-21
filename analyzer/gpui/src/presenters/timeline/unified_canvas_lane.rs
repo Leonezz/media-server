@@ -105,7 +105,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
     }
 
     fn height(&self) -> LaneHeightSpec {
-        LaneHeightSpec::Flex { min: px(88.) }
+        LaneHeightSpec::Flex { min: px(54.) }
     }
 
     fn is_visible(&self, _ctx: &TimelineLaneContext<'_>) -> bool {
@@ -741,29 +741,6 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                             if let Ok(path) = pb.build() {
                                 window.paint_path(path, colors::config());
                             }
-                        }
-
-                        // Subtle horizontal scroll indicator thumb at the very bottom when scrollable
-                        let content_width = total_width * zoom;
-                        if content_width > vw + 1.0 {
-                            let track_y = oy + vh - 3.5;
-                            window.paint_quad(fill(
-                                gpui::Bounds::new(
-                                    point(px(ox), px(track_y)),
-                                    size(px(vw), px(2.5)),
-                                ),
-                                colors::bg_canvas(),
-                            ));
-                            let thumb_w = ((vw / content_width) * vw).max(28.0).min(vw);
-                            let max_scroll = (content_width - vw).max(1.0);
-                            let thumb_x = ox + (scroll_x / max_scroll) * (vw - thumb_w);
-                            window.paint_quad(fill(
-                                gpui::Bounds::new(
-                                    point(px(thumb_x), px(track_y)),
-                                    size(px(thumb_w), px(2.5)),
-                                ),
-                                colors::border_bright(),
-                            ));
                         }
                     },
                 )

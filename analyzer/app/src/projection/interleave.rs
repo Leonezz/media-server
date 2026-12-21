@@ -136,19 +136,23 @@ impl SessionState {
         }
     }
 
-    pub fn interleave_window(&self, count: usize) -> Option<InterleaveWindow> {
+    pub fn interleave_window(
+        &self,
+        count: usize,
+        first: Option<FrameId>,
+    ) -> Option<InterleaveWindow> {
         let session = &self.session;
         let selected = self.inspected_frame()?.0 as usize;
-        let count = count.clamp(1, 31).min(session.frames.len());
-        let start = selected
-            .saturating_sub(count / 2)
-            .min(session.frames.len() - count);
-        if selected >= start + count {
-            return None;
-        }
+        let range = super::timing::timing_range(
+            session.frames.len(),
+            selected,
+            count,
+            first.map(|id| id.0 as usize),
+        )?;
+        let start = range.start;
         let mut layers = SyntaxLayers::NONE;
-        let mut records = Vec::with_capacity(count);
-        for f in session.frames.range(start..start + count) {
+        let mut records = Vec::with_capacity(range.len());
+        for f in session.frames.range(range) {
             let point = TimingPoint::new(session, f.id)?;
             let transport = self.transport_parts(f);
             let tag = match session.format.layout() {
@@ -477,7 +481,7 @@ mod tests {
     fn interleaving_keeps_the_two_packet_fragments_distinct_and_back_restores_the_field() {
         let (mut engine, frame) = fixture();
         let tab = engine.active_tab();
-        let grid = tab.interleave_window(7).unwrap();
+        let grid = tab.interleave_window(7, None).unwrap();
         assert_eq!(grid.records.len(), 7);
         assert!(
             grid.records
@@ -501,7 +505,7 @@ mod tests {
                 .description
                 .contains("Chunk #2 · Transport #3")
         );
-        let previous = timing_window(tab, 7).unwrap().previous.unwrap();
+        let previous = timing_window(tab, 7, None).unwrap().previous.unwrap();
         assert_ne!(previous.id.0 + 1, frame.0);
         for part in &column.transport {
             let TimingField::Wire(id) = part.field else {
@@ -529,7 +533,7 @@ mod tests {
         }
         engine.reduce(AppCommand::SetStripTransport(true));
         let tab = engine.active_tab();
-        let media = tab.interleave_window(5).unwrap();
+        let media = tab.interleave_window(5, None).unwrap();
         assert!(!media.layers.contains(SyntaxLayer::Transport));
         let before = tab.current_position();
         engine.reduce(AppCommand::SelectTimingField {
@@ -589,7 +593,7 @@ mod tests {
             assert_eq!(dispatch(&mut engine, field), name);
         }
         let tab = engine.active_tab();
-        let grid = tab.interleave_window(3).unwrap();
+        let grid = tab.interleave_window(3, None).unwrap();
         let second = grid.records[grid.selected].transport[1].field;
         assert_eq!(dispatch(&mut engine, second), "nalu_length");
         let id = engine.active_tab().selection.selected_node_id.unwrap();

@@ -145,7 +145,30 @@ pub fn previous_media(session: &AnalysisSession, id: FrameId) -> Option<TimingPo
         .and_then(|&fid| TimingPoint::new(session, fid))
 }
 
-pub fn timing_window(tab: &SessionState, count: usize) -> Option<TimingWindow> {
+/// Keep visible records under the pointer. Only recenter on a jump outside
+/// the window, and always fill the last window when fewer records remain.
+pub(super) fn timing_range(
+    len: usize,
+    selected: usize,
+    count: usize,
+    first: Option<usize>,
+) -> Option<std::ops::Range<usize>> {
+    if selected >= len {
+        return None;
+    }
+    let count = count.clamp(1, 31).min(len);
+    let start = first
+        .filter(|&start| start <= selected && selected - start < count)
+        .unwrap_or_else(|| selected.saturating_sub(count / 2))
+        .min(len - count);
+    Some(start..start + count)
+}
+
+pub fn timing_window(
+    tab: &SessionState,
+    count: usize,
+    first: Option<FrameId>,
+) -> Option<TimingWindow> {
     let session = &tab.session;
     let id = tab.inspected_frame()?;
     let current = session.frame(id)?;
@@ -154,13 +177,13 @@ pub fn timing_window(tab: &SessionState, count: usize) -> Option<TimingWindow> {
     if frames.get(index) != Some(&id) {
         return None;
     }
-    let count = count.clamp(1, 31);
-    let start = index
-        .saturating_sub(count / 2)
-        .min(frames.len().saturating_sub(count));
-    let end = (start + count).min(frames.len());
+    let first = first.and_then(|id| {
+        let start = frames.partition_point(|&fid| fid < id);
+        (frames.get(start) == Some(&id)).then_some(start)
+    });
+    let range = timing_range(frames.len(), index, count, first)?;
     let points: Vec<_> = frames
-        .range(start..end)
+        .range(range)
         .filter_map(|&fid| TimingPoint::new(session, fid))
         .collect();
     let selected = points.iter().position(|p| p.id == id)?;
@@ -222,6 +245,49 @@ mod tests {
     use analyzer_inputs::{EntityAnchor, demo};
 
     #[test]
+    fn selecting_a_visible_record_keeps_the_same_track_and_interleave_columns() {
+        let session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let track = session
+            .tracks
+            .iter()
+            .map(|t| session.track_frames(t.id))
+            .max_by_key(|frames| frames.len())
+            .unwrap();
+        let ids: Vec<_> = track.range(..8).copied().collect();
+        let (mut tab, _) = SessionState::new(SessionId(7), "demo".into(), None, false, session);
+        tab.select_anchor(EntityAnchor::Frame(ids[2]), true);
+        let before = timing_window(&tab, 5, None).unwrap();
+        tab.select_anchor(EntityAnchor::Frame(ids[4]), true);
+        let after = timing_window(&tab, 5, Some(before.points[0].id)).unwrap();
+        assert_eq!(after.selected, 4);
+        assert!(
+            before
+                .points
+                .iter()
+                .map(|p| p.id)
+                .eq(after.points.iter().map(|p| p.id))
+        );
+        tab.select_anchor(EntityAnchor::Frame(ids[7]), true);
+        let outside = timing_window(&tab, 5, Some(after.points[0].id)).unwrap();
+        assert_eq!(outside.selected().id, ids[7]);
+        assert_ne!(outside.points[0].id, ids[0]);
+
+        tab.select_anchor(EntityAnchor::Frame(FrameId(4)), true);
+        let grid = tab.interleave_window(5, None).unwrap();
+        tab.select_anchor(EntityAnchor::Frame(FrameId(6)), true);
+        let next = tab
+            .interleave_window(5, Some(grid.records[0].point.id))
+            .unwrap();
+        assert_eq!(next.selected, 4);
+        assert!(
+            grid.records
+                .iter()
+                .map(|r| r.point.id)
+                .eq(next.records.iter().map(|r| r.point.id))
+        );
+    }
+
+    #[test]
     fn repeated_sequence_header_does_not_report_a_decode_clock_rollback() {
         let bytes = demo::build_demo_flv_bytes();
         let original =
@@ -240,7 +306,7 @@ mod tests {
         let (mut tab, _) = SessionState::new(SessionId(1), "repeat".into(), None, false, session);
         tab.analysis_view = crate::AnalysisView::Timing;
         tab.select_anchor(EntityAnchor::Frame(id), true);
-        let window = timing_window(&tab, 1).unwrap();
+        let window = timing_window(&tab, 1, None).unwrap();
         assert_eq!(window.selected().dts, Some(0));
         assert!(window.previous.is_none());
         assert_eq!(window.delta(Axis::Decode), None);
@@ -259,7 +325,7 @@ mod tests {
             .unwrap();
         let (mut tab, _) = SessionState::new(SessionId(10), "demo".into(), None, false, session);
         tab.select_anchor(EntityAnchor::Frame(id), true);
-        let model = timing_window(&tab, 7).unwrap();
+        let model = timing_window(&tab, 7, None).unwrap();
         assert_eq!(model.clock, Axis::Decode);
         assert!(model.delta(Axis::Decode).unwrap() < 0);
         assert!(!model.available.contains(&Axis::Arrival));
@@ -273,7 +339,7 @@ mod tests {
         assert_eq!(model.points[model.selected].id, id);
         assert!(tab.session.next_clean_keyframe(id).is_some());
         tab.timeline_axis = Axis::Source;
-        let plain = timing_window(&tab, 1000).unwrap();
+        let plain = timing_window(&tab, 1000, None).unwrap();
         assert!(plain.order.is_sorted());
         assert_eq!(tab.selection.selected_frame, Some(id));
         assert!(plain.points.len() <= 31);

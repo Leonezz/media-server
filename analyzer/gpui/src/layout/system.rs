@@ -18,6 +18,7 @@ use crate::{
     components::{action, bytes, heading, primary, readout, tool},
     design::{self, colors, layout::Workspace, metrics},
     platform::{
+        preferences::DesktopSettings,
         resources::{Sampler, Usage},
         update::{self, Update},
     },
@@ -91,7 +92,7 @@ impl SystemStatus {
             update: UpdateState::Idle,
             _poll: poll,
         };
-        if update::automatic() {
+        if update::automatic() && cx.global::<DesktopSettings>().check_updates {
             status.run(None, cx);
         }
         status
@@ -179,13 +180,18 @@ impl SystemStatus {
         });
     }
 
-    fn expanded(window: &Window) -> bool {
-        !Workspace::current(window.viewport_size().width).narrow
+    fn expanded(window: &Window, show_resources: bool) -> bool {
+        show_resources && !Workspace::current(window.viewport_size().width).narrow
     }
 
-    pub fn remaining_width(window: &Window) -> Pixels {
+    pub fn remaining_width(window: &Window, show_resources: bool) -> Pixels {
         let width = window.viewport_size().width / design::current().text_size.factor();
-        width - px(if Self::expanded(window) { 360. } else { 40. })
+        width
+            - px(if Self::expanded(window, show_resources) {
+                412.
+            } else {
+                40.
+            })
     }
 
     fn readings(&self) -> [String; 3] {
@@ -246,7 +252,7 @@ impl Render for SystemStatus {
             version = badge.unwrap_or(update::VERSION)
         )
         .into_owned();
-        let expanded = Self::expanded(window);
+        let expanded = Self::expanded(window, cx.global::<DesktopSettings>().show_resources);
         tool("system-status")
             .flex_none()
             .accessibility_label(label.clone())
@@ -257,16 +263,23 @@ impl Render for SystemStatus {
                 button.text_color(colors::accent())
             })
             .when(expanded, |button| {
+                // Periodic samples must not move the selection or status actions.
+                let reading = |width: f32, value: String| {
+                    div().w(metrics().small * width).truncate().child(value)
+                };
                 button.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(12.))
+                        .gap(px(8.))
                         .text_size(metrics().small)
                         .text_color(colors::text_secondary())
-                        .child(format!("CPU {cpu}"))
-                        .child(format!("GPU {gpu}"))
-                        .child(t!("system_memory", memory = ram).into_owned())
+                        .child(reading(6.8, format!("CPU {cpu}")))
+                        .child(reading(8.8, format!("GPU {gpu}")))
+                        .child(reading(
+                            10.6,
+                            t!("system_memory", memory = ram).into_owned(),
+                        ))
                         .child(
                             div().text_color(colors::accent()).child(
                                 badge
@@ -312,7 +325,15 @@ impl Render for Details {
             (t!("system_threads"), threads),
         ];
         let (message, button) = match &status.update {
-            UpdateState::Idle => (t!("system_manual").into_owned(), t!("action_check_update")),
+            UpdateState::Idle => (
+                if update::automatic() {
+                    t!("prefs_check_off")
+                } else {
+                    t!("system_manual")
+                }
+                .into_owned(),
+                t!("action_check_update"),
+            ),
             UpdateState::Checking => (t!("system_checking").into(), t!("system_check_progress")),
             UpdateState::Current => (t!("system_latest").into(), t!("system_recheck")),
             UpdateState::Available(release) if release.installable => (

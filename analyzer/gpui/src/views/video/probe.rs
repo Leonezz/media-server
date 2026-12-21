@@ -23,28 +23,35 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
     let engine = services.engine.clone();
     let vp_unlock = services.viewport.clone();
     let vp_center = services.viewport.clone();
+    let m = crate::design::metrics();
 
+    // Decoding, hovering, switching overlays and opening the histogram must
+    // not move the sampled image out from under the pointer.
     div()
+        .id("video-probe-bar")
         .w_full()
+        .h(m.toolbar)
+        .flex_none()
+        .overflow_x_scroll()
         .bg(colors::bg_panel())
         .border_t_1()
         .border_color(colors::border())
         .px_3()
-        .py_1()
         .flex()
-        .flex_col()
-        .gap_1()
+        .items_center()
+        .gap_2()
         .child(
             div()
                 .id("video-probe-controls")
-                .w_full()
-                .h(px(24.))
-                .flex_none()
+                .flex_1()
+                .min_w(m.small * 16.)
+                .h(m.control)
                 .overflow_x_scroll()
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_xs()
+                .whitespace_nowrap()
+                .text_size(m.small)
                 .when_some(sample, |el, pixel| {
                     let swatch = u32::from_be_bytes([0, pixel.r, pixel.g, pixel.b]);
                     let planes = if decoded.is_some_and(|frame| frame.source_bit_depth > 8) {
@@ -94,7 +101,11 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                             .min_w_0()
                             .truncate()
                             .text_color(colors::text_muted())
-                            .child(t!("probe_help")),
+                            .child(if decoded.is_some() {
+                                t!("probe_help")
+                            } else {
+                                t!("probe_waiting")
+                            }),
                     )
                 })
                 .when_some(trace_point, |el, point| {
@@ -140,7 +151,7 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
         )
         .when_some(
             decoded.and_then(|frame| blocks::readout(services, cx, frame)),
-            |el, row| el.child(row),
+            |el, row| el.child(div().flex_1().min_w(m.small * 15.).child(row)),
         )
         .when_some(hist, |el, h| {
             let (label, bins) = match store.active_channel_view() {
@@ -151,8 +162,9 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
             let peak = bins.iter().copied().max().unwrap_or(1).max(1);
             el.child(
                 div()
-                    .w_full()
-                    .h(px(46.))
+                    .w(m.small * 20.)
+                    .flex_none()
+                    .h(m.control)
                     .bg(colors::bg_surface())
                     .border_1()
                     .border_color(colors::border())
@@ -171,7 +183,10 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                     )
                     .children(bins.iter().map(|&count| {
                         let frac = count as f32 / peak as f32;
-                        div().flex_1().h(px(frac * 32.0)).bg(colors::field())
+                        div()
+                            .flex_1()
+                            .h((m.control - px(10.)) * frac)
+                            .bg(colors::field())
                     })),
             )
         })

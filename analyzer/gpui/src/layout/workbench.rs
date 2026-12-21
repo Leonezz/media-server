@@ -1,6 +1,7 @@
 mod preferences;
 mod views;
 
+pub(super) use preferences::open_preferences;
 pub(super) use views::LayoutPreferences;
 
 use super::{
@@ -37,6 +38,7 @@ use crate::{
         ToggleHistogram, ToggleLiveBar, TogglePosition, ToggleSingleKeys, ZoomIn, ZoomOut,
     },
     design::colors,
+    platform::preferences::DesktopSettings,
     stores::{AppServices, EngineStore},
     views::bitstream::BitstreamView,
     widgets::{
@@ -229,7 +231,7 @@ impl AnalyzerWorkbench {
         let cmd_state = cx.new(|cx| CommandState::new(window, cx));
         let focus = self.focus_handle.clone();
         let initial_focus = Cell::new(true);
-        let sections = crate::actions::palette(self.services.engine.read(cx).single_keys);
+        let sections = crate::actions::palette(cx.global::<DesktopSettings>().single_keys);
         let mut groups = Vec::new();
         let mut targets = Vec::new();
         for (heading, entries) in sections {
@@ -579,7 +581,7 @@ impl Render for AnalyzerWorkbench {
             || self.live_bar.read(cx).is_focused(window, cx);
         let key_ctx = if editing_input {
             "AnalyzerWorkbench editing=true shortcuts=false"
-        } else if self.services.engine.read(cx).single_keys {
+        } else if cx.global::<DesktopSettings>().single_keys {
             "AnalyzerWorkbench editing=false shortcuts=true"
         } else {
             "AnalyzerWorkbench editing=false shortcuts=false"
@@ -607,7 +609,7 @@ impl Render for AnalyzerWorkbench {
                     && !ev.prefer_character_input
                     && !w.has_active_dialog(cx)
                     && !w.has_focused_input(cx)
-                    && this.services.engine.read(cx).single_keys
+                    && cx.global::<DesktopSettings>().single_keys
                     && (this.focus_handle.is_focused(w)
                         || this.stage.focus_handle(cx).is_focused(w)
                         || this.services.audio_context.read(cx).focus.is_focused(w))
@@ -694,9 +696,6 @@ impl Render for AnalyzerWorkbench {
             .on_action(cx.listener(|this, _: &PrevInspectorRow, w, cx| {
                 this.move_cursor(false, false, w, cx)
             }))
-            .on_action(cx.listener(|this, _: &crate::actions::Preferences, w, cx| {
-                this.open_preferences(w, cx)
-            }))
             .on_action(cx.listener(Self::on_toggle_filter_mode))
             .on_action(cx.listener(Self::on_focus_filter))
             .on_action(cx.listener(Self::on_toggle_live_bar))
@@ -711,11 +710,8 @@ impl Render for AnalyzerWorkbench {
             .on_action(cx.listener(|this, _: &ClearRecordFilter, w, cx| {
                 this.services.dispatch(AppCommand::ClearFilter, Some(w), cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleSingleKeys, _, cx| {
-                this.services.engine.update(cx, |store, cx| {
-                    store.single_keys = !store.single_keys;
-                    cx.notify();
-                });
+            .on_action(cx.listener(|_, _: &ToggleSingleKeys, _, cx| {
+                DesktopSettings::change(cx, |prefs| prefs.single_keys = !prefs.single_keys);
             }))
             .on_action(cx.listener(Self::on_clear_range))
             .on_action(cx.listener(Self::on_zoom_in))

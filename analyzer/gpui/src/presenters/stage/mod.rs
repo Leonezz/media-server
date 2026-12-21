@@ -4,9 +4,8 @@ pub mod signaling;
 pub use config::ConfigStagePresenter;
 pub use signaling::MessageStagePresenter;
 
-use analyzer_app::AppCommand;
-use analyzer_app::{SummaryRow, SummarySection};
-use analyzer_core::{DiagnosticSeverity, EntityAnchor};
+use analyzer_app::{AppCommand, SessionState, SummaryRow, SummarySection};
+use analyzer_core::{DiagnosticIssue, DiagnosticSeverity, EntityAnchor};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, Styled, div,
     prelude::FluentBuilder, px,
@@ -110,31 +109,30 @@ pub(crate) fn render_syntax_highlights(services: &AppServices, cx: &App) -> Opti
     Some(render_summary_section(&sec).into_any_element())
 }
 
-/// Render Stream Doctor issues scoped to the active frame/packet (or top issues for Header).
-pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Option<AnyElement> {
-    let tab = services.engine.read(cx).active_tab();
-    let matched: Vec<_> = match tab.selection.anchor {
-        EntityAnchor::Frame(_) | EntityAnchor::SubUnit(_)
-            if tab.selection.selected_frame.is_some() =>
-        {
-            let target_fid = tab.selection.selected_frame?;
-            tab.session
-                .issues_for_frame(target_fid)
-                .into_iter()
-                .cloned()
-                .collect()
-        }
-        EntityAnchor::Packet(pid) => tab.session.issues_for_packet(pid).cloned().collect(),
+/// The compact video indicator and the expanded report must refer to the
+/// same frame, packet or header, including when a sub-unit is selected.
+pub(crate) fn entity_issues(tab: &SessionState) -> Vec<&DiagnosticIssue> {
+    match tab.selection.anchor {
+        EntityAnchor::Frame(_) | EntityAnchor::SubUnit(_) => tab
+            .selection
+            .selected_frame
+            .map(|id| tab.session.issues_for_frame(id))
+            .unwrap_or_default(),
+        EntityAnchor::Packet(pid) => tab.session.issues_for_packet(pid).collect(),
         EntityAnchor::ContainerHeader => tab
             .session
             .prioritized_diagnostics()
             .iter()
             .take(4)
-            .filter_map(|id| tab.session.diagnostics.get(id.0 as usize).cloned())
+            .filter_map(|id| tab.session.diagnostics.get(id.0 as usize))
             .collect(),
         _ => Vec::new(),
-    };
+    }
+}
 
+pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Option<AnyElement> {
+    let tab = services.engine.read(cx).active_tab();
+    let matched = entity_issues(tab);
     if matched.is_empty() {
         return None;
     }
@@ -165,7 +163,7 @@ pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
                     DiagnosticSeverity::Warning => StatusBadge::new(t!("present_warning")).warn(),
                     DiagnosticSeverity::Info => StatusBadge::new(t!("present_info")).config(),
                 };
-                let (title, detail) = crate::widgets::evidence::describe(&tab.session, &issue);
+                let (title, detail) = crate::widgets::evidence::describe(&tab.session, issue);
                 let title = title.into_owned();
                 data::action_row(
                     ("stage-diag", diag_id.0 as usize),
@@ -196,7 +194,7 @@ pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
                             div()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(colors::text_primary())
-                                .child(issue.code),
+                                .child(issue.code.clone()),
                         )
                         .child(
                             div()

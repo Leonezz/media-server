@@ -21,7 +21,7 @@ use gpui_kit::component::{
 };
 use rust_i18n::t;
 
-use super::{Timeline, granularity};
+use super::{Timeline, timeline_toolbar};
 use crate::{components::bytes, design::colors};
 use axis::{Span, display_time};
 use plot::{Overlay, Plot};
@@ -37,7 +37,6 @@ pub(super) struct State {
 struct Cursor {
     time: i64,
     audio: bool,
-    overview: bool,
 }
 impl Cursor {
     fn target(self, tab: &SessionState) -> Option<EntityAnchor> {
@@ -112,17 +111,11 @@ impl Scale {
         }
         let fraction = self.fraction(bounds, p);
         let y = f32::from(p.y - bounds.origin.y);
-        let h = f32::from(bounds.size.height) - if self.total == self.window { 0. } else { 10. };
-        let overview = y > h;
+        let h = f32::from(bounds.size.height);
         let audio = self.only_audio || (self.both && y >= plot::split(h, true));
         Some(Cursor {
             audio,
-            overview,
-            time: if overview {
-                self.total.at(fraction)
-            } else {
-                self.window.at(fraction)
-            },
+            time: self.window.at(fraction),
         })
     }
 }
@@ -169,9 +162,6 @@ impl Timeline {
 
     fn hover_time(&self, tab: &SessionState, p: Cursor) -> String {
         let time = display_time(p.time);
-        if p.overview {
-            return t!("timeline_center_at", time = time).into_owned();
-        }
         let id = match p.target(tab) {
             Some(EntityAnchor::Frame(id)) => id,
             Some(EntityAnchor::TrackTime { .. }) => {
@@ -202,7 +192,12 @@ impl Timeline {
         s
     }
 
-    pub(super) fn render_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_clock(
+        &mut self,
+        pan: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let engine = &self.services.engine.read(cx).engine;
         let tab = engine.active_tab();
         if self.interaction.id != Some(tab.id) {
@@ -210,21 +205,9 @@ impl Timeline {
             self.interaction.id = Some(tab.id);
         }
         let lanes = tab.presentation_lanes();
-        let bar = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .flex_none()
-            .whitespace_nowrap()
-            .text_xs()
-            .child(granularity(&self.services, tab).flex_none());
+        let bar = timeline_toolbar(&self.services, tab);
         let body = div()
-            .h(px(if window.viewport_size().height < px(780.) {
-                128.
-            } else {
-                185.
-            }))
+            .h(super::timeline_height(window))
             .w_full()
             .flex()
             .flex_col()
@@ -234,7 +217,7 @@ impl Timeline {
             .border_color(colors::border());
         let Some(total) = lanes.extent().map(Span::from) else {
             let svc = self.services.clone();
-            return body.justify_center().px_3().child(
+            return body.child(
                 bar.child(t!("timeline_hidden")).child(
                     Button::new("clock-show")
                         .small()
@@ -267,6 +250,11 @@ impl Timeline {
         let cursor = selected_time(tab, lanes);
         let state = self.clocks.active(engine);
         let mut span = state.view.map_or(total, |range| range.within(total));
+        if let Some(fraction) = pan {
+            span = span.scroll_to(total, fraction);
+            state.view = (span != total).then_some(span);
+            self.interaction.clear();
+        }
         if state.last != cursor && self.interaction.down.is_none() {
             state.last = cursor;
             if let Some(time) = cursor
@@ -300,8 +288,7 @@ impl Timeline {
             )
             .into_owned()
         } else if let Some(p) = hover {
-            if !p.overview
-                && !p.audio
+            if !p.audio
                 && let Some(total) = plot.column_summary(p.time)
             {
                 let at = display_time(p.time);
@@ -340,9 +327,6 @@ impl Timeline {
             format!("{zoom:.0}×")
         };
         let bar = bar
-            .h(px(38.))
-            .flex_none()
-            .px_3()
             .border_b_1()
             .border_color(colors::border())
             .child(
@@ -371,7 +355,7 @@ impl Timeline {
                         }),
                 )
             })
-            .when(width > 1060. && range.is_none() && hover.is_none(), |el| {
+            .when(width > 1060. && range.is_none(), |el| {
                 el.child(div().text_color(colors::text_muted()).child(if local {
                     t!("timeline_local")
                 } else if plot.video.interval_us.is_some() {
@@ -445,6 +429,7 @@ impl Timeline {
                         Button::new("clock-fit")
                             .xsmall()
                             .ghost()
+                            .min_w(crate::design::metrics().small * 4.5)
                             .label(zoom_text)
                             .tooltip(t!("timeline_fit"))
                             .on_click(
@@ -457,25 +442,34 @@ impl Timeline {
                         t!("timeline_zoom_in"),
                         span.zoom(total, 2., focus),
                     ))
-                    .when_some(cursor.filter(|_| span != total), |el, t| {
-                        el.child(control(
-                            "clock-center",
-                            IconName::LocateFixed,
-                            t!("timeline_center_frame"),
-                            span.center(total, t),
-                        ))
-                    }),
+                    .child(control(
+                        "clock-center",
+                        IconName::LocateFixed,
+                        t!("timeline_center_frame"),
+                        cursor.map_or(span, |t| span.center(total, t)),
+                    )),
             );
         let overlay = Overlay {
             playhead,
             range,
-            hover: hover.filter(|p| !p.overview).map(|p| p.time),
+            hover: hover.map(|p| p.time),
             audio: plot.audio_bars(&self.waveforms.cache),
-            all: total,
         };
+        let width = (f32::from(bounds.get().size.width) - plot::LEGEND - plot::RIGHT).max(0.);
+        let track = self
+            .track
+            .render(width, width * zoom as f32, span.scroll_position(total));
         self.schedule_media(&ids, &[], window, cx);
         body.child(bar)
             .child(self.clock_canvas(scale, plot, overlay, cx))
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .pl(px(plot::LEGEND))
+                    .pr(px(plot::RIGHT))
+                    .child(track),
+            )
     }
 
     fn clock_canvas(
@@ -525,10 +519,6 @@ impl Timeline {
                     let Some(p) = scale.cursor(ui.bounds.get(), ev.position) else {
                         return;
                     };
-                    if p.overview {
-                        this.time_view(scale, scale.window.center(scale.total, p.time), cx);
-                        return;
-                    }
                     let tab = this.services.engine.read(cx).active_tab();
                     let start = ev
                         .modifiers

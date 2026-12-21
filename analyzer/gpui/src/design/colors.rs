@@ -2,7 +2,13 @@ use super::{Accent, c, current};
 use gpui::Hsla;
 
 fn pair(light: u32, dark: u32) -> Hsla {
-    c(if current().light { light } else { dark })
+    c(
+        if current().scheme.is_light(super::SYSTEM_APPEARANCE.get()) {
+            light
+        } else {
+            dark
+        },
+    )
 }
 
 pub fn bg_canvas() -> Hsla {

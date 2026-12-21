@@ -1,8 +1,8 @@
 //! The desktop host owns OS locale detection and the per-user preference.
 use std::{
-    fs::{self, File},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
+    fs::File,
+    io::{self, Read},
+    path::Path,
 };
 
 use gpui::{App, Global};
@@ -77,23 +77,12 @@ impl Preference {
     }
 
     fn save(self, path: &Path) -> io::Result<()> {
-        let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        fs::create_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
         let value = match self {
             Self::System => "system",
             Self::Fixed(language) => language.tag(),
         };
-        writeln!(file, "{value}")?;
-        file.persist(path)?;
-        Ok(())
+        super::preferences::write_preference(path, format!("{value}\n").as_bytes())
     }
-}
-
-fn preference_path() -> io::Result<PathBuf> {
-    dirs::config_dir()
-        .map(|dir| dir.join("cc.zhuwenq.yams-analyzer").join("language"))
-        .ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 #[derive(Clone, Copy)]
@@ -106,7 +95,7 @@ impl Global for LanguageSettings {}
 
 impl LanguageSettings {
     pub fn init(cx: &mut App) {
-        let preference = preference_path()
+        let preference = super::preferences::preference_path("language")
             .and_then(|path| Preference::read(&path))
             .unwrap_or_else(|error| {
                 tracing::warn!(operation = "language.read", kind = ?error.kind(), "using system language");
@@ -120,7 +109,9 @@ impl LanguageSettings {
     }
 
     pub fn change(preference: Preference, cx: &mut App) {
-        let temporary = match preference_path().and_then(|path| preference.save(&path)) {
+        let temporary = match super::preferences::preference_path("language")
+            .and_then(|path| preference.save(&path))
+        {
             Ok(()) => false,
             Err(error) => {
                 tracing::warn!(operation = "language.save", kind = ?error.kind(), "language change is temporary");
@@ -177,7 +168,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("language");
         for data in [b"fr".as_slice(), b"", &[0xff], &[b' '; 128]] {
-            fs::write(&path, data).unwrap();
+            std::fs::write(&path, data).unwrap();
             assert_eq!(
                 Preference::read(&path).unwrap_err().kind(),
                 io::ErrorKind::InvalidData

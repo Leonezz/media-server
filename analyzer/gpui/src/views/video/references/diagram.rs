@@ -13,63 +13,82 @@ pub(super) enum Action {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Evidence {
+    Listed,
+    Used,
+    Unused,
+}
+
+impl Evidence {
+    pub(super) fn measured(used: bool) -> Self {
+        if used { Self::Used } else { Self::Unused }
+    }
+}
+
 pub(super) struct Node {
     pub frame: Option<FrameId>,
     pub action: Action,
     pub title: String,
     pub proof: String,
     pub hint: String,
-    pub used: bool,
+    pub evidence: Option<Evidence>,
     pub selected: bool,
 }
 
-fn arcs(used: Vec<Option<bool>>, center: usize, compact: bool) -> impl IntoElement {
-    let height = if compact { 17. } else { 27. };
+// Nest longer links outside shorter ones. Each incoming arrow has a separate
+// landing point on the selected card, even when all four slots are present.
+fn endpoints(pitch: f32, index: usize, center: usize) -> (f32, f32) {
+    let x = |i: usize| (i as f32 + 0.5) * pitch;
+    let rank = center.abs_diff(index);
+    let offset = (ReferenceWindow::PAGE - rank) as f32 * 10. + 6.;
+    if index < center {
+        (x(index), x(center) - offset)
+    } else {
+        (x(center) + offset, x(index))
+    }
+}
+
+fn arcs(links: Vec<Option<Evidence>>, center: usize) -> impl IntoElement {
+    let height = 30.;
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let pitch = f32::from(bounds.size.width) / used.len() as f32;
-            let x = |i: usize| (i as f32 + 0.5) * pitch;
+            let pitch = f32::from(bounds.size.width) / links.len() as f32;
             let at = |x, y| bounds.origin + point(px(x), px(y));
-            for (index, &edge) in used.iter().enumerate() {
-                let Some(measured) = edge else { continue };
-                let inbound = index < center;
-                let (first, last) = if inbound {
-                    (index, center)
-                } else {
-                    (center, index)
+            for (index, &edge) in links.iter().enumerate() {
+                let Some(evidence @ (Evidence::Used | Evidence::Listed)) = edge else {
+                    continue;
                 };
-                let rank = last - first;
-                let offset = (rank as f32 - 1.) * 4. + 5.;
-                let start = x(first) + if inbound { 0. } else { offset };
-                let end = x(last) - if inbound { offset } else { 0. };
-                let top =
-                    (height - 8. - rank as f32 * (height - 10.) / ReferenceWindow::PAGE as f32)
-                        .max(1.);
-                let mut path = PathBuilder::stroke(px(1.4));
+                let measured = evidence == Evidence::Used;
+                let inbound = index < center;
+                let rank = center.abs_diff(index);
+                let (start, end) = endpoints(pitch, index, center);
+                let top = height - 9. - rank as f32 * 4.75;
+                let mut path = PathBuilder::stroke(px(if measured { 1.8 } else { 1.35 }));
+                path.move_to(at(start, height));
+                path.line_to(at(start, top + 3.));
+                path.line_to(at(start + 3., top));
                 if measured {
-                    path.move_to(at(start, height));
-                    path.line_to(at(start, top + 3.));
-                    path.line_to(at(start + 3., top));
                     path.line_to(at(end - 3., top));
-                    path.line_to(at(end, top + 3.));
-                    path.line_to(at(end, height - 1.));
-                    path.move_to(at(end - 3., height - 5.));
-                    path.line_to(at(end, height - 1.));
-                    path.line_to(at(end + 3., height - 5.));
                 } else {
-                    // Dashed links have no arrowhead. List membership alone
-                    // does not prove an actual prediction dependency.
-                    for x in [start, end] {
-                        path.move_to(at(x, height - 2.));
-                        path.line_to(at(x, top));
-                    }
-                    let mut d = start;
-                    while d < end {
+                    let mut d = start + 3.;
+                    while d < end - 3. {
                         path.move_to(at(d, top));
-                        path.line_to(at((d + 4.).min(end), top));
-                        d += 7.;
+                        path.line_to(at((d + 5.).min(end - 3.), top));
+                        d += 8.;
                     }
+                    path.move_to(at(end - 3., top));
+                }
+                path.line_to(at(end, top + 3.));
+                path.line_to(at(end, height - 1.5));
+                path.move_to(at(end - 4., height - 7.));
+                path.line_to(at(end, height - 1.5));
+                path.line_to(at(end + 4., height - 7.));
+                if measured {
+                    path.line_to(at(end - 4., height - 7.));
+                    path.line_to(at(end, height - 4.));
+                    path.line_to(at(end + 3., height - 7.));
                 }
                 let ink = if !measured {
                     colors::text_muted()
@@ -94,7 +113,7 @@ fn card(
     tab: &SessionState,
     node: Node,
     ix: usize,
-    compact: bool,
+    preview: bool,
     cx: &App,
 ) -> impl IntoElement {
     let active = matches!(node.action, Action::Current);
@@ -103,7 +122,7 @@ fn card(
         colors::on_accent()
     } else if disabled {
         colors::warning()
-    } else if node.used || node.selected {
+    } else if node.evidence == Some(Evidence::Used) || node.selected {
         colors::accent()
     } else {
         colors::text_secondary()
@@ -151,12 +170,13 @@ fn card(
         .when(!disabled && !active, |el| {
             el.hover(|s| s.border_color(colors::accent()))
         })
-        .when(!compact, |el| {
+        .justify_center()
+        .when(preview, |el| {
             el.child(
                 div()
                     .w_full()
-                    .h(px(41.))
-                    .flex_none()
+                    .flex_1()
+                    .min_h_0()
                     .rounded(px(3.))
                     .overflow_hidden()
                     .child(picture(
@@ -251,26 +271,23 @@ pub(super) fn row(
     tab: &SessionState,
     nodes: Vec<Node>,
     center: usize,
-    compact: bool,
+    height: gpui::Pixels,
     cx: &App,
 ) -> impl IntoElement {
-    let links: Vec<_> = nodes
-        .iter()
-        .map(|node| {
-            (!matches!(node.action, Action::Current | Action::Missing)).then_some(node.used)
-        })
-        .collect();
+    let links = nodes.iter().map(|node| node.evidence).collect();
     let width = (nodes.len() as f32) * f32::from(metrics().small);
-    let height = metrics().small * 3. + px(if compact { 10. } else { 53. });
+    let preview = height >= metrics().small * 3. + px(66.);
     div()
         .id("reference-diagram")
         .w_full()
+        .h(height)
         .overflow_x_scroll()
         .flex_none()
         .child(
             div()
                 .w_full()
-                .min_w(px(width * 8.4))
+                .h_full()
+                .min_w(px(width * 8.7))
                 .flex()
                 .items_center()
                 .flex_col()
@@ -278,17 +295,47 @@ pub(super) fn row(
                     div()
                         .flex_none()
                         .w_full()
-                        .max_w(px(width * 10.5))
+                        .h_full()
+                        .max_w(px(width * if preview { 15. } else { 11.5 }))
                         .flex()
                         .flex_col()
-                        .when(nodes.len() > 1, |el| el.child(arcs(links, center, compact)))
+                        .when(nodes.len() > 1, |el| el.child(arcs(links, center)))
                         .child(
-                            div().w_full().h(height).flex().items_center().children(
-                                nodes.into_iter().enumerate().map(|(index, node)| {
-                                    card(services, tab, node, index, compact, cx)
-                                }),
-                            ),
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .items_center()
+                                .children(nodes.into_iter().enumerate().map(|(index, node)| {
+                                    card(services, tab, node, index, preview, cx)
+                                })),
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrows_land_inside_the_receiver_and_longer_links_do_not_cross() {
+        let pitch = 100.;
+        for center in 0..=ReferenceWindow::PAGE {
+            let mid = (center as f32 + 0.5) * pitch;
+            for index in 0..center {
+                let (start, end) = endpoints(pitch, index, center);
+                assert!(start < end && (mid - 45. ..mid).contains(&end));
+                if index + 1 < center {
+                    assert!(end > endpoints(pitch, index + 1, center).1);
+                }
+            }
+            for rank in 1..=ReferenceWindow::PAGE {
+                let (start, end) = endpoints(pitch, center + rank, center);
+                assert!((mid..mid + 45.).contains(&start));
+                assert_eq!(end, mid + rank as f32 * pitch);
+            }
+        }
+    }
 }

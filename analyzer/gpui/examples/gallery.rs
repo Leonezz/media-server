@@ -5,7 +5,7 @@ extern crate gpui_kit as gpui;
 use analyzer_app::AnalysisView;
 use analyzer_gpui::{
     components::{
-        AppearancePicker, PanelHeader, StatusBadge, action, card, card_title,
+        PanelHeader, StatusBadge, action, appearance_picker, card, card_title,
         data::{empty, fact},
         divider, heading, icon_button, keycap, outline, primary, segmented,
         slots::RowSlot,
@@ -283,10 +283,11 @@ impl Render for Gallery {
                 });
             },
         );
-        let appearance = card()
-            .flex_none()
-            .child(card_title("外观"))
-            .child(div().p_4().child(AppearancePicker));
+        let appearance = card().flex_none().child(card_title("外观")).child(
+            div()
+                .p_4()
+                .child(appearance_picker(design::Appearance::apply)),
+        );
         let summary = card().flex_none().child(card_title("当前布局")).child(
             div()
                 .p_4()

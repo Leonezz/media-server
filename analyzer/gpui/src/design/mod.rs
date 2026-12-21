@@ -3,13 +3,37 @@
 //! this small, copyable palette there, never in an analysis session or worker.
 use std::{cell::Cell, time::Duration};
 
-use gpui::{App, Hsla, Pixels, px, rgb, rgba};
+use gpui::{App, Hsla, Pixels, WindowAppearance, px, rgb, rgba};
 use gpui_kit::component::theme::{Theme, ThemeMode};
+use serde::{Deserialize, Serialize};
 
 pub mod colors;
 pub mod layout;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Scheme {
+    fn is_light(self, system: WindowAppearance) -> bool {
+        match self {
+            Self::System => matches!(
+                system,
+                WindowAppearance::Light | WindowAppearance::VibrantLight
+            ),
+            Self::Light => true,
+            Self::Dark => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Density {
     Compact,
     #[default]
@@ -17,7 +41,8 @@ pub enum Density {
     Comfortable,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TextSize {
     #[default]
     Standard,
@@ -35,7 +60,8 @@ impl TextSize {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Accent {
     #[default]
     Teal,
@@ -43,9 +69,10 @@ pub enum Accent {
     Plum,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Appearance {
-    pub light: bool,
+    pub scheme: Scheme,
     pub accent: Accent,
     pub density: Density,
     pub text_size: TextSize,
@@ -53,21 +80,9 @@ pub struct Appearance {
     pub reduce_motion: bool,
 }
 
-impl Default for Appearance {
-    fn default() -> Self {
-        Self {
-            light: true,
-            accent: Accent::default(),
-            density: Density::default(),
-            text_size: TextSize::default(),
-            high_contrast: false,
-            reduce_motion: false,
-        }
-    }
-}
-
 thread_local! {
     static APPEARANCE: Cell<Appearance> = Cell::new(Appearance::default());
+    static SYSTEM_APPEARANCE: Cell<WindowAppearance> = Cell::new(WindowAppearance::default());
 }
 
 pub fn current() -> Appearance {
@@ -149,10 +164,15 @@ impl Appearance {
     }
 
     pub fn apply(self, cx: &mut App) {
+        self.apply_for(cx.window_appearance(), cx);
+    }
+
+    pub fn apply_for(self, system: WindowAppearance, cx: &mut App) {
+        SYSTEM_APPEARANCE.set(system);
         APPEARANCE.set(self);
         let geometry = self.metrics();
         Theme::change(
-            if self.light {
+            if self.scheme.is_light(system) {
                 ThemeMode::Light
             } else {
                 ThemeMode::Dark
@@ -223,8 +243,8 @@ mod tests {
             assert_eq!(large.font, base.font * 1.25);
             assert!(large.row >= base.row * 1.25);
         }
-        for light in [true, false] {
-            APPEARANCE.set(Appearance { light, ..original });
+        for scheme in [Scheme::Light, Scheme::Dark] {
+            APPEARANCE.set(Appearance { scheme, ..original });
             let key = colors::keyframe();
             let accent = colors::accent();
             APPEARANCE.set(Appearance {
@@ -236,5 +256,25 @@ mod tests {
             assert_ne!(colors::text_primary(), colors::bg_panel());
         }
         APPEARANCE.set(original);
+    }
+
+    #[test]
+    fn only_the_system_scheme_tracks_the_platform() {
+        for appearance in [
+            WindowAppearance::Light,
+            WindowAppearance::VibrantLight,
+            WindowAppearance::Dark,
+            WindowAppearance::VibrantDark,
+        ] {
+            assert!(Scheme::Light.is_light(appearance));
+            assert!(!Scheme::Dark.is_light(appearance));
+            assert_eq!(
+                Scheme::System.is_light(appearance),
+                matches!(
+                    appearance,
+                    WindowAppearance::Light | WindowAppearance::VibrantLight
+                )
+            );
+        }
     }
 }

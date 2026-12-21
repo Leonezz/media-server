@@ -52,26 +52,46 @@ pub fn item(
         .overflow_hidden()
 }
 
-pub fn indent(depth: usize, width: Pixels) -> Div {
-    let (max, step) = if width < px(340.) {
-        (4, 6.)
+/// A level always advances, including in the narrow Timing inspector.
+/// The list scrolls horizontally when the remaining columns no longer fit.
+pub fn indent_width(depth: usize, width: Pixels) -> Pixels {
+    let step = if width < px(340.) {
+        8.
     } else if width < px(530.) {
-        (6, 10.)
+        12.
     } else {
-        (10, 13.)
+        16.
     };
+    px(step * depth as f32)
+}
+
+pub fn indent(depth: usize, width: Pixels) -> Div {
+    let step = indent_width(1, width);
+    // Align each guide with its parent's disclosure, including the row gap.
+    let center = px(4.) + (metrics().icon + px(2.)) * 0.5;
     div()
         .flex_none()
-        .flex()
-        .items_center()
+        .w(indent_width(depth, width))
         .h_full()
-        .children((0..depth.min(max)).map(|_| {
-            div()
-                .w(px(step))
-                .h_full()
-                .border_r_1()
-                .border_color(colors::rule())
-        }))
+        .relative()
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    for level in 0..depth {
+                        let offset = center + step * level as f32;
+                        let line = gpui::Bounds::new(
+                            bounds.origin + gpui::point(offset, px(0.)),
+                            gpui::size(px(1.), bounds.size.height),
+                        );
+                        window.paint_quad(gpui::fill(line, colors::rule()));
+                    }
+                },
+            )
+            .absolute()
+            .h_full()
+            .w(indent_width(depth, width) + center),
+        )
 }
 
 /// Draw the elbow independently of a font's box drawing glyphs.
@@ -143,6 +163,17 @@ pub fn length(bits: usize, start_bit: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deep_children_keep_their_own_column_in_both_outlines() {
+        for width in [211., 310., 392., 590., 1200.] {
+            let column = |depth| indent_width(depth, px(width));
+            assert_eq!(column(0), px(0.));
+            for level in 1..=64 {
+                assert!(column(level) - column(level - 1) >= px(8.));
+            }
+        }
+    }
+
     #[test]
     fn long_fields_are_never_abbreviated_or_rounded_to_bytes() {
         assert_eq!(length(861824, 0), "107728 B");

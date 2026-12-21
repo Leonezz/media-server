@@ -206,10 +206,7 @@ impl BitstreamView {
         }
     }
 
-    pub(crate) fn reset_layout(&mut self, cx: &mut Context<Self>) {
-        for split in &self.splits {
-            split.update(cx, |state, _| *state = Default::default());
-        }
+    pub(crate) fn reset_reveal(&mut self, cx: &mut Context<Self>) {
         self.reveal = InspectorReveal::default();
         cx.notify();
     }

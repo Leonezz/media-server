@@ -35,7 +35,7 @@ pub struct AnalyzerWindow {
     focus: FocusHandle,
     layout: Entity<LayoutPreferences>,
     workspace: Option<Entity<AnalyzerWorkbench>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Focusable for AnalyzerWindow {
@@ -112,6 +112,12 @@ impl AnalyzerWindow {
                 cx.notify();
             },
         );
+        let appearance = cx.observe_window_appearance(window, |_, w, cx| {
+            let active = crate::design::current();
+            if active.scheme == crate::design::Scheme::System {
+                active.apply_for(w.appearance(), cx);
+            }
+        });
         engine.update(cx, |store, cx| {
             store.start_background_tasks(cx);
             if !paths.is_empty() {
@@ -125,7 +131,7 @@ impl AnalyzerWindow {
             focus: cx.focus_handle(),
             layout: cx.new(LayoutPreferences::new),
             workspace: None,
-            _subscriptions: [observe, language],
+            _subscriptions: [observe, language, appearance],
         }
     }
 }
@@ -427,12 +433,29 @@ impl Render for AnalyzerWindow {
             None => self.start_page(cx),
         };
         let system = self.system.clone();
-        let root =
-            div()
-                .size_full()
-                .on_action(move |_: &crate::actions::ShowSystemStatus, w, cx| {
-                    system.update(cx, |status, cx| status.details(w, cx))
-                });
+        let root = div()
+            .size_full()
+            .on_action(cx.listener(|this, _: &crate::actions::Preferences, w, cx| {
+                let view = this
+                    .services
+                    .engine
+                    .read(cx)
+                    .engine
+                    .try_active_tab()
+                    .map(|tab| tab.analysis_view)
+                    .unwrap_or_default();
+                super::workbench::open_preferences(
+                    view,
+                    this.layout.clone(),
+                    this.workspace.as_ref().map(Entity::downgrade),
+                    this.system.clone(),
+                    w,
+                    cx,
+                );
+            }))
+            .on_action(move |_: &crate::actions::ShowSystemStatus, w, cx| {
+                system.update(cx, |status, cx| status.details(w, cx))
+            });
         #[cfg(feature = "diagnostics")]
         let root = root.on_action(|_: &crate::actions::ToggleProfiler, _, cx| {
             crate::diagnostics::Recorder::toggle(cx)
@@ -584,7 +607,26 @@ impl AnalyzerWindow {
                                     .justify_between()
                                     .gap_2()
                                     .child(crate::components::brand(true))
-                                    .child(super::language_picker(cx)),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(super::language_picker(cx))
+                                            .child(
+                                                crate::components::icon_button(
+                                                    "start-preferences",
+                                                    IconName::Settings2,
+                                                    t!("prefs_title"),
+                                                )
+                                                .on_click(|_, w, cx| {
+                                                    w.dispatch_action(
+                                                        Box::new(crate::actions::Preferences),
+                                                        cx,
+                                                    )
+                                                }),
+                                            ),
+                                    ),
                             )
                             .child(
                                 readout("source-heading", heading.clone())

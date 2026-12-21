@@ -2,6 +2,7 @@
 //! repeats and holes. The right lane lists each dependent picture once.
 
 mod diagram;
+use diagram::Evidence;
 mod reverse;
 pub(super) use reverse::extent;
 mod strip;
@@ -85,7 +86,7 @@ fn counts(area: ReferenceCoverage) -> String {
 struct SlotReadout {
     label: String,
     hint: String,
-    used: bool,
+    evidence: Evidence,
 }
 
 fn slot_readout(
@@ -107,7 +108,7 @@ fn slot_readout(
         return SlotReadout {
             label: t!("ref_unmeasured").into(),
             hint,
-            used: false,
+            evidence: Evidence::Listed,
         };
     };
     let label = format!(
@@ -139,7 +140,7 @@ fn slot_readout(
     SlotReadout {
         label,
         hint,
-        used: coverage.used > 0,
+        evidence: Evidence::measured(coverage.used > 0),
     }
 }
 
@@ -190,17 +191,38 @@ fn reference_buffer(
             .tooltip(format!("{action} · {}", location(tab, id)));
         jump(services, button, EntityAnchor::Frame(id))
     });
+    let caption = t!(
+        "ref_dpb_count",
+        before = dpb.before.len(),
+        after = dpb.after.len()
+    )
+    .into_owned();
+    let tip = format!("{heading}\n{}", t!("ref_dpb_hint"));
     div()
+        .id("reference-buffer")
+        .w_full()
+        .h(metrics().control + px(3.))
+        .flex_none()
         .flex()
-        .flex_col()
-        .gap_1()
-        .pt_2()
+        .items_center()
+        .whitespace_nowrap()
+        .overflow_x_scroll()
+        .gap_2()
         .border_t_1()
         .border_color(colors::border())
-        .child(div().id("reference-dpb").child(heading).tooltip(|w, cx| {
-            Tooltip::new(gpui::SharedString::from(t!("ref_dpb_hint"))).build(w, cx)
-        }))
-        .child(div().flex().flex_wrap().gap_1().children(chips))
+        .child(
+            readout("reference-dpb", tip.clone())
+                .flex_none()
+                .child(caption)
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
+        )
+        .child(div().flex_none().flex().gap_1().children(chips))
+        .child(
+            div()
+                .flex_none()
+                .text_color(colors::text_secondary())
+                .child(dpb.marking.to_string()),
+        )
 }
 
 /// Restrict an observation to the exact scope shown in the graph.
@@ -223,25 +245,25 @@ fn source_node(
             proof: t!("ref_not_found").into(),
             hint: t!("ref_unmatched").into(),
             action: Action::Missing,
-            used: false,
+            evidence: None,
             selected: false,
         };
     };
     let row = slot_readout(tab, usage, slot, id, can_pair);
-    let (used, proof) = if tab.video_focus.graph == Some(ReferenceScope::Block) {
+    let (evidence, proof) = if tab.video_focus.graph == Some(ReferenceScope::Block) {
         match slot.observed(cell) {
             Some(true) => {
                 let mv = cell
                     .and_then(|c| slot.motion(c))
                     .expect("observed slots have a vector");
                 (
-                    true,
+                    Evidence::Used,
                     t!("ref_motion", dx = f32::from(mv.dx) / 4. : {:+}, dy = f32::from(mv.dy) / 4. : {:+}).into_owned(),
                 )
             }
-            Some(false) => (false, t!("ref_block_unused").into_owned()),
+            Some(false) => (Evidence::Unused, t!("ref_block_unused").into_owned()),
             None => (
-                false,
+                Evidence::Listed,
                 if tab.video_focus.probe.is_none() {
                     t!("ref_pin")
                 } else {
@@ -251,7 +273,7 @@ fn source_node(
             ),
         }
     } else {
-        (row.used, row.label)
+        (row.evidence, row.label)
     };
     Node {
         frame: Some(id),
@@ -263,7 +285,7 @@ fn source_node(
         } else {
             Action::Unavailable
         },
-        used,
+        evidence: Some(evidence),
         selected: pair == Some(slot),
     }
 }
@@ -279,6 +301,13 @@ fn evidence_note(
     }
     if store.scan_running() {
         return t!("ref_scanning").into_owned();
+    }
+    if let Some(error) = store
+        .active_decode_state()
+        .and_then(analyzer_decode::DecodeState::frame)
+        .and_then(|frame| frame.block_error.as_ref())
+    {
+        return t!("ref_block_reason", frame = error.frame_id().0).into_owned();
     }
     match scope {
         ReferenceScope::Block => match tab.video_focus.probe {
@@ -320,6 +349,65 @@ fn evidence_note(
     }
 }
 
+/// The stage sets this budget, independently of the chosen frame, scope,
+/// number of references, decoded thumbnails or completion of a scan.
+struct Deck {
+    body: gpui::Pixels,
+    stacked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderTab {
+    Hidden,
+    Disabled,
+    Available,
+    Selected,
+}
+
+impl Deck {
+    fn for_height(height: gpui::Pixels) -> Self {
+        let small = metrics().small;
+        let order = super::scan_lane::height();
+        let diagram = px(42.) + small * 3.;
+        let stacked = height >= small * 57.;
+        let body = if stacked {
+            diagram
+                + order
+                + px(4.)
+                + if height >= small * 67. {
+                    px(40.)
+                } else {
+                    px(0.)
+                }
+        } else if height >= small * 40. {
+            diagram + px(54.)
+        } else {
+            order.max(diagram)
+        };
+        Self { body, stacked }
+    }
+
+    fn diagram_height(&self, has_order: bool) -> gpui::Pixels {
+        if has_order && self.stacked {
+            self.body - super::scan_lane::height() - px(4.)
+        } else {
+            self.body
+        }
+    }
+
+    fn order_tab(&self, scope: ReferenceScope, has_order: bool, show_order: bool) -> OrderTab {
+        if self.stacked || scope != ReferenceScope::Gop {
+            OrderTab::Hidden
+        } else if !has_order {
+            OrderTab::Disabled
+        } else if show_order {
+            OrderTab::Selected
+        } else {
+            OrderTab::Available
+        }
+    }
+}
+
 pub(super) fn render_graph(
     services: &AppServices,
     tab: &SessionState,
@@ -353,7 +441,7 @@ pub(super) fn render_graph(
         proof: format!("POC {}", graph.picture.poc),
         hint: detail(graph),
         action: Action::Current,
-        used: false,
+        evidence: None,
         selected: true,
     });
     for i in window.range(true) {
@@ -363,7 +451,7 @@ pub(super) fn render_graph(
         let value = reverse::readout(tab, scan, graph.frame, id, slice);
         nodes.push(Node {
             frame: Some(id),
-            title: if value.used {
+            title: if value.evidence == Evidence::Used {
                 t!("ref_use")
             } else {
                 t!("ref_lists")
@@ -372,15 +460,81 @@ pub(super) fn render_graph(
             proof: value.label,
             hint: value.hint,
             action: Action::Open(value.anchor),
-            used: value.used,
+            evidence: Some(value.evidence),
             selected: false,
         });
     }
-    let height = services.viewport.read(cx).stage_size.get().height;
-    let compact = height < metrics().row * 15.;
+    let viewport = services.viewport.read(cx);
+    let deck = Deck::for_height(viewport.stage_size.get().height);
+    let order_tab = deck.order_tab(scope, lane.is_some(), window.view.show_order);
+    let order_only = order_tab == OrderTab::Selected;
     let note = evidence_note(store, scope, window);
     let explanation = t!("ref_arrows", intro = note).into_owned();
-    let mut area = div()
+    let figure = div()
+        .h(deck.body)
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(4.))
+        .when(!order_only, |el| {
+            el.child(diagram::row(
+                services,
+                tab,
+                nodes,
+                center,
+                deck.diagram_height(lane.is_some()),
+                cx,
+            ))
+        })
+        .when(deck.stacked || order_only, |el| el.children(lane));
+    let legend = readout("reference-legend", explanation.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .whitespace_nowrap()
+        .text_color(colors::text_secondary())
+        .child(
+            div()
+                .text_color(colors::accent())
+                .child(t!("ref_used_arrow")),
+        )
+        .child(div().child(t!("ref_listed_arrow")))
+        .tooltip(move |w, cx| Tooltip::new(explanation.clone()).build(w, cx));
+    let status = div()
+        .id("reference-scan-details")
+        .w_full()
+        .h(metrics().row + px(2.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .overflow_x_scroll()
+        .whitespace_nowrap()
+        .gap_3()
+        .child(legend)
+        .when_some(scan, |el, data| {
+            el.child(reverse::summary(
+                services,
+                graph,
+                window.view,
+                data,
+                store.scan_running(),
+            ))
+        })
+        .when(scan.is_none(), |el| {
+            el.child(
+                readout("reference-note", note.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors::text_secondary())
+                    .child(note.clone())
+                    .tooltip(move |w, cx| Tooltip::new(note.clone()).build(w, cx)),
+            )
+        });
+    div()
         .flex_none()
         .w_full()
         .bg(colors::deck())
@@ -392,53 +546,47 @@ pub(super) fn render_graph(
         .py_1()
         .px_2()
         .text_size(metrics().small)
-        .child(strip::header(services, window, scope, cx))
-        .child(diagram::row(services, tab, nodes, center, compact, cx))
-        .child(
-            readout("reference-legend", explanation.clone())
-                .flex()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .whitespace_nowrap()
-                .text_color(colors::text_secondary())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(colors::accent())
-                        .child(t!("ref_used_arrow")),
-                )
-                .child(div().flex_none().child(t!("ref_listed_arrow")))
-                .child(div().flex_1().min_w_0().truncate().child(note))
-                .tooltip(move |w, cx| Tooltip::new(explanation.clone()).build(w, cx)),
-        );
-    if scope == ReferenceScope::Gop {
-        area = area.child(
-            div()
-                .id("reference-scan-details")
-                .flex_none()
-                .w_full()
-                .max_h((height * 0.25).clamp(px(70.), px(230.)))
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .when_some(scan, |el, data| {
-                            el.child(reverse::summary(services, graph, window.view, data))
-                        })
-                        .children(lane)
-                        .child(reference_buffer(services, tab, graph)),
-                ),
-        );
-    }
-    area.into_any_element()
+        .child(strip::header(services, window, scope, order_tab, cx))
+        .child(figure)
+        .child(status)
+        .child(reference_buffer(services, tab, graph))
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_results_enable_order_without_replacing_the_graph() {
+        let compact = Deck::for_height(metrics().small * 40.);
+        let gop = ReferenceScope::Gop;
+        assert_eq!(compact.order_tab(gop, false, false), OrderTab::Disabled);
+        assert_eq!(compact.order_tab(gop, true, false), OrderTab::Available);
+        assert_eq!(compact.order_tab(gop, true, true), OrderTab::Selected);
+        assert_eq!(
+            compact.order_tab(ReferenceScope::Picture, true, true),
+            OrderTab::Hidden
+        );
+        let tall = Deck::for_height(metrics().small * 70.);
+        assert_eq!(tall.order_tab(gop, true, true), OrderTab::Hidden);
+    }
+
+    #[test]
+    fn scan_completion_never_displaces_the_video_or_clips_an_order_row() {
+        for height in [350., 490., 550., 688., 800., 880., 1050.] {
+            let deck = Deck::for_height(px(height));
+            let rows = super::super::scan_lane::height();
+            let after = deck.diagram_height(true);
+            assert!(after >= px(42.) + metrics().small * 3.);
+            if deck.stacked {
+                assert_eq!(after + px(4.) + rows, deck.diagram_height(false));
+            } else {
+                assert!(rows <= deck.body);
+                assert_eq!(after, deck.diagram_height(false));
+            }
+        }
+    }
 
     #[test]
     fn a_listed_frame_without_verified_coverage_stays_unknown() {
@@ -455,8 +603,10 @@ mod tests {
             index: 2,
         };
         let slot = slot_readout(&tab, None, addr, FrameId(3), false);
-        assert!(!slot.used);
-        assert_eq!(slot.label, "Candidate · Unmeasured");
+        assert_eq!(slot.evidence, Evidence::Listed);
+        assert_eq!(slot.label, "Listed · Unverified");
+        assert!(slot.hint.contains("Actual coverage is unknown"));
+        assert!(!slot.label.contains('%'));
         assert!(
             slot.hint
                 .contains("Decode the current frame before comparing")
@@ -509,12 +659,14 @@ mod tests {
         };
         let idle = source(ReferenceSlot { index: 0, ..used }, Some(cell));
         assert_eq!(idle.frame, Some(FrameId(4)));
-        assert!(!idle.used && !idle.selected);
+        assert_eq!(idle.evidence, Some(Evidence::Unused));
+        assert!(!idle.selected);
         assert_eq!(idle.proof, "Unused by block");
         assert_eq!(source(used, None).proof, "No block measurement");
         let row = source(used, Some(cell));
         assert_eq!(row.frame, Some(FrameId(3)));
-        assert!(row.used && row.selected);
+        assert_eq!(row.evidence, Some(Evidence::Used));
+        assert!(row.selected);
         assert_eq!(row.proof, "Used (+0,+0)");
         let diagram::Action::Compare(slot) = row.action else {
             panic!("choosing a slot should only change the comparison")

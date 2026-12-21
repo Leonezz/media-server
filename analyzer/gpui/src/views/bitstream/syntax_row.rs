@@ -140,29 +140,15 @@ pub(super) fn render_syntax_row(
     let ctx_actions = actions_for_syntax_node(node, &ctx_path, unit);
     let row_id = nid.index() * 2 + usize::from(enclosing);
     let show_len = !compact || value.is_empty();
-    outline::item(("syn-node", row_id), hint, is_selected, row.depth, expanded)
-        .when(error, |el| el.border_color(colors::danger()))
-        .on_click(move |_, w, cx| {
-            if enclosing {
-                svc_sel.dispatch(AppCommand::LeavePacket, Some(w), cx);
-            }
-            svc_sel.dispatch(AppCommand::SelectSyntaxNode(nid), Some(w), cx);
-        })
-        .child(outline::indent(row.depth, width))
-        .when_some(expanded, |el, open| {
-            el.child(
-                outline::disclosure(("toggle-syn-node", row_id), open).on_click(move |_, w, cx| {
-                    cx.stop_propagation();
-                    if enclosing && !mounted {
-                        svc_tog.dispatch(AppCommand::LeavePacket, Some(w), cx);
-                    }
-                    svc_tog.dispatch(disclosure.clone(), Some(w), cx);
-                }),
-            )
-        })
-        .when(expanded.is_none(), |el| {
-            el.child(div().flex_none().w(m.icon + px(2.)))
-        })
+    // Share only the space left after indentation and byte positions.
+    // Short values need no more than their text, long ones can use the
+    // extra room when the inspector is widened.
+    let fields = div()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .items_center()
+        .gap(px(4.))
         .child(
             div()
                 .min_w_0()
@@ -207,7 +193,7 @@ pub(super) fn render_syntax_row(
             el.child(
                 div()
                     .flex_none()
-                    .max_w(gpui::relative(if compact { 0.32 } else { 0.30 }))
+                    .max_w(gpui::relative(if compact { 0.50 } else { 0.70 }))
                     .font_family(mono.clone())
                     .truncate()
                     .text_color(if error {
@@ -219,7 +205,31 @@ pub(super) fn render_syntax_row(
                     })
                     .child(value),
             )
+        });
+    outline::item(("syn-node", row_id), hint, is_selected, row.depth, expanded)
+        .when(error, |el| el.border_color(colors::danger()))
+        .on_click(move |_, w, cx| {
+            if enclosing {
+                svc_sel.dispatch(AppCommand::LeavePacket, Some(w), cx);
+            }
+            svc_sel.dispatch(AppCommand::SelectSyntaxNode(nid), Some(w), cx);
         })
+        .child(outline::indent(row.depth, width))
+        .when_some(expanded, |el, open| {
+            el.child(
+                outline::disclosure(("toggle-syn-node", row_id), open).on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    if enclosing && !mounted {
+                        svc_tog.dispatch(AppCommand::LeavePacket, Some(w), cx);
+                    }
+                    svc_tog.dispatch(disclosure.clone(), Some(w), cx);
+                }),
+            )
+        })
+        .when(expanded.is_none(), |el| {
+            el.child(div().flex_none().w(m.icon + px(2.)))
+        })
+        .child(fields)
         .when(width >= px(590.) && bits > 0, |el| {
             el.child(
                 div()

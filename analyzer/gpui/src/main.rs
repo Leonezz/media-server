@@ -85,7 +85,7 @@ fn main() -> ExitCode {
             #[cfg(feature = "diagnostics")]
             profiler.install(cx);
             PresenterRegistry::install_defaults(cx);
-            design::Appearance::default().apply(cx);
+            platform::preferences::DesktopSettings::init(cx);
             actions::register_keybindings(cx);
             cx.on_action(|_: &actions::Quit, cx| cx.quit());
 

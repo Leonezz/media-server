@@ -146,7 +146,6 @@ pub(crate) fn render_image(bgra: RgbaImage) -> Arc<RenderImage> {
 /// are dispatched to analyzer-runtime via the GPUI background executor.
 pub struct EngineStore {
     pub engine: WorkspaceEngine,
-    pub single_keys: bool,
     pub(crate) files: std::collections::BTreeMap<TaskId, files::Opening>,
     initial_effects: Vec<AppEffect>,
     decode: DecodeQueue,
@@ -174,7 +173,6 @@ impl EngineStore {
         let (engine, initial_effects) = WorkspaceEngine::from_prepared(initial_sessions);
         Self {
             engine: engine.with_unit_inspectors(crate::playback()),
-            single_keys: true,
             files: Default::default(),
             initial_effects,
             decode: DecodeQueue::new(crate::playback()),

@@ -46,6 +46,19 @@ impl Span {
     pub fn center(self, total: Self, time: i64) -> Self {
         total.place(i128::from(time) - self.duration() / 2, self.duration())
     }
+    pub fn scroll_position(self, total: Self) -> f32 {
+        let travel = (total.duration() - self.duration()).max(1);
+        ((i128::from(self.start) - i128::from(total.start)) as f64 / travel as f64) as f32
+    }
+    pub fn scroll_to(self, total: Self, fraction: f32) -> Self {
+        let travel = (total.duration() - self.duration()).max(0);
+        let offset = if fraction >= 1. {
+            travel
+        } else {
+            (travel as f64 * f64::from(fraction.max(0.))).round() as i128
+        };
+        total.place(i128::from(total.start) + offset, self.duration())
+    }
     pub fn pan(self, total: Self, delta: f32) -> Self {
         total.place(
             i128::from(self.start) + (self.duration() as f64 * f64::from(delta)).round() as i128,
@@ -168,6 +181,21 @@ fn formatted_time(us: i64, micros: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scrollbar_preserves_zoom_and_reaches_both_ends_of_extreme_clocks() {
+        for total in [
+            Span::from(-900_000..7_500_000),
+            Span::from(i64::MIN..i64::MAX),
+        ] {
+            let zoomed = total.zoom(total, 1_000_000., 0.3);
+            assert_eq!(zoomed.scroll_to(total, 0.).start, total.start);
+            assert_eq!(zoomed.scroll_to(total, 1.).end, total.end);
+            let middle = zoomed.scroll_to(total, 0.5);
+            assert_eq!(middle.duration(), zoomed.duration());
+            assert_eq!(middle.scroll_position(total), 0.5);
+            assert_eq!(total.scroll_to(total, 1.), total);
+        }
+    }
     #[test]
     fn zoom_keeps_pointer_at_the_same_time_and_pan_stays_in_source() {
         let all = Span::from(-5_000..1_800_000_000);

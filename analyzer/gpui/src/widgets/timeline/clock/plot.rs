@@ -186,7 +186,6 @@ pub(super) struct Overlay {
     pub range: Option<(i64, i64)>,
     pub hover: Option<i64>,
     pub audio: Vec<AudioBar>,
-    pub all: Span,
 }
 
 fn rect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, color: Hsla) {
@@ -238,10 +237,8 @@ impl Plot {
         let top = f32::from(bounds.origin.y);
         let x0 = left + LEGEND;
         let width = f32::from(bounds.size.width) - LEGEND - RIGHT;
-        let height = f32::from(bounds.size.height);
+        let h = f32::from(bounds.size.height);
         let span = self.key.span;
-        let zoomed = span != overlay.all;
-        let h = height - if zoomed { 10. } else { 0. };
         if width <= 4. || h <= RULER + 5. {
             return;
         }
@@ -471,22 +468,6 @@ impl Plot {
             );
             rect(w, at - 4., baseline - 5., 8., 3., colors::playhead());
             rect(w, at - 2.5, baseline - 2., 5., 1.5, colors::playhead());
-        }
-        if zoomed {
-            let tx = x0 + width * overlay.all.fraction(span.start);
-            rect(w, x0, bottom + 3., width, 4., colors::border());
-            let thumb = (width
-                * (overlay.all.fraction(span.end) - overlay.all.fraction(span.start)))
-            .max(3.)
-            .min(width);
-            rect(
-                w,
-                tx.min(x0 + width - thumb),
-                bottom + 3.,
-                thumb,
-                4.,
-                colors::accent(),
-            );
         }
     }
 }

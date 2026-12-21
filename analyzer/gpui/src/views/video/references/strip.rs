@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::components::{control_group, icon_button, toggle, tool};
+use crate::components::{choice, control_group, icon_button, toggle, tool};
 use rust_i18n::t;
 
 pub(in crate::views::video) fn controls(
@@ -34,31 +34,28 @@ pub(in crate::views::video) fn controls(
         .active_pair()
         .and_then(|pair| pair.comparison.reference());
     let selected = pair.or_else(|| super::super::paired::initial_slot(services, &window.graph, cx));
-    control_group()
-        .child(button)
-        .when_some(selected, |el, slot| {
-            let engine = services.engine.clone();
-            el.child(
-                toggle(
-                    tool("pair-reference").label(if pair.is_some() {
-                        t!("ref_end")
-                    } else {
-                        t!("ref_compare")
-                    }),
-                    pair.is_some(),
-                )
-                .tooltip(t!("ref_compare_hint"))
-                .on_click(move |_, _, cx| {
-                    engine.update(cx, |store, cx| {
-                        if pair.is_some() {
-                            store.dispatch(AppCommand::SetVideoComparison(None), None, cx);
-                        } else {
-                            store.compare_reference(slot, cx)
-                        }
-                    })
-                }),
-            )
+    let engine = services.engine.clone();
+    control_group().child(button).child(
+        toggle(
+            tool("pair-reference").label(t!("ref_compare")),
+            pair.is_some(),
+        )
+        .disabled(selected.is_none())
+        .tooltip(if pair.is_some() {
+            t!("ref_end")
+        } else {
+            t!("ref_compare_hint")
         })
+        .on_click(move |_, _, cx| {
+            engine.update(cx, |store, cx| {
+                if pair.is_some() {
+                    store.dispatch(AppCommand::SetVideoComparison(None), None, cx);
+                } else if let Some(slot) = selected {
+                    store.compare_reference(slot, cx)
+                }
+            })
+        }),
+    )
 }
 
 fn pages(
@@ -172,6 +169,7 @@ pub(super) fn header(
     services: &AppServices,
     window: &ReferenceWindow<'_>,
     scope: ReferenceScope,
+    order_tab: OrderTab,
     cx: &App,
 ) -> impl IntoElement {
     let svc = services.clone();
@@ -186,16 +184,17 @@ pub(super) fn header(
         ],
         move |scope, w, cx| svc.dispatch(AppCommand::SetReferenceScope(Some(scope)), Some(w), cx),
     );
-    div()
-        .id("reference-controls")
+    // Allow long slice and page labels to scroll without displacing Scan
+    // or Clear when a filter changes the number of displayed candidates.
+    let paging = div()
+        .id("reference-pages")
+        .flex_1()
+        .min_w(metrics().small * 3.)
+        .h_full()
         .flex()
-        .flex_none()
-        .w_full()
         .items_center()
-        .whitespace_nowrap()
         .overflow_x_scroll()
         .gap_2()
-        .child(picker)
         .child(slices(services, &window.graph))
         .child(pages(
             services,
@@ -217,7 +216,45 @@ pub(super) fn header(
             } else {
                 t!("ref_later")
             },
-        ))
-        .child(div().flex_1())
+        ));
+    div()
+        .id("reference-controls")
+        .h(metrics().control + px(4.))
+        .flex()
+        .flex_none()
+        .w_full()
+        .items_center()
+        .whitespace_nowrap()
+        .overflow_x_scroll()
+        .gap_2()
+        .child(picker)
+        .child(paging)
+        .when(order_tab != OrderTab::Hidden, |el| {
+            let mode = |order: bool, label: Cow<'static, str>| {
+                let viewport = services.viewport.clone();
+                let mut view = window.view;
+                view.show_order = order;
+                let disabled = order && order_tab == OrderTab::Disabled;
+                choice(
+                    ("reference-presentation", usize::from(order)),
+                    (order_tab == OrderTab::Selected) == order,
+                )
+                .accessibility_label(format!("{} · {label}", t!("ref_evidence")))
+                .label(label)
+                .disabled(disabled)
+                .when(disabled, |b| b.tooltip(t!("ref_scan_needed")))
+                .on_click(move |_, _, cx| {
+                    viewport.update(cx, |vp, cx| {
+                        vp.video.reference_graph = Some(view);
+                        cx.notify();
+                    })
+                })
+            };
+            el.child(
+                control_group()
+                    .child(mode(false, t!("ref_links")))
+                    .child(mode(true, t!("ref_order"))),
+            )
+        })
         .child(reverse::controls(services, window.view, cx))
 }

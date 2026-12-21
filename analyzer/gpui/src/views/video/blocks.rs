@@ -693,7 +693,7 @@ pub(super) fn readout(
     let mut row = div()
         .id("video-block-probe")
         .w_full()
-        .h(px(22.))
+        .h(crate::design::metrics().control)
         .flex_none()
         .flex()
         .items_center()
