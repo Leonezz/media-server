@@ -52,14 +52,9 @@ pub(crate) enum VideoIssue {
     #[context(from = codec_vp8::decode::DecodeError)]
     #[error("{}", vp8_failure(.0).1)]
     Vp8,
-    #[context(from = rusty_h265::Error)]
-    #[error("{}", hevc_failure(.0).1)]
+    #[context(from = codec_hevc::decode::DecodeError, diagnostic)]
+    #[error("{}", hevc_failure(.0))]
     Hevc,
-    #[context]
-    #[error("Invalid HEVC block data")]
-    HevcBlocks,
-    #[error("Missing CTU at raster address {0} (incomplete picture)")]
-    MissingCtu(u32),
 }
 
 impl VideoIssue {
@@ -76,10 +71,10 @@ impl VideoIssue {
                 Some(error) => error,
                 None => &"Video reference index unavailable",
             },
-            VideoIssue::HevcBlocks(source) => {
-                match find_source::<crate::hevc::HevcBlockError>(source) {
-                    Some(error) => error,
-                    None => &"Invalid HEVC block data",
+            VideoIssue::Hevc(source) => {
+                match find_source::<codec_hevc::decode::DecodeError>(source) {
+                    Some(error @ codec_hevc::decode::DecodeError::MissingCtu(_)) => error,
+                    _ => self,
                 }
             }
             issue => issue,
@@ -147,9 +142,7 @@ impl Diagnostic for VideoIssue {
             Self::Av1(source) => reason!(av1_failure(source).0),
             Self::Vp9(source) => reason!(vp9_failure(source).0),
             Self::Vp8(source) => reason!(vp8_failure(source).0),
-            Self::Hevc(source) => reason!(hevc_failure(source).0),
-            Self::HevcBlocks(source) => source.diagnostic_or("hevc.blocks"),
-            Self::MissingCtu(address) => reason!("hevc.missing_ctu", address = *address),
+            Self::Hevc(source) => source.diagnostic_or("hevc.decoder"),
         })
     }
 }
@@ -235,15 +228,22 @@ fn vp8_failure(source: &ContextError) -> (&'static str, &'static str) {
     }
 }
 
-fn hevc_failure(source: &ContextError) -> (&'static str, &'static str) {
-    use rusty_h265::Error;
-    match find_source::<Error>(source) {
-        Some(Error::InvalidData(_)) => ("hevc.invalid_data", "Invalid HEVC picture data"),
-        Some(Error::Unsupported(_)) => ("hevc.unsupported", "Unsupported HEVC feature"),
-        Some(Error::Unimplemented(_)) => ("hevc.unimplemented", "HEVC feature not implemented"),
-        Some(Error::Again) => ("hevc.more_input", "HEVC decoder needs more input"),
-        Some(Error::Eof) => ("hevc.eof", "HEVC decoder reached end of stream"),
-        _ => ("hevc.decoder", "HEVC picture reconstruction failed"),
+fn hevc_failure(source: &ContextError) -> &'static str {
+    use codec_hevc::decode::DecodeError;
+    let mut failure = find_source::<DecodeError>(source);
+    while let Some(DecodeError::Segment { source, .. }) = failure {
+        failure = Some(source);
+    }
+    match failure {
+        Some(DecodeError::Unsupported(_)) => "Unsupported HEVC feature",
+        Some(DecodeError::MissingReference { .. }) => "Missing HEVC reference",
+        Some(DecodeError::MissingCtu(_)) => "Incomplete HEVC picture",
+        Some(DecodeError::Limit(_)) => "HEVC picture exceeds decoder limits",
+        Some(DecodeError::Cancelled) => "Video seek cancelled",
+        Some(DecodeError::Data(wire_codec::WireCodecError::UnexpectedEof { .. })) => {
+            "Truncated HEVC slice"
+        }
+        _ => "Invalid HEVC picture data",
     }
 }
 
@@ -536,12 +536,16 @@ mod tests {
 
     #[test]
     fn hevc_replay_keeps_the_backend_cause_and_projects_only_its_category() {
-        let error = VideoIssue::from(rusty_h265::Error::unsupported("private-feature"))
-            .at(FrameId(9), "hevc.decode");
+        let error = VideoIssue::from(codec_hevc::decode::DecodeError::Unsupported(
+            "private-feature",
+        ))
+        .at(FrameId(9), "hevc.decode");
         let replay = PredictionError::from(error.clone());
         assert!(matches!(
-            find_source::<rusty_h265::Error>(&replay),
-            Some(rusty_h265::Error::Unsupported(message)) if message == "private-feature"
+            find_source::<codec_hevc::decode::DecodeError>(&replay),
+            Some(codec_hevc::decode::DecodeError::Unsupported(
+                "private-feature"
+            ))
         ));
         let report = DiagnosticReport::capture(&replay);
         assert_eq!(report.code(), "hevc.unsupported");

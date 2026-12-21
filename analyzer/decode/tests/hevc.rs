@@ -4,6 +4,7 @@ use analyzer_decode::{
     BlockRect, BoundaryStrengths, DecodeState, LoopFilters, MotionVector, Prediction,
     SampleAdaptiveOffset, VideoDecoder,
 };
+use analyzer_inputs::DecoderParameters;
 use analyzer_playback::dependencies::{InputKind, Link, Observation, ReadRole, Stage};
 use analyzer_playback::prediction::{
     CandidateOrigin, Decision, PredictionTrace, TemporalScale, Weight, Weighting,
@@ -11,7 +12,9 @@ use analyzer_playback::prediction::{
 use analyzer_playback::reconstruction::{
     Component, FilterSettings, Reconstruction, ResidualSource, SaoMerge, Scan, TransformKind,
 };
+use codec_hevc::decode::{AccessUnit, Capture, DecodedPicture, Decoder, Segment};
 use tokio_util::bytes::Bytes;
+use wire_codec::{BitCoding, BitHit, BitPos, InspectFocus, SyntaxValue};
 use yams_diagnostics::{DiagnosticReport, Value, find_source};
 
 // libx265, 10 YUV420 pictures, 94x62 cropped from 96x64, two slices per picture.
@@ -292,32 +295,74 @@ fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
         for chroma in &filters.planes[1..] {
             assert_eq!(chroma.deblocked, chroma.output());
         }
-        assert_native_filters(FILTERED, &trace);
+        assert_native_filters(FILTERED, &trace, 0xb2ee9c0138c45965);
     }
 }
 
-/// The ordinary backend applies both filters in one call. Compare every
-/// observed sample before any conversion to a displayable 8-bit plane.
-fn assert_native_filters(data: &[u8], trace: &PredictionTrace) {
-    let mut ordinary = rusty_h265::Decoder::new();
-    ordinary.push_annexb(data, None).unwrap();
-    ordinary.flush();
-    assert_native_window(&ordinary.next_frame().unwrap().picture, trace);
+/// Decode without observations, then verify *every* output sample against
+/// FNV-1a goldens of FFmpeg's uncropped native 4:2:0 rawvideo output. These
+/// fixtures have no crop. Values above eight bits are little-endian u16.
+fn plain_pictures(data: &'static [u8], goldens: &[u64]) -> Vec<DecodedPicture> {
+    let (session, ids) = stream(data);
+    let mut decoder = Decoder::default();
+    let mut pictures = Vec::new();
+    for id in ids {
+        let index = session.picture_references(id).unwrap();
+        let segments = index
+            .slices
+            .iter()
+            .map(|slice| {
+                let unit = session.sub_unit(slice.sub_unit_id).unwrap();
+                Segment {
+                    nal: session.source.slice_bytes(unit.byte_range.clone()).unwrap(),
+                    sets: session.hevc_parameter_sets(unit.id).unwrap(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let picture = decoder
+            .decode(
+                AccessUnit {
+                    id: id.0,
+                    segments: &segments,
+                },
+                Capture::default(),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(picture.picture.poc, index.poc);
+        pictures.push(picture);
+    }
+    pictures.sort_by_key(|p| p.picture.poc);
+    assert_eq!(pictures.len(), goldens.len());
+    for (p, &expected) in pictures.iter().zip(goldens) {
+        let bytes = if p.image.bit_depth == 8 { 1 } else { 2 };
+        let mut hash = 0xcbf29ce484222325u64;
+        for &value in p.image.planes.iter().flatten() {
+            for &b in &value.to_le_bytes()[..bytes] {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+        }
+        assert_eq!(
+            hash, expected,
+            "native HEVC picture at POC {}",
+            p.picture.poc
+        );
+    }
+    pictures
 }
 
-fn assert_native_window(picture: &rusty_h265::frame::Picture, trace: &PredictionTrace) {
-    for (region, plane) in trace
-        .filters
-        .as_ref()
-        .unwrap()
-        .planes
-        .iter()
-        .zip(&picture.planes)
-    {
+fn assert_native_filters(data: &'static [u8], trace: &PredictionTrace, expected: u64) {
+    assert_native_window(&plain_pictures(data, &[expected])[0], trace);
+}
+
+fn assert_native_window(picture: &DecodedPicture, trace: &PredictionTrace) {
+    for (c, region) in trace.filters.as_ref().unwrap().planes.iter().enumerate() {
         let n = region.rect.width as usize;
         let x = region.rect.x as usize;
         for (dy, row) in region.output().chunks_exact(n).enumerate() {
-            assert_eq!(row, &plane.row(region.rect.y as usize + dy)[x..x + n]);
+            let start = (region.rect.y as usize + dy) * picture.image.stride(c) + x;
+            assert_eq!(row, &picture.image.planes[c][start..start + n]);
         }
     }
 }
@@ -352,12 +397,15 @@ fn filtered_references_survive_cross_slice_windows_and_out_of_order_seeks() {
     ];
     let (session, ids) = stream(MULTI);
     assert_eq!(ids.len(), 4);
-    let mut ordinary = rusty_h265::Decoder::new();
-    ordinary.push_annexb(MULTI, None).unwrap();
-    ordinary.flush();
-    let display: Vec<_> = (0..4)
-        .map(|_| ordinary.next_frame().unwrap().picture)
-        .collect();
+    let display = plain_pictures(
+        MULTI,
+        &[
+            0x23137d3bef0388a5,
+            0xa18edc3b448e5025,
+            0xea372a418d6884a5,
+            0x35570be290342c25,
+        ],
+    );
     let mut primary = analyzer_decode::playback().video();
     let mut replay = analyzer_decode::playback().video();
     // The lower half belongs to the second slice. The 8×8 window reaches
@@ -375,16 +423,19 @@ fn filtered_references_survive_cross_slice_windows_and_out_of_order_seeks() {
             for input in &plane.groups {
                 if let InputKind::Inter { frame, .. } = input.kind {
                     let poc = session.picture_references(frame).unwrap().poc;
-                    let source = &display[poc as usize].planes[c];
+                    let source = &display[poc as usize].image;
                     for r in &input.reads {
-                        assert_eq!(r.value, source.get(r.at.0 as usize, r.at.1 as usize));
+                        assert_eq!(
+                            r.value,
+                            source.planes[c][r.at.1 as usize * source.stride(c) + r.at.0 as usize]
+                        );
                     }
                 }
             }
         }
         assert_eq!(
             session.picture_references(id).unwrap().poc,
-            i64::from(picture.poc)
+            picture.picture.poc
         );
         assert_eq!(trace.block.slice_index, usize::from(point.1 >= 32));
         assert_native_window(picture, &trace);
@@ -433,6 +484,40 @@ fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
     let picture = session.picture_references(id).unwrap();
     assert_eq!(picture.slices.len(), 2);
     assert!(!picture.slices[0].dependent && picture.slices[1].dependent);
+    for (segment, samples) in samples.iter().enumerate() {
+        let unit = session
+            .sub_unit(picture.slices[segment].sub_unit_id)
+            .unwrap();
+        let inspect = analyzer_decode::playback()
+            .unit_inspector(&session, unit.id)
+            .unwrap();
+        let view = inspect(&session, unit, None, &mut || false).unwrap();
+        assert!(view.error_message.is_none(), "{:?}", view.error_message);
+        let tree = &view.tree;
+        let root = format!("coding_tree_unit[{segment}].coding_unit[{}]", segment * 4);
+        let cu = tree.find_by_path(&root).unwrap();
+        let selected = tree.arithmetic_group(cu.id).unwrap();
+        let page = inspect(&session, unit, Some(selected), &mut || false).unwrap();
+        assert_eq!(page.tree.find_by_path(&root).unwrap().span, cu.span);
+        for (index, offset, field, value) in [
+            (0, 5, "pcm_sample_luma", samples[0]),
+            (256, 261, "pcm_sample_chroma", samples[1]),
+            (320, 325, "pcm_sample_chroma", samples[2]),
+        ] {
+            let node = page
+                .tree
+                .find_by_path(&format!("{root}.pcm_sample[{index}].{field}"))
+                .unwrap();
+            assert_eq!(node.coding, BitCoding::Bits(8));
+            assert_eq!(node.span.byte_range(), offset..offset + 1);
+            assert_eq!(node.value, SyntaxValue::UInt(u64::from(value)));
+            assert_eq!(view.raw_bytes[offset], value);
+            assert_eq!(
+                page.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+    }
     let state = analyzer_decode::playback()
         .video()
         .decode_frame(&session, id);
@@ -445,6 +530,7 @@ fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
         assert_eq!(trace.block.slice_index, slice);
         assert_eq!(trace.slice, picture.slices[slice].sub_unit_id);
         assert_eq!(trace.unit.decision, Decision::Pcm);
+        assert_eq!(trace.block.mode, Prediction::Pcm);
         for (c, v) in samples[slice].into_iter().enumerate() {
             let block = trace.reconstruction.planes[c].as_ref().unwrap();
             assert_eq!(block.source, ResidualSource::Pcm);
@@ -508,7 +594,7 @@ fn edge_sao_without_deblocking_preserves_native_ten_bit_chroma() {
             .iter()
             .all(|g| !matches!(g.kind, InputKind::Sao { .. }))
     );
-    assert_native_filters(EDGE, &trace);
+    assert_native_filters(EDGE, &trace, 0x9a7ec7f44c693063);
     let filters = trace.filters.unwrap();
     assert_eq!(
         filters.settings,
@@ -1173,7 +1259,7 @@ fn transquant_bypass_preserves_native_residuals_without_fake_dequantization() {
         0xc, 0x2e, 0x70, 0x1, 0x60, 0x1, 0x92, 0x49, 0x25, 0xb8,
     ];
     let observed = trace_one(BYPASS, (0, 0));
-    assert_native_filters(BYPASS, &observed);
+    assert_native_filters(BYPASS, &observed, 0x1663b290ea89fd70);
     assert!(observed.block.evidence.filters.unwrap().bypass);
     for region in &observed.filters.unwrap().planes {
         assert_eq!(region.pre_filter, region.deblocked);
@@ -1252,7 +1338,7 @@ fn twelve_bit_samples_survive_native_reconstruction() {
         0xb4, 0xa7, 0x60,
     ];
     let observed = trace_one(HIGH, (15, 15));
-    assert_native_filters(HIGH, &observed);
+    assert_native_filters(HIGH, &observed, 0xfe88ad50ff83dfa5);
     let trace = observed.reconstruction;
     assert_eq!(trace.bit_depth, 12);
     for (plane, expected) in trace.planes.into_iter().zip([3350, 89, 3014]) {
@@ -1420,4 +1506,119 @@ fn sequential_cra_rasl_and_trailing_pictures_reuse_the_previous_gop() {
         assert!(visits < cold_visits, "frame {id:?} redecoded the GOP");
         assert_eq!(stepped.frame().unwrap(), fresh.frame().unwrap());
     }
+}
+
+#[test]
+fn unit_inspection_keeps_complete_nal_coordinates_through_cra_and_cancellation() {
+    let (session, ids) = stream(OPEN_GOP);
+    let playback = analyzer_decode::playback();
+    let mut cursor = playback.video();
+    check_picture(&mut cursor, &session, ids[4], POCS[4]);
+    for frame in [ids[6], ids[0], ids[5], ids[8]] {
+        let picture = session.picture_references(frame).unwrap();
+        for (i, slice) in picture.slices.iter().enumerate() {
+            let id = slice.sub_unit_id;
+            let unit = session.sub_unit(id).unwrap();
+            let inspect = playback.unit_inspector(&session, id).unwrap();
+            let bytes = session.source.slice_bytes(unit.byte_range.clone()).unwrap();
+            let sets = session.hevc_parameter_sets(id).unwrap();
+            let (_, start) = sets.slice_and_data(&bytes).unwrap();
+            // The stop signal is a pulse during replay, not a permanent flag.
+            let mut polls = 0;
+            let cancelled = inspect(&session, unit, None, &mut || {
+                polls += 1;
+                polls == 5
+            })
+            .unwrap_err();
+            assert_eq!(
+                DiagnosticReport::capture(&cancelled).code(),
+                "video.cancelled"
+            );
+            assert!(
+                inspect(
+                    &session,
+                    unit,
+                    Some(InspectFocus::Byte(bytes.len())),
+                    &mut || false
+                )
+                .is_err()
+            );
+            let mut wrong = unit.clone();
+            wrong.byte_range.start += 1;
+            assert!(inspect(&session, &wrong, None, &mut || false).is_err());
+
+            let first = inspect(&session, unit, None, &mut || false).unwrap();
+            assert!(first.error_message.is_none(), "{:?}", first.error_message);
+            let path = format!("substream[0].symbols.coding_tree_unit[{}]", 3 * i);
+            let ctu = first.tree.find_by_path(&path).unwrap();
+            for focus in [
+                first.tree.arithmetic_group(ctu.id).unwrap(),
+                InspectFocus::Byte(ctu.span.start.byte as usize),
+            ] {
+                let page = inspect(&session, unit, Some(focus), &mut || false).unwrap();
+                assert!(page.belongs_to(&session));
+                assert_eq!(page.target, unit.inspect_target);
+                assert_eq!(page.raw_bytes, bytes);
+                assert!(page.error_message.is_none(), "{:?}", page.error_message);
+                let tree = &page.tree;
+                let root = tree.root().unwrap();
+                assert_eq!(root.span.byte_range(), 0..bytes.len());
+                let payload = tree.find_by_path("ebsp_payload").unwrap();
+                assert_eq!(payload.parent, Some(root.id));
+                assert_eq!(payload.span.byte_range(), 2..bytes.len());
+                assert_eq!(
+                    tree.find_by_path("nal_unit_type").unwrap().span.start,
+                    BitPos::new(0, 1)
+                );
+                assert_eq!(
+                    tree.find_by_path("slice_segment_header")
+                        .unwrap()
+                        .span
+                        .byte_range(),
+                    2..start
+                );
+                assert_eq!(tree.find_by_path(&path).unwrap().span, ctu.span);
+                assert_eq!(
+                    tree.find_by_path("slice_segment_data")
+                        .unwrap()
+                        .span
+                        .byte_range(),
+                    start..bytes.len()
+                );
+                assert!(!tree.output_budget_exhausted);
+            }
+        }
+    }
+    check_picture(&mut cursor, &session, ids[5], POCS[5]);
+}
+
+#[test]
+fn damaged_segment_still_returns_its_own_prefix_and_wire_diagnostic() {
+    let (original, ids) = stream(OPEN_GOP);
+    let owner = original.picture_references(ids[0]).unwrap().slices[1].sub_unit_id;
+    let end = original.sub_unit(owner).unwrap().byte_range.end;
+    let (session, ids) = stream(&OPEN_GOP[..end - 1]);
+    let id = session.picture_references(ids[0]).unwrap().slices[1].sub_unit_id;
+    let unit = session.sub_unit(id).unwrap();
+    let inspect = analyzer_decode::playback()
+        .unit_inspector(&session, id)
+        .unwrap();
+    let view = inspect(&session, unit, None, &mut || false).unwrap();
+    assert!(view.error_message.is_some());
+    assert_eq!(&view.raw_bytes[..], &OPEN_GOP[unit.byte_range.clone()]);
+    assert!(!view.tree.diagnostics.is_empty());
+    assert!(
+        view.tree
+            .find_by_path("slice_segment_header.slice_type")
+            .is_some()
+    );
+    let preload = view
+        .tree
+        .find_by_path("substream[0].symbols.ivl_offset")
+        .unwrap();
+    assert_eq!(preload.coding, BitCoding::Bits(9));
+    assert_eq!(
+        view.tree.node_at_bit(preload.span.start),
+        BitHit::Node(preload.id)
+    );
 }

@@ -63,7 +63,7 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<video::Decoder<avc::AvcDecoder>>::default(),
         },
         VideoProvider {
-            inspect_unit: None,
+            inspect_unit: Some(hevc::inspect_unit),
             codec: HEVC_ID,
             create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
         },
