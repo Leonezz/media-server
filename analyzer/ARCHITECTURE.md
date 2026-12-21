@@ -555,7 +555,7 @@ component error while the original presence flags remain available in
 
 Open **Trace pixel → Filters** to compare **Y**, **Cb** or **Cr** at native
 precision. **Deblock** compares the reconstructed samples with the deblocked
-samples. HEVC also offers **SAO** (sample adaptive offset) and **Total**
+samples. [HEVC](../codec/hevc/src/decode/filter.rs) also offers **SAO** (sample adaptive offset) and **Total**
 (final output minus pre-filter). The [projection](app/src/projection/filters.rs)
 computes signed differences and counts changed samples for the active comparison.
 The readout always shows the entire path, including changes that cancel out.
