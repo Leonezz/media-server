@@ -471,6 +471,7 @@ fn replay_limit_counts_later_tile_owners_but_stops_at_the_requested_unit() {
                     missing_prereq,
                 ] {
                     assert_eq!(error.stage(), "picture.seek");
+                    assert!(error.is_replay_limit());
                     assert_eq!(error.summary(), "Picture analysis replay limit exceeded");
                 }
             }

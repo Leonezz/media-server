@@ -257,7 +257,7 @@ impl Seek<'_> {
             }
         };
         if exceeds_budget(first) {
-            return Err(fail("Picture analysis replay limit exceeded"));
+            return Err(FrameError::replay_limit(target.id));
         }
 
         // Never return partially advanced state to the worker. In particular,
