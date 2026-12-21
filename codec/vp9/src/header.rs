@@ -57,6 +57,29 @@ impl Vp9Profile {
     pub const fn allows_non_420(self) -> bool {
         matches!(self, Self::Profile1 | Self::Profile3)
     }
+
+    fn check_space(self, space: Vp9ColorSpace) -> Vp9CodecResult<Vp9ColorSpace> {
+        match space {
+            Vp9ColorSpace::Reserved => Err(Vp9CodecError::InvalidColorSpace(space.as_u8())),
+            Vp9ColorSpace::Srgb if !self.allows_non_420() => {
+                Err(Vp9CodecError::InvalidSrgbProfile(self.as_u8()))
+            }
+            _ => Ok(space),
+        }
+    }
+
+    fn check_sampling(self, x: bool, y: bool) -> Vp9CodecResult<()> {
+        // §7.2.2: profiles 0 and 2 imply 4:2:0. Profiles 1 and 3 require
+        // at least one full-resolution chroma axis.
+        if self.allows_non_420() == (x && y) {
+            return Err(Vp9CodecError::InvalidSampling {
+                profile: self.as_u8(),
+                x,
+                y,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl TryFrom<u8> for Vp9Profile {
@@ -270,6 +293,23 @@ impl Default for Vp9ColorConfig {
 }
 
 impl Vp9ColorConfig {
+    pub(crate) fn validate_for(self, profile: Vp9Profile) -> Vp9CodecResult<()> {
+        profile.check_space(self.color_space)?;
+        let depth = self.bit_depth.as_u8();
+        if profile.is_high_bit_depth() != (depth > 8) {
+            return Err(Vp9CodecError::InvalidDepth {
+                profile: profile.as_u8(),
+                depth,
+            });
+        }
+        if self.color_space == Vp9ColorSpace::Srgb
+            && (!self.color_range.is_full_range() || self.subsampling_x || self.subsampling_y)
+        {
+            return Err(Vp9CodecError::InvalidSrgbFormat);
+        }
+        profile.check_sampling(self.subsampling_x, self.subsampling_y)
+    }
+
     /// Map `(subsampling_x, subsampling_y)` to `VPCodecConfigurationRecord` [`VpChromaSubsampling`].
     #[inline]
     pub const fn vpcc_chroma_subsampling(&self) -> Vp9CodecResult<VpChromaSubsampling> {
@@ -895,13 +935,16 @@ fn read_color_config_cursor<C: BitCursor>(
         VpBitDepth::Bit8
     };
     let color_space = b.try_map_bits(f.color_space, 3, |v| {
-        Ok::<_, Vp9CodecError>(Vp9ColorSpace::from_3bits(v as u8))
+        profile.check_space(Vp9ColorSpace::from_3bits(v as u8))
     })?;
     if color_space != Vp9ColorSpace::Srgb {
         let color_range = Vp9ColorRange::from_bool(b.bit(f.color_range)?);
         let (subsampling_x, subsampling_y) = if profile.allows_non_420() {
             let sx = b.bit(f.subsampling_x)?;
-            let sy = b.bit(f.subsampling_y)?;
+            let sy = b.try_map_bit(f.subsampling_y, |sy| {
+                profile.check_sampling(sx, sy)?;
+                Ok::<_, Vp9CodecError>(sy)
+            })?;
             let _res = b.try_map_bit(f.reserved_zero, |bit| {
                 if bit {
                     return Err(Vp9CodecError::NonZeroReservedBit {
@@ -922,9 +965,6 @@ fn read_color_config_cursor<C: BitCursor>(
             subsampling_y,
         })
     } else {
-        if !profile.allows_non_420() {
-            return Err(Vp9CodecError::InvalidSrgbProfile(profile.as_u8()));
-        }
         let _res = b.try_map_bit(f.reserved_zero, |bit| {
             if bit {
                 return Err(Vp9CodecError::NonZeroReservedBit {
@@ -948,6 +988,7 @@ fn write_color_config(
     profile: Vp9Profile,
     cc: &Vp9ColorConfig,
 ) -> Vp9CodecResult<()> {
+    cc.validate_for(profile)?;
     if profile.is_high_bit_depth() {
         bw.write_bit(cc.bit_depth == VpBitDepth::Bit12);
     }
@@ -960,9 +1001,6 @@ fn write_color_config(
             bw.write_bit(false);
         }
     } else {
-        if !profile.allows_non_420() {
-            return Err(Vp9CodecError::InvalidSrgbProfile(profile.as_u8()));
-        }
         bw.write_bit(false);
     }
     Ok(())

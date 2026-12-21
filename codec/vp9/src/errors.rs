@@ -45,8 +45,17 @@ pub enum Vp9CodecError {
     #[error("invalid VP9 profile value: {0} (must be 0..=3)")]
     InvalidProfile(u8),
 
-    #[error("invalid VP9 3-bit color_space value: {0} (must be 0..=7)")]
+    #[error("invalid or reserved VP9 color_space value: {0}")]
     InvalidColorSpace(u8),
+
+    #[error("VP9 profile {profile} cannot use subsampling_x={x}, subsampling_y={y}")]
+    InvalidSampling { profile: u8, x: bool, y: bool },
+
+    #[error("VP9 profile {profile} cannot use {depth}-bit samples")]
+    InvalidDepth { profile: u8, depth: u8 },
+
+    #[error("VP9 sRGB requires full-range 4:4:4 samples")]
+    InvalidSrgbFormat,
 
     #[error(
         "VP9 superframe index declares {declared} bytes across {count} frames, payload has {actual} bytes"
@@ -88,6 +97,9 @@ impl Diagnostic for Vp9CodecError {
             Self::UnrepresentableChroma440 => reason!("vp9.chroma_440"),
             Self::InvalidProfile(profile) => reason!("vp9.profile", profile),
             Self::InvalidColorSpace(value) => reason!("vp9.color_space", value),
+            Self::InvalidSampling { profile, x, y } => reason!("vp9.sampling", profile, x, y),
+            Self::InvalidDepth { profile, depth } => reason!("vp9.depth", profile, depth),
+            Self::InvalidSrgbFormat => reason!("vp9.srgb_format"),
             Self::SuperframeSize {
                 declared,
                 actual,
