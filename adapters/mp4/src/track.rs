@@ -5,7 +5,7 @@ use codec_aac::mpeg4_configuration::audio_specific_config::{AudioSpecificConfig,
 use codec_ac3::Ac3Config;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_common::{
-    audio::{AudioCodecCommon, AudioConfig, AudioFormat},
+    audio::{AudioCodecCommon, AudioConfig, AudioFormat, AudioPresentation},
     video::{VideoCodecCommon, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
 };
 use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
@@ -499,6 +499,38 @@ pub fn encode_video_sample_entry(
             None,
         )),
     }
+}
+
+/// Trim carried by the sample description itself. Apply it only at the
+/// original track origin. Other entries carry edits on the first packet.
+pub fn audio_config_presentation(config: &AudioConfig) -> Option<AudioPresentation> {
+    match config {
+        AudioConfig::Opus(opus) if opus.pre_skip != 0 => Some(AudioPresentation {
+            skip_samples: u64::from(opus.pre_skip),
+            play_samples: None,
+        }),
+        _ => None,
+    }
+}
+
+/// Place a rebased clip's priming in the output description or return the
+/// edit for its first sample. A midstream Opus clip must clear the old dOps
+/// pre-skip. The muxer cannot express an additional finite Opus edit.
+pub fn apply_audio_presentation(
+    config: &mut AudioConfig,
+    window: Option<AudioPresentation>,
+) -> Mp4AdapterResult<Option<AudioPresentation>> {
+    let AudioConfig::Opus(opus) = config else {
+        return Ok(window);
+    };
+    if window.is_some_and(|w| w.play_samples.is_some()) {
+        return Err(Mp4AdapterError::InvalidSampleTable(
+            "dOps cannot encode a finite presentation duration".into(),
+        ));
+    }
+    opus.pre_skip = u16::try_from(window.map_or(0, |w| w.skip_samples))
+        .map_err(|_| Mp4AdapterError::InvalidSampleTable("Opus pre-skip exceeds 16 bits".into()))?;
+    Ok(None)
 }
 
 /// Derive `(default_sample_ticks, is_opus)` in audio track timescale units for an [`AudioConfig`].

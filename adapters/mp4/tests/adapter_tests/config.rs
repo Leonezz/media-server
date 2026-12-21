@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn audio_clip_priming_has_one_owner_and_invalid_edits_leave_the_header_intact() {
+    use codec_common::audio::AudioPresentation;
+    use mp4_adapter::{
+        errors::Mp4AdapterError,
+        track::{apply_audio_presentation, audio_config_presentation, encode_audio_sample_entry},
+    };
+
+    let trim = |skip_samples| AudioPresentation {
+        skip_samples,
+        play_samples: None,
+    };
+    let mut config = AudioConfig::Opus(OpusConfig {
+        pre_skip: 312,
+        ..Default::default()
+    });
+    assert_eq!(audio_config_presentation(&config), Some(trim(312)));
+    let bounded = AudioPresentation {
+        skip_samples: 5,
+        play_samples: std::num::NonZeroU64::new(720),
+    };
+    for edit in [trim(65_536), bounded] {
+        assert!(matches!(
+            apply_audio_presentation(&mut config, Some(edit)),
+            Err(Mp4AdapterError::InvalidSampleTable(_))
+        ));
+        assert_eq!(audio_config_presentation(&config), Some(trim(312)));
+    }
+    for (edit, expected) in [(Some(trim(37)), 37), (None, 0)] {
+        assert_eq!(apply_audio_presentation(&mut config, edit).unwrap(), None);
+        let (SampleEntry::Opus { dops, .. }, _) = encode_audio_sample_entry(1, &config).unwrap()
+        else {
+            panic!("missing Opus sample description")
+        };
+        assert_eq!(
+            OpusSpecificBox::decode_exact(dops).unwrap().pre_skip,
+            expected
+        );
+        assert_eq!(audio_config_presentation(&config), edit);
+    }
+    let MediaFrame::AudioConfig { mut config, .. } = aac_config() else {
+        unreachable!()
+    };
+    assert_eq!(audio_config_presentation(&config), None);
+    assert_eq!(
+        apply_audio_presentation(&mut config, Some(bounded)).unwrap(),
+        Some(bounded)
+    );
+}
+
+#[test]
 fn nalu_4byte_normalization_and_parameter_set_validation_across_all_muxers() {
     use codec_common::video::H264VideoConfig;
     use mp4_adapter::track::encode_video_sample_entry;

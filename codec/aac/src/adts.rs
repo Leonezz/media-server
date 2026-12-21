@@ -10,6 +10,7 @@ use crate::{
     mpeg4_configuration::audio_specific_config::{
         indexed_channels, sampling_frequency_index::SamplingFrequencyIndex,
     },
+    raw_data_block::RawDataBlockPrefix,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -166,7 +167,7 @@ impl AdtsHeader {
 #[wire_scope(adts_header_error_check)]
 #[wire_scope(position)]
 #[wire_scope(block)]
-#[wire_transient(raw_data_block)]
+#[wire_scope(raw_data_block)]
 #[wire_transient(raw_data_blocks)]
 pub struct AdtsFrame {
     pub header: AdtsHeader,
@@ -218,12 +219,11 @@ impl WireInspect for AdtsFrame {
             }
             // Without a position table the individual boundaries require an
             // AAC entropy decoder. Do not infer them from bytes in the payload.
-            let field = if count == 1 {
-                f.raw_data_block
+            if count == 1 {
+                c.sub_bytes(f.raw_data_block, len, RawDataBlockPrefix::decode_wire)?;
             } else {
-                f.raw_data_blocks
-            };
-            payload(c, field, len)?;
+                payload(c, f.raw_data_blocks, len)?;
+            }
             return Ok(frame);
         }
 
@@ -259,7 +259,11 @@ impl WireInspect for AdtsFrame {
                 .flatten()
                 .map_or(len, usize::from);
             let crc = c.scope_indexed(f.block, i as u32, |c| -> AACCodecResult<u16> {
-                payload(c, f.raw_data_block, end - start - 2)?;
+                c.sub_bytes(
+                    f.raw_data_block,
+                    end - start - 2,
+                    RawDataBlockPrefix::decode_wire,
+                )?;
                 Ok(c.u16_be(f.raw_data_block_crc)?)
             })?;
             frame.raw_data_block_crc[i] = Some(crc);
@@ -323,6 +327,9 @@ mod tests {
             ("adts_buffer_fullness", 43, 11),
             ("number_of_raw_data_blocks_in_frame", 54, 2),
             ("raw_data_block", 56, 16),
+            ("raw_data_block.first_element.id_syn_ele", 56, 3),
+            ("raw_data_block.first_element.element_instance_tag", 59, 4),
+            ("raw_data_block.coded_data", 64, 8),
         ] {
             let node = report.tree.find_by_path(name).unwrap();
             assert_eq!(node.span.start.to_wire_bits(), start, "{name}");
@@ -361,9 +368,17 @@ mod tests {
         ] {
             let node = report.tree.find_by_path(path).unwrap();
             assert_eq!(node.span.byte_range(), range, "{path}");
+            let leaf = if path.ends_with(".raw_data_block") {
+                report
+                    .tree
+                    .find_by_path(&format!("{path}.first_element.id_syn_ele"))
+                    .unwrap()
+            } else {
+                node
+            };
             assert_eq!(
                 report.tree.node_at_bit(node.span.start),
-                BitHit::Node(node.id)
+                BitHit::Node(leaf.id)
             );
         }
     }

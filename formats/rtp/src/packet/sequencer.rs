@@ -476,6 +476,12 @@ impl utils::traits::buffer::GenericSequencer for RtpTrivialSequencer {
 
 impl RtpTrivialSequencer {
     pub fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
+        self.enqueue_if_new(packet).map(|_| ())
+    }
+
+    /// Report whether this packet was retained for delivery. A late or
+    /// duplicate packet must not replace the source of an accepted one.
+    pub fn enqueue_if_new(&mut self, packet: RtpTrivialPacket) -> Result<bool, RtpError> {
         let seq = packet.header.sequence_number;
         let size = packet.encoded_len();
         if self.retained_bytes.saturating_add(size) > Self::MAX_REORDER_BYTES {
@@ -491,7 +497,7 @@ impl RtpTrivialSequencer {
             self.expected_seq = seq;
             self.retained_bytes += size;
             self.pending.insert(0, SequencerSlot::Packet(packet));
-            return Ok(());
+            return Ok(true);
         }
 
         let delta = seq.wrapping_sub(self.expected_seq) as i16;
@@ -506,7 +512,7 @@ impl RtpTrivialSequencer {
             }
             self.retained_bytes += size;
             self.pending.insert(0, SequencerSlot::Packet(packet));
-            return Ok(());
+            return Ok(true);
         }
 
         if (delta.unsigned_abs() as usize) > max_window {
@@ -515,20 +521,29 @@ impl RtpTrivialSequencer {
             self.expected_seq = seq;
             self.retained_bytes += size;
             self.pending.insert(0, SequencerSlot::Packet(packet));
-            return Ok(());
+            return Ok(true);
         }
 
         if delta < 0 {
             // Duplicate or late packet behind `expected_seq`; ignore to preserve downstream order.
-            return Ok(());
+            return Ok(false);
         }
 
         let offset = delta as u16;
-        if !matches!(self.pending.get(&offset), Some(SequencerSlot::Packet(_))) {
-            self.retained_bytes += size;
-            self.pending.insert(offset, SequencerSlot::Packet(packet));
+        if matches!(self.pending.get(&offset), Some(SequencerSlot::Packet(_))) {
+            return Ok(false);
         }
-        Ok(())
+        self.retained_bytes += size;
+        self.pending.insert(offset, SequencerSlot::Packet(packet));
+        Ok(true)
+    }
+
+    /// End a finite recording. Emit the initial window and the packets
+    /// following unrepaired gaps in sequence order, retaining the gaps in
+    /// their header sequence numbers for the payload reader.
+    pub fn finish(mut self) -> Vec<RtpTrivialPacket> {
+        self.flush_all_on_reset();
+        self.try_dump()
     }
 
     pub fn try_dump(&mut self) -> Vec<RtpTrivialPacket> {
@@ -566,6 +581,33 @@ mod tests {
             .timestamp(seq as u32 * 3000)
             .build();
         RtpTrivialPacket::new(hdr, Bytes::from_static(&[0xAA]))
+    }
+
+    #[test]
+    fn finite_recordings_drain_short_initial_windows_and_preserve_gaps() {
+        let mut order = RtpTrivialSequencer::new(64, 4);
+        assert!(order.enqueue_if_new(pkt(1)).unwrap());
+        assert!(order.enqueue_if_new(pkt(65535)).unwrap());
+        assert!(!order.enqueue_if_new(pkt(1)).unwrap());
+        assert!(order.enqueue_if_new(pkt(2)).unwrap());
+        assert!(order.try_dump().is_empty());
+        let seqs = |packets: Vec<RtpTrivialPacket>| {
+            packets
+                .into_iter()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seqs(order.finish()), [65535, 1, 2]);
+
+        let mut order = RtpTrivialSequencer::new_realtime(64);
+        order.enqueue(pkt(10)).unwrap();
+        assert_eq!(seqs(order.try_dump()), [10]);
+        assert!(!order.enqueue_if_new(pkt(10)).unwrap());
+        order.enqueue(pkt(12)).unwrap();
+        order.enqueue(pkt(14)).unwrap();
+        order.enqueue(pkt(1000)).unwrap();
+        assert_eq!(seqs(order.finish()), [12, 14, 1000]);
+        assert!(RtpTrivialSequencer::new(8, 2).finish().is_empty());
     }
 
     #[test]

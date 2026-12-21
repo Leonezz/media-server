@@ -109,10 +109,9 @@ impl RtpIngestTrackEngine {
         reorder_capacity: usize,
         max_gap_wait: Duration,
     ) -> RtpAdapterResult<Self> {
-        let payload = RtpTrackSpec::validate(Some(&media_type), rtpmap, fmtp)?;
         let clock_rate = rtpmap.clock_rate;
         let (depacketizer, pending_initial_config) =
-            Self::build_depacketizer_and_initial_config(payload)?;
+            Self::depacketizer_and_initial_config(&media_type, rtpmap, fmtp)?;
 
         let aac_channels = match &pending_initial_config {
             Some(MediaFrame::AudioConfig { audio_format, .. }) => audio_format.channels,
@@ -394,9 +393,16 @@ impl RtpIngestTrackEngine {
         out
     }
 
-    fn build_depacketizer_and_initial_config(
-        payload: PreparedPayload,
+    /// Build the same validated payload reader used by [`Self::from_sdp`].
+    /// Use this when the caller owns packet ordering and needs the original
+    /// RTP sequence numbers and timestamps of the completed access units.
+    /// Feed only ordered packets of the bound PT and SSRC to each reader.
+    pub fn depacketizer_and_initial_config(
+        media_type: &SDPMediaType,
+        rtpmap: &RtpMap,
+        fmtp: Option<&FormatParameters>,
     ) -> RtpAdapterResult<(Box<dyn RtpBufferedSequencer + Send>, Option<MediaFrame>)> {
+        let payload = RtpTrackSpec::validate(Some(media_type), rtpmap, fmtp)?;
         let video = |config| MediaFrame::VideoConfig {
             timestamp_nano: 0,
             config,
@@ -831,6 +837,40 @@ mod tests {
             .marker(true)
             .build();
         RtpTrivialPacket::new(header, Bytes::from_static(payload))
+    }
+
+    #[test]
+    fn ordered_reader_validates_mapping_and_preserves_audio_packet_identity() {
+        let mut map = RtpMap {
+            payload_type: 14,
+            encoding_name: "MPA".into(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        let reader = |map: &RtpMap| {
+            RtpIngestTrackEngine::depacketizer_and_initial_config(&SDPMediaType::Audio, map, None)
+        };
+        let (mut depacketizer, initial) = reader(&map).unwrap();
+        assert!(initial.is_none());
+        let mut packet = rtp_packet(1, 71, 30_000, 14, &[]);
+        let mut payload = vec![0; 4 + 417 * 2];
+        for offset in [4, 4 + 417] {
+            payload[offset..offset + 4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        }
+        packet.payload = payload.into();
+        depacketizer.enqueue(packet).unwrap();
+        let units = depacketizer.try_dump();
+        assert_eq!(units.len(), 2);
+        for (unit, ts) in units.iter().zip([30_000, 32_351]) {
+            assert_eq!(unit.get_sequence_number(), 71);
+            assert_eq!(unit.packet_timestamp(), 30_000);
+            assert_eq!(unit.rtp_timestamp(), ts);
+        }
+        map.clock_rate = 44_100;
+        assert!(matches!(
+            reader(&map),
+            Err(RtpAdapterError::InvalidPayload(_))
+        ));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod adts;
 pub mod errors;
 pub mod mpeg4_configuration;
+pub mod raw_data_block;
 
 #[cfg(test)]
 mod tests {
