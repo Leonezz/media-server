@@ -23,6 +23,9 @@ symphonia-codec-aac.workspace = true
 opus.workspace = true
 codec-aac.workspace = true
 codec-opus.workspace = true
+codec-common.workspace = true
+codec-mp3 = { workspace = true, features = ["decode"] }
+codec-ac3 = { workspace = true, features = ["decode"] }
 analyzer-core.workspace = true
 wire-codec.workspace = true
 codec-h264.workspace = true

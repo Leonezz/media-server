@@ -6,8 +6,6 @@ pub use analyzer_core::inspect::*;
 use http::inspect as inspect_http;
 mod mp4;
 
-use codec_aac::adts::AdtsFrame;
-use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
     frame::{Av1FrameContext, Av1FrameHeaderPrefix},
@@ -22,7 +20,6 @@ use codec_hevc::{
     hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
     nalu::HevcNalUnit,
 };
-use codec_opus::{head::OpusHead, packet::OpusPacket};
 use codec_vp8::{
     frame::Vp8Frame,
     vpcc::{VpCodec, VpCodecConfigurationRecord},
@@ -35,8 +32,9 @@ use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
 use rtp_formats::{
-    codec::h264::packet::RtpH264Packet,
+    codec::{framed_audio::MpaPayload, h264::packet::RtpH264Packet},
     packet::RtpTrivialPacket,
+    payload_types::rtp_payload_type::MPA_AUDIO,
     rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
 };
 use rtsp_formats::{
@@ -89,6 +87,12 @@ impl Inspector for crate::index::SessionIndex {
         crate::syntax::profile(target)
     }
     fn contextual_unit(&self, node: &wire_codec::SyntaxNode) -> Option<crate::SubUnitKind> {
+        if let Some(binding) = crate::audio::BUILTINS
+            .iter()
+            .find(|b| b.framing.is_some_and(|grammar| (grammar.contextual)(node)))
+        {
+            return Some(binding.sample?.kind);
+        }
         if node.desc == Vp8Frame::F.compressed_data.descriptor() {
             return Some(crate::units::VP8_FRAME);
         }
@@ -170,6 +174,16 @@ fn inspect_builtin(
         _ => &VideoParameters::Missing,
     };
     let (raw_bytes, mut tree, mut error_message) = match target {
+        target if let Some(syntax) = crate::audio::by_target(target) => {
+            let (tree, error) = (syntax.trace)(slice.clone());
+            (slice.clone(), tree, error)
+        }
+        crate::targets::ID3V2 => {
+            from_report(&slice, id3_formats::Id3v2Tag::inspect_bytes(slice.clone()))
+        }
+        crate::targets::ID3V1 => {
+            from_report(&slice, id3_formats::Id3v1Tag::inspect_bytes(slice.clone()))
+        }
         crate::targets::FLV_HEADER => {
             from_report(&slice, framing::FileHeader::inspect_bytes(slice.clone()))
         }
@@ -186,13 +200,6 @@ fn inspect_builtin(
         crate::targets::ANNEX_B | crate::targets::IVF_HEADER | crate::targets::IVF_FRAME => {
             framing::inspect(session, target, &slice, frame, parameters)
         }
-        crate::targets::AAC_ADTS_FRAME => {
-            from_report(&slice, AdtsFrame::inspect_bytes(slice.clone()))
-        }
-        crate::targets::OPUS_SPECIFIC_BOX => from_report(
-            &slice,
-            codec_opus::dops::OpusSpecificBox::inspect_bytes(slice.clone()),
-        ),
         crate::targets::VP_CODEC_CONFIG
             if let Some(codec) = frame
                 .and_then(|id| session.frame(id))
@@ -211,10 +218,6 @@ fn inspect_builtin(
             &slice,
             codec_vp8::vpcc::VpcCFullBox::inspect_bytes(slice.clone()),
         ),
-        crate::targets::OPUS_HEAD => from_report(&slice, OpusHead::inspect_bytes(slice.clone())),
-        crate::targets::OPUS_PACKET => {
-            from_report(&slice, OpusPacket::inspect_bytes(slice.clone()))
-        }
         crate::targets::H264_NALU => from_report(
             &slice,
             NalUnit::inspect_bytes_with(slice.clone(), parameters.avc()),
@@ -259,12 +262,7 @@ fn inspect_builtin(
         crate::targets::VP9_FRAME_HEADER => {
             from_report(&slice, Vp9Superframe::inspect_sample(slice.clone()))
         }
-        crate::targets::AAC_AUDIO_SPECIFIC_CONFIG => {
-            from_report(&slice, AudioSpecificConfig::inspect_bytes(slice.clone()))
-        }
-        crate::targets::RTP_PACKET => {
-            from_report(&slice, RtpTrivialPacket::inspect_bytes(slice.clone()))
-        }
+        crate::targets::RTP_PACKET => inspect_rtp_packet(&slice),
         crate::targets::RTP_H264_PACKET => {
             from_report(&slice, RtpH264Packet::inspect_bytes(slice.clone()))
         }
@@ -413,6 +411,46 @@ fn mount_frame_headers(
     error
 }
 
+fn inspect_rtp_packet(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
+    let report = RtpTrivialPacket::inspect_bytes(slice.clone());
+    let Ok(packet) = &report.parsed else {
+        return from_report(slice, report);
+    };
+    if packet.header.payload_type() != MPA_AUDIO {
+        return from_report(slice, report);
+    }
+
+    // This is only the physical MPA payload. The complete access unit can
+    // have multiple packet origins and has its own codec inspection layer.
+    let mut tree = report.tree;
+    // RFC 8285 extension entries may also have a field named payload.
+    let Some(payload) = tree.nodes.iter().find(|node| {
+        node.parent == Some(wire_codec::NodeId(0))
+            && node.desc == RtpTrivialPacket::F.payload.descriptor()
+    }) else {
+        return (
+            slice.clone(),
+            tree,
+            Some("RTP payload node unavailable".into()),
+        );
+    };
+    let parent = payload.id;
+    let byte_shift = payload.span.start.byte;
+    let (child, error) = trace(MpaPayload::inspect_bytes(packet.payload.clone()));
+    if let Err(err) = tree.try_graft(
+        parent,
+        wire_codec::Graft::Selected {
+            tree: &child,
+            roots: &[wire_codec::NodeId(0)],
+            byte_shift,
+        },
+    ) {
+        tree.output_budget_exhausted = true;
+        return (slice.clone(), tree, Some(err.to_string()));
+    }
+    (slice.clone(), tree, error)
+}
+
 fn inspect_flv_tag_tree(
     slice: &Bytes,
     config: FlvConfig,
@@ -444,12 +482,69 @@ fn inspect_flv_tag_tree(
     else {
         return (slice.clone(), tree, None);
     };
+    let parent = node.id;
+    if let FLVTagBody::Audio { header, body } = &tag.body_with_filter.body
+        && let audio = classify_audio_header(header)
+        && audio.kind == FrameKind::Audio
+        && let Some(binding) = crate::audio::binding(&audio.codec)
+        && let (Some(syntax), Some(framing)) = (binding.sample, binding.framing)
+    {
+        let error = inspect_tag_frames(&mut tree, parent, range.start, body, syntax, framing);
+        return (slice.clone(), tree, error);
+    }
     let Some((child, err)) = inspect_flv_payload(tag.body_with_filter.body, config, parameters)
     else {
         return (slice.clone(), tree, None);
     };
-    tree.mount_subtree(node.id, range.start as u32, child);
+    tree.mount_subtree(parent, range.start as u32, child);
     (slice.clone(), tree, err)
+}
+
+/// Keep valid prefixes visible even when the adapter rejected a later frame.
+/// Boundaries here come from the same WireFrame implementation as demux.
+fn inspect_tag_frames(
+    tree: &mut SyntaxTree,
+    parent: wire_codec::NodeId,
+    start: usize,
+    body: &Bytes,
+    syntax: &crate::audio::Syntax,
+    framing: crate::audio::Framing,
+) -> Option<String> {
+    let mut pos = 0;
+    for index in 0..flv_adapter::FlvDemuxState::MAX_AUDIO_FRAMES_PER_TAG {
+        let remaining = &body[pos..];
+        // On a malformed or short header let the inspector annotate the error
+        // at its field. Never search the remaining payload for another syncword.
+        let n = match (framing.length)(remaining) {
+            Ok(Some(len)) if len > 0 => len.min(remaining.len()),
+            _ => remaining.len(),
+        };
+        let (mut child, error) = (syntax.trace)(body.slice(pos..pos + n));
+        if let Some(root) = child.nodes.first_mut()
+            && (index != 0 || n != body.len())
+        {
+            root.index = Some(index as u32);
+        }
+        let shift =
+            u32::try_from(start + pos).expect("FLV tag body is bounded by its 24-bit length");
+        if let Err(err) = tree.try_graft(
+            parent,
+            wire_codec::Graft::Selected {
+                tree: &child,
+                roots: &[wire_codec::NodeId(0)],
+                byte_shift: shift,
+            },
+        ) {
+            tree.output_budget_exhausted = true;
+            return Some(err.to_string());
+        }
+        pos += n;
+        if error.is_some() || pos == body.len() {
+            return error;
+        }
+    }
+    tree.output_budget_exhausted = true;
+    Some("FLV audio frame limit exceeded".into())
 }
 
 fn trace<T, E: std::fmt::Display>(report: InspectReport<T, E>) -> (SyntaxTree, Option<String>) {
@@ -515,16 +610,9 @@ fn inspect_flv_payload(
         }
         FLVTagBody::Audio { header, body } => {
             let audio = classify_audio_header(&header);
-            match (audio.codec, audio.kind) {
-                (crate::codecs::AAC, FrameKind::Config) => {
-                    trace(AudioSpecificConfig::inspect_bytes(body))
-                }
-                (crate::codecs::OPUS, FrameKind::Config) => trace(OpusHead::inspect_bytes(body)),
-                (crate::codecs::OPUS, FrameKind::Audio) if !config.opus_multistream => {
-                    trace(OpusPacket::inspect_bytes(body))
-                }
-                _ => return None,
-            }
+            let binding = crate::audio::binding(&audio.codec)?;
+            let syntax = binding.flv_syntax(audio.kind, config.audio_mapping)?;
+            (syntax.trace)(body)
         }
         _ => return None,
     })

@@ -784,7 +784,7 @@ fn timing_cells_select_the_requested_track_and_never_invent_timestamp_bytes() {
             (
                 TimingField::Codec,
                 if kind == FrameKind::Audio {
-                    "sample_data"
+                    "id_syn_ele"
                 } else {
                     "nalu_length"
                 },
@@ -1235,7 +1235,7 @@ fn local_playlists_keep_unselected_tracks_and_their_source_boxes() {
                 let units = session.track_frames(track.id);
                 assert!(!units.is_empty());
                 assert_eq!(session.indexed_samples(track.id), 0);
-                assert!(!info.capabilities.playback_supported);
+                assert!(!info.capabilities.preview_compatible);
                 assert!(
                     units
                         .iter()
@@ -1306,7 +1306,7 @@ fn recordings_keep_original_resource_offsets_sample_clocks_and_protect_all_files
         assert_eq!(event.direction, "FILE");
         assert_eq!(event.summary, format!("{name} ({}B)", text.len()));
         assert!(matches!(
-            analyzer_app::project_stage_data(&session, EntityAnchor::Signaling(event.id)),
+            analyzer_app::project_stage_data(Default::default(), &session, EntityAnchor::Signaling(event.id)),
             analyzer_app::StageDataKind::Signaling {
                 direction: analyzer_app::SignalingDirection::LocalFile,
                 preview: Some((label, preview)),

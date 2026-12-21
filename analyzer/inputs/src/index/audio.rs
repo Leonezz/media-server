@@ -12,7 +12,11 @@ fn samples(count: u64, rate: u32) -> Option<u64> {
 pub(super) fn asc_duration(source: &crate::ByteSource, header: &crate::MediaFrame) -> Option<u64> {
     let bytes = source.slice_bytes(header.payload_range.clone()).ok()?;
     let asc = AudioSpecificConfig::parse(&bytes).ok()?;
-    let SpecificConfig::Ga(config) = asc.specific_config else {
+    configured_duration(&asc)
+}
+
+pub(crate) fn configured_duration(asc: &AudioSpecificConfig) -> Option<u64> {
+    let SpecificConfig::Ga(config) = &asc.specific_config else {
         return None;
     };
     if !matches!(
@@ -43,6 +47,12 @@ impl SessionIndex {
         if frame.kind != FrameKind::Audio {
             return None;
         }
+        if let Some((rate, count)) = containers.elementary.clock(frame.id) {
+            return samples(count.into(), rate);
+        }
+        if let Some(record) = containers.pcap.audio(frame.id) {
+            return samples(u64::from(record.info.samples), record.info.rate);
+        }
         if let Some(duration) = containers
             .mp4
             .frames
@@ -68,13 +78,15 @@ impl SessionIndex {
                     .checked_sub(1)?;
                 Some(configs[i])
             });
+        let configured_duration_us =
+            configuration.and_then(|id| containers.negotiated.get(&id)?.duration_us);
         analyzer.duration_us(crate::AudioTiming {
             source,
             format,
             frame,
             configuration,
+            configured_duration_us,
             fallback_us: fallback,
-            multistream: containers.flv.at(frame.byte_range.start).opus_multistream,
         })
     }
 }
@@ -86,11 +98,51 @@ use crate::{
 };
 
 #[derive(Debug, Default, Clone)]
-pub(super) struct Aac {
+pub(crate) struct Aac {
     configs: Producers,
     durations: HashMap<FrameId, u64>,
 }
 impl AudioAnalyzer for Aac {
+    fn properties(
+        &self,
+        session: &AnalysisSession,
+        frame: &crate::MediaFrame,
+    ) -> Option<crate::AudioProperties> {
+        if self.configuration_in_sample(session.format) {
+            let header = codec_aac::adts::AdtsHeader::parse(
+                session.source.slice(frame.byte_range.clone()).ok()?,
+            )
+            .ok()?;
+            return Some(crate::AudioProperties {
+                sample_rate: Some(header.sample_rate),
+                channels: header.channels(),
+                bit_rate: None,
+            });
+        }
+        let asc = if let Some(codec_common::audio::AudioConfig::AAC(asc)) =
+            crate::effective_audio_config(session, frame.id)
+        {
+            std::borrow::Cow::Borrowed(asc.as_ref())
+        } else {
+            let header = session.frame(session.sample_binding(frame).configuration?)?;
+            std::borrow::Cow::Owned(
+                AudioSpecificConfig::parse(
+                    session.source.slice(header.payload_range.clone()).ok()?,
+                )
+                .ok()?,
+            )
+        };
+        Some(crate::AudioProperties {
+            sample_rate: asc
+                .sampling_frequency
+                .or_else(|| asc.sampling_frequency_index.get_sampling_frequency()),
+            channels: asc.core_channels().map(u16::from),
+            bit_rate: None,
+        })
+    }
+    fn configuration_in_sample(&self, format: InputFormat) -> bool {
+        format == crate::formats::ADTS
+    }
     fn views(&self) -> &'static [ViewDescriptor] {
         const {
             &[ViewDescriptor {
@@ -128,6 +180,9 @@ impl AudioAnalyzer for Aac {
         Ok(true)
     }
     fn duration_us(&self, timing: AudioTiming<'_>) -> Option<u64> {
+        if let Some(duration) = timing.configured_duration_us {
+            return Some(duration);
+        }
         let AudioTiming {
             format,
             source,
@@ -156,10 +211,52 @@ impl AudioAnalyzer for Aac {
 }
 
 #[derive(Debug, Default, Clone)]
-pub(super) struct Opus {
+pub(crate) struct Opus {
     configs: Producers,
 }
 impl AudioAnalyzer for Opus {
+    fn properties(
+        &self,
+        session: &AnalysisSession,
+        frame: &crate::MediaFrame,
+    ) -> Option<crate::AudioProperties> {
+        // A physical output mapping controls PCM. With negotiation only,
+        // the packet TOC selects mono or stereo for the current access unit.
+        let channels = if let Some(header) = session
+            .audio_configuration(frame.id)
+            .and_then(|id| session.frame(id))
+        {
+            if let Some(codec_common::audio::AudioConfig::Opus(mapping)) =
+                crate::effective_audio_config(session, frame.id)
+            {
+                mapping.channels.count()
+            } else {
+                use wire_codec::WireDecode;
+                codec_opus::head::OpusHead::decode_exact(
+                    session
+                        .source
+                        .slice_bytes(header.payload_range.clone())
+                        .ok()?,
+                )
+                .ok()?
+                .output_channel_count
+                .get()
+            }
+        } else {
+            codec_opus::packet::OpusPacketSummary::inspect(
+                session.source.slice(frame.payload_range.clone()).ok()?,
+            )
+            .ok()?
+            .toc
+            .channels()
+            .get()
+        };
+        Some(crate::AudioProperties {
+            sample_rate: Some(48_000),
+            channels: Some(channels.into()),
+            bit_rate: None,
+        })
+    }
     fn views(&self) -> &'static [ViewDescriptor] {
         const {
             &[ViewDescriptor {
@@ -178,7 +275,7 @@ impl AudioAnalyzer for Opus {
         Ok(record.frame.kind == FrameKind::Config)
     }
     fn duration_us(&self, timing: AudioTiming<'_>) -> Option<u64> {
-        if timing.fallback_us.is_some() || timing.multistream {
+        if timing.fallback_us.is_some() || timing.frame.sub_units.is_empty() {
             return timing.fallback_us;
         }
         let bytes = timing
@@ -187,5 +284,64 @@ impl AudioAnalyzer for Opus {
             .ok()?;
         let packet = codec_opus::packet::OpusPacketSummary::inspect(&bytes).ok()?;
         samples(u64::from(packet.total_samples_48k()), 48_000)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Fixed {
+    framing: crate::audio::Framing,
+    configs: Producers,
+}
+
+impl Fixed {
+    pub fn new(framing: crate::audio::Framing) -> Self {
+        Self {
+            framing,
+            configs: Producers::default(),
+        }
+    }
+}
+
+impl AudioAnalyzer for Fixed {
+    fn properties(
+        &self,
+        session: &AnalysisSession,
+        frame: &crate::MediaFrame,
+    ) -> Option<crate::AudioProperties> {
+        let bytes = session.sample_bytes(frame, 4096).ok()?;
+        let info = (self.framing.parse)(bytes).ok()?.info;
+        Some(crate::AudioProperties {
+            sample_rate: Some(info.rate),
+            channels: Some(info.channels.into()),
+            bit_rate: Some(info.bitrate),
+        })
+    }
+    fn configuration_in_sample(&self, _format: InputFormat) -> bool {
+        true
+    }
+    fn views(&self) -> &'static [ViewDescriptor] {
+        self.framing.views
+    }
+    fn observe(
+        &mut self,
+        record: RecordContext<'_>,
+        graph: &mut PresentationIndex,
+    ) -> AnalyzerResult<bool> {
+        self.configs.observe(graph, record, configuration_only)?;
+        Ok(record.frame.kind == FrameKind::Config)
+    }
+    fn duration_us(&self, timing: AudioTiming<'_>) -> Option<u64> {
+        if timing.frame.is_corrupted {
+            return timing.fallback_us;
+        }
+        let data = timing
+            .source
+            .slice_bytes(timing.frame.payload_range.clone())
+            .ok()?;
+        // Corruption may leave a container duration but no verifiable sample clock.
+        let Ok(info) = self.framing.read(data) else {
+            return timing.fallback_us;
+        };
+        samples(u64::from(info.samples), info.rate)
     }
 }

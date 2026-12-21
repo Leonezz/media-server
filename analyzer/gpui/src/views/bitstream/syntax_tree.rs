@@ -431,6 +431,10 @@ impl BitstreamView {
         };
         let hint = format!("{title}\n{caption}");
         shell
+            .when_some(
+                attachments::controls(&self.services, tab),
+                |el, controls| el.child(toolbar("timing-attachments").child(controls)),
+            )
             .child(
                 div()
                     .flex_none()

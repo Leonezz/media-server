@@ -109,7 +109,8 @@ pub struct SessionState {
 
     pub inspect_view: Option<Arc<InspectView>>,
     pub packet_branch: Option<PacketBranch>,
-    pub(crate) unit_inspectors: analyzer_playback::Playback,
+    attachments: Vec<inspection::AttachmentParent>,
+    pub(crate) playback: analyzer_playback::Playback,
     unit_request: Option<unit::UnitRequest>,
     unit_failure: Option<unit::UnitFailure>,
     pub syntax_scope: SyntaxScope,
@@ -215,7 +216,7 @@ impl SessionState {
             source_path,
             coverage: None,
             requested_time: None,
-            stage_data: project_stage_data(&session, anchor),
+            stage_data: project_stage_data(Default::default(), &session, anchor),
             session,
             live: LiveState::new(is_live),
             transport_view: TransportView::Full,
@@ -234,7 +235,8 @@ impl SessionState {
             timeline_model,
             inspect_view: None,
             packet_branch: None,
-            unit_inspectors: Default::default(),
+            attachments: Vec::new(),
+            playback: Default::default(),
             unit_request: None,
             unit_failure: None,
             syntax_scope: SyntaxScope::default(),
@@ -272,7 +274,8 @@ impl SessionState {
     /// Rebuild localized presentation for the existing anchor. In particular a
     /// language change must not move the selection or invalidate pending decode.
     pub fn refresh_stage_data(&mut self) {
-        self.stage_data = project_stage_data(&self.session, self.selection.stage_anchor());
+        self.stage_data =
+            project_stage_data(self.playback, &self.session, self.selection.stage_anchor());
     }
 
     /// A single generation covers the selected medium. Switching away invalidates

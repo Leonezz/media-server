@@ -17,6 +17,7 @@ use crate::{
 
 pub mod adts;
 pub mod annexb;
+mod audio;
 pub mod av1;
 pub mod detect;
 pub mod flv;
@@ -32,8 +33,11 @@ pub mod vp;
 #[derive(Debug, Clone, Default)]
 pub struct ContainerConfigs {
     pub(crate) flv: flv::FlvConfigs,
+    pub(crate) elementary: audio::Runs,
+    pub(crate) negotiated: imbl::HashMap<FrameId, crate::audio::NegotiatedAudio>,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
+    pub(crate) pcap: pcap::PcapRecords,
 }
 
 pub type IngestDraft = analyzer_core::Records<ContainerConfigs>;

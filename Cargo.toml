@@ -189,6 +189,7 @@ flv-formats = { path = "formats/flv" }
 hls-formats = { path = "formats/hls" }
 iana-formats = { path = "formats/iana" }
 ice-formats = { path = "formats/ice" }
+id3-formats = { path = "formats/id3" }
 ivf-formats = { path = "formats/ivf" }
 moq-formats = { path = "formats/moq" }
 mp4-formats = { path = "formats/mp4" }

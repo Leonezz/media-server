@@ -8,10 +8,6 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},
     ingest::IngestDraft,
-    model::{
-        FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, SubUnit, SubUnitId,
-        TrackId, TrackKind,
-    },
     source::ByteSource,
 };
 
@@ -49,29 +45,15 @@ pub(super) fn ingest_aac_adts_observed(
         (Some(rate), None) => format!("AAC ADTS ({rate}Hz)"),
         _ => "AAC ADTS".to_owned(),
     };
-    let mut timescale = sample_rate.unwrap_or(1_000_000);
-    let track_id = TrackId(0);
-    let mut draft = IngestDraft {
-        tracks: vec![MediaTrack {
-            id: track_id,
-            kind: TrackKind::Audio,
-            codec: crate::codecs::AAC,
-            label,
-            timescale,
-            decoder_config: None,
-            width: None,
-            height: None,
-            sample_rate,
-            channels,
-            source_track_id: None,
-            init_packet: None,
-            container_info: None,
-        }],
-        ..Default::default()
-    };
-
+    let mut stream = super::audio::Elementary::new(
+        crate::codecs::AAC,
+        &crate::audio::ADTS,
+        crate::formats::ADTS,
+        label,
+        sample_rate,
+        channels,
+    );
     let mut offset = 0;
-    let mut ticks = 0u64;
     while offset < bytes.len() {
         observer.checkpoint(crate::IndexPhase::Reading {
             offset,
@@ -90,94 +72,27 @@ pub(super) fn ingest_aac_adts_observed(
             .map_or(remaining.len(), |h| h.aac_frame_length.min(remaining.len()));
         let end = offset + len;
         let payload_start = offset + header.map_or(len, |h| h.payload_offset().min(len));
-        if let Some(h) = header
-            && !timescale.is_multiple_of(h.sample_rate)
-        {
-            // The LCM of the 13 ADTS sample rates preserves the exact elapsed
-            // time if the stream changes rate between frames.
-            const COMMON_CLOCK: u32 = 28_224_000;
-            // Convert the prefix once, before publication. A constant-rate stream
-            // keeps its native sample ticks and all frames share the track clock.
-            let factor = u64::from(COMMON_CLOCK / timescale);
-            ticks *= factor;
-            timescale = COMMON_CLOCK;
-            draft.tracks[0].timescale = timescale;
-            for (_, time) in draft.frame_times.iter_mut() {
-                time.domain = crate::ClockDomain::MediaPts { timescale };
-                time.denominator = timescale;
-                time.ticks *= factor;
-                time.elapsed_ticks *= i128::from(factor);
-            }
-        }
-        let frame_ticks =
-            header.map(|h| 1024 * h.block_count() as u64 * u64::from(timescale / h.sample_rate));
-        let time = crate::FrameTime {
-            domain: crate::ClockDomain::MediaPts { timescale },
-            ticks,
-            elapsed_ticks: ticks.into(),
-            numerator: 1,
-            denominator: timescale,
-        };
-        let pts_us = time.micros();
-        let frame_id = FrameId(draft.frames.len() as u32);
-        let pkt_id = PacketId(draft.packets.len() as u32);
-        let sub_id = SubUnitId(draft.sub_units.len() as u32);
-        let dts_ms = pts_us / 1000;
+        let index = stream.len();
         let summary = match &parsed {
-            Ok(_) => format!("AAC ADTS #{} ({len}B)", draft.frames.len()),
+            Ok(_) => format!("AAC ADTS #{} ({len}B)", index),
             Err(err) => format!(
                 "AAC ADTS #{} · {} at byte {offset}",
-                draft.frames.len(),
+                index,
                 err.diagnostic_or("aac.frame").code()
             ),
         };
 
-        draft.sub_units.push(SubUnit {
-            id: sub_id,
-            frame_id,
-            kind: crate::units::AAC_ADTS_FRAME,
-            label: summary.clone(),
-            byte_range: offset..end,
-            inspect_target: crate::targets::AAC_ADTS_FRAME,
-        });
-        draft.packets.push(PacketRecord {
-            id: pkt_id,
-            index: draft.packets.len(),
-            arrival_us: pts_us,
-            protocol: "ADTS".to_owned(),
-            seq: Some(draft.packets.len() as u32),
-            byte_range: offset..end,
-            frame_id: Some(frame_id),
-            extra_frame_ids: Vec::new(),
-            inspect_target: crate::targets::AAC_ADTS_FRAME,
-            summary: summary.clone(),
-        });
-        draft.frames.push(MediaFrame {
-            id: frame_id,
-            track_id,
-            index: draft.frames.len(),
-            kind: FrameKind::Audio,
-            codec: crate::codecs::AAC,
-            dts_ms,
-            pts_ms: dts_ms,
-            cts_ms: 0,
-            duration_ms: frame_ticks.map(|count| (count * 1000 / u64::from(timescale)) as i64),
-            byte_range: offset..end,
-            payload_range: payload_start..end,
-            gop_index: 0,
-            sub_units: vec![sub_id],
-            packet_ids: vec![pkt_id],
-            is_corrupted: parsed.is_err(),
-            is_error_propagated: false,
+        stream.push(super::audio::ElementaryFrame {
+            range: offset..end,
+            payload_start,
+            clock: header.map(|h| (h.sample_rate, 1024 * h.block_count() as u32)),
+            damaged: parsed.is_err(),
             summary,
-        });
-
-        draft.frame_times.insert(frame_id, time);
-        ticks += frame_ticks.unwrap_or_default();
+        })?;
         offset = end;
     }
 
-    Ok(draft)
+    Ok(stream.draft)
 }
 
 #[cfg(test)]
@@ -185,6 +100,7 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+    use crate::{FrameId, PacketId, SubUnitId};
 
     const SINGLE: [u8; 9] = [0xff, 0xf1, 0x4c, 0x80, 1, 0x3f, 0xfc, 0xaa, 0xbb];
     const PROTECTED: [u8; 17] = [

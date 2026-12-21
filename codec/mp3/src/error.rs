@@ -8,6 +8,8 @@ use crate::MpegVersion;
 pub enum Mp3Error {
     #[error("MPEG audio wire error: {0}")]
     Wire(#[from] WireCodecError),
+    #[error("Layer III CRC {actual:#06x} does not match calculated {expected:#06x}")]
+    Crc { expected: u16, actual: u16 },
     #[error("invalid MPEG sync word {0:#x}, expected 0x7ff")]
     InvalidSync(u16),
     #[error("reserved MPEG audio version 1")]
@@ -48,6 +50,7 @@ impl Diagnostic for Mp3Error {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
             Self::Wire(ref err) => return err.diagnostic(),
+            Self::Crc { expected, actual } => reason!("mp3.crc", expected, actual),
             Self::InvalidSync(sync) => reason!("mp3.sync", sync),
             Self::ReservedVersion => reason!("mp3.reserved_version"),
             Self::ReservedLayer => reason!("mp3.reserved_layer"),

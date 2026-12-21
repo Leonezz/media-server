@@ -2,7 +2,7 @@ use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use analyzer_app::AppCommand;
 use analyzer_core::{EntityAnchor, FrameId};
-use analyzer_decode::AudioContext;
+use analyzer_playback::{AudioAnalysis, AudioContext};
 use gpui::StatefulInteractiveElement as _;
 use gpui::{
     App, Bounds, ContentMask, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -39,9 +39,13 @@ fn palette(level: u8) -> [u8; 3] {
     })
 }
 
-/// Called once on the analysis worker. GPUI expects BGRA and the first image
+/// Rendered off the UI thread. GPUI expects BGRA and the first image
 /// row is the top of the plot, whereas FFT bins start at DC.
-pub(crate) fn spectrogram_image(data: &AudioContext) -> RgbaImage {
+pub(crate) fn spectrogram_image(data: &AudioContext, channel: Option<usize>) -> RgbaImage {
+    let planes = match channel {
+        Some(i) => &data.channels[i..=i],
+        None => &data.channels,
+    };
     let lut: [_; 256] = std::array::from_fn(|level| {
         let [r, g, b] = palette(level as u8);
         Rgba([b, g, r, 255])
@@ -63,8 +67,7 @@ pub(crate) fn spectrogram_image(data: &AudioContext) -> RgbaImage {
     RgbaImage::from_fn(data.columns as u32, rows as u32, |x, y| {
         let band = &bands[rows - 1 - y as usize];
         let offset = x as usize * data.bins;
-        let level = data
-            .channels
+        let level = planes
             .iter()
             .flat_map(|ch| &ch.spectrogram[offset + band.start..offset + band.end])
             .copied()
@@ -175,7 +178,7 @@ fn waveform_columns(
     let len = axis.end - axis.start;
     let exact = len <= 16_384;
     let bins = &data.channels[channel].waveform;
-    let stride = usize::from(data.pcm.channels);
+    let stride = data.pcm.layout.len();
     let full = data.samples();
     (0..count).map(move |i| {
         let edge = |n: usize| axis.start + (len as u64 * n as u64 / count as u64) as usize;
@@ -213,7 +216,7 @@ fn paint_waveform(
         .iter()
         .flatten()
         .fold(0_f32, |p, (lo, hi)| p.max(lo.abs()).max(hi.abs()));
-    // A common power-of-two display gain preserves the stereo balance,
+    // A common power-of-two display gain preserves channel balance,
     // never amplifies silence, and never changes measurements or output.
     let gain = display_gain(peak);
     if gain > 1. {
@@ -229,19 +232,13 @@ fn paint_waveform(
     for (channel, lane) in lanes.drain(..).enumerate() {
         let y0 = top + lane_height * channel as f32;
         let center = y0 + lane_height * 0.5;
-        let ink = if channel == 0 {
+        let ink = if channel.is_multiple_of(2) {
             rgb(0x4adecb)
         } else {
             rgb(0x80baff)
         };
-        let title = if data.pcm.channels == 1 {
-            "M"
-        } else if channel == 0 {
-            "L"
-        } else {
-            "R"
-        };
-        label(window, cx, axis.left - 10., center, 1., title);
+        let title = data.pcm.layout.label(channel);
+        label(window, cx, axis.left - 7., center, 1., &title);
         window.paint_quad(fill(
             rectangle(axis.left, y0, axis.width, lane_height - 1.),
             rgb(0x152027),
@@ -438,12 +435,28 @@ fn frequency_bin(fraction: f32, sample_rate: u32, bins: usize) -> usize {
     ((hz / nyquist * last as f32).round() as usize).min(last)
 }
 
+/// The visible window can start in the middle of an access unit. Only an
+/// exact frame and layout match can carry a cursor into its measurements.
+pub(super) fn local_sample(
+    data: &AudioContext,
+    frame: FrameId,
+    sample: usize,
+    analysis: &AudioAnalysis,
+) -> Option<usize> {
+    let (source, local) = data.frame_sample(sample)?;
+    (source == frame
+        && data.pcm.sample_rate == analysis.sample_rate
+        && data.pcm.layout == analysis.layout
+        && local < analysis.samples_per_channel)
+        .then_some(local)
+}
+
 pub(super) fn probe_description(data: &AudioContext, sample: usize, bin: Option<usize>) -> String {
     let time = clock(data.start_us as f64 / 1e6 + sample as f64 / f64::from(data.pcm.sample_rate));
     let Some(frame) = data.frame_at(sample) else {
         return t!("audio_no_samples", frame = time).into_owned();
     };
-    let count = usize::from(data.pcm.channels);
+    let count = data.pcm.layout.len();
     let mut caption = format!("{time} · #{}", frame.0);
     if let Some(i) = bin {
         let Some(hz) = data.frequency_hz(i) else {
@@ -454,13 +467,7 @@ pub(super) fn probe_description(data: &AudioContext, sample: usize, bin: Option<
         caption.push_str(" · PCM");
     }
     for ch in 0..count {
-        let name = if count == 1 {
-            "M"
-        } else if ch == 0 {
-            "L"
-        } else {
-            "R"
-        };
+        let name = data.pcm.layout.label(ch);
         let value = match bin {
             Some(i) => data
                 .spectrum_at(sample, ch)
@@ -642,8 +649,7 @@ impl Charts {
             .services
             .audio_context
             .read(cx)
-            .plot
-            .as_ref()
+            .visible_plot(cx)
             .and_then(|plot| plot.probe)
             && let Some(x) = axis.playhead_x(n)
         {
@@ -727,8 +733,7 @@ impl RenderOnce for Charts {
                 && services
                     .audio_context
                     .read(cx)
-                    .plot
-                    .as_ref()
+                    .visible_plot(cx)
                     .is_some_and(|plot| {
                         Arc::ptr_eq(&plot.data, &original) && plot.visible == (first..last)
                     })
@@ -784,7 +789,11 @@ impl RenderOnce for Charts {
             .min_h_0()
             .bg(colors::screen())
             .role(gpui::Role::Group)
-            .aria_label(t!("audio_description"))
+            .aria_label(format!(
+                "{} · {}",
+                t!("audio_description"),
+                super::frame::layout_name(&self.data.pcm.layout)
+            ))
             .overflow_hidden()
             .cursor_crosshair()
             .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
@@ -825,8 +834,8 @@ impl RenderOnce for Charts {
                         let w = f32::from(bounds.size.width);
                         let legend = w >= 20. * rem;
                         let axis = Axis {
-                            left: f32::from(bounds.origin.x) + 2.8 * rem,
-                            width: w - if legend { 6. * rem } else { 3. * rem },
+                            left: f32::from(bounds.origin.x) + 3.4 * rem,
+                            width: w - if legend { 6.6 * rem } else { 3.6 * rem },
                             start: first,
                             end: last,
                         };
@@ -850,15 +859,18 @@ impl RenderOnce for Charts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_decode::DecodedAudioChunk;
+    use analyzer_playback::DecodedAudioChunk;
 
     #[test]
     fn a_short_plot_still_exposes_both_waveforms_and_the_full_frequency_axis() {
         for rem in [14., 16., 20.] {
-            for channels in [1, 2] {
+            for channels in [1, 2, 6, 8] {
                 let minimum = f32::from(minimum_height(px(rem), channels));
-                assert!(minimum <= 240.);
-                for h in [minimum, 244., 390., 640.] {
+                assert!(minimum <= 9. * rem + 24. * channels as f32);
+                for h in [minimum, 244., 390., 640.]
+                    .into_iter()
+                    .filter(|&h| h >= minimum)
+                {
                     let layout = ChartLayout::new(rectangle(10., 12., 748., h), rem, channels);
                     assert!(layout.bottom - layout.heat_top >= rem * 4.5);
                     assert!(layout.wave_height >= 24. * channels as f32);
@@ -876,12 +888,13 @@ mod tests {
             start_us: -100_000,
             pcm: DecodedAudioChunk {
                 sample_rate: 48_000,
-                channels: 2,
+                layout: analyzer_playback::ChannelLayout::stereo(),
+                probe: None,
                 samples: vec![1., -1., -0.5, 0.25, 0.25, 0.1, 0., 0.],
             },
             spans: Vec::new(),
             channels: vec![
-                analyzer_decode::AudioChannelPlot {
+                analyzer_playback::AudioChannelPlot {
                     waveform: vec![(-1., 1.)],
                     spectrogram: vec![0; 2 * 513]
                 };
@@ -897,12 +910,12 @@ mod tests {
     fn a_gap_click_is_clipped_to_the_visible_window_and_excludes_real_silence() {
         let mut data = fixture();
         data.spans = vec![
-            analyzer_decode::AudioSpan {
+            analyzer_playback::AudioSpan {
                 frame_id: FrameId(1),
                 first_sample: 0,
                 samples: 1..2,
             },
-            analyzer_decode::AudioSpan {
+            analyzer_playback::AudioSpan {
                 frame_id: FrameId(3),
                 first_sample: 0,
                 samples: 3..4,
@@ -993,7 +1006,7 @@ mod tests {
     #[test]
     fn matching_context_readings_distinguish_left_right_and_gaps() {
         let mut data = fixture();
-        data.spans.push(analyzer_decode::AudioSpan {
+        data.spans.push(analyzer_playback::AudioSpan {
             frame_id: FrameId(3),
             first_sample: 0,
             samples: 0..2,
@@ -1005,12 +1018,70 @@ mod tests {
         let probe = probe_description(&data, 1, Some(bin));
         assert!(
             probe.contains("750.00 Hz")
-                && probe.contains("L 0.0 dBFS")
-                && probe.contains("R -47.8 dBFS"),
+                && probe.contains("FL 0.0 dBFS")
+                && probe.contains("FR -47.8 dBFS"),
             "{probe}"
         );
         assert!(probe_description(&data, 2, Some(bin)).contains("No decoded samples"));
         assert!(!probe_description(&data, 2, None).contains("PCM"));
+    }
+
+    #[test]
+    fn six_native_planes_share_a_clock_and_the_display_can_isolate_a_band() {
+        let mut data = fixture();
+        data.pcm.layout = analyzer_playback::ChannelLayout::surround_5_1();
+        data.pcm.samples = vec![
+            0.1, -0.1, 0.2, -0.25, 0.5, -0.75, 0.2, -0.2, 0.4, -0.5, 1., -1.,
+        ];
+        data.channels.resize(6, data.channels[0].clone());
+        data.channels[5].spectrogram[0] = 255;
+        data.spans.push(analyzer_playback::AudioSpan {
+            frame_id: FrameId(42),
+            first_sample: 256,
+            samples: 0..2,
+        });
+        let axis = Axis {
+            left: 0.,
+            width: 2.,
+            start: 0,
+            end: 2,
+        };
+        assert_eq!(
+            waveform_columns(&data, axis, 2, 5).collect::<Vec<_>>(),
+            [(-0.75, -0.75), (-1., -1.)]
+        );
+        let levels = probe_description(&data, 0, None);
+        assert!(
+            levels.contains("LFE -0.2500") && levels.contains("SR -0.7500"),
+            "{levels}"
+        );
+        assert!(probe_description(&data, 0, Some(0)).contains("SR 0.0 dBFS"));
+        let right = spectrogram_image(&data, Some(5));
+        assert_eq!(right, spectrogram_image(&data, None));
+        assert_ne!(right, spectrogram_image(&data, Some(4)));
+        assert_eq!(data.frame_sample(1), Some((FrameId(42), 257)));
+        assert!(data.span_rms(FrameId(42), 5).unwrap() > 0.8);
+    }
+
+    #[test]
+    fn clipped_probe_keeps_frame_relative_sample_and_rejects_other_epochs_and_gaps() {
+        let mut data = fixture();
+        let id = FrameId(7);
+        data.spans.push(analyzer_playback::AudioSpan {
+            frame_id: id,
+            first_sample: 2,
+            samples: 1..3,
+        });
+        let mut analysis = data.pcm.analysis();
+        assert_eq!(local_sample(&data, id, 1, &analysis), Some(2));
+        assert_eq!(local_sample(&data, id, 2, &analysis), Some(3));
+        assert_eq!(local_sample(&data, id, 3, &analysis), None);
+        assert_eq!(local_sample(&data, FrameId(6), 1, &analysis), None);
+        analysis.sample_rate = 44_100;
+        assert_eq!(local_sample(&data, id, 1, &analysis), None);
+        analysis.sample_rate = data.pcm.sample_rate;
+        analysis.layout = analyzer_playback::ChannelLayout::discrete(2);
+        assert_eq!(local_sample(&data, id, 1, &analysis), None);
     }
 
     #[test]
@@ -1019,7 +1090,7 @@ mod tests {
         data.channels[0].spectrogram[0] = 255;
         data.channels[1].spectrogram[513 + 512] = 255;
         data.channels[0].spectrogram[300] = 255;
-        let image = spectrogram_image(&data);
+        let image = spectrogram_image(&data, None);
         assert_eq!(image.height(), SPECTROGRAM_HEIGHT as u32);
         let top = 0;
         let bottom = image.height() - 1;
@@ -1040,7 +1111,7 @@ mod tests {
             let bin = (hz / nyquist * (data.bins - 1) as f32).round() as usize;
             data.channels[0].spectrogram.fill(0);
             data.channels[0].spectrogram[bin] = 255;
-            let image = spectrogram_image(&data);
+            let image = spectrogram_image(&data, None);
             let y = (1. - frequency_fraction(hz, nyquist)) * image.height() as f32;
             assert!(
                 (0..image.height()).any(|row| {

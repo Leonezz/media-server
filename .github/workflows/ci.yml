@@ -70,8 +70,10 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features --features xml
-          check_deps ivf-formats 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-core' --no-default-features
-          cargo test --target-dir "$MIN_TARGET" -p ivf-formats --no-default-features
+          for package in ivf-formats id3-formats; do
+            check_deps "$package" 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --no-default-features
+            cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
+          done
           for package in codec-mp3 codec-ac3; do
             check_deps "$package" 'codec-common|media-core|stream-center|tokio|tokio-util' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
@@ -95,17 +97,18 @@ jobs:
             check_deps "$crate" "$ANALYZER_BACKENDS" --no-default-features
           done
           check_deps analyzer-cli 'analyzer-(decode|playback|runtime|gpui)|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|symphonia-codec-[a-z0-9-]+'
-          check_deps analyzer-decode 'vp8-decoder|fabric_av1|fabric_vp9'
-          for crate in codec-vp8 codec-vp9 codec-av1; do
-            check_deps "$crate" 'vp8-decoder|fabric_av1|fabric_vp9|analyzer-[a-z-]+' --features decode
+          NATIVE_BACKENDS='vp8-decoder|fabric_av1|fabric_vp9|symphonia-bundle-mp3|symphonia-codec-(mp3|ac3)|minimp3(-sys)?|mpg123(-sys)?|a52(-sys)?'
+          check_deps analyzer-decode "$NATIVE_BACKENDS"
+          for crate in codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3; do
+            check_deps "$crate" "$NATIVE_BACKENDS|analyzer-[a-z-]+" --features decode
             cargo test -p "$crate" --no-default-features
             cargo test -p "$crate" --features decode
           done
-          for crate in yam_server ivf-formats mp4-formats analyzer-cli codec-vp8 codec-vp9 codec-av1; do
-            check_deps "$crate" 'vp8-decoder|fabric_av1|fabric_vp9'
+          for crate in yam_server ivf-formats id3-formats mp4-formats analyzer-cli analyzer-inputs analyzer-live codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3; do
+            check_deps "$crate" "$NATIVE_BACKENDS"
             graph=$(cargo tree -p "$crate" -e normal --prefix none --format '{p} {f}')
             while IFS= read -r line; do
-              if [[ "$line" =~ ^codec-(vp[89]|av1)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
+              if [[ "$line" =~ ^codec-(vp[89]|av1|mp3|ac3)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
                 echo "Unexpected full decoder in $crate ($line)"
                 exit 1
               fi

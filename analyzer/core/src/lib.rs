@@ -1,7 +1,7 @@
 pub mod analysis;
 pub use analysis::{
-    AnalysisEntity, AnalysisKey, AudioAnalyzer, AudioTiming, RecordAnalysis, RecordContext,
-    SampleDescription, TrackAnalyzers, VideoAnalyzer, ViewDescriptor, ViewKind,
+    AnalysisEntity, AnalysisKey, AudioAnalyzer, AudioProperties, AudioTiming, RecordAnalysis,
+    RecordContext, SampleDescription, TrackAnalyzers, VideoAnalyzer, ViewDescriptor, ViewKind,
 };
 mod session;
 pub use session::*;

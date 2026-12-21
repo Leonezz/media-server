@@ -16,10 +16,10 @@ use analyzer_app::{
     SessionState, StageDataKind, TaskId, VideoComparison, WorkspaceEngine, messages::Notice,
 };
 use analyzer_core::{FrameId, SourceId};
-use analyzer_decode::{AudioAnalysis, ChannelView, DecodeError, DecodeState, YuvHistogram};
 use analyzer_live::{
     CaptureFailure, LiveCaptureError, LiveCaptureHandle, LiveProtocol, LiveStatus,
 };
+use analyzer_playback::{AudioAnalysis, ChannelView, DecodeError, DecodeState, YuvHistogram};
 use analyzer_runtime::{
     Export, OpenedSession,
     decode::{
@@ -172,7 +172,7 @@ impl EngineStore {
     pub fn new(initial_sessions: Vec<OpenedSession>) -> Self {
         let (engine, initial_effects) = WorkspaceEngine::from_prepared(initial_sessions);
         Self {
-            engine: engine.with_unit_inspectors(crate::playback()),
+            engine: engine.with_playback(crate::playback()),
             files: Default::default(),
             initial_effects,
             decode: DecodeQueue::new(crate::playback()),

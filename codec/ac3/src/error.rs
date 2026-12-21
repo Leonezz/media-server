@@ -18,6 +18,13 @@ pub enum Ac3Error {
     },
     #[error("AC-3 auxiliary data claims {bits} bits, only {available} bits follow BSI")]
     InvalidAuxLength { bits: u16, available: usize },
+    #[cfg(feature = "decode")]
+    #[error("invalid AC-3 block {block} field {field} ({value})")]
+    Block {
+        block: u8,
+        field: &'static str,
+        value: i32,
+    },
     #[error("AC-3 CRC {part} failed, residue {residue:#06x}")]
     Crc { part: u8, residue: u16 },
 }
@@ -34,6 +41,12 @@ impl Diagnostic for Ac3Error {
             Self::InvalidAuxLength { bits, available } => {
                 reason!("ac3.aux_length", bits, available)
             }
+            #[cfg(feature = "decode")]
+            Self::Block {
+                block,
+                field,
+                value,
+            } => reason!("ac3.block", block, field, value),
             Self::Crc { part, residue } => reason!("ac3.crc", part, residue),
         })
     }

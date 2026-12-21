@@ -30,10 +30,8 @@ use client_utils::{
 };
 use codec_common::{
     FrameType,
-    audio::{AudioCodecCommon, AudioConfig},
     video::{VideoCodecCommon, VideoConfig, VideoFrameUnit},
 };
-use codec_opus::packet::OpusPacketSummary;
 use httpflv_client::engine::FlvStreamDemuxConfig;
 use media_core::MediaFrame as StreamMediaFrame;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
@@ -230,7 +228,7 @@ pub struct LiveSessionAccumulator {
     rtsp_video_tracks: HashMap<String, TrackId>,
     video_states: HashMap<TrackId, VideoTrack>,
     audio_track_idx: Option<usize>,
-    opus_multistream: bool,
+    audio: analyzer_inputs::DemuxedAudio,
     sig_track_idx: Option<usize>,
     gop_index: u32,
     published_frames: usize,
@@ -297,7 +295,7 @@ impl LiveSessionAccumulator {
             rtsp_video_tracks: HashMap::new(),
             video_states: HashMap::new(),
             audio_track_idx: None,
-            opus_multistream: false,
+            audio: analyzer_inputs::DemuxedAudio::default(),
             sig_track_idx: None,
             gop_index: 0,
             published_frames: 0,
@@ -540,6 +538,45 @@ impl LiveSessionAccumulator {
         if let Some(packet) = self.draft.packets.last_mut() {
             packet.arrival_us = ts_us;
         }
+    }
+
+    fn push_audio(
+        &mut self,
+        record: analyzer_inputs::DemuxedRecord,
+        range: Range<usize>,
+        frame_id: FrameId,
+        pts_ms: i64,
+    ) {
+        let tid = self.ensure_track(
+            TrackKind::Audio,
+            record.codec.clone(),
+            &format!("Live Audio ({})", record.codec.short_name()),
+        );
+        let track = &mut self.draft.tracks[tid.0 as usize];
+        if !record.damaged {
+            track.sample_rate = Some(record.rate);
+            track.channels = Some(record.channels);
+        }
+        let sub_units = record.index_units(&mut self.draft, frame_id, range.clone());
+        self.draft.frames.push(MediaFrame {
+            id: frame_id,
+            track_id: tid,
+            index: self.draft.frames.len(),
+            kind: record.kind,
+            codec: record.codec,
+            dts_ms: pts_ms,
+            pts_ms,
+            cts_ms: 0,
+            duration_ms: record.duration_ms,
+            byte_range: range.clone(),
+            payload_range: range,
+            gop_index: self.gop_index,
+            sub_units,
+            packet_ids: Vec::new(),
+            is_corrupted: record.damaged,
+            is_error_propagated: false,
+            summary: record.summary,
+        });
     }
 
     fn ensure_track(&mut self, slot_kind: TrackKind, codec: CodecKind, label: &str) -> TrackId {
@@ -1541,125 +1578,19 @@ impl LiveSessionAccumulator {
                 config,
                 ..
             } => {
-                // A negotiated format (e.g. RTSP SDP) is not an on-wire OpusHead.
-                // Preserve the metadata without fabricating a configuration byte range.
-                self.opus_multistream = matches!(&*config, AudioConfig::Opus(opus)
-                    if opus.channels.count() > 2
-                        || audio_format.channels.count() > 2
-                        || opus.channel_mapping.as_ref().is_some_and(|m| m.family() != 0));
-                let codec = map_audio_codec((&*config).into(), self.opus_multistream);
-                let tid = self.ensure_track(TrackKind::Audio, codec.clone(), "Live Audio");
-                {
-                    let trk = &mut self.draft.tracks[tid.0 as usize];
-                    trk.sample_rate = Some(match &*config {
-                        AudioConfig::Opus(_) => 48_000,
-                        _ => audio_format.sample_rate.as_hz(),
-                    });
-                    trk.channels = Some(audio_format.channels.count() as u16);
-                }
-                self.draft.frames.push(MediaFrame {
-                    id: frame_id,
-                    track_id: tid,
-                    index: self.draft.frames.len(),
-                    kind: FrameKind::Config,
-                    codec,
-                    dts_ms,
-                    pts_ms,
-                    cts_ms: 0,
-                    duration_ms: None,
-                    byte_range: 0..0,
-                    payload_range: 0..0,
-                    gop_index: self.gop_index,
-                    sub_units: Vec::new(),
-                    packet_ids: Vec::new(),
-                    is_corrupted: false,
-                    is_error_propagated: false,
-                    summary: "Live Audio Config".to_owned(),
-                });
+                // A negotiated configuration consumes no bytes in the recording.
+                let record = self
+                    .audio
+                    .configure(&mut self.draft, frame_id, audio_format, *config);
+                self.push_audio(record, 0..0, frame_id, pts_ms);
             }
             StreamMediaFrame::Audio {
                 frame_info,
                 payload,
             } => {
-                let codec = map_audio_codec(
-                    frame_info.codec_id,
-                    self.opus_multistream || frame_info.format.channels.count() > 2,
-                );
-                let tid = self.ensure_track(
-                    TrackKind::Audio,
-                    codec.clone(),
-                    &format!("Live Audio ({})", codec.short_name()),
-                );
-                let mut kind = FrameKind::Audio;
-                let mut duration_ms = None;
-                let mut is_corrupted = false;
-                let mut summary = format!("Live {} Audio ({}B)", codec.short_name(), payload.len());
-                if frame_info.codec_id == AudioCodecCommon::OPUS {
-                    let track = &mut self.draft.tracks[tid.0 as usize];
-                    track.sample_rate = Some(48_000);
-                    if frame_info.frame_type != FrameType::CodedFrames {
-                        kind = FrameKind::Signaling;
-                        summary = format!("Live Opus {:?}", frame_info.frame_type);
-                    } else if self.opus_multistream || frame_info.format.channels.count() > 2 {
-                        track
-                            .channels
-                            .get_or_insert(u16::from(frame_info.format.channels.count()));
-                    } else {
-                        match OpusPacketSummary::inspect(&payload) {
-                            Ok(packet) => {
-                                // RTP format defaults to stereo even for mono packets.
-                                let channels = u16::from(packet.toc.channels().get());
-                                track.channels = Some(channels);
-                                let samples = packet.total_samples_48k();
-                                duration_ms = samples
-                                    .is_multiple_of(48)
-                                    .then_some(i64::from(samples / 48));
-                                summary = format!(
-                                    "Live Opus Audio ({}B · {channels} ch · {:?})",
-                                    payload.len(),
-                                    packet.duration()
-                                );
-                            }
-                            Err(_) => is_corrupted = true,
-                        }
-                    }
-                }
+                let record = self.audio.sample(&self.draft, &frame_info, &payload);
                 let range = self.wire_buf.append(&payload);
-                let mut sub_units = Vec::new();
-                if codec == analyzer_inputs::codecs::OPUS
-                    && kind == FrameKind::Audio
-                    && !range.is_empty()
-                {
-                    let id = SubUnitId(self.draft.sub_units.len() as u32);
-                    self.draft.sub_units.push(SubUnit {
-                        id,
-                        frame_id,
-                        kind: analyzer_inputs::units::OPUS_PACKET,
-                        label: "Opus Packet".into(),
-                        byte_range: range.clone(),
-                        inspect_target: analyzer_inputs::targets::OPUS_PACKET,
-                    });
-                    sub_units.push(id);
-                }
-                self.draft.frames.push(MediaFrame {
-                    id: frame_id,
-                    track_id: tid,
-                    index: self.draft.frames.len(),
-                    kind,
-                    codec,
-                    dts_ms,
-                    pts_ms,
-                    cts_ms: 0,
-                    duration_ms,
-                    byte_range: range.clone(),
-                    payload_range: range,
-                    gop_index: self.gop_index,
-                    sub_units,
-                    packet_ids: Vec::new(),
-                    is_corrupted,
-                    is_error_propagated: false,
-                    summary,
-                });
+                self.push_audio(record, range, frame_id, pts_ms);
             }
             StreamMediaFrame::Metadata { .. } => {
                 let tid = self.ensure_track(
@@ -1752,18 +1683,12 @@ impl LiveSessionAccumulator {
     }
 }
 
-fn map_audio_codec(c: AudioCodecCommon, multistream: bool) -> CodecKind {
-    match c {
-        AudioCodecCommon::OPUS if multistream => CodecKind::Unknown("Opus multistream".into()),
-        other => analyzer_inputs::ingest::mp4::audio_codec(other),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use codec_common::audio::{
-        AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat, SampleRate,
+        AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
+        SampleRate,
     };
 
     #[test]
@@ -1956,6 +1881,10 @@ mod tests {
         let first = &session.frames[1];
         assert_eq!(first.codec, analyzer_inputs::codecs::OPUS);
         assert_eq!(session.track(first.track_id).unwrap().channels, Some(1));
+        assert_eq!(
+            session.audio_properties(first.id).unwrap().channels,
+            Some(1)
+        );
         assert_eq!(
             session
                 .source

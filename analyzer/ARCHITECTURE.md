@@ -17,7 +17,7 @@ common `analyzer-` prefix.
 | [`analyzer-playback`](playback/src/lib.rs) | `core` | Define optional decoder interfaces, decoded media and probe results. |
 | [`analyzer-decode`](decode/src/lib.rs) | `core`, `inputs`, `playback` | Supply video and audio decoders and their sample probes. |
 | [`analyzer-app`](app/src/engine.rs) | `core`, `playback` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
-| [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `playback` | Prepare sessions, poll captures, run decode and thumbnail jobs, and write exports with caller-supplied services. |
+| [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `playback` | Prepare sessions, poll captures, run decode, audio window and thumbnail jobs, and write exports with caller-supplied services. |
 | [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to GPUI, schedule work and render views. |
 | [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live` | Run `doctor`, `inspect` and `extract` on recordings. Report on a live capture's final snapshot. |
 
@@ -28,9 +28,49 @@ separately, so picture history and audio timing can be inspected without decodin
 
 The AVC and HEVC codec crates own NAL syntax, parameter sets, slice headers,
 picture boundaries and reference lists. Each codec separates `picture/boundary`
-and `picture/dpb` from `slice/parameters` and `slice/references`. Pixel reconstruction
-and the decoder libraries live in `analyzer-decode`. The index, CLI and headless
-app can inspect the stream without linking those libraries.
+and `picture/dpb` from `slice/parameters` and `slice/references`. Codec crates own
+their native reconstruction algorithms. `analyzer-decode` adapts those algorithms
+and optional decoder libraries to the session. The index, CLI and headless app
+can inspect a stream without linking a reconstruction backend.
+
+## Composition contract
+
+Compose a host from independent capabilities. A protocol, a container, a codec,
+a decoder and an analysis view can each be added or omitted independently.
+Only the composition roots choose the installed implementations. Production
+dependencies of `core`, `playback`, `app` and `runtime` must stay free of concrete
+protocol clients, format readers, codecs and decoders. A stable ID identifies
+a capability. Its presence alone says nothing about sample validity, the
+availability of another capability or the lifecycle of an instance.
+
+| Boundary | Owner | Contract |
+| --- | --- | --- |
+| Transport | [Live driver](live/src/capture/drivers.rs) | Own the connection and cancellation. Deliver transport events, media and correlation keys to the capture. |
+| Recording | [Format reader](core/src/detect.rs) and media adapter | Validate the declared combination. Publish track identity, configuration history, clocks, discontinuities, access units and ordered source fragments. Preserve unknown tracks and intelligible metadata. |
+| Syntax | `formats/*` and `codec/*` | Use the same Wire Inspect grammar for normal reads and tracing. The session mounts reports at their actual input offsets. Transformed input keeps its own coordinate space. |
+| Index | [Track analyzers](core/src/analysis.rs) | Select by codec ID, keep state per track and configuration epoch, publish timing, relationships and views from verified facts. Opening a file requires no PCM or pixel reconstruction. |
+| Reconstruction | [Playback providers](playback/src/providers.rs) | Advertise supported operations separately from indexing. A worker owns decoder history. Requests for a single record may replay bounded prerequisites. Publish evidence only for the requested record. |
+| Presentation | [Stage contributors](gpui/src/presenters/contributor.rs) and [app projections](app/src/projection/mod.rs) | Bind views to capabilities. Share selection, source navigation, job state and generic plots. Providers supply domain-specific regions, relationships, measurements and units. |
+
+Keep the set of supported combinations in the owning adapter. Keep each codec's
+analysis, syntax and preview requirements together at registration. An additional
+codec using existing views requires no codec branch in the host, selection model,
+worker scheduler or renderer. A genuinely new visualization adds a contributor.
+Opening a syntax node or selecting a sample is sufficient to request its evidence.
+The UI never asks a user to choose a parser, run a decoder or prepare its state.
+Unavailable evidence leaves the original record, bytes and diagnostics accessible.
+
+The index reports whether the active descriptions meet the input bundle's preview
+constraints. The [installed playback set](playback/src/providers.rs) checks that
+fact and the provider for the track's media kind and codec. The overview and track
+details share this decision. An empty host can inspect the same snapshot as a
+workbench with decoders. Neither host changes the indexed facts.
+
+Exercise an [empty host and independently installed capabilities](core/tests/host.rs)
+alongside each end-to-end reader test. Test the same codec in different inputs
+and different codecs in one input. Check the dependency graph with playback
+disabled, index without a decoder, reject unsupported combinations explicitly,
+and verify that cancellation or a late result cannot replace another selection.
 
 The timeline illustrates the boundary between **facts**, **projections** and **layout**.
 `core` stores a frame's timestamp and packet links. `app` derives a timeline item with
@@ -57,6 +97,10 @@ flowchart TD
     job -->|DecodeSummary| tab
     job -->|Pixels, block map and reference usage when available| cache["GPUI display cache"]
     cache --> view
+    tab -->|Selected record or bounded window| audio["Audio worker"]
+    audio -->|PCM, channel layout and optional evidence| view
+    tab -->|Expand a field| inspect["Wire Inspect and optional unit reader"]
+    inspect -->|Syntax and source ranges| view
 ```
 
 ## From bytes to queryable facts
@@ -109,8 +153,9 @@ flowchart TD
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
   `checked_micros()` converts elapsed presentation ticks and reports overflow. Choose presentation time for display
   alignment, DTS for decode order and packet `arrival_us` for transport timing.
-  ADTS uses the native sample clock until an incompatible rate change. In that case
-  ingest converts the entire track, including earlier frames, to 28,224,000 ticks per second.
+  [Elementary audio](inputs/src/ingest/audio.rs) uses its native sample clock until
+  a rate change requires another time base. Ingest then converts the entire track,
+  including earlier frames, to 28,224,000 ticks per second.
   When a secondary tab is linked, the engine can align it by any of these clocks
   or by frame index.
 
@@ -716,7 +761,7 @@ For each new observation, compare trace-on and trace-off output, random seeks
 and sequential replay. Exercise stale completions, large frames and cancellation
 before enabling a default scan. When a library hides a decision, add a narrow
 opt-in capture hook there before exposing it in the workbench. Keep audio on its
-existing [sample-span and PCM path](decode/src/context.rs). Its packet boundaries,
+existing [sample-span and PCM path](runtime/src/context.rs). Its packet boundaries,
 gaps and channel measurements have different semantics from video prediction.
 
 ## Live snapshots and incremental updates
@@ -951,6 +996,46 @@ leads into prediction, reconstruction, filtering and sample dependencies.
 so a translated label cannot change the highlighted measurement. Numeric grid
 text follows the rendered sample luminance under both window themes.
 
+### Audio access units and reconstruction
+
+Each [audio binding](inputs/src/audio.rs) connects codec identity, framing,
+configuration syntax, sample syntax, timing and preview constraints. A reader
+keeps the envelope and the access units distinct. Several units can share one
+FLV tag. A single unit can span several RTP packets. The sample size, bitrate
+and evidence links use only its ordered payload fragments. ID3 tags remain
+separately inspectable metadata. A dynamic payload type needs a negotiated
+mapping before it can select a decoder.
+
+The [sample binding](core/src/session.rs) identifies the declaration, description
+and continuity of each record. Keep the bytes originally signalled by a container
+even when a validated sample refines the effective configuration. A header in a
+sample links to that sample. A [negotiated configuration](inputs/src/audio/demuxed.rs)
+can supply a clock and decoder state without creating a byte link. Track discovery,
+sample duration and header inspection remain available without a decoder.
+
+Use a sample count and sample rate for each duration. Map presentation edits,
+clipped windows and loss intervals back to the original sample indices.
+Decode in source order within the same track, source generation, configuration
+and continuous run. Reset history on a boundary, cancellation or failure.
+Warm-up output is private to the decoder. An unsatisfied dependency is reported
+at the affected record. Never insert synthetic samples into measured data.
+
+A field that needs decoder history expands in place. The worker restores
+prerequisites on a private cursor and returns a page for the requested unit.
+[Mounting a page](core/src/inspect/unit.rs) checks its identity and backing.
+Transformed bytes such as Layer III main data open in their own coordinate
+space. Physical source links still lead to the contributing records.
+
+The [audio probe](playback/src/audio.rs) associates a half-open sample interval
+with named measurements, numeric series and an ordered list of physical bit
+ranges. Keep disjoint fragments distinct. Layer III granules can refer to
+main data in several earlier frames. AC-3 blocks carry channel and coupling
+measurements within a syncframe. Each codec defines its own evidence. A decoded
+window and timeline envelopes request PCM only. A selected access unit can also
+retain detailed evidence. Native speaker order and full-scale floating-point
+samples survive analysis and export. Solo and stereo monitoring affect only
+audio output.
+
 ### Shared timeline and audio
 
 The [presentation index](app/src/projection/presentation.rs) orders each track by
@@ -976,7 +1061,7 @@ amplitude spectrum or a decoded context with a shared time cursor across the
 waveform and spectrogram. [The frame probe](gpui/src/views/audio/frame.rs)
 reads the exact signed PCM value at one zero-based sample index across all
 channels. A separate bin cursor measures the spectrum. Navigation remembers
-both indices. [Context decoding](decode/src/context.rs) maps window samples
+both indices. [Context decoding](runtime/src/context.rs) maps window samples
 back to the original packet and frame-relative sample, including a frame
 clipped at the start of a window. The [context charts](gpui/src/views/audio/context.rs)
 share a cursor and time range. The plot and its hit testing use the same
@@ -1006,14 +1091,17 @@ checks open recordings and the paths of pending file jobs, including hard links.
 
 For MP4, preview and output share the [selected tracks](inputs/src/export/mp4.rs).
 An ambiguous range requires explicit selection by zero-based Analyzer track number.
-Selecting only video or only audio excludes the other kind.
+Selecting only video or only audio excludes the other kind. A byte-preserving
+FLV cut must include the whole tag, counted once. A cut that drops required
+Layer III reservoir data fails during planning. Exporting a PCM window
+preserves channel positions in the WAVE channel mask when the layout is known.
 
 ## Where to make a change
 
 | Change | Start here | Check |
 | --- | --- | --- |
 | New container or transport | Supply a [reader](inputs/src/ingest/detect.rs) or a [live driver](live/src/capture/drivers.rs). | Check packet links, source spans and [export support](inputs/src/export.rs). |
-| New codec analysis | Register a [video or audio analyzer](inputs/src/index.rs) and expose its [syntax](inputs/src/inspect.rs). | Verify the track’s own relationships and views with playback disabled. |
+| New codec analysis | Register a [video analyzer](inputs/src/index.rs) or [audio binding](inputs/src/audio.rs) and expose its [syntax](inputs/src/inspect.rs). | Verify the track’s own relationships and views with playback disabled. |
 | New preview backend | Register a [decoder](decode/src/lib.rs) with its supported probes. | Test configuration changes, cancellation and unsupported samples. |
 | New query or diagnostic | Use `syntax.<path>` for an existing syntax value. For a stored field add a descriptor and evaluator to [the schema](core/src/schema.rs). Add stream-wide rules to [the doctor](inputs/src/doctor.rs). | Compare matches and issue links after each append with a fresh analysis. |
 | New interaction or view | Define a [command](app/src/command.rs) and reducer behavior for shared state. [`SemanticAction`](app/src/projection/mod.rs) pairs a label with a `ViewTarget`, such as applying a filter or highlighting bytes. For a new stage kind update [the projection](app/src/projection/stage.rs), `stage_for` and [default registration](gpui/src/presenters/registry.rs). | Exercise the reducer without GPUI, then check panel behavior across tab switches, filter changes and late updates. |

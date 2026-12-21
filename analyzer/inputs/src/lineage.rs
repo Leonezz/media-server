@@ -1,4 +1,4 @@
-use crate::Movie;
+use crate::{Movie, index::BuiltinSession};
 use std::ops::Range;
 
 use crate::syntax::{profile, unit as unit_profile};
@@ -275,17 +275,32 @@ impl Resolver<'_> {
         }
     }
 
+    fn track_config_source(&self, tid: TrackId) -> Option<FrameId> {
+        let frames = self.track_frames(tid);
+        let Some(&config) = self.track_configs(tid).first() else {
+            let id = *frames.first()?;
+            return (self.format != crate::formats::MP4 || self.frame(id)?.kind != FrameKind::Unit)
+                .then_some(id);
+        };
+        if !self.frame(config)?.byte_range.is_empty() {
+            return Some(config);
+        }
+
+        // An in-band configuration is committed immediately before its sample.
+        // Follow the binding only if the analyzer confirms a physical source.
+        // A negotiated value or a different epoch cannot supply those bytes.
+        let next = frames.partition_point(|&id| id <= config);
+        let sample = self.frame(*frames.get(next)?)?;
+        if self.sample_binding(sample).configuration != Some(config) {
+            return None;
+        }
+        self.audio_configuration(sample.id)
+    }
+
     fn resolve_track_config_lineage(&self, tid: TrackId) -> LineageStack {
         let mut stack = self
-            .track_configs(tid)
-            .first()
-            .or_else(|| {
-                self.track_frames(tid).first().filter(|&&id| {
-                    self.format != crate::formats::MP4
-                        || self.frame(id).is_some_and(|f| f.kind != FrameKind::Unit)
-                })
-            })
-            .map(|&id| self.resolve_frame_lineage(id))
+            .track_config_source(tid)
+            .map(|id| self.resolve_frame_lineage(id))
             .unwrap_or_default();
         stack.select_preferred_role(LayerRole::CodecConfig);
 
@@ -538,6 +553,7 @@ impl Resolver<'_> {
                     let byte_range = match &backing {
                         ByteBacking::StreamSlice { layer_range, .. } => layer_range.clone(),
                         ByteBacking::Reassembled { bytes, .. }
+                        | ByteBacking::Decoded { bytes }
                         | ByteBacking::Redacted { bytes }
                         | ByteBacking::Transport { bytes, .. } => 0..bytes.len(),
                     };
@@ -577,7 +593,7 @@ impl Resolver<'_> {
                     )
             })
             .collect();
-        // An ADTS frame and its sole indexed unit describe the same bytes.
+        // A raw frame and its sole indexed unit describe the same bytes.
         // Keep both navigation IDs on one layer.
         if let [sub] = inner_subs.as_slice()
             && let Some(slot) = slots.last_mut()
@@ -615,10 +631,17 @@ impl Resolver<'_> {
                     badge: unit_profile(sub.kind).badge.to_owned(),
                     role,
                     byte_range: sub.byte_range.clone(),
-                    backing: ByteBacking::StreamSlice {
-                        outer_range: outer.clone(),
-                        layer_range: sub.byte_range.clone(),
-                    },
+                    backing: self
+                        .builtin()
+                        .and_then(|s| s.container_configs.pcap.audio(frame_id))
+                        .filter(|_| sub.byte_range == frame.payload_range)
+                        .map_or_else(
+                            || ByteBacking::StreamSlice {
+                                outer_range: outer.clone(),
+                                layer_range: sub.byte_range.clone(),
+                            },
+                            |record| record.backing.clone(),
+                        ),
                     target: sub.inspect_target,
                     payload_kind: profile(sub.inspect_target).payload,
                     frame_id: Some(frame_id),
@@ -692,12 +715,11 @@ fn default_frame_slot(session: &AnalysisSession, frame: &crate::model::MediaFram
     let packet = match frame.packet_ids.as_slice() {
         [id] => session.packet(*id).filter(|p| {
             p.byte_range == frame.byte_range
-                && matches!(
-                    p.inspect_target,
-                    crate::targets::ANNEX_B
-                        | crate::targets::IVF_FRAME
-                        | crate::targets::AAC_ADTS_FRAME
-                )
+                && (crate::audio::by_target(p.inspect_target).is_some()
+                    || matches!(
+                        p.inspect_target,
+                        crate::targets::ANNEX_B | crate::targets::IVF_FRAME
+                    ))
         }),
         _ => None,
     };

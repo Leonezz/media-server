@@ -17,6 +17,8 @@ const BLOCK: usize = 128;
 #[derive(Debug, Default, Clone, Copy)]
 struct Totals {
     bytes: usize,
+    last_tag: Option<(usize, usize)>,
+    tags: usize,
     config_bytes: usize,
     configs: usize,
     damaged: usize,
@@ -31,8 +33,13 @@ fn picture(frame: &MediaFrame) -> bool {
 }
 
 impl Totals {
-    fn add(&mut self, frame: &MediaFrame) {
-        self.bytes += frame.byte_range.len();
+    fn add(&mut self, format: InputFormat, frame: &MediaFrame) {
+        let tag = (frame.byte_range.start, frame.byte_range.end);
+        if format != crate::formats::FLV || self.last_tag != Some(tag) {
+            self.bytes += frame.byte_range.len();
+            self.tags += 1;
+            self.last_tag = Some(tag);
+        }
         self.damaged += usize::from(damaged(frame));
         self.pictures += usize::from(picture(frame));
         if frame.kind == FrameKind::Config {
@@ -76,6 +83,8 @@ impl ExportIndex {
             crate::formats::FLV
                 | crate::formats::IVF
                 | crate::formats::ADTS
+                | crate::formats::MP3
+                | crate::formats::AC3
                 | crate::formats::AVC_ANNEX_B
                 | crate::formats::HEVC_ANNEX_B
                 | crate::formats::AV1_OBU
@@ -93,7 +102,7 @@ impl ExportIndex {
         {
             self.invalid.push(frame.id);
         }
-        self.totals.add(frame);
+        self.totals.add(format, frame);
         if (frame.index + 1).is_multiple_of(BLOCK) {
             self.blocks.push(self.totals);
         }
@@ -125,7 +134,7 @@ impl ExportIndex {
             .map(|i| self.blocks[i])
             .unwrap_or_default();
         for frame in session.frames.range(count * BLOCK..end) {
-            sums.add(frame);
+            sums.add(session.format, frame);
         }
         sums
     }
@@ -214,6 +223,37 @@ pub(super) fn prepare(
     let mut prefix_units = 0;
     let layout = match session.format {
         crate::formats::FLV => {
+            // A tap can expose several access units in one physical FLV tag.
+            // Byte-preserving export cannot cut at an interior sample boundary.
+            for at in [snapped_start, end + 1] {
+                if at > 0
+                    && at < session.frames.len()
+                    && session.frames[at - 1].byte_range == session.frames[at].byte_range
+                {
+                    return Err(AnalyzerError::InvalidRange(
+                        "Select all audio frames in the same FLV tag".into(),
+                    ));
+                }
+            }
+            if snapped_start != 0 {
+                let start_id = session.frames[snapped_start].id;
+                let end_id = session.frames[end].id;
+                for track in &session.tracks {
+                    if track.kind != crate::TrackKind::Audio {
+                        continue;
+                    }
+                    let ids = session.track_frames(track.id);
+                    let at = ids.partition_point(|id| *id < start_id);
+                    if let Some(&first) = ids.get(at)
+                        && first <= end_id
+                        && let Some(frame) = session.frame(first)
+                        && frame.kind == FrameKind::Audio
+                        && !damaged(frame)
+                    {
+                        check_audio_start(session, frame)?;
+                    }
+                }
+            }
             let raw = session.source.slice_bytes(0..9)?;
             let header = session
                 .container_header_range
@@ -238,7 +278,7 @@ pub(super) fn prepare(
                 .collect();
             configs.sort_by_key(|f| f.index);
             config_count = configs.len();
-            total_bytes += header.end + 4 + 4 * (end - snapped_start + 1);
+            total_bytes += header.end + 4 + 4 * (b.tags - a.tags);
             for config in &configs {
                 index.validate(config.index, config.index)?;
                 total_bytes += config.byte_range.len() + 4;
@@ -297,7 +337,12 @@ pub(super) fn prepare(
             total_bytes += a.config_bytes;
             Layout::Raw
         }
-        crate::formats::ADTS => Layout::Raw,
+        crate::formats::ADTS | crate::formats::MP3 | crate::formats::AC3 => {
+            if snapped_start != 0 {
+                check_audio_start(session, &session.frames[snapped_start])?;
+            }
+            Layout::Raw
+        }
         other => return Err(AnalyzerError::UnsupportedFormat(other.short_label().into())),
     };
     Ok(PreparedExport {
@@ -334,6 +379,28 @@ pub(super) fn prepare(
         },
         writer: Box::new(layout),
     })
+}
+
+/// A range that discards needed reservoir bytes would produce an invalid
+/// independent stream. Keep complete original damaged recordings exportable.
+pub(super) fn check_audio_start(
+    session: &AnalysisSession,
+    frame: &MediaFrame,
+) -> AnalyzerResult<()> {
+    let Some(independent) =
+        crate::audio::binding(&frame.codec).and_then(|binding| binding.independent)
+    else {
+        return Ok(());
+    };
+    let bytes = session.sample_bytes(frame, 4096)?;
+    if !independent(bytes).diagnose(AnalyzerError::InvalidRecord)? {
+        return Err(AnalyzerError::InvalidRange(format!(
+            "{} frame #{} borrows bytes from earlier frames. Start at an independent frame",
+            frame.codec.short_name(),
+            frame.index
+        )));
+    }
+    Ok(())
 }
 
 // An AUD or prefix SEI separated from its picture by parameter sets has its
@@ -390,6 +457,124 @@ fn annex_b_prefix_start(session: &AnalysisSession, mut start: usize) -> usize {
 mod tests {
     use super::*;
     use crate::{demo, export::write_sample, export_sample_bytes};
+
+    #[test]
+    fn opus_clip_rebases_pre_skip_across_whole_and_partial_packets() {
+        use crate::Movie;
+        use codec_common::audio::{AudioConfig, OpusConfig};
+        use codec_opus::dops::OpusSpecificBox;
+        use media_core::{MediaFrame as Encoded, sample::SampleClock};
+        use mp4_adapter::mux::{Mp4Muxer, RemuxSample};
+        use tokio_util::bytes::Bytes;
+        use wire_codec::WireDecode;
+
+        let header = Encoded::audio_config(
+            0,
+            AudioConfig::Opus(OpusConfig {
+                pre_skip: 1001,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut file);
+        mux.write_frame(&header).unwrap();
+        for n in 0..3 {
+            mux.write_sample(
+                &header,
+                RemuxSample {
+                    payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+                    clock: SampleClock {
+                        timescale: std::num::NonZeroU32::new(48_000).unwrap(),
+                        dts: n * 960,
+                        duration: 960,
+                        composition_offset: 0,
+                    },
+                    dts_ns: n * 20_000_000,
+                    pts_ns: n * 20_000_000,
+                    is_sync: true,
+                    presentation: None,
+                },
+            )
+            .unwrap();
+        }
+        mux.finish().unwrap();
+        let open = |bytes| crate::Inputs::from_bytes("audio.mp4", bytes, None).unwrap();
+        let input = open(file.into_inner().into());
+        assert_eq!(input.frames.len(), 4);
+        for (start_frame, skip, audible) in [(1, 1001, 0..0), (2, 41, 41..960), (3, 0, 0..960)] {
+            let clip = open(
+                export_sample_bytes(
+                    &input,
+                    ExportRange {
+                        start_frame,
+                        end_frame: 3,
+                        snap_to_gop_idr: false,
+                    },
+                )
+                .unwrap(),
+            );
+            assert_eq!(clip.frames.len(), 5 - start_frame);
+            let dops = clip.tracks[0].decoder_config.clone().unwrap();
+            assert_eq!(OpusSpecificBox::decode_exact(dops).unwrap().pre_skip, skip);
+            for (index, frame) in clip.frames.iter().skip(1).enumerate() {
+                let old = input
+                    .mp4_record(input.frames[start_frame + index].id)
+                    .unwrap();
+                let new = clip.mp4_record(frame.id).unwrap();
+                assert_eq!(new.audible_samples, old.audible_samples);
+                if index == 0 {
+                    assert_eq!(new.audible_samples.as_ref(), Some(&audible));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flv_aggregate_export_counts_a_tag_once_across_an_index_block() {
+        let sample = include_bytes!("../../../../codec/ac3/tests/surround.ac3");
+        let mut data = b"FLV\x01\x04\0\0\0\x09\0\0\0\0".to_vec();
+        let mut tags = Vec::new();
+        for (time, count) in [(0u32, 2usize), (64, BLOCK + 1), (4192, 1)] {
+            let start = data.len();
+            let len = (5 + count * sample.len()) as u32;
+            data.push(8);
+            data.extend_from_slice(&len.to_be_bytes()[1..]);
+            data.extend_from_slice(&time.to_be_bytes()[1..]);
+            data.extend_from_slice(&[0; 4]);
+            data.extend_from_slice(b"\x91ac-3");
+            for _ in 0..count {
+                data.extend_from_slice(sample);
+            }
+            data.extend_from_slice(&(len + 11).to_be_bytes());
+            tags.push(start..data.len());
+        }
+        let session = crate::Inputs::from_bytes("audio.flv", data.clone().into(), None).unwrap();
+        assert_eq!(session.frames.len(), BLOCK + 4);
+        let range = |start_frame, end_frame| ExportRange {
+            start_frame,
+            end_frame,
+            snap_to_gop_idr: false,
+        };
+        for cut in [range(1, BLOCK + 2), range(0, BLOCK + 1)] {
+            assert!(matches!(
+                session.export_plan(cut),
+                Err(AnalyzerError::InvalidRange(_))
+            ));
+        }
+        let all = range(0, BLOCK + 3);
+        assert_eq!(session.export_plan(all).unwrap().total_bytes, data.len());
+        assert_eq!(
+            export_sample_bytes(&session, all).unwrap().as_ref(),
+            data.as_slice()
+        );
+        let middle = range(2, BLOCK + 2);
+        let out = export_sample_bytes(&session, middle).unwrap();
+        assert_eq!(session.export_plan(middle).unwrap().total_bytes, out.len());
+        assert_eq!(&out[13..], &data[tags[1].clone()]);
+        let reopened = crate::Inputs::from_bytes("cut.flv", out, None).unwrap();
+        assert_eq!(reopened.frames.len(), BLOCK + 1);
+    }
 
     #[test]
     fn flv_planning_matches_disk_for_all_ranges_including_damaged_tags() {

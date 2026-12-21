@@ -1,5 +1,6 @@
 //! Platform-independent blocking work for analyzer frontends. Call the work
 //! functions on a background executor and deliver their results on the UI thread.
+pub mod context;
 pub mod decode;
 pub mod dependencies;
 pub mod files;
@@ -18,7 +19,7 @@ use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ExportRequest, export_doctor_json,
     export_doctor_markdown,
 };
-use analyzer_playback::{AudioContext, DecodedAudioChunk};
+use analyzer_playback::{AudioContext, ChannelLayout, DecodedAudioChunk, Speaker};
 use yams_diagnostics::ResultExt;
 pub type OpenedSession = (String, Option<PathBuf>, PreparedSession);
 
@@ -106,38 +107,76 @@ impl Export {
     }
 }
 
+/// A WAVE speaker mask implies ascending speaker order. Preserve unlocated
+/// or differently ordered channels as discrete channels (zero mask).
+fn wave_mask(layout: &ChannelLayout) -> u32 {
+    let mut mask = 0;
+    for speaker in layout.speakers() {
+        let bit = match speaker {
+            Speaker::FrontLeft => 1,
+            Speaker::FrontRight => 2,
+            Speaker::FrontCenter | Speaker::Mono => 4,
+            Speaker::Lfe => 8,
+            Speaker::BackCenter => 0x100,
+            Speaker::SideLeft => 0x200,
+            Speaker::SideRight => 0x400,
+            Speaker::DualMonoLeft | Speaker::DualMonoRight | Speaker::Discrete(_) => return 0,
+        };
+        if bit <= mask {
+            return 0;
+        }
+        mask |= bit;
+    }
+    mask
+}
+
 /// Preserve the decoded f32 samples, including peaks above full scale. The
 /// half-open selection always counts samples per channel, never scalar values.
 fn wave_bytes(pcm: &DecodedAudioChunk, samples: Range<usize>) -> AnalyzerResult<Vec<u8>> {
     let invalid = || analyzer_core::AnalyzerError::InvalidRange("Invalid PCM selection".into());
-    let channels = usize::from(pcm.channels);
-    if !(1..=2).contains(&channels)
+    let channels = pcm.layout.len();
+    if !(1..=8).contains(&channels)
+        || !pcm.samples.len().is_multiple_of(channels)
         || pcm.sample_rate == 0
         || samples.is_empty()
         || samples.end > pcm.samples.len() / channels
     {
         return Err(invalid());
     }
-    let block = pcm.channels * 4;
+    let extended = !matches!(
+        pcm.layout.speakers(),
+        [Speaker::Mono] | [Speaker::FrontLeft, Speaker::FrontRight]
+    );
+    let block = channels as u16 * 4;
     let count = u32::try_from(samples.len()).map_err(|_| invalid())?;
     let rate = pcm
         .sample_rate
         .checked_mul(block.into())
         .ok_or_else(invalid)?;
     let bytes = count.checked_mul(block.into()).ok_or_else(invalid)?;
-    let riff = bytes.checked_add(50).ok_or_else(invalid)?;
-    let mut out = Vec::with_capacity(8 + riff as usize);
+    let riff = bytes
+        .checked_add(if extended { 72 } else { 50 })
+        .ok_or_else(invalid)?;
+    let mut out = Vec::with_capacity((riff as usize).checked_add(8).ok_or_else(invalid)?);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff.to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&18_u32.to_le_bytes());
-    out.extend_from_slice(&3_u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
-    out.extend_from_slice(&pcm.channels.to_le_bytes());
+    out.extend_from_slice(&(if extended { 40_u32 } else { 18 }).to_le_bytes());
+    out.extend_from_slice(&(if extended { 0xfffe_u16 } else { 3 }).to_le_bytes());
+    out.extend_from_slice(&(channels as u16).to_le_bytes());
     out.extend_from_slice(&pcm.sample_rate.to_le_bytes());
     out.extend_from_slice(&rate.to_le_bytes());
     out.extend_from_slice(&block.to_le_bytes());
     out.extend_from_slice(&32_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
+    if extended {
+        out.extend_from_slice(&22_u16.to_le_bytes());
+        out.extend_from_slice(&32_u16.to_le_bytes());
+        out.extend_from_slice(&wave_mask(&pcm.layout).to_le_bytes());
+        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, encoded as a little-endian GUID.
+        out.extend_from_slice(&[3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]);
+    } else {
+        out.extend_from_slice(&0_u16.to_le_bytes());
+    }
     out.extend_from_slice(b"fact");
     out.extend_from_slice(&4_u32.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
@@ -168,7 +207,8 @@ mod tests {
     #[test]
     fn float_wave_selection_preserves_channel_order_and_unclipped_peaks() {
         let pcm = DecodedAudioChunk {
-            channels: 2,
+            layout: analyzer_playback::ChannelLayout::stereo(),
+            probe: None,
             sample_rate: 48_000,
             samples: vec![0., 0., 1.125, -0.5, 0.25, -0.75, 1., 1.],
         };
@@ -193,6 +233,44 @@ mod tests {
         for bad in [1..1, 1..5, usize::MAX - 1..usize::MAX] {
             assert!(wave_bytes(&pcm, bad).is_err());
         }
+    }
+
+    #[test]
+    fn float_wave_retains_native_speakers_and_discrete_channels() {
+        let mut pcm = DecodedAudioChunk {
+            layout: ChannelLayout::surround_5_1(),
+            sample_rate: 48_000,
+            samples: (0..18).map(|i| i as f32 - 9.).collect(),
+            probe: None,
+        };
+        let wave = wave_bytes(&pcm, 1..3).unwrap();
+        let u32_at = |i| u32::from_le_bytes(wave[i..i + 4].try_into().unwrap());
+        assert_eq!(u32_at(4) as usize, wave.len() - 8);
+        assert_eq!(u32_at(16), 40);
+        assert_eq!(&wave[20..24], &[0xfe, 0xff, 6, 0]);
+        assert_eq!(u32_at(28), 48_000 * 24);
+        assert_eq!(u32_at(40), 0x60f);
+        assert_eq!(u32_at(44), 3);
+        assert_eq!(u32_at(68), 2);
+        assert_eq!(&wave[72..76], b"data");
+        assert_eq!(u32_at(76), 48);
+        assert_eq!(
+            &wave[80..],
+            pcm.samples[6..]
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        for layout in [
+            ChannelLayout::discrete(6),
+            ChannelLayout::new([Speaker::DualMonoLeft, Speaker::DualMonoRight]),
+            ChannelLayout::new([Speaker::FrontRight, Speaker::FrontLeft]),
+        ] {
+            pcm.layout = layout;
+            assert_eq!(&wave_bytes(&pcm, 1..3).unwrap()[40..44], &[0; 4]);
+        }
+        pcm.samples.pop();
+        assert!(wave_bytes(&pcm, 0..1).is_err());
     }
 
     #[test]

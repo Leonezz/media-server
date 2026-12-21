@@ -161,6 +161,9 @@ pub(super) fn plan(
             });
         }
         entries.check(first, last)?;
+        if track.kind == TrackKind::Audio {
+            super::plan::check_audio_start(session, session.frame(first).ok_or_else(missing)?)?;
+        }
         total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
             AnalyzerError::InvalidRange("MP4 sample bytes exceed platform limits".into())
         })?;
@@ -190,19 +193,20 @@ pub(super) fn plan(
                     audio_format,
                     ..
                 } => {
+                    let mut adjusted = config.as_ref().clone();
+                    let start = if id == first_cfg {
+                        Some(session.mp4_record(first).ok_or_else(missing)?)
+                    } else {
+                        None
+                    };
+                    clip_audio_header(&mut adjusted, audio_format.sample_rate.as_hz(), start)?;
                     let (_, scale) =
-                        mp4_adapter::track::encode_audio_sample_entry(track.id.0, config)
+                        mp4_adapter::track::encode_audio_sample_entry(track.id.0, &adjusted)
                             .diagnose(crate::AnalyzerError::Container)?;
                     if audio_scale.replace(scale).is_some_and(|old| old != scale) {
                         return Err(AnalyzerError::InvalidRange(
                             "MP4 audio timescale changes in this range".into(),
                         ));
-                    }
-                    if id == first_cfg {
-                        clip_edit(
-                            session.mp4_record(first).ok_or_else(missing)?,
-                            audio_format.sample_rate.as_hz(),
-                        )?;
                     }
                 }
                 _ => return Err(missing()),
@@ -234,6 +238,19 @@ pub(super) fn plan(
 struct OutputTrack {
     active: Option<FrameId>,
     last_dts: Option<u64>,
+}
+
+fn clip_audio_header(
+    config: &mut AudioConfig,
+    rate: u32,
+    first: Option<&Mp4Record>,
+) -> AnalyzerResult<Option<AudioPresentation>> {
+    let window = first
+        .map(|record| clip_edit(record, rate))
+        .transpose()?
+        .flatten();
+    mp4_adapter::track::apply_audio_presentation(config, window)
+        .diagnose(crate::AnalyzerError::Container)
 }
 
 /// An edit starts at the original track origin. Move that interval to the
@@ -298,22 +315,11 @@ pub(super) fn emit(
                 ..
             } = &mut header
             {
-                let edit = if track.last_dts.is_none() {
-                    clip_edit(record, audio_format.sample_rate.as_hz())?
-                } else {
-                    None
-                };
-                match config.as_mut() {
-                    AudioConfig::AAC(_) => presentation = edit,
-                    AudioConfig::Opus(opus) => {
-                        opus.pre_skip = edit.map_or(0, |e| e.skip_samples as u16);
-                    }
-                    AudioConfig::Mp3(_) | AudioConfig::Ac3(_) => {
-                        return Err(AnalyzerError::InvalidRange(
-                            "unsupported audio configuration for MP4 export".into(),
-                        ));
-                    }
-                }
+                presentation = clip_audio_header(
+                    config,
+                    audio_format.sample_rate.as_hz(),
+                    track.last_dts.is_none().then_some(record),
+                )?;
             }
             mux.write_frame(&header)
                 .diagnose(crate::AnalyzerError::Container)?;

@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+decode = []
+
 [dependencies]
 bytes = { workspace = true }
 thiserror = { workspace = true }

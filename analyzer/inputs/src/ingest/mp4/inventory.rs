@@ -9,6 +9,7 @@ use std::{
 };
 use yams_diagnostics::ResultExt;
 
+use codec_common::audio::AudioCodecCommon;
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
@@ -154,10 +155,10 @@ fn map_inventory_codec(codec: &Mp4TrackCodec) -> CodecKind {
         Mp4TrackCodec::Av1 => crate::codecs::AV1,
         Mp4TrackCodec::Vp8 => crate::codecs::VP8,
         Mp4TrackCodec::Vp9 => crate::codecs::VP9,
-        Mp4TrackCodec::Aac => crate::codecs::AAC,
-        Mp4TrackCodec::Opus => crate::codecs::OPUS,
+        Mp4TrackCodec::Aac => super::audio_codec(AudioCodecCommon::AAC),
+        Mp4TrackCodec::Opus => super::audio_codec(AudioCodecCommon::OPUS),
         Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
-        Mp4TrackCodec::Ac3 => super::audio_codec(codec_common::audio::AudioCodecCommon::AC3),
+        Mp4TrackCodec::Ac3 => super::audio_codec(AudioCodecCommon::AC3),
         Mp4TrackCodec::Eac3 => CodecKind::Unknown("E-AC-3".to_owned()),
         Mp4TrackCodec::Encrypted { original_format } => {
             CodecKind::Unknown(format!("Encrypted ({original_format})"))
@@ -264,7 +265,7 @@ fn media_track(
                 demux_supported: inv.capabilities.demux_supported,
                 indexed: false,
                 syntax_inspectable: inv.capabilities.syntax_inspectable,
-                playback_supported: false,
+                preview_compatible: false,
                 reason: inv.capabilities.reason.as_ref().map(map_inventory_reason),
             },
             trak_byte_range: Some(trak_byte_range),
@@ -488,7 +489,7 @@ impl Mp4Stream {
                             demux_supported: false,
                             indexed: false,
                             syntax_inspectable: true,
-                            playback_supported: false,
+                            preview_compatible: false,
                             reason: Some(TrackCapabilityReason::InvalidDecoderConfig {
                                 code: "mp4.invalid_track".into(),
                             }),

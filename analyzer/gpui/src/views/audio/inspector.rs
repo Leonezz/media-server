@@ -1,17 +1,17 @@
 //! Measurements for the selected access unit. A time-frequency column
 //! summarizes multiple windows. Its peak is deliberately kept separate
 //! from the single-frame spectrum.
-use std::borrow::Cow;
+use std::sync::Arc;
 
 use analyzer_app::{AnalysisView, AppCommand, AudioPlot, AudioScope, StageDataKind};
 use analyzer_core::{EntityAnchor, FrameId};
-use analyzer_decode::{AudioAnalysis, AudioContext, Spectrum};
+use analyzer_playback::{AudioAnalysis, AudioContext, Spectrum};
 use gpui::{App, Div, ParentElement, Styled, div, prelude::FluentBuilder as _, px, relative};
 use rust_i18n::t;
 
 use super::{
-    context::probe_description,
-    frame::{channel_name, dbfs},
+    context::{local_sample, probe_description},
+    frame::{channel_name, dbfs, layout_name},
     spectrum::{dominant, peak_frequency},
     waveform::pcm_level,
 };
@@ -49,87 +49,35 @@ fn meter(peak: f32) -> Div {
 }
 
 fn levels(analysis: &AudioAnalysis) -> Div {
-    let n = analysis.channels.len();
+    // A row per channel keeps numeric readings legible in narrow inspectors.
     let mut section = group().child(heading(t!("audio_levels")));
-    let row =
-        |id: &'static str, label: Cow<'static, str>, values: Vec<String>, include_channel: bool| {
-            let caption = values
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    if !include_channel {
-                        v.clone()
-                    } else {
-                        format!("{} {v}", channel_name(n, i))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            readout(id, format!("{label} · {caption}"))
+    for (i, ch) in analysis.channels.iter().enumerate() {
+        let label = channel_name(&analysis.layout, i);
+        let peak = dbfs(ch.peak);
+        let rms = dbfs(ch.rms);
+        let hz =
+            peak_frequency(&ch.spectrum).map_or_else(|| "—".to_owned(), |hz| format!("{hz:.1} Hz"));
+        let caption = format!("{} {peak} · RMS {rms} dBFS · {hz}", t!("audio_peak"));
+        section = section.child(
+            readout(("audio-channel-level", i), format!("{label} · {caption}"))
+                .flex_none()
                 .flex()
-                .items_center()
+                .flex_col()
+                .gap(px(2.))
                 .w_full()
-                .gap_1()
                 .text_size(metrics().small)
                 .child(
                     div()
-                        .w(relative(0.34))
-                        .text_color(colors::text_secondary())
-                        .child(label),
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap_x_2()
+                        .child(div().text_color(colors::text_primary()).child(label))
+                        .child(div().text_color(colors::text_secondary()).child(caption)),
                 )
-                .children(values.into_iter().map(|v| {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_right()
-                        .text_color(colors::text_primary())
-                        .child(v)
-                }))
-        };
-    let values = |access: fn(&analyzer_decode::ChannelAnalysis) -> String| {
-        analysis.channels.iter().map(access).collect::<Vec<_>>()
-    };
-    section = section
-        .child(row(
-            "level-channel",
-            t!("audio_channel"),
-            (0..n).map(|i| channel_name(n, i)).collect(),
-            false,
-        ))
-        .child(row(
-            "level-peak",
-            t!("audio_peak"),
-            values(|c| dbfs(c.peak)),
-            true,
-        ))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(div().w(relative(0.34)))
-                .children(
-                    analysis
-                        .channels
-                        .iter()
-                        .map(|ch| div().flex_1().child(meter(ch.peak))),
-                ),
-        )
-        .child(row(
-            "level-rms",
-            "RMS".into(),
-            values(|c| dbfs(c.rms)),
-            true,
-        ))
-        .child(row(
-            "level-dominant",
-            t!("audio_dominant"),
-            values(|c| {
-                peak_frequency(&c.spectrum).map_or_else(|| "—".to_owned(), |hz| format!("{hz:.1}"))
-            }),
-            true,
-        ));
+                .child(meter(ch.peak)),
+        );
+    }
     if analysis
         .channels
         .iter()
@@ -158,19 +106,13 @@ fn closest_bin(hz: f64, spectrum: &Spectrum) -> Option<usize> {
 
 fn context_probe(
     services: &AppServices,
-    data: &AudioContext,
+    data: &Arc<AudioContext>,
     id: FrameId,
     probe: (usize, Option<usize>),
     analysis: &AudioAnalysis,
 ) -> Option<Div> {
     let (sample, bin) = probe;
-    let (source, local) = data.frame_sample(sample)?;
-    if source != id
-        || data.pcm.sample_rate != analysis.sample_rate
-        || local >= analysis.samples_per_channel
-    {
-        return None;
-    }
+    let local = local_sample(data, id, sample, analysis)?;
     let (title, label, mode, command) = if let Some(n) = bin {
         let target = closest_bin(data.frequency_hz(n)?, &analysis.channels.first()?.spectrum)?;
         (
@@ -188,6 +130,7 @@ fn context_probe(
         )
     };
     let text = probe_description(data, sample, bin);
+    let owner = Arc::downgrade(data);
     let svc = services.clone();
     Some(
         group()
@@ -207,8 +150,17 @@ fn context_probe(
                     .w_full()
                     .label(label)
                     .on_click(move |_, w, cx| {
+                        let context = svc.audio_context.read(cx);
+                        if !context.owns_window(&owner, cx)
+                            || context.visible_plot(cx).and_then(|plot| plot.probe) != Some(probe)
+                        {
+                            return;
+                        }
                         svc.dispatch(AppCommand::SetAudioScope(AudioScope::Frame), Some(w), cx);
                         svc.dispatch(AppCommand::SetAudioPlot(mode), Some(w), cx);
+                        if bin.is_some() {
+                            svc.dispatch(AppCommand::SetAudioSample(Some(local)), Some(w), cx);
+                        }
                         svc.dispatch(command.clone(), Some(w), cx);
                     }),
             ),
@@ -227,7 +179,7 @@ fn frame_probe(analysis: &AudioAnalysis, focus: analyzer_app::AudioFocus) -> Opt
             for (i, ch) in analysis.channels.iter().enumerate() {
                 let v = *ch.samples.get(sample)?;
                 section = section.child(value(
-                    channel_name(analysis.channels.len(), i),
+                    channel_name(&analysis.layout, i),
                     format!("{} · {} dBFS", pcm_level(v), dbfs(v.abs())),
                 ));
             }
@@ -248,7 +200,7 @@ fn frame_probe(analysis: &AudioAnalysis, focus: analyzer_app::AudioFocus) -> Opt
             for (i, ch) in analysis.channels.iter().enumerate() {
                 let level = dbfs(*ch.spectrum.magnitudes.get(n)?);
                 section = section.child(value(
-                    channel_name(analysis.channels.len(), i),
+                    channel_name(&analysis.layout, i),
                     format!("{level} dBFS"),
                 ));
             }
@@ -258,19 +210,15 @@ fn frame_probe(analysis: &AudioAnalysis, focus: analyzer_app::AudioFocus) -> Opt
     Some(section)
 }
 
-fn neighbors(services: &AppServices, data: &AudioContext, id: FrameId) -> Option<Div> {
+fn neighbors(services: &AppServices, data: &Arc<AudioContext>, id: FrameId) -> Option<Div> {
     let at = data.spans.binary_search_by_key(&id, |s| s.frame_id).ok()?;
     if data.spans.len() < 2 {
         return None;
     }
-    let mut panel =
-        group()
-            .child(heading(t!("audio_compare")))
-            .child(note(if data.pcm.channels == 2 {
-                t!("audio_rms_stereo")
-            } else {
-                t!("audio_rms_mono")
-            }));
+    let layout = &data.pcm.layout;
+    let mut panel = group().child(heading(t!("audio_compare"))).child(note(
+        t!("audio_rms_layout", layout = layout_name(layout)).into_owned(),
+    ));
     let end = (at + 3).min(data.spans.len());
     for (i, span) in data.spans[..end]
         .iter()
@@ -289,10 +237,17 @@ fn neighbors(services: &AppServices, data: &AudioContext, id: FrameId) -> Option
             );
         }
         let frame = span.frame_id;
-        let left = data.span_rms(frame, 0)?;
-        let right = data.span_rms(frame, 1);
-        let levels = right.map_or_else(|| dbfs(left), |r| format!("{} / {}", dbfs(left), dbfs(r)));
+        let readings = (0..layout.len())
+            .map(|channel| data.span_rms(frame, channel))
+            .collect::<Option<Vec<_>>>()?;
+        let levels = readings
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("{} {}", layout.label(i), dbfs(*v)))
+            .collect::<Vec<_>>()
+            .join(" · ");
         let svc = services.clone();
+        let owner = Arc::downgrade(data);
         panel = panel.child(
             action_row(
                 ("neighbor-level", frame.0 as usize),
@@ -313,11 +268,21 @@ fn neighbors(services: &AppServices, data: &AudioContext, id: FrameId) -> Option
                     .min_w_0()
                     .flex_col()
                     .gap(px(2.))
-                    .child(meter(left))
-                    .when_some(right, |el, r| el.child(meter(r))),
+                    .children(readings.into_iter().enumerate().map(|(i, rms)| {
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().w(metrics().font * 3.).child(layout.label(i)))
+                            .child(div().flex_1().min_w_0().child(meter(rms)))
+                            .child(div().w(metrics().font * 3.5).text_right().child(dbfs(rms)))
+                    })),
             )
-            .child(div().flex_none().child(levels))
             .on_click(move |_, w, cx| {
+                if !svc.audio_context.read(cx).owns_window(&owner, cx) {
+                    return;
+                }
                 svc.dispatch(
                     AppCommand::SelectAnchor(EntityAnchor::Frame(frame)),
                     Some(w),
@@ -333,7 +298,7 @@ fn neighbors(services: &AppServices, data: &AudioContext, id: FrameId) -> Option
 /// anchor still points at the last frame. Keep a way out on either side.
 pub(crate) fn gap(services: &AppServices, cx: &App) -> Option<Div> {
     let audio = services.audio_context.read(cx);
-    let plot = audio.plot.as_ref()?;
+    let plot = audio.visible_plot(cx)?;
     let range = plot.gap_selection()?;
     let data = &plot.data;
     let ms = |i: usize| {
@@ -367,11 +332,23 @@ pub(crate) fn gap(services: &AppServices, cx: &App) -> Option<Div> {
         };
         let frame = span.frame_id;
         let svc = services.clone();
+        let owner = Arc::downgrade(data);
+        let gap = range.clone();
         panel = panel.child(
             action(id)
                 .outline()
                 .label(format!("{label} #{}", frame.0))
                 .on_click(move |_, w, cx| {
+                    let context = svc.audio_context.read(cx);
+                    if !context.owns_window(&owner, cx)
+                        || context
+                            .visible_plot(cx)
+                            .and_then(|p| p.gap_selection())
+                            .as_ref()
+                            != Some(&gap)
+                    {
+                        return;
+                    }
                     svc.audio_context
                         .update(cx, |audio, cx| audio.select(None, cx));
                     svc.dispatch(
@@ -385,7 +362,11 @@ pub(crate) fn gap(services: &AppServices, cx: &App) -> Option<Div> {
     Some(panel)
 }
 
-pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
+pub(crate) fn measurements(
+    services: &AppServices,
+    contributions: impl IntoIterator<Item = gpui::AnyElement>,
+    cx: &App,
+) -> Div {
     let store = services.engine.read(cx);
     let tab = store.active_tab();
     let StageDataKind::Audio {
@@ -432,7 +413,12 @@ pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
             );
     }
     let analysis = match store.active_audio_analysis() {
-        Some(Ok(a)) if a.sample_rate > 0 && a.samples_per_channel > 0 && !a.channels.is_empty() => {
+        Some(Ok(a))
+            if a.sample_rate > 0
+                && a.samples_per_channel > 0
+                && !a.channels.is_empty()
+                && a.channels.len() == a.layout.len() =>
+        {
             a
         }
         Some(Ok(_)) => {
@@ -455,7 +441,7 @@ pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
                 .child(info);
         }
     };
-    let plot = services.audio_context.read(cx).plot.as_ref();
+    let plot = services.audio_context.read(cx).visible_plot(cx);
     let context = focus.scope == AudioScope::Context;
     if store.engine.secondary_tab().is_none() {
         if context {
@@ -472,10 +458,12 @@ pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
     }
     let duration = analysis.samples_per_channel as f64 * 1000. / f64::from(analysis.sample_rate);
     panel = panel
+        .children(contributions)
         .child(levels(analysis))
         .child(
             group()
                 .child(heading(t!("audio_decoded_pcm")))
+                .child(value(t!("audio_layout"), layout_name(&analysis.layout)))
                 .child(value(
                     t!("audio_sample_rate"),
                     format!("{} Hz", analysis.sample_rate),

@@ -27,6 +27,9 @@ use super::{FlvDemuxState, timestamp_ns};
 use crate::errors::{FlvAdapterError, FlvAdapterResult};
 
 impl FlvDemuxState {
+    /// Bounds both demultiplexing and optional per-frame inspection of an audio tag.
+    pub const MAX_AUDIO_FRAMES_PER_TAG: usize = 256;
+
     pub(super) fn decode_audio(
         &mut self,
         dts_ms: u32,
@@ -155,7 +158,6 @@ impl FlvDemuxState {
         timestamp_nano: u64,
         mut payload: Bytes,
     ) -> FlvAdapterResult<SmallVec<[MediaFrame; 1]>> {
-        const MAX_FRAMES_PER_TAG: usize = 256;
         let codec = if declared == AudioCodecCommon::MP38KHZ {
             AudioCodecCommon::MP3
         } else {
@@ -164,7 +166,7 @@ impl FlvDemuxState {
         let mut out = SmallVec::new();
         let mut candidate: Option<AudioConfig> = None;
         let mut elapsed_samples = 0_u64;
-        for index in 0..MAX_FRAMES_PER_TAG {
+        for index in 0..Self::MAX_AUDIO_FRAMES_PER_TAG {
             let (config, rest) = AudioConfig::from_inband_prefix(codec, payload.clone()).ctx(
                 FlvAdapterError::DecodeAudioConfig,
                 |err| {
@@ -227,7 +229,7 @@ impl FlvDemuxState {
             payload = rest;
         }
         Err(FlvAdapterError::AudioFrameLimit {
-            limit: MAX_FRAMES_PER_TAG,
+            limit: Self::MAX_AUDIO_FRAMES_PER_TAG,
         })
     }
 

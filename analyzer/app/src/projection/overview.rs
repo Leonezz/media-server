@@ -298,7 +298,7 @@ impl SessionState {
                             } else {
                                 t!("overview_track_not_indexed").into_owned()
                             })
-                        } else if !info.capabilities.playback_supported {
+                        } else if !self.playback.can_preview(track) {
                             Some(t!("overview_track_no_preview").into_owned())
                         } else {
                             None
@@ -310,7 +310,11 @@ impl SessionState {
                             .map(format_track_capability_reason);
                         (info.declared_sample_count, status, status_reason)
                     } else {
-                        (None, None, None)
+                        let status = (indexed_samples > 0
+                            && view != AnalysisView::Bitstream
+                            && !self.playback.can_preview(track))
+                        .then(|| t!("overview_track_no_preview").into_owned());
+                        (None, status, None)
                     };
                 let open = if indexed_samples > 0
                     && let Some(first) = session.nearest_presentation(track.id, i64::MIN)
@@ -617,6 +621,63 @@ mod tests {
     };
 
     #[test]
+    fn preview_requires_both_compatibility_and_an_installed_provider() {
+        use crate::{StageDataKind, WorkspaceEngine};
+        use analyzer_inputs::{Inputs, codecs};
+        use analyzer_playback::{AudioProvider, Playback};
+
+        static MP3_ONLY: &[AudioProvider] = &[AudioProvider {
+            codec: codecs::MP3_ID,
+            inspect_unit: None,
+            create: || panic!("projecting a track must not construct a decoder"),
+        }];
+        let file = include_bytes!("../../../decode/tests/audio.mp4");
+        let session = Inputs::from_bytes("test.mp4", file.as_slice().into(), None).unwrap();
+        assert_eq!(session.tracks.len(), 3);
+        let (empty, _) = WorkspaceEngine::new(vec![("movie".into(), None, session)]);
+        let verify = |tab: &SessionState, expected: [bool; 3]| {
+            let overview = tab.overview();
+            assert_eq!(overview.tracks.len(), expected.len());
+            for (row, preview) in overview.tracks.iter().zip(expected) {
+                assert_eq!(row.status.is_none(), preview);
+                let StageDataKind::Config { sections, .. } = crate::project_stage_data(
+                    tab.playback,
+                    &tab.session,
+                    EntityAnchor::TrackConfig(row.track.id),
+                ) else {
+                    panic!("expected track configuration")
+                };
+                let entry = sections
+                    .iter()
+                    .flat_map(|section| &section.rows)
+                    .find(|item| item.key == t!("stage_track_preview"))
+                    .unwrap();
+                assert_eq!(entry.value == t!("stage_track_supported"), preview);
+            }
+        };
+        verify(empty.active_tab(), [false; 3]);
+        let limited = empty.with_playback(Playback::try_new(&[], MP3_ONLY).unwrap());
+        verify(limited.active_tab(), [true, false, false]);
+        let tab = limited.active_tab();
+        assert!(
+            tab.session.tracks[1]
+                .container_info
+                .as_ref()
+                .unwrap()
+                .capabilities
+                .preview_compatible
+        );
+        assert!(
+            !tab.session.tracks[2]
+                .container_info
+                .as_ref()
+                .unwrap()
+                .capabilities
+                .preview_compatible
+        );
+    }
+
+    #[test]
     fn preview_limit_localizes_fields_and_falls_back_to_the_provider_summary() {
         use analyzer_core::{Key, model::PreviewLimit};
 
@@ -873,8 +934,12 @@ mod tests {
         // Reuse the demo's frame records to exercise the projection independently
         // of MP4 parsing. Tracks without an inventory still open the config frame.
         assert_eq!(
-            crate::project_stage_data(&plain, EntityAnchor::TrackConfig(track.id)),
-            crate::project_stage_data(&plain, EntityAnchor::Frame(config.id))
+            crate::project_stage_data(
+                Default::default(),
+                &plain,
+                EntityAnchor::TrackConfig(track.id)
+            ),
+            crate::project_stage_data(Default::default(), &plain, EntityAnchor::Frame(config.id))
         );
         track.id = TrackId(0);
         track.codec = analyzer_inputs::codecs::VP9;
@@ -895,7 +960,7 @@ mod tests {
                 demux_supported: true,
                 indexed: false,
                 syntax_inspectable: true,
-                playback_supported: false,
+                preview_compatible: false,
                 reason: Some(TrackCapabilityReason::NoMediaFragmentsYet),
             },
             trak_byte_range: None,
@@ -923,9 +988,11 @@ mod tests {
         };
         let init = snapshot(&mut draft);
         let assert_track_status = |tab: &SessionState, expected: &str| {
-            let crate::StageDataKind::Config { sections, .. } =
-                crate::project_stage_data(&tab.session, EntityAnchor::TrackConfig(TrackId(0)))
-            else {
+            let crate::StageDataKind::Config { sections, .. } = crate::project_stage_data(
+                Default::default(),
+                &tab.session,
+                EntityAnchor::TrackConfig(TrackId(0)),
+            ) else {
                 panic!("expected track configuration");
             };
             let rows = &sections[0].rows;
@@ -1009,7 +1076,7 @@ mod tests {
                             demux_supported: false,
                             indexed: false,
                             syntax_inspectable: true,
-                            playback_supported: false,
+                            preview_compatible: false,
                             reason: Some(TrackCapabilityReason::UnsupportedEsdsObjectType {
                                 object_type_indication: 0x6B,
                             }),
@@ -1048,7 +1115,7 @@ mod tests {
                             demux_supported: false,
                             indexed: false,
                             syntax_inspectable: true,
-                            playback_supported: false,
+                            preview_compatible: false,
                             reason: Some(TrackCapabilityReason::UnknownHandler {
                                 handler: "meta".to_owned(),
                             }),

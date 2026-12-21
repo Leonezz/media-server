@@ -1,6 +1,8 @@
 //! Built-in recording readers and analysis providers. The host owns the
 //! immutable session and all cross-source navigation.
 pub use analyzer_core::*;
+mod audio;
+pub use audio::{DemuxedAudio, DemuxedRecord, effective_audio_config};
 pub mod builder;
 pub mod codecs;
 pub mod formats;

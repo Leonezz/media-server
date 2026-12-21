@@ -313,9 +313,9 @@ pub struct TrackCapabilities {
     /// At least one media sample was indexed. Configuration records do not count.
     pub indexed: bool,
     pub syntax_inspectable: bool,
-    /// Analyzer has a preview backend for the indexed samples' codec and
-    /// configuration. Individual damaged or incomplete frames may still fail.
-    pub playback_supported: bool,
+    /// All indexed descriptions meet this input bundle's preview constraints.
+    /// A host must also install a provider. Individual samples can still fail.
+    pub preview_compatible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<TrackCapabilityReason>,
 }
@@ -388,7 +388,7 @@ impl TrackContainerInfo {
         parts.push(format!("status={status}"));
         for (key, supported) in [
             ("demux", self.capabilities.demux_supported),
-            ("playback", self.capabilities.playback_supported),
+            ("preview_config", self.capabilities.preview_compatible),
         ] {
             let value = if supported {
                 "supported"

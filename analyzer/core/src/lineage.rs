@@ -65,6 +65,8 @@ pub enum ByteBacking {
         bytes: Bytes,
         source_ranges: Vec<Range<usize>>,
     },
+    /// A codec or field transformation has a distinct local address space.
+    Decoded { bytes: Bytes },
     /// UTF-8 bytes of a sanitized control transcript. Offsets are local to this
     /// text and have no mapping to the wire or the exported media source.
     Redacted { bytes: Bytes },
@@ -94,6 +96,10 @@ impl std::fmt::Debug for ByteBacking {
                 .debug_struct("Reassembled")
                 .field("len", &bytes.len())
                 .field("source_ranges", source_ranges)
+                .finish(),
+            Self::Decoded { bytes } => f
+                .debug_struct("Decoded")
+                .field("len", &bytes.len())
                 .finish(),
             Self::Redacted { bytes } => f
                 .debug_struct("Redacted")

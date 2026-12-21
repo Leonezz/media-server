@@ -87,7 +87,7 @@ impl VideoIssue {
     }
 
     #[track_caller]
-    pub(crate) fn damaged(frame: &MediaFrame) -> VideoError {
+    pub(crate) fn damaged(frame: &MediaFrame) -> FrameError {
         if frame.is_corrupted {
             VideoIssue::Corrupted.at(frame.id, "preview")
         } else {
@@ -107,10 +107,10 @@ impl VideoIssue {
     }
 
     #[track_caller]
-    pub(crate) fn at(self, frame: FrameId, stage: &'static str) -> VideoError {
+    pub(crate) fn at(self, frame: FrameId, stage: &'static str) -> FrameError {
         let context =
             frame!("decode.video", frame_id = frame.0, stage).with_reason(self.diagnostic());
-        VideoError::new(
+        FrameError::new(
             frame,
             stage,
             self.detail().to_string(),
@@ -250,6 +250,23 @@ fn hevc_failure(source: &ContextError) -> (&'static str, &'static str) {
 #[with_context]
 #[derive(Debug, Error)]
 pub(crate) enum AudioIssue {
+    #[error("Audio analysis cancelled")]
+    Cancelled,
+    #[error("Invalid indexed audio access unit")]
+    InvalidUnit,
+    #[error("The audio frame disagrees with its decoder configuration")]
+    Configuration,
+    #[error("Missing continuous audio history before frame #{0}")]
+    History(u32),
+    #[context(from = codec_mp3::Mp3Error, diagnostic)]
+    #[error("Invalid MPEG Layer III frame")]
+    Mp3,
+    #[context(from = codec_mp3::decode::DecodeError, diagnostic)]
+    #[error("{}", layer3_failure(.0))]
+    Layer3,
+    #[context(from = codec_ac3::Ac3Error, diagnostic)]
+    #[error("Invalid AC-3 syncframe or audio block")]
+    Ac3,
     #[error("{0}")]
     Unsupported(&'static str),
     #[error("Damaged or empty audio packet")]
@@ -278,6 +295,9 @@ pub(crate) enum AudioIssue {
     #[error("Invalid AAC sequence header")]
     AacHeader,
     #[context]
+    #[error("Invalid AAC raw data block")]
+    AacBlock,
+    #[context]
     #[error("Unsupported AAC object type")]
     ObjectType,
     #[context(from = codec_opus::errors::OpusCodecError, diagnostic)]
@@ -297,13 +317,36 @@ pub(crate) enum AudioIssue {
     OpusBackend,
 }
 
+fn layer3_failure(source: &ContextError) -> &'static str {
+    match find_source::<codec_mp3::decode::DecodeError>(source) {
+        Some(codec_mp3::decode::DecodeError::MissingReservoir { .. }) => {
+            "Missing previous Layer III main data"
+        }
+        _ => "Invalid Layer III main data",
+    }
+}
+
 impl AudioIssue {
+    #[track_caller]
+    pub(crate) fn inspection(self, id: FrameId) -> FrameError {
+        let context = frame!("audio.inspect", frame_id = id.0).with_reason(self.diagnostic());
+        FrameError::new(
+            id,
+            "audio.inspect",
+            self.to_string(),
+            ContextError::with_frame(self, context),
+        )
+    }
+
     pub(crate) fn opus_reason(error: &::opus::Error) -> Reason {
         reason!("opus.decoder", status = error.code() as i32)
     }
 
     #[track_caller]
     pub(crate) fn at(self, frame: &MediaFrame, stage: &'static str) -> DecodeError {
+        if matches!(self, Self::Cancelled) {
+            return DecodeError::Cancelled;
+        }
         let context = frame!(
             "decode.audio",
             frame_id = frame.id.0,
@@ -318,7 +361,7 @@ impl AudioIssue {
             Self::Unsupported(_) | Self::ObjectType(_) => DecodeError::UnsupportedTrack,
             _ => DecodeError::DecoderFailed,
         };
-        wrap(AudioError::new(
+        wrap(FrameError::new(
             frame.id,
             stage,
             self.to_string(),
@@ -330,6 +373,13 @@ impl AudioIssue {
 impl Diagnostic for AudioIssue {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
+            Self::Cancelled => reason!("audio.cancelled"),
+            Self::InvalidUnit => reason!("audio.invalid_unit"),
+            Self::Configuration => reason!("audio.config_mismatch"),
+            Self::History(id) => reason!("audio.missing_history", frame_id = *id),
+            Self::Mp3(source) => source.diagnostic_or("mp3.frame"),
+            Self::Layer3(source) => source.diagnostic_or("mp3.main_data"),
+            Self::Ac3(source) => source.diagnostic_or("ac3.frame"),
             Self::Unsupported(_) => reason!("audio.unsupported"),
             Self::Damaged => reason!("audio.damaged"),
             Self::MissingHeader => reason!("audio.missing_header"),
@@ -346,6 +396,7 @@ impl Diagnostic for AudioIssue {
             Self::Data(source) => source.diagnostic_or("audio.data"),
             Self::Adts(source) => source.diagnostic_or("aac.adts"),
             Self::AacHeader(source) => source.diagnostic_or("aac.header"),
+            Self::AacBlock(source) => source.diagnostic_or("aac.raw_data_block"),
             Self::ObjectType(source) => source.diagnostic_or("aac.object_type"),
             Self::OpusPacket(source) => source.diagnostic_or("opus.packet"),
             Self::OpusHeader(source) => source.diagnostic_or("opus.header"),

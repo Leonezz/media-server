@@ -46,8 +46,6 @@ fn part_label(kind: analyzer_app::RecordPartKind, compact: bool) -> String {
         ScriptData => t!("map_script"),
         Payload => t!("map_payload"),
         Stored => t!("map_bytes"),
-        AdtsHeader => t!("map_adts"),
-        AacPayload => t!("map_aac"),
         NaluLength if compact => t!("map_length"),
         NaluLength => t!("map_nal_size"),
         Nalu => "NAL".into(),

@@ -5,7 +5,7 @@ use analyzer_core::{
     presentation::{ActionKind, PictureId},
 };
 use analyzer_playback::regions::{PictureUse, PictureUses};
-use analyzer_playback::{BlockMap, DecodedVideoFrame, VideoError, frame::YuvMatrix};
+use analyzer_playback::{BlockMap, DecodedVideoFrame, FrameError, frame::YuvMatrix};
 use codec_vp8::decode::{CaptureMode, Component, Decoded, Decoder, FrameRequest, Picture};
 use wire_codec::WireDecodeWith;
 
@@ -28,7 +28,7 @@ pub(super) fn inspect_unit(
     unit: &analyzer_core::SubUnit,
     focus: Option<wire_codec::InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Result<analyzer_core::InspectView, VideoError> {
+) -> Result<analyzer_core::InspectView, FrameError> {
     if unit.kind != analyzer_inputs::units::VP8_FRAME {
         return Err(
             VideoIssue::Invalid("Expected an indexed VP8 frame").at(unit.frame_id, "vp8.inspect")
@@ -76,7 +76,7 @@ impl PictureDecoder for Vp8Decoder {
         _capture: Option<&mut crate::prediction::Capture>,
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<DecodedVideoFrame, VideoError> {
+    ) -> Result<DecodedVideoFrame, FrameError> {
         let output = self.advance(
             session,
             target,
@@ -127,7 +127,7 @@ impl Vp8Decoder {
         request: Request,
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<Output, VideoError> {
+    ) -> Result<Output, FrameError> {
         let seek = Seek {
             session,
             target,

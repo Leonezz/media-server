@@ -5,8 +5,8 @@ use analyzer_core::{AnalysisSession, CodecId, FrameId};
 use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
 
 use crate::{
-    AudioDecoder, AudioError, DecodeError, DecodeResult, DecodeState, DecodedAudioChunk,
-    DecodedVideoFrame, PredictionError, VideoDecoder, VideoError,
+    AudioDecoder, DecodeError, DecodeResult, DecodeState, DecodedAudioChunk, DecodedVideoFrame,
+    FrameError, PredictionError, VideoDecoder,
 };
 
 /// Upper bound on track records in a cold reference scan or sample trace,
@@ -67,7 +67,7 @@ pub type UnitInspector = fn(
     &analyzer_core::SubUnit,
     Option<analyzer_core::inspect::InspectFocus>,
     &mut dyn FnMut() -> bool,
-) -> Result<analyzer_core::InspectView, VideoError>;
+) -> Result<analyzer_core::InspectView, FrameError>;
 
 pub struct VideoProvider {
     pub inspect_unit: Option<UnitInspector>,
@@ -75,11 +75,9 @@ pub struct VideoProvider {
     pub create: fn() -> Box<dyn VideoBackend>,
 }
 pub struct AudioProvider {
+    pub inspect_unit: Option<UnitInspector>,
     pub codec: CodecId,
     pub create: fn() -> Box<dyn AudioDecoder + Send>,
-    /// A coarse timestamp rounded down from a fractional sample duration cannot
-    /// determine the size of a trailing gap.
-    pub exact_duration_ms: bool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -126,6 +124,25 @@ impl Playback {
             backend: None,
         }
     }
+    /// Both the input's active descriptions and this host's installed
+    /// providers constrain preview. Neither condition guarantees a good frame.
+    pub fn can_preview(self, track: &analyzer_core::MediaTrack) -> bool {
+        if track
+            .container_info
+            .as_ref()
+            .is_some_and(|info| !info.capabilities.indexed || !info.capabilities.preview_compatible)
+        {
+            return false;
+        }
+        let Some(id) = track.codec.id() else {
+            return false;
+        };
+        match track.kind {
+            analyzer_core::TrackKind::Audio => self.audio_provider(id).is_some(),
+            analyzer_core::TrackKind::Video => self.video_provider(id).is_some(),
+            _ => false,
+        }
+    }
     pub fn video_provider(self, codec: CodecId) -> Option<&'static VideoProvider> {
         self.videos.iter().find(|p| p.codec == codec)
     }
@@ -135,6 +152,11 @@ impl Playback {
         id: analyzer_core::SubUnitId,
     ) -> Option<UnitInspector> {
         let unit = s.sub_unit(id)?;
+        let frame = s.frame(unit.frame_id)?;
+        let codec = frame.codec.id()?;
+        if frame.kind == analyzer_core::FrameKind::Audio {
+            return self.audio_provider(codec)?.inspect_unit;
+        }
         let action = s.presentation().action_for_unit(id)?;
         if matches!(
             action.kind,
@@ -142,8 +164,7 @@ impl Playback {
         ) {
             return None;
         }
-        self.video_provider(s.frame(unit.frame_id)?.codec.id()?)?
-            .inspect_unit
+        self.video_provider(codec)?.inspect_unit
     }
     pub fn audio_provider(self, codec: CodecId) -> Option<&'static AudioProvider> {
         self.audios.iter().find(|p| p.codec == codec)
@@ -166,7 +187,7 @@ impl Diagnostic for MissingBackend {
     }
 }
 
-impl VideoError {
+impl FrameError {
     /// A missing provider is an installation capability, not a corrupt picture.
     pub fn unavailable_codec(&self) -> Option<&str> {
         match yams_diagnostics::find_source::<MissingBackend>(self)? {
@@ -216,7 +237,7 @@ impl VideoCursor {
         let issue = MissingBackend::Video(name);
         let f = frame!("decode.video", frame_id = id.0, stage = "select")
             .with_reason(issue.diagnostic());
-        let error = VideoError::new(
+        let error = FrameError::new(
             id,
             "select",
             issue.to_string(),
@@ -302,17 +323,27 @@ pub struct AudioCursor {
     backend: Option<(CodecId, Box<dyn AudioDecoder + Send>)>,
 }
 impl AudioDecoder for AudioCursor {
-    fn decode_audio(
+    fn decode_request(
         &mut self,
         s: &AnalysisSession,
         id: FrameId,
+        purpose: crate::AudioPurpose,
+        cancelled: &mut dyn FnMut() -> bool,
     ) -> DecodeResult<DecodedAudioChunk> {
-        let media = s.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
+        if cancelled() {
+            self.backend = None;
+            return Err(DecodeError::Cancelled);
+        }
+        let Some(media) = s.frame(id) else {
+            self.backend = None;
+            return Err(DecodeError::FrameNotFound(id.0));
+        };
         let Some(provider) = media
             .codec
             .id()
             .and_then(|key| self.playback.audio_provider(key))
         else {
+            self.backend = None;
             let issue = MissingBackend::Audio;
             let f = frame!(
                 "decode.audio",
@@ -321,7 +352,7 @@ impl AudioDecoder for AudioCursor {
                 stage = "audio.select"
             )
             .with_reason(issue.diagnostic());
-            return Err(DecodeError::UnsupportedTrack(AudioError::new(
+            return Err(DecodeError::UnsupportedTrack(FrameError::new(
                 id,
                 "audio.select",
                 issue.to_string(),
@@ -335,7 +366,15 @@ impl AudioDecoder for AudioCursor {
         let (_, decoder) = self
             .backend
             .get_or_insert_with(|| (codec, (provider.create)()));
-        decoder.decode_audio(s, id)
+        let result = decoder.decode_request(s, id, purpose, cancelled);
+        if cancelled() {
+            self.backend = None;
+            return Err(DecodeError::Cancelled);
+        }
+        if result.is_err() {
+            self.backend = None;
+        }
+        result
     }
 }
 
@@ -349,9 +388,9 @@ mod tests {
         create: || panic!("factory must not run at registration"),
     };
     const AUDIO: AudioProvider = AudioProvider {
+        inspect_unit: None,
         codec: CODEC,
         create: || panic!("factory must not run at registration"),
-        exact_duration_ms: false,
     };
     #[test]
     fn installation_checks_ownership_without_allocating_decoders() {

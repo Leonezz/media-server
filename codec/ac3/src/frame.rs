@@ -14,12 +14,12 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire_transient(syncword, hex)]
 #[wire_scope(codes)]
-struct Header {
+pub(crate) struct Header {
     #[wire(hex)]
-    crc1: u16,
+    pub(crate) crc1: u16,
     fscod: u8,
     frmsizecod: u8,
-    bsid: u8,
+    pub(crate) bsid: u8,
     bsmod: u8,
 }
 
@@ -48,9 +48,20 @@ impl Header {
         })
     }
 
+    pub(crate) fn config(&self, bsi: &BitStreamInfo) -> Result<Ac3Config, Ac3Error> {
+        Ac3Config::try_new(
+            self.fscod,
+            self.bsid,
+            self.bsmod,
+            bsi.acmod,
+            bsi.lfeon,
+            self.frmsizecod / 2,
+        )
+    }
+
     /// ETSI TS 102 366 table 4.13. At 44.1 kHz the low bit selects the
     /// shorter/longer whole-word representation of a fractional frame size.
-    fn frame_size(&self) -> usize {
+    pub(crate) fn frame_size(&self) -> usize {
         let kbps = usize::from(KBPS[usize::from(self.frmsizecod / 2)]);
         let words = match self.fscod {
             0 => kbps * 2,
@@ -65,6 +76,7 @@ impl Header {
 /// input. Integrity is available separately so damaged records stay inspectable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "ac3_syncframe")]
+#[wire_scope(body)]
 #[wire_scope(bsi_bytes)]
 #[wire_transient(audio_start)]
 #[wire_transient(audio_blocks_and_auxbits)]
@@ -149,75 +161,82 @@ impl WireInspect for Ac3Frame {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Ac3Error> {
         let f = Self::F;
-        let header = c.scope(f.header, Header::read)?;
-        let frame_size = header.frame_size();
-        // BSI has no byte count. Probe its extent with the same grammar on
-        // a bounded prefix (two programmes, two time codes, up to 64 extra
-        // octets). Even the smallest frame is 128 bytes. Keep the first bits
-        // of the coded block that share the last BSI byte distinct from BSI.
-        let mut prefix = [0u8; 80];
-        let available = c.peek_up_to(&mut prefix);
-        let mut probe = MsbBitReader::new(&prefix[..available]);
-        let complete = BitStreamInfo::read(&mut probe, header.bsid).is_ok();
-        let bsi_bits = probe.position_bits();
-        let bsi_bytes = if complete {
-            bsi_bits.div_ceil(8)
-        } else {
-            available
-        };
-        let audio_start_bits = bsi_bytes * 8 - bsi_bits;
-        let bsi = c.msb_bits(f.bsi_bytes, bsi_bytes, |b| {
-            let bsi = b.scope(f.bsi, |b| BitStreamInfo::read(b, header.bsid))?;
-            if audio_start_bits != 0 {
-                b.u8_bits(f.audio_start, audio_start_bits as u32)?;
-            }
-            Ok::<_, Ac3Error>(bsi)
-        })?;
-        let config = Ac3Config::try_new(
-            header.fscod,
-            header.bsid,
-            header.bsmod,
-            bsi.acmod,
-            bsi.lfeon,
-            header.frmsizecod / 2,
-        )?;
-
-        // Only a block decoder can locate the boundary between coded mantissas
-        // and auxiliary fill. The auxiliary length and CRC fields can be located
-        // from the end without decoding audio (clauses 4.4.4 and 4.4.5).
-        let audio = c.bytes(f.audio_blocks_and_auxbits, frame_size - 6 - bsi_bytes - 4)?;
-        let mut tail = [0u8; 2];
-        c.peek_up_to(&mut tail);
-        let auxdatal = c.msb_fields::<2, _, _, Ac3Error, _>(f.auxdata, |b| {
-            let length = if tail[1] & 2 != 0 {
-                let available = audio_start_bits + audio.len() * 8;
-                Some(b.try_map_bits(f.auxdatal, 14, |n| {
-                    let bits = n as u16;
-                    if usize::from(bits) > available {
-                        return Err(Ac3Error::InvalidAuxLength { bits, available });
-                    }
-                    Ok(bits)
-                })?)
+        let (frame, ()) = Self::read_with(c, |c, header| {
+            let frame_size = header.frame_size();
+            // BSI has no byte count. Probe its extent with the same grammar on
+            // a bounded prefix (two programmes, two time codes, up to 64 extra
+            // octets). Even the smallest frame is 128 bytes. Keep the first bits
+            // of the coded block that share the last BSI byte distinct from BSI.
+            let mut prefix = [0u8; 80];
+            let available = c.peek_up_to(&mut prefix);
+            let mut probe = MsbBitReader::new(&prefix[..available]);
+            let complete = BitStreamInfo::read(&mut probe, header.bsid).is_ok();
+            let bsi_bits = probe.position_bits();
+            let bsi_bytes = if complete {
+                bsi_bits.div_ceil(8)
             } else {
-                b.u16_bits(f.audio_end, 14)?;
-                None
+                available
             };
-            b.bit(f.auxdatae)?;
-            b.bit(f.crcrsv)?;
-            Ok(length)
-        })?;
-        let crc2 = c.u16_be(f.crc2)?;
+            let audio_start_bits = bsi_bytes * 8 - bsi_bits;
+            let bsi = c.msb_bits(f.bsi_bytes, bsi_bytes, |b| {
+                let bsi = b.scope(f.bsi, |b| BitStreamInfo::read(b, header.bsid))?;
+                if audio_start_bits != 0 {
+                    b.u8_bits(f.audio_start, audio_start_bits as u32)?;
+                }
+                Ok::<_, Ac3Error>(bsi)
+            })?;
 
-        // CRC-1 is transmitted *before* the data it protects. The correct
-        // check is a zero residue over the complete protected region. The
-        // partition boundary is rounded in 16-bit words (clause 6.10.1).
-        let words = frame_size / 2;
-        let partition = 2 * (words / 2 + words / 8);
-        // Even a maximal addbsi in the smallest frame must not make a
-        // malformed input underflow at the partition boundary.
-        let first_len = partition - 6;
-        let (first_prefix, rest_prefix) = prefix[..bsi_bytes].split_at(bsi_bytes.min(first_len));
-        let (first, rest) = audio.split_at(first_len - first_prefix.len());
+            // Only a block decoder can locate the boundary between coded mantissas
+            // and auxiliary fill. The auxiliary length and CRC fields can be located
+            // from the end without decoding audio (clauses 4.4.4 and 4.4.5).
+            let audio = c.bytes(f.audio_blocks_and_auxbits, frame_size - 6 - bsi_bytes - 4)?;
+            let mut tail = [0u8; 2];
+            c.peek_up_to(&mut tail);
+            let auxdatal = c.msb_fields::<2, _, _, Ac3Error, _>(f.auxdata, |b| {
+                let length = if tail[1] & 2 != 0 {
+                    let available = audio_start_bits + audio.len() * 8;
+                    Some(b.try_map_bits(f.auxdatal, 14, |n| {
+                        let bits = n as u16;
+                        if usize::from(bits) > available {
+                            return Err(Ac3Error::InvalidAuxLength { bits, available });
+                        }
+                        Ok(bits)
+                    })?)
+                } else {
+                    b.u16_bits(f.audio_end, 14)?;
+                    None
+                };
+                b.bit(f.auxdatae)?;
+                b.bit(f.crcrsv)?;
+                Ok(length)
+            })?;
+            Ok((bsi, auxdatal, ()))
+        })?;
+        Ok(frame)
+    }
+}
+
+impl Ac3Frame {
+    /// Both inspection depths have exactly the same root and body envelope.
+    /// The audio reader can expand the entire unaligned body, including BSI
+    /// and auxiliary fill, without moving the adjacent header or CRC nodes.
+    pub(crate) fn read_with<C: ByteCursor, T>(
+        c: &mut C,
+        read_body: impl FnOnce(&mut C::Sub, Header) -> Result<(BitStreamInfo, Option<u16>, T), Ac3Error>,
+    ) -> Result<(Self, T), Ac3Error> {
+        let f = Self::F;
+        let header = c.scope(f.header, Header::read)?;
+        // Preserve complete fields from short inputs for the diagnostic tree.
+        let len = (header.frame_size() - 8).min(c.remaining());
+        let (raw, (bsi, auxdatal, value)) =
+            c.sub_bytes_with_raw(f.body, len, |body| read_body(body, header))?;
+        let crc2 = c.u16_be(f.crc2)?;
+        let config = header.config(&bsi)?;
+
+        // Clause 6.10.1 rounds the 5/8 boundary in 16-bit words. The second
+        // CRC field is readable only when the entire body was present.
+        let words = header.frame_size() / 2;
+        let (before, after) = raw.split_at(2 * (words / 2 + words / 8) - 6);
         let mut crc = crc16(0, &header.crc1.to_be_bytes());
         crc = crc16(
             crc,
@@ -226,26 +245,21 @@ impl WireInspect for Ac3Frame {
                 header.bsid << 3 | header.bsmod,
             ],
         );
-        crc = crc16(crc, first_prefix);
-        let first_residue = crc16(crc, first);
-        let mut full_residue = crc16(first_residue, rest_prefix);
-        for bytes in [rest, &tail, &crc2.to_be_bytes()] {
-            full_residue = crc16(full_residue, bytes);
-        }
-        c.computed(f.crc1_valid, || {
-            (SyntaxValue::Bool(first_residue == 0), None)
-        });
-        c.computed(f.crc2_valid, || {
-            (SyntaxValue::Bool(full_residue == 0), None)
-        });
-        Ok(Self {
-            header,
-            bsi,
-            auxdatal,
-            crc2,
-            config,
-            residues: [first_residue, full_residue],
-        })
+        let first = crc16(crc, before);
+        let full = crc16(crc16(first, after), &crc2.to_be_bytes());
+        c.computed(f.crc1_valid, || (SyntaxValue::Bool(first == 0), None));
+        c.computed(f.crc2_valid, || (SyntaxValue::Bool(full == 0), None));
+        Ok((
+            Self {
+                header,
+                bsi,
+                auxdatal,
+                crc2,
+                config,
+                residues: [first, full],
+            },
+            value,
+        ))
     }
 }
 

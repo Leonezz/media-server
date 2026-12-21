@@ -3,6 +3,8 @@
 //! A physical frame can carry bytes for a later frame and borrow bytes from earlier
 //! frames. Parsing a frame therefore does not claim that it is independently decodable.
 
+#[cfg(feature = "decode")]
+pub mod decode;
 mod error;
 mod frame;
 mod header;

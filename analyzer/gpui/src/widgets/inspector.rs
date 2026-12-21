@@ -16,6 +16,7 @@ use rust_i18n::t;
 use crate::{
     components::{card_title, heading, readout},
     design::{colors, metrics},
+    presenters::{PresenterRegistry, StageRenderContext},
     stores::AppServices,
     views::{audio, video},
 };
@@ -41,8 +42,7 @@ impl MediaInspector {
                 // per-frame inspection table while the cursor is unchanged.
                 let next = audio
                     .read(cx)
-                    .plot
-                    .as_ref()
+                    .visible_plot(cx)
                     .map(|p| (p.image.id, p.probe, p.gap_selection()));
                 if next != reading {
                     reading = next;
@@ -179,10 +179,19 @@ impl Render for MediaInspector {
             | (StageDataKind::Audio { frame_id, .. }, AnalysisView::Audio) => *frame_id,
             _ => return outer.child(group().child(note(t!("inspector_select")))),
         };
+        let stage = StageRenderContext {
+            services: &self.services,
+            stage: &tab.stage_data,
+        };
+        let contributions = cx
+            .global::<PresenterRegistry>()
+            .stage_contributors()
+            .into_iter()
+            .filter_map(|provider| provider.inspect(&stage, cx));
         let body = if audio {
-            audio::inspector::measurements(&self.services, cx)
+            audio::inspector::measurements(&self.services, contributions, cx)
         } else {
-            video::inspector::measurements(&self.services, id, cx)
+            video::inspector::measurements(&self.services, id, cx).children(contributions)
         };
         let svc = self.services.clone();
         outer

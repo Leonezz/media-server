@@ -191,7 +191,12 @@ impl DecodeJob {
                     #[cfg(feature = "diagnostics")]
                     let _decode =
                         tracing::trace_span!(target: "analyzer::perf", "Audio decode").entered();
-                    self.decoders.audio.decode_audio(&session, key.frame_id)
+                    self.decoders.audio.decode_request(
+                        &session,
+                        key.frame_id,
+                        analyzer_playback::AudioPurpose::Analysis,
+                        &mut || cancelled(),
+                    )
                 };
                 if cancelled() {
                     return None;

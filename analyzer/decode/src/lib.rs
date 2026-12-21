@@ -1,14 +1,16 @@
 mod aac;
+mod ac3;
+mod audio;
 mod av1;
 mod avc;
 mod blocks;
-mod context;
 pub mod demo;
 mod dependencies;
 #[cfg(test)]
 mod diagnostic;
 pub mod errors;
 mod filters;
+mod mp3;
 pub use analyzer_playback::{frame, spectrum, traits};
 mod hevc;
 mod opus;
@@ -27,29 +29,30 @@ pub const DECODER_NOTICES: &str = concat!(
 );
 
 pub use aac::AacDecoder;
+pub use ac3::Ac3Decoder;
 pub use analyzer_playback::MAX_ANALYSIS_RECORDS;
 pub use analyzer_playback::model::{
     AvcLuma, AvcSample, BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, Prediction,
 };
 pub use avc::{AvcBlock, AvcBlockMap};
 pub use blocks::{BlockDetails, CodecBlocks, VideoBlock, VideoBlockMap};
-pub use context::{
-    AudioChannelPlot, AudioContext, AudioContextError, AudioSpan, analyze_audio_context,
-};
 pub use demo::build_decodable_demo_flv_bytes;
-pub use errors::{AudioError, BlockError, DecodeError, DecodeResult, PredictionError, VideoError};
+pub use errors::{BlockError, DecodeError, DecodeResult, FrameError, PredictionError};
 pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
     YuvHistogram, yuv_bt709_to_rgb,
 };
 pub use hevc::{HevcBlock, HevcBlockMap};
+pub use mp3::Mp3Decoder;
 pub use opus::OpusDecoder;
 pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
-    use analyzer_inputs::codecs::{AAC_ID, AV1_ID, AVC_ID, HEVC_ID, OPUS_ID, VP8_ID, VP9_ID};
+    use analyzer_inputs::codecs::{
+        AAC_ID, AC3_ID, AV1_ID, AVC_ID, HEVC_ID, MP3_ID, OPUS_ID, VP8_ID, VP9_ID,
+    };
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
@@ -80,14 +83,24 @@ pub fn playback() -> analyzer_playback::Playback {
     ];
     static AUDIOS: &[AudioProvider] = &[
         AudioProvider {
-            codec: AAC_ID,
-            create: || Box::<AacDecoder>::default(),
-            exact_duration_ms: false,
+            codec: MP3_ID,
+            inspect_unit: Some(mp3::inspect_unit),
+            create: || Box::<Mp3Decoder>::default(),
         },
         AudioProvider {
+            codec: AC3_ID,
+            inspect_unit: Some(ac3::inspect_unit),
+            create: || Box::<Ac3Decoder>::default(),
+        },
+        AudioProvider {
+            inspect_unit: None,
+            codec: AAC_ID,
+            create: || Box::<AacDecoder>::default(),
+        },
+        AudioProvider {
+            inspect_unit: None,
             codec: OPUS_ID,
             create: || Box::<OpusDecoder>::default(),
-            exact_duration_ms: true,
         },
     ];
     Playback::try_new(VIDEOS, AUDIOS).expect("built-in decoder identities must be unique")

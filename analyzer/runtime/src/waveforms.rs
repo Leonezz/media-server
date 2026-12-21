@@ -23,7 +23,12 @@ pub fn measure(
         .take_while(|_| !cancel.load(Ordering::Relaxed))
         .map(|id| {
             let waveform = decoder
-                .decode_audio(session, id)
+                .decode_request(
+                    session,
+                    id,
+                    analyzer_playback::AudioPurpose::Pcm,
+                    &mut || cancel.load(Ordering::Relaxed),
+                )
                 .ok()
                 .filter(|pcm| !pcm.samples.is_empty() && pcm.samples.iter().all(|s| s.is_finite()))
                 .and_then(|pcm| pcm.peak_envelope(BINS).try_into().ok());

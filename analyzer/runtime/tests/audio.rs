@@ -1,0 +1,697 @@
+// The three synthetic tracks carry distinct tones. Keep unsupported E-AC-3
+// alongside both decodable tracks. Force complete sample durations so that
+// encoder delay edits cannot alter this access-unit fixture.
+// ffmpeg -v error -nostdin \
+//  -f lavfi -i 'aevalsrc=0.16*sin(2*PI*750*t)|0.22*sin(2*PI*1500*t):s=48000:d=0.384:c=stereo' \
+//  -f lavfi -i 'aevalsrc=0.1*sin(2*PI*375*t)|0.12*sin(2*PI*750*t)|0.14*sin(2*PI*1125*t)|0.16*sin(2*PI*62.5*t)|0.18*sin(2*PI*1500*t)|0.2*sin(2*PI*1875*t):s=48000:d=0.384:c=5.1(side)' \
+//  -f lavfi -i 'sine=frequency=250:sample_rate=48000:duration=0.384' \
+//  -map 0:a -map 1:a -map 2:a -c:a:0 libmp3lame -b:a:0 96k -c:a:1 ac3 -b:a:1 320k -c:a:2 eac3 -b:a:2 64k \
+//  -bsf:a:0 'setts=pts=N*1152:dts=N*1152:duration=1152' \
+//  -bsf:a:1 'setts=pts=N*1536:dts=N*1536:duration=1536' \
+//  -bsf:a:2 'setts=pts=N*1536:dts=N*1536:duration=1536' \
+//  -use_editlist 0 -map_metadata -1 -fflags +bitexact -flags:a +bitexact audio.mp4
+
+use std::{
+    io::Read,
+    process::{Command, Stdio},
+    sync::atomic::AtomicBool,
+};
+
+use analyzer_core::{AnalysisSession, EntityAnchor, FrameId, FrameKind, inspect_lineage_node};
+use analyzer_decode::playback;
+use analyzer_inputs::{
+    Inputs, Movie,
+    codecs::{AC3, MP3},
+};
+use analyzer_playback::{AudioDecoder, AudioPurpose, ChannelLayout, DecodeError, Playback};
+use analyzer_runtime::context::analyze_audio_context;
+use tokio_util::bytes::Bytes;
+
+const MOVIE: &[u8] = include_bytes!("../../decode/tests/audio.mp4");
+
+fn open(bytes: impl Into<Bytes>) -> AnalysisSession {
+    Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap()
+}
+
+fn track(s: &AnalysisSession, source_id: u32) -> Vec<FrameId> {
+    let t = s
+        .tracks
+        .iter()
+        .find(|t| t.source_track_id == Some(source_id))
+        .unwrap();
+    s.track_frames(t.id)
+        .iter()
+        .copied()
+        .filter(|&id| s.frame(id).unwrap().kind == FrameKind::Audio)
+        .collect()
+}
+
+fn compressed(s: &AnalysisSession, ids: &[FrameId]) -> Vec<u8> {
+    let mut result = Vec::new();
+    for &id in ids {
+        result.extend_from_slice(&s.sample_bytes(s.frame(id).unwrap(), 4096).unwrap());
+    }
+    result
+}
+
+#[test]
+fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
+    use analyzer_core::export::{ExportRange, ExportTracks, export_sample_bytes};
+    use analyzer_inputs::formats;
+
+    let s = open(MOVIE);
+    for (source_id, format) in [(1, formats::MP3), (2, formats::AC3)] {
+        let ids = track(&s, source_id);
+        let raw = compressed(&s, &ids);
+        let bare = Inputs::from_bytes("unknown", raw.clone().into(), None).unwrap();
+        assert_eq!(bare.format, format);
+        assert_eq!(bare.frames.len(), ids.len());
+        assert_eq!(bare.tracks[0].sample_rate, Some(48_000));
+        assert_eq!(
+            bare.tracks[0].channels,
+            Some(if source_id == 1 { 2 } else { 6 })
+        );
+        let full = |s: &AnalysisSession| ExportRange {
+            start_frame: 0,
+            end_frame: s.frames.len() - 1,
+            snap_to_gop_idr: false,
+        };
+        assert_eq!(
+            export_sample_bytes(&bare, full(&bare)).unwrap().as_ref(),
+            raw
+        );
+        let tracks = ExportTracks {
+            video: None,
+            audio: Some(s.frame(ids[0]).unwrap().track_id),
+        };
+        let exported = export_sample_bytes(&s, full(&s).with_tracks(tracks)).unwrap();
+        let remux = open(exported);
+        assert_eq!(remux.tracks.len(), 1);
+        let remux_ids: Vec<_> = remux
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Audio)
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(compressed(&remux, &remux_ids), raw);
+        assert_eq!(remux_ids.len(), ids.len());
+        let mut a = playback().audio();
+        let mut b = playback().audio();
+        let mut c = playback().audio();
+        for (index, &id) in ids.iter().enumerate() {
+            let raw_id = FrameId(index as u32);
+            assert_eq!(bare.audio_configuration(raw_id), Some(raw_id));
+            assert_eq!(
+                bare.frame_time(raw_id).unwrap().micros(),
+                s.frame_time(id).unwrap().micros()
+            );
+            assert_eq!(
+                remux.frame_time(remux_ids[index]).unwrap().micros(),
+                s.frame_time(id).unwrap().micros()
+            );
+            let expected = a.decode_audio(&s, id).unwrap();
+            for got in [
+                b.decode_audio(&bare, raw_id).unwrap(),
+                c.decode_audio(&remux, remux_ids[index]).unwrap(),
+            ] {
+                assert_eq!(got.layout, expected.layout);
+                assert!(got.samples == expected.samples);
+            }
+        }
+        if source_id == 1 {
+            let start = ids
+                .iter()
+                .position(|&id| {
+                    let chunk = playback().audio().decode_audio(&s, id).unwrap();
+                    chunk
+                        .probe
+                        .unwrap()
+                        .sources
+                        .iter()
+                        .any(|source| source.frame_id != id)
+                })
+                .unwrap();
+            assert!(
+                s.export_plan(
+                    ExportRange {
+                        start_frame: ids[start].0 as usize,
+                        ..full(&s)
+                    }
+                    .with_tracks(tracks)
+                )
+                .is_err()
+            );
+            assert!(
+                bare.export_plan(ExportRange {
+                    start_frame: start,
+                    ..full(&bare)
+                })
+                .is_err()
+            );
+        }
+    }
+}
+
+// ffmpeg -v error -f lavfi -i 'aevalsrc=if(lt(t\,0.6)\,0\,0.15*sin(2*PI*440*t)):s=22050:d=1' \
+//   -c:a libmp3lame -b:a 8k -write_xing 0 -id3v2_version 0 -map_metadata -1 -fflags +bitexact reservoir.mp3
+#[test]
+fn low_rate_seek_restores_distant_reservoir_bytes_and_preserves_metadata_boundaries() {
+    const BURST: &[u8] = include_bytes!("../../decode/tests/reservoir.mp3");
+    use analyzer_inputs::{formats, targets};
+    let tag = b"ID3\x04\0\0\0\0\0\x03abc";
+    let mut data = [tag.as_slice(), tag.as_slice(), BURST, b"TAG"].concat();
+    data.resize(tag.len() * 2 + BURST.len() + 128, 0);
+    let session = Inputs::from_bytes("recording", data.into(), None).unwrap();
+    assert_eq!(session.format, formats::MP3);
+    assert_eq!(session.frames.len(), 41);
+    assert_eq!(session.frames[0].byte_range.start, 2 * tag.len());
+    assert_eq!(session.packets.len(), 44);
+    for (n, target) in [
+        (0, targets::ID3V2),
+        (1, targets::ID3V2),
+        (43, targets::ID3V1),
+    ] {
+        let p = &session.packets[n];
+        assert!(p.frame_id.is_none());
+        let stack = session.resolve_lineage(EntityAnchor::Packet(p.id));
+        let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.target, target);
+        assert_eq!(view.raw_bytes.len(), p.byte_range.len());
+        assert!(view.error_message.is_none());
+    }
+    let mut sequential = playback().audio();
+    let mut max_age = 0;
+    for frame in session.frames.iter() {
+        assert_eq!(
+            session.frame_time(frame.id).unwrap().ticks,
+            frame.index as u64 * 576
+        );
+        let reference = sequential.decode_audio(&session, frame.id).unwrap();
+        let seek = playback().audio().decode_audio(&session, frame.id).unwrap();
+        assert!(reference.samples == seek.samples, "seek {}", frame.index);
+        let evidence = seek.probe.unwrap();
+        for part in &evidence.sources {
+            max_age = max_age.max(frame.id.0 - part.frame_id.0);
+            let origin = session.frame(part.frame_id).unwrap();
+            assert!(part.bits.start >= origin.payload_range.start as u64 * 8);
+            assert!(part.bits.end <= origin.payload_range.end as u64 * 8);
+        }
+    }
+    assert!(
+        max_age >= 18,
+        "oldest physical source was {max_age} frames ago"
+    );
+    let id = FrameId(23);
+    let mut attempts = 0;
+    let cancelled = sequential.decode_request(&session, id, AudioPurpose::Analysis, &mut || {
+        attempts += 1;
+        attempts > 8
+    });
+    assert!(matches!(cancelled, Err(DecodeError::Cancelled)));
+    assert!(sequential.decode_audio(&session, id).is_ok());
+    let start = session.frames[23].byte_range.start - 2 * tag.len();
+    let short = Inputs::from_bytes("seek.mp3", Bytes::from_static(&BURST[start..]), None).unwrap();
+    assert!(playback().audio().decode_audio(&short, FrameId(0)).is_err());
+    let stack = short.resolve_lineage(EntityAnchor::Frame(FrameId(0)));
+    let view = inspect_lineage_node(&short, stack.active_node().unwrap()).unwrap();
+    assert_eq!(view.target, targets::MP3_FRAME);
+    assert!(
+        view.tree
+            .find_by_path("side_info.main_data_begin")
+            .is_some()
+    );
+}
+
+#[test]
+fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
+    let s = open(MOVIE);
+    assert_eq!(s.tracks.len(), 3);
+    assert_eq!(s.tracks[0].codec, MP3);
+    assert_eq!(s.tracks[1].codec, AC3);
+    assert_eq!(s.tracks[2].codec.short_name(), "E-AC-3");
+    assert!(
+        !s.tracks[2]
+            .container_info
+            .as_ref()
+            .unwrap()
+            .capabilities
+            .preview_compatible
+    );
+    let mp3 = track(&s, 1);
+    let ac3 = track(&s, 2);
+    assert_eq!((mp3.len(), ac3.len()), (17, 13));
+    let mut worker = playback().audio();
+    // RMS per channel of physical packet 7 from FFmpeg's pcm_f32le output.
+    // Small AC-3 differences depend on the independent decoder's dither.
+    for (ids, count, layout, rms, tone) in [
+        (
+            &mp3,
+            1152,
+            ChannelLayout::stereo(),
+            &[0.107493, 0.1477899][..],
+            &[750., 1500.][..],
+        ),
+        (
+            &ac3,
+            1536,
+            ChannelLayout::surround_5_1(),
+            &[
+                0.0707113, 0.0848516, 0.0989937, 0.1131372, 0.1272773, 0.141421,
+            ][..],
+            &[375., 750., 1125., 62.5, 1500., 1875.][..],
+        ),
+    ] {
+        assert!(matches!(
+            Playback::default().audio().decode_audio(&s, ids[0]),
+            Err(DecodeError::UnsupportedTrack(_))
+        ));
+        let mut expected = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let packet = s.mp4_record(id).unwrap();
+            assert_eq!(packet.pts_ns, (i * count * 1_000_000 / 48) as u64);
+            assert_eq!(packet.dts_ns, packet.pts_ns);
+            assert_eq!(
+                s.audio_duration_us(id),
+                Some((count * 1_000_000 / 48_000) as u64)
+            );
+            let pcm = worker
+                .decode_request(&s, id, AudioPurpose::Pcm, &mut || false)
+                .unwrap();
+            assert_eq!(pcm.sample_rate, 48_000);
+            assert_eq!(pcm.layout, layout);
+            assert_eq!(pcm.samples.len(), count * layout.len());
+            assert!(pcm.probe.is_none());
+            assert!(pcm.samples.iter().all(|v| v.is_finite()));
+            expected.push(pcm.samples);
+        }
+        for i in [7, 0, 2, ids.len() - 1, 4, 1] {
+            let pcm = worker.decode_audio(&s, ids[i]).unwrap();
+            assert_eq!(pcm.samples, expected[i], "seek {i}");
+            let analysis = pcm.analysis();
+            assert_eq!(analysis.samples_per_channel, count);
+            assert_eq!(analysis.layout, layout);
+            let probe = analysis.probe.unwrap();
+            assert_eq!(
+                probe
+                    .sources
+                    .iter()
+                    .map(|s| s.bits.end - s.bits.start)
+                    .sum::<u64>()
+                    > 0,
+                !probe.sources.is_empty()
+            );
+            if i == 7 {
+                for (ch, plane) in analysis.channels.iter().enumerate() {
+                    assert!(
+                        (plane.rms - rms[ch]).abs() < 0.0002,
+                        "channel {ch}, RMS {}",
+                        plane.rms
+                    );
+                    let hz = plane.spectrum.peak_hz.unwrap();
+                    assert!((hz - tone[ch]).abs() < 3., "channel {ch}, frequency {hz}");
+                }
+                if count == 1152 {
+                    assert_eq!(probe.regions.len(), 4);
+                    assert_eq!(probe.regions[2].samples, 576..1152);
+                    assert!(probe.sources.iter().any(|a| a.frame_id < ids[i]));
+                    for r in &probe.regions {
+                        assert!(!r.series[0].values.is_empty());
+                        let bits: u64 = r.sources.iter().map(|s| s.bits.end - s.bits.start).sum();
+                        assert_eq!(r.fields[1].1, format!("{bits} bits"));
+                    }
+                } else {
+                    assert_eq!(
+                        probe
+                            .regions
+                            .iter()
+                            .filter(|r| !r.sources.is_empty())
+                            .count(),
+                        6
+                    );
+                    assert_eq!(probe.regions[0].samples, 0..256);
+                    assert_eq!(probe.regions.last().unwrap().samples, 1280..1536);
+                    assert!(
+                        probe
+                            .regions
+                            .iter()
+                            .any(|r| r.label.ends_with("LFE") && r.series[0].values.len() == 7)
+                    );
+                }
+            }
+        }
+        let context =
+            analyze_audio_context(playback(), &s, ids[7], 1, &AtomicBool::new(false)).unwrap();
+        assert_eq!(context.skipped, 0);
+        assert_eq!(context.pcm.layout, layout);
+        assert!(context.pcm.probe.is_none());
+        assert_eq!(context.channels.len(), layout.len());
+        assert_eq!(context.samples(), ids.len() * count);
+        assert_eq!(context.frame_sample(7 * count + 17), Some((ids[7], 17)));
+        assert!(context.pcm.samples.iter().eq(expected.iter().flatten()));
+    }
+    let first = worker.decode_audio(&s, mp3[7]).unwrap();
+    assert_eq!(first.layout, ChannelLayout::stereo());
+    assert_eq!(first.probe.unwrap().title, "MPEG Audio Layer III");
+}
+
+#[test]
+fn contextual_audio_syntax_expands_in_place_and_keeps_coordinates_separate() {
+    let s = open(MOVIE);
+    for source_id in [1, 2] {
+        let id = track(&s, source_id)[7];
+        let unit_id = s.frame(id).unwrap().sub_units[0];
+        let unit = s.sub_unit(unit_id).unwrap();
+        let read = playback().unit_inspector(&s, unit_id).unwrap();
+        assert!(Playback::default().unit_inspector(&s, unit_id).is_none());
+        assert!(read(&s, unit, None, &mut || true).is_err());
+        for anchor in [EntityAnchor::SubUnit(unit_id), EntityAnchor::Frame(id)] {
+            let stack = s.resolve_lineage(anchor);
+            let initial = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+            let region = initial.region_for_unit(&s, unit_id).unwrap();
+            let more = read(&s, unit, None, &mut || false).unwrap();
+            let expanded = initial.with_unit_page(&s, region, more).unwrap();
+            assert_eq!(expanded.raw_bytes, initial.raw_bytes);
+            assert!(!initial.unit_loaded(unit_id));
+            assert!(expanded.unit_loaded(unit_id));
+            assert!(expanded.unit_error(unit_id).is_none());
+            assert!(!expanded.tree.output_budget_exhausted);
+            if source_id == 1 {
+                assert_eq!(expanded.tree.attachments.len(), 1);
+                let a = &expanded.tree.attachments[0];
+                let data = expanded.attachment(a.parent_node, 0).unwrap();
+                assert!(data.backing.local_byte(unit.byte_range.start).is_none());
+                assert!(data.tree.nodes.len() > 10);
+                assert_eq!(
+                    data.tree.root().unwrap().span.byte_range(),
+                    0..data.raw_bytes.len()
+                );
+                assert!(!data.tree.output_budget_exhausted);
+            } else {
+                for i in 0..6 {
+                    let block = expanded
+                        .tree
+                        .find_by_path(&format!("body.bits.audblk[{i}]"))
+                        .unwrap();
+                    assert!(block.span.wire_bits() > 0);
+                }
+            }
+        }
+    }
+}
+
+/// Repackage the same access units in pairs in FLV, or in three reordered
+/// RTP packets each. Neither path can use the containing record as a sample.
+fn packetized_mp3(movie: &AnalysisSession, ids: &[FrameId]) -> [AnalysisSession; 2] {
+    use tokio_util::bytes::{BufMut, BytesMut};
+    let mut flv = BytesMut::from(&b"FLV\x01\x04\0\0\0\x09\0\0\0\0"[..]);
+    for (i, pair) in ids.chunks(2).enumerate() {
+        let bytes = compressed(movie, pair);
+        let len = 1 + bytes.len() as u32;
+        flv.put_u8(8);
+        flv.extend_from_slice(&len.to_be_bytes()[1..]);
+        flv.extend_from_slice(&(48 * i as u32).to_be_bytes()[1..]);
+        flv.put_u32(0);
+        flv.put_u8(0x2f);
+        flv.extend_from_slice(&bytes);
+        flv.put_u32(11 + len);
+    }
+    let mut pcap = BytesMut::new();
+    pcap.put_u32_le(0xa1b2c3d4);
+    pcap.put_u16_le(2);
+    pcap.put_u16_le(4);
+    pcap.put_u64_le(0);
+    pcap.put_u32_le(65_535);
+    pcap.put_u32_le(101); // LINKTYPE_RAW
+    for (n, &id) in ids.iter().enumerate() {
+        let payload = movie.sample_bytes(movie.frame(id).unwrap(), 4096).unwrap();
+        let starts = [0, 68, 137, payload.len()];
+        for (order, part) in [0, 2, 1].into_iter().enumerate() {
+            let bytes = &payload[starts[part]..starts[part + 1]];
+            let len = 44 + bytes.len() as u16;
+            pcap.put_u32_le(1);
+            pcap.put_u32_le((n * 24_000 + order * 100) as u32);
+            pcap.put_u32_le(len.into());
+            pcap.put_u32_le(len.into());
+            pcap.put_u16(0x4500);
+            pcap.put_u16(len);
+            pcap.put_u32(0);
+            pcap.put_u32(0x40110000);
+            pcap.extend_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+            pcap.put_u16(5000);
+            pcap.put_u16(8000);
+            pcap.put_u16(len - 20);
+            pcap.put_u16(0);
+            pcap.put_u16(0x800e);
+            pcap.put_u16((3 * n + part) as u16);
+            pcap.put_u32(2160 * n as u32);
+            pcap.put_u32(0x11223344);
+            pcap.put_u16(0);
+            pcap.put_u16(starts[part] as u16);
+            pcap.extend_from_slice(bytes);
+        }
+    }
+    [
+        Inputs::from_bytes("paired.flv", flv.freeze(), None).unwrap(),
+        Inputs::from_bytes("split.pcap", pcap.freeze(), None).unwrap(),
+    ]
+}
+
+#[test]
+fn packet_boundaries_preserve_pcm_reservoir_provenance_and_deep_syntax() {
+    use analyzer_core::export::ExportRange;
+
+    let movie = open(MOVIE);
+    let ids = track(&movie, 1);
+    let [flv, pcap] = packetized_mp3(&movie, &ids);
+    let mut reference = playback().audio();
+    let mut found_borrowed_tag = false;
+    for (n, &original) in ids.iter().enumerate() {
+        let expected = reference.decode_audio(&movie, original).unwrap();
+        for (s, count) in [(&flv, 1), (&pcap, 3)] {
+            assert_eq!(s.frames.len(), ids.len());
+            let frame = &s.frames[n];
+            let ranges = s.sample_ranges(frame);
+            assert_eq!(ranges.len(), count);
+            assert_eq!(s.sample_byte_len(frame), 288);
+            let sample = s.presentation().sample_for_record(frame.id).unwrap();
+            assert!(
+                s.sample_spans(sample.id)
+                    .map(|span| span.range)
+                    .eq(ranges.iter().cloned())
+            );
+            assert_eq!(s.audio_properties(frame.id).unwrap().bit_rate, Some(96_000));
+            let got = playback().audio().decode_audio(s, frame.id).unwrap();
+            assert!(
+                got.samples == expected.samples,
+                "frame {n} in {}",
+                s.format.short_label()
+            );
+            let probe = got.probe.unwrap();
+            for origin in probe
+                .sources
+                .iter()
+                .chain(probe.regions.iter().flat_map(|r| &r.sources))
+            {
+                let source = s.frame(origin.frame_id).unwrap();
+                assert!(
+                    s.sample_ranges(source)
+                        .iter()
+                        .any(|range| range.start as u64 * 8 <= origin.bits.start
+                            && origin.bits.end <= range.end as u64 * 8)
+                );
+            }
+            if count == 1
+                && n.is_multiple_of(2)
+                && probe.sources.iter().any(|part| part.frame_id != frame.id)
+            {
+                let cut = ExportRange {
+                    start_frame: n,
+                    end_frame: ids.len() - 1,
+                    snap_to_gop_idr: false,
+                };
+                assert!(s.export_plan(cut).is_err());
+                found_borrowed_tag = true;
+            }
+            if n != 7 {
+                continue;
+            }
+            let unit = &s.sub_units[frame.sub_units[0].0 as usize];
+            let read = playback().unit_inspector(s, unit.id).unwrap();
+            let anchor = if count == 1 {
+                EntityAnchor::Frame(frame.id)
+            } else {
+                EntityAnchor::SubUnit(unit.id)
+            };
+            let stack = s.resolve_lineage(anchor);
+            let view = inspect_lineage_node(s, stack.active_node().unwrap()).unwrap();
+            let region = view.region_for_unit(s, unit.id).unwrap();
+            let page = read(s, unit, None, &mut || false).unwrap();
+            let expanded = view.with_unit_page(s, region, page).unwrap();
+            assert!(expanded.unit_loaded(unit.id));
+            assert_eq!(expanded.tree.attachments.len(), 1);
+            assert_eq!(expanded.raw_bytes, view.raw_bytes);
+        }
+    }
+    assert!(found_borrowed_tag);
+}
+
+#[test]
+fn cancelled_warmup_and_damaged_samples_never_reuse_output() {
+    let s = open(MOVIE);
+    for source_id in [1, 2] {
+        let ids = track(&s, source_id);
+        let mut worker = playback().audio();
+        let first = worker.decode_audio(&s, ids[1]).unwrap();
+        let mut calls = 0;
+        assert!(matches!(
+            worker.decode_request(&s, ids[8], AudioPurpose::Analysis, &mut || {
+                calls += 1;
+                calls >= 3
+            }),
+            Err(DecodeError::Cancelled)
+        ));
+        assert_eq!(worker.decode_audio(&s, ids[1]).unwrap(), first);
+        let frame = s.frame(ids[6]).unwrap();
+        let mut bytes = MOVIE.to_vec();
+        let range = frame.payload_range.clone();
+        // Break the sync or CRC without changing the MP4 sample table.
+        let bad = if source_id == 1 {
+            range.start
+        } else {
+            range.end - 1
+        };
+        bytes[bad] ^= 0x40;
+        let damaged = open(bytes.clone());
+        let target = damaged
+            .frames
+            .iter()
+            .find(|f| f.payload_range == range)
+            .unwrap();
+        assert!(worker.decode_audio(&damaged, target.id).is_err());
+        let stack = damaged.resolve_lineage(EntityAnchor::Frame(target.id));
+        let view = inspect_lineage_node(&damaged, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.raw_bytes, &bytes[range]);
+        assert!(!view.tree.nodes.is_empty());
+        assert_eq!(damaged.tracks.len(), 3);
+        let sibling = track(&damaged, 3 - source_id);
+        assert!(worker.decode_audio(&damaged, sibling[4]).is_ok());
+        assert_eq!(worker.decode_audio(&s, ids[1]).unwrap(), first);
+    }
+}
+
+/// Run with YAMS_AUDIO_MOVIE pointing to bbb_sunflower_1080p_30fps_stereo_abl.mp4.
+/// The reference decoder reads the original container. Rewrapping the MPEG
+/// audio as a file can silently consume its Info frame and change the count.
+#[test]
+#[ignore = "requires the original issue 162 movie and FFmpeg"]
+fn original_movie_matches_a_separate_decoder_on_both_complete_tracks() {
+    let path = std::env::var_os("YAMS_AUDIO_MOVIE").expect("set YAMS_AUDIO_MOVIE");
+    let s = Inputs::open_file(&path).unwrap();
+    let mut worker = playback().audio();
+    for (track_id, total, count, layout) in [
+        (2, 26_425, 1152, ChannelLayout::stereo()),
+        (3, 19_817, 1536, ChannelLayout::surround_5_1()),
+    ] {
+        let ids = track(&s, track_id);
+        assert_eq!(ids.len(), total);
+        let mut reference = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-drc_scale", "0", "-i"])
+            .arg(&path)
+            .args(["-map", &format!("0:a:{}", track_id - 2), "-f", "f32le", "-"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = reference.stdout.take().unwrap();
+        let mut buffer = vec![0u8; 4 * layout.len() * count];
+        let mut power = vec![0f64; layout.len()];
+        let mut noise = vec![0f64; layout.len()];
+        let mut max_error = 0.0f32;
+        let mut peak = 0f32;
+        for (n, &id) in ids.iter().enumerate() {
+            let chunk = worker
+                .decode_request(&s, id, AudioPurpose::Pcm, &mut || false)
+                .unwrap_or_else(|e| panic!("track {track_id}, packet {n}, id {id:?} · {e:?}"));
+            assert_eq!(chunk.sample_rate, 48000);
+            assert_eq!(chunk.layout, layout);
+            assert_eq!(chunk.samples.len(), buffer.len() / 4);
+            assert!(chunk.probe.is_none());
+            stdout.read_exact(&mut buffer).unwrap();
+            for (index, (&value, bytes)) in chunk
+                .samples
+                .iter()
+                .zip(buffer.as_chunks::<4>().0)
+                .enumerate()
+            {
+                let expected = f32::from_le_bytes(*bytes);
+                let error = value - expected;
+                let ch = index % layout.len();
+                power[ch] += f64::from(expected).powi(2);
+                noise[ch] += f64::from(error).powi(2);
+                max_error = max_error.max(error.abs());
+                peak = peak.max(value.abs());
+            }
+            if n % 487 == 0 || n == 14616 || n + 1 == total {
+                let fresh = playback().audio().decode_audio(&s, id).unwrap();
+                assert!(
+                    fresh.samples == chunk.samples,
+                    "independent seek {track_id}/{n}"
+                );
+                let evidence = fresh.probe.unwrap();
+                if track_id == 2 && n == 14616 {
+                    assert_eq!(evidence.sources.len(), 3);
+                    assert_eq!(evidence.sources[0].frame_id, ids[n - 2]);
+                    assert_eq!(evidence.sources[1].frame_id, ids[n - 1]);
+                    assert_eq!(evidence.sources[2].frame_id, id);
+                    assert_eq!(
+                        evidence
+                            .sources
+                            .iter()
+                            .map(|s| s.bits.end - s.bits.start)
+                            .collect::<Vec<_>>(),
+                        [8, 3552, 128]
+                    );
+                }
+                if track_id == 3 {
+                    assert!(
+                        evidence
+                            .fields
+                            .iter()
+                            .any(|&(key, ref value)| key == "Declared bit rate"
+                                && value == "32 kb/s")
+                    );
+                    assert!(evidence.fields.iter().any(|&(key, ref value)| key
+                        == "Syncframe bit rate"
+                        && value == "320 kb/s"));
+                }
+            }
+        }
+        assert_eq!(stdout.read(&mut [0]).unwrap(), 0);
+        assert!(reference.wait().unwrap().success());
+        let snr = power
+            .iter()
+            .zip(noise)
+            .map(|(p, n)| 10. * (p / n).log10())
+            .collect::<Vec<_>>();
+        eprintln!(
+            "track {track_id}, {total} frames, {} samples/channel, peak {peak}, max error {max_error}, channel SNR {snr:?}",
+            total * count
+        );
+        assert!(
+            snr.iter()
+                .all(|&v| v > if track_id == 2 { 95. } else { 25. })
+        );
+        if track_id == 2 {
+            assert!(max_error < 0.00001);
+        } else {
+            assert!(peak > 1.);
+        }
+        for &id in &[ids[0], ids[14616], *ids.last().unwrap()] {
+            let window =
+                analyze_audio_context(playback(), &s, id, 1, &AtomicBool::new(false)).unwrap();
+            assert_eq!(window.skipped, 0);
+            assert_eq!(window.pcm.layout, layout);
+            assert_eq!(window.samples(), 48_000);
+            assert!(window.span(id).is_some());
+        }
+    }
+}

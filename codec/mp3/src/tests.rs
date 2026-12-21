@@ -25,7 +25,7 @@ fn stereo() -> Bytes {
     frame.into()
 }
 
-fn check_coverage(tree: &SyntaxTree, len: usize) {
+pub(crate) fn check_coverage(tree: &SyntaxTree, len: usize) {
     assert!(tree.diagnostics.is_empty());
     assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
     for parent in &tree.nodes {
@@ -69,6 +69,24 @@ fn mpeg1_side_information_and_frame_boundaries() {
     assert_eq!(frame.main_data_and_ancillary.as_ptr(), raw[36..].as_ptr());
     assert_eq!(frame.crc, None);
     check_coverage(&report.tree, raw.len());
+    let main = report.tree.find_by_path("main_data").unwrap();
+    assert_eq!(main.parent, Some(report.tree.root().unwrap().id));
+    assert_eq!(main.desc, Mp3Frame::F.main_data.descriptor());
+    assert_eq!(main.span.byte_range(), 36..480);
+    let physical = report
+        .tree
+        .find_by_path("main_data.main_data_and_ancillary")
+        .unwrap();
+    assert_eq!(physical.parent, Some(main.id));
+    assert_eq!(physical.span, main.span);
+    assert_eq!(
+        &raw[physical.span.byte_range()],
+        frame.main_data_and_ancillary.as_ref()
+    );
+    assert_eq!(
+        report.tree.node_at_bit(BitPos::new(36, 0)),
+        BitHit::Node(physical.id)
+    );
     for (name, start, end, value) in [
         ("header.syncword", 0, 11, 0x7ff),
         ("header.version", 11, 13, 3),
@@ -135,6 +153,15 @@ fn low_sampling_frequency_has_one_granule_and_no_scfsi_or_preflag() {
         }
     );
     check_coverage(&report.tree, LSF.len());
+    let payload = report
+        .tree
+        .find_by_path("main_data.main_data_and_ancillary")
+        .unwrap();
+    assert_eq!(payload.span.byte_range(), 15..24);
+    assert_eq!(
+        &LSF[payload.span.byte_range()],
+        frame.main_data_and_ancillary.as_ref()
+    );
     let crc = report.tree.find_by_path("crc").unwrap();
     assert_eq!(&LSF[crc.span.byte_range()], &[0x12, 0x34]);
     for name in ["scfsi", "preflag", "region0_count", "side_info.granule[1]"] {
@@ -339,5 +366,67 @@ fn malformed_fields_have_precise_reasons_and_spans() {
         assert_eq!(node.status, NodeStatus::Invalid);
         assert_eq!(report.tree.diagnostics[0].node_id, node.id);
         assert_eq!(report.tree.diagnostics[0].span, node.span);
+    }
+}
+
+#[test]
+fn protected_header_and_side_information_are_checked_without_hiding_damaged_frames() {
+    // Protected prefixes from LAME -t -p at 128 kb/s (44.1 kHz stereo)
+    // and 32 kb/s (22.05 kHz mono). The main-data area is not protected.
+    let stereo = [
+        0xff, 0xfa, 0x90, 0x64, 0x81, 0x6a, 0, 0, 2, 14, 7, 208, 213, 60, 32, 8, 0, 0, 13, 32, 160,
+        0, 1, 12, 148, 211, 57, 89, 198, 128, 0, 0, 0, 52, 131, 0, 0, 0,
+    ];
+    let mono = [
+        0xff, 0xf2, 0x40, 0xc4, 0x07, 0xef, 0, 18, 64, 70, 124, 95, 88, 24, 0,
+    ];
+    for (prefix, len) in [(&stereo[..], 417), (&mono[..], 104)] {
+        let mut raw = prefix.to_vec();
+        raw.resize(len, 0);
+        for flip in [
+            None,
+            Some(3),
+            Some(4),
+            Some(6),
+            Some(prefix.len() - 1),
+            Some(prefix.len()),
+        ] {
+            let mut input = raw.clone();
+            if let Some(i) = flip {
+                input[i] ^= 0x08;
+            }
+            let good = flip.is_none_or(|i| i >= prefix.len());
+            let parsed = Mp3Frame::decode_exact(input.as_slice()).unwrap();
+            let mut split = VecDeque::with_capacity(len);
+            split.push_front(input[0]);
+            split.extend(&input[1..]);
+            assert_eq!(Mp3Frame::decode_exact(split).unwrap(), parsed);
+            let report = Mp3Frame::inspect_slice(&input);
+            assert_eq!(report.parsed.unwrap(), parsed);
+            check_coverage(&report.tree, len);
+            let crc = report.tree.find_by_path("crc_valid").unwrap();
+            assert_eq!(crc.value, SyntaxValue::Bool(good));
+            assert_eq!(crc.span.effective_bits, 0);
+            if good {
+                parsed.validate_crc().unwrap();
+            } else {
+                assert!(
+                    matches!(parsed.validate_crc(), Err(Mp3Error::Crc {expected,actual}) if expected != actual)
+                );
+                #[cfg(feature = "decode")]
+                {
+                    use crate::decode::{DecodeError, Decoder};
+                    let mut d = Decoder::new();
+                    assert!(matches!(
+                        d.prime(&parsed),
+                        Err(DecodeError::Integrity(Mp3Error::Crc { .. }))
+                    ));
+                    assert!(matches!(
+                        d.decode(&parsed),
+                        Err(DecodeError::Integrity(Mp3Error::Crc { .. }))
+                    ));
+                }
+            }
+        }
     }
 }

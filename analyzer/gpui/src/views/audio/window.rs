@@ -2,13 +2,15 @@
 //! Dragging a region must never replace the frame in the inspector.
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::controls::{context_button, playback_controls};
 use super::frame::render_pcm;
 use super::*;
 use crate::{
-    components::{divider, readout, tool, toolbar_icon},
+    components::{choice, divider, readout, tool, toolbar_icon},
     design::metrics,
+    stores::MonitorMode,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use rust_i18n::t;
@@ -131,7 +133,7 @@ pub(super) fn render_audio(
             )
             .into_any_element();
     }
-    let Some(plot) = &context.plot else {
+    let Some(plot) = context.visible_plot(cx) else {
         let mut panel = panel.items_center().justify_center().p_4().gap_2();
         if let Some(reason) = &context.error {
             panel = panel
@@ -169,7 +171,7 @@ pub(super) fn render_audio(
 /// Include only the immediately adjacent decoded units. Never manufacture
 /// neighbors across a gap in the media clock.
 fn nearby(
-    data: &analyzer_decode::AudioContext,
+    data: &analyzer_playback::AudioContext,
     frame: FrameId,
     visible: Range<usize>,
     include_neighbors: bool,
@@ -195,14 +197,134 @@ fn nearby(
     (!clipped.is_empty()).then_some(clipped)
 }
 
+/// Display and monitor choices are intentionally independent. Selecting a
+/// frequency plane never mutes a channel or changes exported samples.
+fn channel_controls(
+    services: &AppServices,
+    store: &AudioContextStore,
+    cx: &App,
+) -> Option<gpui::Div> {
+    let plot = store.visible_plot(cx)?;
+    let layout = &plot.data.pcm.layout;
+    let mode = MonitorMode::for_layout(layout);
+    if mode == MonitorMode::Mono {
+        return None;
+    }
+    let mut choices = vec![(t!("audio_heat_all").into_owned(), None)];
+    choices.extend((0..layout.len()).map(|i| (frame::channel_name(layout, i), Some(i))));
+    let shown = plot.heat_channel;
+    let current = choices.iter().find(|(_, i)| *i == shown)?.0.clone();
+    let selected = plot.requested_channel;
+    let title = t!("audio_heat_plane", channel = current).into_owned();
+    // A menu can stay open while the user switches records. A numeric
+    // channel belongs to the window that supplied its speaker labels.
+    let owner = Arc::downgrade(&plot.data);
+    let heat_owner = owner.clone();
+    let audio = services.audio_context.clone();
+    let heat = tool("audio-heat-plane")
+        .label(title.clone())
+        .accessibility_label(title)
+        .tooltip(t!("audio_heat_hint"))
+        .dropdown_caret(true)
+        .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |mut menu, _, _| {
+            for (label, channel) in choices.iter().cloned() {
+                let audio = audio.clone();
+                let owner = heat_owner.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(channel == selected)
+                        .on_click(move |_, w, cx| {
+                            if !audio.read(cx).owns_window(&owner, cx) {
+                                return;
+                            }
+                            w.focus(&audio.read(cx).focus.clone(), cx);
+                            audio.update(cx, |state, cx| state.show_spectrum(channel, cx));
+                        }),
+                );
+            }
+            menu
+        });
+    let option = |id: ElementId, route, title: String, detail: String| {
+        let audio = services.audio_context.clone();
+        let owner = owner.clone();
+        choice(id, store.channel == Some(route))
+            .label(title)
+            .accessibility_label(detail.clone())
+            .tooltip(detail)
+            .on_click(move |_, w, cx| {
+                if !audio.read(cx).owns_window(&owner, cx) {
+                    return;
+                }
+                w.focus(&audio.read(cx).focus.clone(), cx);
+                audio.update(cx, |state, cx| state.listen(route, cx));
+            })
+    };
+    let mut controls = div()
+        .w_full()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .child(heat)
+        .when(shown != selected, |row| row.child(t!("audio_heat_loading")))
+        .child(divider())
+        .child(t!("audio_monitor"));
+    if mode.can_mix() {
+        let label = if mode == MonitorMode::Stereo {
+            t!("audio_stereo")
+        } else {
+            t!("audio_downmix")
+        }
+        .into_owned();
+        let description = if mode == MonitorMode::Downmix {
+            format!("{label} · {}", t!("audio_downmix_hint"))
+        } else {
+            format!("{} · {label}", t!("audio_channel_select"))
+        };
+        controls = controls.child(option(
+            "listen-mix".into(),
+            ListenChannel::Mix,
+            label,
+            description,
+        ));
+    }
+    for i in 0..layout.len() {
+        let label = frame::channel_name(layout, i);
+        controls = controls.child(option(
+            ("listen-solo", i).into(),
+            ListenChannel::Solo(i),
+            layout.label(i),
+            t!("audio_solo", channel = label).into_owned(),
+        ));
+    }
+    let hint = match (store.channel, mode) {
+        (Some(ListenChannel::Solo(i)), _) => {
+            Some(t!("audio_solo", channel = frame::channel_name(layout, i)))
+        }
+        (_, MonitorMode::Downmix) => Some(t!("audio_downmix_hint")),
+        (_, MonitorMode::DualMono) => Some(t!("audio_dual_mono_hint")),
+        (_, MonitorMode::Discrete) => Some(t!("audio_discrete_hint")),
+        _ => None,
+    };
+    Some(controls.when_some(hint, |row, hint| {
+        row.child(
+            readout("monitor-policy", hint.clone())
+                .min_w_0()
+                .text_color(colors::text_secondary())
+                .child(hint),
+        )
+    }))
+}
+
 pub(super) fn transport(
     services: &AppServices,
     frame: FrameId,
     tools: AudioTools,
     cx: &App,
-) -> Option<gpui::Div> {
+) -> Option<gpui::Stateful<gpui::Div>> {
     let context = services.audio_context.read(cx);
-    let plot = context.plot.as_ref()?;
+    let plot = context.visible_plot(cx)?;
     let data = &plot.data;
     let range = plot.range();
     let rate = f64::from(data.pcm.sample_rate);
@@ -267,8 +389,7 @@ pub(super) fn transport(
     let play = playback_controls(
         services,
         context,
-        data.pcm.channels == 2,
-        covered > 0,
+        covered > 0 && context.channel.is_some(),
         selected,
         single_keys,
         tools,
@@ -338,9 +459,15 @@ pub(super) fn transport(
                 .child(export),
         );
     let summary = format!("{caption} · {clock}");
+    // With six speaker buttons and large text a narrow stage can need
+    // several rows. Keep the timeline visible and the controls scrollable.
+    let height = services.viewport.read(cx).stage_size.get().height;
     Some(
         div()
+            .id("audio-playback-controls")
             .w_full()
+            .max_h((height * 0.42).max(metrics().control * 2.))
+            .overflow_y_scroll()
             .flex_none()
             .flex()
             .flex_col()
@@ -352,9 +479,11 @@ pub(super) fn transport(
             .border_color(colors::border())
             .text_size(metrics().small)
             .child(row)
+            .children(channel_controls(services, context, cx))
             .child(
                 div()
                     .w_full()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .flex_wrap()
@@ -398,8 +527,8 @@ pub(super) fn transport(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_decode::analyze_audio_context;
     use analyzer_inputs::demo::DEMO_AAC_ADTS;
+    use analyzer_runtime::context::analyze_audio_context;
     #[test]
     fn playback_regions_never_cross_a_missing_packet_or_hidden_edge() {
         let session =

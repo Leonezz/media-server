@@ -224,7 +224,8 @@ impl SessionState {
         // Contextual pages (including failures) depend on earlier records.
         // Stable payload coordinates alone do not validate that history.
         let stale_units = !current.extends_revision(previous.revision)
-            && (self.unit_request.is_some()
+            && (self.attachment_depth() != 0
+                || self.unit_request.is_some()
                 || self.unit_failure.is_some()
                 || self
                     .inspect_view
@@ -309,7 +310,8 @@ impl SessionState {
             if selection.anchor == EntityAnchor::ContainerHeader
                 || matches!(self.stage_data, StageDataKind::Audio { .. })
             {
-                self.stage_data = project_stage_data(current, selection.stage_anchor());
+                self.stage_data =
+                    project_stage_data(self.playback, current, selection.stage_anchor());
             }
             return Vec::new();
         }
@@ -334,7 +336,7 @@ impl SessionState {
             updated.selected_node_id = selection.selected_node_id;
             updated.selected_byte_offset = selection.selected_byte_offset;
         }
-        self.stage_data = project_stage_data(current, updated.stage_anchor());
+        self.stage_data = project_stage_data(self.playback, current, updated.stage_anchor());
         let pin = (!keep_inspector)
             .then(|| self.current_position().field)
             .flatten();
@@ -893,7 +895,11 @@ mod tests {
         assert!(!Arc::ptr_eq(&before, after));
         assert_eq!(
             tab.stage_data,
-            project_stage_data(&tab.session, EntityAnchor::ContainerHeader)
+            project_stage_data(
+                Default::default(),
+                &tab.session,
+                EntityAnchor::ContainerHeader
+            )
         );
 
         tab.select_anchor(EntityAnchor::Frame(FrameId(0)), true);
@@ -906,7 +912,7 @@ mod tests {
         assert!(Arc::ptr_eq(&view, tab.inspect_view.as_ref().unwrap()));
         assert_eq!(
             tab.stage_data,
-            project_stage_data(&tab.session, tab.selection.anchor)
+            project_stage_data(Default::default(), &tab.session, tab.selection.anchor)
         );
         let StageDataKind::Audio {
             av_offset_ms,

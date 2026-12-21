@@ -43,7 +43,7 @@ impl SpectrumAnalyzer {
         if len < 4 || audio.sample_rate == 0 {
             return Spectrum::default();
         }
-        let stride = usize::from(audio.channels);
+        let stride = audio.layout.len();
         let samples = audio.samples.iter().skip(channel).step_by(stride).take(len);
         // Remove DC before windowing so a constant offset cannot invent a tone.
         let mean = (samples.clone().map(|s| f64::from(*s)).sum::<f64>() / len as f64) as f32;
@@ -112,7 +112,8 @@ mod tests {
             .collect();
         let analysis = DecodedAudioChunk {
             sample_rate: 48_000,
-            channels: 2,
+            layout: crate::ChannelLayout::stereo(),
+            probe: None,
             samples,
         }
         .analysis();
@@ -134,7 +135,8 @@ mod tests {
                 .collect();
             let result = DecodedAudioChunk {
                 sample_rate: 48_000,
-                channels: 2,
+                layout: crate::ChannelLayout::stereo(),
+                probe: None,
                 samples,
             }
             .analysis();
@@ -153,7 +155,8 @@ mod tests {
         for len in [0, 1, 1024] {
             let audio = DecodedAudioChunk {
                 sample_rate: 44100,
-                channels: 1,
+                layout: crate::ChannelLayout::mono(),
+                probe: None,
                 samples: vec![0.; len],
             };
             let result = audio.analysis();

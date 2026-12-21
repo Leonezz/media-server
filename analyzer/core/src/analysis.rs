@@ -47,8 +47,10 @@ pub struct AudioTiming<'a> {
     pub format: InputFormat,
     pub frame: &'a MediaFrame,
     pub configuration: Option<FrameId>,
+    /// A fixed access-unit duration from an out-of-band declaration. The
+    /// analyzer decides whether this clock applies to this particular sample.
+    pub configured_duration_us: Option<u64>,
     pub fallback_us: Option<u64>,
-    pub multistream: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +90,27 @@ pub trait VideoAnalyzer: Any + Debug + Send + Sync {
     }
 }
 
+/// Facts local to a coded access unit. A track summary can describe a
+/// different epoch. These values are available before any PCM is allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AudioProperties {
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub bit_rate: Option<u32>,
+}
+
 pub trait AudioAnalyzer: Any + Debug + Send + Sync {
+    fn properties(
+        &self,
+        _session: &crate::AnalysisSession,
+        _frame: &MediaFrame,
+    ) -> Option<AudioProperties> {
+        None
+    }
+    /// True for formats that carry the decoder configuration in an access unit.
+    fn configuration_in_sample(&self, _format: InputFormat) -> bool {
+        false
+    }
     fn views(&self) -> &'static [ViewDescriptor] {
         &[]
     }

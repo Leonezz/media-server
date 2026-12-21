@@ -13,7 +13,7 @@ use analyzer_core::{
 };
 use analyzer_inputs::units;
 use analyzer_playback::{
-    DecodedVideoFrame, VideoError,
+    DecodedVideoFrame, FrameError,
     frame::YuvMatrix,
     regions::{PictureUse, PictureUses},
 };
@@ -80,7 +80,7 @@ pub(super) fn inspect_unit(
     unit: &analyzer_core::SubUnit,
     focus: Option<wire_codec::InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Result<analyzer_core::InspectView, VideoError> {
+) -> Result<analyzer_core::InspectView, FrameError> {
     if !matches!(
         unit.kind,
         SubUnitKind::Tagged {
@@ -230,7 +230,7 @@ impl PictureDecoder for Av1Decoder {
         _capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<DecodedVideoFrame, VideoError> {
+    ) -> Result<DecodedVideoFrame, FrameError> {
         let display =
             Display::resolve(s, target.id, purpose).map_err(|e| e.at(target.id, "av1.display"))?;
         let output = self.advance(s, target, Some((display, purpose)), &mut cancelled, blocked)?;
@@ -267,7 +267,7 @@ impl Av1Decoder {
         selection: Option<(Display, DecodePurpose)>,
         cancelled: &mut dyn FnMut() -> bool,
         blocked: &mut Option<FrameId>,
-    ) -> Result<Output, VideoError> {
+    ) -> Result<Output, FrameError> {
         let capture = match selection {
             Some((_, DecodePurpose::Preview(_))) => Capture::Samples,
             Some((_, DecodePurpose::Analysis)) => Capture::Blocks,

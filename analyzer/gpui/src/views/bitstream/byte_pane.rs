@@ -19,6 +19,9 @@ impl BitstreamView {
         let domain = bytes.domain;
         let alt = bytes.alternative;
         let backing_label = match &view.backing {
+            ByteBacking::Decoded { bytes } => {
+                t!("bitstream_attachment_bytes", size = bytes.len()).into_owned()
+            }
             ByteBacking::Reassembled { source_ranges, .. } => {
                 t!("bitstream_assembled", count = source_ranges.len()).into_owned()
             }

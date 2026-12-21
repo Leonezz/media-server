@@ -1,0 +1,775 @@
+//! Optional reconstruction evidence belongs to the selected frame. Providers
+//! supply the time intervals, labels and units. The UI never infers their
+//! meaning from a codec name or an FFT bin.
+use std::{ops::Range, sync::Arc};
+
+use analyzer_app::{AnalysisView, AppCommand, AudioScope, StageDataKind};
+use analyzer_core::{FrameId, SourceId};
+use analyzer_playback::{AudioAnalysis, AudioOrigin, AudioProbe};
+use gpui::{
+    App, Div, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
+};
+use rust_i18n::t;
+
+use super::series::SeriesChart;
+use crate::{
+    components::{
+        choice,
+        data::action_row,
+        heading, readout,
+        slots::{StageSlotContribution, stage_shell::StageSlotLocation},
+    },
+    design::{colors, metrics},
+    presenters::{contributor::StageContributor, registry::StageRenderContext},
+    stores::AppServices,
+    widgets::inspector::{group, note, value},
+};
+
+pub(crate) struct AudioEvidenceContributor;
+
+struct Evidence {
+    source: SourceId,
+    frame: FrameId,
+    probe: Arc<AudioProbe>,
+    sample: Option<usize>,
+    ranges: Vec<Range<usize>>,
+}
+
+impl Evidence {
+    fn new(
+        source: SourceId,
+        frame: FrameId,
+        analysis: &AudioAnalysis,
+        sample: Option<usize>,
+    ) -> Option<Self> {
+        let probe = analysis.probe.as_ref()?.clone();
+        let count = analysis.samples_per_channel;
+        if count == 0
+            || sample.is_some_and(|n| n >= count)
+            || analysis.layout.is_empty()
+            || analysis.layout.len() != analysis.channels.len()
+        {
+            return None;
+        }
+        // Multiple channels and coupling can describe the very same interval.
+        // Give the time axis one stop per interval, preserving all details below.
+        let mut ranges: Vec<_> = probe
+            .regions
+            .iter()
+            .map(|region| region.samples.clone())
+            .filter(|r| !r.is_empty() && r.end <= count)
+            .collect();
+        if ranges.is_empty()
+            && probe.fields.is_empty()
+            && physical_sources(&probe.sources).next().is_none()
+        {
+            return None;
+        }
+        ranges.sort_unstable_by_key(|r| (r.start, r.end));
+        ranges.dedup();
+        Some(Self {
+            source,
+            frame,
+            probe,
+            sample,
+            ranges,
+        })
+    }
+
+    fn active(services: &AppServices, cx: &App) -> Option<Self> {
+        let store = services.engine.read(cx);
+        let tab = store.engine.try_active_tab()?;
+        let StageDataKind::Audio { frame_id, .. } = tab.stage_data else {
+            return None;
+        };
+        if tab.analysis_view != AnalysisView::Audio
+            || tab.media_gap()
+            || store.engine.secondary_tab().is_some()
+        {
+            return None;
+        }
+        let analysis = store.active_audio_analysis()?.ok()?;
+        let sample = match tab.audio_focus.scope {
+            AudioScope::Frame => tab.audio_focus.sample,
+            AudioScope::Context => {
+                let plot = services.audio_context.read(cx).visible_plot(cx);
+                if plot.is_some_and(|p| p.gap_selection().is_some()) {
+                    return None;
+                }
+                match plot.and_then(|p| p.probe.map(|(at, _)| (&p.data, at))) {
+                    Some((data, at)) => {
+                        Some(super::context::local_sample(data, frame_id, at, analysis)?)
+                    }
+                    None => None,
+                }
+            }
+        };
+        Self::new(tab.session.source_id, frame_id, analysis, sample)
+    }
+
+    /// An unpinned frame previews its first time unit. Never substitute a
+    /// neighboring region for a selected sample that lacks evidence.
+    fn matches(&self, range: &Range<usize>) -> bool {
+        self.ranges.contains(range)
+            && self.sample.map_or_else(
+                || self.ranges.first() == Some(range),
+                |sample| range.contains(&sample),
+            )
+    }
+
+    fn same_selection(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.frame == other.frame
+            && self.sample == other.sample
+            && Arc::ptr_eq(&self.probe, &other.probe)
+    }
+
+    fn is_current(&self, services: &AppServices, cx: &App) -> bool {
+        Self::active(services, cx).is_some_and(|active| self.same_selection(&active))
+    }
+
+    fn strip(self: &Arc<Self>, services: &AppServices) -> impl gpui::IntoElement + use<> {
+        let title = t!("audio_evidence_axis", title = self.probe.title).into_owned();
+        let mut row = div()
+            .id("audio-time-units")
+            .w_full()
+            .flex_none()
+            .overflow_x_scroll()
+            .flex()
+            .items_center()
+            .whitespace_nowrap()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(colors::border())
+            .bg(colors::bg_panel())
+            .text_size(metrics().small)
+            .text_color(colors::text_secondary())
+            .child(
+                readout("audio-evidence-title", title.clone())
+                    .flex_none()
+                    .child(title),
+            );
+        for (i, range) in self.ranges.iter().enumerate() {
+            let start = range.start;
+            let last = range.end - 1;
+            let svc = services.clone();
+            let evidence = self.clone();
+            let labels = self
+                .probe
+                .regions
+                .iter()
+                .filter(|r| &r.samples == range)
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let caption = format!(
+                "{labels} · {}",
+                t!("audio_jump_samples", first = start, last = last)
+            );
+            row = row.child(
+                choice(("audio-unit", i), self.matches(range))
+                    .label(format!("{start}–{last}"))
+                    .tooltip(caption.clone())
+                    .accessibility_label(caption)
+                    .on_click(move |_, w, cx| {
+                        if !evidence.is_current(&svc, cx) {
+                            return;
+                        }
+                        svc.dispatch(AppCommand::SetAudioScope(AudioScope::Frame), Some(w), cx);
+                        svc.dispatch(
+                            AppCommand::SetAudioPlot(analyzer_app::AudioPlot::Waveform),
+                            Some(w),
+                            cx,
+                        );
+                        svc.dispatch(AppCommand::SetAudioSample(Some(start)), Some(w), cx);
+                    }),
+            );
+        }
+        row.when_some(self.sample, |el, n| {
+            el.child(t!("audio_sample_n", sample = n).into_owned())
+        })
+    }
+
+    fn sources(self: &Arc<Self>, services: &AppServices, sources: &[AudioOrigin]) -> Div {
+        let mut list = div().flex_none().flex().flex_col().w_full();
+        // Fragment order is meaningful. Adjacent physical addresses can also
+        // have different owners, so keep each source as an independent action.
+        let parts: Vec<_> = physical_sources(sources).collect();
+        let count = parts.len();
+        for (index, src) in parts.into_iter().enumerate() {
+            let mut caption = t!(
+                "audio_origin",
+                frame = src.frame_id.0,
+                start = src.bits.start,
+                end = src.bits.end
+            )
+            .into_owned();
+            if count > 1 {
+                caption = format!("{}/{} · {caption}", index + 1, count);
+            }
+            let svc = services.clone();
+            let evidence = self.clone();
+            list = list.child(
+                action_row(("audio-source", index), caption.clone())
+                    .py_1()
+                    .px_0()
+                    .text_size(metrics().small)
+                    .text_color(colors::accent())
+                    .child(div().min_w_0().child(caption))
+                    .on_click(move |_, w, cx| {
+                        if evidence.is_current(&svc, cx) {
+                            svc.dispatch(AppCommand::RevealAudioSource(src.clone()), Some(w), cx);
+                        }
+                    }),
+            );
+        }
+        list
+    }
+
+    fn details(self: &Arc<Self>, services: &AppServices) -> Div {
+        let mut panel = div().flex_none().flex().flex_col().w_full();
+        let mut summary = group().child(heading(self.probe.title));
+        for (key, text) in &self.probe.fields {
+            summary = summary.child(value(*key, text.clone()));
+        }
+        if self.sample.is_some()
+            && !self.ranges.is_empty()
+            && !self.ranges.iter().any(|r| self.matches(r))
+        {
+            summary = summary.child(note(t!("audio_no_region")));
+        }
+        panel = panel.child(summary.child(self.sources(services, &self.probe.sources)));
+        let (summaries, measured) = self.regions();
+        for i in summaries {
+            panel = panel.child(self.region(services, i));
+        }
+        if !measured.is_empty() {
+            panel = panel.child(RegionPicker {
+                evidence: self.clone(),
+                services: services.clone(),
+                measured,
+            });
+        }
+        panel
+    }
+
+    // Fields and source fragments that describe the whole time unit remain
+    // visible when inspecting an individual channel or a shared spectrum.
+    fn regions(&self) -> (Vec<usize>, Vec<usize>) {
+        (0..self.probe.regions.len())
+            .filter(|&i| self.matches(&self.probe.regions[i].samples))
+            .partition(|&i| self.probe.regions[i].series.is_empty())
+    }
+
+    fn region(self: &Arc<Self>, services: &AppServices, i: usize) -> gpui::Stateful<Div> {
+        let region = &self.probe.regions[i];
+        let mut section = group()
+            .id(("audio-region", i))
+            .child(heading(region.label.clone()))
+            .child(note(
+                t!(
+                    "audio_region_samples",
+                    first = region.samples.start,
+                    last = region.samples.end - 1
+                )
+                .into_owned(),
+            ));
+        for (key, text) in &region.fields {
+            section = section.child(value(*key, text.clone()));
+        }
+        section.child(self.sources(services, &region.sources))
+    }
+}
+
+/// The active interval can have many simultaneous measurements. Select one
+/// spectrum at a time without changing solo playback or the time cursor.
+#[derive(IntoElement)]
+struct RegionPicker {
+    evidence: Arc<Evidence>,
+    services: AppServices,
+    measured: Vec<usize>,
+}
+
+impl RenderOnce for RegionPicker {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let first = self.measured[0];
+        let key = format!(
+            "audio-region-{:p}-{first}",
+            Arc::as_ptr(&self.evidence.probe)
+        );
+        let selected = window.use_keyed_state(key, cx, |_, _| first);
+        let current = *selected.read(cx);
+        let current = if self.measured.contains(&current) {
+            current
+        } else {
+            first
+        };
+        let mut panel = div().w_full().flex_none().flex().flex_col();
+        if self.measured.len() > 1 {
+            let mut options = div().w_full().flex().flex_wrap().gap_1().px_2().pt_2();
+            for i in self.measured {
+                let title = self.evidence.probe.regions[i].label.clone();
+                let state = selected.clone();
+                options = options.child(
+                    choice(("audio-measurement", i), current == i)
+                        .accessibility_label(t!("audio_region_show", name = title).into_owned())
+                        .label(title)
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, |selection, cx| {
+                                *selection = i;
+                                cx.notify();
+                            })
+                        }),
+                );
+            }
+            panel = panel.child(options);
+        }
+        let charts = SeriesChart::for_region(&self.evidence.probe, current, window, cx);
+        panel.child(
+            self.evidence
+                .region(&self.services, current)
+                .children(charts),
+        )
+    }
+}
+
+fn physical_sources(sources: &[AudioOrigin]) -> impl Iterator<Item = AudioOrigin> + '_ {
+    sources
+        .iter()
+        .filter(|source| !source.bits.is_empty())
+        .cloned()
+}
+
+impl StageContributor for AudioEvidenceContributor {
+    fn id(&self) -> &'static str {
+        "audio.evidence"
+    }
+
+    fn contribute(
+        &self,
+        ctx: &StageRenderContext<'_>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Vec<StageSlotContribution> {
+        if !matches!(ctx.stage, StageDataKind::Audio { .. }) {
+            return Vec::new();
+        }
+        let Some(evidence) = Evidence::active(ctx.services, cx) else {
+            return Vec::new();
+        };
+        // Frame-level metadata remains in Inspector. Only time-indexed
+        // evidence needs a row of sample navigation controls on the stage.
+        if evidence.ranges.is_empty() {
+            return Vec::new();
+        }
+        vec![StageSlotContribution::new(
+            StageSlotLocation::Footer,
+            Arc::new(evidence).strip(ctx.services),
+        )]
+    }
+
+    fn inspect(&self, ctx: &StageRenderContext<'_>, cx: &App) -> Option<gpui::AnyElement> {
+        let StageDataKind::Audio { .. } = ctx.stage else {
+            return None;
+        };
+        let evidence = Arc::new(Evidence::active(ctx.services, cx)?);
+        Some(evidence.details(ctx.services).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_playback::{AudioRegion, ChannelLayout, DecodedAudioChunk};
+
+    fn frame() -> AudioAnalysis {
+        let region = |label: &str, samples| AudioRegion {
+            label: label.into(),
+            samples,
+            fields: Vec::new(),
+            sources: Vec::new(),
+            series: Vec::new(),
+        };
+        DecodedAudioChunk {
+            sample_rate: 48_000,
+            layout: ChannelLayout::stereo(),
+            samples: vec![0.; 2 * 1152],
+            probe: Some(Arc::new(AudioProbe {
+                title: "Time measurements",
+                fields: Vec::new(),
+                regions: vec![
+                    region("second", 576..1152),
+                    region("left", 0..576),
+                    region("right", 0..576),
+                    region("empty", 400..400),
+                    region("invalid", 575..1153),
+                ],
+                sources: Vec::new(),
+            })),
+        }
+        .analysis()
+    }
+
+    #[test]
+    fn time_units_group_channels_without_losing_overlaps_and_obey_half_open_boundaries() {
+        let analysis = frame();
+        for (sample, names) in [
+            (None, vec!["left", "right"]),
+            (Some(575), vec!["left", "right"]),
+            (Some(576), vec!["second"]),
+            (Some(1151), vec!["second"]),
+        ] {
+            let evidence =
+                Evidence::new(SourceId::allocate(), FrameId(3), &analysis, sample).unwrap();
+            assert_eq!(evidence.ranges, [0..576, 576..1152]);
+            let labels = evidence
+                .probe
+                .regions
+                .iter()
+                .filter(|r| evidence.matches(&r.samples))
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(labels, names);
+        }
+    }
+
+    #[test]
+    fn stale_origin_actions_expire_on_sample_change_or_redecode_of_the_same_frame() {
+        let analysis = frame();
+        let source = SourceId::allocate();
+        let select = |source, frame, analysis: &AudioAnalysis, sample| {
+            Evidence::new(source, FrameId(frame), analysis, Some(sample)).unwrap()
+        };
+        let before = select(source, 4, &analysis, 575);
+        assert!(before.same_selection(&select(source, 4, &analysis, 575)));
+        assert!(!before.same_selection(&select(source, 4, &analysis, 576)));
+        assert!(!before.same_selection(&select(source, 4, &frame(), 575)));
+        assert!(!before.same_selection(&select(source, 5, &analysis, 575)));
+        assert!(!before.same_selection(&select(SourceId::allocate(), 4, &analysis, 575)));
+    }
+
+    #[test]
+    fn time_unit_summary_and_seven_channel_or_coupling_regions_remain_addressable() {
+        let mut analysis = frame();
+        let probe = Arc::make_mut(analysis.probe.as_mut().unwrap());
+        let mut header = probe.regions[1].clone();
+        header.samples = 256..512;
+        probe.regions = vec![header.clone()];
+        for i in 0..7 {
+            let mut measured = header.clone();
+            measured.label = format!("plane {i}");
+            measured.series.push(analyzer_playback::AudioSeries {
+                axis: "Bin",
+                first_index: 0,
+                label: "Allocation".into(),
+                unit: "bits",
+                values: vec![0.; 256],
+            });
+            probe.regions.push(measured);
+        }
+        let evidence =
+            Evidence::new(SourceId::allocate(), FrameId(10), &analysis, Some(256)).unwrap();
+        assert_eq!(evidence.ranges.len(), 1);
+        assert_eq!(evidence.regions(), (vec![0], (1..=7).collect()));
+        let next = Evidence::new(SourceId::allocate(), FrameId(10), &analysis, Some(512)).unwrap();
+        assert_eq!(next.regions(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn missing_data_never_selects_a_neighboring_interval() {
+        let mut analysis = frame();
+        Arc::make_mut(analysis.probe.as_mut().unwrap()).regions[0].samples = 600..1152;
+        let id = SourceId::allocate();
+        let evidence = Evidence::new(id, FrameId(7), &analysis, Some(580)).unwrap();
+        assert!(!evidence.ranges.iter().any(|r| evidence.matches(r)));
+        assert!(Evidence::new(id, FrameId(7), &analysis, Some(1152)).is_none());
+        analysis.probe = None;
+        assert!(Evidence::new(id, FrameId(7), &analysis, None).is_none());
+    }
+
+    fn decoded_track(
+        track_id: u32,
+        pick: impl Fn(&AudioProbe) -> bool,
+    ) -> (crate::stores::EngineStore, FrameId, AudioAnalysis) {
+        use analyzer_app::PreparedSession;
+        use analyzer_core::{EntityAnchor, FrameKind};
+        use analyzer_inputs::Inputs;
+        use analyzer_playback::AudioDecoder;
+
+        let bytes = include_bytes!("../../../../decode/tests/audio.mp4").as_slice();
+        let session = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
+        let track = session
+            .tracks
+            .iter()
+            .find(|t| t.source_track_id == Some(track_id))
+            .unwrap();
+        let mut worker = crate::playback().audio();
+        let (frame, analysis) = session
+            .track_frames(track.id)
+            .iter()
+            .copied()
+            .filter(|&id| session.frame(id).unwrap().kind == FrameKind::Audio)
+            .find_map(|id| {
+                let pcm = worker.decode_audio(&session, id).unwrap();
+                pick(pcm.probe.as_ref().unwrap()).then(|| (id, pcm.analysis()))
+            })
+            .unwrap();
+        let mut store = crate::stores::EngineStore::new(vec![(
+            "audio".into(),
+            None,
+            PreparedSession::new(session),
+        )]);
+        store.engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Audio,
+            anchor: EntityAnchor::Frame(frame),
+        });
+        store
+            .engine
+            .reduce(AppCommand::SetAudioScope(AudioScope::Frame));
+        (store, frame, analysis)
+    }
+
+    #[test]
+    fn each_fragment_opens_its_own_past_byte_and_back_restores_the_audio_cursor() {
+        let (mut store, frame, analysis) = decoded_track(1, |probe| probe.sources.len() > 1);
+        let evidence = Evidence::new(
+            store.active_tab().session.source_id,
+            frame,
+            &analysis,
+            Some(503),
+        )
+        .unwrap();
+        assert_eq!(evidence.regions(), (vec![], vec![0, 1]));
+        assert!(evidence.probe.sources.len() >= 2);
+        assert!(evidence.probe.sources.iter().any(|p| p.frame_id < frame));
+        store.engine.reduce(AppCommand::SetAudioSample(Some(503)));
+        for part in physical_sources(&evidence.probe.sources) {
+            let byte = (part.bits.start / 8) as usize;
+            let owner = part.frame_id;
+            store.engine.reduce(AppCommand::RevealAudioSource(part));
+            if let Some(job) = store.active_tab().unit_job() {
+                assert!(
+                    store
+                        .engine
+                        .active_tab_mut()
+                        .finish_unit(job.run().unwrap())
+                );
+            }
+            let tab = store.active_tab();
+            assert_eq!(tab.analysis_view, AnalysisView::Bitstream);
+            assert_eq!(tab.selection.selected_frame, Some(owner));
+            assert_eq!(tab.attachment_depth(), 0);
+            let node = tab.selection.lineage_stack.active_node().unwrap();
+            let expected = node.backing.local_byte(byte).unwrap();
+            assert_eq!(tab.selection.selected_byte_offset, Some(expected));
+            store.engine.reduce(AppCommand::NavigateBack);
+            let tab = store.active_tab();
+            assert_eq!(tab.analysis_view, AnalysisView::Audio);
+            assert_eq!(tab.selection.selected_frame, Some(frame));
+            assert_eq!(tab.audio_focus.sample, Some(503));
+        }
+    }
+
+    #[test]
+    fn back_cancels_pending_detail_for_an_earlier_main_data_fragment() {
+        let (mut store, frame, analysis) = decoded_track(1, |p| p.sources.len() > 1);
+        let origin = physical_sources(&analysis.probe.as_ref().unwrap().sources)
+            .find(|p| p.frame_id < frame)
+            .unwrap();
+        let owner = origin.frame_id;
+        store.engine.reduce(AppCommand::SetAudioSample(Some(503)));
+        store.engine.reduce(AppCommand::RevealAudioSource(origin));
+        assert_eq!(store.active_tab().selection.selected_frame, Some(owner));
+        let job = store.active_tab().unit_job().unwrap();
+        let late = store.active_tab().unit_job().unwrap().run().unwrap();
+        store.engine.reduce(AppCommand::NavigateBack);
+        assert!(job.cancelled());
+        assert!(job.run().is_none());
+        assert!(!store.engine.active_tab_mut().finish_unit(late));
+        let tab = store.active_tab();
+        assert_eq!(tab.analysis_view, AnalysisView::Audio);
+        assert_eq!(tab.selection.selected_frame, Some(frame));
+        assert_eq!(tab.audio_focus.sample, Some(503));
+        assert!(tab.unit_job().is_none());
+        assert_eq!(tab.attachment_depth(), 0);
+    }
+
+    #[test]
+    fn main_data_disclosure_opens_local_hex_once_and_late_completion_cannot_reopen_it() {
+        use analyzer_app::{ByteDomain, InspectorTab};
+        use analyzer_core::EntityAnchor;
+
+        let (mut store, frame, _) = decoded_track(1, |probe| probe.sources.len() > 1);
+        store.engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::Frame(frame),
+        });
+        store
+            .engine
+            .reduce(AppCommand::SetInspectorTab(InspectorTab::SyntaxHex));
+        let tab = store.active_tab();
+        let view = tab.inspect_view.as_ref().unwrap();
+        let original = view.raw_bytes.clone();
+        let branch = tab
+            .syntax_rows()
+            .into_iter()
+            .find(|r| r.deferred && view.tree.get(r.id).unwrap().name() == "main_data")
+            .unwrap()
+            .id;
+        store.engine.reduce(AppCommand::ExpandSyntaxNode(branch));
+        let result = store.active_tab().unit_job().unwrap().run().unwrap();
+        let late = store.active_tab().unit_job().unwrap().run().unwrap();
+        assert!(store.engine.active_tab_mut().finish_unit(result));
+        let tab = store.active_tab();
+        let child = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(tab.attachment_depth(), 1);
+        assert_ne!(child.raw_bytes, original);
+        assert_eq!(tab.byte_projection(child).domain, ByteDomain::Local);
+        assert!(child.tree.nodes.len() > 10);
+        store.engine.reduce(AppCommand::NavigateBack);
+        assert!(!store.engine.active_tab_mut().finish_unit(late));
+        let tab = store.active_tab();
+        assert!(tab.unit_job().is_none());
+        assert_eq!(tab.attachment_depth(), 0);
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(view.raw_bytes, original);
+        assert_eq!(
+            view.tree
+                .attachments_for(tab.selection.selected_node_id.unwrap())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn block_navigation_exposes_native_channels_and_a_separate_block_source() {
+        let (mut store, frame, analysis) = decoded_track(2, |_| true);
+        assert_eq!(analysis.layout, ChannelLayout::surround_5_1());
+        for block in 0..6 {
+            let evidence = Evidence::new(
+                store.active_tab().session.source_id,
+                frame,
+                &analysis,
+                Some(block * 256),
+            )
+            .unwrap();
+            let (summary, measured) = evidence.regions();
+            assert_eq!(summary.len(), 1);
+            let origin = evidence.probe.regions[summary[0]].sources[0].clone();
+            assert_eq!(origin.frame_id, frame);
+            let byte = (origin.bits.start / 8) as usize;
+            store
+                .engine
+                .reduce(AppCommand::SetAudioSample(Some(block * 256)));
+            store.engine.reduce(AppCommand::RevealAudioSource(origin));
+            if let Some(job) = store.active_tab().unit_job() {
+                assert!(
+                    store
+                        .engine
+                        .active_tab_mut()
+                        .finish_unit(job.run().unwrap())
+                );
+            }
+            let tab = store.active_tab();
+            assert_eq!(tab.analysis_view, AnalysisView::Bitstream);
+            let owner = tab.selection.lineage_stack.active_node().unwrap();
+            assert_eq!(
+                tab.selection.selected_byte_offset,
+                Some(owner.backing.local_byte(byte).unwrap())
+            );
+            store.engine.reduce(AppCommand::NavigateBack);
+            assert_eq!(store.active_tab().audio_focus.sample, Some(block * 256));
+            assert!(measured.len() >= analysis.layout.len());
+            for i in 0..analysis.layout.len() {
+                let label = analysis.layout.label(i);
+                let region = measured
+                    .iter()
+                    .map(|&n| &evidence.probe.regions[n])
+                    .find(|r| r.label.ends_with(&label))
+                    .unwrap();
+                assert_eq!(region.samples, block * 256..(block + 1) * 256);
+                assert_eq!(region.series[0].axis, region.series[1].axis);
+                assert_eq!(region.series[0].values.len(), region.series[1].values.len());
+            }
+        }
+    }
+
+    #[test]
+    fn existing_stereo_tracks_keep_pcm_analysis_without_an_empty_evidence_panel() {
+        use analyzer_core::FrameKind;
+        use analyzer_inputs::{Inputs, demo::DEMO_AAC_ADTS};
+        use analyzer_playback::AudioDecoder;
+
+        let opus = include_bytes!("../../../../decode/src/test_opus.flv").as_slice();
+        for (name, bytes) in [("demo.aac", DEMO_AAC_ADTS), ("demo.flv", opus)] {
+            let session = Inputs::from_bytes(name, bytes.into(), None).unwrap();
+            let frame = session
+                .frames
+                .iter()
+                .find(|f| f.kind == FrameKind::Audio)
+                .unwrap()
+                .id;
+            let mut analysis = crate::playback()
+                .audio()
+                .decode_audio(&session, frame)
+                .unwrap()
+                .analysis();
+            assert_eq!(analysis.layout, ChannelLayout::stereo());
+            assert!(
+                analysis
+                    .channels
+                    .iter()
+                    .all(|c| !c.samples.is_empty() && !c.spectrum.magnitudes.is_empty())
+            );
+            if let Some(probe) = &analysis.probe {
+                let evidence = Evidence::new(session.source_id, frame, &analysis, None).unwrap();
+                assert!(Arc::ptr_eq(probe, &evidence.probe));
+                for region in &probe.regions {
+                    assert!(evidence.ranges.contains(&region.samples));
+                    let sample = region.samples.end - 1;
+                    let selected =
+                        Evidence::new(session.source_id, frame, &analysis, Some(sample)).unwrap();
+                    assert!(selected.matches(&region.samples));
+                }
+            }
+            analysis.probe = None;
+            assert!(Evidence::new(session.source_id, frame, &analysis, None).is_none());
+        }
+    }
+
+    #[test]
+    fn metadata_only_providers_get_inspector_fields_without_synthetic_time_units() {
+        let mut audio = frame();
+        let id = SourceId::allocate();
+        let frame_id = FrameId(4);
+        Arc::make_mut(audio.probe.as_mut().unwrap()).regions.clear();
+        assert!(Evidence::new(id, frame_id, &audio, None).is_none());
+        Arc::make_mut(audio.probe.as_mut().unwrap())
+            .fields
+            .push(("Rate", "48000 Hz".into()));
+        let summary = Evidence::new(id, frame_id, &audio, None).unwrap();
+        assert!(summary.ranges.is_empty());
+        assert_eq!(summary.probe.fields[0].1, "48000 Hz");
+    }
+
+    #[test]
+    fn split_sources_keep_original_owners_exact_bits_and_provider_order() {
+        let part = |frame, bits| AudioOrigin {
+            frame_id: FrameId(frame),
+            bits,
+        };
+        let fragments = [
+            part(4, 157..173),
+            part(4, 192..193),
+            part(5, 300..300),
+            part(5, 304..318),
+        ];
+        assert_eq!(
+            physical_sources(&fragments).collect::<Vec<_>>(),
+            [part(4, 157..173), part(4, 192..193), part(5, 304..318)]
+        );
+    }
+}

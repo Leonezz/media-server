@@ -1,3 +1,4 @@
+mod attachments;
 mod byte_pane;
 mod path;
 mod problems;
@@ -277,13 +278,17 @@ impl BitstreamView {
                         )
                     }))
                 });
+        } else if tab.attachment_depth() > 0 {
+            bar = bar.children(attachments::controls(&self.services, tab));
         } else if tab.inspect_view.is_some() {
-            bar = bar.child(
-                div()
-                    .flex_none()
-                    .text_color(colors::text_secondary())
-                    .child(t!("bitstream_layers")),
-            );
+            bar = bar
+                .children(attachments::controls(&self.services, tab))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(colors::text_secondary())
+                        .child(t!("bitstream_layers")),
+                );
             if tab.syntax_scope.path_only {
                 let mut scope = tab.syntax_scope;
                 scope.path_only = false;
@@ -349,7 +354,7 @@ impl BitstreamView {
             }
         }
         bar.child(div().flex_1())
-            .when(!problems, |el| {
+            .when(!problems && tab.attachment_depth() == 0, |el| {
                 el.when_some(tab.inspected_frame(), |el, frame| {
                     el.child(
                         div()
@@ -412,8 +417,7 @@ impl BitstreamView {
 
         let (breadcrumb, byte_map) = {
             let tab = self.services.engine.read(cx).active_tab();
-            let map = tab
-                .record_map_open
+            let map = (tab.attachment_depth() == 0 && tab.record_map_open)
                 .then(|| tab.record_map())
                 .flatten()
                 .map(|map| {
@@ -440,10 +444,9 @@ impl BitstreamView {
         let show_details = !self.compact || byte_map.is_none();
         let sticky_watch = {
             let store = self.services.engine.read(cx);
-            (!store.active_tab().watched_fields.is_empty()).then(|| {
-                self.render_sticky_watch(store.active_tab())
-                    .into_any_element()
-            })
+            let tab = store.active_tab();
+            (tab.attachment_depth() == 0 && !tab.watched_fields.is_empty())
+                .then(|| self.render_sticky_watch(tab).into_any_element())
         };
 
         let inspect_body = match inspect_view_opt {
@@ -529,7 +532,7 @@ impl Render for BitstreamView {
         }
         let tab = self.services.engine.read(cx).active_tab();
         let active_tab = tab.inspector_tab;
-        let show_map = tab.can_map_record() && tab.record_map_open;
+        let show_map = tab.attachment_depth() == 0 && tab.can_map_record() && tab.record_map_open;
         let bar = self.heading(tab);
         let area_width = self.area_width;
         let stacked = self.stacked;

@@ -383,7 +383,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        VideoError,
+        FrameError,
         hevc::{HevcBlockError, access_unit, permanent_failure},
     };
 
@@ -414,7 +414,7 @@ mod tests {
         (id, cur)
     }
 
-    fn rejected(cur: &CurrentPicture, id: FrameId, code: &str) -> VideoError {
+    fn rejected(cur: &CurrentPicture, id: FrameId, code: &str) -> FrameError {
         let Err(issue) = preview(cur, Output::Inspect) else {
             panic!("published a picture with inconsistent HEVC blocks");
         };

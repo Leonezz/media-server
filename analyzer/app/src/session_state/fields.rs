@@ -109,6 +109,9 @@ pub struct FieldQuery {
 
 impl SessionState {
     fn comparable_anchor(&self) -> Option<EntityAnchor> {
+        if self.attachment_depth() != 0 {
+            return None;
+        }
         let view = self.inspect_view.as_ref()?;
         let node = view.tree.get(self.selection.selected_node_id?)?;
         if matches!(
@@ -168,7 +171,7 @@ impl SessionState {
                 let full = view.tree.node_path(node.id);
                 let within = full.strip_prefix(&view.tree.node_path(region.branch))?;
                 Some(FieldContext {
-                    readers: self.unit_inspectors,
+                    readers: self.playback,
                     unit: region.unit,
                     branch: path.strip_suffix(within)?.to_owned(),
                     focus: view.tree.arithmetic_group(node.id),

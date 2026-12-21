@@ -335,7 +335,11 @@ fn resolve_timing(frame: &MediaFrame, context: Option<&DoctorContext<'_>>) -> Fr
         let frame_time = ctx.frame_times.get(&frame.id).copied();
         let pts_us =
             frame_time.map_or_else(|| frame.pts_ms.saturating_mul(1000), FrameTime::micros);
-        let dts_us = frame.dts_ms.saturating_mul(1000);
+        let dts_us = if frame.kind == FrameKind::Audio && ctx.format == crate::formats::FLV {
+            pts_us
+        } else {
+            frame.dts_ms.saturating_mul(1000)
+        };
         let local_clock =
             frame_time.is_some_and(|t| matches!(t.domain, ClockDomain::RtpClock { .. }));
         let duration_us = if frame.kind == FrameKind::Audio {

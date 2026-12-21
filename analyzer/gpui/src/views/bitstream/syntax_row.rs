@@ -53,7 +53,9 @@ pub(super) fn render_syntax_row(
     } else {
         None
     };
-    let ctx_pinned = tab.watched_fields.iter().any(|w| w == &path);
+    let physical = tab.attachment_depth() == 0;
+    let ctx_pinned = physical && tab.watched_fields.iter().any(|w| w == &path);
+    let attachment = view.tree.attachments_for(nid).next();
     let disclosure = if mounted {
         AppCommand::LeavePacket
     } else if lazy_node {
@@ -119,7 +121,15 @@ pub(super) fn render_syntax_row(
     } else {
         format!("{offset} · {length} · {bits} bits")
     };
-    let hint = format!("{path}  {ctx_val}  {meaning}\n{pos}");
+    let mut hint = format!("{path}  {ctx_val}  {meaning}\n{pos}");
+    if let Some(child) = attachment {
+        hint.push('\n');
+        hint.push_str(&t!(
+            "bitstream_attachment_open",
+            name = child.label,
+            size = child.bytes.len()
+        ));
+    }
     let role_color = match node.role() {
         FieldRole::Transient => colors::text_muted(),
         FieldRole::Computed => colors::config(),
@@ -137,7 +147,13 @@ pub(super) fn render_syntax_row(
         let frame = tab.session.frame(n.frame_id?)?;
         frame.sub_units.iter().position(|u| *u == id)
     });
-    let ctx_actions = actions_for_syntax_node(node, &ctx_path, unit);
+    let ctx_actions = if physical {
+        actions_for_syntax_node(node, &ctx_path, unit)
+    } else {
+        Vec::new()
+    };
+    let owner = attachments::TreeOwner::new(tab);
+    let toggle_owner = owner.clone();
     let row_id = nid.index() * 2 + usize::from(enclosing);
     let show_len = !compact || value.is_empty();
     // Share only the space left after indentation and byte positions.
@@ -157,6 +173,13 @@ pub(super) fn render_syntax_row(
                 .items_center()
                 .gap_2()
                 .overflow_hidden()
+                .when(attachment.is_some(), |el| {
+                    el.child(
+                        Icon::new(IconName::FileCode)
+                            .xsmall()
+                            .text_color(colors::field()),
+                    )
+                })
                 .child(
                     div()
                         .font_family(mono.clone())
@@ -209,6 +232,9 @@ pub(super) fn render_syntax_row(
     outline::item(("syn-node", row_id), hint, is_selected, row.depth, expanded)
         .when(error, |el| el.border_color(colors::danger()))
         .on_click(move |_, w, cx| {
+            if !owner.current(&svc_sel, cx) {
+                return;
+            }
             if enclosing {
                 svc_sel.dispatch(AppCommand::LeavePacket, Some(w), cx);
             }
@@ -219,6 +245,9 @@ pub(super) fn render_syntax_row(
             el.child(
                 outline::disclosure(("toggle-syn-node", row_id), open).on_click(move |_, w, cx| {
                     cx.stop_propagation();
+                    if !toggle_owner.current(&svc_tog, cx) {
+                        return;
+                    }
                     if enclosing && !mounted {
                         svc_tog.dispatch(AppCommand::LeavePacket, Some(w), cx);
                     }
@@ -252,7 +281,7 @@ pub(super) fn render_syntax_row(
                     .child(length),
             )
         })
-        .when(!compact || ctx_pinned, |el| {
+        .when(physical && (!compact || ctx_pinned), |el| {
             el.child(
                 div()
                     .id(("pin-node", row_id))
@@ -326,18 +355,24 @@ pub(super) fn render_syntax_row(
                 }
                 menu = menu.separator();
             }
-            let svc_w = svc_ctx.clone();
-            let watch_path = ctx_path.clone();
-            menu = menu.item(
-                PopupMenuItem::new(if ctx_pinned {
-                    t!("bitstream_unwatch_field")
-                } else {
-                    t!("bitstream_watch_field")
-                })
-                .on_click(move |_, w, cx| {
-                    svc_w.dispatch(AppCommand::ToggleWatchPath(watch_path.clone()), Some(w), cx);
-                }),
-            );
+            if physical {
+                let svc_w = svc_ctx.clone();
+                let watch_path = ctx_path.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(if ctx_pinned {
+                        t!("bitstream_unwatch_field")
+                    } else {
+                        t!("bitstream_watch_field")
+                    })
+                    .on_click(move |_, w, cx| {
+                        svc_w.dispatch(
+                            AppCommand::ToggleWatchPath(watch_path.clone()),
+                            Some(w),
+                            cx,
+                        );
+                    }),
+                );
+            }
             let copy_path = ctx_path.clone();
             let copy_val = ctx_val.clone();
             menu.item(

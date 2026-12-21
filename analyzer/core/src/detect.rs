@@ -33,7 +33,6 @@ pub struct FormatProfile {
     pub container_fields: &'static [&'static str],
     pub decode_fields: &'static [&'static str],
     pub presentation_fields: &'static [&'static str],
-    pub audio_header: bool,
 }
 
 impl FormatProfile {
@@ -47,7 +46,6 @@ impl FormatProfile {
             container_fields: &[],
             decode_fields: &[],
             presentation_fields: &[],
-            audio_header: false,
         }
     }
 }

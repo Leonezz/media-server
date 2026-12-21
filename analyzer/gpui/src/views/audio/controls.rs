@@ -151,7 +151,6 @@ pub(super) fn context_button(
 pub(super) fn playback_controls(
     services: &AppServices,
     context: &AudioContextStore,
-    stereo: bool,
     playable: bool,
     selected: bool,
     shortcuts: bool,
@@ -220,21 +219,4 @@ pub(super) fn playback_controls(
         .child(play)
         .child(stop)
         .child(crate::components::toggle(repeat.ghost(), context.repeat))
-        .when(stereo, |row| {
-            let audio = services.audio_context.clone();
-            row.child(crate::components::divider()).child(segmented(
-                "listen-channel",
-                t!("audio_channel_select"),
-                context.channel,
-                &[
-                    (t!("audio_stereo"), ListenChannel::Both),
-                    (t!("audio_left"), ListenChannel::Left),
-                    (t!("audio_right"), ListenChannel::Right),
-                ],
-                move |channel, w, cx| {
-                    w.focus(&audio.read(cx).focus.clone(), cx);
-                    audio.update(cx, |state, cx| state.listen(channel, cx));
-                },
-            ))
-        })
 }

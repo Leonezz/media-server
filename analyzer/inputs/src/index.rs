@@ -1,5 +1,5 @@
 use analyzer_core::{Key, ViewDescriptor, ViewKind};
-mod audio;
+pub(crate) mod audio;
 pub(crate) mod parameters;
 pub mod references;
 mod video;
@@ -68,7 +68,14 @@ impl SessionIndex {
                     .frames
                     .get(&frame.id)
                     .map_or_else(
-                        || frame.dts_ms.saturating_mul(1000),
+                        || {
+                            if frame.kind == FrameKind::Audio
+                                && let Some(time) = draft.frame_times.get(&frame.id)
+                            {
+                                return time.micros();
+                            }
+                            frame.dts_ms.saturating_mul(1000)
+                        },
                         |r| (r.dts_ns / 1000) as i64,
                     );
                 Ok(RecordPolicy {
@@ -117,7 +124,14 @@ impl crate::SessionQueries for SessionIndex {
             return Some((record.dts_ns / 1000) as i64);
         }
         let frame = session.frame(id)?;
-        (self.format == crate::formats::FLV).then(|| frame.dts_ms.saturating_mul(1000))
+        (self.format == crate::formats::FLV).then(|| {
+            if frame.kind == FrameKind::Audio
+                && let Some(time) = session.frame_time(id)
+            {
+                return time.micros();
+            }
+            frame.dts_ms.saturating_mul(1000)
+        })
     }
     fn has_decode_clock(&self) -> bool {
         self.format == crate::formats::FLV || !self.container_configs.mp4.frames.is_empty()
@@ -143,6 +157,12 @@ impl crate::SessionQueries for SessionIndex {
             denominator: 1000,
         })
     }
+    fn sample_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
+        match &self.container_configs.pcap.audio(id)?.backing {
+            crate::ByteBacking::Reassembled { source_ranges, .. } => Some(source_ranges),
+            _ => None,
+        }
+    }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {
         fragmented(self.format, frame)
     }
@@ -165,6 +185,27 @@ impl crate::SessionQueries for SessionIndex {
 }
 
 impl crate::ContainerProjection for SessionIndex {
+    fn sample_binding(&self, id: FrameId) -> Option<analyzer_core::SampleBinding> {
+        if let Some(run) = self.container_configs.elementary.at(id) {
+            return Some(analyzer_core::SampleBinding {
+                discontinuity: Some(run.epoch),
+                ..Default::default()
+            });
+        }
+        if let Some(packet) = self.container_configs.pcap.audio(id) {
+            return Some(analyzer_core::SampleBinding {
+                discontinuity: Some(packet.epoch),
+                ..Default::default()
+            });
+        }
+        let record = self.container_configs.mp4.frames.get(&id)?;
+        Some(analyzer_core::SampleBinding {
+            configuration: record.config,
+            generation: Some(record.source.generation),
+            description: Some(record.source.description_index),
+            discontinuity: record.discontinuity_sequence,
+        })
+    }
     fn presentations(&self) -> usize {
         self.container_configs.mp4.presentation_spans.len()
     }
@@ -204,22 +245,38 @@ fn record_context<'a>(
     frame: &'a crate::MediaFrame,
 ) -> crate::RecordContext<'a> {
     let mp4 = draft.container_configs.mp4.frames.get(&frame.id);
-    let sample = match format {
-        crate::formats::MP4 => mp4.is_some_and(|m| m.clock().is_some()),
-        crate::formats::IVF => true,
-        crate::formats::FLV | crate::formats::ADTS => matches!(
-            frame.kind,
-            FrameKind::Audio | FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Unit
-        ),
-        _ => false,
-    };
+    let sample = frame.kind == FrameKind::Audio
+        || match format {
+            crate::formats::MP4 => mp4.is_some_and(|m| m.clock().is_some()),
+            crate::formats::IVF => true,
+            crate::formats::FLV | crate::formats::ADTS => matches!(
+                frame.kind,
+                FrameKind::Audio | FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Unit
+            ),
+            _ => false,
+        };
     crate::RecordContext {
         format,
         source,
         frame,
         units: &draft.sub_units,
         sample,
-        epoch: mp4.and_then(|m| m.discontinuity_sequence),
+        epoch: mp4
+            .and_then(|m| m.discontinuity_sequence)
+            .or_else(|| {
+                draft
+                    .container_configs
+                    .pcap
+                    .audio(frame.id)
+                    .map(|r| r.epoch)
+            })
+            .or_else(|| {
+                draft
+                    .container_configs
+                    .elementary
+                    .at(frame.id)
+                    .map(|r| r.epoch)
+            }),
         description: mp4.map(|m| crate::SampleDescription {
             index: m.source.description_index,
             generation: m.source.generation,
@@ -298,12 +355,9 @@ pub fn analyzers() -> crate::TrackAnalyzers {
             ),
         )
         .expect("unique AV1 provider");
-    providers
-        .register_audio(AAC_ID, audio::Aac::default())
-        .expect("unique AAC provider");
-    providers
-        .register_audio(OPUS_ID, audio::Opus::default())
-        .expect("unique Opus provider");
+    for binding in crate::audio::BUILTINS {
+        (binding.install)(&mut providers, binding);
+    }
     providers
 }
 
@@ -317,6 +371,55 @@ mod tests {
     use analyzer_core::TrackId;
 
     use super::*;
+
+    #[test]
+    fn a_negotiated_clock_is_an_input_to_the_installed_analyzer() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        use codec_common::audio::AudioConfig;
+
+        #[derive(Debug, Clone)]
+        struct Probe;
+        impl crate::AudioAnalyzer for Probe {
+            fn duration_us(&self, timing: crate::AudioTiming<'_>) -> Option<u64> {
+                assert!(timing.configuration.is_some());
+                assert_eq!(timing.configured_duration_us, Some(21_334));
+                Some(12_345)
+            }
+        }
+        let source = ByteSource::from_bytes("audio", demo::build_demo_flv_bytes());
+        let mut draft = crate::ingest::flv::ingest_flv(&source).unwrap();
+        let header = draft
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Config && f.codec == crate::codecs::AAC)
+            .unwrap()
+            .id;
+        let sample = draft
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap()
+            .id;
+        let config = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+        crate::DemuxedAudio::default().configure(
+            &mut draft,
+            header,
+            config.audio_format().unwrap(),
+            config,
+        );
+        let mut providers = crate::TrackAnalyzers::default();
+        providers
+            .register_audio(crate::codecs::AAC_ID, Probe)
+            .unwrap();
+        let session = SessionBuilder::with_analyzers(
+            crate::formats::FLV,
+            SessionOrigin::LiveTransport,
+            providers,
+        )
+        .finish(source, draft)
+        .unwrap();
+        assert_eq!(session.audio_duration_us(sample), Some(12_345));
+    }
 
     #[test]
     fn provider_failure_preserves_the_last_accepted_revision() {

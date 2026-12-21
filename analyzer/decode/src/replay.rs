@@ -4,7 +4,7 @@ use analyzer_core::{
     AnalysisSession, ByteBacking, FrameId, InspectView, MediaFrame, SourceId, SubUnit, TrackId,
     presentation::{ActionKind, DecodeAction, DecodeActionId, PictureId, Sample},
 };
-use analyzer_playback::{DecodePurpose, MAX_ANALYSIS_RECORDS, VideoError};
+use analyzer_playback::{DecodePurpose, FrameError, MAX_ANALYSIS_RECORDS};
 
 use crate::errors::VideoIssue;
 use wire_codec::{InspectFocus, InspectOptions, WireCodecError, WireDecodeWith, WireInspectWith};
@@ -122,7 +122,7 @@ impl Seek<'_> {
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
         mut push: impl FnMut(&mut D, &MediaFrame, &mut dyn FnMut() -> bool) -> Result<bool, VideoIssue>,
-    ) -> Result<(), VideoError> {
+    ) -> Result<(), FrameError> {
         let Self {
             session,
             target,
@@ -289,7 +289,7 @@ pub(super) fn inspect_unit<D: Default>(
         SyntaxInput<'_>,
         &mut dyn FnMut() -> bool,
     ) -> Result<Option<InspectView>, VideoIssue>,
-) -> Result<InspectView, VideoError> {
+) -> Result<InspectView, FrameError> {
     let invalid =
         || VideoIssue::Invalid("Missing indexed picture unit").at(unit.frame_id, "picture.inspect");
     let graph = session.presentation();

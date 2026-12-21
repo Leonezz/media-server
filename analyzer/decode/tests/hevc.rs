@@ -650,7 +650,7 @@ fn absent_references_and_truncated_slices_never_reuse_an_earlier_picture() {
         .trace_prediction(&incomplete, b.id, good.frame().unwrap(), (1, 2), || false)
         .unwrap_err();
     assert_eq!(error.to_string(), missing_prereq.to_string());
-    assert!(find_source::<analyzer_decode::VideoError>(&error).is_some());
+    assert!(find_source::<analyzer_decode::FrameError>(&error).is_some());
     assert_eq!(
         DiagnosticReport::capture(&error),
         DiagnosticReport::capture(&missing_prereq)

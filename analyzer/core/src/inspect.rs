@@ -27,6 +27,7 @@ pub struct InspectView {
     pub tree: SyntaxTree,
     pub error_message: Option<String>,
     source: crate::SourceId,
+    source_frame: Option<crate::FrameId>,
     revision: u64,
     expansion: Option<&'static dyn NodeExpansion>,
     transport: Option<TransportPayload>,
@@ -101,7 +102,9 @@ pub fn inspect_target_bytes(
     frame: Option<crate::FrameId>,
 ) -> AnalyzerResult<InspectView> {
     if let Some(inspector) = session.queries().inspector() {
-        return inspector.inspect(session, target, label, backing, frame);
+        let mut view = inspector.inspect(session, target, label, backing, frame)?;
+        view.source_frame = frame;
+        return Ok(view);
     }
     inspect_raw(session, label, backing)
 }
@@ -125,12 +128,41 @@ pub fn inspect_raw(
 }
 
 impl ByteBacking {
+    /// Translate an original byte into the inspected input. Reassembly is
+    /// reversible only for fragments that exactly cover the local bytes.
+    pub fn local_byte(&self, offset: usize) -> Option<usize> {
+        match self {
+            Self::StreamSlice { layer_range, .. } => layer_range
+                .contains(&offset)
+                .then(|| offset - layer_range.start),
+            Self::Reassembled {
+                bytes,
+                source_ranges,
+            } => {
+                let mut base = 0usize;
+                let mut result = None;
+                for range in source_ranges {
+                    if range.contains(&offset) {
+                        if result.is_some() {
+                            return None;
+                        }
+                        result = Some(base.checked_add(offset - range.start)?);
+                    }
+                    base = base.checked_add(range.len())?;
+                }
+                result.filter(|_| base == bytes.len())
+            }
+            Self::Decoded { .. } | Self::Redacted { .. } | Self::Transport { .. } => None,
+        }
+    }
+
     pub fn bytes(&self, session: &AnalysisSession) -> AnalyzerResult<Bytes> {
         match self {
             Self::StreamSlice { layer_range, .. } => {
                 session.source.slice_bytes(layer_range.clone())
             }
             Self::Reassembled { bytes, .. }
+            | Self::Decoded { bytes }
             | Self::Redacted { bytes }
             | Self::Transport { bytes, .. } => Ok(bytes.clone()),
         }
@@ -142,6 +174,36 @@ impl InspectView {
     /// revision of the same stream may have changed the indexed selection.
     pub fn belongs_to(&self, session: &AnalysisSession) -> bool {
         self.source == session.source_id && self.revision == session.revision
+    }
+
+    /// An attached tree already owns its grammar and coordinates. Do not
+    /// invoke a reader again or inherit the semantics of the outer bytes.
+    pub fn attachment(&self, node: NodeId, index: usize) -> Option<Self> {
+        self.tree.get(node)?;
+        let decoded = self.tree.attachments_for(node).nth(index)?;
+        Some(Self {
+            source: self.source,
+            source_frame: None,
+            revision: self.revision,
+            target: InspectTarget::named("DecodedSyntax"),
+            label: decoded.label.to_owned(),
+            profile: SyntaxProfile {
+                scope: SyntaxScope::Codec,
+                badge: "DATA",
+                ..SyntaxProfile::default()
+            },
+            raw_bytes: decoded.bytes.clone(),
+            backing: ByteBacking::Decoded {
+                bytes: decoded.bytes.clone(),
+            },
+            tree: decoded.tree.clone(),
+            payload_kind: PayloadKind::Binary,
+            error_message: None,
+            expansion: None,
+            transport: None,
+            unit_pages: Default::default(),
+            blocked_ranges: Default::default(),
+        })
     }
 
     pub fn new(
@@ -166,6 +228,7 @@ impl InspectView {
 
         let mut view = InspectView {
             source: session.source_id,
+            source_frame: None,
             revision: session.revision,
             blocked_ranges: Default::default(),
             unit_pages: Default::default(),
