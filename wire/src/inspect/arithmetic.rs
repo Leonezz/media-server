@@ -59,6 +59,7 @@ struct Partition {
     start_byte: u32,
     limit: usize,
     pos: usize,
+    escapes: Vec<u32>,
     builder: SyntaxTreeBuilder,
     failure: Option<NodeStatus>,
 }
@@ -167,6 +168,7 @@ impl ArithmeticTrace {
             start_byte: start as u32,
             limit: len.saturating_mul(8),
             pos: 0,
+            escapes: Vec::new(),
             builder: SyntaxTreeBuilder::with_root(Symbols::SCHEMA.root, BitOrder::Msb0),
             failure: None,
         })))
@@ -177,6 +179,24 @@ impl ArithmeticTrace {
         self.0
             .as_deref_mut()
             .filter(|p| p.failure.is_none() && !p.builder.output_omitted())
+    }
+
+    /// Register an emulation-prevention byte skipped by an RBSP reader.
+    /// Both this byte offset and the bit ends passed to [`Self::symbol`] are
+    /// physical coordinates relative to the partition. Report escapes in
+    /// wire order, during decoding or after the last (even failed) symbol.
+    pub fn rbsp_escape(&mut self, offset: u32) {
+        let Some(p) = self.0.as_deref_mut() else {
+            return;
+        };
+        let last = p.escapes.last().copied();
+        if offset as usize >= p.limit / 8 || last.is_some_and(|prev| prev > offset) {
+            if p.failure.is_none() {
+                p.trace_error("invalid arithmetic RBSP escape position");
+            }
+        } else if last != Some(offset) {
+            p.escapes.push(offset);
+        }
     }
 
     /// Group symbols at their actual read position, e.g. one transform.
@@ -316,7 +336,37 @@ impl ArithmeticTrace {
         // Repeated syntax elements (e.g. a run of coefficient decisions)
         // have unambiguous paths, including the first occurrence.
         index_repetitions(&mut tree, p.earlier, p.gaps);
+        if !p.escapes.is_empty() {
+            // A decoder may report escapes after the page has been folded.
+            // Translate the final visible spans, including omissions and errors.
+            for node in &mut tree.nodes {
+                let start = node.span.start;
+                account_escapes(&mut node.span, &p.escapes, node.parent.is_some());
+                if start != node.span.start
+                    && let SyntaxValue::BytesRange { start, len } = &mut node.value
+                {
+                    *start = node.span.start.byte;
+                    *len = node.span.byte_range().len() as u32;
+                }
+            }
+            for diagnostic in &mut tree.diagnostics {
+                account_escapes(&mut diagnostic.span, &p.escapes, true);
+            }
+            tree.ebsp_escapes = p.escapes;
+        }
         Some((p.parent, p.start_byte, tree))
+    }
+}
+
+/// A parent may already include the same escapes from a mounted header.
+pub(super) fn account_escapes(span: &mut BitSpan, escapes: &[u32], skip_leading: bool) {
+    let first = escapes.partition_point(|&byte| byte < span.start.byte);
+    let end = escapes.partition_point(|&byte| byte < span.end.byte);
+    let skipped = end.saturating_sub(first) as u64 * 8;
+    let logical = span.wire_bits().saturating_sub(skipped);
+    span.effective_bits = u64::from(span.effective_bits).min(logical) as u32;
+    if skip_leading && first < end && escapes[first] == span.start.byte {
+        span.start = BitPos::new(span.start.byte + 1, 0);
     }
 }
 
@@ -667,6 +717,140 @@ mod tests {
                 assert_eq!(t.diagnostics[0].span, next.span);
                 assert_eq!(t.nodes[0].status, NodeStatus::Truncated);
             }
+        }
+    }
+
+    #[test]
+    fn rbsp_offsets_survive_detached_completion_and_short_symbols() {
+        fn read<C: ByteCursor>(
+            c: &mut C,
+            repeat_header: bool,
+            status: NodeStatus,
+        ) -> Result<u8, WireCodecError> {
+            let f = Packet::F;
+            c.u8(f.header)?;
+            let mut trace = c.scope_indexed(f.block, 0, |c| {
+                let (bytes, trace) = c.take_partition(f.data, None, 8)?;
+                if repeat_header && C::TRACING {
+                    let report = crate::inspect_rbsp(Packet::SCHEMA.root, &bytes, |r| {
+                        crate::BitCursor::bits(r, f.header, 24)
+                    });
+                    c.mount_subtree_here(1, report.tree);
+                }
+                Ok::<_, WireCodecError>(trace)
+            })?;
+            trace.symbol(f.token, SyntaxValue::UInt(0), 16, false);
+            trace.symbol(
+                f.token,
+                SyntaxValue::UInt(2),
+                64,
+                status == NodeStatus::Truncated,
+            );
+            if status == NodeStatus::Invalid {
+                trace.invalid(f.token, "bad code");
+            }
+            // A caller may flush pending escapes only at the end of a read.
+            trace.rbsp_escape(2);
+            trace.rbsp_escape(2);
+            trace.rbsp_escape(6);
+            let trailer = c.scope_indexed(f.block, 1, |c| {
+                c.finish_partition(trace);
+                c.u8(f.header)
+            })?;
+            match status {
+                NodeStatus::Ok => Ok(trailer),
+                NodeStatus::Truncated => Err(WireCodecError::eof_bits(49, 48)),
+                _ => Err(WireCodecError::InvalidData("bad code")),
+            }
+        }
+
+        let bytes = Bytes::from_static(&[0xaa, 0, 0, 3, 1, 0, 0, 3, 2, 0xbb, 0xcc]);
+        for status in [NodeStatus::Ok, NodeStatus::Invalid, NodeStatus::Truncated] {
+            for repeat_header in [false, true] {
+                let mut normal = ByteReader::new(bytes.clone());
+                let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, bytes.clone());
+                let expected = read(&mut normal, repeat_header, status);
+                let result = read(&mut traced, repeat_header, status);
+                let (report, suffix) = traced.finish_prefix(result);
+                assert_eq!(report.parsed.as_ref().ok(), expected.as_ref().ok());
+                assert_eq!(normal.into_inner(), suffix);
+                assert_eq!(&suffix[..], &[0xcc]);
+                let t = report.tree;
+                assert_eq!(t.ebsp_escapes, [3, 7]);
+                assert_eq!(t.root().unwrap().span.effective_bits, 64);
+                assert_eq!(t.root().unwrap().status, status);
+                for path in ["block[0]", "block[0].data", "block[0].data.symbols"] {
+                    let n = t.find_by_path(path).unwrap();
+                    assert_eq!(n.span.effective_bits, 48, "{path}");
+                    assert_eq!(n.status, status, "{path}");
+                }
+                let sibling = t.find_by_path("block[1]").unwrap();
+                assert_eq!(sibling.span.effective_bits, 8);
+                assert_eq!(sibling.status, NodeStatus::Ok);
+                let token = t.find_by_path("symbols.token[1]").unwrap();
+                assert_eq!(token.span.byte_range(), 4..9);
+                assert_eq!(token.span.effective_bits, 32);
+                assert_eq!(token.status, status);
+                assert_eq!(t.node_at_bit(BitPos::new(4, 4)), BitHit::Node(token.id));
+                assert_eq!(t.rbsp_byte_offset(8), Some(6));
+                assert!(matches!(t.node_at_bit(BitPos::new(7, 1)),
+                    BitHit::EmulationPreventionByte { byte:7, enclosing_node:Some(id) } if id==token.id));
+                if status == NodeStatus::Ok {
+                    assert_eq!(report.parsed.unwrap(), 0xbb);
+                    assert!(t.diagnostics.is_empty());
+                } else {
+                    assert_eq!(t.diagnostics[0].span, token.span);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rbsp_page_counts_escapes_in_folded_ranges_and_coder_tail() {
+        let f = Packet::F;
+        let mut c = InspectByteReader::new_root_with_options(
+            Packet::SCHEMA.root,
+            Bytes::from_static(&[0, 0, 3, 1, 0, 0, 3, 2]),
+            crate::InspectOptions::new().with_arithmetic_page(4usize, 2),
+        );
+        let (_, mut trace) = c.take_partition(f.data, None, 8).unwrap();
+        for end in [8, 16, 32, 40, 48] {
+            trace.symbol(f.token, SyntaxValue::UInt(end as u64), end, false);
+        }
+        trace.rbsp_escape(2);
+        trace.rbsp_escape(6);
+        c.finish_partition(trace);
+        let report = c.finish_exact(Ok::<_, WireCodecError>(1));
+        assert_eq!(report.parsed.unwrap(), 1);
+        let t = report.tree;
+        assert!(t.diagnostics.is_empty());
+        let earlier = t
+            .omitted_ranges()
+            .into_iter()
+            .find(|n| n.name() == "earlier_symbols")
+            .unwrap();
+        assert_eq!(earlier.span.effective_bits, 24);
+        let tail = t.find_by_path("symbols.coder_tail").unwrap();
+        assert_eq!(tail.span.byte_range(), 7..8);
+        assert_eq!(tail.span.effective_bits, 8);
+        assert_eq!(tail.value, SyntaxValue::BytesRange { start: 7, len: 1 });
+        assert_eq!(t.root().unwrap().span.effective_bits, 48);
+    }
+
+    #[test]
+    fn invalid_rbsp_offsets_do_not_change_parse_results() {
+        for offset in [0, 4] {
+            let mut c =
+                InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from_static(&[0, 0, 3, 1]));
+            let (_, mut trace) = c.take_partition(Packet::F.data, None, 4).unwrap();
+            trace.rbsp_escape(2);
+            trace.rbsp_escape(offset);
+            c.finish_partition(trace);
+            let report = c.finish_exact(Ok::<_, WireCodecError>(42));
+            assert_eq!(report.parsed.unwrap(), 42);
+            assert_eq!(report.tree.ebsp_escapes, [2]);
+            assert_eq!(report.tree.root().unwrap().status, NodeStatus::Invalid);
+            assert_eq!(report.tree.diagnostics.len(), 1);
         }
     }
 
