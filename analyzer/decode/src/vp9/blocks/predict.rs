@@ -14,7 +14,9 @@ impl Map {
         point: Point,
         component: Component,
     ) -> Result<Vec<PredictorInputs>, EvidenceError> {
-        let (x, y) = component.point(point);
+        let (x, y) = analyzer_playback::regions::RegionProbe::plane_layout(self)
+            .point(component, point)
+            .ok_or(EvidenceError::OutsidePicture)?;
         let predictions = self
             .inspection
             .prediction(component as usize, x as usize, y as usize)

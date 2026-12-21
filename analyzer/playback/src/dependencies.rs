@@ -213,16 +213,6 @@ impl SampleRead {
     }
 }
 
-/// Translate an input back to a visible luma probe. Coded padding is valid
-/// input even when there is no visible pixel to select in that picture.
-pub fn visible_luma(geometry: PictureGeometry, component: Component, at: Point) -> Option<Point> {
-    let scale = if component == Component::Y { 1 } else { 2 };
-    let crop = geometry.crop;
-    let x = at.0.checked_mul(scale)?.checked_sub(crop.x)?;
-    let y = at.1.checked_mul(scale)?.checked_sub(crop.y)?;
-    (x < crop.width && y < crop.height).then_some((x, y))
-}
-
 /// Only the operations preceding this boundary can be followed. Intra reads
 /// use the pre-filter plane. Reference samples use the final DPB picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -347,7 +337,10 @@ impl Observation {
             .filter(|s| s.frame_id == trace.frame)
             .ok_or(DependencyError::MissingSlice(trace.slice))?;
         let c = component as usize;
-        let at = component.point(trace.coded);
+        let layout = trace.reconstruction.layout;
+        let at = layout
+            .point(component, trace.coded)
+            .ok_or(DependencyError::OutsidePicture(trace.coded))?;
         let reconstruction = |detail| DependencyError::Reconstruction {
             frame: trace.frame,
             detail,
@@ -409,7 +402,10 @@ impl Observation {
                         Link::Local
                     } else if plane.issue.is_some() {
                         Link::Unverified
-                    } else if visible_luma(geometry, component, read.at).is_none() {
+                    } else if layout
+                        .visible_luma(component, geometry.crop, read.at)
+                        .is_none()
+                    {
                         Link::OutsideCrop
                     } else {
                         Link::DepthLimit
@@ -522,6 +518,7 @@ pub struct DependencyGraph {
     pub track: TrackId,
     pub codec: CodecKind,
     pub component: Component,
+    pub layout: crate::PlaneLayout,
     pub locked_visible_luma: Point,
     pub region: BlockRect,
     pub limits: Limits,
@@ -553,13 +550,24 @@ impl DependencyGraph {
         }
         let lock = Observation::from_trace(session, trace, component, Stage::Output, 0)?;
         let crop = lock.geometry.crop;
-        let (left, top) = component.point((crop.x, crop.y));
-        let (w, h) = component.point((crop.width, crop.height));
+        let layout = trace.reconstruction.layout;
+        let BlockRect {
+            x: left,
+            y: top,
+            width: w,
+            height: h,
+        } = layout
+            .window(component, crop)
+            .ok_or(DependencyError::OutsidePicture(lock.address.at))?;
         let side = limits.side.min(w).min(h);
-        if side == 0 || visible_luma(lock.geometry, component, lock.address.at).is_none() {
+        if side == 0
+            || layout
+                .visible_luma(component, crop, lock.address.at)
+                .is_none()
+        {
             return Err(DependencyError::OutsidePicture(lock.address.at));
         }
-        let origin = |v: u32, start, n| v.saturating_sub(side / 2).clamp(start, start + n - side);
+        let origin = |v: u32, start, n| v.saturating_sub(side / 2).clamp(start, start + (n - side));
         let (u, v) = lock.address.at;
         let region = BlockRect {
             x: origin(u, left, w),
@@ -597,6 +605,7 @@ impl DependencyGraph {
             track: frame.track_id,
             codec: frame.codec.clone(),
             component,
+            layout,
             locked_visible_luma: trace.visible,
             region,
             limits,

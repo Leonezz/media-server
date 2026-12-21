@@ -1,8 +1,8 @@
-use crate::reconstruction::Component;
+use crate::{model::BlockRect, reconstruction::Component};
 
 /// Native component sampling. Coordinates are luma-relative until the
 /// visible crop has been mapped back to the coded picture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum PlaneLayout {
     Monochrome,
     Yuv420,
@@ -44,6 +44,41 @@ impl PlaneLayout {
     pub fn dimensions(self, component: Component, (w, h): (u32, u32)) -> Option<(u32, u32)> {
         let (sx, sy) = self.sampling(component)?;
         Some((w.div_ceil(1 << sx), h.div_ceil(1 << sy)))
+    }
+
+    /// Project both endpoints after applying the crop. Dividing the width
+    /// alone loses a column when the first and last chroma cells are partial.
+    pub fn window(self, component: Component, crop: BlockRect) -> Option<BlockRect> {
+        let (x, y) = self.point(component, (crop.x, crop.y))?;
+        let right = crop.x.checked_add(crop.width.checked_sub(1)?)?;
+        let bottom = crop.y.checked_add(crop.height.checked_sub(1)?)?;
+        let (last_x, last_y) = self.point(component, (right, bottom))?;
+        Some(BlockRect {
+            x,
+            y,
+            width: last_x - x + 1,
+            height: last_y - y + 1,
+        })
+    }
+
+    /// Return the first visible luma pixel covered by a coded component
+    /// sample. Cropped-away samples and absent components are not clickable.
+    pub fn visible_luma(
+        self,
+        component: Component,
+        crop: BlockRect,
+        at: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let (sx, sy) = self.sampling(component)?;
+        let axis = |pos: u32, shift: u8, start: u32, size: u32| {
+            let first = pos.checked_mul(1 << shift)?;
+            let offset = first.saturating_sub(start);
+            (pos >= start >> shift && offset < size).then_some(offset)
+        };
+        Some((
+            axis(at.0, sx, crop.x, crop.width)?,
+            axis(at.1, sy, crop.y, crop.height)?,
+        ))
     }
 
     pub const fn components(self) -> &'static [Component] {
@@ -204,6 +239,29 @@ pub struct DecodedVideoFrame {
 }
 
 impl DecodedVideoFrame {
+    /// A remembered chroma-only view can outlive a format change.
+    pub fn effective_channel(&self, channel: ChannelView) -> ChannelView {
+        match channel {
+            ChannelView::ChromaU | ChannelView::ChromaV
+                if self.layout == PlaneLayout::Monochrome =>
+            {
+                ChannelView::LumaY
+            }
+            _ => channel,
+        }
+    }
+
+    pub fn component_name(&self, component: Component) -> &'static str {
+        match (self.matrix, component) {
+            (YuvMatrix::Identity, Component::Y) => "G",
+            (YuvMatrix::Identity, Component::Cb) => "B",
+            (YuvMatrix::Identity, Component::Cr) => "R",
+            (_, Component::Y) => "Y",
+            (_, Component::Cb) => "Cb",
+            (_, Component::Cr) => "Cr",
+        }
+    }
+
     /// A missing component is distinct from a neutral sample.
     pub fn component_at(&self, component: Component, x: u32, y: u32) -> Option<u8> {
         if x >= self.width || y >= self.height {
@@ -265,6 +323,7 @@ impl DecodedVideoFrame {
     }
 
     fn convert_packed<const BGRA: bool>(&self, channel: ChannelView) -> Vec<u8> {
+        let channel = self.effective_channel(channel);
         let w = self.width as usize;
         let h = self.height as usize;
         let (sx, sy) = self.layout.sampling(Component::Cb).unwrap_or((0, 0));
@@ -429,6 +488,76 @@ impl DecodedAudioChunk {
 mod plane_tests {
     use super::*;
 
+    #[test]
+    fn cropped_plane_windows_and_reverse_navigation_agree_on_both_axes() {
+        let crop = BlockRect {
+            x: 3,
+            y: 5,
+            width: 4,
+            height: 6,
+        };
+        for layout in [
+            PlaneLayout::Yuv420,
+            PlaneLayout::Yuv422,
+            PlaneLayout::Yuv440,
+            PlaneLayout::Yuv444,
+            PlaneLayout::Monochrome,
+        ] {
+            for component in Component::ALL {
+                let Some(window) = layout.window(component, crop) else {
+                    assert_eq!(layout, PlaneLayout::Monochrome);
+                    assert_ne!(component, Component::Y);
+                    assert!(layout.visible_luma(component, crop, (3, 5)).is_none());
+                    continue;
+                };
+                for y in 0..12 {
+                    for x in 0..10 {
+                        let point = layout.visible_luma(component, crop, (x, y));
+                        assert_eq!(
+                            point.is_some(),
+                            (window.x..window.x + window.width).contains(&x)
+                                && (window.y..window.y + window.height).contains(&y)
+                        );
+                        if let Some((u, v)) = point {
+                            assert_eq!(
+                                layout.point(component, (u + crop.x, v + crop.y)),
+                                Some((x, y))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let cb = Component::Cb;
+        let window = PlaneLayout::Yuv422.window(cb, crop).unwrap();
+        assert_eq!(
+            (window.x, window.y, window.width, window.height),
+            (1, 5, 3, 6)
+        );
+        assert_eq!(
+            PlaneLayout::Yuv420.visible_luma(cb, crop, (1, 2)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            PlaneLayout::Yuv420.visible_luma(cb, crop, (u32::MAX, 2)),
+            None
+        );
+        assert_eq!(
+            PlaneLayout::Yuv420.window(cb, BlockRect { width: 0, ..crop }),
+            None
+        );
+        assert_eq!(
+            PlaneLayout::Yuv440.window(
+                cb,
+                BlockRect {
+                    x: u32::MAX,
+                    ..crop
+                }
+            ),
+            None
+        );
+    }
+
     fn picture(layout: PlaneLayout) -> DecodedVideoFrame {
         let (w, h) = layout.dimensions(Component::Cb, (5, 3)).unwrap_or_default();
         let n = (w * h) as u8;
@@ -473,6 +602,21 @@ mod plane_tests {
             }
         }
     }
+    #[test]
+    fn a_remembered_chroma_channel_cannot_invent_a_monochrome_plane() {
+        let frame = picture(PlaneLayout::Monochrome);
+        for channel in [ChannelView::ChromaU, ChannelView::ChromaV] {
+            assert_eq!(frame.effective_channel(channel), ChannelView::LumaY);
+            assert_eq!(frame.to_bgra(channel), frame.to_bgra(ChannelView::LumaY));
+        }
+        let mut color = picture(PlaneLayout::Yuv444);
+        color.matrix = YuvMatrix::Identity;
+        assert_eq!(
+            Component::ALL.map(|c| color.component_name(c)),
+            ["G", "B", "R"]
+        );
+    }
+
     #[test]
     fn absent_chroma_and_identity_are_distinct_from_yuv() {
         let mono = picture(PlaneLayout::Monochrome);

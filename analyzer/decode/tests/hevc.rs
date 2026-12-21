@@ -990,7 +990,11 @@ fn trace_open_gop_follows_the_selected_segment_and_rejects_inconsistent_replay()
                 .zip(trace.reconstruction.planes.iter())
             {
                 let block = plane.as_ref().unwrap();
-                let (x, y) = component.point(trace.coded);
+                let (x, y) = trace
+                    .reconstruction
+                    .layout
+                    .point(component, trace.coded)
+                    .unwrap();
                 assert!(x.wrapping_sub(block.rect.x) < block.rect.width);
                 assert!(y.wrapping_sub(block.rect.y) < block.rect.height);
             }
@@ -1072,7 +1076,12 @@ fn direct_inputs_preserve_extended_coordinates_slots_and_missing_neighbors() {
                     } else {
                         assert_eq!(read.extended_from, None);
                         let source = if index == 1 { (28, 30) } else { (32, 32) };
-                        assert_eq!(read.at, Component::ALL[c].point(source));
+                        assert_eq!(
+                            read.at,
+                            analyzer_playback::PlaneLayout::Yuv420
+                                .point(Component::ALL[c], source)
+                                .unwrap()
+                        );
                     }
                 }
             }

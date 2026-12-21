@@ -301,13 +301,18 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
             point: coded,
             slice: block.slice_index,
             unit: None,
-            reconstruction: ReconstructionCapture::new(coded, expected.source_bit_depth),
-            filters: FilterCapture::new(coded, crop),
+            reconstruction: ReconstructionCapture::new(
+                coded,
+                expected.source_bit_depth,
+                expected.layout,
+            ),
+            filters: FilterCapture::new(coded, crop, expected.layout),
             inputs: InputCapture::new(
                 coded,
                 map.picture_geometry(),
                 &slice.lists,
                 expected.source_bit_depth,
+                expected.layout,
             ),
             duplicate: false,
         };

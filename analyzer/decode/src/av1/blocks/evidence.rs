@@ -140,7 +140,9 @@ impl Map {
             .as_ref()
             .ok_or(EvidenceError::Budget)?;
         let plane = component as usize;
-        let output = component.point(point);
+        let output = analyzer_playback::regions::RegionProbe::plane_layout(self)
+            .point(component, point)
+            .ok_or(EvidenceError::OutsidePicture)?;
         let scale = self.scale(plane);
         let (x, y) = (scale.map_or(output.0, |k| k.coded(output.0)), output.1);
         let (_, b, tx) = self

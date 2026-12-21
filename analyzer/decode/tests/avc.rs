@@ -152,7 +152,13 @@ fn loop_filter_windows_span_both_sides_of_avc_edges() {
         for (c, region) in filters.planes.iter().enumerate() {
             assert!(region.after_sao.is_none());
             for (k, pos) in [point, neighbor].into_iter().enumerate() {
-                let i = region.index_at(Component::ALL[c].point(pos)).unwrap();
+                let i = region
+                    .index_at(
+                        analyzer_playback::PlaneLayout::Yuv420
+                            .point(Component::ALL[c], pos)
+                            .unwrap(),
+                    )
+                    .unwrap();
                 assert_eq!(
                     (region.pre_filter[i], region.output()[i]),
                     (before[k][c], after[k][c])

@@ -249,7 +249,7 @@ pub(super) fn inspect(
     cx: &App,
 ) -> Div {
     let mut panel = div().flex_none().flex().flex_col().w_full();
-    let video = services.viewport.read(cx).video;
+    let mut video = services.viewport.read(cx).video;
     let Some(details) = probe.details(point) else {
         return panel;
     };
@@ -277,7 +277,21 @@ pub(super) fn inspect(
     let crop = map.picture_geometry().crop;
     let coded = probe.coded_luma((point.0 + crop.x, point.1 + crop.y));
     let viewport = services.viewport.clone();
+    let layout = probe.plane_layout();
+    if layout != frame.layout {
+        return panel.child(note(t!("region_unverified")));
+    }
+    if !layout.components().contains(&video.region_component) {
+        video.region_component = Component::Y;
+        video.region_coefficient = 0;
+        video.region_input_page = 0;
+    }
     let component = video.region_component;
+    let choices: Vec<_> = layout
+        .components()
+        .iter()
+        .map(|&c| (frame.component_name(c), c))
+        .collect();
     let mut sample = group()
         .id("region-sample")
         .child(heading(t!("region_samples")))
@@ -289,11 +303,7 @@ pub(super) fn inspect(
             "region-component",
             t!("matrix_component"),
             component,
-            &[
-                ("Y", Component::Y),
-                ("Cb", Component::Cb),
-                ("Cr", Component::Cr),
-            ],
+            &choices,
             move |c, _, cx| {
                 update_video(&viewport, cx, |v| {
                     v.region_component = c;
@@ -312,15 +322,18 @@ pub(super) fn inspect(
             for (key, text) in &trace.fields {
                 sample = sample.child(value(*key, text.clone()));
             }
-            if trace.resampling.is_some() {
-                let out = component.point((point.0 + crop.x, point.1 + crop.y));
+            if trace.resampling.is_some()
+                && let Some(out) = probe
+                    .plane_layout()
+                    .point(component, (point.0 + crop.x, point.1 + crop.y))
+            {
                 sample = sample.child(value(
                     t!("region_output_position"),
                     format!("{}, {}", out.0, out.1),
                 ));
             }
             sample = sample.child(value(
-                format!("{component:?} · X, Y"),
+                format!("{} · X, Y", frame.component_name(component)),
                 format!("{}, {}", position.0, position.1),
             ));
             panel.child(sample).child(samples(
@@ -328,7 +341,7 @@ pub(super) fn inspect(
                 &store.active_tab().session,
                 &video,
                 crop,
-                frame.source_bit_depth,
+                frame,
                 trace,
             ))
         }
@@ -353,6 +366,7 @@ enum Surface {
 fn visible_sample(
     rect: BlockRect,
     crop: BlockRect,
+    layout: PlaneLayout,
     component: Component,
     columns: Option<&[std::ops::Range<u32>]>,
     index: usize,
@@ -372,10 +386,7 @@ fn visible_sample(
         rect.x.checked_add(col as u32)?
     };
     let y = rect.y.checked_add((index / stride) as u32)?;
-    let scale = if component == Component::Y { 1 } else { 2 };
-    let x = x.checked_mul(scale)?.checked_sub(crop.x)?;
-    let y = y.checked_mul(scale)?.checked_sub(crop.y)?;
-    (x < crop.width && y < crop.height).then_some((x, y))
+    layout.visible_luma(component, crop, (x, y))
 }
 
 fn reading(read: &analyzer_playback::dependencies::SampleRead) -> Div {
@@ -420,9 +431,11 @@ fn samples(
     session: &AnalysisSession,
     video: &VideoViewport,
     crop: BlockRect,
-    depth: u8,
+    frame: &DecodedVideoFrame,
     trace: SampleEvidence,
 ) -> Div {
+    let depth = frame.source_bit_depth;
+    let layout = frame.layout;
     let block = &trace.block;
     let rect = block.rect;
     let i = trace.selected;
@@ -546,7 +559,7 @@ fn samples(
                             return;
                         }
                         if let Some(at) =
-                            visible_sample(rect, crop, component, columns.as_deref(), index)
+                            visible_sample(rect, crop, layout, component, columns.as_deref(), index)
                         {
                             v.locked = Some(at);
                             v.region_input_page = 0;
@@ -793,15 +806,36 @@ mod tests {
         };
         let spans = [6..8, 8..9, 9..11, 11..11];
         assert_eq!(
-            visible_sample(rect, crop, Component::Y, Some(&spans), 6),
+            visible_sample(
+                rect,
+                crop,
+                PlaneLayout::Yuv420,
+                Component::Y,
+                Some(&spans),
+                6
+            ),
             Some((9, 1))
         );
         assert_eq!(
-            visible_sample(rect, crop, Component::Y, Some(&spans), 7),
+            visible_sample(
+                rect,
+                crop,
+                PlaneLayout::Yuv420,
+                Component::Y,
+                Some(&spans),
+                7
+            ),
             None
         );
         assert_eq!(
-            visible_sample(rect, crop, Component::Y, Some(&spans), 16),
+            visible_sample(
+                rect,
+                crop,
+                PlaneLayout::Yuv420,
+                Component::Y,
+                Some(&spans),
+                16
+            ),
             None
         );
         let out = BlockRect {
@@ -810,13 +844,16 @@ mod tests {
             ..rect
         };
         assert_eq!(
-            visible_sample(out, crop, Component::Y, None, 9),
+            visible_sample(out, crop, PlaneLayout::Yuv420, Component::Y, None, 9),
             Some((10, 1))
         );
         assert_eq!(
-            visible_sample(rect, crop, Component::Cb, None, 5),
+            visible_sample(rect, crop, PlaneLayout::Yuv420, Component::Cb, None, 5),
             Some((10, 2))
         );
-        assert_eq!(visible_sample(rect, crop, Component::Cr, None, 6), None);
+        assert_eq!(
+            visible_sample(rect, crop, PlaneLayout::Yuv420, Component::Cr, None, 6),
+            None
+        );
     }
 }

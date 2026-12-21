@@ -6,7 +6,6 @@ use crate::{components::slots::StageSlotContribution, presenters::registry::Stag
 /// codec hints, RTP stats) to inject widgets into [`crate::components::slots::StageShell`] slots
 /// without subclassing or modifying base [`crate::presenters::StagePresenter`]s.
 pub trait StageContributor: Send + Sync {
-    #[allow(dead_code)]
     fn id(&self) -> &'static str;
 
     /// Optional detail for the same selection. A provider can expose

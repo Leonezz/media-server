@@ -38,7 +38,9 @@ impl Probe<'_> {
             .enumerate()
         {
             let s = usize::from(c != 0);
-            let (x, y) = inputs.selected(c);
+            let Some((x, y)) = inputs.selected(c) else {
+                continue;
+            };
             let stride = if c == 0 {
                 reference.y_stride()
             } else {

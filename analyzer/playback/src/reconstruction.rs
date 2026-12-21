@@ -1,4 +1,4 @@
-//! Native-precision observations for a single locked point in a 4:2:0 picture.
+//! Native-precision observations for a single locked point in a picture.
 //! Each component owns its block. Prediction and transform boundaries can differ.
 
 use crate::model::BlockRect;
@@ -13,18 +13,11 @@ pub enum Component {
 
 impl Component {
     pub const ALL: [Self; 3] = [Self::Y, Self::Cb, Self::Cr];
-
-    /// Apply subsampling after the visible-to-coded crop translation.
-    pub fn point(self, (x, y): (u32, u32)) -> (u32, u32) {
-        match self {
-            Self::Y => (x, y),
-            Self::Cb | Self::Cr => (x / 2, y / 2),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reconstruction {
+    pub layout: crate::PlaneLayout,
     pub bit_depth: u8,
     pub planes: [Result<ReconstructionBlock, &'static str>; 3],
 }

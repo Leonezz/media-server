@@ -172,7 +172,10 @@ pub fn project_reconstruction(
         .as_ref()
         .map_err(|&e| e)?;
     let area = block.rect;
-    let (px, py) = selection.component.point(coded);
+    let (px, py) = data
+        .layout
+        .point(selection.component, coded)
+        .ok_or_else(|| t!("recon_outside"))?;
     let (x, y) = (px.wrapping_sub(area.x), py.wrapping_sub(area.y));
     if x >= area.width || y >= area.height {
         return Err(t!("recon_outside"));
@@ -490,9 +493,29 @@ mod tests {
             pre_filter: [106, 111, 121, 126].repeat(4),
         };
         Reconstruction {
+            layout: analyzer_playback::PlaneLayout::Yuv420,
             bit_depth: 8,
             planes: [Err("Missing Y"), Ok(block), Err("Missing Cr")],
         }
+    }
+
+    #[test]
+    fn component_markers_follow_the_captured_plane_layout() {
+        use analyzer_playback::PlaneLayout::*;
+        let mut data = chroma();
+        let selection = ReconstructionSelection::default().component(Component::Cb);
+        for (layout, point) in [
+            (Yuv420, (15, 5)),
+            (Yuv422, (15, 2)),
+            (Yuv440, (7, 5)),
+            (Yuv444, (7, 2)),
+        ] {
+            data.layout = layout;
+            let view = project_reconstruction(&data, point, selection).unwrap();
+            assert_eq!(view.samples.marker, Some(11));
+        }
+        data.layout = Monochrome;
+        assert!(project_reconstruction(&data, (15, 5), selection).is_err());
     }
 
     #[test]

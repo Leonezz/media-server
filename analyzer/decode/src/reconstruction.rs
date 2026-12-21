@@ -12,6 +12,7 @@ use crate::prediction::rect;
 pub(crate) struct ReconstructionCapture {
     point: (u32, u32),
     depth: u8,
+    layout: analyzer_playback::PlaneLayout,
     planes: [Option<Result<ReconstructionBlock, &'static str>>; 3],
 }
 
@@ -42,16 +43,17 @@ pub(crate) fn samples<T: Copy + Into<u16>>(
 }
 
 impl ReconstructionCapture {
-    pub fn new(point: (u32, u32), depth: u8) -> Self {
+    pub fn new(point: (u32, u32), depth: u8, layout: analyzer_playback::PlaneLayout) -> Self {
         Self {
             point,
             depth,
+            layout,
             planes: [const { None }; 3],
         }
     }
 
     pub fn selected(&self, c: usize, x: usize, y: usize, n: usize) -> Option<BlockRect> {
-        let (px, py) = Component::ALL[c].point(self.point);
+        let (px, py) = self.layout.point(Component::ALL[c], self.point)?;
         ((px as usize).wrapping_sub(x) < n && (py as usize).wrapping_sub(y) < n)
             .then(|| rect(x, y, n, n))
     }
@@ -108,12 +110,13 @@ impl ReconstructionCapture {
 
     pub fn coding_unit(&mut self, x: usize, y: usize, n: usize, source: ResidualSource) {
         if self.selected(0, x, y, n).is_some() {
-            for c in 0..3 {
-                let shift = usize::from(c != 0);
-                let size = n >> shift;
+            for component in Component::ALL {
+                let Some((sx, sy)) = self.layout.sampling(component) else {
+                    continue;
+                };
                 self.direct(
-                    c,
-                    rect(x >> shift, y >> shift, size, size),
+                    component as usize,
+                    rect(x >> sx, y >> sy, n >> sx, n >> sy),
                     source.clone(),
                     None,
                 );
@@ -139,6 +142,7 @@ impl ReconstructionCapture {
 
     pub fn finish(self) -> Box<Reconstruction> {
         Box::new(Reconstruction {
+            layout: self.layout,
             bit_depth: self.depth,
             planes: self.planes.map(|plane| {
                 let block = plane.ok_or("Decoder did not expose this reconstruction block")??;
@@ -254,7 +258,8 @@ mod tests {
 
     #[test]
     fn missing_duplicate_and_partial_blocks_cannot_synthesize_a_predictor() {
-        let mut capture = ReconstructionCapture::new((9, 9), 8);
+        let mut capture =
+            ReconstructionCapture::new((9, 9), 8, analyzer_playback::PlaneLayout::Yuv420);
         capture.uncoded(0, 0, 0, 4, None);
         capture.uncoded(1, 4, 4, 4, None);
         capture.uncoded(1, 4, 4, 4, None);
@@ -270,7 +275,8 @@ mod tests {
 
     #[test]
     fn clipping_checks_every_sample_at_native_depth_and_keeps_errors_local() {
-        let mut capture = ReconstructionCapture::new((0, 0), 10);
+        let mut capture =
+            ReconstructionCapture::new((0, 0), 10, analyzer_playback::PlaneLayout::Yuv420);
         let mut residual = vec![24; 16];
         residual[15] = 32;
         for c in 0..3 {
@@ -297,7 +303,8 @@ mod tests {
 
     #[test]
     fn invalid_scan_and_missing_inverse_input_are_not_partial_observations() {
-        let mut capture = ReconstructionCapture::new((0, 0), 8);
+        let mut capture =
+            ReconstructionCapture::new((0, 0), 8, analyzer_playback::PlaneLayout::Yuv420);
         for c in 0..3 {
             let mut t = transform();
             match c {

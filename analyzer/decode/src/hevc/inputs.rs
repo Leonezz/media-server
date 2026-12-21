@@ -34,7 +34,9 @@ impl Interpolation<'_> {
         let Some(&Some(frame)) = inputs.slots[self.list].get(self.slot) else {
             return inputs.fail(c, "Unresolved HEVC reference");
         };
-        let (x, y) = inputs.selected(c);
+        let Some((x, y)) = inputs.selected(c) else {
+            return;
+        };
         let (xb, yb, width) = self.block;
         let (u, v) = (x as usize - xb, y as usize - yb);
         let (fx, fy) = self.phase;
@@ -124,7 +126,9 @@ pub(super) fn deblock(
         apply_in_loop_filters(cur, scratch);
         inactive(cur, &mut off);
         for (c, pl) in cur.pic.planes.iter().enumerate() {
-            let (u, v) = inputs.selected(c);
+            let Some((u, v)) = inputs.selected(c) else {
+                continue;
+            };
             inputs.check_edge(c, vertical, pl.get(u as usize, v as usize));
         }
     }
@@ -133,7 +137,9 @@ pub(super) fn deblock(
 // The backend dispatches one edge per eight component samples. The luma
 // decision uses both ends of a four-line segment. A chroma lane is independent.
 fn edge(cur: &CurrentPicture, inputs: &mut InputCapture, c: usize, vertical: bool) {
-    let (x, y) = inputs.selected(c);
+    let Some((x, y)) = inputs.selected(c) else {
+        return;
+    };
     let luma = c == 0;
     let s = usize::from(!luma);
     let (across, along) = if vertical { (x, y) } else { (y, x) };
@@ -241,7 +247,9 @@ fn edge(cur: &CurrentPicture, inputs: &mut InputCapture, c: usize, vertical: boo
 pub(super) fn sao(cur: &CurrentPicture, inputs: &mut InputCapture) {
     let st = &cur.state;
     for (c, pl) in cur.pic.planes.iter().enumerate() {
-        let (x, y) = inputs.selected(c);
+        let Some((x, y)) = inputs.selected(c) else {
+            continue;
+        };
         let s = usize::from(c != 0);
         let (xl, yl) = ((x as usize) << s, (y as usize) << s);
         let ct = st.ctb_of(xl, yl);
@@ -363,6 +371,7 @@ mod tests {
                             geometry,
                             &[vec![Some(FrameId(1))], vec![]],
                             depth,
+                            analyzer_playback::PlaneLayout::Yuv420,
                         );
                         Interpolation {
                             reference: &picture,

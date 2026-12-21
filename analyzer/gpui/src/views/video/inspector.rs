@@ -10,7 +10,7 @@ use analyzer_playback::model::VideoBlock;
 use gpui::Div;
 use rust_i18n::t;
 
-pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div {
+pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
     let store = services.engine.read(cx);
     let state = store.active_decode_state();
     let Some(frame) = state.and_then(DecodeState::frame) else {
@@ -18,10 +18,7 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
             Some(DecodeState::Undecodable { missing_prereq, .. }) => missing_prereq.to_string(),
             _ => t!("pixel_decoding").into_owned(),
         };
-        let panel = group().child(note(reason));
-        return panel.when_some(super::regions::hidden(services, id, cx), |el, users| {
-            el.child(users)
-        });
+        return group().child(note(reason));
     };
     let video = &services.viewport.read(cx).video;
     let locked = video.locked.is_some();
@@ -51,7 +48,12 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
         )
         .child(value(
             t!("stage_resolution"),
-            format!("{} × {}", frame.width, frame.height),
+            format!(
+                "{} × {} · {}",
+                frame.width,
+                frame.height,
+                frame.layout.label()
+            ),
         ));
     if frame.source_bit_depth != 8 {
         let depth = t!("pixel_depth", depth = frame.source_bit_depth).into_owned();
@@ -63,13 +65,11 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
     let mut content = div().w_full().flex_none().flex().flex_col();
     let sampled = video.probe().and_then(|(x, y)| frame.probe_pixel(x, y));
     if let Some(pixel) = sampled {
+        let (planes, values) = super::probe::sample_values(frame, &pixel);
         let swatch = u32::from_be_bytes([0, pixel.r, pixel.g, pixel.b]);
         probe = probe
             .child(value("X, Y", format!("{}, {}", pixel.x, pixel.y)))
-            .child(value(
-                "Y, Cb, Cr",
-                format!("{}   {}   {}", pixel.luma_y, pixel.chroma_u, pixel.chroma_v),
-            ))
+            .child(value(planes, values))
             .child(
                 div()
                     .flex()
@@ -100,7 +100,111 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                 .into_owned(),
             ));
         content = content.child(probe);
-        if let Some(block) = frame.blocks.as_ref().and_then(|m| m.at(pixel.x, pixel.y)) {
+    } else {
+        content = content.child(probe.child(note(if interactive {
+            t!("pixel_help")
+        } else {
+            t!("pixel_current")
+        })));
+    }
+    content
+}
+
+/// The preview owns both optional views. A provider may supply either
+/// the motion grid, the sample pipeline or both on the same picture.
+pub struct BlockEvidenceContributor;
+
+impl StageContributor for BlockEvidenceContributor {
+    fn id(&self) -> &'static str {
+        "video.blocks"
+    }
+
+    fn contribute(
+        &self,
+        ctx: &StageRenderContext<'_>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Vec<StageSlotContribution> {
+        let StageDataKind::Video { .. } = ctx.stage else {
+            return Vec::new();
+        };
+        let services = ctx.services;
+        let store = services.engine.read(cx);
+        if store.active_prediction().is_some() {
+            return Vec::new();
+        }
+        let Some(frame) = store.active_decode_state().and_then(DecodeState::frame) else {
+            return Vec::new();
+        };
+        let vp = services.viewport.read(cx);
+        let item = if frame
+            .blocks
+            .as_ref()
+            .is_some_and(|m| m.motion_grid().is_some())
+        {
+            blocks::buttons(
+                services,
+                &vp.video,
+                vp.stage_size.get().width < crate::design::metrics().small * 69.,
+            )
+            .into_any_element()
+        } else if frame.blocks.as_ref().is_some_and(|m| m.regions().is_some()) {
+            regions::controls(services, &vp.video).into_any_element()
+        } else if let Some(reason) = frame.block_error.as_ref() {
+            let reason = reason.to_string();
+            readout("video-blocks-unavailable", reason.clone())
+                .text_xs()
+                .text_color(colors::text_secondary())
+                .child(t!("canvas_no_blocks"))
+                .tooltip(move |w, cx| Tooltip::new(reason.clone()).build(w, cx))
+                .into_any_element()
+        } else {
+            return Vec::new();
+        };
+        vec![StageSlotContribution::new(
+            StageSlotLocation::HeaderLeft,
+            item,
+        )]
+    }
+
+    fn inspect(&self, ctx: &StageRenderContext<'_>, cx: &App) -> Option<AnyElement> {
+        let StageDataKind::Video { frame_id, .. } = ctx.stage else {
+            return None;
+        };
+        let id = *frame_id;
+        let services = ctx.services;
+        let store = services.engine.read(cx);
+        let state = store.active_decode_state();
+        let Some(frame) = state.and_then(DecodeState::frame) else {
+            return super::regions::hidden(services, id, cx).map(IntoElement::into_any_element);
+        };
+        let mut content = div().w_full().flex_none().flex().flex_col();
+        let Some(map) = frame.blocks.as_ref() else {
+            content = content.child(
+                group()
+                    .child(heading(t!("pixel_blocks_unavailable")))
+                    .child(note(
+                        frame
+                            .block_error
+                            .as_ref()
+                            .map(|error| {
+                                format!(
+                                    "{}\n{error}",
+                                    t!("ref_block_reason", frame = error.frame_id().0)
+                                )
+                            })
+                            .unwrap_or_else(|| t!("pixel_no_blocks").into_owned()),
+                    )),
+            );
+            return Some(content.into_any_element());
+        };
+        let video = &services.viewport.read(cx).video;
+        let (x, y) = video.probe()?;
+        frame.probe_pixel(x, y)?;
+        let interactive =
+            store.engine.secondary_tab().is_none() && store.active_prediction().is_none();
+        let locked = video.locked.is_some();
+        if let Some(block) = map.at(x, y) {
             content = content.child(block_details(
                 services,
                 id,
@@ -108,10 +212,9 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                 interactive && locked && matches!(state, Some(DecodeState::Ready(_))),
                 cx,
             ));
-        } else if let Some(region) = frame
-            .blocks
-            .as_ref()
-            .and_then(|map| map.region_at(pixel.x, pixel.y))
+        }
+        if let Some(region) = map.region_at(x, y)
+            && (map.motion_grid().is_none() || map.regions().is_some())
         {
             let rect = region.rect;
             let mut section = group()
@@ -151,44 +254,12 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                 );
             }
             content = content.child(section);
-            if let Some(map) = frame.blocks.as_ref()
-                && let Some(regions) = map.regions()
-            {
-                content = content.child(super::regions::inspect(
-                    services,
-                    id,
-                    regions,
-                    (pixel.x, pixel.y),
-                    cx,
-                ));
-            }
         }
-    } else {
-        content = content.child(probe.child(note(if interactive {
-            t!("pixel_help")
-        } else {
-            t!("pixel_current")
-        })));
+        if let Some(regions) = map.regions() {
+            content = content.child(super::regions::inspect(services, id, regions, (x, y), cx));
+        }
+        Some(content.into_any_element())
     }
-    if frame.blocks.is_none() {
-        content = content.child(
-            group()
-                .child(heading(t!("pixel_blocks_unavailable")))
-                .child(note(
-                    frame
-                        .block_error
-                        .as_ref()
-                        .map(|error| {
-                            format!(
-                                "{}\n{error}",
-                                t!("ref_block_reason", frame = error.frame_id().0)
-                            )
-                        })
-                        .unwrap_or_else(|| t!("pixel_no_blocks").into_owned()),
-                )),
-        );
-    }
-    content
 }
 
 fn block_details(

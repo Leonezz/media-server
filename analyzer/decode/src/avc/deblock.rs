@@ -67,7 +67,9 @@ pub(super) fn observe(
                     {
                         let (n, stride) = if c == 0 { (4, ys) } else { (2, cs) };
                         let (x, y) = (bx * n, by * n);
-                        let (u, v) = inputs.selected(c);
+                        let Some((u, v)) = inputs.selected(c) else {
+                            continue;
+                        };
                         let (u, v) = (u as usize, v as usize);
                         let (position, edge, line) = if vertical {
                             (u, x, v.wrapping_sub(y))

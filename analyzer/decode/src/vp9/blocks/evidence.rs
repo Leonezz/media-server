@@ -30,7 +30,9 @@ impl Map {
         } else {
             mi.uv_tx_size()
         };
-        let (x, y) = component.point(point);
+        let (x, y) = analyzer_playback::regions::RegionProbe::plane_layout(self)
+            .point(component, point)
+            .ok_or(EvidenceError::OutsidePicture)?;
         let rect = transform((x, y), tx);
         let side = rect.width as usize;
         let selected = (y - rect.y) as usize * side + (x - rect.x) as usize;

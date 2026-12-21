@@ -61,7 +61,13 @@ pub fn project_filters(
     let c = selection.component as usize;
     let region = &data.planes[c];
     let locked = region
-        .index_at(selection.component.point(trace.coded))
+        .index_at(
+            trace
+                .reconstruction
+                .layout
+                .point(selection.component, trace.coded)
+                .ok_or_else(|| t!("filter_outside"))?,
+        )
         .ok_or(t!("filter_outside"))?;
     let settings = describe_settings(trace.block, data.settings, c)?;
     compare(region, locked, selection, settings)

@@ -15,6 +15,7 @@ pub(crate) struct InputCapture {
     pub point: Point,
     pub slots: [Vec<Option<FrameId>>; 2],
     depth: u8,
+    layout: analyzer_playback::PlaneLayout,
     data: Box<SampleInputs>,
 }
 
@@ -24,10 +25,12 @@ impl InputCapture {
         geometry: PictureGeometry,
         lists: &[Vec<Option<FrameId>>; 2],
         depth: u8,
+        layout: analyzer_playback::PlaneLayout,
     ) -> Self {
         Self {
             point,
             slots: lists.clone(),
+            layout,
             depth,
             data: Box::new(SampleInputs {
                 geometry,
@@ -36,8 +39,8 @@ impl InputCapture {
         }
     }
 
-    pub fn selected(&self, c: usize) -> Point {
-        Component::ALL[c].point(self.point)
+    pub fn selected(&self, c: usize) -> Option<Point> {
+        self.layout.point(*Component::ALL.get(c)?, self.point)
     }
 
     #[cfg(test)]
@@ -88,7 +91,9 @@ impl InputCapture {
         left: impl Iterator<Item = Option<T>>,
         corner: Option<T>,
     ) {
-        let (x, y) = self.selected(c);
+        let Some((x, y)) = self.selected(c) else {
+            return;
+        };
         if x.wrapping_sub(block.x) >= block.width || y.wrapping_sub(block.y) >= block.height {
             return;
         }
@@ -138,7 +143,9 @@ impl InputCapture {
         filters: Option<&FilterTrace>,
     ) -> Box<SampleInputs> {
         for c in 0..3 {
-            let point = self.selected(c);
+            let Some(point) = self.selected(c) else {
+                continue;
+            };
             let plane = &mut self.data.planes[c];
             if let Err(reason) = verify(plane, unit, &self.slots, c, point, reconstruction, filters)
             {
