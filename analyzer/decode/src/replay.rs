@@ -17,7 +17,7 @@ pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
 }
 
 pub(super) fn start(session: &AnalysisSession, id: FrameId) -> Option<FrameId> {
-    let key = session.nearest_keyframe_before(id)?;
+    let key = session.nearest_restart_before(id)?;
     continuous(sample(session, key), sample(session, id)).then_some(key)
 }
 
@@ -142,13 +142,13 @@ impl Seek<'_> {
             None if syntax => target.id,
             None => {
                 return Err(fail(
-                    "Missing keyframe in this configuration and continuity interval",
+                    "Missing restart point in this configuration and continuity interval",
                 ));
             }
         };
         if observe_from < key || observe_from > target.id {
             return Err(fail(
-                "Reconstruction is outside the current keyframe interval",
+                "Reconstruction is outside the current replay interval",
             ));
         }
         let key_sample = sample(session, key);
@@ -196,7 +196,7 @@ impl Seek<'_> {
                 if (record.is_corrupted || record.is_error_propagated)
                     && !(syntax && id == target.id)
                 {
-                    return Err("Damaged data. A new keyframe is required".into());
+                    return Err("Damaged data. A new restart point is required".into());
                 }
                 if record.codec != target.codec || !continuous(key_sample, sample(session, id)) {
                     return Err(

@@ -64,6 +64,11 @@ impl VideoAnalyzer for Visibility {
             let unit = r.children().next().unwrap();
             let frame =
                 Vp8Frame::decode_exact(r.source.slice_bytes(unit.byte_range.clone())?).unwrap();
+            // This synthetic grammar resets its entire state on a hidden
+            // picture without promoting the record to an export keyframe.
+            if !frame.header.show_frame {
+                graph.set_restart(r.frame.id, crate::presentation::Restart::Candidate);
+            }
             graph.reconstruct(
                 r.frame.id,
                 r.frame.track_id,
@@ -154,6 +159,19 @@ fn one_binding_drives_both_envelopes_through_lineage_and_syntax() {
         assert_eq!(graph.has_display(FrameId(0)), Some(false));
         assert_eq!(graph.has_display(FrameId(1)), Some(true));
         assert!(session.frames[2].is_corrupted);
+        assert!(!session.frames[0].is_error_propagated);
+        assert!(!session.frames[1].is_error_propagated);
+        assert_eq!(session.nearest_restart_before(FrameId(0)), Some(FrameId(0)));
+        assert_eq!(session.nearest_restart_before(FrameId(1)), Some(FrameId(0)));
+        assert_eq!(session.nearest_restart_before(FrameId(2)), Some(FrameId(0)));
+        assert_eq!(session.nearest_restart_before(FrameId(3)), None);
+        assert_eq!(session.nearest_keyframe_before(FrameId(1)), None);
+        assert_eq!(session.export_start_frame(1), 1);
+        assert!(
+            session
+                .clean_keyframes(session.frames[0].track_id)
+                .is_empty()
+        );
         assert_eq!(session.sub_units[0].byte_range, origin..origin + 4);
         for (i, unit) in session.sub_units.iter().enumerate() {
             assert_eq!(unit.kind, KIND);
