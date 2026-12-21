@@ -150,14 +150,13 @@ gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre
 image = { version = "0.25", default-features = false }
 openh264 = "0.9.10"
 openh264-sys2 = "0.9.10"
-# The opt-in prediction hooks in analyzer/decode/vendor mirror these releases.
 h264r-common = "=0.1.0"
 h264r-decoder = "=0.1.0"
-rusty_h265 = "=1.0.0"
 symphonia-core = "0.6.1"
 symphonia-codec-aac = "0.6.1"
 opus = "0.4.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
+rusty_h265 = "=1.0.0"
 
 analyzer-core = { path = "analyzer/core" }
 analyzer-inputs = { path = "analyzer/inputs" }

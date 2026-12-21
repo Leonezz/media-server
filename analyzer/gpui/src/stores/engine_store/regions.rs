@@ -6,14 +6,14 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use analyzer_core::SourceId;
+use analyzer_core::{AnalysisSession, SourceId};
 use analyzer_playback::{
     DecodeState, PredictionError,
     dependencies::Point,
     reconstruction::Component,
     regions::{EvidenceError, SampleEvidence},
 };
-use analyzer_runtime::decode::DecodeKey;
+use analyzer_runtime::decode::{DecodeKey, DecodedPicture};
 use gpui::Context;
 
 use super::EngineStore;
@@ -28,6 +28,24 @@ struct Target {
 }
 
 type Outcome = Result<SampleEvidence, PredictionError>;
+
+struct RegionJob {
+    target: Target,
+    stop: Arc<AtomicBool>,
+    session: Arc<AnalysisSession>,
+    picture: DecodedPicture,
+}
+
+impl RegionJob {
+    fn run(self) -> Outcome {
+        self.picture.replay_region(
+            &self.session,
+            self.target.point,
+            self.target.component,
+            || self.stop.load(Ordering::Relaxed),
+        )
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Selection {
@@ -112,15 +130,10 @@ impl EngineStore {
             .filter(|_| self.region.target == Some(target))
     }
 
-    pub(crate) fn sync_region(
-        &mut self,
-        lock: Option<Point>,
-        component: Component,
-        cx: &mut Context<Self>,
-    ) {
+    fn region_job(&mut self, lock: Option<Point>, component: Component) -> Option<RegionJob> {
         let Some(target) = lock.and_then(|p| self.region_target(p, component)) else {
             self.region.clear();
-            return;
+            return None;
         };
         if self.region.target != Some(target) {
             let probe = self
@@ -133,27 +146,34 @@ impl EngineStore {
                 Some(Err(EvidenceError::Budget | EvidenceError::NotCaptured))
             ) {
                 self.region.clear();
-                return;
+                return None;
             }
         }
-        let Some(stop) = self.region.start(target) else {
+        let stop = self.region.start(target)?;
+        let tab = self.active_tab();
+        let frame = self.frame_for(tab).expect("selected region has a picture");
+        Some(RegionJob {
+            target,
+            stop,
+            session: tab.session.clone(),
+            picture: frame.picture.clone(),
+        })
+    }
+
+    pub(crate) fn sync_region(
+        &mut self,
+        lock: Option<Point>,
+        component: Component,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.region_job(lock, component) else {
             return;
         };
-        let tab = self.active_tab();
-        let session = tab.session.clone();
-        let picture = self
-            .frame_for(tab)
-            .expect("selected region has a picture")
-            .picture
-            .clone();
+        let target = job.target;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    picture.replay_region(&session, target.point, target.component, || {
-                        stop.load(Ordering::Relaxed)
-                    })
-                })
+                .spawn(async move { job.run() })
                 .await;
             // The store may have gone away with its window.
             let _ = this.update(cx, |store, cx| {
