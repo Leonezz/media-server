@@ -20,6 +20,8 @@ use crate::{
 pub(crate) struct Capture {
     pub point: (u32, u32),
     pub slice: usize,
+    /// Physical bits in the owning coded unit, when the decoder can attribute them.
+    pub origin: Option<std::ops::Range<u64>>,
     pub unit: Option<PredictionUnit>,
     pub reconstruction: ReconstructionCapture,
     pub filters: FilterCapture,
@@ -300,6 +302,7 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         let mut capture = Capture {
             point: coded,
             slice: block.slice_index,
+            origin: None,
             unit: None,
             reconstruction: ReconstructionCapture::new(
                 coded,
