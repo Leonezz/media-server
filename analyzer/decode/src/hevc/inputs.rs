@@ -137,6 +137,11 @@ impl h::Observer for Probe<'_> {
                 })
             })),
         };
+        if matches!(decision, Decision::Pcm | Decision::Intra { .. }) {
+            self.capture
+                .intra(area(unit.rect), unit.index, unit.partition, decision);
+            return;
+        }
         let weighting = unit.weights.map_or(Weighting::Default, |lists| {
             Weighting::Explicit(lists.map(|item| {
                 item.map(|planes| {
