@@ -107,6 +107,7 @@ impl FlvConfigs {
 #[derive(Debug, Default)]
 pub struct FlvTagIndexer {
     video_track_idx: Option<usize>,
+    video_ended: bool,
     audio: audio::AudioIndex,
     script_track_idx: Option<usize>,
     current_gop_index: u32,
@@ -395,6 +396,7 @@ fn process_decoded_flv_tag(
 ) {
     let FlvTagIndexer {
         video_track_idx,
+        video_ended,
         audio,
         script_track_idx,
         current_gop_index,
@@ -416,13 +418,15 @@ fn process_decoded_flv_tag(
                 && frame_kind != FrameKind::Signaling
                 && !tag.tag_header.filter_enabled;
             let mut config = draft.container_configs.flv.current();
-            if carries_video
-                && let Some(previous) = video_track_idx.and_then(|i| draft.tracks[i].codec.id())
-                && let Some(next) = codec.id()
-                && previous != next
-            {
-                // A → B → A must start with empty reference slots and parameter
-                // sets. Leave each previous track and its prefix history intact.
+            let changed_codec = video_track_idx
+                .and_then(|i| draft.tracks[i].codec.id())
+                .zip(codec.id())
+                .is_some_and(|(previous, next)| previous != next);
+            if carries_video && (*video_ended || changed_codec) {
+                // End markers still belong to the old sequence. Start one new
+                // track on the next configuration or payload, even with the
+                // same codec, leaving the old references and configuration intact.
+                *video_ended = false;
                 *video_track_idx = None;
                 *current_gop_index = 0;
                 *video = video::Track::default();
@@ -451,6 +455,31 @@ fn process_decoded_flv_tag(
             let payload_range = subslice_file_range(tag_range.start, base_ptr, body, tag_range.end);
             let mut sub_unit_ids = Vec::new();
             let mut frame_corrupted = false;
+
+            if frame_kind == FrameKind::Signaling && !tag.tag_header.filter_enabled {
+                // Command tags can carry the same packet type bits. They
+                // neither end a sequence nor identify skippable metadata.
+                let signal = match header {
+                    VideoTagHeader::Legacy(h) if h.video_command.is_none() => {
+                        h.avc_packet_type.map(VideoPacketType::from)
+                    }
+                    VideoTagHeader::Enhanced(h)
+                        if h.track_type.is_none() && h.tracks.len() == 1 =>
+                    {
+                        Some(h.packet_type)
+                    }
+                    _ => None,
+                };
+                match signal {
+                    Some(VideoPacketType::Metadata) => {
+                        draft.container_configs.video_metadata.insert(frame_id);
+                    }
+                    Some(VideoPacketType::SequenceEnd) if track.codec == codec => {
+                        *video_ended = true;
+                    }
+                    _ => {}
+                }
+            }
 
             if carries_video {
                 let binding = draft.container_configs.video.get(&codec);
@@ -780,6 +809,10 @@ mod tests {
         for frame in &local.frames {
             let offset = frame.byte_range.start;
             assert_eq!(live.flv_config_at(offset), local.flv_config_at(offset));
+            let metadata = |s: &crate::AnalysisSession| {
+                s.queries().container().unwrap().is_video_metadata(frame.id)
+            };
+            assert_eq!(metadata(&live), metadata(&local));
         }
         assert_eq!(
             live.presentation().samples(),
@@ -797,16 +830,131 @@ mod tests {
     }
 
     #[test]
-    fn video_codec_switch_cannot_show_a_picture_from_a_previous_track() {
-        use crate::presentation::MissingDependency;
+    fn enhanced_video_metadata_keeps_its_tag_and_never_includes_control_records() {
+        let info = b"\x02\x00\x0bonColorInfo\x03\x00\x00\x09";
+        let metadata = tag_bytes(9, &[b"\x94vp09", info]);
+        let session = video_file_and_capture(&[
+            tag_bytes(9, &[b"\x90vp09\x00\x1f\x82\x01\x01\x01\x00\x00"]),
+            metadata.clone(),
+            tag_bytes(9, &[b"\x92vp09"]),
+            tag_bytes(9, &[b"\xd0\x00"]),
+            tag_bytes(9, &[b"\x90vp09\xff"]),
+        ]);
+        let reader = session.queries().container().unwrap();
+        let ids = session
+            .frames
+            .iter()
+            .filter(|f| reader.is_video_metadata(f.id))
+            .map(|f| f.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [FrameId(1)]);
+        let record = &session.frames[1];
+        assert_eq!(record.kind, FrameKind::Signaling);
+        assert!(record.sub_units.is_empty());
+        assert!(session.frames[4].is_corrupted);
+        let stack = session.resolve_lineage(crate::EntityAnchor::Packet(record.packet_ids[0]));
+        let view = crate::inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.error_message, None);
+        assert_eq!(view.raw_bytes, metadata);
+    }
+
+    fn first_ivf_frame(data: &'static [u8]) -> Bytes {
         use ivf_formats::{IvfFrame, IvfHeader};
 
-        let first = |data: &'static [u8]| {
-            let (_, frames) = IvfHeader::decode_prefix(Bytes::from_static(data)).unwrap();
-            IvfFrame::decode_prefix(frames).unwrap().0.payload
-        };
-        let vp9 = first(include_bytes!("../../../decode/tests/vp9.ivf"));
-        let vp8 = first(include_bytes!("../../../decode/tests/vp8.ivf"));
+        let (_, frames) = IvfHeader::decode_prefix(Bytes::from_static(data)).unwrap();
+        IvfFrame::decode_prefix(frames).unwrap().0.payload
+    }
+
+    #[test]
+    fn video_sequence_end_retires_the_slots_and_configuration_only_once() {
+        use crate::presentation::MissingDependency;
+
+        let vp9 = first_ivf_frame(include_bytes!("../../../decode/tests/vp9.ivf"));
+        let key = tag_bytes(9, &[b"\x93vp09", &vp9]);
+        let show = tag_bytes(9, &[b"\xa3vp09\x88"]);
+        let end = tag_bytes(9, &[b"\x92vp09"]);
+        let script = tag_bytes(18, &[b"\x02\0\x01x"]);
+        let s = video_file_and_capture(&[
+            tag_bytes(9, &[b"\x90vp09\x00\x1f\x82\x01\x01\x01\x00\x00"]),
+            key.clone(),
+            audio_tag(b"\xaf\0\x11\x88"),
+            script.clone(),
+            tag_bytes(9, &[b"\xd2\x00"]), // StartSeek, despite the low nibble
+            show.clone(),
+            end.clone(),
+            end,
+            tag_bytes(9, &[b"\xd0\x01"]),
+            show.clone(), // Cannot reach back through the end markers.
+            key,
+            show,
+            audio_tag(b"\xaf\x01\x42"),
+            script,
+        ]);
+        let graph = s.presentation();
+        let track = |i: usize| s.frames[i].track_id;
+        let displayed = |i| graph.displays_for_record(FrameId(i)).next().unwrap().target;
+        assert_eq!(s.tracks.len(), 4);
+        assert_eq!(track(1), track(5));
+        assert_eq!(track(1), track(8));
+        assert_eq!(displayed(5).unwrap(), displayed(1).unwrap());
+        assert_ne!(track(9), track(1));
+        assert_eq!(track(9), track(11));
+        assert_eq!(displayed(9), Err(MissingDependency::EmptySlot(0)));
+        assert_eq!(s.nearest_restart_before(FrameId(9)), None);
+        assert!(s.frames[9].is_error_propagated);
+        assert_eq!(s.nearest_restart_before(FrameId(11)), Some(FrameId(10)));
+        assert_eq!(displayed(11).unwrap(), displayed(10).unwrap());
+        assert_ne!(displayed(11), displayed(1));
+        assert!(!s.frames[11].is_error_propagated);
+        assert!(
+            graph
+                .sample_for_record(FrameId(1))
+                .unwrap()
+                .configuration
+                .is_some()
+        );
+        assert!(
+            graph
+                .sample_for_record(FrameId(10))
+                .unwrap()
+                .configuration
+                .is_none()
+        );
+        assert!(s.tracks[track(10).0 as usize].decoder_config.is_none());
+        assert_eq!(track(2), track(12));
+        assert_eq!(track(3), track(13));
+    }
+
+    #[test]
+    fn legacy_video_sequence_end_drops_the_old_nal_width_and_parameter_sets() {
+        use crate::{DecoderParameters, SampleFraming};
+
+        let avcc = [
+            1, 0x42, 0, 0x1e, 0xfd, 0xe1, 0, 8, 0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4, 1, 0, 4,
+            0x68, 0xce, 0x3c, 0x80,
+        ];
+        let s = video_file_and_capture(&[
+            tag_bytes(9, &[b"\x17\0\0\0\0", &avcc]),
+            tag_bytes(9, &[b"\x57\0\x02\0\0\0"]), // AVC command, not an end
+            tag_bytes(9, &[b"\x17\x01\0\0\0\0\x04\x65\xb8\x4a\x80"]),
+            tag_bytes(9, &[b"\x17\x02\0\0\0"]),
+            tag_bytes(9, &[b"\x17\x01\0\0\0\0\0\0\x04\x65\xb8\x4a\x80"]),
+        ]);
+        assert_eq!(s.tracks.len(), 2);
+        assert_eq!(s.frames[0].track_id, s.frames[3].track_id);
+        assert_ne!(s.frames[3].track_id, s.frames[4].track_id);
+        assert_eq!(s.sample_nalu_length_size(FrameId(2)), Some(2));
+        assert_eq!(s.sample_nalu_length_size(FrameId(4)), Some(4));
+        assert!(s.avc_parameter_sets(s.frames[2].sub_units[0]).is_some());
+        assert!(s.avc_parameter_sets(s.frames[4].sub_units[0]).is_none());
+    }
+
+    #[test]
+    fn video_codec_switch_cannot_show_a_picture_from_a_previous_track() {
+        use crate::presentation::MissingDependency;
+
+        let vp9 = first_ivf_frame(include_bytes!("../../../decode/tests/vp9.ivf"));
+        let vp8 = first_ivf_frame(include_bytes!("../../../decode/tests/vp8.ivf"));
         let session = video_file_and_capture(&[
             tag_bytes(9, &[b"\x93vp09", &vp9]),
             tag_bytes(9, &[b"\x93vp08", &vp8]),

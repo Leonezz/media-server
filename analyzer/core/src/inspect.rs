@@ -163,10 +163,13 @@ impl ByteBacking {
     }
 
     pub fn bytes(&self, session: &AnalysisSession) -> AnalyzerResult<Bytes> {
+        self.source_bytes(&session.source)
+    }
+
+    /// Indexing has a byte source before the first session is published.
+    pub fn source_bytes(&self, source: &crate::ByteSource) -> AnalyzerResult<Bytes> {
         match self {
-            Self::StreamSlice { layer_range, .. } => {
-                session.source.slice_bytes(layer_range.clone())
-            }
+            Self::StreamSlice { layer_range, .. } => source.slice_bytes(layer_range.clone()),
             Self::Reassembled { bytes, .. }
             | Self::Decoded { bytes }
             | Self::Redacted { bytes }
