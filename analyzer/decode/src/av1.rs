@@ -8,7 +8,7 @@ use crate::{
     video::{DecodePurpose, PictureDecoder},
 };
 use analyzer_core::{
-    AnalysisSession, FrameId, MediaFrame, SubUnitId, SubUnitKind,
+    AnalysisSession, FrameId, MediaFrame, SourceId, SubUnitId, SubUnitKind,
     presentation::{ActionKind, ConfigurationId, DecodeAction, MissingDependency, PictureId},
 };
 use analyzer_inputs::units;
@@ -44,6 +44,8 @@ struct State {
 mod blocks;
 
 struct Map {
+    source_id: SourceId,
+    revision: u64,
     layout: PlaneLayout,
     grain: Option<Arc<Frame>>,
     picture: PictureId,
@@ -338,6 +340,8 @@ impl Av1Decoder {
                         }
                         if let Some(inspection) = read.inspection {
                             observation = Some(Map {
+                                source_id: s.source_id,
+                                revision: s.revision,
                                 layout: plane_layout(read.color),
                                 picture,
                                 grain: None,

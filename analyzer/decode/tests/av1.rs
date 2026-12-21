@@ -4,7 +4,7 @@
 // FFmpeg/libdav1d -fps_mode passthrough with aomdec --rawvideo at native depth.
 // -grain-ref was also decoded with dav1d --filmgrain 0.
 use analyzer_core::{
-    AnalysisSession, FrameId,
+    AnalysisSession, FrameId, SubUnitId,
     presentation::{ActionKind, PictureId},
 };
 use analyzer_decode::{DecodeState, DecodedVideoFrame, VideoDecoder, playback};
@@ -150,6 +150,7 @@ fn hidden_update_is_not_displayed_until_requested() {
     let frame = ready(analysis);
     let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
     assert!(probe.details((81, 66)).is_some());
+    assert_eq!(probe.origin((0, 0)).unwrap().bits, 175..192);
     assert_eq!(
         probe.sample((81, 66), Component::Y).unwrap_err(),
         analyzer_playback::regions::EvidenceError::NotCaptured
@@ -404,6 +405,8 @@ fn separate_tile_groups_link_to_their_own_bytes_in_ivf_and_raw_obu() {
             for (x, n) in [(0, 1), (127, 1), (128, 2), (191, 2)] {
                 let u = map.region_at(x, 32).unwrap().unit.unwrap();
                 assert_eq!(u, a.units[n]);
+                let origin = map.regions().unwrap().origin((x, 32)).unwrap();
+                assert_eq!(origin.resolve(s).unwrap().id, u);
                 assert_eq!(graph.action_for_unit(u).unwrap().id, a.id);
                 let raw = s
                     .source
@@ -1126,4 +1129,130 @@ fn redundant_frame_headers_validate_without_renumbering_the_tile_owners() {
     let map = f.blocks.as_ref().unwrap();
     assert_eq!(map.region_at(0, 0).unwrap().unit, Some(a.units[1]));
     assert_eq!(map.region_at(191, 0).unwrap().unit, Some(a.units[3]));
+    check_origin(&session, &f, (127, 32), a.units[1], 412, 7336..7343);
+    check_origin(&session, &f, (128, 32), a.units[3], 416, 1353..1483);
+}
+
+fn check_origin(
+    s: &AnalysisSession,
+    frame: &DecodedVideoFrame,
+    point: (u32, u32),
+    owner: SubUnitId,
+    index: usize,
+    expected: std::ops::Range<u64>,
+) {
+    use wire_codec::{BitHit, BitPos, InspectFocus};
+    let map = frame.blocks.as_ref().unwrap();
+    let probe = map.regions().unwrap();
+    assert!(probe.origin((frame.width, 0)).is_none());
+    let origin = probe.origin(point).unwrap();
+    assert_eq!(origin.bits, expected);
+    assert_eq!(map.region_at(point.0, point.1).unwrap().unit, Some(owner));
+    let unit = origin.resolve(s).unwrap();
+    assert_eq!(unit.id, owner);
+    let focus = InspectFocus::Byte((origin.bits.start / 8) as usize);
+    let inspect = playback().unit_inspector(s, owner).unwrap();
+    let view = inspect(s, unit, Some(focus), &mut || false).unwrap();
+    assert_eq!(view.error_message, None);
+    assert_eq!(
+        &view.raw_bytes[..],
+        s.source.slice(unit.byte_range.clone()).unwrap()
+    );
+    let block = view.tree.find_by_path(&format!("block[{index}]")).unwrap();
+    assert_eq!(
+        block.span.start.to_wire_bits()..block.span.end.to_wire_bits(),
+        origin.bits
+    );
+    let BitHit::Node(mut id) = view
+        .tree
+        .node_at_bit(BitPos::from_total_bits(0, origin.bits.start as usize))
+    else {
+        panic!("the first bit should resolve inside the producing block");
+    };
+    while id != block.id {
+        id = view.tree.nodes[id.index()].parent.unwrap();
+    }
+}
+
+#[test]
+fn locked_points_follow_the_coded_block_across_super_resolution_and_redisplay() {
+    let foreign = open(include_bytes!("av1-10.ivf").as_slice());
+    for (stream, display, producer, point, index, bits) in [
+        (VIDEO, 0, 0, (0, 0), 0, 112..634),
+        (VIDEO, 1, 1, (65, 49), 232, 179..180),
+        (
+            include_bytes!("av1-sr.ivf").as_slice(),
+            0,
+            0,
+            (127, 95),
+            372,
+            19034..19069,
+        ),
+        // Separate hidden pictures in the same IVF packet, shown later.
+        (REFS, 2, 1, (0, 0), 0, 177..228),
+        (REFS, 4, 1, (127, 95), 668, 2932..2933),
+    ] {
+        let s = open(stream);
+        let graph = s.presentation();
+        let event = &graph.displays()[display];
+        let picture = graph.picture(event.target.unwrap()).unwrap();
+        let action = graph.action(picture.producer).unwrap();
+        assert_eq!(action.record, FrameId(producer));
+        assert_eq!(action.display.is_none(), picture.producer != event.trigger);
+        let frame = ready(playback().video().decode_frame(&s, FrameId(display as u32)));
+        check_origin(&s, &frame, point, action.units[0], index, bits);
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let mut origin = probe.origin(point).unwrap();
+        assert!(origin.resolve(&foreign).is_none());
+        origin.revision = s.revision + 1;
+        assert!(origin.resolve(&s).is_none());
+    }
+}
+
+#[test]
+fn zero_bit_decisions_keep_sample_details_without_borrowing_a_neighboring_span() {
+    let s = open(REFS);
+    let frame = ready(playback().video().decode_frame(&s, FrameId(2)));
+    let map = frame.blocks.as_ref().unwrap();
+    let probe = map.regions().unwrap();
+    let point = (12, 12);
+    assert!(probe.details(point).is_some());
+    assert!(probe.sample(point, Component::Y).is_ok());
+    assert!(probe.origin(point).is_none());
+    let owner = map.region_at(point.0, point.1).unwrap().unit.unwrap();
+    let unit = s.sub_unit(owner).unwrap();
+    assert_eq!(unit.frame_id, FrameId(1));
+    let inspect = playback().unit_inspector(&s, owner).unwrap();
+    let view = inspect(&s, unit, None, &mut || false).unwrap();
+    assert_eq!(view.error_message, None);
+    let scope = view.tree.find_by_path("block[99]").unwrap();
+    assert_eq!(scope.span.start.to_wire_bits(), 276);
+    assert_eq!(scope.span.end, scope.span.start);
+}
+
+#[test]
+fn raw_tile_groups_keep_distinct_byte_ranges_across_unrelated_obus() {
+    let data = include_bytes!("av1-tiles.ivf");
+    let padding = &[0x7a, 3, 0, 0, 0];
+    let raw = [
+        &data[44..72],
+        padding,
+        &data[72..1006],
+        padding,
+        &data[1006..1531],
+    ]
+    .concat();
+    let session = Inputs::from_bytes("tiles.obu", raw.into(), None).unwrap();
+    let g = session.presentation();
+    assert_eq!(g.displays().len(), 1);
+    let a = g.action(g.displays()[0].trigger).unwrap();
+    assert_eq!(a.units.len(), 3);
+    let left = session.sub_unit(a.units[1]).unwrap();
+    let right = session.sub_unit(a.units[2]).unwrap();
+    assert_ne!(left.frame_id, a.record);
+    assert_ne!(right.frame_id, left.frame_id);
+    assert_eq!(right.byte_range.start - left.byte_range.end, padding.len());
+    let f = ready(playback().video().decode_frame(&session, a.record));
+    check_origin(&session, &f, (127, 32), left.id, 412, 7336..7343);
+    check_origin(&session, &f, (128, 32), right.id, 416, 1353..1483);
 }

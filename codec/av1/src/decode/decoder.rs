@@ -178,11 +178,11 @@ impl SyntaxReader {
     fn parse<C: ByteCursor>(
         &mut self,
         obu: Av1ObuHeader,
+        unit_bytes: usize,
         c: &mut C,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Step> {
         let in_frame = obu.obu_type == Av1ObuType::Frame;
-        let payload_size = c.remaining();
         let mut frame = match obu.obu_type {
             Av1ObuType::TileGroup | Av1ObuType::RedundantFrameHeader => {
                 let pending = self
@@ -243,17 +243,18 @@ impl SyntaxReader {
                 return Err(DecodeError::Assembly("expected an AV1 picture OBU"));
             }
         };
-        let payload_offset = payload_size - c.remaining();
+        // The outer cursor is checked for exactly one OBU before commit.
+        // Count its actual extension, size bytes and any embedded frame
+        // header. Every separate tile group starts a fresh coordinate space.
+        let group_offset = unit_bytes - c.remaining();
         let next = read_tile_group(
             c,
             &frame.header,
             frame.tiles.len(),
             in_frame,
             |mut bounds, bytes, trace| {
-                // The tile range starts at the OBU payload, including the frame
-                // header for a combined OBU. Wire coordinates stay with the cursor.
-                bounds.range.start += payload_offset;
-                bounds.range.end += payload_offset;
+                bounds.range.start += group_offset;
+                bounds.range.end += group_offset;
                 let tile =
                     frame
                         .context
@@ -279,8 +280,9 @@ impl SyntaxReader {
             if cancelled() {
                 return Err(TileError::Cancelled.into());
             }
+            let unit_bytes = c.remaining();
             let (obu, mut step) =
-                Av1Obu::decode_with_payload(c, |obu, p| self.parse(obu, p, cancelled))?;
+                Av1Obu::decode_with_payload(c, |obu, p| self.parse(obu, unit_bytes, p, cancelled))?;
             // The state transition owns exactly one indexed OBU. Check the
             // outer extent before committing its reference refresh.
             if c.has_remaining() {

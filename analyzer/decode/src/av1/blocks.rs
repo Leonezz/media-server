@@ -4,6 +4,7 @@ use analyzer_playback::{
     BlockProbe, CodingRegion, PlaneLayout,
     dependencies::Point,
     model::{BlockRect, PictureGeometry},
+    prediction::UnitOrigin,
     reconstruction::Component,
     regions::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
@@ -186,6 +187,16 @@ impl BlockProbe for Map {
 }
 
 impl RegionProbe for Map {
+    fn origin(&self, point: Point) -> Option<UnitOrigin> {
+        let (index, block, _) = self.at(point)?;
+        Some(UnitOrigin {
+            source_id: self.source_id,
+            revision: self.revision,
+            unit: *self.units.get(usize::from(block.group))?,
+            bits: self.inspection.block_bits(index)?,
+        })
+    }
+
     fn plane_layout(&self) -> PlaneLayout {
         self.layout
     }

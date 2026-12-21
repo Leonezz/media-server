@@ -635,6 +635,58 @@ const LEFT: &[u8] = &[0x22, 2, 0x80, 0x2e];
 const RIGHT: &[u8] = &[0x22, 2, 0xe0, 0x2e];
 
 #[test]
+fn block_spans_include_the_actual_obu_envelope_and_tile_size_prefix() {
+    // The same neutral 128×64 key frame in one combined OBU. Its two
+    // single-byte tiles follow the group header and tile_size_minus_1.
+    let payload = [0x10, 0, 0xc3, 0x80, 0, 0, 0x24, 0, 0, 0, 0, 0, 0x2e, 0x2e];
+    for envelope in [
+        &[0x30][..], // externally delimited
+        &[0x32, 14],
+        &[0x36, 0, 0x8e, 0], // extension and two-byte ULEB128
+    ] {
+        let obu = [envelope, &payload].concat();
+        let unit = read(&mut decoder(WIDE), &obu).unwrap().unwrap();
+        let map = unit.inspection.unwrap();
+        assert_eq!(map.block_count(), 2);
+        assert_eq!(map.block_bits(2), None);
+        let mut syntax = SyntaxReader::new(decoder(WIDE).sequence().clone());
+        let report = ParsedObu::inspect_slice_with(
+            &obu,
+            SyntaxRequest {
+                reader: &mut syntax,
+                cancelled: &mut || false,
+            },
+        );
+        assert_eq!(report.parsed.unwrap().picture.unwrap().tiles, map.tiles);
+        for t in 0..2 {
+            let offset = envelope.len() + 12 + t;
+            assert_eq!(map.tiles[t].bounds.range, offset..offset + 1);
+            let (index, block, _) = map.at(0, t * 64, 0).unwrap();
+            assert_eq!((index, usize::from(block.tile), block.group), (t, t, 0));
+            let path = format!("payload.tile[{t}].tile_data.symbols.block[{}]", t * 16);
+            let scope = report.tree.find_by_path(&path).unwrap();
+            let bits = map.block_bits(index).unwrap();
+            assert_eq!(
+                scope.span.start.to_wire_bits()..scope.span.end.to_wire_bits(),
+                bits
+            );
+            assert_eq!(scope.span.byte_range(), offset..offset + 1);
+            assert_eq!(scope.span.start, BitPos::new(offset as u32, 1));
+            assert_eq!(scope.span.end, BitPos::new(offset as u32, 6));
+            let skip = report.tree.find_by_path(&format!("{path}.skip")).unwrap();
+            assert_eq!(skip.value, SyntaxValue::Bool(false));
+            assert_eq!(skip.span.start, skip.span.end);
+            let BitHit::Node(id) = report.tree.node_at_bit(scope.span.start) else {
+                panic!("the first block bit should select the luma mode")
+            };
+            let symbol = &report.tree.nodes[id.index()];
+            assert_eq!(symbol.parent, Some(scope.id));
+            assert_eq!(symbol.name(), "intra_frame_y_mode");
+        }
+    }
+}
+
+#[test]
 fn an_identical_header_copy_preserves_the_pending_tiles() {
     let mut d = decoder(WIDE);
     assert!(read(&mut d, HEADER).unwrap().is_none());
@@ -656,9 +708,18 @@ fn an_identical_header_copy_preserves_the_pending_tiles() {
     let completed = last.parsed.unwrap().picture.unwrap();
     let map = completed.inspection.unwrap();
     assert_eq!(map.block_count(), 2);
+    let block = last
+        .tree
+        .find_by_path("payload.tile[1].tile_data.symbols.block[16]")
+        .unwrap();
     for (x, group) in [(0, 0), (64, 1)] {
-        let (_, b, _) = map.at(0, x, 0).unwrap();
+        let (index, b, _) = map.at(0, x, 0).unwrap();
         assert_eq!((b.tile, b.group), (group, group));
+        // Equal tile streams at the same local offset in two distinct OBUs.
+        assert_eq!(
+            map.block_bits(index).unwrap(),
+            block.span.start.to_wire_bits()..block.span.end.to_wire_bits()
+        );
     }
     let bit = last
         .tree

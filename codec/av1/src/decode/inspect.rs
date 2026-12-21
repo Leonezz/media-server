@@ -233,6 +233,23 @@ impl Inspection {
         self.tiles.iter().map(|t| t.blocks.len()).sum()
     }
 
+    /// Wire Inspect block scope in the complete OBU owning this block.
+    /// The index is the frame-wide ordinal returned by [Self::at]. Arithmetic
+    /// decisions without their own physical bits have no independent span.
+    pub fn block_bits(&self, index: usize) -> Option<Range<u64>> {
+        let t = self
+            .offsets
+            .partition_point(|&start| start <= index)
+            .checked_sub(1)?;
+        let tile = self.tiles.get(t)?;
+        let (pos, width) = tile.blocks.get(index - self.offsets[t])?.syntax?;
+        let bytes = &tile.bounds.range;
+        let limit = u64::from(u32::try_from(bytes.end).ok()?) * 8;
+        let start = u64::from(u32::try_from(bytes.start).ok()?) * 8 + pos.to_wire_bits();
+        let end = start + u64::from(width.get());
+        (end <= limit).then_some(start..end)
+    }
+
     /// Resolve plane coordinates to a frame-wide block ordinal, its mode
     /// record, and the exact transform covering the sample.
     pub fn at(&self, plane: usize, x: usize, y: usize) -> Option<(usize, &Leaf, &Transform)> {
