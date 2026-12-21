@@ -106,6 +106,9 @@ pub(super) enum ReplayGoal {
     /// Inspect only the selected unit. A damaged prefix is useful evidence,
     /// but it must never become a checkpoint or a reference for playback.
     UnitSyntax,
+    /// Replay the action on its original record, stopping at the selected
+    /// unit in a later record of the same track.
+    ContinuationSyntax(FrameId),
 }
 
 pub(super) struct Seek<'a> {
@@ -196,11 +199,7 @@ impl Seek<'_> {
                     .at(target.id, "picture.seek"),
             );
         }
-        let syntax = matches!(goal, ReplayGoal::UnitSyntax);
-        let bounded = matches!(
-            goal,
-            ReplayGoal::UnitSyntax | ReplayGoal::Picture(DecodePurpose::Analysis)
-        );
+        let syntax = !matches!(goal, ReplayGoal::Picture(_));
         let fail = |msg| VideoIssue::Invalid(msg).at(target.id, "picture.seek");
         let target_sample = sample(session, target.id);
         let candidate = session
@@ -236,8 +235,29 @@ impl Seek<'_> {
         let track = session.track_frames(target.track_id);
         let first = track.partition_point(|&id| id < key);
         let end = track.partition_point(|&id| id <= target.id);
-        if bounded && end.saturating_sub(first) > MAX_ANALYSIS_RECORDS {
-            return Err(fail("Picture analysis replay limit exceeded"));
+        // Actions run on their starting record but may consume later units.
+        // Use the first excluded record on this track, counting intervening
+        // metadata without charging other tracks or walking a long unit list.
+        let exceeds_budget = |from: usize| {
+            let Some(&limit) = track.get(from.saturating_add(MAX_ANALYSIS_RECORDS)) else {
+                return false;
+            };
+            match goal {
+                ReplayGoal::UnitSyntax => target.id >= limit,
+                ReplayGoal::ContinuationSyntax(owner) => target.id.max(owner) >= limit,
+                ReplayGoal::Picture(DecodePurpose::Analysis) => {
+                    target.id >= limit
+                        || track
+                            .range(first..end)
+                            .flat_map(|&id| session.presentation().actions_for_record(id))
+                            .filter_map(|action| session.sub_unit(*action.units.last()?))
+                            .any(|unit| unit.frame_id >= limit)
+                }
+                ReplayGoal::Picture(_) => false,
+            }
+        };
+        if exceeds_budget(first) {
+            return Err(FrameError::replay_limit(target.id));
         }
 
         // Never return partially advanced state to the worker. In particular,
@@ -267,8 +287,7 @@ impl Seek<'_> {
             }
             // Only metadata may separate the last decoded record from the
             // new restart. Prefer a cold seek to extending the work budget.
-            if first - next > MAX_ANALYSIS_RECORDS || (bounded && end - next > MAX_ANALYSIS_RECORDS)
-            {
+            if first - next > MAX_ANALYSIS_RECORDS || exceeds_budget(next) {
                 return false;
             }
             track.range(next..first).all(|&id| {
@@ -443,7 +462,11 @@ pub(super) fn inspect_unit<D: Default>(
         session,
         target,
         observe_from: target.id,
-        goal: ReplayGoal::UnitSyntax,
+        goal: if unit.frame_id == target.id {
+            ReplayGoal::UnitSyntax
+        } else {
+            ReplayGoal::ContinuationSyntax(unit.frame_id)
+        },
     };
     let mut selected = None;
     seek.run(&mut None, cancelled, &mut None, |decoder, record, stop| {

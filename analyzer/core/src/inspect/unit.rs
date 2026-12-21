@@ -200,18 +200,66 @@ impl InspectView {
                     && n.span.end.shifted_bytes(region.start) <= old.span.end
             })
             .ok_or(ExpansionError::NoMatch)?;
-        let roots = source
+        let mut roots = source
             .nodes
             .iter()
             .filter(|n| n.parent == Some(branch.id))
             .map(|n| n.id)
             .collect::<Vec<_>>();
-        if roots.is_empty() || !matches!(branch.value, SyntaxValue::Group) {
+        // A byte partition can own its interpretation directly or have it
+        // mounted alongside an independently traced prefix. Preserve that
+        // prefix and expose only new fields inside the exact raw partition.
+        let raw = match branch.value {
+            SyntaxValue::Group => false,
+            SyntaxValue::BytesRange { start, len }
+                if branch.span.end.shifted_bytes(region.start) == old.span.end
+                    && branch.span.byte_range().start == start as usize
+                    && branch.span.byte_range().len() == len as usize =>
+            {
+                true
+            }
+            _ => return Err(ExpansionError::NoMatch),
+        };
+        if raw && roots.is_empty() {
+            let prefix_end = self
+                .tree
+                .nodes
+                .iter()
+                .filter(|node| {
+                    node.parent == old.parent
+                        && node.id != old.id
+                        && node.span.start >= old.span.start
+                        && node.span.end <= old.span.end
+                })
+                .map(|node| node.span.end)
+                .max()
+                .unwrap_or(old.span.start);
+            roots.extend(
+                source
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        node.parent == branch.parent
+                            && node.id != branch.id
+                            && matches!(node.value, SyntaxValue::Group)
+                            && node.span.start >= branch.span.start
+                            && node.span.end <= branch.span.end
+                            && node.span.start.shifted_bytes(region.start) >= prefix_end
+                    })
+                    .map(|node| node.id),
+            );
+        }
+        if roots.is_empty() {
             return Err(ExpansionError::NoMatch);
         }
         let mut next = self.clone();
         let reject = |e| ExpansionError::rejected(e, Some(region.branch));
         let ids = next.tree.clear_children(region.branch).map_err(reject)?;
+        if raw {
+            // The basic read can own escapes in a header that overlaps this
+            // blob. Reloading a symbols page must keep their physical offsets.
+            next.tree.ebsp_escapes.clone_from(&self.tree.ebsp_escapes);
+        }
         next.blocked_ranges = self
             .blocked_ranges
             .iter()

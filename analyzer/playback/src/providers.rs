@@ -192,7 +192,39 @@ impl Diagnostic for MissingBackend {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Picture analysis replay limit exceeded")]
+struct ReplayLimit;
+
+impl Diagnostic for ReplayLimit {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(reason!(
+            "video.replay_limit",
+            records = MAX_ANALYSIS_RECORDS
+        ))
+    }
+}
+
 impl FrameError {
+    /// A range can start inside the window and finish in a later record.
+    /// Callers must be able to distinguish that limit from decoder failure.
+    #[track_caller]
+    pub fn replay_limit(id: FrameId) -> Self {
+        let stage = "picture.seek";
+        let context =
+            frame!("decode.video", frame_id = id.0, stage).with_reason(ReplayLimit.diagnostic());
+        Self::new(
+            id,
+            stage,
+            ReplayLimit.to_string(),
+            ContextError::with_frame(ReplayLimit, context),
+        )
+    }
+
+    pub fn is_replay_limit(&self) -> bool {
+        yams_diagnostics::find_source::<ReplayLimit>(self).is_some()
+    }
+
     /// A missing provider is an installation capability, not a corrupt picture.
     pub fn unavailable_codec(&self) -> Option<&str> {
         match yams_diagnostics::find_source::<MissingBackend>(self)? {
