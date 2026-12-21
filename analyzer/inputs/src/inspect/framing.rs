@@ -520,9 +520,7 @@ mod tests {
         assert_eq!(span(&frame, "frames[0]"), 12..13);
         assert_eq!(span(&frame, "frames[1]"), 13..14);
         for (index, slot) in [(0, 0), (1, 3)] {
-            let path = format!(
-                "frames[{index}].vp9_uncompressed_header.header_bits.frame_to_show_map_idx"
-            );
+            let path = format!("frames[{index}].vp9_frame.header_bits.frame_to_show_map_idx");
             let field = frame.tree.find_by_path(&path).unwrap();
             assert_eq!(field.value, SyntaxValue::UInt(slot));
             let start = BitPos::new(12 + index, 5);

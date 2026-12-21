@@ -164,6 +164,118 @@ fn superframe_hidden_update_and_display_triggers_preserve_offsets_and_timing() {
 }
 
 #[test]
+fn both_superframe_members_expand_in_their_original_ivf_coordinates() {
+    use analyzer_core::{EntityAnchor, PacketId};
+    use analyzer_inputs::inspect_lineage_node;
+    use wire_codec::{BitCoding, BitHit, BitPos, InspectFocus, SyntaxValue};
+
+    let session = open(REFS);
+    let lineage = session.resolve_lineage(EntityAnchor::Packet(PacketId(1)));
+    let mut view = inspect_lineage_node(&session, lineage.active_node().unwrap()).unwrap();
+    let original = view.raw_bytes.clone();
+    let index = view.tree.find_by_path("superframe_index").unwrap().span;
+    let units = &session.frames[1].sub_units;
+    assert_eq!(units.len(), 3);
+    assert!(playback().unit_inspector(&session, units[2]).is_none());
+    for (member, start, level) in [(0, 12, 4), (1, 1649, 12)] {
+        let root = format!("frames[{member}].vp9_frame");
+        let path = format!("{root}.coded_frame");
+        let branch = view.tree.find_by_path(&path).unwrap();
+        let region = view.unit_region(&session, branch.id).unwrap();
+        assert_eq!(region.unit, units[member]);
+        assert_eq!(region.start, start);
+        let inspect = playback().unit_inspector(&session, region.unit).unwrap();
+        let unit = session.sub_unit(region.unit).unwrap();
+        assert!(inspect(&session, unit, None, &mut || true).is_err());
+        let byte = unit.byte_range.len() - 16;
+        let page = inspect(&session, unit, Some(InspectFocus::Byte(byte)), &mut || {
+            false
+        })
+        .unwrap();
+        assert!(page.error_message.is_none(), "{:?}", page.error_message);
+        assert_eq!(
+            &page.raw_bytes[..],
+            session.source.slice(unit.byte_range.clone()).unwrap()
+        );
+        view = view.with_unit_page(&session, region, page).unwrap();
+        assert!(view.unit_loaded(region.unit));
+        assert_eq!(view.raw_bytes, original);
+        assert_eq!(
+            view.tree.find_by_path("superframe_index").unwrap().span,
+            index
+        );
+        let show = view
+            .tree
+            .find_by_path(&format!("{root}.header_bits.show_frame"))
+            .unwrap();
+        assert_eq!(show.value, SyntaxValue::Bool(member == 1));
+        let filter = view
+            .tree
+            .find_by_path(&format!(
+                "{path}.uncompressed_header.loop_filter_params.loop_filter_level"
+            ))
+            .unwrap();
+        assert_eq!(filter.value, SyntaxValue::UInt(level));
+        let pos = BitPos::new(start + byte as u32, 5);
+        let BitHit::Node(id) = view.tree.node_at_bit(pos) else {
+            panic!("unmapped arithmetic position {pos:?}")
+        };
+        let n = view.tree.get(id).unwrap();
+        assert_eq!(n.coding, BitCoding::Arithmetic);
+        assert!(n.span.contains_bit(pos));
+        let name = view.tree.node_path(id);
+        assert!(
+            name.contains(&format!("{path}.tile[0].symbols.superblock[")),
+            "{name}"
+        );
+    }
+    for &unit in &units[..2] {
+        assert!(view.unit_loaded(unit));
+        assert_eq!(view.unit_error(unit), None);
+    }
+    assert!(view.tree.has_omitted_ranges());
+}
+
+#[test]
+fn damaged_tile_retains_the_header_but_cannot_seed_another_inspection() {
+    use wire_codec::{NodeStatus, SyntaxValue};
+    let mut bytes = VIDEO.to_vec();
+    let start = open(VIDEO).frames[1].payload_range.start;
+    // The second picture has a ten-byte header and four bytes of compressed header.
+    bytes[start + 14] |= 0x80;
+    let s = open(bytes);
+    let inspect = |index: usize| {
+        let id = s.frames[index].sub_units[0];
+        playback().unit_inspector(&s, id).unwrap()(&s, s.sub_unit(id).unwrap(), None, &mut || false)
+    };
+    let bad = inspect(1).unwrap();
+    assert!(bad.error_message.is_some());
+    let size = bad
+        .tree
+        .find_by_path("uncompressed_header.header_size_in_bytes")
+        .unwrap();
+    assert_eq!(size.value, SyntaxValue::UInt(4));
+    let marker = bad.tree.find_by_path("tile[0].symbols.marker").unwrap();
+    assert_eq!(marker.status, NodeStatus::Invalid);
+    assert_eq!(marker.span.byte_range(), 14..15);
+    assert_eq!(bad.tree.diagnostics[0].span, marker.span);
+    let Err(error) = inspect(2) else {
+        panic!("a malformed prerequisite must stop contextual inspection")
+    };
+    assert_eq!(error.frame_id(), FrameId(1));
+    assert_eq!(error.stage(), "picture.decode");
+    assert!(matches!(
+        yams_diagnostics::find_source::<codec_vp9::decode::DecodeError>(&error),
+        Some(codec_vp9::decode::DecodeError::Marker)
+    ));
+    assert_eq!(
+        yams_diagnostics::DiagnosticReport::capture(&error).code(),
+        "vp9.decoder"
+    );
+    assert!(inspect(4).unwrap().error_message.is_none());
+}
+
+#[test]
 fn two_displays_in_a_record_can_be_selected_independently() {
     let original = open(REFS);
     let mut bytes = REFS[..original.frames[4].payload_range.start - 12].to_vec();

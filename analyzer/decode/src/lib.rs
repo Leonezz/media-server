@@ -22,13 +22,7 @@ mod vp9;
 /// Notices for decoder source distributed in-tree, kept with the binary
 /// even when an updater installs the executable without a resource folder.
 pub const DECODER_NOTICES: &str = concat!(
-    "fabric_vp9 (instrumented)\n",
-    include_str!("../vendor/fabric-vp9/LICENSE-MIT"),
-    "\n",
-    include_str!("../vendor/fabric-vp9/LICENSE-VP9"),
-    "\n",
-    include_str!("../vendor/fabric-vp9/PATENTS-VP9"),
-    "\nfabric_av1 (instrumented)\n",
+    "fabric_av1 (instrumented)\n",
     include_str!("../vendor/fabric-av1/LICENSE-MIT"),
     "\n",
     include_str!("../vendor/fabric-av1/LICENSE-AV1"),
@@ -85,7 +79,7 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<video::Decoder<av1::Av1Decoder>>::default(),
         },
         VideoProvider {
-            inspect_unit: None,
+            inspect_unit: Some(vp9::inspect_unit),
             codec: VP9_ID,
             create: || Box::<video::Decoder<vp9::Vp9Decoder>>::default(),
         },

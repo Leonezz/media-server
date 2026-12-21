@@ -42,6 +42,12 @@ impl<B: AsRef<[u8]>> Vp8BoolDecoder<B> {
         self.short
     }
 
+    /// Normalization shifts since initialization. Codecs sharing this coder
+    /// can trace their own symbols and enforce their partition padding rules.
+    pub fn shifted_bits(&self) -> usize {
+        self.shifted
+    }
+
     #[inline]
     pub fn read_bool(&mut self, prob: u8) -> bool {
         let bytes = self.input.as_ref();

@@ -19,7 +19,6 @@ h264r-common.workspace = true
 h264r-decoder.workspace = true
 rusty_h265.workspace = true
 fabric_av1.workspace = true
-fabric_vp9.workspace = true
 symphonia-core.workspace = true
 symphonia-codec-aac.workspace = true
 opus.workspace = true
@@ -31,4 +30,4 @@ codec-h264.workspace = true
 codec-hevc.workspace = true
 codec-av1.workspace = true
 codec-vp8 = { workspace = true, features = ["decode"] }
-codec-vp9.workspace = true
+codec-vp9 = { workspace = true, features = ["decode"] }

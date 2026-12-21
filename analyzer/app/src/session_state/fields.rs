@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, InspectTarget, InspectView, LayerRole,
+    AnalysisSession, EntityAnchor, FrameId, InspectTarget, InspectView, LayerRole, SubUnitId,
     inspect_lineage_node,
 };
 use analyzer_playback::Playback;
@@ -49,8 +49,44 @@ impl FieldReading {
 
 struct FieldContext {
     readers: Playback,
+    unit: SubUnitId,
     branch: String,
     focus: Option<InspectFocus>,
+}
+
+impl FieldContext {
+    // Container records can insert configuration, delimiters or metadata.
+    // Match the occurrence among like units, preserving repeated siblings.
+    fn peer_unit(&self, session: &AnalysisSession, peer: FrameId) -> Option<SubUnitId> {
+        let origin = session.sub_unit(self.unit)?;
+        let occurrences = |frame: FrameId| {
+            session
+                .frame(frame)
+                .into_iter()
+                .flat_map(|f| f.sub_units.iter().copied())
+                .filter(|&id| session.sub_unit(id).is_some_and(|u| u.kind == origin.kind))
+        };
+        // A record may start with several hidden updates before the displayed
+        // picture. Compare like presentations when the raw ordinal is ambiguous.
+        // A single unit on either side can still expose a changed show flag.
+        let ambiguous =
+            occurrences(origin.frame_id).nth(1).is_some() || occurrences(peer).nth(1).is_some();
+        let role = |id| {
+            let graph = session.presentation();
+            let action = graph.action_for_unit(id)?;
+            let analyzer_core::presentation::ActionKind::Reconstruct(picture) = action.kind else {
+                return None;
+            };
+            let spatial = graph.picture(picture)?.layer.map(|layer| layer.spatial);
+            Some((action.display.is_some(), spatial))
+        };
+        let selected = role(self.unit);
+        let matches = |&id: &SubUnitId| !ambiguous || role(id) == selected;
+        let ordinal = occurrences(origin.frame_id)
+            .filter(matches)
+            .position(|id| id == self.unit)?;
+        occurrences(peer).filter(matches).nth(ordinal)
+    }
 }
 
 pub struct FieldComparison {
@@ -133,6 +169,7 @@ impl SessionState {
                 let within = full.strip_prefix(&view.tree.node_path(region.branch))?;
                 Some(FieldContext {
                     readers: self.unit_inspectors,
+                    unit: region.unit,
                     branch: path.strip_suffix(within)?.to_owned(),
                     focus: view.tree.arithmetic_group(node.id),
                 })
@@ -185,7 +222,20 @@ impl FieldQuery {
     }
 
     fn read_peer(&self, reading: &mut FieldReading, cancelled: &mut dyn FnMut() -> bool) {
-        let selection = SelectionState::resolve(&self.session, reading.anchor, self.role);
+        let unit = if let (Some(ctx), EntityAnchor::Frame(frame)) = (&self.context, reading.anchor)
+        {
+            let Some(id) = ctx.peer_unit(&self.session, frame) else {
+                return;
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let anchor = match (self.role, unit) {
+            (LayerRole::CodecUnit, Some(id)) => EntityAnchor::SubUnit(id),
+            _ => reading.anchor,
+        };
+        let selection = SelectionState::resolve(&self.session, anchor, self.role);
         let Some(root) = selection
             .inspect_root(&self.session)
             .filter(|root| root.target == self.target)
@@ -196,18 +246,28 @@ impl FieldQuery {
             reading.problem = Some(rust_i18n::t!("bitstream_field_missing").into_owned());
             return;
         };
-        if reading.read(&view, &self.path) {
-            return;
-        }
-        let Some(context) = &self.context else { return };
-        let Some(region) = view
-            .tree
-            .find_by_path(&context.branch)
-            .filter(|n| view.tree.node_path(n.id) == context.branch)
-            .and_then(|n| view.unit_region(&self.session, n.id))
-        else {
+        let Some(context) = &self.context else {
+            reading.read(&view, &self.path);
             return;
         };
+        let region = match unit {
+            Some(id) => view.region_for_unit(&self.session, id),
+            None => view
+                .tree
+                .find_by_path(&context.branch)
+                .filter(|n| view.tree.node_path(n.id) == context.branch)
+                .and_then(|n| view.unit_region(&self.session, n.id)),
+        };
+        let Some(region) = region else {
+            return;
+        };
+        let Some(suffix) = self.path.strip_prefix(&context.branch) else {
+            return;
+        };
+        let path = view.tree.node_path(region.branch) + suffix;
+        if reading.read(&view, &path) {
+            return;
+        }
         let Some(inspect) = context.readers.unit_inspector(&self.session, region.unit) else {
             return;
         };
@@ -221,7 +281,7 @@ impl FieldQuery {
         ) {
             Ok(page) => {
                 if let Some(page) = page
-                    && !reading.read(&page, &self.path)
+                    && !reading.read(&page, &path)
                 {
                     reading.problem = page.unit_error(region.unit).map(str::to_owned);
                 }
@@ -294,6 +354,43 @@ mod tests {
     use super::*;
     use crate::{AppCommand, WorkspaceEngine};
     use analyzer_inputs::demo;
+
+    #[test]
+    fn peer_comparisons_do_not_substitute_hidden_updates_for_displayed_pictures() {
+        let bytes = include_bytes!("../../../decode/tests/vp9-refs.ivf").as_slice();
+        let s = analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.into(), None).unwrap();
+        let graph = s.presentation();
+        let shown = |frame| {
+            graph
+                .actions_for_record(frame)
+                .find(|action| action.display.is_some())
+                .unwrap()
+                .units[0]
+        };
+        let first = shown(FrameId(0));
+        let second = shown(FrameId(1));
+        let hidden = graph
+            .actions_for_record(FrameId(1))
+            .find(|action| {
+                action.display.is_none()
+                    && matches!(
+                        action.kind,
+                        analyzer_core::presentation::ActionKind::Reconstruct(_)
+                    )
+            })
+            .unwrap()
+            .units[0];
+        assert_ne!(second, hidden);
+        let selected = |unit| FieldContext {
+            readers: Playback::default(),
+            unit,
+            branch: String::new(),
+            focus: None,
+        };
+        assert_eq!(selected(first).peer_unit(&s, FrameId(1)), Some(second));
+        assert_eq!(selected(second).peer_unit(&s, FrameId(0)), Some(first));
+        assert_eq!(selected(hidden).peer_unit(&s, FrameId(0)), None);
+    }
 
     #[test]
     fn comparing_a_sequence_gap_uses_the_inspected_rtp_layer() {

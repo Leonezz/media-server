@@ -4,6 +4,8 @@
 //! - **WebM / ISO-BMFF / WebCodecs**: `vpcC` bridge & `vp09.PP.LL.DD...` codec string parameters ([`config::Vp09CodecStringParams`])
 
 pub mod config;
+#[cfg(feature = "decode")]
+pub mod decode;
 pub mod errors;
 pub mod header;
 pub mod superframe;
@@ -198,11 +200,96 @@ mod tests {
     }
 
     #[test]
+    fn frame_probe_preserves_the_coded_range_and_shared_prefix() {
+        use crate::header::Vp9Frame;
+        use std::collections::VecDeque;
+        use wire_codec::{BitHit, SyntaxValue, WireDecode, WireInspect};
+
+        let raw = Bytes::from_static(&[0x86, 0x00, 0x40, 0x55]);
+        let report = Vp9Frame::inspect_bytes(raw.clone());
+        let frame = report.parsed.unwrap();
+        assert_eq!(frame.header, Vp9FrameHeader::inspect(&raw).unwrap());
+        let mut segments = VecDeque::with_capacity(raw.len());
+        segments.push_front(raw[0]);
+        segments.extend(&raw[1..]);
+        assert!(!segments.as_slices().1.is_empty());
+        assert_eq!(frame, Vp9Frame::decode_exact(segments).unwrap());
+        let tree = report.tree;
+        let group = tree.find_by_path("coded_frame").unwrap();
+        assert_eq!(group.span.byte_range(), 1..4);
+        let refresh = tree
+            .find_by_path("coded_frame.uncompressed_header.refresh_frame_flags")
+            .unwrap();
+        assert_eq!(refresh.value, SyntaxValue::UInt(1));
+        assert_eq!(refresh.span.wire_bits(), 8);
+        assert_eq!(
+            tree.node_at_bit(refresh.span.start),
+            BitHit::Node(refresh.id)
+        );
+        let tail = tree.find_by_path("coded_frame.frame_data").unwrap();
+        assert_eq!(tail.span.byte_range(), 3..4);
+    }
+
+    #[test]
+    fn redisplay_requires_zero_alignment_and_only_zero_bytes_after_the_slot() {
+        use crate::{config::inspect_vp9_sample, header::Vp9Frame};
+        use wire_codec::{NodeStatus, WireDecode, WireInspect};
+
+        for (sample, name) in [(&[0x88, 0, 1][..], "padding"), (&[0xb4, 1][..], "zero_bit")] {
+            let report = Vp9Frame::inspect_slice(sample);
+            assert!(matches!(
+                report.parsed,
+                Err(Vp9CodecError::NonZeroReservedBit { .. })
+            ));
+            assert!(matches!(
+                Vp9Frame::decode_exact(sample),
+                Err(Vp9CodecError::NonZeroReservedBit { .. })
+            ));
+            let bytes = Bytes::copy_from_slice(sample);
+            assert!(matches!(
+                inspect_vp9_sample(&bytes),
+                Err(Vp9CodecError::NonZeroReservedBit { .. })
+            ));
+            let tree = report.tree;
+            let diag = &tree.diagnostics[0];
+            let node = &tree.nodes[diag.node_id.index()];
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.name(), name);
+            assert_eq!(node.span, diag.span);
+            assert!(
+                tree.find_by_path("header_bits.frame_to_show_map_idx")
+                    .is_some()
+            );
+        }
+        let data = &[0xb4, 0, 0, 0][..];
+        let report = Vp9Frame::inspect_slice(data);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, Vp9Frame::decode_exact(data).unwrap());
+        assert_eq!(
+            parsed.header.encode_prefix_with_tail(&[0, 0]).unwrap(),
+            data
+        );
+        assert!(matches!(
+            parsed.header.encode_prefix_with_tail(&[1]),
+            Err(Vp9CodecError::NonZeroReservedBit { .. })
+        ));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("padding")
+                .unwrap()
+                .span
+                .byte_range(),
+            2..4
+        );
+    }
+
+    #[test]
     fn vp9_only_wraps_indexed_samples_and_keeps_valid_siblings_after_a_bad_header() {
         let plain = Vp9Superframe::inspect_sample(Bytes::from_static(&[0x88]));
         assert!(plain.parsed.is_ok());
         let plain = plain.tree;
-        assert_eq!(plain.root().unwrap().name(), "vp9_uncompressed_header");
+        assert_eq!(plain.root().unwrap().name(), "vp9_frame");
         let single = Vp9Superframe::inspect_sample(Bytes::from_static(&[0x88, 0xc0, 1, 0xc0]));
         assert!(single.parsed.is_ok());
         let single = single.tree;
@@ -239,7 +326,7 @@ mod tests {
         }
         let marker = report
             .tree
-            .find_by_path("frames[1].vp9_uncompressed_header.header_bits.frame_marker")
+            .find_by_path("frames[1].vp9_frame.header_bits.frame_marker")
             .unwrap();
         assert_eq!(marker.status, NodeStatus::Invalid);
         assert_eq!(marker.span.byte_range(), 1..2);

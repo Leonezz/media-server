@@ -221,6 +221,16 @@ fn four_token_partitions_keep_their_own_row_offsets() {
             .unwrap();
         assert_eq!(data.span.byte_range(), range);
     }
+    // A page targeting a later partition keeps small adjacent control
+    // and token pages in place, even when the token partitions interleave.
+    let paged = Decoded::inspect_bytes_with_options(
+        Bytes::from_static(DATA),
+        request(&mut Decoder::new(), 0, &mut || false),
+        wire_codec::InspectOptions::new().with_arithmetic_page(68, 2048),
+    );
+    paged.parsed.unwrap();
+    assert_eq!(paged.tree.nodes, t.nodes);
+    assert!(paged.tree.diagnostics.is_empty());
     let mut decoder = Decoder::new();
     let truncated =
         Decoded::inspect_slice_with(&DATA[..42], request(&mut decoder, 0, &mut || false));

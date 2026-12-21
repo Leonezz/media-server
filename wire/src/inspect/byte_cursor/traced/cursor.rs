@@ -372,7 +372,7 @@ impl ByteCursor for InspectByteReader {
             );
             return;
         }
-        if let Some((parent, start, tree)) = trace.finish() {
+        if let Some((parent, start, tree)) = trace.finish(self.builder.node_count()) {
             self.builder.mount_partition(parent, start, tree);
         }
     }

@@ -13,7 +13,7 @@ use wire_codec::{
 
 use crate::{
     errors::{Vp9CodecError, Vp9CodecResult},
-    header::Vp9FrameHeader,
+    header::Vp9Frame,
 };
 
 /// Superframe marker top-3-bit pattern (`0b1100_0000` = `0xC0`, mask `0xE0`).
@@ -95,7 +95,7 @@ impl Vp9Superframe {
         };
         let mut error = None;
         for (index, frame) in sample.frames.iter().enumerate() {
-            let (header, _) = Vp9FrameHeader::inspect_prefix(frame.clone());
+            let header = Vp9Frame::inspect_bytes(frame.clone());
             if frame.len() == len {
                 report.tree = header.tree;
                 error = header.parsed.err();

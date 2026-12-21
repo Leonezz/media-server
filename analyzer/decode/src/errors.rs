@@ -46,7 +46,7 @@ pub(crate) enum VideoIssue {
     #[context(from = fabric_av1::Av1Error)]
     #[error("{}", av1_failure(.0).1)]
     Av1,
-    #[context(from = fabric_vp9::Vp9Error)]
+    #[context(from = codec_vp9::decode::DecodeError)]
     #[error("{}", vp9_failure(.0).1)]
     Vp9,
     #[context(from = codec_vp8::decode::DecodeError)]
@@ -171,14 +171,25 @@ fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
 }
 
 fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
-    use fabric_vp9::Vp9Error;
-    match find_source::<Vp9Error>(source) {
-        Some(Vp9Error::NoKeyFrame) => ("vp9.keyframe", "Missing VP9 reference picture"),
-        Some(Vp9Error::Truncated) => ("vp9.truncated", "Truncated VP9 frame"),
-        Some(Vp9Error::Unsupported(_)) => {
-            ("vp9.unsupported", "Unsupported VP9 profile or dimensions")
+    use codec_vp9::{decode::DecodeError, errors::Vp9CodecError};
+    use wire_codec::WireCodecError::UnexpectedEof;
+    match find_source::<DecodeError>(source) {
+        Some(DecodeError::MissingReference(_)) => ("vp9.keyframe", "Missing VP9 reference picture"),
+        Some(
+            DecodeError::Truncated
+            | DecodeError::Wire(UnexpectedEof { .. })
+            | DecodeError::Header(
+                Vp9CodecError::EmptyFrame | Vp9CodecError::Wire(UnexpectedEof { .. }),
+            ),
+        ) => ("vp9.truncated", "Truncated VP9 frame"),
+        Some(DecodeError::UnsupportedProfile(_)) => ("vp9.unsupported", crate::vp9::FORMAT),
+        Some(DecodeError::Dimensions { .. }) => {
+            ("vp9.size", "VP9 dimensions exceed the decode limit")
         }
-        Some(Vp9Error::Cancelled) => ("video.cancelled", "Video seek cancelled"),
+        Some(DecodeError::Scale | DecodeError::ReferenceFormat) => {
+            ("vp9.reference", "Incompatible VP9 reference picture")
+        }
+        Some(DecodeError::Cancelled) => ("video.cancelled", "Video seek cancelled"),
         _ => ("vp9.decoder", "Invalid VP9 picture data"),
     }
 }
@@ -375,6 +386,34 @@ mod tests {
         let report = DiagnosticReport::capture(&error);
         assert_eq!(report.code(), "vp8.truncated");
         assert!(error.to_string().contains("Truncated VP8 partition"));
+    }
+
+    #[test]
+    fn vp9_replay_preserves_a_short_compressed_header_and_frame_identity() {
+        use codec_vp9::decode::{Capture, Decoded, Decoder, FrameRequest};
+        use wire_codec::{WireCodecError, WireDecodeWith};
+
+        // First IVF picture, cut one byte into the compressed header.
+        let bytes = &include_bytes!("../tests/vp9.ivf")[44..44 + 19];
+        let Err(cause) = Decoded::decode_with_exact(
+            bytes,
+            FrameRequest {
+                decoder: &mut Decoder::new(),
+                origin: (),
+                capture: Capture::Off,
+                cancelled: &mut || false,
+            },
+        ) else {
+            panic!("accepted an incomplete VP9 picture")
+        };
+        let error = VideoIssue::from(cause).at(FrameId(3), "picture.decode");
+        assert_eq!(error.frame_id(), FrameId(3));
+        assert_eq!(error.stage(), "picture.decode");
+        assert!(matches!(
+            find_source::<WireCodecError>(&error),
+            Some(WireCodecError::UnexpectedEof { .. })
+        ));
+        assert_eq!(DiagnosticReport::capture(&error).code(), "vp9.truncated");
     }
 
     #[test]
