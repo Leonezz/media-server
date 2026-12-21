@@ -90,6 +90,9 @@ struct Previous {
 #[derive(Default)]
 pub struct SyntaxReader {
     frames: [Option<picture::Reference>; 8],
+    // A saved default model costs no heap allocation. Distinguish it from
+    // a context that has never been initialized by save_probs.
+    initialized_contexts: u8,
     contexts: [Option<Box<Model>>; 4],
     settings: Settings,
     previous: Previous,
@@ -295,7 +298,14 @@ impl SyntaxReader {
         // Even a fully populated segmentation, filter and reference header
         // is smaller than 128 bytes. The cursor commits only actual fields.
         let h = c.msb_prefix::<128, _, _, _, _>(Vp9Frame::F.uncompressed_header, |b| {
-            Header::read(start, b, &self.frames, self.previous.color, &mut settings)
+            Header::read(
+                start,
+                b,
+                &self.frames,
+                self.previous.color,
+                self.initialized_contexts,
+                &mut settings,
+            )
         })?;
         let mut model = if h.reset_mask & (1 << h.context) != 0 {
             Box::default()
@@ -359,6 +369,7 @@ impl SyntaxReader {
         }
         // No fallible work remains. Both entry points publish the same
         // entropy, segmentation, motion and reference metadata here.
+        self.initialized_contexts |= h.reset_mask;
         for (i, context) in self.contexts.iter_mut().enumerate() {
             if h.reset_mask & (1 << i) != 0 {
                 *context = None;

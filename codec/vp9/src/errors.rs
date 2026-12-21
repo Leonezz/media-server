@@ -19,6 +19,9 @@ pub enum Vp9CodecError {
     #[error("invalid VP9 superframe index marker {actual:#04x}")]
     InvalidIndexMarker { actual: u8 },
 
+    #[error("VP9 probability context {0} has not been initialized")]
+    MissingContext(u8),
+
     #[error("empty VP9 frame")]
     EmptyFrame,
 
@@ -76,6 +79,7 @@ impl Diagnostic for Vp9CodecError {
                 .diagnostic_or("vp9.frame_header")
                 .field("frame_index", index),
             Self::InvalidIndexMarker { actual } => reason!("vp9.index_marker", actual),
+            Self::MissingContext(index) => reason!("vp9.context", index),
             Self::EmptyFrame => reason!("vp9.empty_frame"),
             Self::InvalidFrameMarker(marker) => reason!("vp9.frame_marker", marker),
             Self::NonZeroReservedBit { .. } => reason!("vp9.reserved_bit"),

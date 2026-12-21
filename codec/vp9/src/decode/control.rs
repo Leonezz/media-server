@@ -5,8 +5,8 @@ use std::num::NonZeroU32;
 use wire_codec::{BitCursor, WireCodecError};
 
 use crate::header::{
-    CodedFrame, Vp9ColorConfig, Vp9FrameHeader, Vp9FrameHeaderKind,
-    read_frame_and_render_size_cursor, read_render_size, read_trailing_bits,
+    CodedFrame, ContextControl, Vp9ColorConfig, Vp9FrameHeader, read_frame_and_render_size_cursor,
+    read_render_size, read_trailing_bits,
 };
 
 use super::{
@@ -109,6 +109,7 @@ impl Header {
         b: &mut impl BitCursor,
         frames: &[Option<Reference>; 8],
         active_color: Vp9ColorConfig,
+        initialized_contexts: u8,
         settings: &mut Settings,
     ) -> Result<Self, DecodeError> {
         let f = Syntax::F;
@@ -116,21 +117,7 @@ impl Header {
         if summary.profile.allows_non_420() {
             return Err(DecodeError::UnsupportedProfile(summary.profile));
         }
-        let resilient = match summary.kind {
-            Vp9FrameHeaderKind::KeyFrame {
-                error_resilient_mode,
-                ..
-            }
-            | Vp9FrameHeaderKind::IntraOnly {
-                error_resilient_mode,
-                ..
-            }
-            | Vp9FrameHeaderKind::InterFrame {
-                error_resilient_mode,
-                ..
-            } => error_resilient_mode,
-            Vp9FrameHeaderKind::ShowExistingFrame { .. } => unreachable!("coded frame"),
-        };
+        let resilient = summary.resilient();
         let intra = summary.intra_info().is_some();
         let mut ref_frame_idx = [0; 3];
         let mut sign_bias = [false; 4];
@@ -179,18 +166,9 @@ impl Header {
         if sb_cols * sb_rows > 128 * 68 {
             return Err(DecodeError::Dimensions { width, height });
         }
-        let refresh_context = !resilient && b.bit(f.refresh_frame_context)?;
-        let parallel = resilient || b.bit(f.frame_parallel_decoding_mode)?;
-        let mut context = usize::from(b.u8_bits(f.frame_context_idx, 2)?);
-        let mut reset_mask = 0;
+        let control = ContextControl::read(b, &summary, reset, Some(initialized_contexts))?;
         if intra || resilient {
             *settings = Settings::default();
-            if summary.is_keyframe() || resilient || reset == 3 {
-                reset_mask = 0x0f;
-            } else if reset == 2 {
-                reset_mask = 1 << context;
-            }
-            context = 0;
         }
         let mut filter = b.scope(f.loop_filter_params, |b| settings.read_filter(b))?;
         let [base, y_dc, uv_dc, uv_ac] = b.scope(f.quantization_params, quantization)?;
@@ -226,10 +204,10 @@ impl Header {
             sign_bias,
             high_precision,
             interpolation,
-            parallel,
-            refresh_context,
-            context,
-            reset_mask,
+            parallel: control.parallel,
+            refresh_context: control.refresh,
+            context: control.index,
+            reset_mask: control.reset_mask,
             filter,
             segmentation,
             lossless,

@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 
 use tokio_util::bytes::Bytes;
-use wire_codec::{BitCoding, BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireInspect};
+use wire_codec::{
+    BitCoding, BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireDecode, WireInspect,
+};
 
 use super::*;
 
@@ -78,6 +80,145 @@ fn hidden(refresh: u8, reset: u8, context: u8) -> Vec<u8> {
     ];
     bytes.extend_from_slice(&KEY[18..]);
     bytes
+}
+
+#[test]
+fn a_cold_intra_requires_an_initialized_context_before_any_tile_is_read() {
+    for (reset, context) in [(0, 0), (1, 0), (2, 1), (2, 2), (2, 3)] {
+        let mut decoder = Decoder::new();
+        let first = hidden(255, reset, context);
+        let report = Decoded::inspect_slice_with(&first, request(&mut decoder, 0, &mut || false));
+        assert!(
+            matches!(
+                report.parsed,
+                Err(DecodeError::Header(Vp9CodecError::MissingContext(0)))
+            ),
+            "reset={reset} index={context}"
+        );
+        let index = report
+            .tree
+            .find_by_path("uncompressed_header.frame_context_idx")
+            .unwrap();
+        assert_eq!(index.status, NodeStatus::Invalid);
+        assert_eq!(
+            (index.span.start, index.span.end),
+            (BitPos::new(9, 6), BitPos::new(10, 0))
+        );
+        assert_eq!(
+            report.tree.node_at_bit(index.span.start),
+            BitHit::Node(index.id)
+        );
+        assert_eq!(decoder.origin(0), None);
+        assert_eq!(
+            Vp9Frame::decode_exact(&first[..]).unwrap().restart,
+            crate::header::Vp9Restart::Dependent
+        );
+    }
+}
+
+#[test]
+fn resilient_intra_initializes_all_contexts_without_signaling_reset() {
+    use crate::header::Vp9Restart;
+    // The error-resilient form omits reset_frame_context, refresh_frame_context
+    // and frame_parallel_decoding_mode. The context index is still present.
+    let mut raw = vec![
+        0x85, 0xa4, 0xc1, 0xa1, 0x7f, 0x80, 7, 0x80, 7, 0x80, 7, 4, 0x83, 0x83, 0, 0, 0, 4,
+    ];
+    raw.extend_from_slice(&KEY[18..]);
+    let mut decoder = Decoder::new();
+    let report = Decoded::inspect_slice_with(&raw, request(&mut decoder, 1, &mut || false));
+    assert_eq!(report.parsed.unwrap().after, [Some(1); 8]);
+    assert_eq!(
+        Vp9Frame::decode_exact(&raw[..]).unwrap().restart,
+        Vp9Restart::Independent
+    );
+    for name in [
+        "reset_frame_context",
+        "refresh_frame_context",
+        "frame_parallel_decoding_mode",
+    ] {
+        assert!(
+            report
+                .tree
+                .find_by_path(&format!("uncompressed_header.{name}"))
+                .is_none()
+        );
+    }
+    let mut inter = INTER.to_vec();
+    inter[4] |= 3;
+    let frame =
+        Decoded::decode_with_exact(&inter[..], request(&mut decoder, 2, &mut || false)).unwrap();
+    assert_eq!(frame.frame.planes[0].data[0], 81);
+}
+
+#[test]
+fn cold_replay_checks_context_and_slot_initialization_separately() {
+    use crate::header::Vp9Restart;
+    // reset=2 saves only context zero. Until another context is initialized
+    // the otherwise compatible inter frame cannot select it (§8.2).
+    let first = hidden(255, 2, 0);
+    let shallow = Vp9Frame::inspect_slice(&first);
+    assert_eq!(shallow.parsed.unwrap().restart, Vp9Restart::SequenceStart);
+    let mut d = Decoder::new();
+    let deep = Decoded::inspect_slice_with(&first, request(&mut d, 0, &mut || false));
+    assert!(deep.parsed.is_ok());
+    check_coverage(&shallow.tree, first.len());
+    check_coverage(&deep.tree, first.len());
+    for field in [
+        "reset_frame_context",
+        "refresh_frame_context",
+        "frame_parallel_decoding_mode",
+        "frame_context_idx",
+    ] {
+        let path = format!("uncompressed_header.{field}");
+        let a = shallow.tree.find_by_path(&path).unwrap();
+        let b = deep.tree.find_by_path(&path).unwrap();
+        assert_eq!((a.span, &a.value), (b.span, &b.value));
+        assert_eq!(shallow.tree.node_at_bit(a.span.start), BitHit::Node(a.id));
+    }
+    let mut inter = INTER.to_vec();
+    inter[4] |= 1; // frame_context_idx = 1
+    for interrupted in [false, true] {
+        if interrupted {
+            // A failed candidate must not publish either the new context or slot 0.
+            let candidate = hidden(255, 3, 0);
+            assert!(
+                Decoded::decode_with_exact(&candidate[..24], request(&mut d, 1, &mut || false))
+                    .is_err()
+            );
+        }
+        assert!(matches!(
+            Decoded::decode_with_exact(&inter[..], request(&mut d, 2, &mut || false)),
+            Err(DecodeError::Header(Vp9CodecError::MissingContext(1)))
+        ));
+        assert_eq!(d.origin(0), Some(&0));
+    }
+    let save = hidden(2, 2, 1);
+    Decoded::decode_with_exact(&save[..], request(&mut d, 3, &mut || false)).unwrap();
+    Decoded::decode_with_exact(&inter[..], request(&mut d, 4, &mut || false)).unwrap();
+
+    let partial = hidden(2, 3, 0);
+    assert_eq!(
+        Vp9Frame::decode_exact(&partial[..]).unwrap().restart,
+        Vp9Restart::SequenceStart
+    );
+    let mut syntax = SyntaxReader::default();
+    let mut read = |data: &[u8]| {
+        ParsedFrame::decode_with_exact(
+            data,
+            SyntaxRequest {
+                reader: &mut syntax,
+                cancelled: &mut || false,
+            },
+        )
+    };
+    read(&partial).unwrap();
+    read(&[0x89]).unwrap();
+    assert!(matches!(
+        read(&[0x88]),
+        Err(DecodeError::MissingReference(0))
+    ));
+    assert!(matches!(read(INTER), Err(DecodeError::MissingReference(0))));
 }
 
 #[test]
