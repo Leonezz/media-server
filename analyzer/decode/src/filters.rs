@@ -3,13 +3,13 @@
 
 use analyzer_core::model::BlockRect;
 use analyzer_playback::{
-    model::HevcSao,
+    model::SampleAdaptiveOffset,
     reconstruction::{
         Component, FilterRegion, FilterSettings, FilterTrace, Reconstruction, SaoMerge,
     },
 };
 
-use crate::{DecodedVideoFrame, VideoBlockMap, reconstruction::samples};
+use crate::{DecodedVideoFrame, reconstruction::samples};
 
 pub(crate) struct FilterCapture {
     regions: [FilterRegion; 3],
@@ -61,7 +61,7 @@ impl FilterCapture {
 
     pub fn finish(
         self,
-        map: &VideoBlockMap,
+        map: &analyzer_playback::BlockMap,
         frame: &DecodedVideoFrame,
         reconstruction: &Reconstruction,
     ) -> Result<Box<FilterTrace>, &'static str> {
@@ -71,19 +71,23 @@ impl FilterCapture {
         if !(8..=12).contains(&depth) || frame.source_bit_depth != depth {
             return Err("Unexpected filter sample depth");
         }
-        let (deblock, sao) = match (map, settings) {
-            (VideoBlockMap::Avc(_), FilterSettings::Avc { disable_idc, .. }) => {
-                (disable_idc != 1, false)
-            }
+        let adaptive = map
+            .at(0, 0)
+            .ok_or("Missing filter grid")?
+            .evidence
+            .filters
+            .is_some();
+        let (deblock, sao) = match (adaptive, settings) {
+            (false, FilterSettings::SliceOffsets { disable_idc, .. }) => (disable_idc != 1, false),
             (
-                VideoBlockMap::Hevc(_),
-                FilterSettings::Hevc {
+                true,
+                FilterSettings::Adaptive {
                     picture_deblock,
                     picture_sao,
                     ..
                 },
             ) => (picture_deblock, picture_sao),
-            _ => return Err("Loop filters disagree with the picture codec"),
+            _ => return Err("Loop filters disagree with the retained grid"),
         };
         for (c, region) in self.regions.iter().enumerate() {
             let area = region.rect;
@@ -93,7 +97,7 @@ impl FilterCapture {
                 || area.width != area.height
                 || !valid(&region.pre_filter)
                 || !valid(&region.deblocked)
-                || region.after_sao.is_some() != matches!(map, VideoBlockMap::Hevc(_))
+                || region.after_sao.is_some() != adaptive
                 || !valid(region.output())
             {
                 return Err("Incomplete or out-of-range loop filter samples");
@@ -122,9 +126,12 @@ impl FilterCapture {
                 let v = (y << shift)
                     .checked_sub(crop.y)
                     .ok_or("Filter row outside the preview")?;
-                let (bypass, sao_off) = if let VideoBlockMap::Hevc(map) = map {
-                    let site = map.at(u, v).ok_or("Missing HEVC filter cell")?.filters;
-                    (site.bypass, site.sao[c] == HevcSao::Off)
+                let (bypass, sao_off) = if adaptive {
+                    let site = map
+                        .at(u, v)
+                        .and_then(|b| b.evidence.filters)
+                        .ok_or("Missing filter cell")?;
+                    (site.bypass, site.sao[c] == SampleAdaptiveOffset::Off)
                 } else {
                     (false, true)
                 };
@@ -181,12 +188,7 @@ mod tests {
             .video()
             .trace_prediction(&session, id, frame, (32, 32), || false)
             .unwrap();
-        let map = frame
-            .blocks
-            .as_ref()
-            .unwrap()
-            .native::<crate::VideoBlockMap>()
-            .unwrap();
+        let map = frame.blocks.as_ref().unwrap();
         let valid = trace.filters.unwrap();
         let check = |change: fn(&mut FilterRegion)| {
             let mut capture = FilterCapture::new(trace.coded, map.picture_geometry().crop);

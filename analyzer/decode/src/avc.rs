@@ -103,7 +103,7 @@ impl crate::video::PictureDecoder for AvcDecoder {
             &mut cancelled,
         )
         .map_err(|error| error.at_frame(target.id, "probe"))?;
-        if map.is_none() || map.as_ref() != expected.avc_blocks() {
+        if map.is_none() || map.as_ref() != expected.motion_blocks::<AvcBlockMap>() {
             return Err("AVC probe disagrees with the displayed block map".into());
         }
         probe.revision = session.revision;
@@ -218,7 +218,9 @@ impl crate::video::PictureDecoder for AvcDecoder {
                     );
                     match result {
                         Ok(Some(map)) => {
-                            preview.blocks = Some(crate::VideoBlockMap::Avc(map).into())
+                            let geometry = map.picture_geometry();
+                            preview.blocks =
+                                Some(crate::blocks::indexed(map, geometry, session, id))
                         }
                         Ok(None) => {}
                         Err(error) => {

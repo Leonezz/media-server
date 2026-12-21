@@ -81,9 +81,9 @@ pub enum Decision {
         most_probable: Vec<u8>,
         selected: Option<usize>,
     },
-    Avc {
-        kind: AvcMethod,
-        lists: [Option<AvcPredictor>; 2],
+    NeighborPrediction {
+        kind: MotionMethod,
+        lists: [Option<NeighborPredictor>; 2],
     },
     Merge {
         selected: usize,
@@ -95,7 +95,7 @@ pub enum Decision {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AvcMethod {
+pub enum MotionMethod {
     Inter,
     Skip { forced_zero: bool },
     SpatialDirect { zero_fallback: bool, col_zero: bool },
@@ -103,10 +103,10 @@ pub enum AvcMethod {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AvcPredictor {
+pub struct NeighborPredictor {
     /// A, B and C (or D when C was unavailable), before the partition write.
     pub neighbors: [Option<Neighbor>; 3],
-    pub rule: AvcRule,
+    pub rule: PredictorRule,
     pub predictor: [i16; 2],
     /// Absent for direct and skipped units.
     pub difference: Option<[i16; 2]>,
@@ -114,7 +114,7 @@ pub struct AvcPredictor {
 
 /// Indices refer to the input array, not to reference-list slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AvcRule {
+pub enum PredictorRule {
     Directional(usize),
     UniqueMatch(usize),
     Left,

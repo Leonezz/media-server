@@ -4,8 +4,8 @@
 use analyzer_core::model::{BlockRect, MotionVector};
 use analyzer_playback::{
     prediction::{
-        AvcMethod, AvcPredictor, AvcRule, Collocated, Decision, Neighbor, PredictionUnit,
-        TemporalScale, Weight, Weighting,
+        Collocated, Decision, MotionMethod, Neighbor, NeighborPredictor, PredictionUnit,
+        PredictorRule, TemporalScale, Weight, Weighting,
     },
     reconstruction::{DcGroup, FilterSettings, ResidualSource, Scan, Transform, TransformKind},
 };
@@ -116,24 +116,19 @@ impl<'a> Probe<'a> {
             return;
         };
         let dc = self.dc[c].take();
-        let (kind, scan, scan_to_raster) = if n == 4 {
+        let (scan, scan_to_raster) = if n == 4 {
             let start = usize::from(dc.is_some());
             (
-                TransformKind::Avc4x4,
                 Scan::Zigzag,
                 ZIGZAG_4X4[start..].iter().copied().map(u16::from).collect(),
             )
         } else if self.cabac {
-            (
-                TransformKind::Avc8x8,
-                Scan::Zigzag,
-                ZIGZAG_8X8.map(u16::from).to_vec(),
-            )
+            (Scan::Zigzag, ZIGZAG_8X8.map(u16::from).to_vec())
         } else {
             let order = (0..64)
                 .map(|i| u16::from(ZIGZAG_8X8[(i % 16) * 4 + i / 16]))
                 .collect();
-            (TransformKind::Avc8x8, Scan::Interleaved, order)
+            (Scan::Interleaved, order)
         };
         let (plane, stride) = match c {
             0 => (&frame.y, frame.y_stride()),
@@ -144,7 +139,7 @@ impl<'a> Probe<'a> {
             c,
             area,
             Transform {
-                kind,
+                kind: TransformKind::Integer("AVC"),
                 scan,
                 scan_to_raster,
                 qp: Some(i32::from(qp)),
@@ -177,7 +172,7 @@ impl<'a> Probe<'a> {
 
     pub fn deblocked(&mut self, frame: &FrameBuf, sh: &SliceHeader) {
         let filters = &mut self.capture.filters;
-        filters.settings = Some(FilterSettings::Avc {
+        filters.settings = Some(FilterSettings::SliceOffsets {
             disable_idc: sh.disable_deblocking_filter_idc,
             alpha_c0: sh.slice_alpha_c0_offset,
             beta: sh.slice_beta_offset,
@@ -294,14 +289,14 @@ fn collocated(
     }
 }
 
-type Predictor = (([i16; 2], AvcRule), Option<[i16; 2]>);
+type Predictor = (([i16; 2], PredictorRule), Option<[i16; 2]>);
 
 impl mb::PictureState<'_, '_> {
     fn predictors(
         &self,
         area: BlockRect,
         predictors: [Option<Predictor>; 2],
-    ) -> [Option<AvcPredictor>; 2] {
+    ) -> [Option<NeighborPredictor>; 2] {
         use cabac_mb::{b4_avail_a, b4_avail_b, b4_avail_c_or_d};
         // AVC inspection accepts only one complete slice starting at MB 0.
         let (x, y) = (area.x as usize / 4, area.y as usize / 4);
@@ -323,11 +318,11 @@ impl mb::PictureState<'_, '_> {
                         .map(|index| vector(index, vectors[i])),
                 })
             });
-            if rule == AvcRule::SkipZero {
+            if rule == PredictorRule::SkipZero {
                 // The zero shortcut reads A and B only.
                 neighbors[2] = None;
             }
-            Some(AvcPredictor {
+            Some(NeighborPredictor {
                 predictor,
                 rule,
                 difference,
@@ -346,7 +341,7 @@ impl mb::PictureState<'_, '_> {
         sub_index: Option<usize>,
         slot: u32,
         mv: [i16; 2],
-        mvp: ([i16; 2], AvcRule),
+        mvp: ([i16; 2], PredictorRule),
         mvd: [i16; 2],
     ) {
         let area = rect(origin.0 * 4, origin.1 * 4, size.0, size.1);
@@ -366,8 +361,8 @@ impl mb::PictureState<'_, '_> {
             partition,
             index,
             sub_index,
-            decision: Decision::Avc {
-                kind: AvcMethod::Inter,
+            decision: Decision::NeighborPrediction {
+                kind: MotionMethod::Inter,
                 lists,
             },
             motion: [Some(vector(slot as usize, mv)), None],
@@ -376,7 +371,7 @@ impl mb::PictureState<'_, '_> {
         });
     }
 
-    fn skip(&mut self, x: usize, y: usize, mv: [i16; 2], rule: AvcRule) {
+    fn skip(&mut self, x: usize, y: usize, mv: [i16; 2], rule: PredictorRule) {
         let area = rect(x * 16, y * 16, 16, 16);
         if !self.probe.capture.contains(area) {
             return;
@@ -387,9 +382,9 @@ impl mb::PictureState<'_, '_> {
             partition: "P Skip",
             index: 0,
             sub_index: None,
-            decision: Decision::Avc {
-                kind: AvcMethod::Skip {
-                    forced_zero: rule == AvcRule::SkipZero,
+            decision: Decision::NeighborPrediction {
+                kind: MotionMethod::Skip {
+                    forced_zero: rule == PredictorRule::SkipZero,
                 },
                 lists,
             },
@@ -404,7 +399,7 @@ impl mb::PictureState<'_, '_> {
         mb: (usize, usize),
         motion: [Option<(usize, [i16; 2])>; 2],
         predictors: [Option<Predictor>; 2],
-        kind: AvcMethod,
+        kind: MotionMethod,
         col: Option<(&DpbPicture, usize, Option<TemporalScale>)>,
         infer_8x8: bool,
     ) {
@@ -418,16 +413,16 @@ impl mb::PictureState<'_, '_> {
         // when the backend coalesces equal vectors for compensation.
         let skip = self.mb_skip[mb.1 * self.mb_w + mb.0];
         let (partition, step) = match (kind, skip) {
-            (AvcMethod::Inter, _) => ("B 16×16", 16),
+            (MotionMethod::Inter, _) => ("B 16×16", 16),
             (
-                AvcMethod::SpatialDirect {
+                MotionMethod::SpatialDirect {
                     zero_fallback: true,
                     ..
                 },
                 true,
             ) => ("B Skip · zero", 16),
             (
-                AvcMethod::SpatialDirect {
+                MotionMethod::SpatialDirect {
                     zero_fallback: true,
                     ..
                 },
@@ -446,7 +441,7 @@ impl mb::PictureState<'_, '_> {
             partition,
             index: y % 16 / 8 * 2 + x % 16 / 8,
             sub_index: (step == 4).then_some(y % 8 / 4 * 2 + x % 8 / 4),
-            decision: Decision::Avc { kind, lists },
+            decision: Decision::NeighborPrediction { kind, lists },
             motion: motion.map(|m| m.map(|(slot, mv)| vector(slot, mv))),
             weighting: Weighting::Default,
             collocated: input.into_iter().collect(),

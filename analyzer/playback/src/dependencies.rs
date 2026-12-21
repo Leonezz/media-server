@@ -185,12 +185,12 @@ pub struct SampleRead {
 pub enum ReadRole {
     /// Separable kernel coefficients, in the order horizontal, vertical.
     Fir([i16; 2]),
-    /// AVC can average two independently rounded and clipped predictions.
-    AvcFull,
-    AvcHorizontal(i16),
-    AvcVertical(i16),
-    AvcDiagonal([i16; 2]),
-    AvcSharedRow([i16; 2]),
+    /// An interpolator may average two independently rounded and clipped predictions.
+    IntegerSample,
+    HorizontalTap(i16),
+    VerticalTap(i16),
+    DiagonalTap([i16; 2]),
+    SharedRow([i16; 2]),
     /// A zero-weight input or intermediate discarded by the chosen phase.
     LoadedOnly,
     Top,

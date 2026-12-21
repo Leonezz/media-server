@@ -57,8 +57,7 @@ pub enum ResidualSource {
 pub enum TransformKind {
     /// A transform named by the provider, including separable combinations.
     Named(&'static str),
-    Avc4x4,
-    Avc8x8,
+    Integer(&'static str),
     Dct,
     Dst,
     TransformSkip,
@@ -136,13 +135,13 @@ pub enum SaoMerge {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterSettings {
-    Avc {
+    SliceOffsets {
         disable_idc: u8,
         /// Effective offsets (twice the signed values in the slice header).
         alpha_c0: i8,
         beta: i8,
     },
-    Hevc {
+    Adaptive {
         /// Picture-wide enablement. The locked cell's bypass flag, boundary
         /// strengths and resolved offsets belong to the existing block map.
         picture_deblock: bool,

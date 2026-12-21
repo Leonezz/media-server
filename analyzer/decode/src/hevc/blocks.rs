@@ -4,8 +4,8 @@
 use std::num::TryFromIntError;
 
 use analyzer_playback::model::{
-    BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, PictureGeometry, Prediction,
-    PredictionCell,
+    BlockRect, BoundaryStrengths, LoopFilters, MotionVector, PictureGeometry, Prediction,
+    PredictionCell, SampleAdaptiveOffset,
 };
 use rusty_h265::{
     decoder::{CurrentPicture, RefLists},
@@ -122,7 +122,7 @@ pub struct HevcBlock {
     /// False for skip, unknown for possible PCM. Does not describe chroma.
     pub luma_cbf: Option<bool>,
     /// The coded 4×4 cell's boundaries and its CTU's effective filter settings.
-    pub filters: HevcFilters,
+    pub filters: LoopFilters,
     /// L0 and L1 use at the queried position. Motion can vary within one CU.
     pub motion: [Option<MotionVector>; 2],
 }
@@ -133,21 +133,21 @@ struct Ctu {
     slice_index: u16,
     slice_qp_y: i8,
     deblock_offsets_div2: Option<[i8; 2]>,
-    sao: [HevcSao; 3],
+    sao: [SampleAdaptiveOffset; 3],
 }
 
 // The decoder has already resolved SAO merges, signs and offset scaling.
-fn sao(params: SaoParams) -> HevcSao {
+fn sao(params: SaoParams) -> SampleAdaptiveOffset {
     match params.type_idx {
-        1 => HevcSao::Band {
+        1 => SampleAdaptiveOffset::Band {
             start: params.aux,
             offsets: params.offset,
         },
-        2 => HevcSao::Edge {
+        2 => SampleAdaptiveOffset::Edge {
             class: params.aux,
             offsets: params.offset,
         },
-        _ => HevcSao::Off,
+        _ => SampleAdaptiveOffset::Off,
     }
 }
 
@@ -163,12 +163,12 @@ impl CellFilters {
         Self(left | (top << 2) | if bypass { Self::BYPASS } else { 0 })
     }
 
-    fn resolve(self, ctu: &Ctu) -> HevcFilters {
-        HevcFilters {
+    fn resolve(self, ctu: &Ctu) -> LoopFilters {
+        LoopFilters {
             bypass: self.0 & Self::BYPASS != 0,
             deblock: ctu
                 .deblock_offsets_div2
-                .map(|[beta_offset_div2, tc_offset_div2]| HevcDeblock {
+                .map(|[beta_offset_div2, tc_offset_div2]| BoundaryStrengths {
                     left_bs: self.0 & 3,
                     top_bs: (self.0 >> 2) & 3,
                     beta_offset_div2,
@@ -443,6 +443,61 @@ fn reference_indices(motion: &Motion, lists: &RefLists) -> Result<[i8; 2], HevcB
     Ok(out)
 }
 
+impl analyzer_playback::MotionGrid for HevcBlockMap {
+    fn sampling(&self) -> analyzer_playback::GridSampling {
+        analyzer_playback::GridSampling {
+            unit_step: const { std::num::NonZeroU32::new(8).unwrap() },
+            subdivides: true,
+        }
+    }
+
+    fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
+        self.prediction_at(x, y)
+    }
+
+    fn at(&self, x: u32, y: u32) -> Option<analyzer_playback::model::VideoBlock> {
+        use analyzer_playback::model::{
+            BlockEvidence, IntraDirection, IntraDirection::*, IntraModes, VideoBlock,
+        };
+        let b = self.at(x, y)?;
+        const DIRECTIONS: [IntraDirection; 35] = {
+            let mut modes = [Angular; 35];
+            modes[0] = Planar;
+            modes[1] = Dc;
+            modes[10] = Horizontal;
+            modes[26] = Vertical;
+            modes
+        };
+        let evidence = BlockEvidence {
+            grid_label: "CTU",
+            unit_label: Some("CU"),
+            tile: Some(b.tile_id),
+            intra_mode: b.intra_mode,
+            modes: IntraModes {
+                luma: &DIRECTIONS,
+                ..Default::default()
+            },
+            luma_coded: b.luma_cbf,
+            filters: Some(b.filters),
+            ..Default::default()
+        };
+        Some(VideoBlock {
+            grid: b.ctu,
+            grid_size: b.ctu_size,
+            address: b.ctu_address,
+            unit: b.cu,
+            unit_size: b.cu_size,
+            cell: b.cell,
+            slice_index: b.slice_index,
+            qp_y: b.qp_y,
+            slice_qp_y: b.slice_qp_y,
+            mode: b.mode,
+            motion: b.motion,
+            evidence,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,7 +527,7 @@ mod tests {
             slice_index: 0,
             slice_qp_y: 5,
             deblock_offsets_div2: None,
-            sao: [HevcSao::Off; 3],
+            sao: [SampleAdaptiveOffset::Off; 3],
         };
         HevcBlockMap {
             geometry: PictureGeometry {
@@ -543,7 +598,7 @@ mod tests {
         assert_eq!((last.cell.width, last.cell.height), (2, 2));
         assert!(map.at(60, 0).is_none());
         assert!(map.at(0, 28).is_none());
-        crate::VideoBlockMap::Hevc(map).assert_prediction_grid(60, 28);
+        crate::blocks::assert_prediction_grid(&map, 60, 28);
     }
 
     #[test]
@@ -571,12 +626,12 @@ mod tests {
         ]
         .map(sao);
 
-        assert_eq!(map.at(29, 6).unwrap().filters, HevcFilters::default());
+        assert_eq!(map.at(29, 6).unwrap().filters, LoopFilters::default());
         let filters = map.at(30, 6).unwrap().filters;
         assert!(filters.bypass);
         assert_eq!(
             filters.deblock,
-            Some(HevcDeblock {
+            Some(BoundaryStrengths {
                 left_bs: 1,
                 top_bs: 2,
                 beta_offset_div2: 2,
@@ -586,15 +641,15 @@ mod tests {
         assert_eq!(
             filters.sao,
             [
-                HevcSao::Band {
+                SampleAdaptiveOffset::Band {
                     start: 30,
                     offsets: [-2, 1, 0, 3]
                 },
-                HevcSao::Edge {
+                SampleAdaptiveOffset::Edge {
                     class: 3,
                     offsets: [8, 4, -4, -8]
                 },
-                HevcSao::Edge {
+                SampleAdaptiveOffset::Edge {
                     class: 3,
                     offsets: [0, 2, -1, -3]
                 },

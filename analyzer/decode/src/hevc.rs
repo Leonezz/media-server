@@ -212,10 +212,10 @@ impl crate::video::PictureDecoder for HevcDecoder {
                     height: preview.height,
                     matrix: analyzer_playback::frame::YuvMatrix::Bt709,
                     source_bit_depth: preview.bit_depth,
-                    blocks: preview
-                        .blocks
-                        .map(crate::VideoBlockMap::Hevc)
-                        .map(Into::into),
+                    blocks: preview.blocks.map(|map| {
+                        let geometry = map.picture_geometry();
+                        crate::blocks::indexed(map, geometry, session, id)
+                    }),
                     block_error: None,
                     y_plane,
                     u_plane,

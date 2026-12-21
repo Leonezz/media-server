@@ -116,7 +116,7 @@ pub(super) fn filter_picture(
     for (c, plane) in cur.pic.planes.iter().enumerate() {
         capture.filters.after_sao(c, &plane.data, plane.stride);
     }
-    capture.filters.settings = Some(FilterSettings::Hevc {
+    capture.filters.settings = Some(FilterSettings::Adaptive {
         picture_deblock,
         picture_sao,
         merge: capture.filters.sao_merge,

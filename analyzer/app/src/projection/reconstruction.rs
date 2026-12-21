@@ -154,7 +154,7 @@ pub struct BlockMatrix {
 
 fn transform_name(t: &Transform) -> Cow<'static, str> {
     match t.kind {
-        TransformKind::Avc4x4 | TransformKind::Avc8x8 => t!("recon_avc"),
+        TransformKind::Integer(name) => t!("recon_integer", name = name),
         TransformKind::Named(name) => name.into(),
         TransformKind::Dct => "DCT".into(),
         TransformKind::Dst => "DST".into(),
@@ -470,7 +470,7 @@ mod tests {
                 height: 4,
             },
             source: ResidualSource::Coded(Box::new(Transform {
-                kind: TransformKind::Avc4x4,
+                kind: TransformKind::Integer("AVC"),
                 qp: Some(22),
                 scan: Scan::Zigzag,
                 scan_to_raster: vec![1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15],

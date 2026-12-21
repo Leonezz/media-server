@@ -1,12 +1,12 @@
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, SliceKind};
 use analyzer_decode::CodecBlocks;
 use analyzer_decode::{
-    AvcLuma, BlockDetails, BlockRect, DecodeState, DecodedVideoFrame, MotionVector, Prediction,
-    VideoDecoder,
+    BlockEvidence, BlockRect, DecodeState, DecodedVideoFrame, LumaResidual, MotionVector,
+    Prediction, VideoDecoder,
 };
 use analyzer_playback::dependencies::{InputKind, ReadRole};
 use analyzer_playback::prediction::{
-    AvcMethod, AvcRule, Decision, TemporalScale, Weight, Weighting,
+    Decision, MotionMethod, PredictorRule, TemporalScale, Weight, Weighting,
 };
 use analyzer_playback::reconstruction::{
     Component, FilterSettings, ResidualSource, Scan, TransformKind,
@@ -143,7 +143,7 @@ fn loop_filter_windows_span_both_sides_of_avc_edges() {
         let filters = inspect(Bytes::from_static(data), point);
         assert_eq!(
             filters.settings,
-            FilterSettings::Avc {
+            FilterSettings::SliceOffsets {
                 disable_idc: 0,
                 alpha_c0: 2,
                 beta: 2
@@ -169,7 +169,7 @@ fn loop_filter_windows_span_both_sides_of_avc_edges() {
         let filters = inspect(data.into(), (16, 0));
         assert_eq!(
             filters.settings,
-            FilterSettings::Avc {
+            FilterSettings::SliceOffsets {
                 disable_idc: idc,
                 alpha_c0,
                 beta
@@ -216,8 +216,14 @@ fn trace_cabac_records_the_selected_sub_partition_and_predictor_rule() {
     let mut primary = analyzer_decode::playback().video();
     let mut replay = analyzer_decode::playback().video();
     for (id, dims, sub, rule, difference) in [
-        (first, (16, 8), None, AvcRule::Directional(1), [-32, 0]),
-        (second, (8, 4), Some(0), AvcRule::Median, [-64, -8]),
+        (
+            first,
+            (16, 8),
+            None,
+            PredictorRule::Directional(1),
+            [-32, 0],
+        ),
+        (second, (8, 4), Some(0), PredictorRule::Median, [-64, -8]),
     ] {
         let image = ready(primary.decode_frame(&session, id));
         let trace = replay
@@ -226,8 +232,8 @@ fn trace_cabac_records_the_selected_sub_partition_and_predictor_rule() {
         let unit = trace.unit;
         assert_eq!((unit.rect.width, unit.rect.height), dims);
         assert_eq!((unit.index, unit.sub_index), (0, sub));
-        let Decision::Avc {
-            kind: AvcMethod::Inter,
+        let Decision::NeighborPrediction {
+            kind: MotionMethod::Inter,
             lists: [Some(p), None],
         } = unit.decision
         else {
@@ -285,8 +291,8 @@ fn trace_temporal_direct_uses_collocated_motion_and_implicit_bi_weights() {
     let unit = trace.unit;
     assert!(matches!(
         unit.decision,
-        Decision::Avc {
-            kind: AvcMethod::TemporalDirect,
+        Decision::NeighborPrediction {
+            kind: MotionMethod::TemporalDirect,
             lists: [None, None]
         }
     ));
@@ -323,8 +329,8 @@ fn trace_temporal_direct_uses_collocated_motion_and_implicit_bi_weights() {
         .unit;
     assert!(matches!(
         explicit.decision,
-        Decision::Avc {
-            kind: AvcMethod::Inter,
+        Decision::NeighborPrediction {
+            kind: MotionMethod::Inter,
             lists: [None, Some(_)]
         }
     ));
@@ -451,8 +457,8 @@ fn trace_explicit_weight_survives_zero_displacement_skip() {
     let unit = trace.unit;
     assert!(matches!(
         unit.decision,
-        Decision::Avc {
-            kind: AvcMethod::Skip { forced_zero: true },
+        Decision::NeighborPrediction {
+            kind: MotionMethod::Skip { forced_zero: true },
             ..
         }
     ));
@@ -497,8 +503,8 @@ fn trace_keeps_coded_differences_distinct_from_skip_with_identical_motion() {
         skip.reconstruction.planes[0].as_ref().unwrap().source,
         ResidualSource::Skip
     );
-    let Decision::Avc {
-        kind: AvcMethod::Inter,
+    let Decision::NeighborPrediction {
+        kind: MotionMethod::Inter,
         lists: [Some(a), None],
     } = first.unit.decision
     else {
@@ -506,10 +512,10 @@ fn trace_keeps_coded_differences_distinct_from_skip_with_identical_motion() {
     };
     assert_eq!(a.difference, Some([-16, -8]));
     assert_eq!(a.predictor, [0, 0]);
-    assert_eq!(a.rule, AvcRule::NoNeighbors);
+    assert_eq!(a.rule, PredictorRule::NoNeighbors);
     assert_eq!(a.neighbors, [None; 3]);
-    let Decision::Avc {
-        kind: AvcMethod::Skip { forced_zero: false },
+    let Decision::NeighborPrediction {
+        kind: MotionMethod::Skip { forced_zero: false },
         lists: [Some(b), None],
     } = skip.unit.decision
     else {
@@ -552,8 +558,8 @@ fn trace_cabac_b_skip_records_spatial_direct_and_only_observed_collocated_inputs
             assert!(trace.unit.motion.iter().all(Option::is_some));
             assert!(matches!(
                 trace.unit.decision,
-                Decision::Avc {
-                    kind: AvcMethod::SpatialDirect {
+                Decision::NeighborPrediction {
+                    kind: MotionMethod::SpatialDirect {
                         zero_fallback: false,
                         ..
                     },
@@ -568,18 +574,18 @@ fn trace_cabac_b_skip_records_spatial_direct_and_only_observed_collocated_inputs
                 .trace_prediction(&session, frame, &image, (0, 0), || false)
                 .unwrap();
             assert!(top.unit.collocated.is_empty());
-            let Decision::Avc { lists, .. } = &top.unit.decision else {
+            let Decision::NeighborPrediction { lists, .. } = &top.unit.decision else {
                 unreachable!()
             };
             for list in lists {
                 let p = list.as_ref().unwrap();
-                assert_eq!(p.rule, AvcRule::DirectZero);
+                assert_eq!(p.rule, PredictorRule::DirectZero);
                 assert_eq!(p.neighbors, [None; 3]);
             }
             assert!(matches!(
                 top.unit.decision,
-                Decision::Avc {
-                    kind: AvcMethod::SpatialDirect {
+                Decision::NeighborPrediction {
+                    kind: MotionMethod::SpatialDirect {
                         zero_fallback: true,
                         ..
                     },
@@ -644,14 +650,7 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
         let ResidualSource::Coded(t) = y.source else {
             panic!("missing luma")
         };
-        assert_eq!(
-            t.kind,
-            if large {
-                TransformKind::Avc8x8
-            } else {
-                TransformKind::Avc4x4
-            }
-        );
+        assert_eq!(t.kind, TransformKind::Integer("AVC"));
         assert_eq!(t.scan, Scan::Zigzag);
         assert_eq!(t.qp, Some(24));
         assert_eq!(t.levels[..2], if large { [-54, -14] } else { [-34, -3] });
@@ -690,13 +689,13 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
         for y in (0..16).step_by(4) {
             for x in (0..16).step_by(4) {
                 let block = map.at(x, y).unwrap();
-                let BlockDetails::Avc {
-                    transform_8x8: Some(size),
+                let BlockEvidence {
+                    transform_size: Some(size),
                     sample: Some(sample),
                     ..
-                } = block.details
+                } = block.evidence
                 else {
-                    panic!("{:?}", block.details);
+                    panic!("{:?}", block.evidence);
                 };
                 assert_eq!(
                     block.cell,
@@ -707,17 +706,17 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
                         height: 4
                     }
                 );
-                assert_eq!(size, large);
+                assert_eq!(size, if large { 8 } else { 4 });
                 // x264 reports DC on the first row of prediction blocks,
                 // vertical below it. Only the final 8×8 is uncoded in I8.
                 let first_row = y < if large { 8 } else { 4 };
                 assert_eq!(sample.intra_mode, Some(if first_row { 2 } else { 0 }));
                 let luma = if large {
-                    AvcLuma::EightByEight {
+                    LumaResidual::Coded8x8 {
                         coded: x < 8 || y < 8,
                     }
                 } else {
-                    AvcLuma::FourByFour {
+                    LumaResidual::Nonzero4x4 {
                         nonzero: if first_row { 2 } else { 0 },
                     }
                 };
@@ -1061,15 +1060,10 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
                 assert_eq!(block.address, row * 4 + col);
                 assert_eq!(block.slice_index, 0);
                 assert_eq!((block.qp_y, block.slice_qp_y), (qp, qp));
-                let BlockDetails::Avc {
-                    cabac: true,
-                    cbp: Some(0),
-                    transform_8x8: None,
-                    sample,
-                } = block.details
-                else {
-                    panic!("{:?}", block.details);
-                };
+                assert_eq!(block.evidence.entropy, Some("CABAC"));
+                assert_eq!(block.evidence.pattern.map(|p| p.raw), Some(0));
+                assert_eq!(block.evidence.transform_size, None);
+                let sample = block.evidence.sample;
                 if id == b {
                     assert_eq!(sample, None);
                     // FFmpeg +export_mvs reports both a past and a future vector
@@ -1094,7 +1088,7 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
                     assert_eq!(sample.chroma_ac, [0; 2]);
                     assert_eq!(
                         sample.luma,
-                        Some(AvcLuma::Intra16x16 {
+                        Some(LumaResidual::GroupedDc {
                             ac_nonzero: 0,
                             dc_coded: row == 0 && col == 0,
                         })
@@ -1122,15 +1116,10 @@ fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
         for x in (0..64).step_by(4) {
             let block = blocks.at(x, y).unwrap();
             assert_eq!((block.qp_y, block.slice_qp_y), (24, 24));
-            let BlockDetails::Avc {
-                cabac: false,
-                cbp: None,
-                transform_8x8: None,
-                sample,
-            } = block.details
-            else {
-                panic!("{:?}", block.details);
-            };
+            assert_eq!(block.evidence.entropy, Some("CAVLC"));
+            assert_eq!(block.evidence.pattern.map(|p| p.raw), None);
+            assert_eq!(block.evidence.transform_size, None);
+            let sample = block.evidence.sample;
             if block.mode == Prediction::Skip {
                 assert_eq!(sample, None);
             } else {
@@ -1138,7 +1127,7 @@ fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
                 assert_eq!(sample.intra_mode, None);
                 assert_eq!(sample.chroma_intra_mode, None);
                 assert_eq!(sample.chroma_dc, None);
-                assert_eq!(sample.luma, Some(AvcLuma::FourByFour { nonzero: 0 }));
+                assert_eq!(sample.luma, Some(LumaResidual::Nonzero4x4 { nonzero: 0 }));
             }
             assert_eq!(
                 block.mode,
@@ -1296,10 +1285,28 @@ fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
         let mut decoder = analyzer_decode::playback().video();
         for id in [last, key, last] {
             let actual = ready(decoder.decode_frame(session, id));
-            assert!(actual.avc_blocks().is_some(), "{:?}", actual.block_error);
+            assert!(
+                actual
+                    .motion_blocks::<analyzer_decode::AvcBlockMap>()
+                    .is_some(),
+                "{:?}",
+                actual.block_error
+            );
             if id == last {
                 assert_eq!(actual.y_plane, expected.y_plane);
-                assert_eq!(actual.blocks, expected.blocks);
+                assert_eq!(actual.u_plane, expected.u_plane);
+                assert_eq!(actual.v_plane, expected.v_plane);
+                // Repacking or inserting a PPS changes source identities,
+                // even though this picture has identical reconstruction.
+                assert_eq!(
+                    actual.motion_blocks::<analyzer_decode::AvcBlockMap>(),
+                    expected.motion_blocks::<analyzer_decode::AvcBlockMap>()
+                );
+                let region = actual.blocks.as_ref().unwrap().region_at(0, 0).unwrap();
+                assert_eq!(
+                    region.unit,
+                    Some(session.picture_references(id).unwrap().slices[0].sub_unit_id)
+                );
             }
         }
     };

@@ -14,7 +14,7 @@ pub(crate) use intra_ref::{
 };
 
 use h264r_decoder::mb::PictureState as Decoded;
-use analyzer_playback::prediction::AvcRule;
+use analyzer_playback::prediction::PredictorRule;
 
 pub struct PictureState<'a, 'b> {
     pub inner: &'a mut Decoded,
@@ -62,7 +62,7 @@ impl PictureState<'_, '_> {
     }
 
     /// Median motion vector predictor for a 16x16 macroblock (Clause 8.4.1.3.1).
-    pub(crate) fn mvp_16x16(&self, mb_x: usize, mb_y: usize, ref_idx: i8) -> ([i16; 2], AvcRule) {
+    pub(crate) fn mvp_16x16(&self, mb_x: usize, mb_y: usize, ref_idx: i8) -> ([i16; 2], PredictorRule) {
         self.mvp_16x16_list(&self.mv_l0, &self.ref_idx_l0, mb_x, mb_y, ref_idx)
     }
 
@@ -74,7 +74,7 @@ impl PictureState<'_, '_> {
         mb_x: usize,
         mb_y: usize,
         ref_idx: i8,
-    ) -> ([i16; 2], AvcRule) {
+    ) -> ([i16; 2], PredictorRule) {
         let bx = mb_x * 4;
         let by = mb_y * 4;
         let a = if bx > 0 {
@@ -99,11 +99,11 @@ impl PictureState<'_, '_> {
             None
         };
 
-        let mut matched_mv = ([0i16; 2], AvcRule::NoNeighbors);
+        let mut matched_mv = ([0i16; 2], PredictorRule::NoNeighbors);
         let mut match_count = 0usize;
         for (i, n) in [a, b, c].into_iter().enumerate() {
             if let Some((mv, r)) = n && r == ref_idx {
-                matched_mv = (mv, AvcRule::UniqueMatch(i));
+                matched_mv = (mv, PredictorRule::UniqueMatch(i));
                 match_count += 1;
             }
         }
@@ -111,12 +111,12 @@ impl PictureState<'_, '_> {
             return matched_mv;
         }
         if b.is_none() && c.is_none() {
-            return a.map_or(([0, 0], AvcRule::NoNeighbors), |x| (x.0, AvcRule::Left));
+            return a.map_or(([0, 0], PredictorRule::NoNeighbors), |x| (x.0, PredictorRule::Left));
         }
         let va = a.map_or([0, 0], |x| x.0);
         let vb = b.map_or([0, 0], |x| x.0);
         let vc = c.map_or([0, 0], |x| x.0);
-        ([median3(va[0], vb[0], vc[0]), median3(va[1], vb[1], vc[1])], AvcRule::Median)
+        ([median3(va[0], vb[0], vc[0]), median3(va[1], vb[1], vc[1])], PredictorRule::Median)
     }
 }
 

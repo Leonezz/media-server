@@ -1,8 +1,8 @@
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind};
 use analyzer_decode::CodecBlocks;
 use analyzer_decode::{
-    BlockRect, DecodeState, HevcDeblock, HevcFilters, HevcSao, MotionVector, Prediction,
-    VideoDecoder,
+    BlockRect, BoundaryStrengths, DecodeState, LoopFilters, MotionVector, Prediction,
+    SampleAdaptiveOffset, VideoDecoder,
 };
 use analyzer_playback::dependencies::{InputKind, Link, Observation, ReadRole, Stage};
 use analyzer_playback::prediction::{
@@ -72,7 +72,9 @@ fn check_picture(
     // trace_headers gives the same SliceQpY on both segments. These PPSs
     // disable CU deltas, so every CU must carry that value, even after seeks.
     const QP_BY_POC: [i8; 10] = [21, 26, 25, 26, 24, 26, 25, 26, 21, 24];
-    let blocks = frame.hevc_blocks().unwrap();
+    let blocks = frame
+        .motion_blocks::<analyzer_decode::HevcBlockMap>()
+        .unwrap();
     assert_eq!((blocks.width(), blocks.height()), (94, 62));
     for y in [0, 31, 32, 61] {
         for x in [0, 31, 32, 63, 64, 93] {
@@ -83,7 +85,7 @@ fn check_picture(
             assert_eq!(block.slice_qp_y, QP_BY_POC[usize::from(poc)]);
             assert_eq!(block.qp_y, block.slice_qp_y);
             // The PPS disables deblocking and the SPS disables SAO.
-            assert_eq!(block.filters, HevcFilters::default());
+            assert_eq!(block.filters, LoopFilters::default());
             // x265 analysis-save reports every B CU as a 32×32 bi-predicted
             // skip. Zero displacement still selects both lists, even on RASLs.
             if matches!(poc, 1..=3 | 5..=7) {
@@ -160,20 +162,20 @@ fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
     else {
         panic!("missing IDR picture")
     };
-    let map = frame.hevc_blocks().unwrap();
+    let map = frame
+        .motion_blocks::<analyzer_decode::HevcBlockMap>()
+        .unwrap();
     // FFmpeg trace_headers reports PPS beta/2 = -2 and tc/2 = 1. Each
     // internal CTU edge has an intra neighbour, the picture edges have none.
     for (x, y, left_bs, top_bs) in [(0, 0, 0, 0), (32, 0, 2, 0), (0, 32, 0, 2), (32, 32, 2, 2)] {
         let filters = map.at(x, y).unwrap().filters;
         let probe = frame.blocks.as_ref().unwrap().at(x, y).unwrap();
         assert_eq!(probe.cell, map.at(x, y).unwrap().cell);
-        assert!(matches!(
-            probe.details, analyzer_decode::BlockDetails::Hevc { filters: actual, .. } if actual == filters
-        ));
+        assert_eq!(probe.evidence.filters, Some(filters));
         assert!(!filters.bypass);
         assert_eq!(
             filters.deblock,
-            Some(HevcDeblock {
+            Some(BoundaryStrengths {
                 left_bs,
                 top_bs,
                 beta_offset_div2: -2,
@@ -181,17 +183,20 @@ fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
             })
         );
         let luma = if (x, y) == (32, 32) {
-            HevcSao::Band {
+            SampleAdaptiveOffset::Band {
                 start: 10,
                 offsets: [0, 0, -1, 1],
             }
         } else {
-            HevcSao::Band {
+            SampleAdaptiveOffset::Band {
                 start: 12,
                 offsets: [0, 1, 0, 1],
             }
         };
-        assert_eq!(filters.sao, [luma, HevcSao::Off, HevcSao::Off]);
+        assert_eq!(
+            filters.sao,
+            [luma, SampleAdaptiveOffset::Off, SampleAdaptiveOffset::Off]
+        );
     }
     // FFmpeg's reconstructed luma on the two sides of the SAO change.
     assert_eq!(frame.y_plane[32], 103);
@@ -275,7 +280,7 @@ fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
         let filters = trace.filters.as_ref().unwrap();
         assert_eq!(
             filters.settings,
-            FilterSettings::Hevc {
+            FilterSettings::Adaptive {
                 picture_deblock: true,
                 picture_sao: true,
                 merge
@@ -507,7 +512,7 @@ fn edge_sao_without_deblocking_preserves_native_ten_bit_chroma() {
     let filters = trace.filters.unwrap();
     assert_eq!(
         filters.settings,
-        FilterSettings::Hevc {
+        FilterSettings::Adaptive {
             picture_deblock: false,
             picture_sao: true,
             merge: None
@@ -920,7 +925,7 @@ fn trace_translation_preserves_amvp_merge_slots_and_intra_mode_after_seeks() {
                 assert_eq!(
                     Some(mode),
                     frame
-                        .hevc_blocks()
+                        .motion_blocks::<analyzer_decode::HevcBlockMap>()
                         .unwrap()
                         .at(point.0, point.1)
                         .unwrap()
@@ -970,7 +975,7 @@ fn trace_open_gop_follows_the_selected_segment_and_rejects_inconsistent_replay()
             let filters = trace.filters.as_ref().unwrap();
             assert_eq!(
                 filters.settings,
-                FilterSettings::Hevc {
+                FilterSettings::Adaptive {
                     picture_deblock: false,
                     picture_sao: false,
                     merge: None
@@ -1160,9 +1165,7 @@ fn transquant_bypass_preserves_native_residuals_without_fake_dequantization() {
     ];
     let observed = trace_one(BYPASS, (0, 0));
     assert_native_filters(BYPASS, &observed);
-    assert!(
-        matches!(observed.block.details, analyzer_decode::BlockDetails::Hevc { filters, .. } if filters.bypass)
-    );
+    assert!(observed.block.evidence.filters.unwrap().bypass);
     for region in &observed.filters.unwrap().planes {
         assert_eq!(region.pre_filter, region.deblocked);
         assert_eq!(region.deblocked, region.output());
@@ -1262,14 +1265,18 @@ fn decoded_cu_quantizers_and_motion_match_x265_analysis() {
     let DecodeState::Ready(intra) = decoder.decode_frame(&session, ids[0]) else {
         panic!("missing IDR picture")
     };
-    let first = intra.hevc_blocks().unwrap();
+    let first = intra
+        .motion_blocks::<analyzer_decode::HevcBlockMap>()
+        .unwrap();
     let origin = first.at(0, 0).unwrap();
     assert_eq!((origin.mode, origin.cu_size), (Prediction::Intra, 8));
     assert_eq!(origin.motion, [None; 2]);
     assert_eq!(origin.slice_qp_y, 29);
     assert_eq!((origin.qp_y, first.at(16, 16).unwrap().qp_y), (21, 26));
 
-    let second = predicted.hevc_blocks().unwrap();
+    let second = predicted
+        .motion_blocks::<analyzer_decode::HevcBlockMap>()
+        .unwrap();
     let references = session.picture_references(ids[1]).unwrap();
     for y in (0..64).step_by(16) {
         for x in (0..64).step_by(16) {
@@ -1335,7 +1342,9 @@ fn luma_modes_match_x265_analysis_and_coded_flags_follow_prediction() {
     else {
         panic!("missing IDR picture")
     };
-    let map = frame.hevc_blocks().unwrap();
+    let map = frame
+        .motion_blocks::<analyzer_decode::HevcBlockMap>()
+        .unwrap();
     // x265 analysis-save level 10, intraData.modes in CTU Z-scan order.
     // The encoder produced byte-identical VCL NALs for all three pictures.
     for (x, y, mode) in [(0, 0, 0), (16, 0, 1), (16, 8, 7), (32, 8, 10), (8, 16, 26)] {
@@ -1360,7 +1369,9 @@ fn skipped_cus_can_select_the_second_reference() {
     else {
         panic!("missing second P picture")
     };
-    let blocks = frame.hevc_blocks().unwrap();
+    let blocks = frame
+        .motion_blocks::<analyzer_decode::HevcBlockMap>()
+        .unwrap();
     let references = session.picture_references(ids[2]).unwrap();
     // x265 reuses the original texture with L0[1] on all four CUs.
     for (x, y) in [(0, 0), (32, 0), (0, 32), (32, 32)] {

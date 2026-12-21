@@ -31,11 +31,13 @@ pub const DECODER_NOTICES: &str = concat!(
 pub use aac::AacDecoder;
 pub use ac3::Ac3Decoder;
 pub use analyzer_playback::MAX_ANALYSIS_RECORDS;
+pub use analyzer_playback::model::{BlockEvidence, VideoBlock};
 pub use analyzer_playback::model::{
-    AvcLuma, AvcSample, BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, Prediction,
+    BlockRect, BoundaryStrengths, CoefficientSample, LoopFilters, LumaResidual, MotionVector,
+    Prediction, SampleAdaptiveOffset,
 };
 pub use avc::{AvcBlock, AvcBlockMap};
-pub use blocks::{BlockDetails, CodecBlocks, VideoBlock, VideoBlockMap};
+pub use blocks::CodecBlocks;
 pub use demo::build_decodable_demo_flv_bytes;
 pub use errors::{BlockError, DecodeError, DecodeResult, FrameError, PredictionError};
 pub use frame::{
@@ -477,10 +479,7 @@ mod tests {
         assert!(f_rec.label.contains("OpenH264"));
         for frame in [&f0, &fp, &f_rec] {
             assert!(
-                matches!(
-                    frame.blocks.as_ref().and_then(|m| m.native()),
-                    Some(VideoBlockMap::Avc(_))
-                ),
+                frame.motion_blocks::<AvcBlockMap>().is_some(),
                 "{:?}",
                 frame.block_error
             );
