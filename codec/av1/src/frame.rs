@@ -142,6 +142,7 @@ impl Av1FrameHeaderPrefix {
     pub(crate) fn decode_bits<C: BitCursor>(
         b: &mut C,
         ctx: Av1FrameContext<'_>,
+        previous_frame_id: Option<u16>,
         flags: &mut PrefixFlags,
     ) -> Av1CodecResult<Self> {
         use Av1FrameType::{IntraOnly, Key, Switch};
@@ -235,7 +236,25 @@ impl Av1FrameHeaderPrefix {
             };
         flags.force_integer_mv = intra || integer_mv;
         let current_frame_id = id_bits
-            .map(|n| b.u16_bits(f.current_frame_id, n))
+            .map(|n| {
+                b.try_map_bits(f.current_frame_id, n, |id| {
+                    // §§6.8.2, 7.6. This half-range test is independent of
+                    // mark_ref_frames and applies even to non-reference frames.
+                    if !(kind == Key && show_frame)
+                        && let Some(previous) = previous_frame_id
+                    {
+                        let range = 1u32 << n;
+                        let delta = (id as u32).wrapping_sub(u32::from(previous)) & (range - 1);
+                        if delta == 0 || delta >= range / 2 {
+                            return Err(Av1CodecError::InvalidFrameHeader {
+                                field: "current_frame_id",
+                                reason: "frame ID must advance by less than half the ID range",
+                            });
+                        }
+                    }
+                    Ok(id as u16)
+                })
+            })
             .transpose()?;
         flags.frame_size_override_flag = kind == Switch
             || (!seq.reduced_still_picture_header && b.bit(f.frame_size_override_flag)?);
@@ -316,7 +335,7 @@ impl WireInspectWith<Av1FrameContext<'_>> for Av1FrameHeaderPrefix {
         }
         let result =
             c.msb_prefix::<160, _, _, Av1CodecError, _>(Self::F.uncompressed_header, |b| {
-                let result = Self::decode_bits(b, ctx, &mut PrefixFlags::default())?;
+                let result = Self::decode_bits(b, ctx, None, &mut PrefixFlags::default())?;
                 if matches!(result.action, Av1FrameAction::Coded { .. }) {
                     b.align_byte(Self::F.unparsed_header_bits);
                 }

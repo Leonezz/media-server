@@ -53,6 +53,7 @@ pub struct Decoder {
 pub struct SyntaxReader {
     sequence: Av1SequenceHeader,
     slots: [Option<Arc<Stored>>; 8],
+    previous_frame_id: Option<u16>,
     pending: Option<Box<Assembly>>,
 }
 
@@ -159,6 +160,7 @@ impl SyntaxReader {
         Self {
             sequence,
             slots: std::array::from_fn(|_| None),
+            previous_frame_id: None,
             pending: None,
         }
     }
@@ -166,6 +168,7 @@ impl SyntaxReader {
     fn header_context(&self, obu: Av1ObuHeader) -> HeaderContext<'_> {
         HeaderContext {
             sequence: &self.sequence,
+            previous_frame_id: self.previous_frame_id,
             obu_type: obu.obu_type,
             extension: obu.extension,
             references: self
@@ -359,9 +362,14 @@ impl SyntaxReader {
                 }
             };
             let (refresh, invalidated) = (picture.refresh, picture.invalidated);
+            // §7.21 reloads current_frame_id only for a redisplayed key.
+            let load_id = picture.redisplay.is_none() || picture.header.kind == Av1FrameType::Key;
             let value = finish(&self.sequence, picture, cancelled)?;
             if cancelled() {
                 return Err(TileError::Cancelled.into());
+            }
+            if load_id {
+                self.previous_frame_id = stored.header.current_frame_id;
             }
             update_slots(&mut self.slots, refresh, invalidated, stored);
             Ok(Some(value))

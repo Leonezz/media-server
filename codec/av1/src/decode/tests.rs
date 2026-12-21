@@ -59,6 +59,120 @@ fn red(unit: &Unit) {
     }
 }
 
+// The red frame vectors with three-bit frame IDs and two-bit deltas.
+// Every inter frame references key 7 in slot 0 and refreshes no slots.
+const ID_SEQ: &[u8] = &[0, 0, 0, 1, 0x9f, 0xfc, 3, 0x6b, 0xe6, 1, 0];
+const KEY_7: &[u8] = &[
+    0x32, 0x17, 0x13, 0x80, 0x11, 0x80, 0, 0, 0x40, 0, 0, 0, 0, 0x57, 0xb6, 0xd8, 0xb6, 0x1c, 0xe3,
+    0xc0, 0x1a, 0xef, 0xed, 0xf5, 0x80,
+];
+const INTER_0: &[u8] = &[
+    0x32, 0x14, 0x30, 0, 0x78, 0, 0, 0, 0, 0, 0x23, 0x5c, 0, 0, 1, 0x20, 0, 0, 0x40, 0, 0x76, 0x90,
+];
+const INTER_1: &[u8] = &[
+    0x32, 0x14, 0x30, 0x40, 0x78, 0, 0x21, 8, 0x42, 0x10, 0xa3, 0x5c, 0, 0, 1, 0x20, 0, 0, 0x40, 0,
+    0x76, 0x90,
+];
+const INTER_3: &[u8] = &[
+    0x32, 0x14, 0x30, 0xc0, 0x78, 0, 0x63, 0x18, 0xc6, 0x31, 0xa3, 0x5c, 0, 0, 1, 0x20, 0, 0, 0x40,
+    0, 0x76, 0x90,
+];
+const HIDDEN_6: &[u8] = &[
+    0x32, 0x18, 8, 0xc0, 0, 0x24, 0x60, 0, 0, 0x10, 0, 0, 0, 0, 0x57, 0xb6, 0xd8, 0xb6, 0x1c, 0xe3,
+    0xc0, 0x1a, 0xef, 0xed, 0xf5, 0x80,
+];
+const HIDDEN_7: &[u8] = &[
+    0x32, 0x18, 8, 0xe0, 0, 0x44, 0x60, 0, 0, 0x10, 0, 0, 0, 0, 0x57, 0xb6, 0xd8, 0xb6, 0x1c, 0xe3,
+    0xc0, 0x1a, 0xef, 0xed, 0xf5, 0x80,
+];
+
+fn assert_invalid_id(error: DecodeError) {
+    assert!(
+        matches!(
+            error,
+            DecodeError::Header(Av1CodecError::InvalidFrameHeader {
+                field: "current_frame_id",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn frame_ids_advance_on_commit_even_without_a_slot_refresh() {
+    let mut full = decoder(ID_SEQ);
+    let mut syntax = SyntaxReader::new(full.sequence().clone());
+    // Repeated shown keys reset the sequence. A delta of four leaves the
+    // reference valid, but is exactly half the frame-ID range and illegal.
+    for (obu, valid) in [
+        (KEY_7, true),
+        (KEY_7, true),
+        (INTER_3, false),
+        (INTER_0, true),
+        (INTER_0, false),
+        (INTER_1, true),
+    ] {
+        if obu == INTER_0 && valid {
+            let extra = [obu, &[0]].concat();
+            assert!(matches!(
+                read(&mut full, &extra),
+                Err(DecodeError::Wire(WireCodecError::TrailingBytes(1)))
+            ));
+        }
+        let report = ParsedObu::inspect_slice_with(
+            obu,
+            SyntaxRequest {
+                reader: &mut syntax,
+                cancelled: &mut || false,
+            },
+        );
+        let node = report
+            .tree
+            .find_by_path("payload.uncompressed_header.current_frame_id")
+            .unwrap();
+        assert_eq!(node.span.wire_bits(), 3);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        if valid {
+            let picture = read(&mut full, obu).unwrap().unwrap();
+            red(&picture);
+            assert_eq!(
+                report.parsed.unwrap().picture.unwrap().header,
+                picture.header
+            );
+        } else {
+            assert_invalid_id(read(&mut full, obu).err().unwrap());
+            assert_invalid_id(report.parsed.err().unwrap());
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.span.start.to_wire_bits(), 23);
+        }
+    }
+}
+
+#[test]
+fn only_a_key_redisplay_loads_the_saved_frame_id() {
+    let mut full = decoder(ID_SEQ);
+    // A hidden key is exempt only when it is the first frame (§7.6).
+    read(&mut full, HIDDEN_6).unwrap();
+    assert_invalid_id(read(&mut full, HIDDEN_6).err().unwrap());
+    read(&mut full, HIDDEN_7).unwrap();
+    let shown = read(&mut full, &[0x1a, 1, 0x8d]).unwrap().unwrap();
+    assert_eq!((shown.redisplay, shown.refresh), (Some(0), 0xff));
+    read(&mut full, HIDDEN_7).unwrap();
+
+    read(&mut full, KEY_7).unwrap();
+    let mut refresh = INTER_0.to_vec();
+    refresh[5] = 0x10; // refresh_frame_flags = 2.
+    read(&mut full, &refresh).unwrap();
+    read(&mut full, INTER_1).unwrap();
+    let shown = read(&mut full, &[0x1a, 1, 0x91]).unwrap().unwrap();
+    assert_eq!((shown.redisplay, shown.refresh), (Some(1), 0));
+    assert_invalid_id(read(&mut full, INTER_1).err().unwrap());
+}
+
 #[test]
 fn inherited_segment_map_survives_merged_then_split_blocks() {
     // 8x8, hand-authored tile symbols. The first key assigns ALT_Q +48 on
