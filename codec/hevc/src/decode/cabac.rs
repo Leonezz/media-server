@@ -7,8 +7,8 @@
 
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    ArithmeticTrace, BitCursor, BitPos, BitRead, FieldSpec, ScopeSpec, SyntaxValue, WireCodecError,
-    WireSchema,
+    ArithmeticTrace, BitCoding, BitCursor, BitPos, BitRead, FieldSpec, ScopeSpec, SyntaxValue,
+    WireCodecError, WireSchema,
     inspect::{OwnedRbspBitReader, TracedBitSource},
 };
 
@@ -41,11 +41,12 @@ impl Input {
     }
 
     #[inline]
-    fn read(&mut self, field: FieldSpec, count: u32) -> Result<u64> {
+    fn read(&mut self, field: FieldSpec, count: u32, coding: BitCoding) -> Result<u64> {
         self.bits.bits(field, count).map_err(|error| {
-            self.trace.symbol(
+            self.trace.field(
                 field,
                 SyntaxValue::Incomplete,
+                coding,
                 self.position().to_wire_bits() as usize,
                 true,
             );
@@ -61,8 +62,16 @@ impl Input {
     }
 
     pub fn raw(&mut self, field: FieldSpec, count: u32) -> Result<u16> {
-        let value = self.read(field, count)?;
-        self.record(field, SyntaxValue::UInt(value));
+        let coding = BitCoding::Bits(count as u8);
+        let value = self.read(field, count, coding)?;
+        self.last = field;
+        self.trace.field(
+            field,
+            SyntaxValue::UInt(value),
+            coding,
+            self.position().to_wire_bits() as usize,
+            false,
+        );
         Ok(value as u16)
     }
 
@@ -211,7 +220,7 @@ impl Registers {
     fn renormalize(&mut self, reader: &mut Input, field: FieldSpec) -> Result<()> {
         if self.range < 256 {
             let n = self.range.leading_zeros() - 7;
-            let bits = reader.read(field, n)? as u16;
+            let bits = reader.read(field, n, BitCoding::Arithmetic)? as u16;
             self.last = bits & 1 != 0;
             self.offset = (self.offset << n) | bits;
             self.range <<= n;
@@ -338,7 +347,7 @@ impl<'a> Cabac<'a> {
         if n == 0 {
             return Ok(0);
         }
-        let input = self.reader.read(field, n)?;
+        let input = self.reader.read(field, n, BitCoding::Arithmetic)?;
         let numerator = (u64::from(self.arithmetic.offset) << n) | input;
         let range = u64::from(self.arithmetic.range);
         let value = numerator / range;

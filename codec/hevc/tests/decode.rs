@@ -247,7 +247,7 @@ fn check_nal(t: &SyntaxTree, nal: &Bytes, sets: &HevcParameterSets) {
     let body = t.find_by_path("slice_segment_data").unwrap();
     assert_eq!(body.span.byte_range(), start..nal.len());
     let initial = t.find_by_path("substream[0].symbols.ivl_offset").unwrap();
-    assert_eq!(initial.coding, BitCoding::Arithmetic);
+    assert_eq!(initial.coding, BitCoding::Bits(9));
     assert_eq!(initial.span.start, BitPos::from_byte(start));
     assert_eq!(initial.span.effective_bits, 9);
     assert_eq!(
@@ -412,6 +412,7 @@ fn late_wpp_page_and_rbsp_tail_keep_full_nal_coordinates() {
         .unwrap();
     assert_eq!(second.span.byte_range(), n + 3..n + 5);
     assert_eq!(second.value, SyntaxValue::UInt(0));
+    assert_eq!(second.coding, BitCoding::Bits(16));
     let ctu = t
         .find_by_path("substream[1].symbols.coding_tree_unit[7]")
         .unwrap();
@@ -454,6 +455,7 @@ fn late_wpp_page_and_rbsp_tail_keep_full_nal_coordinates() {
     }
     let failed = prefix.find_by_path("cabac_zero_word[1]").unwrap();
     assert_eq!(failed.status, NodeStatus::Truncated);
+    assert_eq!(failed.coding, BitCoding::Bits(16));
     assert_eq!(failed.span.byte_range(), n + 3..n + 4);
     assert_eq!(failed.span.effective_bits, 8);
     assert_eq!(prefix.diagnostics[0].span, failed.span);
