@@ -70,6 +70,7 @@ impl SessionIndex {
                     source,
                     frame,
                     units: &draft.sub_units,
+                    projected: None,
                     sample,
                     epoch: metadata.binding.and_then(|b| b.discontinuity),
                     description: metadata.description,
@@ -193,6 +194,9 @@ impl crate::SessionQueries for SessionIndex {
 }
 
 impl crate::ContainerProjection for SessionIndex {
+    fn is_video_metadata(&self, id: FrameId) -> bool {
+        self.container_configs.video_metadata.contains(&id)
+    }
     fn sample_binding(&self, id: FrameId) -> Option<analyzer_core::SampleBinding> {
         self.container_configs.metadata(id).binding
     }
