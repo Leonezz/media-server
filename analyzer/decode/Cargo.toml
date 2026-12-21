@@ -26,7 +26,6 @@ codec-mp3 = { workspace = true, features = ["decode"] }
 codec-ac3 = { workspace = true, features = ["decode"] }
 
 codec-h264 = { workspace = true, features = ["decode"] }
-openh264.workspace = true
 
 codec-hevc = { workspace = true, features = ["decode"] }
 

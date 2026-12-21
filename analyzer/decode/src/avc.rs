@@ -7,8 +7,8 @@ mod observe;
 pub use blocks::{AvcBlock, AvcBlockMap};
 
 use analyzer_core::{
-    AnalysisSession, ByteBacking, FrameId, FrameKind, InspectView, MediaFrame, SubUnit,
-    SubUnitId, SubUnitKind,
+    AnalysisSession, ByteBacking, FrameId, FrameKind, InspectView, MediaFrame, SubUnit, SubUnitId,
+    SubUnitKind,
 };
 use analyzer_inputs::{DecoderParameters, ingest::pcap::h264_units};
 use analyzer_playback::{DecodedVideoFrame, FrameError, PlaneLayout, YuvMatrix};
@@ -233,11 +233,12 @@ impl PictureDecoder for AvcDecoder {
                 ReplayGoal::Picture(purpose)
             },
         };
-        seek.run_from(ReplayPlan {
-            configuration: Configuration::PerUnit,
-            anchor: None,
-            fork: capture.is_some().then_some(Clone::clone),
-        },
+        seek.run_from(
+            ReplayPlan {
+                configuration: Configuration::PerUnit,
+                anchor: None,
+                fork: capture.is_some().then_some(Clone::clone),
+            },
             &mut self.replay,
             cancelled,
             blocked,
@@ -284,7 +285,8 @@ pub(super) fn inspect_unit(
         observe_from: target.id,
         goal: ReplayGoal::UnitSyntax,
     }
-    .run_from(ReplayPlan {
+    .run_from(
+        ReplayPlan {
             configuration: Configuration::PerUnit,
             anchor: None,
             fork: None,

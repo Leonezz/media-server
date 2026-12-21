@@ -49,15 +49,6 @@ pub(crate) fn avc_format() -> TrackCapabilityReason {
         "H.264 preview requires progressive 8-bit monochrome or 4:2:0",
     ))
 }
-pub(crate) fn avc_profile(profile_idc: u8) -> TrackCapabilityReason {
-    TrackCapabilityReason::PreviewLimit(
-        PreviewLimit::new(
-            Key::literal("unsupported_avc_profile"),
-            format!("H.264 preview does not support profile_idc {profile_idc}"),
-        )
-        .with_field(Key::literal("profile_idc"), profile_idc.into()),
-    )
-}
 pub(crate) fn hevc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_hevc_format"),
@@ -103,8 +94,8 @@ mod tests {
     fn provider_constraints_keep_their_typed_report_attributes() {
         for (reason, expected) in [
             (
-                avc_profile(244),
-                serde_json::json!({"kind":"unsupported_avc_profile","profile_idc":244}),
+                avc_format(),
+                serde_json::json!({"kind":"unsupported_avc_format"}),
             ),
             (
                 aac_channels(6),

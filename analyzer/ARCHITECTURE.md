@@ -541,7 +541,7 @@ transforms can share one 4×4 chroma transform per chroma plane.
 The [capture](decode/src/reconstruction.rs) retains one
 [owned block](playback/src/reconstruction.rs) per component. It copies the
 predictor and inverse output before addition, then reads the reconstructed
-plane immediately before [AVC deblocking](decode/src/avc/reconstruct.rs)
+plane immediately before [AVC deblocking](../codec/h264/src/decode/deblock.rs)
 or [HEVC in-loop filters](decode/src/hevc/reconstruct.rs). Each sample must
 equal the sum clipped to the source bit depth. The readout includes the
 unclipped sum when clipping changes it. The final preview may differ after
@@ -626,7 +626,7 @@ precision. The [graph](playback/src/dependencies.rs) distinguishes four boundari
 | Deblocking | Immediately before that ordered edge | One sample in the lane or segment consulted by the kernel. Earlier edges can already have changed its value. |
 | HEVC SAO | After deblocking | The center and, for edge classification, the available neighbor pair. Band classification uses the center alone. |
 
-[AVC](decode/src/avc/inputs.rs) reads the same decoded reference planes as the
+[AVC](decode/src/avc/observe.rs) reads the same decoded reference planes as the
 block kernel and verifies each list's result after half-pel rounding, clipping
 and quarter-pel averaging. [HEVC](decode/src/hevc/inputs.rs) captures the
 kernel's reference or padded input, checks it against the decoded picture and

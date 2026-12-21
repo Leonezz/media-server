@@ -726,9 +726,19 @@ mod tests {
             .unwrap();
         // All tags have the same timestamp. Late avcC records cannot
         // repair a missing PPS, and conflicting slices cannot seed the DPB.
-        for (id, stage, message) in [
-            (FrameId(0), "references.avc_slice", "PPS"),
-            (FrameId(3), "references.avc_picture", "inconsistent"),
+        for (id, stage, message, code) in [
+            (
+                FrameId(0),
+                "references.avc_slice",
+                "PPS",
+                "h264.missing_pps",
+            ),
+            (
+                FrameId(3),
+                "references.avc_picture",
+                "inconsistent",
+                "h264.syntax",
+            ),
         ] {
             let error = session.reference_error(id).unwrap();
             assert!(error.to_string().contains(message));
@@ -738,7 +748,7 @@ mod tests {
             );
             let report = yams_diagnostics::DiagnosticReport::capture(error);
             assert_eq!(report.frames()[0].operation(), stage);
-            assert_eq!(report.code(), "h264.syntax");
+            assert_eq!(report.code(), code);
         }
         for i in [2, 4, 6] {
             let picture = session.picture_references(FrameId(i)).unwrap();

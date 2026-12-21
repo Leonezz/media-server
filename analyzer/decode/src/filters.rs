@@ -108,8 +108,10 @@ impl FilterCapture {
         for component in Component::ALL {
             let region = &self.regions[component as usize];
             if frame.layout.sampling(component).is_none()
-                && (!region.pre_filter.is_empty() || !region.deblocked.is_empty()
-                    || region.after_sao.is_some()) {
+                && (!region.pre_filter.is_empty()
+                    || !region.deblocked.is_empty()
+                    || region.after_sao.is_some())
+            {
                 return Err("Unexpected samples for an absent component");
             }
         }

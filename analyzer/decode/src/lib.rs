@@ -104,7 +104,6 @@ pub fn playback() -> analyzer_playback::Playback {
 #[cfg(test)]
 mod tests {
     use analyzer_inputs::{AnalysisSession, FrameKind, demo};
-    use openh264::{encoder::Encoder, formats::YUVSlices};
     use tokio_util::bytes::Bytes;
 
     use super::*;
@@ -301,31 +300,22 @@ mod tests {
         assert_eq!(chunk.peak_envelope(16).len(), 16);
     }
 
+    // Two independently encoded GOPs. 160×96 Y=60,110,160 U=96 V=160,
+    // then a 320×192 IDR with Y=90 U=V=128 using a replacement SPS.
+    fn changing_stream() -> AnalysisSession {
+        analyzer_inputs::Inputs::from_bytes(
+            "changing.h264",
+            Bytes::from_static(include_bytes!("../tests/changing.h264")),
+            Some(std::path::Path::new("changing.h264")),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn test_real_openh264_encode_ingest_and_hybrid_decode() {
+    fn real_annex_b_pictures_keep_their_coded_identity() {
         const W: usize = 160;
         const H: usize = 96;
-        let mut encoder = Encoder::new().expect("openh264 encoder creates");
-        let mut annexb = Vec::new();
-
-        for idx in 0..3u8 {
-            let y_val = 60u8 + idx * 50;
-            let u_val = 96u8;
-            let v_val = 160u8;
-            let y = vec![y_val; W * H];
-            let u = vec![u_val; (W / 2) * (H / 2)];
-            let v = vec![v_val; (W / 2) * (H / 2)];
-            let slices = YUVSlices::new((&y, &u, &v), (W, H), (W, W / 2, W / 2));
-            let bs = encoder.encode(&slices).expect("openh264 encode succeeds");
-            bs.write_vec(&mut annexb);
-        }
-
-        let session = analyzer_inputs::Inputs::from_bytes(
-            "real.h264",
-            Bytes::from(annexb),
-            Some(std::path::Path::new("real.h264")),
-        )
-        .unwrap();
+        let session = changing_stream();
         let mut hybrid = crate::playback().video();
 
         // Decode IDR and trailing P-frame via incremental GOP decode
@@ -334,7 +324,7 @@ mod tests {
             .iter()
             .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
             .collect();
-        assert!(video_frames.len() >= 2);
+        assert_eq!(video_frames.len(), 4);
 
         let DecodeState::Ready(first_decoded) = hybrid.decode_frame(&session, video_frames[0].id)
         else {
@@ -351,7 +341,7 @@ mod tests {
             p0.luma_y
         );
 
-        let last_f = video_frames.last().unwrap();
+        let last_f = video_frames[2];
         let DecodeState::Ready(last_decoded) = hybrid.decode_frame(&session, last_f.id) else {
             panic!("expected Ready real H.264 P-frame decode");
         };
@@ -366,20 +356,7 @@ mod tests {
 
     #[test]
     fn changing_resolution_uses_the_configuration_before_each_keyframe() {
-        let mut stream = Vec::new();
-        for (w, h) in [(160, 96), (320, 192)] {
-            let mut encoder = Encoder::new().unwrap();
-            let y = vec![90; w * h];
-            let uv = vec![128; w * h / 4];
-            let planes = YUVSlices::new((&y, &uv, &uv), (w, h), (w, w / 2, w / 2));
-            encoder.encode(&planes).unwrap().write_vec(&mut stream);
-        }
-        let session = analyzer_inputs::Inputs::from_bytes(
-            "changing.h264",
-            Bytes::from(stream),
-            Some(std::path::Path::new("changing.h264")),
-        )
-        .unwrap();
+        let session = changing_stream();
         let keys: Vec<_> = session
             .frames
             .iter()
@@ -399,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decodable_demo_flv_real_openh264_decode() {
+    fn decodable_demo_flv_recovers_after_damage() {
         let raw = build_decodable_demo_flv_bytes();
         let session = analyzer_inputs::Inputs::from_bytes("demo.flv", raw, None).unwrap();
 
@@ -448,13 +425,13 @@ mod tests {
         let mut hybrid = crate::playback().video();
 
         let DecodeState::Ready(f0) = hybrid.decode_frame(&session, first_idr.id) else {
-            panic!("expected Ready decode for real OpenH264 demo IDR");
+            panic!("expected Ready decode for real AVC demo IDR");
         };
         assert_eq!((f0.width, f0.height), (320, 192));
         assert!(f0.label.contains("H.264"), "label: {}", f0.label);
 
         let DecodeState::Ready(fp) = hybrid.decode_frame(&session, first_clean_p.id) else {
-            panic!("expected Ready decode for real OpenH264 demo P-frame");
+            panic!("expected Ready decode for real AVC demo P-frame");
         };
         assert!(fp.label.contains("H.264"));
 

@@ -94,6 +94,56 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_avc_pixel_opens_the_producing_macroblock_in_the_second_slice() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+
+        let session = Inputs::from_bytes(
+            "multi.h264",
+            include_bytes!("../../../../decode/tests/avc_cavlc.h264")
+                .as_slice()
+                .into(),
+            Some(std::path::Path::new("multi.h264")),
+        )
+        .unwrap();
+        let id = session.frames.last().unwrap().id;
+        let mut decoder = crate::playback().video();
+        let DecodeState::Ready(frame) = decoder.decode_frame(&session, id) else {
+            panic!("multi-slice test picture");
+        };
+        let trace = decoder
+            .trace_prediction(&session, id, &frame, (1, 32), || false)
+            .unwrap();
+        assert_eq!(trace.block.address, 8);
+        let origin = trace.origin.unwrap();
+        let slices = &session.picture_references(id).unwrap().slices;
+        let first = slices[0].sub_unit_id;
+        assert_eq!(origin.unit, slices[1].sub_unit_id);
+        let mut store =
+            EngineStore::new(vec![("test".into(), None, PreparedSession::new(session))]);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(first)));
+        store
+            .engine
+            .reduce(AppCommand::RevealUnitSource(origin.clone()));
+        complete(&mut store);
+        let tab = store.active_tab();
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert!(view.unit_loaded(origin.unit));
+        let region = view.region_for_unit(&tab.session, origin.unit).unwrap();
+        let byte = region.start as usize + (origin.bits.start / 8) as usize;
+        let offset = origin.resolve(&tab.session).unwrap().byte_range.start;
+        assert_eq!(
+            view.raw_bytes[byte],
+            tab.session.source.as_slice()[offset + (origin.bits.start / 8) as usize]
+        );
+        assert_eq!(tab.selection.selected_byte_offset, Some(byte));
+        let selected = tab.selection.selected_node_id.unwrap();
+        let path = view.tree.node_path(selected);
+        assert!(path.contains("macroblock[8]"), "{path}");
+    }
+
+    #[test]
     fn skipped_macroblocks_do_not_fill_the_record_with_empty_token_groups() {
         // First frame of a libvpx 3840x2160 grey clip, -b:v 2M -slices 1.
         // The repeated control bytes describe the uniform block predictions.

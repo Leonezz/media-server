@@ -1,7 +1,7 @@
 //! AVC and HEVC share length-delimited access units but retain distinct
 //! parameter-set contexts and independent decoder requirements.
 use super::*;
-use crate::codecs::{avc_format, avc_profile, hevc_format};
+use crate::codecs::{avc_format, hevc_format};
 use crate::{
     codecs,
     index::video::NalVideo,
@@ -187,7 +187,6 @@ fn avc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
         return None;
     };
     let sps = avc.sps.as_ref()?;
-    // OpenH264 accepts monochrome and 4:2:0, both progressive 8-bit.
     if !sps.frame_mbs_only()
         || sps.get_bit_depth_luma_minus8().unwrap_or(0) != 0
         || sps.get_bit_depth_chroma_minus8().unwrap_or(0) != 0
@@ -198,9 +197,9 @@ fn avc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     {
         return Some(avc_format());
     }
-    // OpenH264's ParseSps also checks the profile independently of
-    // pixel format. Lossless x264 can signal profile 244 for 4:2:0.
-    (!matches!(sps.profile_idc, 66 | 77 | 83 | 86 | 88 | 100)).then(|| avc_profile(sps.profile_idc))
+    // A lossless 4:2:0 stream may use a High 4:4:4 Predictive SPS.
+    // The operating format, not the profile's maximum, determines availability.
+    None
 }
 fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     let VideoConfig::Hevc(hevc) = c else {

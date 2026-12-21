@@ -103,6 +103,10 @@ jobs:
           done
           NATIVE_BACKENDS='vp8-decoder|fabric_av1|fabric_vp9|symphonia-bundle-mp3|symphonia-codec-(mp3|ac3)|minimp3(-sys)?|mpg123(-sys)?|a52(-sys)?'
           check_deps analyzer-decode "$NATIVE_BACKENDS"
+          check_deps analyzer-decode 'openh264(-sys2)?|h264r-(decoder|common)'
+          check_deps codec-h264 'openh264(-sys2)?|h264r-(decoder|common)|analyzer-[a-z-]+' --features decode
+          cargo test -p codec-h264 --no-default-features
+          cargo test -p codec-h264 --features decode
           for crate in codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3; do
             check_deps "$crate" "$NATIVE_BACKENDS|analyzer-[a-z-]+" --features decode
             cargo test -p "$crate" --no-default-features

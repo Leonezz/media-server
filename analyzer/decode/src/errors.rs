@@ -26,9 +26,6 @@ pub(crate) enum VideoIssue {
     #[context(from = ReferenceError, diagnostic)]
     #[error("Video reference index unavailable")]
     Index,
-    #[context(from = openh264::Error)]
-    #[error("Cannot initialize OpenH264")]
-    OpenH264Init,
     #[context(from = codec_h264::decode::DecodeError)]
     #[error("{}", avc_failure(.0).1)]
     Avc,
@@ -131,10 +128,6 @@ impl Diagnostic for VideoIssue {
             Self::Unsupported { .. } => reason!("video.unsupported"),
             Self::Data(source) => source.diagnostic_or("video.data"),
             Self::Index(source) => source.diagnostic_or("video.index"),
-            Self::OpenH264Init(source) => match find_source::<openh264::Error>(source) {
-                Some(error) => reason!("avc.decoder_init", native = error.native_code()),
-                None => reason!("avc.decoder_init"),
-            },
             Self::Avc(source) => reason!(avc_failure(source).0),
             Self::Missing(_) => reason!("video.missing_dependency"),
             Self::VpConfig(_) => reason!("vp.config"),

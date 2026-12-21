@@ -5,8 +5,8 @@ use analyzer_core::FrameId;
 use analyzer_playback::{
     dependencies::{InputKind, ReadRole, SampleRead},
     prediction::{
-        MotionMethod, NeighborPredictor, PredictorRule, Collocated, Decision, Neighbor, PredictionUnit,
-        TemporalScale, Weight, Weighting,
+        Collocated, Decision, MotionMethod, Neighbor, NeighborPredictor, PredictionUnit,
+        PredictorRule, TemporalScale, Weight, Weighting,
     },
     reconstruction::{
         DcGroup, FilterRegion, FilterSettings, ReconstructionBlock, ResidualSource, Scan,
