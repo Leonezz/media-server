@@ -346,6 +346,7 @@ pub(super) fn inspect(
             ))
         }
         Err(error) => panel.child(sample.child(note(match error {
+            EvidenceError::NotCaptured => t!("region_no_samples"),
             EvidenceError::Budget => t!("region_budget"),
             EvidenceError::MissingReference => t!("pixel_no_source"),
             EvidenceError::OutsidePicture | EvidenceError::Unverified => t!("region_unverified"),
@@ -573,6 +574,7 @@ fn samples(
         panel = panel
             .child(heading(t!("region_taps")))
             .child(note(match error {
+                EvidenceError::NotCaptured => t!("region_no_samples"),
                 EvidenceError::Budget => t!("region_budget"),
                 EvidenceError::MissingReference => t!("pixel_no_source"),
                 EvidenceError::Unverified | EvidenceError::OutsidePicture => {

@@ -96,6 +96,8 @@ pub struct SampleEvidence {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvidenceError {
     OutsidePicture,
+    /// The observation was produced without sample history.
+    NotCaptured,
     Budget,
     MissingReference,
     Unverified,
