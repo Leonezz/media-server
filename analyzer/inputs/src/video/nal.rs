@@ -9,11 +9,8 @@ use crate::{
     targets as t, units as u,
 };
 use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
-    avcc::AvccNaluStream,
-    nalu::NalUnit,
-    nalu_header::NaluHeader,
-    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, avcc::AvccNaluStream,
+    nalu::NalUnit, nalu_header::NaluHeader, sps::Sps,
 };
 use codec_hevc::{
     hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
@@ -255,24 +252,25 @@ pub(super) const HEVC: Binding = Binding {
     },
     mount: None,
 };
+/// A lossless stream can use a High 4:4:4 Predictive profile with 4:2:0
+/// samples. Use the actual format for both track and picture eligibility.
+pub fn supports_avc_preview_format(sps: &Sps) -> bool {
+    use codec_h264::sps::chroma_format_idc::ChromaFormatIdc;
+
+    sps.frame_mbs_only()
+        && sps.get_bit_depth_luma_minus8().unwrap_or(0) == 0
+        && sps.get_bit_depth_chroma_minus8().unwrap_or(0) == 0
+        && !matches!(
+            sps.get_chroma_format_idc(),
+            Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
+        )
+}
+
 fn avc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     let VideoConfig::H264(avc) = c else {
         return None;
     };
-    let sps = avc.sps.as_ref()?;
-    if !sps.frame_mbs_only()
-        || sps.get_bit_depth_luma_minus8().unwrap_or(0) != 0
-        || sps.get_bit_depth_chroma_minus8().unwrap_or(0) != 0
-        || matches!(
-            sps.get_chroma_format_idc(),
-            Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
-        )
-    {
-        return Some(avc_format());
-    }
-    // A lossless 4:2:0 stream may use a High 4:4:4 Predictive SPS.
-    // The operating format, not the profile's maximum, determines availability.
-    None
+    (!supports_avc_preview_format(avc.sps.as_ref()?)).then(avc_format)
 }
 fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     let VideoConfig::Hevc(hevc) = c else {

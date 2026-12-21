@@ -1250,6 +1250,58 @@ fn multi_slice_idr_preserves_pixels_and_binds_each_point_to_its_slice() {
 }
 
 #[test]
+fn thumbnail_selection_follows_the_active_avc_format() {
+    // libx264 High 10, a 32×32 red IDR with no informational SEI.
+    // All three sequences reuse parameter set IDs on one track.
+    const HIGH_10: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x6e, 0x10, 0x0a, 0xa6, 0xcb, 0x92, 0xd8, 0x08, 0x80, 0x00,
+        0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x19, 0x02, 0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x0f,
+        0x2c, 0x8b, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x05, 0xbf, 0xfe, 0xee, 0x54, 0xfe, 0x05,
+        0x36, 0xbb, 0x49, 0x5d, 0x31, 0x7b, 0x06, 0x17, 0x12, 0x43, 0xb7, 0x5e, 0x39, 0x34, 0x68,
+        0xff, 0xe1,
+    ];
+    let session = analyzer_inputs::Inputs::from_bytes(
+        "switch.h264",
+        [CABAC, HIGH_10, CABAC].concat().into(),
+        None,
+    )
+    .unwrap();
+    let keys: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert!(keys.iter().all(|f| f.track_id == keys[0].track_id));
+    let playback = analyzer_decode::playback();
+    let mut decoder = playback.video();
+    let middle = keys[1].id;
+    assert!(!decoder.supports_thumbnail(&session, middle));
+    assert!(decoder.decode_frame(&session, middle).frame().is_none());
+    let slice = session.picture_references(middle).unwrap().slices[0].sub_unit_id;
+    let unit = session.sub_unit(slice).unwrap();
+    let inspect = playback.unit_inspector(&session, slice).unwrap();
+    let view = inspect(&session, unit, None, &mut || false).unwrap();
+    assert!(
+        view.tree
+            .find_by_path("slice_header.first_mb_in_slice")
+            .is_some()
+    );
+    assert_eq!(
+        view.raw_bytes.as_ref(),
+        session.source.slice(unit.byte_range.clone()).unwrap()
+    );
+    for key in [keys[2], keys[0]] {
+        assert!(decoder.supports_thumbnail(&session, key.id));
+        assert!(matches!(
+            decoder.decode_thumbnail(&session, key.id, || false),
+            DecodeState::Ready(_)
+        ));
+    }
+    assert!(!decoder.supports_thumbnail(&session, middle));
+}
+
+#[test]
 fn thumbnail_skips_the_map_without_changing_b_frame_pixels() {
     let (session, [_, p, b]) = stream(CABAC);
     let mut decoder = analyzer_decode::playback().video();

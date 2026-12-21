@@ -147,6 +147,35 @@ fn present(
 }
 
 impl PictureDecoder for AvcDecoder {
+    fn supports_thumbnail(&self, session: &AnalysisSession, id: FrameId) -> bool {
+        let Some(frame) = session.frame(id) else {
+            return false;
+        };
+        if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) || frame.is_corrupted
+        {
+            return false;
+        }
+        let Some(slice) = frame
+            .sub_units
+            .iter()
+            .filter_map(|&id| session.sub_unit(id))
+            .find(|unit| indexed_slice(unit))
+        else {
+            // A reassembled slice can lack a physical ID. Do not assemble
+            // the whole picture twice just to answer a scheduling query.
+            return true;
+        };
+        let Some(parameters) = session.avc_parameter_sets(slice.id) else {
+            return false;
+        };
+        let Ok(bytes) = session.source.slice(slice.byte_range.clone()) else {
+            return false;
+        };
+        parameters
+            .parse_slice(bytes)
+            .is_ok_and(|(_, sps)| analyzer_inputs::supports_avc_preview_format(sps))
+    }
+
     fn decode(
         &mut self,
         session: &AnalysisSession,
