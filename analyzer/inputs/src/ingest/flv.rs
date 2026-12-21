@@ -452,6 +452,17 @@ fn process_decoded_flv_tag(
             let mut sub_unit_ids = Vec::new();
             let mut frame_corrupted = false;
 
+            // Metadata and SequenceEnd are both visible signaling tags. Only
+            // an ordinary single-track Metadata tag preserves decoder state.
+            if let VideoTagHeader::Enhanced(ex) = header
+                && ex.packet_type == VideoPacketType::Metadata
+                && ex.track_type.is_none()
+                && ex.tracks.len() == 1
+                && !tag.tag_header.filter_enabled
+            {
+                draft.container_configs.video_metadata.insert(frame_id);
+            }
+
             if carries_video {
                 let binding = draft.container_configs.video.get(&codec);
                 let result = video.index(
@@ -780,6 +791,10 @@ mod tests {
         for frame in &local.frames {
             let offset = frame.byte_range.start;
             assert_eq!(live.flv_config_at(offset), local.flv_config_at(offset));
+            let metadata = |s: &crate::AnalysisSession| {
+                s.queries().container().unwrap().is_video_metadata(frame.id)
+            };
+            assert_eq!(metadata(&live), metadata(&local));
         }
         assert_eq!(
             live.presentation().samples(),
@@ -794,6 +809,35 @@ mod tests {
             local.presentation().displays()
         );
         local
+    }
+
+    #[test]
+    fn enhanced_video_metadata_keeps_its_tag_and_never_includes_control_records() {
+        let info = b"\x02\x00\x0bonColorInfo\x03\x00\x00\x09";
+        let metadata = tag_bytes(9, &[b"\x94vp09", info]);
+        let session = video_file_and_capture(&[
+            tag_bytes(9, &[b"\x90vp09\x00\x1f\x82\x01\x01\x01\x00\x00"]),
+            metadata.clone(),
+            tag_bytes(9, &[b"\x92vp09"]),
+            tag_bytes(9, &[b"\xd0\x00"]),
+            tag_bytes(9, &[b"\x90vp09\xff"]),
+        ]);
+        let reader = session.queries().container().unwrap();
+        let ids = session
+            .frames
+            .iter()
+            .filter(|f| reader.is_video_metadata(f.id))
+            .map(|f| f.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [FrameId(1)]);
+        let record = &session.frames[1];
+        assert_eq!(record.kind, FrameKind::Signaling);
+        assert!(record.sub_units.is_empty());
+        assert!(session.frames[4].is_corrupted);
+        let stack = session.resolve_lineage(crate::EntityAnchor::Packet(record.packet_ids[0]));
+        let view = crate::inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.error_message, None);
+        assert_eq!(view.raw_bytes, metadata);
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub struct ContainerConfigs {
     /// retains the table and this stateless projection together.
     project: Option<fn(&ContainerConfigs, FrameId) -> Option<RecordMetadata>>,
     pub(crate) video: crate::video::Bindings,
+    pub(crate) video_metadata: imbl::HashSet<FrameId>,
     pub(crate) flv: flv::FlvConfigs,
     pub(crate) elementary: audio::Runs,
     pub(crate) negotiated: imbl::HashMap<FrameId, crate::audio::NegotiatedAudio>,
