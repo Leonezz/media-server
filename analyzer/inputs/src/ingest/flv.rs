@@ -400,7 +400,6 @@ fn process_decoded_flv_tag(
         current_gop_index,
         video,
     } = indexer;
-    let mut config = draft.container_configs.flv.current();
     let frame_id = FrameId(draft.frames.len() as u32);
     let packet_id = PacketId(draft.packets.len() as u32);
     let dts_ms = i64::from(tag.tag_header.timestamp);
@@ -411,6 +410,27 @@ fn process_decoded_flv_tag(
         FLVTagBody::Video { header, body } => {
             let (codec, mut frame_kind, cts_ms, is_seq_hdr, mut summary) =
                 classify_video_header(header, draft.container_configs.video);
+            // Even an empty sequence header declares a codec. Commands and
+            // opaque payloads do not establish a new elementary stream.
+            let carries_video = (is_seq_hdr || !body.is_empty())
+                && frame_kind != FrameKind::Signaling
+                && !tag.tag_header.filter_enabled;
+            let mut config = draft.container_configs.flv.current();
+            if carries_video
+                && let Some(previous) = video_track_idx.and_then(|i| draft.tracks[i].codec.id())
+                && let Some(next) = codec.id()
+                && previous != next
+            {
+                // A → B → A must start with empty reference slots and parameter
+                // sets. Leave each previous track and its prefix history intact.
+                *video_track_idx = None;
+                *current_gop_index = 0;
+                *video = video::Track::default();
+                config = FlvConfig {
+                    audio_mapping: config.audio_mapping,
+                    ..FlvConfig::default()
+                };
+            }
             let track_id = ensure_track(
                 &mut draft.tracks,
                 video_track_idx,
@@ -432,11 +452,7 @@ fn process_decoded_flv_tag(
             let mut sub_unit_ids = Vec::new();
             let mut frame_corrupted = false;
 
-            // An empty sequence header still needs its codec's configuration record.
-            if (is_seq_hdr || !body.is_empty())
-                && frame_kind != FrameKind::Signaling
-                && !tag.tag_header.filter_enabled
-            {
+            if carries_video {
                 let binding = draft.container_configs.video.get(&codec);
                 let result = video.index(
                     binding,
@@ -445,7 +461,9 @@ fn process_decoded_flv_tag(
                         start: payload_range.start,
                         id: frame_id,
                         kind: frame_kind,
-                        width: binding.and_then(|b| config.nalu_length_size(b.common)),
+                        framing: video::Framing::Sample(
+                            binding.and_then(|b| config.nalu_length_size(b.common)),
+                        ),
                         truncated: false,
                         units: &mut draft.sub_units,
                         children: &mut sub_unit_ids,
@@ -456,7 +474,6 @@ fn process_decoded_flv_tag(
                 if is_seq_hdr && !frame_corrupted && binding.is_some() {
                     if let (Some(width), Some(binding)) = (result.length_size, binding) {
                         config.set_nalu_length_size(binding.common, width);
-                        draft.container_configs.flv.record(tag_range.start, config);
                     }
                     let track = &mut draft.tracks[track_id.0 as usize];
                     if let Some((w, h)) = result.dimensions {
@@ -468,6 +485,7 @@ fn process_decoded_flv_tag(
                 if is_seq_hdr && body.is_empty() && frame_corrupted {
                     summary.push_str(" (missing decoder configuration)");
                 }
+                draft.container_configs.flv.record(tag_range.start, config);
             }
 
             if frame_kind == FrameKind::VideoKey {
@@ -714,22 +732,178 @@ mod tests {
         }
     }
 
-    fn audio_tag(body: &[u8]) -> Bytes {
-        let mut tag = vec![
-            8,
-            0,
-            0,
-            u8::try_from(body.len()).unwrap(),
-            0,
-            0,
-            22,
-            0,
-            0,
-            0,
-            0,
-        ];
-        tag.extend_from_slice(body);
+    fn tag_bytes(kind: u8, parts: &[&[u8]]) -> Bytes {
+        let size: usize = parts.iter().map(|p| p.len()).sum();
+        assert!(size <= 0xff_ffff);
+        let mut tag = vec![kind];
+        tag.extend_from_slice(&(size as u32).to_be_bytes()[1..]);
+        tag.extend_from_slice(&[0, 0, 22, 0, 0, 0, 0]);
+        for part in parts {
+            tag.extend_from_slice(part);
+        }
         tag.into()
+    }
+
+    fn audio_tag(body: &[u8]) -> Bytes {
+        tag_bytes(8, &[body])
+    }
+
+    fn video_file_and_capture(tags: &[Bytes]) -> crate::AnalysisSession {
+        let mut file = b"FLV\x01\x05\0\0\0\x09\0\0\0\0".to_vec();
+        let mut draft = IngestDraft {
+            container_header_range: Some(0..9),
+            ..Default::default()
+        };
+        let mut builder =
+            crate::SessionBuilder::new(crate::formats::FLV, crate::SessionOrigin::Reconstructed);
+        let mut indexer = FlvTagIndexer::default();
+        let mut live = None;
+        for tag in tags {
+            indexer.push_tag(&mut draft, tag, file.len()).unwrap();
+            file.extend_from_slice(tag);
+            file.extend_from_slice(&(tag.len() as u32).to_be_bytes());
+            live = Some(
+                builder
+                    .snapshot_appended(
+                        ByteSource::from_bytes("capture", Bytes::copy_from_slice(&file)),
+                        &mut draft,
+                    )
+                    .unwrap(),
+            );
+        }
+        let live = live.unwrap();
+        let local = crate::Inputs::from_bytes("change.flv", file.into(), None).unwrap();
+        assert_eq!(live.tracks, local.tracks);
+        assert_eq!(live.frames, local.frames);
+        assert_eq!(live.packets, local.packets);
+        assert_eq!(live.sub_units, local.sub_units);
+        for frame in &local.frames {
+            let offset = frame.byte_range.start;
+            assert_eq!(live.flv_config_at(offset), local.flv_config_at(offset));
+        }
+        assert_eq!(
+            live.presentation().samples(),
+            local.presentation().samples()
+        );
+        assert_eq!(
+            live.presentation().actions(),
+            local.presentation().actions()
+        );
+        assert_eq!(
+            live.presentation().displays(),
+            local.presentation().displays()
+        );
+        local
+    }
+
+    #[test]
+    fn video_codec_switch_cannot_show_a_picture_from_a_previous_track() {
+        use crate::presentation::MissingDependency;
+        use ivf_formats::{IvfFrame, IvfHeader};
+
+        let first = |data: &'static [u8]| {
+            let (_, frames) = IvfHeader::decode_prefix(Bytes::from_static(data)).unwrap();
+            IvfFrame::decode_prefix(frames).unwrap().0.payload
+        };
+        let vp9 = first(include_bytes!("../../../decode/tests/vp9.ivf"));
+        let vp8 = first(include_bytes!("../../../decode/tests/vp8.ivf"));
+        let session = video_file_and_capture(&[
+            tag_bytes(9, &[b"\x93vp09", &vp9]),
+            tag_bytes(9, &[b"\x93vp08", &vp8]),
+            tag_bytes(9, &[b"\xa3vp09\x88"]), // show_existing_frame, slot 0
+        ]);
+        let graph = session.presentation();
+        assert_eq!(graph.pictures().len(), 2);
+        assert_eq!(graph.displays().len(), 3);
+        assert_eq!(
+            graph.displays()[2].target,
+            Err(MissingDependency::EmptySlot(0))
+        );
+        assert_eq!(session.tracks.len(), 3);
+        for (i, codec) in [crate::codecs::VP9, crate::codecs::VP8, crate::codecs::VP9]
+            .into_iter()
+            .enumerate()
+        {
+            let frame = &session.frames[i];
+            assert_eq!(session.tracks[i].codec, codec);
+            assert_eq!(frame.track_id, session.tracks[i].id);
+            assert_eq!(frame.gop_index, u32::from(i < 2));
+            assert!(!frame.is_corrupted);
+        }
+        assert_eq!(session.nearest_restart_before(FrameId(2)), None);
+    }
+
+    #[test]
+    fn video_codec_switch_preserves_old_avcc_and_resets_only_video_state() {
+        use crate::{DecoderParameters, SampleFraming};
+
+        // Baseline SPS/PPS 0. Replace the one-byte prefix with two bytes
+        // before switching codecs. The final AVC tag has no sequence header.
+        let mut avcc = [
+            1, 0x42, 0, 0x1e, 0xfc, 0xe1, 0, 8, 0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4, 1, 0, 4,
+            0x68, 0xce, 0x3c, 0x80,
+        ];
+        let initial = tag_bytes(9, &[b"\x17\0\0\0\0", &avcc]);
+        avcc[4] = 0xfd;
+        let vpcc = [0, 31, 0x82, 1, 1, 1, 0, 0];
+        let script = tag_bytes(18, &[b"\x02\0\x01x"]);
+        let session = video_file_and_capture(&[
+            initial,
+            tag_bytes(9, &[b"\x90avc1", &avcc]),
+            tag_bytes(9, &[b"\x17\x01\0\0\0\0\x04\x65\xb8\x4a\x80"]),
+            audio_tag(b"\xaf\0\x11\x88"),
+            script.clone(),
+            tag_bytes(9, &[b"\x90vp09", &vpcc]),
+            tag_bytes(9, &[b"\x57\0\0\0\0\0"]), // legacy AVC seek command
+            tag_bytes(9, &[b"\xd0\x01"]),       // Enhanced seek command without a FourCC
+            tag_bytes(9, &[b"\x17\x01\0\0\0\0\0\0\x04\x65\xb8\x4a\x80"]),
+            audio_tag(b"\xaf\x01\x42"),
+            script,
+        ]);
+        let frames = &session.frames;
+        assert_eq!(session.tracks.len(), 5);
+        let track = |i: usize| &session.tracks[frames[i].track_id.0 as usize];
+        assert_eq!(track(0), track(1));
+        assert_eq!(track(1), track(2));
+        assert_eq!(track(2).decoder_config.as_deref(), Some(avcc.as_slice()));
+        assert!(track(2).width.is_some() && track(2).height.is_some());
+        assert_eq!(track(5).codec, crate::codecs::VP9);
+        assert_eq!(track(5).decoder_config.as_deref(), Some(vpcc.as_slice()));
+        for i in [6, 7] {
+            assert_eq!(frames[i].kind, FrameKind::Signaling);
+            assert_eq!(track(i), track(5));
+        }
+        assert_eq!(track(8).codec, crate::codecs::AVC);
+        assert_ne!(track(8).id, track(2).id);
+        assert_eq!((track(8).width, track(8).height), (None, None));
+        assert!(track(8).decoder_config.is_none());
+        assert_eq!(session.sample_nalu_length_size(frames[2].id), Some(2));
+        assert_eq!(session.sample_nalu_length_size(frames[8].id), Some(4));
+        let configuration = |i: usize| {
+            session
+                .presentation()
+                .sample_for_record(frames[i].id)
+                .unwrap()
+                .configuration
+        };
+        assert!(configuration(2).is_some());
+        assert!(configuration(8).is_none());
+        assert!(
+            session
+                .avc_parameter_sets(frames[2].sub_units[0])
+                .and_then(|sets| sets.decoder_ebsp(0))
+                .is_some()
+        );
+        assert!(session.avc_parameter_sets(frames[8].sub_units[0]).is_none());
+        assert_eq!(track(9), track(3));
+        assert_eq!(track(10), track(4));
+        let mapping = |i: usize| {
+            session
+                .flv_config_at(frames[i].byte_range.start)
+                .audio_mapping
+        };
+        assert!(mapping(3).is_some());
+        assert_eq!(mapping(9), mapping(3));
     }
 
     #[test]

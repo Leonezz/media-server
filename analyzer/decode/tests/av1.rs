@@ -413,6 +413,75 @@ fn separate_tile_groups_link_to_their_own_bytes_in_ivf_and_raw_obu() {
 }
 
 #[test]
+fn replay_limit_counts_later_tile_owners_but_stops_at_the_requested_unit() {
+    use analyzer_decode::MAX_ANALYSIS_RECORDS;
+    let data = include_bytes!("av1-tiles.ivf");
+    let mut redundant = data[58..72].to_vec();
+    redundant[0] = 0x3a;
+    let padding = [0x7a, 1, 0];
+    // The frame header and both tile groups belong to one action but
+    // occupy three records. Only the header is the restart point.
+    for middle in [redundant.as_slice(), &padding] {
+        for count in [MAX_ANALYSIS_RECORDS, MAX_ANALYSIS_RECORDS + 1] {
+            let raw = [
+                &data[44..1006],
+                &middle.repeat(count - 3),
+                &data[1006..1531],
+            ]
+            .concat();
+            let s = Inputs::from_bytes("tiles.obu", raw.into(), None).unwrap();
+            let graph = s.presentation();
+            let action = graph.action(graph.displays()[0].trigger).unwrap();
+            let record = action.record;
+            let last = *action.units.last().unwrap();
+            assert_eq!(
+                s.sub_unit(last).unwrap().frame_id.0 - record.0 + 1,
+                count as u32
+            );
+            assert_eq!(s.nearest_restart_before(record), Some(record));
+            let inspect = |id| {
+                let unit = s.sub_unit(id).unwrap();
+                let reader = playback().unit_inspector(&s, id).unwrap();
+                reader(&s, unit, None, &mut || false)
+            };
+            for &early in &action.units[..2] {
+                assert_eq!(inspect(early).unwrap().error_message, None);
+            }
+            let mut cursor = playback().video();
+            let uses = cursor.scan_pictures(&s, record, || false).unwrap();
+            let (state, blocked) = cursor.decode_for_scan(&s, record, || false);
+            assert!(blocked.is_none());
+            if count == MAX_ANALYSIS_RECORDS {
+                let view = inspect(last).unwrap();
+                assert_eq!(view.error_message, None);
+                assert!(
+                    view.tree
+                        .find_by_path("tile[1].tile_data.symbols")
+                        .is_some()
+                );
+                assert_eq!(uses.unwrap().len(), 1);
+                ready(state);
+            } else {
+                let DecodeState::Undecodable { missing_prereq, .. } = state else {
+                    panic!("the last group is beyond the analysis window");
+                };
+                for error in [
+                    inspect(last).unwrap_err(),
+                    uses.unwrap_err(),
+                    missing_prereq,
+                ] {
+                    assert_eq!(error.stage(), "picture.seek");
+                    assert!(error.is_replay_limit());
+                    assert_eq!(error.summary(), "Picture analysis replay limit exceeded");
+                }
+            }
+            let preview = ready(cursor.decode_frame(&s, record));
+            check(&preview, 0, include_bytes!("av1-tiles.yuv"), 192, 64, 8);
+        }
+    }
+}
+
+#[test]
 fn independent_displays_in_one_record_stop_at_the_requested_trigger() {
     let s = open(REFS);
     let raw = |i: usize| &REFS[s.frames[i].payload_range.clone()];
