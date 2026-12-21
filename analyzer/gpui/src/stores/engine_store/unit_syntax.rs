@@ -148,6 +148,35 @@ mod tests {
     }
 
     #[test]
+    fn a_split_motion_block_opens_its_own_control_partition() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+        let mut store = open(include_bytes!("../../../../decode/tests/vp8-motion.ivf"));
+        let display = FrameId(3);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(display)));
+        let session = &store.active_tab().session;
+        let DecodeState::Ready(frame) = crate::playback().video().decode_frame(session, display)
+        else {
+            panic!("expected a split-motion picture");
+        };
+        let origin = frame
+            .blocks
+            .as_ref()
+            .unwrap()
+            .regions()
+            .unwrap()
+            .origin((264, 0))
+            .unwrap();
+        assert_eq!(origin.resolve(session).unwrap().frame_id, display);
+        let path = reveal_origin(&mut store, origin);
+        assert!(
+            path.contains("control_partition.symbols.macroblock[16]"),
+            "{path}"
+        );
+    }
+
+    #[test]
     fn disclosure_enriches_only_the_selected_branch_without_changing_records() {
         let mut store = open(VIDEO);
         let branch = select(&mut store, 0);
