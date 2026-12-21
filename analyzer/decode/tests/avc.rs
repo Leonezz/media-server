@@ -1,18 +1,18 @@
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, SliceKind};
 use analyzer_decode::CodecBlocks;
 use analyzer_decode::{
-    BlockEvidence, BlockRect, DecodeState, DecodedVideoFrame, LumaResidual, MotionVector,
-    Prediction, VideoDecoder,
+    LumaResidual, BlockEvidence, BlockRect, DecodeState, DecodedVideoFrame, MotionVector, Prediction,
+    VideoDecoder,
 };
 use analyzer_playback::dependencies::{InputKind, ReadRole};
 use analyzer_playback::prediction::{
-    Decision, MotionMethod, PredictorRule, TemporalScale, Weight, Weighting,
+    MotionMethod, PredictorRule, Decision, TemporalScale, Weight, Weighting,
 };
 use analyzer_playback::reconstruction::{
     Component, FilterSettings, ResidualSource, Scan, TransformKind,
 };
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
-use yams_diagnostics::{DiagnosticReport, Value, find_source};
+use yams_diagnostics::{DiagnosticReport, find_source};
 
 // libx264 r3108, medium, I420 at 25 fps, U=V=128. Strip SEI with filter_units=remove_types=6.
 // threads=1:scenecut=0:keyint=24:ref=1:weightp=0:weightb=0:8x8dct=0:partitions=none:no-deblock=1:qp=24
@@ -152,13 +152,7 @@ fn loop_filter_windows_span_both_sides_of_avc_edges() {
         for (c, region) in filters.planes.iter().enumerate() {
             assert!(region.after_sao.is_none());
             for (k, pos) in [point, neighbor].into_iter().enumerate() {
-                let i = region
-                    .index_at(
-                        analyzer_playback::PlaneLayout::Yuv420
-                            .point(Component::ALL[c], pos)
-                            .unwrap(),
-                    )
-                    .unwrap();
+                let i = region.index_at(analyzer_playback::PlaneLayout::Yuv420.point(Component::ALL[c],pos).unwrap()).unwrap();
                 assert_eq!(
                     (region.pre_filter[i], region.output()[i]),
                     (before[k][c], after[k][c])
@@ -203,7 +197,7 @@ fn cancelling_before_deblocking_discards_the_avc_trace_and_allows_a_retry() {
             .decode_frame(&session, idr),
     );
     let mut replay = analyzer_decode::playback().video();
-    // The single IDR checks before OpenH264, before inspection, then before deblocking.
+    // Cancel inside the single IDR before any filter observation is committed.
     let mut polls = 0;
     let cancelled = replay.trace_prediction(&session, idr, &picture, (16, 8), || {
         polls += 1;
@@ -222,13 +216,7 @@ fn trace_cabac_records_the_selected_sub_partition_and_predictor_rule() {
     let mut primary = analyzer_decode::playback().video();
     let mut replay = analyzer_decode::playback().video();
     for (id, dims, sub, rule, difference) in [
-        (
-            first,
-            (16, 8),
-            None,
-            PredictorRule::Directional(1),
-            [-32, 0],
-        ),
+        (first, (16, 8), None, PredictorRule::Directional(1), [-32, 0]),
         (second, (8, 4), Some(0), PredictorRule::Median, [-64, -8]),
     ] {
         let image = ready(primary.decode_frame(&session, id));
@@ -531,11 +519,14 @@ fn trace_keeps_coded_differences_distinct_from_skip_with_identical_motion() {
     assert_eq!(b.predictor, [-16, -8]);
     assert_eq!(b.neighbors[0].unwrap().position, (28, 32));
     let image = ready(primary.decode_frame(&session, multi));
-    assert!(
-        replay
-            .trace_prediction(&session, multi, &image, (32, 32), || false)
-            .is_err()
+    let trace = replay
+        .trace_prediction(&session, multi, &image, (32, 32), || false)
+        .unwrap();
+    assert_eq!(
+        trace.slice,
+        session.picture_references(multi).unwrap().slices[1].sub_unit_id
     );
+    assert!(matches!(trace.unit.decision, Decision::Intra { .. }));
 }
 
 #[test]
@@ -656,7 +647,10 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
         let ResidualSource::Coded(t) = y.source else {
             panic!("missing luma")
         };
-        assert_eq!(t.kind, TransformKind::Integer("AVC"));
+        assert_eq!(
+            t.kind,
+            TransformKind::Integer("AVC")
+        );
         assert_eq!(t.scan, Scan::Zigzag);
         assert_eq!(t.qp, Some(24));
         assert_eq!(t.levels[..2], if large { [-54, -14] } else { [-34, -3] });
@@ -712,7 +706,7 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
                         height: 4
                     }
                 );
-                assert_eq!(size, if large { 8 } else { 4 });
+                assert_eq!(size, if large {8} else {4});
                 // x264 reports DC on the first row of prediction blocks,
                 // vertical below it. Only the final 8×8 is uncoded in I8.
                 let first_row = y < if large { 8 } else { 4 };
@@ -903,7 +897,7 @@ fn unreadable_avc_reference_preserves_its_cause_and_the_seek_target() {
     assert_eq!(nearest_keyframe, Some(idr));
     assert_eq!(blocked, Some(p));
     assert_eq!(error.frame_id(), p);
-    assert_eq!(error.stage(), "avc.input");
+    assert_eq!(error.stage(), "picture.decode");
     assert!(matches!(
         find_source::<analyzer_core::AnalyzerError>(&error),
         Some(analyzer_core::AnalyzerError::InvalidRange(_))
@@ -929,8 +923,7 @@ fn cancelled_delayed_tail_discards_the_decoder_and_allows_a_retry() {
     let (session, ids) = delayed_stream(0);
     let mut decoder = analyzer_decode::playback().video();
     let last = *ids.last().unwrap();
-    // Let every input through. Cancellation arrives while OpenH264 still
-    // holds the final reordered output, before draining or returning it.
+    // Interrupt replay of a reordered sequence with pending output identities.
     let mut polls = 0;
     let result = decoder.decode_thumbnail(&session, last, || {
         polls += 1;
@@ -1123,17 +1116,17 @@ fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
             let block = blocks.at(x, y).unwrap();
             assert_eq!((block.qp_y, block.slice_qp_y), (24, 24));
             assert_eq!(block.evidence.entropy, Some("CAVLC"));
-            assert_eq!(block.evidence.pattern.map(|p| p.raw), None);
-            assert_eq!(block.evidence.transform_size, None);
-            let sample = block.evidence.sample;
+                assert_eq!(block.evidence.pattern.map(|p| p.raw), Some(0));
+                assert_eq!(block.evidence.transform_size, None);
+                let sample = block.evidence.sample;
             if block.mode == Prediction::Skip {
                 assert_eq!(sample, None);
             } else {
                 let sample = sample.unwrap();
                 assert_eq!(sample.intra_mode, None);
                 assert_eq!(sample.chroma_intra_mode, None);
-                assert_eq!(sample.chroma_dc, None);
-                assert_eq!(sample.luma, Some(LumaResidual::Nonzero4x4 { nonzero: 0 }));
+                assert_eq!(sample.chroma_dc, Some([false; 2]));
+                assert_eq!(sample.luma, Some(LumaResidual::Uncoded));
             }
             assert_eq!(
                 block.mode,
@@ -1162,7 +1155,7 @@ fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
 }
 
 #[test]
-fn unsupported_multi_slice_idr_keeps_pixels_and_drops_previous_blocks() {
+fn multi_slice_idr_preserves_pixels_and_binds_each_point_to_its_slice() {
     let (session, [_, p, multi]) = stream(CAVLC);
     let mut decoder = analyzer_decode::playback().video();
     assert!(ready(decoder.decode_frame(&session, p)).blocks.is_some());
@@ -1171,25 +1164,43 @@ fn unsupported_multi_slice_idr_keeps_pixels_and_drops_previous_blocks() {
     assert_eq!((frame.width, frame.height), (64, 64));
     assert_eq!(frame.y_plane[..32 * 64], [80; 32 * 64]);
     assert_eq!(frame.y_plane[32 * 64..], [160; 32 * 64]);
-    assert!(frame.blocks.is_none());
-    let failure = frame.block_error.as_ref().unwrap();
-    assert_eq!(failure.frame_id(), multi);
-    assert_eq!(failure.stage(), "selected");
-    assert!(failure.to_string().contains("one slice per picture"));
-    let report = DiagnosticReport::capture(failure);
-    assert_eq!(report.code(), "avc.block_slice_count");
-    assert_eq!(
-        report.reason().unwrap().fields()[0].value,
-        Value::Unsigned(2)
-    );
-    let probe = decoder
-        .trace_prediction(&session, multi, &frame, (0, 0), || false)
-        .unwrap_err();
-    assert_eq!(
-        find_source::<analyzer_decode::BlockError>(&probe),
-        Some(failure)
-    );
-    assert_eq!(DiagnosticReport::capture(&probe), report);
+    assert_eq!(frame.u_plane, [128; 32 * 32]);
+    assert_eq!(frame.v_plane, [128; 32 * 32]);
+    assert_eq!(frame.block_error, None);
+    let map = frame.avc_blocks().unwrap();
+    let slices = &session.picture_references(multi).unwrap().slices;
+    assert_ne!(slices[0].sub_unit_id, slices[1].sub_unit_id);
+    for y in 0..64 {
+        for x in 0..64 {
+            let block = map.at(x, y).unwrap();
+            assert_eq!(block.slice_index, usize::from(y >= 32));
+            assert_eq!(block.address, (y / 16) * 4 + x / 16);
+            assert_eq!(block.mode, Prediction::Intra);
+            assert_eq!(block.motion, [None, None]);
+        }
+    }
+    for point in [(0, 0), (63, 31), (0, 32), (63, 63)] {
+        let index = usize::from(point.1 >= 32);
+        let trace = decoder
+            .trace_prediction(&session, multi, &frame, point, || false)
+            .unwrap();
+        assert_eq!(trace.slice, slices[index].sub_unit_id);
+        assert_eq!(trace.block.slice_index, index);
+        assert_eq!(
+            trace.reconstruction.planes[0].as_ref().unwrap().pre_filter,
+            [if index == 0 { 80 } else { 160 }; 16]
+        );
+        let filters = trace.filters.unwrap();
+        for (c, value) in [if index == 0 { 80 } else { 160 }, 128, 128]
+            .into_iter()
+            .enumerate()
+        {
+            let region = &filters.planes[c];
+            let sample = analyzer_playback::PlaneLayout::Yuv420.point(Component::ALL[c],point).unwrap();
+            assert_eq!(region.output()[region.index_at(sample).unwrap()], value);
+            assert_eq!(trace.inputs.planes[c].issue, None);
+        }
+    }
 
     let (scanned, blocked) = decoder.decode_for_scan(&session, multi, || false);
     assert_eq!(blocked, None);
@@ -1291,28 +1302,10 @@ fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
         let mut decoder = analyzer_decode::playback().video();
         for id in [last, key, last] {
             let actual = ready(decoder.decode_frame(session, id));
-            assert!(
-                actual
-                    .motion_blocks::<analyzer_decode::AvcBlockMap>()
-                    .is_some(),
-                "{:?}",
-                actual.block_error
-            );
+            assert!(actual.avc_blocks().is_some(), "{:?}", actual.block_error);
             if id == last {
                 assert_eq!(actual.y_plane, expected.y_plane);
-                assert_eq!(actual.u_plane, expected.u_plane);
-                assert_eq!(actual.v_plane, expected.v_plane);
-                // Repacking or inserting a PPS changes source identities,
-                // even though this picture has identical reconstruction.
-                assert_eq!(
-                    actual.motion_blocks::<analyzer_decode::AvcBlockMap>(),
-                    expected.motion_blocks::<analyzer_decode::AvcBlockMap>()
-                );
-                let region = actual.blocks.as_ref().unwrap().region_at(0, 0).unwrap();
-                assert_eq!(
-                    region.unit,
-                    Some(session.picture_references(id).unwrap().slices[0].sub_unit_id)
-                );
+                assert_eq!(actual.blocks, expected.blocks);
             }
         }
     };
@@ -1417,4 +1410,218 @@ fn missing_avc_configuration_reports_the_specific_prerequisite() {
         missing_prereq.to_string().contains("SPS or PPS"),
         "{missing_prereq}"
     );
+}
+
+#[test]
+fn wire_inspection_uses_the_complete_indexed_nal_and_the_requested_vcl() {
+    use wire_codec::{BitCoding, BitHit, InspectFocus, SyntaxValue};
+    for data in [CABAC, CAVLC] {
+        let (session, [first, _, last]) = stream(data);
+        for id in [first, last] {
+            let picture = session.picture_references(id).unwrap();
+            for (i, slice) in picture.slices.iter().enumerate() {
+                let unit = session.sub_unit(slice.sub_unit_id).unwrap();
+                let provider = analyzer_decode::playback()
+                    .video_provider(analyzer_inputs::codecs::AVC_ID)
+                    .unwrap();
+                let inspect = provider.inspect_unit.unwrap();
+                let cancelled = inspect(&session, unit, None, &mut || true).unwrap_err();
+                assert_eq!(
+                    DiagnosticReport::capture(&cancelled).code(),
+                    "video.cancelled"
+                );
+                let view = inspect(&session, unit, None, &mut || false).unwrap();
+                assert_eq!(view.error_message, None);
+                assert_eq!(
+                    &view.raw_bytes[..],
+                    session.source.slice(unit.byte_range.clone()).unwrap()
+                );
+                assert_eq!(view.target, unit.inspect_target);
+                let nal = view.raw_bytes.as_ref();
+                let body = view.tree.find_by_path("body").unwrap();
+                assert_eq!(body.span.byte_range(), 1..nal.len());
+                assert_eq!(body.desc, codec_h264::nalu::NalUnit::F.body.descriptor());
+                let kind = view.tree.find_by_path("header.bits.nal_unit_type").unwrap();
+                assert_eq!(kind.span.start.to_wire_bits(), 3);
+                assert_eq!(kind.value, SyntaxValue::UInt(u64::from(nal[0] & 31)));
+                let first_mb = view
+                    .tree
+                    .find_by_path("slice_header.first_mb_in_slice")
+                    .unwrap();
+                assert_eq!(first_mb.coding, BitCoding::Ue);
+                assert_eq!(first_mb.span.start.to_wire_bits(), 8);
+                assert_eq!(first_mb.value, SyntaxValue::UInt((i * 8) as u64));
+                assert_eq!(
+                    view.tree.node_at_bit(first_mb.span.start),
+                    BitHit::Node(first_mb.id)
+                );
+                let group = view
+                    .tree
+                    .find_by_path(&format!("body.symbols.macroblock[{}]", i * 8))
+                    .unwrap();
+                let focus = view.tree.arithmetic_group(group.id).unwrap();
+                let InspectFocus::Group { index, .. } = focus else {
+                    panic!("missing macroblock focus")
+                };
+                assert_eq!(index as usize, i * 8);
+                for focus in [focus, InspectFocus::Byte(nal.len() - 1)] {
+                    let page = inspect(&session, unit, Some(focus), &mut || false).unwrap();
+                    assert_eq!(page.error_message, None);
+                    assert_eq!(page.raw_bytes, view.raw_bytes);
+                    assert_eq!(
+                        page.tree
+                            .find_by_path("slice_header.first_mb_in_slice")
+                            .unwrap()
+                            .span,
+                        first_mb.span
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn damaged_preview_cannot_reuse_an_old_map_or_install_a_partial_reference() {
+    let (mut session, [idr, p, recovery]) = stream(CAVLC);
+    let mut cursor = analyzer_decode::playback().video();
+    let clean = ready(cursor.decode_frame(&session, p));
+    let expected_recovery = ready(cursor.decode_frame(&session, recovery));
+    let unit = session.picture_references(p).unwrap().slices[0].sub_unit_id;
+    session.frames[p.0 as usize].is_corrupted = true;
+    let backup = session.sub_units[unit.0 as usize].byte_range.clone();
+    session.sub_units[unit.0 as usize].byte_range.end = backup.start + 2;
+    let DecodeState::Undecodable { missing_prereq, .. } = cursor.decode_frame(&session, p) else {
+        panic!("truncated CABAC/CAVLC input cannot produce a preview");
+    };
+    assert_eq!(missing_prereq.frame_id(), p);
+    assert!(find_source::<codec_h264::decode::DecodeError>(&missing_prereq).is_some());
+    assert_eq!(
+        ready(cursor.decode_frame(&session, recovery)),
+        expected_recovery
+    );
+    session.sub_units[unit.0 as usize].byte_range = backup;
+    let DecodeState::CorruptedBestEffort { frame, .. } = cursor.decode_frame(&session, p) else {
+        panic!("the marked but decodable picture must remain viewable");
+    };
+    assert!(frame.blocks.is_none());
+    assert_eq!(frame.y_plane, clean.y_plane);
+    assert_eq!(frame.u_plane, clean.u_plane);
+    assert_eq!(frame.v_plane, clean.v_plane);
+    assert!(matches!(
+        cursor.decode_for_scan(&session, p, || false).0,
+        DecodeState::Undecodable { .. }
+    ));
+    assert!(matches!(
+        cursor.decode_thumbnail(&session, p, || false),
+        DecodeState::Undecodable { .. }
+    ));
+    assert!(matches!(
+        cursor.decode_cancellable(&session, p, || true),
+        DecodeState::Undecodable { .. }
+    ));
+    session.frames[p.0 as usize].is_corrupted = false;
+    assert_eq!(ready(cursor.decode_frame(&session, p)), clean);
+    assert_eq!(
+        ready(cursor.decode_frame(&session, recovery)),
+        expected_recovery
+    );
+    assert_eq!(session.nearest_keyframe_before(p), Some(idr));
+}
+
+// 16×16 one-frame, QP 0, CABAC, keyint=1 and colormatrix=bt709.
+// The uncompressed planes below were compared with independent FFmpeg output.
+#[test]
+fn monochrome_and_lossless_intra_keep_only_the_actual_samples_and_transform_steps() {
+    use analyzer_playback::{PlaneLayout, YuvMatrix};
+    const MONO: &[u8] = &[
+        0, 0, 0, 1, 103, 244, 16, 10, 250, 239, 77, 144, 0, 0, 3, 0, 16, 0, 0, 3, 3, 32, 64, 0, 0,
+        0, 1, 104, 238, 1, 175, 44, 0, 0, 1, 101, 136, 132, 175, 236, 255, 194, 75, 187, 143, 68,
+        49, 165, 248, 114, 171, 31, 249, 126, 146, 95, 0, 243, 3, 168, 244, 20, 53, 223, 56, 187,
+        214, 191, 255, 193,
+    ];
+    const COLOUR: &[u8] = &[
+        0, 0, 0, 1, 103, 244, 16, 10, 174, 187, 211, 112, 32, 32, 20, 0, 0, 3, 0, 4, 0, 0, 3, 0,
+        200, 16, 0, 0, 0, 1, 104, 238, 1, 175, 44, 0, 0, 1, 101, 136, 132, 175, 216, 95, 106, 80,
+        167, 234, 100, 141, 112, 24, 155, 63, 41, 106, 80, 227, 143, 124, 102, 51, 205, 20, 50, 69,
+        163, 22, 127, 31, 3, 134, 27, 96, 171, 79, 5, 176, 212, 72, 248, 195, 248, 162, 174, 28,
+        229, 94, 134, 107, 179, 202, 40, 0, 5, 101, 132, 128, 4, 135, 151, 180, 205, 182, 64, 59,
+        43, 238, 212, 141, 79, 78, 12, 163, 15, 94, 66, 210, 32, 70, 221, 14, 225, 163, 115, 140,
+        126, 114, 156, 11, 151, 218, 121, 181, 233, 194, 50, 28, 151, 207, 77, 192, 148, 89, 110,
+        123, 162, 242, 85, 116, 234, 24, 49, 215, 78, 20, 74, 18, 136, 122, 51, 182, 161, 52, 187,
+        150, 2, 173, 137, 195, 77, 80, 33, 232, 110, 223, 172, 44, 173, 195, 46, 204, 6, 8, 45,
+        233, 185, 82, 2, 124, 245, 249, 23, 65, 54, 229, 171, 45, 90, 180, 250, 121, 104, 246, 135,
+        25, 13, 240, 52, 199, 203, 210, 18, 39, 49, 117, 195, 114, 202, 81, 71, 188, 252, 156, 164,
+        250, 178, 212, 222, 156, 145, 213, 5, 18, 222, 214, 227, 106, 45, 88, 209, 32, 54, 153, 71,
+        150, 3, 168, 63, 148, 99, 165, 231, 163, 231, 187, 243, 55, 116, 240, 133, 165, 90, 166,
+        174, 204, 198, 74, 249, 95, 29, 10, 98, 227, 186, 73, 188, 242, 127, 112, 8, 17, 5, 135,
+        194, 227, 214, 86, 151, 190, 27, 241, 8, 135, 66, 227, 210, 106, 77, 58, 153, 81,
+    ];
+    for data in [MONO, COLOUR] {
+        let session = analyzer_inputs::Inputs::from_source(
+            ByteSource::from_bytes("lossless.h264", Bytes::from_static(data)),
+            analyzer_inputs::formats::AVC_ANNEX_B,
+        )
+        .unwrap();
+        let id = session.frames.last().unwrap().id;
+        let mut cursor = analyzer_decode::playback().video();
+        let picture = ready(cursor.decode_frame(&session, id));
+        assert_eq!((picture.width, picture.height), (16, 16));
+        let count = if data == MONO {
+            assert_eq!(picture.layout, PlaneLayout::Monochrome);
+            assert_eq!(picture.y_plane, [83; 256]);
+            assert!(picture.u_plane.is_empty() && picture.v_plane.is_empty());
+            assert_eq!(picture.component_at(Component::Cb, 0, 0), None);
+            1
+        } else {
+            assert_eq!(picture.layout, PlaneLayout::Yuv420);
+            assert_eq!(picture.matrix, YuvMatrix::Bt709Full);
+            assert!(
+                picture
+                    .y_plane
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &v)| v == 32 + 2 * (i % 16) as u8)
+            );
+            assert!(
+                picture
+                    .u_plane
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &v)| v == 72 + 2 * (i % 8) as u8)
+            );
+            assert_eq!(picture.v_plane, [160; 64]);
+            3
+        };
+        for point in [(0, 0), (7, 8), (15, 15)] {
+            let trace = cursor
+                .trace_prediction(&session, id, &picture, point, || false)
+                .unwrap();
+            let filters = trace.filters.unwrap();
+            for c in 0..count {
+                assert_eq!(trace.inputs.planes[c].issue, None);
+                let block = trace.reconstruction.planes[c].as_ref().unwrap();
+                if let ResidualSource::Coded(t) = &block.source {
+                    assert_eq!(t.kind, TransformKind::TransquantBypass);
+                    assert_eq!(t.qp, None);
+                    assert_eq!(t.dequantized, None);
+                }
+                let area = &filters.planes[c];
+                assert_eq!(area.output().len(), 64);
+                let selected = analyzer_playback::PlaneLayout::Yuv420.point(Component::ALL[c],point).unwrap();
+                let v = picture
+                    .component_at(Component::ALL[c], point.0, point.1)
+                    .unwrap();
+                assert_eq!(
+                    area.output()[area.index_at(selected).unwrap()],
+                    u16::from(v)
+                );
+            }
+            for c in count..3 {
+                assert!(trace.reconstruction.planes[c].is_err());
+                assert!(filters.planes[c].output().is_empty());
+                assert!(trace.inputs.planes[c].groups.is_empty());
+            }
+        }
+    }
 }

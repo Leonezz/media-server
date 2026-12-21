@@ -29,14 +29,9 @@ pub(crate) enum VideoIssue {
     #[context(from = openh264::Error)]
     #[error("Cannot initialize OpenH264")]
     OpenH264Init,
-    #[context(from = std::num::TryFromIntError)]
-    #[error("AVC access unit exceeds the decoder input limit")]
-    InputLimit,
-    #[context(from = std::collections::TryReserveError)]
-    #[error("AVC preview allocation failed")]
-    Allocation,
-    #[error("OpenH264 {summary} ({status:#x})")]
-    OpenH264 { status: i32, summary: &'static str },
+    #[context(from = codec_h264::decode::DecodeError)]
+    #[error("{}", avc_failure(.0).1)]
+    Avc,
     #[context(from = analyzer_core::presentation::MissingDependency)]
     #[error("Missing picture dependency")]
     Missing,
@@ -140,9 +135,7 @@ impl Diagnostic for VideoIssue {
                 Some(error) => reason!("avc.decoder_init", native = error.native_code()),
                 None => reason!("avc.decoder_init"),
             },
-            Self::InputLimit(_) => reason!("avc.input_limit"),
-            Self::Allocation(_) => reason!("avc.allocation"),
-            Self::OpenH264 { status, .. } => reason!("avc.decoder_status", status = *status),
+            Self::Avc(source) => reason!(avc_failure(source).0),
             Self::Missing(_) => reason!("video.missing_dependency"),
             Self::VpConfig(_) => reason!("vp.config"),
             Self::Av1(source) => reason!(av1_failure(source).0),
@@ -150,6 +143,34 @@ impl Diagnostic for VideoIssue {
             Self::Vp8(source) => reason!(vp8_failure(source).0),
             Self::Hevc(source) => source.diagnostic_or("hevc.decoder"),
         })
+    }
+}
+
+fn avc_failure(source: &ContextError) -> (&'static str, &'static str) {
+    use codec_h264::{decode::DecodeError, errors::H264CodecError};
+    let Some(mut cause) = find_source::<DecodeError>(source) else {
+        return ("avc.decode", "AVC picture decoding failed");
+    };
+    while let DecodeError::Macroblock { source, .. } = cause {
+        cause = source;
+    }
+    match cause {
+        DecodeError::Header(
+            H264CodecError::MissingSps { .. } | H264CodecError::MissingPps { .. },
+        ) => ("avc.missing_configuration", "Missing AVC SPS or PPS"),
+        DecodeError::Header(_) => ("avc.header", "Invalid AVC slice header"),
+        DecodeError::MultiplePictures => (
+            "avc.multiple_pictures",
+            "Frame contains multiple AVC pictures",
+        ),
+        DecodeError::Cancelled => ("video.cancelled", "AVC picture decode cancelled"),
+        DecodeError::Limit(_) => ("avc.limit", "AVC decoding limit exceeded"),
+        DecodeError::MissingReference { .. } => ("avc.reference", "Missing AVC reference picture"),
+        DecodeError::Unsupported(_) => (
+            "avc.unsupported",
+            "Unsupported AVC coding mode. Bitstream inspection is available.",
+        ),
+        _ => ("avc.syntax", "Invalid or truncated AVC slice data"),
     }
 }
 
