@@ -236,6 +236,7 @@ fn process(
     Ok(Some(Output {
         id,
         image: Some(DecodedVideoFrame {
+            layout: analyzer_playback::PlaneLayout::Yuv420,
             blocks: None,
             block_error: None,
             matrix: analyzer_playback::frame::YuvMatrix::Bt709,

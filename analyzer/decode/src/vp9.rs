@@ -332,6 +332,7 @@ fn preview(
         space => space.to_cicp_triplet().2.as_u8(),
     };
     DecodedVideoFrame {
+        layout: analyzer_playback::PlaneLayout::Yuv420,
         blocks: map.map(BlockMap::new),
         block_error: None,
         source_bit_depth: depth,

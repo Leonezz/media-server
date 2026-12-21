@@ -120,6 +120,9 @@ impl SampleEvidence {
 }
 
 pub trait RegionProbe: Send + Sync {
+    fn plane_layout(&self) -> crate::PlaneLayout {
+        crate::PlaneLayout::Yuv420
+    }
     /// Map a cropped luma position into the pre-filter picture.
     fn coded_luma(&self, point: Point) -> Point {
         point

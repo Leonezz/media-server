@@ -207,6 +207,7 @@ impl crate::video::PictureDecoder for HevcDecoder {
                 self.replay = Some(replay);
                 let [y_plane, u_plane, v_plane] = preview.planes;
                 return Ok(DecodedVideoFrame {
+                    layout: analyzer_playback::PlaneLayout::Yuv420,
                     width: preview.width,
                     height: preview.height,
                     matrix: analyzer_playback::frame::YuvMatrix::Bt709,

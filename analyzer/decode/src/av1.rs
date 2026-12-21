@@ -396,6 +396,7 @@ fn preview(
             .collect()
     };
     DecodedVideoFrame {
+        layout: analyzer_playback::PlaneLayout::Yuv420,
         blocks: map.map(analyzer_playback::BlockMap::new),
         block_error: None,
         source_bit_depth: depth,

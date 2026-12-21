@@ -239,6 +239,7 @@ fn display(
 ) -> DecodedVideoFrame {
     let plane = |c| picture.visible(c).flatten().copied().collect();
     DecodedVideoFrame {
+        layout: analyzer_playback::PlaneLayout::Yuv420,
         blocks: observation.map(BlockMap::new),
         block_error: None,
         source_bit_depth: 8,
