@@ -186,3 +186,88 @@ impl Frame<'_, '_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_fractional_phase_preserves_the_signed_native_precision_and_source_reads() {
+        for bit_depth in [8, 10, 12] {
+            let mut image = Image {
+                width: 16,
+                height: 16,
+                crop: Rect::square(0, 0, 16),
+                bit_depth,
+                matrix_coeffs: None,
+                full_range: false,
+                planes: std::array::from_fn(|c| {
+                    let len = if c == 0 { 256 } else { 64 };
+                    (0..len)
+                        .map(|i| ((i * 289 + i * i * 13 + 75 * c) % (1 << bit_depth)) as u16)
+                        .collect()
+                }),
+            };
+            for c in 0..3 {
+                let steps = if c == 0 { 4 } else { 8 };
+                let stride = image.stride(c);
+                let dim = stride as i32;
+                for fy in 0..steps {
+                    for fx in 0..steps {
+                        let motion = Motion {
+                            index: 0,
+                            mv: [fx - steps, fy - steps],
+                        };
+                        let src = Source::new(&image, 1, motion, c);
+                        assert_eq!(src.phase, [fx as u8, fy as u8]);
+                        for coordinate in [0, stride / 2, stride - 1] {
+                            let mut taps = Vec::new();
+                            let value = src.sample(coordinate, coordinate, Some(&mut taps));
+                            assert_eq!(src.sample(coordinate, coordinate, None), value);
+                            // Independently reconstruct the two rounding stages from
+                            // the reported input coordinates and signed coefficients.
+                            let mut acc = 0i64;
+                            let mut weight = 0;
+                            for row in taps.chunk_by(|a, b| a.requested.1 == b.requested.1) {
+                                let mut sum = 0i64;
+                                for tap in row {
+                                    let (x, y) = tap.requested;
+                                    let x = x.clamp(0, dim - 1) as usize;
+                                    let y = y.clamp(0, dim - 1) as usize;
+                                    assert_eq!(tap.sample.at, (x, y));
+                                    let px = image.planes[c][y * stride + x];
+                                    assert_eq!(tap.sample.value, px);
+                                    let [h, v] = tap.weights.map(i64::from);
+                                    assert_eq!(v, i64::from(row[0].weights[1]));
+                                    weight += h * v;
+                                    sum += h * i64::from(px);
+                                }
+                                acc += sum.div_euclid(1 << (bit_depth - 8))
+                                    * i64::from(row[0].weights[1]);
+                            }
+                            assert_eq!(weight, 64 * 64);
+                            assert_eq!(i64::from(value), acc.div_euclid(64));
+                            if fx == 0 && fy == 0 {
+                                assert_eq!(taps.len(), 1);
+                                assert_eq!(
+                                    value,
+                                    i32::from(taps[0].sample.value) << (14 - bit_depth)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Half-pel luma coefficient at +2 is −11/64. Clipping here
+            // would corrupt weighted and bidirectional predictions.
+            image.planes[0].fill(0);
+            image.planes[0][4 * 16 + 6] = 1 << (bit_depth - 2);
+            let motion = Motion {
+                index: 0,
+                mv: [2, 0],
+            };
+            let src = Source::new(&image, 1, motion, 0);
+            assert_eq!(src.sample(4, 4, None), -704);
+        }
+    }
+}

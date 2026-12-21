@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use crate::{
     errors::HevcCodecError,
+    nalu::HevcNaluType,
     picture::{Picture, PictureTracker, ReferenceTarget, SliceReferences},
     slice::{HevcParameterSets, SliceCoding, SlicePps, SliceSps},
 };
@@ -135,12 +136,18 @@ pub struct DecodedPicture {
     pub blocks: Option<BlockMap>,
     pub output: bool,
     pub origin: Option<Origin>,
+    /// A random-access CRA loses the high bits of the continuous POC.
+    /// A caller with a continuous picture index may restore only a whole
+    /// multiple of this period. IDR and BLA pictures have no ambiguity.
+    pub cold_cra_period: Option<i64>,
 }
 
-#[derive(Default)]
+/// Clones share immutable reference planes and collocated motion fields.
+/// Each clone advances its own picture tracker and reference membership.
+#[derive(Clone, Default)]
 pub struct Decoder {
     history: PictureTracker,
-    references: Vec<Stored>,
+    references: Vec<Arc<Stored>>,
 }
 
 struct Frame<'a, 'b> {
@@ -148,7 +155,7 @@ struct Frame<'a, 'b> {
     pps: &'a SlicePps,
     picture: &'a Picture,
     coding: &'a SliceCoding,
-    references: &'a [Stored],
+    references: &'a [Arc<Stored>],
     image: Image,
     map: BlockMap,
     order: Vec<usize>,
@@ -365,15 +372,17 @@ impl Decoder {
         self.references
             .retain(|r| r.id != unit.id && history.retained_references().any(|(id, _)| id == r.id));
         if retain {
-            self.references.push(Stored {
+            self.references.push(Arc::new(Stored {
                 id: unit.id,
                 poc: picture.poc,
                 image: Arc::clone(&image),
                 motion,
-            });
+            }));
         }
         self.history = history;
         Ok(Some(DecodedPicture {
+            cold_cra_period: (picture.reset && first.nal_type == HevcNaluType::CraNut)
+                .then_some(1i64 << sps.poc_lsb_bits),
             picture,
             image,
             blocks: capture.blocks.then_some(map),

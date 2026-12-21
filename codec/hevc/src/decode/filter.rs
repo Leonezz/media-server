@@ -72,7 +72,9 @@ impl Frame<'_, '_> {
         } else {
             (height, width)
         };
-        let mut order = if vertical { 0 } else { 1u64 << 32 };
+        // Parallel edges have disjoint input footprints. A sample can be
+        // written once by each orientation; horizontal reads vertical output.
+        let order = u64::from(!vertical);
         for edge in (8..extent).step_by(8) {
             self.check()?;
             for lane in (0..lanes).step_by(4) {
@@ -86,7 +88,6 @@ impl Frame<'_, '_> {
                     self.filter_segment(1, boundary, order);
                     self.filter_segment(2, boundary, order);
                 }
-                order += 1;
             }
         }
         Ok(())
