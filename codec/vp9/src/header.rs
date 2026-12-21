@@ -293,6 +293,19 @@ impl Default for Vp9ColorConfig {
 }
 
 impl Vp9ColorConfig {
+    /// Log2 horizontal and vertical sample spacing on the native plane.
+    #[cfg(feature = "decode")]
+    pub(crate) fn subsampling(self, plane: usize) -> (usize, usize) {
+        if plane == 0 {
+            (0, 0)
+        } else {
+            (
+                usize::from(self.subsampling_x),
+                usize::from(self.subsampling_y),
+            )
+        }
+    }
+
     pub(crate) fn validate_for(self, profile: Vp9Profile) -> Vp9CodecResult<()> {
         profile.check_space(self.color_space)?;
         let depth = self.bit_depth.as_u8();
@@ -308,6 +321,15 @@ impl Vp9ColorConfig {
             return Err(Vp9CodecError::InvalidSrgbFormat);
         }
         profile.check_sampling(self.subsampling_x, self.subsampling_y)
+    }
+
+    /// Raw VP9 signals sample spacing only. Both vpcC siting values
+    /// describe 4:2:0, while neither can stand in for raw 4:4:0.
+    pub fn matches_vpcc_sampling(&self, declared: VpChromaSubsampling) -> bool {
+        use VpChromaSubsampling::*;
+        self.vpcc_chroma_subsampling().is_ok_and(|raw| {
+            raw == declared || (raw == Yuv420Vertical && declared == Yuv420Colocated)
+        })
     }
 
     /// Map `(subsampling_x, subsampling_y)` to `VPCodecConfigurationRecord` [`VpChromaSubsampling`].

@@ -36,13 +36,22 @@ pub struct Frame {
 }
 
 impl Frame {
+    // Preserve the previous 128×68-superblock 4:2:0 surface budget,
+    // charging the actual padded samples when either UV axis is full size.
+    pub(super) fn fits(width: usize, height: usize, color: Vp9ColorConfig) -> bool {
+        const MAX: usize = 128 * 68 * 64 * 64 * 3 / 2;
+        let (sx, sy) = color.subsampling(1);
+        let per_sb = 64 * 64 + 2 * ((64 >> sx) * (64 >> sy));
+        width.div_ceil(64) * height.div_ceil(64) <= MAX / per_sb
+    }
+
     pub(super) fn new(h: &Header) -> Self {
         let planes = std::array::from_fn(|p| {
-            let divisor = if p == 0 { 1 } else { 2 };
-            let width = h.width.div_ceil(divisor);
-            let height = h.height.div_ceil(divisor);
-            let stride = h.width.next_multiple_of(64) / divisor;
-            let lines = h.height.next_multiple_of(64) / divisor;
+            let (sx, sy) = h.color.subsampling(p);
+            let width = h.width.div_ceil(1 << sx);
+            let height = h.height.div_ceil(1 << sy);
+            let stride = h.width.next_multiple_of(64) >> sx;
+            let lines = h.height.next_multiple_of(64) >> sy;
             FramePlane {
                 width,
                 height,
@@ -155,8 +164,23 @@ impl MiInfo {
         self.ref_frame[0] != 0
     }
 
-    pub fn uv_tx_size(&self) -> u8 {
-        self.tx_size.min((self.size / 3).saturating_sub(1))
+    /// §6.4.22 caps the square UV transform at the smaller dimension
+    /// of the block after applying both subsampling exponents.
+    pub fn plane_tx_size(&self, plane: usize, color: Vp9ColorConfig) -> u8 {
+        if plane == 0 {
+            return self.tx_size;
+        }
+        if self.size < BLOCK_8X8 {
+            return 0;
+        }
+        let (w, h) = self.plane_size(plane, color);
+        self.tx_size.min((w.min(h) / 4).ilog2() as u8)
+    }
+
+    pub(super) fn plane_size(&self, plane: usize, color: Vp9ColorConfig) -> (usize, usize) {
+        let (sx, sy) = color.subsampling(plane);
+        let (w, h) = self.dimensions();
+        (w.max(8) >> sx, h.max(8) >> sy)
     }
 
     pub(super) fn dimensions(&self) -> (usize, usize) {
@@ -240,12 +264,19 @@ pub struct Inspection {
     pub filter_level: u8,
     pub lossless: bool,
     pub samples: Option<Samples>,
+    samples_limited: bool,
     width: usize,
     height: usize,
     owners: Vec<u32>,
 }
 
 impl Inspection {
+    /// The requested sample recording could not fit or be allocated.
+    /// Block-only requests never report a limit.
+    pub fn samples_limited(&self) -> bool {
+        self.samples_limited
+    }
+
     pub fn block(&self, x: usize, y: usize) -> Option<(usize, &Block)> {
         if x >= self.width || y >= self.height {
             return None;
@@ -263,6 +294,11 @@ pub(super) struct Recording {
 impl Recording {
     pub fn new(h: &Header, frame: &Frame, capture: Capture) -> Self {
         let count = h.width.div_ceil(8) * h.height.div_ceil(8);
+        let cells = if capture == Capture::Samples {
+            Self::capture_cells(frame)
+        } else {
+            None
+        };
         let map = (capture != Capture::Off).then(|| Inspection {
             blocks: Vec::new(),
             ref_frame_idx: h.ref_frame_idx,
@@ -272,16 +308,26 @@ impl Recording {
             filter_level: h.filter.level,
             lossless: h.lossless,
             samples: None,
+            samples_limited: capture == Capture::Samples && cells.is_none(),
             width: h.width,
             height: h.height,
             owners: vec![0; count],
         });
-        // Bound the optional coefficient, predictor, residual and prefilter
-        // planes independently of the decoded picture and its block map.
-        let pixels = frame.planes[0].data.len();
-        let cells = (capture == Capture::Samples && pixels <= 4096 * 2304)
-            .then(|| std::array::from_fn(|p| vec![Cell::default(); frame.planes[p].data.len()]));
         Self { map, cells }
+    }
+
+    fn capture_cells(frame: &Frame) -> Option<[Vec<Cell>; 3]> {
+        // The original 4096×2304 4:2:0 sample budget includes UV.
+        const MAX: usize = 4096 * 2304 * 3 / 2;
+        if frame.planes.iter().map(|p| p.data.len()).sum::<usize>() > MAX {
+            return None;
+        }
+        let mut cells = [const { Vec::new() }; 3];
+        for (dst, plane) in cells.iter_mut().zip(&frame.planes) {
+            dst.try_reserve_exact(plane.data.len()).ok()?;
+            dst.resize(plane.data.len(), Cell::default());
+        }
+        Some(cells)
     }
 
     pub fn record(&mut self, block: Block) {

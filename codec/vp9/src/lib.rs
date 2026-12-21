@@ -241,6 +241,18 @@ mod tests {
                         assert_eq!(record.is_ok(), valid && (x || !y), "{header:?}");
                         if let Ok(bytes) = encoded {
                             assert_eq!(Vp9FrameHeader::inspect(&bytes).unwrap(), header);
+                            use crate::config::VpChromaSubsampling::*;
+                            for (sampling, expected) in [
+                                (Yuv420Vertical, x && y),
+                                (Yuv420Colocated, x && y),
+                                (Yuv422, x && !y),
+                                (Yuv444, !x && !y),
+                            ] {
+                                assert_eq!(
+                                    info.color_config.matches_vpcc_sampling(sampling),
+                                    expected
+                                );
+                            }
                         }
                     }
                 }

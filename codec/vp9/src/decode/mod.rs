@@ -29,7 +29,6 @@ use crate::{
     errors::Vp9CodecError,
     header::{
         CodedFrame, FrameStart, Vp9ColorConfig, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind,
-        Vp9Profile,
     },
 };
 
@@ -48,8 +47,8 @@ pub enum DecodeError {
     Header(#[from] Vp9CodecError),
     #[error("VP9 bitstream: {0}")]
     Wire(#[from] WireCodecError),
-    #[error("VP9 preview requires profile 0 or 2, received {0:?}")]
-    UnsupportedProfile(Vp9Profile),
+    #[error("VP9 chroma block {width}×{height} has an invalid aspect ratio")]
+    ChromaBlock { width: usize, height: usize },
     #[error("VP9 reference slot {0} is empty")]
     MissingReference(u8),
     #[error("VP9 reference color format does not match the frame")]

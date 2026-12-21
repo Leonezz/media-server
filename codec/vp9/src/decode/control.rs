@@ -114,9 +114,6 @@ impl Header {
     ) -> Result<Self, DecodeError> {
         let f = Syntax::F;
         let (summary, reset) = start.read_summary(b)?;
-        if summary.profile.allows_non_420() {
-            return Err(DecodeError::UnsupportedProfile(summary.profile));
-        }
         let resilient = summary.resilient();
         let intra = summary.intra_info().is_some();
         let mut ref_frame_idx = [0; 3];
@@ -162,8 +159,7 @@ impl Header {
         // Bound the padded candidate and every retained reference before
         // allocating planes, per-block modes or inspection samples.
         let sb_cols = width.div_ceil(64);
-        let sb_rows = height.div_ceil(64);
-        if sb_cols * sb_rows > 128 * 68 {
+        if !super::Frame::fits(width, height, color) {
             return Err(DecodeError::Dimensions { width, height });
         }
         let control = ContextControl::read(b, &summary, reset, Some(initialized_contexts))?;

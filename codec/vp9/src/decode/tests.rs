@@ -7,6 +7,8 @@ use wire_codec::{
 
 use super::*;
 
+mod profiles;
+
 // libvpx-vp9 lossless, two constant red 16×16 pictures and a grey
 // 512×128 keyframe with two tile columns and two rows. IVF stripped.
 const KEY: &[u8] = &[
