@@ -51,7 +51,7 @@ pub fn playback() -> analyzer_playback::Playback {
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
-            inspect_unit: None,
+            inspect_unit: Some(avc::inspect_unit),
             codec: AVC_ID,
             create: || Box::<video::Decoder<avc::AvcDecoder>>::default(),
         },
@@ -355,7 +355,7 @@ mod tests {
         let DecodeState::Ready(last_decoded) = hybrid.decode_frame(&session, last_f.id) else {
             panic!("expected Ready real H.264 P-frame decode");
         };
-        assert!(last_decoded.label.contains("OpenH264"));
+        assert!(last_decoded.label.contains("H.264"));
         let p_last = last_decoded.probe_pixel(80, 48).unwrap();
         assert!(
             p_last.luma_y.abs_diff(160) < 25,
@@ -451,25 +451,25 @@ mod tests {
             panic!("expected Ready decode for real OpenH264 demo IDR");
         };
         assert_eq!((f0.width, f0.height), (320, 192));
-        assert!(f0.label.contains("OpenH264"), "label: {}", f0.label);
+        assert!(f0.label.contains("H.264"), "label: {}", f0.label);
 
         let DecodeState::Ready(fp) = hybrid.decode_frame(&session, first_clean_p.id) else {
             panic!("expected Ready decode for real OpenH264 demo P-frame");
         };
-        assert!(fp.label.contains("OpenH264"));
+        assert!(fp.label.contains("H.264"));
 
         let DecodeState::CorruptedBestEffort { frame: f_prop, .. } =
             hybrid.decode_frame(&session, propagated_p.id)
         else {
             panic!("expected CorruptedBestEffort for error-propagated P-frame");
         };
-        assert!(f_prop.label.contains("OpenH264"));
+        assert!(f_prop.label.contains("H.264"));
         assert_eq!(f_prop.pts_ms, propagated_p.pts_ms);
 
         let DecodeState::Ready(f_rec) = hybrid.decode_frame(&session, recovery_idr.id) else {
             panic!("expected Ready decode for GOP 2 recovery IDR");
         };
-        assert!(f_rec.label.contains("OpenH264"));
+        assert!(f_rec.label.contains("H.264"));
         for frame in [&f0, &fp, &f_rec] {
             assert!(
                 frame.motion_blocks::<AvcBlockMap>().is_some(),

@@ -12,7 +12,7 @@ use analyzer_playback::{
 use crate::{DecodedVideoFrame, reconstruction::samples};
 
 pub(crate) struct FilterCapture {
-    regions: [FilterRegion; 3],
+    pub(crate) regions: [FilterRegion; 3],
     pub settings: Option<FilterSettings>,
     pub sao_merge: Option<SaoMerge>,
 }
@@ -105,6 +105,14 @@ impl FilterCapture {
             ) => (picture_deblock, picture_sao),
             _ => return Err("Loop filters disagree with the retained grid"),
         };
+        for component in Component::ALL {
+            let region = &self.regions[component as usize];
+            if frame.layout.sampling(component).is_none()
+                && (!region.pre_filter.is_empty() || !region.deblocked.is_empty()
+                    || region.after_sao.is_some()) {
+                return Err("Unexpected samples for an absent component");
+            }
+        }
         for &component in frame.layout.components() {
             let c = component as usize;
             let region = &self.regions[c];
