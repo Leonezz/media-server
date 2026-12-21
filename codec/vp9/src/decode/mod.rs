@@ -27,7 +27,10 @@ use wire_codec::{
 
 use crate::{
     errors::Vp9CodecError,
-    header::{CodedFrame, FrameStart, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind, Vp9Profile},
+    header::{
+        CodedFrame, FrameStart, Vp9ColorConfig, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind,
+        Vp9Profile,
+    },
 };
 
 use control::{Filter, Header, Settings};
@@ -73,6 +76,7 @@ pub enum DecodeError {
 
 #[derive(Default)]
 struct Previous {
+    color: Vp9ColorConfig,
     width: usize,
     height: usize,
     shown: bool,
@@ -252,9 +256,7 @@ impl SyntaxReader {
                 let frame = self.frames[usize::from(slot)]
                     .as_ref()
                     .ok_or(DecodeError::MissingReference(slot))?;
-                if header.profile.allows_non_420()
-                    || header.profile.is_high_bit_depth() != (frame.color.bit_depth.as_u8() > 8)
-                {
+                if header.profile != frame.profile {
                     return Err(DecodeError::ReferenceFormat);
                 }
                 let output = if let Some(render) = render {
@@ -293,7 +295,7 @@ impl SyntaxReader {
         // Even a fully populated segmentation, filter and reference header
         // is smaller than 128 bytes. The cursor commits only actual fields.
         let h = c.msb_prefix::<128, _, _, _, _>(Vp9Frame::F.uncompressed_header, |b| {
-            Header::read(start, b, &self.frames, &mut settings)
+            Header::read(start, b, &self.frames, self.previous.color, &mut settings)
         })?;
         let mut model = if h.reset_mask & (1 << h.context) != 0 {
             Box::default()
@@ -377,6 +379,7 @@ impl SyntaxReader {
             self.previous.segments.clear();
         }
         self.previous.grid = grid;
+        self.previous.color = h.color;
         self.previous.width = h.width;
         self.previous.height = h.height;
         self.previous.key = h.summary.is_keyframe();

@@ -108,6 +108,7 @@ impl Header {
         start: CodedFrame,
         b: &mut impl BitCursor,
         frames: &[Option<Reference>; 8],
+        active_color: Vp9ColorConfig,
         settings: &mut Settings,
     ) -> Result<Self, DecodeError> {
         let f = Syntax::F;
@@ -145,9 +146,12 @@ impl Header {
             for (i, slot) in ref_frame_idx.iter_mut().enumerate() {
                 b.scope_indexed(f.reference, i as u32, |b| {
                     *slot = b.try_map_bits(f.ref_frame_idx, 3, |n| {
-                        frames[n as usize]
+                        let reference = frames[n as usize]
                             .as_ref()
                             .ok_or(DecodeError::MissingReference(n as u8))?;
+                        if !reference.compatible(summary.profile, active_color) {
+                            return Err(DecodeError::ReferenceFormat);
+                        }
                         Ok::<_, DecodeError>(n as u8)
                     })?;
                     sign_bias[i + 1] = b.bit(f.ref_frame_sign_bias)?;
@@ -155,12 +159,8 @@ impl Header {
                 })?;
             }
             let refs = ref_frame_idx.map(|slot| frames[usize::from(slot)].as_ref().unwrap());
-            let color = refs[0].color;
-            if refs.iter().any(|r| r.color != color)
-                || summary.profile.is_high_bit_depth() != (color.bit_depth.as_u8() > 8)
-            {
-                return Err(DecodeError::ReferenceFormat);
-            }
+            // Inter frames carry no color_config. Their display range
+            // follows the last coded picture, independent of slot order.
             let (w, h) = inter_size(b, refs)?;
             if !refs.iter().any(|r| r.can_predict(w, h)) {
                 return Err(DecodeError::Scale);
@@ -170,7 +170,7 @@ impl Header {
                 interpolation =
                     Some([1, 0, 2, 3][usize::from(b.u8_bits(f.raw_interpolation_filter, 2)?)]);
             }
-            (w, h, color)
+            (w, h, active_color)
         };
         // Bound the padded candidate and every retained reference before
         // allocating planes, per-block modes or inspection samples.

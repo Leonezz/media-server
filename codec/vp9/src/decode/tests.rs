@@ -52,6 +52,93 @@ fn check_coverage(tree: &SyntaxTree, len: usize) {
     }
 }
 
+// Replace the uncompressed header of KEY with the §6.2 profile-0
+// intra-only form. Keep its original compressed header and lossless tile.
+fn hidden(refresh: u8, reset: u8, context: u8) -> Vec<u8> {
+    let mut bytes = vec![
+        0x84,
+        0x89 | (reset << 5),
+        0x30,
+        0x68,
+        0x40 | (refresh >> 3),
+        refresh << 5,
+        1,
+        0xe0,
+        1,
+        0xec | context,
+        0,
+        0x70,
+        0x48,
+        0x38,
+        0x30,
+        0,
+        0,
+        0,
+        0x40,
+    ];
+    bytes.extend_from_slice(&KEY[18..]);
+    bytes
+}
+
+#[test]
+fn mixed_range_references_keep_the_active_and_redisplayed_picture_ranges() {
+    use crate::header::Vp9ColorRange::{FullSwing, StudioSwing};
+    let mut key = KEY.to_vec();
+    key[4] = 0x30; // BT.601 full range.
+    let intra = hidden(2, 3, 0);
+    let mut full = Decoder::new();
+    let mut reader = SyntaxReader::default();
+    // The inter header names slots [0,1,2] but only predicts from slot 0.
+    // libvpx: the profile-0 intra-only picture restores studio range.
+    for (index, (data, range)) in [
+        (&key[..], FullSwing),
+        (&intra, StudioSwing),
+        (INTER, StudioSwing),
+        (&[0x89], StudioSwing),
+        (&[0x8a], FullSwing),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let decoded =
+            Decoded::decode_with_exact(data, request(&mut full, index as u32, &mut || false))
+                .unwrap();
+        let traced = ParsedFrame::inspect_slice_with(
+            data,
+            SyntaxRequest {
+                reader: &mut reader,
+                cancelled: &mut || false,
+            },
+        );
+        let parsed = traced.parsed.unwrap();
+        assert_eq!(parsed.header, decoded.header);
+        assert_eq!(parsed.used_slots, decoded.used_slots);
+        assert_eq!(decoded.frame.color.color_range, range);
+        for (plane, expected) in decoded.frame.planes.iter().zip([81, 90, 240]) {
+            assert!(plane.visible().flatten().all(|&value| value == expected));
+        }
+        if index == 2 {
+            assert_eq!(parsed.used_slots, 1);
+            assert_eq!(decoded.before[..3], [Some(0), Some(1), Some(0)]);
+        }
+    }
+
+    key[4] = 0x50; // Different color spaces remain incompatible.
+    let mut d = Decoder::new();
+    for (index, bytes) in [&key, &intra].into_iter().enumerate() {
+        Decoded::decode_with_exact(
+            bytes.as_slice(),
+            request(&mut d, index as u32, &mut || false),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        Decoded::decode_with_exact(INTER, request(&mut d, 2, &mut || false)),
+        Err(DecodeError::ReferenceFormat)
+    ));
+    assert_eq!(d.origin(0), Some(&0));
+}
+
 #[test]
 fn segmented_decode_and_trace_share_pixels_references_and_fields() {
     let mut normal = Decoder::new();

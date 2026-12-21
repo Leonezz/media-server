@@ -3,7 +3,7 @@
 //! the padded bottom/right of a superblock, outside the display rectangle.
 use std::sync::Arc;
 
-use crate::header::Vp9ColorConfig;
+use crate::header::{Vp9ColorConfig, Vp9Profile};
 
 use super::{
     Render,
@@ -61,6 +61,7 @@ impl Frame {
 
 #[derive(Clone, Copy)]
 pub(super) struct Reference {
+    pub profile: Vp9Profile,
     pub width: usize,
     pub height: usize,
     pub color: Vp9ColorConfig,
@@ -69,6 +70,7 @@ pub(super) struct Reference {
 impl From<&Header> for Reference {
     fn from(h: &Header) -> Self {
         Self {
+            profile: h.summary.profile,
             width: h.width,
             height: h.height,
             color: h.color,
@@ -77,6 +79,16 @@ impl From<&Header> for Reference {
 }
 
 impl Reference {
+    // §7.2 ref_frame_idx constrains these four properties. Range is
+    // display metadata and can change across a partial intra-only refresh.
+    pub(super) fn compatible(&self, profile: Vp9Profile, color: Vp9ColorConfig) -> bool {
+        self.profile == profile
+            && self.color.bit_depth == color.bit_depth
+            && self.color.color_space == color.color_space
+            && self.color.subsampling_x == color.subsampling_x
+            && self.color.subsampling_y == color.subsampling_y
+    }
+
     pub(super) fn can_predict(&self, width: usize, height: usize) -> bool {
         self.width <= 2 * width
             && self.height <= 2 * height
