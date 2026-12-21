@@ -76,20 +76,12 @@
             <code><b>$</b> ./yam_client --format json pipe -i synthetic -o stats <span>--max-frames 60</span></code>
             <span class="counts"><span>H.264 <b>23</b></span><span>Opus <b>37</b></span><span data-en="60 frames">60 帧</span></span>
           </a>
-          <a class="sample trace-sample" href="#analyzer">
-            <span class="sample-bar"><strong><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h4l3-8 5 16 3-8h5"/></svg>YAMS Analyzer</strong><span>demo.flv</span></span>
-            <svg class="plot" viewBox="0 0 400 116" aria-hidden="true">
-              <defs>
-                <linearGradient id="dts-fill" x2="0" y2="1"><stop stop-color="#13ba77" stop-opacity=".22"/><stop offset="1" stop-color="#13ba77" stop-opacity="0"/></linearGradient>
-              </defs>
-              <path class="grid-lines" d="M10 12H390M10 40H390M10 68H390M10 96H390"/>
-              <path fill="url(#dts-fill)" stroke="none" d="M14 96 76 82 138 68 200 54 262 58 324 26 386 12V100H14Z"/>
-              <path d="M14 96 76 82 138 68 200 54M262 58 324 26 386 12"/>
-              <g fill="white"><circle cx="14" cy="96" r="3"/><circle cx="76" cy="82" r="3"/><circle cx="138" cy="68" r="3"/><circle cx="324" cy="26" r="3"/><circle cx="386" cy="12" r="3"/></g>
-              <g class="anomaly"><path d="M200 54 262 58"/><path stroke-dasharray="3 4" d="M262 64V96"/><circle cx="200" cy="54" r="3"/><circle cx="262" cy="58" r="5"/></g>
-              <g stroke="none" fill="currentColor"><text x="10" y="19">DTS (ms)</text><text x="192" y="40">99</text><text x="252" y="40" class="anomaly">90</text></g>
-            </svg>
-            <span class="finding"><strong>DTS_ROLLBACK</strong><span data-en="Sample · 99 → 90 ms">内置样本 · 99 → 90 ms</span></span>
+          <a class="sample trace-sample" href="analyzer/#film">
+            <span class="sample-bar">
+              <strong><img src="./analyzer.svg" width="24" height="24" alt="">YAMS Analyzer</strong>
+              <span data-en="▶ Watch · 0:36">▶ 看影片 · 0:36</span>
+            </span>
+            <img class="frame-pair" src="./media/analyzer/zh/preview.webp" width="1024" height="596" alt="列车挡风玻璃在当前帧和参考帧中的位置" data-en-alt="The train’s windshield in the current frame and its reference">
           </a>
         </div>
       </div>
@@ -114,10 +106,11 @@
         <article id="analyzer">
           <p class="eyebrow">YAMS Analyzer</p>
           <h2 data-en="Which frame went wrong?">如何定位异常帧？</h2>
-          <p data-en="Open a file or live URL in the desktop Analyzer. Choose 打开示例 to explore a timestamp rollback and a truncated NAL unit. For a JSON report, use yams-probe.">在桌面版打开文件或连接直播。点「打开示例」可查看时间戳回退和 NAL 截断。命令行版 yams-probe 能生成 JSON 诊断报告。</p>
+          <p data-en="Choose a frame in a file or live stream. Check its timing, follow a pixel to its reference frame and inspect the original bits. Export a short clip for a teammate or run yams-probe for a JSON report.">打开文件或直播流，选中一帧。核对它的时序，从像素追到参考帧，再查看原始比特。可以导出一小段给同事复现，也可以用 yams-probe 生成 JSON 报告。</p>
+          <a class="text-link" href="analyzer/"><span data-en="Watch the film and try the same MP4">看 36 秒短片，用同一份 MP4 跟着试</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
           <div class="command"><pre><code>./yams-probe doctor --demo --format json</code></pre></div>
           <details>
-            <summary data-en="Inspect the sample frame by frame">逐帧检查内置样本</summary>
+            <summary data-en="Inspect a timestamp error in the CLI test sample">用命令行测试样本检查时间戳错误</summary>
             <p data-en="In the CLI sample, video DTS falls from 99 to 90 ms. The report flags DTS_ROLLBACK. Inspect the AVC configuration in frame 1 below.">命令行样本中的视频 DTS 从 99 毫秒退到 90 毫秒，报告中会出现 DTS_ROLLBACK。用以下命令查看第 1 号帧的 AVC 配置。</p>
             <div class="command"><pre><code>./yams-probe inspect --demo --frame 1 --layer 1</code></pre></div>
           </details>
@@ -381,7 +374,10 @@
           <div id="installer-start" hidden>
             <p class="step-help" id="mac-install" data-en="Open the DMG, drag YAMS Analyzer to Applications, then launch it from Applications. Requires macOS 12 or later.">打开 DMG，将 YAMS Analyzer 拖入「应用程序」，再从「应用程序」启动。需要 macOS 12 或更高版本。</p>
             <p class="step-help" id="deb-install" data-en="On Ubuntu or Debian with X11, open the DEB in your software installer. Launch YAMS Analyzer from the app menu. For other distributions, try the ZIP.">Ubuntu 或 Debian 的 X11 桌面可用软件安装器打开 DEB，安装后在应用菜单启动 YAMS Analyzer。其他发行版可试用 ZIP。</p>
-            <p class="step-help" id="mac-preview" data-en="This preview uses an ad hoc signature. macOS may block it. For a notarized app, use a signed release.">此预览版使用临时签名，macOS 可能阻止打开。需要公证版本时请使用已签名的正式版。</p>
+            <p class="step-help" id="mac-preview">
+              <span data-en="macOS may block this ad hoc signed preview.">此预览版使用临时签名，macOS 可能阻止打开。</span>
+              <a href="https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2" data-en="Download the notarized v0.1.0-alpha.2 DMG instead ↗">下载已公证的 v0.1.0-alpha.2 DMG ↗</a>
+            </p>
             <details id="verify-installer">
               <summary data-en="Verify the installer in the download directory">在下载目录校验安装包</summary>
               <div class="command"><pre><code id="installer-check"></code></pre></div>
@@ -397,6 +393,10 @@
             <div class="command"><pre><code></code></pre></div>
           </details>
           <p id="run-hint" class="step-help"></p>
+          <p id="analyzer-start" class="step-help" hidden>
+            <a href="./media/analyzer/train-passage.mp4" download data-en="Download the train clip (7.1 MiB)">下载列车样片（7.1 MiB）</a> ·
+            <a href="analyzer/#explore" data-en="Follow record #453 across views">跟着记录 #453 切换视图</a>
+          </p>
         </div>
         <div class="step" id="studio-start" hidden>
           <h3><span>03</span><span data-en="Connect to your local server">填写本机地址，连接 Studio</span></h3>

@@ -461,7 +461,7 @@ nav a[aria-current]::after {
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .sample:hover { transform: translateY(-4px); }
 }
-.sample-bar, .sample-bar strong, .counts, .finding { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.sample-bar, .sample-bar strong, .counts { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .sample-bar strong { font-weight: 650; font-size: 16px; letter-spacing: -.02em; }
 .sample-bar > span { font: 13px/1.5 var(--mono); }
 .shell-sample {
@@ -485,14 +485,8 @@ nav a[aria-current]::after {
   box-shadow: 0 28px 55px -24px #16483142, 0 5px 18px #1648310d;
   border: 1px solid #dcebe2;
 }
-.trace-sample .sample-bar svg { color: var(--green); }
-.trace-sample .sample-bar > span, .finding { color: var(--text); }
-.plot { width: 100%; height: auto; display: block; margin: 14px 0 4px; color: #008052; font: 13px var(--mono); }
-.plot .grid-lines { stroke-width: 1; stroke: #dcece4; }
-.plot .anomaly { color: #c45120; stroke-width: 2.5px; fill: #fff2e7; }
-.plot text.anomaly { fill: currentColor; }
-.finding { font: 13px/1.5 var(--mono); gap: 8px; flex-wrap: wrap; }
-.finding strong { border-radius: 5px; font-size: 12px; background: #fff1e5; color: #a63e10; padding: 4px 8px; }
+.trace-sample .sample-bar > span { color: var(--green); }
+.frame-pair { display: block; width: 100%; height: auto; border-radius: 8px; margin-top: 15px; }
 .workflows { border-block: 1px solid var(--line); background: #f7fbf9; }
 .examples-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .examples-grid article { display: flex; flex-direction: column; padding-block: clamp(54px, 5vw, 80px); }
@@ -735,7 +729,7 @@ footer .wrap > span { margin-right: auto; }
   .sample { padding: 17px; }
   .shell-sample { padding-bottom: 38px; }
   .trace-sample { margin-top: -21px; width: 94%; }
-  .finding, .counts, .sample-bar > span { font-size: 12px; }
+  .counts, .sample-bar > span { font-size: 12px; }
   .counts { gap: 12px; }
   .examples { gap: 10px; font-size: 13px; }
   .tool-picker a { padding-inline: 10px; }

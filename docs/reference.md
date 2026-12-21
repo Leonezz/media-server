@@ -203,13 +203,54 @@
 
 推流可选 RTMP、RTSP、WHIP、CMAF 和 MoQ。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
 
+<a id="analyzer"></a>
+
 ### 2.9 YAMS Analyzer 文件、直播与诊断报告
 
-桌面端 `yams-analyzer` 和命令行 `yams-probe` 共用分析能力。桌面启动页选择「HTTP-FLV 示例」→「打开示例」，从出现时间戳回退的帧检查容器字段、NAL 单元和错误传播。要检查自己的内容，选择「打开文件…」或「连接直播…」。这两种使用方式都不要求本机运行 YAMS Server。运行 `yams-analyzer --decoder-notices` 可查看随程序分发的解码器源码许可声明。
+桌面端 `yams-analyzer` 和命令行 `yams-probe` 共用分析能力。选择「打开文件…」或「连接直播…」即可开始，不需要本机运行 YAMS Server。[产品短片与中英文界面](https://yams.zhuwenq.cc/analyzer/)使用 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2) 实机录屏。
+
+#### 用一段实拍 MP4 复现短片
+
+下载 [train-passage.mp4](../landing/media/analyzer/train-passage.mp4?raw=1)（7.1 MiB），用桌面版打开。下列记录号、时间戳和字节偏移只适用于这份文件。重新封装或转码后，请按新文件的索引定位。
+
+- 样片取自 [Benoît Prieur 拍摄的列车视频](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm)（[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)）。从原片第 11 秒起截取并转码为 12.012 秒的 MP4，保留现场声。
+- 概览可见 H.264 视频（1280 × 720，30000/1001 fps）和 AAC-LC 立体声（48 kHz）。927 条记录包括 360 个视频样本、565 个音频样本和 2 条配置记录。记录号在音视频轨道之间共用。
+- 以下使用默认单键快捷键。退出输入框后按 **G**，选择按记录定位，输入 **453** 回车。macOS 也可用 **⌘G**。按 **1** 可随时回到概览。
+
+**从像素找到参考帧。** 按 **4** 查看视频，打开「引用图」和「对照参考帧」，选中 **#451**。在左侧画面锁定坐标 `(326, 325)`，可见该块的 L1 运动矢量为 `(+30.75, −4.75)` 像素，指向右侧画面中的 `(356.75, 320.25)`。运动矢量指向预测来源。解码器还可能叠加另一方向的预测和残差。
+
+[![当前帧 #453 与参考帧 #451 的挡风玻璃对照](../landing/media/analyzer/zh/preview.webp)](../landing/media/analyzer/zh/reference.webp)
+
+#451 的 **73.8%** 表示 #453 的 921,600 个可见亮度采样位置中，有 680,448 个在预测时使用了这张参考图。双向预测可同时使用 L0 和 L1，两张图的覆盖率相加可能超过 100%。语法中的候选列表能说明解码器可以选哪些图，实际使用情况来自解码结果。
+
+| 接着检查 | 操作 | 在这份文件里能确认什么 |
+| --- | --- | --- |
+| [时序](../landing/media/analyzer/zh/timing.webp) | 按 **2**，打开 PTS 图，跟随连接解码位置和显示位置的线 | #451 的 DTS 为 5839.166 ms，早于 #453 的 5872.533 ms。#451 的 PTS 为 5939.266 ms，比 #453 晚约 66.7 ms。这是正常的 B 帧重排 |
+| [码流](../landing/media/analyzer/zh/bitstream.webp) | 按 **3**，按 **J** 跳到文件偏移 `0x2E7BEB`。在 `slice_header` 下点选 `slice_type` | 原字节为 `9E`。从最高位起跳过 1 位，后面 5 位为 `00111`，按无符号 Exp-Golomb 解出 6，即 B 切片。同一字节可能容纳多个字段 |
+| [音频](../landing/media/analyzer/zh/audio.webp) | 从 #453 按 **5**，在波形上拖选约 5.33–8.00 秒，按空格试听 | 对应时刻落在音频记录 #452。波形、时频图和选区共用时间轴，可把听到的声音和画面对照 |
+| [导出](../landing/media/analyzer/zh/export.webp) | 在时序视图拖选一段，点「导出」（macOS **⌘E**），输入起止记录 428 和 570，选择音视频两轨 | 起止记录均包含在内。默认向前对齐到关键帧 #310，实际范围是 #310–#570，共 261 条记录。检查范围后另存为 MP4，保留原始编码 |
+
+**在脚本里复查。** 把 `yams-probe` 和样片放在同一目录，在没有同名输出文件的目录中运行。
+
+```bash
+./yams-probe doctor train-passage.mp4 --format json
+./yams-probe inspect train-passage.mp4 --frame 453
+./yams-probe extract train-passage.mp4 --start 428 --end 570 --output train-clip.mp4
+./yams-probe doctor train-clip.mp4 --format json
+```
+
+原片的报告有 6 个关键帧，错误和警告均为 0。第二条命令沿 MP4 样本、AVCC、NAL 单元展开到 `slice_type: 6 (B)`。导出的片段重新建立索引，包含 102 个视频样本、159 个音频样本和 2 条配置记录。若改为精确起点，开头的帧可能缺少解码所需的参考图。只需分享诊断结论时，可导出报告（macOS **⇧⌘E**），选择 Markdown 或 JSON。
+
+#### 输入与诊断边界
+
+桌面启动页也提供「HTTP-FLV 示例」，可演练时间戳回退和 NAL 截断。运行 `yams-analyzer --decoder-notices` 查看随程序分发的解码器许可声明。下表区分输入解析与画面解码。能读取轨道和原始字节的文件，仍可能因编码配置或解码预算而无法预览某些画面。
 
 | 输入 | 范围 |
 | --- | --- |
 | [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、AAC ADTS、PCAP / PCAPNG、RTSP、SDP |
+| [H.264 画面与预测](../analyzer/decode/src/avc.rs) | 预览与块级分析分别判断。深度检查覆盖单切片、逐行、8 位 4:2:0 的部分 CABAC I/P/B 和 CAVLC I/P 画面。缺少参考帧、语法超出范围或重建结果与预览不一致时，界面会提示原因。参考帧候选与实际预测覆盖率分开显示 |
+| [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs) | 可以检查解码器保留的 CTU、CU、帧内预测和滤波信息。边界强度描述滤波输入，不能单凭它断定某个像素已经改变。详见[解码架构与限制](../analyzer/ARCHITECTURE.md) |
+| [AAC-LC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs) | 桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。Opus 预览支持单声道和立体声。遇到缺口时查看时间戳与提示，区分上下文补齐和原始声音 |
 | [VP8 画面](../analyzer/decode/src/vp8.rs) | 桌面端支持 8 位 4:2:0，MP4 的 vpcC 限 Profile 0。IVF 中不可见的参考帧参与解码，不生成缩略图。锁定像素后可查看分区、运动、量化、参考槽和 Y、Cb、Cr 重建过程。超出采集预算时仍可查看预览和宏块信息。 |
 | [VP9 画面](../analyzer/decode/src/vp9.rs) | 支持 Profile 0（8 位）和 Profile 2（10、12 位）4:2:0。预览和缩略图用 8 位，像素重建保留原位深。超帧默认显示最后一次展示，可按子帧选择。隐藏图更新参考槽，重显示沿用原图的分区、量化、预测和环路滤波证据。按 64 对齐后最多 4096 × 2304 个像素，超过 128 MiB 样本采集预算时保留预览和块图。 |
 | [AV1 画面](../analyzer/decode/src/av1.rs) | 支持 Main Profile 的 8、10 位 4:2:0。预览和缩略图用 8 位，锁定像素可查看原位深的预测、残差、去块滤波、CDEF、超分辨率和环路恢复。胶片颗粒只作用于显示。重显示可回查原始隐藏图和参考槽。按超级块对齐后最多 4096 × 2304 个像素，超过 192 MiB 样本采集预算时保留预览和块图。 |
@@ -366,7 +407,7 @@ media-server/
 | Analyzer · 便携版 | `yams-analyzer-vX.Y.Z-<平台>.zip` | 供免安装试用、Agent 和应用内更新使用。解压后运行 `YAMS Analyzer.app` 或 `yams-analyzer/yams-analyzer`。Linux 也可以在解压目录运行 `./install.sh`，安装到当前用户的 `~/.local/bin` |
 | Analyzer 命令行版 | `yams-probe-vX.Y.Z-<平台>.tar.gz` | `./yams-probe doctor --demo` |
 | Server | `yam_server-vX.Y.Z-<平台>.tar.gz` | `./yam_server -c config/config.example.ini`，示例配置只监听本机 |
-| Pages | `yams-pages-vX.Y.Z.tar.gz` | 解压到静态站点根目录。`index.html` 为中文官网，`en/` 为英文官网，`studio/` 为在线控制台。通过 HTTP 或 HTTPS 提供访问，保留目录结构 |
+| Pages | `yams-pages-vX.Y.Z.tar.gz` | 解压到静态站点根目录。`index.html` 与 `en/` 是中英文官网，`analyzer/` 与 `en/analyzer/` 是产品页，`media/analyzer/` 提供短片、字幕、截图和实拍样片。`studio/` 为在线控制台。通过 HTTP 或 HTTPS 提供访问，保留目录结构和 `.vtt` 的 `text/vtt` 类型 |
 | 校验清单 | `SHA256SUMS` | 同一版本的每个安装包和归档各有一条 SHA-256。配置更新密钥时另附 `SHA256SUMS.sig` |
 
 命令行产品提供 `macos-aarch64`、`macos-x86_64`、`linux-aarch64` 和 `linux-x86_64` 四个平台的独立包。桌面版不含 Linux ARM64，可使用 `yams-probe`。用 `uname -s` 和 `uname -m` 查看系统和架构。Apple Silicon 对应 `macos-aarch64`。Linux 的预编译包在 Ubuntu 24.04 上构建，较旧的系统可从源码编译。
@@ -387,7 +428,7 @@ awk -v file="$file" '$2 == file' SHA256SUMS | shasum -a 256 -c - &&
 
 首个稳定版前，仅改动官网、Studio 或文档时，Pages 会尝试复用同仓库 `master` 上已验证、原生输入未变化的预览包，并再次检查下载内容。手动运行 **GitHub Pages** 可强制重新生成预览包。已有稳定版时官网始终使用稳定版清单。
 
-以 `v0.1.0-alpha.1` 为例，程序和文件名保留完整版本。macOS 的短版本为 `0.1.0`，构建版本为 `0.1.0a1`。DEB 版本为 `0.1.0~alpha.1`，安装稳定版时可正常升级。Analyzer 稳定版仅提示新稳定版。Alpha 还可接收同一主、次、补丁版本的后续 Alpha，升级到稳定版后即回到稳定通道。
+以 `v0.1.0-alpha.2` 为例，程序和文件名保留完整版本。macOS 的短版本为 `0.1.0`，构建版本为 `0.1.0a2`。DEB 版本为 `0.1.0~alpha.2`，安装稳定版时可正常升级。Analyzer 稳定版仅提示新稳定版。Alpha 还可接收同一主、次、补丁版本的后续 Alpha，升级到稳定版后即回到稳定通道。
 
 Analyzer 有两条独立的签名链。应用内更新使用可选的 Actions secret `ANALYZER_UPDATE_PRIVATE_KEY`（专用 Ed25519 PEM 私钥）。构建流程将公钥编入桌面端，签署最终的 `SHA256SUMS`。更新器只下载匹配平台的 ZIP，验证签名、包名、版本和校验值。未配置时仅支持手动安装，配置无效会阻止发布。通过 DEB 安装到 `/usr/bin` 的程序由系统包管理器负责升级。
 

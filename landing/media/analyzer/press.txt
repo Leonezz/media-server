@@ -1,0 +1,64 @@
+YAMS Analyzer   /   v0.1.0-alpha.2
+macOS · Linux x86_64 (X11) · Rust + GPUI
+
+Trace a frame back to its bits.
+
+Trace a frame to its references and original bits, then share a clip your team can replay.
+
+YAMS Analyzer is an open-source desktop inspector for recordings and live streams. Compare a pixel with its prediction source, follow a frame from decode to display and check individual bits in the file. Listen to a selected interval, then export a clip that starts at a keyframe. Available for macOS and x86-64 Linux with X11.
+
+Pause a passing train. Which frame helped predict the pixel on its windshield? Use YAMS Analyzer to follow the motion vector, check the original bits and share a clip your team can replay. https://yams.zhuwenq.cc/en/analyzer/
+
+Image descriptions
+
+motion.webp   /   Motion   /   Motion vectors over the train
+
+reference.webp   /   References   /   The reference graph for #453 and two side-by-side pictures of the train
+
+timing.webp   /   Timing   /   Crossing lines connect decode and presentation positions for each record
+
+bitstream.webp   /   Bits   /   The H.264 slice_type field and its five corresponding bits highlighted in the hex view
+
+audio.webp   /   Audio   /   A selected interval across the stereo waveform and spectrogram
+
+export.webp   /   Export   /   The export dialog compares the selected range with the keyframe-aligned range for both tracks
+
+––––––
+
+从一帧画面，追到原始比特。
+
+选中一帧，追到它的参考画面和原始比特，再导出一段同事能复现的视频。
+
+YAMS Analyzer 是一款开源桌面音视频分析工具。打开录制文件或连接直播，选中一个像素就能对照它的参考画面。沿着时序图查看一帧何时解码、何时显示，在码流树中核对它对应的原始比特。还可以试听同一时刻的声音，导出从关键帧开始的片段，交给同事复现。
+
+一辆列车经过，画面停在挡风玻璃上。解码器从哪一帧借来了这个像素？用 YAMS Analyzer 顺着运动矢量找到参考画面，核对码流中的五个比特，再截一段能重现现场的视频。https://yams.zhuwenq.cc/analyzer/
+
+截图说明
+
+motion.webp   /   运动矢量   /   车头上的解码运动矢量
+
+reference.webp   /   参考帧   /   参考帧图中 #453 连向 #443 和 #451，下方并排显示两帧列车画面
+
+timing.webp   /   时序   /   时序视图中的交叉连线连接记录对应的解码位置和显示位置
+
+bitstream.webp   /   码流   /   H.264 语法树中的 slice_type 与十六进制面板里的五个比特同步高亮
+
+audio.webp   /   音频   /   双声道波形和时频图上选中了列车经过的一段声音
+
+export.webp   /   导出   /   导出对话框对照选定范围、关键帧和包含音视频的实际导出范围
+
+––––––
+
+YAMS Analyzer
+https://yams.zhuwenq.cc/en/analyzer/
+https://yams.zhuwenq.cc/analyzer/
+https://github.com/Leonezz/media-server
+https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2
+
+The v0.1.0-alpha.2 prerelease ships notarized DMGs for Apple Silicon and Intel Macs, a Debian package for x86-64 Linux with X11, and portable ZIPs. The yams-probe CLI is available separately.
+
+Train footage and field sound adapted from “Passage d’un train à Saint-Maurice-de-Beynost” by Benoît Prieur (2016), via Wikimedia Commons, CC0 1.0. Window recordings from YAMS Analyzer 0.1.0-alpha.2 on macOS. Original synthesized score.
+https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm
+https://creativecommons.org/publicdomain/zero/1.0/
+
+列车实拍与现场声节选自 Benoît Prieur 于 2016 年拍摄的《Passage d’un train à Saint-Maurice-de-Beynost》，由 Wikimedia Commons 提供，采用 CC0 1.0。软件界面录自 macOS 版 YAMS Analyzer 0.1.0-alpha.2。配乐为原创合成音。

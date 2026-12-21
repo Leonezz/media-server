@@ -82,9 +82,40 @@ if (process.argv.includes('--downloads')) {
     const page = await browser.newPage();
     await page.route('**/*', route => route.request().url().startsWith(site) ? servePage(route) : route.abort());
     await checkToolSelection(page, true);
+    await checkAnalyzerPage(page);
   } finally {
     await browser.close();
   }
+}
+
+async function checkAnalyzerPage(page) {
+  await page.goto(site);
+  await page.locator('.trace-sample').click();
+  await page.waitForURL(site + 'analyzer/#film');
+  await page.locator('a[hreflang="en"]').click();
+  await page.waitForURL(site + 'en/analyzer/');
+  assert.equal(await page.locator('video').evaluate(video => video.readyState), 0);
+  const tabs = page.getByRole('tab');
+  await tabs.first().focus();
+  await page.keyboard.press('ArrowLeft');
+  assert.equal(await page.locator('figure:visible').getAttribute('id'), 'export');
+  await page.keyboard.press('Home');
+  for (const tab of await tabs.all()) {
+    await tab.click();
+    const panel = page.locator('figure:visible');
+    assert.equal(await panel.getAttribute('id'), await tab.getAttribute('aria-controls'));
+    await panel.locator('img').evaluate(img => img.decode());
+  }
+  await page.locator('video').evaluate(video => { video.muted = true; });
+  await page.locator('.play').click();
+  await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+  assert.deepEqual(await page.locator('video').evaluate(v => [v.duration, v.videoWidth, v.controls]), [36, 1440, true]);
+  await page.locator('video').evaluate(video => video.pause());
+  await page.locator('a.primary[href*="#download-analyzer"]').click();
+  await page.waitForURL(site + 'en/#download-analyzer');
+  await page.locator('#analyzer-start').waitFor();
+  assert.equal(await page.locator('#analyzer-start a[download]').evaluate(a => a.href),
+    site + 'media/analyzer/train-passage.mp4');
 }
 
 async function checkToolSelection(page, requireDownloads = false) {

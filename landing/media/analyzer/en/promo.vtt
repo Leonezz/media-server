@@ -1,0 +1,34 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:03.000
+[Wheels on rails, music begins] A train approaches.
+
+00:00:03.000 --> 00:00:05.350
+The picture freezes inside YAMS Analyzer.
+
+00:00:05.350 --> 00:00:08.700
+Motion vectors appear. A point on the windshield is selected.
+
+00:00:08.700 --> 00:00:11.500
+Frame #453 and reference #451 appear side by side.
+
+00:00:11.500 --> 00:00:16.000
+Lines connect each frame’s decode and display positions.
+
+00:00:16.000 --> 00:00:20.500
+Selecting slice_type highlights five bits in the original byte.
+
+00:00:20.500 --> 00:00:22.680
+A region of the waveform is selected.
+
+00:00:22.680 --> 00:00:25.350
+[Music dips, the train passes] The selection plays.
+
+00:00:25.350 --> 00:00:28.540
+The timeline selection spans records #428 to #570.
+
+00:00:28.540 --> 00:00:31.500
+Export starts at the preceding keyframe.
+
+00:00:31.500 --> 00:00:36.000
+[Train, music fades] Bring your footage. Start with one frame.

@@ -96,6 +96,15 @@ jobs:
           tar -xzf "dist/$site" -C "$tmp"
           diff -qr studio/dist/pages "$tmp"
           test -s "$tmp/index.html" && test -s "$tmp/en/index.html" && test -s "$tmp/studio/index.html"
+          test -s "$tmp/analyzer/index.html" && test -s "$tmp/en/analyzer/index.html"
+          for lang in zh en; do
+            test -s "$tmp/media/analyzer/$lang/promo.mp4"
+            test -s "$tmp/media/analyzer/$lang/promo.vtt"
+          done
+          test -s "$tmp/media/analyzer/train-passage.mp4"
+          test -s "$tmp/media/analyzer/gallery.mp4"
+          unzip -q "$tmp/media/analyzer/press.zip" -d "$tmp/press"
+          (cd "$tmp/press/YAMS-Analyzer-Press" && sha256sum -c SHA256SUMS)
           mv packages/*.tar.gz packages/*.dmg packages/*.deb packages/*.zip dist/
           (cd dist && sha256sum *.tar.gz *.dmg *.deb *.zip | LC_ALL=C sort -k2 > SHA256SUMS)
           LC_ALL=C sort -k2 packages/SHA256SUMS-* | diff -u - <(awk -v site="$site" '$2 != site' dist/SHA256SUMS)
@@ -165,9 +174,9 @@ jobs:
           按系统和架构选择安装包，使用同版本的 SHA256SUMS 校验。
 
           - **Client** · \`yam_client\` 可直接测试推拉流。运行 \`./yam_client pipe -i synthetic -o stats --max-frames 60\`。
-          - **Analyzer** · macOS 打开已公证的 DMG，将 YAMS Analyzer 拖入「应用程序」。Ubuntu / Debian x86_64 可安装 DEB。ZIP 用于免安装试用和应用内更新。命令行版使用 \`./yams-probe doctor --demo\`。
+          - **Analyzer** · [看 36 秒短片](https://yams.zhuwenq.cc/analyzer/)或下载[列车样片](https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_REF_NAME/landing/media/analyzer/train-passage.mp4)。打开文件后按 G 定位到记录 453。macOS 打开已公证的 DMG，将 YAMS Analyzer 拖入「应用程序」。Ubuntu / Debian x86_64 可安装 DEB。ZIP 用于免安装试用和应用内更新。命令行版可运行 \`./yams-probe inspect train-passage.mp4 --frame 453\`。
           - **Server** · 在解压目录执行 \`./yam_server -c config/config.example.ini\`，在[在线 Studio](https://yams.zhuwenq.cc/studio/) 连接本机。
-          - **Pages** · \`yams-pages\` 包含中英文官网和 Studio，可解压到同一静态站点根目录。
+          - **Pages** · \`yams-pages\` 包含中英文官网、Analyzer 产品页、影片、样片和 Studio，可解压到同一静态站点根目录。
 
           $note [使用指南](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/reference.md)
           EOF

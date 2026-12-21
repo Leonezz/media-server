@@ -4,7 +4,7 @@
 [![GitHub Pages](https://github.com/Leonezz/media-server/actions/workflows/pages.yml/badge.svg?branch=master)](https://github.com/Leonezz/media-server/actions/workflows/pages.yml)
 [![Rust 2024 · nightly](https://img.shields.io/badge/Rust-2024%20%C2%B7%20nightly-b7410e?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![macOS · Linux](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-2563a6)](docs/reference.md#下载校验与发布)
-[![MIT License](https://img.shields.io/badge/license-MIT-087858)](Cargo.toml#L58)
+[![MIT License](https://img.shields.io/badge/license-MIT-087858)](Cargo.toml#L60)
 
 <p>
   <img alt="leonezz/media-server top model" src="https://tokens.zhuwenq.cc/u/leonezz/badge.svg?project=leonezz%2Fmedia-server&metric=model&theme=auto" height="24" />
@@ -15,16 +15,24 @@
 
 **YAMS（Yet Another Media Server）** 是用 Rust 编写的开源流媒体工具箱。用 **Client** 测试直播源、用 **Analyzer** 检查录制文件，都无需先搭建服务器。需要多协议分发时，运行 **Server**，再用浏览器里的 **Studio** 查看直播链路。
 
-[下载工具](https://yams.zhuwenq.cc/#downloads) · [GitHub Releases](https://github.com/Leonezz/media-server/releases) · [在线 Studio](https://yams.zhuwenq.cc/studio/) · [协议矩阵](#协议支持矩阵) · [快速上手](#怎样测试一条直播流) · [使用与技术参考](docs/reference.md) · [English](https://yams.zhuwenq.cc/en/)
+[下载工具](https://yams.zhuwenq.cc/#downloads) · [GitHub Releases](https://github.com/Leonezz/media-server/releases) · [在线 Studio](https://yams.zhuwenq.cc/studio/) · [协议矩阵](#协议支持矩阵) · [快速上手](#怎样测试一条直播流) · [使用与技术参考](docs/reference.md) · [English](README.en.md)
 
 ## 核心功能
 
 | 工具 | 能做什么 |
 | --- | --- |
 | [Client](docs/reference.md#28-yams-client-推拉流与自动化检查) | 用合成信号或文件推流，录制直播，检查首帧耗时和帧数。支持跨协议测试和 JSON 报告。 |
-| [Analyzer](docs/reference.md#29-yams-analyzer-文件直播与诊断报告) | 逐帧检查时间戳和码流字段，定位回退或截断。用 `yams-probe` 把诊断接入脚本。 |
+| [Analyzer](docs/reference.md#29-yams-analyzer-文件直播与诊断报告) | 对照时间戳、画面引用、码流字段和声音。导出可复现的片段，用 `yams-probe` 把诊断接入脚本。 |
 | [Server](docs/reference.md#25-流媒体中枢与跨协议互转矩阵) | 跨协议分发直播，支持关键帧回放和 Simulcast 选层。HLS 和 DASH 共享 CMAF 分片。 |
 | [Studio](docs/reference.md#27-yams-studio-实时流媒体控制台) | 在浏览器里推流、同屏对比播放效果，沿直播拓扑查看帧率、码率和卡顿，回查已结束的会话。 |
+
+## YAMS Analyzer · 从一帧画面追到原始比特
+
+[![列车挡风玻璃在当前帧和参考帧中的位置，点击观看 36 秒产品短片](landing/media/analyzer/zh/preview.webp)](https://yams.zhuwenq.cc/analyzer/#film)
+
+画面里的一个像素用到了哪张参考帧？为什么先解码的帧反而后显示？跟着这趟列车，对照两帧画面、时间戳和原始比特，再导出一段能让同事复现的 MP4。
+
+**[观看 36 秒短片](https://yams.zhuwenq.cc/analyzer/#film)** · [下载短片](landing/media/analyzer/zh/promo.mp4?raw=1) · [English film](https://yams.zhuwenq.cc/en/analyzer/#film) · [下载实拍样片](landing/media/analyzer/train-passage.mp4?raw=1) · [查看五个分析视图](https://yams.zhuwenq.cc/analyzer/#explore) · [下载 Analyzer](https://yams.zhuwenq.cc/#download-analyzer) · [媒体素材](https://yams.zhuwenq.cc/analyzer/#press)
 
 ## 系统架构全景
 
@@ -111,14 +119,20 @@ Server 可通过 5 种协议接收推流，通过 8 种协议分发直播。Anal
 
 ## 怎样找到出错的帧？
 
-[桌面版 YAMS Analyzer](https://yams.zhuwenq.cc/#download-analyzer) 可以打开 MP4、FLV、H.264 码流和本地 HLS / DASH 录制，也能直接连接直播。点击「打开示例」，从时间戳回退和 NAL 截断进入逐帧检查。要把诊断接入脚本，可单独[下载命令行版 yams-probe](https://yams.zhuwenq.cc/#download-probe)。
+[桌面版 Analyzer](https://yams.zhuwenq.cc/#download-analyzer) 可以打开 MP4、FLV、H.264 码流和本地 HLS / DASH 录制，也可以连接直播。先用[短片里的列车样片](landing/media/analyzer/train-passage.mp4?raw=1)熟悉一次正常的 B 帧重排。
+
+1. 打开 `train-passage.mp4`，按 **G** 定位到记录 **453**。按 **4** 查看引用图，选择 **#451**，在两帧画面中对照挡风玻璃的位置。
+2. 按 **2** 查看 PTS 图。#451 先解码，却在 #453 之后显示。按 **3** 打开码流，在 `slice_header` 下选中 `slice_type`，对照原始字节中高亮的5 个比特。
+3. 要和同事一起排查，框选时间轴上的一段，打开「导出」，核对向前对齐关键帧后的实际范围。[完整操作和字段解释](docs/reference.md#analyzer)
+
+[命令行版 yams-probe](https://yams.zhuwenq.cc/#download-probe) 可以检查同一文件。把可执行文件和样片放在同一目录，运行以下命令。
 
 ```bash
-./yams-probe doctor --demo --format json
-./yams-probe inspect --demo --frame 1 --layer 1
+./yams-probe doctor train-passage.mp4 --format json
+./yams-probe inspect train-passage.mp4 --frame 453
 ```
 
-第一条命令会报告 `DTS_ROLLBACK`。[内置样本](analyzer/inputs/src/demo.rs) 中的视频解码时间戳从 99 毫秒退到 90 毫秒。第二条可以展开 AVC 配置字段。[查看支持的文件和直播协议](docs/reference.md#29-yams-analyzer-文件直播与诊断报告)
+这份样片的诊断结果为 0 个错误、0 个警告。要验证错误报告，用 `./yams-probe doctor --demo --format json` 检查[故意插入时间戳回退的测试样本](analyzer/inputs/src/demo.rs)。报告中的 `DTS_ROLLBACK` 对应视频 DTS 从 99 毫秒退到 90 毫秒。
 
 ## 怎样在本机开播？
 
@@ -138,7 +152,7 @@ Server 可通过 5 种协议接收推流，通过 8 种协议分发直播。Anal
 cargo build --release -p yams -p analyzer-cli --bin yam_client --bin yams-probe --bin yam_server
 ```
 
-需要自托管网页时，可从 [GitHub Releases](https://github.com/Leonezz/media-server/releases) 下载 `yams-pages` 压缩包。它包含中英文官网和 Studio。[查看静态部署与校验方法](docs/reference.md#下载校验与发布)
+需要自托管网页时，可从 [GitHub Releases](https://github.com/Leonezz/media-server/releases) 下载 `yams-pages` 压缩包。它包含中英文官网、Analyzer 产品页、短片、实拍样片和 Studio。[查看静态部署与校验方法](docs/reference.md#下载校验与发布)
 
 [HTTP 接口](docs/reference.md#3-http-信令直播与可观测性端点) · [配置与排障](docs/reference.md#6-配置文件参考) · [架构设计](docs/design)
 
