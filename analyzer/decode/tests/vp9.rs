@@ -101,6 +101,189 @@ fn profile_0_and_2_previews_and_thumbnails_follow_native_planes_after_seeks() {
     }
 }
 
+// A libvpx lossless 16×16 red key and inter frame. The hidden picture
+// uses the same transform bytes, with a §6.2 intra-only header that saves
+// all four probability contexts and fills all eight slots. libvpx decodes
+// all samples as [81, 90, 240] before display range conversion.
+const FULL_KEY: &[u8] = &[
+    0x82, 0x49, 0x83, 0x42, 0x30, 0, 0xf0, 0, 0xf6, 0, 0x38, 0x24, 0x1c, 0x18, 0, 0, 0, 0x20, 0, 0,
+    0x10, 0xbf, 0xff, 0xff, 0xc8, 0xd7, 0x80, 0x31, 0xff, 0xff, 0xff, 0xec, 0xfc, 0x87, 0x0f, 0xff,
+    0xff, 0xff, 0x6c, 0x8c, 0, 0,
+];
+const HIDDEN: &[u8] = &[
+    0x84, 0xe9, 0x30, 0x68, 0x5f, 0xe0, 1, 0xe0, 1, 0xec, 0, 0x70, 0x48, 0x38, 0x30, 0, 0, 0, 0x40,
+    0, 0, 0x10, 0xbf, 0xff, 0xff, 0xc8, 0xd7, 0x80, 0x31, 0xff, 0xff, 0xff, 0xec, 0xfc, 0x87, 0x0f,
+    0xff, 0xff, 0xff, 0x6c, 0x8c, 0, 0,
+];
+const PREDICTED: &[u8] = &[
+    0x86, 0, 0x40, 0x92, 0x9c, 0, 0x40, 0, 0, 2, 0, 0, 0x42, 0x40,
+];
+
+fn controlled(packets: &[&[u8]]) -> AnalysisSession {
+    let mut bytes = VIDEO[..32].to_vec();
+    bytes[12..16].copy_from_slice(&[16, 0, 16, 0]);
+    bytes[24..28].copy_from_slice(&(packets.len() as u32).to_le_bytes());
+    for (i, raw) in packets.iter().enumerate() {
+        bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(i as u64 + 7).to_le_bytes());
+        bytes.extend_from_slice(raw);
+    }
+    open(bytes)
+}
+
+#[test]
+fn a_cold_intra_only_producer_stays_distinct_from_the_display_and_from_keyframes() {
+    use analyzer_core::presentation::{ActionKind, Restart};
+    let group = [HIDDEN, &[0x88, 0xc1, 43, 1, 0xc1]].concat();
+    let mut c = playback().video();
+    for (s, id) in [
+        (controlled(&[HIDDEN, &[0x88]]), FrameId(1)),
+        (controlled(&[&group]), FrameId(0)),
+    ] {
+        let graph = s.presentation();
+        let producer = graph.actions_for_record(FrameId(0)).next().unwrap();
+        let display = graph.displays_for_record(id).next().unwrap();
+        assert_eq!(producer.display, None);
+        assert_eq!(producer.kind, ActionKind::Reconstruct(PictureId(0)));
+        assert_eq!(display.target, Ok(PictureId(0)));
+        let trigger = graph.action(display.trigger).unwrap();
+        assert_eq!(trigger.kind, ActionKind::ShowExisting { slot: 0 });
+        assert_eq!(trigger.record, id);
+        assert_eq!(s.nearest_keyframe_before(id), None);
+        assert_eq!(s.nearest_restart_before(id), Some(FrameId(0)));
+        let bytes = s.sub_unit(producer.units[0]).unwrap().byte_range.clone();
+        assert_eq!(bytes, 44..87);
+        assert_eq!(s.source.slice(bytes).unwrap(), HIDDEN);
+        let view = ready(c.decode_frame(&s, id));
+        assert_eq!(view.pts_ms, s.frames[id.0 as usize].pts_ms);
+        assert_eq!(view.yuv_at(15, 15), Some([81, 90, 240]));
+        assert_eq!(
+            view.blocks.unwrap().region_at(0, 0).unwrap().unit,
+            Some(producer.units[0])
+        );
+        assert_eq!(graph.restart(FrameId(0)), Restart::Candidate);
+        assert!(c.supports_thumbnail(&s, id));
+        assert_eq!(
+            ready(c.decode_thumbnail(&s, id, || false)).yuv_at(0, 0),
+            Some([81, 90, 240])
+        );
+        let target = s.sub_unit(trigger.units[0]).unwrap();
+        let inspect = playback().unit_inspector(&s, target.id).unwrap();
+        let report = inspect(&s, target, None, &mut || false).unwrap();
+        assert_eq!(report.error_message, None);
+        assert_eq!(&report.raw_bytes[..], &[0x88]);
+    }
+}
+
+#[test]
+fn cold_partial_refresh_only_exposes_initialized_slots_and_contexts() {
+    let mut partial = HIDDEN.to_vec();
+    partial[1] = 0xc9; // reset_frame_context=2 with index zero
+    partial[4..6].copy_from_slice(&[0x40, 0x40]); // refresh only slot 1
+    let s = controlled(&[&partial, &[0x89], &[0x88]]);
+    let mut c = playback().video();
+    assert_eq!(s.nearest_restart_before(FrameId(1)), Some(FrameId(0)));
+    let f = ready(c.decode_frame(&s, FrameId(1)));
+    assert_eq!(f.yuv_at(0, 0), Some([81, 90, 240]));
+    assert!(matches!(
+        c.decode_frame(&s, FrameId(2)),
+        DecodeState::Undecodable { .. }
+    ));
+    assert!(!c.supports_thumbnail(&s, FrameId(2)));
+
+    for (reset, index) in [(0, 0), (1, 0), (2, 1)] {
+        let mut invalid = HIDDEN.to_vec();
+        invalid[1] = 0x89 | reset << 5;
+        invalid[9] |= index;
+        let s = controlled(&[&invalid, &[0x88]]);
+        assert_eq!(s.nearest_restart_before(FrameId(1)), None);
+        assert!(!c.supports_thumbnail(&s, FrameId(1)));
+        assert!(matches!(
+            c.decode_frame(&s, FrameId(1)),
+            DecodeState::Undecodable { .. }
+        ));
+        let unit = s.sub_unit(s.frames[0].sub_units[0]).unwrap();
+        let inspect = playback().unit_inspector(&s, unit.id).unwrap();
+        let report = inspect(&s, unit, None, &mut || false).unwrap();
+        assert_eq!(
+            report.error_message.as_deref(),
+            Some("Uninitialized VP9 probability context")
+        );
+        let field = report
+            .tree
+            .find_by_path("uncompressed_header.frame_context_idx")
+            .unwrap();
+        assert_eq!(field.status, wire_codec::NodeStatus::Invalid);
+    }
+}
+
+#[test]
+fn an_independent_intra_after_damage_can_restart_without_becoming_a_keyframe() {
+    let damaged = &[0xff];
+    let s = controlled(&[FULL_KEY, damaged, HIDDEN, &[0x8f]]);
+    let id = FrameId(3);
+    assert!(s.frames[1].is_corrupted);
+    assert_eq!(s.nearest_keyframe_before(id), Some(FrameId(0)));
+    assert_eq!(s.nearest_restart_before(id), Some(FrameId(2)));
+    let mut c = playback().video();
+    let f = ready(c.decode_frame(&s, id));
+    assert_eq!(f.yuv_at(0, 0), Some([81, 90, 240]));
+    assert_eq!(
+        f.blocks.unwrap().region_at(0, 0).unwrap().unit,
+        Some(s.frames[2].sub_units[0])
+    );
+    assert_eq!(
+        ready(c.decode_frame(&s, FrameId(0))).yuv_at(15, 15),
+        Some([81, 90, 240])
+    );
+    assert_eq!(ready(c.decode_frame(&s, id)).pts_ms, s.frames[3].pts_ms);
+}
+
+#[test]
+fn reference_compatibility_excludes_range_and_redisplay_uses_each_picture_metadata() {
+    use analyzer_playback::frame::YuvMatrix::{Bt601, Bt601Full};
+    // Slot 1 now belongs to the profile-0 intra-only picture. The inter
+    // frame selects [0, 1, 2] and updates slot 0. Its actual predictor is 0.
+    let mut partial = HIDDEN.to_vec();
+    partial[4..6].copy_from_slice(&[0x40, 0x40]);
+    let s = controlled(&[FULL_KEY, &partial, PREDICTED, &[0x89], &[0x8a]]);
+    assert_eq!(s.nearest_restart_before(FrameId(4)), Some(FrameId(0)));
+    let mut c = playback().video();
+    for (id, color) in [
+        (2, Bt601),
+        (4, Bt601Full),
+        (3, Bt601),
+        (0, Bt601Full),
+        (2, Bt601),
+    ] {
+        let frame = ready(c.decode_frame(&s, FrameId(id)));
+        assert_eq!(frame.matrix, color);
+        assert_eq!(frame.yuv_at(0, 0), Some([81, 90, 240]));
+        assert_eq!(frame.pts_ms, s.frames[id as usize].pts_ms);
+    }
+    let inter = s.frames[2].sub_units[0];
+    let report = playback().unit_inspector(&s, inter).unwrap()(
+        &s,
+        s.sub_unit(inter).unwrap(),
+        None,
+        &mut || false,
+    )
+    .unwrap();
+    assert_eq!(report.error_message, None);
+    assert!(report.tree.find_by_path("tile[0]").is_some());
+
+    let mut other = FULL_KEY.to_vec();
+    other[4] = 0x50; // BT.709 does not match the intra-only BT.601.
+    let bad = controlled(&[&other, &partial, PREDICTED]);
+    let DecodeState::Undecodable { missing_prereq, .. } = c.decode_frame(&bad, FrameId(2)) else {
+        panic!("incompatible reference color space");
+    };
+    assert_eq!(
+        yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
+        "vp9.reference"
+    );
+}
+
 #[test]
 fn superframe_hidden_update_and_display_triggers_preserve_offsets_and_timing() {
     let s = open(REFS);

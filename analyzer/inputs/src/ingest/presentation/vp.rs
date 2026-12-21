@@ -3,7 +3,7 @@
 use super::*;
 use crate::{SubUnit, presentation::PictureId};
 use codec_vp8::frame::Vp8FrameHeader;
-use codec_vp9::header::{Vp9Frame, Vp9FrameHeaderKind};
+use codec_vp9::header::{Vp9Frame, Vp9FrameHeaderKind, Vp9Restart};
 use wire_codec::WireDecode;
 
 #[derive(Debug, Clone, Default)]
@@ -41,6 +41,7 @@ impl Algorithm for Vp8 {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Vp9 {
+    started: bool,
     slots: [Option<PictureId>; 8],
 }
 
@@ -51,25 +52,37 @@ impl Algorithm for Vp9 {
         kind: ViewKind::Presentation,
     }];
     fn reset(&mut self, _: &mut PresentationIndex) {
+        self.started = false;
         self.slots.fill(None);
     }
     fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
-        for unit in record
+        for (index, unit) in record
             .children()
             .filter(|u| u.kind == crate::units::VP9_FRAME)
+            .enumerate()
         {
-            p.vp9(unit)?;
+            p.vp9(unit, index == 0)?;
         }
         Ok(())
     }
 }
 impl RecordProducer<'_, Vp9> {
-    fn vp9(&mut self, unit: &SubUnit) -> AnalyzerResult<()> {
+    fn vp9(&mut self, unit: &SubUnit, first: bool) -> AnalyzerResult<()> {
         let raw = self.source.slice_bytes(unit.byte_range.clone())?;
-        let Ok(Vp9Frame { header }) = Vp9Frame::decode_exact(raw) else {
+        let Ok(Vp9Frame { header, restart }) = Vp9Frame::decode_exact(raw) else {
             self.damage(vec![unit.id]);
             return Ok(());
         };
+        // Replay starts at record boundaries. Keep an earlier anchor when
+        // a partial refresh may still depend on its slots or contexts.
+        if first
+            && (restart == Vp9Restart::Independent
+                || restart == Vp9Restart::SequenceStart && !self.state.started)
+        {
+            self.graph.set_restart(self.frame.id, Restart::Candidate);
+            self.state.started = true;
+            self.state.slots.fill(None);
+        }
         if let Vp9FrameHeaderKind::ShowExistingFrame {
             frame_to_show_map_idx,
         } = header.kind

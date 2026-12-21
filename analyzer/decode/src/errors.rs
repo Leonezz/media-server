@@ -189,6 +189,9 @@ fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
     use wire_codec::WireCodecError::UnexpectedEof;
     match find_source::<DecodeError>(source) {
         Some(DecodeError::MissingReference(_)) => ("vp9.keyframe", "Missing VP9 reference picture"),
+        Some(DecodeError::Header(Vp9CodecError::MissingContext(_))) => {
+            ("vp9.context", "Uninitialized VP9 probability context")
+        }
         Some(
             DecodeError::Truncated
             | DecodeError::Wire(UnexpectedEof { .. })
