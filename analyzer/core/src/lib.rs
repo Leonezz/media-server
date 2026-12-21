@@ -30,7 +30,10 @@ mod snapshot;
 pub mod source;
 pub use snapshot::SnapshotVec;
 
-pub use detect::{Clocks, FormatProfile, InputFormat, LiveProtocol, RecordLayout};
+pub use detect::{
+    Clocks, ConfigurationUpdate, FormatProfile, InputFormat, LiveProtocol, RecordBoundary,
+    RecordLayout,
+};
 pub use errors::{AnalyzerError, AnalyzerResult};
 pub use export::{
     ExportCapability, ExportPlan, ExportRange, ExportRequest, ExportTracks, export_doctor_json,

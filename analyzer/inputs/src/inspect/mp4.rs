@@ -129,8 +129,16 @@ pub(super) fn inspect_sample(
             .map(|syntax| (syntax.trace)(slice.clone()))
     } else {
         // An absent AVC/HEVC configuration must never imply a four-byte length.
-        let width = session.sample_nalu_length_size(frame.id).unwrap_or(0);
-        super::inspect_video_sample(frame.codec.clone(), slice.clone(), width, parameters)
+        let width = session.sample_nalu_length_size(frame.id);
+        crate::video::Bindings::from_session(session)
+            .get(&frame.codec)
+            .map(|b| {
+                (b.sample)(
+                    slice.clone(),
+                    crate::video::Framing::Sample(width),
+                    parameters,
+                )
+            })
     };
     if let Some((subtree, codec_error)) = parsed {
         tree.mount_subtree(parent, 0, subtree);

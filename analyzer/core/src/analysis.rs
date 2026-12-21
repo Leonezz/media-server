@@ -148,6 +148,8 @@ impl<T: AudioAnalyzer + Clone> AudioSnapshot for T {
 pub enum RegistrationError {
     #[error("codec already registered: {0:?}")]
     Duplicate(CodecId),
+    #[error("input already bound to {first:?}, cannot bind {second:?}")]
+    DuplicateInput { first: CodecId, second: CodecId },
     #[error("duplicate view {key} for {codec:?}")]
     DuplicateView { codec: CodecId, key: Key },
     #[error("incompatible view {key} for {codec:?}")]

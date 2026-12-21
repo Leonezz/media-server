@@ -25,6 +25,9 @@ pub(crate) trait Algorithm:
     fn end(&mut self, _graph: &mut PresentationIndex) {}
     fn reset(&mut self, _graph: &mut PresentationIndex) {}
     fn discard_configuration(&mut self) {}
+    fn in_band_parameter(_kind: &crate::SubUnitKind) -> bool {
+        false
+    }
     fn invalidates_configuration() -> bool {
         false
     }
@@ -160,7 +163,7 @@ impl<A: Algorithm> Producers<A> {
         }
         if std::mem::take(&mut state.pending_configuration) {
             let origins = units()
-                .filter(|u| crate::index::parameters::is_parameter_unit(&u.kind))
+                .filter(|u| A::in_band_parameter(&u.kind))
                 .map(|u| u.id)
                 .collect();
             producer.configure(ConfigurationCause::InBand, origins);
@@ -181,7 +184,10 @@ fn configuration_origins(record: RecordContext<'_>) -> Vec<SubUnitId> {
     let mut end = None;
     record
         .children()
-        .filter(|u| u.kind != crate::units::FLV_TAG)
+        .filter(|u| {
+            u.byte_range.start >= record.frame.payload_range.start
+                && u.byte_range.end <= record.frame.payload_range.end
+        })
         .filter_map(|u| {
             if end.is_some_and(|limit| u.byte_range.end <= limit) {
                 return None;

@@ -1,0 +1,278 @@
+//! AVC and HEVC share length-delimited access units but retain distinct
+//! parameter-set contexts and independent decoder requirements.
+use super::*;
+use crate::codecs::{avc_format, avc_profile, hevc_format};
+use crate::{
+    codecs,
+    index::video::NalVideo,
+    ingest::{extract_avcc_ps_subunits, split_length_prefixed_sub_units},
+    targets as t, units as u,
+};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    avcc::AvccNaluStream,
+    nalu::NalUnit,
+    nalu_header::NaluHeader,
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+};
+use codec_hevc::{
+    hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader},
+};
+use wire_codec::{WireDecode, WireInspect, WireInspectWith};
+
+pub(crate) const NAL_WATCHES: &[&str] = &[
+    "nal_unit_type",
+    "slice_type",
+    "frame_num",
+    "slice_qp_y",
+    "slice_pic_order_cnt_lsb",
+];
+pub(super) const AVC: Binding = Binding {
+    codec: codecs::AVC,
+    common: VideoCodecCommon::AVC,
+    install: install::<NalVideo>,
+    create: create::<Avc>,
+    limit: avc_limit,
+    configuration: Some(Syntax {
+        embeds_units: true,
+        watches: &["AVCProfileIndication"],
+        ..Syntax::new(
+            t::H264_AVCC_CONFIG,
+            "avcC",
+            RecordRole::Configuration,
+            |raw, _| trace(AvcDecoderConfigurationRecord::inspect_bytes(raw)),
+        )
+    }),
+    syntax: &[
+        Syntax {
+            payload: PayloadKind::EbspNal,
+            embeds_units: true,
+            watches: NAL_WATCHES,
+            ..Syntax::new(t::H264_NALU, "AVC", RecordRole::Video, |raw, p| {
+                trace(NalUnit::inspect_bytes_with(raw, p.avc()))
+            })
+        },
+        Syntax {
+            payload: PayloadKind::EbspNal,
+            prefix: NalUnit::HEADER_LEN,
+            ..Syntax::new(t::H264_SPS, "SPS", RecordRole::Configuration, |raw, _| {
+                trace(Sps::inspect_bytes(raw))
+            })
+        },
+        Syntax {
+            payload: PayloadKind::EbspNal,
+            prefix: NalUnit::HEADER_LEN,
+            ..Syntax::new(t::H264_PPS, "PPS", RecordRole::Configuration, |raw, p| {
+                trace(p.avc().inspect_pps(raw))
+            })
+        },
+    ],
+    unit: |kind| match kind {
+        SubUnitKind::Tagged {
+            schema: u::H264_NALU,
+            ..
+        } => Some(UnitProfile {
+            badge: "AVC",
+            role: UnitRole::Nal,
+        }),
+        u::AVC_DECODER_CONFIG => Some(UnitProfile {
+            badge: "avcC",
+            role: UnitRole::Configuration,
+        }),
+        _ => None,
+    },
+    roots: &[
+        "sample_data",
+        "avcc_nalu_stream",
+        "avc_decoder_configuration_record",
+        "nalu",
+        "nal_unit",
+        "avc_nalu",
+    ],
+    sample: |raw, framing, p| match framing {
+        Framing::Unit => trace(NalUnit::inspect_bytes_with(raw, p.avc())),
+        Framing::Sample(width) => trace(AvccNaluStream::inspect_bytes_with(
+            raw,
+            (width.unwrap_or(0), p.avc()),
+        )),
+    },
+    contextual: |node, bytes| {
+        if node.desc != NalUnit::F.body.descriptor() {
+            return None;
+        }
+        let Ok(header) = NaluHeader::try_from(*bytes.first()?) else {
+            return None;
+        };
+        header
+            .nal_unit_type
+            .is_vcl()
+            .then_some(SubUnitKind::Tagged {
+                schema: u::H264_NALU,
+                code: header.nal_unit_type.into(),
+            })
+    },
+    mount: None,
+};
+pub(super) const HEVC: Binding = Binding {
+    codec: codecs::HEVC,
+    common: VideoCodecCommon::HEVC,
+    install: install::<NalVideo>,
+    create: create::<Hevc>,
+    limit: hevc_limit,
+    configuration: Some(Syntax {
+        embeds_units: true,
+        ..Syntax::new(
+            t::HEVC_HVCC_CONFIG,
+            "hvcC",
+            RecordRole::Configuration,
+            |raw, _| trace(HevcDecoderConfigurationRecord::inspect_bytes(raw)),
+        )
+    }),
+    syntax: &[Syntax {
+        payload: PayloadKind::EbspNal,
+        embeds_units: true,
+        watches: NAL_WATCHES,
+        ..Syntax::new(t::HEVC_NALU, "HEVC", RecordRole::Video, |raw, p| {
+            trace(HevcNalUnit::inspect_bytes_with(raw, p.hevc()))
+        })
+    }],
+    unit: |kind| match kind {
+        SubUnitKind::Tagged {
+            schema: u::HEVC_NALU,
+            ..
+        } => Some(UnitProfile {
+            badge: "HEVC",
+            role: UnitRole::Nal,
+        }),
+        u::HEVC_DECODER_CONFIG => Some(UnitProfile {
+            badge: "hvcC",
+            role: UnitRole::Configuration,
+        }),
+        _ => None,
+    },
+    roots: &[
+        "sample_data",
+        "hvcc_nalu_stream",
+        "hevc_decoder_configuration_record",
+        "nalu",
+        "nal_unit",
+        "hevc_nalu",
+    ],
+    sample: |raw, framing, p| match framing {
+        Framing::Unit => trace(HevcNalUnit::inspect_bytes_with(raw, p.hevc())),
+        Framing::Sample(width) => trace(HvccNaluStream::inspect_bytes_with(
+            raw,
+            (width.unwrap_or(0), p.hevc()),
+        )),
+    },
+    contextual: |node, bytes| {
+        if node.desc != HevcNalUnit::F.payload.descriptor() {
+            return None;
+        }
+        let Ok(header) = HevcNaluHeader::from_bytes(*bytes.first_chunk()?) else {
+            return None;
+        };
+        (header.layer_id == HevcLayerId::BASE && header.nal_unit_type.is_vcl()).then_some(
+            SubUnitKind::Tagged {
+                schema: u::HEVC_NALU,
+                code: header.nal_unit_type.as_u8(),
+            },
+        )
+    },
+    mount: None,
+};
+fn avc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
+    let VideoConfig::H264(avc) = c else {
+        return None;
+    };
+    let sps = avc.sps.as_ref()?;
+    // OpenH264 accepts monochrome and 4:2:0, both progressive 8-bit.
+    if !sps.frame_mbs_only()
+        || sps.get_bit_depth_luma_minus8().unwrap_or(0) != 0
+        || sps.get_bit_depth_chroma_minus8().unwrap_or(0) != 0
+        || matches!(
+            sps.get_chroma_format_idc(),
+            Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
+        )
+    {
+        return Some(avc_format());
+    }
+    // OpenH264's ParseSps also checks the profile independently of
+    // pixel format. Lossless x264 can signal profile 244 for 4:2:0.
+    (!matches!(sps.profile_idc, 66 | 77 | 83 | 86 | 88 | 100)).then(|| avc_profile(sps.profile_idc))
+}
+fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
+    let VideoConfig::Hevc(hevc) = c else {
+        return None;
+    };
+    let sps = hevc.sps.as_ref()?;
+    (!crate::model::supports_hevc_preview_format(
+        sps.chroma_format_idc.as_u8(),
+        sps.bit_depth_luma.get(),
+        sps.bit_depth_chroma.get(),
+    ))
+    .then(hevc_format)
+}
+fn length_prefixed(packet: Packet<'_>, hevc: bool) -> Outcome {
+    let mut damaged = false;
+    if let Some(width) = packet.width {
+        split_length_prefixed_sub_units(
+            packet.start,
+            &packet.bytes,
+            width,
+            hevc,
+            packet.id,
+            packet.units,
+            packet.children,
+            &mut damaged,
+        );
+    } else {
+        damaged = true;
+    }
+    Outcome::new(packet.kind, damaged)
+}
+#[derive(Debug, Default)]
+struct Avc;
+impl AccessUnits for Avc {
+    fn read(&mut self, mut packet: Packet<'_>) -> Outcome {
+        if packet.kind != FrameKind::Config {
+            return length_prefixed(packet, false);
+        }
+        packet.append(u::AVC_DECODER_CONFIG, t::H264_AVCC_CONFIG, "avcC");
+        extract_avcc_ps_subunits(
+            packet.start,
+            &packet.bytes,
+            packet.id,
+            packet.units,
+            packet.children,
+        );
+        let mut result = Outcome::new(packet.kind, false);
+        match AvcDecoderConfigurationRecord::decode_exact(packet.bytes) {
+            Ok(cfg) => {
+                result.length_size = Some(cfg.length_size_minus_one + 1);
+                result.dimensions = cfg
+                    .primary_sps()
+                    .map(|sps| (sps.get_video_width() as u32, sps.get_video_height() as u32));
+            }
+            Err(_) => result.damaged = true,
+        }
+        result
+    }
+}
+#[derive(Debug, Default)]
+struct Hevc;
+impl AccessUnits for Hevc {
+    fn read(&mut self, mut packet: Packet<'_>) -> Outcome {
+        if packet.kind != FrameKind::Config {
+            return length_prefixed(packet, true);
+        }
+        packet.append(u::HEVC_DECODER_CONFIG, t::HEVC_HVCC_CONFIG, "hvcC");
+        let mut result = Outcome::new(packet.kind, false);
+        match HevcDecoderConfigurationRecord::decode_exact(packet.bytes) {
+            Ok(cfg) => result.length_size = Some(cfg.length_size.byte_len()),
+            Err(_) => result.damaged = true,
+        }
+        result
+    }
+}

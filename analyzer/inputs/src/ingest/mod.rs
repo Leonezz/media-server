@@ -26,18 +26,50 @@ pub mod mp4;
 pub mod pcap;
 pub(crate) mod presentation;
 pub mod signaling;
-pub mod vp;
+pub(crate) mod vp;
 
 /// Opaque container state shared by an ingest draft and its published snapshots.
 /// Each format owns its accessors and the meaning of configuration offsets.
 #[derive(Debug, Clone, Default)]
 pub struct ContainerConfigs {
+    /// Optional reader-owned lookup into its existing record table. A snapshot
+    /// retains the table and this stateless projection together.
+    project: Option<fn(&ContainerConfigs, FrameId) -> Option<RecordMetadata>>,
+    pub(crate) video: crate::video::Bindings,
     pub(crate) flv: flv::FlvConfigs,
     pub(crate) elementary: audio::Runs,
     pub(crate) negotiated: imbl::HashMap<FrameId, crate::audio::NegotiatedAudio>,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
     pub(crate) pcap: pcap::PcapRecords,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RecordMetadata {
+    pub binding: Option<crate::SampleBinding>,
+    pub description: Option<crate::SampleDescription>,
+    pub sample: bool,
+    pub decode_us: Option<i64>,
+}
+
+impl RecordMetadata {
+    fn epoch(epoch: u64) -> Self {
+        Self {
+            binding: Some(crate::SampleBinding {
+                discontinuity: Some(epoch),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+impl ContainerConfigs {
+    pub(crate) fn metadata(&self, id: FrameId) -> RecordMetadata {
+        self.project
+            .and_then(|lookup| lookup(self, id))
+            .unwrap_or_default()
+    }
 }
 
 pub type IngestDraft = analyzer_core::Records<ContainerConfigs>;
@@ -55,7 +87,7 @@ pub(crate) fn ingest_observed(
 }
 
 /// Keep the NAL selectors consistent across files and live captures.
-pub fn hevc_nalu_label(ty: HevcNaluType, len: usize) -> String {
+fn hevc_nalu_label(ty: HevcNaluType, len: usize) -> String {
     let name = match ty {
         HevcNaluType::PrefixSeiNut => "Prefix SEI",
         HevcNaluType::SuffixSeiNut => "Suffix SEI",
@@ -74,7 +106,7 @@ pub fn hevc_nalu_label(ty: HevcNaluType, len: usize) -> String {
     format!("HEVC {name} (type {}, {len}B)", ty.as_u8())
 }
 
-pub fn avc_nalu_label(ty: NALUType, len: usize) -> String {
+fn avc_nalu_label(ty: NALUType, len: usize) -> String {
     let name = match ty {
         NALUType::SPS => "SPS",
         NALUType::PPS => "PPS",
@@ -88,7 +120,7 @@ pub fn avc_nalu_label(ty: NALUType, len: usize) -> String {
 }
 
 /// Project a codec NAL onto the shared Annex B / length-prefixed media index.
-fn index_nalu(
+pub(crate) fn index_nalu(
     id: SubUnitId,
     frame_id: FrameId,
     start: usize,
@@ -169,8 +201,11 @@ impl SampleFraming for crate::AnalysisSession {
             crate::formats::FLV
                 if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) =>
             {
-                self.flv_config_at(frame.byte_range.start)
-                    .nalu_length_size(&frame.codec)
+                self.flv_config_at(frame.byte_range.start).nalu_length_size(
+                    crate::video::Bindings::from_session(self)
+                        .get(&frame.codec)?
+                        .common,
+                )
             }
             // A failed payload still uses the width of its validated
             // description. Configuration records have no sample clock.
@@ -213,7 +248,7 @@ impl SampleFraming for crate::AnalysisSession {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn split_length_prefixed_sub_units(
+pub(crate) fn split_length_prefixed_sub_units(
     payload_file_start: usize,
     payload: &Bytes,
     len_size: u8,
@@ -261,7 +296,7 @@ fn split_length_prefixed_sub_units(
     }
 }
 
-fn extract_avcc_ps_subunits(
+pub(crate) fn extract_avcc_ps_subunits(
     payload_file_start: usize,
     avcc: &[u8],
     frame_id: FrameId,

@@ -19,11 +19,7 @@ impl InspectView {
     /// Reject unrelated byte ranges before asking the index about ownership.
     pub fn region_for_unit(&self, session: &AnalysisSession, id: SubUnitId) -> Option<UnitRegion> {
         let unit = session.sub_unit(id)?;
-        let inspector = session.queries().inspector()?;
         self.tree.nodes.iter().find_map(|node| {
-            if inspector.contextual_unit(node)? != unit.kind {
-                return None;
-            }
             let root = self.tree.get(node.parent?)?;
             let range = root.span.byte_range();
             if !matches!(self.backing, ByteBacking::Reassembled { .. })
@@ -44,7 +40,6 @@ impl InspectView {
     /// fragments. Never infer an owner from the tab's last selection.
     pub fn unit_region(&self, session: &AnalysisSession, branch: NodeId) -> Option<UnitRegion> {
         let field = self.tree.get(branch)?;
-        let kind = session.queries().inspector()?.contextual_unit(field)?;
         let root = self.tree.get(field.parent?)?;
         let local = root.span.byte_range();
         if local.is_empty()
@@ -55,6 +50,10 @@ impl InspectView {
         {
             return None;
         }
+        let kind = session
+            .queries()
+            .inspector()?
+            .contextual_unit(field, &self.raw_bytes[local.clone()])?;
         if let ByteBacking::Reassembled {
             bytes,
             source_ranges,

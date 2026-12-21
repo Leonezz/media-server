@@ -1,10 +1,13 @@
 //! Built-in reader descriptions. These values also travel with the live
 //! media session, including when no preview backend was installed.
-use analyzer_core::{Clocks, FormatProfile, InputFormat, RecordLayout};
+use analyzer_core::{
+    Clocks, ConfigurationUpdate, FormatProfile, InputFormat, RecordBoundary, RecordLayout,
+};
 pub const FLV: InputFormat = InputFormat::new(
     "Flv",
     &FormatProfile {
         layout: RecordLayout::Tags,
+        boundary: RecordBoundary::AccessUnit,
         extension: Some("flv"),
         container_fields: &["tag_type"],
         decode_fields: &[
@@ -55,6 +58,7 @@ pub const IVF: InputFormat = InputFormat::new(
     "Ivf",
     &FormatProfile {
         layout: RecordLayout::Frames,
+        boundary: RecordBoundary::AccessUnit,
         extension: Some("ivf"),
         clocks: Clocks::Presentation,
         container_fields: &["frame_size"],
@@ -88,8 +92,26 @@ pub const AC3: InputFormat = InputFormat::new(
         ..FormatProfile::new("AC-3", "AC-3")
     },
 );
-pub const PCAP: InputFormat = InputFormat::new("Pcap", &FormatProfile::new("PCAP", "PCAP"));
-pub const PCAP_NG: InputFormat =
-    InputFormat::new("PcapNg", &FormatProfile::new("PCAPNG", "PCAPNG"));
-pub const RTSP: InputFormat = InputFormat::new("Rtsp", &FormatProfile::new("RTSP", "RTSP"));
+pub const PCAP: InputFormat = InputFormat::new(
+    "Pcap",
+    &FormatProfile {
+        boundary: RecordBoundary::Fragment,
+        ..FormatProfile::new("PCAP", "PCAP")
+    },
+);
+pub const PCAP_NG: InputFormat = InputFormat::new(
+    "PcapNg",
+    &FormatProfile {
+        boundary: RecordBoundary::Fragment,
+        ..FormatProfile::new("PCAPNG", "PCAPNG")
+    },
+);
+pub const RTSP: InputFormat = InputFormat::new(
+    "Rtsp",
+    &FormatProfile {
+        boundary: RecordBoundary::AccessUnit,
+        configuration_update: ConfigurationUpdate::Merge,
+        ..FormatProfile::new("RTSP", "RTSP")
+    },
+);
 pub const SDP: InputFormat = InputFormat::new("Sdp", &FormatProfile::new("SDP", "SDP"));

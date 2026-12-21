@@ -3,16 +3,17 @@ use ivf_formats::{IvfFrameHeader, IvfHeader, IvfHeaderError};
 use wire_codec::{ByteReader, WireCodecError, WireDecode};
 use yams_diagnostics::ResultExt;
 
-use super::vp::{self, VpCodec};
+use crate::video;
 use crate::{
     errors::AnalyzerResult,
-    ingest::{IngestDraft, av1::Av1Index},
+    ingest::IngestDraft,
     model::{
         CodecKind, FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, TrackId,
         TrackKind,
     },
     source::ByteSource,
 };
+use codec_common::video::VideoCodecCommon;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IvfRecords {
@@ -74,6 +75,14 @@ pub(super) fn ingest_ivf_observed(
     source: &ByteSource,
     observer: &mut dyn crate::IndexObserver,
 ) -> AnalyzerResult<IngestDraft> {
+    read(source, observer, video::Bindings::default())
+}
+
+pub(crate) fn read(
+    source: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+    bindings: video::Bindings,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     let header = match IvfHeader::decode(&mut ByteReader::from_slice(bytes)) {
         Ok(header) => header,
@@ -93,9 +102,9 @@ pub(super) fn ingest_ivf_observed(
         }
     };
     let codec = match &header.fourcc {
-        b"AV01" => crate::codecs::AV1,
-        b"VP80" => crate::codecs::VP8,
-        b"VP90" => crate::codecs::VP9,
+        b"AV01" => bindings.identify(VideoCodecCommon::AV1),
+        b"VP80" => bindings.identify(VideoCodecCommon::VP8),
+        b"VP90" => bindings.identify(VideoCodecCommon::VP9),
         other => CodecKind::Unknown(String::from_utf8_lossy(other).into_owned()),
     };
     let width = u32::from(header.width);
@@ -124,9 +133,11 @@ pub(super) fn ingest_ivf_observed(
     };
 
     let mut offset = header.header_size();
+    draft.container_configs.video = bindings;
     draft.container_configs.ivf.header = Some(header);
     let mut gop_index = 0u32;
-    let mut av1 = Av1Index::default();
+    let mut track = video::Track::default();
+    let binding = bindings.get(&codec);
 
     while offset < bytes.len() {
         observer.checkpoint(crate::IndexPhase::Reading {
@@ -178,75 +189,40 @@ pub(super) fn ingest_ivf_observed(
             .unwrap_or_default();
         let pts_ms = pts_us / 1000;
         let packet_id = PacketId(draft.packets.len() as u32);
-        let payload = &bytes[payload_range.clone()];
-
-        let mut kind = FrameKind::Unit;
-        let mut is_corrupted = truncated;
         let mut sub_units = Vec::new();
-
-        let summary = match codec {
-            crate::codecs::AV1 => {
-                let mut candidate = av1.clone();
-                let parsed = candidate.collect_payload(
-                    source.slice_bytes(payload_range.clone())?,
-                    payload_start,
-                    frame_id,
-                    &mut draft.sub_units,
-                    &mut sub_units,
-                );
-                is_corrupted |= parsed.is_err();
-                kind = parsed.unwrap_or(FrameKind::VideoDelta);
-                if is_corrupted {
-                    av1.invalidate();
-                } else {
-                    av1 = candidate;
-                }
-                format!(
-                    "IVF AV1 frame #{} ({} units, {}B)",
-                    draft.frames.len(),
-                    sub_units.len(),
-                    payload.len()
-                )
-            }
-            crate::codecs::VP8 | crate::codecs::VP9 => {
-                let vp_codec = if codec == crate::codecs::VP8 {
-                    VpCodec::Vp8
-                } else {
-                    VpCodec::Vp9
-                };
-                match vp::index_sample(
-                    vp_codec,
-                    source.slice_bytes(payload_range.clone())?,
-                    payload_start,
-                    frame_id,
-                    &mut draft.sub_units,
-                    &mut sub_units,
-                ) {
-                    Ok(true) => kind = FrameKind::VideoKey,
-                    Ok(false) => kind = FrameKind::VideoDelta,
-                    Err(_) => {
-                        is_corrupted = true;
-                        kind = FrameKind::VideoDelta;
-                    }
-                }
-                let role = if is_corrupted {
-                    "damaged sample"
-                } else if kind == FrameKind::VideoKey {
-                    "Keyframe"
-                } else {
-                    "Interframe"
-                };
-                format!("{} {role}", codec.short_name())
-            }
-            _ => format!("IVF Frame ({}B)", payload.len()),
-        };
-
-        if kind == FrameKind::VideoKey {
-            if is_corrupted {
-                kind = FrameKind::VideoDelta;
+        let result = track.index(
+            binding,
+            video::Packet {
+                bytes: source.slice_bytes(payload_range.clone())?,
+                start: payload_start,
+                id: frame_id,
+                kind: FrameKind::Unit,
+                width: None,
+                truncated,
+                units: &mut draft.sub_units,
+                children: &mut sub_units,
+            },
+        );
+        let kind = result.kind;
+        let is_corrupted = result.damaged;
+        let summary = if binding.is_some() {
+            let role = if is_corrupted {
+                "damaged sample"
             } else {
-                gop_index = gop_index.saturating_add(1);
-            }
+                kind.short_badge()
+            };
+            format!(
+                "IVF {} {role} #{} ({} units, {}B)",
+                codec.short_name(),
+                draft.frames.len(),
+                sub_units.len(),
+                payload_range.len()
+            )
+        } else {
+            format!("IVF Frame ({}B)", payload_range.len())
+        };
+        if kind == FrameKind::VideoKey {
+            gop_index = gop_index.saturating_add(1);
         }
 
         draft.packets.push(PacketRecord {

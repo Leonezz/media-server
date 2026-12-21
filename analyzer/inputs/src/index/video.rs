@@ -1,7 +1,7 @@
 //! Install independent timelines, including reference lists only for
 //! algorithms that actually produce them.
 use super::{parameters, references};
-use crate::ingest::presentation::Producers;
+use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
 use analyzer_core::{
     AnalyzerResult, FrameId, Key, RecordContext, ReferenceLists, TrackId, VideoAnalyzer,
     ViewDescriptor, ViewKind, presentation::PresentationIndex,
@@ -10,8 +10,19 @@ use imbl::HashMap;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NalVideo {
-    configs: Producers,
+    configs: Producers<NalConfig>,
     lists: Lists,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NalConfig;
+impl Algorithm for NalConfig {
+    fn in_band_parameter(kind: &crate::SubUnitKind) -> bool {
+        parameters::is_parameter_unit(kind)
+    }
+    fn process(_: &mut RecordProducer<'_, Self>, _: RecordContext<'_>) -> AnalyzerResult<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -33,10 +44,11 @@ impl Lists {
             .filter_map(|id| record.units.get(id.0 as usize))
         {
             if parameters::is_parameter_unit(&unit.kind) {
-                self.parameters
-                    .entry(frame.track_id)
-                    .or_default()
-                    .observe(format, source, unit);
+                self.parameters.entry(frame.track_id).or_default().observe(
+                    format.profile.configuration_update,
+                    source,
+                    unit,
+                );
                 // The record already includes the SPS/PPS sub-units exposed
                 // for navigation. Do not apply them a second time.
                 if matches!(
@@ -47,7 +59,7 @@ impl Lists {
                 }
             }
         }
-        if !matches!(format, crate::formats::PCAP | crate::formats::PCAP_NG) {
+        if format.profile.boundary != crate::RecordBoundary::Fragment {
             self.references.observe(
                 frame,
                 record.units,

@@ -1,8 +1,6 @@
 use crate::{Movie, index::BuiltinSession};
 use std::ops::Range;
 
-use crate::syntax::{profile, unit as unit_profile};
-
 use tokio_util::bytes::Bytes;
 
 use crate::model::{AnalysisSession, FrameId, FrameKind, InspectTarget, SubUnitKind, TrackId};
@@ -39,14 +37,14 @@ impl Resolver<'_> {
                     return LineageStack::default();
                 };
                 if expected.is_some() {
-                    Self::container_bytes(
+                    self.container_bytes(
                         range,
                         crate::targets::FLV_PREVIOUS_TAG_SIZE,
                         "FLV".into(),
                         "FLV PreviousTagSize".into(),
                     )
                 } else {
-                    Self::container_bytes(
+                    self.container_bytes(
                         range,
                         InspectTarget::RawBytes,
                         "RAW".into(),
@@ -114,7 +112,7 @@ impl Resolver<'_> {
                         }
                     }
                     // Prepend standalone packet slot if frame didn't include packets
-                    let pkt_node = make_packet_node(pkt, pkt.byte_range.clone(), Some(fid));
+                    let pkt_node = make_packet_node(self, pkt, pkt.byte_range.clone(), Some(fid));
                     stack.slots.insert(
                         0,
                         LineageSlot {
@@ -126,7 +124,7 @@ impl Resolver<'_> {
                     stack.active_slot = 0;
                     stack
                 } else {
-                    let pkt_node = make_packet_node(pkt, pkt.byte_range.clone(), None);
+                    let pkt_node = make_packet_node(self, pkt, pkt.byte_range.clone(), None);
                     LineageStack {
                         slots: vec![LineageSlot {
                             role: pkt_node.role,
@@ -160,7 +158,7 @@ impl Resolver<'_> {
                             layer_range: event.byte_range.clone(),
                         },
                         event.inspect_target,
-                        profile(event.inspect_target).payload,
+                        self.syntax_profile(event.inspect_target).payload,
                     )
                 } else {
                     return LineageStack::default();
@@ -197,7 +195,7 @@ impl Resolver<'_> {
                             outer_range: outer.clone(),
                             layer_range: outer.clone(),
                         },
-                        profile(sig.inspect_target).payload,
+                        self.syntax_profile(sig.inspect_target).payload,
                     )
                 } else if let Some(text) = sig.redacted_transcript() {
                     (
@@ -233,7 +231,7 @@ impl Resolver<'_> {
                         .filter(|s| s.byte_range != sig.byte_range)
                         .map(|sub| LineageNode {
                             label: sub.label.clone(),
-                            badge: unit_profile(sub.kind).badge.to_owned(),
+                            badge: self.unit_profile(sub.kind).badge.to_owned(),
                             role: LayerRole::CodecUnit,
                             byte_range: sub.byte_range.clone(),
                             backing: ByteBacking::StreamSlice {
@@ -241,7 +239,7 @@ impl Resolver<'_> {
                                 layer_range: sub.byte_range.clone(),
                             },
                             target: sub.inspect_target,
-                            payload_kind: profile(sub.inspect_target).payload,
+                            payload_kind: self.syntax_profile(sub.inspect_target).payload,
                             frame_id: Some(fid),
                             packet_id: None,
                             sub_unit_id: Some(sub.id),
@@ -325,6 +323,7 @@ impl Resolver<'_> {
         let mut boxes = Vec::new();
         if !has_moov {
             boxes.push(LineageSlot::single(make_packet_node(
+                self,
                 pkt,
                 outer.clone(),
                 None,
@@ -393,10 +392,11 @@ impl Resolver<'_> {
                 format!("{} Header", other.short_label()),
             ),
         };
-        Self::container_bytes(range, target, badge, label)
+        self.container_bytes(range, target, badge, label)
     }
 
     fn container_bytes(
+        &self,
         range: Range<usize>,
         target: InspectTarget,
         badge: String,
@@ -416,7 +416,7 @@ impl Resolver<'_> {
                         layer_range: range,
                     },
                     target,
-                    payload_kind: profile(target).payload,
+                    payload_kind: self.syntax_profile(target).payload,
                     frame_id: None,
                     packet_id: None,
                     sub_unit_id: None,
@@ -444,7 +444,7 @@ impl Resolver<'_> {
                     .packets_of(frame_id)
                     .into_iter()
                     .map(|p| {
-                        let mut node = make_packet_node(p, outer.clone(), Some(frame_id));
+                        let mut node = make_packet_node(self, p, outer.clone(), Some(frame_id));
                         node.role = LayerRole::Frame;
                         node
                     })
@@ -500,7 +500,9 @@ impl Resolver<'_> {
                 if !pkts.is_empty() {
                     let siblings: Vec<LineageNode> = pkts
                         .into_iter()
-                        .map(|pkt| make_packet_node(pkt, pkt.byte_range.clone(), Some(frame_id)))
+                        .map(|pkt| {
+                            make_packet_node(self, pkt, pkt.byte_range.clone(), Some(frame_id))
+                        })
                         .collect();
                     slots.push(LineageSlot {
                         role: LayerRole::Transport,
@@ -526,7 +528,7 @@ impl Resolver<'_> {
             let siblings = self
                 .packets_of(frame_id)
                 .into_iter()
-                .map(|pkt| make_packet_node(pkt, pkt.byte_range.clone(), Some(frame_id)))
+                .map(|pkt| make_packet_node(self, pkt, pkt.byte_range.clone(), Some(frame_id)))
                 .collect::<Vec<_>>();
             if let Some(first) = siblings.first()
                 && !slots.iter().any(|slot| slot.role == first.role)
@@ -604,7 +606,7 @@ impl Resolver<'_> {
             && node.target != InspectTarget::RawBytes
         {
             node.sub_unit_id = Some(sub.id);
-            node.badge = unit_profile(sub.kind).badge.to_owned();
+            node.badge = self.unit_profile(sub.kind).badge.to_owned();
             node.label.clone_from(&sub.label);
         } else if !inner_subs.is_empty() {
             let role = match frame.kind {
@@ -628,7 +630,7 @@ impl Resolver<'_> {
                 .enumerate()
                 .map(|(i, sub)| LineageNode {
                     label: sub.label.clone(),
-                    badge: unit_profile(sub.kind).badge.to_owned(),
+                    badge: self.unit_profile(sub.kind).badge.to_owned(),
                     role,
                     byte_range: sub.byte_range.clone(),
                     backing: self
@@ -643,7 +645,7 @@ impl Resolver<'_> {
                             |record| record.backing.clone(),
                         ),
                     target: sub.inspect_target,
-                    payload_kind: profile(sub.inspect_target).payload,
+                    payload_kind: self.syntax_profile(sub.inspect_target).payload,
                     frame_id: Some(frame_id),
                     packet_id: if grouped_annex_b {
                         frame.packet_ids.get(i).copied()
@@ -677,6 +679,7 @@ impl Resolver<'_> {
 }
 
 fn make_packet_node(
+    session: &AnalysisSession,
     pkt: &crate::model::PacketRecord,
     outer: Range<usize>,
     frame_id: Option<FrameId>,
@@ -704,7 +707,7 @@ fn make_packet_node(
             layer_range: pkt.byte_range.clone(),
         },
         target: pkt.inspect_target,
-        payload_kind: profile(pkt.inspect_target).payload,
+        payload_kind: session.syntax_profile(pkt.inspect_target).payload,
         frame_id,
         packet_id: Some(pkt.id),
         sub_unit_id: None,

@@ -407,6 +407,19 @@ mod tests {
                     let view =
                         inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
                     let span = |field| view.tree.find_by_path(field).unwrap().span.byte_range();
+                    let unit = session.sub_units[i].id;
+                    let region = view.region_for_unit(&session, unit);
+                    if i == 2 {
+                        let region = region.expect("the payload of a coded slice is expandable");
+                        assert_eq!(region.start, 4);
+                        assert_eq!(view.unit_region(&session, region.branch), Some(region));
+                        assert!(
+                            view.region_for_unit(&session, session.sub_units[0].id)
+                                .is_none()
+                        );
+                    } else {
+                        assert!(region.is_none(), "parameter sets have no slice data");
+                    }
                     assert_eq!(span("payload"), 4..4 + nal.len());
                     assert_eq!(
                         span("trailing_zero_8bits"),

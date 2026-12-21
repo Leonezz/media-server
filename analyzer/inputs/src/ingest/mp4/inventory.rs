@@ -9,7 +9,9 @@ use std::{
 };
 use yams_diagnostics::ResultExt;
 
+use crate::video::Bindings;
 use codec_common::audio::AudioCodecCommon;
+use codec_common::video::VideoCodecCommon;
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
@@ -148,13 +150,13 @@ fn format_fourcc(bytes: [u8; 4]) -> String {
     mp4_formats::fourcc::FourCC::new(bytes).to_string()
 }
 
-fn map_inventory_codec(codec: &Mp4TrackCodec) -> CodecKind {
+fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> CodecKind {
     match codec {
-        Mp4TrackCodec::H264 => crate::codecs::AVC,
-        Mp4TrackCodec::Hevc => crate::codecs::HEVC,
-        Mp4TrackCodec::Av1 => crate::codecs::AV1,
-        Mp4TrackCodec::Vp8 => crate::codecs::VP8,
-        Mp4TrackCodec::Vp9 => crate::codecs::VP9,
+        Mp4TrackCodec::H264 => video.identify(VideoCodecCommon::AVC),
+        Mp4TrackCodec::Hevc => video.identify(VideoCodecCommon::HEVC),
+        Mp4TrackCodec::Av1 => video.identify(VideoCodecCommon::AV1),
+        Mp4TrackCodec::Vp8 => video.identify(VideoCodecCommon::VP8),
+        Mp4TrackCodec::Vp9 => video.identify(VideoCodecCommon::VP9),
         Mp4TrackCodec::Aac => super::audio_codec(AudioCodecCommon::AAC),
         Mp4TrackCodec::Opus => super::audio_codec(AudioCodecCommon::OPUS),
         Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
@@ -212,6 +214,7 @@ pub(super) fn track_label(name: &str, track_id: impl std::fmt::Display, init: Pa
 }
 
 fn media_track(
+    video: Bindings,
     id: TrackId,
     init_packet: PacketId,
     inv: &Mp4TrackInventory,
@@ -223,7 +226,7 @@ fn media_track(
         mp4_adapter::inventory::Mp4TrackKind::Audio => TrackKind::Audio,
         mp4_adapter::inventory::Mp4TrackKind::Unknown => TrackKind::Unknown,
     };
-    let codec = map_inventory_codec(&inv.codec);
+    let codec = map_inventory_codec(&inv.codec, video);
     let name = if kind == TrackKind::Unknown {
         "Unknown track"
     } else {
@@ -274,12 +277,12 @@ fn media_track(
     }
 }
 
-fn codec_of(desc: Option<&DecodedTrackConfig>, format: FourCC) -> CodecKind {
+fn codec_of(desc: Option<&DecodedTrackConfig>, format: FourCC, video: Bindings) -> CodecKind {
     match desc {
-        Some(DecodedTrackConfig::Video { codec, .. }) => super::video_codec(*codec),
+        Some(DecodedTrackConfig::Video { codec, .. }) => video.identify(*codec),
         Some(DecodedTrackConfig::Audio { codec, .. }) => super::audio_codec(*codec),
         Some(DecodedTrackConfig::MpegAudio { .. }) => {
-            map_inventory_codec(&Mp4TrackCodec::MpegAudio)
+            map_inventory_codec(&Mp4TrackCodec::MpegAudio, video)
         }
         None => CodecKind::Unknown(format.to_string()),
     }
@@ -423,7 +426,7 @@ impl Mp4Stream {
                     range: absolute(&extent.range),
                     record,
                     status,
-                    codec: codec_of(decoded, extent.format),
+                    codec: codec_of(decoded, extent.format, draft.container_configs.video),
                 });
             }
             let number = track_id.map_or_else(|| "?".into(), |i| i.to_string());
@@ -431,6 +434,7 @@ impl Mp4Stream {
             // parsed tracks have an index into the compact MovieBox.
             let track = if let Some(i) = item.movie_index {
                 media_track(
+                    draft.container_configs.video,
                     id,
                     init,
                     &metadata[i],
@@ -646,7 +650,7 @@ impl Mp4Stream {
         if let Some(init) = self.init
             && let Some(state) = self.indexer.tracks.get_mut(&(init, track_id))
         {
-            state.av1.invalidate();
+            state.video.invalidate();
         }
     }
 
@@ -822,7 +826,7 @@ impl Mp4Stream {
                             reader.invalidate();
                         }
                         for track in self.indexer.tracks.values_mut() {
-                            track.av1.invalidate();
+                            track.video.invalidate();
                         }
                         issue(draft, packet, None, "MP4_INVALID_FRAGMENT", reason(&e));
                     }
@@ -995,7 +999,7 @@ impl Mp4Stream {
             .tracks
             .get_mut(&(init, track_id))
             .expect("resolved track");
-        state.av1.invalidate();
+        state.video.invalidate();
         let index = draft.frames.len();
         let frame_id = FrameId(index as u32);
         let config = state.config.filter(|(_, c)| {
@@ -1066,7 +1070,8 @@ impl Mp4Stream {
                 &mut frame,
                 &mut draft.sub_units,
                 active.map(AsRef::as_ref),
-                &mut super::Av1Index::default(),
+                &mut crate::video::Track::default(),
+                draft.container_configs.video,
                 raw,
             );
             frame.kind = FrameKind::Unit;
@@ -1080,6 +1085,7 @@ impl Mp4Stream {
                 p.extra_frame_ids.push(frame_id);
             }
         }
+        draft.container_configs.project = Some(super::metadata);
         draft.container_configs.mp4.insert(frame_id, record, None);
         draft.frames.push(frame);
         if let Some(error) = failure {

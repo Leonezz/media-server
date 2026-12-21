@@ -157,14 +157,19 @@ impl Playback {
         if frame.kind == analyzer_core::FrameKind::Audio {
             return self.audio_provider(codec)?.inspect_unit;
         }
-        let action = s.presentation().action_for_unit(id)?;
-        if matches!(
-            action.kind,
-            analyzer_core::presentation::ActionKind::Configure(_)
-        ) {
-            return None;
-        }
-        self.video_provider(codec)?.inspect_unit
+        let inspect = self.video_provider(codec)?.inspect_unit?;
+        // An action or a validated slice establishes the producing unit.
+        // Neither producer can claim an unrelated child of the same record.
+        let coded = match s.presentation().action_for_unit(id) {
+            Some(action) => !matches!(
+                action.kind,
+                analyzer_core::presentation::ActionKind::Configure(_)
+            ),
+            None => s
+                .picture_references(frame.id)
+                .is_some_and(|picture| picture.slices.iter().any(|slice| slice.sub_unit_id == id)),
+        };
+        coded.then_some(inspect)
     }
     pub fn audio_provider(self, codec: CodecId) -> Option<&'static AudioProvider> {
         self.audios.iter().find(|p| p.codec == codec)
