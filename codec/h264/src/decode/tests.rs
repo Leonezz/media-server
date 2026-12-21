@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, env, fs, path::Path};
 
+use codec_h26x::annexb::find_annexb_nalu_ranges;
 use tokio_util::bytes::Bytes;
-use wire_codec::nalu::split_annexb_nalus;
 
 use super::*;
 use crate::{
@@ -26,7 +26,8 @@ fn stream(data: Bytes) -> Vec<AccessUnit> {
     let mut current = AccessUnit::default();
     let mut boundary = PictureBoundary::default();
     let mut sets = AvcParameterSets::default();
-    for nal in split_annexb_nalus(data) {
+    for (_, range) in find_annexb_nalu_ranges(&data) {
+        let nal = data.slice(range);
         if boundary.observe(nal.clone()) != NalPlacement::SamePicture && !current.0.is_empty() {
             units.push(std::mem::take(&mut current));
         }
@@ -58,6 +59,28 @@ fn pcm() -> Vec<u8> {
     data.extend([147; 64]);
     data.push(0x80);
     data
+}
+
+#[test]
+fn conformance_inputs_preserve_nals_with_annex_b_padding() {
+    // Byte stream inputs may pad every SPS, PPS and slice, including
+    // the final NAL. Those bytes are never part of the parameter set RBSP.
+    let original = Bytes::from(pcm());
+    let mut padded = Vec::new();
+    for (_, range) in find_annexb_nalu_ranges(&original) {
+        padded.extend([0, 0, 0, 1]);
+        padded.extend(&original[range]);
+        padded.extend([0; 3]);
+    }
+    let expected = stream(original);
+    let actual = stream(padded.into());
+    assert_eq!(actual.len(), 1);
+    let slices = actual[0].slices();
+    assert_eq!(slices[0].nal, expected[0].slices()[0].nal);
+    let frame = Decoder::default()
+        .decode(0, &slices, Capture::default(), || false)
+        .unwrap();
+    assert_eq!(frame.slices[0].macroblocks, 1);
 }
 
 #[test]
