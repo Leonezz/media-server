@@ -22,7 +22,7 @@ use bytes::Bytes;
 pub use arithmetic::{ArithmeticTrace, SymbolScope};
 pub use bit_cursor::{
     BitCursor, BitReadCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader,
-    OwnedRbspBitReader, RbspBitCursor, TracedBitSource, inspect_rbsp,
+    OwnedRbspBitReader, RbspBitCursor, TracedBitSource, inspect_rbsp, inspect_rbsp_prefix,
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader};
 pub use options::{

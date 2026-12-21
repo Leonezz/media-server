@@ -15,7 +15,7 @@ use crate::{
 
 pub use owned::{OwnedLsbBitReader, OwnedMsbBitReader};
 pub use rbsp::OwnedRbspBitReader;
-pub use traced::{InspectBitReader, inspect_rbsp};
+pub use traced::{InspectBitReader, inspect_rbsp, inspect_rbsp_prefix};
 
 /// Zero-overhead bit-level cursor contract accepting ONLY compile-time [`FieldSpec`],
 /// [`ScopeTarget`], and [`ComputedSpec`] handles declared via `#[derive(WireSchema)]`.
