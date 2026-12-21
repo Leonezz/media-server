@@ -827,7 +827,7 @@ fn index_units(
             start: range.start,
             id,
             kind: frame.kind,
-            width,
+            framing: video::Framing::Sample(width),
             truncated: frame.is_corrupted,
             units,
             children: &mut frame.sub_units,

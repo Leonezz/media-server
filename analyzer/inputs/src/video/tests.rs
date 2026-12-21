@@ -18,27 +18,31 @@ const DUPLICATE_INPUT: Bindings = Bindings(&[PROVIDER, vp::VP8]);
 const CODEC: CodecId = CodecId::literal("test.visibility");
 const KIND: SubUnitKind = SubUnitKind::named("TestPicture");
 const TARGET: InspectTarget = InspectTarget::named("TestPicture");
-const PROVIDER: Binding = Binding {
-    codec: CodecKind::known(CODEC, "Visibility"),
-    common: VideoCodecCommon::VP8,
-    install: install::<Visibility>,
-    create: create::<Visibility>,
-    limit: |_| None,
-    configuration: None,
-    syntax: &[Syntax::new(TARGET, "TEST", RecordRole::Video, |raw, _| {
-        trace(Vp8Frame::inspect_bytes(raw))
-    })],
-    roots: &["vp8_frame"],
-    unit: |kind| {
-        (kind == KIND).then_some(UnitProfile {
-            badge: "TEST",
-            role: UnitRole::Video,
-        })
-    },
-    sample: |raw, _, _| trace(Vp8Frame::inspect_bytes(raw)),
-    contextual: |_, _| None,
-    mount: None,
-};
+const PROVIDER: Binding = provider(VideoCodecCommon::VP8, create::<Visibility>);
+const TEST_SYNTAX: &[Syntax] = &[Syntax::new(TARGET, "TEST", RecordRole::Video, |raw, _| {
+    trace(Vp8Frame::inspect_bytes(raw))
+})];
+const fn provider(common: VideoCodecCommon, create: fn() -> Box<dyn AccessUnits>) -> Binding {
+    Binding {
+        codec: CodecKind::known(CODEC, "Visibility"),
+        common,
+        install: install::<Visibility>,
+        create,
+        limit: |_| None,
+        configuration: None,
+        syntax: TEST_SYNTAX,
+        roots: &["vp8_frame"],
+        unit: |kind| {
+            (kind == KIND).then_some(UnitProfile {
+                badge: "TEST",
+                role: UnitRole::Video,
+            })
+        },
+        sample: |raw, _, _| trace(Vp8Frame::inspect_bytes(raw)),
+        contextual: |_, _| None,
+        mount: None,
+    }
+}
 
 #[derive(Default, Debug, Clone)]
 struct Visibility;
@@ -211,6 +215,110 @@ fn one_binding_drives_both_envelopes_through_lineage_and_syntax() {
                     unit.byte_range.start - packet.byte_range.start
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn demuxed_nals_use_only_the_installed_reader_and_keep_exact_offsets() {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoFrameInfo, VideoFrameUnit},
+    };
+    use codec_h264::nalu::NalUnit;
+    use codec_hevc::nalu::HevcNalUnit;
+
+    #[derive(Debug, Default)]
+    struct Units;
+    impl AccessUnits for Units {
+        fn read(&mut self, mut packet: Packet<'_>) -> Outcome {
+            packet.append(KIND, TARGET, "Unit");
+            Outcome::new(FrameKind::VideoDelta, false)
+        }
+    }
+    const CUSTOM_AVC: Bindings = Bindings(&[provider(VideoCodecCommon::AVC, create::<Units>)]);
+    const CUSTOM_HEVC: Bindings = Bindings(&[provider(VideoCodecCommon::HEVC, create::<Units>)]);
+    let avc: &[u8] = &[0x09, 0xf0, 0x65, 0x88, 0x80];
+    let hevc: &[u8] = &[0x46, 1, 0x50, 0x26, 1, 0xa0];
+    for (custom, payload, raw, split, schema) in [
+        (
+            CUSTOM_AVC,
+            VideoFrameUnit::H264 {
+                nal_units: vec![
+                    NalUnit::decode_exact(&avc[..2]).unwrap(),
+                    NalUnit::decode_exact(&avc[2..]).unwrap(),
+                ],
+            },
+            avc,
+            2,
+            crate::units::H264_NALU,
+        ),
+        (
+            CUSTOM_HEVC,
+            VideoFrameUnit::Hevc {
+                nal_units: vec![
+                    HevcNalUnit::decode_exact(&hevc[..3]).unwrap(),
+                    HevcNalUnit::decode_exact(&hevc[3..]).unwrap(),
+                ],
+            },
+            hevc,
+            3,
+            crate::units::HEVC_NALU,
+        ),
+    ] {
+        let info = VideoFrameInfo::new(
+            payload.codec_id(),
+            FrameType::CodedFrames,
+            MediaFrameTimestamp::new(0, 0),
+        );
+        let input = VideoInput::Sample(&info, &payload);
+        assert_eq!(input.cost(), (raw.len(), 3));
+        for (bindings, custom, installed) in [
+            (custom, true, true),
+            (Bindings(&[]), false, false),
+            (Bindings::default(), false, true),
+        ] {
+            let mut draft = IngestDraft::default();
+            draft.container_configs.video = bindings;
+            let mut source = vec![0xee; 5];
+            let record = DemuxedVideo::default().index(&mut draft, FrameId(42), input, |b| {
+                let start = source.len();
+                source.extend_from_slice(b);
+                start..source.len()
+            });
+            assert_eq!(record.range, 5..5 + raw.len());
+            assert_eq!(&source[record.range], raw);
+            assert!(!record.damaged);
+            if !installed {
+                assert!(record.units.is_empty());
+                assert!(draft.sub_units.is_empty());
+                continue;
+            }
+            assert_eq!(record.units, [SubUnitId(0), SubUnitId(1)]);
+            for (unit, bytes) in draft
+                .sub_units
+                .iter()
+                .zip([5..5 + split, 5 + split..source.len()])
+            {
+                assert_eq!(unit.frame_id, FrameId(42));
+                assert_eq!(unit.byte_range, bytes);
+                if custom {
+                    assert_eq!(unit.kind, KIND);
+                    assert_eq!(unit.inspect_target, TARGET);
+                } else {
+                    assert!(
+                        matches!(unit.kind, SubUnitKind::Tagged {schema: id, ..} if id == schema)
+                    );
+                }
+            }
+            assert_eq!(
+                record.kind,
+                if custom {
+                    FrameKind::VideoDelta
+                } else {
+                    FrameKind::VideoKey
+                }
+            );
         }
     }
 }
