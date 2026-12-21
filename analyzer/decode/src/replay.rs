@@ -135,6 +135,14 @@ impl Configuration {
     }
 }
 
+pub(super) struct ReplayPlan<D> {
+    pub configuration: Configuration,
+    pub anchor: Option<FrameId>,
+    /// Fork the decoder at the target so another point on the same picture
+    /// can reuse the verified prefix. Ordinary playback need not be clonable.
+    pub fork: Option<fn(&D) -> D>,
+}
+
 impl Seek<'_> {
     pub fn run<D: Default>(
         self,
@@ -143,7 +151,17 @@ impl Seek<'_> {
         blocked: &mut Option<FrameId>,
         push: impl FnMut(&mut D, &MediaFrame, &mut dyn FnMut() -> bool) -> Result<bool, VideoIssue>,
     ) -> Result<(), FrameError> {
-        self.run_from(Configuration::Fixed, None, cursor, cancelled, blocked, push)
+        self.run_from(
+            ReplayPlan {
+                configuration: Configuration::Fixed,
+                anchor: None,
+                fork: None,
+            },
+            cursor,
+            cancelled,
+            blocked,
+            push,
+        )
     }
 
     /// A provider resolving parameter sets at every unit can replay a change
@@ -152,8 +170,7 @@ impl Seek<'_> {
     /// Leading pictures can depend on a validated, earlier restart.
     pub fn run_from<D: Default>(
         self,
-        configuration: Configuration,
-        anchor: Option<FrameId>,
+        plan: ReplayPlan<D>,
         cursor: &mut Option<Box<Replay<D>>>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
@@ -165,6 +182,20 @@ impl Seek<'_> {
             observe_from,
             goal,
         } = self;
+        let ReplayPlan {
+            configuration,
+            anchor,
+            fork,
+        } = plan;
+        if fork.is_some()
+            && (observe_from != target.id
+                || !matches!(goal, ReplayGoal::Picture(DecodePurpose::Analysis)))
+        {
+            return Err(
+                VideoIssue::Invalid("Probe requires a single analysis target")
+                    .at(target.id, "picture.seek"),
+            );
+        }
         let syntax = matches!(goal, ReplayGoal::UnitSyntax);
         let bounded = matches!(
             goal,
@@ -258,6 +289,7 @@ impl Seek<'_> {
             })
         });
         let cold = prior.is_none();
+        let mut last = prior.as_ref().map(|r| r.last);
         let from = prior
             .as_ref()
             .map_or(first, |r| track.partition_point(|&id| id <= r.last));
@@ -301,12 +333,18 @@ impl Seek<'_> {
                         "Reference crosses a track, configuration or discontinuity boundary".into(),
                     );
                 }
+                if id == target.id
+                    && let Some(fork) = fork
+                {
+                    return push(&mut fork(&replay.decoder), record, &mut stop);
+                }
                 push(&mut replay.decoder, record, &mut stop)
             })();
             if stop() {
                 return Err(VideoIssue::Cancelled.at(id, "picture.replay"));
             }
             match result {
+                Ok(true) if id != target.id || fork.is_none() => last = Some(id),
                 Ok(true) => {}
                 Ok(false) if id == target.id => return Ok(()),
                 Ok(false) => return Err(fail("Incomplete prerequisite record")),
@@ -318,9 +356,9 @@ impl Seek<'_> {
                 }
             }
         }
-        replay.last = target.id;
-        replay.revision = session.revision;
-        if checkpoint {
+        if checkpoint && let Some(last) = last {
+            replay.last = last;
+            replay.revision = session.revision;
             *cursor = Some(replay);
         }
         Ok(())
@@ -458,6 +496,102 @@ mod tests {
     };
 
     #[test]
+    fn probes_fork_whole_records_and_only_cache_the_successful_prefix() {
+        use std::cell::Cell;
+
+        let session = analyzer_inputs::Inputs::from_source(
+            analyzer_core::ByteSource::from_bytes(
+                "probe.h265",
+                include_bytes!("../tests/open_gop.h265").as_slice().into(),
+            ),
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+        )
+        .unwrap();
+        let mut pictures = session
+            .frames
+            .iter()
+            .filter(|f| session.picture_references(f.id).is_some());
+        let first = pictures.next().unwrap();
+        let second = pictures.next().unwrap();
+        assert_eq!(
+            session.picture_references(second.id).unwrap().slices.len(),
+            2
+        );
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum End {
+            Complete,
+            Partial,
+            Failed,
+            Cancelled,
+        }
+        let mut cursor: Option<Box<Replay<Vec<FrameId>>>> = None;
+        let probe = |cursor: &mut Option<Box<Replay<Vec<FrameId>>>>, target: &MediaFrame, end| {
+            let mut visited = Vec::new();
+            let cancelled = Cell::new(false);
+            let mut blocked = None;
+            let result = Seek {
+                session: &session,
+                target,
+                observe_from: target.id,
+                goal: ReplayGoal::Picture(DecodePurpose::Analysis),
+            }
+            .run_from(
+                ReplayPlan {
+                    configuration: Configuration::PerUnit,
+                    anchor: Some(first.id),
+                    fork: Some(Clone::clone),
+                },
+                cursor,
+                || cancelled.get(),
+                &mut blocked,
+                |state, frame, stop| {
+                    assert!(!state.contains(&frame.id));
+                    visited.push(frame.id);
+                    state.push(frame.id);
+                    if frame.id == target.id {
+                        match end {
+                            End::Cancelled => {
+                                cancelled.set(true);
+                                assert!(stop());
+                                cancelled.set(false);
+                            }
+                            End::Partial => return Ok(false),
+                            End::Failed => return Err("target rejected".into()),
+                            End::Complete => {}
+                        }
+                    }
+                    Ok(true)
+                },
+            );
+            assert_eq!(result.is_err(), matches!(end, End::Failed | End::Cancelled));
+            assert_eq!(blocked, None);
+            visited
+        };
+        // No earlier record belongs to the first picture's interval.
+        assert_eq!(probe(&mut cursor, first, End::Complete), [first.id]);
+        assert!(cursor.is_none());
+        for outcome in [End::Cancelled, End::Partial, End::Failed] {
+            assert_eq!(
+                probe(&mut cursor, second, End::Complete),
+                [first.id, second.id]
+            );
+            assert_eq!(probe(&mut cursor, second, End::Complete), [second.id]);
+            let prior = cursor.as_ref().unwrap();
+            assert_eq!(prior.last, first.id);
+            assert_eq!(prior.decoder, [first.id]);
+            // A replaced prefix at the same source and frame IDs is cold.
+            cursor.as_mut().unwrap().revision = u64::MAX;
+            assert_eq!(
+                probe(&mut cursor, second, End::Complete),
+                [first.id, second.id]
+            );
+            assert_eq!(probe(&mut cursor, second, outcome), [second.id]);
+            assert!(cursor.is_none());
+        }
+    }
+
+    #[test]
     fn an_explicit_anchor_must_be_a_real_restart_even_for_partial_syntax() {
         let session = analyzer_inputs::Inputs::from_bytes(
             "replay.h264",
@@ -484,8 +618,11 @@ mod tests {
                 goal: ReplayGoal::UnitSyntax,
             }
             .run_from(
-                Configuration::PerUnit,
-                Some(anchor),
+                ReplayPlan {
+                    configuration: Configuration::PerUnit,
+                    anchor: Some(anchor),
+                    fork: None,
+                },
                 &mut cursor,
                 || false,
                 &mut blocked,
