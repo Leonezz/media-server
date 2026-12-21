@@ -5,6 +5,7 @@
 
 mod deblock;
 mod entropy;
+mod inspect;
 mod inter;
 mod intra;
 mod model;
@@ -24,13 +25,11 @@ pub use probe::*;
 use std::sync::Arc;
 
 use thiserror::Error;
-use wire_codec::{
-    BitCursor, InspectReport, RbspBitCursor, WireCodecError, inspect::OwnedRbspBitReader,
-    inspect_rbsp,
-};
+use wire_codec::{BitCursor, WireCodecError, inspect::OwnedRbspBitReader};
 
 use self::{
     entropy::Syntax,
+    inspect::Selection,
     order::{Limits, Output},
     probe::Probe,
     reference::Store,
@@ -72,6 +71,12 @@ pub enum DecodeError {
     },
 }
 
+/// The adapter can reject an oversized access unit while collecting its
+/// slices, before constructing per-slice parameter snapshots.
+pub const MAX_SLICES: usize = 16_384;
+
+const MAX_ACCESS_UNIT_BYTES: usize = 64 << 20;
+
 type Result<T> = std::result::Result<T, DecodeError>;
 
 /// One coded video sequence. Cloning a cursor shares immutable reference
@@ -99,6 +104,10 @@ fn header<'a>(c: &mut impl BitCursor, input: Slice<'a>) -> Result<Header<'a>> {
     let (syntax, sps) = c.scope(Syntax::F.slice_header, |c| {
         SliceHeader::read(c, nal, Some(input.parameters))
     })?;
+    resolve(input, syntax, sps)
+}
+
+fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<Header<'a>> {
     let pps = input
         .parameters
         .picture(syntax.pic_parameter_set_id)
@@ -137,27 +146,7 @@ impl Decoder {
         capture: Capture,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<DecodedPicture> {
-        self.transaction::<OwnedRbspBitReader<&[u8]>>(id, slices, capture, &mut cancel, None)
-    }
-
-    /// As decode(), tracing exactly one selected NAL. Bit zero is the
-    /// forbidden_zero_bit of that NAL, including all original EBSP escapes.
-    /// A failed operation still returns its committed syntax prefix.
-    pub fn inspect(
-        &mut self,
-        id: u32,
-        slices: &[Slice<'_>],
-        index: usize,
-        capture: Capture,
-        mut cancel: impl FnMut() -> bool,
-    ) -> InspectReport<DecodedPicture, DecodeError> {
-        let nal = slices.get(index).map_or(&[][..], |s| s.nal);
-        inspect_rbsp(Syntax::SCHEMA.root, nal, |c| {
-            if index >= slices.len() {
-                return Err(DecodeError::Invalid("inspection slice index"));
-            }
-            self.transaction(id, slices, capture, &mut cancel, Some((index, c)))
-        })
+        self.transaction(id, slices, capture, &mut cancel, None)
     }
 
     /// Finish this stream. Release every buffered display identity once,
@@ -168,13 +157,13 @@ impl Decoder {
         ready
     }
 
-    fn transaction<C: RbspBitCursor>(
+    fn transaction<'a>(
         &mut self,
         id: u32,
-        slices: &[Slice<'_>],
+        slices: &[Slice<'a>],
         capture: Capture,
         cancel: &mut dyn FnMut() -> bool,
-        inspect: Option<(usize, &mut C)>,
+        inspect: Option<Selection<'a, '_, '_>>,
     ) -> Result<DecodedPicture> {
         let mut candidate = self.clone();
         match candidate.picture(id, slices, capture, cancel, inspect) {
@@ -193,31 +182,37 @@ impl Decoder {
         }
     }
 
-    fn picture<C: RbspBitCursor>(
+    fn picture<'a>(
         &mut self,
         id: u32,
-        slices: &[Slice<'_>],
+        slices: &[Slice<'a>],
         capture: Capture,
         cancel: &mut dyn FnMut() -> bool,
-        mut inspect: Option<(usize, &mut C)>,
+        mut inspect: Option<Selection<'a, '_, '_>>,
     ) -> Result<DecodedPicture> {
         use DecodeError::{Invalid, Limit};
         check_cancelled(cancel)?;
         if slices.is_empty() {
             return Err(Invalid("empty access unit"));
         }
-        if slices.len() > 16384 {
+        if slices.len() > MAX_SLICES {
             return Err(Limit("slice count"));
         }
-        let mut bytes_left = 64usize << 20;
+        let mut bytes_left = MAX_ACCESS_UNIT_BYTES;
         let mut headers = Vec::with_capacity(slices.len());
         for (i, &slice) in slices.iter().enumerate() {
+            if i != 0 && i.is_multiple_of(64) {
+                check_cancelled(cancel)?;
+            }
             bytes_left = bytes_left
                 .checked_sub(slice.nal.len())
                 .ok_or(Limit("access unit bytes"))?;
             let mut plain = OwnedRbspBitReader::new(slice.nal);
-            let parsed = if let Some((_, c)) = inspect.as_mut().filter(|(j, _)| *j == i) {
-                header(*c, slice)?
+            let parsed = if let Some(selected) = inspect.as_mut().filter(|s| s.index == i) {
+                selected
+                    .header
+                    .take()
+                    .ok_or(Invalid("duplicate selected slice"))??
             } else {
                 header(&mut plain, slice)?
             };
@@ -264,6 +259,7 @@ impl Decoder {
                 return Err(Invalid("slice geometry changed within a picture"));
             }
             let mut data = SliceData {
+                nal: slices[index].nal,
                 header: &h.syntax,
                 pps: h.pps,
                 sps: h.sps,
@@ -275,8 +271,8 @@ impl Decoder {
                 probe: probe.as_mut(),
                 cancel,
             };
-            let info = if let Some((_, c)) = inspect.as_mut().filter(|(j, _)| *j == index) {
-                data.read(*c)?
+            let info = if let Some(selected) = inspect.as_mut().filter(|s| s.index == index) {
+                data.read(selected.cursor)?
             } else {
                 data.read(&mut plain)?
             };

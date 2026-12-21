@@ -215,7 +215,11 @@ impl Quant<'_> {
                 scan_to_raster: scan.to_vec(),
                 levels,
                 hadamard: hadamard.unwrap_or_default(),
-                scaled: output[..scan.len()].to_vec(),
+                scaled: if self.bypass {
+                    Vec::new()
+                } else {
+                    output[..scan.len()].to_vec()
+                },
                 selected,
             });
         }

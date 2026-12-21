@@ -1,6 +1,9 @@
 //! Frame-coded slice_data(), macroblock_layer(), PCM and RBSP termination.
 
-use wire_codec::{BitCursor, RbspBitCursor, SyntaxValue};
+use wire_codec::{
+    BitCursor, RbspBitCursor, SyntaxValue,
+    inspect::{OwnedRbspBitReader, TracedBitSource},
+};
 
 use super::{
     DecodeError::{self, Invalid},
@@ -21,7 +24,44 @@ use crate::{
     sps::Sps,
 };
 
+pub(super) trait NalCursor: RbspBitCursor {
+    fn nal_position(&self) -> usize;
+}
+
+impl NalCursor for OwnedRbspBitReader<&[u8]> {
+    fn nal_position(&self) -> usize {
+        self.wire_pos(0).to_wire_bits() as usize
+    }
+}
+
+/// A CABAC arithmetic read has a nine-bit lookahead, possibly split by an
+/// emulation-prevention byte. Retire it in RBSP coordinates while retaining
+/// the original NAL offsets. Skipped bytes between fields belong to neither.
+fn boundary(nal: &[u8], mut bit: usize, cabac: bool, start: bool) -> u64 {
+    let escape = |i: usize| i >= 2 && nal.get(i - 2..=i) == Some(&[0, 0, 3][..]);
+    let mut pending = if cabac { 9 } else { 0 };
+    while pending > 0 && bit > 0 {
+        let byte = (bit - 1) / 8;
+        if escape(byte) {
+            bit = byte * 8;
+        } else {
+            let take = pending.min(bit - byte * 8);
+            bit -= take;
+            pending -= take;
+        }
+    }
+    if bit.is_multiple_of(8) {
+        if start && escape(bit / 8) {
+            bit += 8;
+        } else if !start && bit >= 8 && escape(bit / 8 - 1) {
+            bit -= 8;
+        }
+    }
+    bit as u64
+}
+
 pub(super) struct SliceData<'a> {
+    pub nal: &'a [u8],
     pub header: &'a SliceHeader,
     pub pps: &'a Pps,
     pub sps: &'a Sps,
@@ -42,7 +82,7 @@ struct State {
 }
 
 impl SliceData<'_> {
-    pub fn read(&mut self, c: &mut impl RbspBitCursor) -> Result<SliceInfo> {
+    pub fn read(&mut self, c: &mut impl NalCursor) -> Result<SliceInfo> {
         let f = Syntax::F;
         let h = self.header;
         let cabac = self.pps.entropy_coding_mode_flag;
@@ -61,6 +101,7 @@ impl SliceData<'_> {
             loop {
                 if !cabac && inter {
                     let left = self.blocks.len().saturating_sub(state.address);
+                    let skip_start = c.nal_position();
                     let run = c.try_map_ue(f.mb_skip_run, |v| {
                         if v <= left as u64 {
                             Ok(v)
@@ -69,13 +110,13 @@ impl SliceData<'_> {
                         }
                     })?;
                     for _ in 0..run {
-                        self.one(c, &mut state, true)?;
+                        self.one(c, &mut state, Some(skip_start))?;
                     }
                     if run != 0 && !c.more_rbsp_data() {
                         break;
                     }
                 }
-                self.one(c, &mut state, false)?;
+                self.one(c, &mut state, None)?;
                 let end = if cabac {
                     state.entropy.end_flag(c)?
                 } else {
@@ -99,7 +140,12 @@ impl SliceData<'_> {
         })
     }
 
-    fn one(&mut self, c: &mut impl BitCursor, state: &mut State, skipped: bool) -> Result<()> {
+    fn one(
+        &mut self,
+        c: &mut impl NalCursor,
+        state: &mut State,
+        skip_start: Option<usize>,
+    ) -> Result<()> {
         let address = state.address;
         if address >= self.blocks.len() {
             return Err(Invalid("macroblock address"));
@@ -121,6 +167,14 @@ impl SliceData<'_> {
         let h = self.header;
         let pps = self.pps;
         let cabac = pps.entropy_coding_mode_flag;
+        let origin = probe.as_ref().map(|_| {
+            boundary(
+                self.nal,
+                skip_start.unwrap_or_else(|| c.nal_position()),
+                cabac,
+                true,
+            )
+        });
         let colour = geometry.plane_count() > 1;
         let b = h.slice_type == SliceType::B;
         let enabled = pps.more_data.as_ref().is_some_and(|v| v.transform_8x8_flag);
@@ -130,7 +184,7 @@ impl SliceData<'_> {
             c.computed(f.mb_addr, || (SyntaxValue::UInt(address as u64), None));
             c.computed(f.mb_origin_x, || (SyntaxValue::UInt(at.x as u64), None));
             c.computed(f.mb_origin_y, || (SyntaxValue::UInt(at.y as u64), None));
-            let skip = skipped
+            let skip = skip_start.is_some()
                 || (cabac
                     && h.slice_type != SliceType::I
                     && entropy.skip_flag(c, b, at.count(|m| m.mode != Mode::Skip))?);
@@ -250,6 +304,12 @@ impl SliceData<'_> {
             address,
             source: Box::new(source),
         })?;
+        if let Some(start) = origin
+            && let Some(probe) = self.probe.as_mut()
+        {
+            let end = boundary(self.nal, c.nal_position(), cabac, false);
+            probe.origin = (start < end).then_some(start..end);
+        }
         self.blocks[address] = mb;
         state.address += 1;
         Ok(())

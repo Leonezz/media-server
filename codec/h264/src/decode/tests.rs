@@ -95,7 +95,7 @@ fn pcm_observation_uses_physical_nal_positions() {
     );
     let pcm = report
         .tree
-        .find_by_path("slice_data.macroblock[0].pcm_plane[0]")
+        .find_by_path("body.symbols.macroblock[0].pcm_plane[0]")
         .unwrap();
     assert_eq!(pcm.span.byte_range(), 5..262);
     assert_eq!(pcm.span.effective_bits, 256 * 8);
@@ -108,7 +108,7 @@ fn pcm_observation_uses_physical_nal_positions() {
     ));
     let mb_type = report
         .tree
-        .find_by_path("slice_data.macroblock[0].mb_type.code_num")
+        .find_by_path("body.symbols.macroblock[0].mb_type.code_num")
         .unwrap();
     assert_eq!(
         report.tree.node_at_bit(mb_type.span.start),
@@ -121,7 +121,7 @@ fn pcm_observation_uses_physical_nal_positions() {
     assert_eq!(
         report
             .tree
-            .find_by_path("nal_header.nal_unit_type")
+            .find_by_path("header.bits.nal_unit_type")
             .unwrap()
             .span
             .start
@@ -263,6 +263,30 @@ fn both_entropy_modes_preserve_the_filter_inputs_and_output() {
 }
 
 #[test]
+fn excessive_slice_counts_stop_before_header_or_picture_allocations() {
+    let parameters = AvcParameterSets::default();
+    let slices = vec![
+        Slice {
+            nal: &[],
+            parameters: &parameters
+        };
+        MAX_SLICES + 1
+    ];
+    let mut decoder = Decoder::default();
+    assert!(matches!(
+        decoder.decode(0, &slices, Capture::default(), || false),
+        Err(DecodeError::Limit("slice count"))
+    ));
+    assert!(matches!(
+        decoder
+            .inspect(0, &slices, 0, Capture::default(), || false)
+            .parsed,
+        Err(DecodeError::Limit("slice count"))
+    ));
+    assert!(decoder.drain().is_empty());
+}
+
+#[test]
 fn failure_and_cancellation_do_not_install_a_partial_picture() {
     for bytes in TWO {
         let units = stream(Bytes::from_static(bytes));
@@ -277,10 +301,18 @@ fn failure_and_cancellation_do_not_install_a_partial_picture() {
             let plain = a
                 .decode(0, &short, Capture::default(), || false)
                 .unwrap_err();
-            let traced = b
-                .inspect(0, &short, 0, Capture::default(), || false)
-                .parsed
-                .unwrap_err();
+            let report = b.inspect(0, &short, 0, Capture::default(), || false);
+            let traced = report.parsed.unwrap_err();
+            if n == slices[0].nal.len() / 2 {
+                let tree = report.tree;
+                let diagnostic = tree.diagnostics.first().unwrap();
+                let node = tree.get(diagnostic.node_id).unwrap();
+                assert_eq!(node.status, wire_codec::NodeStatus::Truncated, "{traced:?}");
+                assert_eq!(node.span, diagnostic.span);
+                assert!(node.span.end.to_wire_bits() <= n as u64 * 8);
+                assert!(tree.find_by_path("header.bits.nal_unit_type").is_some());
+                assert!(tree.find_by_path("body.symbols.macroblock[0]").is_some());
+            }
             assert_eq!(
                 std::mem::discriminant(&plain),
                 std::mem::discriminant(&traced)
@@ -375,7 +407,7 @@ fn coded_and_display_order_are_independent_across_multislice_b_and_drain() {
         assert!(
             report
                 .tree
-                .find_by_path("slice_data.macroblock[5]")
+                .find_by_path("body.symbols.macroblock[5]")
                 .is_some()
         );
         if i == 2 {
@@ -437,5 +469,218 @@ fn incomplete_and_overlapping_slices_clear_prior_references() {
             Err(DecodeError::Header(_))
         ));
         assert!(decoder.drain().is_empty());
+    }
+}
+
+fn check_nal_coverage(tree: &wire_codec::SyntaxTree, bytes: &[u8]) {
+    use wire_codec::{BitCoding, BitHit};
+    assert!(tree.diagnostics.is_empty(), "{:?}", tree.diagnostics);
+    assert!(tree.omitted_ranges().is_empty());
+    let root = tree.root().unwrap();
+    assert_eq!(root.span.byte_range(), 0..bytes.len());
+    let mut next = 0;
+    for n in &tree.nodes {
+        if let Some(parent) = n.parent {
+            let span = tree.get(parent).unwrap().span;
+            assert!(
+                n.span.start.to_wire_bits() >= span.start.to_wire_bits(),
+                "{}",
+                n.name()
+            );
+            assert!(
+                n.span.end.to_wire_bits() <= span.end.to_wire_bits(),
+                "{}",
+                n.name()
+            );
+        }
+        if n.coding == BitCoding::Computed {
+            assert_eq!(n.span.effective_bits, 0);
+        }
+        if n.span.effective_bits == 0
+            || matches!(
+                n.coding,
+                BitCoding::Group | BitCoding::Computed | BitCoding::Blob
+            )
+            || tree.nodes.iter().any(|child| child.parent == Some(n.id))
+        {
+            continue;
+        }
+        assert_eq!(
+            tree.node_at_bit(n.span.start),
+            BitHit::Node(n.id),
+            "{}",
+            tree.node_path(n.id)
+        );
+        next += n.span.effective_bits as usize;
+    }
+    assert_eq!(next + 8 * tree.ebsp_escapes.len(), bytes.len() * 8);
+    for byte in 0..bytes.len() as u32 {
+        for bit in 0..8 {
+            match tree.node_at_bit(wire_codec::BitPos::new(byte, bit)) {
+                BitHit::Node(id) => {
+                    let leaf = tree.get(id).unwrap();
+                    assert!(
+                        !matches!(
+                            leaf.coding,
+                            BitCoding::Group | BitCoding::Blob | BitCoding::Computed
+                        ),
+                        "unattributed bit {byte}:{bit} at {}",
+                        tree.node_path(id)
+                    );
+                }
+                BitHit::EmulationPreventionByte { .. } => assert_eq!(bytes[byte as usize], 3),
+                BitHit::None => panic!("missing bit {byte}:{bit}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_macroblock_links_match_physical_ranges_in_both_entropy_modes() {
+    use wire_codec::{BitCoding, InspectFocus, InspectOptions};
+    for data in [TWO[0].to_vec(), TWO[1].to_vec(), pcm()] {
+        let units = stream(data.into());
+        let slices = units[0].slices();
+        let nal = slices[0].nal;
+        let plain = Decoder::default()
+            .decode(11, &slices, Capture::default(), || false)
+            .unwrap();
+        for address in 0..plain.slices[0].macroblocks {
+            let capture = Capture {
+                blocks: true,
+                point: Some((16 * address, 0)),
+            };
+            let request = || Decoder::default().inspect(11, &slices, 0, capture, || false);
+            let report = request();
+            let decoded = report.parsed.unwrap();
+            assert_eq!(decoded.pixels, plain.pixels);
+            check_nal_coverage(&report.tree, nal);
+            let element = report
+                .tree
+                .find_by_path(&format!("body.symbols.macroblock[{address}]"))
+                .unwrap();
+            let origin = decoded.sample.as_ref().unwrap().origin.clone().unwrap();
+            assert_eq!(
+                origin,
+                element.span.start.to_wire_bits()..element.span.end.to_wire_bits()
+            );
+            let focus = report.tree.arithmetic_group(element.id).unwrap();
+            let InspectFocus::Group { scope, index } = focus else {
+                panic!("expected a macroblock")
+            };
+            assert_eq!((scope, index), (Syntax::F.macroblock, address));
+            for focus in [focus, InspectFocus::Byte((origin.start / 8) as usize)] {
+                let options = InspectOptions::new().with_arithmetic_page(focus, 4);
+                let page = Decoder::default().inspect_with_options(
+                    11,
+                    &slices,
+                    0,
+                    capture,
+                    options,
+                    || false,
+                );
+                let actual = page.parsed.unwrap();
+                assert_eq!(actual.pixels, plain.pixels);
+                assert_eq!(actual.sample, decoded.sample);
+                assert_eq!(actual.blocks, decoded.blocks);
+                assert!(
+                    page.tree.diagnostics.is_empty(),
+                    "{:?}",
+                    page.tree.diagnostics
+                );
+                let header = page
+                    .tree
+                    .find_by_path("slice_header.first_mb_in_slice")
+                    .unwrap();
+                assert_eq!(header.coding, BitCoding::Ue);
+                assert_eq!(
+                    page.tree.node_at_bit(header.span.start),
+                    wire_codec::BitHit::Node(header.id)
+                );
+                let group = page
+                    .tree
+                    .find_by_path(&report.tree.node_path(element.id))
+                    .unwrap();
+                assert_eq!(group.span, element.span);
+                assert_eq!(page.tree.ebsp_escapes, report.tree.ebsp_escapes);
+            }
+            let kind = if plain.slices[0].cabac {
+                "cabac_bin"
+            } else {
+                "code_num"
+            };
+            let code = report.tree.nodes.iter().find(|n| n.name() == kind).unwrap();
+            assert_eq!(
+                code.coding,
+                if plain.slices[0].cabac {
+                    BitCoding::Arithmetic
+                } else {
+                    BitCoding::Ue
+                }
+            );
+        }
+    }
+}
+
+// Constant 32×16 I420, Y=83, Cb=Cr=128, repeated unchanged. The two
+// substreams differ only in entropy mode, generated with reference count 1.
+#[test]
+fn skip_links_follow_the_actual_run_or_the_retired_cabac_bits() {
+    const CAVLC: &[u8] = &[
+        0, 0, 0, 1, 103, 100, 0, 10, 172, 180, 93, 8, 0, 0, 3, 0, 8, 0, 0, 3, 1, 144, 120, 145, 53,
+        0, 0, 0, 1, 104, 206, 11, 44, 139, 0, 0, 1, 101, 136, 132, 58, 38, 40, 0, 8, 86, 201, 224,
+        0, 0, 0, 1, 65, 154, 34, 156,
+    ];
+    const CABAC: &[u8] = &[
+        0, 0, 0, 1, 103, 100, 0, 10, 172, 180, 93, 8, 0, 0, 3, 0, 8, 0, 0, 3, 1, 144, 120, 145, 53,
+        0, 0, 0, 1, 104, 238, 11, 44, 139, 0, 0, 1, 101, 136, 132, 58, 254, 229, 69, 230, 88, 98,
+        180, 130, 121, 0, 0, 0, 1, 65, 154, 35, 95, 93, 64,
+    ];
+    for data in [CAVLC, CABAC] {
+        let units = stream(Bytes::from_static(data));
+        let mut decoder = Decoder::default();
+        let first = decoder
+            .decode(1, &units[0].slices(), Capture::default(), || false)
+            .unwrap();
+        let slices = units[1].slices();
+        for address in 0..2 {
+            let request = Capture {
+                blocks: true,
+                point: Some((address * 16, 0)),
+            };
+            let plain = decoder
+                .clone()
+                .decode(2, &slices, request, || false)
+                .unwrap();
+            let report = decoder.clone().inspect(2, &slices, 0, request, || false);
+            let observed = report.parsed.unwrap();
+            assert_eq!(first.pixels, observed.pixels);
+            assert_eq!(plain.sample, observed.sample);
+            assert!(
+                observed
+                    .blocks
+                    .unwrap()
+                    .iter()
+                    .all(|m| m.mode == Mode::Skip)
+            );
+            check_nal_coverage(&report.tree, slices[0].nal);
+            let origin = observed.sample.unwrap().origin;
+            let owner = if data == CAVLC {
+                let run = report
+                    .tree
+                    .find_by_path("body.symbols.mb_skip_run")
+                    .unwrap();
+                assert_eq!(run.value, wire_codec::SyntaxValue::UInt(2));
+                assert_eq!(run.span.effective_bits, 3);
+                run
+            } else {
+                report
+                    .tree
+                    .find_by_path(&format!("body.symbols.macroblock[{address}]"))
+                    .unwrap()
+            };
+            let span = owner.span.start.to_wire_bits()..owner.span.end.to_wire_bits();
+            assert_eq!(origin, (!span.is_empty()).then_some(span));
+        }
     }
 }

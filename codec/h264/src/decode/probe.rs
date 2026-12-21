@@ -6,6 +6,10 @@ use super::{DecodeError::Invalid, Geometry, Motion, Pixels, Rect, Result};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Sample {
+    /// Half-open physical bit range in the complete slice NAL. A CAVLC
+    /// skip refers to the run that drove it. An entirely implicit arithmetic
+    /// decision that retired no bits has no independent range.
+    pub origin: Option<std::ops::Range<u64>>,
     pub point: (u32, u32),
     pub unit: Unit,
     pub planes: Vec<PlaneSample>,
@@ -140,6 +144,7 @@ pub struct Transform {
 pub struct Dc {
     pub scan_to_raster: Vec<u8>,
     pub levels: Vec<i32>,
+    /// Both subsequent stages are empty when raw levels bypass the transform.
     pub hadamard: Vec<i32>,
     pub scaled: Vec<i32>,
     pub selected: usize,
@@ -208,6 +213,7 @@ pub enum Role {
 }
 
 pub(super) struct Probe {
+    pub origin: Option<std::ops::Range<u64>>,
     pub point: (u32, u32),
     pub unit: Option<Unit>,
     pub planes: Vec<PlaneSample>,
@@ -229,6 +235,7 @@ impl Probe {
             })
             .collect();
         Ok(Self {
+            origin: None,
             point,
             unit: None,
             planes,
@@ -258,6 +265,7 @@ impl Probe {
             p.filter.after = plane.region(p.filter.rect);
         }
         Ok(Sample {
+            origin: self.origin,
             point: self.point,
             unit: self
                 .unit

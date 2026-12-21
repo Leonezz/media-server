@@ -106,26 +106,26 @@ impl Engine {
     fn bypass(&mut self, c: &mut impl BitCursor) -> Result<u8> {
         self.last_inserted = c.bit(Syntax::F.bypass_bit)?;
         self.offset = (self.offset << 1) | u16::from(self.last_inserted);
-        if self.offset < self.range {
-            Ok(0)
-        } else {
+        let bit = self.offset >= self.range;
+        if bit {
             self.offset -= self.range;
-            Ok(1)
         }
+        c.computed(Syntax::F.bypass_val, || (SyntaxValue::Bool(bit), None));
+        Ok(u8::from(bit))
     }
 
     pub fn terminate(&mut self, c: &mut impl BitCursor) -> Result<bool> {
         self.range -= 2;
-        if self.offset >= self.range {
-            // §9.3.3.2.4: end_of_slice_flag reuses this bit as rbsp_stop_one_bit.
-            if !self.last_inserted {
-                return Err(Invalid("CABAC termination bit"));
-            }
-            Ok(true)
-        } else {
+        let end = self.offset >= self.range;
+        if !end {
             self.renormalize(c)?;
-            Ok(false)
         }
+        c.computed(Syntax::F.termination, || (SyntaxValue::Bool(end), None));
+        // §9.3.3.2.4: end_of_slice_flag reuses this bit as rbsp_stop_one_bit.
+        if end && !self.last_inserted {
+            return Err(c.field_error(Syntax::F.cabac_terminate, Invalid("CABAC termination bit")));
+        }
+        Ok(end)
     }
 
     /// Bypass-coded UEGk suffix. Bound the prefix before growing the shift.
