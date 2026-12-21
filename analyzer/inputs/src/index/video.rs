@@ -1,19 +1,17 @@
 //! Install independent timelines, including reference lists only for
 //! algorithms that actually produce them.
 use super::{parameters, references};
-use crate::ingest::presentation::{Producers, RecordProducer, configuration_only};
+use crate::ingest::presentation::Producers;
 use analyzer_core::{
-    AnalyzerResult, FrameId, Key, RecordContext, ReferenceLists, SubUnit, TrackId, VideoAnalyzer,
+    AnalyzerResult, FrameId, Key, RecordContext, ReferenceLists, TrackId, VideoAnalyzer,
     ViewDescriptor, ViewKind, presentation::PresentationIndex,
 };
 use imbl::HashMap;
 
-#[derive(Debug, Clone)]
-pub(crate) struct Video {
-    pub(crate) producers: Producers,
-    consume: fn(&mut RecordProducer<'_>, &SubUnit) -> AnalyzerResult<()>,
-    views: &'static [ViewDescriptor],
-    lists: Option<Lists>,
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NalVideo {
+    configs: Producers,
+    lists: Lists,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,62 +58,31 @@ impl Lists {
     }
 }
 
-impl Video {
-    pub(super) fn temporal(
-        consume: fn(&mut RecordProducer<'_>, &SubUnit) -> AnalyzerResult<()>,
-        views: &'static [ViewDescriptor],
-    ) -> Self {
-        Self {
-            producers: Producers::default(),
-            consume,
-            views,
-            lists: None,
-        }
-    }
-    pub(super) fn with_lists() -> Self {
-        Self {
-            lists: Some(Lists::default()),
-            ..Self::temporal(
-                configuration_only,
-                const {
-                    &[ViewDescriptor {
-                        key: Key::literal("reference-lists"),
-                        title: "Reference lists",
-                        kind: ViewKind::References,
-                    }]
-                },
-            )
-        }
-    }
+impl NalVideo {
     pub(super) fn parameters(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {
-        self.lists.as_ref()?.parameters.get(&track)
+        self.lists.parameters.get(&track)
     }
 }
-impl VideoAnalyzer for Video {
+impl VideoAnalyzer for NalVideo {
     fn views(&self) -> &'static [ViewDescriptor] {
-        self.views
+        const {
+            &[ViewDescriptor {
+                key: Key::literal("reference-lists"),
+                title: "Reference lists",
+                kind: ViewKind::References,
+            }]
+        }
     }
     fn observe(
         &mut self,
         record: RecordContext<'_>,
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<Option<FrameId>> {
-        let recovered = self.producers.observe(graph, record, self.consume)?;
-        if let Some(lists) = &mut self.lists {
-            lists.observe(record);
-        }
-        Ok(recovered)
+        self.configs.record(graph, record)?;
+        self.lists.observe(record);
+        Ok(None)
     }
     fn references(&self) -> Option<&dyn ReferenceLists> {
-        Some(&self.lists.as_ref()?.references)
-    }
-    fn finish(&mut self, g: &mut PresentationIndex) {
-        self.producers.finish(g)
-    }
-    fn pending_start(&self, g: &PresentationIndex) -> Option<usize> {
-        self.producers.pending_start(g)
-    }
-    fn prefix_unchanged(&self, before: &PresentationIndex, after: &PresentationIndex) -> bool {
-        self.producers.prefix_unchanged(before, after)
+        Some(&self.lists.references)
     }
 }

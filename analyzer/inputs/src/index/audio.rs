@@ -92,9 +92,8 @@ impl SessionIndex {
 }
 
 use crate::{
-    AnalyzerResult, AudioAnalyzer, AudioTiming, RecordContext,
-    ingest::presentation::{Producers, configuration_only},
-    presentation::PresentationIndex,
+    AnalyzerResult, AudioAnalyzer, AudioTiming, Key, RecordContext, ViewDescriptor, ViewKind,
+    ingest::presentation::Producers, presentation::PresentationIndex,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -167,7 +166,7 @@ impl AudioAnalyzer for Aac {
         if format == crate::formats::FLV && frame.payload_range.is_empty() {
             return Ok(false);
         }
-        self.configs.observe(graph, record, configuration_only)?;
+        self.configs.record(graph, record)?;
         if frame.kind != FrameKind::Config {
             return Ok(false);
         }
@@ -271,7 +270,7 @@ impl AudioAnalyzer for Opus {
         record: RecordContext<'_>,
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<bool> {
-        self.configs.observe(graph, record, configuration_only)?;
+        self.configs.record(graph, record)?;
         Ok(record.frame.kind == FrameKind::Config)
     }
     fn duration_us(&self, timing: AudioTiming<'_>) -> Option<u64> {
@@ -327,7 +326,7 @@ impl AudioAnalyzer for Fixed {
         record: RecordContext<'_>,
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<bool> {
-        self.configs.observe(graph, record, configuration_only)?;
+        self.configs.record(graph, record)?;
         Ok(record.frame.kind == FrameKind::Config)
     }
     fn duration_us(&self, timing: AudioTiming<'_>) -> Option<u64> {

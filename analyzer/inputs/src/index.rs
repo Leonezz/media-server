@@ -1,8 +1,7 @@
-use analyzer_core::{Key, ViewDescriptor, ViewKind};
 pub(crate) mod audio;
 pub(crate) mod parameters;
 pub mod references;
-mod video;
+pub(crate) mod video;
 
 use crate::{
     AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, InputFormat, Navigation,
@@ -288,7 +287,7 @@ fn record_context<'a>(
 }
 
 impl SessionIndex {
-    pub(crate) fn video(&self, codec: crate::CodecId) -> Option<&video::Video> {
+    pub(crate) fn video(&self, codec: crate::CodecId) -> Option<&video::NalVideo> {
         (self.analyzers.video(codec)? as &dyn std::any::Any).downcast_ref()
     }
     pub(crate) fn picture(&self, frame: &crate::MediaFrame) -> Option<&crate::PictureReferences> {
@@ -301,59 +300,23 @@ impl SessionIndex {
 
 pub fn analyzers() -> crate::TrackAnalyzers {
     use crate::codecs::*;
-    use crate::ingest::presentation::{av1, vp8, vp9};
-    use video::Video;
+    use crate::ingest::presentation::{Av1, Producers, Vp8, Vp9};
+    use video::NalVideo;
     let mut providers = crate::TrackAnalyzers::default();
     providers
-        .register_video(AVC_ID, Video::with_lists())
+        .register_video(AVC_ID, NalVideo::default())
         .expect("unique AVC provider");
     providers
-        .register_video(HEVC_ID, Video::with_lists())
+        .register_video(HEVC_ID, NalVideo::default())
         .expect("unique HEVC provider");
     providers
-        .register_video(
-            VP8_ID,
-            Video::temporal(
-                vp8,
-                const {
-                    &[ViewDescriptor {
-                        key: Key::literal("vp8-visibility"),
-                        title: "Frame visibility",
-                        kind: ViewKind::Presentation,
-                    }]
-                },
-            ),
-        )
+        .register_video(VP8_ID, Producers::<Vp8>::default())
         .expect("unique VP8 provider");
     providers
-        .register_video(
-            VP9_ID,
-            Video::temporal(
-                vp9,
-                const {
-                    &[ViewDescriptor {
-                        key: Key::literal("vp9-superframe"),
-                        title: "Superframe and display order",
-                        kind: ViewKind::Presentation,
-                    }]
-                },
-            ),
-        )
+        .register_video(VP9_ID, Producers::<Vp9>::default())
         .expect("unique VP9 provider");
     providers
-        .register_video(
-            AV1_ID,
-            Video::temporal(
-                av1,
-                const {
-                    &[ViewDescriptor {
-                        key: Key::literal("av1-pictures"),
-                        title: "Picture assembly and redisplay",
-                        kind: ViewKind::Presentation,
-                    }]
-                },
-            ),
-        )
+        .register_video(AV1_ID, Producers::<Av1>::default())
         .expect("unique AV1 provider");
     for binding in crate::audio::BUILTINS {
         (binding.install)(&mut providers, binding);

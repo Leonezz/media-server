@@ -1,0 +1,100 @@
+//! VP8 has no numbered display slots. VP9 slots identify reconstructed
+//! pictures, including hidden pictures and siblings within one superframe.
+use super::*;
+use crate::{SubUnit, presentation::PictureId};
+use codec_vp8::frame::Vp8FrameHeader;
+use codec_vp9::header::{Vp9Frame, Vp9FrameHeaderKind};
+use wire_codec::WireDecode;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Vp8;
+
+impl Algorithm for Vp8 {
+    const VIEWS: &'static [ViewDescriptor] = &[ViewDescriptor {
+        key: Key::literal("vp8-visibility"),
+        title: "Frame visibility",
+        kind: ViewKind::Presentation,
+    }];
+    fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
+        for unit in record
+            .children()
+            .filter(|u| u.kind == crate::units::VP8_FRAME)
+        {
+            let raw = record.source.slice_bytes(unit.byte_range.clone())?;
+            match Vp8FrameHeader::inspect(&raw) {
+                Ok(h) => {
+                    p.graph.reconstruct(
+                        p.frame.id,
+                        p.frame.track_id,
+                        *p.config,
+                        unit.id,
+                        None,
+                        h.show_frame,
+                    );
+                }
+                Err(_) => p.damage(vec![unit.id]),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Vp9 {
+    slots: [Option<PictureId>; 8],
+}
+
+impl Algorithm for Vp9 {
+    const VIEWS: &'static [ViewDescriptor] = &[ViewDescriptor {
+        key: Key::literal("vp9-superframe"),
+        title: "Superframe and display order",
+        kind: ViewKind::Presentation,
+    }];
+    fn reset(&mut self, _: &mut PresentationIndex) {
+        self.slots.fill(None);
+    }
+    fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
+        for unit in record
+            .children()
+            .filter(|u| u.kind == crate::units::VP9_FRAME)
+        {
+            p.vp9(unit)?;
+        }
+        Ok(())
+    }
+}
+impl RecordProducer<'_, Vp9> {
+    fn vp9(&mut self, unit: &SubUnit) -> AnalyzerResult<()> {
+        let raw = self.source.slice_bytes(unit.byte_range.clone())?;
+        let Ok(Vp9Frame { header }) = Vp9Frame::decode_exact(raw) else {
+            self.damage(vec![unit.id]);
+            return Ok(());
+        };
+        if let Vp9FrameHeaderKind::ShowExistingFrame {
+            frame_to_show_map_idx,
+        } = header.kind
+        {
+            let slot = frame_to_show_map_idx;
+            let action = self.push(ActionKind::ShowExisting { slot }, vec![unit.id]);
+            let target =
+                self.state.slots[usize::from(slot)].ok_or(MissingDependency::EmptySlot(slot));
+            self.graph.present(action, target);
+            return Ok(());
+        }
+        let picture = self.graph.reconstruct(
+            self.frame.id,
+            self.frame.track_id,
+            *self.config,
+            unit.id,
+            None,
+            header.shown(),
+        );
+
+        for (i, slot) in self.state.slots.iter_mut().enumerate() {
+            if header.refresh_frame_flags() & (1 << i) != 0 {
+                *slot = Some(picture.id);
+            }
+        }
+        Ok(())
+    }
+}
