@@ -445,7 +445,9 @@ fn process_decoded_flv_tag(
                         start: payload_range.start,
                         id: frame_id,
                         kind: frame_kind,
-                        width: binding.and_then(|b| config.nalu_length_size(b.common)),
+                        framing: video::Framing::Sample(
+                            binding.and_then(|b| config.nalu_length_size(b.common)),
+                        ),
                         truncated: false,
                         units: &mut draft.sub_units,
                         children: &mut sub_unit_ids,
