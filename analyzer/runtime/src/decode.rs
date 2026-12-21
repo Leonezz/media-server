@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn avc_coverage_distinguishes_unused_bipredicted_and_unavailable() {
+    fn avc_coverage_distinguishes_unused_bipredicted_and_intra_slices() {
         let bytes = include_bytes!("../../decode/tests/avc_cabac.h264");
         let p = render_annex_b(bytes, analyzer_inputs::formats::AVC_ANNEX_B, 1);
         let coverage = p.reference_usage.unwrap().slot(0, 0, 0).unwrap();
@@ -1031,7 +1031,19 @@ mod tests {
 
         let bytes = include_bytes!("../../decode/tests/avc_cavlc.h264");
         let multi = render_annex_b(bytes, analyzer_inputs::formats::AVC_ANNEX_B, 2);
-        assert!(matches!(&*multi.state, DecodeState::Ready(frame) if frame.blocks.is_none()));
+        // This IDR has two independent slice owners and no reference slots.
+        // The absence of reference-use counts must not hide its block map.
+        let DecodeState::Ready(frame) = &*multi.state else {
+            panic!("expected the multi-slice AVC picture");
+        };
+        let map = frame.blocks.as_ref().unwrap();
+        let owners = [31, 32].map(|y| map.region_at(0, y).unwrap().unit.unwrap());
+        assert_ne!(owners[0], owners[1]);
+        for (slice, y) in [31, 32].into_iter().enumerate() {
+            let cell = map.at(0, y).unwrap();
+            assert_eq!(cell.slice_index, slice);
+            assert_eq!(cell.motion, [None, None]);
+        }
         assert!(multi.reference_usage.is_none());
     }
 
