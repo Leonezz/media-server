@@ -70,6 +70,7 @@ impl SessionIndex {
                     source,
                     frame,
                     units: &draft.sub_units,
+                    projected: None,
                     sample,
                     epoch: metadata.binding.and_then(|b| b.discontinuity),
                     description: metadata.description,
