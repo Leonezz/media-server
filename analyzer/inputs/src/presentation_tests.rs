@@ -354,6 +354,34 @@ mod tests {
     }
 
     #[test]
+    fn av1_repeated_frame_id_without_a_refresh_cannot_publish_another_picture() {
+        // Three-bit IDs. Key 7 remains in slot 0 through both inter frames.
+        // The first inter wraps to 0 and the second illegally repeats it.
+        let key: &[u8] = &[
+            0x12, 0, 0x0a, 0x0b, 0, 0, 0, 1, 0x9f, 0xfc, 3, 0x6b, 0xe6, 1, 0, 0x32, 0x17, 0x13,
+            0x80, 0x11, 0x80, 0, 0, 0x40, 0, 0, 0, 0, 0x57, 0xb6, 0xd8, 0xb6, 0x1c, 0xe3, 0xc0,
+            0x1a, 0xef, 0xed, 0xf5, 0x80,
+        ];
+        let inter: &[u8] = &[
+            0x32, 0x14, 0x30, 0, 0x78, 0, 0, 0, 0, 0, 0x23, 0x5c, 0, 0, 1, 0x20, 0, 0, 0x40, 0,
+            0x76, 0x90,
+        ];
+        let session = ivf(*b"AV01", &[key, inter, inter]);
+        let graph = session.presentation();
+        assert_eq!(graph.pictures().len(), 2);
+        assert_eq!(graph.displays().len(), 2);
+        assert_eq!(graph.restart(FrameId(2)), Restart::Damaged);
+        assert_eq!(
+            graph
+                .actions_for_record(FrameId(2))
+                .next_back()
+                .unwrap()
+                .kind,
+            ActionKind::Unresolved(MissingDependency::DamagedInput)
+        );
+    }
+
+    #[test]
     fn av1_instruction_owns_the_clock_and_an_earlier_hidden_picture_owns_the_image() {
         let key = [SEQUENCE, &[0x32, 4, 0x14, 0, 0xa1, 0xe0]].concat();
         let group = [

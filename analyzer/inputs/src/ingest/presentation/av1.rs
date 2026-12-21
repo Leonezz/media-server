@@ -82,6 +82,7 @@ pub(crate) struct Av1 {
     sequences: HashMap<ConfigurationId, Arc<Av1SequenceHeader>>,
     sequence: Option<Arc<Av1SequenceHeader>>,
     slots: [Option<Slot>; 8],
+    previous_frame_id: Option<u16>,
     open: Option<OpenPicture>,
 }
 
@@ -95,12 +96,14 @@ impl Av1 {
             let record = graph.action(open.action).expect("open header").record;
             graph.set_restart(record, Restart::Damaged);
             self.slots.fill(None);
+            self.previous_frame_id = None;
         }
     }
 
     fn reset_references(&mut self, graph: &mut PresentationIndex) {
         self.end_picture(graph);
         self.slots.fill(None);
+        self.previous_frame_id = None;
     }
 
     fn refresh_with_header(
@@ -269,6 +272,7 @@ impl RecordProducer<'_, Av1> {
                     if let Some(header) = &mut syntax {
                         Arc::make_mut(header).showable_frame = false;
                     }
+                    self.state.previous_frame_id = reference.frame_id;
                     self.state.refresh_with_header(0xff, reference, syntax);
                 }
                 Ok(reference.picture)
@@ -379,6 +383,7 @@ impl RecordProducer<'_, Av1> {
             sequence,
             obu_type: obu.header.obu_type,
             extension: obu.header.extension,
+            previous_frame_id: self.state.previous_frame_id,
             references: self
                 .state
                 .slots
@@ -502,6 +507,9 @@ impl RecordProducer<'_, Av1> {
                 *slot = None;
             }
         }
+        // Frame IDs advance independently of the slot refresh mask. An
+        // incomplete tile group must not become the previous picture.
+        self.state.previous_frame_id = picture.frame_id;
         let id = self.graph.complete(action, layer, picture.show).id;
         self.state.refresh_with_header(
             picture.refresh,
