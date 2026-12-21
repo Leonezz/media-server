@@ -620,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_counts_towards_replay_but_does_not_hide_a_sequence_boundary() {
+    fn video_metadata_counts_towards_replay_and_cannot_hide_damage() {
         use crate::{DecodeState, VideoDecoder, playback};
         let mut decoder = playback().video();
         let limit = MAX_ANALYSIS_RECORDS;
@@ -641,13 +641,35 @@ mod tests {
 
         let mut damaged = flv(VP9, b"vp09", 0x94, 1);
         damaged.frames[1].is_corrupted = true;
+        let (state, blocked) = decoder.decode_for_scan(&damaged, FrameId(2), || false);
+        assert!(matches!(state, DecodeState::Undecodable { .. }));
+        assert_eq!(blocked, Some(FrameId(1)));
+    }
+
+    #[test]
+    fn video_sequence_end_rejects_a_warm_reference_until_the_next_key() {
+        use crate::{DecodeState, VideoDecoder, playback};
         let end = flv(VP9, b"vp09", 0x92, 1);
-        assert_eq!(end.frames[1].kind, analyzer_core::FrameKind::Signaling);
-        for session in [&damaged, &end] {
-            let (state, blocked) = decoder.decode_for_scan(session, FrameId(2), || false);
-            assert!(matches!(state, DecodeState::Undecodable { .. }));
-            assert_eq!(blocked, Some(FrameId(1)));
-        }
+        // Append the original key, including its PreviousTagSize.
+        let mut file = end.source.as_slice().to_vec();
+        file.extend_from_within(end.frames[0].byte_range.start..end.frames[1].byte_range.start);
+        let s = analyzer_inputs::Inputs::from_bytes("end.flv", file.into(), None).unwrap();
+        assert_eq!(s.frames[1].kind, analyzer_core::FrameKind::Signaling);
+        let mut decoder = playback().video();
+        let DecodeState::Ready(first) = decoder.decode_frame(&s, FrameId(0)) else {
+            panic!("missing first key");
+        };
+        assert_eq!(s.nearest_restart_before(FrameId(2)), None);
+        assert!(!decoder.supports_thumbnail(&s, FrameId(2)));
+        let (state, blocked) = decoder.decode_for_scan(&s, FrameId(2), || false);
+        assert!(matches!(state, DecodeState::Undecodable { .. }));
+        assert_eq!(blocked, None);
+        let DecodeState::Ready(next) = decoder.decode_frame(&s, FrameId(3)) else {
+            panic!("new sequence could not restart");
+        };
+        assert_eq!(first.y_plane, next.y_plane);
+        assert_eq!(first.u_plane, next.u_plane);
+        assert_eq!(first.v_plane, next.v_plane);
     }
 
     #[test]
