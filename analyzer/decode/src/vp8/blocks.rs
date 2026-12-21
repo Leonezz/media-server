@@ -1,14 +1,16 @@
 //! Project codec-owned VP8 evidence onto the playback region model.
 use std::{any::Any, fmt, num::NonZeroU8};
 
-use analyzer_core::{SubUnitId, presentation::PictureId};
+use analyzer_core::{SourceId, SubUnitId, presentation::PictureId};
 use analyzer_playback::{
     BlockProbe, CodingRegion,
     dependencies::Point,
     model::{BlockRect, PictureGeometry},
+    prediction::UnitOrigin,
     reconstruction::Component,
     regions::{
-        Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
+        Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, RegionReplay,
+        SampleEvidence, Slot,
     },
 };
 use codec_vp8::{
@@ -21,6 +23,8 @@ use codec_vp8::{
 mod evidence;
 
 pub(super) struct Observation {
+    pub source_id: SourceId,
+    pub revision: u64,
     pub unit: SubUnitId,
     pub picture: PictureId,
     pub references: References<PictureId>,
@@ -112,6 +116,19 @@ fn submode(mode: Direction) -> &'static str {
 }
 
 impl RegionProbe for Observation {
+    fn origin(&self, (x, y): Point) -> Option<UnitOrigin> {
+        Some(UnitOrigin {
+            source_id: self.source_id,
+            revision: self.revision,
+            unit: self.unit,
+            bits: self.inspection.origin(x, y)?,
+        })
+    }
+
+    fn sample_replay(&self) -> Option<RegionReplay> {
+        Some(super::replay_point)
+    }
+
     fn layout(&self, (x, y): Point) -> Option<RegionLayout> {
         let (_, block) = self.inspection.block_at(x, y)?;
         let (w, h) = block.prediction_dimensions();
@@ -199,7 +216,19 @@ impl RegionProbe for Observation {
                     Motion::Zero => "ZEROMV",
                     Motion::Nearest(_) => "NEARESTMV",
                     Motion::Near(_) => "NEARMV",
-                    Motion::New(_) => "NEWMV",
+                    Motion::New(raw) => {
+                        if self
+                            .inspection
+                            .motion(x, y, Plane::Y)
+                            .is_some_and(|v| v != *raw)
+                        {
+                            fields.push((
+                                "NEWMV before edge adjustment (¼ Y)",
+                                format!("({}, {})", raw.x, raw.y),
+                            ));
+                        }
+                        "NEWMV"
+                    }
                     Motion::Split(..) => "SPLITMV",
                 }
             }

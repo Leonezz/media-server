@@ -215,7 +215,7 @@ fn vp8_locks_reconstruct_every_visible_component_and_track_hidden_origins() {
 // libvpx two-pass testsrc2=size=96x66:rate=24, 40 frames, 62k, GOP 30,
 // -deadline good -cpu-used 0 -threads 1 -lag-in-frames 16 -auto-alt-ref 1.
 // First five IVF records, including the encoder's own invisible second
-// record. Reference is FFmpeg's second displayed picture (raw yuv420p).
+// record. FFmpeg and libvpx agree on all four displayed pictures (I420).
 #[test]
 fn vp8_real_altref_update_and_motion() {
     use analyzer_core::presentation::PictureId;
@@ -225,16 +225,15 @@ fn vp8_real_altref_update_and_motion() {
     assert_eq!(s.presentation().has_display(FrameId(1)), Some(false));
     let mut cursor = playback().video();
     let mut hidden = 0;
-    for index in [2, 3, 4] {
+    for (display, index) in [0, 2, 3, 4].into_iter().enumerate() {
         let state = cursor.decode_frame(&s, FrameId(index));
         let DecodeState::Ready(frame) = state else {
             panic!("{state:?}")
         };
-        if index == 2 {
-            assert_eq!(frame.y_plane, &expected[..6336]);
-            assert_eq!(frame.u_plane, &expected[6336..7920]);
-            assert_eq!(frame.v_plane, &expected[7920..]);
-        }
+        let planes = &expected[display * 9504..(display + 1) * 9504];
+        assert_eq!(frame.y_plane, &planes[..6336]);
+        assert_eq!(frame.u_plane, &planes[6336..7920]);
+        assert_eq!(frame.v_plane, &planes[7920..]);
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
         for y in (0..66).step_by(4) {
             for x in (0..96).step_by(4) {
@@ -348,6 +347,12 @@ fn vp8_segmentation_is_effective_per_macroblock() {
         let DecodeState::Ready(frame) = state else {
             panic!("{state:?}")
         };
+        let y = 128 * 96;
+        let planes =
+            &include_bytes!("vp8-segments.yuv")[index as usize * (y * 3 / 2)..][..y * 3 / 2];
+        assert_eq!(frame.y_plane, &planes[..y]);
+        assert_eq!(frame.u_plane, &planes[y..y * 5 / 4]);
+        assert_eq!(frame.v_plane, &planes[y * 5 / 4..]);
         let map = frame.blocks.as_ref().unwrap().regions().unwrap();
         let expected = [
             [("0", "4"), ("0", "4")],
@@ -653,5 +658,373 @@ fn vp8_motion_boundaries_keep_the_first_failing_decision_and_prior_slots() {
                 .visible(Component::Y)
                 .all(|row| row == &MOTION_ROWS[width..2 * width])
         );
+    }
+}
+
+// Four GOPs of four frames. Each uses libvpx -profile:v V -threads 1
+// -slices 2^V -deadline best -lag-in-frames 0 -auto-alt-ref 0 -b:v 160k.
+// The input is 53×37 I420, each plane c and frame t has the sample
+// 16 + (5k + 7y + 54c + 40((k/6)%2) + 53((y/5)%2))%220, k=x+3t.
+// FFmpeg's native VP8 decoder and libvpx agree on all 16 output pictures.
+#[test]
+fn vp8_all_versions_keep_odd_chroma_edges_and_independent_token_partitions() {
+    use analyzer_playback::reconstruction::Component;
+    use codec_vp8::decode::{CaptureMode, Decoded, Decoder, FrameRequest};
+    use wire_codec::{ByteReader, SyntaxValue, WireDecodeWith, WireInspectWith};
+    let session = open(&include_bytes!("vp8-versions.ivf")[..]);
+    let yuv = include_bytes!("vp8-versions.yuv");
+    assert_eq!(session.frames.len(), 16);
+    let mut cursor = playback().video();
+    let mut ordinary = Decoder::new();
+    let mut inspected = Decoder::new();
+    let y = 53 * 37;
+    let uv = 27 * 19;
+    for (i, frame) in session.frames.iter().enumerate() {
+        let bytes = session
+            .source
+            .slice_bytes(frame.payload_range.clone())
+            .unwrap();
+        let mut reader = ByteReader::new(bytes.clone());
+        let plain = Decoded::decode_with(
+            &mut reader,
+            FrameRequest {
+                decoder: &mut ordinary,
+                origin: i,
+                capture: CaptureMode::None,
+                cancelled: &mut || false,
+            },
+        )
+        .unwrap();
+        let (report, remaining) = Decoded::inspect_prefix_with(
+            bytes,
+            FrameRequest {
+                decoder: &mut inspected,
+                origin: i,
+                capture: CaptureMode::Point(52, 36),
+                cancelled: &mut || false,
+            },
+        );
+        assert_eq!(reader.into_inner(), remaining);
+        assert!(remaining.is_empty());
+        let deep = report.parsed.unwrap();
+        assert_eq!(plain.header, deep.header);
+        assert_eq!(plain.references, deep.references);
+        assert_eq!(usize::from(plain.header.version.as_u8()), i / 4);
+        assert!(report.tree.diagnostics.is_empty());
+        let log2 = report
+            .tree
+            .find_by_path("log2_nbr_of_dct_partitions")
+            .unwrap();
+        assert_eq!(log2.value, SyntaxValue::UInt((i / 4) as u64));
+        let start = i * (y + 2 * uv);
+        let expected = [
+            &yuv[start..start + y],
+            &yuv[start + y..start + y + uv],
+            &yuv[start + y + uv..start + y + 2 * uv],
+        ];
+        let DecodeState::Ready(preview) = cursor.decode_frame(&session, frame.id) else {
+            panic!("no VP8 picture {i}")
+        };
+        assert_eq!((preview.width, preview.height), (53, 37));
+        let map = preview.blocks.as_ref().unwrap().regions().unwrap();
+        for (channel, c) in [
+            codec_vp8::decode::Component::Y,
+            codec_vp8::decode::Component::U,
+            codec_vp8::decode::Component::V,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let plane = [&preview.y_plane, &preview.u_plane, &preview.v_plane][channel];
+            for picture in [
+                plain.picture.as_ref().unwrap(),
+                deep.picture.as_ref().unwrap(),
+            ] {
+                let visible = picture.visible(c).flatten().copied();
+                assert!(
+                    visible.eq(expected[channel].iter().copied()),
+                    "frame {i} component {c:?}"
+                );
+            }
+            assert_eq!(plane.as_slice(), expected[channel]);
+            let evidence = map.sample((52, 36), Component::ALL[channel]).unwrap();
+            let sample = deep.inspection.as_ref().unwrap().sample(52, 36, c).unwrap();
+            assert_eq!(sample.selected, evidence.selected);
+            assert_eq!(
+                sample.filtered.unwrap_or(sample.before)[sample.selected],
+                *plane.last().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn vp8_large_preview_keeps_the_map_and_replays_only_the_requested_point() {
+    // ffmpeg -f lavfi -i color=red:size=3840x2160 -frames:v 1
+    // -c:v libvpx -threads 1 -deadline realtime -cpu-used 8 -f ivf.
+    // Both independent decoders yield constant planes (84, 96, 245).
+    use analyzer_playback::{reconstruction::Component, regions::EvidenceError};
+    let session = open(&include_bytes!("vp8-4k.ivf")[..]);
+    let mut decoder = playback().video();
+    let DecodeState::Ready(frame) = decoder.decode_frame(&session, FrameId(0)) else {
+        panic!("4K preview")
+    };
+    for (plane, value) in [
+        (&frame.y_plane, 84),
+        (&frame.u_plane, 96),
+        (&frame.v_plane, 245),
+    ] {
+        assert!(plane.iter().all(|&v| v == value));
+    }
+    let point = (3839, 2159);
+    let blocks = frame.blocks.as_ref().unwrap();
+    assert_eq!(blocks.region_at(point.0, point.1).unwrap().index, 32_399);
+    let map = blocks.regions().unwrap();
+    assert!(map.details(point).is_some());
+    assert_eq!(map.sample(point, Component::Cr), Err(EvidenceError::Budget));
+    let evidence = map.sample_replay().unwrap()(
+        &session,
+        FrameId(0),
+        &frame,
+        point,
+        Component::Cr,
+        &mut || false,
+    )
+    .unwrap();
+    let last = evidence
+        .stages
+        .last()
+        .map(|s| &s.values)
+        .unwrap_or(&evidence.block.pre_filter);
+    assert_eq!(last[evidence.selected], 245);
+    assert_eq!(map.sample(point, Component::Cr), Err(EvidenceError::Budget));
+}
+
+#[test]
+fn vp8_control_bits_reopen_the_selected_unit_and_its_first_invalid_symbol() {
+    use wire_codec::{BitHit, BitPos, InspectFocus, NodeStatus};
+
+    let s = open(MOTION);
+    let mut cursor = playback().video();
+    for (id, x, mb) in [(0, 0, 0), (3, 16 * 16 + 8, 16), (4, 257 * 16, 257)] {
+        let DecodeState::Ready(frame) = cursor.decode_frame(&s, FrameId(id)) else {
+            panic!("record {id}")
+        };
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let origin = probe.origin((x, 0)).unwrap();
+        let unit = origin.resolve(&s).unwrap();
+        assert_eq!(unit.frame_id, FrameId(id));
+        assert!(origin.resolve(&open(MOTION)).is_none());
+        assert!(probe.origin((8352, 0)).is_none());
+        let inspect = playback().unit_inspector(&s, unit.id).unwrap();
+        let bit = origin.bits.start;
+        let page = inspect(
+            &s,
+            unit,
+            Some(InspectFocus::Byte((bit / 8) as usize)),
+            &mut || false,
+        )
+        .unwrap();
+        let group = page
+            .tree
+            .find_by_path(&format!(
+                "compressed_partitions.control_partition.symbols.macroblock[{mb}]"
+            ))
+            .unwrap();
+        assert_eq!(
+            origin.bits,
+            group.span.start.to_wire_bits()..group.span.end.to_wire_bits()
+        );
+        let BitHit::Node(hit) = page
+            .tree
+            .node_at_bit(BitPos::new((bit / 8) as u32, (bit % 8) as u8))
+        else {
+            panic!("missing source bit")
+        };
+        assert!(
+            page.tree
+                .node_path(hit)
+                .starts_with(&page.tree.node_path(group.id))
+        );
+        assert_eq!(
+            page.raw_bytes,
+            s.source.slice_bytes(unit.byte_range.clone()).unwrap()
+        );
+        let group_focus = page.tree.arithmetic_group(hit).unwrap();
+        let focused = inspect(&s, unit, Some(group_focus), &mut || false).unwrap();
+        assert_eq!(
+            focused
+                .tree
+                .find_by_path(&page.tree.node_path(hit))
+                .unwrap()
+                .span,
+            page.tree.get(hit).unwrap().span
+        );
+    }
+    let bad = s.sub_unit(s.frames[5].sub_units[0]).unwrap();
+    let inspect = playback().unit_inspector(&s, bad.id).unwrap();
+    let mut expected = None;
+    for focus in [None, Some(InspectFocus::Byte(bad.byte_range.len() - 1))] {
+        let view = inspect(&s, bad, focus, &mut || false).unwrap();
+        let message = view.error_message.unwrap();
+        assert!(
+            message.contains("macroblock 16") && message.contains("16384"),
+            "{message}"
+        );
+        let diagnostic = &view.tree.diagnostics[0];
+        let symbol = view.tree.get(diagnostic.node_id).unwrap();
+        assert_eq!(symbol.status, NodeStatus::Invalid);
+        assert_eq!(symbol.span, diagnostic.span);
+        assert!(
+            view.tree
+                .node_path(symbol.id)
+                .ends_with("macroblock[16].motion_vector[1].mv_sign")
+        );
+        assert_eq!(*expected.get_or_insert(symbol.span), symbol.span);
+    }
+}
+
+#[test]
+fn vp8_selected_replay_matches_history_and_rejects_stale_or_cancelled_queries() {
+    use analyzer_playback::{reconstruction::Component, regions::EvidenceError};
+    let s = open(hidden());
+    let id = FrameId(2);
+    let mut decoder = playback().video();
+    let preview = check(decoder.decode_frame(&s, id), 2);
+    let (state, blocked) = decoder.decode_for_scan(&s, id, || false);
+    assert_eq!(blocked, None);
+    let DecodeState::Ready(scan) = state else {
+        panic!("no VP8 analysis")
+    };
+    let probe = scan.blocks.as_ref().unwrap().regions().unwrap();
+    let retained = preview.blocks.as_ref().unwrap().regions().unwrap();
+    let replay = probe.sample_replay().unwrap();
+    for point in [(0, 0), (20, 17), (49, 33)] {
+        for component in Component::ALL {
+            assert_eq!(
+                probe.sample(point, component),
+                Err(EvidenceError::NotCaptured)
+            );
+            let evidence = replay(&s, id, &scan, point, component, &mut || false).unwrap();
+            assert_eq!(retained.sample(point, component).unwrap(), evidence);
+        }
+    }
+
+    let point = (23, 19);
+    let component = Component::Y;
+    let mut polls = 0;
+    let result = replay(&s, id, &scan, point, component, &mut || {
+        polls += 1;
+        polls == 10
+    });
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    let mut mismatch = scan.clone();
+    mismatch.v_plane[0] ^= 1;
+    assert!(
+        replay(&s, id, &mismatch, point, component, &mut || false)
+            .unwrap_err()
+            .to_string()
+            .contains("disagrees")
+    );
+    let other = open(hidden());
+    assert!(
+        replay(&other, id, &scan, point, component, &mut || false)
+            .unwrap_err()
+            .to_string()
+            .contains("Stale")
+    );
+    assert!(replay(&s, FrameId(3), &scan, point, component, &mut || false).is_err());
+    assert!(replay(&s, id, &scan, (50, 0), component, &mut || false).is_err());
+
+    let mut damaged = s.clone();
+    damaged.frames[1].is_corrupted = true;
+    assert!(replay(&damaged, id, &scan, point, component, &mut || false).is_err());
+    assert_eq!(
+        replay(&s, id, &scan, point, component, &mut || false).unwrap(),
+        retained.sample(point, component).unwrap()
+    );
+    let foreign = s
+        .presentation()
+        .actions_for_record(FrameId(3))
+        .next()
+        .unwrap()
+        .id;
+    assert!(matches!(
+        decoder.decode_selection(&s, id, Some(foreign), || false),
+        DecodeState::Undecodable { .. }
+    ));
+    check(decoder.decode_frame(&s, FrameId(3)), 3);
+}
+
+#[test]
+fn vp8_oversized_padded_picture_keeps_the_compressed_header_readable() {
+    let mut bytes = VIDEO.to_vec();
+    for (offset, value) in [(12, 8201u16), (14, 4305), (50, 8201), (52, 4305)] {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    let session = open(bytes);
+    let DecodeState::Undecodable { missing_prereq, .. } =
+        playback().video().decode_frame(&session, FrameId(0))
+    else {
+        panic!("oversized preview")
+    };
+    assert!(missing_prereq.summary().contains("allocation limit"));
+    let unit = session.sub_unit(session.frames[0].sub_units[0]).unwrap();
+    let inspect = playback().unit_inspector(&session, unit.id).unwrap();
+    let view = inspect(&session, unit, None, &mut || false).unwrap();
+    assert_eq!(
+        view.error_message.as_deref(),
+        Some(missing_prereq.summary())
+    );
+    assert_eq!(
+        &view.raw_bytes[..],
+        session.source.slice(unit.byte_range.clone()).unwrap()
+    );
+    assert!(
+        view.tree
+            .find_by_path("loop_filter.loop_filter_level")
+            .is_some()
+    );
+    assert!(view.tree.find_by_path("macroblock[0]").is_none());
+}
+
+#[test]
+fn vp8_selected_replay_is_bounded_even_with_a_warm_preview() {
+    use analyzer_playback::{MAX_ANALYSIS_RECORDS, PredictionError, reconstruction::Component};
+    // A 16×16 DC key followed by zero-motion, zero-residual pictures.
+    // Both independent decoders return 128 on every plane throughout.
+    let key: &[u8] = &[
+        80, 1, 0, 157, 1, 42, 16, 0, 16, 0, 0, 0, 40, 0, 0, 24, 102, 188, 0, 0, 0, 0,
+    ];
+    let next: &[u8] = &[
+        241, 1, 0, 0, 0, 160, 0, 16, 0, 48, 176, 95, 232, 0, 36, 0, 0, 0, 0, 0,
+    ];
+    let mut bytes = VIDEO[..32].to_vec();
+    bytes[12..16].copy_from_slice(&[16, 0, 16, 0]);
+    bytes[24..28].copy_from_slice(&((MAX_ANALYSIS_RECORDS + 1) as u32).to_le_bytes());
+    for i in 0..=MAX_ANALYSIS_RECORDS {
+        let frame = if i == 0 { key } else { next };
+        bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(i as u64).to_le_bytes());
+        bytes.extend_from_slice(frame);
+    }
+    let s = open(bytes);
+    let mut decoder = playback().video();
+    for count in [MAX_ANALYSIS_RECORDS, MAX_ANALYSIS_RECORDS + 1] {
+        let id = FrameId((count - 1) as u32);
+        let DecodeState::Ready(frame) = decoder.decode_frame(&s, id) else {
+            panic!("preview {count}")
+        };
+        assert_eq!(frame.y_plane, [128; 256]);
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let replay = probe.sample_replay().unwrap();
+        let result = replay(&s, id, &frame, (4, 8), Component::Y, &mut || false);
+        if count == MAX_ANALYSIS_RECORDS {
+            assert_eq!(result.unwrap(), probe.sample((4, 8), Component::Y).unwrap());
+        } else {
+            assert!(
+                matches!(result,Err(PredictionError::Replay(e)) if e.summary().contains("limit"))
+            );
+        }
     }
 }
