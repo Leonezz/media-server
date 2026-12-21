@@ -1005,7 +1005,7 @@ mod tests {
             let original = store.active_tab().inspect_view.clone().unwrap();
             let field = original
                 .tree
-                .find_by_path("macroblock[0].sub_mv_ref[2]")
+                .find_by_path("macroblock[0].subblock[2].sub_mv_ref")
                 .unwrap();
             let path = original.tree.node_path(field.id);
             store.engine.reduce(AppCommand::SelectSyntaxNode(field.id));
