@@ -9,11 +9,12 @@ use analyzer_playback::{DecodePurpose, FrameError, MAX_ANALYSIS_RECORDS};
 use crate::errors::VideoIssue;
 use wire_codec::{InspectFocus, InspectOptions, WireCodecError, WireDecodeWith, WireInspectWith};
 
+fn same_timeline(a: &Sample, b: &Sample) -> bool {
+    a.track == b.track && a.description == b.description && a.epoch == b.epoch
+}
+
 pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
-    a.track == b.track
-        && a.configuration == b.configuration
-        && a.description == b.description
-        && a.epoch == b.epoch
+    same_timeline(a, b) && a.configuration == b.configuration
 }
 
 pub(super) fn start(session: &AnalysisSession, id: FrameId) -> Option<FrameId> {
@@ -115,9 +116,44 @@ pub(super) struct Seek<'a> {
     pub goal: ReplayGoal,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Configuration {
+    Fixed,
+    PerUnit,
+}
+
+impl Configuration {
+    fn accepts(self, a: Option<Sample>, b: Option<Sample>) -> bool {
+        match (self, a, b) {
+            (Self::PerUnit, Some(a), Some(b))
+                if a.configuration.is_some() && b.configuration.is_some() =>
+            {
+                same_timeline(&a, &b)
+            }
+            _ => continuous(a, b),
+        }
+    }
+}
+
 impl Seek<'_> {
     pub fn run<D: Default>(
         self,
+        cursor: &mut Option<Box<Replay<D>>>,
+        cancelled: impl FnMut() -> bool,
+        blocked: &mut Option<FrameId>,
+        push: impl FnMut(&mut D, &MediaFrame, &mut dyn FnMut() -> bool) -> Result<bool, VideoIssue>,
+    ) -> Result<(), FrameError> {
+        self.run_from(Configuration::Fixed, None, cursor, cancelled, blocked, push)
+    }
+
+    /// A provider resolving parameter sets at every unit can replay a change
+    /// from a cold decoder. That decoder verifies compatibility before using
+    /// earlier pictures. The sample description and epoch still have to match.
+    /// Leading pictures can depend on a validated, earlier restart.
+    pub fn run_from<D: Default>(
+        self,
+        configuration: Configuration,
+        anchor: Option<FrameId>,
         cursor: &mut Option<Box<Replay<D>>>,
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
@@ -135,7 +171,20 @@ impl Seek<'_> {
             ReplayGoal::UnitSyntax | ReplayGoal::Picture(DecodePurpose::Analysis)
         );
         let fail = |msg| VideoIssue::Invalid(msg).at(target.id, "picture.seek");
-        let key = match start(session, target.id) {
+        let target_sample = sample(session, target.id);
+        let candidate = session
+            .nearest_restart_before(anchor.unwrap_or(target.id))
+            .filter(|&id| configuration.accepts(sample(session, id), target_sample));
+        if let Some(anchor) = anchor
+            && (anchor > observe_from
+                || candidate != Some(anchor)
+                || session.frame(anchor).is_none_or(|frame| {
+                    frame.track_id != target.track_id || frame.codec != target.codec
+                }))
+        {
+            return Err(fail("Invalid picture replay anchor"));
+        }
+        let key = match candidate {
             Some(id) => id,
             // A cold codec can still read the independent fields of a
             // missing-reference instruction or an incomplete first key.
@@ -152,6 +201,7 @@ impl Seek<'_> {
             ));
         }
         let key_sample = sample(session, key);
+        let checkpoint = !syntax && continuous(key_sample, target_sample);
         let track = session.track_frames(target.track_id);
         let first = track.partition_point(|&id| id < key);
         let end = track.partition_point(|&id| id <= target.id);
@@ -162,7 +212,8 @@ impl Seek<'_> {
         // Never return partially advanced state to the worker. In particular,
         // a stop inside a multi-picture sample is not a record checkpoint.
         let prior = cursor.take().filter(|r| {
-            r.source == session.source_id
+            checkpoint
+                && r.source == session.source_id
                 && r.track == target.track_id
                 && r.key == key
                 && (r.revision == session.revision || session.extends_revision(r.revision))
@@ -198,7 +249,16 @@ impl Seek<'_> {
                 {
                     return Err("Damaged data. A new restart point is required".into());
                 }
-                if record.codec != target.codec || !continuous(key_sample, sample(session, id)) {
+                // A standalone sequence header is a record, not a sample.
+                // It still consumes the replay budget. The next coded unit
+                // resolves the replacement before the codec can use it.
+                let current = sample(session, id);
+                let header = configuration == Configuration::PerUnit
+                    && record.kind == analyzer_core::FrameKind::Config
+                    && current.is_none();
+                if record.codec != target.codec
+                    || (!header && !configuration.accepts(key_sample, current))
+                {
                     return Err(
                         "Reference crosses a track, configuration or discontinuity boundary".into(),
                     );
@@ -222,7 +282,9 @@ impl Seek<'_> {
         }
         replay.last = target.id;
         replay.revision = session.revision;
-        *cursor = Some(replay);
+        if checkpoint {
+            *cursor = Some(replay);
+        }
         Ok(())
     }
 }
@@ -358,6 +420,61 @@ mod tests {
     };
 
     #[test]
+    fn an_explicit_anchor_must_be_a_real_restart_even_for_partial_syntax() {
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "replay.h264",
+            include_bytes!("../tests/avc_cabac.h264").as_slice().into(),
+            Some(std::path::Path::new("replay.h264")),
+        )
+        .unwrap();
+        let target = session
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.kind == analyzer_core::FrameKind::VideoDelta)
+            .unwrap();
+        let start = session.nearest_restart_before(target.id).unwrap();
+        assert!(start < target.id);
+        let mut visited = Vec::new();
+        let mut cursor = None;
+        let mut blocked = None;
+        for anchor in [target.id, FrameId(u32::MAX), start] {
+            let result = Seek {
+                session: &session,
+                target,
+                observe_from: target.id,
+                goal: ReplayGoal::UnitSyntax,
+            }
+            .run_from(
+                Configuration::PerUnit,
+                Some(anchor),
+                &mut cursor,
+                || false,
+                &mut blocked,
+                |_: &mut (), frame, _| {
+                    visited.push(frame.id);
+                    Ok(true)
+                },
+            );
+            assert!(blocked.is_none());
+            assert!(cursor.is_none(), "partial syntax cannot seed a checkpoint");
+            if anchor != start {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .summary()
+                        .contains("Invalid picture replay anchor")
+                );
+                assert!(visited.is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(visited.first(), Some(&start));
+                assert_eq!(visited.last(), Some(&target.id));
+            }
+        }
+    }
+
+    #[test]
     fn references_require_a_continuous_sample_history() {
         let a = Sample {
             id: SampleId(0),
@@ -396,6 +513,11 @@ mod tests {
             },
         ] {
             assert!(!same_stream(&a, &other));
+            assert!(!Configuration::Fixed.accepts(Some(a), Some(other)));
+            assert_eq!(
+                Configuration::PerUnit.accepts(Some(a), Some(other)),
+                other.configuration == Some(ConfigurationId(5))
+            );
         }
     }
 }

@@ -356,7 +356,7 @@ fn scan_pictures(
         }
         let id = row.id;
         let frame = session.frame(id)?;
-        let key = session.nearest_keyframe_before(id);
+        let key = session.nearest_restart_before(id);
         if frame.is_corrupted || frame.is_error_propagated {
             row.status = ScanStatus::Damaged;
             continue;
