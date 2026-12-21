@@ -138,17 +138,13 @@ impl Map {
             .layout
             .point(component, point)
             .ok_or(EvidenceError::OutsidePicture)?;
-        let s = self
-            .inspection
-            .samples
-            .as_ref()
-            .ok_or_else(|| {
-                if self.inspection.samples_limited() {
-                    EvidenceError::Budget
-                } else {
-                    EvidenceError::NotCaptured
-                }
-            })?;
+        let s = self.inspection.samples.as_ref().ok_or_else(|| {
+            if self.inspection.samples_limited() {
+                EvidenceError::Budget
+            } else {
+                EvidenceError::NotCaptured
+            }
+        })?;
         let plane = component as usize;
         let scale = self.scale(component);
         let (x, y) = (scale.map_or(output.0, |k| k.coded(output.0)), output.1);

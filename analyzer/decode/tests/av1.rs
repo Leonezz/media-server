@@ -152,7 +152,7 @@ fn hidden_update_is_not_displayed_until_requested() {
     assert!(probe.details((81, 66)).is_some());
     assert_eq!(
         probe.sample((81, 66), Component::Y).unwrap_err(),
-        analyzer_playback::regions::EvidenceError::Budget
+        analyzer_playback::regions::EvidenceError::NotCaptured
     );
     let trigger = graph.actions_for_record(FrameId(2)).next().unwrap();
     assert!(matches!(trigger.kind, ActionKind::ShowExisting { .. }));
