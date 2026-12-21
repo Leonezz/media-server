@@ -59,6 +59,8 @@ pub enum DecodeError {
     Limit(&'static str),
     #[error("AVC reference unavailable in L{list} at index {index}")]
     MissingReference { list: usize, index: u8 },
+    #[error("multiple AVC pictures in one access unit")]
+    MultiplePictures,
     #[error("AVC picture decode cancelled")]
     Cancelled,
     #[error("AVC slice {slice}, macroblock {address}")]
@@ -223,7 +225,22 @@ impl Decoder {
         }
 
         let first = &headers[0].0;
+        if headers[1..]
+            .iter()
+            .any(|(h, _)| !first.syntax.same_picture(&h.syntax))
+        {
+            return Err(DecodeError::MultiplePictures);
+        }
         let geometry = Geometry::from_sps(first.sps)?;
+        let signal = first
+            .sps
+            .vui_parameters
+            .as_ref()
+            .and_then(|vui| vui.video_signal_type.as_ref());
+        let full_range = signal.is_some_and(|v| v.video_full_range_flag);
+        let matrix_coefficients = signal
+            .and_then(|v| v.colour_description.as_ref())
+            .map(|c| c.matrix_coefficients);
         if slices.len() > geometry.count() {
             return Err(Invalid("slice count exceeds macroblocks"));
         }
@@ -301,6 +318,8 @@ impl Decoder {
             ready,
             discarded,
             pixels,
+            matrix_coefficients,
+            full_range,
             slices: infos,
             blocks: capture.blocks.then_some(blocks),
             sample,

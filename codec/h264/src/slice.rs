@@ -248,14 +248,14 @@ impl SliceHeader {
         let pic_parameter_set_id = ue(c, f.pic_parameter_set_id, 255)? as u8;
         let (_, p) = sets
             .and_then(|s| s.pictures.get(&pic_parameter_set_id))
-            .ok_or_else(|| {
-                invalid(format!(
-                    "missing H.264 PPS #{pic_parameter_set_id} for slice header"
-                ))
+            .ok_or(H264CodecError::MissingPps {
+                id: pic_parameter_set_id,
             })?;
         let (_, s) = sets
             .and_then(|sets| sets.sequences.get(&p.seq_parameter_set_id))
-            .ok_or_else(|| invalid(format!("missing H.264 SPS #{}", p.seq_parameter_set_id)))?;
+            .ok_or(H264CodecError::MissingSps {
+                id: p.seq_parameter_set_id,
+            })?;
         if idr && (header.nal_ref_idc == 0 || !matches!(slice_type, I | SI)) {
             return Err(invalid("invalid IDR reference or slice type"));
         }

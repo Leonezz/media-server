@@ -86,7 +86,7 @@ impl Blocks<'_, '_> {
         let n = self.context(component, 0, true);
         let list = &mut levels[..width * width];
         self.mb.dc[component] = self.entropy.residual(c, index, cat, n, list)?;
-        if self.mb.dc[component] == 0 {
+        if self.mb.dc[component] == 0 && self.probe.is_none() {
             return Ok([0; 16]);
         }
         let scaling = self.scaling;

@@ -24,7 +24,7 @@ pub struct Slice<'a> {
 pub struct Capture {
     /// Retain the macroblock map after the picture has been filtered.
     pub blocks: bool,
-    /// Visible luma coordinates. Chroma locations use the same coded origin.
+    /// Coded luma coordinates inside the visible crop, before display translation.
     pub point: Option<(u32, u32)>,
 }
 
@@ -38,6 +38,9 @@ pub struct DecodedPicture {
     /// Pending pictures discarded by no_output_of_prior_pics_flag.
     pub discarded: Vec<u32>,
     pub pixels: Arc<Pixels>,
+    /// VUI values from the active sequence, not from a different sample description.
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: bool,
     pub slices: Vec<SliceInfo>,
     /// Raster order, including the coded padding outside the visible window.
     pub blocks: Option<Vec<Macroblock>>,

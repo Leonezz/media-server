@@ -74,18 +74,27 @@ pub(super) fn distance(poc: i64, a: &Reference, b: &Reference) -> Option<Scale> 
 }
 
 impl Inter<'_> {
+    fn neighbour(
+        &self,
+        mb: &Macroblock,
+        ready: u16,
+        list: usize,
+        x: isize,
+        y: isize,
+    ) -> Option<Neighbour> {
+        self.cell(mb, ready, x, y).map(|cell| Neighbour {
+            position: (
+                (self.at.x as isize + 4 * x) as u32,
+                (self.at.y as isize + 4 * y) as u32,
+            ),
+            motion: cell.motion[list],
+        })
+    }
+
     fn candidates(&self, mb: &Macroblock, ready: u16, p: Part, list: usize) -> Candidates {
         let x = p.x as isize;
         let y = p.y as isize;
-        let get = |a: isize, b: isize| {
-            self.cell(mb, ready, a, b).map(|cell| Neighbour {
-                position: (
-                    (self.at.x as isize + 4 * a) as u32,
-                    (self.at.y as isize + 4 * b) as u32,
-                ),
-                motion: cell.motion[list],
-            })
-        };
+        let get = |a, b| self.neighbour(mb, ready, list, a, b);
         [
             get(x - 1, y),
             get(x, y - 1),
@@ -118,7 +127,8 @@ impl Inter<'_> {
 
     pub(super) fn skip(&self, mb: &Macroblock, unit: &mut Unit) {
         let p = Part::whole(1);
-        let neighbours = self.candidates(mb, 0, p, 0);
+        let get = |x, y| self.neighbour(mb, 0, 0, x, y);
+        let mut neighbours = [get(-1, 0), get(0, -1), None];
         let forced_zero = neighbours[..2].iter().any(|n| {
             n.is_none_or(|v| v.motion.is_some_and(|m| m.index == 0 && m.vector == [0; 2]))
         });
@@ -129,6 +139,8 @@ impl Inter<'_> {
                 vector: [0; 2],
             }
         } else {
+            // The forced-zero branch does not consult C or its fallback D.
+            neighbours[2] = get(4, -1).or_else(|| get(-1, -1));
             predictor(neighbours, 0, p)
         };
         unit.method = Method::Skip { forced_zero };
@@ -192,7 +204,7 @@ impl Inter<'_> {
                 let Some(index) = index else {
                     continue;
                 };
-                let pred = if zero_fallback || (index == 0 && col_zero) {
+                let pred = if zero_fallback {
                     Predictor {
                         neighbours: inputs[list],
                         rule: Rule::DirectZero,
@@ -202,7 +214,14 @@ impl Inter<'_> {
                     predictor(inputs[list], index, full)
                 };
                 unit.predictors[list] = Some(pred);
-                unit.motion[list] = Some(inferred(index, pred.vector));
+                // Keep the spatial predictor and the independent colZeroFlag
+                // decision distinct, even when both produce a zero vector.
+                let vector = if index == 0 && col_zero {
+                    [0; 2]
+                } else {
+                    pred.vector
+                };
+                unit.motion[list] = Some(inferred(index, vector));
             }
             unit.method = Method::SpatialDirect {
                 zero_fallback,

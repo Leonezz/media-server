@@ -215,10 +215,10 @@ pub(super) struct Probe {
 
 impl Probe {
     pub fn new(geometry: Geometry, (x, y): (u32, u32)) -> Result<Self> {
-        if x >= geometry.crop.width || y >= geometry.crop.height {
+        if !geometry.crop.contains((x, y)) {
             return Err(Invalid("selected point outside crop"));
         }
-        let point = (x + geometry.crop.x, y + geometry.crop.y);
+        let point = (x, y);
         let planes = (0..geometry.plane_count())
             .map(|i| {
                 let shift = usize::from(i != 0);
@@ -238,15 +238,15 @@ impl Probe {
     pub fn before_filter(&mut self, pixels: &Pixels) {
         for (p, plane) in self.planes.iter_mut().zip(&pixels.planes) {
             let (x, y) = p.point;
-            let x0 = x.saturating_sub(4).max(plane.crop.x);
-            let y0 = y.saturating_sub(4).max(plane.crop.y);
-            let width = (x + 5).min(plane.crop.x + plane.crop.width) - x0;
-            let height = (y + 5).min(plane.crop.y + plane.crop.height) - y0;
+            let crop = plane.crop;
+            let n = crop.width.min(crop.height).min(8);
+            let center =
+                |v: u32, start, extent| v.saturating_sub(n / 2).clamp(start, start + extent - n);
             let rect = Rect {
-                x: x0,
-                y: y0,
-                width,
-                height,
+                x: center(x, crop.x, crop.width),
+                y: center(y, crop.y, crop.height),
+                width: n,
+                height: n,
             };
             p.filter.rect = rect;
             p.filter.before = plane.region(rect);
