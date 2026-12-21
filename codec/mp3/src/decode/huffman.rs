@@ -1,0 +1,208 @@
+//! ISO/IEC 11172-3 §2.4.2.7 and §2.4.3.4.6. A channel's bit budget
+//! ends at part2_3_length, even when the next channel shares its last byte.
+
+use wire_codec::{BitCursor, SyntaxValue, WireSchema};
+
+use super::{DecodeError, main_data::Budget, tables::*};
+
+/// Positive edges index branch nodes. Negative edges encode a leaf as
+/// !symbol. Zero is reserved for uninitialized edges during construction.
+pub(super) struct Tree<const N: usize>([[i16; 2]; N]);
+
+impl<const N: usize> Tree<N> {
+    pub(super) const fn build(dimension: usize, codes: [u32; N]) -> Self {
+        let mut nodes = [[0i16; 2]; N];
+        let mut next = 1;
+        let mut i = 0;
+        while i < N {
+            let mut node = 0;
+            let mut shift = codes[i].ilog2();
+            assert!(shift > 0 && shift <= 19);
+            loop {
+                shift -= 1;
+                let bit = ((codes[i] >> shift) & 1) as usize;
+                let edge = &mut nodes[node][bit];
+                if shift == 0 {
+                    assert!(*edge == 0);
+                    let symbol = match i.checked_div(dimension) {
+                        Some(row) => 16 * row + i % dimension,
+                        None => i,
+                    };
+                    *edge = !(symbol as i16);
+                    break;
+                }
+                assert!(*edge >= 0);
+                if *edge == 0 {
+                    *edge = next as i16;
+                    next += 1;
+                }
+                node = *edge as usize;
+            }
+            i += 1;
+        }
+        // A complete binary tree with N leaves has exactly N-1 branches.
+        assert!(next == N - 1);
+        Self(nodes)
+    }
+}
+
+type Book = &'static [[i16; 2]];
+
+fn book(id: u8, bit: usize) -> Result<(Book, usize), DecodeError> {
+    let tree: Book = match id {
+        1 => &BOOK_1.0,
+        2 => &BOOK_2.0,
+        3 => &BOOK_3.0,
+        5 => &BOOK_5.0,
+        6 => &BOOK_6.0,
+        7 => &BOOK_7.0,
+        8 => &BOOK_8.0,
+        9 => &BOOK_9.0,
+        10 => &BOOK_10.0,
+        11 => &BOOK_11.0,
+        12 => &BOOK_12.0,
+        13 => &BOOK_13.0,
+        15 => &BOOK_15.0,
+        16..=23 => &BOOK_16.0,
+        24..=31 => &BOOK_24.0,
+        _ => return Err(DecodeError::InvalidTable { table: id, bit }),
+    };
+    let escape = match id {
+        16..=23 => [1, 2, 3, 4, 6, 8, 10, 13][usize::from(id - 16)],
+        24..=31 => [4, 5, 6, 7, 8, 9, 11, 13][usize::from(id - 24)],
+        _ => 0,
+    };
+    Ok((tree, escape))
+}
+
+/// Probe just the prefix length before committing the variable-width
+/// field. Padding past the end of the probe can never be consumed.
+fn probe(tree: Book, budget: &Budget<'_>) -> (u8, usize) {
+    let pos = budget.pos;
+    let start = pos / 8;
+    let bytes = budget.probe;
+    let mut word =
+        u32::from_be_bytes(bytes[start..start + 4].try_into().expect("padded probe")) << (pos % 8);
+    // A malformed prefix must fail identically regardless of bits in the
+    // next channel. Nineteen is the longest code in Table B.7.
+    let available = (budget.end - pos).min(19);
+    word &= !(u32::MAX >> available);
+    let mut node = 0;
+    let mut width = 0;
+    loop {
+        let edge = tree[node][(word >> 31) as usize];
+        width += 1;
+        if edge < 0 {
+            return ((!edge) as u8, width);
+        }
+        node = edge as usize;
+        word <<= 1;
+    }
+}
+
+#[derive(WireSchema)]
+#[wire_scope(pair)]
+#[wire_scope(quad)]
+#[wire_transient(code, binary)]
+#[wire_transient(linbits_x)]
+#[wire_transient(linbits_y)]
+#[wire_transient(sign_v)]
+#[wire_transient(sign_w)]
+#[wire_transient(sign_x)]
+#[wire_transient(sign_y)]
+#[wire_computed(table)]
+#[wire_computed(v)]
+#[wire_computed(w)]
+#[wire_computed(x)]
+#[wire_computed(y)]
+#[wire_scope(stuffing)]
+#[wire_transient(bits, binary)]
+struct Symbols;
+
+fn pair(
+    b: &mut impl BitCursor,
+    budget: &mut Budget<'_>,
+    id: u8,
+    out: &mut [i16],
+) -> Result<(), DecodeError> {
+    let f = &Symbols::F;
+    let (tree, escape) = book(id, budget.pos)?;
+    let (symbol, width) = probe(tree, budget);
+    b.computed(f.table, || (SyntaxValue::UInt(id.into()), None));
+    budget.read(b, f.code, width)?;
+    for (i, value) in out.iter_mut().enumerate() {
+        let mut magnitude = i16::from(if i == 0 { symbol >> 4 } else { symbol & 15 });
+        if magnitude == 15 && escape != 0 {
+            magnitude += budget.read(b, [f.linbits_x, f.linbits_y][i], escape)? as i16;
+        }
+        if magnitude != 0 && budget.read(b, [f.sign_x, f.sign_y][i], 1)? != 0 {
+            magnitude = -magnitude;
+        }
+        *value = magnitude;
+        b.computed([f.x, f.y][i], || (SyntaxValue::Int(magnitude.into()), None));
+    }
+    Ok(())
+}
+
+pub(super) fn decode(
+    b: &mut impl BitCursor,
+    budget: &mut Budget<'_>,
+    pairs: usize,
+    regions: [(usize, u8); 3],
+    table_b: bool,
+    lines: &mut [i16; 576],
+) -> Result<usize, DecodeError> {
+    let f = &Symbols::F;
+    let mut line = 0;
+    for (end, id) in regions {
+        let limit = end.min(2 * pairs);
+        if id == 0 {
+            line = limit;
+            continue;
+        }
+        while line < limit {
+            b.scope_indexed(f.pair, (line / 2) as u32, |b| {
+                pair(b, budget, id, &mut lines[line..line + 2])
+            })?;
+            line += 2;
+        }
+    }
+
+    let mut quad = 0;
+    let tree: Book = if table_b { &BOOK_33.0 } else { &BOOK_32.0 };
+    while line + 4 <= 576 && budget.pos < budget.end {
+        let (symbol, width) = probe(tree, budget);
+        // A trailing incomplete count1 code (including its signs) belongs
+        // to stuffing. Do not borrow even a single bit from the next part2.
+        if width + symbol.count_ones() as usize > budget.end - budget.pos {
+            break;
+        }
+        b.scope_indexed(f.quad, quad, |b| {
+            budget.read(b, f.code, width)?;
+            let signs = [f.sign_v, f.sign_w, f.sign_x, f.sign_y];
+            for i in 0..4 {
+                let value = if symbol & (8 >> i) == 0 {
+                    0
+                } else if budget.read(b, signs[i], 1)? != 0 {
+                    -1
+                } else {
+                    1
+                };
+                lines[line + i] = value;
+                b.computed([f.v, f.w, f.x, f.y][i], || {
+                    (SyntaxValue::Int(value.into()), None)
+                });
+            }
+            Ok::<_, DecodeError>(())
+        })?;
+        quad += 1;
+        line += 4;
+    }
+    let stuffing = budget.end - budget.pos;
+    for i in 0..stuffing.div_ceil(64) {
+        b.scope_indexed(f.stuffing, i as u32, |b| {
+            budget.read(b, f.bits, (budget.end - budget.pos).min(64))
+        })?;
+    }
+    Ok(stuffing)
+}
