@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { parse } from 'parse5';
 import { landingPage, locales, origin } from '../scripts/landing.mjs';
+import { previewRun } from '../scripts/preview-run.mjs';
 import { packageCatalog, repository } from '../scripts/packages.mjs';
 
 const version = '1.3.7';
@@ -160,4 +161,37 @@ test('a mismatched version, corrupt archive, duplicate or missing entry blocks a
   await assert.rejects(packageCatalog(out, env), /Unverified package yams-probe/);
   await rm(join(dir, 'SHA256SUMS-macos-aarch64'));
   await assert.rejects(packageCatalog(out, env), /Missing checksum/);
+});
+
+test('Pages only reuses complete master previews with unchanged native inputs', () => {
+  const repo = 'owner/repo';
+  const run = { head_repository: { full_name: repo }, head_branch: 'master', event: 'push',
+    path: '.github/workflows/pages.yml', conclusion: 'success', head_sha: 'old' };
+  const candidate = { workflow_run: { id: 41, head_branch: 'master' } };
+  const packages = ['linux-aarch64', 'linux-x86_64', 'macos-x86_64', 'macos-aarch64',
+    'desktop-macos-aarch64', 'desktop-macos-x86_64', 'desktop-linux-x86_64'].map(p => ({ name: 'yams-packages-' + p }));
+  const change = { filename: 'landing/quickstart.js' };
+  function select({ meta = {}, candidates = [candidate], artifacts = packages, files = [change], status = 'ahead' } = {}) {
+    return previewRun(path => ({
+      'actions/artifacts': { artifacts: candidates },
+      'actions/runs/41': { ...run, ...meta },
+      'compare/old...new': { status, files },
+      'actions/runs/41/artifacts': { artifacts },
+    })[path.split('?')[0]], repo, 'new');
+  }
+  assert.equal(select(), 41);
+  assert.equal(select({ meta: { event: 'workflow_dispatch' } }), 41);
+  for (const meta of [{ event: 'pull_request' }, { event: 'workflow_run' }, { head_branch: 'topic' },
+    { path: '.github/workflows/yams-release.yml' }, { head_repository: { full_name: 'another/repo' } },
+    { conclusion: 'failure' }]) assert.equal(select({ meta }), null);
+  assert.equal(select({ candidates: [{ ...candidate, expired: true }] }), null);
+  assert.equal(select({ artifacts: packages.slice(1) }), null);
+  assert.equal(select({ artifacts: packages.map((a, i) => ({ ...a, expired: !i })) }), null);
+  assert.equal(select({ status: 'diverged' }), null);
+  assert.equal(select({ files: Array(300).fill(change) }), null);
+  assert.equal(select({ files: [{ ...change, previous_filename: 'src/lib.rs' }] }), null);
+  for (const filename of ['Cargo.toml', 'src/main.rs', 'config/config.example.ini',
+    'analyzer/gpui/assets/analyzer.svg', '.github/workflows/yams-packages.yml']) {
+    assert.equal(select({ files: [{ filename }] }), null);
+  }
 });

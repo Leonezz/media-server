@@ -10,6 +10,8 @@ on:
       - 'config/config.example.ini'
       - '.github/workflows/pages.yml'
       - '.github/workflows/yams-packages.yml'
+      - '.github/workflows/yams-desktop.yml'
+      - '.github/actions/yams-rust/**'
       - '.github/workflows/yams-release.yml'
   push:
     branches: [master]
@@ -21,6 +23,8 @@ on:
       - 'config/config.example.ini'
       - '.github/workflows/pages.yml'
       - '.github/workflows/yams-packages.yml'
+      - '.github/workflows/yams-desktop.yml'
+      - '.github/actions/yams-rust/**'
       - '.github/workflows/yams-release.yml'
   workflow_dispatch:
   # Releases created by GITHUB_TOKEN do not trigger release:published.
@@ -31,6 +35,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   channel:
@@ -43,6 +48,7 @@ jobs:
     outputs:
       tag: ${{ steps.latest.outputs.tag }}
       bootstrap: ${{ steps.latest.outputs.bootstrap }}
+      preview_run: ${{ steps.preview.outputs.run }}
     steps:
       - id: latest
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
@@ -58,8 +64,32 @@ jobs:
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
           fi
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.latest.outputs.bootstrap == 'true' && github.event_name == 'push'
+        with:
+          persist-credentials: false
+      - id: preview
+        name: Look for a matching verified preview on master
+        if: steps.latest.outputs.bootstrap == 'true' && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'JS' >> "$GITHUB_OUTPUT"
+          import { execFileSync } from 'node:child_process';
+          import { previewRun } from './studio/scripts/preview-run.mjs';
+          const repo = process.env.GITHUB_REPOSITORY;
+          const api = path => JSON.parse(execFileSync('gh', ['api', 'repos/' + repo + '/' + path],
+            { maxBuffer: 32 * 1024 * 1024 }));
+          try {
+            const run = previewRun(api, repo, process.env.GITHUB_SHA);
+            if (run) console.log('run=' + run);
+          } catch {
+            console.warn('::warning::Could not look up a matching Pages run. Building fresh previews.');
+          }
+          JS
+
   packages:
-    if: needs.channel.outputs.bootstrap == 'true'
+    if: needs.channel.outputs.bootstrap == 'true' && needs.channel.outputs.preview_run == ''
     needs: channel
     uses: ./.github/workflows/yams-packages.yml
 
@@ -68,7 +98,8 @@ jobs:
     needs: [channel, packages]
     if: >-
       !cancelled() && needs.channel.result == 'success' &&
-      (needs.packages.result == 'success' || (needs.packages.result == 'skipped' && needs.channel.outputs.bootstrap != 'true'))
+      (needs.packages.result == 'success' || (needs.packages.result == 'skipped' &&
+       (needs.channel.outputs.bootstrap != 'true' || needs.channel.outputs.preview_run != '')))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -96,6 +127,15 @@ jobs:
           pattern: yams-packages-*
           merge-multiple: true
           path: packages
+      - name: Reuse the verified master preview
+        if: needs.channel.outputs.preview_run != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.channel.outputs.preview_run }}
+          pattern: yams-packages-*
+          merge-multiple: true
+          path: packages
       - name: Fetch the pinned release manifest
         if: needs.channel.outputs.tag != ''
         env:
@@ -107,18 +147,17 @@ jobs:
           echo "YAMS_CHANNEL=published" >> "$GITHUB_ENV"
           echo "YAMS_PACKAGES=../packages" >> "$GITHUB_ENV"
       - name: Use matching previews before the first release
-        if: needs.packages.result == 'success'
-        env:
-          VERSION: ${{ needs.packages.outputs.version }}
+        if: needs.channel.outputs.bootstrap == 'true'
         run: |
-          echo "YAMS_VERSION=$VERSION" >> "$GITHUB_ENV"
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          echo "YAMS_VERSION=$version" >> "$GITHUB_ENV"
           echo "YAMS_CHANNEL=preview" >> "$GITHUB_ENV"
           echo "YAMS_PACKAGES=../packages" >> "$GITHUB_ENV"
       - name: Assemble the static site
         working-directory: studio
         run: npm run build:pages
       - name: Verify downloaded bytes after HTTP content decoding
-        if: needs.packages.result == 'success'
+        if: needs.channel.outputs.bootstrap == 'true'
         working-directory: studio
         run: |
           set -euo pipefail

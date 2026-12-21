@@ -3,6 +3,7 @@
 // go over the network to the real, separately bound, loopback yam_server.
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { chromium } from 'playwright';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const pagesOrigin = 'https://yams.zhuwenq.cc';
@@ -66,7 +67,27 @@ async function checkMobileDiagram(page) {
   await page.setViewportSize(original);
 }
 
-async function checkToolSelection(page, site) {
+const site = pagesOrigin + '/media-server/';
+
+function servePage(route) {
+  const path = new URL(route.request().url()).pathname.slice('/media-server/'.length);
+  return route.fulfill({ path: join('dist/pages', path, path.endsWith('/') || path === '' ? 'index.html' : '') });
+}
+
+// The media checks can run before all native installers have landed. Run the
+// same navigation checks again against the final, non-empty release catalog.
+if (process.argv.includes('--downloads')) {
+  const browser = await chromium.launch({ executablePath: process.env.STUDIO_CHROME, channel: process.env.STUDIO_CHROME_CHANNEL });
+  try {
+    const page = await browser.newPage();
+    await page.route('**/*', route => route.request().url().startsWith(site) ? servePage(route) : route.abort());
+    await checkToolSelection(page, true);
+  } finally {
+    await browser.close();
+  }
+}
+
+async function checkToolSelection(page, requireDownloads = false) {
   await page.goto(site + 'en/#client');
   await checkMobileDiagram(page);
   await page.locator('#client a[href="#download-client"]').click();
@@ -77,6 +98,7 @@ async function checkToolSelection(page, site) {
   await page.locator('[data-product="yams-analyzer"]').click();
   await page.locator('[data-product="yams-analyzer"][aria-current]').waitFor();
   assert.match(await page.locator('#source-start code').textContent(), /--bin yams-analyzer/);
+  if (requireDownloads) await page.locator('#platform').waitFor();
   if (await page.locator('#platform').isVisible()) {
     const catalog = JSON.parse(await page.locator('#packages').textContent());
     const label = catalog.preview ? 'Preview' : catalog.version.includes('-alpha.') ? 'Alpha' : 'Release';
@@ -155,7 +177,6 @@ async function sessionProgress(api) {
 export async function testHostedStudio(browser, base, api, sleepUntil) {
   await checkWebTransport(browser, base, (await api('server-info')).moq);
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
-  const site = pagesOrigin + '/media-server/';
   const thirdParty = 'https://other.example/embed';
   const errors = [];
   const traffic = [];
@@ -197,10 +218,7 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
     if (url === thirdParty) {
       return route.fulfill({ contentType: 'text/html', body: `<iframe src="${site}studio/"></iframe>` });
     }
-    if (url.startsWith(site)) {
-      const path = new URL(url).pathname.slice('/media-server/'.length);
-      return route.fulfill({ path: join('dist/pages', path, path.endsWith('/') || path === '' ? 'index.html' : '') });
-    }
+    if (url.startsWith(site)) return servePage(route);
     if (url.startsWith(base + '/')) {
       traffic.push(url);
       // A delayed subscriber DELETE must still finish before WHIP teardown.
@@ -219,7 +237,7 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
     await foreign.getByRole('link', { name: '请在独立标签页打开 Studio' }).waitFor();
     assert.equal(await foreign.locator('input').count(), 0);
     assert.deepEqual(traffic, []);
-    await checkToolSelection(page, site);
+    await checkToolSelection(page);
     assert.deepEqual(traffic, []);
     // Clipboard access is optional. The complete prompt must remain copyable.
     await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { value: undefined }); });

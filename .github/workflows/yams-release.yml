@@ -2,15 +2,25 @@ name: YAMS release
 
 on:
   workflow_dispatch:
+    inputs:
+      intel_jobs:
+        description: Parallel Cargo tasks on the Intel Mac preview runners
+        type: choice
+        options: ['4', '3']
+        default: '4'
   pull_request:
     paths:
       - .github/workflows/yams-release.yml
       - .github/workflows/yams-packages.yml
+      - .github/workflows/yams-desktop.yml
+      - .github/actions/yams-rust/**
       - analyzer/gpui/assets/analyzer.svg
       - analyzer/gpui/packaging/**
       - analyzer/gpui/src/platform/update.rs
       - analyzer/gpui/src/platform/update/**
       - studio/scripts/packages.mjs
+      - studio/scripts/build-pages.mjs
+      - studio/tests/hosted-studio.browser.mjs
   push:
     tags: ["v[0-9]*"]
 
@@ -25,6 +35,9 @@ jobs:
   packages:
     if: github.event_name != 'push' || !github.event.deleted
     uses: ./.github/workflows/yams-packages.yml
+    with:
+      test_studio: true
+      intel_jobs: ${{ inputs.intel_jobs || '4' }}
     # Preview runs and website builds never receive release credentials.
     secrets:
       ANALYZER_UPDATE_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.ANALYZER_UPDATE_PRIVATE_KEY || '' }}
@@ -58,22 +71,20 @@ jobs:
           pattern: yams-packages-*
           merge-multiple: true
           path: packages
-      - name: Verify every binary and build the landing page and Studio
+      - name: Verify every binary and assemble the download pages
         working-directory: studio
         run: |
           npm ci
-          npm test
-          npm run build
-          npm run build:pages
-      - name: Exercise the packaged server and Studio before publishing
+          node scripts/build-pages.mjs --landing-only
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yams-tested-studio
+          path: studio/dist/pages/studio
+      - name: Check the final download catalog in Chrome
+        working-directory: studio
         env:
           STUDIO_CHROME_CHANNEL: chrome
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          app="yam_server-v$YAMS_VERSION-linux-x86_64"
-          tar -xzf "packages/$app.tar.gz" -C "$RUNNER_TEMP"
-          YAM_SERVER="$RUNNER_TEMP/$app/yam_server" npm --prefix studio run test:browser -- --pages
+        run: node tests/hosted-studio.browser.mjs --downloads
       - name: Check the extracted site and assemble one release manifest
         shell: bash
         run: |
