@@ -35,7 +35,7 @@ pub enum DecodeError {
     Header(#[from] Av1CodecError),
     #[error("AV1 tile data: {0}")]
     Tile(#[from] TileError),
-    #[error("AV1 reconstruction supports Main profile, 4:2:0 at 8 or 10 bits")]
+    #[error("unsupported AV1 profile, sample depth or chroma format")]
     Unsupported,
     #[error("AV1 picture assembly: {0}")]
     Assembly(&'static str),
@@ -124,7 +124,6 @@ impl Decoder {
     pub fn supports(sequence: &Av1SequenceHeader) -> bool {
         let color = sequence.color_config;
         sequence.seq_profile == Av1Profile::Main
-            && !color.mono_chrome
             && color.subsampling_x
             && color.subsampling_y
             && color.bit_depth != Av1BitDepth::Bit12
@@ -452,13 +451,7 @@ fn reconstruct_picture(
                     references,
                     reconstruction,
                 });
-            Inspection::new(
-                seq.tools.use_128x128_superblock,
-                header.width,
-                header.height,
-                tiles,
-                samples,
-            )
+            Inspection::new(seq, header.width, header.height, tiles, samples)
         });
         (reference, reconstructed.used, inspection)
     };

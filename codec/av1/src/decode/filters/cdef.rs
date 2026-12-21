@@ -185,7 +185,7 @@ pub(super) fn run(
                 } else {
                     0
                 };
-                for plane in 0..3 {
+                for plane in 0..src.planes.len() {
                     let sub = usize::from(plane != 0);
                     let extent = 8 >> sub;
                     let (initial, primary, secondary) = if plane == 0 {

@@ -336,6 +336,23 @@ pub struct Av1ColorConfig {
     pub separate_uv_delta_q: bool,
 }
 
+impl Av1ColorConfig {
+    /// Number of independently coded planes (§5.5.2).
+    pub const fn plane_count(self) -> usize {
+        if self.mono_chrome { 1 } else { 3 }
+    }
+
+    /// Subsampling exponents relative to the luma grid for a present plane.
+    #[cfg(feature = "decode")]
+    pub(crate) const fn subsampling(self, plane: usize) -> (usize, usize) {
+        if plane == 0 {
+            (0, 0)
+        } else {
+            (self.subsampling_x as usize, self.subsampling_y as usize)
+        }
+    }
+}
+
 impl Default for Av1ColorConfig {
     fn default() -> Self {
         Self {

@@ -4,6 +4,8 @@
 
 use std::{ops::Range, sync::Arc};
 
+use crate::seq::{Av1ColorConfig, Av1SequenceHeader};
+
 use super::{
     Frame,
     filters::Stages,
@@ -42,7 +44,7 @@ pub struct Samples {
 
 #[derive(Debug)]
 pub struct Recording {
-    pub cells: [Vec<Cell>; 3],
+    pub cells: Box<[Vec<Cell>]>,
     predictions: Vec<Prediction>,
     prediction_limit: usize,
     blocks: Vec<Range<usize>>,
@@ -62,7 +64,7 @@ impl Recording {
         // Charge cells and the pre-filter, deblocked and CDEF surfaces at
         // coded size. The final resampling stage uses the wider output grid.
         let coded = frame.planes.iter().map(|p| p.data.len()).sum::<usize>();
-        let output = Frame::padded_samples(output_width, frame.height)?;
+        let output = frame.padded_samples(output_width)?;
         let base = coded
             .checked_mul(size_of::<Cell>() + 3 * size_of::<u16>())?
             .checked_add(output.checked_mul(size_of::<u16>())?)?
@@ -73,7 +75,7 @@ impl Recording {
     pub(super) fn new(frame: &Frame, output_width: usize, tiles: &[Tile]) -> Option<Self> {
         let count = tiles.iter().map(|tile| tile.blocks.len()).sum::<usize>();
         let prediction_limit = Self::prediction_budget(frame, output_width, count, Self::LIMIT)?;
-        let mut cells = std::array::from_fn(|_| Vec::new());
+        let mut cells = vec![Vec::new(); frame.planes.len()].into_boxed_slice();
         for (buffer, plane) in cells.iter_mut().zip(&frame.planes) {
             buffer.try_reserve_exact(plane.data.len()).ok()?;
             buffer.resize(plane.data.len(), Cell::default());
@@ -138,7 +140,8 @@ pub struct Inspection {
     pub superblock: usize,
     pub tiles: Vec<Tile>,
     pub samples: Option<Samples>,
-    strides: [usize; 3],
+    color: Av1ColorConfig,
+    sizes: [(usize, usize); 3],
     map: [Vec<Location>; 3],
     offsets: Vec<usize>,
     cdef: Vec<Cdef>,
@@ -147,14 +150,22 @@ pub struct Inspection {
 
 impl Inspection {
     pub(super) fn new(
-        large: bool,
+        seq: &Av1SequenceHeader,
         width: usize,
         height: usize,
         tiles: Vec<Tile>,
         samples: Option<Samples>,
     ) -> Self {
-        let strides = [width.div_ceil(4), width.div_ceil(8), width.div_ceil(8)];
-        let rows = [height.div_ceil(4), height.div_ceil(8), height.div_ceil(8)];
+        let color = seq.color_config;
+        let sizes = std::array::from_fn(|p| {
+            if p >= color.plane_count() {
+                return (0, 0);
+            }
+            let (sx, sy) = color.subsampling(p);
+            (width.div_ceil(1 << sx), height.div_ceil(1 << sy))
+        });
+        let strides = sizes.map(|(w, _)| w.div_ceil(4));
+        let rows = sizes.map(|(_, h)| h.div_ceil(4));
         let mut map: [Vec<Location>; 3] =
             std::array::from_fn(|p| vec![Location::NONE; strides[p] * rows[p]]);
         let mut offsets = Vec::with_capacity(tiles.len());
@@ -192,10 +203,15 @@ impl Inspection {
         cdef.sort_unstable_by_key(|c| (c.y, c.x));
         restoration.sort_unstable_by_key(|r| (r.plane, r.row, r.col));
         Self {
-            superblock: if large { 128 } else { 64 },
+            superblock: if seq.tools.use_128x128_superblock {
+                128
+            } else {
+                64
+            },
             tiles,
             samples,
-            strides,
+            color,
+            sizes,
             map,
             offsets,
             cdef,
@@ -210,10 +226,11 @@ impl Inspection {
     /// Resolve plane coordinates to a frame-wide block ordinal, its mode
     /// record, and the exact transform covering the sample.
     pub fn at(&self, plane: usize, x: usize, y: usize) -> Option<(usize, &Leaf, &Transform)> {
-        let stride = *self.strides.get(plane)?;
-        if x / 4 >= stride {
+        let &(width, height) = self.sizes.get(plane)?;
+        if x >= width || y >= height {
             return None;
         }
+        let stride = width.div_ceil(4);
         let index = (y / 4).checked_mul(stride)?.checked_add(x / 4)?;
         let hit = *self.map[plane].get(index)?;
         let slot = usize::from(hit.tile);
@@ -227,8 +244,12 @@ impl Inspection {
     }
 
     pub fn cdef_index(&self, plane: usize, x: usize, y: usize) -> Option<u8> {
-        let scale = usize::from(plane != 0);
-        let key = (((y << scale) & !63) as u16, ((x << scale) & !63) as u16);
+        let &(width, height) = self.sizes.get(plane)?;
+        if x >= width || y >= height {
+            return None;
+        }
+        let (sx, sy) = self.color.subsampling(plane);
+        let key = (((y << sy) & !63) as u16, ((x << sx) & !63) as u16);
         self.cdef
             .binary_search_by_key(&key, |c| (c.y, c.x))
             .ok()
@@ -245,14 +266,17 @@ impl Inspection {
         y: usize,
     ) -> Option<&Restoration> {
         let layout = &header.restoration;
-        let sub = usize::from(plane > 0);
+        if plane >= self.color.plane_count() {
+            return None;
+        }
+        let (sx, sy) = self.color.subsampling(plane);
         let size = *layout.unit_size.get(plane)?;
-        let width = header.upscaled_width.div_ceil(1 << sub);
-        let height = header.height.div_ceil(1 << sub);
+        let width = header.upscaled_width.div_ceil(1 << sx);
+        let height = header.height.div_ceil(1 << sy);
         if size == 0 || x >= width || y >= height || layout.frame_restoration_type[plane] == 0 {
             return None;
         }
-        let row = ((y + (8 >> sub)) / size).min(layout.unit_count(plane, height) - 1);
+        let row = ((y + (8 >> sy)) / size).min(layout.unit_count(plane, height) - 1);
         let col = (x / size).min(layout.unit_count(plane, width) - 1);
         let key = (plane as u8, row as u16, col as u16);
         let idx = self
@@ -269,14 +293,14 @@ mod tests {
 
     #[test]
     fn samples_and_wider_output_leave_only_the_remaining_budget_for_predictions() {
-        let frame = Frame::new(97, 65, 10).unwrap();
+        let frame = Frame::new(97, 65, Av1ColorConfig::default()).unwrap();
         let coded = 128 * 128 * 3 / 2;
         let scaled = 256 * 128 * 3 / 2;
         let samples = coded * (size_of::<Cell>() + 3 * size_of::<u16>())
             + scaled * size_of::<u16>()
             + 3 * size_of::<Range<usize>>();
-        assert_eq!(Frame::padded_samples(97, 65), Some(coded));
-        assert_eq!(Frame::padded_samples(194, 65), Some(scaled));
+        assert_eq!(frame.padded_samples(97), Some(coded));
+        assert_eq!(frame.padded_samples(194), Some(scaled));
         assert_eq!(
             Recording::prediction_budget(&frame, 194, 3, samples - 1),
             None

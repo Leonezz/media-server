@@ -242,7 +242,7 @@ pub(super) fn run(
     };
     let luma = Texture::generate(grain, 0, src.bit_depth, None);
     synthesis.plane(0, &luma, &mut out, cancelled)?;
-    for plane in 1..3 {
+    for plane in 1..src.planes.len() {
         check_cancelled(cancelled)?;
         let chroma = Texture::generate(grain, plane, src.bit_depth, Some(&luma));
         synthesis.plane(plane, &chroma, &mut out, cancelled)?;

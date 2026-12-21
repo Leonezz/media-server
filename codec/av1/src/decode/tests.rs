@@ -100,6 +100,59 @@ fn assert_invalid_id(error: DecodeError) {
 }
 
 #[test]
+fn main_monochrome_has_one_native_plane_in_every_stage() {
+    // aomenc --monochrome --cpu-used=8 --cq-level=28 --lag-in-frames=0.
+    // dav1d gray/gray10le output: constant 81 and 324 respectively.
+    let inter: &[u8] = &[
+        0x32, 0x10, 0x30, 3, 0xc0, 0x80, 0, 0, 0x46, 0xb8, 0, 0, 9, 0, 8, 0, 0x76, 0x90,
+    ];
+    for (seq, key, depth, value) in [
+        (
+            &[0, 0, 0, 1, 0x9f, 0xf9, 0xb5, 0xf3, 0x44],
+            &[
+                0x32, 0x0d, 0x10, 0, 0x8c, 0, 0, 8, 0, 0, 1, 0x10, 0xd3, 0x86, 0x10,
+            ],
+            8,
+            81,
+        ),
+        (
+            &[0, 0, 0, 1, 0x9f, 0xf9, 0xb5, 0xf3, 0xc4],
+            &[
+                0x32, 0x0d, 0x10, 0, 0x90, 0x80, 0, 8, 0, 0, 1, 0x10, 0xd3, 0x83, 0xd0,
+            ],
+            10,
+            324,
+        ),
+    ] {
+        let mut full = decoder(seq);
+        for bytes in [key.as_slice(), inter] {
+            let report = DecodedObu::inspect_slice_with(bytes, request(&mut full, &mut || false));
+            assert!(!report.tree.is_partial());
+            let picture = report.parsed.unwrap().picture.unwrap();
+            let display = picture.display.unwrap();
+            assert_eq!((display.planes.len(), display.bit_depth), (1, depth));
+            assert_eq!(display.planes[0].rows().flatten().count(), 256);
+            assert!(display.planes[0].rows().flatten().all(|&v| v == value));
+            let inspection = picture.inspection.unwrap();
+            let samples = inspection.samples.as_ref().unwrap();
+            assert_eq!(samples.before.planes.len(), 1);
+            assert_eq!(samples.reconstruction.cells.len(), 1);
+            for tile in &inspection.tiles {
+                assert!(tile.blocks.iter().all(|b| !b.chroma));
+                assert!(tile.transforms.iter().all(|t| t.plane == 0));
+            }
+            assert!(inspection.prediction(0, 15, 15).is_ok());
+            assert!(inspection.at(1, 0, 0).is_none());
+            assert!(inspection.cdef_index(1, 0, 0).is_none());
+            assert!(matches!(
+                inspection.prediction(1, 0, 0),
+                Err(super::PredictionError::OutsidePicture)
+            ));
+        }
+    }
+}
+
+#[test]
 fn frame_ids_advance_on_commit_even_without_a_slot_refresh() {
     let mut full = decoder(ID_SEQ);
     let mut syntax = SyntaxReader::new(full.sequence().clone());

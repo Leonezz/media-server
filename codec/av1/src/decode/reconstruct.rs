@@ -79,11 +79,7 @@ pub(super) fn picture(
     capture: Capture,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Reconstructed, TileError> {
-    let frame = Frame::new(
-        header.width,
-        header.height,
-        seq.color_config.bit_depth.as_u8(),
-    )?;
+    let frame = Frame::new(header.width, header.height, seq.color_config)?;
     let recording = if capture == Capture::Samples {
         Recording::new(&frame, header.upscaled_width, tiles)
     } else {
