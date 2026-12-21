@@ -97,10 +97,13 @@ impl EngineStore {
             .filter(|v| v.source == tab.session.source_id)
             .unwrap_or_else(|| ReferenceViewport::new(tab.session.source_id, frame_id, slice))
             .follow(frame_id, slice);
-        let users = self
-            .active_reference_scan()
-            .filter(|_| !view.show_all_candidates)
-            .map(|data| data.users(frame_id));
+        let users = if view.show_all_candidates {
+            None
+        } else if let Some(scan) = self.active_reference_scan() {
+            Some(scan.users(frame_id))
+        } else {
+            self.scan_running().then_some(&[][..])
+        };
         Some(ReferenceWindow { graph, view, users })
     }
 }

@@ -3,10 +3,10 @@
 mod interleave;
 
 use analyzer_app::{
-    AppCommand, SessionState, TimelineAxisMode as Axis, TimingField, TimingMode, TimingWindow,
-    format_micros, timing_window,
+    AppCommand, InterleaveWindow, SessionState, TimelineAxisMode as Axis, TimingField, TimingMode,
+    TimingWindow, format_micros, timing_window,
 };
-use analyzer_core::{EntityAnchor, FrameKind};
+use analyzer_core::{EntityAnchor, FrameId, FrameKind};
 use gpui::{
     App, Div, FontWeight, InteractiveElement as _, ParentElement as _, PathBuilder,
     StatefulInteractiveElement as _, Styled as _, assets::IconName, canvas, div, point,
@@ -18,7 +18,7 @@ use rust_i18n::t;
 use crate::{
     components::{action, data, segmented, toggle, tool, toolbar_icon, workspace::toolbar},
     design::{colors, metrics},
-    stores::AppServices,
+    stores::{AppServices, ViewRevision},
     widgets::{layers, record_map},
 };
 
@@ -58,9 +58,8 @@ struct Order<'a> {
 }
 
 impl Order<'_> {
-    fn cell(&self, index: usize, clock: Axis, lower: bool) -> gpui::base::Button {
+    fn badge(&self, index: usize) -> (&'static str, gpui::Hsla) {
         let p = &self.model.points[index];
-        let current = index == self.model.selected;
         let id = p.id;
         let badge = self
             .tab
@@ -76,10 +75,18 @@ impl Order<'_> {
         } else {
             colors::picture(badge)
         };
+        (badge, ink)
+    }
+
+    fn cell(&self, index: usize, clock: Axis, lower: bool) -> gpui::base::Button {
+        let p = &self.model.points[index];
+        let id = p.id;
+        let current = index == self.model.selected;
+        let (badge, ink) = self.badge(index);
         let value = p.readout(clock);
         let title = format!("#{} {}", id.0, crate::components::compact_badge(badge));
         let label = format!(
-            "{} · #{}  {badge} · {} {value}{}",
+            "{} · #{}  {badge} · {} {}{}",
             if lower {
                 t!("timing_sorted")
             } else {
@@ -87,6 +94,7 @@ impl Order<'_> {
             },
             id.0,
             clock.label(),
+            value.trim_start_matches("POC "),
             if p.damaged {
                 t!("timing_damaged")
             } else if p.propagated {
@@ -155,7 +163,199 @@ impl Order<'_> {
             )
         })
     }
-    fn graph(&self, short: bool) -> Div {
+    fn records(&self) -> impl gpui::IntoElement + use<> {
+        let m = metrics();
+        let points = &self.model.points;
+        let sizes = points
+            .iter()
+            .map(|point| self.tab.session.frame_byte_len(point.id))
+            .collect::<Vec<_>>();
+        let largest = sizes.iter().copied().max().unwrap_or(0).max(1);
+        let has = |axis| points.iter().any(|point| point.value(axis).is_some());
+        let dts = has(Axis::Decode);
+        let pts = has(Axis::Presentation);
+        let arrival = has(Axis::Arrival);
+        let poc = has(Axis::PictureOrder);
+        let cell = |value: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_right()
+                .child(value)
+        };
+        let clock = |v: Option<i64>| {
+            v.map_or_else(
+                || "—".to_owned(),
+                |v| format_micros(v).trim_end_matches(" ms").to_owned(),
+            )
+        };
+        let cells = |record: String,
+                     ink: gpui::Hsla,
+                     p: Option<&analyzer_app::TimingPoint>,
+                     size: Option<usize>| {
+            let mut row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .text_size(m.small)
+                .child(
+                    div()
+                        .w(m.small * 7.7)
+                        .truncate()
+                        .text_color(ink)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(record),
+                );
+            for (visible, axis) in [
+                (dts, Axis::Decode),
+                (pts, Axis::Presentation),
+                (arrival, Axis::Arrival),
+            ] {
+                if visible {
+                    row = row.child(cell(p.map_or_else(
+                        || format!("{} (ms)", axis.label()),
+                        |p| clock(p.value(axis)),
+                    )));
+                }
+            }
+            if dts && pts {
+                row = row.child(cell(p.map_or_else(
+                    || "PTS − DTS (ms)".into(),
+                    |p| clock(composition_offset(p.pts, p.dts)),
+                )));
+            }
+            if poc {
+                row = row.child(cell(p.map_or_else(
+                    || "POC".into(),
+                    |p| p.poc.map_or_else(|| "—".into(), |value| value.to_string()),
+                )));
+            }
+            row.child(cell(p.map_or_else(
+                || t!("interleave_packets").into_owned(),
+                |p| p.packets.to_string(),
+            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .relative()
+                    .text_right()
+                    .when_some(size, |el, bytes| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(gpui::relative(bytes as f32 / largest as f32))
+                                .rounded(px(2.))
+                                .bg(ink.opacity(0.17)),
+                        )
+                    })
+                    .child(div().truncate().child(size.map_or_else(
+                        || t!("stage_record_size").into_owned(),
+                        crate::components::bytes,
+                    ))),
+            )
+        };
+        let count = [dts, pts, arrival, dts && pts, poc]
+            .into_iter()
+            .filter(|v| *v)
+            .count();
+        let header = cells(
+            t!("timing_table_record").into_owned(),
+            colors::text_secondary(),
+            None,
+            None,
+        );
+        let table = div()
+            .w_full()
+            .min_w(m.small * (27. + count as f32 * 9.))
+            .child(
+                header
+                    .h(m.row)
+                    .bg(colors::bg_surface())
+                    .text_color(colors::text_secondary()),
+            )
+            .children(points.iter().enumerate().map(|(index, p)| {
+                let (badge, ink) = self.badge(index);
+                let name = format!("#{}   {}", p.id.0, crate::components::compact_badge(badge));
+                let selected = index == self.model.selected;
+                let id = p.id;
+                let svc = self.services.clone();
+                let mut summary = format!("{name}  ·  T{}", p.track.0);
+                for clock in [
+                    Axis::Decode,
+                    Axis::Presentation,
+                    Axis::Arrival,
+                    Axis::PictureOrder,
+                ] {
+                    if p.value(clock).is_some() {
+                        summary.push_str(&format!(
+                            "  ·  {} {}",
+                            clock.label(),
+                            p.readout(clock).trim_start_matches("POC ")
+                        ));
+                    }
+                }
+                summary.push_str(&format!("  ·  {} B", sizes[index]));
+                gpui::base::Button::new(("timing-record", id.0 as usize))
+                    .tab_stop(true)
+                    .accessibility_label(summary)
+                    .selected(selected)
+                    .w_full()
+                    .h(m.row)
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(colors::rule())
+                    .cursor_pointer()
+                    .when(selected, |el| {
+                        el.bg(colors::selected())
+                            .text_color(colors::accent())
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |el| el.hover(|el| el.bg(colors::bg_surface())))
+                    .child(cells(name, ink, Some(p), Some(sizes[index])))
+                    .on_click(move |_, w, cx| {
+                        svc.dispatch(
+                            AppCommand::SelectAnchor(EntityAnchor::Frame(id)),
+                            Some(w),
+                            cx,
+                        )
+                    })
+            }));
+        div()
+            .flex_none()
+            .w_full()
+            .px(m.padding)
+            .py_2()
+            .border_t_1()
+            .border_color(colors::border())
+            .child(
+                data::section(t!("timing_nearby_records")).child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(m.small)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(colors::text_secondary())
+                        .child(t!("timing_window_scale")),
+                ),
+            )
+            .child(
+                div()
+                    .id("track-records")
+                    .overflow_x_scroll()
+                    .w_full()
+                    .child(table),
+            )
+    }
+
+    fn graph(&self, height: f32) -> Div {
         let m = self.model;
         let p = m.selected();
         let top = if p.dts.is_some() {
@@ -215,7 +415,7 @@ impl Order<'_> {
             Axis::Source => return graph,
         };
         graph
-            .child(connectors(m, short))
+            .child(connectors(m, height))
             .child(
                 div()
                     .flex_none()
@@ -246,7 +446,11 @@ impl Order<'_> {
     }
 }
 
-fn connectors(m: &TimingWindow, short: bool) -> impl gpui::IntoElement + use<> {
+fn composition_offset(pts: Option<i64>, dts: Option<i64>) -> Option<i64> {
+    pts?.checked_sub(dts?)
+}
+
+fn connectors(m: &TimingWindow, height: f32) -> impl gpui::IntoElement + use<> {
     let count = m.points.len();
     let ordered = m.order.len();
     let selected = m.selected;
@@ -287,7 +491,9 @@ fn connectors(m: &TimingWindow, short: bool) -> impl gpui::IntoElement + use<> {
         },
     )
     .w_full()
-    .h(px(if short { 47. } else { 79. }))
+    .h(px(
+        (height * 0.14 - 19.).clamp(45., 148.) * crate::design::current().text_size.factor()
+    ))
 }
 
 /// A configuration record can have a tag timestamp but is not evidence
@@ -343,7 +549,7 @@ fn clock_readout(
     let second = if let (Some(pts), Some(dts)) = (p.pts, p.dts) {
         data::measurement(
             t!("timing_pts_delta"),
-            format_micros(pts.saturating_sub(dts)),
+            composition_offset(p.pts, p.dts).map_or_else(|| "—".into(), format_micros),
             format!("PTS {} · DTS {}", format_micros(pts), format_micros(dts)),
             colors::text_primary(),
         )
@@ -391,7 +597,16 @@ fn clock_readout(
         )
         .child(second.when(!wide, |el| el.flex_none().w_full()));
     let current = p.id;
-    let mut shortcuts = div().flex().flex_wrap().items_center().gap_1();
+    let mut shortcuts = div()
+        .id("clock-shortcuts")
+        .overflow_x_scroll()
+        .w_full()
+        .h(metrics().control)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .whitespace_nowrap();
     if let Some(prev) = model.previous.as_ref().filter(|_| media) {
         let frame = prev.id;
         shortcuts = shortcuts.child(
@@ -412,13 +627,13 @@ fn clock_readout(
                 }),
         );
     }
-    if p.dts.is_some() {
+    if p.dts.is_some() && !tab.session.format.profile.decode_fields.is_empty() {
         let svc = services.clone();
         shortcuts = shortcuts.child(
             tool("clock-evidence")
                 .icon(IconName::Clock)
                 .label(t!("timing_dts", record = current.0).into_owned())
-                .tooltip(t!("timing_flv"))
+                .tooltip(t!("timing_decode_field_hint"))
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
                         AppCommand::SelectTimingField {
@@ -494,8 +709,48 @@ fn timing_columns(width: f32, interleave: bool) -> usize {
     ((width - label) / slot).clamp(3., 15.) as usize
 }
 
+/// Keep the first visible record independent of the selection. Never reuse
+/// a column from a different source, projection or rewritten snapshot.
+#[derive(Default)]
+pub(crate) struct Viewport {
+    first: Option<(ViewRevision, TimingMode, FrameId)>,
+}
+
+impl Viewport {
+    fn project(
+        &mut self,
+        tab: &SessionState,
+        active: TimingMode,
+        width: f32,
+    ) -> (Option<TimingWindow>, Option<InterleaveWindow>) {
+        let revision = ViewRevision::new(tab);
+        let first = self.first.and_then(|(previous, mode, id)| {
+            (mode == active && (previous == revision || previous.can_append_to(tab))).then_some(id)
+        });
+        let model = timing_window(
+            tab,
+            timing_columns(width, false),
+            first.filter(|_| active == TimingMode::Track),
+        );
+        let grid = (active == TimingMode::Interleave)
+            .then(|| tab.interleave_window(timing_columns(width, true), first))
+            .flatten();
+        self.first = match active {
+            TimingMode::Track => model.as_ref().and_then(|m| m.points.first()).map(|p| p.id),
+            TimingMode::Interleave => grid
+                .as_ref()
+                .and_then(|g| g.records.first())
+                .map(|r| r.point.id),
+            TimingMode::ByteMap => None,
+        }
+        .map(|id| (revision, active, id));
+        (model, grid)
+    }
+}
+
 pub fn render(
     services: &AppServices,
+    viewport: &mut Viewport,
     filter_open: bool,
     (width, height): (f32, f32),
     cx: &App,
@@ -522,7 +777,7 @@ pub fn render(
         &modes,
         move |mode, w, cx| svc.dispatch(AppCommand::SetTimingMode(mode), Some(w), cx),
     );
-    let model = timing_window(tab, timing_columns(width, false));
+    let (model, grid) = viewport.project(tab, active, width);
     let mut bar = toolbar("time-controls").child(mode.flex_none());
     let mut details = div()
         .flex_none()
@@ -533,9 +788,6 @@ pub fn render(
         .px(metrics().padding)
         .py_2()
         .text_size(metrics().small);
-    let grid = (active == TimingMode::Interleave)
-        .then(|| tab.interleave_window(timing_columns(width, true)))
-        .flatten();
     let map = tab.record_map();
     let mut layers = None;
     if let Some(grid) = grid.as_ref() {
@@ -578,7 +830,7 @@ pub fn render(
                 tab,
                 model: lens,
             }
-            .graph(height < 510.),
+            .graph(height),
         );
     } else {
         details = details.child(data::empty(
@@ -641,6 +893,16 @@ pub fn render(
                 .child(record_map::render(services, tab, map, width)),
         );
     }
+    if let Some(model) = model.as_ref() {
+        body = body.child(
+            Order {
+                services,
+                tab,
+                model,
+            }
+            .records(),
+        );
+    }
     div()
         .size_full()
         .flex()
@@ -652,6 +914,41 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_click_keeps_the_row_but_another_source_starts_centered() {
+        use super::{EntityAnchor, FrameId, SessionState, TimingMode, Viewport};
+        use analyzer_app::SessionId;
+        use analyzer_inputs::demo;
+
+        let source = || {
+            let session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+            SessionState::new(SessionId(7), "demo".into(), None, false, session).0
+        };
+        let mut viewport = Viewport::default();
+        let mut select = |tab: &mut SessionState, id| {
+            tab.select_anchor(EntityAnchor::Frame(FrameId(id)), true);
+            viewport
+                .project(tab, TimingMode::Interleave, 600.)
+                .1
+                .unwrap()
+                .selected
+        };
+        let mut tab = source();
+        assert_eq!(select(&mut tab, 5), 2);
+        assert_eq!(select(&mut tab, 7), 4);
+        assert_eq!(select(&mut tab, 7), 4);
+        assert_eq!(select(&mut source(), 7), 2);
+    }
+
+    #[test]
+    fn offsets_preserve_negative_and_unknown_times() {
+        use super::composition_offset;
+        assert_eq!(composition_offset(Some(-12), Some(8)), Some(-20));
+        assert_eq!(composition_offset(Some(0), Some(0)), Some(0));
+        assert_eq!(composition_offset(Some(0), None), None);
+        assert_eq!(composition_offset(Some(i64::MAX), Some(-1)), None);
+    }
+
     #[test]
     fn clock_rows_and_interleaved_records_fit_the_actual_pane() {
         assert_eq!(super::timing_columns(340., false), 3);

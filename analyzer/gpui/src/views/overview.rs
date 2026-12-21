@@ -533,57 +533,122 @@ fn problems_heading(model: &OverviewProjection<'_>, same_frame: Option<FrameId>)
     }
 }
 
+#[derive(Clone, Copy)]
+struct PreviewGrid {
+    columns: usize,
+    max_width: gpui::Pixels,
+}
+
+impl PreviewGrid {
+    fn new(width: f32, height: f32, count: usize) -> Self {
+        // Up to six already-indexed keyframes. Reserve room for the source,
+        // track list and diagnostics before enlarging the previews.
+        let limit = if width < 500. {
+            2
+        } else if height >= 670. || width < 1060. {
+            3
+        } else {
+            6
+        };
+        // Balance four samples as two pairs and don't reserve empty columns
+        // beside a short clip's only row.
+        let rows = count.div_ceil(limit).max(1);
+        let columns = count.div_ceil(rows).max(1);
+        let available = height - 380. - 30. * rows as f32;
+        let max_width = (available / rows as f32 * 16. / 9.).clamp(150., 440.);
+        Self {
+            columns,
+            max_width: px(max_width * crate::design::current().text_size.factor()),
+        }
+    }
+}
+
 fn keyframe_strip(
     services: &AppServices,
     tab: &SessionState,
     images: &OverviewImages,
+    grid: PreviewGrid,
     cx: &App,
 ) -> Div {
+    let preview = |&id: &FrameId| {
+        let svc = services.clone();
+        let image = services.previews.read(cx).image(tab, id, cx);
+        let placeholder = if image.is_some() {
+            t!("overview_unavailable")
+        } else {
+            t!("overview_reading")
+        };
+        let caption = tab
+            .session
+            .frame_time(id)
+            .map(|v| analyzer_app::format_micros(v.micros()))
+            .unwrap_or_else(|| "—".to_owned());
+        let label = t!("overview_view_keyframe", label = caption, frame = id.0).into_owned();
+        gpui::base::Button::new(("overview-key", id.0 as usize))
+            .tab_stop(true)
+            .accessibility_label(label.clone())
+            .tooltip(move |w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+            })
+            .flex_1()
+            .min_w_0()
+            .max_w(grid.max_width)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .cursor_pointer()
+            .child(
+                div()
+                    .w_full()
+                    .aspect_ratio(16. / 9.)
+                    .rounded(px(5.))
+                    .overflow_hidden()
+                    .child(picture(image.flatten(), placeholder)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .text_size(metrics().small)
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("#{}", id.0)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors::text_secondary())
+                            .child(caption),
+                    ),
+            )
+            .on_click(move |_, w, cx| open_frame(&svc, id, w, cx))
+    };
     div()
         .flex()
+        .flex_col()
         .gap_2()
         .mt_2()
-        .children(images.keyframes.iter().map(|&id| {
-            let svc = services.clone();
-            let image = services.previews.read(cx).image(tab, id, cx);
-            let placeholder = if image.is_some() {
-                t!("overview_unavailable")
-            } else {
-                t!("overview_reading")
-            };
-            let caption = tab
-                .session
-                .frame_time(id)
-                .map(|v| analyzer_app::format_micros(v.micros()))
-                .unwrap_or_default();
-            gpui::base::Button::new(("overview-key", id.0 as usize))
-                .tab_stop(true)
-                .accessibility_label(
-                    t!("overview_view_keyframe", label = caption, frame = id.0).into_owned(),
-                )
-                .flex_1()
-                .min_w_0()
-                .max_w(px(144.))
+        .child(
+            section(t!("filter_bar_keyframes")).child(
+                div()
+                    .text_size(metrics().small)
+                    .text_color(colors::text_secondary())
+                    .child("PTS"),
+            ),
+        )
+        .children(images.keyframes.chunks(grid.columns).map(|row| {
+            div()
+                .w_full()
                 .flex()
-                .flex_col()
-                .gap_1()
-                .cursor_pointer()
-                .child(
-                    div()
-                        .w_full()
-                        .aspect_ratio(16. / 9.)
-                        .rounded(px(5.))
-                        .overflow_hidden()
-                        .child(picture(image.flatten(), placeholder)),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(metrics().small)
-                        .text_color(colors::text_secondary())
-                        .child(t!("overview_keyframe_n", frame = id.0).into_owned()),
-                )
-                .on_click(move |_, w, cx| open_frame(&svc, id, w, cx))
+                .gap_2()
+                .children(row.iter().map(preview))
+                .children((row.len()..grid.columns).map(|_| div().flex_1().max_w(grid.max_width)))
         }))
 }
 
@@ -645,6 +710,7 @@ fn summary(
     tab: &SessionState,
     model: &OverviewProjection<'_>,
     images: &OverviewImages,
+    grid: PreviewGrid,
     cx: &App,
 ) -> Div {
     let block = div()
@@ -672,7 +738,7 @@ fn summary(
                 ),
             )
             .when(shows_keyframe_strip(model, images), |el| {
-                el.child(keyframe_strip(services, tab, images, cx))
+                el.child(keyframe_strip(services, tab, images, grid, cx))
             });
     }
     if model.actionable_count == 0 {
@@ -690,7 +756,7 @@ fn summary(
                 ),
             )
             .when(shows_keyframe_strip(model, images), |el| {
-                el.child(keyframe_strip(services, tab, images, cx))
+                el.child(keyframe_strip(services, tab, images, grid, cx))
             })
             .child(
                 div()
@@ -744,7 +810,11 @@ fn summary(
         })
 }
 
-pub(crate) fn render(services: &AppServices, width: f32, cx: &App) -> impl IntoElement + use<> {
+pub(crate) fn render(
+    services: &AppServices,
+    (width, height): (f32, f32),
+    cx: &App,
+) -> impl IntoElement + use<> {
     let tab = services.engine.read(cx).active_tab();
     let model = tab.overview();
     let images = tab.overview_images();
@@ -757,7 +827,14 @@ pub(crate) fn render(services: &AppServices, width: f32, cx: &App) -> impl IntoE
         .when(!narrow, |el| el.flex_1())
         .when(narrow, |el| el.w_full().px_3().py_2())
         .when(!narrow, |el| el.p_4())
-        .child(summary(services, tab, &model, &images, cx))
+        .child(summary(
+            services,
+            tab,
+            &model,
+            &images,
+            PreviewGrid::new(width, height, images.keyframes.len()),
+            cx,
+        ))
         .child(tracks(services, tab, &model))
         .when(model.actionable_count == 0, |el| {
             el.child(
@@ -809,7 +886,40 @@ pub(crate) fn render(services: &AppServices, width: f32, cx: &App) -> impl IntoE
                         .gap_2()
                         .p_4()
                         .child(source_name(tab, &model))
-                        .child(source_details(services, &model)),
+                        .child(source_details(services, &model))
+                        .when(height >= 780., |el| {
+                            let current =
+                                tab.inspected_frame().and_then(|id| tab.session.frame(id));
+                            el.when_some(current, |el, frame| {
+                                let time = tab
+                                    .session
+                                    .frame_time(frame.id)
+                                    .map(|v| analyzer_app::format_micros(v.micros()))
+                                    .unwrap_or_else(|| "—".to_owned());
+                                el.child(
+                                    // Source and record facts can share a translated label.
+                                    div()
+                                        .id("overview-selected-record")
+                                        .mt_2()
+                                        .pt_2()
+                                        .border_t_1()
+                                        .border_color(colors::border())
+                                        .child(section(
+                                            t!("overview_selected_record", frame = frame.id.0)
+                                                .into_owned(),
+                                        ))
+                                        .child(fact("PTS", time))
+                                        .child(fact(
+                                            t!("stage_record_size"),
+                                            bytes(tab.session.frame_byte_len(frame.id)),
+                                        ))
+                                        .child(fact(
+                                            t!("overview_record_packets"),
+                                            frame.packet_ids.len().to_string(),
+                                        )),
+                                )
+                            })
+                        }),
                 );
             div()
                 .w_full()
@@ -823,6 +933,18 @@ pub(crate) fn render(services: &AppServices, width: f32, cx: &App) -> impl IntoE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_use_a_second_row_in_a_tall_desktop_window() {
+        let short = PreviewGrid::new(1600., 540., 6);
+        let tall = PreviewGrid::new(1600., 880., 6);
+        assert_eq!((short.columns, tall.columns), (6, 3));
+        assert!(tall.max_width > short.max_width);
+        assert_eq!(PreviewGrid::new(440., 860., 6).columns, 2);
+        assert_eq!(PreviewGrid::new(1440., 585., 3).columns, 3);
+        assert_eq!(PreviewGrid::new(1440., 860., 4).columns, 2);
+        assert_eq!(PreviewGrid::new(1440., 860., 0).columns, 1);
+    }
 
     #[test]
     fn the_poster_always_identifies_its_actual_frame() {

@@ -14,7 +14,7 @@ use gpui::Context;
 
 use super::EngineStore;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scope {
     tab: SessionId,
     source: SourceId,
@@ -39,6 +39,15 @@ pub(super) struct Pending {
     generation: DecodeGen,
     stop: Arc<AtomicBool>,
     discard: bool,
+    previous: Option<ReferenceScan>,
+}
+
+impl Pending {
+    fn matches(&self, tab: &SessionState) -> bool {
+        self.scope.matches(tab)
+            && self.generation == tab.decode_gen
+            && matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == self.anchor)
+    }
 }
 
 impl Drop for Pending {
@@ -56,20 +65,37 @@ pub(super) enum ScanState {
 }
 
 impl ScanState {
-    fn begin(&mut self, tab: &SessionState, anchor: FrameId) -> Option<Arc<AtomicBool>> {
+    fn begin(
+        &mut self,
+        tab: &SessionState,
+        anchor: FrameId,
+        region: Option<BlockRect>,
+    ) -> Option<Arc<AtomicBool>> {
         if matches!(self, Self::Running(_))
             || !matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == anchor)
         {
             return None;
         }
+        let scope = Scope {
+            tab: tab.id,
+            source: tab.session.source_id,
+            revision: tab.session.revision,
+            track: tab.session.frame(anchor)?.track_id,
+        };
+        // An identical refresh keeps the confirmed-only filter and both
+        // ordering lanes backed by the last published evidence until swap.
+        let previous = match std::mem::take(self) {
+            Self::Ready(owner, scan)
+                if owner == scope && scan.anchor == anchor && scan.region == region =>
+            {
+                Some(scan)
+            }
+            _ => None,
+        };
         let stop = Arc::new(AtomicBool::new(false));
         *self = Self::Running(Pending {
-            scope: Scope {
-                tab: tab.id,
-                source: tab.session.source_id,
-                revision: tab.session.revision,
-                track: tab.session.frame(anchor)?.track_id,
-            },
+            scope,
+            previous,
             anchor,
             generation: tab.decode_gen,
             stop: stop.clone(),
@@ -97,14 +123,7 @@ impl ScanState {
 
     pub(super) fn reconcile(&mut self, tab: &SessionState, comparing_tabs: bool) {
         match self {
-            Self::Running(job)
-                if comparing_tabs
-                    || !job.scope.matches(tab)
-                    || job.generation != tab.decode_gen
-                    || !matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == job.anchor) =>
-            {
-                self.stop(true);
-            }
+            Self::Running(job) if comparing_tabs || !job.matches(tab) => self.stop(true),
             Self::Ready(scope, _) if !scope.matches(tab) => *self = Self::Idle,
             _ => {}
         }
@@ -125,6 +144,9 @@ impl EngineStore {
     pub(crate) fn active_reference_scan(&self) -> Option<&ReferenceScan> {
         match &self.scan {
             ScanState::Ready(scope, result) if scope.matches(self.active_tab()) => Some(result),
+            ScanState::Running(job) if !job.discard && job.matches(self.active_tab()) => {
+                job.previous.as_ref()
+            }
             _ => None,
         }
     }
@@ -155,7 +177,7 @@ impl EngineStore {
             return;
         }
         let tab = self.engine.active_tab();
-        let Some(stop) = self.scan.begin(tab, anchor) else {
+        let Some(stop) = self.scan.begin(tab, anchor, region) else {
             return;
         };
         let session = tab.session.clone();
@@ -238,7 +260,10 @@ mod tests {
     fn scan_survives_following_links_and_appends_but_not_late_damage() {
         let (mut builder, source, mut draft, mut store) = fixture();
         let anchor = FrameId(3);
-        store.scan.begin(store.engine.active_tab(), anchor).unwrap();
+        store
+            .scan
+            .begin(store.engine.active_tab(), anchor, None)
+            .unwrap();
         let result = scan_references(
             crate::playback(),
             &store.active_tab().session,
@@ -276,10 +301,91 @@ mod tests {
     }
 
     #[test]
+    fn refresh_keeps_matching_results_until_the_replacement_is_published() {
+        let (_, _, _, mut store) = fixture();
+        let anchor = FrameId(3);
+        let scan = |store: &EngineStore, cancel| {
+            scan_references(
+                crate::playback(),
+                &store.active_tab().session,
+                anchor,
+                None,
+                || cancel,
+            )
+        };
+        store
+            .scan
+            .begin(store.engine.active_tab(), anchor, None)
+            .unwrap();
+        let completed = scan(&store, false);
+        store
+            .scan
+            .finish(store.engine.active_tab(), false, completed);
+        let users = [FrameId(4), FrameId(5)];
+        assert_eq!(store.active_reference_scan().unwrap().users(anchor), users);
+
+        store
+            .scan
+            .begin(store.engine.active_tab(), anchor, None)
+            .unwrap();
+        assert!(store.scan_running());
+        assert_eq!(store.active_reference_scan().unwrap().users(anchor), users);
+        store.scan.stop(false);
+        let stopped = scan(&store, true);
+        store.scan.finish(store.engine.active_tab(), false, stopped);
+        let replacement = store.active_reference_scan().unwrap();
+        assert!(replacement.cancelled);
+        assert!(replacement.users(anchor).is_empty());
+    }
+
+    #[test]
+    fn refresh_never_reuses_evidence_for_a_different_region_or_anchor() {
+        for (next, region) in [
+            (
+                FrameId(3),
+                Some(BlockRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                }),
+            ),
+            (FrameId(4), None),
+        ] {
+            let (_, _, _, mut store) = fixture();
+            let anchor = FrameId(3);
+            store
+                .scan
+                .begin(store.engine.active_tab(), anchor, None)
+                .unwrap();
+            let completed = scan_references(
+                crate::playback(),
+                &store.active_tab().session,
+                anchor,
+                None,
+                || false,
+            );
+            store
+                .scan
+                .finish(store.engine.active_tab(), false, completed);
+            select(&mut store, next);
+            assert!(store.active_reference_scan().is_some());
+            store
+                .scan
+                .begin(store.engine.active_tab(), next, region)
+                .unwrap();
+            assert!(store.active_reference_scan().is_none());
+        }
+    }
+
+    #[test]
     fn entering_tab_comparison_before_publication_discards_the_scan() {
         let (_, _, _, mut store) = fixture();
         let anchor = FrameId(3);
-        let stop = store.scan.begin(store.engine.active_tab(), anchor).unwrap();
+        let stop = store
+            .scan
+            .begin(store.engine.active_tab(), anchor, None)
+            .unwrap();
         let result = scan_references(
             crate::playback(),
             &store.active_tab().session,
@@ -297,7 +403,10 @@ mod tests {
     fn manual_stop_publishes_partial_evidence_but_seek_and_return_rejects_a_late_reply() {
         let (_, _, _, mut store) = fixture();
         let anchor = FrameId(3);
-        let stop = store.scan.begin(store.engine.active_tab(), anchor).unwrap();
+        let stop = store
+            .scan
+            .begin(store.engine.active_tab(), anchor, None)
+            .unwrap();
         store.scan.stop(false);
         assert!(store.scan_stopping());
         let partial = scan_references(
@@ -309,7 +418,10 @@ mod tests {
         );
         store.scan.finish(store.engine.active_tab(), false, partial);
         assert!(store.active_reference_scan().unwrap().cancelled);
-        let old = store.scan.begin(store.engine.active_tab(), anchor).unwrap();
+        let old = store
+            .scan
+            .begin(store.engine.active_tab(), anchor, None)
+            .unwrap();
         let result = scan_references(
             crate::playback(),
             &store.active_tab().session,
@@ -319,11 +431,12 @@ mod tests {
         );
         select(&mut store, FrameId(4));
         select(&mut store, anchor);
+        assert!(store.active_reference_scan().is_none());
         assert!(old.load(Ordering::Relaxed));
         assert!(
             store
                 .scan
-                .begin(store.engine.active_tab(), anchor)
+                .begin(store.engine.active_tab(), anchor, None)
                 .is_none()
         );
         store.scan.finish(store.engine.active_tab(), false, result);

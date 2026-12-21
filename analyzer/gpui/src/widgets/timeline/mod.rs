@@ -1,23 +1,28 @@
 mod clock;
 mod media;
+use std::{cell::Cell, rc::Rc};
+
 use analyzer_app::{AppCommand, ScrollTarget, TimelineCurveOverlay, TimelineDimension};
 use analyzer_app::{TimelineItem, TimelineItemCategory};
 use gpui::{
-    Anchor, Context, IntoElement, ParentElement, Render, Styled, Subscription, Window,
-    assets::IconName, div, prelude::FluentBuilder, px,
+    Anchor, Bounds, Context, Div, IntoElement, ParentElement, Pixels, Point, Render, Size,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, assets::IconName, div, point,
+    prelude::FluentBuilder, px, size,
 };
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     checkbox::Checkbox,
     popover::Popover,
+    scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode},
     separator::Separator,
+    tooltip::Tooltip,
 };
 use rust_i18n::t;
 
 use crate::{
     components::slots::LaneSlot,
-    design::colors,
+    design::{colors, metrics},
     presenters::{PresenterRegistry, TimelineLaneContext, timeline::TimelineLayout},
     stores::{
         AppServices, PanelCache,
@@ -111,6 +116,7 @@ fn timeline_navigation(
                 ))
                 .child(zoom_button(
                     Button::new("tl-reset-zoom")
+                        .w(metrics().small * 4.)
                         .label(format!("{:.0}%", zoom * 100.))
                         .tooltip(reset_hint),
                     1.,
@@ -154,7 +160,7 @@ fn effective_dimension(tab: &analyzer_app::SessionState) -> TimelineDimension {
     }
 }
 
-fn granularity(services: &AppServices, tab: &analyzer_app::SessionState) -> gpui::Div {
+fn timeline_toolbar(services: &AppServices, tab: &analyzer_app::SessionState) -> Div {
     let mut options = vec![];
     if !tab.timeline_model.presentation.is_empty() {
         options.push((t!("locate_time"), TimelineDimension::Time));
@@ -164,7 +170,7 @@ fn granularity(services: &AppServices, tab: &analyzer_app::SessionState) -> gpui
         options.push((t!("present_packet"), TimelineDimension::Packets));
     }
     let svc = services.clone();
-    crate::components::segmented(
+    let scope = crate::components::segmented(
         "timeline-scope",
         t!("workbench_timeline"),
         effective_dimension(tab),
@@ -176,11 +182,134 @@ fn granularity(services: &AppServices, tab: &analyzer_app::SessionState) -> gpui
             });
             svc.dispatch(AppCommand::SetTimelineDimension(dim), Some(window), cx)
         },
-    )
+    );
+    div()
+        .w_full()
+        .h(metrics().row + px(10.))
+        .px_3()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .whitespace_nowrap()
+        .text_xs()
+        .child(scope)
+}
+
+/// Both axes use the kit's pointer capture and thumb geometry. The handle
+/// reports a fraction of the *scrollable distance*, never a selection.
+#[derive(Clone)]
+struct TimelineScroll {
+    viewport: Pixels,
+    content: Pixels,
+    position: f32,
+    pending: Rc<Cell<Option<f32>>>,
+}
+
+impl ScrollbarHandle for TimelineScroll {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        Bounds::new(Point::default(), size(self.viewport, Scrollbar::width()))
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        size(self.content, Scrollbar::width())
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        let progress = self.pending.get().unwrap_or(self.position);
+        point((self.viewport - self.content) * progress, px(0.))
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let travel = self.content - self.viewport;
+        if travel > px(0.) {
+            self.pending.set(Some((-offset.x / travel).clamp(0., 1.)));
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScrollTrack {
+    owner: Option<(
+        crate::stores::ViewRevision,
+        TimelineDimension,
+        analyzer_app::TimelineTypeFilter,
+    )>,
+    generation: usize,
+    pending: Rc<Cell<Option<f32>>>,
+}
+
+impl ScrollTrack {
+    fn take(&mut self, tab: &analyzer_app::SessionState) -> Option<f32> {
+        let revision = crate::stores::ViewRevision::new(tab);
+        let axis = effective_dimension(tab);
+        let filter = tab.timeline_type_filter;
+        if !self.owner.is_some_and(|(old, previous, categories)| {
+            previous == axis && categories == filter && (old == revision || old.can_append_to(tab))
+        }) {
+            // A late release from an old source must not scroll a new one.
+            self.generation = self.generation.wrapping_add(1);
+            self.pending = Rc::default();
+        }
+        self.owner = Some((revision, axis, filter));
+        self.pending.take()
+    }
+
+    fn render(&self, width: f32, content: f32, position: f32) -> Div {
+        let scrollable = width > 0. && content > width;
+        let handle = TimelineScroll {
+            viewport: px(width),
+            content: px(content),
+            position,
+            pending: self.pending.clone(),
+        };
+        let hint = if scrollable {
+            t!("timeline_scroll")
+        } else {
+            t!("timeline_scroll_fit")
+        };
+        let strip = crate::components::readout("timeline-pan", hint.clone())
+            .relative()
+            .size_full()
+            .tooltip(move |w, cx| Tooltip::new(gpui::SharedString::from(hint.clone())).build(w, cx))
+            .when(scrollable, |el| {
+                el.child(
+                    Scrollbar::horizontal(&handle)
+                        .id(("timeline-scrollbar", self.generation))
+                        .viewport_from_layout()
+                        .mode(ScrollbarMode::Always)
+                        .styles(|s| {
+                            s.thumb(|t| t.bg(colors::text_muted()).radius(px(5.)))
+                                .thumb_hover(|t| t.bg(colors::accent()).radius(px(5.)))
+                                .thumb_active(|t| t.bg(colors::accent()).radius(px(5.)))
+                        }),
+                )
+            })
+            .when(!scrollable, |el| {
+                el.flex()
+                    .items_center()
+                    .child(div().w_full().h(px(3.)).rounded_full().bg(colors::border()))
+            });
+        div()
+            .w_full()
+            .flex_none()
+            .h(Scrollbar::width())
+            .child(strip)
+    }
+}
+
+fn timeline_height(window: &Window) -> Pixels {
+    let min = metrics().row + px(118.);
+    if window.viewport_size().height < px(780.) {
+        min
+    } else {
+        min.max(px(185.))
+    }
 }
 
 pub struct Timeline {
     services: AppServices,
+    track: ScrollTrack,
     strip_session: Option<analyzer_app::SessionId>,
     layouts: PanelCache<Option<std::rc::Rc<TimelineLayout>>>,
     clocks: PanelCache<clock::State>,
@@ -203,6 +332,7 @@ impl Timeline {
         let sub_vp = cx.observe(&services.viewport, |_, _, cx| cx.notify());
         Self {
             services,
+            track: ScrollTrack::default(),
             strip_session: None,
             layouts: PanelCache::default(),
             clocks: Default::default(),
@@ -218,11 +348,12 @@ impl Render for Timeline {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let engine = &self.services.engine.read(cx).engine;
         let tab = engine.active_tab();
+        let pan = self.track.take(tab);
         if tab.timeline_dimension == TimelineDimension::Time
             && !tab.timeline_model.presentation.is_empty()
         {
             self.strip_session = None;
-            return self.render_clock(window, cx);
+            return self.render_clock(pan, window, cx);
         }
         self.interaction.clear();
         let cache = self.layouts.active(engine);
@@ -262,7 +393,7 @@ impl Render for Timeline {
                 };
                 (req.seq, row.map(|i| layout.spans[i]))
             });
-        if width > 1. && (mode_changed || reveal.is_some()) {
+        if width > 1. && (mode_changed || reveal.is_some() || pan.is_some()) {
             self.strip_session = Some(tab.id);
             self.services.viewport.update(cx, |vp, _| {
                 if mode_changed && let Some(span) = selection {
@@ -274,12 +405,21 @@ impl Render for Timeline {
                         vp.ensure_timeline_item_visible(x0, x1, layout.total_width);
                     }
                 }
+                if let Some(fraction) = pan {
+                    vp.timeline_scroll_x =
+                        (layout.total_width * vp.timeline_zoom - width).max(0.) * fraction;
+                    vp.timeline_gesture = None;
+                    vp.timeline_pointer = None;
+                }
             });
         }
 
         self.request_media(&layout, window, cx);
         let vp = self.services.viewport.read(cx);
         let hover_idx = vp.hovered_timeline_item(&layout.spans, layout.total_width);
+        let content = layout.total_width * vp.timeline_zoom;
+        let position = vp.timeline_scroll(layout.total_width) / (content - width).max(f32::EPSILON);
+        let track = self.track.render(width, content, position);
         let compact = width < 820.;
         let navigation = timeline_navigation(
             &self.services,
@@ -411,38 +551,21 @@ impl Render for Timeline {
 
         div()
             .w_full()
-            .h(px(168.))
+            .h(timeline_height(window))
             .flex_none()
-            .bg(colors::bg_panel())
-            .border_b_1()
+            .bg(colors::deck())
+            .border_t_1()
             .border_color(colors::border())
             .flex()
             .flex_col()
-            .px_3()
-            .py_1()
-            .gap_1()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .whitespace_nowrap()
-                    .text_xs()
+                timeline_toolbar(&self.services, tab)
                     .child(
                         div()
                             .flex_none()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .when(width >= 900., |el| {
-                                el.child(
-                                    div()
-                                        .text_color(colors::text_secondary())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(t!("workbench_timeline")),
-                                )
-                            })
-                            .child(granularity(&self.services, tab))
                             .child(
                                 Popover::new("tl-view-popover")
                                     .anchor(Anchor::TopLeft)
@@ -599,7 +722,8 @@ impl Render for Timeline {
             .child(
                 div()
                     .flex_1()
-                    .w_full()
+                    .mx_3()
+                    .mb(px(4.))
                     .bg(colors::bg_surface())
                     .border_1()
                     .border_color(colors::border())
@@ -615,7 +739,8 @@ impl Render for Timeline {
                         self.services.viewport.read(cx),
                         selected,
                     ))
-                    .children(rendered_lanes),
+                    .children(rendered_lanes)
+                    .child(track),
             )
     }
 }
@@ -625,6 +750,47 @@ mod tests {
     use super::*;
     use analyzer_app::build_timeline_model;
     use analyzer_inputs::demo;
+
+    #[test]
+    fn scrollbar_maps_travel_to_viewport_without_selecting_a_record() {
+        let mut handle = TimelineScroll {
+            viewport: px(800.),
+            content: px(4000.),
+            position: 0.25,
+            pending: Rc::default(),
+        };
+        assert_eq!(handle.offset().x, px(-800.));
+        for (offset, expected) in [(80., 0.), (-1600., 0.5), (-3320., 1.)] {
+            handle.set_offset(point(px(offset), px(0.)));
+            assert_eq!(handle.pending.take(), Some(expected));
+        }
+        handle.content = handle.viewport;
+        handle.set_offset(point(px(-100.), px(0.)));
+        assert_eq!(handle.pending.take(), None);
+    }
+
+    #[test]
+    fn scroll_requests_stay_on_the_same_axis_and_filter() {
+        use analyzer_app::{SessionId, SessionState};
+        let session =
+            analyzer_inputs::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)
+                .unwrap();
+        let (mut tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
+        let mut track = ScrollTrack::default();
+        tab.timeline_dimension = TimelineDimension::Frames;
+        assert_eq!(track.take(&tab), None);
+        let old = track.pending.clone();
+        old.set(Some(0.4));
+        assert_eq!(track.take(&tab), Some(0.4));
+        old.set(Some(0.8));
+        tab.timeline_dimension = TimelineDimension::Packets;
+        assert_eq!(track.take(&tab), None);
+        old.set(Some(0.9));
+        assert_eq!(track.take(&tab), None);
+        track.pending.set(Some(1.));
+        tab.timeline_type_filter.audio = false;
+        assert_eq!(track.take(&tab), None);
+    }
 
     #[test]
     fn hover_readout_shows_distinct_times_and_packet_size_once() {

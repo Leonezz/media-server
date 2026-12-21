@@ -228,7 +228,9 @@ pub(super) fn transport(
         format!("{prefix}{duration:.2} ms")
     };
     let ms = |n: usize| data.start_us as f64 / 1000. + n as f64 * 1000. / rate;
-    let single_keys = services.engine.read(cx).single_keys;
+    let single_keys = cx
+        .global::<crate::platform::preferences::DesktopSettings>()
+        .single_keys;
     let range_info = if selected {
         t!("audio_window_samples", start = ms(range.start) : {:.2}, end = ms(range.end) : {:.2}, samples = range.len()).into_owned()
     } else if single_keys {

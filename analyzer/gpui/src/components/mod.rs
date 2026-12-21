@@ -10,7 +10,7 @@ pub mod workspace;
 pub use badge::StatusBadge;
 pub use card::{MetricCard, card, card_title, guide_note, heading, readout};
 pub use controls::{
-    AppearancePicker, action, brand, choice, control_group, divider, icon_button, keycap, primary,
+    action, appearance_picker, brand, choice, control_group, divider, icon_button, keycap, primary,
     segmented, toggle, tool, toolbar_icon,
 };
 pub use kv_row::{KeyValueRow, PanelHeader};

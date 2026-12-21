@@ -290,6 +290,20 @@ impl BitstreamView {
         let tab = services.engine.read(cx).active_tab();
         let enclosing_view = tab.packet_branch.as_ref().map(|b| b.parent.clone());
         let tree_width = self.tree_width;
+        let scale = crate::design::current().text_size.factor();
+        let logical_width = tree_width / scale;
+        let columns = if logical_width >= px(590.) {
+            370.
+        } else if logical_width >= px(350.) {
+            236.
+        } else {
+            172.
+        };
+        let deepest = visible_nodes
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, row)| row.depth)
+            .map(|(index, _)| index);
         gpui::uniform_list(
             "syntax-tree-scroll",
             visible_nodes.len(),
@@ -310,7 +324,10 @@ impl BitstreamView {
                         let node = &owner.tree.nodes[row.id.index()];
                         div()
                             .h(crate::design::metrics().row)
-                            .w_full()
+                            .w(tree_width.max(
+                                crate::components::outline::indent_width(row.depth, logical_width)
+                                    + px(columns * scale),
+                            ))
                             .child(render_syntax_row(
                                 &services, tab, owner, node, row, tree_width, cx,
                             ))
@@ -319,6 +336,8 @@ impl BitstreamView {
                     .collect()
             },
         )
+        .with_width_from_item(deepest)
+        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
         .track_scroll(&self.tree_scroll)
         .flex_1()
         .min_h_0()
@@ -382,12 +401,41 @@ impl BitstreamView {
         }
         let hidden = selected.is_some() && row.is_none();
         let services = self.services.clone();
+        let m = crate::design::metrics();
+        let (title, caption) = match selected.and_then(|id| view.tree.get(id)) {
+            Some(node) => {
+                let value = node.formatted_value();
+                let mut title = node.display_name().into_owned();
+                if !value.is_empty() {
+                    title.push_str("  ·  ");
+                    title.push_str(&value);
+                }
+                let span = crate::components::outline::length(
+                    node.span.effective_bits as usize,
+                    node.span.start.bit,
+                );
+                let mut caption = format!(
+                    "@{}:{}  ·  {span}",
+                    node.span.start.byte, node.span.start.bit
+                );
+                if let Some(meaning) = node.meaning.as_deref() {
+                    caption.push_str("  ·  ");
+                    caption.push_str(meaning);
+                }
+                (title, caption)
+            }
+            None => (
+                t!("bitstream_visible_nodes", count = rows.len()).into_owned(),
+                t!("bitstream_select_details").into_owned(),
+            ),
+        };
+        let hint = format!("{title}\n{caption}");
         shell
             .child(
                 div()
                     .flex_none()
                     .w_full()
-                    .py_1()
+                    .h(m.toolbar)
                     .px_2()
                     .bg(colors::bg_surface())
                     .border_b_1()
@@ -409,42 +457,28 @@ impl BitstreamView {
                     }),
             )
             .child(self.outline_rows(view, rows, cx))
-            .when_some(selected.and_then(|id| view.tree.get(id)), |el, node| {
-                let value = node.formatted_value();
-                let label = node.display_name().into_owned();
-                let span = crate::components::outline::length(
-                    node.span.effective_bits as usize,
-                    node.span.start.bit,
-                );
-                let caption = format!(
-                    "@{}:{}  ·  {span}",
-                    node.span.start.byte, node.span.start.bit
-                );
-                el.child(
-                    div()
-                        .flex_none()
-                        .border_t_1()
-                        .border_color(colors::border())
-                        .p_2()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .text_size(crate::design::metrics().small)
-                        .child(div().truncate().text_color(colors::accent()).child(label))
-                        .when(!value.is_empty(), |el| {
-                            el.child(div().truncate().text_color(colors::field()).child(value))
-                        })
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(colors::text_secondary())
-                                .child(caption),
-                        )
-                        .when_some(node.meaning.as_deref().map(str::to_owned), |el, meaning| {
-                            el.child(div().truncate().child(meaning))
-                        }),
-                )
-            })
+            .child(
+                div()
+                    .id("timing-field-readout")
+                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                    .flex_none()
+                    .h(m.row * 2.2)
+                    .border_t_1()
+                    .border_color(colors::border())
+                    .px_2()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap_1()
+                    .text_size(m.small)
+                    .child(div().truncate().text_color(colors::accent()).child(title))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(colors::text_secondary())
+                            .child(caption),
+                    ),
+            )
             .when(self.focus_handle.is_focused(window), |el| {
                 el.text_color(colors::text_primary())
             })

@@ -3,10 +3,7 @@
 use analyzer_app::{ReferenceGraph, SessionState};
 use analyzer_core::{EntityAnchor, FrameId, SubUnitId};
 use analyzer_runtime::reference_scan::{MAX_PICTURES, ReferenceScan};
-use gpui::{
-    App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled,
-    div, prelude::FluentBuilder,
-};
+use gpui::{App, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled, div};
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -14,16 +11,16 @@ use gpui_kit::component::{
 };
 use rust_i18n::t;
 
-use super::{counts, location, percent};
+use super::{Evidence, counts, location, percent};
 use crate::{
-    design::colors,
+    design::{colors, metrics},
     stores::{AppServices, viewport::ReferenceViewport},
 };
 
 pub(super) struct Readout {
     pub label: String,
     pub hint: String,
-    pub used: bool,
+    pub evidence: Evidence,
     pub anchor: EntityAnchor,
 }
 
@@ -37,9 +34,10 @@ pub(super) fn readout(
     let edge = scan.and_then(|s| s.edge(user, selected));
     let mut label = String::from(t!("ref_unmeasured"));
     let mut hint = t!("ref_open", target = location(tab, user)).into_owned();
-    let mut used = false;
+    let mut evidence = Evidence::Listed;
     if let Some(coverage) = edge.and_then(|e| e.coverage) {
-        used = coverage.used > 0;
+        let used = coverage.used > 0;
+        evidence = Evidence::measured(used);
         label = if used {
             percent(coverage)
         } else {
@@ -54,16 +52,23 @@ pub(super) fn readout(
             label.push_str(&format!(" · ≈{hits} px"));
             hint.push_str(&t!("ref_overlap", count = hits));
         }
-    } else if let Some(scan) = scan {
-        let status = scan
-            .frame(user)
-            .map_or(t!("ref_outside"), |row| super::scan_status(row.status));
-        label = status.into_owned();
+    } else {
+        let row = scan.and_then(|s| s.frame(user));
+        if scan.is_some() {
+            let status = row.map_or(t!("ref_outside"), |row| super::scan_status(row.status));
+            hint.push_str(&format!(" · {status}"));
+            label = status.into_owned();
+        }
         hint.push_str(&t!("ref_candidate_hint"));
+        if row.is_some_and(|row| {
+            row.status == analyzer_runtime::reference_scan::ScanStatus::Unavailable
+        }) {
+            hint.push_str(&t!("ref_unavailable_hint"));
+        }
     }
     let slice = edge.and_then(|e| e.slice).or(candidate_slice);
     if slice.is_some() {
-        let verb = if used {
+        let verb = if evidence == Evidence::Used {
             t!("ref_uses")
         } else {
             t!("ref_lists")
@@ -73,34 +78,49 @@ pub(super) fn readout(
     Readout {
         label,
         hint,
-        used,
+        evidence,
         anchor: slice.map_or(EntityAnchor::Frame(user), EntityAnchor::SubUnit),
     }
 }
 
 pub(super) fn controls(
     services: &AppServices,
-    mut view: ReferenceViewport,
+    view: ReferenceViewport,
     cx: &App,
 ) -> impl IntoElement {
     let store = services.engine.read(cx);
     let engine = services.engine.clone();
-    let row = div().flex().items_center().gap_1();
+    // Keep the same action under the pointer when a scan finishes.
+    let ready = store.active_reference_scan().is_some();
+    let clear = services.engine.clone();
+    let row = |action: Button| {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(action.xsmall().outline().w(metrics().small * 9.5))
+            .child(
+                Button::new("clear-gop-scan")
+                    .label(t!("audio_clear"))
+                    .xsmall()
+                    .ghost()
+                    .disabled(!ready)
+                    .tooltip(t!("ref_clear"))
+                    .on_click(move |_, _, cx| clear.update(cx, |store, cx| store.clear_scan(cx))),
+            )
+    };
     if store.scan_running() {
         let stopping = store.scan_stopping();
-        return row.child(
-            Button::new("stop-gop-scan")
-                .label(if stopping {
-                    t!("stopping")
-                } else {
-                    t!("ref_stop")
-                })
-                .xsmall()
-                .outline()
-                .disabled(stopping)
-                .tooltip(t!("ref_stop_hint"))
-                .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.stop_scan(cx))),
-        );
+        return row(Button::new("stop-gop-scan")
+            .label(if stopping {
+                t!("stopping")
+            } else {
+                t!("ref_stop")
+            })
+            .disabled(stopping)
+            .tooltip(t!("ref_stop_hint"))
+            .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.stop_scan(cx))));
     }
     let region = store.scan_cell(services.viewport.read(cx).video.locked);
     let mut hint = t!("ref_scan_hint", limit = MAX_PICTURES).into_owned();
@@ -114,50 +134,27 @@ pub(super) fn controls(
             frame = view.frame.0
         ));
     }
-    let viewport = services.viewport.clone();
     let svc = services.clone();
-    let ready = store.active_reference_scan().is_some();
-    view.pages[1] = 0;
-    view.show_all_candidates = false;
-    row.child(
-        Button::new("start-gop-scan")
-            .label(if ready {
-                t!("ref_rescan")
-            } else {
-                t!("ref_scan")
-            })
-            .xsmall()
-            .outline()
-            .tooltip(hint)
-            .on_click(move |_, window, cx| {
-                svc.dispatch(
-                    analyzer_app::AppCommand::SetReferenceScope(Some(
-                        analyzer_app::ReferenceScope::Gop,
-                    )),
-                    Some(window),
-                    cx,
-                );
-                viewport.update(cx, |vp, cx| {
-                    vp.video.reference_graph = Some(view);
-                    cx.notify();
-                });
-                engine.update(cx, |store, cx| store.scan_gop(view.frame, region, cx));
-            }),
-    )
-    .when(ready, |row| {
-        let engine = services.engine.clone();
-        row.child(
-            Button::new("clear-gop-scan")
-                .label(t!("audio_clear"))
-                .xsmall()
-                .ghost()
-                .tooltip(t!("ref_clear"))
-                .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.clear_scan(cx))),
-        )
-    })
+    row(Button::new("start-gop-scan")
+        .label(if ready {
+            t!("ref_rescan")
+        } else {
+            t!("ref_scan")
+        })
+        .tooltip(hint)
+        .on_click(move |_, window, cx| {
+            svc.dispatch(
+                analyzer_app::AppCommand::SetReferenceScope(Some(
+                    analyzer_app::ReferenceScope::Gop,
+                )),
+                Some(window),
+                cx,
+            );
+            engine.update(cx, |store, cx| store.scan_gop(view.frame, region, cx));
+        }))
 }
 
-pub(crate) fn extent(scan: &ReferenceScan) -> String {
+pub(crate) fn extent(scan: &ReferenceScan, refreshing: bool) -> String {
     let mut label = match (scan.frames.first(), scan.frames.last()) {
         (Some(first), Some(last)) => {
             t!("ref_range", first = first.id.0, last = last.id.0).into_owned()
@@ -190,7 +187,11 @@ pub(crate) fn extent(scan: &ReferenceScan) -> String {
             height = cell.height
         ));
     }
-    label
+    if refreshing {
+        t!("ref_refreshing", result = label).into_owned()
+    } else {
+        label
+    }
 }
 
 pub(super) fn summary(
@@ -198,30 +199,36 @@ pub(super) fn summary(
     graph: &ReferenceGraph<'_>,
     view: ReferenceViewport,
     scan: &ReferenceScan,
+    refreshing: bool,
 ) -> impl IntoElement {
-    let label = extent(scan);
+    let label = extent(scan, refreshing);
     let partial =
         scan.cancelled || scan.truncated || scan.frames.iter().any(|f| !f.status.is_verified());
     let mut hint = t!("ref_scope", scope = label).into_owned();
     if scan.region.is_some() {
         hint.push_str(&t!("ref_overlap_hint"));
     }
-    let mut row = div().w_full().flex().items_center().gap_1().child(
-        div()
-            .id("scan-extent")
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_color(if partial {
-                colors::warning()
-            } else {
-                colors::text_secondary()
-            })
-            .child(label)
-            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
-    );
+    let mut row = div()
+        .flex_1()
+        .min_w(gpui::px(322.))
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            crate::components::readout("scan-extent", label.clone())
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(if partial {
+                    colors::warning()
+                } else {
+                    colors::text_secondary()
+                })
+                .child(label)
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx)),
+        );
     for (all, title, count) in [
-        (false, t!("ref_uses"), scan.users(graph.frame).len()),
+        (false, t!("ref_confirmed"), scan.users(graph.frame).len()),
         (true, t!("ref_all"), graph.dependents.len()),
     ] {
         let viewport = services.viewport.clone();
@@ -278,6 +285,10 @@ mod tests {
         };
         let user = FrameId(5);
         let slice = tab.session.picture_references(user).unwrap().slices[0].sub_unit_id;
+        let listed = readout(&tab, None, FrameId(3), user, Some(slice));
+        assert_eq!(listed.evidence, Evidence::Listed);
+        assert!(listed.hint.contains("L0 or L1"));
+        assert!(!listed.label.contains('%'));
         let scan = scan_references(
             crate::playback(),
             &tab.session,
@@ -286,21 +297,25 @@ mod tests {
             || false,
         );
         let direct = readout(&tab, Some(&scan), FrameId(3), user, None);
-        assert!(direct.used && direct.label.contains("100% · ≈16 px"));
+        assert_eq!(direct.evidence, Evidence::Used);
+        assert!(direct.label.contains("100% · ≈16 px"));
         assert!(direct.hint.contains("Estimated overlap"));
         assert!(direct.hint.contains("256 / 256 4×4 cells"));
         assert!(direct.hint.contains("4096 / 4096 visible luma samples"));
         assert_eq!(direct.anchor, EntityAnchor::SubUnit(slice));
 
         let unused = readout(&tab, Some(&scan), FrameId(4), user, Some(slice));
-        assert!(!unused.used && unused.label.ends_with(" · 0%"));
+        assert_eq!(unused.evidence, Evidence::Unused);
+        assert!(unused.label.ends_with(" · 0%"));
         assert_eq!(unused.anchor, EntityAnchor::SubUnit(slice));
         assert!(unused.hint.contains("0 / 256 4×4 cells"));
 
         let stopped = scan_references(crate::playback(), &tab.session, FrameId(3), None, || true);
         let unknown = readout(&tab, Some(&stopped), FrameId(4), user, Some(slice));
-        assert!(!unknown.used && unknown.label.ends_with("Unscanned"));
+        assert_eq!(unknown.evidence, Evidence::Listed);
+        assert!(unknown.label.ends_with("Unscanned"));
         assert!(!unknown.label.contains('%'));
-        assert!(extent(&stopped).contains("0/3 verified · Stopped"));
+        assert!(extent(&stopped, false).contains("0/3 verified · Stopped"));
+        assert!(extent(&stopped, true).starts_with("Rescanning · Previous result"));
     }
 }

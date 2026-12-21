@@ -178,7 +178,12 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                     frame
                         .block_error
                         .as_ref()
-                        .map(ToString::to_string)
+                        .map(|error| {
+                            format!(
+                                "{}\n{error}",
+                                t!("ref_block_reason", frame = error.frame_id().0)
+                            )
+                        })
                         .unwrap_or_else(|| t!("pixel_no_blocks").into_owned()),
                 )),
         );

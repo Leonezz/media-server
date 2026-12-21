@@ -222,7 +222,7 @@ fn users(services: &AppServices, id: FrameId, picture: PictureId, cx: &App) -> D
     }
     panel = panel.child(row);
     if let Some(scan) = store.active_reference_scan() {
-        let extent = references::extent(scan);
+        let extent = references::extent(scan, store.scan_running());
         panel = panel.child(
             crate::components::readout("region-scan-extent", extent.clone()).child(note(extent)),
         );

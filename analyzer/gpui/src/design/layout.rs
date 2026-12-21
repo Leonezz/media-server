@@ -11,7 +11,7 @@ pub enum Panel {
     Inspector,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Panels {
     pub records: bool,
     pub inspector: bool,
@@ -59,7 +59,9 @@ impl Docking {
 #[derive(Clone, Copy, Debug)]
 pub struct Workspace {
     pub records: PaneWidth,
-    pub inspector: PaneWidth,
+    inspector: PaneWidth,
+    timing: PaneWidth,
+    pub center_min: Pixels,
     pub docking: Docking,
     pub compact: bool,
     pub narrow: bool,
@@ -72,9 +74,8 @@ impl Workspace {
     pub const TREE_FRACTION: f32 = 0.47;
 
     pub fn new(width: Pixels, text: TextSize) -> Self {
-        // Budget both sidebars together. Even dragging both to their limit
-        // must leave enough room to operate the main view.
         let scale = text.factor();
+        let center_min = px(372. * scale).ceil();
         let docking = if width < px(620. * scale) {
             Docking::Drawers
         } else if width < px(845. * scale) {
@@ -82,30 +83,28 @@ impl Workspace {
         } else {
             Docking::Both
         };
-        let pane = |panel: Panel, min: f32, cap: f32, fraction: f32, share: f32| {
+        // Keep compact starting widths, but allow a drag into all of the
+        // space the work surface and the opposite sidebar do not need.
+        let pane = |panel: Panel, min: f32, initial_cap: f32, fraction: f32| {
             let min = px(min * scale).ceil();
-            let limit = if !docking.docks(panel) {
-                width - px(44.)
+            let max = if docking.docks(panel) {
+                width - center_min
             } else {
-                (width - px(372. * scale)) * share
-            };
-            let max = limit.clamp(min, px(cap * scale)).floor();
-            let initial = (width * fraction).round().clamp(min, max);
+                width - px(44.)
+            }
+            .floor()
+            .max(min);
+            let initial = (width * fraction)
+                .round()
+                .min(px(initial_cap * scale))
+                .clamp(min, max);
             PaneWidth { min, initial, max }
         };
         Self {
-            records: pane(Panel::Records, 190., 304., 0.21, 0.49),
-            inspector: pane(
-                Panel::Inspector,
-                211.,
-                310.,
-                0.23,
-                if docking == Docking::InspectorOnly {
-                    1.
-                } else {
-                    0.51
-                },
-            ),
+            records: pane(Panel::Records, 190., 304., 0.21),
+            inspector: pane(Panel::Inspector, 211., 310., 0.23),
+            timing: pane(Panel::Inspector, 211., 480., 0.30),
+            center_min,
             docking,
             compact: width < px(1080. * scale),
             narrow: width < px(690. * scale),
@@ -116,6 +115,46 @@ impl Workspace {
 
     pub fn current(width: Pixels) -> Self {
         Self::new(width, super::current().text_size)
+    }
+
+    /// Zero means the side has never been opened. Only visible, docked
+    /// sidebars share a budget, so hiding one frees all its space.
+    pub fn sidebars(
+        self,
+        view: AnalysisView,
+        widths: [Pixels; 2],
+        both: bool,
+    ) -> (PaneWidth, PaneWidth) {
+        let mut left = self.records;
+        let mut right = if view == AnalysisView::Timing {
+            self.timing
+        } else {
+            self.inspector
+        };
+        for (pane, width) in [(&mut left, widths[0]), (&mut right, widths[1])] {
+            if width > px(0.) {
+                pane.initial = width.max(pane.min);
+            }
+        }
+        if both && self.docking == Docking::Both {
+            let budget = left.max;
+            let l = left.initial;
+            let r = right.initial;
+            if l + r > budget {
+                // A narrower window or larger type can invalidate both fixed
+                // widths. Fit only their excess over the two required minima.
+                let spare = budget - left.min - right.min;
+                let share = (l - left.min) / (l - left.min + r - right.min);
+                left.max = left.min + (spare * share).round();
+                right.max = budget - left.max;
+            } else {
+                left.max = budget - r;
+                right.max = budget - l;
+            }
+        }
+        left.initial = left.initial.min(left.max);
+        right.initial = right.initial.min(right.max);
+        (left, right)
     }
 }
 
@@ -128,6 +167,81 @@ mod tests {
         let pages = AnalysisView::ALL.map(Panels::for_view);
         assert!(pages.iter().all(|p| !p.records && p.timeline));
         assert_eq!(pages.map(|p| p.inspector), [false, true, false, true, true]);
+    }
+
+    #[test]
+    fn large_desktop_can_show_full_packet_names_and_deep_fields_together() {
+        let layout = Workspace::new(px(3360.), TextSize::Standard);
+        let (records, tree) = layout.sidebars(AnalysisView::Timing, [px(0.); 2], true);
+        assert_eq!(records.initial, px(304.));
+        assert_eq!(tree.initial, px(480.));
+        assert!(records.max >= px(800.));
+        let widths = [px(800.), tree.initial];
+        let (_, tree) = layout.sidebars(AnalysisView::Timing, widths, true);
+        assert!(tree.max >= px(1400.));
+        let widths = [px(800.), px(1400.)];
+        let (records, tree) = layout.sidebars(AnalysisView::Timing, widths, true);
+        assert_eq!([records.initial, tree.initial], widths);
+        assert_eq!(records.max, px(1588.));
+        assert_eq!(tree.max, px(2188.));
+    }
+
+    #[test]
+    fn hiding_either_sidebar_gives_its_space_to_the_other() {
+        let layout = Workspace::new(px(1440.), TextSize::Standard);
+        let sizes = [px(248.), px(362.)];
+        let (left, right) = layout.sidebars(AnalysisView::Timing, sizes, false);
+        assert_eq!(left.max, px(1068.));
+        assert_eq!(right.max, px(1068.));
+        let (left, right) = layout.sidebars(AnalysisView::Timing, sizes, true);
+        assert_eq!([left.initial, right.initial], sizes);
+        assert_eq!(left.max, px(706.));
+        assert_eq!(right.max, px(820.));
+    }
+
+    #[test]
+    fn first_reveal_uses_the_default_and_restores_the_opposite_side() {
+        let layout = Workspace::new(px(1440.), TextSize::Standard);
+        let (left, right) = layout.sidebars(AnalysisView::Timing, [px(0.), px(432.)], true);
+        assert_eq!(left.initial, px(302.));
+        assert_eq!(right.initial, px(432.));
+        let (left, right) = layout.sidebars(AnalysisView::Timing, [px(415.), px(0.)], true);
+        assert_eq!(left.initial, px(415.));
+        assert_eq!(right.initial, px(432.));
+    }
+
+    #[test]
+    fn shrinking_the_window_fits_both_preferred_widths_and_keeps_the_center() {
+        for text in [TextSize::Standard, TextSize::Large, TextSize::ExtraLarge] {
+            for width in [845., 930., 1057., 1120., 1270., 1440., 2048., 3360.] {
+                let layout = Workspace::new(px(width), text);
+                if layout.docking != Docking::Both {
+                    continue;
+                }
+                for view in [
+                    AnalysisView::Timing,
+                    AnalysisView::Video,
+                    AnalysisView::Audio,
+                ] {
+                    for (l, r) in [
+                        (0., 0.),
+                        (0., 1850.),
+                        (1750., 0.),
+                        (190., 211.),
+                        (640., 1240.),
+                        (2750., 1320.),
+                    ] {
+                        let (left, right) = layout.sidebars(view, [px(l), px(r)], true);
+                        for pane in [left, right] {
+                            assert!(pane.min <= pane.initial && pane.initial <= pane.max);
+                        }
+                        let available = px(width) - layout.center_min;
+                        assert!(left.max + right.initial <= available);
+                        assert!(right.max + left.initial <= available);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -148,13 +262,8 @@ mod tests {
                 for pane in [layout.records, layout.inspector] {
                     assert!(pane.min <= pane.initial && pane.initial <= pane.max);
                 }
-                let mut remaining = px(width);
-                if layout.docking.docks(Panel::Records) {
-                    remaining -= layout.records.max;
-                }
                 if layout.docking.docks(Panel::Inspector) {
-                    remaining -= layout.inspector.max;
-                    assert!(remaining >= px(372. * text.factor() - 0.01));
+                    assert!(px(width) - layout.inspector.max >= layout.center_min);
                 }
             }
         }

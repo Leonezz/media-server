@@ -31,6 +31,7 @@ use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
+    popover::Popover,
     tooltip::Tooltip,
 };
 
@@ -41,7 +42,7 @@ use crate::{
     design::colors,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
-        stage::render_entity_diagnostics,
+        stage::{entity_issues, render_entity_diagnostics, render_presentation},
     },
     stores::{AppServices, ViewportStore, viewport::VideoViewport},
 };
@@ -143,6 +144,7 @@ fn zoom_controls(services: &AppServices, zoom: Option<f32>, decoded: bool) -> gp
         ))
         .child(
             crate::components::choice("zoom-reset", zoom.is_none())
+                .w(crate::design::metrics().small * 5.)
                 .label(zoom.map_or_else(
                     || t!("canvas_fit").into_owned(),
                     |z| format!("{:.0}%", z * 100.),
@@ -187,6 +189,27 @@ fn picture_header(
     let svc = services.clone();
     let table = services.clone();
     let track = tab.session.frame(id).map(|f| f.track_id);
+    // Per-record details can span several rows. Give them a persistent home
+    // in the caption instead of changing the size of the image being probed.
+    let details = |key: &'static str,
+                   trigger: Button,
+                   render: fn(&AppServices, &App) -> Option<AnyElement>| {
+        let services = services.clone();
+        Popover::new((key, id.0 as usize))
+            .anchor(gpui::Anchor::BottomLeft)
+            .trigger(trigger.dropdown_caret(true))
+            .content(move |_, window, cx| {
+                div()
+                    .w((window.viewport_size().width - px(64.)).min(px(590.)))
+                    .children(render(&services, cx))
+            })
+    };
+    let issues = entity_issues(tab);
+    let issue = issues.iter().min_by_key(|issue| issue.severity);
+    let presentation = tab
+        .selection
+        .selected_frame
+        .and_then(|record| analyzer_app::project_presentation(&tab.session, record));
     let nals = tab
         .session
         .sub_units_of(id)
@@ -214,6 +237,36 @@ fn picture_header(
                 .flex_none()
                 .child(title),
         )
+        .when_some(issue, |el, issue| {
+            use analyzer_core::DiagnosticSeverity;
+            let (icon, ink) = match issue.severity {
+                DiagnosticSeverity::Error => (IconName::CircleAlert, colors::danger()),
+                DiagnosticSeverity::Warning => (IconName::TriangleAlert, colors::warning()),
+                DiagnosticSeverity::Info => (IconName::Info, colors::config()),
+            };
+            let (name, description) = crate::widgets::evidence::describe(&tab.session, issue);
+            let label = t!("bitstream_diagnostics_count", count = issues.len()).into_owned();
+            el.child(details(
+                "video-issues",
+                tool("video-issues-button")
+                    .icon(gpui_kit::component::Icon::new(icon).text_color(ink))
+                    .label(label.clone())
+                    .accessibility_label(format!("{label} · {name}"))
+                    .tooltip(format!("{name} · {description}")),
+                render_entity_diagnostics,
+            ))
+        })
+        .when_some(presentation, |el, panel| {
+            el.child(details(
+                "video-presentation",
+                tool("video-presentation-button")
+                    .label(t!(panel.title).into_owned())
+                    .when_some(panel.rows.first(), |button, row| {
+                        button.tooltip(row.note.clone())
+                    }),
+                render_presentation,
+            ))
+        })
         .child(div().flex_1())
         .when_some(track, |el, tid| {
             el.child(
@@ -252,7 +305,7 @@ fn picture_header(
                     }),
             )
         })
-        .when(pinned.is_some() || can_pin, |el| {
+        .map(|el| {
             let comparison = if pinned.is_some() {
                 None
             } else {
@@ -264,6 +317,7 @@ fn picture_header(
             );
             el.child(
                 toggle(tool("pin-picture").label(label), pinned.is_some())
+                    .disabled(pinned.is_none() && !can_pin)
                     .tooltip(t!("canvas_pin_hint"))
                     .on_click(move |_, w, cx| {
                         svc.dispatch(AppCommand::SetVideoComparison(comparison), Some(w), cx)
@@ -293,29 +347,21 @@ fn render_video_stage(
     let decoded = store.active_decode_state().and_then(DecodeState::frame);
     let scene = store.reference_window(vp.video.reference_graph);
     let size = vp.stage_size.get();
-    let mut body = div().size_full().flex().flex_col().min_h_0();
+    let mut body = div()
+        .id("video-stage-body")
+        .size_full()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .overflow_y_scroll();
     if let Some(scene) = scene.as_ref()
         && tab.video_focus.graph.is_some()
     {
         body = body.child(references::render_graph(services, tab, scene, lane, cx));
-    } else if let Some(reason) = tab.session.reference_error(frame_id) {
-        let text = t!("canvas_ref_error", reason = reason).into_owned();
-        body = body.child(
-            crate::components::readout("video-reference-error", text.clone())
-                .flex_none()
-                .px_3()
-                .py_1()
-                .w_full()
-                .text_color(colors::warning())
-                .text_xs()
-                .truncate()
-                .child(text.clone())
-                .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx)),
-        );
     }
     let image = div()
         .flex_1()
-        .min_h_0()
+        .min_h(crate::design::metrics().row * 4.)
         .w_full()
         .flex()
         .flex_col()
@@ -325,11 +371,23 @@ fn render_video_stage(
         .text_color(gpui::white())
         .when(store.active_pair().is_some(), |el| el.p_2())
         .child(render_viewport_content(services, cx));
-    body = body
-        .children(render_entity_diagnostics(services, cx))
-        .children(crate::presenters::stage::render_presentation(services, cx))
-        .child(image);
+    body = body.child(image);
     let mut stage = StageShell::new(body);
+    if let Some(scene) = &scene {
+        stage = stage.header_left(references::controls(services, tab, scene, cx));
+    } else if let Some(reason) = tab.session.reference_error(frame_id) {
+        let text = t!("canvas_ref_error", reason = reason).into_owned();
+        stage = stage.header_left(
+            crate::components::readout("video-reference-error", text.clone())
+                .flex_none()
+                .max_w(crate::design::metrics().small * 24.)
+                .text_color(colors::warning())
+                .text_xs()
+                .truncate()
+                .child(text.clone())
+                .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx)),
+        );
+    }
     if decoded.is_some_and(|f| f.blocks.as_ref().is_some_and(|m| m.motion_grid().is_some())) {
         stage = stage.header_left(blocks::buttons(
             services,
@@ -347,9 +405,6 @@ fn render_video_stage(
                 .child(t!("canvas_no_blocks"))
                 .tooltip(move |w, cx| Tooltip::new(reason.clone()).build(w, cx)),
         );
-    }
-    if let Some(scene) = &scene {
-        stage = stage.header_left(references::controls(services, tab, scene, cx));
     }
     let hist = services.viewport.clone();
     stage = stage
@@ -377,10 +432,8 @@ fn render_video_stage(
         )
         .header_right(zoom_controls(services, vp.video.zoom, decoded.is_some()))
         .with_contributions(contributions);
-    if decoded.is_some() {
-        stage = stage.footer(render_probe_and_histogram(services, cx));
-    }
     stage
+        .footer(render_probe_and_histogram(services, cx))
         .footer(picture_header(services, meta, frame_id, cx))
         .into_any_element()
 }

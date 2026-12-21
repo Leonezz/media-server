@@ -12,6 +12,7 @@ use crate::{
         metrics,
     },
     interaction::{Transient, VisiblePanels, cycle_region},
+    platform::preferences::DesktopSettings,
     views::{overview, timing},
     widgets::guide::GuideStrip,
 };
@@ -30,17 +31,17 @@ use gpui_kit::component::{
 use rust_i18n::t;
 
 struct ViewLayout {
-    prefs: Panels,
     split: Entity<ResizableState>,
-    inspector_split: Entity<ResizableState>,
+    // GPUI reports a hidden slot as zero. Keep its last width for the
+    // next time it opens, independently of the widths on the other pages.
+    saved: [Pixels; 2],
 }
 
 impl ViewLayout {
-    fn new(view: AnalysisView, cx: &mut App) -> Self {
+    fn new(cx: &mut App) -> Self {
         Self {
-            prefs: Panels::for_view(view),
             split: cx.new(|_| ResizableState::default()),
-            inspector_split: cx.new(|_| ResizableState::default()),
+            saved: [px(0.); 2],
         }
     }
 }
@@ -54,8 +55,18 @@ pub(in crate::layout) struct LayoutPreferences {
 impl LayoutPreferences {
     pub(in crate::layout) fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            views: AnalysisView::ALL.map(|view| ViewLayout::new(view, cx)),
+            views: AnalysisView::ALL.map(|_| ViewLayout::new(cx)),
             bitstream: std::array::from_fn(|_| cx.new(|_| ResizableState::default())),
+        }
+    }
+
+    // The welcome screen can reset a split left by a closed source, too.
+    pub(super) fn reset(&mut self, view: AnalysisView, cx: &mut App) {
+        self.views[view as usize] = ViewLayout::new(cx);
+        if view == AnalysisView::Bitstream {
+            for split in &self.bitstream {
+                split.update(cx, |state, _| *state = ResizableState::default());
+            }
         }
     }
 }
@@ -67,6 +78,7 @@ pub(super) struct ViewShell {
     overview_bounds: crate::components::workspace::PanelBounds,
     timing: FocusHandle,
     timing_bounds: crate::components::workspace::PanelBounds,
+    timing_viewport: timing::Viewport,
     axis: FocusHandle,
     guide: Option<Entity<GuideStrip>>,
     pub(super) state: Transient,
@@ -74,6 +86,33 @@ pub(super) struct ViewShell {
 }
 
 impl ViewShell {
+    fn split(
+        &self,
+        view: AnalysisView,
+        visible: VisiblePanels,
+        cx: &mut App,
+    ) -> (Entity<ResizableState>, [Pixels; 2]) {
+        let layout = &self.layout.read(cx).views[view as usize];
+        let split = layout.split.clone();
+        let mut widths = layout.saved;
+        if let &[left, _, right] = split.read(cx).sizes().as_slice() {
+            if left > px(0.) {
+                widths[0] = left;
+            }
+            if right > px(0.) {
+                widths[1] = right;
+            }
+            // A newly revealed panel would otherwise inherit the group's
+            // placeholder size. Recreate the slots with their own widths.
+            if (left > px(0.), right > px(0.)) != (visible.records, visible.inspector) {
+                self.layout
+                    .update(cx, |layout, _| layout.views[view as usize].saved = widths);
+                split.update(cx, |state, _| state.clear());
+            }
+        }
+        (split, widths)
+    }
+
     pub(super) fn new(
         layout: Entity<LayoutPreferences>,
         cx: &mut Context<AnalyzerWorkbench>,
@@ -85,40 +124,34 @@ impl ViewShell {
             overview_bounds: Default::default(),
             timing: cx.focus_handle(),
             timing_bounds: Default::default(),
+            timing_viewport: Default::default(),
             axis: cx.focus_handle(),
             guide: None,
             state: Transient::default(),
             preview: false,
         }
     }
-    pub(super) fn reset_layout(&mut self, view: AnalysisView, cx: &mut Context<AnalyzerWorkbench>) {
-        self.reset_transient();
+    pub(super) fn reset_layout(&mut self, view: AnalysisView, active: AnalysisView) {
+        if view == active {
+            self.reset_transient();
+        }
         if view == AnalysisView::Timing {
             self.preview = false;
+            self.timing_viewport = Default::default();
         }
-        self.layout.update(cx, |prefs, cx| {
-            prefs.views[view as usize] = ViewLayout::new(view, cx)
-        });
-    }
-    fn panels<'a>(&self, view: AnalysisView, cx: &'a App) -> &'a ViewLayout {
-        &self.layout.read(cx).views[view as usize]
     }
     pub(super) fn visible(&self, view: AnalysisView, width: Pixels, cx: &App) -> VisiblePanels {
         self.state.visible(
             view,
-            self.panels(view, cx).prefs,
+            cx.global::<DesktopSettings>().panels[view as usize],
             Workspace::current(width).docking,
         )
     }
     fn toggle(&mut self, view: AnalysisView, pane: Panel, width: Pixels, cx: &mut App) {
-        self.layout.update(cx, |layout, _| {
-            self.state.toggle_panel(
-                view,
-                &mut layout.views[view as usize].prefs,
-                Workspace::current(width).docking,
-                pane,
-            )
-        });
+        let mut panels = cx.global::<DesktopSettings>().panels[view as usize];
+        self.state
+            .toggle_panel(view, &mut panels, Workspace::current(width).docking, pane);
+        DesktopSettings::set_panels(view, panels, cx);
     }
     pub(super) fn reveal_panel(
         &mut self,
@@ -266,15 +299,16 @@ impl AnalyzerWorkbench {
             ),
         };
         let open = visible.open(pane);
+        let available = pane == Panel::Records || Panels::has_inspector(view);
         toggle(icon_button(id, icon, hint.clone()), open)
-            .tooltip(format!(
-                "{}{hint}",
-                if open {
-                    t!("filter_bar_hide")
-                } else {
-                    t!("workbench_show")
-                }
-            ))
+            .disabled(!available)
+            .tooltip(if !available {
+                t!("workbench_no_inspector").into_owned()
+            } else if open {
+                format!("{}{hint}", t!("filter_bar_hide"))
+            } else {
+                format!("{}{hint}", t!("workbench_show"))
+            })
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.views.toggle(view, pane, w.viewport_size().width, cx);
                 if open {
@@ -303,7 +337,7 @@ impl AnalyzerWorkbench {
         let tabs = view_tabs(
             view,
             layout,
-            store.single_keys,
+            cx.global::<DesktopSettings>().single_keys,
             |item| tab.view_available(item),
             move |item, w, cx| {
                 let _ = owner.update(cx, |this, cx| this.show_view(item, w, cx));
@@ -372,9 +406,7 @@ impl AnalyzerWorkbench {
             )
             .when(!layout.narrow, |el| el.child(divider()))
             .child(self.panel_button(view, visible, Panel::Records, cx))
-            .when(Panels::has_inspector(view), |el| {
-                el.child(self.panel_button(view, visible, Panel::Inspector, cx))
-            })
+            .child(self.panel_button(view, visible, Panel::Inspector, cx))
             .child(
                 toggle(
                     icon_button("axis", IconName::PanelBottom, t!("workbench_timeline")),
@@ -382,8 +414,8 @@ impl AnalyzerWorkbench {
                 )
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.views.state.focus_only = false;
-                    this.views.layout.update(cx, |layout, _| {
-                        layout.views[view as usize].prefs.timeline = !visible.timeline
+                    DesktopSettings::change(cx, |settings| {
+                        settings.panels[view as usize].timeline = !visible.timeline
                     });
                     w.focus(&this.focus_handle, cx);
                     cx.notify();
@@ -398,7 +430,7 @@ impl AnalyzerWorkbench {
                 )
                 .accessibility_label(t!("prefs_title"))
                 .tooltip(t!("workbench_preferences"))
-                .on_click(cx.listener(|this, _, w, cx| this.open_preferences(w, cx))),
+                .on_click(|_, w, cx| w.dispatch_action(Box::new(crate::actions::Preferences), cx)),
             )
             .child(
                 toggle(
@@ -518,23 +550,23 @@ impl AnalyzerWorkbench {
     }
 
     fn content(
-        &self,
+        &mut self,
         view: AnalysisView,
         visible: VisiblePanels,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Div {
+        let (layout, widths) = self.views.split(view, visible, cx);
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
         let geometry = Workspace::current(window.viewport_size().width);
-        let layout = self.views.panels(view, cx);
         let main = match view {
             AnalysisView::Overview => self
                 .views
                 .overview_bounds
                 .measure(div().size_full().child(overview::render(
                     &self.services,
-                    self.views.overview_bounds.logical(window).0,
+                    self.views.overview_bounds.logical(window),
                     cx,
                 )))
                 .into_any_element(),
@@ -543,6 +575,7 @@ impl AnalyzerWorkbench {
                 .timing_bounds
                 .measure(timing::render(
                     &self.services,
+                    &mut self.views.timing_viewport,
                     visible.filter,
                     self.views.timing_bounds.logical(window),
                     cx,
@@ -576,27 +609,6 @@ impl AnalyzerWorkbench {
                 .size_full()
                 .child(self.records.clone())
         };
-        let primary = if visible.inspector {
-            let pane = geometry.inspector;
-            div().size_full().child(
-                h_resizable(("inspector-split", view as usize))
-                    .with_state(&layout.inspector_split)
-                    .child(
-                        resizable_panel()
-                            .size_range(px(300.)..px(8000.))
-                            .child(primary),
-                    )
-                    .child(
-                        resizable_panel()
-                            .size(pane.initial)
-                            .size_range(pane.min..pane.max)
-                            .fixed()
-                            .child(inspector()),
-                    ),
-            )
-        } else {
-            primary
-        };
         let mut content = div()
             .relative()
             .flex_1()
@@ -604,22 +616,62 @@ impl AnalyzerWorkbench {
             .w_full()
             .overflow_hidden()
             .bg(colors::bg_panel());
-        if visible.records {
-            let pane = geometry.records;
+        if visible.records || visible.inspector {
+            // Keep the slots stable when a side is hidden. A drag borrows
+            // space from the center without moving the opposite handle.
+            let (records, detail) =
+                geometry.sidebars(view, widths, visible.records && visible.inspector);
+            let mut split = h_resizable(("workbench-split", view as usize)).with_state(&layout);
+            if view == AnalysisView::Timing {
+                split = split.with_handle_appearance(std::rc::Rc::new(|handle, _, _| {
+                    let active = handle.is_active();
+                    Some(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .w(px(1.))
+                            .h_full()
+                            .items_center()
+                            .bg(colors::border())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .rounded_full()
+                                    .w(px(3.))
+                                    .h(px(36.))
+                                    .ml(-px(1.))
+                                    .bg(if active {
+                                        colors::accent()
+                                    } else {
+                                        colors::text_muted().opacity(0.48)
+                                    }),
+                            )
+                            .into_any_element(),
+                    )
+                }));
+            }
             content = content.child(
-                h_resizable(("workbench-split", view as usize))
-                    .with_state(&layout.split)
+                split
                     .child(
                         resizable_panel()
-                            .size(pane.initial)
-                            .size_range(pane.min..pane.max)
+                            .visible(visible.records)
+                            .size(records.initial)
+                            .size_range(records.min..records.max)
                             .fixed()
-                            .child(side()),
+                            .when(visible.records, |p| p.child(side())),
                     )
                     .child(
                         resizable_panel()
-                            .size_range(px(300.)..px(8000.))
+                            .size_range(geometry.center_min..Pixels::MAX)
                             .child(primary),
+                    )
+                    .child(
+                        resizable_panel()
+                            .visible(visible.inspector)
+                            .size(detail.initial)
+                            .size_range(detail.min..detail.max)
+                            .fixed()
+                            .when(visible.inspector, |p| p.child(inspector())),
                     ),
             );
         } else {
@@ -748,7 +800,7 @@ impl AnalyzerWorkbench {
             )
     }
 
-    pub(super) fn render_workspace(&self, window: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn render_workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let view = self.services.engine.read(cx).active_tab().analysis_view;
         let visible = self.views.visible(view, window.viewport_size().width, cx);
         div()

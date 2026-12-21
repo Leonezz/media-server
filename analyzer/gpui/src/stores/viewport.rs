@@ -40,6 +40,7 @@ pub struct ReferenceViewport {
     pub slice: Option<SubUnitId>,
     pub pages: [usize; 2],
     pub show_all_candidates: bool,
+    pub show_order: bool,
 }
 
 impl ReferenceViewport {
@@ -49,13 +50,18 @@ impl ReferenceViewport {
             frame,
             slice,
             pages: [0, 0],
-            show_all_candidates: false,
+            show_all_candidates: true,
+            show_order: false,
         }
     }
 
     pub(crate) fn follow(mut self, frame: FrameId, slice: Option<SubUnitId>) -> Self {
         if self.frame != frame {
-            return Self::new(self.source, frame, slice);
+            return Self {
+                show_all_candidates: self.show_all_candidates,
+                show_order: self.show_order,
+                ..Self::new(self.source, frame, slice)
+            };
         }
         if self.slice != slice {
             self.slice = slice;
@@ -651,18 +657,20 @@ mod tests {
         .unwrap();
         let first = Some(SubUnitId(3));
         let mut view = ReferenceViewport::new(session.source_id, FrameId(3), first);
+        assert!(view.show_all_candidates && !view.show_order);
         view.pages = [1, 2];
-        view.show_all_candidates = true;
+        view.show_all_candidates = false;
+        view.show_order = true;
         assert!(view.follow(FrameId(3), first) == view);
         for slice in [Some(SubUnitId(4)), None, first] {
             view = view.follow(FrameId(3), slice);
             assert_eq!(view.pages, [0, 2]);
-            assert!(view.show_all_candidates);
+            assert!(!view.show_all_candidates && view.show_order);
         }
         view.pages[0] = 1;
         view = view.follow(FrameId(4), None).follow(FrameId(3), first);
         assert_eq!(view.pages, [0, 0]);
-        assert!(!view.show_all_candidates);
+        assert!(!view.show_all_candidates && view.show_order);
     }
 
     #[test]

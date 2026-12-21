@@ -95,7 +95,8 @@ impl Render for StatusBar {
         let hidden = tab
             .inspected_frame()
             .is_some_and(|frame| !tab.frame_visible(frame));
-        let width = SystemStatus::remaining_width(window);
+        let settings = cx.global::<crate::platform::preferences::DesktopSettings>();
+        let width = SystemStatus::remaining_width(window, settings.show_resources);
         let hint = if !store.engine.live_bar_open && store.engine.live_start_pending() {
             t!("open_connecting")
         } else if store.engine.editing_input {
@@ -126,7 +127,7 @@ impl Render for StatusBar {
             .overflow_hidden()
             .gap(px(6.))
             .when(
-                status.is_none() && hint.is_empty() && width >= px(560.),
+                settings.show_shortcuts && status.is_none() && hint.is_empty() && width >= px(560.),
                 |el| {
                     let shortcut =
                         |id: &'static str,
@@ -148,7 +149,7 @@ impl Render for StatusBar {
                         t!("status_regions"),
                         Box::new(crate::actions::NextRegion),
                     ))
-                    .when(store.single_keys && width >= px(820.), |el| {
+                    .when(settings.single_keys && width >= px(820.), |el| {
                         el.child(shortcut(
                             "status-prev",
                             "[",
@@ -165,12 +166,12 @@ impl Render for StatusBar {
                     .when(width >= px(710.), |el| {
                         el.child(shortcut(
                             "status-command",
-                            if store.single_keys { "/" } else { "⌘K" },
+                            if settings.single_keys { "/" } else { "⌘K" },
                             t!("status_commands"),
                             Box::new(crate::actions::OpenCommandPalette),
                         ))
                     })
-                    .when(store.single_keys && width >= px(1050.), |el| {
+                    .when(settings.single_keys && width >= px(1050.), |el| {
                         el.child(shortcut(
                             "status-help",
                             "?",

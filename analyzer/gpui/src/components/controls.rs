@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
-use crate::design::{self, Accent, Density, TextSize, colors, metrics};
+use crate::design::{self, Accent, Appearance, Density, Scheme, TextSize, colors, metrics};
 use gpui::{
-    App, Div, ElementId, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
-    Window, assets::IconName, div, prelude::FluentBuilder as _, px,
+    App, Div, ElementId, FontWeight, ParentElement, SharedString, Styled, Window, assets::IconName,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _,
@@ -164,143 +164,156 @@ pub fn segmented<T: Copy + Eq + 'static>(
     )
 }
 
-#[derive(IntoElement)]
-pub struct AppearancePicker;
-
-impl RenderOnce for AppearancePicker {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let active = design::current();
-        let row = |label: Cow<'static, str>, control: Div| {
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .justify_between()
-                .gap_2()
-                .child(div().text_color(colors::text_secondary()).child(label))
-                .child(control)
-        };
+/// The host owns persistence. The component gallery only previews changes.
+pub fn appearance_picker(change: fn(Appearance, &mut App)) -> Div {
+    let active = design::current();
+    let row = |label: Cow<'static, str>, control: Div| {
         div()
+            .flex_none()
+            .min_h(metrics().toolbar + px(4.))
+            .border_b_1()
+            .border_color(colors::rule())
             .flex()
-            .flex_col()
-            .gap(metrics().gap)
-            .text_size(metrics().font)
-            .child(row(
+            .items_center()
+            .flex_wrap()
+            .justify_between()
+            .gap_2()
+            .child(div().text_color(colors::text_secondary()).child(label))
+            .child(control)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(metrics().gap)
+        .text_size(metrics().font)
+        .child(row(
+            t!("appearance_theme"),
+            segmented(
+                "appearance",
                 t!("appearance_theme"),
-                segmented(
-                    "appearance",
-                    t!("appearance_theme"),
-                    active.light,
-                    &[
-                        (t!("appearance_dark"), false),
-                        (t!("appearance_light"), true),
-                    ],
-                    |light, _, cx| {
-                        design::Appearance {
-                            light,
+                active.scheme,
+                &[
+                    (t!("language_system"), Scheme::System),
+                    (t!("appearance_light"), Scheme::Light),
+                    (t!("appearance_dark"), Scheme::Dark),
+                ],
+                move |scheme, _, cx| {
+                    change(
+                        Appearance {
+                            scheme,
                             ..design::current()
-                        }
-                        .apply(cx);
-                    },
-                ),
-            ))
-            .child(row(
+                        },
+                        cx,
+                    )
+                },
+            ),
+        ))
+        .child(row(
+            t!("appearance_accent"),
+            segmented(
+                "accent",
                 t!("appearance_accent"),
-                segmented(
-                    "accent",
-                    t!("appearance_accent"),
-                    active.accent,
-                    &[
-                        (t!("appearance_teal"), Accent::Teal),
-                        (t!("appearance_blue"), Accent::Azure),
-                        (t!("appearance_purple"), Accent::Plum),
-                    ],
-                    |accent, _, cx| {
-                        design::Appearance {
+                active.accent,
+                &[
+                    (t!("appearance_teal"), Accent::Teal),
+                    (t!("appearance_blue"), Accent::Azure),
+                    (t!("appearance_purple"), Accent::Plum),
+                ],
+                move |accent, _, cx| {
+                    change(
+                        Appearance {
                             accent,
                             ..design::current()
-                        }
-                        .apply(cx);
-                    },
-                ),
-            ))
-            .child(row(
+                        },
+                        cx,
+                    )
+                },
+            ),
+        ))
+        .child(row(
+            t!("appearance_density"),
+            segmented(
+                "density",
                 t!("appearance_density"),
-                segmented(
-                    "density",
-                    t!("appearance_density"),
-                    active.density,
-                    &[
-                        (t!("appearance_compact"), Density::Compact),
-                        (t!("appearance_standard"), Density::Standard),
-                        (t!("appearance_relaxed"), Density::Comfortable),
-                    ],
-                    |density, _, cx| {
-                        design::Appearance {
+                active.density,
+                &[
+                    (t!("appearance_compact"), Density::Compact),
+                    (t!("appearance_standard"), Density::Standard),
+                    (t!("appearance_relaxed"), Density::Comfortable),
+                ],
+                move |density, _, cx| {
+                    change(
+                        Appearance {
                             density,
                             ..design::current()
-                        }
-                        .apply(cx);
-                    },
-                ),
-            ))
-            .child(row(
+                        },
+                        cx,
+                    )
+                },
+            ),
+        ))
+        .child(row(
+            t!("appearance_font"),
+            segmented(
+                "text-size",
                 t!("appearance_font"),
-                segmented(
-                    "text-size",
-                    t!("appearance_font"),
-                    active.text_size,
-                    &[
-                        ("100%", TextSize::Standard),
-                        ("110%", TextSize::Large),
-                        ("125%", TextSize::ExtraLarge),
-                    ],
-                    |text_size, _, cx| {
-                        design::Appearance {
+                active.text_size,
+                &[
+                    ("100%", TextSize::Standard),
+                    ("110%", TextSize::Large),
+                    ("125%", TextSize::ExtraLarge),
+                ],
+                move |text_size, _, cx| {
+                    change(
+                        Appearance {
                             text_size,
                             ..design::current()
-                        }
-                        .apply(cx)
-                    },
-                ),
-            ))
-            .child(row(
+                        },
+                        cx,
+                    )
+                },
+            ),
+        ))
+        .child(row(
+            t!("appearance_contrast"),
+            segmented(
+                "contrast",
                 t!("appearance_contrast"),
-                segmented(
-                    "contrast",
-                    t!("appearance_contrast"),
-                    active.high_contrast,
-                    &[
-                        (t!("appearance_standard"), false),
-                        (t!("appearance_high"), true),
-                    ],
-                    |high_contrast, _, cx| {
-                        design::Appearance {
+                active.high_contrast,
+                &[
+                    (t!("appearance_standard"), false),
+                    (t!("appearance_high"), true),
+                ],
+                move |high_contrast, _, cx| {
+                    change(
+                        Appearance {
                             high_contrast,
                             ..design::current()
-                        }
-                        .apply(cx);
-                    },
-                ),
-            ))
-            .child(row(
+                        },
+                        cx,
+                    )
+                },
+            ),
+        ))
+        .child(row(
+            t!("appearance_motion"),
+            segmented(
+                "motion",
                 t!("appearance_motion"),
-                segmented(
-                    "motion",
-                    t!("appearance_motion"),
-                    active.reduce_motion,
-                    &[
-                        (t!("appearance_standard"), false),
-                        (t!("appearance_reduced"), true),
-                    ],
-                    |reduce_motion, _, cx| {
-                        design::Appearance {
+                active.reduce_motion,
+                &[
+                    (t!("appearance_standard"), false),
+                    (t!("appearance_reduced"), true),
+                ],
+                move |reduce_motion, _, cx| {
+                    change(
+                        Appearance {
                             reduce_motion,
                             ..design::current()
-                        }
-                        .apply(cx);
-                    },
-                ),
-            ))
-    }
+                        },
+                        cx,
+                    )
+                },
+            ),
+        ))
 }

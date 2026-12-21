@@ -7,18 +7,29 @@ use analyzer_app::{
 use analyzer_core::{AnalysisSession, ClockDomain, EntityAnchor, FrameId};
 use analyzer_runtime::reference_scan::{ReferenceScan, ScanFrame};
 use gpui::{
-    App, Div, Hsla, InteractiveElement, ParentElement, ScrollHandle,
+    App, Div, Hsla, InteractiveElement, ParentElement, Pixels, ScrollHandle,
     StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    scroll::{Scrollbar, ScrollbarMode},
+    tooltip::Tooltip,
 };
 use rust_i18n::t;
 
-use crate::{design::colors, stores::AppServices};
+use crate::{
+    design::{colors, metrics},
+    stores::AppServices,
+};
 
-const ROW: f32 = 52.;
+fn row_height() -> Pixels {
+    (metrics().small * 2.9).ceil() + px(9.)
+}
+
+pub(super) fn height() -> Pixels {
+    row_height() * 2. + px(4.) + Scrollbar::width()
+}
 
 #[derive(Default)]
 pub(super) struct ReferenceLane {
@@ -37,7 +48,21 @@ impl ReferenceLane {
             return None;
         };
         tab.session.picture_references(selected)?;
-        let scan = store.active_reference_scan()?;
+        let scan = store.active_reference_scan();
+        if store.scan_running() && scan.is_none() {
+            return Some(
+                div()
+                    .w_full()
+                    .h(height())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(colors::text_secondary())
+                    .child(t!("ref_order_pending")),
+            );
+        }
+        let scan = scan?;
         let frames = &scan.frames;
         let first = frames.first()?.id;
         let last = frames.last()?.id;
@@ -75,81 +100,88 @@ impl ReferenceLane {
             |frame: &ScanFrame, row| picture(services, &tab.session, scan, frame, selected, row);
         let label = |name, source| {
             div()
-                .h(px(ROW))
+                .h(row_height())
                 .flex()
                 .flex_col()
                 .justify_center()
                 .child(name)
                 .child(div().text_color(colors::text_secondary()).child(source))
         };
+        let tip = format!("{scope}\n{message}");
         Some(
             div()
                 .w_full()
-                .h(px(160.))
-                .bg(colors::bg_panel())
-                .border_b_1()
-                .border_color(colors::border())
+                .h(height())
+                .flex_none()
                 .flex()
-                .flex_col()
-                .px_3()
-                .py_1()
-                .text_xs()
-                .justify_around()
+                .gap_2()
+                .text_size(metrics().small)
                 .child(
-                    div()
-                        .id("gop-scope")
+                    crate::components::readout("gop-scope", tip.clone())
+                        .flex_none()
                         .flex()
-                        .items_center()
-                        .gap_3()
-                        .overflow_x_scroll()
+                        .flex_col()
+                        .gap(px(4.))
                         .whitespace_nowrap()
-                        .child(div().flex_none().child(scope))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(if order.is_some() {
-                                    colors::text_secondary()
-                                } else {
-                                    colors::warning()
-                                })
-                                .child(message),
-                        ),
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .child(label(t!("scan_decode"), t!("scan_number")))
+                        .child(label(t!("scan_present"), basis)),
                 )
                 .child(
                     div()
-                        .w_full()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(label(t!("scan_decode"), t!("scan_number")))
-                                .child(label(t!("scan_present"), basis)),
-                        )
+                        .flex_col()
                         .child(
                             div()
                                 .id("gop-order")
                                 .flex()
-                                .flex_1()
+                                .h(if order.is_some() {
+                                    row_height() * 2. + px(4.)
+                                } else {
+                                    row_height()
+                                })
+                                .flex_none()
                                 .min_w_0()
-                                .gap_1()
+                                .gap(px(4.))
                                 .overflow_x_scroll()
                                 .track_scroll(&self.scroll)
                                 .children(frames.iter().enumerate().map(|(i, frame)| {
                                     div()
                                         .flex_none()
-                                        .w(px(124.))
+                                        .w(metrics().small * 11.8)
                                         .flex()
                                         .flex_col()
-                                        .gap_1()
-                                        .child(card(frame, "decode"))
+                                        .gap(px(4.))
+                                        .child(card(frame, false))
                                         .when_some(order.as_ref(), |col, (_, indices)| {
-                                            col.child(card(&frames[indices[i]], "display"))
+                                            col.child(card(&frames[indices[i]], true))
                                         })
                                 })),
+                        )
+                        .when(order.is_none(), |el| {
+                            el.child(
+                                div()
+                                    .h(row_height() + px(4.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .text_color(colors::warning())
+                                    .child(div().truncate().child(message)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .flex_none()
+                                .h(Scrollbar::width())
+                                .child(
+                                    Scrollbar::horizontal(&self.scroll)
+                                        .viewport_from_layout()
+                                        .mode(ScrollbarMode::Always),
+                                ),
                         ),
                 ),
         )
@@ -162,7 +194,7 @@ fn picture(
     scan: &ReferenceScan,
     frame: &ScanFrame,
     selected: FrameId,
-    row: &'static str,
+    presentation: bool,
 ) -> Button {
     let id = frame.id;
     let current = id == selected;
@@ -181,6 +213,9 @@ fn picture(
     }
     if let Some(f) = session.frame(id) {
         tip.push_str(&format!(" · GOP #{}", f.gop_index));
+    }
+    if frame.status == analyzer_runtime::reference_scan::ScanStatus::Unavailable {
+        tip.push_str(&t!("ref_unavailable_hint"));
     }
     let link = scan
         .edge(id, selected)
@@ -209,7 +244,7 @@ fn picture(
             }
             None => {
                 tip.push_str(&t!("scan_unverified"));
-                (t!("scan_candidate").into(), colors::warning())
+                (t!("scan_candidate").into(), colors::text_secondary())
             }
         }
     } else {
@@ -221,12 +256,17 @@ fn picture(
         (super::references::scan_status(frame.status).into(), color)
     };
     let services = services.clone();
+    let (row, name) = if presentation {
+        ("display", t!("scan_present"))
+    } else {
+        ("decode", t!("scan_decode"))
+    };
     let button = Button::new((row, id.0 as usize))
-        .small()
+        .xsmall()
         .w_full()
-        .h(px(ROW))
+        .h(row_height())
         .selected(current)
-        .accessibility_label(format!("{row} · {title} · {label}"))
+        .accessibility_label(format!("{name} · {title} · {label}"))
         .tooltip(tip)
         .child(
             div()
@@ -235,7 +275,8 @@ fn picture(
                 .flex()
                 .flex_col()
                 .items_center()
-                .text_xs()
+                .text_size(metrics().small)
+                .line_height(metrics().small * 1.36)
                 .child(div().max_w_full().truncate().child(title))
                 .child(
                     div()
