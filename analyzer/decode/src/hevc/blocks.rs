@@ -7,7 +7,10 @@ use analyzer_core::model::{BlockRect, MotionVector, PictureGeometry, Prediction,
 use analyzer_playback::model::{BoundaryStrengths, LoopFilters, SampleAdaptiveOffset};
 use codec_hevc::decode::{BlockMap, Cell, Ctu, Mode, Motion, Rect, Sao};
 
-use crate::{blocks::visible_square, prediction::rect};
+use crate::{
+    blocks::{motion_vector, visible_square},
+    prediction::rect,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HevcBlock {
@@ -43,11 +46,7 @@ pub(super) fn geometry(width: usize, height: usize, crop: Rect) -> PictureGeomet
 }
 
 pub(super) fn vector(m: Motion) -> MotionVector {
-    MotionVector {
-        dx: m.mv[0],
-        dy: m.mv[1],
-        ref_idx: m.index,
-    }
+    motion_vector(m.index, m.mv)
 }
 
 fn prediction(crop: BlockRect, x: u32, y: u32, ctu: &Ctu, cell: &Cell) -> PredictionCell {
