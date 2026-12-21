@@ -212,12 +212,50 @@ impl Seek<'_> {
         // Never return partially advanced state to the worker. In particular,
         // a stop inside a multi-picture sample is not a record checkpoint.
         let prior = cursor.take().filter(|r| {
-            checkpoint
-                && r.source == session.source_id
-                && r.track == target.track_id
-                && r.key == key
-                && (r.revision == session.revision || session.extends_revision(r.revision))
-                && r.last < observe_from
+            if !checkpoint
+                || r.source != session.source_id
+                || r.track != target.track_id
+                || !(r.revision == session.revision || session.extends_revision(r.revision))
+                || r.last >= observe_from
+            {
+                return false;
+            }
+            if r.key == key {
+                return true;
+            }
+            // A provider with an explicit restart may need the preceding
+            // interval again for leading pictures. Keep a continuous cursor
+            // across that restart, retaining its true original anchor. A
+            // cursor started later cannot supply the earlier dependencies.
+            if anchor.is_none() || r.key > key || !continuous(sample(session, r.last), key_sample) {
+                return false;
+            }
+            let next = track.partition_point(|&id| id <= r.last);
+            if next >= first {
+                return true;
+            }
+            // Only metadata may separate the last decoded record from the
+            // new restart. Prefer a cold seek to extending the work budget.
+            if first - next > MAX_ANALYSIS_RECORDS || (bounded && end - next > MAX_ANALYSIS_RECORDS)
+            {
+                return false;
+            }
+            track.range(next..first).all(|&id| {
+                session.frame(id).is_some_and(|f| {
+                    f.codec == target.codec
+                        && !f.is_corrupted
+                        && !f.is_error_propagated
+                        && matches!(
+                            f.kind,
+                            analyzer_core::FrameKind::Config | analyzer_core::FrameKind::Signaling
+                        )
+                        && {
+                            let current = sample(session, id);
+                            (f.kind == analyzer_core::FrameKind::Config && current.is_none())
+                                || continuous(current, key_sample)
+                        }
+                })
+            })
         });
         let cold = prior.is_none();
         let from = prior
