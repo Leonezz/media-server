@@ -7,19 +7,15 @@ mod observe;
 pub use blocks::{AvcBlock, AvcBlockMap};
 
 use analyzer_core::{
-    AnalysisSession, ByteBacking, FrameId, FrameKind, InspectView, MediaFrame, SubUnit, SubUnitId,
-    SubUnitKind,
+    AnalysisSession, ByteBacking, FrameId, FrameKind, InspectView, MediaFrame, SubUnit, SubUnitKind,
 };
-use analyzer_inputs::{DecoderParameters, ingest::pcap::h264_units};
+use analyzer_inputs::{AvcUnit, DecoderParameters};
 use analyzer_playback::{DecodedVideoFrame, FrameError, PlaneLayout, YuvMatrix};
 use codec_h264::{
     decode::{self, DecodedPicture, Decoder, Slice},
-    nalu::NalUnit,
     nalu_type::NALUType,
-    slice::AvcParameterSets,
 };
-use tokio_util::bytes::Bytes;
-use wire_codec::{InspectFocus, InspectOptions, WireDecode};
+use wire_codec::{InspectFocus, InspectOptions};
 
 use crate::{
     errors::VideoIssue,
@@ -36,23 +32,12 @@ pub(crate) struct AvcDecoder {
 #[derive(Clone, Default)]
 struct Native {
     decoder: Decoder,
-    // Packet captures index packets rather than individual NALs. Observe
-    // parameter sets in the order produced by the RTP access-unit assembler.
-    rtp: AvcParameterSets,
 }
 
-struct Coded {
-    unit: Option<SubUnitId>,
-    bytes: Bytes,
-    parameters: AvcParameterSets,
-}
-
-impl Coded {
-    fn slice(&self) -> Slice<'_> {
-        Slice {
-            nal: &self.bytes,
-            parameters: &self.parameters,
-        }
+fn slice<'a>(unit: &'a AvcUnit<'_>) -> Slice<'a> {
+    Slice {
+        nal: &unit.bytes,
+        parameters: unit.parameters,
     }
 }
 
@@ -67,82 +52,34 @@ fn indexed_slice(unit: &SubUnit) -> bool {
 }
 
 impl Native {
-    fn input(
-        &mut self,
-        session: &AnalysisSession,
-        frame: &MediaFrame,
+    fn input<'a>(
+        session: &'a AnalysisSession,
+        frame: &'a MediaFrame,
         cancelled: &mut dyn FnMut() -> bool,
-    ) -> Result<Vec<Coded>, VideoIssue> {
+    ) -> Result<Vec<AvcUnit<'a>>, VideoIssue> {
         let mut slices = Vec::new();
         if frame.kind == FrameKind::Signaling {
             return Ok(slices);
         }
-        let mut push = |unit, bytes, parameters| -> Result<(), VideoIssue> {
+        if frame.sub_units.len() > 1 && session.has_multiple_avc_pictures(frame.id) {
+            return Err("Frame contains multiple AVC pictures".into());
+        }
+        for unit in analyzer_inputs::avc_units(session, frame.id)? {
+            if cancelled() {
+                return Err(VideoIssue::Cancelled);
+            }
+            let unit = unit?;
+            let kind = NALUType::from_header_byte(*unit.bytes.first().ok_or("Empty AVC NAL")?);
+            if !kind.is_vcl() {
+                continue;
+            }
+            if !matches!(kind, NALUType::NonIDRSlice | NALUType::IDRSlice) {
+                return Err("Unsupported AVC slice partition or extension".into());
+            }
             if slices.len() == decode::MAX_SLICES {
                 return Err(decode::DecodeError::Limit("slice count").into());
             }
-            slices.push(Coded {
-                unit,
-                bytes,
-                parameters,
-            });
-            Ok(())
-        };
-        if matches!(
-            session.format,
-            analyzer_inputs::formats::PCAP | analyzer_inputs::formats::PCAP_NG
-        ) {
-            for unit in h264_units(session, frame.id).ok_or("Incomplete AVC RTP access unit")? {
-                if cancelled() {
-                    return Err(VideoIssue::Cancelled);
-                }
-                let bytes = match unit {
-                    ByteBacking::StreamSlice { layer_range, .. } => {
-                        session.source.slice_bytes(layer_range)?
-                    }
-                    ByteBacking::Reassembled { bytes, .. } => bytes,
-                    _ => return Err("Unavailable AVC RTP payload".into()),
-                };
-                let kind = NALUType::from_header_byte(*bytes.first().ok_or("Empty AVC RTP NAL")?);
-                if matches!(kind, NALUType::SPS | NALUType::PPS) {
-                    let nalu = NalUnit::decode_exact(bytes).map_err(decode::DecodeError::from)?;
-                    self.rtp
-                        .try_observe(&nalu)
-                        .map_err(decode::DecodeError::from)?;
-                } else if kind.is_vcl() {
-                    push(None, bytes, self.rtp.clone())?;
-                }
-            }
-        } else {
-            if frame.sub_units.len() > 1 && session.has_multiple_avc_pictures(frame.id) {
-                return Err("Frame contains multiple AVC pictures".into());
-            }
-            for unit in session.sub_units_of(frame.id) {
-                if cancelled() {
-                    return Err(VideoIssue::Cancelled);
-                }
-                let SubUnitKind::Tagged {
-                    schema: analyzer_inputs::units::H264_NALU,
-                    code,
-                } = unit.kind
-                else {
-                    continue;
-                };
-                if !NALUType::from_header_byte(code).is_vcl() {
-                    continue;
-                }
-                if !indexed_slice(unit) {
-                    return Err("Unsupported AVC slice partition or extension".into());
-                }
-                let bytes = session.source.slice_bytes(unit.byte_range.clone())?;
-                // An empty snapshot still lets the codec report the exact
-                // missing PPS ID, including its location in Wire Inspect.
-                let parameters = session
-                    .avc_parameter_sets(unit.id)
-                    .cloned()
-                    .unwrap_or_default();
-                push(Some(unit.id), bytes, parameters)?;
-            }
+            slices.push(unit);
         }
         Ok(slices)
     }
@@ -154,11 +91,11 @@ impl Native {
         request: decode::Capture,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<DecodedPicture>, VideoIssue> {
-        let coded = self.input(session, frame, cancelled)?;
+        let coded = Self::input(session, frame, cancelled)?;
         if coded.is_empty() {
             return Ok(None);
         }
-        let slices: Vec<_> = coded.iter().map(Coded::slice).collect();
+        let slices: Vec<_> = coded.iter().map(slice).collect();
         let picture = self
             .decoder
             .decode(frame.id.0, &slices, request, cancelled)?;
@@ -299,12 +236,12 @@ pub(super) fn inspect_unit(
                 cursor.push(session, frame, decode::Capture::default(), stop)?;
                 return Ok(true);
             }
-            let coded = cursor.input(session, frame, stop)?;
+            let coded = Native::input(session, frame, stop)?;
             let index = coded
                 .iter()
                 .position(|s| s.unit == Some(unit.id))
                 .ok_or("Missing selected AVC slice")?;
-            let slices: Vec<_> = coded.iter().map(Coded::slice).collect();
+            let slices: Vec<_> = coded.iter().map(slice).collect();
             let options = InspectOptions::new()
                 .with_arithmetic_page(focus.unwrap_or(InspectFocus::Byte(0)), 2048);
             let report = cursor.decoder.inspect_with_options(

@@ -21,6 +21,54 @@ use codec_hevc::{
 };
 use wire_codec::{WireDecode, WireInspect, WireInspectWith};
 
+/// An AVC NAL with exactly the parameter sets in force at its start.
+/// A reconstructed NAL has no contiguous indexed unit to navigate to.
+pub struct AvcUnit<'a> {
+    pub unit: Option<SubUnitId>,
+    pub bytes: Bytes,
+    pub parameters: &'a codec_h264::slice::AvcParameterSets,
+}
+
+pub fn avc_units(
+    session: &crate::AnalysisSession,
+    id: crate::FrameId,
+) -> crate::AnalyzerResult<impl Iterator<Item = crate::AnalyzerResult<AvcUnit<'_>>>> {
+    use crate::{index::parameters::ParameterQuery, ingest::pcap::avc};
+    let frame = session
+        .frame(id)
+        .filter(|frame| frame.codec == codecs::AVC)
+        .ok_or_else(|| crate::AnalyzerError::InvalidRange("Missing AVC access unit".into()))?;
+    let extra = avc::for_decode(session, frame)?;
+    let indexed = frame.sub_units.iter().filter_map(|&id| {
+        let unit = session.sub_unit(id)?;
+        matches!(
+            unit.kind,
+            SubUnitKind::Tagged {
+                schema: u::H264_NALU,
+                ..
+            }
+        )
+        .then(|| {
+            (
+                Some(id),
+                unit.byte_range.start,
+                session.source.slice_bytes(unit.byte_range.clone()),
+            )
+        })
+    });
+    let assembled = extra
+        .into_iter()
+        .flatten()
+        .map(|backing| (None, avc::arrival(&backing).0, backing.bytes(session)));
+    Ok(indexed.chain(assembled).map(move |(unit, start, bytes)| {
+        Ok(AvcUnit {
+            unit,
+            bytes: bytes?,
+            parameters: session.video_parameters(Some(frame.id), start).avc(),
+        })
+    }))
+}
+
 pub(crate) const NAL_WATCHES: &[&str] = &[
     "nal_unit_type",
     "slice_type",

@@ -4,15 +4,13 @@ use std::{
 };
 
 use iana_formats::rtp_parameters::is_dynamic_payload_type;
-use rtp_formats::{
-    codec::h264::fragmented::FUHeader, packet::RtpTrivialPacket,
-    payload_types::rtp_payload_type::MPA_AUDIO,
-};
-use tokio_util::bytes::{Bytes, BytesMut};
+use rtp_formats::{packet::RtpTrivialPacket, payload_types::rtp_payload_type::MPA_AUDIO};
+#[cfg(test)]
+use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 
 use crate::{
-    AnalysisSession, ByteBacking,
+    ByteBacking,
     errors::{AnalyzerError, AnalyzerResult},
     ingest::{
         IngestDraft,
@@ -26,7 +24,11 @@ use crate::{
     source::ByteSource,
 };
 
+pub(crate) mod avc;
 mod mpa;
+
+#[cfg(test)]
+use avc::RtpH264AccessUnit;
 
 /// The SSRC is local to its RTP session. Preserve the direction and TURN
 /// channel so unrelated captures cannot contribute bytes to one another.
@@ -47,6 +49,7 @@ struct Streams<'a> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PcapRecords {
     audio: HashMap<FrameId, AudioRecord>,
+    avc_epochs: HashMap<FrameId, u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,118 +79,7 @@ struct RtpStreamState {
     last_timestamp: u32,
     elapsed_ticks: i128,
     clock_hz: u32,
-    gop_index: u32,
     last_au: Option<(u32, FrameId)>,
-}
-
-/// Recover NALs only from the RTP packets attributed to this access unit. Its
-/// enclosing byte range may contain packet headers and unrelated interleaved traffic.
-pub fn h264_units(session: &AnalysisSession, frame_id: FrameId) -> Option<Vec<ByteBacking>> {
-    let frame = session.frame(frame_id)?;
-    if !matches!(
-        session.format,
-        crate::formats::PCAP | crate::formats::PCAP_NG
-    ) || frame.codec != crate::codecs::AVC
-    {
-        return None;
-    }
-    let mut au = RtpH264AccessUnit::default();
-    for &id in &frame.packet_ids {
-        let range = session.packet(id)?.byte_range.clone();
-        let raw = session.source.slice_bytes(range.clone()).ok()?;
-        au.push(range, raw)?;
-    }
-    au.finish()
-}
-
-#[derive(Default)]
-struct RtpH264AccessUnit {
-    units: Vec<ByteBacking>,
-    next: Option<(u32, u32, u8, u16)>,
-    fragment: BytesMut,
-    source_ranges: Vec<Range<usize>>,
-}
-
-impl RtpH264AccessUnit {
-    fn finish(self) -> Option<Vec<ByteBacking>> {
-        (self.fragment.is_empty() && !self.units.is_empty()).then_some(self.units)
-    }
-
-    fn push(&mut self, packet: Range<usize>, raw: Bytes) -> Option<()> {
-        let rtp = RtpTrivialPacket::decode_exact(raw).ok()?;
-        let header = &rtp.header;
-        let identity = (
-            header.ssrc,
-            header.timestamp,
-            header.payload_type(),
-            header.sequence_number,
-        );
-        if self.next.is_some_and(|expected| expected != identity) {
-            return None;
-        }
-        self.next = Some((
-            header.ssrc,
-            header.timestamp,
-            header.payload_type(),
-            header.sequence_number.wrapping_add(1),
-        ));
-        let start = header.encoded_len();
-        let data = rtp.payload.as_ref();
-        let offset = packet.start + start;
-        let indicator = *data.first()?;
-        let kind = indicator & 0x1f;
-        if indicator & 0x80 != 0 || (!self.fragment.is_empty() && kind != 28) {
-            return None;
-        }
-        match kind {
-            1..=23 => self.units.push(ByteBacking::StreamSlice {
-                outer_range: packet,
-                layer_range: offset..offset + data.len(),
-            }),
-            24 if data.len() > 1 => {
-                // STAP-A lengths and each individual NAL must fit this packet.
-                let mut pos = 1;
-                while pos < data.len() {
-                    let len = u16::from_be_bytes(data.get(pos..pos + 2)?.try_into().ok()?) as usize;
-                    pos += 2;
-                    let nal = data.get(pos..pos + len)?;
-                    if !matches!(nal.first()? & 0x9f, 1..=23) {
-                        return None;
-                    }
-                    self.units.push(ByteBacking::StreamSlice {
-                        outer_range: packet.clone(),
-                        layer_range: offset + pos..offset + pos + len,
-                    });
-                    pos += len;
-                }
-            }
-            28 => {
-                let fu = FUHeader::from(*data.get(1)?);
-                let nal = (indicator & 0xe0) | fu.nalu_type;
-                if fu.reserved_bit
-                    || (fu.start_bit && fu.end_bit)
-                    || !(1..=23).contains(&fu.nalu_type)
-                    || fu.start_bit != self.fragment.is_empty()
-                    || self.fragment.first().is_some_and(|first| *first != nal)
-                {
-                    return None;
-                }
-                if fu.start_bit {
-                    self.fragment.extend_from_slice(&[nal]);
-                }
-                self.fragment.extend_from_slice(&data[2..]);
-                self.source_ranges.push(offset..offset + data.len());
-                if fu.end_bit {
-                    self.units.push(ByteBacking::Reassembled {
-                        bytes: self.fragment.split().freeze(),
-                        source_ranges: std::mem::take(&mut self.source_ranges),
-                    });
-                }
-            }
-            _ => return None,
-        }
-        Some(())
-    }
 }
 
 /// Ingest Classic PCAP (`µs` / `ns`, LE/BE) captures, extracting L7 media frames, packets, and signaling.
@@ -532,6 +424,7 @@ fn process_captured_packets(
         }
         stream.finish(&mut draft);
     }
+    avc::index(source, &mut draft, observer)?;
     Ok(draft)
 }
 
@@ -637,8 +530,7 @@ fn classify_media_or_rtsp_payload<'a>(
                 return;
             }
 
-            let (is_audio, codec, is_h264_key, pkt_inspect_target) =
-                classify_rtp_media(pt, rtp_body);
+            let (is_audio, codec, pkt_inspect_target) = classify_rtp_media(pt, rtp_body);
 
             let tracks_len = draft.tracks.len() as u32;
             let unbound = is_dynamic_payload_type(pt) && codec.id().is_none();
@@ -683,7 +575,6 @@ fn classify_media_or_rtsp_payload<'a>(
                         last_timestamp: ts,
                         elapsed_ticks: 0,
                         clock_hz,
-                        gop_index: 0,
                         last_au: None,
                     }
                 });
@@ -732,11 +623,6 @@ fn classify_media_or_rtsp_payload<'a>(
                     frame.byte_range.end = l7_range.end;
                     frame.payload_range.end = body_end;
                     frame.packet_ids.push(pkt_id);
-                    if is_h264_key && frame.kind == FrameKind::VideoDelta {
-                        frame.kind = FrameKind::VideoKey;
-                        state.gop_index = state.gop_index.saturating_add(1);
-                        frame.gop_index = state.gop_index;
-                    }
                     let sub_id = SubUnitId(draft.sub_units.len() as u32);
                     draft.sub_units.push(SubUnit {
                         id: sub_id,
@@ -764,10 +650,8 @@ fn classify_media_or_rtsp_payload<'a>(
                         FrameKind::Unit
                     } else if is_audio {
                         FrameKind::Audio
-                    } else if is_h264_key {
-                        state.gop_index = state.gop_index.saturating_add(1);
-                        FrameKind::VideoKey
                     } else {
+                        // Only the complete AU can prove random access.
                         FrameKind::VideoDelta
                     };
                     let sub_id = SubUnitId(draft.sub_units.len() as u32);
@@ -795,7 +679,7 @@ fn classify_media_or_rtsp_payload<'a>(
                         duration_ms: None,
                         byte_range: l7_range.clone(),
                         payload_range: (l7_range.start + hdr_len)..body_end,
-                        gop_index: state.gop_index,
+                        gop_index: 0,
                         sub_units: vec![sub_id],
                         packet_ids: vec![pkt_id],
                         is_corrupted: false,
@@ -959,7 +843,7 @@ fn ensure_sig_track(tracks: &mut Vec<MediaTrack>, slot: &mut Option<usize>) -> T
     id
 }
 
-fn classify_rtp_media(pt: u8, rtp_body: &[u8]) -> (bool, CodecKind, bool, InspectTarget) {
+fn classify_rtp_media(pt: u8, rtp_body: &[u8]) -> (bool, CodecKind, InspectTarget) {
     // Embedded SDP is an inspectable signaling record. It has no transport
     // binding here, so a dynamic PT alone cannot identify an audio codec.
     if matches!(pt, 0 | 8) {
@@ -967,37 +851,20 @@ fn classify_rtp_media(pt: u8, rtp_body: &[u8]) -> (bool, CodecKind, bool, Inspec
         return (
             true,
             CodecKind::Unknown(name.into()),
-            false,
             crate::targets::RTP_PACKET,
         );
     }
 
     if let Some(&b0) = rtp_body.first() {
         let nal_type = b0 & 0x1f;
-        let is_key = match nal_type {
-            5 | 7 | 8 => true, // IDR / SPS / PPS single NAL
-            24 => true,        // STAP-A (often carries SPS/PPS/IDR)
-            28 if rtp_body.len() >= 2 => {
-                // FU-A: check start bit + inner NAL type == 5 (IDR)
-                let fu_hdr = rtp_body[1];
-                (fu_hdr & 0x80) != 0 && (fu_hdr & 0x1f) == 5
-            }
-            _ => false,
-        };
         if (b0 & 0x80) == 0 && (matches!(nal_type, 1..=12 | 24 | 28)) {
-            return (
-                false,
-                crate::codecs::AVC,
-                is_key,
-                crate::targets::RTP_H264_PACKET,
-            );
+            return (false, crate::codecs::AVC, crate::targets::RTP_H264_PACKET);
         }
     }
 
     (
         false,
         CodecKind::Unknown(format!("PT-{pt}")),
-        false,
         crate::targets::RTP_PACKET,
     )
 }
@@ -1269,14 +1136,20 @@ mod tests {
     fn unknown_dynamic_payload_cannot_prime_a_video_clock_or_join_an_access_unit() {
         let mut draft = IngestDraft::default();
         let mut streams = Streams::default();
-        for (seq, ts, byte) in [(1, 0u32, 0xf8), (2, 0, 0x65), (3, 9000, 0x41)] {
+        let packets = [(1, 0u32, 0xf8), (2, 0, 0x65), (3, 9000, 0x41)].map(|(seq, ts, byte)| {
             let mut raw = packet(seq, &[byte, 0x80]).to_vec();
             raw[4..8].copy_from_slice(&ts.to_be_bytes());
-            let source = ByteSource::from_bytes("rtp", raw.into());
+            raw
+        });
+        let source = ByteSource::from_bytes("rtp", packets.concat().into());
+        let mut offset = 0;
+        for packet in packets {
+            let range = offset..offset + packet.len();
+            offset = range.end;
             classify_media_or_rtsp_payload(
                 &source,
                 Flow::default(),
-                0..source.len(),
+                range,
                 0,
                 0,
                 &mut draft,
@@ -1284,6 +1157,7 @@ mod tests {
                 &mut streams,
             );
         }
+        avc::index(&source, &mut draft, &mut ()).unwrap();
         assert_eq!(draft.frames.len(), 3);
         assert_eq!(draft.frames[0].kind, FrameKind::Unit);
         assert_eq!(draft.frames[1].kind, FrameKind::VideoKey);
@@ -1335,6 +1209,10 @@ mod tests {
             end,
             packet(10, &[0x78, 0, 4, 0x67]),
             packet(10, &[0x78, 0, 0]),
+            packet(10, &[0x78]),
+            packet(10, &[0x78, 0, 1, 0x78]),
+            packet(10, &[0x78, 0, 1, 0xe5]),
+            packet(10, &[0xfc, 0x85, 4]),
             packet(10, &[0x7c, 0xc5, 4]),
         ] {
             assert!(

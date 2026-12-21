@@ -76,6 +76,15 @@ impl ReferenceIndex {
         self.pictures.get(&id)?.as_deref().ok()
     }
 
+    pub(super) fn interrupt(&mut self, track: TrackId) {
+        self.tracks.remove(&track);
+    }
+
+    pub(super) fn reject(&mut self, frame: &MediaFrame, error: ReferenceError) {
+        self.interrupt(frame.track_id);
+        self.pictures.insert(frame.id, Err(Arc::new(error)));
+    }
+
     pub(super) fn observe(
         &mut self,
         frame: &MediaFrame,
@@ -85,11 +94,7 @@ impl ReferenceIndex {
     ) {
         let track = frame.track_id;
         if frame.is_corrupted {
-            self.tracks.remove(&track);
-            self.pictures.insert(
-                frame.id,
-                Err(Arc::new(ReferenceError::Damaged { frame: frame.id })),
-            );
+            self.reject(frame, ReferenceError::Damaged { frame: frame.id });
             return;
         }
         let mut slices = Vec::new();

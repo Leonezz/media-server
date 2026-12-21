@@ -29,6 +29,7 @@ impl Algorithm for NalConfig {
 struct Lists {
     parameters: HashMap<TrackId, parameters::ParameterTimeline>,
     references: references::ReferenceIndex,
+    epochs: HashMap<TrackId, u64>,
 }
 impl Lists {
     fn observe(&mut self, record: RecordContext<'_>) {
@@ -38,35 +39,62 @@ impl Lists {
             frame,
             ..
         } = record;
-        for unit in frame
-            .sub_units
-            .iter()
-            .filter_map(|id| record.units.get(id.0 as usize))
+        if frame.codec == crate::codecs::AVC
+            && format.profile.boundary == crate::RecordBoundary::Fragment
         {
-            if parameters::is_parameter_unit(&unit.kind) {
-                self.parameters.entry(frame.track_id).or_default().observe(
-                    format.profile.configuration_update,
-                    source,
-                    unit,
-                );
-                // The record already includes the SPS/PPS sub-units exposed
-                // for navigation. Do not apply them a second time.
-                if matches!(
-                    unit.kind,
-                    crate::units::AVC_DECODER_CONFIG | crate::units::HEVC_DECODER_CONFIG
-                ) {
-                    break;
+            use crate::ingest::pcap::avc;
+            if let Some(epoch) = record.epoch
+                && self
+                    .epochs
+                    .insert(frame.track_id, epoch)
+                    .is_some_and(|last| last != epoch)
+            {
+                self.references.interrupt(frame.track_id);
+                if let Some(timeline) = self.parameters.get_mut(&frame.track_id) {
+                    timeline.discontinuity(frame.id);
+                }
+            }
+            let fragments = avc::fragments(record);
+            let assembled = fragments.is_some();
+            let timeline = self.parameters.entry(frame.track_id).or_default();
+            if let Err(error) = timeline.observe_captured_avc(record, fragments) {
+                timeline.discontinuity(frame.id);
+                self.references.reject(frame, error);
+                return;
+            }
+            if assembled {
+                // A synthetic slice header has no physical unit ID. Keep its
+                // parameter history, but never publish a partial slice list.
+                if frame.kind != crate::FrameKind::Config {
+                    self.references.interrupt(frame.track_id);
+                }
+                return;
+            }
+        } else {
+            for unit in record.children() {
+                if parameters::is_parameter_unit(&unit.kind) {
+                    self.parameters.entry(frame.track_id).or_default().observe(
+                        format.profile.configuration_update,
+                        source,
+                        unit,
+                    );
+                    // The record already includes the SPS/PPS sub-units exposed
+                    // for navigation. Do not apply them a second time.
+                    if matches!(
+                        unit.kind,
+                        crate::units::AVC_DECODER_CONFIG | crate::units::HEVC_DECODER_CONFIG
+                    ) {
+                        break;
+                    }
                 }
             }
         }
-        if format.profile.boundary != crate::RecordBoundary::Fragment {
-            self.references.observe(
-                frame,
-                record.units,
-                source,
-                self.parameters.get(&frame.track_id),
-            );
-        }
+        self.references.observe(
+            frame,
+            record.units,
+            source,
+            self.parameters.get(&frame.track_id),
+        );
     }
 }
 

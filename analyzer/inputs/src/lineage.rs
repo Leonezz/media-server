@@ -88,6 +88,7 @@ impl Resolver<'_> {
                     }
                 }
                 stack.align_packet_units();
+                select_transport(&mut stack);
                 stack
             }
             EntityAnchor::Packet(pkt_id) => {
@@ -547,7 +548,7 @@ impl Resolver<'_> {
                 );
             }
         }
-        if let Some(units) = crate::ingest::pcap::h264_units(self, frame_id) {
+        if let Some(units) = crate::ingest::pcap::avc::reassembled(self, frame_id) {
             let siblings = units
                 .into_iter()
                 .enumerate()
@@ -628,31 +629,54 @@ impl Resolver<'_> {
             let siblings = inner_subs
                 .into_iter()
                 .enumerate()
-                .map(|(i, sub)| LineageNode {
-                    label: sub.label.clone(),
-                    badge: self.unit_profile(sub.kind).badge.to_owned(),
-                    role,
-                    byte_range: sub.byte_range.clone(),
-                    backing: self
-                        .builtin()
-                        .and_then(|s| s.container_configs.pcap.audio(frame_id))
-                        .filter(|_| sub.byte_range == frame.payload_range)
-                        .map_or_else(
-                            || ByteBacking::StreamSlice {
-                                outer_range: outer.clone(),
-                                layer_range: sub.byte_range.clone(),
-                            },
-                            |record| record.backing.clone(),
-                        ),
-                    target: sub.inspect_target,
-                    payload_kind: self.syntax_profile(sub.inspect_target).payload,
-                    frame_id: Some(frame_id),
-                    packet_id: if grouped_annex_b {
-                        frame.packet_ids.get(i).copied()
+                .map(|(i, sub)| {
+                    // Capture packets are in physical order even when other
+                    // flows are interleaved. Several NALs can share one packet.
+                    let packet = if self.format.profile.boundary == crate::RecordBoundary::Fragment
+                        && sub.inspect_target == crate::targets::H264_NALU
+                    {
+                        let owner = frame.packet_ids.partition_point(|&id| {
+                            self.packet(id)
+                                .is_some_and(|p| p.byte_range.end <= sub.byte_range.start)
+                        });
+                        frame
+                            .packet_ids
+                            .get(owner)
+                            .and_then(|&id| self.packet(id))
+                            .filter(|p| {
+                                p.frame_id == Some(frame_id)
+                                    && p.byte_range.start <= sub.byte_range.start
+                                    && p.byte_range.end >= sub.byte_range.end
+                            })
                     } else {
                         None
-                    },
-                    sub_unit_id: Some(sub.id),
+                    };
+                    LineageNode {
+                        label: sub.label.clone(),
+                        badge: self.unit_profile(sub.kind).badge.to_owned(),
+                        role,
+                        byte_range: sub.byte_range.clone(),
+                        backing: self
+                            .builtin()
+                            .and_then(|s| s.container_configs.pcap.audio(frame_id))
+                            .filter(|_| sub.byte_range == frame.payload_range)
+                            .map_or_else(
+                                || ByteBacking::StreamSlice {
+                                    outer_range: packet.map_or(&outer, |p| &p.byte_range).clone(),
+                                    layer_range: sub.byte_range.clone(),
+                                },
+                                |record| record.backing.clone(),
+                            ),
+                        target: sub.inspect_target,
+                        payload_kind: self.syntax_profile(sub.inspect_target).payload,
+                        frame_id: Some(frame_id),
+                        packet_id: if grouped_annex_b {
+                            frame.packet_ids.get(i).copied()
+                        } else {
+                            packet.map(|p| p.id)
+                        },
+                        sub_unit_id: Some(sub.id),
+                    }
                 })
                 .collect();
             slots.push(LineageSlot {
@@ -674,7 +698,24 @@ impl Resolver<'_> {
         } else {
             slots.len().saturating_sub(1)
         };
-        LineageStack { slots, active_slot }
+        let mut stack = LineageStack { slots, active_slot };
+        select_transport(&mut stack);
+        stack
+    }
+}
+
+fn select_transport(stack: &mut LineageStack) {
+    if let Some(packet) = stack.active_node().and_then(|node| node.packet_id)
+        && let Some(transport) = stack
+            .slots
+            .iter_mut()
+            .find(|slot| slot.role == LayerRole::Transport)
+        && let Some(index) = transport
+            .siblings
+            .iter()
+            .position(|node| node.packet_id == Some(packet))
+    {
+        transport.active_idx = index;
     }
 }
 

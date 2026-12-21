@@ -130,6 +130,15 @@ fn inspect_builtin(
         ByteBacking::StreamSlice { layer_range, .. } => {
             session.video_parameters(frame, layer_range.start)
         }
+        // A fragmented AVC unit has its own coordinate system. Arrival of
+        // its first fragment selects the parameter history, never a wire span.
+        ByteBacking::Reassembled { source_ranges, .. } if target == crate::targets::H264_NALU => {
+            source_ranges
+                .first()
+                .map_or(&VideoParameters::Missing, |first| {
+                    session.video_parameters(frame, first.start)
+                })
+        }
         _ => &VideoParameters::Missing,
     };
     let (raw_bytes, mut tree, mut error_message) = match target {
