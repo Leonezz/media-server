@@ -266,6 +266,26 @@ pub(super) fn inspect(
     if video.locked.is_none() {
         return panel.child(group().child(note(t!("pixel_help"))));
     }
+    if let Some(origin) = probe.origin(point)
+        && origin
+            .resolve(&services.engine.read(cx).active_tab().session)
+            .is_some()
+    {
+        let svc = services.clone();
+        panel = panel.child(
+            Button::new("region-source")
+                .xsmall()
+                .outline()
+                .label(t!("region_syntax"))
+                .on_click(move |_, window, cx| {
+                    svc.dispatch(
+                        AppCommand::RevealUnitSource(origin.clone()),
+                        Some(window),
+                        cx,
+                    );
+                }),
+        );
+    }
     panel = panel.child(references_panel(services, id, &details, cx));
     let store = services.engine.read(cx);
     let Some(DecodeState::Ready(frame)) = store.active_decode_state() else {
@@ -311,7 +331,19 @@ pub(super) fn inspect(
                 })
             },
         ));
-    match probe.sample(point, component) {
+    let evidence = match probe.sample(point, component) {
+        Err(EvidenceError::Budget | EvidenceError::NotCaptured)
+            if probe.sample_replay().is_some() =>
+        {
+            match store.active_region(point, component) {
+                Some(Ok(result)) => Ok(result.clone()),
+                Some(Err(error)) => return panel.child(sample.child(note(error.to_string()))),
+                None => return panel.child(sample.child(note(t!("region_loading")))),
+            }
+        }
+        result => result,
+    };
+    match evidence {
         Ok(trace) => {
             let rect = trace.block.rect;
             let stride = rect.width.max(1);

@@ -1420,6 +1420,8 @@
   "ref_refreshing": "重扫中 · 上次结果 · %{result}",
   "ref_unavailable_hint": "\n扫描没有取得完整的预测数据，无法统计实际引用。只有测得 0% 才能确认未使用。",
   "region_before": "滤波前",
+  "region_loading": "正在读取样本详情…",
+  "region_syntax": "查看编码块语法",
   "region_no_samples": "当前画面保留了块信息，未记录样本重建过程。",
   "region_budget": "样本采集超过检查预算，仍可查看块图。",
   "region_changed": "%{stage} · 变化 %{delta}",

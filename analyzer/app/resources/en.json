@@ -1420,6 +1420,8 @@
   "ref_refreshing": "Rescanning · Previous result · %{result}",
   "ref_unavailable_hint": "\nThe scan lacks complete prediction data. Only a measured 0% confirms a reference was unused.",
   "region_before": "Before filter",
+  "region_loading": "Loading sample details…",
+  "region_syntax": "Inspect block syntax",
   "region_no_samples": "This picture has a block map without a sample history.",
   "region_budget": "Sample capture exceeds the inspection budget. The block map remains available.",
   "region_changed": "%{stage} · Δ %{delta}",
