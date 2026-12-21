@@ -60,6 +60,97 @@ fn red(unit: &Unit) {
 }
 
 #[test]
+fn inherited_segment_map_survives_merged_then_split_blocks() {
+    // 8x8, hand-authored tile symbols. The first key assigns ALT_Q +48 on
+    // the right. The next two pictures disable map updates, first merging
+    // four leaves and refreshing slot 1, then splitting from that slot.
+    // The final luma transforms have identical IDTX coefficients. dav1d
+    // reconstructs 156 on the left and 184 on the right at their origins.
+    // The second key has no segmentation map, so all IDs must be zero.
+    let seq: &[u8] = &[0, 0, 0, 1, 0x9b, 0xb9, 0xb5, 0xf3, 0, 0x80];
+    let segmented: &[u8] = &[
+        0x32, 0x19, 0x10, 1, 0x8c, 4, 2, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xed, 0xac,
+        0x4e, 0xaa, 0xde, 0x30,
+    ];
+    let merge: &[u8] = &[
+        0x32, 0x13, 0x30, 2, 0, 0x80, 0, 0, 0x46, 0xb8, 4, 0, 0, 0x90, 0, 0, 0x20, 0, 0, 0x2d, 0xc0,
+    ];
+    let split: &[u8] = &[
+        0x32, 0x18, 0x30, 4, 1, 4, 0, 0, 0x46, 0xb8, 4, 0, 0, 0x90, 0, 0, 0x20, 0, 0xee, 0x78,
+        0x10, 0x89, 0x91, 0xe2, 0x0e, 0x20,
+    ];
+    let plain: &[u8] = &[0x32, 0x0b, 0x10, 1, 0x8c, 0, 0, 2, 0, 0, 0, 5, 0x48];
+    for (key, has_map, sample) in [(segmented, true, 184), (plain, false, 156)] {
+        let mut full = decoder(seq);
+        let mut symbols = SyntaxReader::new(full.sequence().clone());
+        for (index, bytes) in [key, merge, split].into_iter().enumerate() {
+            if index == 2 {
+                // A failed replacement key must not erase the refreshed map.
+                let extra = [plain, &[0]].concat();
+                assert!(matches!(
+                    read(&mut full, &extra),
+                    Err(DecodeError::Wire(WireCodecError::TrailingBytes(1)))
+                ));
+            }
+            let traced = ParsedObu::inspect_slice_with(
+                bytes,
+                SyntaxRequest {
+                    reader: &mut symbols,
+                    cancelled: &mut || false,
+                },
+            );
+            let syntax = traced.parsed.unwrap().picture.unwrap();
+            let picture = read(&mut full, bytes).unwrap().unwrap();
+            assert_eq!(syntax.tiles, picture.inspection.unwrap().tiles);
+            let map = traced.tree.find_by_path(
+                "payload.uncompressed_header.segmentation_params.segmentation_update_map",
+            );
+            if index == 0 {
+                assert!(map.is_none());
+            } else {
+                let map = map.unwrap();
+                assert_eq!(map.value, SyntaxValue::Bool(false));
+                assert_eq!(
+                    traced.tree.node_at_bit(map.span.start),
+                    BitHit::Node(map.id)
+                );
+                assert_eq!(syntax.header.ref_frame_idx[0], (index - 1) as u8);
+            }
+            let expected: &[(u8, u8)] = match index {
+                0 if !has_map => &[(0, 24)],
+                0 => &[(0, 24), (1, 72), (0, 24), (1, 72)],
+                1 => &[(0, 112)],
+                _ if !has_map => &[(0, 112); 4],
+                _ => &[(0, 112), (1, 160), (0, 112), (1, 160)],
+            };
+            let actual = syntax.tiles[0]
+                .blocks
+                .iter()
+                .map(|b| (b.segment, b.qindex))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            for (i, b) in syntax.tiles[0].blocks.iter().enumerate() {
+                let side = if expected.len() == 1 { 8 } else { 4 };
+                assert_eq!((b.width, b.height), (side, side));
+                assert_eq!((b.x, b.y), (i as u16 % 2 * 4, i as u16 / 2 * 4));
+            }
+            for (plane, p) in picture.display.unwrap().planes.iter().enumerate() {
+                for (y, row) in p.rows().enumerate() {
+                    for (x, &v) in row.iter().enumerate() {
+                        let expected = if index == 2 && plane == 0 && y % 4 == 0 && x % 4 == 0 {
+                            if x == 0 { 156 } else { sample }
+                        } else {
+                            128
+                        };
+                        assert_eq!(v, expected, "frame {index}, plane {plane} ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn prediction_uses_the_retained_sources_and_rejects_inconsistent_observations() {
     use super::{PredictionError, Tap};
     let mut decoder = decoder(SEQ);
