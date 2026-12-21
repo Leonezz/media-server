@@ -1149,6 +1149,36 @@ mod tests {
     }
 
     #[test]
+    fn an_av1_redisplay_opens_the_one_bit_block_in_the_producing_obu() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+        let mut store = open(include_bytes!("../../../../decode/tests/av1-ref.ivf"));
+        let display = FrameId(4);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(display)));
+        let session = &store.active_tab().session;
+        let DecodeState::Ready(frame) = crate::playback().video().decode_frame(session, display)
+        else {
+            panic!("expected a redisplayed picture");
+        };
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let origin = probe.origin((127, 95)).unwrap();
+        assert_eq!(origin.bits, 2932..2933);
+        let graph = session.presentation();
+        let picture = graph.picture(graph.displays()[4].target.unwrap()).unwrap();
+        let action = graph.action(picture.producer).unwrap();
+        assert!(action.display.is_none());
+        assert_eq!(action.record, FrameId(1));
+        assert_eq!(origin.unit, action.units[0]);
+        let path = reveal_origin(&mut store, origin);
+        assert_eq!(
+            store.active_tab().selection.selected_frame,
+            Some(FrameId(1))
+        );
+        assert!(path.contains("block[668]"), "{path}");
+    }
+
+    #[test]
     fn av1_expands_both_tile_groups_from_their_own_hex_ranges() {
         let mut store = open(include_bytes!("../../../../decode/tests/av1-tiles.ivf"));
         store
