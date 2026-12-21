@@ -7,20 +7,6 @@ use super::{
     trace::{Residual, Scan, Transform, TransformKind},
 };
 
-// Table 7-6 in diagonal scan order, intra then inter.
-const DEFAULT_SCALE: [[u8; 64]; 2] = [
-    [
-        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19,
-        20, 21, 20, 19, 21, 24, 22, 22, 24, 24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35,
-        35, 31, 29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
-    ],
-    [
-        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 20, 20,
-        20, 20, 20, 20, 20, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28,
-        28, 28, 28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
-    ],
-];
-
 // Equations 8-316 and 8-318–321. Cosine rows are reflections of the
 // first column across the quarter-period, with a separate DC gain.
 const DST: [[i32; 4]; 4] = [
@@ -99,20 +85,16 @@ impl Frame<'_, '_> {
             .scaling_lists
             .as_ref()
             .or(self.sps.scaling_lists.as_ref());
-        let signaled = lists.and_then(|l| l[size][id]);
+        let scale = lists.map_or_else(
+            || crate::slice::parameters::ScalingMatrix::inferred(size, id),
+            |l| l[size][id],
+        );
         let mut matrix = [16; 64];
-        let src = if let Some(ref scale) = signaled {
-            &scale.coefficients
-        } else if n == 4 {
-            return (matrix, 16);
-        } else {
-            &DEFAULT_SCALE[usize::from(inter)]
-        };
-        for (i, &value) in src[..side * side].iter().enumerate() {
+        for (i, &value) in scale.coefficients[..side * side].iter().enumerate() {
             let (x, y) = coordinate(side, i, Scan::Diagonal);
             matrix[y * side + x] = value;
         }
-        (matrix, signaled.map_or(16, |v| v.dc))
+        (matrix, scale.dc)
     }
 
     fn component_qp(&self, c: usize) -> i32 {

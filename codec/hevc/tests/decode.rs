@@ -330,6 +330,61 @@ fn hevc_conformance_native_planes() {
             [0x61cd5f6bbe026df2, 0xc8d65cc016d8f919, 0x7d5754ff92d2fd4e],
         ),
         (
+            "SLIST_B_Sony_8",
+            65,
+            [0x622ebe8158baeb39, 0xb5892ec6254bbcb4, 0xfb45f93c75e176f4],
+        ),
+        (
+            "SLIST_D_Sony_9",
+            65,
+            [0x3512d048b42f03dd, 0xdc5957b3493f438f, 0x0d8016a33e5d5d66],
+        ),
+        (
+            "ipcm_B_NEC_3",
+            1,
+            [0x1bf2c3f6b5c3c383, 0x571514011ffaeae4, 0x3fb37cc33ca47f80],
+        ),
+        (
+            "DBLK_A_MAIN10_VIXS_2",
+            8,
+            [0x00b7a244f4b20411, 0x3361161b488178f5, 0xaa4cba9461544e05],
+        ),
+        (
+            "DELTAQP_C_SONY_3",
+            30,
+            [0xaf58e622ac2ddaa1, 0x92cdb6984fde0048, 0x4e007b309418a563],
+        ),
+        (
+            "CIP_A_Panasonic_3",
+            2,
+            [0x83a9fc6a59732429, 0x9c063db933c57498, 0xbb2cfa68bede93a5],
+        ),
+        (
+            "CONFWIN_A_Sony_1",
+            60,
+            [0x96ee54ae4fe43353, 0xc0fc68dd4c54a14b, 0xa9151f674c2c9780],
+        ),
+        (
+            "LTRPSPS_A_Qualcomm_1",
+            500,
+            [0x2ad1885797f68a3c, 0xb289ffa53c4ffe0f, 0x5a9a31044df38f42],
+        ),
+        (
+            "RPLM_A_qualcomm_4",
+            300,
+            [0x2b70ec5db4b581f7, 0xcfa2311b41c70f2a, 0x5291f6c51272cdcd],
+        ),
+        (
+            "WP_A_MAIN10_Toshiba_3",
+            256,
+            [0x6858d39e0d3e386c, 0xe6d55824c57852bc, 0x10b0457c752c8af0],
+        ),
+        (
+            "MAXBINS_A_TI_4",
+            2,
+            [0x046654524819ac89, 0xc4f124ebf1a22de1, 0xe5592330dd304d65],
+        ),
+        (
             "RPS_A_docomo_4",
             44,
             [0xc409f2c56be19cc1, 0x6850ba0afcb350ec, 0xb27687cc992bec4a],

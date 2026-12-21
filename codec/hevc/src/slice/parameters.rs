@@ -22,7 +22,21 @@ use crate::{
 #[wire_transient(scaling_list_delta_coef)]
 struct ScalingList;
 
-/// Values in diagonal scan order. None selects the standard default matrix.
+// Table 7-6 in diagonal scan order, intra then inter.
+const DEFAULT_SCALE: [[u8; 64]; 2] = [
+    [
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19,
+        20, 21, 20, 19, 21, 24, 22, 22, 24, 24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35,
+        35, 31, 29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+    ],
+    [
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 20, 20,
+        20, 20, 20, 20, 20, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28,
+        28, 28, 28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+    ],
+];
+
+/// Resolved values in diagonal scan order, including copied defaults.
 /// The 16x16 and 32x32 transforms have a separate DC scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScalingMatrix {
@@ -30,7 +44,20 @@ pub(crate) struct ScalingMatrix {
     pub coefficients: [u8; 64],
 }
 
-pub(crate) type ScalingLists = Box<[[Option<ScalingMatrix>; 6]; 4]>;
+impl ScalingMatrix {
+    pub(crate) const fn inferred(size: usize, id: usize) -> Self {
+        Self {
+            dc: 16,
+            coefficients: if size == 0 {
+                [16; 64]
+            } else {
+                DEFAULT_SCALE[(id >= 3) as usize]
+            },
+        }
+    }
+}
+
+pub(crate) type ScalingLists = Box<[[ScalingMatrix; 6]; 4]>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pcm {
@@ -54,7 +81,11 @@ pub(crate) struct RangeTools {
 }
 
 fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<ScalingLists> {
-    let mut lists = Box::new([[None; 6]; 4]);
+    // Resolve the source matrix before applying prediction (7-42, 7-43).
+    // An inter list can copy an intra default, including through a chain.
+    let mut lists = Box::new(std::array::from_fn(|size| {
+        std::array::from_fn(|id| ScalingMatrix::inferred(size, id))
+    }));
     let f = ScalingList::F;
     b.scope(f.scaling_list_data, |b| {
         for size in 0..4 {
@@ -84,13 +115,25 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<ScalingLists> {
                             let mut next = dc;
                             let count = if size == 0 { 16 } else { 64 };
                             for i in 0..count {
-                                let delta = b.scope_indexed(f.coefficient, i, |b| {
-                                    se(b, f.scaling_list_delta_coef, -128, 127)
+                                next = b.scope_indexed(f.coefficient, i, |b| {
+                                    b.try_map_se(f.scaling_list_delta_coef, |delta| {
+                                        let delta = i8::try_from(delta).map_err(|_| {
+                                            WireCodecError::InvalidData(
+                                                "HEVC scaling list delta outside -128..=127",
+                                            )
+                                        })?;
+                                        let coefficient = next.wrapping_add_signed(delta);
+                                        if coefficient == 0 {
+                                            return Err(WireCodecError::InvalidData(
+                                                "zero HEVC scaling list coefficient",
+                                            ));
+                                        }
+                                        Ok(coefficient)
+                                    })
                                 })?;
-                                next = next.wrapping_add(delta as u8);
                                 coefficients[i as usize] = next;
                             }
-                            row[index] = Some(ScalingMatrix { dc, coefficients });
+                            row[index] = ScalingMatrix { dc, coefficients };
                         }
                         Ok(())
                     })?;
@@ -561,8 +604,9 @@ mod tests {
         // 16 explicit deltas in the first matrix and 64 plus DC in the last.
         // The 18 intervening matrices use the default predictor.
         w.write_bit(true);
-        for _ in 0..16 {
-            w.write_se(-1).unwrap();
+        for i in 0..16 {
+            // The modulo-256 update may wrap but cannot produce zero.
+            w.write_se(if i == 7 { -2 } else { -1 }).unwrap();
         }
         for _ in 0..18 {
             w.write_bit(false);
@@ -573,6 +617,59 @@ mod tests {
         for _ in 0..64 {
             w.write_se(0).unwrap();
         }
+    }
+
+    #[test]
+    fn inter_scaling_lists_can_inherit_an_intra_default() {
+        // The 8×8 inter matrices 3 and 4 copy matrix 1 and matrix 3.
+        // At 32×32 matrix 3 copies matrix 0 using a delta of one.
+        let raw = [0x55, 0x55, 0x4c, 0x95, 0x55, 0x48];
+        let plain = scaling_list_data(&mut RbspBitReader::new(&raw)).unwrap();
+        let report = inspect_rbsp(HevcPps::F.pps_rbsp, &raw, |b| scaling_list_data(b));
+        assert_eq!(report.parsed.unwrap(), plain);
+        assert_eq!(plain[1][3], plain[1][1]);
+        assert_eq!(plain[1][4], plain[1][1]);
+        assert_eq!(plain[1][3].coefficients[63], 115);
+        assert_eq!(plain[1][5].coefficients[63], 91);
+        assert_eq!(plain[3][3], plain[3][0]);
+        let delta = report
+            .tree
+            .find_by_path("scaling_list_data.size[1].matrix[3].scaling_list_pred_matrix_id_delta")
+            .unwrap();
+        assert_eq!(delta.value, wire_codec::SyntaxValue::UInt(2));
+        assert_eq!(delta.span.start, wire_codec::BitPos::new(2, 3));
+        assert_eq!(
+            report.tree.node_at_bit(delta.span.start),
+            wire_codec::BitHit::Node(delta.id)
+        );
+    }
+
+    #[test]
+    fn a_scaling_list_cannot_wrap_through_zero() {
+        let mut w = MsbBitWriter::new();
+        w.write_bit(true);
+        for _ in 0..8 {
+            w.write_se(-1).unwrap();
+        }
+        let raw = w.into_ebsp_bytes();
+        let plain = scaling_list_data(&mut RbspBitReader::new(&raw)).unwrap_err();
+        let report = inspect_rbsp(HevcPps::F.pps_rbsp, &raw, |b| scaling_list_data(b));
+        for error in [plain, report.parsed.unwrap_err()] {
+            assert!(matches!(
+                error,
+                HevcCodecError::Wire(WireCodecError::InvalidData(
+                    "zero HEVC scaling list coefficient"
+                ))
+            ));
+        }
+        let node = report
+            .tree
+            .find_by_path(
+                "scaling_list_data.size[0].matrix[0].coefficient[7].scaling_list_delta_coef",
+            )
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
     }
 
     #[test]
@@ -616,11 +713,11 @@ mod tests {
         assert_eq!((pcm.depths, pcm.min_log2, pcm.max_log2), ([8, 8], 3, 5));
         assert!(pcm.filter_disabled);
         let lists = plain.scaling_lists.unwrap();
-        let first = lists[0][0].unwrap().coefficients;
-        assert_eq!((first[0], first[7], first[15]), (7, 0, 248));
-        assert!(lists[1][2].is_none());
-        assert_eq!(lists[3][3].unwrap().dc, 16);
-        assert_eq!(lists[3][3].unwrap().coefficients, [16; 64]);
+        let first = lists[0][0].coefficients;
+        assert_eq!((first[0], first[7], first[15]), (7, 255, 247));
+        assert_eq!(lists[1][2], ScalingMatrix::inferred(1, 2));
+        assert_eq!(lists[3][3].dc, 16);
+        assert_eq!(lists[3][3].coefficients, [16; 64]);
         for path in [
             "scaling_list_data.size[0].matrix[0].coefficient[15].scaling_list_delta_coef",
             "scaling_list_data.size[3].matrix[3].coefficient[63].scaling_list_delta_coef",
