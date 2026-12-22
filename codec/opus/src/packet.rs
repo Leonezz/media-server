@@ -860,7 +860,8 @@ mod tests {
     #[test]
     fn missing_length_bytes_and_padding_boundaries_are_distinct() {
         for (data, path) in [
-            (&[0xfa][..], "frame_length"),
+            (&[0x03][..], "code3_header"),
+            (&[0xfa], "frame_length"),
             (&[0xfa, 0xfc], "frame_length_entry.frame_length_b2"),
             (&[0xfb, 0x41, 0xff], "padding_len_indicator[1]"),
         ] {

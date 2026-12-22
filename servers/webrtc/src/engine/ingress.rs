@@ -613,7 +613,10 @@ mod tests {
             "pt=111",
             "trigger_sequence=1",
             "trigger_timestamp=48000",
-            "opus.code3_packet",
+            "rtp.opus_frame",
+            "wire.unexpected_eof",
+            "needed=1",
+            "remaining=0",
         ] {
             assert!(output.contains(expected), "{output}");
         }
