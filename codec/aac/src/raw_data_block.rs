@@ -2,10 +2,147 @@
 //! ISO/IEC 13818-7 §8.2.1. Remaining elements require entropy decoding.
 use tokio_util::bytes::Buf;
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, StructSchema, SyntaxNode, WireDecode, WireInspect,
+    WireSchema,
+};
+use yams_diagnostics::{Diagnostic, Reason, reason};
+
+use crate::{
+    errors::{AACCodecError, AACCodecResult},
+    mpeg4_configuration::audio_specific_config::{
+        AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
+        sampling_frequency_index::SamplingFrequencyIndex,
+    },
 };
 
-use crate::errors::{AACCodecError, AACCodecResult};
+/// A checked AAC-LC configuration, available even without the synthesis feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LcConfig {
+    sample_rate: u32,
+    layout: u8,
+    samples_per_frame: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LcConfigError {
+    #[error("expected AAC-LC without SBR or parametric stereo")]
+    Profile,
+    #[error("unsupported AAC channel configuration {0}")]
+    Channels(u8),
+    #[error("no AAC scalefactor band layout for the configured sample rate")]
+    SampleRate,
+    #[error("AAC-LC stream depends on another core coder")]
+    CoreCoder,
+}
+
+impl Diagnostic for LcConfigError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Profile => reason!("aac.lc_profile"),
+            Self::Channels(index) => reason!("aac.lc_channels", index),
+            Self::SampleRate => reason!("aac.lc_sample_rate"),
+            Self::CoreCoder => reason!("aac.lc_core_coder"),
+        })
+    }
+}
+
+impl TryFrom<&AudioSpecificConfig> for LcConfig {
+    type Error = LcConfigError;
+
+    fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
+        let SpecificConfig::Ga(ga) = &asc.specific_config else {
+            return Err(LcConfigError::Profile);
+        };
+        if asc.audio_object_type != AudioObjectType::AACLC
+            || matches!(
+                asc.extension_audio_object_type,
+                AudioObjectType::SBR | AudioObjectType::PS
+            )
+            || asc.sbr_present_flag == 1
+            || asc.ps_present_flag == 1
+            || asc
+                .sync_extension_audio_object_type5
+                .as_ref()
+                .is_some_and(|ext| ext.sbr_present_flag || ext.ps_present_flag == Some(true))
+        {
+            return Err(LcConfigError::Profile);
+        }
+        if ga.depends_on_core_coder {
+            return Err(LcConfigError::CoreCoder);
+        }
+        // Table 1.11. Larger layouts and program-config mappings need their
+        // own routing, even when a PCE happens to describe two channels.
+        let layout = asc.channel_configuration;
+        if !matches!(layout, 1..=7) {
+            return Err(LcConfigError::Channels(layout));
+        }
+        let sample_rate = match asc.sampling_frequency_index {
+            SamplingFrequencyIndex::Escape => asc
+                .sampling_frequency
+                .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some()),
+            index => index.get_sampling_frequency(),
+        }
+        .ok_or(LcConfigError::SampleRate)?;
+        Ok(Self {
+            sample_rate,
+            layout,
+            samples_per_frame: if ga.frame_length_flag { 960 } else { 1024 },
+        })
+    }
+}
+
+impl LcConfig {
+    pub const fn sample_rate(self) -> u32 {
+        self.sample_rate
+    }
+
+    pub const fn channels(self) -> usize {
+        match self.layout {
+            7 => 8,
+            other => other as usize,
+        }
+    }
+
+    /// Channel assignment per ISO/IEC 14496-3 Table 1.11. In particular
+    /// layout 7 has eight speakers, with two extra front channels.
+    pub const fn layout(self) -> u8 {
+        self.layout
+    }
+
+    pub const fn samples_per_frame(self) -> usize {
+        self.samples_per_frame
+    }
+}
+
+/// Stable scope for replacing a packet's first-element preview with the
+/// complete, context-dependent syntax over exactly the same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "aac_raw_data_block")]
+#[wire_scope(elements)]
+pub struct RawDataBlockUnit(#[wire(skip)] pub RawDataBlockPrefix);
+
+impl RawDataBlockUnit {
+    pub fn is_contextual(node: &SyntaxNode) -> bool {
+        node.desc == Self::F.elements.descriptor()
+    }
+}
+
+impl WireInspect for RawDataBlockUnit {
+    type Error = AACCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> AACCodecResult<Self> {
+        c.scope(Self::F.elements, RawDataBlockPrefix::decode_wire)
+            .map(Self)
+    }
+}
+
+impl WireDecode for RawDataBlockUnit {
+    type Error = AACCodecError;
+    fn decode<B: Buf + Clone>(c: &mut ByteReader<B>) -> AACCodecResult<Self> {
+        Self::decode_wire(c)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "aac_raw_data_block")]
@@ -27,10 +164,7 @@ impl RawDataBlockPrefix {
     pub const ID_BITS: u32 = 3;
 
     /// Error-resilient object types have their own element ordering.
-    pub fn matches_config(
-        config: &crate::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-    ) -> bool {
-        use crate::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType;
+    pub fn matches_config(config: &AudioSpecificConfig) -> bool {
         matches!(
             config.audio_object_type,
             AudioObjectType::AACMain

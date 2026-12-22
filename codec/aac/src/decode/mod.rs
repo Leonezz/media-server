@@ -1,0 +1,279 @@
+//! AAC-LC raw data blocks and synthesis (ISO/IEC 14496-3, subpart 4).
+//!
+//! Each decoder owns one continuous elementary stream. Configuration and
+//! packet boundaries come from the caller. Syntax positions are in bits from
+//! the start of the raw data block, excluding any transport header.
+
+mod bands;
+mod books;
+mod filterbank;
+mod huffman;
+mod spectral;
+mod syntax;
+
+use std::ops::Range;
+
+use thiserror::Error;
+use tokio_util::bytes::Bytes;
+use wire_codec::{ByteReader, SyntaxTree, WireCodecError, WireInspectWith};
+use yams_diagnostics::{Diagnostic, Reason, reason};
+
+use crate::{
+    mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+    raw_data_block::{LcConfig, LcConfigError},
+};
+use filterbank::Overlap;
+pub use syntax::RawDataBlock;
+
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("AAC configuration: {0}")]
+    Config(#[from] LcConfigError),
+    #[error("AAC raw data block: {0}")]
+    Wire(#[from] WireCodecError),
+    #[error("AAC raw data block of {bytes} bytes exceeds the limit of {limit} bytes")]
+    FrameSize { bytes: usize, limit: usize },
+    #[error("invalid AAC {field} at bit {bit}: {value}")]
+    Invalid {
+        field: &'static str,
+        bit: usize,
+        value: i64,
+    },
+    #[error("unsupported AAC {tool} at bit {bit}")]
+    Unsupported { tool: &'static str, bit: usize },
+    #[error("AAC element at bit {bit} does not fit the {channels}-channel layout")]
+    Layout { bit: usize, channels: usize },
+    #[error("AAC channel {channel} produced a non-finite signal")]
+    NonFinite { channel: u8 },
+}
+
+impl Diagnostic for DecodeError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Config(ref e) => return e.diagnostic(),
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::FrameSize { bytes, limit } => reason!("aac.frame_size", bytes, limit),
+            Self::Invalid { field, bit, value } => reason!("aac.invalid_field", field, bit, value),
+            Self::Unsupported { tool, bit } => reason!("aac.unsupported_tool", tool, bit),
+            Self::Layout { bit, channels } => reason!("aac.channel_layout", bit, channels),
+            Self::NonFinite { channel } => reason!("aac.non_finite", channel),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WindowSequence {
+    OnlyLong,
+    LongStart,
+    EightShort,
+    LongStop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
+pub enum WindowShape {
+    Sine,
+    KaiserBessel,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BandEvidence {
+    pub window: u8,
+    pub band: u8,
+    /// Half-open range in the channel's deinterleaved spectral arrays.
+    pub lines: Range<usize>,
+    pub codebook: u8,
+    /// Reconstructed DPCM scalefactor, intensity position or PNS energy index.
+    pub scalefactor: i16,
+    /// Inverse quantization multiplier, signed stereo ratio or noise amplitude.
+    pub gain: f32,
+    /// Sum of squared spectral values after stereo, PNS and TNS.
+    pub energy: f32,
+    pub mid_side: bool,
+    pub intensity: bool,
+    pub noise: bool,
+    /// Codewords, signs and escapes. Empty when no coefficients were sent.
+    pub bits: Range<usize>,
+    /// Differential codeword, or the first absolute noise energy.
+    pub scale_bits: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TnsFilter {
+    pub window: u8,
+    pub bits: Range<usize>,
+    pub lines: Range<usize>,
+    pub reverse: bool,
+    /// LPC coefficients in ascending delay order, without the leading one.
+    pub coefficients: Vec<f32>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ChannelEvidence {
+    /// Output index after rearranging elements into interleaved speaker order.
+    pub channel: u8,
+    pub element: &'static str,
+    pub tag: u8,
+    /// Identifier and tag, including shared window and stereo control if present.
+    pub header_bits: Range<usize>,
+    /// The individual_channel_stream, excluding the shared header.
+    pub bits: Range<usize>,
+    pub common_window: bool,
+    pub ms_mask_present: u8,
+    pub global_gain: u8,
+    pub window_sequence: WindowSequence,
+    pub window_shape: WindowShape,
+    pub max_sfb: u8,
+    pub window_groups: Vec<u8>,
+    pub tns_filters: Vec<TnsFilter>,
+    pub pulses: u8,
+    /// One entry per window and scalefactor band, in transmission order.
+    pub bands: Vec<BandEvidence>,
+    /// Corrected for pulse escapes, separated into natural window order.
+    pub quantized: Vec<i16>,
+    /// Input to the inverse transform, after stereo, PNS and TNS.
+    pub spectrum: Vec<f32>,
+    /// Unwindowed time samples, concatenating the eight short blocks if used.
+    pub imdct: Vec<f32>,
+    /// Current block aligned on the 2N output grid, including short overlaps.
+    pub windowed: Vec<f32>,
+    /// Tail of the prior windowed block added to the first N current samples.
+    pub overlap: Vec<f32>,
+}
+
+#[derive(Debug)]
+pub struct DecodedFrame {
+    pub first_element: &'static str,
+    /// Untrimmed interleaved PCM in normalized sample units. For three or
+    /// more channels the order is L R C [LFE] [back C or back L R]
+    /// [front left-of-center, front right-of-center].
+    pub pcm: Vec<f32>,
+    pub channels: Vec<ChannelEvidence>,
+    pub tree: Option<SyntaxTree>,
+}
+
+pub struct Decoder {
+    config: LcConfig,
+    history: Vec<Overlap>,
+    frame_index: u64,
+    initial_window_shape: Option<WindowShape>,
+}
+
+impl Decoder {
+    pub fn try_new(asc: &AudioSpecificConfig) -> Result<Self, DecodeError> {
+        Ok(Self::new(asc.try_into()?))
+    }
+
+    pub fn new(config: LcConfig) -> Self {
+        Self {
+            config,
+            history: Vec::new(),
+            frame_index: 0,
+            initial_window_shape: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.frame_index = 0;
+    }
+
+    /// An excerpt cut midstream may start without the preceding window.
+    /// Override its missing shape, for example to match a player that
+    /// initializes a cold filterbank with a sine window. Without an
+    /// override the first block uses its own shape on both sides (§4.6.11).
+    pub fn with_initial_window_shape(mut self, shape: WindowShape) -> Self {
+        self.initial_window_shape = Some(shape);
+        self
+    }
+
+    /// Select the next coded block's position in the elementary stream. A
+    /// stable ordinal keeps PNS reproducible on a seek with bounded pre-roll.
+    /// Successful decodes advance automatically.
+    pub fn set_frame_index(&mut self, index: u64) {
+        self.frame_index = index;
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.config.sample_rate()
+    }
+
+    pub fn channels(&self) -> usize {
+        self.config.channels()
+    }
+
+    pub fn samples_per_frame(&self) -> usize {
+        self.config.samples_per_frame()
+    }
+
+    /// Synthesize one raw data block without allocating a syntax tree.
+    pub fn decode(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
+        let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), self.config)?;
+        self.reconstruct(raw, None, true)
+    }
+
+    /// Playback and pre-roll need no history snapshots or analysis series.
+    pub fn decode_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
+        let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), self.config)?;
+        Ok(self.reconstruct(raw, None, false)?.pcm)
+    }
+
+    /// Return the same PCM and evidence with the exact syntax trace attached.
+    pub fn decode_inspected(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
+        let report = RawDataBlock::inspect_bytes_with(bytes, self.config);
+        self.reconstruct(report.parsed?, Some(report.tree), true)
+    }
+
+    fn reconstruct(
+        &mut self,
+        raw: RawDataBlock,
+        tree: Option<SyntaxTree>,
+        evidence: bool,
+    ) -> Result<DecodedFrame, DecodeError> {
+        // Stage all mutable state so an invalid block or late numerical error
+        // cannot change either the overlap or the next noise vector.
+        let first_element = raw.first_element;
+        let mut noise = spectral::Noise::new(self.frame_index);
+        let mut channels = raw.spectra(&mut noise, evidence)?;
+        channels.sort_unstable_by_key(|e| e.channel);
+        let mut pcm = vec![0.; self.channels() * self.samples_per_frame()];
+        let mut next = Vec::with_capacity(self.channels());
+        for (index, ch) in channels.iter_mut().enumerate() {
+            let previous = self.history.get(index);
+            if previous.is_some_and(|state| state.tag != ch.tag) {
+                return Err(DecodeError::Layout {
+                    bit: ch.header_bits.start,
+                    channels: self.channels(),
+                });
+            }
+            let state = filterbank::synthesize(ch, previous, self.initial_window_shape, evidence);
+            for (i, &head) in ch
+                .windowed
+                .iter()
+                .take(self.samples_per_frame())
+                .enumerate()
+            {
+                let tail = previous.map_or(0., |state| state.samples[i]);
+                let sample = head + tail;
+                if !sample.is_finite() {
+                    return Err(DecodeError::NonFinite {
+                        channel: ch.channel,
+                    });
+                }
+                pcm[i * self.channels() + index] = sample;
+            }
+            next.push(state);
+        }
+        self.history = next;
+        self.frame_index = self.frame_index.wrapping_add(1);
+        Ok(DecodedFrame {
+            first_element,
+            pcm,
+            channels,
+            tree,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
