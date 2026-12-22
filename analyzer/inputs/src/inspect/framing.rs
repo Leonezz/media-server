@@ -1,11 +1,6 @@
 //! Inspect the container in packet coordinates, then offset the codec trace once.
 use crate::{AnalysisSession, InspectTarget};
-use codec_av1::obu::Av1ObuStream;
 use codec_h26x::annexb::AnnexB;
-use codec_h264::nalu::NalUnit;
-use codec_hevc::nalu::HevcNalUnit;
-use codec_vp8::frame::Vp8Frame;
-use codec_vp9::superframe::Vp9Superframe;
 use ivf_formats::{IvfFrame, IvfHeader};
 use tokio_util::bytes::Bytes;
 use wire_codec::{
@@ -111,18 +106,16 @@ pub(super) fn inspect(
     let offset = range.start as u32;
     let body = raw.slice(range);
     let codec = frame.and_then(|id| session.frame(id)).map(|f| &f.codec);
-    let (subtree, codec_error) = match codec {
-        Some(&crate::codecs::AVC) => {
-            super::trace(NalUnit::inspect_bytes_with(body, parameters.avc()))
-        }
-        Some(&crate::codecs::HEVC) => {
-            super::trace(HevcNalUnit::inspect_bytes_with(body, parameters.hevc()))
-        }
-        Some(&crate::codecs::VP8) => super::trace(Vp8Frame::inspect_bytes(body)),
-        Some(&crate::codecs::VP9) => super::trace(Vp9Superframe::inspect_sample(body)),
-        Some(&crate::codecs::AV1) => super::trace(Av1ObuStream::inspect_bytes(body)),
-        _ => return (raw, tree, error),
+    let bindings = crate::video::Bindings::from_session(session);
+    let Some(binding) = codec.and_then(|c| bindings.get(c)) else {
+        return (raw, tree, error);
     };
+    let framing = if target == crate::targets::ANNEX_B {
+        crate::video::Framing::Unit
+    } else {
+        crate::video::Framing::Sample(None)
+    };
+    let (subtree, codec_error) = (binding.sample)(body, framing, parameters);
     tree.mount_subtree(payload.id, offset, subtree);
     (raw, tree, error.or(codec_error))
 }

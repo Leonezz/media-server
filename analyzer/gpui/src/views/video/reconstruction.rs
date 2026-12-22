@@ -236,7 +236,7 @@ pub(super) fn render(
 ) -> AnyElement {
     let (x, y) = trace.visible;
     let depth = trace.reconstruction.bit_depth;
-    let picker = component_picker(services, selection);
+    let picker = component_picker(services, selection, trace.reconstruction.layout);
     let report = project_reconstruction(&trace.reconstruction, trace.coded, selection);
     let mut controls = div()
         .w_full()

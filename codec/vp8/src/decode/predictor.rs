@@ -1,9 +1,9 @@
 //! §§12 and 18. A selected sample reuses the reconstruction kernel
 //! with a tap observer. Normal decoding supplies an empty function.
-use super::{Component, Direction, Intra, Luma, Plane, Prediction, Vector, picture::Tile};
+use super::{Component, Direction, Intra, Luma, Motion, Plane, Prediction, Vector, picture::Tile};
 use crate::frame::Vp8Version;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tap {
     Top,
     Left,
@@ -12,7 +12,7 @@ pub enum Tap {
     Filter([i16; 2]),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Read {
     pub kind: Tap,
     pub position: Option<(u32, u32)>,
@@ -217,14 +217,44 @@ pub(super) struct Estimate {
     pub integer: Option<[u8; 16]>,
 }
 
-pub(super) fn motion(prediction: Prediction, t: Tile, version: Vp8Version) -> Option<Vector> {
+pub(super) fn motion(
+    prediction: Prediction,
+    t: Tile,
+    version: Vp8Version,
+    dimensions: (usize, usize),
+) -> Option<Vector> {
     let Prediction::Inter { motion, .. } = prediction else {
         return None;
     };
-    Some(if t.component == Component::Y {
+    let vector = if t.component == Component::Y {
         motion.luma(t.local())
     } else {
         motion.chroma(t.local(), version == Vp8Version::NoSubpixelNoLoop)
+    };
+    if !matches!(motion, Motion::New(_)) {
+        return Some(vector);
+    }
+    // §§18.1–18.3. Apply the secondary adjustment only to sampling.
+    // Beyond the complete filter footprint every tap hits the same
+    // replicated edge. Nearer fractional phases can still reach pixels
+    // inside the picture, even with a whole macroblock outside it.
+    let side = t.component.side();
+    let units = if t.component == Component::Y { 4 } else { 8 };
+    let adjust = |value: i32, coordinate: usize, extent: usize| {
+        let origin = coordinate / side * side;
+        let edge = value.clamp(
+            -units * ((origin + side) as i32),
+            units * ((extent - origin) as i32),
+        );
+        if (value - edge).abs() >= 3 * units {
+            edge
+        } else {
+            value
+        }
+    };
+    Some(Vector {
+        x: adjust(vector.x, t.x, dimensions.0),
+        y: adjust(vector.y, t.y, dimensions.1),
     })
 }
 
@@ -242,7 +272,7 @@ pub(super) fn predict(
             integer: None,
         };
     }
-    let v = motion(prediction, t, version).expect("inter motion");
+    let v = motion(prediction, t, version, (src.stride, src.lines)).expect("inter motion");
     let scale = if t.component == Component::Y { 2 } else { 1 };
     let (dx, dy) = (v.x * scale, v.y * scale);
     let (ox, oy) = (t.x as i32 + (dx >> 3), t.y as i32 + (dy >> 3));

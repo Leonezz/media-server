@@ -243,20 +243,28 @@
 
 #### 输入与诊断边界
 
-桌面启动页也提供「HTTP-FLV 示例」，可演练时间戳回退和 NAL 截断。运行 `yams-analyzer --decoder-notices` 查看随程序分发的解码器许可声明。下表区分输入解析与画面解码。能读取轨道和原始字节的文件，仍可能因编码配置或解码预算而无法预览某些画面。
+桌面启动页也提供「HTTP-FLV 示例」，可演练时间戳回退和 NAL 截断。能读取轨道和原始字节的文件，仍可能因编码配置或解码预算而无法预览某些画面。
 
 | 输入 | 范围 |
 | --- | --- |
 | [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、AAC ADTS、PCAP / PCAPNG、RTSP、SDP |
-| [H.264 画面与预测](../analyzer/decode/src/avc.rs) | 预览与块级分析分别判断。深度检查覆盖单切片、逐行、8 位 4:2:0 的部分 CABAC I/P/B 和 CAVLC I/P 画面。缺少参考帧、语法超出范围或重建结果与预览不一致时，界面会提示原因。参考帧候选与实际预测覆盖率分开显示 |
-| [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs) | 可以检查解码器保留的 CTU、CU、帧内预测和滤波信息。边界强度描述滤波输入，不能单凭它断定某个像素已经改变。详见[解码架构与限制](../analyzer/ARCHITECTURE.md) |
-| [AAC-LC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs) | 桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。Opus 预览支持单声道和立体声。遇到缺口时查看时间戳与提示，区分上下文补齐和原始声音 |
-| [VP8 画面](../analyzer/decode/src/vp8.rs) | 桌面端支持 8 位 4:2:0，MP4 的 vpcC 限 Profile 0。IVF 中不可见的参考帧参与解码，不生成缩略图。锁定像素后可查看分区、运动、量化、参考槽和 Y、Cb、Cr 重建过程。超出采集预算时仍可查看预览和宏块信息。 |
-| [VP9 画面](../analyzer/decode/src/vp9.rs) | 支持 Profile 0（8 位）和 Profile 2（10、12 位）4:2:0。预览和缩略图用 8 位，像素重建保留原位深。超帧默认显示最后一次展示，可按子帧选择。隐藏图更新参考槽，重显示沿用原图的分区、量化、预测和环路滤波证据。按 64 对齐后最多 4096 × 2304 个像素，超过 128 MiB 样本采集预算时保留预览和块图。 |
-| [AV1 画面](../analyzer/decode/src/av1.rs) | 支持 Main Profile 的 8、10 位 4:2:0。预览和缩略图用 8 位，锁定像素可查看原位深的预测、残差、去块滤波、CDEF、超分辨率和环路恢复。胶片颗粒只作用于显示。重显示可回查原始隐藏图和参考槽。按超级块对齐后最多 4096 × 2304 个像素，超过 192 MiB 样本采集预算时保留预览和块图。 |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |
 | [命令行](../analyzer/cli/src/main.rs) | `doctor` 诊断、`inspect` 查看帧及各层字段、`capture` 限时抓取后生成报告、`extract` 提取片段。使用 `--help` 查看参数 |
+
+各编码的预览与下钻范围如下。
+
+- [H.264 画面与预测](../analyzer/decode/src/avc.rs)　预览与块级分析分别判断。深度检查覆盖单切片、逐行、8 位 4:2:0 的部分 CABAC I/P/B 和 CAVLC I/P 画面。缺少参考帧、语法超出范围或重建结果与预览不一致时，界面会提示原因。参考帧候选与实际预测覆盖率分开显示。
+
+- [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs)　支持基础层 8、10、12 位 4:2:0，可检查 CTU、CU、预测候选、变换、残差和各滤波阶段的原位深样本。锁定像素可定位到所属切片段和已记录的语法。边界强度描述滤波输入，实际变化由样本对照确认。
+
+- [AAC-LC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs)　桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。Opus 预览支持单声道和立体声。遇到缺口时查看时间戳与提示，区分上下文补齐和原始声音。
+
+- [VP8 画面](../analyzer/decode/src/vp8.rs)　支持 8 位 4:2:0，MP4 的 vpcC 限 Profile 0。IVF 不可见帧更新参考槽，不生成缩略图。锁定像素可查看分区、运动、量化和分量重建，定位到所属宏块的控制位。整帧样本超出采集预算时仍保留预览和宏块图，并按需重放锁定的分量。超过画面分配或重放上限时可继续查看可用的码流语法。
+
+- [VP9 画面](../analyzer/decode/src/vp9.rs)　支持 Profile 0–3 的有效位深和采样组合。原生 VP9 和 IVF 可用 4:4:0，MP4 的 vpcC 无法表示该采样。预览和缩略图使用 8 位，锁定像素可查看原位深的预测、重建及滤波。超帧可选择子帧，重显示可回到原图的编码块和参考槽。超过样本采集预算时保留预览和块图。
+
+- [AV1 画面](../analyzer/decode/src/av1.rs)　支持 Main、High 和 Professional 的有效位深与采样组合，覆盖单色、4:2:0、4:2:2、4:4:4 和最高 12 位。锁定像素可查看原位深的预测、残差、去块滤波、CDEF、超分辨率和环路恢复。胶片颗粒只作用于显示。重显示可追溯到原始隐藏图与对应的 OBU。超出整帧样本采集预算时保留预览和块图。
 
 ```bash
 ./yams-probe doctor --demo --format json

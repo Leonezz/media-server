@@ -2,7 +2,7 @@
 // Modified for yams selected-sample replay. See LICENSE and NOTICE.
 //! CABAC macroblock syntax decoding for I and P slices (ITU-T H.264 Clause 7.3.5 / 9.3).
 
-use analyzer_playback::prediction::AvcRule;
+use analyzer_playback::prediction::PredictorRule;
 
 mod inter;
 mod intra;
@@ -202,7 +202,7 @@ pub(crate) fn mvp_partition_list(
     mb_type: u32,
     part_idx: usize,
     first_mb: usize,
-) -> ([i16; 2], AvcRule) {
+) -> ([i16; 2], PredictorRule) {
     let a = b4_avail_a(state, bx, by, first_mb).map(|i| (mv_list[i], ref_idx_list[i]));
     let b = b4_avail_b(state, bx, by, first_mb).map(|i| (mv_list[i], ref_idx_list[i]));
     let c = b4_avail_c_or_d(state, bx, by, pw4, first_mb).map(|i| (mv_list[i], ref_idx_list[i]));
@@ -212,20 +212,20 @@ pub(crate) fn mvp_partition_list(
         if let Some((mv, r)) = dir
             && r == ref_idx
         {
-            return (mv, AvcRule::Directional(if mb_type == 1 { 1 } else { 2 }));
+            return (mv, PredictorRule::Directional(if mb_type == 1 { 1 } else { 2 }));
         }
     } else if ((mb_type == 1 && part_idx == 1) || (mb_type == 2 && part_idx == 0))
         && let Some((mv, r)) = a
         && r == ref_idx
     {
-        return (mv, AvcRule::Directional(0));
+        return (mv, PredictorRule::Directional(0));
     }
 
     let mut matches = [None; 3];
     let mut match_count = 0usize;
     for (i, n) in [a, b, c].into_iter().enumerate() {
         if let Some((mv, r)) = n && r == ref_idx {
-            matches[match_count] = Some((mv, AvcRule::UniqueMatch(i)));
+            matches[match_count] = Some((mv, PredictorRule::UniqueMatch(i)));
             match_count += 1;
         }
     }
@@ -235,14 +235,14 @@ pub(crate) fn mvp_partition_list(
         return mv;
     }
     if b.is_none() && c.is_none() {
-        return a.map_or(([0, 0], AvcRule::NoNeighbors), |x| (x.0, AvcRule::Left));
+        return a.map_or(([0, 0], PredictorRule::NoNeighbors), |x| (x.0, PredictorRule::Left));
     }
     let (va, vb, vc) = (
         a.map_or([0, 0], |x| x.0),
         b.map_or([0, 0], |x| x.0),
         c.map_or([0, 0], |x| x.0),
     );
-    ([median3(va[0], vb[0], vc[0]), median3(va[1], vb[1], vc[1])], AvcRule::Median)
+    ([median3(va[0], vb[0], vc[0]), median3(va[1], vb[1], vc[1])], PredictorRule::Median)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,7 +255,7 @@ pub(super) fn mvp_partition(
     mb_type: u32,
     part_idx: usize,
     first_mb: usize,
-) -> ([i16; 2], AvcRule) {
+) -> ([i16; 2], PredictorRule) {
     mvp_partition_list(
         state,
         &state.mv_l0,

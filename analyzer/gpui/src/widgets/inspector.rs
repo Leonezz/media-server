@@ -191,7 +191,7 @@ impl Render for MediaInspector {
         let body = if audio {
             audio::inspector::measurements(&self.services, contributions, cx)
         } else {
-            video::inspector::measurements(&self.services, id, cx).children(contributions)
+            video::inspector::measurements(&self.services, cx).children(contributions)
         };
         let svc = self.services.clone();
         outer

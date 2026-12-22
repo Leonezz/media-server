@@ -86,6 +86,9 @@ impl<'a> Picture<'a> {
                 } else {
                     c.u32_be_indexed(f.tile_size, index as u32)? as usize
                 };
+                if let Some(surface) = &mut self.surface {
+                    surface.recording.start_tile(c.remaining());
+                }
                 boolean::partition(c, f.tile, Some(index as u32), len, |b| {
                     for row in (top..bottom).step_by(8) {
                         self.left_partition.fill(0);
@@ -203,6 +206,7 @@ impl<'a> Picture<'a> {
     ) -> Result<(), DecodeError> {
         let index = row * self.cols + col;
         b.scope(Syntax::F.block, Some(index as u32), |b| {
+            let start = b.position();
             let mode = self.modes(b, col, row, size)?;
             let mut block = Block {
                 x: col * 8,
@@ -210,6 +214,7 @@ impl<'a> Picture<'a> {
                 mode,
                 path,
                 have_left: col > self.tile_start,
+                syntax: None,
             };
             let nonzero = self.residual(b, &block)?;
             if mode.is_inter() && size >= super::BLOCK_8X8 && !nonzero {
@@ -220,10 +225,11 @@ impl<'a> Picture<'a> {
                 let first = y * self.cols + col;
                 self.grid[first..first + width.min(self.cols - col)].fill(block.mode);
             }
+            b.check()?;
             if let Some(surface) = &mut self.surface {
-                surface.recording.record(block);
+                surface.recording.record(block, start..b.position());
             }
-            b.check()
+            Ok(())
         })
     }
 }

@@ -88,7 +88,10 @@ pub mod units {
     pub const SDP_SESSION: SubUnitKind = SubUnitKind::named("SdpSession");
 }
 
-pub fn profile(target: InspectTarget) -> SyntaxProfile {
+pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> SyntaxProfile {
+    if let Some(syntax) = video.inspector(None, target) {
+        return syntax.profile();
+    }
     if let Some(syntax) = crate::audio::by_target(target) {
         return syntax.profile();
     }
@@ -122,14 +125,7 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
     let role = match target {
         crate::targets::FLV_HEADER
         | crate::targets::FLV_PREVIOUS_TAG_SIZE
-        | crate::targets::H264_SPS
-        | crate::targets::H264_PPS
-        | crate::targets::H264_AVCC_CONFIG
-        | crate::targets::HEVC_HVCC_CONFIG
-        | crate::targets::AV1_CONFIG
-        | crate::targets::AV1_SEQUENCE_HEADER
-        | crate::targets::IVF_HEADER
-        | crate::targets::VP_CODEC_CONFIG => RecordRole::Configuration,
+        | crate::targets::IVF_HEADER => RecordRole::Configuration,
         crate::targets::RTSP_REQUEST
         | crate::targets::RTSP_RESPONSE
         | crate::targets::SDP_SESSION
@@ -138,15 +134,9 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
         | crate::targets::STUN_MESSAGE
         | crate::targets::TURN_CHANNEL_DATA
         | crate::targets::RTCP_COMPOUND => RecordRole::Signaling,
-        crate::targets::H264_NALU
-        | crate::targets::ANNEX_B
-        | crate::targets::IVF_FRAME
-        | crate::targets::MP4_SAMPLE
-        | crate::targets::HEVC_NALU
-        | crate::targets::AV1_OBU
-        | crate::targets::VP8_FRAME
-        | crate::targets::VP9_FRAME_HEADER
-        | crate::targets::VP9_SUPERFRAME_INDEX => RecordRole::Video,
+        crate::targets::ANNEX_B | crate::targets::IVF_FRAME | crate::targets::MP4_SAMPLE => {
+            RecordRole::Video
+        }
         _ => RecordRole::Data,
     };
     let watches: &'static [&'static str] = match target {
@@ -156,25 +146,13 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
             "slice_type",
             "slice_qp_y",
         ],
-        crate::targets::ANNEX_B | crate::targets::H264_NALU | crate::targets::HEVC_NALU => &[
-            "nal_unit_type",
-            "slice_type",
-            "frame_num",
-            "slice_qp_y",
-            "slice_pic_order_cnt_lsb",
-        ],
-        crate::targets::H264_AVCC_CONFIG => &["AVCProfileIndication"],
-
+        crate::targets::ANNEX_B => crate::video::NAL_WATCHES,
         crate::targets::RTP_PACKET | crate::targets::RTP_H264_PACKET => {
             &["sequence_number", "payload_type"]
         }
         _ => &[],
     };
     let payload = match target {
-        crate::targets::H264_NALU
-        | crate::targets::H264_SPS
-        | crate::targets::H264_PPS
-        | crate::targets::HEVC_NALU => PayloadKind::EbspNal,
         crate::targets::RTSP_REQUEST
         | crate::targets::RTSP_RESPONSE
         | crate::targets::SDP_SESSION
@@ -189,12 +167,6 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
             | crate::targets::MP4_SAMPLE
             | crate::targets::ANNEX_B
             | crate::targets::IVF_FRAME
-            | crate::targets::H264_AVCC_CONFIG
-            | crate::targets::H264_NALU
-            | crate::targets::HEVC_HVCC_CONFIG
-            | crate::targets::HEVC_NALU
-            | crate::targets::AV1_CONFIG
-            | crate::targets::AV1_OBU
     );
     let badge = match target {
         crate::targets::FLV_HEADER => "FLV-HDR",
@@ -203,19 +175,6 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
         crate::targets::ANNEX_B => "Annex B",
         crate::targets::IVF_HEADER => "IVF-HDR",
         crate::targets::IVF_FRAME => "IVF",
-        crate::targets::H264_NALU => "AVC",
-        crate::targets::H264_SPS => "SPS",
-        crate::targets::H264_PPS => "PPS",
-        crate::targets::H264_AVCC_CONFIG => "avcC",
-        crate::targets::HEVC_NALU => "HEVC",
-        crate::targets::HEVC_HVCC_CONFIG => "hvcC",
-        crate::targets::AV1_CONFIG => "av1C",
-        crate::targets::AV1_OBU => "OBU",
-        crate::targets::AV1_SEQUENCE_HEADER => "AV1-SEQ",
-        crate::targets::VP8_FRAME => "VP8",
-        crate::targets::VP9_FRAME_HEADER => "VP9",
-        crate::targets::VP9_SUPERFRAME_INDEX => "VP9 index",
-        crate::targets::VP_CODEC_CONFIG => "vpcC",
         crate::targets::RTP_PACKET | crate::targets::RTP_H264_PACKET => "RTP",
         crate::targets::RTCP_COMPOUND => "RTCP",
         crate::targets::STUN_MESSAGE => "STUN",
@@ -248,63 +207,29 @@ pub fn profile(target: InspectTarget) -> SyntaxProfile {
         ),
         codec_roots: &[
             "sample_data",
-            "avcc_nalu_stream",
-            "hvcc_nalu_stream",
-            "avc_decoder_configuration_record",
-            "hevc_decoder_configuration_record",
             "audio_specific_config",
             "aac_audio_specific_config",
-            "av1_codec_configuration_record",
-            "av1_obu",
-            "obu",
-            "av1_obu_stream",
-            "nalu",
-            "nal_unit",
             "opus_packet",
             "opus_head",
             "opus_specific_box",
-            "vpcc_record",
-            "vpcc_full_box",
-            "vp9_superframe",
-            "vp9_frame",
-            "vp8_frame",
             "aac_raw_data_block",
             "mp3_frame",
             "ac3_syncframe",
             "ac3_specific_box",
-            "avc_nalu",
-            "hevc_nalu",
         ],
     }
 }
 
-pub fn unit(kind: SubUnitKind) -> UnitProfile {
+pub(crate) fn unit(video: crate::video::Bindings, kind: SubUnitKind) -> UnitProfile {
+    if let Some(profile) = video.unit(kind) {
+        return profile;
+    }
     if let Some(syntax) = crate::audio::by_unit(&kind) {
         return syntax.unit_profile();
     }
     let (badge, role) = match kind {
         crate::units::FLV_HEADER => ("HDR", UnitRole::Configuration),
         crate::units::FLV_TAG => ("FLV", UnitRole::Packet),
-        SubUnitKind::Tagged {
-            schema: crate::units::H264_NALU,
-            ..
-        } => ("AVC", UnitRole::Nal),
-        SubUnitKind::Tagged {
-            schema: crate::units::HEVC_NALU,
-            ..
-        } => ("HEVC", UnitRole::Nal),
-        SubUnitKind::Tagged {
-            schema: crate::units::AV1_OBU,
-            ..
-        } => ("AV1", UnitRole::Obu),
-        crate::units::AV1_SEQUENCE_HEADER => ("SEQ", UnitRole::Configuration),
-        crate::units::VP8_FRAME => ("VP8", UnitRole::Video),
-        crate::units::VP9_FRAME => ("VP9", UnitRole::Video),
-        crate::units::VP9_SUPERFRAME_INDEX => ("VP9 index", UnitRole::Metadata),
-        crate::units::VP_CODEC_CONFIG => ("vpcC", UnitRole::Configuration),
-        crate::units::AVC_DECODER_CONFIG => ("avcC", UnitRole::Configuration),
-        crate::units::HEVC_DECODER_CONFIG => ("hvcC", UnitRole::Configuration),
-        crate::units::AV1_DECODER_CONFIG => ("av1C", UnitRole::Configuration),
         SubUnitKind::Packet {
             schema: crate::units::RTP_PACKET,
             ..

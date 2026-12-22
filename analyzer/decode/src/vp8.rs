@@ -1,17 +1,24 @@
 //! VP8 playback. The track owns decode order. Reference slots are updated
 //! even for pictures which do not emit a display event.
+use std::sync::Arc;
+
 use analyzer_core::{
     AnalysisSession, FrameId, MediaFrame,
     presentation::{ActionKind, PictureId},
 };
-use analyzer_playback::regions::{PictureUse, PictureUses};
 use analyzer_playback::{BlockMap, DecodedVideoFrame, FrameError, frame::YuvMatrix};
+use analyzer_playback::{
+    PredictionError,
+    dependencies::Point,
+    reconstruction::Component as Channel,
+    regions::{PictureUse, PictureUses, RegionProbe, SampleEvidence},
+};
 use codec_vp8::decode::{CaptureMode, Component, Decoded, Decoder, FrameRequest, Picture};
 use wire_codec::WireDecodeWith;
 
 use crate::{
     errors::VideoIssue,
-    replay::{Replay, ReplayGoal, Seek, start},
+    replay::{Display, Replay, ReplayGoal, Seek, start},
     video::{DecodePurpose, PictureDecoder},
 };
 
@@ -77,6 +84,10 @@ impl PictureDecoder for Vp8Decoder {
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
+        if matches!(purpose, DecodePurpose::Preview(Some(_))) {
+            Display::resolve(session, target.id, purpose)
+                .map_err(|e| e.at(target.id, "vp8.select"))?;
+        }
         let output = self.advance(
             session,
             target,
@@ -84,10 +95,13 @@ impl PictureDecoder for Vp8Decoder {
             cancelled,
             blocked,
         )?;
-        output.display.ok_or_else(|| {
-            VideoIssue::Invalid("Invisible VP8 picture updates references only")
-                .at(target.id, "vp8.output")
-        })
+        match output {
+            Output::Display(frame) => Ok(frame),
+            _ => Err(
+                VideoIssue::Invalid("Invisible VP8 picture updates references only")
+                    .at(target.id, "vp8.output"),
+            ),
+        }
     }
 }
 
@@ -95,12 +109,14 @@ impl PictureDecoder for Vp8Decoder {
 enum Request {
     Display(DecodePurpose),
     References,
+    Point(Point),
 }
 
-#[derive(Default)]
-struct Output {
-    display: Option<DecodedVideoFrame>,
-    usage: Option<PictureUse>,
+enum Output {
+    None,
+    Display(DecodedVideoFrame),
+    Usage(PictureUse),
+    Point(Arc<Picture>, Box<Observation>),
 }
 
 impl Vp8Decoder {
@@ -114,10 +130,10 @@ impl Vp8Decoder {
             .frame(id)
             .ok_or_else(|| VideoIssue::Invalid("Missing VP8 record").at(id, "vp8.scan"))?;
         let result = self.advance(s, target, Request::References, cancelled, &mut None)?;
-        let usage = result.usage.ok_or_else(|| {
-            VideoIssue::Invalid("Missing VP8 reference evidence").at(id, "vp8.scan")
-        })?;
-        Ok(vec![usage])
+        match result {
+            Output::Usage(usage) => Ok(vec![usage]),
+            _ => Err(VideoIssue::Invalid("Missing VP8 reference evidence").at(id, "vp8.scan")),
+        }
     }
 
     fn advance(
@@ -133,11 +149,11 @@ impl Vp8Decoder {
             target,
             observe_from: target.id,
             goal: ReplayGoal::Picture(match request {
-                Request::References => DecodePurpose::Analysis,
+                Request::References | Request::Point(..) => DecodePurpose::Analysis,
                 Request::Display(purpose) => purpose,
             }),
         };
-        let mut output = Output::default();
+        let mut output = Output::None;
         seek.run(
             &mut self.replay,
             cancelled,
@@ -178,6 +194,7 @@ impl Vp8Decoder {
             Some(Request::Display(DecodePurpose::Analysis)) if action.display.is_some() => {
                 CaptureMode::Blocks
             }
+            Some(Request::Point((x, y))) if action.display.is_some() => CaptureMode::Point(x, y),
             _ => CaptureMode::None,
         };
         let bytes = s.source.slice_bytes(unit.byte_range.clone())?;
@@ -205,30 +222,28 @@ impl Vp8Decoder {
                     }
                 }
             }
-            return Ok(Output {
-                display: None,
-                usage: Some(PictureUse {
-                    picture,
-                    references,
-                }),
-            });
+            return Ok(Output::Usage(PictureUse {
+                picture,
+                references,
+            }));
         }
-        let display = match (decoded.picture, selected) {
-            (Some(pixels), Some(Request::Display(_))) if action.display.is_some() => {
-                let observation = decoded.inspection.map(|inspection| Observation {
-                    unit: unit.id,
-                    picture,
-                    references: decoded.references,
-                    inspection,
-                });
-                Some(display(record, &pixels, observation))
-            }
-            _ => None,
+        let (Some(pixels), Some(request), Some(_)) = (decoded.picture, selected, action.display)
+        else {
+            return Ok(Output::None);
         };
-        Ok(Output {
-            display,
-            usage: None,
-        })
+        let observation = decoded.inspection.map(|inspection| Observation {
+            source_id: s.source_id,
+            revision: s.revision,
+            unit: unit.id,
+            picture,
+            references: decoded.references,
+            inspection,
+        });
+        if matches!(request, Request::Point(_)) {
+            let point = observation.ok_or("Missing selected VP8 sample")?;
+            return Ok(Output::Point(pixels, Box::new(point)));
+        }
+        Ok(Output::Display(display(record, &pixels, observation)))
     }
 }
 
@@ -239,6 +254,7 @@ fn display(
 ) -> DecodedVideoFrame {
     let plane = |c| picture.visible(c).flatten().copied().collect();
     DecodedVideoFrame {
+        layout: analyzer_playback::PlaneLayout::Yuv420,
         blocks: observation.map(BlockMap::new),
         block_error: None,
         source_bit_depth: 8,
@@ -251,4 +267,88 @@ fn display(
         pts_ms: record.pts_ms,
         label: format!("{} (VP8)", record.summary),
     }
+}
+
+// A point lookup always uses an isolated, bounded cursor. The preview
+// retains no decoder or task, and a failed replay cannot advance playback.
+fn replay_point(
+    session: &AnalysisSession,
+    frame: FrameId,
+    expected: &DecodedVideoFrame,
+    point: Point,
+    component: Channel,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<SampleEvidence, PredictionError> {
+    let target = session.frame(frame).ok_or("Missing VP8 picture")?;
+    let map = expected
+        .blocks
+        .as_ref()
+        .and_then(|v| v.native::<Observation>())
+        .ok_or("Missing VP8 block evidence")?;
+    let (x, y) = point;
+    let block = map
+        .inspection
+        .block_at(x, y)
+        .ok_or("Point outside the VP8 picture")?;
+    if map.source_id != session.source_id
+        || (map.revision != session.revision && !session.extends_revision(map.revision))
+        || session
+            .sub_unit(map.unit)
+            .is_none_or(|u| u.frame_id != frame)
+        || target.is_corrupted
+        || target.is_error_propagated
+        || expected.block_error.is_some()
+        || expected.pts_ms != target.pts_ms
+        || expected.layout != analyzer_playback::PlaneLayout::Yuv420
+        || expected.source_bit_depth != 8
+        || (expected.width, expected.height) != map.inspection.visible_size()
+    {
+        return Err("Stale or damaged VP8 preview".into());
+    }
+    let output = Vp8Decoder::default().advance(
+        session,
+        target,
+        Request::Point(point),
+        &mut *cancelled,
+        &mut None,
+    )?;
+    let Output::Point(pixels, sample) = output else {
+        return Err("Missing VP8 point reconstruction".into());
+    };
+    if (pixels.width, pixels.height) != (expected.width, expected.height)
+        || sample.picture != map.picture
+        || sample.unit != map.unit
+        || sample.references != map.references
+        || sample.inspection.block_at(x, y) != Some(block)
+        || sample.inspection.version != map.inspection.version
+        || sample.inspection.simple != map.inspection.simple
+        || sample.inspection.sharpness != map.inspection.sharpness
+    {
+        return Err("VP8 point replay disagrees with the displayed block".into());
+    }
+    for (c, plane) in [
+        (Component::Y, &expected.y_plane),
+        (Component::U, &expected.u_plane),
+        (Component::V, &expected.v_plane),
+    ] {
+        let mut rows = plane.as_slice();
+        for (index, row) in pixels.visible(c).enumerate() {
+            if index.is_multiple_of(32) && cancelled() {
+                return Err("VP8 sample replay cancelled".into());
+            }
+            rows = rows
+                .strip_prefix(row)
+                .ok_or("VP8 point replay disagrees with the displayed picture")?;
+        }
+        if !rows.is_empty() {
+            return Err("Unexpected VP8 preview plane length".into());
+        }
+    }
+    let evidence = sample
+        .sample(point, component)
+        .map_err(|_| "Invalid VP8 sample reconstruction")?;
+    if cancelled() {
+        return Err("VP8 sample replay cancelled".into());
+    }
+    Ok(evidence)
 }

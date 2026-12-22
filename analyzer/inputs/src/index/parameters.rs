@@ -14,7 +14,7 @@ use codec_hevc::{
 };
 use wire_codec::WireDecode;
 
-use crate::{AnalysisSession, ByteSource, FrameId, InputFormat, SubUnit, SubUnitKind};
+use crate::{AnalysisSession, ByteSource, ConfigurationUpdate, FrameId, SubUnit, SubUnitKind};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) enum VideoParameters {
@@ -100,7 +100,12 @@ impl ParameterTimeline {
         }
     }
 
-    pub(super) fn observe(&mut self, format: InputFormat, source: &ByteSource, unit: &SubUnit) {
+    pub(super) fn observe(
+        &mut self,
+        update: ConfigurationUpdate,
+        source: &ByteSource,
+        unit: &SubUnit,
+    ) {
         let Ok(bytes) = source.slice_bytes(unit.byte_range.clone()) else {
             return;
         };
@@ -108,9 +113,9 @@ impl ParameterTimeline {
         // from the latest RTP parameter sets and may carry only a single PPS.
         // Their packet links can arrive after the media frame, so use the track
         // snapshot at the record's offset even during a full index rebuild.
-        let prior_config = || match format {
-            crate::formats::RTSP => self.at_frame(unit.frame_id, unit.byte_range.start),
-            _ => &VideoParameters::Missing,
+        let prior_config = || match update {
+            ConfigurationUpdate::Merge => self.at_frame(unit.frame_id, unit.byte_range.start),
+            ConfigurationUpdate::Replace => &VideoParameters::Missing,
         };
         let next = match unit.kind {
             crate::units::AVC_DECODER_CONFIG => AvcDecoderConfigurationRecord::decode_exact(bytes)
@@ -260,7 +265,7 @@ mod tests {
                         byte_range,
                         inspect_target,
                     };
-                    timeline.observe(format, &source, &unit);
+                    timeline.observe(format.profile.configuration_update, &source, &unit);
                 }
                 assert_eq!(active(timeline.at(0)), [true, false]);
                 assert_eq!(

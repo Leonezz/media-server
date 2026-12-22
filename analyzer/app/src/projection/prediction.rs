@@ -6,15 +6,13 @@ use std::borrow::Cow;
 use analyzer_core::{
     AnalysisSession, FrameId, PictureReferences, model::MotionVector, model::Prediction,
 };
-use analyzer_playback::{
-    model::BlockDetails,
-    prediction::{
-        AvcMethod, AvcPredictor, AvcRule, CandidateOrigin, Decision, PredictionTrace, Weighting,
-    },
+use analyzer_playback::prediction::{
+    CandidateOrigin, Decision, MotionMethod, NeighborPredictor, PredictionTrace, PredictorRule,
+    Weighting,
 };
 use rust_i18n::t;
 
-use super::{ReferenceSlot, stage::avc_direction};
+use super::{ReferenceSlot, stage::direction};
 
 pub struct PredictionReport {
     pub title: String,
@@ -83,39 +81,24 @@ fn motion(list: usize, mv: MotionVector) -> String {
     format!("L{list}[{}] {}", mv.ref_idx, vector([mv.dx, mv.dy]))
 }
 
-fn intra_label(avc: bool, size: u32, mode: u8) -> String {
-    let name = if avc {
-        if size == 16 && mode == 3 {
-            t!("mv_plane")
-        } else {
-            avc_direction(mode).unwrap_or(t!("video_unknown"))
-        }
-    } else {
-        match mode {
-            0 => t!("mv_planar"),
-            1 => "DC".into(),
-            10 => t!("dep_h"),
-            26 => t!("dep_v"),
-            _ => t!("mv_angular"),
-        }
-    };
-    format!("{mode} · {name}")
-}
-
-fn avc_groups(groups: &mut Vec<DecisionGroup>, kind: AvcMethod, lists: &[Option<AvcPredictor>; 2]) {
+fn neighbor_groups(
+    groups: &mut Vec<DecisionGroup>,
+    kind: MotionMethod,
+    lists: &[Option<NeighborPredictor>; 2],
+) {
     let rule = match kind {
-        AvcMethod::Skip { forced_zero: true } => t!("mv_forced"),
-        AvcMethod::Skip { .. } => t!("mv_predictor"),
-        AvcMethod::SpatialDirect {
+        MotionMethod::Skip { forced_zero: true } => t!("mv_forced"),
+        MotionMethod::Skip { .. } => t!("mv_predictor"),
+        MotionMethod::SpatialDirect {
             zero_fallback: true,
             ..
         } => t!("mv_no_neighbor_zero"),
-        AvcMethod::SpatialDirect { col_zero: true, .. } => {
+        MotionMethod::SpatialDirect { col_zero: true, .. } => {
             t!("mv_collocated_zero")
         }
-        AvcMethod::SpatialDirect { .. } => t!("mv_spatial"),
-        AvcMethod::TemporalDirect => t!("mv_from_collocated"),
-        AvcMethod::Inter => "".into(),
+        MotionMethod::SpatialDirect { .. } => t!("mv_spatial"),
+        MotionMethod::TemporalDirect => t!("mv_from_collocated"),
+        MotionMethod::Inter => "".into(),
     };
     if !rule.is_empty() {
         let mut group = DecisionGroup::new(t!("mv_inferred"));
@@ -125,13 +108,13 @@ fn avc_groups(groups: &mut Vec<DecisionGroup>, kind: AvcMethod, lists: &[Option<
     for (list, predictor) in lists.iter().enumerate() {
         let Some(p) = predictor else { continue };
         let (label, selected) = match p.rule {
-            AvcRule::Directional(i) => (t!("mv_partition"), Some(i)),
-            AvcRule::UniqueMatch(i) => (t!("mv_unique"), Some(i)),
-            AvcRule::Left => (t!("mv_left"), Some(0)),
-            AvcRule::Median => (t!("mv_median"), None),
-            AvcRule::NoNeighbors => (t!("mv_none"), None),
-            AvcRule::SkipZero => (t!("mv_zero_test"), None),
-            AvcRule::DirectZero => (t!("mv_no_reference"), None),
+            PredictorRule::Directional(i) => (t!("mv_partition"), Some(i)),
+            PredictorRule::UniqueMatch(i) => (t!("mv_unique"), Some(i)),
+            PredictorRule::Left => (t!("mv_left"), Some(0)),
+            PredictorRule::Median => (t!("mv_median"), None),
+            PredictorRule::NoNeighbors => (t!("mv_none"), None),
+            PredictorRule::SkipZero => (t!("mv_zero_test"), None),
+            PredictorRule::DirectZero => (t!("mv_no_reference"), None),
         };
         let mut group = DecisionGroup::new(format!("L{list} · {label}"));
         let third = if p.neighbors[2]
@@ -146,7 +129,7 @@ fn avc_groups(groups: &mut Vec<DecisionGroup>, kind: AvcMethod, lists: &[Option<
             .zip(p.neighbors)
             .enumerate()
         {
-            if i == 2 && p.rule == AvcRule::SkipZero {
+            if i == 2 && p.rule == PredictorRule::SkipZero {
                 continue;
             }
             let text = neighbor.map_or_else(
@@ -161,7 +144,7 @@ fn avc_groups(groups: &mut Vec<DecisionGroup>, kind: AvcMethod, lists: &[Option<
             );
             group.row(name, text).selected = selected == Some(i);
         }
-        if !matches!(p.rule, AvcRule::SkipZero | AvcRule::DirectZero) {
+        if !matches!(p.rule, PredictorRule::SkipZero | PredictorRule::DirectZero) {
             group.row("MVP", vector(p.predictor));
         }
         if let Some(d) = p.difference {
@@ -176,13 +159,13 @@ fn method(trace: &PredictionTrace) -> Cow<'static, str> {
     match &trace.unit.decision {
         Decision::Pcm => "PCM".into(),
         Decision::Intra { .. } => t!("mv_intra"),
-        Decision::Avc { kind, .. } => match kind {
-            AvcMethod::Inter => t!("mv_inter"),
-            AvcMethod::Skip { .. } => t!("mv_p_skip"),
-            AvcMethod::SpatialDirect { .. } if skip => t!("mv_skip_spatial"),
-            AvcMethod::SpatialDirect { .. } => t!("mv_direct_space"),
-            AvcMethod::TemporalDirect if skip => t!("mv_skip_time"),
-            AvcMethod::TemporalDirect => t!("mv_direct_time"),
+        Decision::NeighborPrediction { kind, .. } => match kind {
+            MotionMethod::Inter => t!("mv_inter"),
+            MotionMethod::Skip { .. } => t!("mv_p_skip"),
+            MotionMethod::SpatialDirect { .. } if skip => t!("mv_skip_spatial"),
+            MotionMethod::SpatialDirect { .. } => t!("mv_direct_space"),
+            MotionMethod::TemporalDirect if skip => t!("mv_skip_time"),
+            MotionMethod::TemporalDirect => t!("mv_direct_time"),
         },
         Decision::Amvp(_) => "AMVP".into(),
         Decision::Merge { .. } if skip => t!("mv_skip_merge"),
@@ -215,7 +198,7 @@ fn selected_motion(picture: &PictureReferences, trace: &PredictionTrace) -> Opti
     Some(result)
 }
 
-fn decision_groups(trace: &PredictionTrace, avc: bool) -> Vec<DecisionGroup> {
+fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
     let mut groups = Vec::new();
     match &trace.unit.decision {
         Decision::Pcm => {
@@ -229,7 +212,16 @@ fn decision_groups(trace: &PredictionTrace, avc: bool) -> Vec<DecisionGroup> {
             selected,
         } => {
             let mut g = DecisionGroup::new(t!("mv_luma"));
-            let label = |m| intra_label(avc, trace.unit.rect.width, m);
+            let label = |m| {
+                let name = trace
+                    .block
+                    .evidence
+                    .modes
+                    .direction(trace.unit.rect.width, m)
+                    .map(direction)
+                    .unwrap_or_else(|| t!("video_unknown"));
+                format!("{m} · {name}")
+            };
             g.row(t!("mv_mode"), label(*mode));
             for (i, &value) in most_probable.iter().enumerate() {
                 g.row(format!("MPM [{i}]"), label(value)).selected = *selected == Some(i);
@@ -277,7 +269,7 @@ fn decision_groups(trace: &PredictionTrace, avc: bool) -> Vec<DecisionGroup> {
                 groups.push(g);
             }
         }
-        Decision::Avc { kind, lists } => avc_groups(&mut groups, *kind, lists),
+        Decision::NeighborPrediction { kind, lists } => neighbor_groups(&mut groups, *kind, lists),
     }
     groups
 }
@@ -355,12 +347,15 @@ pub fn project_prediction(
     }
     let unit = &trace.unit;
     let area = unit.rect;
-    let avc = matches!(block.details, BlockDetails::Avc { .. });
-    let codec = if avc { "AVC" } else { "HEVC" };
-    let coding = if avc { "MB" } else { "CTU" };
+    let codec = session.frame(trace.frame)?.codec.short_name();
+    let coding = block.evidence.grid_label;
+    let prefix = block
+        .evidence
+        .unit_label
+        .map_or_else(String::new, |name| format!("{name} "));
     let size = block.unit_size;
     let motion = selected_motion(picture, trace)?;
-    let mut groups = decision_groups(trace, avc);
+    let mut groups = decision_groups(trace);
     if !unit.collocated.is_empty() {
         groups.push(collocated_group(picture, trace)?);
     }
@@ -372,9 +367,7 @@ pub fn project_prediction(
         title: format!("{codec} · {}", method(trace)),
         coding_unit: format!(
             "{coding} #{} · {}{size}×{size} · {}",
-            block.address,
-            if avc { "" } else { "CU " },
-            unit.partition
+            block.address, prefix, unit.partition
         ),
         partition: t!(
             "mv_part",

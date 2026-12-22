@@ -426,6 +426,10 @@ impl WorkspaceEngine {
                 effects.extend(self.active_tab_mut().open_in_view(view, anchor));
                 self.scroll_to_selection(&mut effects);
             }
+            AppCommand::RevealUnitSource(origin) => {
+                effects.extend(self.active_tab_mut().reveal_unit_source(origin));
+                self.scroll_to_selection(&mut effects);
+            }
             AppCommand::RevealAudioSource(origin) => {
                 effects.extend(self.active_tab_mut().reveal_audio_source(origin));
                 self.scroll_to_selection(&mut effects);

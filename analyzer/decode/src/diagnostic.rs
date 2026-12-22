@@ -154,6 +154,7 @@ fn synthesize_yuv420_test_frame(
     }
 
     DecodedVideoFrame {
+        layout: analyzer_playback::PlaneLayout::Yuv420,
         blocks: None,
         block_error: None,
         matrix: analyzer_playback::frame::YuvMatrix::Bt709,

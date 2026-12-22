@@ -488,7 +488,11 @@ pub(super) fn paint(
     depth: u8,
     overview: Option<Arc<RenderImage>>,
 ) {
-    if let Some(probe) = map.regions() {
+    // The detailed partition grid can coexist with native motion, QP,
+    // reference and prediction overlays on the same picture.
+    if let Some(probe) = map.regions()
+        && (map.motion_grid().is_none() || video.blocks == BlockOverlay::Grid)
+    {
         return paint_regions(window, bounds, video, image, map, probe);
     }
     if video.blocks == BlockOverlay::Off {

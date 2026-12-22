@@ -60,7 +60,7 @@ pub(crate) fn decode_skip_mb(
             state.ref_idx_l0[i] == 0 && state.mv_l0[i] == [0, 0]
         };
         if zero_a || zero_b {
-            ([0, 0], analyzer_playback::prediction::AvcRule::SkipZero)
+            ([0, 0], analyzer_playback::prediction::PredictorRule::SkipZero)
         } else {
             state.mvp_16x16(mb_x, mb_y, 0)
         }

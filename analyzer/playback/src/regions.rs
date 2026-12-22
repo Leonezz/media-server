@@ -96,6 +96,8 @@ pub struct SampleEvidence {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvidenceError {
     OutsidePicture,
+    /// The observation was produced without sample history.
+    NotCaptured,
     Budget,
     MissingReference,
     Unverified,
@@ -119,7 +121,30 @@ impl SampleEvidence {
     }
 }
 
+/// A worker may replay a bounded prefix for a single locked point when a
+/// block map could be retained but the complete sample history could not.
+/// The provider verifies the result against the displayed picture.
+pub type RegionReplay = fn(
+    &analyzer_core::AnalysisSession,
+    analyzer_core::FrameId,
+    &crate::DecodedVideoFrame,
+    Point,
+    Component,
+    &mut dyn FnMut() -> bool,
+) -> Result<SampleEvidence, crate::PredictionError>;
+
 pub trait RegionProbe: Send + Sync {
+    /// Physical span of a verified coding decision in the owning unit.
+    fn origin(&self, _point: Point) -> Option<crate::prediction::UnitOrigin> {
+        None
+    }
+    /// Return a worker entry point. Snapshot lookups never run the replay.
+    fn sample_replay(&self) -> Option<RegionReplay> {
+        None
+    }
+    fn plane_layout(&self) -> crate::PlaneLayout {
+        crate::PlaneLayout::Yuv420
+    }
     /// Map a cropped luma position into the pre-filter picture.
     fn coded_luma(&self, point: Point) -> Point {
         point

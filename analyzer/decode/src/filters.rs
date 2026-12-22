@@ -3,13 +3,13 @@
 
 use analyzer_core::model::BlockRect;
 use analyzer_playback::{
-    model::HevcSao,
+    model::SampleAdaptiveOffset,
     reconstruction::{
         Component, FilterRegion, FilterSettings, FilterTrace, Reconstruction, SaoMerge,
     },
 };
 
-use crate::{DecodedVideoFrame, VideoBlockMap, reconstruction::samples};
+use crate::{DecodedVideoFrame, reconstruction::samples};
 
 pub(crate) struct FilterCapture {
     regions: [FilterRegion; 3],
@@ -18,20 +18,33 @@ pub(crate) struct FilterCapture {
 }
 
 impl FilterCapture {
-    pub fn new(point: (u32, u32), crop: BlockRect) -> Self {
+    pub fn new(point: (u32, u32), crop: BlockRect, layout: analyzer_playback::PlaneLayout) -> Self {
         let regions = Component::ALL.map(|component| {
-            let (x, y) = component.point(point);
-            let (left, top) = component.point((crop.x, crop.y));
-            let (width, height) = component.point((crop.width, crop.height));
-            let n = width.min(height).min(8);
-            let origin = |pos: u32, min, size| pos.saturating_sub(n / 2).clamp(min, min + size - n);
-            FilterRegion {
-                rect: BlockRect {
-                    x: origin(x, left, width),
-                    y: origin(y, top, height),
-                    width: n,
-                    height: n,
+            let rect = match (
+                layout.point(component, point),
+                layout.window(component, crop),
+            ) {
+                (Some((x, y)), Some(window)) => {
+                    let n = window.width.min(window.height).min(8);
+                    let origin = |pos: u32, min, size| {
+                        pos.saturating_sub(n / 2).clamp(min, min + (size - n))
+                    };
+                    BlockRect {
+                        x: origin(x, window.x, window.width),
+                        y: origin(y, window.y, window.height),
+                        width: n,
+                        height: n,
+                    }
+                }
+                _ => BlockRect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
                 },
+            };
+            FilterRegion {
+                rect,
                 pre_filter: Vec::new(),
                 deblocked: Vec::new(),
                 after_sao: None,
@@ -61,31 +74,40 @@ impl FilterCapture {
 
     pub fn finish(
         self,
-        map: &VideoBlockMap,
+        map: &analyzer_playback::BlockMap,
         frame: &DecodedVideoFrame,
         reconstruction: &Reconstruction,
     ) -> Result<Box<FilterTrace>, &'static str> {
         let settings = self.settings.ok_or("Missing loop filter settings")?;
         let crop = map.picture_geometry().crop;
         let depth = reconstruction.bit_depth;
-        if !(8..=12).contains(&depth) || frame.source_bit_depth != depth {
-            return Err("Unexpected filter sample depth");
+        if !(8..=12).contains(&depth)
+            || frame.source_bit_depth != depth
+            || reconstruction.layout != frame.layout
+        {
+            return Err("Unexpected filter sample format");
         }
-        let (deblock, sao) = match (map, settings) {
-            (VideoBlockMap::Avc(_), FilterSettings::Avc { disable_idc, .. }) => {
-                (disable_idc != 1, false)
-            }
+        let adaptive = map
+            .at(0, 0)
+            .ok_or("Missing filter grid")?
+            .evidence
+            .filters
+            .is_some();
+        let (deblock, sao) = match (adaptive, settings) {
+            (false, FilterSettings::SliceOffsets { disable_idc, .. }) => (disable_idc != 1, false),
             (
-                VideoBlockMap::Hevc(_),
-                FilterSettings::Hevc {
+                true,
+                FilterSettings::Adaptive {
                     picture_deblock,
                     picture_sao,
                     ..
                 },
             ) => (picture_deblock, picture_sao),
-            _ => return Err("Loop filters disagree with the picture codec"),
+            _ => return Err("Loop filters disagree with the retained grid"),
         };
-        for (c, region) in self.regions.iter().enumerate() {
+        for &component in frame.layout.components() {
+            let c = component as usize;
+            let region = &self.regions[c];
             let area = region.rect;
             let n = area.width as usize;
             let valid = |v: &[u16]| v.len() == n * n && v.iter().all(|&v| v < 1 << depth);
@@ -93,12 +115,11 @@ impl FilterCapture {
                 || area.width != area.height
                 || !valid(&region.pre_filter)
                 || !valid(&region.deblocked)
-                || region.after_sao.is_some() != matches!(map, VideoBlockMap::Hevc(_))
+                || region.after_sao.is_some() != adaptive
                 || !valid(region.output())
             {
                 return Err("Incomplete or out-of-range loop filter samples");
             }
-            let shift = u32::from(c != 0);
             for (i, &output) in region.output().iter().enumerate() {
                 let x = area.x + (i % n) as u32;
                 let y = area.y + (i / n) as u32;
@@ -116,15 +137,16 @@ impl FilterCapture {
                         return Err("Filter input disagrees with the reconstructed block");
                     }
                 }
-                let u = (x << shift)
-                    .checked_sub(crop.x)
-                    .ok_or("Filter column outside the preview")?;
-                let v = (y << shift)
-                    .checked_sub(crop.y)
-                    .ok_or("Filter row outside the preview")?;
-                let (bypass, sao_off) = if let VideoBlockMap::Hevc(map) = map {
-                    let site = map.at(u, v).ok_or("Missing HEVC filter cell")?.filters;
-                    (site.bypass, site.sao[c] == HevcSao::Off)
+                let (u, v) = frame
+                    .layout
+                    .visible_luma(component, crop, (x, y))
+                    .ok_or("Filter position outside the preview")?;
+                let (bypass, sao_off) = if adaptive {
+                    let site = map
+                        .at(u, v)
+                        .and_then(|b| b.evidence.filters)
+                        .ok_or("Missing filter cell")?;
+                    (site.bypass, site.sao[c] == SampleAdaptiveOffset::Off)
                 } else {
                     (false, true)
                 };
@@ -134,8 +156,8 @@ impl FilterCapture {
                     return Err("A disabled or bypassed filter changed a sample");
                 }
                 let shown = frame
-                    .yuv_at(u, v)
-                    .ok_or("Filter output outside the preview")?[c];
+                    .component_at(component, u, v)
+                    .ok_or("Filter output outside the preview")?;
                 if output >> (depth - 8) != u16::from(shown) {
                     return Err("Filtered sample disagrees with the displayed picture");
                 }
@@ -157,7 +179,11 @@ mod tests {
 
     #[test]
     fn tiny_crops_keep_the_last_visible_luma_and_chroma_samples() {
-        let capture = FilterCapture::new((13, 9), rect(8, 6, 6, 4));
+        let capture = FilterCapture::new(
+            (13, 9),
+            rect(8, 6, 6, 4),
+            analyzer_playback::PlaneLayout::Yuv420,
+        );
         assert_eq!(capture.regions[0].rect, rect(10, 6, 4, 4));
         assert_eq!(capture.regions[0].index_at((13, 9)), Some(15));
         for area in &capture.regions[1..] {
@@ -181,15 +207,11 @@ mod tests {
             .video()
             .trace_prediction(&session, id, frame, (32, 32), || false)
             .unwrap();
-        let map = frame
-            .blocks
-            .as_ref()
-            .unwrap()
-            .native::<crate::VideoBlockMap>()
-            .unwrap();
+        let map = frame.blocks.as_ref().unwrap();
         let valid = trace.filters.unwrap();
         let check = |change: fn(&mut FilterRegion)| {
-            let mut capture = FilterCapture::new(trace.coded, map.picture_geometry().crop);
+            let mut capture =
+                FilterCapture::new(trace.coded, map.picture_geometry().crop, frame.layout);
             capture.settings = Some(valid.settings);
             capture.regions = valid.planes.clone();
             change(&mut capture.regions[1]);

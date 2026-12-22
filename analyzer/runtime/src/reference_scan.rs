@@ -356,7 +356,7 @@ fn scan_pictures(
         }
         let id = row.id;
         let frame = session.frame(id)?;
-        let key = session.nearest_keyframe_before(id);
+        let key = session.nearest_restart_before(id);
         if frame.is_corrupted || frame.is_error_propagated {
             row.status = ScanStatus::Damaged;
             continue;
@@ -379,14 +379,22 @@ fn scan_pictures(
             scan.cancelled = true;
             break;
         }
-        let Ok(uses) = result else {
-            row.status = if key.is_none() {
-                ScanStatus::MissingReferences
-            } else {
-                ScanStatus::Unavailable
-            };
-            blocked = key;
-            continue;
+        let uses = match result {
+            Ok(uses) => uses,
+            Err(error) if error.is_replay_limit() => {
+                scan.truncated = true;
+                row.status = ScanStatus::ReplayLimit;
+                continue;
+            }
+            Err(_) => {
+                row.status = if key.is_none() {
+                    ScanStatus::MissingReferences
+                } else {
+                    ScanStatus::Unavailable
+                };
+                blocked = key;
+                continue;
+            }
         };
         // Publish a row atomically and only if it covers all reconstructions
         // in indexed order. A stale response cannot alias a different sample.
@@ -563,6 +571,26 @@ mod tests {
     fn stream(bytes: &'static [u8], format: InputFormat) -> AnalysisSession {
         analyzer_inputs::Inputs::from_source(ByteSource::from_bytes("sample", bytes.into()), format)
             .unwrap()
+    }
+
+    #[test]
+    fn a_late_tile_group_marks_the_picture_as_replay_limited() {
+        let data = include_bytes!("../../decode/tests/av1-tiles.ivf");
+        // The first tile is inside the window. The last belongs to the same
+        // action but is one record past the end, including intervening padding.
+        let raw = [
+            &data[44..1006],
+            &[0x7a, 1, 0].repeat(MAX_ANALYSIS_RECORDS - 2),
+            &data[1006..1531],
+        ]
+        .concat();
+        let session = analyzer_inputs::Inputs::from_bytes("split.obu", raw.into(), None).unwrap();
+        let graph = session.presentation();
+        let id = graph.action(graph.displays()[0].trigger).unwrap().record;
+        let scan = scan_references(analyzer_decode::playback(), &session, id, None, || false);
+        assert_eq!(scan.frame(id).unwrap().status, ScanStatus::ReplayLimit);
+        assert!(scan.truncated);
+        assert!(!scan.cancelled);
     }
 
     #[test]

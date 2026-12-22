@@ -153,6 +153,35 @@ mod tests {
     }
 
     #[test]
+    fn av1c_sampling_matches_the_sequence_profile_without_config_obus() {
+        use Av1BitDepth::*;
+        use Av1Profile::*;
+        for profile in [Main, High, Professional] {
+            for depth in [Bit8, Bit10, Bit12] {
+                for flags in 0u8..8 {
+                    let record = Av1CodecConfigurationRecord {
+                        seq_profile: profile,
+                        bit_depth: depth,
+                        mono_chrome: flags & 4 != 0,
+                        chroma_subsampling_x: flags & 2 != 0,
+                        chroma_subsampling_y: flags & 1 != 0,
+                        ..Default::default()
+                    };
+                    // Bits are mono_chrome, subsampling_x, subsampling_y.
+                    let allowed = matches!(
+                        (profile, depth, flags),
+                        (Main, Bit8 | Bit10, 0b111 | 0b011)
+                            | (High, Bit8 | Bit10, 0b000)
+                            | (Professional, _, 0b111 | 0b010)
+                            | (Professional, Bit12, 0b011 | 0b000)
+                    );
+                    assert_eq!(record.has_valid_sampling(), allowed, "{record:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn av1c_mounts_obus_under_the_raw_field_and_offsets_failed_obus_once() {
         // Temporal delimiter, then padding with a non-minimal two-byte size.
         let obus = Bytes::from_static(&[0x12, 0, 0x7a, 0x81, 0, 0xab]);

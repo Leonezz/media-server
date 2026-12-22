@@ -86,7 +86,16 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
         .border_b_1()
         .border_color(colors::border())
         .text_color(colors::text_secondary())
-        .child(component_picker(services, view.selection))
+        .when_some(
+            view.result.as_ref().and_then(|r| r.as_ref().ok()),
+            |row, trace| {
+                row.child(component_picker(
+                    services,
+                    view.selection,
+                    trace.reconstruction.layout,
+                ))
+            },
+        )
         .child(
             div()
                 .text_color(colors::warning())

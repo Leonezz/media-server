@@ -39,11 +39,17 @@ fn controls(
     report: Option<&FilterReport>,
 ) -> Div {
     let (x, y) = trace.visible;
-    let mut controls = row().child(component_picker(services, selection)).child(
-        div()
-            .text_color(colors::warning())
-            .child(t!("filter_view_pixel", x = x, y = y).into_owned()),
-    );
+    let mut controls = row()
+        .child(component_picker(
+            services,
+            selection,
+            trace.reconstruction.layout,
+        ))
+        .child(
+            div()
+                .text_color(colors::warning())
+                .child(t!("filter_view_pixel", x = x, y = y).into_owned()),
+        );
     let Some(report) = report else {
         return controls;
     };

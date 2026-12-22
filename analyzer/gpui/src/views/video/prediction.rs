@@ -352,6 +352,7 @@ pub(super) fn render(
             (trace.frame, trace.slice, Some(trace.block.slice_index))
         };
         let target = EntityAnchor::SubUnit(unit);
+        let origin = selected.map_or(&trace.origin, |node| &node.origin).clone();
         let valid = session.sub_unit(unit).is_some_and(|s| s.frame_id == frame);
         shell = shell.header_right(
             Button::new("prediction-slice")
@@ -364,9 +365,12 @@ pub(super) fn render(
                     svc.engine
                         .update(cx, |store, cx| store.close_prediction(cx));
                     svc.dispatch(
-                        AppCommand::OpenInView {
-                            view: AnalysisView::Bitstream,
-                            anchor: target,
+                        match &origin {
+                            Some(link) => AppCommand::RevealUnitSource(link.clone()),
+                            None => AppCommand::OpenInView {
+                                view: AnalysisView::Bitstream,
+                                anchor: target,
+                            },
                         },
                         Some(window),
                         cx,

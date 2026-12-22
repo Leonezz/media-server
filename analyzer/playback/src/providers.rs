@@ -157,14 +157,19 @@ impl Playback {
         if frame.kind == analyzer_core::FrameKind::Audio {
             return self.audio_provider(codec)?.inspect_unit;
         }
-        let action = s.presentation().action_for_unit(id)?;
-        if matches!(
-            action.kind,
-            analyzer_core::presentation::ActionKind::Configure(_)
-        ) {
-            return None;
-        }
-        self.video_provider(codec)?.inspect_unit
+        let inspect = self.video_provider(codec)?.inspect_unit?;
+        // An action or a validated slice establishes the producing unit.
+        // Neither producer can claim an unrelated child of the same record.
+        let coded = match s.presentation().action_for_unit(id) {
+            Some(action) => !matches!(
+                action.kind,
+                analyzer_core::presentation::ActionKind::Configure(_)
+            ),
+            None => s
+                .picture_references(frame.id)
+                .is_some_and(|picture| picture.slices.iter().any(|slice| slice.sub_unit_id == id)),
+        };
+        coded.then_some(inspect)
     }
     pub fn audio_provider(self, codec: CodecId) -> Option<&'static AudioProvider> {
         self.audios.iter().find(|p| p.codec == codec)
@@ -187,7 +192,39 @@ impl Diagnostic for MissingBackend {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Picture analysis replay limit exceeded")]
+struct ReplayLimit;
+
+impl Diagnostic for ReplayLimit {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(reason!(
+            "video.replay_limit",
+            records = MAX_ANALYSIS_RECORDS
+        ))
+    }
+}
+
 impl FrameError {
+    /// A range can start inside the window and finish in a later record.
+    /// Callers must be able to distinguish that limit from decoder failure.
+    #[track_caller]
+    pub fn replay_limit(id: FrameId) -> Self {
+        let stage = "picture.seek";
+        let context =
+            frame!("decode.video", frame_id = id.0, stage).with_reason(ReplayLimit.diagnostic());
+        Self::new(
+            id,
+            stage,
+            ReplayLimit.to_string(),
+            ContextError::with_frame(ReplayLimit, context),
+        )
+    }
+
+    pub fn is_replay_limit(&self) -> bool {
+        yams_diagnostics::find_source::<ReplayLimit>(self).is_some()
+    }
+
     /// A missing provider is an installation capability, not a corrupt picture.
     pub fn unavailable_codec(&self) -> Option<&str> {
         match yams_diagnostics::find_source::<MissingBackend>(self)? {

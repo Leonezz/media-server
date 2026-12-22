@@ -22,17 +22,19 @@ pub(super) fn select(services: &AppServices, selection: ReconstructionSelection,
 pub(super) fn component_picker(
     services: &AppServices,
     selection: ReconstructionSelection,
+    layout: analyzer_playback::PlaneLayout,
 ) -> gpui::Div {
     let svc = services.clone();
+    let choices = [
+        ("Y", Component::Y),
+        ("Cb", Component::Cb),
+        ("Cr", Component::Cr),
+    ];
     segmented(
         "reconstruction-component",
         t!("matrix_component"),
         selection.component,
-        &[
-            ("Y", Component::Y),
-            ("Cb", Component::Cb),
-            ("Cr", Component::Cr),
-        ],
+        &choices[..layout.components().len()],
         move |component, _, cx| select(&svc, selection.component(component), cx),
     )
 }

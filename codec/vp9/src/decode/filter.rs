@@ -24,18 +24,17 @@ pub(super) fn apply(
         }
         for col in (0..cols).step_by(8) {
             for (index, plane) in frame.planes.iter_mut().enumerate() {
-                let sub = usize::from(index != 0);
-                let side = 64 >> sub;
-                let left = (col * 8) >> sub;
-                let top = (row * 8) >> sub;
-                let right = (left + side).min((cols * 8) >> sub);
-                let bottom = (top + side).min((rows * 8) >> sub);
+                let (sx, sy) = frame.color.subsampling(index);
+                let left = (col * 8) >> sx;
+                let top = (row * 8) >> sy;
+                let right = (left + (64 >> sx)).min((cols * 8) >> sx);
+                let bottom = (top + (64 >> sy)).min((rows * 8) >> sy);
                 let stride = plane.stride;
                 for horizontal in [false, true] {
-                    let (start, end, along, until, step, delta) = if horizontal {
-                        (top, bottom, left, right, stride, 1)
+                    let (start, end, along, until, step, delta, sub) = if horizontal {
+                        (top, bottom, left, right, stride, 1, sy)
                     } else {
-                        (left, right, top, bottom, 1, stride)
+                        (left, right, top, bottom, 1, stride, sx)
                     };
                     for edge in (start..end).step_by(4) {
                         if edge == 0 {
@@ -49,15 +48,11 @@ pub(super) fn apply(
                             };
                             // Chroma always takes its mode from the top-left
                             // luma MI of the containing group, including 4×4s.
-                            let mi = &grid[((y / 8) << sub) * cols + ((x / 8) << sub)];
-                            let tx = if sub == 0 {
-                                mi.tx_size
-                            } else {
-                                mi.uv_tx_size()
-                            };
+                            let mi = &grid[((y / 8) << sy) * cols + ((x / 8) << sx)];
+                            let tx = mi.plane_tx_size(index, frame.color);
                             let prediction_edge = block_edge(edge << sub, mi, horizontal, sub);
                             let partial = horizontal
-                                && sub != 0
+                                && sx != 0
                                 && cols % 2 == 1
                                 && edge % 8 != 0
                                 && x + 4 >= right
@@ -96,8 +91,8 @@ pub(super) fn apply(
 }
 
 fn block_edge(coord: usize, mi: &MiInfo, horizontal: bool, sub: usize) -> bool {
-    // Block dimensions in luma MI units (VP9 §10.1). In 4:2:0 the
-    // smallest prediction boundary for chroma spans two luma MIs.
+    // Block dimensions in luma MI units (VP9 §10.1). A subsampled
+    // axis has at least two MIs between chroma prediction boundaries.
     let (width, height) = mi.mi_size();
     let units = if horizontal { height } else { width };
     coord.is_multiple_of(8 * units.max(1 << sub))

@@ -17,7 +17,7 @@ use crate::avc::trace::cabac_mb::{
 };
 use h264r_decoder::dpb::RefStatus;
 use crate::avc::trace::mb::PictureState;
-use analyzer_playback::prediction::{AvcMethod, AvcRule, TemporalScale};
+use analyzer_playback::prediction::{MotionMethod, PredictorRule, TemporalScale};
 use crate::prediction::rect;
 
 /// Decode all macroblocks of a CABAC B slice into `frame` and `state`.
@@ -258,7 +258,7 @@ fn decode_b_mb_cabac(
         };
 
         state.b_partition((mb_x, mb_y), [use_l0.then_some((ref0_i, mv0)), use_l1.then_some((ref1_i, mv1))],
-            predictors, AvcMethod::Inter, None, false);
+            predictors, MotionMethod::Inter, None, false);
         mc_b_partition(
             ctx, mb_x, mb_y, 0, 0, 16, 16, use_l0, ref0_i, mv0, mvd0, use_l1, ref1_i, mv1, mvd1,
             false, frame, state,
@@ -393,9 +393,9 @@ fn derive_and_mc_b_direct(
         let ref_idx_l1 = min_non_neg([a, b, c].map(|o| o.map_or(-1, |i| state.ref_idx_l1[i])));
 
         if ref_idx_l0 < 0 && ref_idx_l1 < 0 {
-            let fallback = Some((([0, 0], AvcRule::DirectZero), None));
+            let fallback = Some((([0, 0], PredictorRule::DirectZero), None));
             state.b_partition((mb_x, mb_y), [Some((0, [0, 0])); 2], [fallback; 2],
-                AvcMethod::SpatialDirect { zero_fallback: true, col_zero: false },
+                MotionMethod::SpatialDirect { zero_fallback: true, col_zero: false },
                 None, ctx.direct_8x8_inference_flag);
             return mc_b_partition(
                 ctx,
@@ -437,7 +437,7 @@ fn derive_and_mc_b_direct(
                 ctx.first_mb,
             )
         } else {
-            ([0, 0], AvcRule::NoNeighbors)
+            ([0, 0], PredictorRule::NoNeighbors)
         };
         let (mvp1, rule1) = if use_l1 {
             mvp_partition_list(
@@ -453,7 +453,7 @@ fn derive_and_mc_b_direct(
                 ctx.first_mb,
             )
         } else {
-            ([0, 0], AvcRule::NoNeighbors)
+            ([0, 0], PredictorRule::NoNeighbors)
         };
         let col_short_term = col_pic.ref_status == RefStatus::ShortTerm;
 
@@ -491,7 +491,7 @@ fn derive_and_mc_b_direct(
                     state.b_partition((mb_x, mb_y),
                         [use_l0.then_some((r0_i, mv0)), use_l1.then_some((r1_i, mv1))],
                         [use_l0.then_some(((mvp0, rule0), None)), use_l1.then_some(((mvp1, rule1), None))],
-                        AvcMethod::SpatialDirect { zero_fallback: false, col_zero },
+                        MotionMethod::SpatialDirect { zero_fallback: false, col_zero },
                         col_short_term.then_some((col_pic, col_idx, None)), ctx.direct_8x8_inference_flag);
                 }
                 blocks[dy * 4 + dx] = DirectBlk {
@@ -569,7 +569,7 @@ fn derive_and_mc_b_direct(
 
                 if state.probe.capture.contains(rect((bx + dx) * 4, (by + dy) * 4, 4, 4)) {
                     state.b_partition((mb_x, mb_y), [Some((r0_i, mv0)), Some((0, mv1))],
-                        [None; 2], AvcMethod::TemporalDirect, Some((col_pic, col_idx, scaling)), ctx.direct_8x8_inference_flag);
+                        [None; 2], MotionMethod::TemporalDirect, Some((col_pic, col_idx, scaling)), ctx.direct_8x8_inference_flag);
                 }
                 blocks[dy * 4 + dx] = DirectBlk {
                     use_l0: true,

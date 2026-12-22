@@ -5,19 +5,15 @@ use std::{
 };
 
 use analyzer_inputs::{
-    AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, FrameId, FrameKind,
-    FrameTime, HttpPartKind, InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId,
-    PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId, SubUnit, SubUnitId,
-    SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId, WireMediaMapping, WireRecord,
+    AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DemuxedVideo, FrameId,
+    FrameKind, FrameTime, HttpPartKind, InputFormat, InspectTarget, MediaFrame, MediaTrack,
+    PacketId, PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId, TrackId,
+    TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping, WireRecord,
     ingest::{
         IngestDraft,
-        av1::Av1Index,
-        avc_nalu_label,
         flv::FlvTagIndexer,
-        hevc_nalu_label,
         mp4::{self, LocatedFrame, Mp4BoxPosition, Mp4Delivery, Mp4Stream},
         signaling::redacted_rtsp_message,
-        vp::{self, VpCodec},
     },
     source::ByteSourceBuilder,
 };
@@ -28,14 +24,9 @@ use client_utils::{
         TapQosEvent, TapSampleSource, TapSignalingEvent, TapTransportKind, TapUnitId,
     },
 };
-use codec_common::{
-    FrameType,
-    video::{VideoCodecCommon, VideoConfig, VideoFrameUnit},
-};
 use httpflv_client::engine::FlvStreamDemuxConfig;
 use media_core::MediaFrame as StreamMediaFrame;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
-use wire_codec::WireEncode;
 use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failure};
 
 /// The sink and the wire tap can publish in either order. Session-local IDs refer to
@@ -201,13 +192,6 @@ impl HttpProgress {
     }
 }
 
-#[derive(Default)]
-struct VideoTrack {
-    av1: Av1Index,
-    invalid_config: bool,
-    gop_index: u32,
-}
-
 /// Incrementally index a single capture. The client supplies actual FLV tags for
 /// HTTP-FLV. Other transports retain packets and reconstructed media separately.
 pub struct LiveSessionAccumulator {
@@ -226,7 +210,7 @@ pub struct LiveSessionAccumulator {
     lineage: Lineage,
     video_track_idx: Option<usize>,
     rtsp_video_tracks: HashMap<String, TrackId>,
-    video_states: HashMap<TrackId, VideoTrack>,
+    video_states: HashMap<TrackId, DemuxedVideo>,
     audio_track_idx: Option<usize>,
     audio: analyzer_inputs::DemuxedAudio,
     sig_track_idx: Option<usize>,
@@ -1316,261 +1300,50 @@ impl LiveSessionAccumulator {
         );
 
         match item.frame {
-            StreamMediaFrame::VideoConfig {
-                config, layer_id, ..
-            } => {
-                let codec = analyzer_inputs::ingest::mp4::video_codec(VideoCodecCommon::from(
-                    config.as_ref(),
-                ));
-                let tid = self.video_track(&codec, layer_id);
-                let state = self.video_states.entry(tid).or_default();
-                let gop_index = state.gop_index;
-                state.invalid_config = config.validate_parameter_sets().is_err();
-                if let VideoConfig::Av1(av1) = &*config {
-                    if state.invalid_config {
-                        state.av1.invalidate();
-                    } else {
-                        state.av1 = Av1Index::default();
-                        if let Some(seq) = &av1.sequence_header {
-                            state.av1.install(seq);
-                        }
-                    }
+            video @ (StreamMediaFrame::VideoConfig { .. } | StreamMediaFrame::Video { .. }) => {
+                let input = VideoInput::from_frame(&video).expect("matched video");
+                let codec = input.codec(&self.draft);
+                let tid = self.video_track(&codec, video.video_layer().map(str::to_owned));
+                let record = self.video_states.entry(tid).or_default().index(
+                    &mut self.draft,
+                    frame_id,
+                    input,
+                    |bytes| self.wire_buf.append(bytes),
+                );
+                let track = &mut self.draft.tracks[tid.0 as usize];
+                if let Some(configuration) = record.configuration {
+                    track.decoder_config = Some(configuration);
                 }
-                if !state.invalid_config
-                    && let Some((w, h)) = config.dimensions()
-                {
-                    let trk = &mut self.draft.tracks[tid.0 as usize];
-                    trk.width = Some(w);
-                    trk.height = Some(h);
+                if let Some((width, height)) = record.dimensions {
+                    track.width = Some(width);
+                    track.height = Some(height);
                 }
-                let mut sub_units = Vec::new();
-                let mut range = 0..0;
-                // Preserve supplied configuration records. A synthesized hvcC
-                // would imply fields that did not come from the source.
-                let mut damaged = state.invalid_config;
-                let mut serialized =
-                    |result: Result<Bytes, codec_common::errors::CodecCommonError>,
-                     kind,
-                     target,
-                     name| {
-                        match result {
-                            Ok(bytes) => Some((bytes, kind, target, name)),
-                            Err(_) => {
-                                damaged = true;
-                                None
-                            }
-                        }
-                    };
-                let record = match &*config {
-                    VideoConfig::H264(cfg) => {
-                        cfg.avc_decoder_configuration_record.as_ref().and_then(|r| {
-                            serialized(
-                                r.encode_to_bytes().map_err(Into::into),
-                                analyzer_inputs::units::AVC_DECODER_CONFIG,
-                                analyzer_inputs::targets::H264_AVCC_CONFIG,
-                                "Live avcC",
-                            )
-                        })
-                    }
-                    VideoConfig::Hevc(cfg) => cfg.hvcc.as_ref().and_then(|r| {
-                        serialized(
-                            r.encode_to_bytes().map_err(Into::into),
-                            analyzer_inputs::units::HEVC_DECODER_CONFIG,
-                            analyzer_inputs::targets::HEVC_HVCC_CONFIG,
-                            "Live hvcC",
-                        )
-                    }),
-                    VideoConfig::Av1(cfg) => serialized(
-                        cfg.av1c.encode_to_bytes().map_err(Into::into),
-                        analyzer_inputs::units::AV1_DECODER_CONFIG,
-                        analyzer_inputs::targets::AV1_CONFIG,
-                        "Serialized av1C",
-                    ),
-                    VideoConfig::Vp8(cfg) => serialized(
-                        cfg.vpcc.encode_to_bytes().map_err(Into::into),
-                        analyzer_inputs::units::VP_CODEC_CONFIG,
-                        analyzer_inputs::targets::VP_CODEC_CONFIG,
-                        "Serialized VP8 configuration",
-                    ),
-                    VideoConfig::Vp9(cfg) => serialized(
-                        cfg.vpcc.encode_to_bytes().map_err(Into::into),
-                        analyzer_inputs::units::VP_CODEC_CONFIG,
-                        analyzer_inputs::targets::VP_CODEC_CONFIG,
-                        "Serialized VP9 configuration",
-                    ),
+                if self.video_track_idx == Some(tid.0 as usize) {
+                    self.gop_index = record.gop_index;
+                }
+                let summary = match record.kind {
+                    FrameKind::Config => "Live Video Config".to_owned(),
+                    FrameKind::VideoKey => format!("Live {} Keyframe", codec.short_name()),
+                    _ => format!("Live {} Frame", codec.short_name()),
                 };
-                state.invalid_config = damaged;
-                if let Some((bytes, kind, inspect_target, label)) = record {
-                    if !damaged {
-                        self.draft.tracks[tid.0 as usize].decoder_config = Some(bytes.clone());
-                    }
-                    range = self.wire_buf.append(&bytes);
-                    let su_id = SubUnitId(self.draft.sub_units.len() as u32);
-                    self.draft.sub_units.push(SubUnit {
-                        id: su_id,
-                        frame_id,
-                        kind,
-                        label: label.to_owned(),
-                        byte_range: range.clone(),
-                        inspect_target,
-                    });
-                    sub_units.push(su_id);
-                }
-
                 self.draft.frames.push(MediaFrame {
                     id: frame_id,
                     track_id: tid,
                     index: self.draft.frames.len(),
-                    kind: FrameKind::Config,
+                    kind: record.kind,
                     codec,
                     dts_ms,
                     pts_ms,
                     cts_ms,
                     duration_ms: None,
-                    byte_range: range.clone(),
-                    payload_range: range,
-                    gop_index,
-                    sub_units,
+                    byte_range: record.range.clone(),
+                    payload_range: record.range,
+                    gop_index: record.gop_index,
+                    sub_units: record.units,
                     packet_ids: Vec::new(),
-                    is_corrupted: damaged,
+                    is_corrupted: record.damaged,
                     is_error_propagated: false,
-                    summary: "Live Video Config".to_owned(),
-                });
-            }
-            StreamMediaFrame::Video {
-                frame_info,
-                payload,
-            } => {
-                let codec = analyzer_inputs::ingest::mp4::video_codec(frame_info.codec_id);
-                let tid = self.video_track(&codec, frame_info.layer_id);
-                let state = self.video_states.entry(tid).or_default();
-                let mut is_key = matches!(frame_info.frame_type, FrameType::KeyFrame);
-                let mut unit_only = false;
-                if matches!(
-                    payload,
-                    VideoFrameUnit::H264 { .. } | VideoFrameUnit::Hevc { .. }
-                ) {
-                    is_key |= payload.is_random_access();
-                }
-                let mut sub_units = Vec::new();
-                let frame_start = self.wire_buf.len();
-                let mut is_corrupted = false;
-
-                match &payload {
-                    VideoFrameUnit::H264 { nal_units } => {
-                        for nalu in nal_units {
-                            if let Ok(encoded) = nalu.encode_to_bytes() {
-                                let r = self.wire_buf.append(&encoded);
-                                let su_id = SubUnitId(self.draft.sub_units.len() as u32);
-                                let nt = u8::from(nalu.header.nal_unit_type);
-                                self.draft.sub_units.push(SubUnit {
-                                    id: su_id,
-                                    frame_id,
-                                    kind: SubUnitKind::Tagged {
-                                        schema: analyzer_inputs::units::H264_NALU,
-                                        code: nt,
-                                    },
-                                    label: avc_nalu_label(nalu.header.nal_unit_type, encoded.len()),
-                                    byte_range: r,
-                                    inspect_target: analyzer_inputs::targets::H264_NALU,
-                                });
-                                sub_units.push(su_id);
-                            }
-                        }
-                    }
-                    VideoFrameUnit::Hevc { nal_units } => {
-                        for nalu in nal_units {
-                            if let Ok(encoded) = nalu.encode_to_bytes() {
-                                let r = self.wire_buf.append(&encoded);
-                                let su_id = SubUnitId(self.draft.sub_units.len() as u32);
-                                let nt = u8::from(nalu.header.nal_unit_type);
-                                self.draft.sub_units.push(SubUnit {
-                                    id: su_id,
-                                    frame_id,
-                                    kind: SubUnitKind::Tagged {
-                                        schema: analyzer_inputs::units::HEVC_NALU,
-                                        code: nt,
-                                    },
-                                    label: hevc_nalu_label(
-                                        nalu.header.nal_unit_type,
-                                        encoded.len(),
-                                    ),
-                                    byte_range: r,
-                                    inspect_target: analyzer_inputs::targets::HEVC_NALU,
-                                });
-                                sub_units.push(su_id);
-                            }
-                        }
-                    }
-                    VideoFrameUnit::Av1 { frame } => {
-                        let r = self.wire_buf.append(frame);
-                        let parsed = state.av1.collect_payload(
-                            frame.clone(),
-                            r.start,
-                            frame_id,
-                            &mut self.draft.sub_units,
-                            &mut sub_units,
-                        );
-                        is_corrupted = parsed.is_err();
-                        is_key = matches!(parsed, Ok(FrameKind::VideoKey));
-                        unit_only = matches!(parsed, Ok(FrameKind::Unit));
-                    }
-                    VideoFrameUnit::Vp8 { frame } | VideoFrameUnit::Vp9 { frame } => {
-                        let r = self.wire_buf.append(frame);
-                        let kind = if matches!(payload, VideoFrameUnit::Vp8 { .. }) {
-                            VpCodec::Vp8
-                        } else {
-                            VpCodec::Vp9
-                        };
-                        let parsed = vp::index_sample(
-                            kind,
-                            frame.clone(),
-                            r.start,
-                            frame_id,
-                            &mut self.draft.sub_units,
-                            &mut sub_units,
-                        );
-                        is_corrupted = parsed.is_err();
-                        is_key = matches!(parsed, Ok(true));
-                    }
-                }
-                is_key &= !is_corrupted && !state.invalid_config;
-                if is_key {
-                    state.gop_index = state.gop_index.saturating_add(1);
-                    if self.video_track_idx == Some(tid.0 as usize) {
-                        self.gop_index = state.gop_index;
-                    }
-                }
-                let gop_index = state.gop_index;
-                let frame_range = frame_start..self.wire_buf.len();
-                self.draft.frames.push(MediaFrame {
-                    id: frame_id,
-                    track_id: tid,
-                    index: self.draft.frames.len(),
-                    kind: if unit_only {
-                        FrameKind::Unit
-                    } else if is_key {
-                        FrameKind::VideoKey
-                    } else {
-                        FrameKind::VideoDelta
-                    },
-                    codec: codec.clone(),
-                    dts_ms,
-                    pts_ms,
-                    cts_ms,
-                    duration_ms: None,
-                    byte_range: frame_range.clone(),
-                    payload_range: frame_range,
-                    gop_index,
-                    sub_units,
-                    packet_ids: Vec::new(),
-                    is_corrupted,
-                    is_error_propagated: false,
-                    summary: if is_key {
-                        format!("Live {} Keyframe", codec.short_name())
-                    } else {
-                        format!("Live {} Frame", codec.short_name())
-                    },
+                    summary,
                 });
             }
             StreamMediaFrame::AudioConfig {
@@ -1689,6 +1462,10 @@ mod tests {
     use codec_common::audio::{
         AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
         SampleRate,
+    };
+    use codec_common::{
+        FrameType,
+        video::{VideoCodecCommon, VideoFrameUnit},
     };
 
     #[test]

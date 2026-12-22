@@ -11,10 +11,16 @@ pub use inventory::{
 
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
-use crate::codecs::preview_limit;
+#[cfg(test)]
+fn preview_limit(
+    codec: &CodecKind,
+    config: Option<&Encoded>,
+) -> Option<crate::TrackCapabilityReason> {
+    crate::codecs::preview_limit(video::Bindings::default(), codec, config)
+}
 use codec_common::{
     audio::{AudioCodecCommon, AudioPresentation},
-    video::{VideoCodecCommon, VideoConfig},
+    video::VideoCodecCommon,
 };
 use media_core::{
     MediaFrame as Encoded,
@@ -22,9 +28,8 @@ use media_core::{
 };
 use tokio_util::bytes::Bytes;
 
-use super::{
-    IngestDraft, av1::Av1Index, extract_avcc_ps_subunits, split_length_prefixed_sub_units,
-};
+use super::IngestDraft;
+use crate::video;
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind,
     InspectTarget, MediaFrame, PacketId, PacketRecord, SubUnit, SubUnitId, SubUnitKind, TrackId,
@@ -51,6 +56,27 @@ pub struct Mp4Record {
     pub config: Option<FrameId>,
     pub audible_samples: Option<Range<usize>>,
     pub presentation: Option<AudioPresentation>,
+}
+
+fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::RecordMetadata> {
+    let m = source.mp4.frames.get(&id)?;
+    Some(super::RecordMetadata {
+        binding: Some(crate::SampleBinding {
+            configuration: m.config,
+            generation: Some(m.source.generation),
+            description: Some(m.source.description_index),
+            discontinuity: m.discontinuity_sequence,
+        }),
+        description: Some(crate::SampleDescription {
+            index: m.source.description_index,
+            generation: m.source.generation,
+            has_configuration: m.config.is_some(),
+            supported: m.status == Mp4DescriptionStatus::Supported,
+            in_band: matches!(m.source.payload, SamplePayload::InBand),
+        }),
+        sample: m.clock().is_some(),
+        decode_us: Some((m.dts_ns / 1000) as i64),
+    })
 }
 
 impl Mp4Record {
@@ -221,15 +247,9 @@ impl Movie for AnalysisSession {
     }
 }
 
-pub fn video_codec(c: VideoCodecCommon) -> CodecKind {
-    match c {
-        VideoCodecCommon::AVC => crate::codecs::AVC,
-        VideoCodecCommon::HEVC => crate::codecs::HEVC,
-        VideoCodecCommon::AV1 => crate::codecs::AV1,
-        VideoCodecCommon::VP8 => crate::codecs::VP8,
-        VideoCodecCommon::VP9 => crate::codecs::VP9,
-        other => CodecKind::Unknown(other.get_codec_name().to_owned()),
-    }
+#[cfg(test)]
+fn video_codec(c: VideoCodecCommon) -> CodecKind {
+    video::Bindings::default().identify(c)
 }
 
 fn audio_codec(c: AudioCodecCommon) -> CodecKind {
@@ -320,7 +340,7 @@ struct Track {
     id: TrackId,
     config: Option<(u64, FrameId)>,
     gop: u32,
-    av1: Av1Index,
+    video: video::Track,
     presentation: Option<AudioPresentation>,
     seen_audio: bool,
 }
@@ -331,7 +351,7 @@ impl Track {
             id,
             config: None,
             gop: 0,
-            av1: Av1Index::default(),
+            video: video::Track::default(),
             presentation: None,
             seen_audio: false,
         }
@@ -356,11 +376,11 @@ fn span_in(packet: &PacketRecord, span: SourceSpan) -> AnalyzerResult<Range<usiz
     Ok(start..end)
 }
 
-fn classify(frame: &Encoded) -> (TrackKind, CodecKind, FrameKind) {
+fn classify(frame: &Encoded, video: video::Bindings) -> (TrackKind, CodecKind, FrameKind) {
     match frame {
         Encoded::VideoConfig { config, .. } => (
             TrackKind::Video,
-            video_codec(VideoCodecCommon::from(config.as_ref())),
+            video.identify(VideoCodecCommon::from(config.as_ref())),
             FrameKind::Config,
         ),
         Encoded::AudioConfig { config, .. } => (
@@ -370,7 +390,7 @@ fn classify(frame: &Encoded) -> (TrackKind, CodecKind, FrameKind) {
         ),
         Encoded::Video { frame_info, .. } => (
             TrackKind::Video,
-            video_codec(frame_info.codec_id),
+            video.identify(frame_info.codec_id),
             if frame.is_video_key_frame() {
                 FrameKind::VideoKey
             } else {
@@ -545,7 +565,7 @@ impl Mp4Indexer {
         } = located;
         let range = locate(draft, init, source, &mut packets, &frame)?;
         let raw = bytes.slice_bytes(range.clone())?;
-        let (kind, codec, frame_kind) = classify(&frame);
+        let (kind, codec, frame_kind) = classify(&frame, draft.container_configs.video);
         let index = draft.frames.len();
         let id = FrameId(index as u32);
         let state = self.tracks.get_mut(&(init, source.track_id)).ok_or(
@@ -563,7 +583,7 @@ impl Mp4Indexer {
         }
         if frame_kind == FrameKind::Config {
             state.config = Some((source.generation, id));
-            state.av1 = Av1Index::default();
+            state.video = video::Track::default();
             track.decoder_config = (!raw.is_empty()).then(|| raw.clone());
         }
         let dts_ns = frame.get_decode_timestamp_ns();
@@ -667,7 +687,8 @@ impl Mp4Indexer {
             &mut indexed,
             &mut draft.sub_units,
             config,
-            &mut state.av1,
+            &mut state.video,
+            draft.container_configs.video,
             raw,
         );
         if indexed.is_corrupted && indexed.kind == FrameKind::VideoKey {
@@ -681,7 +702,11 @@ impl Mp4Indexer {
             let capabilities = &mut info.capabilities;
             if !capabilities.indexed || capabilities.reason.is_none() {
                 // Only configurations actually used by media constrain preview.
-                capabilities.reason = preview_limit(&indexed.codec, config);
+                capabilities.reason = crate::codecs::preview_limit(
+                    draft.container_configs.video,
+                    &indexed.codec,
+                    config,
+                );
             }
             capabilities.indexed = true;
             capabilities.preview_compatible =
@@ -710,6 +735,7 @@ impl Mp4Indexer {
                 packet.extra_frame_ids.push(id);
             }
         }
+        draft.container_configs.project = Some(metadata);
         draft
             .container_configs
             .mp4
@@ -757,7 +783,8 @@ fn index_units(
     frame: &mut MediaFrame,
     units: &mut crate::SnapshotVec<SubUnit>,
     config: Option<&Encoded>,
-    av1: &mut Av1Index,
+    video: &mut video::Track,
+    bindings: video::Bindings,
     raw: Bytes,
 ) {
     if raw.is_empty() {
@@ -789,94 +816,32 @@ fn index_units(
         }
         return;
     }
-    let video = match config {
-        Some(Encoded::VideoConfig { config, .. }) => Some(config.as_ref()),
+    let width = match config {
+        Some(Encoded::VideoConfig { config, .. }) => config.nalu_length_size(),
         _ => None,
     };
-    match (&frame.codec, frame.kind) {
-        (&crate::codecs::AVC, FrameKind::Config) => {
-            one(
-                crate::units::AVC_DECODER_CONFIG,
-                crate::targets::H264_AVCC_CONFIG,
-                "avcC",
-            );
-            extract_avcc_ps_subunits(range.start, &raw, id, units, &mut frame.sub_units);
-        }
-        (&crate::codecs::HEVC, FrameKind::Config) => one(
-            crate::units::HEVC_DECODER_CONFIG,
-            crate::targets::HEVC_HVCC_CONFIG,
-            "hvcC",
-        ),
-        (&crate::codecs::AV1, FrameKind::Config) => {
-            one(
-                crate::units::AV1_DECODER_CONFIG,
-                crate::targets::AV1_CONFIG,
-                "av1C",
-            );
-            if let Some(VideoConfig::Av1(config)) = video {
-                let obus = &config.av1c.config_obus;
-                if !obus.is_empty() && raw.ends_with(obus) {
-                    frame.is_corrupted = av1
-                        .collect_payload(
-                            obus.clone(),
-                            range.end - obus.len(),
-                            id,
-                            units,
-                            &mut frame.sub_units,
-                        )
-                        .is_err();
-                }
-            }
-        }
-        (&crate::codecs::VP8 | &crate::codecs::VP9, FrameKind::Config) => one(
-            crate::units::VP_CODEC_CONFIG,
-            crate::targets::VP_CODEC_CONFIG,
-            "vpcC",
-        ),
-        (&crate::codecs::AVC | &crate::codecs::HEVC, _) => {
-            if let Some(width) = video.and_then(VideoConfig::nalu_length_size) {
-                split_length_prefixed_sub_units(
-                    range.start,
-                    &raw,
-                    width,
-                    frame.codec == crate::codecs::HEVC,
-                    id,
-                    units,
-                    &mut frame.sub_units,
-                    &mut frame.is_corrupted,
-                );
-            } else {
-                frame.is_corrupted = true;
-            }
-        }
-        (&crate::codecs::AV1, _) => {
-            let parsed = av1.collect_payload(raw, range.start, id, units, &mut frame.sub_units);
-            frame.is_corrupted = parsed.is_err();
-            frame.kind = parsed.unwrap_or(FrameKind::VideoDelta);
-        }
-        (&crate::codecs::VP8 | &crate::codecs::VP9, _) => {
-            use super::vp::{self, VpCodec};
-            let codec = if frame.codec == crate::codecs::VP8 {
-                VpCodec::Vp8
-            } else {
-                VpCodec::Vp9
-            };
-            let parsed = vp::index_sample(codec, raw, range.start, id, units, &mut frame.sub_units);
-            frame.is_corrupted = parsed.is_err();
-            frame.kind = if matches!(parsed, Ok(true)) {
-                FrameKind::VideoKey
-            } else {
-                FrameKind::VideoDelta
-            };
-        }
-        _ => {}
-    }
+    let result = video.index(
+        bindings.get(&frame.codec),
+        video::Packet {
+            bytes: raw,
+            start: range.start,
+            id,
+            kind: frame.kind,
+            framing: video::Framing::Sample(width),
+            truncated: frame.is_corrupted,
+            units,
+            children: &mut frame.sub_units,
+        },
+    );
+    frame.is_corrupted = result.damaged;
+    frame.kind = result.kind;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::TrackCapabilityReason;
+    use codec_common::video::VideoConfig;
 
     #[test]
     fn preview_is_limited_to_analyzer_video_decoders() {
@@ -902,17 +867,33 @@ mod tests {
     fn av1_preview_uses_the_effective_profile_and_chroma() {
         use codec_av1::seq::{Av1BitDepth::*, Av1Profile::*};
         use codec_common::video::Av1VideoConfig;
-        for (profile, depth, mono, supported) in [
-            (Main, Bit8, false, true),
-            (Main, Bit10, false, true),
-            (Main, Bit8, true, false),
-            (High, Bit10, false, false),
-            (Professional, Bit12, false, false),
+        // The av1C header can arrive before any sequence header OBU.
+        let mono = (true, true, true);
+        let yuv420 = (false, true, true);
+        let yuv422 = (false, true, false);
+        let yuv444 = (false, false, false);
+        let yuv440 = (false, false, true);
+        for (profile, depth, (monochrome, sx, sy), supported) in [
+            (Main, Bit8, yuv420, true),
+            (Main, Bit10, yuv420, true),
+            (Main, Bit8, mono, true),
+            (High, Bit10, yuv444, true),
+            (Professional, Bit8, yuv422, true),
+            (Professional, Bit12, yuv420, true),
+            (Professional, Bit12, yuv444, true),
+            (Professional, Bit12, mono, true),
+            (Main, Bit12, yuv420, false),
+            (High, Bit10, yuv420, false),
+            (High, Bit10, mono, false),
+            (Professional, Bit10, yuv420, false),
+            (Professional, Bit12, yuv440, false),
         ] {
             let mut av1 = Av1VideoConfig::default();
             av1.av1c.seq_profile = profile;
             av1.av1c.bit_depth = depth;
-            av1.av1c.mono_chrome = mono;
+            av1.av1c.mono_chrome = monochrome;
+            av1.av1c.chroma_subsampling_x = sx;
+            av1.av1c.chroma_subsampling_y = sy;
             let config = Encoded::VideoConfig {
                 timestamp_nano: 0,
                 config: Box::new(av1.into()),
@@ -936,10 +917,16 @@ mod tests {
         use codec_vp8::vpcc::{VpBitDepth::*, VpChromaSubsampling::*, VpProfile::*};
         for (profile, depth, chroma, supported) in [
             (Profile0, Bit8, Yuv420Vertical, true),
-            (Profile1, Bit8, Yuv444, false),
+            (Profile1, Bit8, Yuv422, true),
+            (Profile1, Bit8, Yuv444, true),
             (Profile2, Bit10, Yuv420Colocated, true),
             (Profile2, Bit12, Yuv420Vertical, true),
-            (Profile3, Bit10, Yuv422, false),
+            (Profile3, Bit10, Yuv422, true),
+            (Profile3, Bit12, Yuv444, true),
+            (Profile3, Bit8, Yuv444, false),
+            (Profile1, Bit8, Yuv420Colocated, false),
+            (Profile0, Bit8, Yuv422, false),
+            (Profile2, Bit10, Yuv444, false),
         ] {
             let mut vp9 = Vp9VideoConfig::default();
             vp9.vpcc.profile = profile;

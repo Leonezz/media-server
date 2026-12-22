@@ -50,6 +50,27 @@ impl Av1Profile {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
+
+    // §5.5.2 color_config() fixes the exponents when they are not signaled.
+    // Monochrome still signals (1, 1) in av1C even though it has no UV planes.
+    pub(crate) fn accepts_sampling(
+        self,
+        depth: Av1BitDepth,
+        mono: bool,
+        sx: bool,
+        sy: bool,
+    ) -> bool {
+        if mono && (!sx || !sy) {
+            return false;
+        }
+        let twelve = depth == Av1BitDepth::Bit12;
+        match self {
+            Self::Main => !twelve && sx && sy,
+            Self::High => !twelve && !mono && !sx && !sy,
+            Self::Professional if twelve => sx || !sy,
+            Self::Professional => mono || (sx && !sy),
+        }
+    }
 }
 
 impl TryFrom<u8> for Av1Profile {
@@ -334,6 +355,45 @@ pub struct Av1ColorConfig {
     pub subsampling_y: bool,
     pub chroma_sample_position: Av1ChromaSamplePosition,
     pub separate_uv_delta_q: bool,
+}
+
+impl Av1ColorConfig {
+    /// §6.4.1 and §6.4.2. These constraints also apply to configurations
+    /// constructed directly, where the syntax-implied values can disagree.
+    pub(crate) fn valid_for_profile(self, profile: Av1Profile) -> bool {
+        let (sx, sy) = (self.subsampling_x, self.subsampling_y);
+        if self.matrix_coefficients == CicpMatrixCoefficients::Identity
+            && (sx
+                || sy
+                || !self.color_description_present
+                || (self.is_srgb_identity() && !self.color_range))
+        {
+            return false;
+        }
+        !(self.mono_chrome && self.separate_uv_delta_q)
+            && profile.accepts_sampling(self.bit_depth, self.mono_chrome, sx, sy)
+    }
+
+    fn is_srgb_identity(self) -> bool {
+        self.color_primaries == CicpColorPrimaries::Bt709
+            && self.transfer_characteristics == CicpTransferCharacteristics::Srgb
+            && self.matrix_coefficients == CicpMatrixCoefficients::Identity
+    }
+
+    /// Number of independently coded planes (§5.5.2).
+    pub const fn plane_count(self) -> usize {
+        if self.mono_chrome { 1 } else { 3 }
+    }
+
+    /// Subsampling exponents relative to the luma grid for a present plane.
+    #[cfg(feature = "decode")]
+    pub(crate) const fn subsampling(self, plane: usize) -> (usize, usize) {
+        if plane == 0 {
+            (0, 0)
+        } else {
+            (self.subsampling_x as usize, self.subsampling_y as usize)
+        }
+    }
 }
 
 impl Default for Av1ColorConfig {
@@ -780,6 +840,12 @@ impl Av1SequenceHeader {
                 reason: "High profile (1) does not allow mono_chrome=1".to_owned(),
             });
         }
+        if !cc.valid_for_profile(self.seq_profile) {
+            return Err(Av1CodecError::InvalidSequenceHeader {
+                context: "color_config",
+                reason: "inconsistent profile, bit depth, matrix or chroma subsampling".to_owned(),
+            });
+        }
         let mut bw = MsbBitWriter::with_capacity(16);
         bw.write_bits(3, u64::from(self.seq_profile.as_u8()))?;
         bw.write_bit(self.still_picture);
@@ -815,10 +881,7 @@ impl Av1SequenceHeader {
         if cc.mono_chrome {
             bw.write_bit(cc.color_range);
         } else {
-            let is_srgb_identity = cc.color_primaries == CicpColorPrimaries::Bt709
-                && cc.transfer_characteristics == CicpTransferCharacteristics::Srgb
-                && cc.matrix_coefficients == CicpMatrixCoefficients::Identity;
-            if !is_srgb_identity {
+            if !cc.is_srgb_identity() {
                 bw.write_bit(cc.color_range);
                 if self.seq_profile == Av1Profile::Professional
                     && cc.bit_depth == Av1BitDepth::Bit12

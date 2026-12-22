@@ -200,6 +200,102 @@ mod tests {
     }
 
     #[test]
+    fn color_sampling_and_depth_are_checked_before_writing_a_prefix_or_vpcc() {
+        use Vp9Profile::*;
+        use VpBitDepth::*;
+        let dimension = NonZeroU32::new(16).unwrap();
+        for profile in [Profile0, Profile1, Profile2, Profile3] {
+            for bit_depth in [Bit8, Bit10, Bit12] {
+                for (x, y) in [(true, true), (true, false), (false, true), (false, false)] {
+                    for color_space in [Vp9ColorSpace::Bt709, Vp9ColorSpace::Srgb] {
+                        let info = Vp9IntraFrameInfo {
+                            color_config: Vp9ColorConfig {
+                                bit_depth,
+                                color_space,
+                                color_range: Vp9ColorRange::FullSwing,
+                                subsampling_x: x,
+                                subsampling_y: y,
+                            },
+                            width: dimension,
+                            height: dimension,
+                            render_width: dimension,
+                            render_height: dimension,
+                        };
+                        let header = Vp9FrameHeader {
+                            profile,
+                            kind: Vp9FrameHeaderKind::KeyFrame {
+                                show_frame: true,
+                                error_resilient_mode: false,
+                                info,
+                            },
+                        };
+                        let valid = match profile {
+                            Profile0 => bit_depth == Bit8 && x && y,
+                            Profile1 => bit_depth == Bit8 && !(x && y),
+                            Profile2 => bit_depth != Bit8 && x && y,
+                            Profile3 => bit_depth != Bit8 && !(x && y),
+                        } && (color_space != Vp9ColorSpace::Srgb || (!x && !y));
+                        let encoded = header.encode_prefix_with_tail(&[]);
+                        let record = vpcc_from_vp9_intra_info(profile, &info, None);
+                        assert_eq!(encoded.is_ok(), valid, "{header:?}");
+                        assert_eq!(record.is_ok(), valid && (x || !y), "{header:?}");
+                        if let Ok(bytes) = encoded {
+                            assert_eq!(Vp9FrameHeader::inspect(&bytes).unwrap(), header);
+                            use crate::config::VpChromaSubsampling::*;
+                            for (sampling, expected) in [
+                                (Yuv420Vertical, x && y),
+                                (Yuv420Colocated, x && y),
+                                (Yuv422, x && !y),
+                                (Yuv444, !x && !y),
+                            ] {
+                                assert_eq!(
+                                    info.color_config.matches_vpcc_sampling(sampling),
+                                    expected
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forbidden_color_fields_fail_at_the_same_bit_in_prefix_and_frame_grammar() {
+        use crate::header::Vp9Frame;
+        use wire_codec::{BitHit, NodeStatus, WireDecode, WireInspect};
+
+        for (raw, name, start, end) in [
+            ([0xa2, 0x49, 0x83, 0x42, 0x4c], "subsampling_y", 37, 38),
+            ([0xb1, 0x24, 0xc1, 0xa1, 0x13], "subsampling_y", 39, 40),
+            ([0x82, 0x49, 0x83, 0x42, 0xe0], "color_space", 32, 35),
+            ([0x92, 0x49, 0x83, 0x42, 0x70], "color_space", 33, 36),
+            ([0xa2, 0x49, 0x83, 0x42, 0xc0], "color_space", 32, 35),
+        ] {
+            let mut bytes = raw.to_vec();
+            bytes.extend_from_slice(&[0; 12]);
+            let prefix = Vp9FrameHeader::inspect_slice(&bytes);
+            let frame = Vp9Frame::inspect_slice(&bytes);
+            assert!(
+                prefix.parsed.is_err() && frame.parsed.is_err(),
+                "{raw:02x?}"
+            );
+            assert!(Vp9FrameHeader::inspect(&bytes).is_err());
+            assert!(Vp9Frame::decode_exact(&bytes[..]).is_err());
+            for tree in [prefix.tree, frame.tree] {
+                let diag = &tree.diagnostics[0];
+                let node = &tree.nodes[diag.node_id.index()];
+                assert_eq!(node.status, NodeStatus::Invalid);
+                assert_eq!(node.name(), name);
+                assert_eq!(node.span, diag.span);
+                assert_eq!(node.span.start.to_wire_bits(), start);
+                assert_eq!(node.span.end.to_wire_bits(), end);
+                assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+            }
+        }
+    }
+
+    #[test]
     fn frame_probe_preserves_the_coded_range_and_shared_prefix() {
         use crate::header::Vp9Frame;
         use std::collections::VecDeque;

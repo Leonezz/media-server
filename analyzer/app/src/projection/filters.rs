@@ -5,7 +5,6 @@ use std::borrow::Cow;
 
 use analyzer_core::model::BlockRect;
 use analyzer_playback::{
-    model::BlockDetails,
     model::VideoBlock,
     prediction::PredictionTrace,
     reconstruction::{FilterRegion, FilterSettings, SaoMerge},
@@ -62,7 +61,13 @@ pub fn project_filters(
     let c = selection.component as usize;
     let region = &data.planes[c];
     let locked = region
-        .index_at(selection.component.point(trace.coded))
+        .index_at(
+            trace
+                .reconstruction
+                .layout
+                .point(selection.component, trace.coded)
+                .ok_or_else(|| t!("filter_outside"))?,
+        )
         .ok_or(t!("filter_outside"))?;
     let settings = describe_settings(trace.block, data.settings, c)?;
     compare(region, locked, selection, settings)
@@ -73,10 +78,10 @@ fn describe_settings(
     settings: FilterSettings,
     c: usize,
 ) -> Result<String, Cow<'static, str>> {
-    match (block.details, settings) {
+    match (block.evidence.filters, settings) {
         (
-            BlockDetails::Avc { .. },
-            FilterSettings::Avc {
+            None,
+            FilterSettings::SliceOffsets {
                 disable_idc,
                 alpha_c0,
                 beta,
@@ -84,28 +89,32 @@ fn describe_settings(
         ) => {
             let mode = match disable_idc {
                 0 => t!("filter_enabled"),
-                1 => return Ok(t!("filter_avc_off").into()),
+                1 => return Ok(t!("filter_slice_off").into()),
                 2 => t!("filter_in_slice"),
                 _ => return Err(t!("filter_unknown")),
             };
-            Ok(t!("filter_avc", mode = mode, idc = disable_idc, alpha = alpha_c0 : {:+}, beta = beta : {:+}).into_owned())
+            Ok(t!("filter_slice", mode = mode, idc = disable_idc, alpha = alpha_c0 : {:+}, beta = beta : {:+}).into_owned())
         }
-        (BlockDetails::Hevc { filters, .. }, FilterSettings::Hevc { merge, .. }) => {
-            let mut label = t!("filter_pinned_ctu", ctu = block.address).into_owned();
+        (Some(filters), FilterSettings::Adaptive { merge, .. }) => {
+            let grid = block.evidence.grid_label;
+            let mut label =
+                t!("filter_pinned_grid", grid = grid, index = block.address).into_owned();
             if filters.bypass {
                 label.push_str(&t!("filter_bypass"));
             }
             if let Some(d) = filters.deblock {
                 label.push_str(&t!("filter_strength", left = d.left_bs, top = d.top_bs, beta = d.beta_offset_div2 : {:+}, tc = d.tc_offset_div2 : {:+}));
             } else {
-                label.push_str(&t!("filter_ctu_off"));
+                label.push_str(&t!("filter_grid_off", grid = grid));
             }
             label.push_str(" · SAO ");
             label.push_str(&describe_sao(filters.sao[c]));
             match merge {
-                Some(SaoMerge::Left(addr)) => label.push_str(&t!("filter_merge_left", ctu = addr)),
+                Some(SaoMerge::Left(addr)) => {
+                    label.push_str(&t!("filter_merge_left", grid = grid, index = addr))
+                }
                 Some(SaoMerge::Above(addr)) => {
-                    label.push_str(&t!("filter_merge_above", ctu = addr))
+                    label.push_str(&t!("filter_merge_above", grid = grid, index = addr))
                 }
                 None => {}
             }

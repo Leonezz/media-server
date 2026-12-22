@@ -38,7 +38,9 @@ impl Probe<'_> {
             .enumerate()
         {
             let s = usize::from(c != 0);
-            let (x, y) = inputs.selected(c);
+            let Some((x, y)) = inputs.selected(c) else {
+                continue;
+            };
             let stride = if c == 0 {
                 reference.y_stride()
             } else {
@@ -140,11 +142,11 @@ impl Kernel<'_> {
                 let mut sum = 0;
                 for (i, cx) in TAPS.into_iter().enumerate() {
                     let role = if fx == 2 && fy != 2 && row == dy {
-                        ReadRole::AvcSharedRow([cx, cy])
+                        ReadRole::SharedRow([cx, cy])
                     } else if fx == 2 || fy == 2 {
-                        ReadRole::AvcDiagonal([cx, cy])
+                        ReadRole::DiagonalTap([cx, cy])
                     } else if row == dy {
-                        ReadRole::AvcHorizontal(cx)
+                        ReadRole::HorizontalTap(cx)
                     } else {
                         ReadRole::LoadedOnly
                     };
@@ -159,7 +161,7 @@ impl Kernel<'_> {
         } else if fx != 0 {
             let mut sum = 0;
             for (i, k) in TAPS.into_iter().enumerate() {
-                sum += i32::from(k) * self.sample(x + i as i32 - 2, y, ReadRole::AvcHorizontal(k));
+                sum += i32::from(k) * self.sample(x + i as i32 - 2, y, ReadRole::HorizontalTap(k));
             }
             horizontal = half(sum);
         }
@@ -167,17 +169,17 @@ impl Kernel<'_> {
             let mut sum = 0;
             for (i, k) in TAPS.into_iter().enumerate() {
                 sum +=
-                    i32::from(k) * self.sample(x + dx, y + i as i32 - 2, ReadRole::AvcVertical(k));
+                    i32::from(k) * self.sample(x + dx, y + i as i32 - 2, ReadRole::VerticalTap(k));
             }
             vertical = half(sum);
         }
         match (fx, fy) {
-            (0, 0) => self.sample(x, y, ReadRole::AvcFull),
+            (0, 0) => self.sample(x, y, ReadRole::IntegerSample),
             (2, 0) => horizontal,
             (0, 2) => vertical,
             (2, 2) => diagonal,
-            (0, _) => avg(vertical, self.sample(x, y + dy, ReadRole::AvcFull)),
-            (_, 0) => avg(horizontal, self.sample(x + dx, y, ReadRole::AvcFull)),
+            (0, _) => avg(vertical, self.sample(x, y + dy, ReadRole::IntegerSample)),
+            (_, 0) => avg(horizontal, self.sample(x + dx, y, ReadRole::IntegerSample)),
             (2, _) => avg(horizontal, diagonal),
             (_, 2) => avg(vertical, diagonal),
             _ => avg(horizontal, vertical),

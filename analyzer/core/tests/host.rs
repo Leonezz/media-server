@@ -24,6 +24,7 @@ impl VideoAnalyzer for Synthetic {
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<Option<FrameId>> {
         let frame = record.frame;
+        assert!(record.projected.is_none());
         for unit in record.children() {
             let byte = record.source.slice(unit.byte_range.clone())?[0];
             if byte == 0 {
@@ -195,6 +196,7 @@ fn fixture(mut analyzers: TrackAnalyzers, codec: CodecKind) -> AnalysisSession {
                 source: &source,
                 format,
                 units: &records.sub_units,
+                projected: None,
                 sample: true,
                 epoch: None,
                 description: None,
@@ -222,6 +224,47 @@ fn fixture(mut analyzers: TrackAnalyzers, codec: CodecKind) -> AnalysisSession {
         }),
     }
     .publish(source, records, SnapshotVec::default(), summary, None)
+}
+
+#[test]
+fn projected_units_keep_nonadjacent_sources_distinct_from_ordering_keys() {
+    let session = fixture(
+        TrackAnalyzers::default(),
+        CodecKind::known(MOVIE, "Example"),
+    );
+    let units = [SourceUnit {
+        unit: None,
+        packet: None,
+        target: InspectTarget::named("symbol"),
+        backing: ByteBacking::Reassembled {
+            bytes: vec![1, 0].into(),
+            source_ranges: vec![0..1, 2..3],
+        },
+        before: 10,
+        after: 11,
+    }];
+    let record = RecordContext {
+        frame: &session.frames[0],
+        source: &session.source,
+        format: session.format,
+        units: &session.sub_units,
+        projected: Some(Ok(&units)),
+        sample: false,
+        epoch: None,
+        description: None,
+    };
+    let projection = &record.projected.unwrap().unwrap()[0];
+    assert_eq!(
+        projection
+            .backing
+            .source_bytes(record.source)
+            .unwrap()
+            .as_ref(),
+        &[1, 0]
+    );
+    assert_eq!(projection.backing.local_byte(1), None);
+    assert_eq!(projection.backing.local_byte(2), Some(1));
+    assert_eq!(projection.backing.local_byte(projection.before), None);
 }
 
 #[test]

@@ -52,14 +52,9 @@ pub(crate) enum VideoIssue {
     #[context(from = codec_vp8::decode::DecodeError)]
     #[error("{}", vp8_failure(.0).1)]
     Vp8,
-    #[context(from = rusty_h265::Error)]
-    #[error("{}", hevc_failure(.0).1)]
+    #[context(from = codec_hevc::decode::DecodeError, diagnostic)]
+    #[error("{}", hevc_failure(.0))]
     Hevc,
-    #[context]
-    #[error("Invalid HEVC block data")]
-    HevcBlocks,
-    #[error("Missing CTU at raster address {0} (incomplete picture)")]
-    MissingCtu(u32),
 }
 
 impl VideoIssue {
@@ -72,14 +67,20 @@ impl VideoIssue {
                     None => &"Missing picture dependency",
                 }
             }
+            VideoIssue::Vp8(source) => {
+                match find_source::<codec_vp8::decode::DecodeError>(source) {
+                    Some(error @ codec_vp8::decode::DecodeError::MotionVector { .. }) => error,
+                    _ => self,
+                }
+            }
             VideoIssue::Index(source) => match find_source::<ReferenceError>(source) {
                 Some(error) => error,
                 None => &"Video reference index unavailable",
             },
-            VideoIssue::HevcBlocks(source) => {
-                match find_source::<crate::hevc::HevcBlockError>(source) {
-                    Some(error) => error,
-                    None => &"Invalid HEVC block data",
+            VideoIssue::Hevc(source) => {
+                match find_source::<codec_hevc::decode::DecodeError>(source) {
+                    Some(error @ codec_hevc::decode::DecodeError::MissingCtu(_)) => error,
+                    _ => self,
                 }
             }
             issue => issue,
@@ -147,9 +148,7 @@ impl Diagnostic for VideoIssue {
             Self::Av1(source) => reason!(av1_failure(source).0),
             Self::Vp9(source) => reason!(vp9_failure(source).0),
             Self::Vp8(source) => reason!(vp8_failure(source).0),
-            Self::Hevc(source) => reason!(hevc_failure(source).0),
-            Self::HevcBlocks(source) => source.diagnostic_or("hevc.blocks"),
-            Self::MissingCtu(address) => reason!("hevc.missing_ctu", address = *address),
+            Self::Hevc(source) => source.diagnostic_or("hevc.decoder"),
         })
     }
 }
@@ -172,7 +171,7 @@ fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
         }
         Some(DecodeError::Unsupported) => (
             "av1.unsupported",
-            "AV1 preview requires Main profile, 4:2:0 at 8 or 10 bits",
+            "Unsupported AV1 profile, bit depth or color configuration",
         ),
         Some(DecodeError::Tile(TileError::Limit)) => {
             ("av1.size", "AV1 picture exceeds the decode limit")
@@ -189,6 +188,9 @@ fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
     use wire_codec::WireCodecError::UnexpectedEof;
     match find_source::<DecodeError>(source) {
         Some(DecodeError::MissingReference(_)) => ("vp9.keyframe", "Missing VP9 reference picture"),
+        Some(DecodeError::Header(Vp9CodecError::MissingContext(_))) => {
+            ("vp9.context", "Uninitialized VP9 probability context")
+        }
         Some(
             DecodeError::Truncated
             | DecodeError::Wire(UnexpectedEof { .. })
@@ -196,7 +198,17 @@ fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
                 Vp9CodecError::EmptyFrame | Vp9CodecError::Wire(UnexpectedEof { .. }),
             ),
         ) => ("vp9.truncated", "Truncated VP9 frame"),
-        Some(DecodeError::UnsupportedProfile(_)) => ("vp9.unsupported", crate::vp9::FORMAT),
+        Some(DecodeError::Header(
+            Vp9CodecError::InvalidProfile(_)
+            | Vp9CodecError::InvalidSrgbProfile(_)
+            | Vp9CodecError::InvalidColorSpace(_)
+            | Vp9CodecError::InvalidDepth { .. }
+            | Vp9CodecError::InvalidSampling { .. }
+            | Vp9CodecError::InvalidSrgbFormat,
+        )) => (
+            "vp9.unsupported",
+            "Unsupported VP9 profile or color configuration",
+        ),
         Some(DecodeError::Dimensions { .. }) => {
             ("vp9.size", "VP9 dimensions exceed the decode limit")
         }
@@ -223,27 +235,35 @@ fn vp8_failure(source: &ContextError) -> (&'static str, &'static str) {
                 }),
             ),
         ) => ("vp8.truncated", "Truncated VP8 partition"),
-        Some(
-            DecodeError::Dimensions { .. }
-            | DecodeError::ColorSpace
-            | DecodeError::Header(codec_vp8::errors::Vp8CodecError::InvalidVersion(_)),
-        ) => (
-            "vp8.unsupported",
-            "Unsupported VP8 version, color space or dimensions",
+        Some(DecodeError::Dimensions { .. }) => (
+            "vp8.dimensions",
+            "VP8 picture exceeds the padded allocation limit. Bitstream inspection is available.",
         ),
+        Some(DecodeError::MotionVector { .. }) => ("vp8.motion", "VP8 motion vector out of range"),
+        Some(
+            DecodeError::ColorSpace
+            | DecodeError::Header(codec_vp8::errors::Vp8CodecError::InvalidVersion(_)),
+        ) => ("vp8.unsupported", "Unsupported VP8 version or color space"),
         _ => ("vp8.decoder", "Invalid VP8 picture data"),
     }
 }
 
-fn hevc_failure(source: &ContextError) -> (&'static str, &'static str) {
-    use rusty_h265::Error;
-    match find_source::<Error>(source) {
-        Some(Error::InvalidData(_)) => ("hevc.invalid_data", "Invalid HEVC picture data"),
-        Some(Error::Unsupported(_)) => ("hevc.unsupported", "Unsupported HEVC feature"),
-        Some(Error::Unimplemented(_)) => ("hevc.unimplemented", "HEVC feature not implemented"),
-        Some(Error::Again) => ("hevc.more_input", "HEVC decoder needs more input"),
-        Some(Error::Eof) => ("hevc.eof", "HEVC decoder reached end of stream"),
-        _ => ("hevc.decoder", "HEVC picture reconstruction failed"),
+fn hevc_failure(source: &ContextError) -> &'static str {
+    use codec_hevc::decode::DecodeError;
+    let mut failure = find_source::<DecodeError>(source);
+    while let Some(DecodeError::Segment { source, .. }) = failure {
+        failure = Some(source);
+    }
+    match failure {
+        Some(DecodeError::Unsupported(_)) => "Unsupported HEVC feature",
+        Some(DecodeError::MissingReference { .. }) => "Missing HEVC reference",
+        Some(DecodeError::MissingCtu(_)) => "Incomplete HEVC picture",
+        Some(DecodeError::Limit(_)) => "HEVC picture exceeds decoder limits",
+        Some(DecodeError::Cancelled) => "Video seek cancelled",
+        Some(DecodeError::Data(wire_codec::WireCodecError::UnexpectedEof { .. })) => {
+            "Truncated HEVC slice"
+        }
+        _ => "Invalid HEVC picture data",
     }
 }
 
@@ -536,12 +556,16 @@ mod tests {
 
     #[test]
     fn hevc_replay_keeps_the_backend_cause_and_projects_only_its_category() {
-        let error = VideoIssue::from(rusty_h265::Error::unsupported("private-feature"))
-            .at(FrameId(9), "hevc.decode");
+        let error = VideoIssue::from(codec_hevc::decode::DecodeError::Unsupported(
+            "private-feature",
+        ))
+        .at(FrameId(9), "hevc.decode");
         let replay = PredictionError::from(error.clone());
         assert!(matches!(
-            find_source::<rusty_h265::Error>(&replay),
-            Some(rusty_h265::Error::Unsupported(message)) if message == "private-feature"
+            find_source::<codec_hevc::decode::DecodeError>(&replay),
+            Some(codec_hevc::decode::DecodeError::Unsupported(
+                "private-feature"
+            ))
         ));
         let report = DiagnosticReport::capture(&replay);
         assert_eq!(report.code(), "hevc.unsupported");

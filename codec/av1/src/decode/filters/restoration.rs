@@ -120,7 +120,10 @@ impl BoxFilter {
             255.. => 256,
             _ => (z * 256 + z / 2) / (z + 1),
         };
-        let bias = rounded((256 - slope) * sum * self.reciprocal, 12);
+        // At 12 bits the Q12 product can exceed i32 even in a flat
+        // neighborhood. Round before reducing to the stored Q8 bias.
+        let product = i64::from((256 - slope) * sum) * i64::from(self.reciprocal);
+        let bias = ((product + (1 << 11)) >> 12) as i32;
         Model { slope, bias }
     }
 
@@ -213,12 +216,12 @@ pub(super) fn run(
         .filter(|unit| unit.kind != 0)
     {
         let plane = usize::from(unit.plane);
-        if plane >= 3 {
+        if plane >= after.planes.len() {
             return Err(TileError::Invalid("loop restoration plane"));
         }
         let src = &after.planes[plane];
         let dst = &mut out.planes[plane];
-        let sub = usize::from(plane != 0);
+        let (_, sy) = after.color.subsampling(plane);
         let size = layout.unit_size[plane];
         let col = usize::from(unit.col);
         let row = usize::from(unit.row);
@@ -227,8 +230,8 @@ pub(super) fn run(
         if col >= cols || row >= rows {
             return Err(TileError::Invalid("loop restoration unit position"));
         }
-        let offset = 8 >> sub;
-        let stripe_h = 64 >> sub;
+        let offset = 8 >> sy;
+        let stripe_h = 64 >> sy;
         let x = size * col;
         let end_x = if col + 1 == cols { src.width } else { x + size };
         let mut y = (size * row).saturating_sub(offset);

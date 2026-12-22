@@ -536,9 +536,27 @@ where
     E: fmt::Display,
     F: FnOnce(&mut InspectBitReader<OwnedRbspBitReader<&[u8]>>) -> Result<T, E>,
 {
+    inspect_rbsp_prefix(root_scope, ebsp, f).0
+}
+
+/// Inspect an RBSP prefix and continue from its exact physical and logical
+/// position. The returned reader retains a partial byte and the zero run
+/// preceding the next field, even when an escape falls across the boundary.
+/// Escapes in the prefix belong to the report. Subsequent ones are available
+/// through [`TracedBitSource::flush_escapes`].
+pub fn inspect_rbsp_prefix<'a, T, E, F>(
+    root_scope: ScopeSpec,
+    ebsp: &'a [u8],
+    f: F,
+) -> (InspectReport<T, E>, OwnedRbspBitReader<&'a [u8]>)
+where
+    E: fmt::Display,
+    F: FnOnce(&mut InspectBitReader<OwnedRbspBitReader<&'a [u8]>>) -> Result<T, E>,
+{
     let builder = SyntaxTreeBuilder::with_root(root_scope, BitOrder::Msb0);
     let mut reader = InspectBitReader::new(OwnedRbspBitReader::new_traced(ebsp), 0, builder);
     let parsed = f(&mut reader);
     let (source, builder) = reader.into_parts();
-    builder.finish(source.wire_pos(0), source.logical_bits_read(), parsed)
+    let report = builder.finish(source.wire_pos(0), source.logical_bits_read(), parsed);
+    (report, source)
 }

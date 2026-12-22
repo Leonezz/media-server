@@ -4,15 +4,17 @@
 // FFmpeg/libdav1d -fps_mode passthrough with aomdec --rawvideo at native depth.
 // -grain-ref was also decoded with dav1d --filmgrain 0.
 use analyzer_core::{
-    AnalysisSession, FrameId,
+    AnalysisSession, FrameId, SubUnitId,
     presentation::{ActionKind, PictureId},
 };
 use analyzer_decode::{DecodeState, DecodedVideoFrame, VideoDecoder, playback};
 use analyzer_inputs::Inputs;
 use analyzer_playback::{
+    PlaneLayout,
+    frame::YuvMatrix,
     model::BlockRect,
     reconstruction::{Component, ResidualSource, TransformKind},
-    regions::SampleEvidence,
+    regions::{EvidenceError, SampleEvidence},
 };
 use tokio_util::bytes::Bytes;
 
@@ -42,6 +44,7 @@ fn check(
         (frame.width, frame.height, frame.source_bit_depth),
         (width, height, depth)
     );
+    assert_eq!(frame.layout, PlaneLayout::Yuv420);
     let n = (width * height) as usize;
     let step = if depth == 8 { 1 } else { 2 };
     let mut expected = bytes[index * n * 3 / 2 * step..][..n * 3 / 2 * step]
@@ -147,9 +150,10 @@ fn hidden_update_is_not_displayed_until_requested() {
     let frame = ready(analysis);
     let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
     assert!(probe.details((81, 66)).is_some());
+    assert_eq!(probe.origin((0, 0)).unwrap().bits, 175..192);
     assert_eq!(
         probe.sample((81, 66), Component::Y).unwrap_err(),
-        analyzer_playback::regions::EvidenceError::Budget
+        analyzer_playback::regions::EvidenceError::NotCaptured
     );
     let trigger = graph.actions_for_record(FrameId(2)).next().unwrap();
     assert!(matches!(trigger.kind, ActionKind::ShowExisting { .. }));
@@ -401,6 +405,8 @@ fn separate_tile_groups_link_to_their_own_bytes_in_ivf_and_raw_obu() {
             for (x, n) in [(0, 1), (127, 1), (128, 2), (191, 2)] {
                 let u = map.region_at(x, 32).unwrap().unit.unwrap();
                 assert_eq!(u, a.units[n]);
+                let origin = map.regions().unwrap().origin((x, 32)).unwrap();
+                assert_eq!(origin.resolve(s).unwrap().id, u);
                 assert_eq!(graph.action_for_unit(u).unwrap().id, a.id);
                 let raw = s
                     .source
@@ -408,6 +414,75 @@ fn separate_tile_groups_link_to_their_own_bytes_in_ivf_and_raw_obu() {
                     .unwrap();
                 assert_eq!(raw[0] >> 3, 4);
             }
+        }
+    }
+}
+
+#[test]
+fn replay_limit_counts_later_tile_owners_but_stops_at_the_requested_unit() {
+    use analyzer_decode::MAX_ANALYSIS_RECORDS;
+    let data = include_bytes!("av1-tiles.ivf");
+    let mut redundant = data[58..72].to_vec();
+    redundant[0] = 0x3a;
+    let padding = [0x7a, 1, 0];
+    // The frame header and both tile groups belong to one action but
+    // occupy three records. Only the header is the restart point.
+    for middle in [redundant.as_slice(), &padding] {
+        for count in [MAX_ANALYSIS_RECORDS, MAX_ANALYSIS_RECORDS + 1] {
+            let raw = [
+                &data[44..1006],
+                &middle.repeat(count - 3),
+                &data[1006..1531],
+            ]
+            .concat();
+            let s = Inputs::from_bytes("tiles.obu", raw.into(), None).unwrap();
+            let graph = s.presentation();
+            let action = graph.action(graph.displays()[0].trigger).unwrap();
+            let record = action.record;
+            let last = *action.units.last().unwrap();
+            assert_eq!(
+                s.sub_unit(last).unwrap().frame_id.0 - record.0 + 1,
+                count as u32
+            );
+            assert_eq!(s.nearest_restart_before(record), Some(record));
+            let inspect = |id| {
+                let unit = s.sub_unit(id).unwrap();
+                let reader = playback().unit_inspector(&s, id).unwrap();
+                reader(&s, unit, None, &mut || false)
+            };
+            for &early in &action.units[..2] {
+                assert_eq!(inspect(early).unwrap().error_message, None);
+            }
+            let mut cursor = playback().video();
+            let uses = cursor.scan_pictures(&s, record, || false).unwrap();
+            let (state, blocked) = cursor.decode_for_scan(&s, record, || false);
+            assert!(blocked.is_none());
+            if count == MAX_ANALYSIS_RECORDS {
+                let view = inspect(last).unwrap();
+                assert_eq!(view.error_message, None);
+                assert!(
+                    view.tree
+                        .find_by_path("tile[1].tile_data.symbols")
+                        .is_some()
+                );
+                assert_eq!(uses.unwrap().len(), 1);
+                ready(state);
+            } else {
+                let DecodeState::Undecodable { missing_prereq, .. } = state else {
+                    panic!("the last group is beyond the analysis window");
+                };
+                for error in [
+                    inspect(last).unwrap_err(),
+                    uses.unwrap_err(),
+                    missing_prereq,
+                ] {
+                    assert_eq!(error.stage(), "picture.seek");
+                    assert!(error.is_replay_limit());
+                    assert_eq!(error.summary(), "Picture analysis replay limit exceeded");
+                }
+            }
+            let preview = ready(cursor.decode_frame(&s, record));
+            check(&preview, 0, include_bytes!("av1-tiles.yuv"), 192, 64, 8);
         }
     }
 }
@@ -476,22 +551,57 @@ fn cancellation_and_damage_discard_advanced_state_and_recover_at_a_key() {
     );
 }
 
+// FNV-1a of the displayed planes from dav1d, after shifting to 8-bit
+// precision. Check each plane independently to catch UV order and stride.
+fn check_preview(frame: &DecodedVideoFrame, layout: PlaneLayout, expected: [u64; 3]) {
+    assert_eq!(frame.layout, layout);
+    for (component, plane) in
+        Component::ALL
+            .into_iter()
+            .zip([&frame.y_plane, &frame.u_plane, &frame.v_plane])
+    {
+        let (width, height) = layout
+            .dimensions(component, (frame.width, frame.height))
+            .unwrap();
+        assert_eq!(plane.len(), (width * height) as usize);
+        let hash = plane.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+        assert_eq!(hash, expected[component as usize], "{component:?}");
+    }
+}
+
 #[test]
-fn unsupported_chroma_and_missing_slots_do_not_replace_the_selected_image() {
+fn high_444_preserves_native_coordinates_and_wire_positions() {
     use analyzer_core::EntityAnchor;
     use analyzer_inputs::inspect_lineage_node;
     // A 34×26 high-profile 4:4:4 frame from aomenc.
     let s = open(include_bytes!("av1-high.ivf").as_slice());
     let id = FrameId(0);
     let mut c = playback().video();
-    assert!(!c.supports_thumbnail(&s, id));
-    let DecodeState::Undecodable { missing_prereq, .. } = c.decode_frame(&s, id) else {
-        panic!("unsupported profile");
-    };
-    assert!(
-        missing_prereq.to_string().contains("Main"),
-        "{missing_prereq}"
-    );
+    assert!(c.supports_thumbnail(&s, id));
+    let frame = ready(c.decode_frame(&s, id));
+    let thumb = ready(c.decode_thumbnail(&s, id, || false));
+    for display in [&frame, &thumb] {
+        assert_eq!(
+            (display.width, display.height, display.source_bit_depth),
+            (34, 26, 8)
+        );
+        check_preview(
+            display,
+            PlaneLayout::Yuv444,
+            [0xcd7612150ce82073, 0xf8e66572295b4fd9, 0x24023cab95fd4110],
+        );
+    }
+    let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+    assert_eq!(probe.plane_layout(), PlaneLayout::Yuv444);
+    for (component, expected) in Component::ALL.into_iter().zip([54, 137, 100]) {
+        let trace = probe.sample((33, 25), component).unwrap();
+        let r = trace.block.rect;
+        let i = trace.selected as u32;
+        assert_eq!((r.x + i % r.width, r.y + i / r.width), (33, 25));
+        assert_eq!(final_sample(&trace), expected);
+    }
     let unit = s.frames[0].sub_units[1];
     let lineage = s.resolve_lineage(EntityAnchor::SubUnit(unit));
     let v = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
@@ -503,7 +613,7 @@ fn unsupported_chroma_and_missing_slots_do_not_replace_the_selected_image() {
             .unwrap(),
         &include_bytes!("av1-high.ivf")[46..58]
     );
-    // Entropy and reference syntax are readable without a 4:4:4 renderer.
+    // Entropy inspection keeps the packet’s original byte coordinates.
     let coded = *s.frames[0].sub_units.last().unwrap();
     let inspect = playback().unit_inspector(&s, coded).unwrap();
     let unit = s.sub_unit(coded).unwrap();
@@ -530,6 +640,178 @@ fn unsupported_chroma_and_missing_slots_do_not_replace_the_selected_image() {
     assert_eq!(
         view.tree.node_at_bit(bit.span.start),
         wire_codec::BitHit::Node(bit.id)
+    );
+}
+
+// aomenc, 16×16 4:4:4, color primaries / transfer / matrix = 1/13/0.
+const IDENTITY: &[u8] = &[
+    0x12, 0, 0x0a, 0x0c, 0x20, 0, 0, 1, 0x9f, 0xf9, 0xb5, 0xf3, 0x40, 0x43, 0x40, 8, 0x32, 0x16,
+    0x10, 0, 0x8c, 0, 0, 2, 0, 0, 0, 0, 0x57, 0xb6, 0xd8, 0xb5, 0xec, 0x3c, 0x52, 0x0b, 0x35, 0x80,
+    0x21, 0xb0,
+];
+
+#[test]
+fn native_monochrome_and_identity_keep_their_actual_planes_across_configuration_changes() {
+    // aomenc --monochrome, 16×16 gray10le. A second key uses 12-bit profile 2.
+    let main = &[
+        0x12, 0, 0x0a, 9, 0, 0, 0, 1, 0x9f, 0xf9, 0xb5, 0xf3, 0xc4, 0x32, 0x0d, 0x10, 0, 0x90,
+        0x80, 0, 8, 0, 0, 1, 0x10, 0xd3, 0x83, 0xd0,
+    ];
+    let professional = &[
+        0x12, 0, 0x0a, 9, 0x40, 0, 0, 1, 0x9f, 0xf9, 0xb5, 0xf3, 0xe2, 0x32, 0x0d, 0x10, 0, 0x91,
+        0, 0, 8, 0, 0, 1, 0x10, 0xd3, 0x85, 0x10,
+    ];
+    let s = ivf(&[main, IDENTITY, professional]);
+    let mut c = playback().video();
+    for (index, depth, value) in [(0, 10, 324), (2, 12, 1301), (0, 10, 324)] {
+        let id = FrameId(index);
+        assert!(c.supports_thumbnail(&s, id));
+        let frame = ready(c.decode_frame(&s, id));
+        assert_eq!(frame.layout, PlaneLayout::Monochrome);
+        assert_eq!(frame.source_bit_depth, depth);
+        assert_eq!(frame.y_plane, vec![81; 16 * 16]);
+        assert!(frame.u_plane.is_empty() && frame.v_plane.is_empty());
+        assert_eq!(frame.component_at(Component::Cb, 15, 15), None);
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        assert_eq!(probe.plane_layout(), PlaneLayout::Monochrome);
+        assert_eq!(
+            final_sample(&probe.sample((15, 15), Component::Y).unwrap()),
+            value
+        );
+        for plane in [Component::Cb, Component::Cr] {
+            assert_eq!(
+                probe.sample((15, 15), plane).unwrap_err(),
+                EvidenceError::OutsidePicture
+            );
+        }
+    }
+    let rgb = ready(c.decode_frame(&s, FrameId(1)));
+    assert_eq!(
+        (rgb.layout, rgb.matrix),
+        (PlaneLayout::Yuv444, YuvMatrix::Identity)
+    );
+    assert_eq!(rgb.yuv_at(15, 15), Some([81, 90, 240]));
+    let pixel = rgb.probe_pixel(15, 15).unwrap();
+    assert_eq!((pixel.r, pixel.g, pixel.b), (240, 81, 90));
+}
+
+#[test]
+fn professional_422_preserves_vertical_coordinates_through_cfl_superres_and_motion() {
+    use analyzer_playback::dependencies::ReadRole;
+    let obus = include_bytes!("../../../codec/av1/tests/data/422-filters-10.obu");
+    let s = ivf(&[&obus[..919], &obus[919..1037]]);
+    let mut c = playback().video();
+    let frame = ready(c.decode_frame(&s, FrameId(0)));
+    assert_eq!(
+        (frame.width, frame.height, frame.source_bit_depth),
+        (160, 144, 10)
+    );
+    check_preview(
+        &frame,
+        PlaneLayout::Yuv422,
+        [0x6f3cc3ecea96b032, 0x63ccaa7b1a1afdb2, 0xefd3ee64f093db43],
+    );
+    let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+    assert_eq!(probe.plane_layout(), PlaneLayout::Yuv422);
+    let cfl = probe.sample((40, 128), Component::Cb).unwrap();
+    assert_eq!(final_sample(&cfl), 172);
+    let center = cfl
+        .inputs
+        .iter()
+        .find(|input| input.component == Component::Y)
+        .unwrap()
+        .reads
+        .iter()
+        .filter(|read| read.role == ReadRole::Center)
+        .map(|read| read.at)
+        .collect::<Vec<_>>();
+    assert_eq!(center, [(32, 128), (33, 128)]);
+    let edge = probe.sample((159, 143), Component::Cb).unwrap();
+    assert_eq!(final_sample(&edge), 401);
+    let scale = edge.resampling.as_ref().unwrap();
+    assert_eq!(scale.reads.len(), 8);
+    assert!(
+        scale
+            .reads
+            .iter()
+            .all(|read| read.at.0 < 64 && read.at.1 == 143)
+    );
+    let r = scale.rect;
+    let i = scale.selected as u32;
+    assert_eq!((r.x + i % r.width, r.y + i / r.width), (79, 143));
+    assert!(
+        edge.stages
+            .iter()
+            .any(|stage| stage.name == "Loop restoration")
+    );
+    let inter = ready(c.decode_frame(&s, FrameId(1)));
+    let probe = inter.blocks.as_ref().unwrap().regions().unwrap();
+    for (component, denominator) in [(Component::Y, 8), (Component::Cb, 16)] {
+        let trace = probe.sample((40, 128), component).unwrap();
+        let mv = trace.inputs[0].motion.unwrap();
+        assert_eq!((mv.delta, mv.denominator.get()), ([6, 0], denominator));
+    }
+}
+
+#[test]
+fn grain_is_measured_on_the_actual_display_plane() {
+    for (key, layout, values) in [
+        (
+            &include_bytes!("../../../codec/av1/tests/data/422-grain-8.obu")[..174],
+            PlaneLayout::Yuv422,
+            [80, 91, 240],
+        ),
+        (
+            &include_bytes!("../../../codec/av1/tests/data/444-grain-10.obu")[..168],
+            PlaneLayout::Yuv444,
+            [320, 364, 956],
+        ),
+    ] {
+        let s = ivf(&[key]);
+        let frame = ready(playback().video().decode_frame(&s, FrameId(0)));
+        assert_eq!(frame.layout, layout);
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        for (component, expected) in Component::ALL.into_iter().zip(values) {
+            let trace = probe.sample((67, 49), component).unwrap();
+            assert_eq!(
+                trace.stages.last().unwrap().name,
+                "Film grain · display only"
+            );
+            assert_eq!(final_sample(&trace), expected);
+            assert_eq!(
+                frame.component_at(component, 67, 49),
+                Some((expected >> (frame.source_bit_depth - 8)) as u8)
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_sampling_remains_inspectable_and_missing_slots_have_no_preview() {
+    // Change just the sequence to Main, adding mono_chrome=0. CICP 1/13/0
+    // still implies 4:4:4, which is forbidden for that profile (§6.4.1).
+    let mut bytes = IDENTITY.to_vec();
+    bytes[4] = 0;
+    bytes[12..16].copy_from_slice(&[0x20, 0x21, 0xa0, 4]);
+    let s = ivf(&[&bytes]);
+    let id = FrameId(0);
+    let mut c = playback().video();
+    assert!(!c.supports_thumbnail(&s, id));
+    let DecodeState::Undecodable { missing_prereq, .. } = c.decode_frame(&s, id) else {
+        panic!("unsupported profile");
+    };
+    assert!(
+        missing_prereq.to_string().contains("Unsupported AV1"),
+        "{missing_prereq}"
+    );
+    let coded = *s.frames[0].sub_units.last().unwrap();
+    let inspect = playback().unit_inspector(&s, coded).unwrap();
+    let view = inspect(&s, s.sub_unit(coded).unwrap(), None, &mut || false).unwrap();
+    assert_eq!(view.error_message, None);
+    assert!(
+        view.tree
+            .find_by_path("tile[0].tile_data.symbols")
+            .is_some()
     );
 
     let empty = ivf(&[&[0x12, 0, 0x1a, 1, 0xc8]]);
@@ -916,4 +1198,130 @@ fn redundant_frame_headers_validate_without_renumbering_the_tile_owners() {
     let map = f.blocks.as_ref().unwrap();
     assert_eq!(map.region_at(0, 0).unwrap().unit, Some(a.units[1]));
     assert_eq!(map.region_at(191, 0).unwrap().unit, Some(a.units[3]));
+    check_origin(&session, &f, (127, 32), a.units[1], 412, 7336..7343);
+    check_origin(&session, &f, (128, 32), a.units[3], 416, 1353..1483);
+}
+
+fn check_origin(
+    s: &AnalysisSession,
+    frame: &DecodedVideoFrame,
+    point: (u32, u32),
+    owner: SubUnitId,
+    index: usize,
+    expected: std::ops::Range<u64>,
+) {
+    use wire_codec::{BitHit, BitPos, InspectFocus};
+    let map = frame.blocks.as_ref().unwrap();
+    let probe = map.regions().unwrap();
+    assert!(probe.origin((frame.width, 0)).is_none());
+    let origin = probe.origin(point).unwrap();
+    assert_eq!(origin.bits, expected);
+    assert_eq!(map.region_at(point.0, point.1).unwrap().unit, Some(owner));
+    let unit = origin.resolve(s).unwrap();
+    assert_eq!(unit.id, owner);
+    let focus = InspectFocus::Byte((origin.bits.start / 8) as usize);
+    let inspect = playback().unit_inspector(s, owner).unwrap();
+    let view = inspect(s, unit, Some(focus), &mut || false).unwrap();
+    assert_eq!(view.error_message, None);
+    assert_eq!(
+        &view.raw_bytes[..],
+        s.source.slice(unit.byte_range.clone()).unwrap()
+    );
+    let block = view.tree.find_by_path(&format!("block[{index}]")).unwrap();
+    assert_eq!(
+        block.span.start.to_wire_bits()..block.span.end.to_wire_bits(),
+        origin.bits
+    );
+    let BitHit::Node(mut id) = view
+        .tree
+        .node_at_bit(BitPos::from_total_bits(0, origin.bits.start as usize))
+    else {
+        panic!("the first bit should resolve inside the producing block");
+    };
+    while id != block.id {
+        id = view.tree.nodes[id.index()].parent.unwrap();
+    }
+}
+
+#[test]
+fn locked_points_follow_the_coded_block_across_super_resolution_and_redisplay() {
+    let foreign = open(include_bytes!("av1-10.ivf").as_slice());
+    for (stream, display, producer, point, index, bits) in [
+        (VIDEO, 0, 0, (0, 0), 0, 112..634),
+        (VIDEO, 1, 1, (65, 49), 232, 179..180),
+        (
+            include_bytes!("av1-sr.ivf").as_slice(),
+            0,
+            0,
+            (127, 95),
+            372,
+            19034..19069,
+        ),
+        // Separate hidden pictures in the same IVF packet, shown later.
+        (REFS, 2, 1, (0, 0), 0, 177..228),
+        (REFS, 4, 1, (127, 95), 668, 2932..2933),
+    ] {
+        let s = open(stream);
+        let graph = s.presentation();
+        let event = &graph.displays()[display];
+        let picture = graph.picture(event.target.unwrap()).unwrap();
+        let action = graph.action(picture.producer).unwrap();
+        assert_eq!(action.record, FrameId(producer));
+        assert_eq!(action.display.is_none(), picture.producer != event.trigger);
+        let frame = ready(playback().video().decode_frame(&s, FrameId(display as u32)));
+        check_origin(&s, &frame, point, action.units[0], index, bits);
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let mut origin = probe.origin(point).unwrap();
+        assert!(origin.resolve(&foreign).is_none());
+        origin.revision = s.revision + 1;
+        assert!(origin.resolve(&s).is_none());
+    }
+}
+
+#[test]
+fn zero_bit_decisions_keep_sample_details_without_borrowing_a_neighboring_span() {
+    let s = open(REFS);
+    let frame = ready(playback().video().decode_frame(&s, FrameId(2)));
+    let map = frame.blocks.as_ref().unwrap();
+    let probe = map.regions().unwrap();
+    let point = (12, 12);
+    assert!(probe.details(point).is_some());
+    assert!(probe.sample(point, Component::Y).is_ok());
+    assert!(probe.origin(point).is_none());
+    let owner = map.region_at(point.0, point.1).unwrap().unit.unwrap();
+    let unit = s.sub_unit(owner).unwrap();
+    assert_eq!(unit.frame_id, FrameId(1));
+    let inspect = playback().unit_inspector(&s, owner).unwrap();
+    let view = inspect(&s, unit, None, &mut || false).unwrap();
+    assert_eq!(view.error_message, None);
+    let scope = view.tree.find_by_path("block[99]").unwrap();
+    assert_eq!(scope.span.start.to_wire_bits(), 276);
+    assert_eq!(scope.span.end, scope.span.start);
+}
+
+#[test]
+fn raw_tile_groups_keep_distinct_byte_ranges_across_unrelated_obus() {
+    let data = include_bytes!("av1-tiles.ivf");
+    let padding = &[0x7a, 3, 0, 0, 0];
+    let raw = [
+        &data[44..72],
+        padding,
+        &data[72..1006],
+        padding,
+        &data[1006..1531],
+    ]
+    .concat();
+    let session = Inputs::from_bytes("tiles.obu", raw.into(), None).unwrap();
+    let g = session.presentation();
+    assert_eq!(g.displays().len(), 1);
+    let a = g.action(g.displays()[0].trigger).unwrap();
+    assert_eq!(a.units.len(), 3);
+    let left = session.sub_unit(a.units[1]).unwrap();
+    let right = session.sub_unit(a.units[2]).unwrap();
+    assert_ne!(left.frame_id, a.record);
+    assert_ne!(right.frame_id, left.frame_id);
+    assert_eq!(right.byte_range.start - left.byte_range.end, padding.len());
+    let f = ready(playback().video().decode_frame(&session, a.record));
+    check_origin(&session, &f, (127, 32), left.id, 412, 7336..7343);
+    check_origin(&session, &f, (128, 32), right.id, 416, 1353..1483);
 }

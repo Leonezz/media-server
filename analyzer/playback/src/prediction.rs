@@ -8,12 +8,40 @@ use crate::{
 };
 use analyzer_core::{FrameId, SourceId, SubUnitId};
 
+/// Half-open physical bit range relative to the complete coded unit.
+/// A range may cover a group of decisions sharing an entropy code.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct UnitOrigin {
+    pub source_id: SourceId,
+    pub revision: u64,
+    pub unit: SubUnitId,
+    pub bits: std::ops::Range<u64>,
+}
+
+impl UnitOrigin {
+    pub fn resolve<'a>(
+        &self,
+        session: &'a analyzer_core::AnalysisSession,
+    ) -> Option<&'a analyzer_core::SubUnit> {
+        if session.source_id != self.source_id
+            || (session.revision != self.revision && !session.extends_revision(self.revision))
+            || self.bits.is_empty()
+        {
+            return None;
+        }
+        let unit = session.sub_unit(self.unit)?;
+        let len = u64::try_from(unit.byte_range.len()).ok()?.checked_mul(8)?;
+        (self.bits.end <= len).then_some(unit)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredictionTrace {
     pub source_id: SourceId,
     pub revision: u64,
     pub frame: FrameId,
     pub slice: SubUnitId,
+    pub origin: Option<UnitOrigin>,
     pub visible: (u32, u32),
     pub coded: (u32, u32),
     pub block: VideoBlock,
@@ -81,9 +109,9 @@ pub enum Decision {
         most_probable: Vec<u8>,
         selected: Option<usize>,
     },
-    Avc {
-        kind: AvcMethod,
-        lists: [Option<AvcPredictor>; 2],
+    NeighborPrediction {
+        kind: MotionMethod,
+        lists: [Option<NeighborPredictor>; 2],
     },
     Merge {
         selected: usize,
@@ -95,7 +123,7 @@ pub enum Decision {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AvcMethod {
+pub enum MotionMethod {
     Inter,
     Skip { forced_zero: bool },
     SpatialDirect { zero_fallback: bool, col_zero: bool },
@@ -103,10 +131,10 @@ pub enum AvcMethod {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AvcPredictor {
+pub struct NeighborPredictor {
     /// A, B and C (or D when C was unavailable), before the partition write.
     pub neighbors: [Option<Neighbor>; 3],
-    pub rule: AvcRule,
+    pub rule: PredictorRule,
     pub predictor: [i16; 2],
     /// Absent for direct and skipped units.
     pub difference: Option<[i16; 2]>,
@@ -114,7 +142,7 @@ pub struct AvcPredictor {
 
 /// Indices refer to the input array, not to reference-list slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AvcRule {
+pub enum PredictorRule {
     Directional(usize),
     UniqueMatch(usize),
     Left,

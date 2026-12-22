@@ -37,21 +37,20 @@ impl Picture<'_> {
     pub fn residual(&mut self, b: &mut Bool<'_>, block: &Block) -> Result<bool, DecodeError> {
         let mut any = false;
         let mut serial = 0;
-        let (width, height) = block.mode.mi_size();
         for plane in 0..3 {
-            let sub = usize::from(plane != 0);
-            let tx = if plane == 0 {
-                block.mode.tx_size
-            } else {
-                block.mode.uv_tx_size()
-            };
+            let (sx, sy) = self.h.color.subsampling(plane);
+            let (width, height) = block.mode.plane_size(plane, self.h.color);
+            if width > 2 * height || height > 2 * width {
+                return Err(DecodeError::ChromaBlock { width, height });
+            }
+            let tx = block.mode.plane_tx_size(plane, self.h.color);
             let side = 4 << tx;
-            let base_x = block.x >> sub;
-            let base_y = block.y >> sub;
-            let max_x = (self.cols * 8) >> sub;
-            let max_y = (self.rows * 8) >> sub;
-            for dy in (0..((height * 8) >> sub)).step_by(side) {
-                for dx in (0..((width * 8) >> sub)).step_by(side) {
+            let base_x = block.x >> sx;
+            let base_y = block.y >> sy;
+            let max_x = (self.cols * 8) >> sx;
+            let max_y = (self.rows * 8) >> sy;
+            for dy in (0..height).step_by(side) {
+                for dx in (0..width).step_by(side) {
                     let (x, y) = (base_x + dx, base_y + dy);
                     let area = Transform { plane, x, y, tx };
                     let mut nonzero = false;
@@ -60,7 +59,7 @@ impl Picture<'_> {
                             surface.predict(block, area);
                         }
                         let start_x = x / 4;
-                        let start_y = y / 4 % (16 >> sub);
+                        let start_y = y / 4 % (16 >> sy);
                         let len_x = side.min(max_x - x) / 4;
                         let len_y = side.min(max_y - y) / 4;
                         let top = self.above_coeff[plane][start_x..start_x + len_x].contains(&true);
@@ -75,10 +74,10 @@ impl Picture<'_> {
                             any |= nonzero;
                         }
                     }
-                    let sx = x / 4;
-                    let sy = y / 4 % (16 >> sub);
-                    self.above_coeff[plane][sx..sx + side / 4].fill(nonzero);
-                    self.left_coeff[plane][sy..sy + side / 4].fill(nonzero);
+                    let col = x / 4;
+                    let row = y / 4 % (16 >> sy);
+                    self.above_coeff[plane][col..col + side / 4].fill(nonzero);
+                    self.left_coeff[plane][row..row + side / 4].fill(nonzero);
                     serial += 1;
                 }
             }

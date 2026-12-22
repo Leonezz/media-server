@@ -243,29 +243,61 @@ pub(crate) fn render_presentation(services: &AppServices, cx: &App) -> Option<An
             .when(active == Some(key), |el| el.bg(colors::selected()))
             .hover(|el| el.bg(colors::bg_elevated()))
             .child(link.label)
-            .on_click(move |_, w, cx| handle.dispatch(AppCommand::SelectAnalysis(key), Some(w), cx))
+            .on_click(move |_, w, cx| {
+                let command = if matches!(key.entity, analyzer_core::AnalysisEntity::Unit(_)) {
+                    let Some(anchor) = handle
+                        .engine
+                        .read(cx)
+                        .active_tab()
+                        .session
+                        .resolve_analysis(key)
+                    else {
+                        return;
+                    };
+                    AppCommand::OpenInView {
+                        view: analyzer_app::AnalysisView::Bitstream,
+                        anchor,
+                    }
+                } else {
+                    AppCommand::SelectAnalysis(key)
+                };
+                handle.dispatch(command, Some(w), cx)
+            })
     };
-    let rows = panel.rows.into_iter().enumerate().map(|(i, row)| {
-        div()
+    let mut link_id = 0;
+    let mut link = |entry| {
+        let item = button(entry, link_id);
+        link_id += 1;
+        item
+    };
+    let rows = panel.rows.into_iter().map(|row| {
+        let main = div()
             .flex_none()
             .flex()
             .items_center()
             .flex_wrap()
             .gap_1()
             .text_xs()
-            .child(button(row.action, i * 3))
-            .when_some(row.picture, |el, link| {
-                el.child("→").child(button(link, i * 3 + 1))
-            })
-            .when_some(row.display, |el, link| {
-                el.child("→").child(button(link, i * 3 + 2))
-            })
+            .child(link(row.action))
+            .when_some(row.picture, |el, entry| el.child("→").child(link(entry)))
+            .when_some(row.display, |el, entry| el.child("→").child(link(entry)))
             .child(
                 div()
                     .px_2()
                     .text_color(colors::text_secondary())
                     .child(row.note),
-            )
+            );
+        div().flex_none().flex().flex_col().child(main).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .pl_2()
+                .gap_1()
+                .children(row.units.into_iter().map(&mut link))
+                .when(row.units_omitted != 0, |el| {
+                    el.child(format!("+{}", row.units_omitted))
+                }),
+        )
     });
     Some(
         div()

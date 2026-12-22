@@ -31,12 +31,10 @@ attach optional views to a stable codec ID. A session without a matching analyze
 still exposes the track, its records and the original bytes. Playback is selected
 separately, so picture history and audio timing can be inspected without decoding.
 
-The AVC and HEVC codec crates own NAL syntax, parameter sets, slice headers,
-picture boundaries and reference lists. Each codec separates `picture/boundary`
-and `picture/dpb` from `slice/parameters` and `slice/references`. Codec crates own
-their native reconstruction algorithms. `analyzer-decode` adapts those algorithms
-and optional decoder libraries to the session. The index, CLI and headless app
-can inspect a stream without linking a reconstruction backend.
+Codec crates own bitstream grammar, parameter sets, picture boundaries and
+reference rules. [Decoder adapters](decode/src/lib.rs) connect reconstruction
+to session records. The CLI and headless app can inspect a stream without
+linking a reconstruction backend.
 
 ## Composition contract
 
@@ -57,13 +55,19 @@ availability of another capability or the lifecycle of an instance.
 | Reconstruction | [Playback providers](playback/src/providers.rs) | Advertise supported operations separately from indexing. A worker owns decoder history. Requests for a single record may replay bounded prerequisites. Publish evidence only for the requested record. |
 | Presentation | [Stage contributors](gpui/src/presenters/contributor.rs) and [app projections](app/src/projection/mod.rs) | Bind views to capabilities. Share selection, source navigation, job state and generic plots. Providers supply domain-specific regions, relationships, measurements and units. |
 
-Keep the set of supported combinations in the owning adapter. Keep each codec's
-analysis, syntax and preview requirements together at registration. An additional
-codec using existing views requires no codec branch in the host, selection model,
-worker scheduler or renderer. A genuinely new visualization adds a contributor.
-Opening a syntax node or selecting a sample is sufficient to request its evidence.
-The UI never asks a user to choose a parser, run a decoder or prepare its state.
-Unavailable evidence leaves the original record, bytes and diagnostics accessible.
+A [video binding](inputs/src/video/mod.rs) or [audio binding](inputs/src/audio.rs)
+groups access-unit indexing, syntax and preview constraints under one identity.
+The reader owns the legal combinations, framing, time and configuration changes.
+A [track producer](inputs/src/ingest/presentation.rs) keeps codec state local
+to one track. An input can reconstruct a hidden picture, trigger a redisplay or
+contain several pictures. [Picture flow](app/src/projection/picture_flow.rs)
+keeps the trigger and the original coded units separately addressable.
+
+Install providers and [view contributors](gpui/src/presenters/registry.rs) at the
+host boundary. Duplicate identities fail registration. An additional codec using
+existing views requires no branches in shared queries, selection, scheduling or
+rendering. Expanding syntax or selecting a sample requests its evidence. When a
+provider is absent the original record, bytes and diagnostics remain accessible.
 
 The index reports whether the active descriptions meet the input bundle's preview
 constraints. The [installed playback set](playback/src/providers.rs) checks that
@@ -151,10 +155,15 @@ flowchart TD
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range
   can include unrelated packets. `ByteBacking::StreamSlice` retains outer and layer ranges,
   while `Reassembled` carries logical bytes and their contributing source ranges.
+  For fragmented input the reader can lend [complete units](core/src/analysis.rs)
+  to the track analyzer for one record. Configuration order and physical offsets
+  are independent. A failed assembly keeps the packet links and blocks decoding
+  of the incomplete unit.
 - **Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
-  and the parameter sets needed for decoding. Trailing zero bytes belong to the packet.
+  and the parameter sets needed for decoding. The first resolved picture supplies
+  the track's visible dimensions. Trailing zero bytes belong to the packet.
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
   `checked_micros()` converts elapsed presentation ticks and reports overflow. Choose presentation time for display
   alignment, DTS for decode order and packet `arrival_us` for transport timing.
@@ -283,36 +292,14 @@ comparison instead projects the locked position through its motion vector.
    A [worker cursor](playback/src/providers.rs) selects the registered decoder by codec ID.
    The [desktop build](decode/src/lib.rs) installs the available providers.
    Each returns `Ready`, `CorruptedBestEffort` or `Undecodable`.
-4. For H.264, OpenH264 owns the preview. The [output queue](decode/src/avc/output.rs)
-   tags each access unit with its frame ID, matches reordered output by that tag
-   and copies the visible I420 rows. B pictures may require decoding ahead. The
-   worker checks cancellation before draining or returning queued output.
-   Scans and sample traces count intervening records, speculative inputs and
-   the cost of a possible cold retry against their 512-record budget. When
-   the budget runs out, decoding drains only the submitted inputs. If the
-   codec identifies distinct pictures inside one record, the preview reports
-   an ambiguous access unit. Multiple slices of one picture remain valid.
-   The [AVC picture tracker](../codec/h264/src/picture.rs)
-   supplies the POC before and after reference marking and the active reference slots.
-   The [reference index](inputs/src/index/references.rs) resolves SPS and PPS at the first
-   slice. The [AVC reconstruction adapter](decode/src/avc/reconstruct.rs)
-   runs `h264r-decoder` alongside OpenH264 on the same source, track and GOP.
-   Both can reuse a cursor across verified appends. Supplemental reconstruction
-   skips thumbnails and non-reference pictures passed during a seek. A replayed
-   reference must cover every macroblock and match all three visible preview planes
-   before entering the reference buffer. The same checks apply to the selected picture.
-5. For HEVC, the [picture tracker](../codec/hevc/src/picture.rs) determines
-   the replay start, reference picture set and per-segment L0/L1 lists. The
-   [reference index](inputs/src/index/references.rs) resolves the active parameter
-   sets at the first slice. The adapter passes VCL bytes and opaque picture IDs
-   to the [HEVC reconstructor](decode/src/hevc/reconstruct.rs) in decoding order. A RASL
-   without its preceding GOP remains inspectable but has no preview.
-   The reconstructor uses `rusty_h265` to decode each segment
-   and checks CTU coverage in tile-scan order before applying in-loop filters.
-   The decoder keeps the current picture and references retained by the RPS,
-   including motion samples at 16×16 origins for temporal prediction.
-   The preview uses cropped 8-bit 4:2:0 planes. For 10- and 12-bit inputs it
-   keeps the most significant eight bits and labels the conversion.
+4. The provider resolves the requested display event to the coded picture.
+   [Replay](decode/src/replay.rs) starts at a verified restart within the track
+   and continuity interval. A provider can resolve changing parameter sets at each
+   coded unit. A partial or cancelled replay cannot establish a checkpoint.
+   A decoder restart alone does not imply an independently exportable keyframe.
+5. The provider reports the visible crop, source bit depth and
+   [plane layout](playback/src/frame.rs). Probes use the native component grid.
+   Preview conversion preserves monochrome and identity-matrix color semantics.
 6. The adapter checks the tab, target frame, generation and channel before installing
    a picture. Reusing decoded planes requires the same source and either the
    same revision or a chain of verified appends. `extends_revision` checks the entire chain, including revisions skipped between requests. A late repair breaks that chain. The adapter keeps
@@ -340,35 +327,17 @@ A zero motion vector still selects a reference. **Pred** shows the decoder's
 prediction mode, including skip and direct. Dense QP, Refs and Pred views use
 sampled textures cached with the displayed frame. Detailed views batch interior
 CU edges into one path. Probes always use the original block map.
-Both adapters [clip the coded grid](decode/src/blocks.rs) to the visible picture.
+Motion providers [clip the coded grid](decode/src/blocks.rs) to the visible picture.
 When zoomed in, a dashed box marks the queried 4×4 luma cell. Prediction and transform
 blocks can span several cells.
 
-- **AVC** stores QP and prediction per 16×16 macroblock, with motion per 4×4
-  location. For I4 and I8 the probe can show the derived prediction direction.
-  CABAC exposes the coded block pattern, 4×4 nonzero counts and 8×8 coefficient
-  presence. I16 reports AC counts per 4×4 and a single DC flag for the macroblock.
-  Chroma QP and AC counts are separate for Cb and Cr. Each chroma 4×4 covers 8×8
-  luma samples. CABAC also retains chroma DC flags and the intra chroma mode.
-  CAVLC leaves ambiguous intra modes and spatial counts unavailable when the decoder
-  cannot distinguish I16 from all-DC prediction or 8×8 interleaved scans from 4×4 blocks.
-  Inspection covers single-slice progressive 8-bit 4:2:0 pictures, including CABAC
-  I/P/B and CAVLC I/P. Unsupported inputs include sub-partitioned CABAC B blocks
-  and CAVLC P slices with 8×8 transforms enabled. A missing reference, unsupported
-  syntax or pixel mismatch leaves the OpenH264 preview available with a reason
-  in the toolbar. A failed reference disables the map for the rest of that replay.
-  The preview itself can fail on longer runs of reordered B pictures. With
-  openh264 0.9.10, draining after each access unit can exhaust the picture
-  queue (`PrefetchPic`, native error 16384). The inspector requires a verified
-  preview. Substituting the next display-order output can associate a different
-  picture with the selected slice.
-- **HEVC** retains [CTU and CU geometry](decode/src/hevc/blocks.rs)
-  from the same decoder that produces the preview. A cell carries the intra mode,
-  luma coded-block flag, left and top deblocking strengths and local filter bypass.
-  Ambiguous PCM samples omit the mode and coded-block flag. The CTU stores deblocking
-  offsets and resolved sample adaptive offset (SAO) parameters for Y, Cb and Cr.
-  A boundary strength describes a filter input. It cannot establish that a pixel
-  changed or recover exact PU and TU boundaries.
+The [motion grid](playback/src/lib.rs) exposes slice ownership, prediction
+and filter evidence when available. Other [region probes](playback/src/regions.rs)
+can describe partitions, segment updates, prediction inputs or post-processing.
+The same picture may provide both. A missing sample history leaves the block
+map usable. A block with a verified physical span opens its unit at that bit.
+For arithmetic coding the span can belong to several decisions. A derived
+value without a recorded span links to its owning unit.
 
 File opens, capture starts and exports use a workspace `TaskId` to match completions.
 For an export, the adapter pins the snapshot before opening the save dialog, so switching
@@ -519,13 +488,9 @@ An unselected candidate can still have a collocated input.
 The [projection](app/src/projection/prediction.rs) preserves candidate order,
 duplicate values and the actual selected index.
 
-The [runtime](runtime/src/decode.rs) starts a cold replay from the
-indexed random access point, bounded to 512 track records. A successful
-probe retains the state just before the selected picture. Another lock on
-that picture replays only the target and verifies it again. AVC keeps the
-inspection decoder's reference state and compares against the displayed
-OpenH264 planes. HEVC records whether the cursor is before or after a picture
-so a later seek still decodes every required reference. The
+The [runtime](runtime/src/decode.rs) requests a bounded replay from the
+indexed random access point. The worker can reuse a verified checkpoint
+when it still precedes the selected picture. The
 [store](gpui/src/stores/engine_store/prediction.rs) accepts one request at a
 time and discards results after a seek, tab change, close or source repair.
 Only the selected slice or segment takes the instrumented path. The
@@ -538,23 +503,10 @@ damaged picture or disagreement leaves the ordinary preview intact. A
 blocks, three small filter windows and native input groups at the locked point.
 Frames, decoder scratch and reference handles stay with the decoder.
 
-* [AVC](decode/src/avc/trace.rs) captures macroblock and subpartition
-  geometry, neighbor inputs, directional, single-match and median rules,
-  P Skip, spatial and temporal Direct, collocated scaling and explicit or
-  implicit weights. The block inspector requires a verified single-slice
-  progressive 8-bit 4:2:0 picture. CAVLC B slices remain unsupported.
-* [HEVC](decode/src/hevc/trace.rs) records the CU and PU split, Merge or AMVP
-  candidates, spatial origin, temporal scaling, selected index, coded or
-  inferred vector differences and effective weight parameters. Both paths
-  report intra luma modes and most-probable modes where applicable.
-
-The published backends keep these choices inside private entropy readers.
-The [local decoder modules](decode/vendor) contain the required traversal
-code from h264r-decoder 0.1.0 and rusty_h265 1.0.0 with observation points
-and their upstream licenses. Ordinary previews, intermediate pictures,
-thumbnails and GOP scans use the published crates. When upgrading either
-pin in [Cargo.toml](../Cargo.toml), refresh the corresponding modules and
-compare instrumented and ordinary output on the fixtures below.
+The [prediction evidence](playback/src/prediction.rs) describes the selected
+partition and its actual inputs. Examples include median and Direct predictions,
+merge and motion-vector candidates, temporal scaling and weighting. Each
+provider retains the decisions its algorithm made, including inferred values.
 
 ### Residual and reconstruction
 
@@ -564,7 +516,8 @@ The [inspector](gpui/src/views/video/reconstruction.rs) and
 replay as **Prediction**. Switching pages, components or matrices takes no
 further decoding. The locked pixel uses visible luma coordinates. The block
 origin and sample coordinates use the selected component's coded plane.
-For 4:2:0, add the crop offset first and halve both coordinates for chroma.
+Add the crop offset first, then apply the plane's horizontal and vertical
+sampling factors. Monochrome pictures have no chroma samples.
 The decoder visits each component independently. In HEVC, four 4×4 luma
 transforms can share one 4×4 chroma transform per chroma plane.
 
@@ -601,15 +554,13 @@ and skipped units use prediction directly. A zero root coded block flag
 leaves the whole HEVC coding unit without a transform tree. PCM has raw
 samples only. Missing, overlapping or inconsistent observations report a
 component error while the original presence flags remain available in
-**Picture**. The existing [block inspection limits](#inspecting-a-coding-block)
-apply. AVC transform bypass is unsupported by the pinned decoder. HEVC
-supports 8-, 10- and 12-bit 4:2:0 here.
+**Picture**. Capability and resource limits apply independently to each probe.
 
 ### In-loop filters
 
 Open **Trace pixel → Filters** to compare **Y**, **Cb** or **Cr** at native
 precision. **Deblock** compares the reconstructed samples with the deblocked
-samples. HEVC also offers **SAO** (sample adaptive offset) and **Total**
+samples. [HEVC](../codec/hevc/src/decode/filter.rs) also offers **SAO** (sample adaptive offset) and **Total**
 (final output minus pre-filter). The [projection](app/src/projection/filters.rs)
 computes signed differences and counts changed samples for the active comparison.
 The readout always shows the entire path, including changes that cancel out.
@@ -627,18 +578,10 @@ subsampling. Each [window](playback/src/reconstruction.rs) covers up to 8×8
 visible samples in coded component coordinates. At the picture edges the
 window shifts inward. The decoder copies just those samples at each boundary.
 
-* [AVC](decode/src/avc/trace.rs) records the slice disable mode and effective
-  αC0 and β offsets. Its [trace dispatcher](decode/src/avc/deblock.rs) calls
-  the backend kernels in macroblock, direction, edge and lane order.
-* [HEVC](decode/src/hevc/trace.rs) observes reconstruction, deblocking and SAO
-  after all segments have decoded. The pinned backend exposes one combined
-  call. The replay masks SAO and temporarily replaces the inactive direction's
-  strengths with zeros to observe vertical and horizontal deblocking separately.
-  It then masks deblocking for SAO. The replay restores the strengths and
-  flags before building the block map or retaining the reference. The
-  [CTU reader](decode/vendor/rusty_h265/ctu.rs) records an explicit left or
-  above SAO merge at the lock. Resolved offsets, bypass and boundary strengths
-  come from the verified block map.
+The provider reports applicable stages in processing order, including
+deblocking strengths and sample adaptive offset parameters where available.
+Filter settings describe inputs. Comparing native samples across a boundary
+establishes which pixels changed.
 
 The capture checks sample ranges and agreement with overlapping reconstructed
 blocks, verifies disabled stages and per-sample bypass, then compares the
@@ -728,7 +671,7 @@ The export retains neither the source buffer nor any decoder surfaces.
 | Sample dependencies | Decode captures native inputs. Core models stage-specific edges. Runtime verifies upstream samples under replay and size limits. App projects navigation and stop reasons. | Dependencies inspector and JSON export. |
 
 **Request identity.** Bind a detail request to source, revision, track, frame,
-decode generation and requested data. A pixel replay includes all three planes
+decode generation and requested data. A pixel replay includes all available planes
 and stages for the locked point. Match the tab and request generation on delivery. Reuse results
 only across verified appends. Growing a reverse query requires examining new
 pictures even when its original picture is unchanged. Cancel obsolete work on seek,
@@ -750,17 +693,13 @@ Keep temporal motion predictor dependencies separate from sample references.
 Report unavailable, unsupported, cancelled and damaged data explicitly. Avoid
 inferring transform boundaries from identical cells or pixel changes from filter flags.
 
-### Delivery plan and acceptance checks
+### Verifying an integration
 
-| Phase | Acquisition and interaction | Acceptance check |
-| --- | --- | --- |
-| 1 · Reference coverage (implemented) | Join active lists and motion cells. Show slice and frame coverage in the existing reference UI. | [Runtime fixtures](runtime/src/decode.rs) cover unused candidates, B-skip, crop, multiple slices and late damage. [Projection tests](app/src/projection/reference_usage.rs) cover duplicate targets, missing slots and cancellation. |
-| 2 · Paired references (implemented) | [Compare a chosen slot](#paired-references) while preserving the main selection, zoom and history. | [HEVC replay](runtime/src/decode.rs) maps #4 at (32, 32) to #3 at (28, 30). Comparing #5 with unused #4 produces no point. Tests cover fractional motion, different crops, zoom, late damage and cancelled replies. |
-| 3 · GOP and reverse queries (implemented) | [Scan GOPs](#gop-scans-and-reverse-queries), follow direct users, compare decode and display order, inspect reference and prediction overlays and estimate cell overlap. | [Scan tests](runtime/src/reference_scan.rs) cover cross-GOP edges, reordered pictures, zero use, cancellation, damage and range limits. [Store tests](gpui/src/stores/engine_store/scan.rs) cover navigation, appends and late damage. |
-| 4 · Prediction decisions (implemented) | [Inspect reference marking and replay a locked prediction unit](#prediction-decisions). | [AVC](decode/tests/avc.rs) checks subpartitions, prediction rules, Skip and Direct. [HEVC](decode/tests/hevc.rs) checks asymmetric splits, duplicate candidates and unused temporal inputs. Both verify weights and bidirectional motion against ordinary replay. |
-| 5 · Residual and reconstruction (implemented) | [Inspect native samples and coefficients](#residual-and-reconstruction) for the locked Y, Cb and Cr blocks. | [AVC](decode/tests/avc.rs) covers 4×4, 8×8, DC routing, weighted Skip, CAVLC scans and PCM. [HEVC](decode/tests/hevc.rs) covers clipping, uncoded blocks, transform skip, transquant bypass, chroma, 10/12-bit sources and pre-filter differences. |
-| 6 · In-loop filters (implemented) | [Compare native filter stages](#in-loop-filters) and step through changed samples at a locked point. | [AVC](decode/tests/avc.rs) checks inner and macroblock edges and all three disable modes. [HEVC](decode/tests/hevc.rs) checks both merge directions, bypass, disabled stages and native output against ordinary single-call filtering before preview conversion. |
-| 7 · Dependency tracing (implemented) | [Follow sample inputs](#sample-dependencies) for a locked region and export the verified graph and its incomplete paths. | [AVC](decode/src/avc/inputs.rs) and [HEVC](decode/src/hevc/inputs.rs) verify every interpolation phase. [Traversal tests](runtime/src/dependencies.rs) cover both lists, edge extension, value mismatches, cancellation, budget limits and export. [Store tests](gpui/src/stores/engine_store/prediction.rs) reject stale completions. |
+Exercise a [binding across two readers](inputs/src/video/tests.rs), an
+[empty host](core/tests/host.rs) and the installed desktop providers.
+Keep [dependency checks](../.github/workflows/ci.yml) for the CLI and minimal
+builds. Verify picture order, source ranges, unsupported profiles and damaged
+records independently of pixel reconstruction.
 
 For each new observation, compare trace-on and trace-off output, random seeks
 and sequential replay. Exercise stale completions, large frames and cancellation
@@ -1106,7 +1045,7 @@ preserves channel positions in the WAVE channel mask when the layout is known.
 | Change | Start here | Check |
 | --- | --- | --- |
 | New container or transport | Supply a [reader](inputs/src/ingest/detect.rs) or a [live driver](live/src/capture/drivers.rs). | Check packet links, source spans and [export support](inputs/src/export.rs). |
-| New codec analysis | Register a [video analyzer](inputs/src/index.rs) or [audio binding](inputs/src/audio.rs) and expose its [syntax](inputs/src/inspect.rs). | Verify the track’s own relationships and views with playback disabled. |
+| New codec analysis | Register a [video binding](inputs/src/video/mod.rs) or [audio binding](inputs/src/audio.rs) and expose its [syntax](inputs/src/inspect.rs). | Verify the track’s own relationships and views with playback disabled. |
 | New preview backend | Register a [decoder](decode/src/lib.rs) with its supported probes. | Test configuration changes, cancellation and unsupported samples. |
 | New query or diagnostic | Use `syntax.<path>` for an existing syntax value. For a stored field add a descriptor and evaluator to [the schema](core/src/schema.rs). Add stream-wide rules to [the doctor](inputs/src/doctor.rs). | Compare matches and issue links after each append with a fresh analysis. |
 | New interaction or view | Define a [command](app/src/command.rs) and reducer behavior for shared state. [`SemanticAction`](app/src/projection/mod.rs) pairs a label with a `ViewTarget`, such as applying a filter or highlighting bytes. For a new stage kind update [the projection](app/src/projection/stage.rs), `stage_for` and [default registration](gpui/src/presenters/registry.rs). | Exercise the reducer without GPUI, then check panel behavior across tab switches, filter changes and late updates. |

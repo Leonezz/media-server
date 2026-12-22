@@ -1,533 +1,412 @@
-//! Base-layer pixel and coding-block reconstruction from an indexed
-//! access unit. The picture tracker owns POC, reference marking and list order.
-//! Decode each segment once and capture its actual 4×4 prediction state before
-//! reducing the motion field to the 16×16 samples needed for future TMVP.
+//! Feed indexed VCL units to the native decoder and check the resulting
+//! picture identity before exposing preview samples or observations.
 
-use std::{collections::HashMap, sync::Arc};
-
-use rusty_h265::{
-    DEFAULT_MAX_LUMA_SAMPLES, Error, Picture,
-    bits::BitReader,
-    ctu::{Ablate, ScalingFactors, SliceDecoder, SliceInputs},
-    decoder::{CurrentPicture, FilterScratch, RefLists, RefPic},
-    filters::apply_in_loop_filters,
-    nal::{NalHeader, unescape},
-    pic::PicState,
-    ps::{TileLayout, parse_pps, parse_sps},
-    slice::parse_slice_header,
+use analyzer_core::{
+    AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
+    ReferenceTarget, SliceKind,
 };
-use tokio_util::bytes::Bytes;
-
+use analyzer_inputs::DecoderParameters;
+use analyzer_playback::{DecodedVideoFrame, PlaneLayout, YuvMatrix};
 use codec_hevc::{
-    picture::{Reference, ReferenceTarget},
-    slice::DecoderParameterSets,
+    decode::{AccessUnit, Capture, DecodeError, DecodedPicture, Decoder, Inspection, Segment},
+    picture::ReferenceTarget as Target,
+    slice::SliceType,
 };
 
-use super::HevcBlockMap;
-use crate::errors::VideoIssue;
+use wire_codec::{InspectFocus, SyntaxTree};
 
-/// Unframed VCL NAL and the active L0/L1 picture IDs from the same segment.
-pub(super) struct CodedSegment {
-    pub nal: Bytes,
-    pub lists: [Vec<u32>; 2],
+use crate::{errors::VideoIssue, prediction};
+
+use super::{HevcBlockMap, decode_start, inputs::Probe};
+
+pub(super) enum Request<'a> {
+    Reference,
+    Display {
+        blocks: bool,
+        capture: Option<&'a mut prediction::Capture>,
+    },
+    Syntax {
+        segment: usize,
+        focus: InspectFocus,
+        tree: &'a mut Option<SyntaxTree>,
+    },
 }
 
-pub(super) struct AccessUnit<'a> {
-    pub id: u32,
-    pub poc: i64,
-    pub parameters: DecoderParameterSets<'a>,
-    pub rps: Vec<Reference>,
-    pub segments: Vec<CodedSegment>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Output {
-    ReferenceOnly,
-    Preview,
-    Inspect,
-}
-
-/// Cropped 8-bit 4:2:0 planes. Block coordinates use the same visible origin.
-pub(super) struct Preview {
-    pub width: u32,
-    pub height: u32,
-    pub bit_depth: u8,
-    pub planes: [Vec<u8>; 3],
-    pub blocks: Option<HevcBlockMap>,
-}
-
-/// One replay cursor. Only pictures retained by the indexed RPS survive
-/// between access units. The block map never retains the DPB or source bytes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Reconstructor {
-    dpb: HashMap<u32, Arc<Picture>>,
-    scratch: FilterScratch,
+    decoder: Decoder,
+    first: Option<FrameId>,
+    /// A cold CRA starts with PicOrderCntMsb zero. All subsequent POCs and
+    /// reference targets differ from the continuous index by this same shift.
+    poc_shift: i64,
+}
+
+fn segments<'a>(
+    session: &'a AnalysisSession,
+    id: FrameId,
+    picture: &PictureReferences,
+) -> Result<Vec<Segment<'a>>, VideoIssue> {
+    picture
+        .slices
+        .iter()
+        .map(|slice| {
+            let unit = session
+                .sub_unit(slice.sub_unit_id)
+                .filter(|u| u.frame_id == id)
+                .ok_or("Missing HEVC segment")?;
+            let sets = session
+                .hevc_parameter_sets(unit.id)
+                .ok_or("Missing HEVC parameter sets at the slice")?;
+            let nal = session.source.slice_bytes(unit.byte_range.clone())?;
+            Ok(Segment { sets, nal })
+        })
+        .collect()
+}
+
+fn verify(
+    index: &PictureReferences,
+    decoded: &DecodedPicture,
+    previous_shift: i64,
+) -> Result<i64, VideoIssue> {
+    let picture = &decoded.picture;
+    let shift = if picture.reset {
+        index
+            .poc
+            .checked_sub(picture.poc)
+            .filter(|shift| {
+                *shift == 0
+                    || (!index.dpb.marking.is_random_access_reset()
+                        && decoded
+                            .cold_cra_period
+                            .is_some_and(|period| shift % period == 0))
+            })
+            .ok_or("HEVC random access picture order disagrees with the index")?
+    } else {
+        previous_shift
+    };
+    let PictureDetails::ReferenceSet {
+        pps_id,
+        decode_start,
+        temporal_id,
+        skipped_rasl,
+        rps,
+    } = &index.details
+    else {
+        return Err("Missing HEVC reference picture set".into());
+    };
+    if picture.poc.checked_add(shift) != Some(index.poc)
+        || picture.pps_id != *pps_id
+        || picture.decode_start.map(FrameId) != *decode_start
+        || picture.temporal_id != *temporal_id
+        || picture.skipped_rasl != *skipped_rasl
+        || index.is_reference != picture.is_reference
+        || index.slices.len() != picture.slices.len()
+        || rps.len() != picture.rps.len()
+    {
+        return Err("HEVC picture identity disagrees with the index".into());
+    }
+    for (a, b) in index.slices.iter().zip(&picture.slices) {
+        let kind = match b.slice_type {
+            SliceType::I => SliceKind::I,
+            SliceType::P => SliceKind::P,
+            SliceType::B => SliceKind::B,
+        };
+        if a.dependent != b.dependent
+            || a.slice_type != kind
+            || a.lists.iter().zip(&b.lists).any(|(expected, actual)| {
+                expected
+                    .iter()
+                    .copied()
+                    .ne(actual.iter().map(|id| id.map(FrameId)))
+            })
+        {
+            return Err("HEVC reference lists disagree with the indexed segment".into());
+        }
+    }
+    for (a, b) in rps.iter().zip(&picture.rps) {
+        let same = match (a.target, b.target) {
+            (ReferenceTarget::ShortTerm(x), Target::ShortTerm(y))
+            | (ReferenceTarget::LongTerm(x), Target::LongTerm(y)) => {
+                y.checked_add(shift) == Some(x)
+            }
+            (ReferenceTarget::LongTermLsb(x), Target::LongTermLsb(y)) => x == y,
+            _ => false,
+        };
+        // Unused prior-GOP references can be absent after a cold restart.
+        let prior_gop = !b.used
+            && b.id.is_none()
+            && a.frame_id
+                .zip(*decode_start)
+                .is_some_and(|(id, anchor)| id < anchor);
+        if !same || a.used != b.used || (!prior_gop && a.frame_id != b.id.map(FrameId)) {
+            return Err("HEVC reference picture set disagrees with the index".into());
+        }
+    }
+    Ok(shift)
 }
 
 impl Reconstructor {
-    pub(super) fn decode(
+    pub fn push(
         &mut self,
-        unit: AccessUnit<'_>,
-        output: Output,
-        mut capture: Option<&mut crate::prediction::Capture>,
-        mut cancelled: impl FnMut() -> bool,
-    ) -> Result<Option<Preview>, VideoIssue> {
-        let mut cur = begin_picture(&unit)?;
-        let mut next_ts = 0;
-        for segment in &unit.segments {
-            if cancelled() {
+        session: &AnalysisSession,
+        frame: &MediaFrame,
+        request: Request<'_>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<DecodedPicture>, VideoIssue> {
+        let id = frame.id;
+        if matches!(frame.kind, FrameKind::Config | FrameKind::Signaling) {
+            return Ok(None);
+        }
+        let Some(picture) = session.picture_references(id) else {
+            if let Some(error) = session.reference_error(id) {
+                return Err(VideoIssue::from(error.clone()));
+            }
+            // A standalone parameter set, delimiter or SEI updates no pixels.
+            return Ok(None);
+        };
+        let segments = segments(session, id, picture)?;
+        // EOS/EOB close the preceding sequence outside the VCL units we
+        // feed this decoder. The index accounts for these layer-specific
+        // markers. A CRA following one is a fresh access point even during
+        // continuous playback, unlike a CRA within the same open GOP.
+        if picture.dpb.marking.is_random_access_reset() {
+            *self = Self::default();
+        }
+        let mut receive;
+        let (blocks, mut probe, inspect) = match request {
+            Request::Reference => (false, None, None),
+            Request::Display { blocks, capture } => {
+                (blocks, capture.map(|c| Probe::new(c, self.poc_shift)), None)
+            }
+            Request::Syntax {
+                segment,
+                focus,
+                tree,
+            } => {
+                receive = |page| *tree = Some(page);
+                (
+                    false,
+                    None,
+                    Some(Inspection {
+                        segment,
+                        focus: Some(focus),
+                        receive: &mut receive,
+                    }),
+                )
+            }
+        };
+        let capture = Capture {
+            blocks,
+            watch: probe.as_mut().map(Probe::watch),
+            inspect,
+        };
+        let decoded = self
+            .decoder
+            .decode(
+                AccessUnit {
+                    id: id.0,
+                    segments: &segments,
+                },
+                capture,
+                cancelled,
+            )
+            .map_err(|e| match e {
+                DecodeError::Cancelled => VideoIssue::Cancelled,
+                error => VideoIssue::from(error),
+            })?;
+        let start = *self.first.get_or_insert(id);
+        let Some(decoded) = decoded else {
+            if decode_start(picture).is_none_or(|anchor| anchor < start) {
+                return Ok(None);
+            }
+            return Err("HEVC skipped a required leading picture".into());
+        };
+        self.poc_shift = verify(picture, &decoded, self.poc_shift)?;
+        if let Some(probe) = probe {
+            probe.finish(&decoded, &segments)?;
+        }
+        Ok(Some(decoded))
+    }
+}
+
+pub(super) fn preview(
+    session: &AnalysisSession,
+    frame: &MediaFrame,
+    decoded: DecodedPicture,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<DecodedVideoFrame, VideoIssue> {
+    let image = decoded.image;
+    let depth = image.bit_depth;
+    let mut data: [Vec<u8>; 3] = Default::default();
+    for (c, out) in data.iter_mut().enumerate() {
+        let crop = image.crop.component(c);
+        out.reserve_exact(crop.width * crop.height);
+        for y in crop.y..crop.y + crop.height {
+            if y.is_multiple_of(32) && cancelled() {
                 return Err(VideoIssue::Cancelled);
             }
-            let [l0, l1] = &segment.lists;
-            let refs = RefLists {
-                l0: self.resolve(l0, &unit.rps, &cur)?,
-                l1: self.resolve(l1, &unit.rps, &cur)?,
-            };
-            let selected = capture
-                .as_deref_mut()
-                .filter(|p| p.slice == cur.headers.len());
-            decode_segment(&mut cur, segment, refs, &mut next_ts, selected)?;
-        }
-        if next_ts != cur.tiles.ts_to_rs.len() {
-            return Err(VideoIssue::MissingCtu(cur.tiles.ts_to_rs[next_ts]));
-        }
-        if cancelled() {
-            return Err(VideoIssue::Cancelled);
-        }
-
-        if let Some(capture) = capture {
-            super::trace::filter_picture(&mut cur, &mut self.scratch, capture, &mut cancelled)?;
-            // Keep the pre-picture DPB intact. The caller parks the cursor
-            // before this AU, never after an uncommitted reference picture.
-            return Ok(Some(preview(&cur, output)?));
-        }
-        apply_in_loop_filters(&mut cur, &mut self.scratch);
-        let preview = if output == Output::ReferenceOnly {
-            None
-        } else {
-            Some(preview(&cur, output)?)
-        };
-        // HEVC §8.5.3.2.9 uses the collocated motion at each 16×16 origin.
-        let st = &cur.state;
-        cur.pic.motion16_w = st.width.div_ceil(16);
-        cur.pic
-            .motion16
-            .reserve(cur.pic.motion16_w * st.height.div_ceil(16));
-        for y in (0..st.height).step_by(16) {
-            for x in (0..st.width).step_by(16) {
-                cur.pic.motion16.push(st.motion[st.idx4(x, y)]);
-            }
-        }
-        self.dpb
-            .retain(|&id, _| unit.rps.iter().any(|r| r.id == Some(id)));
-        self.dpb.insert(unit.id, Arc::new(cur.pic));
-        Ok(preview)
-    }
-
-    fn resolve(
-        &self,
-        ids: &[u32],
-        rps: &[Reference],
-        cur: &CurrentPicture,
-    ) -> rusty_h265::Result<Vec<RefPic>> {
-        ids.iter()
-            .map(|&id| {
-                let entry = rps
+            let start = y * image.stride(c) + crop.x;
+            out.extend(
+                image.planes[c][start..start + crop.width]
                     .iter()
-                    .find(|r| r.used && r.id == Some(id))
-                    .ok_or_else(|| Error::invalid("active reference not in current RPS"))?;
-                let pic = self
-                    .dpb
-                    .get(&id)
-                    .ok_or_else(|| Error::invalid(format!("missing reference picture #{id}")))?;
-                let poc = i64::from(pic.poc);
-                let matches = match entry.target {
-                    ReferenceTarget::ShortTerm(p) | ReferenceTarget::LongTerm(p) => poc == p,
-                    ReferenceTarget::LongTermLsb(lsb) => {
-                        poc.rem_euclid(1i64 << cur.sps.log2_max_poc_lsb) == i64::from(lsb)
-                    }
-                };
-                if !matches
-                    || pic.width() != cur.pic.width()
-                    || pic.height() != cur.pic.height()
-                    || pic.bit_depth_luma != cur.pic.bit_depth_luma
-                {
-                    return Err(Error::invalid(
-                        "reference picture does not match the active sequence",
-                    ));
-                }
-                Ok(RefPic {
-                    pic: Arc::clone(pic),
-                    poc: pic.poc,
-                    is_long_term: !matches!(entry.target, ReferenceTarget::ShortTerm(_)),
-                })
-            })
-            .collect()
-    }
-}
-
-fn header(segment: &CodedSegment) -> rusty_h265::Result<NalHeader> {
-    NalHeader::parse(&segment.nal)
-        .filter(|h| h.layer_id == 0 && h.nal_type.is_vcl())
-        .ok_or_else(|| Error::invalid("expected a base-layer VCL NAL"))
-}
-
-fn begin_picture(unit: &AccessUnit<'_>) -> rusty_h265::Result<CurrentPicture> {
-    let nal = header(
-        unit.segments
-            .first()
-            .ok_or_else(|| Error::invalid("missing slice"))?,
-    )?;
-    let poc = i32::try_from(unit.poc).map_err(|_| Error::invalid("POC out of range"))?;
-    let params = &unit.parameters;
-    let sps = Arc::new(parse_sps(&params.sps.rbsp_payload())?);
-    let pps = Arc::new(parse_pps(&params.pps.rbsp_payload())?);
-    // The low-level slice interface leaves activation and resource limits to
-    // the caller. Check both before creating tile maps, sample planes or CTUs.
-    if !analyzer_inputs::model::supports_hevc_preview_format(
-        sps.chroma_format_idc,
-        sps.bit_depth_luma,
-        sps.bit_depth_chroma,
-    ) {
-        return Err(Error::unsupported(
-            "preview requires 4:2:0 with 8, 10 or 12 bits per component",
-        ));
-    }
-    if !matches!(sps.ptl.profile(), 0..=5)
-        || !pps.is_v1_only()
-        || sps.multilayer_extension
-        || sps.ext_3d
-        || sps.scc_extension
-        || sps.rext.extended_precision_processing
-        || sps.rext.cabac_bypass_alignment
-    {
-        return Err(Error::unsupported("unsupported HEVC profile or extension"));
-    }
-    let (width, height) = sps.output_size();
-    if pps.sps_id != sps.id
-        || sps.log2_max_poc_lsb as u32 != params.poc_lsb_bits
-        || sps.bit_depth_luma != params.sequence.bit_depth_luma.get()
-        || width != params.sequence.cropped_width()
-        || height != params.sequence.cropped_height()
-        || pps.log2_sao_offset_scale_luma > sps.bit_depth_luma.saturating_sub(10)
-        || pps.log2_sao_offset_scale_chroma > sps.bit_depth_chroma.saturating_sub(10)
-        || pps.diff_cu_qp_delta_depth > sps.log2_ctb_size - sps.log2_min_cb_size
-    {
-        return Err(Error::invalid("inconsistent parameter sets"));
-    }
-    if u64::from(sps.width) * u64::from(sps.height) > DEFAULT_MAX_LUMA_SAMPLES
-        || unit.rps.len() > 16
-        || unit.segments.len() > usize::from(u16::MAX)
-        || unit.segments.len() > sps.pic_size_in_ctbs as usize
-    {
-        return Err(Error::invalid("HEVC picture exceeds decoder limits"));
-    }
-    let tiles = Arc::new(TileLayout::new(&sps, &pps)?);
-    let state = PicState::new(&sps, &tiles);
-    let mut pic = Picture::new(
-        sps.width as usize,
-        sps.height as usize,
-        1,
-        sps.bit_depth_luma,
-        sps.bit_depth_chroma,
-    );
-    pic.crop = (
-        (2 * sps.conf_win[0]) as usize,
-        (2 * sps.conf_win[2]) as usize,
-        width as usize,
-        height as usize,
-    );
-    pic.poc = poc;
-    let scaling = if sps.scaling_list_enabled {
-        pps.scaling_list
-            .as_ref()
-            .or(sps.scaling_list.as_ref())
-            .map(ScalingFactors::new)
-    } else {
-        None
-    };
-    Ok(CurrentPicture {
-        pic,
-        poc,
-        sps,
-        pps,
-        tiles,
-        state,
-        scaling,
-        nal_type: nal.nal_type,
-        temporal_id: nal.temporal_id,
-        output_flag: true,
-        pts: None,
-        last_indep_header: None,
-        ref_lists: Vec::new(),
-        slice_segments: 0,
-        num_refs: unit.rps.iter().filter(|r| r.used).count(),
-        errored: false,
-        store: Default::default(),
-        headers: Vec::new(),
-        slice_addr_rs: 0,
-        expected_hash: None,
-    })
-}
-
-fn decode_segment(
-    cur: &mut CurrentPicture,
-    segment: &CodedSegment,
-    refs: RefLists,
-    next_ts: &mut usize,
-    capture: Option<&mut crate::prediction::Capture>,
-) -> rusty_h265::Result<()> {
-    let nal = header(segment)?;
-    let rbsp = unescape(&segment.nal[2..]);
-    let sh = parse_slice_header(
-        &mut BitReader::new(&rbsp.data),
-        &nal,
-        &|id| (id == cur.pps.id).then_some((&cur.sps, &cur.pps)),
-        cur.last_indep_header.as_ref(),
-    )?;
-    let poc_lsb = cur.poc.rem_euclid(1 << cur.sps.log2_max_poc_lsb) as u32;
-    if nal.nal_type != cur.nal_type
-        || nal.temporal_id != cur.temporal_id
-        || sh.first_slice_segment_in_pic != cur.headers.is_empty()
-        || sh.poc_lsb != poc_lsb
-        || refs.l0.len() != usize::from(sh.num_ref_idx_l0_active)
-        || refs.l1.len() != usize::from(sh.num_ref_idx_l1_active)
-    {
-        return Err(Error::invalid(
-            "slice does not match indexed picture or reference lists",
-        ));
-    }
-    // Segment addresses use raster order, but CABAC advances in tile-scan
-    // order. Reject gaps and overlaps before a later slice overwrites any CTU.
-    if cur.tiles.ts_to_rs.get(*next_ts) != Some(&sh.segment_address) {
-        return Err(Error::invalid(
-            "missing CTU or overlapping HEVC slice segments",
-        ));
-    }
-    if !sh.dependent_slice_segment {
-        cur.slice_addr_rs = sh.segment_address as i32;
-        cur.last_indep_header = Some(sh.clone());
-    }
-    let inputs = SliceInputs {
-        sps: &cur.sps,
-        pps: &cur.pps,
-        sh: &sh,
-        tiles: &cur.tiles,
-        pic: &mut cur.pic,
-        st: &mut cur.state,
-        store: &mut cur.store,
-        rbsp: &rbsp,
-        scaling: cur.scaling.as_ref(),
-        refs: &refs,
-        poc: cur.poc,
-        ablate: Ablate::default(),
-        slice_addr_rs: cur.slice_addr_rs,
-        slice_idx: cur.headers.len() as u16,
-    };
-    let range = cur.sps.range_extension || cur.pps.range_extension;
-    if let Some(capture) = capture {
-        super::trace::decode(inputs, range, capture)?;
-    } else if range {
-        SliceDecoder::<true>::new(inputs)?.decode()?;
-    } else {
-        SliceDecoder::<false>::new(inputs)?.decode()?;
-    }
-    cur.headers.push(sh);
-    cur.ref_lists.push(refs);
-    cur.slice_segments += 1;
-    while let Some(&rs) = cur.tiles.ts_to_rs.get(*next_ts) {
-        if !cur.state.ctb_done[rs as usize] {
-            break;
-        }
-        *next_ts += 1;
-    }
-    Ok(())
-}
-
-fn preview(cur: &CurrentPicture, output: Output) -> Result<Preview, VideoIssue> {
-    // Reject inconsistent block metadata before copying or publishing the picture.
-    let blocks = (output == Output::Inspect)
-        .then(|| HevcBlockMap::from_picture(cur))
-        .transpose()?;
-    let (left, top, width, height) = cur.pic.crop;
-    let bit_depth = cur.pic.bit_depth_luma;
-    let planes = std::array::from_fn(|c| {
-        let shift = usize::from(c != 0);
-        let (x, y, w, h) = (left >> shift, top >> shift, width >> shift, height >> shift);
-        let mut data = Vec::with_capacity(w * h);
-        for row in y..y + h {
-            data.extend(
-                cur.pic.planes[c].row(row)[x..x + w]
-                    .iter()
-                    .map(|v| (v >> (bit_depth - 8)) as u8),
+                    .map(|v| (v >> (depth - 8)) as u8),
             );
         }
-        data
-    });
-    Ok(Preview {
-        width: width as u32,
-        height: height as u32,
-        bit_depth,
-        planes,
-        blocks,
+    }
+    let [y_plane, u_plane, v_plane] = data;
+    // Preserve the existing BT.709 fallback for an unspecified matrix.
+    let matrix = image.matrix_coeffs.filter(|&v| v != 2).unwrap_or(1);
+    Ok(DecodedVideoFrame {
+        width: image.crop.width as u32,
+        height: image.crop.height as u32,
+        layout: PlaneLayout::Yuv420,
+        matrix: YuvMatrix::from_cicp(matrix, image.full_range),
+        source_bit_depth: depth,
+        blocks: decoded.blocks.map(HevcBlockMap::new).map(|map| {
+            let geometry = map.picture_geometry();
+            crate::blocks::indexed(map, geometry, session, frame.id)
+        }),
+        block_error: None,
+        y_plane,
+        u_plane,
+        v_plane,
+        pts_ms: frame.pts_ms,
+        label: format!("{} (HEVC, {}-bit)", frame.summary, depth),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::num::TryFromIntError;
-
-    use analyzer_core::{ByteSource, FrameId, FrameKind};
-    use rusty_h265::pic::{PRED_INTER, PRED_NONE};
-    use yams_diagnostics::{DiagnosticReport, find_source};
-
     use super::*;
-    use crate::{
-        FrameError,
-        hevc::{HevcBlockError, access_unit, permanent_failure},
-    };
 
-    // Start with an actual two-slice IDR. Inject inconsistent decoder metadata
-    // only after both segments have been reconstructed successfully.
-    fn picture() -> (FrameId, CurrentPicture) {
-        let bytes = Bytes::from_static(include_bytes!("../../tests/open_gop.h265"));
-        let source = ByteSource::from_bytes("private.h265", bytes);
-        let session =
-            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
-                .unwrap();
-        let id = session
+    fn sample() -> (AnalysisSession, Vec<FrameId>) {
+        let session = analyzer_inputs::Inputs::from_source(
+            analyzer_core::ByteSource::from_bytes(
+                "slices.h265",
+                include_bytes!("../../tests/open_gop.h265")
+                    .as_slice()
+                    .into(),
+            ),
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+        )
+        .unwrap();
+        let frames = session
             .frames
             .iter()
-            .find(|f| f.kind == FrameKind::VideoKey)
+            .filter(|f| session.picture_references(f.id).is_some())
+            .map(|f| f.id)
+            .collect();
+        (session, frames)
+    }
+
+    fn picture(
+        decoder: &mut Reconstructor,
+        session: &AnalysisSession,
+        id: FrameId,
+    ) -> DecodedPicture {
+        decoder
+            .push(
+                session,
+                session.frame(id).unwrap(),
+                Request::Display {
+                    blocks: true,
+                    capture: None,
+                },
+                &mut || false,
+            )
             .unwrap()
-            .id;
-        let unit = access_unit(&session, id, session.picture_references(id).unwrap()).unwrap();
-        let mut cur = begin_picture(&unit).unwrap();
-        let mut next_ts = 0;
-        for segment in &unit.segments {
-            decode_segment(&mut cur, segment, RefLists::default(), &mut next_ts, None).unwrap();
-        }
-        assert_eq!(next_ts, cur.tiles.ts_to_rs.len());
-        let blocks = preview(&cur, Output::Inspect).unwrap().blocks.unwrap();
-        let block = blocks.at(0, 32).unwrap();
-        assert_eq!((block.ctu_address, block.slice_index), (3, 1));
-        (id, cur)
+            .unwrap()
     }
 
-    fn rejected(cur: &CurrentPicture, id: FrameId, code: &str) -> FrameError {
-        let Err(issue) = preview(cur, Output::Inspect) else {
-            panic!("published a picture with inconsistent HEVC blocks");
+    #[test]
+    fn source_index_must_agree_with_each_slice_and_decoded_reference() {
+        let (session, ids) = sample();
+        let mut decoder = Reconstructor::default();
+        let first = picture(&mut decoder, &session, ids[0]);
+        let idr = session.picture_references(ids[0]).unwrap();
+        assert_eq!(verify(idr, &first, 256).unwrap(), 0);
+        let mut wrong = idr.clone();
+        wrong.poc += 256;
+        assert!(verify(&wrong, &first, 0).is_err());
+        let second = picture(&mut decoder, &session, ids[1]);
+        let index = session.picture_references(ids[1]).unwrap();
+        let reject = |change: fn(&mut PictureReferences)| {
+            let mut wrong = index.clone();
+            change(&mut wrong);
+            assert!(verify(&wrong, &second, 0).is_err());
         };
-        assert!(matches!(issue, VideoIssue::HevcBlocks(_)));
-        assert!(permanent_failure(&issue));
-        let error = issue.at(id, "hevc.decode");
-        assert!(find_source::<HevcBlockError>(&error).is_some());
-        assert!(find_source::<Error>(&error).is_none());
-        let report = DiagnosticReport::capture(&error);
-        assert_eq!(report.code(), code);
-        assert_eq!(report.frames()[0].operation(), "decode.video");
-        assert!(report.frames()[1].location().file().ends_with("blocks.rs"));
-        assert!(!report.truncated());
-        let text = report.to_string();
-        assert!(text.contains(&format!("frame_id={}", id.0)));
-        assert!(text.contains("stage=hevc.decode"));
-        assert!(text.contains("poc=0"));
-        assert!(!format!("{error} {error:?} {text}").contains("private.h265"));
-        error
-    }
-
-    #[test]
-    fn slice_and_window_failures_reach_the_selected_picture() {
-        let (id, mut cur) = picture();
-        cur.headers[1].slice_qp = 256;
-        let error = rejected(&cur, id, "hevc.slice_qp");
-        assert!(find_source::<TryFromIntError>(&error).is_some());
-        assert!(error.to_string().contains("Invalid HEVC slice QP 256"));
-        let report = DiagnosticReport::capture(&error);
-        assert_eq!(report.frames()[1].operation(), "hevc.ctu");
-        for field in ["ctu_address=3", "slice_index=1", "qp=256"] {
-            assert!(report.to_string().contains(field));
-        }
-        cur.headers.truncate(1);
-        let error = rejected(&cur, id, "hevc.missing_slice_header");
-        assert!(
-            DiagnosticReport::capture(&error)
-                .to_string()
-                .contains("headers=1")
-        );
-
-        cur.pic.crop.2 = cur.state.width + 1;
-        let error = rejected(&cur, id, "hevc.conformance_window");
-        let text = DiagnosticReport::capture(&error).to_string();
-        assert!(text.contains("width=97"));
-        assert!(text.contains("coded_width=96"));
-    }
-
-    #[test]
-    fn motion_errors_identify_the_cell_and_preserve_the_index_conversion() {
-        let (id, mut cur) = picture();
-        let index = cur.state.idx4(0, 32);
-        cur.state.cell[index].pred_mode = PRED_NONE;
-        rejected(&cur, id, "hevc.undecoded_cu");
-        cur.state.cell[index].pred_mode = PRED_INTER;
-        cur.state.motion[index].pred_flags = 2;
-        cur.state.motion[index].ref_idx[1] = -1;
-        let error = rejected(&cur, id, "hevc.negative_ref_index");
-        assert!(find_source::<TryFromIntError>(&error).is_some());
-
-        cur.state.motion[index].ref_idx[1] = 0;
-        rejected(&cur, id, "hevc.ref_index");
-        cur.ref_lists[1].l1.push(RefPic {
-            pic: Picture::new(8, 8, 1, 8, 8).into(),
-            poc: 4,
-            is_long_term: false,
+        reject(|i| i.poc += 1);
+        reject(|i| i.is_reference = !i.is_reference);
+        reject(|i| i.slices.truncate(1));
+        reject(|i| i.slices[1].dependent = true);
+        reject(|i| i.slices[1].lists[0][0] = None);
+        reject(|i| {
+            if let PictureDetails::ReferenceSet { pps_id, .. } = &mut i.details {
+                *pps_id += 1;
+            }
         });
-        cur.state.motion[index].ref_poc[1] = -7;
-        let error = rejected(&cur, id, "hevc.reference_poc");
-        let report = DiagnosticReport::capture(&error);
-        assert_eq!(report.frames()[1].operation(), "hevc.cell");
-        let text = report.to_string();
-        for field in [
-            "ctu_address=3",
-            "slice_index=1",
-            "list=1",
-            "index=0",
-            "expected_poc=4",
-            "actual_poc=-7",
-        ] {
-            assert!(text.contains(field), "{text}");
-        }
-        assert!(text.contains(&format!("cell_index={index}")));
-        let replay = crate::PredictionError::from(error);
-        assert_eq!(DiagnosticReport::capture(&replay), report);
-        assert!(matches!(
-            find_source::<HevcBlockError>(&replay),
-            Some(HevcBlockError::ReferencePoc {
-                list: 1,
-                index: 0,
-                ..
-            })
-        ));
-        cur.ref_lists.truncate(1);
-        rejected(&cur, id, "hevc.missing_ref_lists");
+        reject(|i| {
+            if let PictureDetails::ReferenceSet { rps, .. } = &mut i.details {
+                rps[0].frame_id = None;
+            }
+        });
+        reject(|i| {
+            if let PictureDetails::ReferenceSet { rps, .. } = &mut i.details {
+                rps[0].used = !rps[0].used;
+            }
+        });
+        assert!(segments(&session, ids[0], index).is_err());
     }
 
     #[test]
-    fn only_deterministic_reconstruction_failures_are_permanent() {
-        for issue in [
-            VideoIssue::Cancelled,
-            Error::Again.into(),
-            Error::Eof.into(),
-        ] {
-            assert!(!permanent_failure(&issue));
+    fn only_complete_poc_cycles_are_ambiguous_after_a_cold_cra() {
+        let (session, ids) = sample();
+        let cra = picture(&mut Reconstructor::default(), &session, ids[5]);
+        let period = cra.cold_cra_period.unwrap();
+        for shift in [1, period, -period] {
+            let mut index = session.picture_references(ids[5]).unwrap().clone();
+            index.poc += shift;
+            let PictureDetails::ReferenceSet { rps, .. } = &mut index.details else {
+                unreachable!()
+            };
+            for entry in rps {
+                match &mut entry.target {
+                    ReferenceTarget::LongTermLsb(_) => {}
+                    ReferenceTarget::ShortTerm(x) | ReferenceTarget::LongTerm(x) => *x += shift,
+                }
+            }
+            if shift == 1 {
+                assert!(verify(&index, &cra, 0).is_err());
+            } else {
+                assert_eq!(verify(&index, &cra, 0).unwrap(), shift);
+            }
         }
-        for issue in [
-            VideoIssue::MissingCtu(3),
-            Error::invalid("inconsistent picture").into(),
-            Error::unsupported("unsupported picture").into(),
-            Error::Unimplemented("unimplemented picture").into(),
-        ] {
-            assert!(permanent_failure(&issue));
-        }
+    }
+
+    #[test]
+    fn crop_clips_visible_cells_but_keeps_coded_ctu_and_slice_indices() {
+        let (session, ids) = sample();
+        let original = picture(&mut Reconstructor::default(), &session, ids[0]);
+        let mut raw = original.blocks.unwrap();
+        assert_eq!((raw.width, raw.height), (96, 64));
+        raw.crop = codec_hevc::decode::Rect {
+            x: 2,
+            y: 2,
+            width: 92,
+            height: 60,
+        };
+        let blocks = HevcBlockMap::new(raw);
+        let first = blocks.at(0, 0).unwrap();
+        assert_eq!(first.cell, prediction::rect(0, 0, 2, 2));
+        assert_eq!(first.ctu, prediction::rect(0, 0, 30, 30));
+        assert_eq!(blocks.at(0, 29).unwrap().slice_index, 0);
+        assert_eq!(blocks.at(0, 30).unwrap().slice_index, 1);
+        let last = blocks.at(91, 59).unwrap();
+        assert_eq!(last.cell, prediction::rect(90, 58, 2, 2));
+        assert_eq!(last.ctu_address, 5);
+        assert_eq!(last.slice_index, 1);
+        assert_eq!(blocks.at(92, 0), None);
+        assert_eq!(blocks.at(0, 60), None);
+        crate::blocks::assert_prediction_grid(&blocks, 92, 60);
     }
 }

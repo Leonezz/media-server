@@ -1,22 +1,15 @@
 //! Common probes over backend-specific maps. Reference scans read prediction
 //! cells directly and leave coefficient and filter details to the viewport.
 
-use analyzer_core::model::{PictureGeometry, PredictionCell};
+use analyzer_core::{AnalysisSession, FrameId, SubUnitId, model::PictureGeometry};
+use analyzer_playback::{BlockMap, BlockProbe, CodingRegion, MotionGrid};
+use std::fmt::Debug;
 
-use crate::{AvcBlockMap, BlockRect, HevcBlockMap, MotionVector};
+use crate::{BlockRect, MotionVector};
 
-pub use analyzer_playback::model::{BlockDetails, VideoBlock};
-
-/// Both backends keep signed list indices with -1 denoting an unused list.
-pub(crate) fn motion_vectors(
-    indices: [i8; 2],
-    vectors: [[i16; 2]; 2],
-) -> [Option<MotionVector>; 2] {
-    std::array::from_fn(|i| {
-        let ref_idx = u8::try_from(indices[i]).ok()?;
-        let [dx, dy] = vectors[i];
-        Some(MotionVector { dx, dy, ref_idx })
-    })
+/// Map one active reference. Each decoder owns its absent-list encoding.
+pub(crate) fn motion_vector(ref_idx: u8, [dx, dy]: [i16; 2]) -> MotionVector {
+    MotionVector { dx, dy, ref_idx }
 }
 
 /// Clip the square containing a coded pixel to the displayed viewport. The
@@ -34,170 +27,87 @@ pub(crate) fn visible_square(crop: BlockRect, x: u32, y: u32, size: u32) -> Bloc
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum VideoBlockMap {
-    Avc(AvcBlockMap),
-    Hevc(HevcBlockMap),
+/// Bind the native grid to the indexed units of this exact picture. Only
+/// identifiers are retained, never a session, sample buffer or decoder state.
+#[derive(Debug, PartialEq, Eq)]
+struct IndexedGrid<M> {
+    map: M,
+    geometry: PictureGeometry,
+    units: Box<[SubUnitId]>,
 }
 
-impl analyzer_playback::BlockProbe for VideoBlockMap {
+pub(crate) fn indexed<M: MotionGrid + Debug + Eq + 'static>(
+    map: M,
+    geometry: PictureGeometry,
+    session: &AnalysisSession,
+    frame: FrameId,
+) -> BlockMap {
+    let units = session
+        .picture_references(frame)
+        .into_iter()
+        .flat_map(|picture| picture.slices.iter().map(|s| s.sub_unit_id))
+        .collect();
+    BlockMap::new(IndexedGrid {
+        map,
+        geometry,
+        units,
+    })
+}
+
+impl<M: MotionGrid + Debug + Eq + 'static> BlockProbe for IndexedGrid<M> {
     fn picture_geometry(&self) -> PictureGeometry {
-        self.picture_geometry()
+        self.geometry
     }
-    fn region_at(&self, x: u32, y: u32) -> Option<analyzer_playback::CodingRegion> {
-        let block = self.at(x, y)?;
-        Some(analyzer_playback::CodingRegion {
-            label: match self {
-                Self::Avc(_) => "MB",
-                Self::Hevc(_) => "CTU",
-            },
+
+    fn region_at(&self, x: u32, y: u32) -> Option<CodingRegion> {
+        let block = self.map.at(x, y)?;
+        Some(CodingRegion {
+            label: block.evidence.grid_label,
             index: block.address,
             rect: block.grid,
-            unit: None,
+            unit: self.units.get(block.slice_index).copied(),
         })
     }
-    fn motion_grid(&self) -> Option<&dyn analyzer_playback::MotionGrid> {
-        Some(self)
+
+    fn motion_grid(&self) -> Option<&dyn MotionGrid> {
+        Some(&self.map)
     }
-    fn same_map(&self, other: &dyn analyzer_playback::BlockProbe) -> bool {
+
+    fn same_map(&self, other: &dyn BlockProbe) -> bool {
         (other as &dyn std::any::Any).downcast_ref::<Self>() == Some(self)
     }
 }
 
-impl analyzer_playback::MotionGrid for VideoBlockMap {
-    fn sampling(&self) -> analyzer_playback::GridSampling {
-        use std::num::NonZeroU32;
-        match self {
-            Self::Avc(_) => analyzer_playback::GridSampling {
-                unit_step: const { NonZeroU32::new(16).unwrap() },
-                subdivides: false,
-            },
-            Self::Hevc(_) => analyzer_playback::GridSampling {
-                unit_step: const { NonZeroU32::new(8).unwrap() },
-                subdivides: true,
-            },
-        }
-    }
-    fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
-        self.prediction_at(x, y)
-    }
-    fn at(&self, x: u32, y: u32) -> Option<VideoBlock> {
-        self.at(x, y)
-    }
-}
-impl From<VideoBlockMap> for analyzer_playback::BlockMap {
-    fn from(probe: VideoBlockMap) -> Self {
-        Self::new(probe)
-    }
-}
-
-/// Access to backend-specific proof data is confined to the producing crate.
+/// A backend may verify replay against its own compact, typed proof.
 pub trait CodecBlocks {
-    fn avc_blocks(&self) -> Option<&crate::AvcBlockMap>;
-    fn hevc_blocks(&self) -> Option<&crate::HevcBlockMap>;
+    fn motion_blocks<M: MotionGrid + Debug + Eq + 'static>(&self) -> Option<&M>;
 }
 impl CodecBlocks for crate::DecodedVideoFrame {
-    fn avc_blocks(&self) -> Option<&crate::AvcBlockMap> {
-        match self.blocks.as_ref()?.native()? {
-            crate::VideoBlockMap::Avc(map) => Some(map),
-            crate::VideoBlockMap::Hevc(_) => None,
-        }
-    }
-
-    fn hevc_blocks(&self) -> Option<&crate::HevcBlockMap> {
-        match self.blocks.as_ref()?.native()? {
-            crate::VideoBlockMap::Hevc(map) => Some(map),
-            crate::VideoBlockMap::Avc(_) => None,
-        }
+    fn motion_blocks<M: MotionGrid + Debug + Eq + 'static>(&self) -> Option<&M> {
+        Some(&self.blocks.as_ref()?.native::<IndexedGrid<M>>()?.map)
     }
 }
 
-impl VideoBlockMap {
-    /// Coded bounds and visible origin from the same reconstruction as the probes.
-    pub fn picture_geometry(&self) -> PictureGeometry {
-        match self {
-            Self::Avc(map) => map.picture_geometry(),
-            Self::Hevc(map) => map.picture_geometry(),
+#[cfg(test)]
+pub(crate) fn assert_prediction_grid(map: &dyn MotionGrid, width: u32, height: u32) {
+    use analyzer_core::model::PredictionCell;
+    for y in 0..height {
+        for x in 0..width {
+            let block = map.at(x, y).unwrap();
+            assert_eq!(
+                map.prediction_at(x, y),
+                Some(PredictionCell {
+                    cell: block.cell,
+                    slice_index: block.slice_index,
+                    mode: block.mode,
+                    motion: block.motion,
+                }),
+                "prediction at ({x}, {y})"
+            );
         }
     }
-
-    /// Lightweight lookup in visible luma coordinates, on the same grid as `at`.
-    pub fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
-        match self {
-            Self::Avc(map) => map.prediction_at(x, y),
-            Self::Hevc(map) => map.prediction_at(x, y),
-        }
-    }
-
-    pub fn at(&self, x: u32, y: u32) -> Option<VideoBlock> {
-        Some(match self {
-            Self::Avc(map) => {
-                let b = map.at(x, y)?;
-                VideoBlock {
-                    grid: b.rect,
-                    grid_size: 16,
-                    address: b.address,
-                    unit: b.rect,
-                    unit_size: 16,
-                    cell: b.cell,
-                    slice_index: 0,
-                    qp_y: b.qp_y,
-                    slice_qp_y: b.slice_qp_y,
-                    mode: b.mode,
-                    motion: b.motion,
-                    details: BlockDetails::Avc {
-                        transform_8x8: b.transform_8x8,
-                        cbp: b.cbp,
-                        cabac: b.cabac,
-                        sample: b.sample,
-                    },
-                }
-            }
-            Self::Hevc(map) => {
-                let b = map.at(x, y)?;
-                VideoBlock {
-                    grid: b.ctu,
-                    grid_size: b.ctu_size,
-                    address: b.ctu_address,
-                    unit: b.cu,
-                    unit_size: b.cu_size,
-                    cell: b.cell,
-                    slice_index: b.slice_index,
-                    qp_y: b.qp_y,
-                    slice_qp_y: b.slice_qp_y,
-                    mode: b.mode,
-                    motion: b.motion,
-                    details: BlockDetails::Hevc {
-                        tile_id: b.tile_id,
-                        intra_mode: b.intra_mode,
-                        luma_cbf: b.luma_cbf,
-                        filters: b.filters,
-                    },
-                }
-            }
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn assert_prediction_grid(&self, width: u32, height: u32) {
-        for y in 0..height {
-            for x in 0..width {
-                let block = self.at(x, y).unwrap();
-                assert_eq!(
-                    self.prediction_at(x, y),
-                    Some(PredictionCell {
-                        cell: block.cell,
-                        slice_index: block.slice_index,
-                        mode: block.mode,
-                        motion: block.motion,
-                    }),
-                    "prediction at ({x}, {y})"
-                );
-            }
-        }
-        assert_eq!(self.prediction_at(width, 0), None);
-        assert_eq!(self.prediction_at(0, height), None);
-    }
+    assert_eq!(map.prediction_at(width, 0), None);
+    assert_eq!(map.prediction_at(0, height), None);
 }
 
 #[cfg(test)]
@@ -252,12 +162,7 @@ mod tests {
                 .id;
             let state = crate::playback().video().decode_frame(&session, id);
             let frame = state.frame().unwrap();
-            let map = frame
-                .blocks
-                .as_ref()
-                .unwrap()
-                .native::<crate::VideoBlockMap>()
-                .unwrap();
+            let map = frame.blocks.as_ref().unwrap();
             assert_eq!((frame.width, frame.height), (width, height));
             assert_eq!(
                 map.picture_geometry(),
@@ -272,7 +177,11 @@ mod tests {
                     coded_height,
                 }
             );
-            map.assert_prediction_grid(width, height);
+            assert_prediction_grid(map.motion_grid().unwrap(), width, height);
+            assert_eq!(
+                map.region_at(0, 0).unwrap().unit,
+                Some(session.picture_references(id).unwrap().slices[0].sub_unit_id)
+            );
             // A trace takes visible coordinates, but the coding decisions
             // and the prediction partition are in the uncropped picture.
             for (u, v) in [(0, 0), (width - 1, height - 1)] {

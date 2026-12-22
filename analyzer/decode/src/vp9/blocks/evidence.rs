@@ -5,7 +5,7 @@ use analyzer_playback::{
     reconstruction::{
         Component, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
     },
-    regions::{EvidenceError, SampleEvidence, SampleStage},
+    regions::{EvidenceError, RegionProbe, SampleEvidence, SampleStage},
 };
 use codec_vp9::decode::{self, Cell};
 
@@ -18,19 +18,20 @@ impl Map {
         component: Component,
     ) -> Result<SampleEvidence, EvidenceError> {
         let leaf = self.leaf(point).ok_or(EvidenceError::OutsidePicture)?;
-        let samples = self
-            .inspection
-            .samples
-            .as_ref()
-            .ok_or(EvidenceError::Budget)?;
+        let samples = self.inspection.samples.as_ref().ok_or_else(|| {
+            if self.inspection.samples_limited() {
+                EvidenceError::Budget
+            } else {
+                EvidenceError::NotCaptured
+            }
+        })?;
         let mi = &leaf.mode;
         let plane = component as usize;
-        let tx = if plane == 0 {
-            mi.tx_size
-        } else {
-            mi.uv_tx_size()
-        };
-        let (x, y) = component.point(point);
+        let tx = mi.plane_tx_size(plane, self.frame.color);
+        let (x, y) = self
+            .plane_layout()
+            .point(component, point)
+            .ok_or(EvidenceError::OutsidePicture)?;
         let rect = transform((x, y), tx);
         let side = rect.width as usize;
         let selected = (y - rect.y) as usize * side + (x - rect.x) as usize;
@@ -86,7 +87,7 @@ impl Map {
                 before_modification: None,
             }))
         };
-        let inputs = self.inputs(point, component)?;
+        let inputs = self.inputs((x, y), component)?;
         let mut stages = Vec::new();
         if self.inspection.filter_level > 0 {
             stages.push(SampleStage {

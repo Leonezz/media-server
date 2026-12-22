@@ -68,11 +68,20 @@ pub(super) fn ingest_annexb_observed(
         let nalu_bytes = &bytes[nalu_range.clone()];
         let packet_id = PacketId(draft.packets.len() as u32);
         let nal = source.slice_bytes(nalu_range.clone())?;
-        let placement = if is_hevc {
-            hevc.observe(nal)
+        let (placement, dimensions) = if is_hevc {
+            (hevc.observe(nal), hevc.picture_dimensions())
         } else {
-            avc.observe(nal)
+            (avc.observe(nal), avc.picture_dimensions())
         };
+        // Annex B has no sample entry. Describe the initial visible picture
+        // without applying a later SPS retroactively to the whole track.
+        let track = &mut draft.tracks[track_id.0 as usize];
+        if track.width.is_none()
+            && let Some((w, h)) = dimensions
+        {
+            track.width = Some(w);
+            track.height = Some(h);
+        }
         if nalu_bytes.is_empty() {
             // Keep a dangling or consecutive start code addressable without
             // synthesizing a picture or advancing the media clock.
@@ -379,6 +388,50 @@ mod tests {
     ];
 
     #[test]
+    fn track_size_comes_from_the_first_resolved_picture() {
+        for (format, parameters, idr, size) in [
+            (crate::formats::AVC_ANNEX_B, [SPS, PPS], IDR_0, 32),
+            (
+                crate::formats::HEVC_ANNEX_B,
+                [HEVC_SPS, HEVC_PPS],
+                HEVC_IDR0,
+                128,
+            ),
+        ] {
+            let dimensions = |nals: &[&[u8]]| {
+                let session = stream(format, nals);
+                let track = &session.tracks[0];
+                track.width.zip(track.height)
+            };
+            assert_eq!(dimensions(&[idr]), None);
+            assert_eq!(dimensions(&parameters), None);
+            let [sps, pps] = parameters;
+            assert_eq!(dimensions(&[sps, pps, idr]), Some((size, size)));
+            assert_eq!(dimensions(&[idr, sps, pps, idr, sps]), Some((size, size)));
+        }
+    }
+
+    #[test]
+    fn annex_b_track_reports_the_visible_crop_without_a_decoder() {
+        for (name, stream, size) in [
+            (
+                "cropped.h264",
+                include_bytes!("../../../decode/tests/avc_cabac.h264").as_slice(),
+                (62, 46),
+            ),
+            (
+                "cropped.h265",
+                include_bytes!("../../../decode/tests/open_gop.h265").as_slice(),
+                (94, 62),
+            ),
+        ] {
+            let s = crate::Inputs::from_bytes(name, Bytes::from_static(stream), None).unwrap();
+            let track = &s.tracks[0];
+            assert_eq!(track.width.zip(track.height), Some(size));
+        }
+    }
+
+    #[test]
     fn annex_b_padding_belongs_to_the_packet_but_not_the_parameter_set() {
         for (format, units) in [
             (crate::formats::AVC_ANNEX_B, [SPS, PPS, IDR_0]),
@@ -407,6 +460,19 @@ mod tests {
                     let view =
                         inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
                     let span = |field| view.tree.find_by_path(field).unwrap().span.byte_range();
+                    let unit = session.sub_units[i].id;
+                    let region = view.region_for_unit(&session, unit);
+                    if i == 2 {
+                        let region = region.expect("the payload of a coded slice is expandable");
+                        assert_eq!(region.start, 4);
+                        assert_eq!(view.unit_region(&session, region.branch), Some(region));
+                        assert!(
+                            view.region_for_unit(&session, session.sub_units[0].id)
+                                .is_none()
+                        );
+                    } else {
+                        assert!(region.is_none(), "parameter sets have no slice data");
+                    }
                     assert_eq!(span("payload"), 4..4 + nal.len());
                     assert_eq!(
                         span("trailing_zero_8bits"),

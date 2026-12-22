@@ -88,7 +88,7 @@ impl<'a> Reader<'a> {
             },
             sx: color.subsampling_x as usize,
             sy: color.subsampling_y as usize,
-            planes: if color.mono_chrome { 1 } else { 3 },
+            planes: color.plane_count(),
             path: [u8::MAX; 6],
             read_deltas: false,
             qindex: h.quant.base_q_idx,
@@ -136,11 +136,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn subsampling(&self, plane: usize) -> (usize, usize) {
-        if plane == 0 {
-            (0, 0)
-        } else {
-            (self.sx, self.sy)
-        }
+        self.seq.color_config.subsampling(plane)
     }
 
     pub fn scope<T>(

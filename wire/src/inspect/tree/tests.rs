@@ -47,6 +47,38 @@ const CHILD_FIELD_DESC: FieldDescriptor = FieldDescriptor {
 };
 
 #[test]
+fn rbsp_prefix_preserves_partial_bytes_and_escapes_across_the_boundary() {
+    use crate::inspect::{TracedBitSource, inspect_rbsp_prefix};
+
+    let root = ScopeSpec::from_static(&ROOT_DESC);
+    let field = FieldSpec::from_static(&CHILD_FIELD_DESC);
+    let bytes = &[0, 0, 3, 0, 0, 3, 1];
+    for bits in [27, 32] {
+        let (report, mut next) = inspect_rbsp_prefix(root, bytes, |r| r.bits(field, bits));
+        assert_eq!(report.parsed.unwrap(), 0);
+        let child = report.tree.find_by_path("profile").unwrap();
+        assert_eq!(child.span.effective_bits, bits);
+        assert_eq!(next.wire_pos(0), child.span.end);
+        assert_eq!(report.tree.ebsp_escapes, [2]);
+        assert_eq!(next.bits(field, 40 - bits).unwrap(), 1);
+        assert_eq!(next.wire_pos(0), BitPos::new(7, 0));
+        assert_eq!(next.logical_bits_read(), 40);
+        let mut skipped = vec![];
+        next.flush_escapes(0, &mut skipped);
+        assert_eq!(skipped, [5]);
+    }
+
+    let (report, next) = inspect_rbsp_prefix(root, bytes, |r| r.bits(field, 41));
+    assert!(matches!(
+        report.parsed,
+        Err(WireCodecError::UnexpectedEof { .. })
+    ));
+    assert_eq!(next.wire_pos(0), BitPos::new(7, 0));
+    assert_eq!(report.tree.ebsp_escapes, [2, 5]);
+    assert_eq!(report.tree.diagnostics[0].span.effective_bits, 40);
+}
+
+#[test]
 fn invalid_byte_mapping_preserves_wire_value_and_diagnostic_when_mounted() {
     let mut reader = InspectByteReader::new_root(
         ScopeSpec::from_static(&CHILD_ROOT_DESC),

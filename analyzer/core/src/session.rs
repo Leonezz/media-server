@@ -211,6 +211,12 @@ pub struct SampleBinding {
 /// Optional per-sample facts. Presence means a reader has evidence for
 /// the value. An unknown duration stays unknown even for a known codec.
 pub trait ContainerProjection {
+    /// True only for a container record that carries side information without
+    /// changing video decoder state, configuration or continuity. Commands
+    /// and end-of-sequence markers do not qualify.
+    fn is_video_metadata(&self, _id: FrameId) -> bool {
+        false
+    }
     fn sample_binding(&self, _id: FrameId) -> Option<SampleBinding> {
         None
     }

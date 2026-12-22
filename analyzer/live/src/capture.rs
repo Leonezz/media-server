@@ -12,6 +12,7 @@ pub use recording::{open_recording, open_recording_observed};
 
 pub use analyzer_core::LiveProtocol;
 use analyzer_core::{AnalysisSession, InputFormat};
+use analyzer_inputs::VideoInput;
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::native::NativeHttp1Backend,
@@ -21,19 +22,16 @@ use client_utils::{
         TapSignalingEvent, TapTransportKind, TapUnitId, WireTap,
     },
 };
-use codec_common::video::VideoConfig;
 use dash_client::client::{DashClient, DashClientConfig};
 use hls_client::client::{HlsClient, HlsClientConfig};
 use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
 use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
-use media_core::MediaFrame;
 use moq_client::client::{MoqClient, MoqClientConfig};
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtsp_client::client::{RtspClient, RtspClientConfig};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::bytes::Bytes;
 use url::Url;
-use wire_codec::WireEncode;
 use yams_diagnostics::{
     ContextError, Diagnostic, ResultExt, find_source, frame, log_failure, reason,
 };
@@ -221,31 +219,8 @@ impl Input {
         match self {
             Self::HttpBody(_, _, raw) | Self::Manifest(_, _, raw) => (raw.len(), 1),
             Self::HttpMedia(_) | Self::HttpBox(..) => (0, 1),
-            Self::Frame(item) => {
-                match &item.frame {
-                    MediaFrame::Video { payload, .. } => {
-                        (item.frame.payload_bytes_len(), 1 + payload.units_cnt())
-                    }
-                    MediaFrame::VideoConfig { config, .. } => {
-                        // The accumulator retains an extra sub-unit only for a
-                        // supplied avcC/hvcC. Do not synthesize one for budgeting.
-                        match &**config {
-                            VideoConfig::H264(h264) => h264
-                                .avc_decoder_configuration_record
-                                .as_ref()
-                                .map_or((0, 1), |avcc| {
-                                    (avcc.encode_to_bytes().map_or(0, |bytes| bytes.len()), 2)
-                                }),
-                            VideoConfig::Hevc(hevc) => hevc
-                                .hvcc
-                                .as_ref()
-                                .map_or((0, 1), |hvcc| (hvcc.encoded_len(), 2)),
-                            _ => (0, 1),
-                        }
-                    }
-                    _ => (item.frame.payload_bytes_len(), 1),
-                }
-            }
+            Self::Frame(item) => VideoInput::from_frame(&item.frame)
+                .map_or_else(|| (item.frame.payload_bytes_len(), 1), VideoInput::cost),
             Self::Tap(_, TapEvent::TransportUnit { payload, kind, .. }) => {
                 let extra = match kind {
                     TapTransportKind::RtmpChunk { raw_header, .. } => raw_header.len(),
@@ -363,12 +338,8 @@ impl Feed {
         // and its sub-units for metadata, never charge the same bytes twice.
         let (bytes, count) = match &input {
             Input::Frame(item) if self.format == analyzer_inputs::formats::MP4 => {
-                let extra = match &item.frame {
-                    MediaFrame::Video { payload, .. } => payload.units_cnt(),
-                    MediaFrame::VideoConfig { .. } => 3,
-                    _ => 1,
-                };
-                (0, 1 + extra)
+                let records = VideoInput::from_frame(&item.frame).map_or(2, |input| input.cost().1);
+                (0, records)
             }
             _ => input.cost(),
         };
@@ -911,6 +882,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use media_core::MediaFrame;
 
     fn test_handle() -> (LiveCaptureHandle, mpsc::Receiver<ClientControl>) {
         let (control_tx, control_rx) = mpsc::channel(1);
@@ -1047,8 +1019,80 @@ mod tests {
     }
 
     #[test]
+    fn admission_counts_demuxed_configuration_and_nested_picture_units() {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoConfig, VideoFrameInfo, VideoFrameUnit},
+        };
+        let config = |c| MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(c),
+            layer_id: None,
+        };
+        let sample = |payload: VideoFrameUnit| MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                payload.codec_id(),
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload,
+        };
+        let cases = [
+            (config(VideoConfig::Vp8(Default::default())), (8, 2)),
+            (config(VideoConfig::Vp9(Default::default())), (8, 2)),
+            (config(VideoConfig::Av1(Default::default())), (4, 2)),
+            // Two pictures and the physical superframe index.
+            (
+                sample(VideoFrameUnit::Vp9 {
+                    frame: Bytes::from_static(&[0x88, 0x8b, 0xc1, 1, 1, 0xc1]),
+                }),
+                (6, 4),
+            ),
+            // A sequence OBU (including the payload mount) and a frame OBU.
+            (
+                sample(VideoFrameUnit::Av1 {
+                    frame: Bytes::from_static(&[0x0a, 4, 0x18, 0, 0, 0x11, 0x32, 1, 0x30]),
+                }),
+                (9, 4),
+            ),
+        ];
+        for (frame, (bytes, records)) in cases {
+            let item = || SequencedMediaFrame {
+                frame_seq: 0,
+                received_at: Instant::now(),
+                frame: frame.clone(),
+            };
+            assert_eq!(Input::Frame(item()).cost(), (bytes, records));
+            for (max_bytes, max_records, expected) in [
+                (bytes - 1, records, false),
+                (bytes, records - 1, false),
+                (bytes, records, true),
+            ] {
+                let feed = Feed::new(
+                    analyzer_inputs::formats::RTSP,
+                    CaptureLimits {
+                        max_bytes,
+                        max_records,
+                    },
+                    0,
+                );
+                assert_eq!(feed.try_push(Input::Frame(item())), expected);
+                assert_eq!(
+                    feed.inbox.lock().unwrap().pending.len(),
+                    usize::from(expected)
+                );
+            }
+            let mut live = LiveSessionAccumulator::new("units", analyzer_inputs::formats::RTSP);
+            live.push_media_frame(item());
+            let session = live.snapshot().unwrap();
+            assert_eq!(session.source.len(), bytes);
+            assert_eq!(session.frames.len() + session.sub_units.len(), records);
+        }
+    }
+
+    #[test]
     fn supplied_hvcc_consumes_bytes_and_a_subunit_in_the_capture_budget() {
-        use codec_common::video::HevcVideoConfig;
+        use codec_common::video::{HevcVideoConfig, VideoConfig};
         use wire_codec::WireDecode;
 
         // A 23-byte configuration header followed by one PPS array.

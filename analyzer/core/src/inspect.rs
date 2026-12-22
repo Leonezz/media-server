@@ -72,7 +72,13 @@ pub trait Inspector {
     }
     /// A field with a state-dependent interpretation inside a coded unit.
     /// The reader owns the schema. Consumers need no codec-specific names.
-    fn contextual_unit(&self, _node: &wire_codec::SyntaxNode) -> Option<crate::SubUnitKind> {
+    /// The enclosing bytes are in this tree's physical coordinates. A
+    /// shared payload field may require the actual header to identify it.
+    fn contextual_unit(
+        &self,
+        _node: &wire_codec::SyntaxNode,
+        _enclosing: &[u8],
+    ) -> Option<crate::SubUnitKind> {
         None
     }
     fn unit(&self, _kind: crate::SubUnitKind) -> UnitProfile {
@@ -157,10 +163,13 @@ impl ByteBacking {
     }
 
     pub fn bytes(&self, session: &AnalysisSession) -> AnalyzerResult<Bytes> {
+        self.source_bytes(&session.source)
+    }
+
+    /// Indexing has a byte source before the first session is published.
+    pub fn source_bytes(&self, source: &crate::ByteSource) -> AnalyzerResult<Bytes> {
         match self {
-            Self::StreamSlice { layer_range, .. } => {
-                session.source.slice_bytes(layer_range.clone())
-            }
+            Self::StreamSlice { layer_range, .. } => source.slice_bytes(layer_range.clone()),
             Self::Reassembled { bytes, .. }
             | Self::Decoded { bytes }
             | Self::Redacted { bytes }

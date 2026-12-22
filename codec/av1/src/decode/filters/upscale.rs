@@ -136,9 +136,9 @@ pub(super) fn run(
     header: &FrameHeader,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Frame, TileError> {
-    let mut output = Frame::new(header.upscaled_width, src.height, src.bit_depth)?;
+    let mut output = Frame::new(header.upscaled_width, src.height, src.color)?;
     for (i, (input, out)) in src.planes.iter().zip(&mut output.planes).enumerate() {
-        let scale = Upscale::new(header, u32::from(i != 0));
+        let scale = Upscale::new(header, src.color.subsampling(i).0 as u32);
         for y in 0..out.height {
             check_cancelled(cancelled)?;
             for x in 0..out.width {

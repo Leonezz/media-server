@@ -6,19 +6,22 @@ use analyzer_core::{
     AnalysisSession, FrameId, model::BlockRect, model::MotionVector, model::Prediction,
 };
 use analyzer_playback::{
-    model::BlockDetails,
     model::VideoBlock,
-    prediction::{AvcMethod, AvcRule, Decision, PredictionTrace, PredictionUnit, Weighting},
+    prediction::{
+        Decision, MotionMethod, PredictionTrace, PredictionUnit, PredictorRule, Weighting,
+    },
 };
 
 use crate::{
-    DecodeState, DecodedVideoFrame, PredictionError, VideoBlockMap, dependencies::InputCapture,
+    DecodeState, DecodedVideoFrame, PredictionError, dependencies::InputCapture,
     filters::FilterCapture, reconstruction::ReconstructionCapture, video::DecodePurpose,
 };
 
 pub(crate) struct Capture {
     pub point: (u32, u32),
     pub slice: usize,
+    /// Physical bits in the owning coded unit, when the decoder can attribute them.
+    pub origin: Option<std::ops::Range<u64>>,
     pub unit: Option<PredictionUnit>,
     pub reconstruction: ReconstructionCapture,
     pub filters: FilterCapture,
@@ -80,30 +83,33 @@ fn matches_cell(unit: &PredictionUnit, block: VideoBlock) -> bool {
     // from intra. Check only values retained by the ordinary decode.
     match &unit.decision {
         Decision::Intra { mode, .. } => {
-            let indexed = match block.details {
-                BlockDetails::Avc { sample, .. } => sample.and_then(|s| s.intra_mode),
-                BlockDetails::Hevc { intra_mode, .. } => intra_mode,
-            };
+            let indexed = block.evidence.intra_mode;
             block.mode == Prediction::Intra && indexed.is_none_or(|m| m == *mode)
         }
         Decision::Pcm => matches!(block.mode, Prediction::Pcm | Prediction::Intra),
-        Decision::Avc {
-            kind: AvcMethod::Inter,
+        Decision::NeighborPrediction {
+            kind: MotionMethod::Inter,
             ..
         }
         | Decision::Amvp(_) => block.mode == Prediction::Inter,
-        Decision::Avc {
-            kind: AvcMethod::Skip { .. },
+        Decision::NeighborPrediction {
+            kind: MotionMethod::Skip { .. },
             ..
         } => block.mode == Prediction::Skip,
-        Decision::Avc { .. } => matches!(block.mode, Prediction::Direct | Prediction::Skip),
+        Decision::NeighborPrediction { .. } => {
+            matches!(block.mode, Prediction::Direct | Prediction::Skip)
+        }
         Decision::Merge { .. } => matches!(block.mode, Prediction::Inter | Prediction::Skip),
     }
 }
 
 // Verify the whole outlined partition, including the partial cells at a
 // conformance window. A wrong split can still match the one clicked vector.
-fn matches_partition(map: &VideoBlockMap, unit: &PredictionUnit, block: VideoBlock) -> bool {
+fn matches_partition(
+    map: &analyzer_playback::BlockMap,
+    unit: &PredictionUnit,
+    block: VideoBlock,
+) -> bool {
     let area = unit.rect;
     let valid = |start: u32, length: u32| {
         start.is_multiple_of(4)
@@ -187,14 +193,14 @@ fn consistent(unit: &PredictionUnit) -> bool {
             }),
             _ => false,
         }),
-        Decision::Avc { kind, lists } => {
+        Decision::NeighborPrediction { kind, lists } => {
             let slots = unit.motion.map(|m| m.map(|v| v.ref_idx));
             match kind {
-                AvcMethod::TemporalDirect => {
+                MotionMethod::TemporalDirect => {
                     return active[0] && slots[1] == Some(0) && lists.iter().all(Option::is_none);
                 }
-                AvcMethod::Skip { .. } if slots != [Some(0), None] => return false,
-                AvcMethod::SpatialDirect {
+                MotionMethod::Skip { .. } if slots != [Some(0), None] => return false,
+                MotionMethod::SpatialDirect {
                     zero_fallback: true,
                     col_zero,
                 } => {
@@ -203,7 +209,7 @@ fn consistent(unit: &PredictionUnit) -> bool {
                         && vectors == [Some([0; 2]); 2]
                         && lists.iter().all(|list| {
                             list.as_ref().is_some_and(|p| {
-                                p.rule == AvcRule::DirectZero
+                                p.rule == PredictorRule::DirectZero
                                     && p.difference.is_none()
                                     && p.predictor == [0, 0]
                                     && p.neighbors.iter().flatten().all(|n| n.motion.is_none())
@@ -217,21 +223,21 @@ fn consistent(unit: &PredictionUnit) -> bool {
                     return lists[i].is_none();
                 };
                 let Some(p) = &lists[i] else { return false };
-                if p.difference.is_some() != (*kind == AvcMethod::Inter)
-                    || p.rule == AvcRule::DirectZero
+                if p.difference.is_some() != (*kind == MotionMethod::Inter)
+                    || p.rule == PredictorRule::DirectZero
                 {
                     return false;
                 }
-                if matches!(kind, AvcMethod::Skip { forced_zero: true }) {
-                    return p.rule == AvcRule::SkipZero
+                if matches!(kind, MotionMethod::Skip { forced_zero: true }) {
+                    return p.rule == PredictorRule::SkipZero
                         && p.neighbors[2].is_none()
                         && p.predictor == [0, 0]
                         && mv == [0, 0];
                 }
-                if p.rule == AvcRule::SkipZero {
+                if p.rule == PredictorRule::SkipZero {
                     return false;
                 }
-                if matches!(kind, AvcMethod::SpatialDirect { col_zero: true, .. })
+                if matches!(kind, MotionMethod::SpatialDirect { col_zero: true, .. })
                     && slots[i] == Some(0)
                 {
                     return mv == [0; 2];
@@ -279,7 +285,7 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         let map = expected
             .blocks
             .as_ref()
-            .and_then(|m| m.native::<VideoBlockMap>())
+            .filter(|m| m.motion_grid().is_some())
             .ok_or("No verified block map")?;
         let block = map
             .at(visible.0, visible.1)
@@ -296,14 +302,20 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         let mut capture = Capture {
             point: coded,
             slice: block.slice_index,
+            origin: None,
             unit: None,
-            reconstruction: ReconstructionCapture::new(coded, expected.source_bit_depth),
-            filters: FilterCapture::new(coded, crop),
+            reconstruction: ReconstructionCapture::new(
+                coded,
+                expected.source_bit_depth,
+                expected.layout,
+            ),
+            filters: FilterCapture::new(coded, crop, expected.layout),
             inputs: InputCapture::new(
                 coded,
                 map.picture_geometry(),
                 &slice.lists,
                 expected.source_bit_depth,
+                expected.layout,
             ),
             duplicate: false,
         };
@@ -368,7 +380,21 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         let inputs = capture
             .inputs
             .finish(&unit, &reconstruction, filters.as_deref().ok());
+        let origin = capture
+            .origin
+            .map(|bits| analyzer_playback::prediction::UnitOrigin {
+                source_id: session.source_id,
+                revision: session.revision,
+                unit: slice.sub_unit_id,
+                bits,
+            });
+        if let Some(link) = &origin
+            && link.resolve(session).is_none_or(|s| s.frame_id != frame)
+        {
+            return Err("Block origin is outside the selected coded unit".into());
+        }
         Ok(PredictionTrace {
+            origin,
             source_id: session.source_id,
             revision: session.revision,
             frame,
@@ -393,14 +419,14 @@ mod tests {
 
     #[test]
     fn inferred_avc_vectors_require_the_matching_slots_rules_and_weights() {
-        use analyzer_playback::prediction::{AvcPredictor, Weight};
+        use analyzer_playback::prediction::{NeighborPredictor, Weight};
         let zero = Some(MotionVector {
             dx: 0,
             dy: 0,
             ref_idx: 0,
         });
         let predictor = |rule| {
-            Some(AvcPredictor {
+            Some(NeighborPredictor {
                 neighbors: [None; 3],
                 rule,
                 predictor: [0; 2],
@@ -412,9 +438,9 @@ mod tests {
             partition: "P Skip",
             index: 0,
             sub_index: None,
-            decision: Decision::Avc {
-                kind: AvcMethod::Skip { forced_zero: true },
-                lists: [predictor(AvcRule::SkipZero), None],
+            decision: Decision::NeighborPrediction {
+                kind: MotionMethod::Skip { forced_zero: true },
+                lists: [predictor(PredictorRule::SkipZero), None],
             },
             motion: [zero, None],
             weighting: Weighting::Default,
@@ -438,23 +464,23 @@ mod tests {
         unit.weighting = Weighting::Explicit([weights, weights]);
         assert!(!consistent(&unit));
         unit.motion = [zero; 2];
-        unit.decision = Decision::Avc {
-            kind: AvcMethod::SpatialDirect {
+        unit.decision = Decision::NeighborPrediction {
+            kind: MotionMethod::SpatialDirect {
                 zero_fallback: true,
                 col_zero: false,
             },
-            lists: std::array::from_fn(|_| predictor(AvcRule::DirectZero)),
+            lists: std::array::from_fn(|_| predictor(PredictorRule::DirectZero)),
         };
         assert!(consistent(&unit));
         unit.motion[1].as_mut().unwrap().ref_idx = 1;
         assert!(!consistent(&unit));
         unit.motion = [zero; 2];
-        unit.decision = Decision::Avc {
-            kind: AvcMethod::SpatialDirect {
+        unit.decision = Decision::NeighborPrediction {
+            kind: MotionMethod::SpatialDirect {
                 zero_fallback: false,
                 col_zero: true,
             },
-            lists: [predictor(AvcRule::Median), None],
+            lists: [predictor(PredictorRule::Median), None],
         };
         assert!(!consistent(&unit));
         unit.motion[1] = None;
@@ -567,12 +593,7 @@ mod tests {
             .video()
             .trace_prediction(&session, id, frame, (10, 12), || false)
             .unwrap();
-        let map = frame
-            .blocks
-            .as_ref()
-            .unwrap()
-            .native::<crate::VideoBlockMap>()
-            .unwrap();
+        let map = frame.blocks.as_ref().unwrap();
         // The lower 16×4 uses a different vector from the upper 16×12.
         trace.unit.rect = trace.block.unit;
         assert!(matches_cell(&trace.unit, trace.block));

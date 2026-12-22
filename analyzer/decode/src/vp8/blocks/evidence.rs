@@ -38,7 +38,8 @@ impl Observation {
             .ok_or(EvidenceError::OutsidePicture)?;
         let sample = self.inspection.sample(x, y, plane).map_err(|e| match e {
             ProbeError::Outside => EvidenceError::OutsidePicture,
-            ProbeError::NoSamples => EvidenceError::Budget,
+            ProbeError::NoSamples => EvidenceError::NotCaptured,
+            ProbeError::Budget => EvidenceError::Budget,
             ProbeError::MissingReference => EvidenceError::MissingReference,
             ProbeError::Mismatch => EvidenceError::Unverified,
         })?;

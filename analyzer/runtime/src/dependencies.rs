@@ -8,7 +8,7 @@ use analyzer_playback::{DecodeState, DecodedVideoFrame, VideoCursor};
 use analyzer_playback::{
     dependencies::{
         Address, DependencyError, DependencyGraph, DependencyResult, InputIndex, Limits, Link,
-        Observation, Stage, visible_luma,
+        Observation, Stage,
     },
     prediction::PredictionTrace,
     reconstruction::Component,
@@ -240,7 +240,11 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
     ) -> Result<Observation, Link> {
         let component = self.graph.component;
         let id = address.frame;
-        let point = visible_luma(geometry, component, address.at).ok_or(Link::OutsideCrop)?;
+        let point = self
+            .graph
+            .layout
+            .visible_luma(component, geometry.crop, address.at)
+            .ok_or(Link::OutsideCrop)?;
         let frame = self.session.frame(id).ok_or(Link::MissingReference)?;
         if frame.track_id != self.graph.track || frame.codec != self.graph.codec {
             return Err(Link::InputMismatch);
@@ -269,10 +273,11 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
         }
         let (_, preview) = self.verified.as_ref().ok_or(Link::DecodeFailed)?;
         let preview = preview.as_ref().map_err(|&reason| reason)?;
-        if preview
-            .blocks
-            .as_ref()
-            .is_some_and(|m| m.picture_geometry() != geometry)
+        if preview.layout != self.graph.layout
+            || preview
+                .blocks
+                .as_ref()
+                .is_some_and(|m| m.picture_geometry() != geometry)
         {
             return Err(Link::InputMismatch);
         }

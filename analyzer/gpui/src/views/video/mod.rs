@@ -22,6 +22,7 @@ use analyzer_app::AppCommand;
 use analyzer_app::{StageDataKind, VideoMetaSummary};
 use analyzer_core::EntityAnchor;
 use analyzer_decode::{ChannelView, DecodeState};
+use analyzer_playback::{DecodedVideoFrame, PlaneLayout, YuvMatrix};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, Entity, InteractiveElement, IntoElement,
     MouseButton, ParentElement, PinchEvent, ScrollDelta, StatefulInteractiveElement as _, Styled,
@@ -37,15 +38,63 @@ use gpui_kit::component::{
 
 use crate::{
     actions::{ResetZoom, ToggleHistogram, ZoomIn, ZoomOut},
+    components::slots::stage_shell::StageSlotLocation,
     components::slots::{StageShell, StageSlotContribution},
     components::{StatusBadge, toggle, tool},
     design::colors,
+    presenters::contributor::StageContributor,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
         stage::{entity_issues, render_entity_diagnostics, render_presentation},
     },
     stores::{AppServices, ViewportStore, viewport::VideoViewport},
 };
+
+/// An indexed presentation remains navigable without a preview decoder.
+pub struct PictureFlowContributor;
+
+impl StageContributor for PictureFlowContributor {
+    fn id(&self) -> &'static str {
+        "video.presentation"
+    }
+
+    fn contribute(
+        &self,
+        ctx: &StageRenderContext<'_>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Vec<StageSlotContribution> {
+        let StageDataKind::Video { frame_id, .. } = ctx.stage else {
+            return Vec::new();
+        };
+        let store = ctx.services.engine.read(cx);
+        let tab = store.active_tab();
+        if store.active_prediction().is_some() || tab.selection.selected_frame != Some(*frame_id) {
+            return Vec::new();
+        }
+        let Some(panel) = analyzer_app::project_presentation(&tab.session, *frame_id) else {
+            return Vec::new();
+        };
+        let services = ctx.services.clone();
+        let trigger = tool("video-presentation-button")
+            .label(t!(panel.title).into_owned())
+            .when_some(panel.rows.first(), |button, row| {
+                button.tooltip(row.note.clone())
+            });
+        let menu = Popover::new(("video-presentation", frame_id.0 as usize))
+            .anchor(gpui::Anchor::TopLeft)
+            .trigger(trigger.dropdown_caret(true))
+            .content(move |_, window, cx| {
+                div()
+                    .w((window.viewport_size().width - px(64.)).min(px(590.)))
+                    .children(render_presentation(&services, cx))
+            });
+        vec![StageSlotContribution::new(
+            StageSlotLocation::HeaderLeft,
+            menu,
+        )]
+    }
+}
 
 pub struct VideoStagePresenter;
 
@@ -78,14 +127,29 @@ impl StagePresenter for VideoStagePresenter {
     }
 }
 
-fn channels(services: &AppServices, selected: ChannelView) -> impl IntoElement {
+fn channels(
+    services: &AppServices,
+    selected: ChannelView,
+    frame: Option<&DecodedVideoFrame>,
+) -> impl IntoElement {
     let svc = services.clone();
-    let choices = [
-        (ChannelView::Rgb, "RGB", t!("canvas_rgb")),
-        (ChannelView::LumaY, "Y", t!("canvas_luma")),
-        (ChannelView::ChromaU, "Cb", t!("canvas_cb")),
-        (ChannelView::ChromaV, "Cr", t!("canvas_cr")),
-    ];
+    let selected = frame.map_or(selected, |f| f.effective_channel(selected));
+    let mut choices = vec![(ChannelView::Rgb, "RGB", t!("canvas_rgb"))];
+    if frame.is_some_and(|f| f.matrix == YuvMatrix::Identity) {
+        choices.extend([
+            (ChannelView::LumaY, "G", "G".into()),
+            (ChannelView::ChromaU, "B", "B".into()),
+            (ChannelView::ChromaV, "R", "R".into()),
+        ]);
+    } else {
+        choices.push((ChannelView::LumaY, "Y", t!("canvas_luma")));
+        if !frame.is_some_and(|f| f.layout == PlaneLayout::Monochrome) {
+            choices.extend([
+                (ChannelView::ChromaU, "Cb", t!("canvas_cb")),
+                (ChannelView::ChromaV, "Cr", t!("canvas_cr")),
+            ]);
+        }
+    }
     let label = choices
         .iter()
         .find(|(id, ..)| *id == selected)
@@ -206,10 +270,6 @@ fn picture_header(
     };
     let issues = entity_issues(tab);
     let issue = issues.iter().min_by_key(|issue| issue.severity);
-    let presentation = tab
-        .selection
-        .selected_frame
-        .and_then(|record| analyzer_app::project_presentation(&tab.session, record));
     let nals = tab
         .session
         .sub_units_of(id)
@@ -254,17 +314,6 @@ fn picture_header(
                     .accessibility_label(format!("{label} · {name}"))
                     .tooltip(format!("{name} · {description}")),
                 render_entity_diagnostics,
-            ))
-        })
-        .when_some(presentation, |el, panel| {
-            el.child(details(
-                "video-presentation",
-                tool("video-presentation-button")
-                    .label(t!(panel.title).into_owned())
-                    .when_some(panel.rows.first(), |button, row| {
-                        button.tooltip(row.note.clone())
-                    }),
-                render_presentation,
             ))
         })
         .child(div().flex_1())
@@ -346,7 +395,6 @@ fn render_video_stage(
     }
     let decoded = store.active_decode_state().and_then(DecodeState::frame);
     let scene = store.reference_window(vp.video.reference_graph);
-    let size = vp.stage_size.get();
     let mut body = div()
         .id("video-stage-body")
         .size_full()
@@ -388,27 +436,9 @@ fn render_video_stage(
                 .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx)),
         );
     }
-    if decoded.is_some_and(|f| f.blocks.as_ref().is_some_and(|m| m.motion_grid().is_some())) {
-        stage = stage.header_left(blocks::buttons(
-            services,
-            &vp.video,
-            size.width < crate::design::metrics().small * 69.,
-        ));
-    } else if decoded.is_some_and(|f| f.blocks.as_ref().is_some_and(|m| m.regions().is_some())) {
-        stage = stage.header_left(regions::controls(services, &vp.video));
-    } else if let Some(reason) = decoded.and_then(|f| f.block_error.as_ref()) {
-        let reason = reason.to_string();
-        stage = stage.header_left(
-            crate::components::readout("video-blocks-unavailable", reason.clone())
-                .text_xs()
-                .text_color(colors::text_secondary())
-                .child(t!("canvas_no_blocks"))
-                .tooltip(move |w, cx| Tooltip::new(reason.clone()).build(w, cx)),
-        );
-    }
     let hist = services.viewport.clone();
     stage = stage
-        .header_right(channels(services, store.active_channel_view()))
+        .header_right(channels(services, store.active_channel_view(), decoded))
         .header_right(
             toggle(
                 crate::components::icon_button(

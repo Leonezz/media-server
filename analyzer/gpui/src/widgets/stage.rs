@@ -77,6 +77,10 @@ impl MediaStage {
                         .update(cx, |vp, _| vp.video.reference_graph = next);
                 }
             }
+            let video = this.services.viewport.read(cx).video;
+            store.update(cx, |engine, cx| {
+                engine.sync_region(video.locked, video.region_component, cx)
+            });
             cx.notify();
         });
         let sub_vp = cx.observe(&services.viewport, |this, viewport, cx| {
@@ -92,6 +96,10 @@ impl MediaStage {
                     cx.notify();
                 });
             }
+            let component = viewport.read(cx).video.region_component;
+            this.services
+                .engine
+                .update(cx, |store, cx| store.sync_region(locked, component, cx));
             cx.notify();
         });
         let previews = cx.observe(&services.previews, |_, _, cx| cx.notify());

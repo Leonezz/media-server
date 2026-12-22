@@ -3,7 +3,9 @@
 //! A tile owns one arithmetic stream and starts from the frame's probability
 //! snapshot. Only the selected tile's final probabilities can outlive the
 //! frame. Pixel reconstruction consumes the same blocks as inspection.
-use std::ops::Range;
+use std::{num::NonZeroU32, ops::Range};
+
+use wire_codec::BitPos;
 
 use crate::headers;
 
@@ -54,6 +56,8 @@ pub type Mv = [i16; 2];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tile {
+    /// For a decoded OBU, the tile bytes are relative to its own complete
+    /// Frame or Tile Group OBU, including the OBU envelope.
     pub bounds: headers::Tile,
     pub group: usize,
     pub blocks: Vec<Leaf>,
@@ -113,6 +117,8 @@ pub struct Leaf {
     pub wedge_sign: bool,
     pub mask_type: u8,
     pub transforms: Range<usize>,
+    // Physical block scope relative to the tile, without a second trace tree.
+    pub(super) syntax: Option<(BitPos, NonZeroU32)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -204,6 +210,12 @@ pub fn tx_height(size: u8) -> usize {
 }
 
 impl Leaf {
+    fn block_span(bits: Range<usize>) -> Option<(BitPos, NonZeroU32)> {
+        let width = NonZeroU32::new(u32::try_from(bits.len()).ok()?)?;
+        let byte = u32::try_from(bits.start / 8).ok()?;
+        Some((BitPos::new(byte, (bits.start % 8) as u8), width))
+    }
+
     fn col(&self) -> usize {
         self.x as usize / 4
     }

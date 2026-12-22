@@ -18,7 +18,7 @@ use crate::{
     stores::AppServices,
     views::{
         audio::{AudioEvidenceContributor, AudioStagePresenter},
-        video::VideoStagePresenter,
+        video::{PictureFlowContributor, VideoStagePresenter, inspector::BlockEvidenceContributor},
     },
 };
 
@@ -70,6 +70,13 @@ pub trait InspectorPresenter: Send + Sync {
     ) -> AnyElement;
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("Duplicate {category} presenter {key}")]
+pub struct DuplicatePresenter {
+    category: &'static str,
+    key: &'static str,
+}
+
 /// Global presenter & style registry decoupling views from codecs, lanes and
 /// structure-specific customizations.
 #[derive(Default)]
@@ -93,36 +100,87 @@ impl PresenterRegistry {
     }
 
     pub fn with_defaults() -> Self {
+        Self::builtins().expect("built-in presentation identities must be unique")
+    }
+
+    fn builtins() -> Result<Self, DuplicatePresenter> {
         let mut reg = Self::new();
-        reg.register_stage(Arc::new(VideoStagePresenter));
-        reg.register_stage(Arc::new(AudioStagePresenter));
-        reg.register_stage_contributor(Arc::new(AudioEvidenceContributor));
-        reg.register_stage(Arc::new(ConfigStagePresenter));
-        reg.register_stage(Arc::new(MessageStagePresenter::Metadata));
-        reg.register_stage(Arc::new(MessageStagePresenter::Transport));
-        reg.register_stage(Arc::new(MessageStagePresenter::Signaling));
+        reg.register_stage(Arc::new(VideoStagePresenter))?;
+        reg.register_stage(Arc::new(AudioStagePresenter))?;
+        reg.register_stage_contributor(Arc::new(AudioEvidenceContributor))?;
+        reg.register_stage_contributor(Arc::new(PictureFlowContributor))?;
+        reg.register_stage_contributor(Arc::new(BlockEvidenceContributor))?;
+        reg.register_stage(Arc::new(ConfigStagePresenter))?;
+        reg.register_stage(Arc::new(MessageStagePresenter::Metadata))?;
+        reg.register_stage(Arc::new(MessageStagePresenter::Transport))?;
+        reg.register_stage(Arc::new(MessageStagePresenter::Signaling))?;
 
-        reg.register_inspector(Arc::new(HexAsciiPresenter));
-        reg.register_inspector(Arc::new(RawTextPresenter));
+        reg.register_inspector(Arc::new(HexAsciiPresenter))?;
+        reg.register_inspector(Arc::new(RawTextPresenter))?;
 
-        reg.register_timeline_lane(Arc::new(UnifiedCanvasLane));
-        reg
+        reg.register_timeline_lane(Arc::new(UnifiedCanvasLane))?;
+        Ok(reg)
     }
 
-    pub fn register_stage(&mut self, presenter: Arc<dyn StagePresenter>) {
-        self.stages.insert(presenter.key(), presenter);
+    pub fn register_stage(
+        &mut self,
+        presenter: Arc<dyn StagePresenter>,
+    ) -> Result<(), DuplicatePresenter> {
+        let key = presenter.key();
+        if self.stages.contains_key(key) {
+            return Err(DuplicatePresenter {
+                category: "stage",
+                key,
+            });
+        }
+        self.stages.insert(key, presenter);
+        Ok(())
     }
 
-    pub fn register_inspector(&mut self, presenter: Arc<dyn InspectorPresenter>) {
-        self.inspectors.insert(presenter.key(), presenter);
+    pub fn register_inspector(
+        &mut self,
+        presenter: Arc<dyn InspectorPresenter>,
+    ) -> Result<(), DuplicatePresenter> {
+        let key = presenter.key();
+        if self.inspectors.contains_key(key) {
+            return Err(DuplicatePresenter {
+                category: "inspector",
+                key,
+            });
+        }
+        self.inspectors.insert(key, presenter);
+        Ok(())
     }
 
-    pub fn register_timeline_lane(&mut self, lane: Arc<dyn TimelineLanePresenter>) {
+    pub fn register_timeline_lane(
+        &mut self,
+        lane: Arc<dyn TimelineLanePresenter>,
+    ) -> Result<(), DuplicatePresenter> {
+        let key = lane.key();
+        if self.timeline_lanes.iter().any(|item| item.key() == key) {
+            return Err(DuplicatePresenter {
+                category: "lane",
+                key,
+            });
+        }
         self.timeline_lanes.push(lane);
+        Ok(())
     }
 
-    pub fn register_stage_contributor(&mut self, contributor: Arc<dyn StageContributor>) {
+    /// Preserve installation order and never replace an active contributor.
+    pub fn register_stage_contributor(
+        &mut self,
+        contributor: Arc<dyn StageContributor>,
+    ) -> Result<(), DuplicatePresenter> {
+        let key = contributor.id();
+        if self.stage_contributors.iter().any(|item| item.id() == key) {
+            return Err(DuplicatePresenter {
+                category: "contributor",
+                key,
+            });
+        }
         self.stage_contributors.push(contributor);
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -308,12 +366,41 @@ mod tests {
         ));
         assert_eq!(overridden.badge, "NALU*");
 
-        // Extension hooks register cleanly without touching panel shells
-        assert_eq!(reg.stage_contributors().len(), 1);
-        assert_eq!(reg.stage_contributors()[0].id(), "audio.evidence");
-        reg.register_stage_contributor(Arc::new(StubContributor));
-        reg.register_timeline_lane(Arc::new(StubLane));
-        assert_eq!(reg.stage_contributors().len(), 2);
+        let identities = reg
+            .stage_contributors()
+            .iter()
+            .map(|view| view.id())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            identities,
+            ["audio.evidence", "video.presentation", "video.blocks"]
+        );
+        reg.register_stage_contributor(Arc::new(StubContributor))
+            .unwrap();
+        reg.register_timeline_lane(Arc::new(StubLane)).unwrap();
+        assert_eq!(
+            reg.register_stage_contributor(Arc::new(StubContributor)),
+            Err(DuplicatePresenter {
+                category: "contributor",
+                key: "stub.badge"
+            })
+        );
+        assert!(reg.register_timeline_lane(Arc::new(StubLane)).is_err());
+        assert!(reg.register_stage(Arc::new(VideoStagePresenter)).is_err());
+        assert!(reg.register_inspector(Arc::new(HexAsciiPresenter)).is_err());
+        assert_eq!(reg.stage_contributors().len(), 4);
         assert_eq!(reg.timeline_lanes().len(), 2);
+        assert_eq!(reg.stage_for(&dummy_video).unwrap().key(), "video");
+    }
+
+    #[test]
+    fn an_empty_host_accepts_just_one_external_contributor() {
+        let mut registry = PresenterRegistry::new();
+        assert!(registry.stage_contributors().is_empty());
+        registry
+            .register_stage_contributor(Arc::new(StubContributor))
+            .unwrap();
+        assert_eq!(registry.stage_contributors()[0].id(), "stub.badge");
+        assert!(registry.timeline_lanes().is_empty());
     }
 }

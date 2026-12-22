@@ -14,8 +14,10 @@ pub mod protocols;
 #[cfg(test)]
 mod schema_tests;
 pub mod syntax;
+mod video;
 pub use builder::SessionBuilder;
 pub use syntax::{HttpPartKind, targets, units};
+pub use video::{DemuxedVideo, VideoInput, VideoRecord};
 pub mod demo;
 pub use detect::detect_format;
 pub use ingest::detect;
