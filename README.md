@@ -136,10 +136,11 @@ The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 
 - [Servers](servers/) and [clients](clients/) drive protocol sessions. [Adapters](adapters/) map packets and container samples to [media frames](media-core/). [StreamCenter](streamcenter/) owns stream registration, subscriptions, keyframe replay and simulcast layer selection.
 - [Wire](wire/) supplies byte and bit cursors. [Formats](formats/) and [codecs](codec/) describe the syntax. For example, the [FLV tag reader](formats/flv/src/tag/reader.rs) uses one parser for ordinary decoding and field inspection, so Analyzer can map a field back to the bytes consumed.
 - [Studio](studio/) reads live state, events and metrics from the server. [Analyzer and yams-probe](analyzer/ARCHITECTURE.md) share a model for files and captures, independent of a running server.
+- For WebRTC connectivity work, the workspace also includes a [STUN client](src/stun_client.rs), a [STUN server](src/stun_server.rs) and a [local TURN relay](src/turn_server.rs). Build these separately from source with `cargo build -p yams --bin stun_client --bin stun_server --bin turn_server`.
 
 ## Build from source
 
-Use the repository’s [Rust nightly toolchain](rust-toolchain.toml). Build the three command-line tools from the workspace root.
+Use the repository’s [Rust nightly toolchain](rust-toolchain.toml). Build the three CLI tools distributed in [Releases](https://github.com/Leonezz/media-server/releases) from the workspace root.
 
 ```sh
 cargo build --release -p yams -p analyzer-cli --bin yam_server --bin yam_client --bin yams-probe

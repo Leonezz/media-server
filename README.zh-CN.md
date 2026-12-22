@@ -136,10 +136,11 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 - [服务端](servers/)和[客户端](clients/)驱动协议会话。[适配器](adapters/)负责报文、容器样本与[媒体帧](media-core/)之间的转换。[StreamCenter](streamcenter/)负责注册、订阅、关键帧回放和 Simulcast 选层。
 - [Wire](wire/) 提供字节和比特游标，[格式库](formats/)和[编码库](codec/)描述语法。以 [FLV 标签读取](formats/flv/src/tag/reader.rs)为例，普通解析和字段检查共用一份语法，Analyzer 因此能把字段定位到实际读取的原始字节。
 - [Studio](studio/) 从服务端读取实时状态、事件和指标。[Analyzer 与 yams-probe](analyzer/ARCHITECTURE.md) 共用文件和直播抓取的分析模型，独立于服务端运行。
+- 调试 WebRTC 连通性时，还可以使用 [STUN 客户端](src/stun_client.rs)、[STUN 服务端](src/stun_server.rs)和[本机 TURN 中继](src/turn_server.rs)。这三个工具可从源码单独构建，执行 `cargo build -p yams --bin stun_client --bin stun_server --bin turn_server`。
 
 ## 从源码构建
 
-在仓库根目录使用项目指定的 [Rust nightly 工具链](rust-toolchain.toml)构建三个命令行工具。
+在仓库根目录使用项目指定的 [Rust nightly 工具链](rust-toolchain.toml)构建 [Releases](https://github.com/Leonezz/media-server/releases) 提供的三个命令行工具。
 
 ```sh
 cargo build --release -p yams -p analyzer-cli --bin yam_server --bin yam_client --bin yams-probe
