@@ -35,7 +35,7 @@ use crate::{
 pub(crate) struct FlvConfig {
     avcc_len_size: u8,
     hvcc_len_size: u8,
-    pub audio_mapping: Option<(analyzer_core::CodecId, bool)>,
+    pub audio_mapping: crate::audio::Declaration,
 }
 
 impl FlvConfig {

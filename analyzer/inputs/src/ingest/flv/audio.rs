@@ -276,7 +276,7 @@ impl AudioIndex {
                 if kind == FrameKind::Config {
                     match (input.read_header)(payload.clone()) {
                         Ok(Some(header)) => {
-                            config.audio_mapping = Some((provider.id(), header.packet_syntax));
+                            config.audio_mapping = Some((provider.id(), header.packet_layout));
                             draft.container_configs.flv.record(range.start, config);
                             track.sample_rate = header.rate;
                             track.channels = header.channels;
@@ -301,10 +301,10 @@ impl AudioIndex {
                         }
                     }
                 } else if kind == FrameKind::Audio
-                    && syntax.is_some()
+                    && let Some(layout) = provider.flv_layout(config.audio_mapping)
                     && let Some(read) = input.read_packet
                 {
-                    match read(&payload) {
+                    match read(&payload, layout) {
                         Ok(info) => {
                             track.sample_rate = Some(info.rate);
                             track.channels.get_or_insert(info.channels);

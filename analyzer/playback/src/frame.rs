@@ -1,3 +1,5 @@
+use std::{ops::Range, sync::Arc};
+
 use crate::{model::BlockRect, reconstruction::Component};
 
 /// Native component sampling. Coordinates are luma-relative until the
@@ -406,7 +408,11 @@ pub fn yuv_bt709_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
 pub struct DecodedAudioChunk {
     pub sample_rate: u32,
     pub layout: crate::ChannelLayout,
-    pub probe: Option<std::sync::Arc<crate::AudioProbe>>,
+    pub probe: Option<Arc<crate::AudioProbe>>,
+    /// Missing samples shared by all channels, in per-channel sample indices.
+    /// These half-open ranges are ordered, nonempty, disjoint and in bounds.
+    /// Empty for complete audio. Zeros here preserve timing for playback only.
+    pub gaps: Vec<Range<usize>>,
     /// Interleaved PCM, with 1.0 representing full scale.
     pub samples: Vec<f32>,
 }
@@ -417,9 +423,13 @@ pub struct DecodedAudioChunk {
 pub struct AudioAnalysis {
     pub sample_rate: u32,
     pub layout: crate::ChannelLayout,
-    pub probe: Option<std::sync::Arc<crate::AudioProbe>>,
+    pub probe: Option<Arc<crate::AudioProbe>>,
     pub samples_per_channel: usize,
     pub channels: Vec<ChannelAnalysis>,
+    /// Same sample clock and gap semantics as the source PCM.
+    pub gaps: Arc<[Range<usize>]>,
+    /// The spectrum uses a single uninterrupted run, never playback padding.
+    pub spectrum_samples: Range<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -427,34 +437,97 @@ pub struct ChannelAnalysis {
     /// Absolute sample peak and RMS, both linear relative to full scale.
     pub peak: f32,
     pub rms: f32,
-    /// Unrounded, signed PCM in channel order. Only the selected frames keep
-    /// these samples. A display envelope cannot identify an individual value.
-    pub samples: std::sync::Arc<[f32]>,
+    /// Signed PCM in channel order, including playback spacing. Use
+    /// `AudioAnalysis::sample` to read a measured value.
+    pub samples: Arc<[f32]>,
     pub spectrum: crate::Spectrum,
 }
 
+/// Intersect a per-channel sample range with all available PCM. Callers
+/// keep the original sample clock even when one frame has several runs.
+pub fn measured_ranges(
+    gaps: &[Range<usize>],
+    mut range: Range<usize>,
+) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut gaps = gaps[gaps.partition_point(|gap| gap.end <= range.start)..].iter();
+    std::iter::from_fn(move || {
+        while !range.is_empty() {
+            let start = range.start;
+            let Some(gap) = gaps.next() else {
+                range.start = range.end;
+                return Some(start..range.end);
+            };
+            range.start = start.max(gap.end);
+            if gap.start > start {
+                return Some(start..gap.start.min(range.end));
+            }
+        }
+        None
+    })
+}
+
+impl AudioAnalysis {
+    /// A real zero is silence. Missing PCM has no sample value.
+    pub fn sample(&self, channel: usize, index: usize) -> Option<f32> {
+        let value = self.channels.get(channel)?.samples.get(index)?;
+        measured_ranges(&self.gaps, index..index + 1)
+            .next()
+            .map(|_| *value)
+    }
+}
+
 impl DecodedAudioChunk {
+    pub fn valid_gaps(&self) -> bool {
+        let frames = self
+            .samples
+            .len()
+            .checked_div(self.layout.len())
+            .unwrap_or(0);
+        let mut end = 0;
+        self.gaps.iter().all(|gap| {
+            let valid = end <= gap.start && !gap.is_empty() && gap.end <= frames;
+            end = gap.end;
+            valid
+        })
+    }
+
+    pub(crate) fn spectrum_samples(&self) -> Range<usize> {
+        let frames = self
+            .samples
+            .len()
+            .checked_div(self.layout.len())
+            .unwrap_or(0);
+        let run = measured_ranges(&self.gaps, 0..frames)
+            .max_by_key(|r| (r.len(), std::cmp::Reverse(r.start)))
+            .unwrap_or_default();
+        run.start..run.start + run.len().min(crate::spectrum::MAX_WINDOW)
+    }
+
     pub fn analysis(&self) -> AudioAnalysis {
         let stride = self.layout.len();
         let frames = self.samples.len().checked_div(stride).unwrap_or(0);
-        let mut fft = crate::spectrum::SpectrumAnalyzer::new(frames);
+        let spectrum_samples = self.spectrum_samples();
+        let mut fft = crate::spectrum::SpectrumAnalyzer::new(spectrum_samples.len());
         let channels = (0..stride)
             .map(|channel| {
                 let mut peak = 0.0_f32;
                 let mut power = 0.0_f64;
-                let samples = (0..frames)
-                    .map(|n| {
+                let mut samples = vec![0.; frames];
+                let mut measured = 0;
+                for run in measured_ranges(&self.gaps, 0..frames) {
+                    measured += run.len();
+                    for n in run {
                         let sample = self.samples[n * stride + channel];
                         peak = peak.max(sample.abs());
                         power += f64::from(sample).powi(2);
-                        sample
-                    })
-                    .collect();
-                let rms = (power / frames.max(1) as f64).sqrt() as f32;
+                        samples[n] = sample;
+                    }
+                }
+                let rms = (power / measured.max(1) as f64).sqrt() as f32;
                 ChannelAnalysis {
                     peak,
                     rms,
-                    samples,
+                    samples: samples.into(),
                     spectrum: fft.measure(self, channel),
                 }
             })
@@ -464,21 +537,24 @@ impl DecodedAudioChunk {
             layout: self.layout.clone(),
             probe: self.probe.clone(),
             samples_per_channel: frames,
+            gaps: self.gaps.as_slice().into(),
+            spectrum_samples,
             channels,
         }
     }
 
-    pub fn peak_envelope(&self, buckets: usize) -> Vec<f32> {
-        if buckets == 0 || self.samples.is_empty() {
-            return vec![0.0; buckets];
-        }
+    /// A bucket with no measurements is distinct from measured silence.
+    pub fn peak_envelope(&self, buckets: usize) -> Vec<Option<f32>> {
+        let stride = self.layout.len();
+        let frames = self.samples.len().checked_div(stride).unwrap_or(0);
         (0..buckets)
             .map(|i| {
-                let start = i * self.samples.len() / buckets;
-                let end = (i + 1) * self.samples.len() / buckets;
-                self.samples[start..end]
-                    .iter()
-                    .fold(0.0f32, |acc, s| acc.max(s.abs()))
+                let start = i * frames / buckets;
+                let end = (i + 1) * frames / buckets;
+                measured_ranges(&self.gaps, start..end)
+                    .flat_map(|r| &self.samples[r.start * stride..r.end * stride])
+                    .map(|s| s.abs())
+                    .reduce(f32::max)
             })
             .collect()
     }

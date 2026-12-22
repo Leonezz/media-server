@@ -258,6 +258,7 @@ impl AudioDecoder for Mp3Decoder {
             check(cancelled)?;
             self.active = Some((access.position, frame.config(), decoder));
             Ok(DecodedAudioChunk {
+                gaps: Vec::new(),
                 layout,
                 sample_rate: frame.config().sample_rate(),
                 samples: output.pcm,

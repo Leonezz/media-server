@@ -6,7 +6,7 @@ use analyzer_core::{AnalysisSession, FrameId};
 use analyzer_playback::AudioDecoder;
 
 pub const BINS: usize = 32;
-pub type Envelope = [f32; BINS];
+pub type Envelope = [Option<f32>; BINS];
 
 /// Return a negative cache entry for a frame that failed to decode. Silence
 /// is represented only by a successfully measured, all-zero envelope.
@@ -30,7 +30,11 @@ pub fn measure(
                     &mut || cancel.load(Ordering::Relaxed),
                 )
                 .ok()
-                .filter(|pcm| !pcm.samples.is_empty() && pcm.samples.iter().all(|s| s.is_finite()))
+                .filter(|pcm| {
+                    !pcm.samples.is_empty()
+                        && pcm.valid_gaps()
+                        && pcm.samples.iter().all(|s| s.is_finite())
+                })
                 .and_then(|pcm| pcm.peak_envelope(BINS).try_into().ok());
             (id, waveform)
         })
@@ -61,7 +65,10 @@ mod tests {
         for (id, peaks) in result {
             let pcm = decoder.decode_audio(&s, id).unwrap();
             let expected = pcm.samples.iter().map(|s| s.abs()).fold(0., f32::max);
-            assert_eq!(peaks.unwrap().into_iter().fold(0., f32::max), expected);
+            assert_eq!(
+                peaks.unwrap().into_iter().flatten().fold(0., f32::max),
+                expected
+            );
         }
         assert_eq!(
             measure(analyzer_decode::playback(), &s, &[FrameId(0)], &off)[0].1,

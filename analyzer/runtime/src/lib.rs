@@ -20,7 +20,9 @@ use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ExportRequest, export_doctor_json,
     export_doctor_markdown,
 };
-use analyzer_playback::{AudioContext, ChannelLayout, DecodedAudioChunk, Speaker};
+use analyzer_playback::{
+    AudioContext, ChannelLayout, DecodedAudioChunk, Speaker, frame::measured_ranges,
+};
 use yams_diagnostics::ResultExt;
 pub type OpenedSession = (String, Option<PathBuf>, PreparedSession);
 
@@ -135,14 +137,19 @@ fn wave_mask(layout: &ChannelLayout) -> u32 {
 
 /// Preserve the decoded f32 samples, including peaks above full scale. The
 /// half-open selection always counts samples per channel, never scalar values.
+/// WAV matches playback: gaps retain their duration as zeros. A selection
+/// entirely inside a gap has no measured audio to export.
 fn wave_bytes(pcm: &DecodedAudioChunk, samples: Range<usize>) -> AnalyzerResult<Vec<u8>> {
     let invalid = || analyzer_core::AnalyzerError::InvalidRange("Invalid PCM selection".into());
     let channels = pcm.layout.len();
-    if !(1..=8).contains(&channels)
+    if !(1..=context::MAX_CHANNELS).contains(&channels)
         || !pcm.samples.len().is_multiple_of(channels)
         || pcm.sample_rate == 0
         || samples.is_empty()
+        || samples.len() > context::MAX_PCM_VALUES / channels
         || samples.end > pcm.samples.len() / channels
+        || !pcm.valid_gaps()
+        || measured_ranges(&pcm.gaps, samples.clone()).next().is_none()
     {
         return Err(invalid());
     }
@@ -185,9 +192,17 @@ fn wave_bytes(pcm: &DecodedAudioChunk, samples: Range<usize>) -> AnalyzerResult<
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&bytes.to_le_bytes());
-    for value in &pcm.samples[samples.start * channels..samples.end * channels] {
-        out.extend_from_slice(&value.to_le_bytes());
+    let data_start = out.len();
+    for run in measured_ranges(&pcm.gaps, samples.clone()) {
+        out.resize(
+            data_start + (run.start - samples.start) * usize::from(block),
+            0,
+        );
+        for value in &pcm.samples[run.start * channels..run.end * channels] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
     }
+    out.resize(data_start + bytes as usize, 0);
     Ok(out)
 }
 
@@ -210,6 +225,7 @@ mod tests {
     #[test]
     fn float_wave_selection_preserves_channel_order_and_unclipped_peaks() {
         let pcm = DecodedAudioChunk {
+            gaps: Vec::new(),
             layout: analyzer_playback::ChannelLayout::stereo(),
             probe: None,
             sample_rate: 48_000,
@@ -239,6 +255,26 @@ mod tests {
     }
 
     #[test]
+    fn wav_preserves_gap_duration_only_when_the_selection_contains_audio() {
+        let pcm = DecodedAudioChunk {
+            sample_rate: 48_000,
+            layout: ChannelLayout::mono(),
+            probe: None,
+            gaps: vec![0..2, 3..5, 6..7],
+            samples: vec![9., 9., 0.5, 9., 9., -0.25, 9.],
+        };
+        assert!(wave_bytes(&pcm, 3..5).is_err());
+        let wave = wave_bytes(&pcm, 1..7).unwrap();
+        let values = wave[58..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&v| f32::from_le_bytes(v))
+            .collect::<Vec<_>>();
+        assert_eq!(values, [0., 0.5, 0., 0., -0.25, 0.]);
+    }
+
+    #[test]
     fn wave_speaker_mask_distinguishes_back_and_side_channels() {
         use Speaker::*;
         let rear =
@@ -252,6 +288,7 @@ mod tests {
     #[test]
     fn float_wave_retains_native_speakers_and_discrete_channels() {
         let mut pcm = DecodedAudioChunk {
+            gaps: Vec::new(),
             layout: ChannelLayout::surround_5_1(),
             sample_rate: 48_000,
             samples: (0..18).map(|i| i as f32 - 9.).collect(),
@@ -284,6 +321,18 @@ mod tests {
             assert_eq!(&wave_bytes(&pcm, 1..3).unwrap()[40..44], &[0; 4]);
         }
         pcm.samples.pop();
+        assert!(wave_bytes(&pcm, 0..1).is_err());
+
+        pcm.layout = ChannelLayout::discrete(255);
+        pcm.samples = (0..510).map(|i| i as f32).collect();
+        let wide = wave_bytes(&pcm, 1..2).unwrap();
+        assert_eq!(&wide[22..24], &255_u16.to_le_bytes());
+        assert_eq!(&wide[32..34], &1020_u16.to_le_bytes());
+        assert_eq!(&wide[40..44], &[0; 4]);
+        assert_eq!(&wide[80..84], &255_f32.to_le_bytes());
+        assert_eq!(&wide[1096..], &509_f32.to_le_bytes());
+        pcm.layout = ChannelLayout::discrete(256);
+        pcm.samples.resize(512, 0.);
         assert!(wave_bytes(&pcm, 0..1).is_err());
     }
 

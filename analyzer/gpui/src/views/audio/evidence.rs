@@ -394,6 +394,7 @@ mod tests {
             series: Vec::new(),
         };
         DecodedAudioChunk {
+            gaps: Vec::new(),
             sample_rate: 48_000,
             layout: ChannelLayout::stereo(),
             samples: vec![0.; 2 * 1152],

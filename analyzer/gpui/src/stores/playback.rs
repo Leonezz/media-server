@@ -681,6 +681,7 @@ mod tests {
         Arc::new(AudioContext {
             start_us: 0,
             pcm: DecodedAudioChunk {
+                gaps: Vec::new(),
                 sample_rate: 24_000,
                 layout: match channels {
                     1 => ChannelLayout::mono(),

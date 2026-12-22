@@ -2,7 +2,7 @@ use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use analyzer_app::AppCommand;
 use analyzer_core::{EntityAnchor, FrameId};
-use analyzer_playback::{AudioAnalysis, AudioContext};
+use analyzer_playback::{AudioAnalysis, AudioContext, frame::measured_ranges};
 use gpui::StatefulInteractiveElement as _;
 use gpui::{
     App, Bounds, ContentMask, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -172,7 +172,7 @@ fn waveform_columns(
     axis: Axis,
     count: usize,
     channel: usize,
-) -> impl Iterator<Item = (f32, f32)> {
+) -> impl Iterator<Item = Option<(f32, f32)>> {
     // Resolve small windows from PCM. A zoomed-out view touches at most
     // the envelope bins of this channel, regardless of recording length.
     let len = axis.end - axis.start;
@@ -183,18 +183,24 @@ fn waveform_columns(
     (0..count).map(move |i| {
         let edge = |n: usize| axis.start + (len as u64 * n as u64 / count as u64) as usize;
         let range = edge(i)..edge(i + 1).max(edge(i) + 1).min(axis.end);
-        let extremes = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut runs = measured_ranges(&data.pcm.gaps, range.clone());
+        let combine = |(lo, hi): (f32, f32), (a, b)| (lo.min(a), hi.max(b));
         if exact {
-            data.pcm.samples[range.start * stride..range.end * stride]
-                .chunks_exact(stride)
-                .fold(extremes, |(lo, hi), v| {
-                    (lo.min(v[channel]), hi.max(v[channel]))
-                })
+            runs.flat_map(|r| {
+                data.pcm.samples[r.start * stride..r.end * stride].chunks_exact(stride)
+            })
+            .map(|v| (v[channel], v[channel]))
+            .reduce(combine)
         } else {
+            // A partly covered envelope bin can also intersect a column that
+            // is entirely missing. Do not copy a neighboring peak into it.
+            runs.next()?;
             let at = |n: usize| (((n as u64 + 1) * bins.len() as u64 - 1) / full as u64) as usize;
             bins[at(range.start)..=at(range.end - 1)]
                 .iter()
-                .fold(extremes, |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)))
+                .flatten()
+                .copied()
+                .reduce(combine)
         }
     })
 }
@@ -214,6 +220,7 @@ fn paint_waveform(
         .collect();
     let peak = lanes
         .iter()
+        .flatten()
         .flatten()
         .fold(0_f32, |p, (lo, hi)| p.max(lo.abs()).max(hi.abs()));
     // A common power-of-two display gain preserves channel balance,
@@ -249,15 +256,21 @@ fn paint_waveform(
         ));
         let y = |v: f32| center - (v * gain).clamp(-1., 1.) * (lane_height - 5.) * 0.5 - 0.5;
         let mut path = PathBuilder::stroke(px(1.15));
-        for (i, (lo, hi)) in lane.into_iter().enumerate() {
+        let mut connected = false;
+        for (i, column) in lane.into_iter().enumerate() {
+            let Some((lo, hi)) = column else {
+                connected = false;
+                continue;
+            };
             let x0 = (axis.width * i as f32 / count as f32).round();
             let x1 = (axis.width * (i + 1) as f32 / count as f32).round();
             if axis.end - axis.start < count * 2 {
                 let at = point(px(axis.left + x0), px(y((lo + hi) * 0.5)));
-                if i == 0 {
-                    path.move_to(at)
-                } else {
+                if connected {
                     path.line_to(at)
+                } else {
+                    path.move_to(at);
+                    connected = true;
                 }
             }
             window.paint_quad(fill(
@@ -278,7 +291,7 @@ fn display_gain(peak: f32) -> f32 {
     2_f32.powi((-peak.log2()).floor().clamp(0., 4.) as i32)
 }
 
-fn paint_gap(window: &mut Window, left: f32, right: f32, top: f32, height: f32) {
+pub(super) fn paint_gap(window: &mut Window, left: f32, right: f32, top: f32, height: f32) {
     window.paint_quad(fill(
         rectangle(left, top, (right - left).max(1.), height),
         rgb(0x26323c),
@@ -447,8 +460,8 @@ pub(super) fn local_sample(
     (source == frame
         && data.pcm.sample_rate == analysis.sample_rate
         && data.pcm.layout == analysis.layout
-        && local < analysis.samples_per_channel)
-        .then_some(local)
+        && analysis.sample(0, local).is_some())
+    .then_some(local)
 }
 
 pub(super) fn probe_description(data: &AudioContext, sample: usize, bin: Option<usize>) -> String {
@@ -636,7 +649,12 @@ impl Charts {
                 window.paint_quad(fill(rectangle(x - 3., top - 2., 6., 4.), edge));
             }
         }
-        if let Some((a, b)) = self.data.span(self.selected).and_then(|s| axis.clipped(s)) {
+        for (a, b) in self
+            .data
+            .frame_spans(self.selected)
+            .iter()
+            .filter_map(|s| axis.clipped(s.samples.clone()))
+        {
             let mark: gpui::Hsla = rgb(0xffd068).into();
             window.paint_quad(fill(
                 rectangle(a, top, b - a, bottom - top),
@@ -887,6 +905,7 @@ mod tests {
         AudioContext {
             start_us: -100_000,
             pcm: DecodedAudioChunk {
+                gaps: Vec::new(),
                 sample_rate: 48_000,
                 layout: analyzer_playback::ChannelLayout::stereo(),
                 probe: None,
@@ -895,7 +914,7 @@ mod tests {
             spans: Vec::new(),
             channels: vec![
                 analyzer_playback::AudioChannelPlot {
-                    waveform: vec![(-1., 1.)],
+                    waveform: vec![Some((-1., 1.))],
                     spectrogram: vec![0; 2 * 513]
                 };
                 2
@@ -985,11 +1004,31 @@ mod tests {
         };
         assert_eq!(
             waveform_columns(&data, axis, 2, 0).collect::<Vec<_>>(),
-            [(-0.5, -0.5), (0.25, 0.25)]
+            [Some((-0.5, -0.5)), Some((0.25, 0.25))]
         );
         assert_eq!(
             waveform_columns(&data, axis, 2, 1).collect::<Vec<_>>(),
-            [(0.25, 0.25), (0.1, 0.1)]
+            [Some((0.25, 0.25)), Some((0.1, 0.1))]
+        );
+    }
+
+    #[test]
+    fn waveform_excludes_missing_samples_even_in_a_mixed_pixel() {
+        let mut data = fixture();
+        data.pcm.gaps = vec![0..1, 2..3];
+        let axis = Axis {
+            left: 0.,
+            width: 4.,
+            start: 0,
+            end: 4,
+        };
+        assert_eq!(
+            waveform_columns(&data, axis, 4, 0).collect::<Vec<_>>(),
+            [None, Some((-0.5, -0.5)), None, Some((0., 0.))]
+        );
+        assert_eq!(
+            waveform_columns(&data, axis, 2, 0).collect::<Vec<_>>(),
+            [Some((-0.5, -0.5)), Some((0., 0.))]
         );
     }
 
@@ -1048,7 +1087,7 @@ mod tests {
         };
         assert_eq!(
             waveform_columns(&data, axis, 2, 5).collect::<Vec<_>>(),
-            [(-0.75, -0.75), (-1., -1.)]
+            [Some((-0.75, -0.75)), Some((-1., -1.))]
         );
         let levels = probe_description(&data, 0, None);
         assert!(

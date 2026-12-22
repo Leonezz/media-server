@@ -142,7 +142,10 @@ fn inspect_builtin(
     };
     let (raw_bytes, mut tree, mut error_message) = match target {
         target if let Some(syntax) = crate::audio::by_target(target) => {
-            let (tree, error) = (syntax.trace)(slice.clone());
+            let (tree, error) = (syntax.trace)(
+                slice.clone(),
+                crate::audio::PacketLayout::for_frame(session, frame),
+            );
             (slice.clone(), tree, error)
         }
         crate::targets::ID3V2 => {
@@ -357,7 +360,7 @@ fn inspect_tag_frames(
             Ok(Some(len)) if len > 0 => len.min(remaining.len()),
             _ => remaining.len(),
         };
-        let (mut child, error) = (syntax.trace)(body.slice(pos..pos + n));
+        let (mut child, error) = (syntax.trace)(body.slice(pos..pos + n), Default::default());
         if let Some(root) = child.nodes.first_mut()
             && (index != 0 || n != body.len())
         {
@@ -416,7 +419,10 @@ fn inspect_flv_payload(
             let audio = classify_audio_header(&header);
             let binding = crate::audio::binding(&audio.codec)?;
             let syntax = binding.flv_syntax(audio.kind, config.audio_mapping)?;
-            (syntax.trace)(body)
+            (syntax.trace)(
+                body,
+                binding.flv_layout(config.audio_mapping).unwrap_or_default(),
+            )
         }
         _ => return None,
     })

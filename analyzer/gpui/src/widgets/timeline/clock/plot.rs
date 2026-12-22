@@ -470,10 +470,15 @@ impl Plot {
                 {
                     let bins = ((r - l).ceil() as usize).clamp(1, peaks.len());
                     for i in 0..bins {
-                        let peak = peaks[i * peaks.len() / bins..(i + 1) * peaks.len() / bins]
+                        let Some(peak) = peaks
+                            [i * peaks.len() / bins..(i + 1) * peaks.len() / bins]
                             .iter()
+                            .flatten()
                             .copied()
-                            .fold(0., f32::max);
+                            .reduce(f32::max)
+                        else {
+                            continue;
+                        };
                         let a = (amp * peak.min(1.)).max(0.6);
                         let dx = (r - l) / bins as f32;
                         rect(

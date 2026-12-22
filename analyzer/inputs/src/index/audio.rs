@@ -219,15 +219,18 @@ impl AudioAnalyzer for Opus {
         session: &AnalysisSession,
         frame: &crate::MediaFrame,
     ) -> Option<crate::AudioProperties> {
-        // A physical output mapping controls PCM. With negotiation only,
-        // the packet TOC selects mono or stereo for the current access unit.
-        let channels = if let Some(header) = session
+        // A declared mapping fixes the output count even if negotiation
+        // produced no physical header. Without one, use the current TOC.
+        let config = crate::effective_audio_config(session, frame.id);
+        let channels = if let Some(codec_common::audio::AudioConfig::Opus(mapping)) = config
+            && mapping.channel_mapping.is_some()
+        {
+            mapping.channels.count()
+        } else if let Some(header) = session
             .audio_configuration(frame.id)
             .and_then(|id| session.frame(id))
         {
-            if let Some(codec_common::audio::AudioConfig::Opus(mapping)) =
-                crate::effective_audio_config(session, frame.id)
-            {
+            if let Some(codec_common::audio::AudioConfig::Opus(mapping)) = config {
                 mapping.channels.count()
             } else {
                 use wire_codec::WireDecode;
@@ -281,8 +284,13 @@ impl AudioAnalyzer for Opus {
             .source
             .slice_bytes(timing.frame.payload_range.clone())
             .ok()?;
-        let packet = codec_opus::packet::OpusPacketSummary::inspect(&bytes).ok()?;
-        samples(u64::from(packet.total_samples_48k()), 48_000)
+        if timing.frame.is_corrupted {
+            return None;
+        }
+        // The reader validated all self-delimited streams. Their shared
+        // duration is recoverable from the first header, including 2.5 ms.
+        let count = codec_opus::packet::OpusPacketSummary::samples_48k_from_header(&bytes).ok()?;
+        samples(u64::from(count), 48_000)
     }
 }
 

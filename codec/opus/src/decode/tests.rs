@@ -153,7 +153,7 @@ fn acn_projection_and_explicit_channel_maps_use_the_declared_gain_and_order() {
         assert_eq!(packet.final_range, first.final_range ^ second.final_range);
         assert_eq!(packet.frames[1].toc_offset, NARROW.len() + 1);
         assert_eq!(packet.samples.len(), 4 * 480);
-        for (i, row) in packet.samples.chunks_exact(4).enumerate() {
+        for (i, row) in packet.samples.as_chunks::<4>().0.iter().enumerate() {
             let a = first.samples[i];
             let b = second.samples[i];
             let expected = if head.channel_mapping.family() == 3 {

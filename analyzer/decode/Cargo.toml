@@ -19,9 +19,8 @@ codec-common.workspace = true
 
 symphonia-core.workspace = true
 symphonia-codec-aac.workspace = true
-opus.workspace = true
 codec-aac.workspace = true
-codec-opus.workspace = true
+codec-opus = { workspace = true, features = ["decode"] }
 codec-mp3 = { workspace = true, features = ["decode"] }
 codec-ac3 = { workspace = true, features = ["decode"] }
 

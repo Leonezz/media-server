@@ -1,6 +1,6 @@
 //! A bounded PCM timeline and its multiframe waveform and spectrogram.
 use analyzer_playback::Playback;
-use analyzer_playback::{AudioChannelPlot, AudioContext, AudioSpan};
+use analyzer_playback::{AudioChannelPlot, AudioContext, AudioSpan, frame::measured_ranges};
 use std::{
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
@@ -16,6 +16,27 @@ use analyzer_playback::{AudioDecoder, DecodeError, DecodedAudioChunk, spectrum::
 const FFT_SIZE: usize = 1024;
 const MAX_COLUMNS: usize = 2048;
 const MAX_WAVEFORM_BINS: usize = 8192;
+// Preserve the existing maximum cost of 30 s at 96 kHz with eight planes.
+// Wider layouts share the same aggregate PCM and display budgets.
+const FULL_RESOLUTION_PLANES: usize = 8;
+pub(crate) const MAX_PCM_VALUES: usize = 30 * 96_000 * FULL_RESOLUTION_PLANES;
+pub(crate) const MAX_CHANNELS: usize = u8::MAX as usize;
+
+fn plane_limit(per_channel: usize, channels: usize) -> usize {
+    per_channel.min(per_channel * FULL_RESOLUTION_PLANES / channels)
+}
+
+fn pcm_len(frame: FrameId, samples: usize, channels: usize) -> Result<usize, AudioContextError> {
+    samples
+        .checked_mul(channels)
+        .filter(|&len| len <= MAX_PCM_VALUES)
+        .ok_or(AudioContextError::WindowTooLarge {
+            frame,
+            samples,
+            channels,
+        })
+}
+
 // 30 seconds of the shortest supported Opus packets (2.5 ms) take 12,000
 // entries. Bound work even for broken clocks or streams full of config tags.
 const MAX_TRACK_ENTRIES: usize = 16_384;
@@ -39,6 +60,12 @@ pub enum AudioContextError {
     UnsupportedPcm {
         frame: FrameId,
         sample_rate: u32,
+        channels: usize,
+    },
+    #[error("Audio window at frame #{} exceeds the PCM budget ({samples} samples × {channels} channels). Choose a shorter window.", .frame.0)]
+    WindowTooLarge {
+        frame: FrameId,
+        samples: usize,
         channels: usize,
     },
     #[error("No audible samples in the window around frame #{}", .0.0)]
@@ -78,6 +105,16 @@ impl Diagnostic for AudioContextError {
                 "audio.context.pcm",
                 frame_id = frame.0,
                 sample_rate = *sample_rate,
+                channels = *channels
+            ),
+            Self::WindowTooLarge {
+                frame,
+                samples,
+                channels,
+            } => reason!(
+                "audio.context.window_too_large",
+                frame_id = frame.0,
+                samples = *samples,
                 channels = *channels
             ),
             Self::NoSamples(id) => reason!("audio.context.no_samples", selected = id.0),
@@ -262,6 +299,7 @@ fn decode_window(
     let mut start_us = stamps[0].us.max(bounds.start);
     let mut spans: Vec<AudioSpan> = Vec::new();
     let mut pcm = DecodedAudioChunk {
+        gaps: Vec::new(),
         sample_rate: 0,
         layout: analyzer_playback::ChannelLayout::discrete(0),
         probe: None,
@@ -293,8 +331,9 @@ fn decode_window(
             }
         };
         if !(1..=96_000).contains(&chunk.sample_rate)
-            || !(1..=8).contains(&chunk.layout.len())
+            || !(1..=MAX_CHANNELS).contains(&chunk.layout.len())
             || chunk.samples.is_empty()
+            || !chunk.valid_gaps()
             || !chunk.samples.len().is_multiple_of(chunk.layout.len())
         {
             return Err(AudioContextError::UnsupportedPcm {
@@ -374,14 +413,18 @@ fn decode_window(
             continue;
         }
         let first = (start as i64 - offset) as usize;
-        pcm.samples.resize(start * stride, 0.);
-        pcm.samples
-            .extend_from_slice(&chunk.samples[first * stride..(first + end - start) * stride]);
-        spans.push(AudioSpan {
-            frame_id: stamp.id,
-            first_sample: first,
-            samples: start..end,
-        });
+        pcm.samples.resize(pcm_len(stamp.id, end, stride)?, 0.);
+        for run in measured_ranges(&chunk.gaps, first..first + (end - start)) {
+            let at = start + (run.start - first);
+            let samples = at..at + run.len();
+            pcm.samples[samples.start * stride..samples.end * stride]
+                .copy_from_slice(&chunk.samples[run.start * stride..run.end * stride]);
+            spans.push(AudioSpan {
+                frame_id: stamp.id,
+                first_sample: run.start,
+                samples,
+            });
+        }
     }
     if spans.is_empty() {
         let Some((failed, error)) = failure else {
@@ -411,8 +454,21 @@ fn decode_window(
             });
         let end = (sample_offset(last.us, start_us, pcm.sample_rate) + duration)
             .min(sample_offset(bounds.end, start_us, pcm.sample_rate));
-        let len = end.max(0) as usize * pcm.layout.len();
+        let len = pcm_len(last.id, end.max(0) as usize, pcm.layout.len())?;
         pcm.samples.resize(len.max(pcm.samples.len()), 0.);
+    }
+    // Rebuild after overlap resolution, so clipped samples cannot leave
+    // stale holes. Timing gaps and gaps within a packet behave identically.
+    let mut cursor = 0;
+    for span in &spans {
+        if cursor < span.samples.start {
+            pcm.gaps.push(cursor..span.samples.start);
+        }
+        cursor = span.samples.end;
+    }
+    let frames = pcm.samples.len() / pcm.layout.len();
+    if cursor < frames {
+        pcm.gaps.push(cursor..frames);
     }
     Ok(Timeline {
         start_us,
@@ -432,20 +488,18 @@ fn envelope(
     pcm: &DecodedAudioChunk,
     channel: usize,
     cancelled: &AtomicBool,
-) -> Result<Vec<(f32, f32)>, AudioContextError> {
+) -> Result<Vec<Option<(f32, f32)>>, AudioContextError> {
     let stride = pcm.layout.len();
     let samples = pcm.samples.len() / stride;
-    let bins = samples.min(MAX_WAVEFORM_BINS);
+    let bins = samples.min(plane_limit(MAX_WAVEFORM_BINS, stride));
     let mut output = Vec::with_capacity(bins);
     for i in 0..bins {
         check_cancelled(cancelled)?;
         let range = interval(i, bins, samples);
-        let values = pcm.samples[range.start * stride..range.end * stride].chunks_exact(stride);
-        output.push(
-            values.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(v[channel]), hi.max(v[channel]))
-            }),
-        );
+        let values = measured_ranges(&pcm.gaps, range)
+            .flat_map(|run| pcm.samples[run.start * stride..run.end * stride].chunks_exact(stride))
+            .map(|s| (s[channel], s[channel]));
+        output.push(values.reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b))));
     }
     Ok(output)
 }
@@ -459,7 +513,7 @@ fn analyze_channels(
 ) -> Result<(Vec<AudioChannelPlot>, usize, usize), AudioContextError> {
     let stride = pcm.layout.len();
     let samples = pcm.samples.len() / stride;
-    let columns = samples.div_ceil(64).min(MAX_COLUMNS);
+    let columns = samples.div_ceil(64).min(plane_limit(MAX_COLUMNS, stride));
     let bins = FFT_SIZE / 2 + 1;
     let mut channels = Vec::with_capacity(stride);
     for channel in 0..stride {
@@ -470,6 +524,7 @@ fn analyze_channels(
     }
     let mut fft = SpectrumAnalyzer::new(FFT_SIZE);
     let mut block = DecodedAudioChunk {
+        gaps: Vec::new(),
         sample_rate: pcm.sample_rate,
         layout: pcm.layout.clone(),
         probe: None,
@@ -514,6 +569,7 @@ fn analyze_channels(
                 block.samples[pad + data.len()..].fill(0.);
                 // Keep per-channel magnitudes so opposite phases cannot cancel.
                 for (ch, maxima) in peaks.iter_mut().enumerate() {
+                    check_cancelled(cancelled)?;
                     let spectrum = fft.measure(&block, ch);
                     for (peak, magnitude) in maxima.iter_mut().zip(spectrum.magnitudes) {
                         *peak = peak.max(magnitude);
@@ -802,9 +858,55 @@ mod tests {
     }
 
     #[test]
+    fn zero_byte_frames_within_one_packet_have_no_samples_or_spectra() {
+        // Reuse only the FLV header and OpusHead, then put an independently
+        // framed VBR packet in a single Enhanced Audio tag at PTS zero.
+        let open = |packet: &[u8]| {
+            let mut data = include_bytes!("../../decode/src/test_opus.flv")[..52].to_vec();
+            let size = packet.len() as u32 + 5;
+            data.push(8);
+            data.extend_from_slice(&size.to_be_bytes()[1..]);
+            data.extend_from_slice(&[0; 7]);
+            data.extend_from_slice(b"\x91Opus");
+            data.extend_from_slice(packet);
+            data.extend_from_slice(&(size + 11).to_be_bytes());
+            analyzer_inputs::Inputs::from_bytes("partial.flv", data.into(), None).unwrap()
+        };
+        let id = FrameId(1);
+        let mixed = open(&[0xfa, 0, 0xff, 0xfe]);
+        let data = analyze(&mixed, id);
+        assert_eq!(data.samples(), 1920);
+        assert_eq!(data.skipped, 0);
+        assert_eq!(data.pcm.gaps.as_slice(), std::slice::from_ref(&(0..960)));
+        assert_eq!(data.span(id), Some(960..1920));
+        assert_eq!(data.frame_sample(959), None);
+        assert_eq!(data.frame_sample(960), Some((id, 960)));
+        assert_eq!(data.channels[0].waveform[959], None);
+        assert_eq!(data.channels[0].waveform[960], Some((0., 0.)));
+        assert!(data.spectrum_at(959, 0).is_none());
+        assert!(data.spectrum_at(960, 0).is_some());
+
+        // Code 3: measured, missing, measured. Each run must retain the
+        // original frame-relative offset, including after the inner gap.
+        let split = open(&[0xfb, 0x83, 2, 0, 0xff, 0xfe, 0xff, 0xfe]);
+        let mut data = analyze(&split, id);
+        assert_eq!(data.frame_spans(id).len(), 2);
+        assert_eq!(data.span(id), Some(0..2880));
+        assert_eq!(data.frame_sample(1919), None);
+        assert_eq!(data.frame_sample(1920), Some((id, 1920)));
+        assert_eq!(data.context_sample(id, 1919), None);
+        assert_eq!(data.context_sample(id, 1920), Some(1920));
+        assert_eq!(data.context_sample(id, 2880), None);
+        data.pcm.samples[..960 * 2].fill(1.);
+        assert_eq!(data.span_rms(id, 0), Some(0.5_f32.sqrt()));
+        assert_eq!(data.span_rms(id, 2), None);
+    }
+
+    #[test]
     fn stft_uses_both_packets_and_does_not_cancel_opposite_phase_channels() {
         let flag = AtomicBool::new(false);
         let pcm = DecodedAudioChunk {
+            gaps: Vec::new(),
             sample_rate: 48_000,
             layout: analyzer_playback::ChannelLayout::stereo(),
             probe: None,
@@ -832,13 +934,35 @@ mod tests {
             analyze_channels(&pcm, &spans, &true.into()),
             Err(AudioContextError::Cancelled)
         ));
-        assert_eq!(planes[0].waveform[16], (0.5, 0.5));
-        assert_eq!(planes[1].waveform[16], (-0.5, -0.5));
+        assert_eq!(planes[0].waveform[16], Some((0.5, 0.5)));
+        assert_eq!(planes[1].waveform[16], Some((-0.5, -0.5)));
         for channel in planes {
             let seam = &channel.spectrogram[(columns / 2) * bins..(columns / 2 + 1) * bins];
             // A full window at the boundary retains the -6.02 dBFS, 750 Hz tone.
             assert_eq!(seam[16], 239);
             assert!(seam[0] < 16);
+        }
+    }
+
+    #[test]
+    fn wide_layouts_share_the_existing_context_budgets() {
+        let id = FrameId(17);
+        assert_eq!(pcm_len(id, 96_000 * 30, 8).unwrap(), MAX_PCM_VALUES);
+        assert_eq!(pcm_len(id, 48_000, 255).unwrap(), 48_000 * 255);
+        for samples in [MAX_PCM_VALUES / 255 + 1, usize::MAX] {
+            assert!(matches!(
+                pcm_len(id, samples, 255),
+                Err(AudioContextError::WindowTooLarge { frame, channels: 255, .. }) if frame == id
+            ));
+        }
+        for limit in [MAX_COLUMNS, MAX_WAVEFORM_BINS] {
+            for channels in 1..=255 {
+                let bins = plane_limit(limit, channels);
+                assert!(bins > 0 && bins * channels <= limit * 8);
+                if channels <= 8 {
+                    assert_eq!(bins, limit);
+                }
+            }
         }
     }
 

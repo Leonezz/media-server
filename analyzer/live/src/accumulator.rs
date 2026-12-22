@@ -1610,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn live_opus_indexes_demuxed_payloads_and_rejects_multistream_layouts() {
+    fn live_opus_indexes_demuxed_payloads_and_rejects_undeclared_multistream_layouts() {
         let mut live = LiveSessionAccumulator::new("audio", analyzer_inputs::formats::RTSP);
         let config = |channels| {
             let config = AudioConfig::Opus(OpusConfig {
@@ -1686,6 +1686,52 @@ mod tests {
             Some(48_000)
         );
         assert!(session.frames[6].is_corrupted);
+    }
+
+    #[test]
+    fn live_opus_uses_negotiated_surround_layout_and_the_exact_packet_clock() {
+        let mut live = LiveSessionAccumulator::new("surround", analyzer_inputs::formats::RTSP);
+        let head = codec_opus::head::OpusHead::with_channels_and_sample_rate(6, 44_100, 0).unwrap();
+        let config = AudioConfig::Opus(OpusConfig::from_opus_head(&head));
+        let format = config.audio_format().unwrap();
+        let frames = [
+            StreamMediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: format,
+                config: Box::new(config),
+            },
+            StreamMediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Channels(6),
+                    12_500_000,
+                ),
+                // Three self-delimited streams followed by the ordinary last packet.
+                payload: Bytes::from_static(&[
+                    0xe4, 2, 0xff, 0xfe, 0xe4, 2, 0xff, 0xfe, 0xe0, 2, 0xff, 0xfe, 0xe0, 0xff, 0xfe,
+                ]),
+            },
+        ];
+        for (i, frame) in frames.into_iter().enumerate() {
+            live.push_media_frame(SequencedMediaFrame {
+                frame_seq: i as u64,
+                received_at: Instant::now(),
+                frame,
+            });
+        }
+        let session = live.snapshot().unwrap();
+        let sample = &session.frames[1];
+        assert!(!sample.is_corrupted);
+        assert_eq!(sample.codec, analyzer_inputs::codecs::OPUS);
+        assert_eq!(sample.sub_units.len(), 1);
+        assert_eq!(session.track(sample.track_id).unwrap().channels, Some(6));
+        let properties = session.audio_properties(sample.id).unwrap();
+        assert_eq!(properties.channels, Some(6));
+        assert_eq!(properties.sample_rate, Some(48_000));
+        assert_eq!(session.audio_duration_us(sample.id), Some(2_500));
     }
 
     #[test]

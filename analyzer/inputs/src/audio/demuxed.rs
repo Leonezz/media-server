@@ -160,10 +160,9 @@ pub(super) fn opus(
     record: &mut DemuxedRecord,
 ) {
     record.rate = 48_000;
-    if record.channels > 2
-        || matches!(config, Some(AudioConfig::Opus(c)) if c.channels.count() > 2 ||
-        c.channel_mapping.as_ref().is_some_and(|m| m.family() != 0))
-    {
+    let layout = super::opus_layout(config)
+        .filter(|layout| layout.channels.is_some() || record.channels <= 2);
+    let Some(layout) = layout else {
         record.codec = CodecKind::Unknown("Opus multistream".into());
         record.syntax = None;
         record.summary = "Live Opus multistream".into();
@@ -171,9 +170,12 @@ pub(super) fn opus(
             record.channels = c.channels.count().into();
         }
         return;
+    };
+    if let Some(channels) = layout.channels {
+        record.channels = channels;
     }
     let Some(data) = data else { return };
-    match super::opus_packet(data) {
+    match super::opus_packet(data, layout) {
         Ok(packet) => {
             record.channels = packet.channels;
             record.duration_ms = record.duration_ms.or_else(|| packet.milliseconds());
