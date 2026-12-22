@@ -1,5 +1,10 @@
 //! Leading syntax of an externally delimited AAC raw_data_block().
 //! ISO/IEC 13818-7 §8.2.1. Remaining elements require entropy decoding.
+mod routing;
+
+use routing::Routing;
+pub use routing::Speaker;
+
 use tokio_util::bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, StructSchema, SyntaxNode, WireDecode, WireInspect,
@@ -20,6 +25,7 @@ use crate::{
 pub struct LcConfig {
     sample_rate: u32,
     layout: u8,
+    routing: Routing,
     samples_per_frame: usize,
     output_rate: Option<u32>,
     ps: bool,
@@ -61,12 +67,7 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
         if ga.depends_on_core_coder {
             return Err(LcConfigError::CoreCoder);
         }
-        // Table 1.11. Larger layouts and program-config mappings need their
-        // own routing, even when a PCE happens to describe two channels.
         let layout = asc.channel_configuration;
-        if !matches!(layout, 1..=7) {
-            return Err(LcConfigError::Channels(layout));
-        }
         let sample_rate = match asc.sampling_frequency_index {
             SamplingFrequencyIndex::Escape => asc
                 .sampling_frequency
@@ -74,6 +75,15 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
             index => index.get_sampling_frequency(),
         }
         .ok_or(LcConfigError::SampleRate)?;
+        let routing = if layout == 0 {
+            let pce = ga
+                .program_config_element
+                .as_ref()
+                .ok_or(LcConfigError::Channels(0))?;
+            Routing::from_pce(pce, sample_rate)?
+        } else {
+            Routing::indexed(layout)?
+        };
         let sync = asc.sync_extension_audio_object_type5.as_ref();
         let ps =
             asc.ps_present_flag == 1 || sync.is_some_and(|ext| ext.ps_present_flag == Some(true));
@@ -111,6 +121,7 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
         Ok(Self {
             sample_rate,
             layout,
+            routing,
             samples_per_frame: if ga.frame_length_flag { 960 } else { 1024 },
             output_rate,
             ps,
@@ -124,16 +135,35 @@ impl LcConfig {
     }
 
     pub const fn channels(self) -> usize {
-        match self.layout {
-            7 => 8,
-            other => other as usize,
-        }
+        self.routing.channels()
     }
 
-    /// Channel assignment per ISO/IEC 14496-3 Table 1.11. In particular
-    /// layout 7 has eight speakers, with two extra front channels.
+    /// Core speakers in output PCM order, before parametric stereo.
+    pub fn speakers(&self) -> &[Speaker] {
+        self.routing.speakers()
+    }
+
+    /// Original channelConfiguration index. Zero denotes a PCE, whose
+    /// actual positions are available through `speakers()`.
     pub const fn layout(self) -> u8 {
         self.layout
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn channel(&self, index: usize, id: u8, tag: u8) -> Option<u8> {
+        self.routing.channel(index, id, tag)
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn validate_program(
+        &self,
+        pce: &crate::mpeg4_configuration::program_config_element::ProgramConfigElement,
+    ) -> Result<(), LcConfigError> {
+        let program = Routing::from_pce(pce, self.sample_rate)?;
+        if program.speakers() != self.speakers() || (self.layout == 0 && program != self.routing) {
+            return Err(LcConfigError::Channels(self.layout));
+        }
+        Ok(())
     }
 
     pub const fn samples_per_frame(self) -> usize {

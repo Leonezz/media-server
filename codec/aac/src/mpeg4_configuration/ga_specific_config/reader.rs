@@ -1,4 +1,4 @@
-use wire_codec::{BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor};
+use wire_codec::{BitCursor, BitDecodeWith, BitRead, BitReadCursor};
 
 use crate::{
     errors::AACCodecError,
@@ -74,7 +74,10 @@ impl GASpecificConfig {
         };
         let extension_flag = cursor.bit(f.extension_flag)?;
         let program_config_element = if channel_configuration == 0 {
-            Some(cursor.scope(f.program_config_element, ProgramConfigElement::decode_bits)?)
+            Some(cursor.scope(
+                f.program_config_element,
+                ProgramConfigElement::decode_bits_cursor,
+            )?)
         } else {
             None
         };

@@ -2,7 +2,8 @@
 //! raw_data_block()s. Only protected multi-block frames signal their boundaries.
 
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, FieldSpec, StructSchema, WireInspect, WireSchema,
+    BitCursor, BitEncode, BitWrite, ByteCursor, ByteReader, FieldSpec, MsbBitReader, MsbBitWriter,
+    StructSchema, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -10,6 +11,7 @@ use crate::{
     mpeg4_configuration::audio_specific_config::{
         indexed_channels, sampling_frequency_index::SamplingFrequencyIndex,
     },
+    mpeg4_configuration::program_config_element::ProgramConfigElement,
     raw_data_block::RawDataBlockPrefix,
 };
 
@@ -61,6 +63,38 @@ impl AdtsHeader {
             ((self.profile + 1) << 3) | (rate >> 1),
             (rate << 7) | (channels << 3),
         ])
+    }
+
+    /// Resolve a configuration from a complete, headerless raw data block.
+    /// A zero channel index requires a leading program configuration. Its
+    /// byte alignment in ASC differs from its alignment after ID_PCE.
+    /// When no new PCE is present the caller retains the prior configuration.
+    pub fn audio_specific_config_with_pce(
+        self,
+        raw_data_block: &[u8],
+    ) -> AACCodecResult<Option<Vec<u8>>> {
+        if self.channel_configuration != 0 {
+            return Ok(self.audio_specific_config().map(Vec::from));
+        }
+        let mut b = MsbBitReader::new(raw_data_block);
+        if b.u8_bits(RawDataBlockPrefix::F.id_syn_ele, 3)? != 5 {
+            return Ok(None);
+        }
+        let pce = ProgramConfigElement::decode_bits_cursor(&mut b)?;
+        if u8::from(pce.object_type) != self.profile
+            || u8::from(pce.sampling_frequency_index) != self.sampling_frequency_index
+        {
+            return Err(AACCodecError::InvalidSyntax(
+                "ADTS and program configuration disagree",
+            ));
+        }
+        let mut writer = MsbBitWriter::with_capacity(16);
+        writer.write_bits(5, u64::from(self.profile) + 1)?;
+        writer.write_bits(4, u64::from(self.sampling_frequency_index))?;
+        // channelConfiguration 0 followed by three default GA flags.
+        writer.write_bits(7, 0)?;
+        pce.encode_bits(&mut writer)?;
+        Ok(Some(writer.into_bytes().to_vec()))
     }
 
     /// Read the fixed and variable headers only, even when the frame is incomplete.

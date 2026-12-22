@@ -7,11 +7,16 @@ mod extensions;
 use std::ops::Range;
 
 use wire_codec::{
-    BitCursor, ByteCursor, FieldSpec, InspectLabel, StructSchema, WireInspectWith, WireSchema,
+    BitCursor, BitRead, ByteCursor, FieldSpec, InspectLabel, StructSchema, WireInspectWith,
+    WireSchema,
 };
 
 use super::{ChannelEvidence, DecodeError, Decoder, sbr};
-use crate::raw_data_block::{LcConfig, RawDataBlockUnit};
+use crate::{
+    errors::AACCodecError,
+    mpeg4_configuration::program_config_element::ProgramConfigElement,
+    raw_data_block::{LcConfig, RawDataBlockUnit},
+};
 use channel::WindowInfo;
 
 /// Non-consuming lookahead for variable-length fields, plus the bit offsets
@@ -168,28 +173,6 @@ impl Kind {
     }
 }
 
-/// Table 1.11 lists elements in bitstream order. The associated index here
-/// is the output PCM channel where the element starts.
-fn layout(channels: usize) -> &'static [(Kind, u8)] {
-    match channels {
-        1 => &[(Single, 0)],
-        2 => &[(Pair, 0)],
-        3 => &[(Single, 2), (Pair, 0)],
-        4 => &[(Single, 2), (Pair, 0), (Single, 3)],
-        5 => &[(Single, 2), (Pair, 0), (Pair, 3)],
-        6 => &[(Single, 2), (Pair, 0), (Pair, 4), (LowFrequency, 3)],
-        // 7.1 wide sends the inner front pair before the outer pair.
-        8 => &[
-            (Single, 2),
-            (Pair, 6),
-            (Pair, 0),
-            (Pair, 4),
-            (LowFrequency, 3),
-        ],
-        _ => unreachable!("validated channel configuration"),
-    }
-}
-
 struct Element {
     kind: Kind,
     tag: u8,
@@ -205,6 +188,7 @@ struct Element {
 #[wire_scope(channel_pair_element)]
 #[wire_scope(lfe_channel_element)]
 #[wire_scope(data_stream_element)]
+#[wire_scope(program_config_element)]
 #[wire_scope(fill_element)]
 #[wire_scope(individual_channel_stream)]
 #[wire_transient(id_syn_ele)]
@@ -267,7 +251,7 @@ impl RawDataBlock {
                 channels: Vec::with_capacity(config.channels()),
                 sbr: Vec::new(),
             };
-            let mut expected = layout(config.channels()).iter();
+            let mut audio_index = 0;
             let mut preceding = None;
             let f = &Self::F;
             for index in 0.. {
@@ -284,7 +268,7 @@ impl RawDataBlock {
                     };
                     match kind {
                         Kind::End => {
-                            if expected.len() != 0 {
+                            if block.channels.len() != config.channels() {
                                 return Err(b.field_error(f.id_syn_ele, layout_error()));
                             }
                             return Ok(true);
@@ -295,32 +279,59 @@ impl RawDataBlock {
                         Kind::Fill => b.scope(f.fill_element, |b| {
                             extensions::fill(b, &mut input, last, &mut block.sbr)
                         })?,
-                        Kind::Coupling | Kind::ProgramConfig => {
-                            let tool = if kind == Kind::Coupling {
-                                "channel coupling"
-                            } else {
-                                "in-band program configuration"
-                            };
+                        Kind::Coupling => {
                             return Err(b.field_error(
                                 f.id_syn_ele,
-                                DecodeError::Unsupported { tool, bit: start },
+                                DecodeError::Unsupported {
+                                    tool: "channel coupling",
+                                    bit: start,
+                                },
                             ));
                         }
-                        Single | Pair | LowFrequency => {
-                            let Some(&(required, channel)) = expected.next() else {
-                                return Err(b.field_error(f.id_syn_ele, layout_error()));
-                            };
-                            if required != kind {
-                                return Err(b.field_error(f.id_syn_ele, layout_error()));
+                        Kind::ProgramConfig => {
+                            if index != 0 {
+                                return Err(input.invalid(b, f.id_syn_ele, start, 5));
                             }
+                            b.scope(f.program_config_element, |b| {
+                                let pce = ProgramConfigElement::decode_bits_cursor(b).map_err(
+                                    |error| match error {
+                                        AACCodecError::Wire(e) => DecodeError::Wire(e),
+                                        other => DecodeError::Program(other),
+                                    },
+                                )?;
+                                config.validate_program(&pce).map_err(|error| {
+                                    b.field_error(
+                                        ProgramConfigElement::F.element_instance_tag,
+                                        DecodeError::Config(error),
+                                    )
+                                })?;
+                                // PCE always ends byte-aligned. Resynchronize the
+                                // non-consuming prefix-code lookahead with the
+                                // authoritative cursor after its variable comment.
+                                let mut remaining = 0;
+                                let mut upper = bytes;
+                                while remaining < upper {
+                                    let middle = (remaining + upper).div_ceil(2);
+                                    if b.has_bits(8 * middle) {
+                                        remaining = middle;
+                                    } else {
+                                        upper = middle - 1;
+                                    }
+                                }
+                                input.pos = (bytes - remaining) * 8;
+                                Ok::<_, DecodeError>(())
+                            })?;
+                        }
+                        Single | Pair | LowFrequency => {
                             let scope = match kind {
                                 Single => f.single_channel_element,
                                 Pair => f.channel_pair_element,
                                 _ => f.lfe_channel_element,
                             };
-                            b.scope(scope, |b| {
-                                block.audio(b, &mut input, config, start, kind, channel)
+                            let channel = b.scope(scope, |b| {
+                                block.audio(b, &mut input, start, kind, audio_index)
                             })?;
+                            audio_index += 1;
                             if kind != LowFrequency {
                                 preceding = Some((channel, kind == Pair));
                             }
@@ -348,13 +359,27 @@ impl RawDataBlock {
         &mut self,
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
-        config: LcConfig,
         start: usize,
         kind: Kind,
-        first: u8,
-    ) -> Result<(), DecodeError> {
+        audio_index: usize,
+    ) -> Result<u8, DecodeError> {
         let f = &Self::F;
+        let config = input.config;
         let tag = input.read(b, f.element_instance_tag, 4)?;
+        let Some(first) = config.channel(audio_index, kind as u8, tag) else {
+            let field = if config.layout() == 0 {
+                f.element_instance_tag
+            } else {
+                f.id_syn_ele
+            };
+            return Err(b.field_error(
+                field,
+                DecodeError::Layout {
+                    bit: start,
+                    channels: config.channels(),
+                },
+            ));
+        };
         if self
             .channels
             .iter()
@@ -379,6 +404,6 @@ impl RawDataBlock {
             })?;
             self.channels.push(ch);
         }
-        Ok(())
+        Ok(first)
     }
 }

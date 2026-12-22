@@ -1,0 +1,299 @@
+use super::*;
+use crate::{adts::AdtsHeader, raw_data_block::Speaker::*};
+
+fn element(b: &mut MsbBitWriter, id: u64, tag: u64, output: u64) {
+    put(b, 3, id);
+    put(b, 4, tag);
+    if id == 1 {
+        put(b, 1, 0);
+    }
+    for i in 0..=u64::from(id == 1) {
+        put(b, 8, 144 + 4 * (output + i));
+        put(b, 11, 2);
+        put(b, 4, 1);
+        put(b, 5, 1);
+        put(b, 4, 0);
+        put(b, 5, 16);
+    }
+}
+
+fn verify(config: LcConfig, bytes: Bytes) {
+    let mut decoder = Decoder::new(config);
+    let n = decoder.channels();
+    let out = decoder.decode_inspected(bytes.clone()).unwrap();
+    check_tree(&out.tree.unwrap(), bytes.len());
+    assert_eq!(out.channels.len(), n);
+    for (i, ch) in out.channels.iter().enumerate() {
+        assert_eq!(usize::from(ch.channel), i);
+        assert_eq!(usize::from(ch.global_gain), 144 + 4 * i);
+        assert_eq!(out.pcm[n * 256 + i], out.pcm[n * 256] * (1 << i) as f32);
+    }
+}
+
+#[test]
+fn indexed_layouts_follow_their_element_sequence_not_the_channel_count() {
+    for (layout, slots, expected) in [
+        (
+            7,
+            &[(0, 2), (1, 6), (1, 0), (1, 4), (3, 3)][..],
+            &[
+                FrontLeft,
+                FrontRight,
+                FrontCenter,
+                Lfe,
+                BackLeft,
+                BackRight,
+                FrontLeftOfCenter,
+                FrontRightOfCenter,
+            ][..],
+        ),
+        (
+            11,
+            &[(0, 2), (1, 0), (1, 5), (0, 4), (3, 3)],
+            &[
+                FrontLeft,
+                FrontRight,
+                FrontCenter,
+                Lfe,
+                BackCenter,
+                SideLeft,
+                SideRight,
+            ],
+        ),
+        (
+            12,
+            &[(0, 2), (1, 0), (1, 6), (1, 4), (3, 3)],
+            &[
+                FrontLeft,
+                FrontRight,
+                FrontCenter,
+                Lfe,
+                BackLeft,
+                BackRight,
+                SideLeft,
+                SideRight,
+            ],
+        ),
+        (
+            13,
+            &[
+                (0, 2),
+                (1, 6),
+                (1, 0),
+                (1, 9),
+                (1, 4),
+                (0, 8),
+                (3, 3),
+                (3, 18),
+                (0, 14),
+                (1, 12),
+                (1, 19),
+                (0, 11),
+                (1, 15),
+                (0, 17),
+                (0, 21),
+                (1, 22),
+            ],
+            &[
+                FrontLeft,
+                FrontRight,
+                FrontCenter,
+                Lfe,
+                BackLeft,
+                BackRight,
+                FrontLeftOfCenter,
+                FrontRightOfCenter,
+                BackCenter,
+                SideLeft,
+                SideRight,
+                TopCenter,
+                TopFrontLeft,
+                TopFrontRight,
+                TopFrontCenter,
+                TopBackLeft,
+                TopBackRight,
+                TopBackCenter,
+                Lfe2,
+                TopSideLeft,
+                TopSideRight,
+                BottomFrontCenter,
+                BottomFrontLeft,
+                BottomFrontRight,
+            ],
+        ),
+        (
+            14,
+            &[(0, 2), (1, 0), (1, 4), (3, 3), (1, 6)],
+            &[
+                FrontLeft,
+                FrontRight,
+                FrontCenter,
+                Lfe,
+                BackLeft,
+                BackRight,
+                TopFrontLeft,
+                TopFrontRight,
+            ],
+        ),
+    ] {
+        let cfg = config(layout, false);
+        assert_eq!(cfg.layout(), layout);
+        assert_eq!(cfg.speakers(), expected);
+        let mut b = MsbBitWriter::new();
+        let mut tags = [0; 4];
+        for &(id, output) in slots {
+            element(&mut b, id, tags[id as usize], output);
+            tags[id as usize] += 1;
+        }
+        let bytes = finish(b);
+        verify(cfg, bytes.clone());
+        assert!(matches!(
+            Decoder::new(config(6, false)).decode(bytes),
+            Err(DecodeError::Layout { channels: 6, .. })
+        ));
+        let excessive = Bytes::from(vec![0; expected.len() * 768 + 1]);
+        assert!(
+            matches!(Decoder::new(cfg).decode(excessive), Err(DecodeError::FrameSize{limit,..}) if limit==expected.len()*768)
+        );
+    }
+}
+
+fn program(front: &[(bool, u8)], side: &[(bool, u8)]) -> MsbBitWriter {
+    let mut b = MsbBitWriter::new();
+    put(&mut b, 3, 5); // ID_PCE
+    for (width, value) in [
+        (4, 0),
+        (2, 1),
+        (4, 3),
+        (4, front.len() as u64),
+        (4, side.len() as u64),
+        (4, 0),
+        (2, 0),
+        (3, 0),
+        (4, 0),
+        (3, 0),
+    ] {
+        put(&mut b, width, value);
+    }
+    for &(pair, tag) in front.iter().chain(side) {
+        put(&mut b, 1, u64::from(pair));
+        put(&mut b, 4, u64::from(tag));
+    }
+    b.byte_align_zero();
+    put(&mut b, 8, 2);
+    put(&mut b, 16, 0xcafe);
+    b
+}
+
+const HEADER: AdtsHeader = AdtsHeader {
+    id: false,
+    protection_absent: true,
+    profile: 1,
+    sampling_frequency_index: 3,
+    sample_rate: 48000,
+    private_bit: false,
+    channel_configuration: 0,
+    original_copy: false,
+    home: false,
+    copyright_identification_bit: false,
+    copyright_identification_start: false,
+    aac_frame_length: 0,
+    adts_buffer_fullness: 2047,
+    number_of_raw_data_blocks_in_frame: 0,
+};
+
+#[test]
+fn in_band_program_is_realigned_for_asc_and_routes_by_tag_across_blocks() {
+    let mut b = program(&[(false, 2), (true, 5)], &[(true, 9)]);
+    // Deliberately send the side CPE before the front CPE.
+    element(&mut b, 1, 9, 3);
+    element(&mut b, 0, 2, 2);
+    element(&mut b, 1, 5, 0);
+    let data = finish(b);
+    assert_eq!(HEADER.audio_specific_config(), None);
+    let asc = HEADER
+        .audio_specific_config_with_pce(&data)
+        .unwrap()
+        .unwrap();
+    let report = AudioSpecificConfig::inspect_slice(&asc);
+    let plain = AudioSpecificConfig::parse(&asc).unwrap();
+    let parsed = report.parsed.unwrap();
+    assert_eq!(plain.to_bytes().unwrap().as_ref(), asc);
+    assert_eq!(parsed.core_channels(), Some(5));
+    let cfg = LcConfig::try_from(&parsed).unwrap();
+    assert_eq!(cfg.layout(), 0);
+    assert_eq!(
+        cfg.speakers(),
+        [FrontLeft, FrontRight, FrontCenter, SideLeft, SideRight]
+    );
+    let path = "program_config_element.front_channel_elements[1].tag_select";
+    let node = report.tree.find_by_path(path).unwrap();
+    assert_eq!(node.value, SyntaxValue::UInt(5));
+    assert_eq!(node.span.start, BitPos::new(7, 0));
+    let tree = Decoder::new(cfg).inspect(data.clone()).tree;
+    let node = tree.find_by_path(path).unwrap();
+    assert_eq!(node.span.start, BitPos::new(5, 3));
+    assert_eq!(node.span.wire_bits(), 4);
+    assert_eq!(tree.node_at_bit(BitPos::new(5, 6)), BitHit::Node(node.id));
+    let comment = tree
+        .find_by_path("comment_field_data[1].comment_byte")
+        .unwrap();
+    assert_eq!(comment.value, SyntaxValue::UInt(0xfe));
+    let following = data.slice(comment.span.byte_range().end..);
+    assert!(
+        HEADER
+            .audio_specific_config_with_pce(&following)
+            .unwrap()
+            .is_none()
+    );
+    verify(cfg, data);
+    verify(cfg, following);
+}
+
+#[test]
+fn reject_unroutable_or_repeated_program_channels() {
+    for (front, side) in [
+        (&[][..], &[][..]),
+        (&[(false, 4), (false, 4)], &[]),
+        (&[(true, 0)], &[(true, 0)]),
+        (&[(true, 0), (false, 1)], &[]),
+        (&[(true, 0)], &[(false, 3)]),
+    ] {
+        let data = finish(program(front, side));
+        let asc = HEADER
+            .audio_specific_config_with_pce(&data)
+            .unwrap()
+            .unwrap();
+        let parsed = AudioSpecificConfig::parse(&asc).unwrap();
+        assert_eq!(LcConfig::try_from(&parsed), Err(LcConfigError::Channels(0)));
+    }
+    let expected = finish(program(&[(false, 7), (false, 6)], &[]));
+    for len in 0..expected.len() - 1 {
+        assert!(
+            HEADER
+                .audio_specific_config_with_pce(&expected[..len])
+                .is_err()
+        );
+    }
+    let asc = HEADER
+        .audio_specific_config_with_pce(&expected)
+        .unwrap()
+        .unwrap();
+    let mut decoder = Decoder::try_new(&AudioSpecificConfig::parse(&asc).unwrap()).unwrap();
+    let mut duplicate = MsbBitWriter::new();
+    element(&mut duplicate, 0, 7, 0);
+    element(&mut duplicate, 0, 7, 1);
+    assert!(matches!(
+        decoder.decode(finish(duplicate)),
+        Err(DecodeError::Invalid {
+            field: "element_instance_tag",
+            ..
+        })
+    ));
+    let mut unknown = MsbBitWriter::new();
+    element(&mut unknown, 0, 0, 0);
+    assert!(matches!(
+        decoder.decode(finish(unknown)),
+        Err(DecodeError::Layout { channels: 2, .. })
+    ));
+}

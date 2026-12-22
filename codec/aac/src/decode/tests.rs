@@ -1,4 +1,5 @@
 mod extensions;
+mod routing;
 
 use std::{collections::VecDeque, f64::consts::PI};
 
@@ -479,41 +480,6 @@ fn every_short_transform_matches_a_cosine_in_its_own_time_interval() {
             }
         }
     }
-}
-
-#[test]
-fn wide_layout_routes_by_speaker_and_rejects_wrong_elements() {
-    let mut b = MsbBitWriter::new();
-    for (id, tag, output) in [(0, 0, 2), (1, 0, 6), (1, 1, 0), (1, 2, 4), (3, 0, 3)] {
-        put(&mut b, 3, id);
-        put(&mut b, 4, tag);
-        if id == 1 {
-            put(&mut b, 1, 0);
-        }
-        for i in 0..=u64::from(id == 1) {
-            put(&mut b, 8, 144 + 4 * (output + i));
-            put(&mut b, 11, 2);
-            put(&mut b, 4, 1);
-            put(&mut b, 5, 1);
-            put(&mut b, 4, 0);
-            put(&mut b, 5, 16);
-        }
-    }
-    let bytes = finish(b);
-    let mut wide = Decoder::new(config(7, false));
-    assert_eq!(wide.channels(), 8);
-    let out = wide.decode_inspected(bytes.clone()).unwrap();
-    check_tree(&out.tree.unwrap(), bytes.len());
-    assert_eq!(out.channels.len(), 8);
-    for (i, ch) in out.channels.iter().enumerate() {
-        assert_eq!(usize::from(ch.channel), i);
-        assert_eq!(usize::from(ch.global_gain), 144 + 4 * i);
-        assert_eq!(out.pcm[8 * 256 + i], out.pcm[8 * 256] * (1 << i) as f32);
-    }
-    assert!(matches!(
-        Decoder::new(config(6, false)).decode(bytes),
-        Err(DecodeError::Layout { channels: 6, .. })
-    ));
 }
 
 #[test]

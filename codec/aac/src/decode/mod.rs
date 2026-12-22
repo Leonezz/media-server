@@ -33,6 +33,8 @@ pub enum DecodeError {
     Config(#[from] LcConfigError),
     #[error("AAC raw data block: {0}")]
     Wire(#[from] WireCodecError),
+    #[error("AAC program configuration: {0}")]
+    Program(#[source] crate::errors::AACCodecError),
     #[error("AAC raw data block of {bytes} bytes exceeds the limit of {limit} bytes")]
     FrameSize { bytes: usize, limit: usize },
     #[error("invalid AAC {field} at bit {bit}: {value}")]
@@ -56,6 +58,7 @@ impl Diagnostic for DecodeError {
         Some(match *self {
             Self::Config(ref e) => return e.diagnostic(),
             Self::Wire(ref e) => return e.diagnostic(),
+            Self::Program(ref e) => return e.diagnostic(),
             Self::FrameSize { bytes, limit } => reason!("aac.frame_size", bytes, limit),
             Self::Invalid { field, bit, value } => reason!("aac.invalid_field", field, bit, value),
             Self::Unsupported { tool, bit } => reason!("aac.unsupported_tool", tool, bit),
@@ -149,9 +152,8 @@ pub struct ChannelEvidence {
 #[derive(Debug)]
 pub struct DecodedFrame {
     pub first_element: &'static str,
-    /// Untrimmed interleaved PCM in normalized sample units. For three or
-    /// more channels the order is L R C [LFE] [back C or back L R]
-    /// [front left-of-center, front right-of-center].
+    /// Untrimmed interleaved PCM in normalized sample units. The order is
+    /// given by `LcConfig::speakers`, or L/R after parametric stereo.
     pub pcm: Vec<f32>,
     pub channels: Vec<ChannelEvidence>,
     pub sbr: Vec<SbrEvidence>,

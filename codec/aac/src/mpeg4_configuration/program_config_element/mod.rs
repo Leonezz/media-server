@@ -36,19 +36,19 @@ impl TryFrom<u8> for ObjectType {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, wire_codec::WireSchema)]
 pub struct ChannelElement {
     pub is_cpe: bool,   // 1 bit
     pub tag_select: u8, // 4 bits
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, wire_codec::WireSchema)]
 pub struct ValidCCElement {
     pub is_ind_sw: bool, // 1 bit
     pub tag_select: u8,  // 4 bits
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, wire_codec::WireSchema)]
 pub struct MatrixMixdownIdx {
     pub matrix_mixdown_idx: u8,       // 2 bits
     pub pseudo_surround_enable: bool, // 1 bit
@@ -56,35 +56,30 @@ pub struct MatrixMixdownIdx {
 
 /// @see: 4.4.1.1 Program config element
 /// Table 4.2 – Syntax of program_config_element()
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, wire_codec::WireSchema)]
+#[wire_transient(num_front_channel_elements)]
+#[wire_transient(num_side_channel_elements)]
+#[wire_transient(num_back_channel_elements)]
+#[wire_transient(num_lfe_channel_elements)]
+#[wire_transient(num_assoc_data_elements)]
+#[wire_transient(num_valid_cc_elements)]
+#[wire_transient(mono_mixdown_present)]
+#[wire_transient(stereo_mixdown_present)]
+#[wire_transient(matrix_mixdown_idx_present)]
+#[wire_transient(comment_field_bytes)]
+#[wire_transient(byte_alignment, binary)]
+#[wire_transient(tag_select)]
+#[wire_transient(comment_byte, hex)]
 pub struct ProgramConfigElement {
     pub element_instance_tag: u8,                         // 4 bits
     pub object_type: ObjectType,                          // 2 bits
     pub sampling_frequency_index: SamplingFrequencyIndex, // 4 bits
-    #[allow(unused)]
-    num_front_channel_elements: u8,   // 4 bits
-    #[allow(unused)]
-    num_side_channel_elements: u8,    // 4 bits
-    #[allow(unused)]
-    num_back_channel_elements: u8,    // 4 bits
-    #[allow(unused)]
-    num_lfe_channel_elements: u8,     // 2 bits
-    #[allow(unused)]
-    num_assoc_data_elements: u8,      // 3 bits
-    #[allow(unused)]
-    num_valid_cc_elements: u8,        // 4 bits
-    #[allow(unused)]
-    mono_mixdown_present: bool,       // 1 bit
     /// if mono_mixdown_present {
     pub mono_mixdown_element_number: Option<u8>, // 4 bits
     /// }
-    #[allow(unused)]
-    stereo_mixdown_present: bool, // 1 bit
     /// if stereo_mixdown_present {
     pub stereo_mixdown_element_number: Option<u8>, // 4 bits
     /// }
-    #[allow(unused)]
-    matrix_mixdown_idx_present: bool, // 1 bit
     /// if matrix_mixdown_idx_present {
     pub matrix_mix_down_idx: Option<MatrixMixdownIdx>,
     /// }
@@ -95,8 +90,6 @@ pub struct ProgramConfigElement {
     pub assoc_data_element_tag_select: Vec<u8>, // 4 bits
     pub valid_cc_elements: Vec<ValidCCElement>,
     // byte_alignment
-    #[allow(unused)]
-    comment_field_bytes: u8, // 8 bits
     pub comment_field_data: Vec<u8>, // 8 bits
 }
 
