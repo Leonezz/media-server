@@ -1,0 +1,177 @@
+use super::*;
+
+#[test]
+fn audio_options_distinguish_unavailable_from_wrong_arguments() {
+    let file = "../decode/tests/audio.mp4";
+    probe(&["audio", "sample", file, "--record", "3"], 2);
+    probe(
+        &["audio", "frame", file, "--record", "3", "--window", "1s"],
+        2,
+    );
+    probe(
+        &["audio", "waveform", file, "--time", "1s", "--window", "2s"],
+        2,
+    );
+    probe(
+        &[
+            "audio", "wav", file, "--from", "0s", "--to", "31s", "-o", "unused",
+        ],
+        2,
+    );
+    let capabilities = report(&["capabilities", "--codec", "aac"]);
+    let audio = &capabilities["data"]["codecs"][0]["audio"];
+    assert_eq!(audio["windows_s"], json!([1, 5, 10, 30]));
+    #[cfg(not(feature = "deep-analysis"))]
+    {
+        assert_eq!(audio["sample"], "not_built");
+        probe(&["audio", "frame", file, "--record", "3"], 4);
+    }
+    #[cfg(feature = "deep-analysis")]
+    {
+        assert_eq!(audio["sample"], "available");
+        probe(&["audio", "frame", file, "--time", "0s"], 2);
+        probe(
+            &["audio", "sample", file, "--record", "3", "--sample", "1536"],
+            2,
+        );
+        probe(
+            &["audio", "frame", file, "--record", "3", "--channel", "255"],
+            2,
+        );
+        probe(&["audio", "frame", HEVC, "--record", "5"], 4);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn native_audio_sample_regions_retain_untrimmed_coordinates_and_bit_ranges() {
+    for (file, id, count, codec) in [
+        (TRAIN, "452", 1024, "AAC"),
+        (
+            "../decode/tests/audio.mp4",
+            "1",
+            1152,
+            "MPEG Audio Layer III",
+        ),
+        ("../decode/tests/audio.mp4", "3", 1536, "AC-3"),
+        ("../decode/src/test_opus.flv", "1", 960, "Opus"),
+    ] {
+        let r = report(&[
+            "audio", "sample", file, "--record", id, "--sample", "512", "--series", "--limit", "1",
+        ]);
+        assert_eq!(r["data"]["probe"]["title"], codec);
+        assert_eq!(r["data"]["samples_per_channel"], count);
+        assert!(r["data"]["value"].is_number());
+        let row = &r["data"]["rows"][0];
+        assert!(row["samples"]["start"].as_u64().unwrap() <= 512);
+        assert!(row["samples"]["end"].as_u64().unwrap() > 512);
+        let bits = &row["sources"][0]["media_bits"];
+        assert!(bits["start"].as_u64().unwrap() < bits["end"].as_u64().unwrap());
+        assert_eq!(r["data"]["next_cursor"], 1);
+        for series in row["series"].as_array().unwrap() {
+            assert_eq!(
+                series["values"].as_array().unwrap().len() as u64,
+                series["count"].as_u64().unwrap()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn spectrum_and_channel_plots_share_the_native_sample_clock() {
+    let r = report(&[
+        "audio", "spectrum", TRAIN, "--record", "452", "--limit", "3",
+    ]);
+    assert_eq!(r["data"]["spectrum"]["bins"], 513);
+    assert_eq!(r["data"]["rows"][1]["frequency_hz"], 46.875);
+    assert!(r["data"]["rows"][1]["amplitude"].is_number());
+    let plot = |op: &str, cursor: &str| {
+        report(&[
+            "audio",
+            op,
+            TRAIN,
+            "--time",
+            "6s",
+            "--window",
+            "1s",
+            "--track",
+            "1",
+            "--channel",
+            "1",
+            "--cursor",
+            cursor,
+            "--limit",
+            "1",
+        ])
+    };
+    let waveform = plot("waveform", "0");
+    let window = &waveform["data"]["window"];
+    assert_eq!(window["samples_per_channel"], 48000);
+    assert_eq!(window["selected_samples"]["start"], 24000);
+    assert_eq!(window["speaker"], "FR");
+    assert_eq!(
+        waveform["data"]["rows"][0]["samples"],
+        json!({"start":0,"end":5})
+    );
+    let column = plot("spectrogram", "375");
+    assert_eq!(column["data"]["window"], *window);
+    assert_eq!(column["data"]["rows"][0]["samples"]["start"], 24000);
+    assert_eq!(
+        column["data"]["rows"][0]["levels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        513
+    );
+    let spectrum = plot("spectrum", "1");
+    assert_eq!(
+        spectrum["data"]["rows"][0]["level"],
+        column["data"]["rows"][0]["levels"][1]
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn wav_is_native_float_pcm_and_keeps_the_requested_time_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clip.wav");
+    let wav = |end: &str, status: i32| {
+        probe(
+            &[
+                "audio",
+                "wav",
+                TRAIN,
+                "--track",
+                "1",
+                "--from",
+                "5s",
+                "--to",
+                end,
+                "-o",
+                path.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+            status,
+        )
+    };
+    wav("34s", 4);
+    assert!(!path.exists());
+    let r: Value = serde_json::from_str(&wav("8s", 0)).unwrap();
+    assert_eq!(r["data"]["samples_per_channel"], 144_000);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), 58 + 144_000 * 2 * 4);
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[20..24], &[3, 0, 2, 0]);
+    assert_eq!(&bytes[24..28], &48_000u32.to_le_bytes());
+    let sample = report(&[
+        "audio", "sample", TRAIN, "--record", "452", "--sample", "512",
+    ]);
+    let sample_clock = (sample["selection"]["pts_us"].as_i64().unwrap() - 5_000_000) as usize;
+    let offset = 58 + 8 * ((sample_clock * 48_000 + 500_000) / 1_000_000 + 512);
+    let value = f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    assert_eq!(value, sample["data"]["value"].as_f64().unwrap() as f32);
+    wav("6s", 1);
+    assert_eq!(bytes, std::fs::read(&path).unwrap());
+}
