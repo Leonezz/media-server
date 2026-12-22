@@ -72,6 +72,30 @@ pub(crate) const fn indexed_channels(index: u8) -> Option<u8> {
 }
 
 impl AudioSpecificConfig {
+    /// Duration of one raw data block in ticks of the declared output clock.
+    /// Implicit extensions keep the core clock until the payload is decoded.
+    /// Explicit SBR can double the sample count without changing wall time.
+    pub fn output_samples_per_frame(&self) -> Option<u32> {
+        let SpecificConfig::Ga(ga) = &self.specific_config else {
+            return None;
+        };
+        if !matches!(
+            self.audio_object_type,
+            AudioObjectType::AACMain
+                | AudioObjectType::AACLC
+                | AudioObjectType::AACSSR
+                | AudioObjectType::AACLTP
+                | AudioObjectType::ERAACLC
+                | AudioObjectType::ERAACLTP
+        ) {
+            return None;
+        }
+        Some(match crate::raw_data_block::LcConfig::try_from(self) {
+            Ok(config) => config.output_samples_per_frame() as u32,
+            Err(_) => ga.aac_core_samples(),
+        })
+    }
+
     /// Coded channels before extensions such as parametric stereo. Returns
     /// None when the raw configuration cannot establish a representable count.
     pub fn core_channels(&self) -> Option<u8> {

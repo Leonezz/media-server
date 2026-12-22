@@ -119,7 +119,7 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
             sample_rate,
             layout,
             routing,
-            samples_per_frame: if ga.frame_length_flag { 960 } else { 1024 },
+            samples_per_frame: ga.aac_core_samples() as usize,
             output_rate,
             ps,
         };

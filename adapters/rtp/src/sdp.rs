@@ -52,11 +52,17 @@ impl RtpMediaParameters {
                 if hz == 0 {
                     return Err(RtpAdapterError::InvalidAacRate);
                 }
+                let mut params = RtpMpeg4Fmtp::try_from(asc.as_ref())?;
+                // Signal non-default steps so peers can time aggregated AUs.
+                params.constant_duration = asc
+                    .output_samples_per_frame()
+                    .filter(|&ticks| ticks != 1_024)
+                    .map(u64::from);
                 (
                     RtpAudioCodec::Mpeg4Generic,
                     hz,
                     Some(format.channels.count()),
-                    Some(RtpMpeg4Fmtp::try_from(asc.as_ref())?.to_string()),
+                    Some(params.to_string()),
                 )
             }
             AudioConfig::Opus(opus) => {

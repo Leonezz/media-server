@@ -1,9 +1,7 @@
 //! Audio coverage for cross-track seeks. Parse each FLV configuration once
 //! and keep its duration with the historical configuration ID.
 use super::*;
-use codec_aac::mpeg4_configuration::audio_specific_config::{
-    AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
-};
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 
 fn samples(count: u64, rate: u32) -> Option<u64> {
     (rate > 0).then(|| (count * 1_000_000).div_ceil(u64::from(rate)))
@@ -31,24 +29,7 @@ pub(crate) fn aac_output(asc: &AudioSpecificConfig) -> (Option<u32>, Option<u16>
 }
 
 pub(crate) fn configured_duration(asc: &AudioSpecificConfig) -> Option<u64> {
-    let SpecificConfig::Ga(config) = &asc.specific_config else {
-        return None;
-    };
-    if !matches!(
-        asc.audio_object_type,
-        AudioObjectType::AACMain
-            | AudioObjectType::AACLC
-            | AudioObjectType::AACSSR
-            | AudioObjectType::AACLTP
-            | AudioObjectType::ERAACLC
-            | AudioObjectType::ERAACLTP
-    ) {
-        return None;
-    }
-    let rate = asc
-        .sampling_frequency
-        .or_else(|| asc.sampling_frequency_index.get_sampling_frequency())?;
-    samples(if config.frame_length_flag { 960 } else { 1024 }, rate)
+    samples(asc.output_samples_per_frame()?.into(), aac_output(asc).0?)
 }
 
 impl SessionIndex {

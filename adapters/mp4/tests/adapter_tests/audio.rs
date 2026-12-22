@@ -60,6 +60,48 @@ fn mux(frames: &[MediaFrame], fragmented: bool) -> Vec<u8> {
 }
 
 #[test]
+fn explicit_aac_extensions_use_the_output_clock_for_file_and_fragment_tails() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+
+    // The only access unit has no successor from which to infer a duration.
+    for (raw, ticks) in [
+        (&[0x2b, 0x11, 0x88, 0][..], 2_048), // HE-AAC, 24 -> 48 kHz
+        (&[0xeb, 0x09, 0x88, 0], 2_048),     // HE-AACv2, mono -> stereo
+        (&[0x2b, 0x11, 0x8a, 0], 1_920),     // 960 core samples
+        (&[0x11, 0x90], 1_024),              // AAC-LC
+        (&[0x11, 0x94], 960),
+    ] {
+        let asc = AudioSpecificConfig::parse(raw).unwrap();
+        let config = MediaFrame::audio_config(0, AudioConfig::from(asc)).unwrap();
+        let frames = [config, aac_frame(0, ChannelLayout::Stereo)];
+        for fragmented in [false, true] {
+            let data = mux(&frames, fragmented);
+            let mut reader = Mp4Demuxer::open(Cursor::new(data), Default::default()).unwrap();
+            assert!(matches!(
+                reader.next_frame().unwrap(),
+                Some(MediaFrame::Metadata { .. })
+            ));
+            let Some(MediaFrame::AudioConfig { audio_format, .. }) = reader.next_frame().unwrap()
+            else {
+                panic!("missing ASC");
+            };
+            assert_eq!(audio_format.sample_rate.as_hz(), 48_000);
+            assert_eq!(audio_format.channels.count(), 2);
+            let sample = reader.next_frame_with_source().unwrap().unwrap();
+            let SamplePayload::Data { clock, .. } = sample.source.unwrap().payload else {
+                panic!("missing audio sample");
+            };
+            assert_eq!(
+                (clock.timescale.get(), clock.duration),
+                (48_000, ticks),
+                "ASC={raw:x?}, fragmented={fragmented}"
+            );
+            assert!(reader.next_frame().unwrap().is_none());
+        }
+    }
+}
+
+#[test]
 fn opus_multistream_uses_dops_framing_for_file_fragment_and_remux_clocks() {
     use codec_opus::errors::OpusCodecError;
     use media_core::sample::SampleClock;
