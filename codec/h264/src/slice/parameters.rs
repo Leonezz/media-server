@@ -180,6 +180,11 @@ impl AvcParameterSets {
         Some((sps, pps))
     }
 
+    #[cfg(feature = "decode")]
+    pub(crate) fn picture(&self, id: u8) -> Option<&Pps> {
+        self.pictures.get(&id).map(|(_, pps)| pps.as_ref())
+    }
+
     /// Look up the SPS referenced by a PPS EBSP, excluding its NAL header.
     pub(crate) fn pps_chroma(&self, body: &[u8]) -> Option<ChromaFormatIdc> {
         let (_, s) = self.sequences.get(&pps_sps_id(body).ok()?)?;

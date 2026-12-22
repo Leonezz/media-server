@@ -681,10 +681,10 @@ mod tests {
     fn preview_limit_localizes_fields_and_falls_back_to_the_provider_summary() {
         use analyzer_core::{Key, model::PreviewLimit};
 
-        let known = PreviewLimit::new(Key::literal("unsupported_avc_profile"), "fallback")
-            .with_field(Key::literal("profile_idc"), 244);
+        let known = PreviewLimit::new(Key::literal("unsupported_opus_mapping"), "fallback")
+            .with_field(Key::literal("family"), 255);
         let text = format_track_capability_reason(&TrackCapabilityReason::PreviewLimit(known));
-        assert!(text.contains("244") && !text.contains("%{"), "{text}");
+        assert!(text.contains("255") && !text.contains("%{"), "{text}");
 
         let extension = PreviewLimit::new(Key::literal("custom_limit"), "unsupported mode");
         assert_eq!(

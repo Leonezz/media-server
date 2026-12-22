@@ -126,8 +126,19 @@ fn inspect_builtin(
     let bindings = Bindings::from_session(session);
     let media = frame.and_then(|id| session.frame(id));
     let syntax = bindings.inspector(media.map(|f| &f.codec), target);
-    let parameters = match &backing {
-        ByteBacking::StreamSlice { layer_range, .. } => {
+    let projection = syntax
+        .and(media)
+        .and_then(|frame| crate::ingest::projected_units(session, frame));
+    let parameters = match projection {
+        // A projection's ordering key belongs to the verified unit. A forged
+        // fragment list or a failed source cannot borrow another unit's sets.
+        Some(Ok(units)) => units
+            .iter()
+            .find(|unit| unit.target == target && unit.backing == backing)
+            .map_or(&VideoParameters::Missing, |unit| {
+                session.video_parameters(frame, unit.before)
+            }),
+        None if let ByteBacking::StreamSlice { layer_range, .. } = &backing => {
             session.video_parameters(frame, layer_range.start)
         }
         _ => &VideoParameters::Missing,

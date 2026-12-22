@@ -19,8 +19,10 @@ pub enum Slot {
 #[derive(Debug, Clone, Copy)]
 struct Reference {
     slot: Slot,
-    poc: i64,
-    id: u32,
+    // §8.2.5.2 inferred frames have no captured identity. For POC type
+    // zero they have no order count either, so B lists exclude them.
+    poc: Option<i64>,
+    id: Option<u32>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -41,7 +43,41 @@ fn pic_num(frame_num: u16, current: u16, max: u32) -> i64 {
 
 impl Dpb {
     pub(super) fn entries(&self) -> impl Iterator<Item = (u32, Slot)> + '_ {
-        self.refs.iter().map(|entry| (entry.id, entry.slot))
+        self.refs
+            .iter()
+            .filter_map(|entry| Some((entry.id?, entry.slot)))
+    }
+
+    #[cfg(feature = "decode")]
+    pub(super) fn len(&self) -> usize {
+        self.refs.len()
+    }
+
+    /// §7.4.3 checks the whole gap against the original short-term set,
+    /// even if an entry would be evicted before reaching its frame number.
+    pub(super) fn check_gap(&self, first: u32, count: u32, modulus: u32) -> H264CodecResult<()> {
+        if self.refs.iter().any(|r| {
+            matches!(r.slot, Slot::Short(n) if
+            (u32::from(n) + modulus - first) % modulus < count)
+        }) {
+            return Err(invalid("AVC frame_num gap overlaps a short-term reference"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn infer(
+        &mut self,
+        frame_num: u16,
+        sps: &Sps,
+        poc: Option<i64>,
+    ) -> H264CodecResult<()> {
+        self.slide(frame_num, sps)?;
+        self.refs.push(Reference {
+            slot: Slot::Short(frame_num),
+            poc,
+            id: None,
+        });
+        Ok(())
     }
 
     pub(super) fn lists(
@@ -56,6 +92,9 @@ impl Dpb {
             SliceType::P | SliceType::SP => false,
             SliceType::B => true,
         };
+        if self.refs.iter().all(|entry| entry.id.is_none()) {
+            return Err(invalid("no existing H.264 inter prediction reference"));
+        }
         let max = max_frame_num(sps)?;
         let mut short = Vec::new();
         let mut long = Vec::new();
@@ -63,7 +102,8 @@ impl Dpb {
             match entry.slot {
                 Slot::Short(n) => {
                     let key = if bi {
-                        entry.poc
+                        let Some(poc) = entry.poc else { continue };
+                        poc
                     } else {
                         pic_num(n, header.frame_num, max)
                     };
@@ -85,14 +125,16 @@ impl Dpb {
         } else {
             short.len()
         };
-        let past = short[..split].iter().rev().map(|&(_, id)| Some(id));
-        let future = short[split..].iter().map(|&(_, id)| Some(id));
-        let tail = long.iter().map(|&(_, id)| Some(id));
+        let past = short[..split].iter().rev().map(|&(_, id)| id);
+        let future = short[split..].iter().map(|&(_, id)| id);
+        let tail = long.iter().map(|&(_, id)| id);
         lists[0].extend(past.clone().chain(future.clone()).chain(tail.clone()));
         if bi {
             lists[1].extend(future.chain(past).chain(tail));
             // §8.2.4.2.3 swaps before the lists are trimmed to active lengths.
-            if lists[1].len() > 1 && lists[0] == lists[1] {
+            // Compare the order of slots, since distinct inferred entries
+            // both appear as None in the public lists.
+            if lists[1].len() > 1 && (split == 0 || split == short.len()) {
                 lists[1].swap(0, 1);
             }
         }
@@ -137,7 +179,14 @@ impl Dpb {
             // Search the entire DPB, including pictures dropped when trimming
             // the initial list. Only remove a duplicate in the unmodified tail:
             // the prefix may legitimately select the same picture repeatedly.
-            let target = self.refs.iter().find(|r| r.slot == slot).map(|r| r.id);
+            let target = match self.refs.iter().find(|r| r.slot == slot) {
+                Some(Reference { id: None, .. }) => {
+                    return Err(invalid(
+                        "H.264 list modification selects a non-existing frame",
+                    ));
+                }
+                entry => entry.and_then(|r| r.id),
+            };
             let tail = &mut list[i..];
             let end = target
                 .and_then(|id| tail.iter().position(|&v| v == Some(id)))
@@ -176,22 +225,7 @@ impl Dpb {
                 }
             }
             RefMarking::Sliding => {
-                if self.refs.len() == capacity {
-                    let max = max_frame_num(sps)?;
-                    let oldest = self
-                        .refs
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, r)| match r.slot {
-                            Slot::Short(n) => Some((pic_num(n, header.frame_num, max), i)),
-                            Slot::Long(_) => None,
-                        })
-                        .min()
-                        .ok_or_else(|| {
-                            invalid("H.264 sliding window has no short-term reference")
-                        })?;
-                    self.refs.swap_remove(oldest.1);
-                }
+                self.slide(header.frame_num, sps)?;
                 Slot::Short(header.frame_num)
             }
             RefMarking::Adaptive(ops) => self.adaptive(ops, header.frame_num, sps)?,
@@ -204,7 +238,30 @@ impl Dpb {
         if self.refs.iter().any(|r| r.slot == slot) {
             return Err(invalid("duplicate H.264 reference picture number"));
         }
-        self.refs.push(Reference { slot, poc, id });
+        self.refs.push(Reference {
+            slot,
+            poc: Some(poc),
+            id: Some(id),
+        });
+        Ok(())
+    }
+
+    fn slide(&mut self, frame_num: u16, sps: &Sps) -> H264CodecResult<()> {
+        let capacity = sps.max_num_ref_frames.max(1) as usize;
+        if self.refs.len() == capacity {
+            let max = max_frame_num(sps)?;
+            let oldest = self
+                .refs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| match r.slot {
+                    Slot::Short(n) => Some((pic_num(n, frame_num, max), i)),
+                    Slot::Long(_) => None,
+                })
+                .min()
+                .ok_or_else(|| invalid("H.264 sliding window has no short-term reference"))?;
+            self.refs.swap_remove(oldest.1);
+        }
         Ok(())
     }
 
@@ -241,6 +298,9 @@ impl Dpb {
                         .ok_or_else(|| invalid("missing H.264 short-term MMCO target"))?;
                     let old = self.refs.swap_remove(index);
                     if let AssignLong { index, .. } = op {
+                        if old.id.is_none() {
+                            return Err(invalid("H.264 MMCO 3 selects a non-existing frame"));
+                        }
                         self.release_long(index, current)?;
                         self.refs.push(Reference {
                             slot: Slot::Long(index),

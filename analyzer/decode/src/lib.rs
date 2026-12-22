@@ -51,7 +51,7 @@ pub fn playback() -> analyzer_playback::Playback {
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
-            inspect_unit: None,
+            inspect_unit: Some(avc::inspect_unit),
             codec: AVC_ID,
             create: || Box::<video::Decoder<avc::AvcDecoder>>::default(),
         },
@@ -104,7 +104,6 @@ pub fn playback() -> analyzer_playback::Playback {
 #[cfg(test)]
 mod tests {
     use analyzer_inputs::{AnalysisSession, FrameKind, demo};
-    use openh264::{encoder::Encoder, formats::YUVSlices};
     use tokio_util::bytes::Bytes;
 
     use super::*;
@@ -301,31 +300,22 @@ mod tests {
         assert_eq!(chunk.peak_envelope(16).len(), 16);
     }
 
+    // Two independently encoded GOPs. 160×96 Y=60,110,160 U=96 V=160,
+    // then a 320×192 IDR with Y=90 U=V=128 using a replacement SPS.
+    fn changing_stream() -> AnalysisSession {
+        analyzer_inputs::Inputs::from_bytes(
+            "changing.h264",
+            Bytes::from_static(include_bytes!("../tests/changing.h264")),
+            Some(std::path::Path::new("changing.h264")),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn test_real_openh264_encode_ingest_and_hybrid_decode() {
+    fn real_annex_b_pictures_keep_their_coded_identity() {
         const W: usize = 160;
         const H: usize = 96;
-        let mut encoder = Encoder::new().expect("openh264 encoder creates");
-        let mut annexb = Vec::new();
-
-        for idx in 0..3u8 {
-            let y_val = 60u8 + idx * 50;
-            let u_val = 96u8;
-            let v_val = 160u8;
-            let y = vec![y_val; W * H];
-            let u = vec![u_val; (W / 2) * (H / 2)];
-            let v = vec![v_val; (W / 2) * (H / 2)];
-            let slices = YUVSlices::new((&y, &u, &v), (W, H), (W, W / 2, W / 2));
-            let bs = encoder.encode(&slices).expect("openh264 encode succeeds");
-            bs.write_vec(&mut annexb);
-        }
-
-        let session = analyzer_inputs::Inputs::from_bytes(
-            "real.h264",
-            Bytes::from(annexb),
-            Some(std::path::Path::new("real.h264")),
-        )
-        .unwrap();
+        let session = changing_stream();
         let mut hybrid = crate::playback().video();
 
         // Decode IDR and trailing P-frame via incremental GOP decode
@@ -334,7 +324,7 @@ mod tests {
             .iter()
             .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
             .collect();
-        assert!(video_frames.len() >= 2);
+        assert_eq!(video_frames.len(), 4);
 
         let DecodeState::Ready(first_decoded) = hybrid.decode_frame(&session, video_frames[0].id)
         else {
@@ -351,11 +341,11 @@ mod tests {
             p0.luma_y
         );
 
-        let last_f = video_frames.last().unwrap();
+        let last_f = video_frames[2];
         let DecodeState::Ready(last_decoded) = hybrid.decode_frame(&session, last_f.id) else {
             panic!("expected Ready real H.264 P-frame decode");
         };
-        assert!(last_decoded.label.contains("OpenH264"));
+        assert!(last_decoded.label.contains("H.264"));
         let p_last = last_decoded.probe_pixel(80, 48).unwrap();
         assert!(
             p_last.luma_y.abs_diff(160) < 25,
@@ -366,20 +356,7 @@ mod tests {
 
     #[test]
     fn changing_resolution_uses_the_configuration_before_each_keyframe() {
-        let mut stream = Vec::new();
-        for (w, h) in [(160, 96), (320, 192)] {
-            let mut encoder = Encoder::new().unwrap();
-            let y = vec![90; w * h];
-            let uv = vec![128; w * h / 4];
-            let planes = YUVSlices::new((&y, &uv, &uv), (w, h), (w, w / 2, w / 2));
-            encoder.encode(&planes).unwrap().write_vec(&mut stream);
-        }
-        let session = analyzer_inputs::Inputs::from_bytes(
-            "changing.h264",
-            Bytes::from(stream),
-            Some(std::path::Path::new("changing.h264")),
-        )
-        .unwrap();
+        let session = changing_stream();
         let keys: Vec<_> = session
             .frames
             .iter()
@@ -399,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decodable_demo_flv_real_openh264_decode() {
+    fn decodable_demo_flv_recovers_after_damage() {
         let raw = build_decodable_demo_flv_bytes();
         let session = analyzer_inputs::Inputs::from_bytes("demo.flv", raw, None).unwrap();
 
@@ -448,28 +425,28 @@ mod tests {
         let mut hybrid = crate::playback().video();
 
         let DecodeState::Ready(f0) = hybrid.decode_frame(&session, first_idr.id) else {
-            panic!("expected Ready decode for real OpenH264 demo IDR");
+            panic!("expected Ready decode for real AVC demo IDR");
         };
         assert_eq!((f0.width, f0.height), (320, 192));
-        assert!(f0.label.contains("OpenH264"), "label: {}", f0.label);
+        assert!(f0.label.contains("H.264"), "label: {}", f0.label);
 
         let DecodeState::Ready(fp) = hybrid.decode_frame(&session, first_clean_p.id) else {
-            panic!("expected Ready decode for real OpenH264 demo P-frame");
+            panic!("expected Ready decode for real AVC demo P-frame");
         };
-        assert!(fp.label.contains("OpenH264"));
+        assert!(fp.label.contains("H.264"));
 
         let DecodeState::CorruptedBestEffort { frame: f_prop, .. } =
             hybrid.decode_frame(&session, propagated_p.id)
         else {
             panic!("expected CorruptedBestEffort for error-propagated P-frame");
         };
-        assert!(f_prop.label.contains("OpenH264"));
+        assert!(f_prop.label.contains("H.264"));
         assert_eq!(f_prop.pts_ms, propagated_p.pts_ms);
 
         let DecodeState::Ready(f_rec) = hybrid.decode_frame(&session, recovery_idr.id) else {
             panic!("expected Ready decode for GOP 2 recovery IDR");
         };
-        assert!(f_rec.label.contains("OpenH264"));
+        assert!(f_rec.label.contains("H.264"));
         for frame in [&f0, &fp, &f_rec] {
             assert!(
                 frame.motion_blocks::<AvcBlockMap>().is_some(),
@@ -544,6 +521,19 @@ mod tests {
             original.frame().unwrap().y_plane
         );
 
+        let stack = capture.resolve_lineage(analyzer_core::EntityAnchor::Frame(FrameId(0)));
+        let selected = stack.slots.last().unwrap().siblings.last().unwrap();
+        assert!(selected.sub_unit_id.is_none());
+        let view = analyzer_core::inspect_lineage_node(&capture, selected).unwrap();
+        assert_eq!(view.raw_bytes.as_ref(), nal);
+        assert!(view.tree.find_by_path("slice_header.frame_num").is_some());
+        assert!(capture.picture_references(FrameId(0)).is_none());
+        assert!(
+            capture.frames[0]
+                .sub_units
+                .iter()
+                .all(|id| crate::playback().unit_inspector(&capture, *id).is_none())
+        );
         capture.frames[0].packet_ids.pop();
         assert!(decoder.decode_frame(&capture, FrameId(0)).frame().is_none());
     }
@@ -578,12 +568,9 @@ mod tests {
         analyzer_inputs::Inputs::from_bytes("test.pcap", pcap.freeze(), None).unwrap()
     }
 
-    fn single_packet_pcapng(pcap: &AnalysisSession) -> AnalysisSession {
+    fn as_pcapng(pcap: &AnalysisSession) -> AnalysisSession {
         use tokio_util::bytes::{BufMut, BytesMut};
 
-        // Reuse the raw IP packet after the classic PCAP file and record headers.
-        assert_eq!(pcap.packets.len(), 1);
-        let ip = &pcap.source.as_slice()[24 + 16..];
         let mut wire = BytesMut::new();
         let mut block = |kind: u32, words: &[u32], payload: &[u8]| {
             let len = 12 + words.len() * 4 + payload.len().next_multiple_of(4);
@@ -598,11 +585,187 @@ mod tests {
         };
         block(0x0a0d_0d0a, &[0x1a2b_3c4d, 1, u32::MAX, u32::MAX], &[]);
         block(1, &[101, 65535], &[]); // LINKTYPE_RAW
-        block(6, &[0, 0, 0, ip.len() as u32, ip.len() as u32], ip);
+        for packet in &pcap.packets {
+            // The test capture uses IPv4/UDP with no options (20 + 8 bytes).
+            let ip = &pcap.source.as_slice()[packet.byte_range.start - 28..packet.byte_range.end];
+            block(6, &[0, 0, 0, ip.len() as u32, ip.len() as u32], ip);
+        }
         let session =
             analyzer_inputs::Inputs::from_bytes("test.pcapng", wire.freeze(), None).unwrap();
         assert_eq!(session.format, analyzer_inputs::formats::PCAP_NG);
         session
+    }
+
+    #[test]
+    fn rtp_cold_idr_uses_the_last_parameters_on_its_own_track() {
+        use analyzer_core::FrameId;
+        use analyzer_inputs::DecoderParameters;
+
+        let stream = include_bytes!("../tests/weighted.h264");
+        let capture = rtp_capture([
+            (1, 65534, 81000, true, &stream[4..25]),
+            (1, 65535, 84000, true, &stream[29..34]),
+            (2, 0, 90000, true, &stream[37..149]),
+            (1, 0, 90000, true, &stream[37..149]),
+        ]);
+        for session in [as_pcapng(&capture), capture] {
+            let mut video = crate::playback().video();
+            let key = FrameId(3);
+            let output = video.decode_frame(&session, key);
+            let picture = output.frame().expect("IDR after a standalone SPS and PPS");
+            assert!(
+                video
+                    .decode_thumbnail(&session, key, || false)
+                    .frame()
+                    .is_some()
+            );
+            assert!(video.decode_frame(&session, FrameId(2)).frame().is_none());
+            assert!(session.avc_decoder_parameters(FrameId(2)).is_none());
+            assert!(session.avc_decoder_parameters(key).is_some());
+            assert_eq!(session.frames[0].kind, FrameKind::Config);
+            assert_eq!(session.frames[1].kind, FrameKind::Config);
+            assert_eq!(session.frames[3].gop_index, 1);
+            let id = session.picture_references(key).unwrap().slices[0].sub_unit_id;
+            let unit = session.sub_unit(id).unwrap();
+            assert_eq!(
+                session.source.slice(unit.byte_range.clone()).unwrap(),
+                &stream[37..149]
+            );
+            let trace = video
+                .trace_prediction(&session, key, picture, (0, 0), || false)
+                .unwrap();
+            assert_eq!(trace.slice, id);
+        }
+    }
+
+    #[test]
+    fn rtp_invalid_parameter_replacement_cannot_reuse_an_earlier_snapshot() {
+        use analyzer_core::FrameId;
+        let stream = include_bytes!("../tests/weighted.h264");
+        let capture = rtp_capture([
+            (1, 0, 90000, false, &stream[4..25]),
+            (1, 1, 90000, false, &stream[29..34]),
+            (1, 2, 90000, false, &[0x68, 0]),
+            (1, 3, 90000, true, &stream[37..149]),
+            (1, 4, 93000, true, &stream[37..149]),
+        ]);
+        for session in [as_pcapng(&capture), capture] {
+            let mut video = crate::playback().video();
+            let error = session.reference_error(FrameId(0)).unwrap();
+            assert!(
+                yams_diagnostics::find_source::<codec_h264::errors::H264CodecError>(error)
+                    .is_some()
+            );
+            for id in [FrameId(0), FrameId(1)] {
+                assert!(video.decode_frame(&session, id).frame().is_none());
+                assert!(session.picture_references(id).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn rtp_repeated_headers_after_a_gap_cannot_restore_old_reference_pictures() {
+        use analyzer_core::FrameId;
+        let stream = include_bytes!("../tests/weighted.h264");
+        let capture = rtp_capture([
+            (1, 0, 90000, false, &stream[4..25]),
+            (1, 1, 90000, false, &stream[29..34]),
+            (1, 2, 90000, true, &stream[37..149]),
+            (1, 4, 91000, true, &stream[4..25]),
+            (1, 5, 92000, true, &stream[29..34]),
+            (1, 6, 93000, true, &stream[153..162]),
+            (1, 7, 96000, true, &stream[37..149]),
+        ]);
+        for session in [as_pcapng(&capture), capture] {
+            let mut video = crate::playback().video();
+            assert!(video.decode_frame(&session, FrameId(0)).frame().is_some());
+            assert!(video.decode_frame(&session, FrameId(3)).frame().is_none());
+            assert!(video.decode_frame(&session, FrameId(4)).frame().is_some());
+        }
+    }
+
+    #[test]
+    fn rtp_fragmented_sps_retains_its_sources_and_does_not_cross_a_gap() {
+        use analyzer_core::{ByteBacking, EntityAnchor, FrameId};
+        let stream = include_bytes!("../tests/weighted.h264");
+        let start = [&[0x7c, 0x87][..], &stream[5..12]].concat();
+        let end = [&[0x7c, 0x47][..], &stream[12..25]].concat();
+        let capture = rtp_capture([
+            (1, 10, 81000, false, start.as_slice()),
+            (1, 11, 81000, true, end.as_slice()),
+            (1, 12, 84000, true, &stream[29..34]),
+            (1, 13, 90000, true, &stream[37..149]),
+            (1, 15, 93000, true, &stream[37..149]),
+        ]);
+        for session in [as_pcapng(&capture), capture] {
+            let mut video = crate::playback().video();
+            assert!(video.decode_frame(&session, FrameId(2)).frame().is_some());
+            assert!(video.decode_frame(&session, FrameId(3)).frame().is_none());
+            assert!(video.decode_frame(&session, FrameId(2)).frame().is_some());
+            let stack = session.resolve_lineage(EntityAnchor::Frame(FrameId(0)));
+            let node = stack.active_node().unwrap();
+            assert!(node.sub_unit_id.is_none());
+            let ByteBacking::Reassembled {
+                bytes,
+                source_ranges,
+            } = &node.backing
+            else {
+                panic!("FU-A has no contiguous physical NAL header");
+            };
+            assert_eq!(bytes.as_ref(), &stream[4..25]);
+            let expected = [0, 1].map(|i| {
+                let range = session.packets[i].byte_range.clone();
+                range.start + 12..range.end
+            });
+            assert_eq!(source_ranges.as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn rtp_stap_a_needs_an_idr_to_start_a_new_gop() {
+        use analyzer_core::FrameId;
+        use tokio_util::bytes::BufMut;
+        let stream = include_bytes!("../tests/weighted.h264");
+        let mut stap = vec![0x78];
+        for nal in [&stream[29..34], &stream[153..162]] {
+            stap.put_u16(nal.len() as u16);
+            stap.extend_from_slice(nal);
+        }
+        let capture = rtp_capture([
+            (1, 0, 90000, false, &stream[4..25]),
+            (1, 1, 90000, false, &stream[29..34]),
+            (1, 2, 90000, true, &stream[37..149]),
+            (1, 3, 93000, true, &stap),
+        ]);
+        for session in [as_pcapng(&capture), capture] {
+            let delta = FrameId(1);
+            assert_eq!(session.frames[1].kind, FrameKind::VideoDelta);
+            assert_eq!(session.frames[1].gop_index, 1);
+            assert_eq!(session.nearest_restart_before(delta), Some(FrameId(0)));
+            let mut video = crate::playback().video();
+            let output = video.decode_frame(&session, delta);
+            let picture = output.frame().expect("STAP-A carrying a P picture");
+            let trace = video
+                .trace_prediction(&session, delta, picture, (0, 0), || false)
+                .unwrap();
+            let unit = session.sub_unit(trace.slice).unwrap();
+            assert_eq!(
+                unit.byte_range.start,
+                session.packets[3].byte_range.start + 12 + 1 + 2 + 5 + 2
+            );
+            let inspect = crate::playback().unit_inspector(&session, unit.id).unwrap();
+            let view = inspect(&session, unit, None, &mut || false).unwrap();
+            assert_eq!(view.raw_bytes.as_ref(), &stream[153..162]);
+            assert!(view.error_message.is_none());
+            let stack = session.resolve_lineage(analyzer_core::EntityAnchor::SubUnit(unit.id));
+            let parent =
+                analyzer_core::inspect_lineage_node(&session, stack.active_node().unwrap())
+                    .unwrap();
+            let region = parent.region_for_unit(&session, unit.id).unwrap();
+            let page = parent.with_unit_page(&session, region, view).unwrap();
+            assert!(page.unit_loaded(unit.id));
+            assert_eq!(page.raw_bytes.as_ref(), &stream[153..162]);
+        }
     }
 
     #[test]
@@ -623,7 +786,7 @@ mod tests {
             }
             let aggregate = rtp_capture([(1, 0, 90000, true, stap.as_slice())]);
             for capture in [
-                single_packet_pcapng(&aggregate),
+                as_pcapng(&aggregate),
                 aggregate,
                 rtp_capture(
                     units
@@ -634,6 +797,38 @@ mod tests {
             ] {
                 assert_eq!(capture.frames.len(), 1);
                 let mut decoder = crate::playback().video();
+                if same {
+                    use analyzer_core::{ByteBacking, EntityAnchor};
+                    let result = decoder.decode_frame(&capture, FrameId(0));
+                    let trace = decoder
+                        .trace_prediction(
+                            &capture,
+                            FrameId(0),
+                            result.frame().unwrap(),
+                            (4, 40),
+                            || false,
+                        )
+                        .unwrap();
+                    let picture = capture.picture_references(FrameId(0)).unwrap();
+                    assert_eq!(picture.slices.len(), 2);
+                    assert_eq!(trace.slice, picture.slices[1].sub_unit_id);
+                    assert_ne!(trace.slice, picture.slices[0].sub_unit_id);
+                    let origin = trace.origin.unwrap();
+                    let unit = origin.resolve(&capture).unwrap();
+                    let lineage = capture.resolve_lineage(EntityAnchor::SubUnit(unit.id));
+                    let node = lineage.active_node().unwrap();
+                    let last = capture.packets.last().unwrap();
+                    assert_eq!(node.packet_id, Some(last.id));
+                    assert_eq!(
+                        lineage.slots[0].active_node().unwrap().packet_id,
+                        Some(last.id)
+                    );
+                    assert_eq!(node.byte_range, unit.byte_range);
+                    assert!(
+                        matches!(&node.backing, ByteBacking::StreamSlice {outer_range, layer_range}
+                        if *outer_range == last.byte_range && *layer_range == unit.byte_range)
+                    );
+                }
                 for result in [
                     decoder.decode_frame(&capture, FrameId(0)),
                     decoder.decode_thumbnail(&capture, FrameId(0), || false),

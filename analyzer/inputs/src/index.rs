@@ -65,12 +65,19 @@ impl SessionIndex {
                             frame.kind,
                             FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Unit
                         ));
+                let configs = &draft.container_configs;
+                let projection = configs.packet_units.and_then(|read| {
+                    read(
+                        configs,
+                        crate::ingest::UnitInput::draft(source, draft, frame),
+                    )
+                });
                 let record = crate::RecordContext {
                     format,
                     source,
                     frame,
                     units: &draft.sub_units,
-                    projected: None,
+                    projected: projection.as_ref().map(Result::as_deref),
                     sample,
                     epoch: metadata.binding.and_then(|b| b.discontinuity),
                     description: metadata.description,

@@ -58,7 +58,7 @@ impl ReconstructionCapture {
             .then(|| rect(x, y, n, n))
     }
 
-    fn record(&mut self, c: usize, block: ReconstructionBlock) {
+    pub(crate) fn record(&mut self, c: usize, block: ReconstructionBlock) {
         self.planes[c] = Some(if self.planes[c].is_some() {
             Err("Overlapping reconstruction blocks")
         } else {
@@ -194,17 +194,34 @@ fn verify(block: &ReconstructionBlock, depth: u8) -> Result<(), &'static str> {
     }
     if let Some(dc) = &block.dc {
         let size = dc.levels.len();
-        let input = match &block.source {
-            ResidualSource::Coded(t) => t.dequantized.as_ref().and_then(|v| v.first()),
-            _ => Some(&0),
+        let routed = if dc.hadamard.is_empty() && dc.dequantized.is_empty() {
+            // In AVC lossless mode the separate coefficient is routed
+            // directly, before any horizontal or vertical residual DPCM.
+            match &block.source {
+                ResidualSource::Coded(t) if t.kind == TransformKind::TransquantBypass => {
+                    dc.levels.get(dc.selected)
+                        == t.before_modification
+                            .as_ref()
+                            .unwrap_or(&block.residual)
+                            .first()
+                }
+                ResidualSource::Uncoded => dc.levels.iter().all(|&v| v == 0),
+                _ => false,
+            }
+        } else {
+            let input = match &block.source {
+                ResidualSource::Coded(t) => t.dequantized.as_ref().and_then(|v| v.first()),
+                _ => Some(&0),
+            };
+            dc.hadamard.len() == size
+                && dc.dequantized.len() == size
+                && dc.dequantized.get(dc.selected) == input
         };
         if n != 4
             || !matches!(size, 4 | 16)
-            || dc.hadamard.len() != size
-            || dc.dequantized.len() != size
             || !valid_scan(&dc.scan_to_raster, size, false)
             || dc.selected >= size
-            || dc.dequantized.get(dc.selected) != input
+            || !routed
         {
             return Err("Inconsistent AVC DC group");
         }

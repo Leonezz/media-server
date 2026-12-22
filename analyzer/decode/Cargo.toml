@@ -25,11 +25,7 @@ codec-opus.workspace = true
 codec-mp3 = { workspace = true, features = ["decode"] }
 codec-ac3 = { workspace = true, features = ["decode"] }
 
-codec-h264.workspace = true
-openh264.workspace = true
-openh264-sys2.workspace = true
-h264r-common.workspace = true
-h264r-decoder.workspace = true
+codec-h264 = { workspace = true, features = ["decode"] }
 
 codec-hevc = { workspace = true, features = ["decode"] }
 

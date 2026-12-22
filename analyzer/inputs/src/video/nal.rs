@@ -1,7 +1,7 @@
 //! AVC and HEVC share length-delimited access units but retain distinct
 //! parameter-set contexts and independent decoder requirements.
 use super::*;
-use crate::codecs::{avc_format, avc_profile, hevc_format};
+use crate::codecs::{avc_format, hevc_format};
 use crate::{
     codecs,
     index::video::NalVideo,
@@ -9,17 +9,87 @@ use crate::{
     targets as t, units as u,
 };
 use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
-    avcc::AvccNaluStream,
-    nalu::NalUnit,
-    nalu_header::NaluHeader,
-    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, avcc::AvccNaluStream,
+    nalu::NalUnit, nalu_header::NaluHeader, sps::Sps,
 };
 use codec_hevc::{
     hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
     nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader},
 };
 use wire_codec::{WireDecode, WireInspect, WireInspectWith};
+
+/// An AVC NAL with exactly the parameter sets in force at its start.
+/// A reconstructed NAL has no contiguous indexed unit to navigate to.
+pub struct AvcUnit<'a> {
+    pub unit: Option<SubUnitId>,
+    pub bytes: Bytes,
+    pub parameters: &'a codec_h264::slice::AvcParameterSets,
+}
+
+pub fn avc_units(
+    session: &crate::AnalysisSession,
+    id: crate::FrameId,
+) -> crate::AnalyzerResult<impl Iterator<Item = crate::AnalyzerResult<AvcUnit<'_>>>> {
+    use crate::index::parameters::ParameterQuery;
+    let frame = session
+        .frame(id)
+        .filter(|frame| frame.codec == codecs::AVC)
+        .ok_or_else(|| crate::AnalyzerError::InvalidRange("Missing AVC access unit".into()))?;
+    let projection = crate::ingest::projected_units(session, frame).transpose()?;
+    if projection.is_some()
+        && frame.kind == FrameKind::VideoDelta
+        && let Some(key) = session.nearest_keyframe_before(id)
+        && let Some(index) = session.builtin()
+    {
+        // Repeating parameter sets does not recover reference pictures lost
+        // when the reader crossed a discontinuity.
+        let epoch = |frame| {
+            index
+                .container_configs
+                .metadata(frame)
+                .binding
+                .and_then(|binding| binding.discontinuity)
+        };
+        if epoch(key) != epoch(id) {
+            return Err(crate::AnalyzerError::InvalidRange(
+                "Missing AVC reference after a discontinuity".into(),
+            ));
+        }
+    }
+    let indexed = projection
+        .is_none()
+        .then_some(&frame.sub_units)
+        .into_iter()
+        .flatten()
+        .filter_map(|&id| {
+            let unit = session.sub_unit(id)?;
+            matches!(
+                unit.kind,
+                SubUnitKind::Tagged {
+                    schema: u::H264_NALU,
+                    ..
+                }
+            )
+            .then(|| {
+                (
+                    Some(id),
+                    unit.byte_range.start,
+                    session.source.slice_bytes(unit.byte_range.clone()),
+                )
+            })
+        });
+    let assembled = projection
+        .into_iter()
+        .flatten()
+        .map(|unit| (unit.unit, unit.before, unit.backing.bytes(session)));
+    Ok(indexed.chain(assembled).map(move |(unit, start, bytes)| {
+        Ok(AvcUnit {
+            unit,
+            bytes: bytes?,
+            parameters: session.video_parameters(Some(frame.id), start).avc(),
+        })
+    }))
+}
 
 pub(crate) const NAL_WATCHES: &[&str] = &[
     "nal_unit_type",
@@ -182,25 +252,25 @@ pub(super) const HEVC: Binding = Binding {
     },
     mount: None,
 };
+/// A lossless stream can use a High 4:4:4 Predictive profile with 4:2:0
+/// samples. Use the actual format for both track and picture eligibility.
+pub fn supports_avc_preview_format(sps: &Sps) -> bool {
+    use codec_h264::sps::chroma_format_idc::ChromaFormatIdc;
+
+    sps.frame_mbs_only()
+        && sps.get_bit_depth_luma_minus8().unwrap_or(0) == 0
+        && sps.get_bit_depth_chroma_minus8().unwrap_or(0) == 0
+        && !matches!(
+            sps.get_chroma_format_idc(),
+            Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
+        )
+}
+
 fn avc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     let VideoConfig::H264(avc) = c else {
         return None;
     };
-    let sps = avc.sps.as_ref()?;
-    // OpenH264 accepts monochrome and 4:2:0, both progressive 8-bit.
-    if !sps.frame_mbs_only()
-        || sps.get_bit_depth_luma_minus8().unwrap_or(0) != 0
-        || sps.get_bit_depth_chroma_minus8().unwrap_or(0) != 0
-        || matches!(
-            sps.get_chroma_format_idc(),
-            Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
-        )
-    {
-        return Some(avc_format());
-    }
-    // OpenH264's ParseSps also checks the profile independently of
-    // pixel format. Lossless x264 can signal profile 244 for 4:2:0.
-    (!matches!(sps.profile_idc, 66 | 77 | 83 | 86 | 88 | 100)).then(|| avc_profile(sps.profile_idc))
+    (!supports_avc_preview_format(avc.sps.as_ref()?)).then(avc_format)
 }
 fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     let VideoConfig::Hevc(hevc) = c else {

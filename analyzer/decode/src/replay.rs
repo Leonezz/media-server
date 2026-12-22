@@ -127,6 +127,9 @@ impl<D> Replay<D> {
 
 pub(super) enum ReplayGoal {
     Picture(DecodePurpose),
+    /// A provider may attempt to display a marked record. It must still
+    /// decode each input successfully. No state may escape this cold seek.
+    BestEffortPreview,
     /// Inspect only the selected unit. A damaged prefix is useful evidence,
     /// but it must never become a checkpoint or a reference for playback.
     UnitSyntax,
@@ -223,7 +226,11 @@ impl Seek<'_> {
                     .at(target.id, "picture.seek"),
             );
         }
-        let syntax = !matches!(goal, ReplayGoal::Picture(_));
+        let syntax = matches!(
+            goal,
+            ReplayGoal::UnitSyntax | ReplayGoal::ContinuationSyntax(_)
+        );
+        let best_effort = matches!(goal, ReplayGoal::BestEffortPreview);
         let fail = |msg| VideoIssue::Invalid(msg).at(target.id, "picture.seek");
         let target_sample = sample(session, target.id);
         let candidate = session
@@ -255,7 +262,7 @@ impl Seek<'_> {
             ));
         }
         let key_sample = sample(session, key);
-        let checkpoint = !syntax && continuous(key_sample, target_sample);
+        let checkpoint = !syntax && !best_effort && continuous(key_sample, target_sample);
         let track = session.track_frames(target.track_id);
         let first = track.partition_point(|&id| id < key);
         let end = track.partition_point(|&id| id <= target.id);
@@ -269,7 +276,7 @@ impl Seek<'_> {
             match goal {
                 ReplayGoal::UnitSyntax => target.id >= limit,
                 ReplayGoal::ContinuationSyntax(owner) => target.id.max(owner) >= limit,
-                ReplayGoal::Picture(DecodePurpose::Analysis) => {
+                ReplayGoal::Picture(DecodePurpose::Analysis) | ReplayGoal::BestEffortPreview => {
                     target.id >= limit
                         || track
                             .range(first..end)
@@ -360,6 +367,7 @@ impl Seek<'_> {
                 let record = session.frame(id).ok_or("Missing picture record")?;
                 if (record.is_corrupted || record.is_error_propagated)
                     && !(syntax && id == target.id)
+                    && (!best_effort || record.kind == analyzer_core::FrameKind::Config)
                 {
                     return Err("Damaged data. A new restart point is required".into());
                 }
@@ -398,7 +406,7 @@ impl Seek<'_> {
                 Ok(false) if id == target.id => return Ok(()),
                 Ok(false) => return Err(fail("Incomplete prerequisite record")),
                 Err(error) => {
-                    if cold && id < target.id {
+                    if cold && !best_effort && id < target.id {
                         *blocked = Some(id);
                     }
                     return Err(error.at(id, "picture.decode"));

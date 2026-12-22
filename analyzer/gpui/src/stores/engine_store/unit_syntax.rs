@@ -94,6 +94,49 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_avc_pixel_opens_the_producing_macroblock_in_the_second_slice() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+
+        let session = Inputs::from_bytes(
+            "multi.h264",
+            include_bytes!("../../../../decode/tests/avc_cavlc.h264")
+                .as_slice()
+                .into(),
+            Some(std::path::Path::new("multi.h264")),
+        )
+        .unwrap();
+        let id = session.frames.last().unwrap().id;
+        let mut decoder = crate::playback().video();
+        let DecodeState::Ready(frame) = decoder.decode_frame(&session, id) else {
+            panic!("multi-slice test picture");
+        };
+        let trace = decoder
+            .trace_prediction(&session, id, &frame, (1, 32), || false)
+            .unwrap();
+        assert_eq!(trace.block.address, 8);
+        let origin = trace.origin.unwrap();
+        let slices = &session.picture_references(id).unwrap().slices;
+        let first = slices[0].sub_unit_id;
+        let second = slices[1].sub_unit_id;
+        assert_eq!(origin.unit, second);
+        let mut store =
+            EngineStore::new(vec![("test".into(), None, PreparedSession::new(session))]);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(first)));
+        let path = reveal_origin(&mut store, origin);
+        assert!(
+            store
+                .active_tab()
+                .inspect_view
+                .as_ref()
+                .unwrap()
+                .unit_loaded(second)
+        );
+        assert!(path.contains("macroblock[8]"), "{path}");
+    }
+
+    #[test]
     fn skipped_macroblocks_do_not_fill_the_record_with_empty_token_groups() {
         // First frame of a libvpx 3840x2160 grey clip, -b:v 2M -slices 1.
         // The repeated control bytes describe the uniform block predictions.

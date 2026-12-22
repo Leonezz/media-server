@@ -1001,7 +1001,7 @@ mod tests {
                 0x67, 0xf4, 0, 0x0a, 0xae, 0xb2, 8, 0x4d, 0x80, 0x88, 0, 0, 3, 0, 8, 0, 0, 3, 0,
                 0x50, 0x78, 0x91, 0x32, 0x40,
             ]),
-            Some(crate::codecs::avc_profile(244))
+            None
         );
 
         let hevc = |sps| {

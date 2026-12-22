@@ -326,11 +326,7 @@ impl Capture {
             ),
         });
         draft.frame_times.insert(id, time);
-        draft.container_configs.project = Some(|configs, id| {
-            Some(crate::ingest::RecordMetadata::epoch(
-                configs.pcap.audio(id)?.epoch,
-            ))
-        });
+        super::PcapRecords::install(draft);
         draft.container_configs.pcap.audio.insert(
             id,
             AudioRecord {
