@@ -2,8 +2,8 @@
 //! fields. The tab owns the request. A worker only borrows its lifetime.
 use std::sync::{Arc, Weak};
 
-use analyzer_core::{AnalysisSession, ExpansionError, InspectView, inspect::UnitRegion};
-use analyzer_playback::{FrameError, UnitInspector};
+use analyzer_core::{AnalysisSession, InspectView, inspect::UnitRegion};
+use analyzer_playback::{UnitInspector, UnitPageError, read_unit_page};
 use wire_codec::{BitHit, BitPos, InspectFocus, NodeId, SyntaxValue};
 
 use super::SessionState;
@@ -73,11 +73,6 @@ pub struct UnitJob {
     inspect: UnitInspector,
 }
 
-pub(super) enum Failure {
-    Read(FrameError),
-    Expand(ExpansionError),
-}
-
 pub(super) struct UnitFailure {
     node: NodeId,
     message: String,
@@ -86,49 +81,24 @@ pub(super) struct UnitFailure {
     pub(super) restore: Option<FieldPosition>,
 }
 
-impl Failure {
-    pub(super) fn message(self) -> String {
-        match self {
-            Self::Read(e) => rust_i18n::t!(
-                "bitstream_field_unavailable",
-                frame = e.frame_id().0,
-                reason = e.summary()
-            )
-            .into_owned(),
-            Self::Expand(e) => {
-                super::inspection::report_expand_failure("inspect.expand_unit", &e);
-                rust_i18n::t!("bitstream_field_missing").into_owned()
-            }
+pub(super) fn failure_message(failure: UnitPageError) -> String {
+    match failure {
+        UnitPageError::Read(e) => rust_i18n::t!(
+            "bitstream_field_unavailable",
+            frame = e.frame_id().0,
+            reason = e.summary()
+        )
+        .into_owned(),
+        UnitPageError::Expand(e) => {
+            super::inspection::report_expand_failure("inspect.expand_unit", &e);
+            rust_i18n::t!("bitstream_field_missing").into_owned()
         }
     }
 }
 
-pub(super) fn read_page(
-    session: &AnalysisSession,
-    view: &InspectView,
-    region: UnitRegion,
-    inspect: UnitInspector,
-    focus: Option<InspectFocus>,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Result<Option<InspectView>, Failure> {
-    if cancelled() {
-        return Ok(None);
-    }
-    let unit = session
-        .sub_unit(region.unit)
-        .ok_or(Failure::Expand(ExpansionError::NoMatch))?;
-    let detail = inspect(session, unit, focus, cancelled).map_err(Failure::Read);
-    if cancelled() {
-        return Ok(None);
-    }
-    view.with_unit_page(session, region, detail?)
-        .map(Some)
-        .map_err(Failure::Expand)
-}
-
 pub struct UnitResult {
     owner: Weak<()>,
-    page: Result<InspectView, Failure>,
+    page: Result<InspectView, UnitPageError>,
 }
 
 impl UnitJob {
@@ -137,7 +107,7 @@ impl UnitJob {
     }
 
     pub fn run(self) -> Option<UnitResult> {
-        let page = read_page(
+        let page = read_unit_page(
             &self.session,
             &self.view,
             self.region,
@@ -408,7 +378,7 @@ impl SessionState {
                 }
                 self.unit_failure = Some(UnitFailure {
                     node: r.node,
-                    message: failure.message(),
+                    message: failure_message(failure),
                     restore,
                 });
             }

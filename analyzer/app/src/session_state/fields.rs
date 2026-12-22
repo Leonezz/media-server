@@ -274,7 +274,7 @@ impl FieldQuery {
         let Some(inspect) = context.readers.unit_inspector(&self.session, region.unit) else {
             return;
         };
-        match super::unit::read_page(
+        match analyzer_playback::read_unit_page(
             &self.session,
             &view,
             region,
@@ -289,7 +289,7 @@ impl FieldQuery {
                     reading.problem = page.unit_error(region.unit).map(str::to_owned);
                 }
             }
-            Err(failure) => reading.problem = Some(failure.message()),
+            Err(failure) => reading.problem = Some(super::unit::failure_message(failure)),
         }
     }
 

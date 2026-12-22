@@ -1,7 +1,7 @@
 //! A checked, immutable selection of linked backends. Each job obtains its own
 //! cursors. A source declaration alone never makes a backend available.
 use crate::prediction::PredictionTrace;
-use analyzer_core::{AnalysisSession, CodecId, FrameId};
+use analyzer_core::{AnalysisSession, CodecId, ExpansionError, FrameId, InspectView};
 use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
 
 use crate::{
@@ -68,6 +68,39 @@ pub type UnitInspector = fn(
     Option<analyzer_core::inspect::InspectFocus>,
     &mut dyn FnMut() -> bool,
 ) -> Result<analyzer_core::InspectView, FrameError>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum UnitPageError {
+    #[error("could not inspect the coded unit")]
+    Read(#[source] FrameError),
+    #[error("could not attach unit syntax")]
+    Expand(#[source] ExpansionError),
+}
+
+/// Reconstruct and attach one contextual page without mutating the original
+/// view. Cancellation wins even when replay encountered an earlier error.
+pub fn read_unit_page(
+    session: &AnalysisSession,
+    view: &InspectView,
+    region: analyzer_core::inspect::UnitRegion,
+    inspect: UnitInspector,
+    focus: Option<analyzer_core::inspect::InspectFocus>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Option<InspectView>, UnitPageError> {
+    if cancelled() {
+        return Ok(None);
+    }
+    let unit = session
+        .sub_unit(region.unit)
+        .ok_or(UnitPageError::Expand(ExpansionError::NoMatch))?;
+    let detail = inspect(session, unit, focus, cancelled).map_err(UnitPageError::Read);
+    if cancelled() {
+        return Ok(None);
+    }
+    view.with_unit_page(session, region, detail?)
+        .map(Some)
+        .map_err(UnitPageError::Expand)
+}
 
 pub struct VideoProvider {
     pub inspect_unit: Option<UnitInspector>,
