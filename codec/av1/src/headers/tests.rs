@@ -25,6 +25,7 @@ pub(crate) fn context(sequence: &Av1SequenceHeader) -> HeaderContext<'_> {
         sequence,
         obu_type: Av1ObuType::Frame,
         extension: None,
+        previous_frame_id: None,
         references: [None; 8],
     }
 }

@@ -273,7 +273,7 @@ impl Probe<'_> {
         let raw = p.sample_with(src, x, y, |read| input.reads.push(read));
         input.prediction = Some(round2(raw, p.shifts[2]).clamp(0, self.max()) as u16);
         let [cx, cy] = p.center(x, y);
-        let r = Area::transform(self.tx);
+        let r = Area::transform(self.tx, self.samples.before.color);
         let mut patch = Vec::with_capacity(r.w * r.h);
         for row in r.y..r.y + r.h {
             for col in r.x..r.x + r.w {

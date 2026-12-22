@@ -93,14 +93,13 @@ impl Prediction {
                 .ok_or(TileError::Invalid("missing prediction reference"))?,
             None => &ctx.result.frame,
         };
-        let sub = usize::from(area.plane != 0);
         let mv = b.mv[list];
-        let (x, dx) = scale(area.x, mv[1], sub, h.width, f.width)?;
-        let (y, dy) = scale(area.y, mv[0], sub, h.height, f.height)?;
+        let (x, dx) = scale(area.x, mv[1], area.sx, h.width, f.width)?;
+        let (y, dy) = scale(area.y, mv[0], area.sy, h.height, f.height)?;
         let last = if b.intrabc {
             [
-                ((h.mi_cols * 4) >> sub) as i64 - 1,
-                ((h.mi_rows * 4) >> sub) as i64 - 1,
+                ((h.mi_cols * 4) >> area.sx) as i64 - 1,
+                ((h.mi_rows * 4) >> area.sy) as i64 - 1,
             ]
         } else {
             [
@@ -188,7 +187,7 @@ impl Prediction {
             return warp.kernel(
                 [self.area.x, self.area.y],
                 [x, y],
-                usize::from(self.area.plane != 0),
+                (self.area.sx, self.area.sy),
             );
         }
         let pos = self.position(x, y);
@@ -311,17 +310,17 @@ pub(super) fn predict(
         Vec::new()
     };
     for plane in 0..=2 * usize::from(block.chroma) {
-        let area = Area::block(block, plane);
-        if plane != 0 && !block.intrabc && block.width.min(block.height) < 8 {
+        let area = Area::block(block, plane, ctx.seq.color_config);
+        let w = usize::from(block.width) >> area.sx;
+        let h = usize::from(block.height) >> area.sy;
+        if !block.intrabc && (w < 4 || h < 4) {
             // A single chroma transform may cover several independently
             // predicted luma blocks (§5.11.33). Intra neighbours force the
             // current motion to cover the entire chroma block.
-            let w = usize::from(block.width) / 2;
-            let h = usize::from(block.height) / 2;
-            let (x4, y4) = (area.x / 2, area.y / 2);
+            let (x4, y4) = ((area.x << area.sx) / 4, (area.y << area.sy) / 4);
             let mut split = true;
-            for y in 0..area.h / 2 {
-                for x in 0..area.w / 2 {
+            for y in 0..(area.h << area.sy) / 4 {
+                for x in 0..(area.w << area.sx) / 4 {
                     if neighbors
                         .get(x4 + x, y4 + y)
                         .is_some_and(|b| !b.inter || b.intrabc)
@@ -436,7 +435,6 @@ fn overlap(
     area: Area,
 ) -> Result<(), TileError> {
     let (col, row) = (usize::from(b.x) / 4, usize::from(b.y) / 4);
-    let sub = usize::from(area.plane != 0);
     for pass in [Overlap::Above, Overlap::Left] {
         let above = matches!(pass, Overlap::Above);
         let (begin, end, count) = if above {
@@ -470,19 +468,19 @@ fn overlap(
             };
             let units = (usize::from(dim) / 4).clamp(2, 16);
             if neighbor.inter && !neighbor.intrabc {
-                let span = (units * 4) >> sub;
+                let span = (units * 4) >> if above { area.sx } else { area.sy };
                 let region = if above {
                     Area {
-                        x: (start * 4) >> sub,
+                        x: (start * 4) >> area.sx,
                         w: span.min(area.w),
-                        h: (area.h / 2).min(32 >> sub),
+                        h: (area.h / 2).min(32 >> area.sy),
                         ..area
                     }
                 } else {
                     Area {
-                        y: (start * 4) >> sub,
+                        y: (start * 4) >> area.sy,
                         h: span.min(area.h),
-                        w: (area.w / 2).min(32 >> sub),
+                        w: (area.w / 2).min(32 >> area.sx),
                         ..area
                     }
                 };

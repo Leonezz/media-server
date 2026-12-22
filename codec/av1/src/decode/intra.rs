@@ -59,12 +59,11 @@ struct Neighbors<'a> {
 
 impl<'a> Neighbors<'a> {
     fn new(frame: &'a Frame, r: Area, edges: Edges) -> Self {
-        let sub = usize::from(r.plane > 0);
         // A coding edge ends at the padded mi boundary, not the visible
         // width or the implementation's wider surface allocation.
         let extent = [
-            (frame.width.next_multiple_of(8) >> sub).saturating_sub(r.x),
-            (frame.height.next_multiple_of(8) >> sub).saturating_sub(r.y),
+            (frame.width.next_multiple_of(8) >> r.sx).saturating_sub(r.x),
+            (frame.height.next_multiple_of(8) >> r.sy).saturating_sub(r.y),
         ];
         Self {
             plane: &frame.planes[r.plane],
@@ -246,7 +245,7 @@ fn angle(mode: u8, delta: i8) -> i32 {
     MODE_TO_ANGLE[mode as usize] + 3 * i32::from(delta)
 }
 
-// Return the Q3 transform mean and expose each 2x2 input at the time it
+// Return the Q3 transform mean and expose each native luma footprint as it
 // is read. Reconstruction stores the sums, inspection keeps the selected
 // one and its sources, without materializing another predictor surface.
 fn luma(
@@ -256,20 +255,24 @@ fn luma(
     mut sample: impl FnMut(usize, i32),
     mut emit: impl FnMut(usize, Read),
 ) -> i32 {
-    let [mx, my] = edges.max_luma.map(|v| v.saturating_sub(2) as usize);
+    // §7.11.5. The luma footprint is 1x1, 2x1 or 2x2. Clamp its
+    // origin to the most recently reconstructed luma transform.
+    let mx = (edges.max_luma[0] as usize).saturating_sub(1 << r.sx);
+    let my = (edges.max_luma[1] as usize).saturating_sub(1 << r.sy);
     let mut total = 0;
     for i in 0..r.w * r.h {
-        let (x, y) = (2 * (r.x + i % r.w), 2 * (r.y + i / r.w));
+        let (x, y) = ((r.x + i % r.w) << r.sx, (r.y + i / r.w) << r.sy);
         let mut sum = 0;
-        for dy in 0..2 {
-            for dx in 0..2 {
+        for dy in 0..=r.sy {
+            for dx in 0..=r.sx {
                 let at = (x.min(mx) + dx, y.min(my) + dy);
                 let value = frame.planes[0].at(at.0, at.1);
                 let want = ((x + dx) as i32, (y + dy) as i32);
                 emit(i, Read::sample(at, want, Tap::Kernel, value));
-                sum += 2 * i32::from(value);
+                sum += i32::from(value);
             }
         }
+        sum <<= 3 - r.sx - r.sy;
         sample(i, sum);
         total += sum;
     }
@@ -287,7 +290,7 @@ pub(super) fn predict(
     out: &mut [i32],
     mut recording: Option<&mut Recording>,
 ) -> Result<(), TileError> {
-    let r = Area::transform(tx);
+    let r = Area::transform(tx, frame.color);
     let plane = r.plane;
     let sub = usize::from(plane > 0);
     if b.palette[sub] != 0 {
@@ -295,7 +298,7 @@ pub(super) fn predict(
             .palette_data
             .as_ref()
             .ok_or(TileError::Invalid("missing palette"))?;
-        let rect = Area::block(b, plane);
+        let rect = Area::block(b, plane, frame.color);
         for (i, sample) in out.iter_mut().enumerate() {
             let (x, y) = (r.x + i % r.w, r.y + i / r.w);
             let pos = (y - rect.y) * rect.w + x - rect.x;
@@ -353,18 +356,18 @@ pub(super) fn inter_intra(frame: &Frame, b: &Leaf, region: Area, kind: u8, out: 
 pub(super) fn inspect(p: &Probe<'_>, expected: i32) -> Result<Vec<Contributor>, PredictionError> {
     let (b, plane) = (p.block, p.plane);
     let sub = usize::from(plane != 0);
+    let frame = &p.samples.before;
     let (r, mode, edges, delta) = if let Some(kind) = b.interintra {
         let (mode, edges) = inter_mode(b, plane, kind);
-        (Area::block(b, plane), mode, edges, 0)
+        (Area::block(b, plane, frame.color), mode, edges, 0)
     } else {
         (
-            Area::transform(p.tx),
+            Area::transform(p.tx, frame.color),
             b.modes[sub],
             p.tx.edges,
             b.angles[sub],
         )
     };
-    let frame = &p.samples.before;
     let n = Neighbors::new(frame, r, edges);
     let (x, y) = (p.x - r.x, p.y - r.y);
     let mut input = Contributor::new(plane);
@@ -397,7 +400,8 @@ pub(super) fn inspect(p: &Probe<'_>, expected: i32) -> Result<Vec<Contributor>, 
         let dc = n.dc(&mut emit);
         input.detail = PredictionDetail::ChromaDc(dc);
         let mut src = Contributor::new(0);
-        src.reads.reserve_exact(4 * r.w * r.h);
+        let footprint = 1 << (r.sx + r.sy);
+        src.reads.reserve_exact(footprint * r.w * r.h);
         let selected_index = y * r.w + x;
         let mut selected = 0;
         let mean = luma(
@@ -418,7 +422,7 @@ pub(super) fn inspect(p: &Probe<'_>, expected: i32) -> Result<Vec<Contributor>, 
         );
         let alpha = i32::from(b.cfl[plane - 1]);
         let delta = cfl_delta(alpha, selected, mean);
-        src.reads.rotate_left(4 * selected_index);
+        src.reads.rotate_left(footprint * selected_index);
         src.detail = PredictionDetail::Luma {
             alpha,
             selected,

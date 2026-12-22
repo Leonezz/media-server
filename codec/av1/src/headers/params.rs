@@ -259,7 +259,7 @@ impl Restoration {
     pub(super) fn read<C: BitCursor>(b: &mut C, seq: &Av1SequenceHeader) -> Av1CodecResult<Self> {
         let f = &Lr::F;
         let color = &seq.color_config;
-        let planes = if color.mono_chrome { 1 } else { 3 };
+        let planes = color.plane_count();
         let mut lr = Self::default();
         for (i, restoration_type) in lr.frame_restoration_type[..planes].iter_mut().enumerate() {
             let raw = b.scope_indexed(f.plane, i as u32, |b| b.u8_bits(f.lr_type, 2))?;

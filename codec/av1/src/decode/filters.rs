@@ -56,10 +56,7 @@ pub(super) fn apply(
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<(Arc<Frame>, Stages), TileError> {
     check_cancelled(cancelled)?;
-    let color = &sequence.color_config;
-    if !color.subsampling_x
-        || !color.subsampling_y
-        || frame.bit_depth != color.bit_depth.as_u8()
+    if frame.color != sequence.color_config
         || (frame.width, frame.height) != (header.width, header.height)
     {
         return Err(TileError::Invalid(

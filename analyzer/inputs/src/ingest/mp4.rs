@@ -867,17 +867,33 @@ mod tests {
     fn av1_preview_uses_the_effective_profile_and_chroma() {
         use codec_av1::seq::{Av1BitDepth::*, Av1Profile::*};
         use codec_common::video::Av1VideoConfig;
-        for (profile, depth, mono, supported) in [
-            (Main, Bit8, false, true),
-            (Main, Bit10, false, true),
-            (Main, Bit8, true, false),
-            (High, Bit10, false, false),
-            (Professional, Bit12, false, false),
+        // The av1C header can arrive before any sequence header OBU.
+        let mono = (true, true, true);
+        let yuv420 = (false, true, true);
+        let yuv422 = (false, true, false);
+        let yuv444 = (false, false, false);
+        let yuv440 = (false, false, true);
+        for (profile, depth, (monochrome, sx, sy), supported) in [
+            (Main, Bit8, yuv420, true),
+            (Main, Bit10, yuv420, true),
+            (Main, Bit8, mono, true),
+            (High, Bit10, yuv444, true),
+            (Professional, Bit8, yuv422, true),
+            (Professional, Bit12, yuv420, true),
+            (Professional, Bit12, yuv444, true),
+            (Professional, Bit12, mono, true),
+            (Main, Bit12, yuv420, false),
+            (High, Bit10, yuv420, false),
+            (High, Bit10, mono, false),
+            (Professional, Bit10, yuv420, false),
+            (Professional, Bit12, yuv440, false),
         ] {
             let mut av1 = Av1VideoConfig::default();
             av1.av1c.seq_profile = profile;
             av1.av1c.bit_depth = depth;
-            av1.av1c.mono_chrome = mono;
+            av1.av1c.mono_chrome = monochrome;
+            av1.av1c.chroma_subsampling_x = sx;
+            av1.av1c.chroma_subsampling_y = sy;
             let config = Encoded::VideoConfig {
                 timestamp_nano: 0,
                 config: Box::new(av1.into()),

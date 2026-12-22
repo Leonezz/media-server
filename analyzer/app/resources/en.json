@@ -1159,7 +1159,7 @@
   "overview_track_reason_unsupported_aac_channels": "AAC preview requires mono or stereo (channelConfiguration %{configuration})",
   "overview_track_reason_unsupported_aac_frame_length": "AAC preview requires 1024 samples per frame",
   "overview_track_reason_unsupported_aac_profile": "Preview requires AAC-LC",
-  "overview_track_reason_unsupported_av1_format": "AV1 preview requires Main profile with 4:2:0 at 8 or 10 bits",
+  "overview_track_reason_unsupported_av1_format": "Unsupported AV1 profile, bit depth or chroma sampling",
   "overview_track_reason_unsupported_avc_format": "H.264 preview requires progressive 8-bit monochrome or 4:2:0",
   "overview_track_reason_unsupported_avc_profile": "H.264 preview does not support profile_idc %{profile_idc}",
   "overview_track_reason_unsupported_entry": "Unsupported sample entry %{fourcc}",

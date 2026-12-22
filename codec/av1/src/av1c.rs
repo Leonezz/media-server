@@ -71,6 +71,18 @@ impl Default for Av1CodecConfigurationRecord {
 impl Av1CodecConfigurationRecord {
     pub const FIXED_HEADER_LEN: usize = 4;
 
+    /// Whether the fixed header's profile, depth and chroma sampling can
+    /// occur together. This can be checked before an in-band sequence header
+    /// supplies the remaining color information.
+    pub fn has_valid_sampling(&self) -> bool {
+        self.seq_profile.accepts_sampling(
+            self.bit_depth,
+            self.mono_chrome,
+            self.chroma_subsampling_x,
+            self.chroma_subsampling_y,
+        )
+    }
+
     /// Construct an `av1C` record from a parsed [`Av1SequenceHeader`] and optional raw `config_obus`.
     pub fn from_sequence_header(seq: &Av1SequenceHeader, config_obus: Bytes) -> Self {
         Self {
