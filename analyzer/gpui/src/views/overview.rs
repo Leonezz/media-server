@@ -331,7 +331,10 @@ fn source_strip(
 
 fn track_row(services: &AppServices, item: &OverviewTrack<'_>) -> impl IntoElement + use<> {
     let track = item.track;
-    let display_track = track.source_track_id.unwrap_or(track.id.0);
+    let display_track = track.source_track_id.map_or_else(
+        || format!("T{}", track.id.0),
+        |src| format!("T{} · ID {src}", track.id.0),
+    );
     let (icon, name, mut details) = track_type(track);
     if let Some(init) = item.initialization {
         details.push_str(&format!("   ·   moov #{}", init.0));
@@ -1008,6 +1011,69 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn media_picker_timeline_and_history_share_the_same_audio_tracks() {
+        use analyzer_app::{PreparedSession, StageDataKind};
+        use analyzer_inputs::Inputs;
+        let bytes = include_bytes!("../../../decode/tests/audio.mp4").as_slice();
+        let session = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
+        let mut store = crate::stores::EngineStore::new(vec![(
+            "tracks".into(),
+            None,
+            PreparedSession::new(session),
+        )]);
+        let tracks: Vec<_> = store
+            .active_tab()
+            .presentation_lanes()
+            .audio
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert!(tracks.len() >= 2);
+        store
+            .engine
+            .reduce(AppCommand::SetAnalysisView(AnalysisView::Audio));
+        for &id in &tracks[..2] {
+            store.engine.reduce(AppCommand::SelectMediaTrack(id));
+            let tab = store.active_tab();
+            let StageDataKind::Audio { frame_id, .. } = tab.stage_data else {
+                panic!("audio")
+            };
+            assert_eq!(tab.session.frame(frame_id).unwrap().track_id, id);
+            assert_eq!(tab.media_track(TrackKind::Audio), Some(id));
+            assert_eq!(tab.time_target(0).unwrap().track, id);
+        }
+        store.engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(
+            store.active_tab().media_track(TrackKind::Audio),
+            Some(tracks[0])
+        );
+        store.engine.reduce(AppCommand::NavigateForward);
+        assert_eq!(
+            store.active_tab().media_track(TrackKind::Audio),
+            Some(tracks[1])
+        );
+        store
+            .engine
+            .reduce(AppCommand::SetAnalysisView(AnalysisView::Timing));
+        store
+            .engine
+            .reduce(AppCommand::FilterToTrack(Some(tracks[0])));
+        assert_eq!(store.active_tab().presentation_lanes().audio.len(), 1);
+        let selected = store.active_tab().inspected_frame().unwrap();
+        assert_eq!(
+            store.active_tab().session.frame(selected).unwrap().track_id,
+            tracks[0]
+        );
+        assert!(store.active_tab().frame_visible(selected));
+        store.engine.reduce(AppCommand::FilterToTrack(None));
+        assert_eq!(store.active_tab().inspected_frame(), Some(selected));
+        assert_eq!(
+            store.active_tab().presentation_lanes().audio.len(),
+            tracks.len()
+        );
     }
 
     #[test]

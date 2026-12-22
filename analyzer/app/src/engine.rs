@@ -422,6 +422,21 @@ impl WorkspaceEngine {
                     self.scroll_to_selection(&mut effects);
                 }
             }
+            AppCommand::SelectMediaTrack(id) => {
+                let tab = self.active_tab_mut();
+                let view = tab.analysis_view;
+                if let Some(kind) = view.track_kind()
+                    && tab.session.track(id).is_some_and(|t| t.kind == kind)
+                    && let Some(anchor) = tab.media_track_anchor(id)
+                {
+                    if tab.filter.hidden_tracks.remove(&id) {
+                        tab.recompute_visible_frames();
+                    }
+                    if tab.media_track(kind) != Some(id) || tab.media_gap() {
+                        effects.extend(tab.open_in_view(view, anchor));
+                    }
+                }
+            }
             AppCommand::OpenInView { view, anchor } => {
                 effects.extend(self.active_tab_mut().open_in_view(view, anchor));
                 self.scroll_to_selection(&mut effects);
@@ -729,6 +744,14 @@ impl WorkspaceEngine {
             AppCommand::FoldSyntaxRoots => {
                 self.active_tab_mut().fold_syntax_roots();
             }
+            AppCommand::ToggleSyntaxSource => {
+                let tab = self.active_tab_mut();
+                tab.source_folded = !tab.source_folded;
+            }
+            AppCommand::ToggleSyntaxRecord => {
+                let tab = self.active_tab_mut();
+                tab.record_folded = !tab.record_folded;
+            }
             AppCommand::RevealSyntaxField => {
                 self.active_tab_mut().reveal_field();
                 self.scroll_to_selection(&mut effects);
@@ -885,6 +908,25 @@ impl WorkspaceEngine {
             }
             AppCommand::ToggleTrackFilter(track_id) => {
                 self.active_tab_mut().toggle_track_filter(track_id);
+            }
+            AppCommand::FilterToTrack(only) => {
+                let tab = self.active_tab_mut();
+                if only.is_none_or(|id| tab.session.track(id).is_some()) {
+                    tab.filter.hidden_tracks = tab
+                        .session
+                        .tracks
+                        .iter()
+                        .filter(|t| only.is_some_and(|id| t.id != id))
+                        .map(|t| t.id)
+                        .collect();
+                    tab.recompute_visible_frames();
+                    if let Some(id) = only
+                        && let Some(frame) = tab.filtered_track_target(id)
+                    {
+                        effects.extend(tab.select_anchor(EntityAnchor::Frame(frame), true));
+                        self.scroll_to_selection(&mut effects);
+                    }
+                }
             }
             AppCommand::ToggleQuickKeyframes => {
                 let tab = self.active_tab_mut();

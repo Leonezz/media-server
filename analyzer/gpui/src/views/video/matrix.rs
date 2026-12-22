@@ -5,11 +5,12 @@ use std::borrow::Cow;
 use std::{cell::Cell, rc::Rc};
 
 use crate::{components::segmented, design::colors, stores::AppServices};
-use analyzer_app::ReconstructionSelection;
-use analyzer_playback::reconstruction::Component;
+use analyzer_app::{ReconstructionSelection, sample_patch};
+use analyzer_playback::{prediction::PredictionTrace, reconstruction::Component};
 use gpui::{
-    App, BorderStyle, Bounds, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Point, Styled, TextAlign, Window, canvas, div, fill, outline, point, px, rgb, size,
+    App, BorderStyle, Bounds, Div, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Point, Styled, TextAlign, Window, canvas, div, fill, outline, point, px,
+    rgb, size,
 };
 use rust_i18n::t;
 
@@ -87,6 +88,85 @@ impl Scale {
         let fg = rgb(if value == 0 { 0xcbd5e1 } else { 0xffffff }).into();
         (rgb(blend(16) | blend(8) | blend(0)).into(), fg)
     }
+}
+
+/// Keep the native values beside matching, bounded neighborhoods. The outline
+/// always marks the lock, even when a detail matrix has a different cursor.
+pub(super) fn locked_sample(trace: &PredictionTrace, component: Component) -> Option<Div> {
+    let filter = trace
+        .filters
+        .as_ref()
+        .ok()
+        .map(|f| &f.planes[component as usize]);
+    let patch = sample_patch(&trace.reconstruction, trace.coded, component, filter)?;
+    let (cols, selected) = (patch.columns, patch.locked);
+    let depth = trace.reconstruction.bit_depth;
+    let tile = |label: Cow<'static, str>, values: Vec<i32>, signed: bool| {
+        let scale = Scale::new(signed, &values, depth)?;
+        let rows = values.len() / cols;
+        let value = *values.get(selected)?;
+        let text = if signed {
+            format!("{value:+}")
+        } else {
+            value.to_string()
+        };
+        let image = canvas(
+            |_, _, _| (),
+            move |area, _, window, _| {
+                let w = area.size.width / cols as f32;
+                let h = area.size.height / rows as f32;
+                for (i, value) in values.iter().enumerate() {
+                    let origin = area.origin + point(w * (i % cols) as f32, h * (i / cols) as f32);
+                    let cell = Bounds::new(origin, size(w, h));
+                    window.paint_quad(fill(cell.inset(px(0.4)), scale.color(*value).0));
+                    if i == selected {
+                        window.paint_quad(outline(cell, colors::warning(), BorderStyle::Solid));
+                    }
+                }
+            },
+        )
+        .w(px(11. * cols as f32))
+        .h(px(11. * rows as f32));
+        Some(
+            div()
+                .flex_1()
+                .flex_basis(px(52.))
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .child(image)
+                .child(div().text_color(colors::text_primary()).child(text))
+                .child(div().text_color(colors::text_secondary()).child(label)),
+        )
+    };
+    let mut row = div().w_full().flex().flex_wrap().gap_1().items_start();
+    if let Some((prediction, residual)) = patch.prediction {
+        row = row
+            .child(tile(t!("recon_prediction"), prediction, false)?)
+            .child(tile(t!("recon_residual"), residual, true)?);
+    }
+    row = row.child(tile(t!("dep_unfiltered"), patch.pre_filter, false)?);
+    if let Some(output) = patch.output {
+        row = row.child(tile(t!("pixel_filtered"), output, false)?);
+    }
+    Some(
+        div()
+            .w_full()
+            .p_1()
+            .rounded_md()
+            .bg(colors::bg_canvas())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_color(colors::text_secondary()).child(t!(
+                "pixel_patch",
+                plane = format!("{component:?}"),
+                depth = depth
+            )))
+            .child(row),
+    )
 }
 
 fn hit(
@@ -199,6 +279,7 @@ impl Grid {
     ) -> impl IntoElement {
         let panel = div()
             .w(px(self.width))
+            .max_w_full()
             .h(px(self.height))
             .flex_none()
             .bg(colors::bg_canvas());
@@ -259,7 +340,7 @@ impl Grid {
                                 bounds.inset(gap),
                                 if dc { colors::warning_dim() } else { bg },
                             ));
-                            if n <= 8 {
+                            if n <= 8 && w >= px(5. * value.to_string().len() as f32 + 2.) {
                                 draw_label(
                                     window,
                                     cx,

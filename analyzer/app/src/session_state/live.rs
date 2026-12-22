@@ -143,7 +143,7 @@ impl SessionState {
 
     fn follow_live_tail(&mut self) -> Vec<AppEffect> {
         if self.live.following
-            && let Some(fid) = self.filter.tail_for(self.analysis_view)
+            && let Some(fid) = self.tail_for(self.analysis_view)
             && self.selection.anchor != EntityAnchor::Frame(fid)
         {
             return self.select_anchor(EntityAnchor::Frame(fid), false);

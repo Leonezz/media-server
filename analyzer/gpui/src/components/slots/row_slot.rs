@@ -4,6 +4,8 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
 };
 
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+
 use crate::design::colors;
 
 type RowClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -123,6 +125,44 @@ pub struct RowScroll {
 }
 
 impl RowScroll {
+    /// The thumb owns a dedicated gutter. The list measures only the remaining
+    /// width, so the thumb cannot overlap values or compete with row clicks.
+    pub fn scrollbar(id: impl Into<ElementId>, handle: &UniformListScrollHandle) -> gpui::Div {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(Scrollbar::width())
+            .child(
+                Scrollbar::vertical(handle)
+                    .id(id)
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always)
+                    .styles(|s| {
+                        s.track(|t| t.bg(colors::bg_surface()))
+                            .thumb(|t| {
+                                t.bg(colors::text_muted())
+                                    .width(px(6.))
+                                    .min_length(px(36.))
+                                    .radius(px(5.))
+                            })
+                            .thumb_hover(|t| {
+                                t.bg(colors::accent())
+                                    .width(px(8.))
+                                    .min_length(px(36.))
+                                    .radius(px(5.))
+                            })
+                            .thumb_active(|t| {
+                                t.bg(colors::accent())
+                                    .width(px(8.))
+                                    .min_length(px(36.))
+                                    .radius(px(5.))
+                            })
+                    }),
+            )
+    }
+
     pub fn layout(&mut self, height: Pixels, selected: Option<usize>) -> &UniformListScrollHandle {
         if let Some(old) = self.height.replace(height)
             && old != height

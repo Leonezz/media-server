@@ -57,6 +57,7 @@ pub struct DecodedPicture {
     pub state: Arc<DecodeState>,
     pub histogram: Option<Arc<YuvHistogram>>,
     /// Shared with the decoded planes across channel changes and verified appends.
+    pub prediction_stats: Option<analyzer_app::PredictionStats>,
     pub reference_usage: Option<Arc<ReferenceUsage>>,
 }
 
@@ -280,6 +281,7 @@ impl DecodeJob {
                     decoded_for: key,
                     state: Arc::new(state),
                     histogram: None,
+                    prediction_stats: None,
                     reference_usage: None,
                 }
             };
@@ -293,19 +295,20 @@ impl DecodeJob {
                 // can distinguish an unused candidate from missing observations.
                 if matches!(&*picture.state, DecodeState::Ready(_))
                     && let Some(map) = frame.blocks.as_ref().and_then(|m| m.motion_grid())
-                    && let Some(refs) = session.picture_references(key.frame_id)
                 {
                     #[cfg(feature = "diagnostics")]
                     let _references =
                         tracing::trace_span!(target: "analyzer::perf", "Reference usage").entered();
-                    picture.reference_usage = ReferenceUsage::analyze(
-                        refs,
+                    if let Some((stats, references)) = ReferenceUsage::measure(
+                        session.picture_references(key.frame_id),
                         frame.width,
                         frame.height,
                         |x, y| map.prediction_at(x, y),
                         cancelled,
-                    )
-                    .map(Arc::new);
+                    ) {
+                        picture.prediction_stats = Some(stats);
+                        picture.reference_usage = references.map(Arc::new);
+                    }
                 }
                 if cancelled() {
                     return None;
@@ -1045,6 +1048,9 @@ mod tests {
             assert_eq!(cell.motion, [None, None]);
         }
         assert!(multi.reference_usage.is_none());
+        let stats = multi.prediction_stats.unwrap();
+        assert_eq!(stats.referenced(), 0);
+        assert!(stats.cells > 0 && stats.intra + stats.pcm == stats.cells);
     }
 
     #[test]

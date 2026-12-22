@@ -723,6 +723,21 @@ fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
             bytes,
             spans.iter().map(|s| s.wire.clone()).collect::<Vec<_>>()
         );
+        // Loading the sample exposes its direct children. Follow the same
+        // disclosures as the UI, including the separate tree for a split mdat.
+        assert!(!tab.visible_syntax_nodes().contains(&id));
+        let target = view.target;
+        let ancestors = view.tree.ancestors_and_self(id);
+        for &parent in ancestors.iter().take_while(|&&node| node != id) {
+            let tab = engine.active_tab();
+            let path = tab.inspect_view.as_ref().unwrap().tree.node_path(parent);
+            if tab.is_path_collapsed(target, &path) {
+                assert!(tab.visible_syntax_nodes().contains(&parent));
+                engine.reduce(AppCommand::TogglePathCollapsed { target, path });
+            }
+        }
+        let tab = engine.active_tab();
+        assert_eq!(tab.inspected_frame(), Some(video.id));
         assert!(
             tab.syntax_rows()
                 .iter()

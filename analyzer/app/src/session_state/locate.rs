@@ -35,10 +35,12 @@ impl SessionState {
     pub fn time_target(&self, pts_ms: i64) -> Option<TimeTarget> {
         let preferred = self.presentation_position().map(|(track, _)| track);
         let kind = self.analysis_view.track_kind();
+        let active = kind.and_then(|kind| self.media_track(kind));
         self.session
             .tracks
             .iter()
             .filter(|t| kind.is_none_or(|kind| t.kind == kind))
+            .filter(|t| active.is_none_or(|id| t.id == id))
             .filter(|t| {
                 self.session
                     .nearest_presentation(t.id, pts_ms)

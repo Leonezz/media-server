@@ -613,12 +613,22 @@ mod tests {
         let tab = store.active_tab();
         let view = tab.inspect_view.as_ref().unwrap();
         let original = view.raw_bytes.clone();
-        let branch = tab
-            .syntax_rows()
-            .into_iter()
-            .find(|r| r.deferred && view.tree.get(r.id).unwrap().name() == "main_data")
+        let branch = view
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == "main_data")
             .unwrap()
             .id;
+        assert!(!tab.visible_syntax_nodes().contains(&branch));
+        store.engine.reduce(AppCommand::SelectSyntaxNode(branch));
+        assert!(
+            store
+                .active_tab()
+                .syntax_rows()
+                .iter()
+                .any(|r| r.id == branch && r.deferred)
+        );
         store.engine.reduce(AppCommand::ExpandSyntaxNode(branch));
         let result = store.active_tab().unit_job().unwrap().run().unwrap();
         let late = store.active_tab().unit_job().unwrap().run().unwrap();

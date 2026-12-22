@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use analyzer_app::{BlockMatrix, MatrixStage, ReconstructionSelection, project_reconstruction};
 use analyzer_playback::prediction::PredictionTrace;
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement as _,
-    Styled, assets::IconName, div, prelude::FluentBuilder, px,
+    AnyElement, IntoElement, ParentElement, Styled, assets::IconName, div, prelude::FluentBuilder,
+    px,
 };
 use gpui_kit::component::button::Button;
 use rust_i18n::t;
@@ -70,7 +70,7 @@ fn panel() -> gpui::Div {
     div()
         .flex_1()
         .flex_basis(px(380.))
-        .min_w(px(366.))
+        .min_w_0()
         .border_1()
         .border_color(colors::border())
         .rounded_md()
@@ -95,7 +95,7 @@ fn matrix_panel(
     } else {
         t!("transform_coeffs")
     };
-    let mut stages = control_group().flex_wrap();
+    let mut stages = control_group().max_w_full().flex_wrap();
     for &stage in &matrix.choices {
         let svc = services.clone();
         let button = choice(("matrix-value", stage as usize), stage == matrix.stage)
@@ -138,6 +138,7 @@ fn matrix_panel(
         .child(step(services, selection, &matrix, true));
     let info = div()
         .flex_1()
+        .flex_basis(px(150.))
         .min_w_0()
         .flex()
         .flex_col()
@@ -149,6 +150,7 @@ fn matrix_panel(
                 .w_full()
                 .flex()
                 .justify_between()
+                .flex_wrap()
                 .gap_1()
                 .text_color(if active {
                     colors::config()
@@ -220,7 +222,8 @@ fn matrix_panel(
                 .w_full()
                 .flex()
                 .p_2()
-                .gap_3()
+                .gap_2()
+                .flex_wrap()
                 .items_start()
                 .child(grid.render(signed, depth, move |index, cx| {
                     select(&svc, selection.cell(matrix.stage, index), cx)
@@ -252,8 +255,7 @@ pub(super) fn render(
         );
     let mut content = div()
         .w_full()
-        .min_w(px(392.))
-        .p_2()
+        .flex_none()
         .flex()
         .flex_col()
         .gap_2()
@@ -309,10 +311,5 @@ pub(super) fn render(
                 .child(div().p_2().text_color(colors::warning()).child(reason))
         }
     }
-    div()
-        .id("reconstruction-detail")
-        .size_full()
-        .overflow_scroll()
-        .child(content)
-        .into_any_element()
+    content.into_any_element()
 }

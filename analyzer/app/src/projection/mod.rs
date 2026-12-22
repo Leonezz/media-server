@@ -22,7 +22,8 @@ pub use overview::{
 mod prediction;
 mod presentation;
 pub use presentation::{
-    PresentationIndex, PresentationLanes, PresentationPoint, PresentationTrack, frame_badge,
+    PresentationIndex, PresentationLanes, PresentationPoint, PresentationTrack, VideoStep,
+    frame_badge,
 };
 mod record_map;
 pub use record_map::{RecordLane, RecordMap, RecordPart, RecordPartKind};
@@ -40,16 +41,16 @@ pub use prediction::{
 };
 pub use reconstruction::{
     BlockMatrix, MatrixField, MatrixStage, ReconstructionReport, ReconstructionSelection,
-    project_reconstruction,
+    SamplePatch, project_reconstruction, sample_patch,
 };
 pub use reference_usage::{
-    ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSlot, ReferenceUsage,
-    project_reference_point,
+    PredictionStats, ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSlot,
+    ReferenceUsage, project_reference_point,
 };
 pub use stage::*;
 pub use timeline::*;
 pub use timing::{
-    TimingPoint, TimingWindow, event_time, format_micros, previous_media, timing_window,
+    TimingPoint, TimingRows, TimingWindow, event_time, format_micros, previous_media, timing_window,
 };
 
 /// Logical navigation target emitted by contextual semantic actions on syntax or metadata nodes.

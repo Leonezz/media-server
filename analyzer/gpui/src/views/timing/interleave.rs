@@ -182,7 +182,7 @@ impl Column<'_> {
         let button = match self.row {
             Row::Record => self.button(
                 0,
-                format!("#{}", point.id.0),
+                format!("T{} · #{}", point.track.0, point.id.0),
                 t!("timing_source_order", track = point.track.0).into_owned(),
                 if point.damaged {
                     colors::danger()
@@ -274,14 +274,13 @@ pub(super) fn render(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .py_1()
+        .gap(px(3.))
         .children(rows.into_iter().enumerate().map(|(i, row)| {
             div()
                 .id(("source-layer", i))
                 .flex_none()
                 .w_full()
-                .h(crate::design::metrics().row + px(4.))
+                .h(crate::design::metrics().row)
                 .flex()
                 .items_center()
                 .child(
@@ -297,7 +296,7 @@ pub(super) fn render(
                         selected,
                         row,
                         entry,
-                        current: column == model.selected,
+                        current: Some(column) == model.selected,
                     }
                     .cell()
                 }))

@@ -79,6 +79,7 @@ impl MediaStage {
             }
             let video = this.services.viewport.read(cx).video;
             store.update(cx, |engine, cx| {
+                engine.sync_prediction(video.locked, cx);
                 engine.sync_region(video.locked, video.region_component, cx)
             });
             cx.notify();
@@ -97,17 +98,19 @@ impl MediaStage {
                 });
             }
             let component = viewport.read(cx).video.region_component;
-            this.services
-                .engine
-                .update(cx, |store, cx| store.sync_region(locked, component, cx));
+            this.services.engine.update(cx, |store, cx| {
+                store.sync_prediction(locked, cx);
+                store.sync_region(locked, component, cx);
+            });
             cx.notify();
         });
         let previews = cx.observe(&services.previews, |_, _, cx| cx.notify());
         let sub_audio = cx.observe(&services.audio_context, |_, _, cx| cx.notify());
+        let sub_video = cx.observe(&services.video_preview, |_, _, cx| cx.notify());
         Self {
             services,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![sub_engine, sub_vp, sub_audio, previews],
+            _subscriptions: vec![sub_engine, sub_vp, sub_audio, sub_video, previews],
         }
     }
 }
@@ -284,6 +287,9 @@ fn comparison(
 
 impl MediaStage {
     fn stage_content(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if let Some(step) = self.services.video_preview.read(cx).shown() {
+            return crate::views::video::playing(&self.services, step, cx);
+        }
         let store = self.services.engine.read(cx);
         if matches!(
             store.active_tab().analysis_view,

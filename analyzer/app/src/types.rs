@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 
 use crate::{ReferenceSlot, TimelineItemCategory};
 use analyzer_core::{
-    EntityAnchor, FrameId, InspectTarget, LayerRole, PacketId, SubUnitId, TrackKind,
+    EntityAnchor, FrameId, InspectTarget, LayerRole, PacketId, SubUnitId, TrackId, TrackKind,
 };
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -384,6 +384,10 @@ pub struct FieldPosition {
 /// Preserve the original anchor even after stepping between slices of a picture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavEntry {
+    #[serde(default)]
+    pub audio_track: Option<TrackId>,
+    #[serde(default)]
+    pub video_track: Option<TrackId>,
     pub anchor: EntityAnchor,
     pub role: LayerRole,
     /// Stable across late packet links, unlike a slot or sibling index.

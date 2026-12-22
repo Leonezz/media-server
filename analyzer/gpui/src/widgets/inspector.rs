@@ -50,6 +50,7 @@ impl MediaInspector {
                 }
             }),
             cx.observe(&services.engine, |_, _, cx| cx.notify()),
+            cx.observe(&services.video_preview, |_, _, cx| cx.notify()),
             cx.observe(&services.viewport, |this, _, cx| {
                 if this
                     .services
@@ -165,6 +166,17 @@ impl Render for MediaInspector {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
+        if let Some(step) = self.services.video_preview.read(cx).shown() {
+            return outer.child(
+                group()
+                    .child(heading(format!(
+                        "{} · #{}",
+                        t!("inspector_video"),
+                        step.id.0
+                    )))
+                    .child(note(t!("video_play_inspect"))),
+            );
+        }
         if tab.media_gap() {
             return outer.child(details.child(self.gap(cx)));
         }
@@ -213,13 +225,15 @@ impl Render for MediaInspector {
                 div()
                     .flex_none()
                     .p_2()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
                     .border_t_1()
                     .border_color(colors::border())
                     .child(
                         Button::new("inspect-frame-bitstream")
                             .small()
                             .ghost()
-                            .w_full()
                             .label(if audio {
                                 t!("inspector_check_audio")
                             } else {
@@ -290,6 +304,7 @@ pub(crate) fn group() -> Div {
         .w_full()
         .flex()
         .flex_col()
+        .items_start()
         .gap_1()
         .px_3()
         .py_2()
@@ -304,6 +319,7 @@ pub(crate) fn value(
     let label = label.into();
     let text = text.into();
     readout(label.clone(), format!("{label} · {text}"))
+        .w_full()
         .flex()
         .flex_none()
         .items_center()
@@ -318,6 +334,7 @@ pub(crate) fn value(
 
 pub(crate) fn note(text: impl Into<gpui::SharedString>) -> Div {
     div()
+        .max_w_full()
         .text_size(metrics().small)
         .text_color(colors::text_secondary())
         .child(text.into())

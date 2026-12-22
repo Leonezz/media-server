@@ -85,6 +85,10 @@ impl SessionState {
             scope: self.syntax_scope,
         });
         self.selection.selected_node_id = view.tree.root().map(|n| n.id);
+        if let Some(root) = self.selection.selected_node_id {
+            self.expanded_paths
+                .insert((view.target, view.tree.node_path(root)));
+        }
         self.selection.selected_byte_offset = None;
         self.inspect_view = Some(Arc::new(view));
         self.inspector_data_mode = crate::InspectorDataMode::ForceHex;
@@ -238,8 +242,8 @@ impl SessionState {
             .layers
             .with(SyntaxLayer::Transport, true)
             .with(SyntaxLayer::Container, true);
-        self.collapsed_paths
-            .remove(&(view.target, view.tree.node_path(id)));
+        self.expanded_paths
+            .insert((view.target, view.tree.node_path(id)));
         self.select_syntax_node(id);
     }
 
@@ -262,8 +266,8 @@ impl SessionState {
                     return false;
                 }
             }
-            self.collapsed_paths
-                .remove(&(view.target, view.tree.node_path(id)));
+            self.expanded_paths
+                .insert((view.target, view.tree.node_path(id)));
             self.select_syntax_node(id);
             self.refresh_watches();
             return true;
@@ -275,8 +279,8 @@ impl SessionState {
             if !Arc::make_mut(view).expand_transport_packet(&self.session, id) {
                 return false;
             }
-            self.collapsed_paths
-                .remove(&(view.target, view.tree.node_path(id)));
+            self.expanded_paths
+                .insert((view.target, view.tree.node_path(id)));
             id
         } else {
             let stack = self.session.resolve_lineage(EntityAnchor::Packet(packet));
@@ -292,8 +296,8 @@ impl SessionState {
             if !child.profile.packet_envelope {
                 return false;
             }
-            self.collapsed_paths
-                .remove(&(child.target, child.tree.node_path(root)));
+            self.expanded_paths
+                .insert((child.target, child.tree.node_path(root)));
             self.packet_branch = Some(PacketBranch {
                 parent: view.clone(),
                 node: id,
@@ -352,13 +356,12 @@ impl SessionState {
     }
 
     pub fn is_path_collapsed(&self, target: InspectTarget, path: &str) -> bool {
-        !self.collapsed_paths.is_empty()
-            && self.collapsed_paths.contains(&(target, path.to_owned()))
+        !self.expanded_paths.contains(&(target, path.to_owned()))
     }
 
     pub fn toggle_path_collapsed(&mut self, target: InspectTarget, path: String) {
         let key = (target, path);
-        if self.collapsed_paths.remove(&key) {
+        if !self.expanded_paths.contains(&key) {
             // Bring newly revealed packets into view even when chunk_data
             // was the last visible row of a long HTTP record.
             if let Some(view) = &self.inspect_view
@@ -368,6 +371,7 @@ impl SessionState {
             {
                 self.select_syntax_node(payload);
             }
+            self.expanded_paths.insert(key);
         } else {
             // Folding the selected field's parent must not leave a hidden cursor.
             if let Some(view) = &self.inspect_view
@@ -381,7 +385,7 @@ impl SessionState {
             {
                 self.select_syntax_node(parent);
             }
-            self.collapsed_paths.insert(key);
+            self.expanded_paths.remove(&key);
         }
     }
 
@@ -409,6 +413,10 @@ impl SessionState {
     pub(crate) fn selected_syntax_layer(&self) -> Option<SyntaxLayer> {
         let view = self.inspect_view.as_ref()?;
         let id = self.selection.selected_node_id?;
+        Some(Self::syntax_layer_at(view, id))
+    }
+
+    pub(crate) fn syntax_layer_at(view: &InspectView, id: NodeId) -> SyntaxLayer {
         let mut layer = root_layer(view);
         for id in view.tree.ancestors_and_self(id) {
             if view.transport_packet(id).is_some() {
@@ -417,7 +425,7 @@ impl SessionState {
                 layer = SyntaxLayer::Codec;
             }
         }
-        Some(layer)
+        layer
     }
 
     /// A byte or field destination can belong to a hidden layer. Reveal
@@ -436,13 +444,11 @@ impl SessionState {
     // Remounting an entry from history must also open the enclosing HTTP
     // root, without changing which layers the saved entry requested.
     fn unfold_packet_ancestors(&mut self) {
-        if let Some(branch) = &self.packet_branch
-            && !self.collapsed_paths.is_empty()
-        {
+        if let Some(branch) = &self.packet_branch {
             let tree = &branch.parent.tree;
             for id in tree.ancestors_and_self(branch.node) {
-                self.collapsed_paths
-                    .remove(&(branch.parent.target, tree.node_path(id)));
+                self.expanded_paths
+                    .insert((branch.parent.target, tree.node_path(id)));
             }
         }
     }
@@ -473,13 +479,16 @@ impl SessionState {
                 self.inspect_view.as_ref()
             };
             if let Some(view) = owner {
-                self.collapsed_paths
-                    .insert((view.target, view.tree.node_path(row.id)));
+                self.expanded_paths
+                    .remove(&(view.target, view.tree.node_path(row.id)));
             }
         }
     }
 
     pub fn syntax_rows(&self) -> Vec<SyntaxRow> {
+        if self.source_folded || self.record_folded {
+            return Vec::new();
+        }
         let Some(view) = &self.inspect_view else {
             return vec![];
         };
@@ -566,9 +575,8 @@ impl SessionState {
                 || (show
                     && !self.syntax_scope.path_only
                     && parent[id.index()]
-                    && !self.collapsed_paths.is_empty()
-                    && self
-                        .collapsed_paths
+                    && !self
+                        .expanded_paths
                         .contains(&(view.target, view.tree.node_path(id))))
             {
                 folded = Some(node.depth);
@@ -586,6 +594,16 @@ impl SessionState {
     /// Standard tree keys act on visible rows. A split packet has two node
     /// namespaces, so crossing its root must restore the enclosing tree first.
     pub(crate) fn move_within_tree(&mut self, expand: bool) -> Option<NodeId> {
+        if self.source_folded || self.record_folded {
+            if expand {
+                if self.source_folded {
+                    self.source_folded = false;
+                } else {
+                    self.record_folded = false;
+                }
+            }
+            return self.selection.selected_node_id;
+        }
         let rows = self.syntax_rows();
         let Some(cursor) = rows
             .iter()

@@ -76,8 +76,8 @@ pub struct SyntaxScope {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimingMode {
-    #[default]
     Track,
+    #[default]
     Interleave,
     ByteMap,
 }

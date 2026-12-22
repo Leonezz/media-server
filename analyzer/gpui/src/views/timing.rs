@@ -2,6 +2,11 @@
 //! The selected ID follows the media, not its column on screen.
 mod interleave;
 
+use crate::components::slots::RowScroll;
+use gpui::{ScrollDelta, ScrollEvent, ScrollStrategy, uniform_list};
+use gpui_kit::component::scroll::Scrollbar;
+use std::{cell::Cell, rc::Rc};
+
 use analyzer_app::{
     AppCommand, InterleaveWindow, SessionState, TimelineAxisMode as Axis, TimingField, TimingMode,
     TimingWindow, format_micros, timing_window,
@@ -58,14 +63,12 @@ struct Order<'a> {
 }
 
 impl Order<'_> {
-    fn badge(&self, index: usize) -> (&'static str, gpui::Hsla) {
-        let p = &self.model.points[index];
+    fn badge(tab: &SessionState, p: &analyzer_app::TimingPoint) -> (&'static str, gpui::Hsla) {
         let id = p.id;
-        let badge = self
-            .tab
+        let badge = tab
             .session
             .frame(id)
-            .map_or("—", |f| analyzer_app::frame_badge(&self.tab.session, f));
+            .map_or("—", |f| analyzer_app::frame_badge(&tab.session, f));
         let ink = if p.damaged {
             colors::danger()
         } else if p.propagated {
@@ -81,8 +84,8 @@ impl Order<'_> {
     fn cell(&self, index: usize, clock: Axis, lower: bool) -> gpui::base::Button {
         let p = &self.model.points[index];
         let id = p.id;
-        let current = index == self.model.selected;
-        let (badge, ink) = self.badge(index);
+        let current = Some(index) == self.model.selected;
+        let (badge, ink) = Self::badge(self.tab, p);
         let value = p.readout(clock);
         let title = format!("#{} {}", id.0, crate::components::compact_badge(badge));
         let label = format!(
@@ -163,19 +166,31 @@ impl Order<'_> {
             )
         })
     }
-    fn records(&self) -> impl gpui::IntoElement + use<> {
+    fn records(
+        services: &AppServices,
+        tab: &SessionState,
+        mode: TimingMode,
+        viewport: &mut Viewport,
+    ) -> impl gpui::IntoElement + use<> {
         let m = metrics();
-        let points = &self.model.points;
-        let sizes = points
+        let rows = tab.timing_rows(mode);
+        let len = rows.len();
+        let selected = tab.inspected_frame();
+        let handle = viewport.table.layout(
+            m.row,
+            selected.map(|id| rows.rank(id)).filter(|&at| at < len),
+        );
+        if let Some((rank, strategy)) = viewport.reveal.take() {
+            handle.scroll_to_item(rank, strategy);
+        }
+        // Columns must not jump as the virtual list scrolls past a header,
+        // audio record, or a packet without an arrival timestamp.
+        let arrival = tab.session.has_packet_arrivals;
+        let poc = tab
+            .session
+            .tracks
             .iter()
-            .map(|point| self.tab.session.frame_byte_len(point.id))
-            .collect::<Vec<_>>();
-        let largest = sizes.iter().copied().max().unwrap_or(0).max(1);
-        let has = |axis| points.iter().any(|point| point.value(axis).is_some());
-        let dts = has(Axis::Decode);
-        let pts = has(Axis::Presentation);
-        let arrival = has(Axis::Arrival);
-        let poc = has(Axis::PictureOrder);
+            .any(|t| t.kind == analyzer_core::TrackKind::Video);
         let cell = |value: String| {
             div()
                 .flex_1()
@@ -190,10 +205,11 @@ impl Order<'_> {
                 |v| format_micros(v).trim_end_matches(" ms").to_owned(),
             )
         };
-        let cells = |record: String,
-                     ink: gpui::Hsla,
-                     p: Option<&analyzer_app::TimingPoint>,
-                     size: Option<usize>| {
+        let cells = move |record: String,
+                          ink: gpui::Hsla,
+                          p: Option<&analyzer_app::TimingPoint>,
+                          size: Option<usize>,
+                          largest: usize| {
             let mut row = div()
                 .w_full()
                 .flex()
@@ -203,15 +219,15 @@ impl Order<'_> {
                 .text_size(m.small)
                 .child(
                     div()
-                        .w(m.small * 7.7)
+                        .w(m.small * 10.5)
                         .truncate()
                         .text_color(ink)
                         .font_weight(FontWeight::MEDIUM)
                         .child(record),
                 );
             for (visible, axis) in [
-                (dts, Axis::Decode),
-                (pts, Axis::Presentation),
+                (true, Axis::Decode),
+                (true, Axis::Presentation),
                 (arrival, Axis::Arrival),
             ] {
                 if visible {
@@ -221,7 +237,7 @@ impl Order<'_> {
                     )));
                 }
             }
-            if dts && pts {
+            {
                 row = row.child(cell(p.map_or_else(
                     || "PTS − DTS (ms)".into(),
                     |p| clock(composition_offset(p.pts, p.dts)),
@@ -261,82 +277,128 @@ impl Order<'_> {
                     ))),
             )
         };
-        let count = [dts, pts, arrival, dts && pts, poc]
-            .into_iter()
-            .filter(|v| *v)
-            .count();
         let header = cells(
             t!("timing_table_record").into_owned(),
             colors::text_secondary(),
             None,
             None,
+            1,
         );
+        let services = services.clone();
+        let revision = ViewRevision::new(tab);
+        let list = uniform_list("timing-detail-list", len, move |range, _, cx| {
+            let tab = services.engine.read(cx).active_tab();
+            if ViewRevision::new(tab) != revision {
+                return Vec::new();
+            }
+            let rows = tab.timing_rows(mode);
+            let points = range
+                .filter_map(|at| {
+                    let id = rows.get(at)?;
+                    Some((
+                        analyzer_app::TimingPoint::new(&tab.session, id)?,
+                        tab.session.frame_byte_len(id),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let largest = points
+                .iter()
+                .map(|(_, size)| *size)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            points
+                .into_iter()
+                .map(|(point, size)| {
+                    let p = &point;
+                    let (badge, ink) = Self::badge(tab, p);
+                    let name = format!(
+                        "T{} · #{}  {}",
+                        p.track.0,
+                        p.id.0,
+                        crate::components::compact_badge(badge)
+                    );
+                    let selected = Some(p.id) == selected;
+                    let id = p.id;
+                    let svc = services.clone();
+                    let mut summary = name.clone();
+                    for clock in [
+                        Axis::Decode,
+                        Axis::Presentation,
+                        Axis::Arrival,
+                        Axis::PictureOrder,
+                    ] {
+                        if p.value(clock).is_some() {
+                            summary.push_str(&format!(
+                                "  ·  {} {}",
+                                clock.label(),
+                                p.readout(clock).trim_start_matches("POC ")
+                            ));
+                        }
+                    }
+                    summary.push_str(&format!("  ·  {size} B"));
+                    gpui::base::Button::new(("timing-record", id.0 as usize))
+                        .tab_stop(true)
+                        .accessibility_label(summary)
+                        .selected(selected)
+                        .w_full()
+                        .h(m.row)
+                        .flex()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(colors::rule())
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.bg(colors::selected())
+                                .text_color(colors::accent())
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!selected, |el| el.hover(|el| el.bg(colors::bg_surface())))
+                        .child(cells(name, ink, Some(p), Some(size), largest))
+                        .on_click(move |_, w, cx| {
+                            svc.dispatch(
+                                AppCommand::SelectAnchor(EntityAnchor::Frame(id)),
+                                Some(w),
+                                cx,
+                            )
+                        })
+                })
+                .collect()
+        })
+        .track_scroll(handle)
+        .h_full();
         let table = div()
             .w_full()
-            .min_w(m.small * (27. + count as f32 * 9.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .min_w(m.small * (55. + 9. * (usize::from(arrival) + usize::from(poc)) as f32))
             .child(
                 header
+                    .flex_none()
                     .h(m.row)
                     .bg(colors::bg_surface())
                     .text_color(colors::text_secondary()),
             )
-            .children(points.iter().enumerate().map(|(index, p)| {
-                let (badge, ink) = self.badge(index);
-                let name = format!("#{}   {}", p.id.0, crate::components::compact_badge(badge));
-                let selected = index == self.model.selected;
-                let id = p.id;
-                let svc = self.services.clone();
-                let mut summary = format!("{name}  ·  T{}", p.track.0);
-                for clock in [
-                    Axis::Decode,
-                    Axis::Presentation,
-                    Axis::Arrival,
-                    Axis::PictureOrder,
-                ] {
-                    if p.value(clock).is_some() {
-                        summary.push_str(&format!(
-                            "  ·  {} {}",
-                            clock.label(),
-                            p.readout(clock).trim_start_matches("POC ")
-                        ));
-                    }
-                }
-                summary.push_str(&format!("  ·  {} B", sizes[index]));
-                gpui::base::Button::new(("timing-record", id.0 as usize))
-                    .tab_stop(true)
-                    .accessibility_label(summary)
-                    .selected(selected)
-                    .w_full()
-                    .h(m.row)
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(colors::rule())
-                    .cursor_pointer()
-                    .when(selected, |el| {
-                        el.bg(colors::selected())
-                            .text_color(colors::accent())
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!selected, |el| el.hover(|el| el.bg(colors::bg_surface())))
-                    .child(cells(name, ink, Some(p), Some(sizes[index])))
-                    .on_click(move |_, w, cx| {
-                        svc.dispatch(
-                            AppCommand::SelectAnchor(EntityAnchor::Frame(id)),
-                            Some(w),
-                            cx,
-                        )
-                    })
-            }));
+            .child(div().flex_1().min_h_0().w_full().child(list));
         div()
-            .flex_none()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
             .w_full()
             .px(m.padding)
-            .py_2()
+            .py_1()
             .border_t_1()
             .border_color(colors::border())
             .child(
-                data::section(t!("timing_nearby_records")).child(
+                data::section(if mode == TimingMode::Track {
+                    t!("timing_nearby_records")
+                } else {
+                    t!("timing_visible_records", count = len)
+                })
+                .flex_none()
+                .child(
                     div()
                         .min_w_0()
                         .truncate()
@@ -348,10 +410,19 @@ impl Order<'_> {
             )
             .child(
                 div()
-                    .id("track-records")
-                    .overflow_x_scroll()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .child(table),
+                    .pr(Scrollbar::width())
+                    .child(
+                        div()
+                            .id("track-records")
+                            .size_full()
+                            .overflow_x_scroll()
+                            .child(table),
+                    )
+                    .child(RowScroll::scrollbar("timing-detail-scroll", handle).top(m.row)),
             )
     }
 
@@ -460,7 +531,7 @@ fn connectors(m: &TimingWindow, height: f32) -> impl gpui::IntoElement + use<> {
         .enumerate()
         .map(|(to, &from)| (from, to, m.points[from].damaged))
         .collect();
-    edges.sort_by_key(|&(from, ..)| from == selected);
+    edges.sort_by_key(|&(from, ..)| Some(from) == selected);
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -472,11 +543,12 @@ fn connectors(m: &TimingWindow, height: f32) -> impl gpui::IntoElement + use<> {
                     bounds.origin.x + bounds.size.width * ((index as f32 + 0.5) / n.max(1) as f32)
                 };
                 let (a, b) = (x(from, count), x(to, ordered));
-                let mut path = PathBuilder::stroke(px(if from == selected { 2.25 } else { 1.25 }));
+                let mut path =
+                    PathBuilder::stroke(px(if Some(from) == selected { 2.25 } else { 1.25 }));
                 path.move_to(point(a, y0));
                 path.cubic_bezier_to(point(b, y1), point(a, half), point(b, half));
                 if let Ok(path) = path.build() {
-                    let color = if from == selected {
+                    let color = if Some(from) == selected {
                         colors::accent()
                     } else if damaged {
                         colors::danger()
@@ -502,8 +574,10 @@ fn clock_readout(
     services: &AppServices,
     tab: &SessionState,
     model: &TimingWindow,
-    wide: bool,
+    width: f32,
 ) -> Div {
+    let wide = width >= 410.;
+    let inline = width >= 670.;
     let p = model.selected();
     let media = tab.session.frame(p.id).is_some_and(|f| {
         matches!(
@@ -578,8 +652,9 @@ fn clock_readout(
     let svc = services.clone();
     let pair = div()
         .flex()
-        .w_full()
-        .flex_none()
+        .min_w_0()
+        .when(inline, |el| el.flex_1())
+        .when(!inline, |el| el.w_full().flex_none())
         .gap(metrics().gap)
         .when(!wide, |el| el.flex_col())
         .child(
@@ -600,7 +675,7 @@ fn clock_readout(
     let mut shortcuts = div()
         .id("clock-shortcuts")
         .overflow_x_scroll()
-        .w_full()
+        .when(!inline, |el| el.w_full())
         .h(metrics().control)
         .flex_none()
         .flex()
@@ -612,7 +687,10 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             tool("clock-previous")
                 .icon(IconName::ArrowLeft)
-                .label(t!("timing_prev_record", record = frame.0).into_owned())
+                .accessibility_label(t!("timing_prev_record", record = frame.0).into_owned())
+                .when(!inline || width >= 1020., |el| {
+                    el.label(t!("timing_prev_record", record = frame.0).into_owned())
+                })
                 .tooltip(t!("timing_prev_hint"))
                 .on_click(move |_, w, cx| {
                     let cmd = if axis == Axis::Decode {
@@ -632,7 +710,10 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             tool("clock-evidence")
                 .icon(IconName::Clock)
-                .label(t!("timing_dts", record = current.0).into_owned())
+                .accessibility_label(t!("timing_dts", record = current.0).into_owned())
+                .when(!inline || width >= 1020., |el| {
+                    el.label(t!("timing_dts", record = current.0).into_owned())
+                })
                 .tooltip(t!("timing_decode_field_hint"))
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
@@ -657,7 +738,7 @@ fn clock_readout(
     }
     div()
         .flex()
-        .flex_col()
+        .when(!inline, |el| el.flex_col())
         .w_full()
         .flex_none()
         .gap_1()
@@ -709,11 +790,20 @@ fn timing_columns(width: f32, interleave: bool) -> usize {
     ((width - label) / slot).clamp(3., 15.) as usize
 }
 
-/// Keep the first visible record independent of the selection. Never reuse
-/// a column from a different source, projection or rewritten snapshot.
+/// Horizontal browsing changes the visible ranks only. Selection, clock
+/// comparisons and the vertical list keep independent positions.
 #[derive(Default)]
 pub(crate) struct Viewport {
-    first: Option<(ViewRevision, TimingMode, FrameId)>,
+    owner: Option<(ViewRevision, TimingMode, Option<analyzer_core::TrackId>)>,
+    selected: Option<FrameId>,
+    start: usize,
+    remainder: f32,
+    count: usize,
+    max: usize,
+    generation: usize,
+    pending: Rc<Cell<Option<f32>>>,
+    table: RowScroll,
+    reveal: Option<(usize, ScrollStrategy)>,
 }
 
 impl Viewport {
@@ -724,27 +814,105 @@ impl Viewport {
         width: f32,
     ) -> (Option<TimingWindow>, Option<InterleaveWindow>) {
         let revision = ViewRevision::new(tab);
-        let first = self.first.and_then(|(previous, mode, id)| {
-            (mode == active && (previous == revision || previous.can_append_to(tab))).then_some(id)
+        let selected = tab.inspected_frame();
+        let track = selected
+            .and_then(|id| tab.session.frame(id))
+            .filter(|_| active == TimingMode::Track)
+            .map(|f| f.track_id);
+        let reset = !self.owner.is_some_and(|(old, mode, t)| {
+            mode == active && t == track && (old == revision || old.can_append_to(tab))
         });
+        let rows = tab.timing_rows(active);
+        self.count = timing_columns(width, active == TimingMode::Interleave);
+        self.max = rows.len().saturating_sub(self.count);
+        if reset {
+            self.table = RowScroll::default();
+            self.pending = Rc::default();
+            self.generation = self.generation.wrapping_add(1);
+            self.start = 0;
+            self.remainder = 0.;
+            self.reveal = None;
+        }
+        if let Some(fraction) = self.pending.take() {
+            let exact = fraction * self.max as f32;
+            self.start = exact.round() as usize;
+            self.remainder = exact - self.start as f32;
+        }
+        if (reset || selected != self.selected)
+            && let Some(id) = selected
+            && !rows.is_empty()
+        {
+            let rank = rows.rank(id).min(rows.len() - 1);
+            if reset || rank < self.start || rank >= self.start + self.count {
+                self.start = rank.saturating_sub(self.count / 2);
+                self.remainder = 0.;
+            }
+            self.reveal = Some((
+                rank,
+                if reset {
+                    ScrollStrategy::Center
+                } else {
+                    ScrollStrategy::Nearest
+                },
+            ));
+        }
+        self.start = self.start.min(self.max);
+        self.owner = Some((revision, active, track));
+        self.selected = selected;
         let model = timing_window(
             tab,
-            timing_columns(width, false),
-            first.filter(|_| active == TimingMode::Track),
+            self.count,
+            (active == TimingMode::Track).then_some(self.start),
         );
         let grid = (active == TimingMode::Interleave)
-            .then(|| tab.interleave_window(timing_columns(width, true), first))
+            .then(|| tab.interleave_window(self.count, Some(self.start)))
             .flatten();
-        self.first = match active {
-            TimingMode::Track => model.as_ref().and_then(|m| m.points.first()).map(|p| p.id),
-            TimingMode::Interleave => grid
-                .as_ref()
-                .and_then(|g| g.records.first())
-                .map(|r| r.point.id),
-            TimingMode::ByteMap => None,
-        }
-        .map(|id| (revision, active, id));
         (model, grid)
+    }
+
+    fn columns(
+        &self,
+        width: f32,
+        content: impl gpui::IntoElement + 'static,
+    ) -> gpui::Stateful<Div> {
+        let pending = self.pending.clone();
+        let pos = ((self.start as f32 + self.remainder) / self.max.max(1) as f32).clamp(0., 1.);
+        let travel = (width / self.count as f32 * self.max as f32).max(1.);
+        let can_scroll = self.max != 0;
+        div()
+            .id("timing-columns")
+            .w_full()
+            .flex_none()
+            .child(content)
+            .when(can_scroll, |el| {
+                el.child(crate::widgets::timeline::horizontal_scroll(
+                    "timing-pan",
+                    self.generation,
+                    self.pending.clone(),
+                    width,
+                    width + travel,
+                    pos,
+                ))
+            })
+            .on_scroll(move |ev: &ScrollEvent, w, cx| {
+                if !can_scroll {
+                    return;
+                }
+                let (x, y) = match ev.delta {
+                    ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
+                    ScrollDelta::Lines(d) => (d.x * 50., d.y * 50.),
+                };
+                // Vertical gestures can still reach the rest of a short pane.
+                if x.abs() < y.abs() && !ev.modifiers.shift {
+                    return;
+                }
+                let delta = if x.abs() >= y.abs() { x } else { y };
+                // Preserve sub-column movement between high precision events.
+                let next = (pending.get().unwrap_or(pos) - delta / travel).clamp(0., 1.);
+                pending.set(Some(next));
+                w.refresh();
+                cx.stop_propagation();
+            })
     }
 }
 
@@ -758,15 +926,15 @@ pub fn render(
     let tab = services.engine.read(cx).active_tab();
     let svc = services.clone();
     let mut modes = vec![
-        (t!("timing_track_order"), TimingMode::Track),
         (t!("guide_interleave"), TimingMode::Interleave),
+        (t!("timing_track_order"), TimingMode::Track),
     ];
     let can_map = tab.can_map_record();
     if can_map {
         modes.push((t!("timing_map"), TimingMode::ByteMap));
     }
     let active = if !can_map && tab.timing_mode == TimingMode::ByteMap {
-        TimingMode::Track
+        TimingMode::Interleave
     } else {
         tab.timing_mode
     };
@@ -779,39 +947,48 @@ pub fn render(
     );
     let (model, grid) = viewport.project(tab, active, width);
     let mut bar = toolbar("time-controls").child(mode.flex_none());
+    let heading = |title, help: std::borrow::Cow<'static, str>| {
+        let hint = gpui::SharedString::from(help.clone());
+        data::section(title).child(
+            crate::components::readout("timing-help", help.clone())
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                .min_w_0()
+                .truncate()
+                .text_size(metrics().small)
+                .font_weight(FontWeight::NORMAL)
+                .text_color(colors::text_secondary())
+                .child(help),
+        )
+    };
     let mut details = div()
         .flex_none()
         .w_full()
         .flex()
         .flex_col()
-        .gap(metrics().gap)
+        .gap_1()
         .px(metrics().padding)
-        .py_2()
+        .py_1()
         .text_size(metrics().small);
-    let map = tab.record_map();
+    let map = if active == TimingMode::ByteMap {
+        tab.detailed_record_map()
+    } else {
+        tab.record_map()
+    };
     let mut layers = None;
     if let Some(grid) = grid.as_ref() {
         layers = Some(grid.layers);
         details = details
-            .child(data::section(t!("timing_all")))
-            .child(interleave::render(services, tab, grid))
-            .child(
-                div()
-                    .text_color(colors::text_secondary())
-                    .child(t!("timing_columns")),
-            );
+            .child(heading(t!("timing_all"), t!("timing_columns")))
+            .child(viewport.columns(width, interleave::render(services, tab, grid)));
+    } else if active == TimingMode::Interleave {
+        details = details.child(div().p_3().child(t!("timing_empty")));
     } else if active == TimingMode::ByteMap
         && let Some(map) = map.as_ref()
     {
         layers = Some(map.layers);
         details = details
-            .child(data::section(t!("timing_aligned")))
-            .child(record_map::render(services, tab, map, width))
-            .child(
-                div()
-                    .text_color(colors::text_secondary())
-                    .child(t!("timing_map_help")),
-            );
+            .child(heading(t!("timing_aligned"), t!("timing_map_help")))
+            .child(record_map::render(services, tab, map, width));
     } else if let Some(lens) = model.as_ref() {
         if lens.available.len() > 1 {
             let picker = clock_picker(services, lens).flex_none();
@@ -824,14 +1001,21 @@ pub fn render(
         if !filter_open && width >= 950. {
             bar = bar.child(track_controls(services, tab).flex_none());
         }
-        details = details.child(
-            Order {
-                services,
-                tab,
-                model: lens,
-            }
-            .graph(height),
-        );
+        if lens.points.is_empty() {
+            details = details.child(div().p_3().child(t!("timing_empty")));
+        } else {
+            details = details.child(
+                viewport.columns(
+                    width,
+                    Order {
+                        services,
+                        tab,
+                        model: lens,
+                    }
+                    .graph(height),
+                ),
+            );
+        }
     } else {
         details = details.child(data::empty(
             IconName::Clock,
@@ -853,11 +1037,17 @@ pub fn render(
             el.child(inspect(services, tab, width))
         });
     if let Some(lens) = model.as_ref() {
-        details = details.child(clock_readout(services, tab, lens, width >= 466.));
+        details = details.child(clock_readout(services, tab, lens, width));
     }
+    // Keep both axes reachable on a short display. An overflowing diagram
+    // scrolls within its own region, never pushing the record list offscreen.
+    let has_records = !tab.timing_rows(active).is_empty();
     let mut body = div()
         .id("timing-tools")
-        .flex_1()
+        .flex()
+        .flex_col()
+        .when(has_records, |el| el.flex_none().max_h(gpui::relative(0.61)))
+        .when(!has_records, |el| el.flex_1())
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
@@ -893,16 +1083,6 @@ pub fn render(
                 .child(record_map::render(services, tab, map, width)),
         );
     }
-    if let Some(model) = model.as_ref() {
-        body = body.child(
-            Order {
-                services,
-                tab,
-                model,
-            }
-            .records(),
-        );
-    }
     div()
         .size_full()
         .flex()
@@ -910,6 +1090,9 @@ pub fn render(
         .bg(colors::bg_panel())
         .child(bar)
         .child(body)
+        .when(has_records, |el| {
+            el.child(Order::records(services, tab, active, viewport))
+        })
 }
 
 #[cfg(test)]
@@ -932,12 +1115,54 @@ mod tests {
                 .1
                 .unwrap()
                 .selected
+                .unwrap()
         };
         let mut tab = source();
         assert_eq!(select(&mut tab, 5), 2);
         assert_eq!(select(&mut tab, 7), 4);
         assert_eq!(select(&mut tab, 7), 4);
         assert_eq!(select(&mut source(), 7), 2);
+    }
+
+    #[test]
+    fn scrolling_does_not_select_and_track_filter_resets_both_viewports() {
+        use super::{EntityAnchor, FrameId, SessionState, TimingMode, Viewport};
+        let session =
+            analyzer_inputs::demo::http_flv_demo(analyzer_inputs::demo::build_demo_flv_bytes())
+                .unwrap();
+        let (mut tab, _) = SessionState::new(
+            analyzer_app::SessionId(1),
+            "demo".into(),
+            None,
+            false,
+            session,
+        );
+        let mut viewport = Viewport::default();
+        tab.select_anchor(EntityAnchor::Frame(FrameId(5)), true);
+        let before = tab.current_position();
+        let mode = TimingMode::default();
+        let grid = viewport.project(&tab, mode, 600.).1.unwrap();
+        assert!(
+            grid.records
+                .iter()
+                .any(|r| r.point.track != grid.records[0].point.track)
+        );
+        let pending = viewport.pending.clone();
+        pending.set(Some(1.));
+        let end = viewport.project(&tab, mode, 600.).1.unwrap();
+        assert_eq!(
+            end.records.last().unwrap().point.id,
+            tab.filter.visible_frame_ids.last().unwrap().0
+        );
+        assert!(end.selected.is_none());
+        assert_eq!(before, tab.current_position());
+        let hidden = tab.session.frame(FrameId(5)).unwrap().track_id;
+        tab.toggle_track_filter(hidden);
+        pending.set(Some(1.));
+        let filtered = viewport.project(&tab, mode, 600.).1.unwrap();
+        assert!(filtered.records.iter().all(|r| r.point.track != hidden));
+        assert_ne!(viewport.start, viewport.max);
+        assert_eq!(filtered.selected, None);
     }
 
     #[test]

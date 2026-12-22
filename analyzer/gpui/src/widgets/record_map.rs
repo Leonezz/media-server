@@ -54,6 +54,7 @@ fn part_label(kind: analyzer_app::RecordPartKind, compact: bool) -> String {
         Obu => "OBU".into(),
         Configuration => t!("map_config"),
         StartCode => t!("map_start"),
+        Syntax(name) => name.into(),
     }
     .into_owned()
 }
@@ -91,6 +92,7 @@ fn lane(
     services: &AppServices,
     map: &RecordMap,
     row: &RecordLane,
+    index: usize,
     width: f32,
 ) -> gpui::Stateful<Div> {
     let m = metrics();
@@ -209,7 +211,7 @@ fn lane(
             }))
         });
     div()
-        .id(("map-lane", row.layer as usize))
+        .id(("map-lane", index))
         .flex_none()
         .flex()
         .items_center()
@@ -326,7 +328,8 @@ pub fn render(services: &AppServices, tab: &SessionState, map: &RecordMap, width
             map.lanes
                 .iter()
                 .filter(|r| layers.contains(r.layer))
-                .map(|r| lane(services, map, r, width)),
+                .enumerate()
+                .map(|(index, r)| lane(services, map, r, index, width)),
         )
 }
 

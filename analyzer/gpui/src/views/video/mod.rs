@@ -25,8 +25,9 @@ use analyzer_decode::{ChannelView, DecodeState};
 use analyzer_playback::{DecodedVideoFrame, PlaneLayout, YuvMatrix};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, PinchEvent, ScrollDelta, StatefulInteractiveElement as _, Styled,
-    Window, assets::IconName, canvas, div, outline, prelude::FluentBuilder, px, rgb, size,
+    MouseButton, ParentElement, PinchEvent, StatefulInteractiveElement as _, Styled,
+    StyledImage as _, Window, assets::IconName, canvas, div, outline, prelude::FluentBuilder, px,
+    rgb, size,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
@@ -69,7 +70,7 @@ impl StageContributor for PictureFlowContributor {
         };
         let store = ctx.services.engine.read(cx);
         let tab = store.active_tab();
-        if store.active_prediction().is_some() || tab.selection.selected_frame != Some(*frame_id) {
+        if tab.selection.selected_frame != Some(*frame_id) {
             return Vec::new();
         }
         let Some(panel) = analyzer_app::project_presentation(&tab.session, *frame_id) else {
@@ -377,6 +378,75 @@ fn picture_header(
         .child(crate::widgets::inspector::stepper(services, false))
 }
 
+fn transport(services: &AppServices, cx: &App) -> Button {
+    let preview = services.video_preview.clone();
+    let state = preview.read(cx);
+    let (label, icon, tip) = if state.shown().is_some() {
+        (t!("video_pause"), IconName::Pause, t!("video_pause_hint"))
+    } else {
+        (t!("video_play"), IconName::Play, t!("video_play_hint"))
+    };
+    let disabled = state.disabled(cx);
+    crate::components::action("video-play")
+        .outline()
+        .icon(icon)
+        .label(label)
+        .disabled(disabled.is_some())
+        .tooltip(disabled.unwrap_or(tip))
+        .on_click(move |_, _, cx| {
+            preview.update(cx, crate::stores::VideoPreview::toggle);
+        })
+}
+
+pub(crate) fn playing(
+    services: &AppServices,
+    step: analyzer_app::VideoStep,
+    cx: &App,
+) -> AnyElement {
+    let image = services
+        .video_preview
+        .read(cx)
+        .image()
+        .or_else(|| services.engine.read(cx).active_render_image());
+    let preview = services.video_preview.clone();
+    let body = div()
+        .id("video-preview")
+        .size_full()
+        .relative()
+        .bg(colors::screen())
+        .when_some(image, |el, image| {
+            el.child(
+                gpui::img(image)
+                    .size_full()
+                    .absolute()
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+        })
+        .on_click(move |_, _, cx| {
+            if preview.read(cx).shown().is_some() {
+                preview.update(cx, crate::stores::VideoPreview::toggle);
+            }
+        });
+    let caption = if let Some(at) = step.at {
+        t!(
+            "video_play_at",
+            frame = step.id.0,
+            time = analyzer_app::format_micros(at)
+        )
+    } else {
+        t!("video_play_untimed", frame = step.id.0)
+    };
+    StageShell::new(body)
+        .header_left(transport(services, cx))
+        .header_left(
+            div()
+                .text_xs()
+                .text_color(colors::text_secondary())
+                .child(caption),
+        )
+        .into_any_element()
+}
+
 fn render_video_stage(
     services: &AppServices,
     meta: &VideoMetaSummary,
@@ -390,9 +460,6 @@ fn render_video_stage(
     let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
         return div().into_any_element();
     };
-    if let Some(prediction) = store.active_prediction() {
-        return prediction::render(services, prediction, contributions, cx);
-    }
     let decoded = store.active_decode_state().and_then(DecodeState::frame);
     let scene = store.reference_window(vp.video.reference_graph);
     let mut body = div()
@@ -420,7 +487,7 @@ fn render_video_stage(
         .when(store.active_pair().is_some(), |el| el.p_2())
         .child(render_viewport_content(services, cx));
     body = body.child(image);
-    let mut stage = StageShell::new(body);
+    let mut stage = StageShell::new(body).header_left(transport(services, cx));
     if let Some(scene) = &scene {
         stage = stage.header_left(references::controls(services, tab, scene, cx));
     } else if let Some(reason) = tab.session.reference_error(frame_id) {

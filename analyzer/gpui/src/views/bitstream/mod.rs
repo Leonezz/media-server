@@ -418,7 +418,13 @@ impl BitstreamView {
         let (breadcrumb, byte_map) = {
             let tab = self.services.engine.read(cx).active_tab();
             let map = (tab.attachment_depth() == 0 && tab.record_map_open)
-                .then(|| tab.record_map())
+                .then(|| {
+                    if self.compact {
+                        tab.record_map()
+                    } else {
+                        tab.detailed_record_map()
+                    }
+                })
                 .flatten()
                 .map(|map| {
                     div()
@@ -549,7 +555,9 @@ impl Render for BitstreamView {
                         px(0.)
                     };
                 let vertical = stack_inspector(bounds.size.width, height);
-                let short = height < px(206.) + metrics.row * 5.;
+                // Account for all four optional syntax lanes before enabling
+                // them, so toggling the map cannot cause a resize oscillation.
+                let short = height < px(206.) + metrics.row * if show_map { 9. } else { 5. };
                 let width = bounds.size.width;
                 if stacked != vertical || compact != short || area_width != width {
                     // Re-center once after reflow, using the new list heights.
