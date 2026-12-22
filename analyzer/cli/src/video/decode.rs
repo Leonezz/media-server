@@ -37,6 +37,7 @@ pub(super) fn run(
     target: Target,
     q: &Request,
     input: &InputArgs,
+    strict: bool,
 ) -> Result<Report, ProbeError> {
     let (frame, damage) = decode(s, target)?;
     let command = match q.operation {
@@ -53,6 +54,7 @@ pub(super) fn run(
         "preview_bit_depth":8,"layout":frame.layout,"matrix":format!("{:?}",frame.matrix),
         "pts_us":s.frame(target.record).and_then(|f|crate::selection::Clock::Pts.read(s,f)),
         "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});
+    let allow_write = damage.is_none() || !strict;
     if let Some(reason) = damage {
         if !matches!(q.operation, Operation::Frame | Operation::Histogram) {
             return Err(reason.into());
@@ -68,7 +70,12 @@ pub(super) fn run(
     }
     match q.operation {
         Operation::Frame => {
-            if let Some(path) = &q.output {
+            if q.output.is_some() {
+                report.data["written"] = false.into();
+            }
+            if let Some(path) = &q.output
+                && allow_write
+            {
                 let mut png = Vec::new();
                 PngEncoder::new(&mut png).write_image(
                     &frame.to_rgba(ChannelView::Rgb),
@@ -82,6 +89,7 @@ pub(super) fn run(
                     &input.paths(),
                     analyzer_core::export::ExistingFile::Reject,
                 )?;
+                report.data["written"] = true.into();
                 report.data["png_bytes"] = png.len().into();
             }
         }

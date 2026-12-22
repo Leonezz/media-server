@@ -158,7 +158,9 @@ impl Step {
             } => catalog::capabilities(Some(s), codec.as_deref(), *track, *record)?,
             Command::Query(query) => query.prepare_indexed()?.execute(Some(s))?,
             Command::Inspect { request, .. } => request.inspect(s)?,
-            Command::Video { request, .. } if request.output.is_none() => request.run(s, &input)?,
+            Command::Video { request, .. } if request.output.is_none() => {
+                request.run(s, &input, strict)?
+            }
             Command::Audio { request, .. } if request.output.is_none() => request.run(s, &input)?,
             Command::Extract { request, .. } if request.dry_run => {
                 request.run(s, &input, strict)?

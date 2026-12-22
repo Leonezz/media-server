@@ -450,7 +450,11 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
         } => {
             request.validate()?;
             let session = load_session(&input)?;
-            report(&mut writer, format, request.run(&session, &input)?)?;
+            report(
+                &mut writer,
+                format,
+                request.run(&session, &input, cli.require_complete)?,
+            )?;
         }
         Command::Query(query) => {
             let query_plan = query.prepare()?;

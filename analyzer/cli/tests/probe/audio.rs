@@ -175,3 +175,58 @@ fn wav_is_native_float_pcm_and_keeps_the_requested_time_bounds() {
     wav("6s", 1);
     assert_eq!(bytes, std::fs::read(&path).unwrap());
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn overlapping_audio_clocks_require_a_start_record_for_export_and_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("repeat.flv");
+    let clip = dir.path().join("clip.wav");
+    let flv = include_bytes!("../../../decode/src/test_opus.flv");
+    // Repeat the FLV tags after the 9-byte header and PreviousTagSize0.
+    std::fs::write(&input, [&flv[..], &flv[13..]].concat()).unwrap();
+    let name = input.to_str().unwrap();
+    let mut wav = vec![
+        "audio",
+        "wav",
+        name,
+        "--from",
+        "20ms",
+        "--to",
+        "60ms",
+        "-o",
+        clip.to_str().unwrap(),
+    ];
+    probe(&wav, 2);
+    assert!(!clip.exists());
+    wav.extend(["--record", "1"]);
+    probe(&wav, 2);
+    assert!(!clip.exists());
+    *wav.last_mut().unwrap() = "11";
+    let written = report(&wav);
+    assert_eq!(written["selection"]["record"], 11);
+    assert_eq!(written["data"]["samples_per_channel"], 1920);
+    assert!(clip.exists());
+    probe(
+        &[
+            "compare", "audio", name, name, "--from", "20ms", "--to", "60ms",
+        ],
+        2,
+    );
+    let diff = report(&[
+        "compare",
+        "audio",
+        name,
+        "--left-record",
+        "2",
+        "--right-record",
+        "11",
+        "--from",
+        "20ms",
+        "--to",
+        "60ms",
+    ]);
+    assert_eq!(diff["selection"]["left_record"], 2);
+    assert_eq!(diff["selection"]["right_record"], 11);
+    assert_eq!(diff["data"]["rows"][0]["difference"]["changed"], 0);
+}

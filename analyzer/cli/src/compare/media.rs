@@ -95,9 +95,16 @@ pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError
     ))
 }
 
-pub(super) fn audio(s: &Sources<'_>, range: Range<i64>) -> Result<Report, ProbeError> {
-    let (left, a) = audio::decode::interval(s.left, s.filter.left_track, range.clone())?;
-    let (right, b) = audio::decode::interval(s.right, s.filter.right_track, range.clone())?;
+pub(super) fn audio(
+    s: &Sources<'_>,
+    range: Range<i64>,
+    left_record: Option<u32>,
+    right_record: Option<u32>,
+) -> Result<Report, ProbeError> {
+    let (left, a) =
+        audio::decode::interval(s.left, s.filter.left_track, left_record, range.clone())?;
+    let (right, b) =
+        audio::decode::interval(s.right, s.filter.right_track, right_record, range.clone())?;
     if a.sample_rate != b.sample_rate || a.layout != b.layout || a.samples.len() != b.samples.len()
     {
         return Err(ProbeError::Unavailable(
@@ -119,7 +126,7 @@ pub(super) fn audio(s: &Sources<'_>, range: Range<i64>) -> Result<Report, ProbeE
         "compare.audio",
         Some(s.left),
         json!({"from_us":range.start,"to_us":range.end,
-        "left_track":left,"right_track":right}),
+        "left_track":left.track_id,"right_track":right.track_id, "left_record":left.id,"right_record":right.id}),
         json!({"measurement":"native_f32","sample_rate":a.sample_rate,"rows":rows}),
     ))
 }
