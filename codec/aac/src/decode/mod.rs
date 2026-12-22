@@ -8,6 +8,7 @@ mod bands;
 mod books;
 mod filterbank;
 mod huffman;
+mod sbr;
 mod spectral;
 mod syntax;
 
@@ -15,7 +16,7 @@ use std::ops::Range;
 
 use thiserror::Error;
 use tokio_util::bytes::Bytes;
-use wire_codec::{ByteReader, SyntaxTree, WireCodecError, WireInspectWith};
+use wire_codec::{ByteReader, InspectReport, SyntaxTree, WireCodecError, WireInspectWith};
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::{
@@ -23,6 +24,7 @@ use crate::{
     raw_data_block::{LcConfig, LcConfigError},
 };
 use filterbank::Overlap;
+pub use sbr::{Envelope, PsEnvelope, PsEvidence, SbrEvidence};
 pub use syntax::RawDataBlock;
 
 #[derive(Debug, Error)]
@@ -41,6 +43,8 @@ pub enum DecodeError {
     },
     #[error("unsupported AAC {tool} at bit {bit}")]
     Unsupported { tool: &'static str, bit: usize },
+    #[error("AAC extension at bit {bit} needs an earlier header or differential reference")]
+    MissingHeader { bit: usize },
     #[error("AAC element at bit {bit} does not fit the {channels}-channel layout")]
     Layout { bit: usize, channels: usize },
     #[error("AAC channel {channel} produced a non-finite signal")]
@@ -55,6 +59,7 @@ impl Diagnostic for DecodeError {
             Self::FrameSize { bytes, limit } => reason!("aac.frame_size", bytes, limit),
             Self::Invalid { field, bit, value } => reason!("aac.invalid_field", field, bit, value),
             Self::Unsupported { tool, bit } => reason!("aac.unsupported_tool", tool, bit),
+            Self::MissingHeader { bit } => reason!("aac.missing_header", bit),
             Self::Layout { bit, channels } => reason!("aac.channel_layout", bit, channels),
             Self::NonFinite { channel } => reason!("aac.non_finite", channel),
         })
@@ -149,12 +154,14 @@ pub struct DecodedFrame {
     /// [front left-of-center, front right-of-center].
     pub pcm: Vec<f32>,
     pub channels: Vec<ChannelEvidence>,
+    pub sbr: Vec<SbrEvidence>,
     pub tree: Option<SyntaxTree>,
 }
 
 pub struct Decoder {
     config: LcConfig,
     history: Vec<Overlap>,
+    sbr: Vec<sbr::Channel>,
     frame_index: u64,
     initial_window_shape: Option<WindowShape>,
 }
@@ -168,6 +175,7 @@ impl Decoder {
         Self {
             config,
             history: Vec::new(),
+            sbr: Vec::new(),
             frame_index: 0,
             initial_window_shape: None,
         }
@@ -175,6 +183,7 @@ impl Decoder {
 
     pub fn reset(&mut self) {
         self.history.clear();
+        self.sbr.clear();
         self.frame_index = 0;
     }
 
@@ -194,63 +203,83 @@ impl Decoder {
         self.frame_index = index;
     }
 
+    /// Configuration of the core coder, before bandwidth or stereo extension.
+    pub fn config(&self) -> LcConfig {
+        self.config
+    }
+
     pub fn sample_rate(&self) -> u32 {
-        self.config.sample_rate()
+        if self.sbr.is_empty() || self.config.has_sbr() {
+            self.config.output_sample_rate()
+        } else {
+            self.config.sample_rate() * 2
+        }
     }
 
     pub fn channels(&self) -> usize {
-        self.config.channels()
+        if self.sbr.first().is_some_and(sbr::Channel::has_ps) {
+            2
+        } else {
+            self.config.output_channels()
+        }
     }
 
     pub fn samples_per_frame(&self) -> usize {
-        self.config.samples_per_frame()
+        self.config.samples_per_frame() * (self.sample_rate() / self.config.sample_rate()) as usize
     }
 
     /// Synthesize one raw data block without allocating a syntax tree.
     pub fn decode(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
-        let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), self.config)?;
+        let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
         self.reconstruct(raw, None, true)
     }
 
     /// Playback and pre-roll need no history snapshots or analysis series.
     pub fn decode_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
-        let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), self.config)?;
+        let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
         Ok(self.reconstruct(raw, None, false)?.pcm)
+    }
+
+    /// Inspect with the active extension predictors, without advancing them.
+    pub fn inspect(&self, bytes: Bytes) -> InspectReport<RawDataBlock, DecodeError> {
+        RawDataBlock::inspect_bytes_with(bytes, self)
     }
 
     /// Return the same PCM and evidence with the exact syntax trace attached.
     pub fn decode_inspected(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
-        let report = RawDataBlock::inspect_bytes_with(bytes, self.config);
+        let report = self.inspect(bytes);
         self.reconstruct(report.parsed?, Some(report.tree), true)
     }
 
     fn reconstruct(
         &mut self,
-        raw: RawDataBlock,
+        mut raw: RawDataBlock,
         tree: Option<SyntaxTree>,
         evidence: bool,
     ) -> Result<DecodedFrame, DecodeError> {
         // Stage all mutable state so an invalid block or late numerical error
         // cannot change either the overlap or the next noise vector.
         let first_element = raw.first_element;
+        let packets = std::mem::take(&mut raw.sbr);
         let mut noise = spectral::Noise::new(self.frame_index);
         let mut channels = raw.spectra(&mut noise, evidence)?;
         channels.sort_unstable_by_key(|e| e.channel);
-        let mut pcm = vec![0.; self.channels() * self.samples_per_frame()];
-        let mut next = Vec::with_capacity(self.channels());
+        let count = self.config.channels();
+        let mut pcm = vec![0.; count * self.config.samples_per_frame()];
+        let mut next = Vec::with_capacity(count);
         for (index, ch) in channels.iter_mut().enumerate() {
             let previous = self.history.get(index);
             if previous.is_some_and(|state| state.tag != ch.tag) {
                 return Err(DecodeError::Layout {
                     bit: ch.header_bits.start,
-                    channels: self.channels(),
+                    channels: count,
                 });
             }
             let state = filterbank::synthesize(ch, previous, self.initial_window_shape, evidence);
             for (i, &head) in ch
                 .windowed
                 .iter()
-                .take(self.samples_per_frame())
+                .take(self.config.samples_per_frame())
                 .enumerate()
             {
                 let tail = previous.map_or(0., |state| state.samples[i]);
@@ -260,9 +289,16 @@ impl Decoder {
                         channel: ch.channel,
                     });
                 }
-                pcm[i * self.channels() + index] = sample;
+                pcm[i * count + index] = sample;
             }
             next.push(state);
+        }
+        let mut sbr = Vec::new();
+        if self.config.has_sbr() || !self.sbr.is_empty() || !packets.is_empty() {
+            let rendered = sbr::render(&self.sbr, packets, &pcm, self.config, evidence)?;
+            self.sbr = rendered.channels;
+            pcm = rendered.pcm;
+            sbr = rendered.evidence;
         }
         self.history = next;
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -270,6 +306,7 @@ impl Decoder {
             first_element,
             pcm,
             channels,
+            sbr,
             tree,
         })
     }

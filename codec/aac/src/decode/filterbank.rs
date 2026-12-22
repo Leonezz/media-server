@@ -15,7 +15,7 @@ pub(super) struct Overlap {
 
 struct Transform {
     rotations: Vec<Complex64>,
-    roots: Vec<Complex64>,
+    fft: Fourier,
     sine: Vec<f32>,
     kbd: Vec<f32>,
 }
@@ -41,9 +41,6 @@ impl Transform {
         let rotations = (0..n / 2)
             .map(|i| Complex64::from_polar(1., unit * (i as f64 + 0.125)))
             .collect();
-        let roots = (0..n / 2)
-            .map(|i| Complex64::from_polar(1., 4. * unit * i as f64))
-            .collect();
         let sine = (0..n)
             .map(|i| ((i as f64 + 0.5) * unit * 0.5).sin() as f32)
             .collect();
@@ -63,7 +60,7 @@ impl Transform {
             .collect();
         Self {
             rotations,
-            roots,
+            fft: Fourier::new(n / 2),
             sine,
             kbd,
         }
@@ -89,7 +86,7 @@ impl Transform {
             let odd = spectrum[n - 1 - 2 * j];
             *value = Complex64::new(even.into(), -f64::from(odd)) * self.rotations[j];
         }
-        self.fft(input, bins, 1);
+        self.fft.run(input, bins);
         // 2 / (2n) is the ISO synthesis factor. Convert signed 16-bit
         // sample units to normalized floats without clipping or AGC.
         let scale = 1. / (n as f64 * 32768.);
@@ -104,6 +101,26 @@ impl Transform {
                 }
             }
         }
+    }
+}
+
+pub(super) struct Fourier {
+    roots: Vec<Complex64>,
+}
+
+impl Fourier {
+    pub(super) fn new(n: usize) -> Self {
+        Self {
+            roots: (0..n)
+                .map(|i| Complex64::from_polar(1., (2. * PI / n as f64) * i as f64))
+                .collect(),
+        }
+    }
+
+    pub(super) fn run(&self, input: &[Complex64], out: &mut [Complex64]) {
+        debug_assert_eq!(input.len(), self.roots.len());
+        debug_assert_eq!(out.len(), self.roots.len());
+        self.fft(input, out, 1);
     }
 
     /// Unscaled, positive-sign mixed-radix DFT. The two LC frame lengths

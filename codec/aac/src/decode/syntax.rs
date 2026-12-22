@@ -10,7 +10,7 @@ use wire_codec::{
     BitCursor, ByteCursor, FieldSpec, InspectLabel, StructSchema, WireInspectWith, WireSchema,
 };
 
-use super::{ChannelEvidence, DecodeError};
+use super::{ChannelEvidence, DecodeError, Decoder, sbr};
 use crate::raw_data_block::{LcConfig, RawDataBlockUnit};
 use channel::WindowInfo;
 
@@ -18,6 +18,9 @@ use channel::WindowInfo;
 /// used by the evidence. The cursor is authoritative for all actual reads.
 pub(super) struct Input<'a> {
     pub(super) pos: usize,
+    pub(super) limit: usize,
+    pub(super) config: LcConfig,
+    pub(super) history: &'a [sbr::Channel],
     data: &'a [u8],
 }
 
@@ -37,17 +40,31 @@ impl Input<'_> {
         field: FieldSpec,
         width: u32,
     ) -> Result<u64, DecodeError> {
+        self.reserve(b, field, width as usize)?;
         let value = b.bits(field, width)?;
         self.pos += width as usize;
         Ok(value)
     }
 
-    fn read(
+    pub(super) fn reserve(
+        &self,
+        b: &mut impl BitCursor,
+        field: FieldSpec,
+        width: usize,
+    ) -> Result<(), DecodeError> {
+        if self.pos + width > self.limit {
+            return Err(self.invalid(b, field, self.pos, width as i64));
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(
         &mut self,
         b: &mut impl BitCursor,
         field: FieldSpec,
         width: u32,
     ) -> Result<u8, DecodeError> {
+        self.reserve(b, field, width as usize)?;
         let value = b.u8_bits(field, width)?;
         self.pos += width as usize;
         Ok(value)
@@ -58,6 +75,7 @@ impl Input<'_> {
         b: &mut impl BitCursor,
         field: FieldSpec,
     ) -> Result<bool, DecodeError> {
+        self.reserve(b, field, 1)?;
         let value = b.bit(field)?;
         self.pos += 1;
         Ok(value)
@@ -179,8 +197,8 @@ struct Element {
     shared: Option<WindowInfo>,
 }
 
-/// One externally delimited raw_data_block. Inspection only needs the
-/// validated configuration. No filterbank history is required to trace it.
+/// One externally delimited raw_data_block. The core is self-contained.
+/// SBR and PS can refer back to a header or parameters in a prior packet.
 #[derive(Debug, WireSchema)]
 #[wire_scope(element)]
 #[wire_scope(single_channel_element)]
@@ -199,6 +217,8 @@ pub struct RawDataBlock {
     pub first_element: &'static str,
     #[wire(skip)]
     pub(super) channels: Vec<ChannelEvidence>,
+    #[wire(skip)]
+    pub(super) sbr: Vec<sbr::Packet>,
 }
 
 impl WireInspectWith<LcConfig> for RawDataBlock {
@@ -206,6 +226,25 @@ impl WireInspectWith<LcConfig> for RawDataBlock {
     const SCHEMA: &'static StructSchema = &RawDataBlockUnit::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, config: LcConfig) -> Result<Self, DecodeError> {
+        Self::parse(c, config, &[])
+    }
+}
+
+impl WireInspectWith<&Decoder> for RawDataBlock {
+    type Error = DecodeError;
+    const SCHEMA: &'static StructSchema = &RawDataBlockUnit::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, decoder: &Decoder) -> Result<Self, DecodeError> {
+        Self::parse(c, decoder.config, &decoder.sbr)
+    }
+}
+
+impl RawDataBlock {
+    fn parse(
+        c: &mut impl ByteCursor,
+        config: LcConfig,
+        history: &[sbr::Channel],
+    ) -> Result<Self, DecodeError> {
         let bytes = c.remaining();
         // ISO/IEC 14496-3 §4.5.3. A decoder buffer can hold 6144 bits
         // per channel. Bound the lookahead copy and all element loops.
@@ -218,17 +257,23 @@ impl WireInspectWith<LcConfig> for RawDataBlock {
         c.msb_bits(RawDataBlockUnit::F.elements, bytes, |b| {
             let mut input = Input {
                 pos: 0,
+                limit: usize::MAX,
+                config,
+                history,
                 data: &probe,
             };
             let mut block = Self {
                 first_element: "",
                 channels: Vec::with_capacity(config.channels()),
+                sbr: Vec::new(),
             };
             let mut expected = layout(config.channels()).iter();
+            let mut preceding = None;
             let f = &Self::F;
             for index in 0.. {
                 let done = b.scope_indexed(f.element, index, |b| {
                     let start = input.pos;
+                    let last = preceding.take();
                     let kind = input.labeled(b, f.id_syn_ele, 3, &Kind::ALL)?;
                     if index == 0 {
                         block.first_element = kind.name();
@@ -247,9 +292,9 @@ impl WireInspectWith<LcConfig> for RawDataBlock {
                         Kind::Data => {
                             b.scope(f.data_stream_element, |b| extensions::data(b, &mut input))?
                         }
-                        Kind::Fill => {
-                            b.scope(f.fill_element, |b| extensions::fill(b, &mut input))?
-                        }
+                        Kind::Fill => b.scope(f.fill_element, |b| {
+                            extensions::fill(b, &mut input, last, &mut block.sbr)
+                        })?,
                         Kind::Coupling | Kind::ProgramConfig => {
                             let tool = if kind == Kind::Coupling {
                                 "channel coupling"
@@ -276,6 +321,9 @@ impl WireInspectWith<LcConfig> for RawDataBlock {
                             b.scope(scope, |b| {
                                 block.audio(b, &mut input, config, start, kind, channel)
                             })?;
+                            if kind != LowFrequency {
+                                preceding = Some((channel, kind == Pair));
+                            }
                         }
                     }
                     Ok(false)

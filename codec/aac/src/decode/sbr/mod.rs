@@ -1,0 +1,253 @@
+//! Spectral band replication, ISO/IEC 14496-3 subpart 4 §4.6.18.
+//! The extension is attached to its immediately preceding channel element.
+//! Coupling is resolved before any per-channel synthesis.
+
+mod bands;
+mod grid;
+mod hf;
+mod ps;
+mod qmf;
+mod syntax;
+mod tables;
+
+use std::ops::Range;
+
+use crate::mpeg4_configuration::sbr_header::SbrHeader;
+
+use super::{DecodeError, syntax::Input};
+use bands::Bands;
+use grid::Grid;
+pub use ps::{PsEnvelope, PsEvidence};
+pub(super) use syntax::read;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Envelope {
+    /// Time in QMF slots (32 samples at the core rate), not PCM samples.
+    pub slots: Range<usize>,
+    pub high_resolution: bool,
+    /// Dequantized target energy in each transmitted frequency interval.
+    pub energy: Vec<f32>,
+    /// Noise-to-signal ratios per noise band (QOrig), before limiting.
+    pub noise: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SbrEvidence {
+    pub channel: u8,
+    pub bits: Range<usize>,
+    pub header: bool,
+    pub coupled: bool,
+    pub kx: u8,
+    pub high_bands: Vec<u8>,
+    pub low_bands: Vec<u8>,
+    pub noise_bands: Vec<u8>,
+    pub envelopes: Vec<Envelope>,
+    pub inverse_filter: Vec<u8>,
+    pub harmonic: Vec<bool>,
+    pub ps: Option<PsEvidence>,
+}
+
+#[derive(Debug)]
+pub(super) struct Packet {
+    channel: u8,
+    bits: Range<usize>,
+    header: bool,
+    coupled: bool,
+    settings: SbrHeader,
+    bands: Bands,
+    grid: Grid,
+    invf: Vec<u8>,
+    harmonics: Vec<bool>,
+    // Quantized values remain available as temporal predictors even after
+    // a coupled level/balance pair has been converted to left and right.
+    levels: Vec<Vec<i16>>,
+    floors: Vec<Vec<i16>>,
+    energy: Vec<Vec<f64>>,
+    noise: Vec<Vec<f64>>,
+    ps: Option<ps::Data>,
+}
+
+impl Packet {
+    fn evidence(&self) -> SbrEvidence {
+        SbrEvidence {
+            channel: self.channel,
+            bits: self.bits.clone(),
+            header: self.header,
+            coupled: self.coupled,
+            kx: self.bands.high[0],
+            high_bands: self.bands.high.clone(),
+            low_bands: self.bands.low.clone(),
+            noise_bands: self.bands.noise.clone(),
+            envelopes: self
+                .energy
+                .iter()
+                .enumerate()
+                .map(|(i, values)| Envelope {
+                    slots: self.grid.borders[i]..self.grid.borders[i + 1],
+                    high_resolution: self.grid.high[i],
+                    energy: values.iter().map(|&x| x as f32).collect(),
+                    noise: self.noise[usize::from(i >= self.grid.middle)]
+                        .iter()
+                        .map(|&x| x as f32)
+                        .collect(),
+                })
+                .collect(),
+            inverse_filter: self.invf.clone(),
+            harmonic: self.harmonics.clone(),
+            ps: self.ps.as_ref().map(ps::Data::evidence),
+        }
+    }
+
+    fn dequantize(&mut self) {
+        let step = if self.grid.coarse { 1.0 } else { 0.5 };
+        self.energy = self
+            .levels
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&v| 64. * (f64::from(v) * step).exp2())
+                    .collect()
+            })
+            .collect();
+        self.noise = self
+            .floors
+            .iter()
+            .map(|row| row.iter().map(|&v| (6. - f64::from(v)).exp2()).collect())
+            .collect();
+    }
+
+    fn uncouple(&mut self, balance: &mut Self) {
+        let step = if self.grid.coarse { 1.0 } else { 0.5 };
+        let pan = |values: &mut [Vec<f64>], ratios: &[Vec<i16>], step: f64| {
+            values
+                .iter_mut()
+                .zip(ratios)
+                .map(|(row, ratios)| {
+                    row.iter_mut()
+                        .zip(ratios)
+                        .map(|(left, &balance)| {
+                            let total = 2. * *left;
+                            let ratio = (12. - f64::from(balance) * step).exp2();
+                            *left = total / (1. + ratio);
+                            *left * ratio
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        balance.energy = pan(&mut self.energy, &balance.levels, step);
+        balance.noise = pan(&mut self.noise, &balance.floors, 1.);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Channel {
+    last: Option<Packet>,
+    analysis: qmf::Analysis,
+    adjustment: hf::Adjustment,
+    synthesis: qmf::Synthesis,
+    stereo: Option<ps::State>,
+}
+
+impl Channel {
+    pub(super) fn has_ps(&self) -> bool {
+        self.stereo.is_some()
+    }
+}
+
+pub(super) struct Output {
+    pub channels: Vec<Channel>,
+    pub evidence: Vec<SbrEvidence>,
+    pub pcm: Vec<f32>,
+}
+
+pub(super) fn render(
+    previous: &[Channel],
+    mut packets: Vec<Packet>,
+    core: &[f32],
+    config: super::LcConfig,
+    evidence: bool,
+) -> Result<Output, DecodeError> {
+    let channels = config.channels();
+    let double = !config.has_sbr() || config.output_sample_rate() > config.sample_rate();
+    let stereo = config.has_ps()
+        || previous.first().is_some_and(Channel::has_ps)
+        || packets.iter().any(|p| p.ps.is_some());
+    let width = if stereo { 2 } else { channels };
+    let slots = core.len() / channels / 32;
+    let mut output = Output {
+        channels: Vec::with_capacity(channels),
+        evidence: Vec::new(),
+        pcm: vec![0.; slots * width * if double { 64 } else { 32 }],
+    };
+    packets.sort_unstable_by_key(|p| std::cmp::Reverse(p.channel));
+    for i in 0..channels {
+        let packet = if packets.last().is_some_and(|p| p.channel as usize == i) {
+            packets.pop()
+        } else {
+            None
+        };
+        let mut next = if let Some(old) = previous.get(i) {
+            Channel {
+                last: packet,
+                analysis: old.analysis.clone(),
+                synthesis: old.synthesis.clone(),
+                adjustment: old.adjustment.clone(),
+                stereo: old.stereo.clone(),
+            }
+        } else {
+            Channel {
+                last: packet,
+                ..Default::default()
+            }
+        };
+        let kx = next.last.as_ref().map_or(32, |p| p.bands.range().start);
+        let low = next.analysis.split(core, channels, i, kx);
+        let rows = if let Some(p) = &next.last {
+            if evidence {
+                output.evidence.push(p.evidence());
+            }
+            next.adjustment
+                .process(&low, p, previous.get(i).and_then(|c| c.last.as_ref()))
+        } else {
+            // LFE has no extension data. Pure QMF upsampling keeps it
+            // aligned with the full-band channels of the same block.
+            low[2..].to_vec()
+        };
+        let mut write = |index: usize, samples: Vec<f32>| {
+            for (j, sample) in samples.into_iter().enumerate() {
+                if !sample.is_finite() {
+                    return Err(DecodeError::NonFinite {
+                        channel: index as u8,
+                    });
+                }
+                output.pcm[j * width + index] = sample;
+            }
+            Ok(())
+        };
+        if stereo {
+            let state = next.stereo.get_or_insert_default();
+            if let Some((ps, upper)) = next
+                .last
+                .as_ref()
+                .and_then(|p| p.ps.as_ref().map(|ps| (ps, p.bands.range().end)))
+            {
+                let (left, right) = state.stereo(&rows, ps, upper);
+                write(0, next.synthesis.join(&left, double))?;
+                write(1, state.right.join(&right, double))?;
+            } else {
+                // A missing PS element resets decorrelation while the
+                // two output filterbanks retain their own delayed samples.
+                let mut right = std::mem::take(&mut state.right);
+                write(0, next.synthesis.join(&rows[..slots], double))?;
+                write(1, right.join(&rows[..slots], double))?;
+                *state = ps::State::default();
+                state.right = right;
+            }
+        } else {
+            write(i, next.synthesis.join(&rows[..slots], double))?;
+        }
+        output.channels.push(next);
+    }
+    Ok(output)
+}

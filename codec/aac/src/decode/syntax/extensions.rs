@@ -3,6 +3,7 @@
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 use super::{DecodeError, Input, RawDataBlock};
+use crate::decode::sbr;
 
 #[derive(WireSchema)]
 #[wire_transient(data_byte_align_flag)]
@@ -11,6 +12,7 @@ use super::{DecodeError, Input, RawDataBlock};
 #[wire_scope(data)]
 #[wire_transient(data_stream_byte, hex)]
 #[wire_scope(extension_payload)]
+#[wire_scope(sbr_extension_data)]
 #[wire_transient(extension_type)]
 #[wire_transient(fill_nibble, hex)]
 #[wire_transient(fill_byte, hex)]
@@ -53,13 +55,19 @@ pub(super) fn data(b: &mut impl BitCursor, input: &mut Input<'_>) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn fill(b: &mut impl BitCursor, input: &mut Input<'_>) -> Result<(), DecodeError> {
+pub(super) fn fill(
+    b: &mut impl BitCursor,
+    input: &mut Input<'_>,
+    preceding: Option<(u8, bool)>,
+    packets: &mut Vec<sbr::Packet>,
+) -> Result<(), DecodeError> {
     let f = &Fields::F;
     let mut count = usize::from(input.read(b, f.count, 4)?);
     if count == 15 {
         count = 14 + usize::from(input.read(b, f.esc_count, 8)?);
     }
     let end = input.pos + count * 8;
+    input.limit = end;
     let mut index = 0;
     while input.pos < end {
         b.scope_indexed(f.extension_payload, index, |b| {
@@ -84,13 +92,12 @@ pub(super) fn fill(b: &mut impl BitCursor, input: &mut Input<'_>) -> Result<(), 
                 }
                 11 => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input, end))?,
                 13 | 14 => {
-                    return Err(b.field_error(
-                        f.extension_type,
-                        DecodeError::Unsupported {
-                            bit: start,
-                            tool: "spectral band replication",
-                        },
-                    ));
+                    let Some((channel, pair)) = preceding.filter(|_| index == 0) else {
+                        return Err(input.invalid(b, f.extension_type, start, kind));
+                    };
+                    packets.extend(b.scope(f.sbr_extension_data, |b| {
+                        sbr::read(b, input, channel, pair, kind == 14)
+                    })?);
                 }
                 _ => {
                     // Unspecified fill data and unrecognized extensions belong
@@ -109,6 +116,7 @@ pub(super) fn fill(b: &mut impl BitCursor, input: &mut Input<'_>) -> Result<(), 
         })?;
         index += 1;
     }
+    input.limit = usize::MAX;
     Ok(())
 }
 

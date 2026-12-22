@@ -9,7 +9,7 @@ pub(super) struct Book {
 }
 
 impl Book {
-    const fn new(counts: &'static [u16], indices: &'static [u16]) -> Self {
+    pub(super) const fn new(counts: &'static [u16], indices: &'static [u16]) -> Self {
         let (mut available, mut n, mut i) = (1, 0, 0);
         while i < counts.len() {
             available = 2 * available - counts[i] as i32;
@@ -17,11 +17,16 @@ impl Book {
             n += counts[i] as usize;
             i += 1;
         }
-        assert!(available == 0 && n == indices.len() && counts.len() <= 19);
+        assert!(available == 0 && n == indices.len() && counts.len() <= 20);
         Self { counts, indices }
     }
 
     /// The first available bit is at the high end of the word.
+    pub(super) fn centered(&self, word: u32) -> (i16, u32) {
+        let (symbol, width) = self.lookup(word);
+        (symbol as i16 - (self.indices.len() / 2) as i16, width)
+    }
+
     pub(super) fn lookup(&self, word: u32) -> (u16, u32) {
         let (mut base, mut first) = (0usize, 0);
         for (index, &count) in self.counts.iter().enumerate() {

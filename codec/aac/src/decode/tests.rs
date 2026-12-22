@@ -1,3 +1,5 @@
+mod extensions;
+
 use std::{collections::VecDeque, f64::consts::PI};
 
 use wire_codec::{

@@ -21,11 +21,13 @@ pub struct LcConfig {
     sample_rate: u32,
     layout: u8,
     samples_per_frame: usize,
+    output_rate: Option<u32>,
+    ps: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LcConfigError {
-    #[error("expected AAC-LC without SBR or parametric stereo")]
+    #[error("expected an AAC-LC core with supported extension signalling")]
     Profile,
     #[error("unsupported AAC channel configuration {0}")]
     Channels(u8),
@@ -53,18 +55,7 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
         let SpecificConfig::Ga(ga) = &asc.specific_config else {
             return Err(LcConfigError::Profile);
         };
-        if asc.audio_object_type != AudioObjectType::AACLC
-            || matches!(
-                asc.extension_audio_object_type,
-                AudioObjectType::SBR | AudioObjectType::PS
-            )
-            || asc.sbr_present_flag == 1
-            || asc.ps_present_flag == 1
-            || asc
-                .sync_extension_audio_object_type5
-                .as_ref()
-                .is_some_and(|ext| ext.sbr_present_flag || ext.ps_present_flag == Some(true))
-        {
+        if asc.audio_object_type != AudioObjectType::AACLC {
             return Err(LcConfigError::Profile);
         }
         if ga.depends_on_core_coder {
@@ -83,10 +74,46 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
             index => index.get_sampling_frequency(),
         }
         .ok_or(LcConfigError::SampleRate)?;
+        let sync = asc.sync_extension_audio_object_type5.as_ref();
+        let ps =
+            asc.ps_present_flag == 1 || sync.is_some_and(|ext| ext.ps_present_flag == Some(true));
+        let sbr = asc.sbr_present_flag == 1 || sync.is_some_and(|ext| ext.sbr_present_flag);
+        if ps && (!sbr || layout != 1) {
+            return Err(LcConfigError::Profile);
+        }
+        let output_rate = if sbr {
+            let (index, explicit) = if let Some(ext) = sync {
+                (
+                    ext.extension_sampling_frequency_index,
+                    ext.extension_sampling_frequency,
+                )
+            } else {
+                (
+                    asc.extension_sampling_frequency_index,
+                    asc.extension_sampling_frequency,
+                )
+            };
+            let rate = match index {
+                Some(SamplingFrequencyIndex::Escape) => explicit,
+                Some(index) => index.get_sampling_frequency(),
+                None => None,
+            }
+            .ok_or(LcConfigError::SampleRate)?;
+            if (rate != sample_rate && rate != sample_rate * 2)
+                || SamplingFrequencyIndex::get_sampling_frequency_index(sample_rate * 2).is_none()
+            {
+                return Err(LcConfigError::SampleRate);
+            }
+            Some(rate)
+        } else {
+            None
+        };
         Ok(Self {
             sample_rate,
             layout,
             samples_per_frame: if ga.frame_length_flag { 960 } else { 1024 },
+            output_rate,
+            ps,
         })
     }
 }
@@ -111,6 +138,31 @@ impl LcConfig {
 
     pub const fn samples_per_frame(self) -> usize {
         self.samples_per_frame
+    }
+
+    /// Explicit ASC signalling. In-band extensions can additionally be
+    /// discovered when a decoder processes the first access units.
+    pub const fn has_sbr(self) -> bool {
+        self.output_rate.is_some()
+    }
+
+    pub const fn has_ps(self) -> bool {
+        self.ps
+    }
+
+    pub const fn output_sample_rate(self) -> u32 {
+        match self.output_rate {
+            Some(rate) => rate,
+            None => self.sample_rate,
+        }
+    }
+
+    pub const fn output_channels(self) -> usize {
+        if self.ps { 2 } else { self.channels() }
+    }
+
+    pub const fn output_samples_per_frame(self) -> usize {
+        self.samples_per_frame * (self.output_sample_rate() / self.sample_rate) as usize
     }
 }
 
