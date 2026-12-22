@@ -40,6 +40,10 @@ use local_requests::LocalRequests;
 /// Default initial `MAX_REQUEST_ID` credit granted to peers (`128` requests: IDs `< 256`).
 const INITIAL_MAX_PEER_REQUEST_ID: u64 = 256;
 
+/// A subscriber needs the alias in SUBSCRIBE_OK before it can consume
+/// any subgroup, including the catalog.
+const SUBSCRIBE_REPLY_PRIORITY: i32 = i32::MAX;
+
 /// Raw control/request message trace captured only when `record_wire_traces` is enabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoqtControlTrace {

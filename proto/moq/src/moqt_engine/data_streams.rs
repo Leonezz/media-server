@@ -825,7 +825,7 @@ fn compute_quic_stream_priority(
     group_order: GroupOrder,
 ) -> i32 {
     match track {
-        MoqStandardTrackKind::Catalog => i32::MAX,
+        MoqStandardTrackKind::Catalog => super::SUBSCRIBE_REPLY_PRIORITY - 1,
         MoqStandardTrackKind::Audio => 1_000_000,
         MoqStandardTrackKind::Video => {
             let capped = group_id.0.min(500_000) as i32;
