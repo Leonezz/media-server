@@ -1,6 +1,7 @@
 mod audio;
 mod catalog;
 mod doctor;
+mod extract;
 mod inspect;
 mod output;
 mod query;
@@ -17,8 +18,7 @@ use std::{
 
 use analyzer_inputs::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, Expansion,
-    ExpansionError, ExportRange, ExportTracks, FrameId, TrackId, demo, format_view_text,
-    inspect_lineage_node,
+    ExpansionError, FrameId, demo, format_view_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveProtocol};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -118,20 +118,10 @@ enum Command {
     Extract {
         #[command(flatten)]
         input: InputArgs,
-        #[arg(long)]
-        start: usize,
-        #[arg(long)]
-        end: usize,
-        #[arg(long, default_value_t = false)]
-        no_snap_idr: bool,
-        /// Zero-based MP4 video track number from doctor. Omit audio for video only.
-        #[arg(long)]
-        video_track: Option<u32>,
-        /// Zero-based MP4 audio track number from doctor. Omit video for audio only.
-        #[arg(long)]
-        audio_track: Option<u32>,
-        #[arg(short, long)]
-        output: PathBuf,
+        #[command(flatten)]
+        request: extract::Request,
+        #[arg(long, value_enum, default_value_t)]
+        format: output::Format,
     },
     /// Pull and diagnose HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP or MoQ.
     Capture {
@@ -258,9 +248,12 @@ impl ProbeError {
             Self::Usage(_)
             | Self::Expand(_)
             | Self::DurationOverflow
-            | Self::Analyze(AnalyzerError::InvalidRange(_) | AnalyzerError::FilterSyntax { .. }) => {
-                2
-            }
+            | Self::Analyze(
+                AnalyzerError::InvalidRange(_)
+                | AnalyzerError::FilterSyntax { .. }
+                | AnalyzerError::AmbiguousTracks { .. }
+                | AnalyzerError::InvalidTrackSelection,
+            ) => 2,
             Self::Gate => 3,
             Self::Unavailable(_) => 4,
             #[cfg(feature = "deep-analysis")]
@@ -457,41 +450,15 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
         }
         Command::Extract {
             input,
-            start,
-            end,
-            no_snap_idr,
-            video_track,
-            audio_track,
-            output,
+            request,
+            format,
         } => {
+            request.validate()?;
             let session = load_session(&input)?;
-            let range = ExportRange {
-                start_frame: start,
-                end_frame: end,
-                snap_to_gop_idr: !no_snap_idr,
-            };
-            let inputs = input.paths();
-            let request = if video_track.is_none() && audio_track.is_none() {
-                range.into()
-            } else {
-                range.with_tracks(ExportTracks {
-                    video: video_track.map(TrackId),
-                    audio: audio_track.map(TrackId),
-                })
-            };
-            let length = analyzer_core::export::write_sample(
-                &session,
-                request,
-                &output,
-                &inputs,
-                analyzer_core::export::ExistingFile::Reject,
-            )?;
-            writeln!(
-                writer,
-                "Extracted {} bytes to {} (snap_to_gop_idr={})",
-                length,
-                output.display(),
-                !no_snap_idr
+            report(
+                &mut writer,
+                format,
+                request.run(&session, &input, cli.require_complete)?,
             )?;
         }
         Command::Capture {
@@ -976,7 +943,7 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::PacketId;
+    use analyzer_core::{PacketId, TrackId};
 
     #[test]
     fn extract_keeps_zero_based_mp4_track_ids_and_omitted_kinds() {
@@ -1002,8 +969,12 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).unwrap();
             let Command::Extract {
-                video_track,
-                audio_track,
+                request:
+                    extract::Request {
+                        video_track,
+                        audio_track,
+                        ..
+                    },
                 ..
             } = cli.command
             else {

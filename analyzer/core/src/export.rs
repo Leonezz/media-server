@@ -131,6 +131,13 @@ pub trait ClipExporter {
     ) -> AnalyzerResult<PreparedExport>;
 }
 
+/// Validated against one immutable recording. Inspect the plan, then
+/// publish its bytes without re-planning against a different snapshot.
+pub struct PlannedClip<'a> {
+    session: &'a AnalysisSession,
+    prepared: PreparedExport,
+}
+
 impl AnalysisSession {
     pub fn export_capability(&self) -> ExportCapability {
         self.queries()
@@ -138,9 +145,9 @@ impl AnalysisSession {
             .map_or(ExportCapability::Unavailable, |e| e.capability(self))
     }
     pub fn export_plan(&self, request: impl Into<ExportRequest>) -> AnalyzerResult<ExportPlan> {
-        Ok(self.prepare_clip(request.into())?.plan)
+        Ok(self.prepare_clip(request.into())?.prepared.plan)
     }
-    fn prepare_clip(&self, request: ExportRequest) -> AnalyzerResult<PreparedExport> {
+    pub fn prepare_clip(&self, request: ExportRequest) -> AnalyzerResult<PlannedClip<'_>> {
         let Some(provider) = self.queries().exporter() else {
             return Err(AnalyzerError::UnsupportedFormat(
                 self.format.short_label().into(),
@@ -169,7 +176,10 @@ impl AnalysisSession {
             )));
         }
 
-        provider.prepare(self, request)
+        Ok(PlannedClip {
+            session: self,
+            prepared: provider.prepare(self, request)?,
+        })
     }
 }
 /// Materialize a clip in memory. File destinations use write_sample instead.
@@ -177,7 +187,7 @@ pub fn export_sample_bytes(
     session: &AnalysisSession,
     range: impl Into<ExportRequest>,
 ) -> AnalyzerResult<Bytes> {
-    let PreparedExport { plan, writer } = session.prepare_clip(range.into())?;
+    let PreparedExport { plan, writer } = session.prepare_clip(range.into())?.prepared;
     let mut out = std::io::Cursor::new(Vec::with_capacity(plan.total_bytes));
     writer.write(session, &plan, &mut out)?;
     Ok(out.into_inner().into())
@@ -198,22 +208,40 @@ pub fn write_sample(
     inputs: &[std::path::PathBuf],
     existing: ExistingFile,
 ) -> AnalyzerResult<usize> {
-    let PreparedExport { plan, writer } = session.prepare_clip(range.into())?;
-    let mut written = 0;
-    write_atomic(
-        path,
-        inputs.iter().chain(session.source.input_files()),
-        existing,
-        |output| {
-            let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
-            written = writer.write(session, &plan, &mut buffered)?;
-            buffered.flush().ctx(AnalyzerError::ExportIo, |error| {
-                frame!("export.flush", bytes = written).with_reason(error.diagnostic())
-            })?;
-            Ok(())
-        },
-    )?;
-    Ok(written)
+    session
+        .prepare_clip(range.into())?
+        .write(path, inputs, existing)
+}
+
+impl PlannedClip<'_> {
+    pub fn plan(&self) -> &ExportPlan {
+        &self.prepared.plan
+    }
+
+    pub fn write(
+        self,
+        path: &std::path::Path,
+        inputs: &[std::path::PathBuf],
+        existing: ExistingFile,
+    ) -> AnalyzerResult<usize> {
+        let session = self.session;
+        let PreparedExport { plan, writer } = self.prepared;
+        let mut written = 0;
+        write_atomic(
+            path,
+            inputs.iter().chain(session.source.input_files()),
+            existing,
+            |output| {
+                let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
+                written = writer.write(session, &plan, &mut buffered)?;
+                buffered.flush().ctx(AnalyzerError::ExportIo, |error| {
+                    frame!("export.flush", bytes = written).with_reason(error.diagnostic())
+                })?;
+                Ok(())
+            },
+        )?;
+        Ok(written)
+    }
 }
 
 #[derive(Serialize)]

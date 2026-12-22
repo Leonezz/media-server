@@ -332,6 +332,18 @@
 
 `--decode` 额外验证音视频数据，默认按记录顺序检查 32 条，最多 512 条。记录有多幅重建图像时校验解码器给出的图像与索引一致。查看 `coverage.decode` 中的检查数、失败数、不可用数和预算外记录数。可从 `next_record` 开始下一段。解码失败计入已检查和错误数。未覆盖所有请求时，`--require-complete` 使进程以 5 退出，已触发的严重程度门槛优先。新增诊断的 ID 仅在当前报告内有效，用 `--record` 复查。异常同时保留请求记录和实际失败的前置记录。
 
+#### 先检查切片计划，再导出
+
+```bash
+./yams-probe extract train-passage.mp4 --records 428..571 --dry-run --format json
+./yams-probe extract train-passage.mp4 --from 5s --to 6s --clock pts --dry-run
+./yams-probe extract train-passage.mp4 --records 428..571 --audio-track 1 -o audio-only.mp4
+```
+
+- `--start 428 --end 570` 包含两端，等价于 `--records 428..571`。按时间选择时，先取覆盖命中记录的连续区间，再按默认规则回退到可用的随机访问点。重排序、轨道交织和起点回退会把额外记录纳入切片。`matched_timed_records` 和 `additional_records` 分开计数。`--no-snap-idr` 可关闭回退。
+- `--dry-run` 不打开目标文件。上例的双轨计划从记录 310 开始，包含 102 条视频记录和 159 条音频记录。MP4 重封装时 `source_sample_bytes` 只统计输入样本，实际写出后 `file_bytes` 才包含新容器的开销。
+- 已知受损样本随计划报告，使用 `--require-complete` 时拒绝写出这样的切片。导出能力与初始化、轨道、起始样本以及源格式有关，无法切片时保留输入。
+
 #### 输入与诊断边界
 
 桌面启动页也提供「HTTP-FLV 示例」，可演练时间戳回退和 NAL 截断。能读取轨道和原始字节的文件，仍可能因编码配置或解码预算而无法预览某些画面。
@@ -341,7 +353,7 @@
 | [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、AAC ADTS、MP3、AC-3、PCAP / PCAPNG、RTSP、SDP |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |
-| [命令行](../analyzer/cli/src/main.rs) | `doctor` 诊断、`inspect` 查看帧及各层字段、`capture` 限时抓取后生成报告、`extract` 提取片段。使用 `--help` 查看参数 |
+| [命令行](../analyzer/cli/src/main.rs) | `info` 查看输入，`capabilities` 检查可用能力，`query` 查询索引，`inspect` 追踪语法，`video` 和 `audio` 查看解码数据，`doctor` 诊断，`capture` 抓取，`extract` 检查并写出片段。使用 `--help` 查看参数 |
 
 从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
 

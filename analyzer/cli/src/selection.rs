@@ -174,7 +174,7 @@ pub fn at_time(
         ))
 }
 
-fn parse_records(text: &str) -> Result<Range<u32>, &'static str> {
+pub fn parse_records(text: &str) -> Result<Range<u32>, &'static str> {
     let invalid = "expected a nonempty half-open range, e.g. 100..200";
     let (a, b) = text.split_once("..").ok_or(invalid)?;
     let range = a.parse().map_err(|_| invalid)?..b.parse().map_err(|_| invalid)?;

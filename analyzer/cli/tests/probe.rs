@@ -997,3 +997,126 @@ fn doctor_checks_full_picture_records_and_preserves_real_decode_failure_location
     assert_eq!(page["diagnostic_counts"]["total_events"], 0);
     probe(&["doctor", "--demo", "--record", "1", "--decode"], 4);
 }
+
+#[test]
+fn extract_preview_predicts_the_tracks_and_bytes_of_the_written_clip() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("clip.mp4");
+    let path = output.to_str().unwrap();
+    let planned = report(&[
+        "extract",
+        TRAIN,
+        "--records",
+        "428..571",
+        "--dry-run",
+        "--output",
+        path,
+    ]);
+    assert!(!output.exists());
+    let plan = &planned["data"];
+    assert_eq!(plan["written"], false);
+    assert_eq!(plan["output"]["start"], 310);
+    assert_eq!(plan["output"]["end_inclusive"], 570);
+    assert_eq!(plan["output"]["tracks"][0]["records"], 102);
+    assert_eq!(plan["output"]["tracks"][1]["records"], 159);
+    assert_eq!(plan["config_count"], 2);
+    assert!(plan["file_bytes"].is_null());
+    let written = report(&[
+        "extract", TRAIN, "--start", "428", "--end", "570", "-o", path,
+    ]);
+    assert_eq!(written["data"]["output"], plan["output"]);
+    assert_eq!(
+        written["data"]["file_bytes"],
+        std::fs::metadata(&output).unwrap().len()
+    );
+    assert!(
+        written["data"]["file_bytes"].as_u64().unwrap()
+            > plan["source_sample_bytes"].as_u64().unwrap()
+    );
+    let actual = report(&["info", path]);
+    for (i, count) in [(0, 102), (1, 159)] {
+        assert_eq!(actual["data"]["tracks"][i]["indexed_samples"], count);
+    }
+    let before = std::fs::read(&output).unwrap();
+    probe(&["extract", TRAIN, "--records", "428..571", "-o", path], 1);
+    assert_eq!(std::fs::read(&output).unwrap(), before);
+}
+
+#[test]
+fn extract_time_bounds_and_damaged_record_policy_are_explicit() {
+    let timed = report(&["extract", TRAIN, "--from", "5s", "--to", "6s", "--dry-run"]);
+    assert_eq!(timed["selection"]["clock"], "pts");
+    assert_eq!(timed["data"]["matched_timed_records"], 77);
+    assert_eq!(timed["data"]["additional_records"], 76);
+    let audio = report(&[
+        "extract",
+        TRAIN,
+        "--records",
+        "428..571",
+        "--audio-track",
+        "1",
+        "--dry-run",
+    ]);
+    assert_eq!(
+        audio["data"]["output"]["tracks"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(audio["data"]["output"]["tracks"][0]["records"], 87);
+    assert_eq!(audio["data"]["snapped"], false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("example.flv");
+    let args = [
+        "extract",
+        "--demo",
+        "--records",
+        "3..12",
+        "-o",
+        path.to_str().unwrap(),
+    ];
+    let strict = json_status(&[&args[..], &["--require-complete"]].concat(), 5);
+    assert_eq!(strict["data"]["first_damaged"], 11);
+    assert_eq!(strict["data"]["written"], false);
+    assert!(!path.exists());
+    let written = report(&args);
+    assert_eq!(written["data"]["written"], true);
+    assert_eq!(written["data"]["file_bytes"], strict["data"]["file_bytes"]);
+    assert_eq!(
+        written["data"]["file_bytes"],
+        std::fs::metadata(path).unwrap().len()
+    );
+    probe(
+        &["extract", HEVC, "--from", "0s", "--to", "1s", "--dry-run"],
+        4,
+    );
+    probe(
+        &[
+            "extract",
+            TRAIN,
+            "--dry-run",
+            "--video-track",
+            "1",
+            "--records",
+            "2..20",
+        ],
+        2,
+    );
+    probe(&["extract", TRAIN, "--records", "2..20"], 2);
+    probe(
+        &[
+            "extract",
+            TRAIN,
+            "--dry-run",
+            "--from",
+            "0s",
+            "--to",
+            "1s",
+            "--records",
+            "2..20",
+        ],
+        2,
+    );
+    probe(
+        &["extract", TRAIN, "--dry-run", "--start", "9", "--end", "1"],
+        2,
+    );
+}
