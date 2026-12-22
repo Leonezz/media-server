@@ -213,6 +213,36 @@ fn explicit(aot: u64, channels: u64, rate: u64, output: u64) -> AudioSpecificCon
 }
 
 #[test]
+fn parametric_stereo_requires_a_mono_core_in_indexed_and_program_layouts() {
+    // AOT 29, 24 -> 48 kHz, channelConfiguration 0, AAC-LC PCE, front SCE tag 0.
+    let raw = [0xeb, 0x01, 0x88, 0x02, 0xc2, 0, 0, 0, 0];
+    let asc = AudioSpecificConfig::parse(&raw).unwrap();
+    assert_eq!(asc.to_bytes().unwrap().as_ref(), raw);
+    let mut program = Decoder::try_new(&asc).unwrap();
+    let mut indexed = Decoder::try_new(&explicit(29, 1, 6, 3)).unwrap();
+    assert_eq!(program.config().layout(), 0);
+    assert_eq!(program.config().channels(), 1);
+    assert_eq!(program.channels(), 2);
+    for data in PS {
+        let packet = Bytes::from_static(data);
+        assert_eq!(
+            program.decode_pcm(packet.clone()).unwrap(),
+            indexed.decode_pcm(packet).unwrap()
+        );
+    }
+
+    // A front CPE, a lone LFE, or indexed stereo cannot drive PS.
+    for bytes in [
+        [0xeb, 0x01, 0x88, 0x02, 0xc2, 0, 0, 0x10, 0],
+        [0xeb, 0x01, 0x88, 0x02, 0xc0, 0, 0x80, 0, 0],
+    ] {
+        let config = AudioSpecificConfig::parse(&bytes).unwrap();
+        assert!(LcConfig::try_from(&config).is_err());
+    }
+    assert!(LcConfig::try_from(&explicit(29, 2, 6, 3)).is_err());
+}
+
+#[test]
 fn explicit_and_implicit_parametric_stereo_have_the_same_pcm_and_source_ranges() {
     let mut configured = Decoder::try_new(&explicit(29, 1, 6, 3)).unwrap();
     let mut implicit =

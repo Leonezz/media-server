@@ -88,9 +88,6 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
         let ps =
             asc.ps_present_flag == 1 || sync.is_some_and(|ext| ext.ps_present_flag == Some(true));
         let sbr = asc.sbr_present_flag == 1 || sync.is_some_and(|ext| ext.sbr_present_flag);
-        if ps && (!sbr || layout != 1) {
-            return Err(LcConfigError::Profile);
-        }
         let output_rate = if sbr {
             let (index, explicit) = if let Some(ext) = sync {
                 (
@@ -118,14 +115,18 @@ impl TryFrom<&AudioSpecificConfig> for LcConfig {
         } else {
             None
         };
-        Ok(Self {
+        let config = Self {
             sample_rate,
             layout,
             routing,
             samples_per_frame: if ga.frame_length_flag { 960 } else { 1024 },
             output_rate,
             ps,
-        })
+        };
+        if ps && (!sbr || !config.has_mono_core()) {
+            return Err(LcConfigError::Profile);
+        }
+        Ok(config)
     }
 }
 
@@ -136,6 +137,12 @@ impl LcConfig {
 
     pub const fn channels(self) -> usize {
         self.routing.channels()
+    }
+
+    // Both explicit and in-band PS operate on a single front SCE. A PCE
+    // may describe that same core without using channelConfiguration 1.
+    pub(crate) fn has_mono_core(&self) -> bool {
+        self.speakers() == [Speaker::FrontCenter]
     }
 
     /// Core speakers in output PCM order, before parametric stereo.

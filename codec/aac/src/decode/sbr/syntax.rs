@@ -229,7 +229,7 @@ fn extension(
         b.scope_indexed(f.sbr_extension, index, |b| {
             let id = r.read(b, f.bs_extension_id, 2)?;
             if id == 2 {
-                if ps.is_some() || r.config.channels() != 1 {
+                if ps.is_some() || !r.config.has_mono_core() {
                     return Err(r.invalid(b, f.bs_extension_id, r.pos - 2, id));
                 }
                 ps = Some(b.scope(f.ps_data, |b| super::ps::read(b, r, previous))?);
