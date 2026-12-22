@@ -10,7 +10,7 @@ use wire_codec::{
     BitCursor, ByteCursor, FieldSpec, InspectLabel, StructSchema, WireInspectWith, WireSchema,
 };
 
-use super::{ChannelEvidence, DecodeError, Decoder, adts::Checksum, sbr};
+use super::{ChannelEvidence, DecodeError, Decoder, checksum::Checksum, sbr};
 use crate::{
     errors::AACCodecError,
     mpeg4_configuration::program_config_element::ProgramConfigElement,
@@ -25,7 +25,7 @@ pub(super) struct Input<'a> {
     pub(super) limit: usize,
     pub(super) config: LcConfig,
     pub(super) history: sbr::History<'a>,
-    data: &'a [u8],
+    pub(super) data: &'a [u8],
 }
 
 impl Input<'_> {

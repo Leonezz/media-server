@@ -98,6 +98,11 @@ pub(super) fn fill(
                     packets.extend(b.scope(f.sbr_extension_data, |b| {
                         sbr::read(b, input, channel, pair, kind == 14)
                     })?);
+                    // §4.5.2.1.5.2 forbids mixing any other extension with
+                    // this SBR payload. Only its own alignment may follow.
+                    if input.pos != end {
+                        return Err(input.invalid(b, f.extension_type, start, kind));
+                    }
                 }
                 _ => {
                     // Unspecified fill data and unrecognized extensions belong

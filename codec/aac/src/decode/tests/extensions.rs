@@ -284,3 +284,54 @@ fn extension_rate_is_checked_against_the_coded_core() {
         );
     }
 }
+#[test]
+fn sbr_crc_covers_header_through_fill_bits_and_no_other_payload() {
+    // HE[0] with a type-14 extension and five alignment bits. The independent
+    // polynomial remainder of the 98 bits at [64, 162) modulo 0x633 is 0x203.
+    const PROTECTED: &[u8] = &[
+        0x21, 0x20, 0x03, 0x40, 0x68, 0x1b, 0xba, 0x03, 0xf6, 0xc0, 0x21, 0x00, 0x00, 0x00, 0x00,
+        0x03, 0x46, 0x00, 0x03, 0x00, 0x38,
+    ];
+    let out = high_efficiency()
+        .decode_inspected(Bytes::from_static(PROTECTED))
+        .unwrap();
+    let tree = out.tree.unwrap();
+    check_tree(&tree, PROTECTED.len());
+    let node = tree.find_by_path("bs_sbr_crc_bits").unwrap();
+    assert_eq!(node.span.start, BitPos::new(6, 6));
+    assert_eq!(node.span.wire_bits(), 10);
+    assert_eq!(node.value, SyntaxValue::UInt(0x203));
+    let mut gold = high_efficiency();
+    assert_eq!(out.pcm, gold.decode_pcm(Bytes::from_static(HE[0])).unwrap());
+    for (offset, mask) in [(7, 1), (20, 0x40)] {
+        let mut damaged = PROTECTED.to_vec();
+        damaged[offset] ^= mask;
+        let packet = Bytes::from(damaged);
+        let mut decoder = high_efficiency();
+        let plain = decoder.decode_pcm(packet.clone()).unwrap_err();
+        assert!(matches!(plain, DecodeError::Checksum { bit: 54, .. }));
+        let traced = decoder.inspect(packet);
+        assert_eq!(plain.to_string(), traced.parsed.unwrap_err().to_string());
+        let field = traced.tree.find_by_path("bs_sbr_crc_bits").unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(traced.tree.diagnostics[0].span, node.span);
+        assert_eq!(decoder.frame_index, 0);
+    }
+    // Increase the FIL length by one and insert an extra zero extension.
+    let mut mixed = HE[0].to_vec();
+    mixed[6] = (mixed[6] & 0x3f) | 0x80;
+    mixed.insert(19, 0);
+    let traced = high_efficiency().inspect(Bytes::from(mixed));
+    assert!(matches!(
+        traced.parsed,
+        Err(DecodeError::Invalid {
+            field: "extension_type",
+            bit: 50,
+            ..
+        })
+    ));
+    assert_eq!(
+        traced.tree.find_by_path("extension_type").unwrap().status,
+        NodeStatus::Invalid
+    );
+}

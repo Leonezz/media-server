@@ -55,9 +55,11 @@ pub(in crate::decode) fn read(
     let start = r.pos - 4;
     let history = r.history;
     let previous = |n: usize| history.previous(channel as usize + n);
-    if crc {
-        r.bits(b, f.bs_sbr_crc_bits, 10)?;
-    }
+    let checksum = if crc {
+        Some(r.bits(b, f.bs_sbr_crc_bits, 10)? as u16)
+    } else {
+        None
+    };
     let header = r.flag(b, f.bs_header_flag)?;
     let (h, bands) = if header {
         b.scope(f.sbr_header, |b| {
@@ -184,6 +186,14 @@ pub(in crate::decode) fn read(
     let fill = (r.limit - r.pos) % 8;
     if fill != 0 {
         r.bits(b, f.bs_fill_bits, fill as u32)?;
+    }
+    if let Some(actual) = checksum {
+        // Figure 4.21: the range includes bs_header_flag and bs_fill_bits.
+        let mut sum = crate::decode::checksum::Checksum::SBR;
+        let body = start + 4 + 10..r.pos;
+        sum.feed(r.data, body.clone(), body.len());
+        sum.check(start + 4, actual)
+            .map_err(|error| b.field_error(f.bs_sbr_crc_bits, error))?;
     }
     for ch in &mut channels {
         ch.bits.end = r.pos;

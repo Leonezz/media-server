@@ -9,7 +9,7 @@ use wire_codec::{
     WireCodecError, WireInspectWith,
 };
 
-use super::{DecodeError, DecodedFrame, Decoder, RawDataBlock, sbr};
+use super::{DecodeError, DecodedFrame, Decoder, RawDataBlock, checksum::Checksum, sbr};
 use crate::{adts::AdtsFrame, errors::AACCodecError};
 
 /// One independently timed raw_data_block() inside an ADTS frame.
@@ -21,39 +21,6 @@ pub struct AdtsBlock {
     pub samples: Range<usize>,
     /// All evidence bit offsets are relative to the start of this block.
     pub frame: DecodedFrame,
-}
-
-/// MPEG audio error detection (ISO/IEC 11172-3 §2.4.3.1).
-pub(super) struct Checksum(u16);
-
-impl Checksum {
-    fn new() -> Self {
-        Self(0xffff)
-    }
-
-    /// Short elements are zero-extended. A CPE can protect overlapping bits
-    /// twice: once with the 192 element bits, then with the second ICS.
-    pub(super) fn feed(&mut self, data: &[u8], bits: Range<usize>, count: usize) {
-        for i in bits.start..bits.start + count {
-            let bit = i < bits.end && data[i / 8] & (0x80 >> (i % 8)) != 0;
-            let feedback = bit ^ (self.0 >> 15 != 0);
-            self.0 <<= 1;
-            if feedback {
-                self.0 ^= 0x8005;
-            }
-        }
-    }
-
-    fn check(&self, byte: usize, actual: u16) -> Result<u16, DecodeError> {
-        if actual != self.0 {
-            return Err(DecodeError::Checksum {
-                bit: byte * 8,
-                expected: self.0,
-                actual,
-            });
-        }
-        Ok(actual)
-    }
 }
 
 struct AccessUnit {
@@ -116,7 +83,7 @@ impl WireInspectWith<&Decoder> for AccessUnit {
             blocks: Vec::with_capacity(count),
         };
         let mut crc = unit.frame.crc_check.map(|_| {
-            let mut sum = Checksum::new();
+            let mut sum = Checksum::ADTS;
             let bits = (start - 2) * 8;
             sum.feed(&prefix, 0..bits, bits);
             sum
@@ -124,18 +91,18 @@ impl WireInspectWith<&Decoder> for AccessUnit {
         if count == 1 {
             unit.read_exact(c, decoder, start, len, crc.as_mut())?;
             if let (Some(sum), Some(value)) = (crc, unit.frame.crc_check) {
-                sum.check(start - 2, value)?;
+                sum.check((start - 2) * 8, value)?;
             }
         } else if let (Some(sum), Some(value)) = (crc, unit.frame.crc_check) {
-            sum.check(start - 2, value)?;
+            sum.check((start - 2) * 8, value)?;
             let mut offset = start;
             for i in 0..count {
                 let size = unit.frame.protected_len(i);
                 let value = c.scope_indexed(f.block, i as u32, |c| {
-                    let mut sum = Checksum::new();
+                    let mut sum = Checksum::ADTS;
                     unit.read_exact(c, decoder, offset, size, Some(&mut sum))?;
                     c.try_map_u16_be(f.raw_data_block_crc, |actual| {
-                        sum.check(offset + size, actual)
+                        sum.check((offset + size) * 8, actual)
                     })
                 })?;
                 unit.frame.raw_data_block_crc[i] = Some(value);
@@ -188,6 +155,7 @@ impl Decoder {
                     && node.span.start.to_wire_bits() as usize == *bit
             })
             && let Some(error) = tree.diagnostics.first_mut()
+            && error.node_id.index() == 0
         {
             error.node_id = node.id;
             error.span = node.span;

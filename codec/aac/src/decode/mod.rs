@@ -7,6 +7,7 @@
 mod adts;
 mod bands;
 mod books;
+mod checksum;
 mod filterbank;
 mod huffman;
 mod sbr;
