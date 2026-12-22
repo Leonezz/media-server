@@ -9,7 +9,7 @@ pub use inventory::{
     MovieInventory, Mp4BoxPosition, Mp4Description, Mp4DescriptionStatus, Mp4Stream, SampleSync,
 };
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{collections::HashMap, num::NonZeroU32, ops::Range, sync::Arc};
 
 #[cfg(test)]
 fn preview_limit(
@@ -54,6 +54,7 @@ pub struct Mp4Record {
     pub dts_ns: u64,
     pub pts_ns: u64,
     pub config: Option<FrameId>,
+    /// In the sample description's clock. Playback requests its own PCM rate.
     pub audible_samples: Option<Range<usize>>,
     pub presentation: Option<AudioPresentation>,
 }
@@ -135,6 +136,26 @@ pub(crate) struct Mp4Records {
 }
 
 impl Mp4Records {
+    pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
+        let sample = self.frames.get(&id)?;
+        let indexed = sample.audible_samples.as_ref()?;
+        // Use the configuration bound to this sample. A later sample
+        // description may already have changed the track's reported rate.
+        let config = sample.config.and_then(|id| self.configs.get(&id));
+        let Some(Encoded::AudioConfig { audio_format, .. }) = config.map(AsRef::as_ref) else {
+            return Some(indexed.clone());
+        };
+        let rate = audio_format.sample_rate.as_hz();
+        if rate == output_rate || rate == 0 {
+            return Some(indexed.clone());
+        }
+        audible_samples(
+            sample.clock()?,
+            output_rate,
+            sample.presentation.map(|edit| (edit, rate)),
+        )
+    }
+
     pub(crate) fn has_samples(&self) -> bool {
         self.frames.len() > self.configs.len()
     }
@@ -649,7 +670,8 @@ impl Mp4Indexer {
                 }
                 state.seen_audio = true;
                 record.presentation = state.presentation;
-                record.audible_samples = audible_samples(clock, rate, state.presentation);
+                record.audible_samples =
+                    audible_samples(clock, rate, state.presentation.map(|edit| (edit, rate)));
             }
             _ => {}
         }
@@ -746,8 +768,12 @@ impl Mp4Indexer {
 }
 
 fn to_pcm(clock: SampleClock, rate: u32, ticks: u128) -> u128 {
-    let scale = u128::from(clock.timescale.get());
-    (ticks * u128::from(rate) + scale / 2) / scale
+    scale_ticks(ticks, clock.timescale, rate)
+}
+
+fn scale_ticks(ticks: u128, from: NonZeroU32, to: u32) -> u128 {
+    let scale = u128::from(from.get());
+    (ticks * u128::from(to) + scale / 2) / scale
 }
 
 /// The decoder still consumes each full packet. Only playback and context
@@ -755,7 +781,7 @@ fn to_pcm(clock: SampleClock, rate: u32, ticks: u128) -> u128 {
 fn audible_samples(
     clock: SampleClock,
     rate: u32,
-    presentation: Option<AudioPresentation>,
+    presentation: Option<(AudioPresentation, u32)>,
 ) -> Option<Range<usize>> {
     let start = to_pcm(clock, rate, clock.dts.into());
     let end = if clock.duration > 0 {
@@ -767,10 +793,16 @@ fn audible_samples(
     } else {
         u128::MAX
     };
-    let skip = presentation.map_or(0, |p| u128::from(p.skip_samples));
-    let stop = presentation
-        .and_then(|p| p.play_samples)
-        .map_or(u128::MAX, |n| skip + u128::from(n.get()));
+    let (skip, stop) = if let Some((edit, edit_rate)) = presentation {
+        let edit_rate = NonZeroU32::new(edit_rate)?;
+        let first = u128::from(edit.skip_samples);
+        let stop = edit.play_samples.map_or(u128::MAX, |length| {
+            scale_ticks(first + u128::from(length.get()), edit_rate, rate)
+        });
+        (scale_ticks(first, edit_rate, rate), stop)
+    } else {
+        (0, u128::MAX)
+    };
     let first = skip.max(start);
     let last = stop.min(end);
     if first >= last {
@@ -951,8 +983,6 @@ mod tests {
 
     #[test]
     fn preview_checks_video_sequence_formats() {
-        use std::num::NonZeroU32;
-
         use codec_common::video::{H264VideoConfig, HevcVideoConfig};
         use codec_h264::{nalu::NalUnit, sps::Sps};
         use codec_hevc::params::{HevcBitDepth, HevcChromaFormatIdc, HevcSps};
@@ -1077,12 +1107,27 @@ mod tests {
             duration: 2048,
             composition_offset: 0,
         };
-        assert_eq!(audible_samples(clock(0), 48000, Some(edit)), Some(0..0));
         assert_eq!(
-            audible_samples(clock(2048), 48000, Some(edit)),
+            audible_samples(clock(0), 48000, Some((edit, 48000))),
+            Some(0..0)
+        );
+        assert_eq!(
+            audible_samples(clock(2048), 48000, Some((edit, 48000))),
             Some(0..640)
         );
-        assert_eq!(audible_samples(clock(4096), 48000, Some(edit)), Some(0..0));
+        assert_eq!(
+            audible_samples(clock(4096), 48000, Some((edit, 48000))),
+            Some(0..0)
+        );
         assert_eq!(audible_samples(clock(2048), 48000, None), Some(0..1024));
+        // An edit specified at 24 kHz covers twice as many output samples.
+        assert_eq!(
+            audible_samples(clock(4096), 48000, Some((edit, 24000))),
+            Some(0..1024)
+        );
+        assert_eq!(
+            audible_samples(clock(6144), 48000, Some((edit, 24000))),
+            Some(0..256)
+        );
     }
 }

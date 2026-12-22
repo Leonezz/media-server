@@ -139,7 +139,7 @@ fn compressed(s: &AnalysisSession, ids: &[FrameId]) -> Vec<u8> {
 }
 
 #[test]
-fn explicit_he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
+fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
     use wire_codec::BitHit;
 
     let adts = Inputs::from_bytes(
@@ -191,6 +191,28 @@ fn explicit_he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
     assert_eq!(context.pcm.layout, ChannelLayout::stereo());
     assert_eq!(context.pcm.samples, expected);
     assert_eq!(context.frame_sample(5 * 2_048), Some((id, 0)));
+
+    // Same packets. The ASC declares only the mono 24 kHz LC core.
+    // The SBR/PS extension becomes known when a packet is decoded.
+    let mut implicit = esds.to_vec();
+    implicit[5] -= 2; // ES_Descriptor
+    implicit[10] -= 2; // DecoderConfigDescriptor
+    implicit[25] = 2; // DecoderSpecificInfo
+    implicit.splice(26..30, [0x13, 0x08]);
+    let core = single_audio_chunk(b"mp4a", 1, (b"esds", &implicit), 2_048, &packets);
+    let core_ids = track(&core, 1);
+    let core_id = core_ids[5];
+    assert_eq!(core.tracks[0].sample_rate, Some(24_000));
+    assert_eq!(
+        core.mp4_record(core_id).unwrap().audible_samples,
+        Some(0..1_024)
+    );
+    let decoded =
+        analyze_audio_context(playback(), &core, core_id, 1, &AtomicBool::new(false)).unwrap();
+    assert_eq!(decoded.pcm.sample_rate, 48_000);
+    assert_eq!(decoded.samples(), 6 * 2_048);
+    assert_eq!(decoded.frame_sample(2_047), Some((core_ids[0], 2_047)));
+    assert_eq!(decoded.pcm.samples, expected);
 
     let selected = playback().audio().decode_audio(&movie, id).unwrap();
     let probe = selected.probe.unwrap();

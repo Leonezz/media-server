@@ -213,13 +213,10 @@ impl crate::ContainerProjection for SessionIndex {
     fn initialization(&self, id: FrameId) -> Option<crate::PacketId> {
         Some(self.container_configs.mp4.frames.get(&id)?.init)
     }
-    fn audible_samples(&self, id: FrameId) -> Option<&std::ops::Range<usize>> {
+    fn audible_samples(&self, id: FrameId, output_rate: u32) -> Option<std::ops::Range<usize>> {
         self.container_configs
             .mp4
-            .frames
-            .get(&id)?
-            .audible_samples
-            .as_ref()
+            .audible_samples_at(id, output_rate)
     }
     fn duration_us(&self, id: FrameId) -> Option<u64> {
         self.container_configs.mp4.frames.get(&id)?.duration_us()
