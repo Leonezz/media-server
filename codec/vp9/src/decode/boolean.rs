@@ -40,7 +40,7 @@ pub(super) fn partition<T, C: ByteCursor>(
             b.check()?;
             // §9.2.3. The last eight bits in the decoder window belong
             // to the arithmetic code. Only subsequent bits are padding.
-            let bits = b.coder.shifted_bits() + 8;
+            let bits = b.position() + 8;
             let padding = &data[bits / 8..];
             let invalid = padding.split_first().is_some_and(|(&first, rest)| {
                 first << (bits % 8) != 0 || rest.iter().any(|&v| v != 0)
@@ -87,9 +87,16 @@ pub(super) fn partition<T, C: ByteCursor>(
 }
 
 impl Bool<'_> {
+    /// Physical bits normalized within this partition, as charged to
+    /// ArithmeticTrace. The eight-bit arithmetic window is lookahead.
+    #[inline]
+    pub fn position(&self) -> usize {
+        self.coder.shifted_bits()
+    }
+
     #[inline]
     fn exhausted(&self) -> bool {
-        self.coder.shifted_bits() > self.max_shifts || self.coder.exhausted()
+        self.position() > self.max_shifts || self.coder.exhausted()
     }
 
     pub fn check(&self) -> Result<(), DecodeError> {
@@ -130,7 +137,7 @@ impl Bool<'_> {
         self.trace.symbol(
             field,
             SyntaxValue::Bool(value),
-            self.coder.shifted_bits(),
+            self.position(),
             self.exhausted(),
         );
         value
@@ -155,7 +162,7 @@ impl Bool<'_> {
         self.trace.symbol(
             field,
             SyntaxValue::UInt(u64::from(value)),
-            self.coder.shifted_bits(),
+            self.position(),
             self.exhausted(),
         );
         value

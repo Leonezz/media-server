@@ -3,21 +3,21 @@
 use std::sync::Arc;
 
 use analyzer_core::{
-    AnalysisSession, FrameId, MediaFrame, SubUnitId,
+    AnalysisSession, FrameId, MediaFrame, SourceId, SubUnitId,
     presentation::{ActionKind, DecodeAction, PictureId},
 };
 use analyzer_playback::{
-    BlockMap, DecodedVideoFrame, FrameError,
+    BlockMap, DecodedVideoFrame, FrameError, PlaneLayout,
     frame::YuvMatrix,
     regions::{PictureUse, PictureUses},
 };
-use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
 use codec_vp9::{
+    config::{VpCodec, VpCodecConfigurationRecord},
     decode::{
         Capture, Decoded, Decoder, Frame, FrameRequest, Inspection, ParsedFrame, SyntaxReader,
         SyntaxRequest,
     },
-    header::{Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind},
+    header::{Vp9ColorConfig, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind},
 };
 use wire_codec::WireDecodeWith;
 
@@ -62,6 +62,8 @@ pub(super) fn inspect_unit(
 }
 
 struct Map {
+    source_id: SourceId,
+    revision: u64,
     picture: PictureId,
     unit: SubUnitId,
     before: Slots,
@@ -103,34 +105,49 @@ fn configuration(
         .find(|u| u.kind == analyzer_inputs::units::VP_CODEC_CONFIG)
         .ok_or("Missing vpcC for VP9")?;
     let bytes = s.source.slice_bytes(u.byte_range.clone())?;
-    let v = VpCodecConfigurationRecord::decode_vpcc_flexible(&bytes, VpCodec::Vp9)?;
-    if !matches!(v.profile.as_u8(), 0 | 2) {
-        return Err(FORMAT.into());
-    }
-    Ok(Some(v))
+    Ok(Some(VpCodecConfigurationRecord::decode_vpcc_flexible(
+        &bytes,
+        VpCodec::Vp9,
+    )?))
 }
 
-pub(super) const FORMAT: &str = "VP9 preview requires profile 0 or 2, 4:2:0 at 8, 10 or 12 bits";
+fn matches_config(
+    config: Option<&VpCodecConfigurationRecord>,
+    header: &Vp9FrameHeader,
+    color: Vp9ColorConfig,
+) -> bool {
+    config.is_none_or(|c| {
+        c.profile.as_u8() == header.profile.as_u8()
+            && c.bit_depth == color.bit_depth
+            && color.matches_vpcc_sampling(c.chroma_subsampling)
+    })
+}
+
+fn plane_layout(color: Vp9ColorConfig) -> PlaneLayout {
+    PlaneLayout::from_subsampling(false, color.subsampling_x, color.subsampling_y)
+}
 
 impl PictureDecoder for Vp9Decoder {
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
-        let Some(key) = start(s, id) else {
+        let (Some(restart), Ok(config)) = (start(s, id), configuration(s, id)) else {
             return false;
         };
         if !s
             .frame(id)
             .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
             || Display::resolve(s, id, DecodePurpose::Thumbnail).is_err()
-            || configuration(s, id).is_err()
         {
             return false;
         }
         s.presentation()
-            .actions_for_record(key)
+            .actions_for_record(restart)
             .find(|a| matches!(a.kind, ActionKind::Reconstruct(_)))
             .and_then(|a| payload(s, a).ok())
             .and_then(|(_, raw)| Vp9FrameHeader::inspect(&raw).ok())
-            .is_some_and(|h| matches!(h.profile.as_u8(), 0 | 2))
+            .is_some_and(|h| {
+                h.intra_info()
+                    .is_some_and(|info| matches_config(config.as_ref(), &h, info.color_config))
+            })
     }
 
     fn decode(
@@ -232,10 +249,7 @@ impl Vp9Decoder {
                         },
                     )?;
                     let h = &read.header;
-                    let color = read.frame.color;
-                    if config.as_ref().is_some_and(|c| {
-                        c.profile.as_u8() != h.profile.as_u8() || c.bit_depth != color.bit_depth
-                    }) {
+                    if !matches_config(config.as_ref(), h, read.frame.color) {
                         return Err("VP9 picture disagrees with the effective vpcC".into());
                     }
                     if h.shown() != a.display.is_some() {
@@ -267,6 +281,8 @@ impl Vp9Decoder {
                             }
                             if let Some(inspection) = read.inspection {
                                 observation = Some(Map {
+                                    source_id: s.source_id,
+                                    revision: s.revision,
                                     picture,
                                     unit,
                                     before,
@@ -332,15 +348,16 @@ fn preview(
         space => space.to_cicp_triplet().2.as_u8(),
     };
     DecodedVideoFrame {
-        layout: analyzer_playback::PlaneLayout::Yuv420,
+        layout: plane_layout(color),
         blocks: map.map(BlockMap::new),
         block_error: None,
         source_bit_depth: depth,
         matrix: YuvMatrix::from_cicp(
             matrix,
-            config.map_or(color.color_range.is_full_range(), |c| {
-                c.video_full_range_flag
-            }),
+            color.color_space == Vp9ColorSpace::Srgb
+                || config.map_or(color.color_range.is_full_range(), |c| {
+                    c.video_full_range_flag
+                }),
         ),
         width: frame.width as u32,
         height: frame.height as u32,

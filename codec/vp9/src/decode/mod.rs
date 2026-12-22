@@ -27,7 +27,9 @@ use wire_codec::{
 
 use crate::{
     errors::Vp9CodecError,
-    header::{CodedFrame, FrameStart, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind, Vp9Profile},
+    header::{
+        CodedFrame, FrameStart, Vp9ColorConfig, Vp9Frame, Vp9FrameHeader, Vp9FrameHeaderKind,
+    },
 };
 
 use control::{Filter, Header, Settings};
@@ -45,8 +47,8 @@ pub enum DecodeError {
     Header(#[from] Vp9CodecError),
     #[error("VP9 bitstream: {0}")]
     Wire(#[from] WireCodecError),
-    #[error("VP9 preview requires profile 0 or 2, received {0:?}")]
-    UnsupportedProfile(Vp9Profile),
+    #[error("VP9 chroma block {width}×{height} has an invalid aspect ratio")]
+    ChromaBlock { width: usize, height: usize },
     #[error("VP9 reference slot {0} is empty")]
     MissingReference(u8),
     #[error("VP9 reference color format does not match the frame")]
@@ -73,6 +75,7 @@ pub enum DecodeError {
 
 #[derive(Default)]
 struct Previous {
+    color: Vp9ColorConfig,
     width: usize,
     height: usize,
     shown: bool,
@@ -86,6 +89,9 @@ struct Previous {
 #[derive(Default)]
 pub struct SyntaxReader {
     frames: [Option<picture::Reference>; 8],
+    // A saved default model costs no heap allocation. Distinguish it from
+    // a context that has never been initialized by save_probs.
+    initialized_contexts: u8,
     contexts: [Option<Box<Model>>; 4],
     settings: Settings,
     previous: Previous,
@@ -159,6 +165,7 @@ impl<Id: Copy> WireInspectWith<FrameRequest<'_, '_, Id>> for Decoded<Id> {
         let render = Render {
             frames: &d.frames,
             capture: ctx.capture,
+            unit_bytes: c.remaining(),
         };
         let (parsed, output) = d.reader.read(c, Some(render), ctx.cancelled)?;
         let Output { frame, inspection } = output.expect("decoding requested a surface");
@@ -224,6 +231,7 @@ impl WireInspectWith<SyntaxRequest<'_, '_>> for ParsedFrame {
 struct Render<'a> {
     frames: &'a [Option<Arc<Frame>>; 8],
     capture: Capture,
+    unit_bytes: usize,
 }
 
 struct Output {
@@ -252,9 +260,7 @@ impl SyntaxReader {
                 let frame = self.frames[usize::from(slot)]
                     .as_ref()
                     .ok_or(DecodeError::MissingReference(slot))?;
-                if header.profile.allows_non_420()
-                    || header.profile.is_high_bit_depth() != (frame.color.bit_depth.as_u8() > 8)
-                {
+                if header.profile != frame.profile {
                     return Err(DecodeError::ReferenceFormat);
                 }
                 let output = if let Some(render) = render {
@@ -293,7 +299,14 @@ impl SyntaxReader {
         // Even a fully populated segmentation, filter and reference header
         // is smaller than 128 bytes. The cursor commits only actual fields.
         let h = c.msb_prefix::<128, _, _, _, _>(Vp9Frame::F.uncompressed_header, |b| {
-            Header::read(start, b, &self.frames, &mut settings)
+            Header::read(
+                start,
+                b,
+                &self.frames,
+                self.previous.color,
+                self.initialized_contexts,
+                &mut settings,
+            )
         })?;
         let mut model = if h.reset_mask & (1 << h.context) != 0 {
             Box::default()
@@ -357,6 +370,7 @@ impl SyntaxReader {
         }
         // No fallible work remains. Both entry points publish the same
         // entropy, segmentation, motion and reference metadata here.
+        self.initialized_contexts |= h.reset_mask;
         for (i, context) in self.contexts.iter_mut().enumerate() {
             if h.reset_mask & (1 << i) != 0 {
                 *context = None;
@@ -377,6 +391,7 @@ impl SyntaxReader {
             self.previous.segments.clear();
         }
         self.previous.grid = grid;
+        self.previous.color = h.color;
         self.previous.width = h.width;
         self.previous.height = h.height;
         self.previous.key = h.summary.is_keyframe();

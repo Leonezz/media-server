@@ -58,10 +58,10 @@ pub(super) const VP9: Binding = Binding {
         let VideoConfig::Vp9(vp9) = config else {
             return None;
         };
-        (!matches!(vp9.vpcc.profile.as_u8(), 0 | 2)).then(|| {
+        vp9.vpcc.validate_for(VpCodec::Vp9).is_err().then(|| {
             TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
                 Key::literal("unsupported_vp9_format"),
-                "VP9 preview requires profile 0 or 2, 4:2:0 at 8, 10 or 12 bits",
+                "Unsupported VP9 profile, bit depth or chroma sampling in vpcC",
             ))
         })
     },

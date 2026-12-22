@@ -117,13 +117,9 @@ impl Inspection {
         if x >= source.width || y >= source.height {
             return None;
         }
-        let sub = usize::from(plane != 0);
-        let (_, block) = self.block(x << sub, y << sub)?;
-        let size = if plane == 0 {
-            block.mode.tx_size
-        } else {
-            block.mode.uv_tx_size()
-        };
+        let (sx, sy) = frame.color.subsampling(plane);
+        let (_, block) = self.block(x << sx, y << sy)?;
+        let size = block.mode.plane_tx_size(plane, frame.color);
         let n = 4 << size;
         let tx = Transform {
             plane,
@@ -208,15 +204,15 @@ struct Intra<'a> {
 
 impl<'a> Intra<'a> {
     fn new(frame: &'a Frame, block: &Block, tx: Transform) -> Self {
-        let sub = usize::from(tx.plane != 0);
+        let (sx, sy) = frame.color.subsampling(tx.plane);
         let src = &frame.planes[tx.plane];
         let n = tx.side() as i32;
         let (x, y) = (tx.x as i32, tx.y as i32);
-        let left = block.have_left || tx.x > block.x >> sub;
-        let end = (block.x + block.size().0.max(8)) >> sub;
+        let left = block.have_left || tx.x > block.x >> sx;
+        let end = (block.x + block.size().0.max(8)) >> sx;
         let length = if n == 4 && tx.x + 4 < end { 8 } else { n };
-        let last_x = (src.width.next_multiple_of(8 >> sub) as i32).min(x + length) - 1;
-        let last_y = src.height.next_multiple_of(8 >> sub) as i32 - 1;
+        let last_x = (src.width.next_multiple_of(8 >> sx) as i32).min(x + length) - 1;
+        let last_y = src.height.next_multiple_of(8 >> sy) as i32 - 1;
         Self {
             src,
             x,
@@ -389,6 +385,23 @@ impl Axis {
     }
 }
 
+// §8.5.2.1. Ties are rounded away from zero before clamping.
+fn subblock_motion(mv: [Mv; 4], index: usize, sx: usize, sy: usize) -> Mv {
+    let average = |v: [i32; 4]| {
+        let (sum, count) = match (sx, sy) {
+            (0, 0) => return v[index],
+            (1, 0) => (v[index] + v[index + 1], 2),
+            (0, 1) => (v[index] + v[index + 2], 2),
+            _ => (v.into_iter().sum(), 4),
+        };
+        (sum + (count / 2) * sum.signum()) / count
+    };
+    Mv {
+        row: average(mv.map(|v| v.row)),
+        col: average(mv.map(|v| v.col)),
+    }
+}
+
 impl<'a> Inter<'a> {
     fn new(
         current: &Frame,
@@ -397,40 +410,37 @@ impl<'a> Inter<'a> {
         tx: Transform,
         list: usize,
     ) -> Self {
-        let sub = usize::from(tx.plane != 0);
+        let (sx, sy) = current.color.subsampling(tx.plane);
         let small = block.mode.size < BLOCK_8X8;
         let mv = block.mode.mv[list];
-        let selected = if sub == 1 && small {
-            let mean = |values: [i32; 4]| {
-                let sum: i32 = values.into_iter().sum();
-                (sum + 2 * sum.signum()) / 4
-            };
-            Mv {
-                row: mean(mv.map(|v| v.row)),
-                col: mean(mv.map(|v| v.col)),
-            }
+        let (bx, by) = (block.x >> sx, block.y >> sy);
+        let selected = if small {
+            // §6.4.21 enumerates the 4×4 subblocks in this plane's
+            // raster order. In 4:2:2 the second index is 1, not 2.
+            let index = ((tx.y - by) / 4) * (2 >> sx) + (tx.x - bx) / 4;
+            subblock_motion(mv, index, sx, sy)
         } else {
-            mv[Block::subblock(tx.x, tx.y)]
+            mv[0]
         };
-        let clamp = |v: i32, origin: usize, extent: usize, limit: usize| {
+        let clamp = |v: i32, origin: usize, extent: usize, limit: usize, sub: usize| {
             let low = -16 * (((origin + extent.max(8)) >> sub) as i32 + 4);
             let high = 16 * (((limit.next_multiple_of(8) - origin) >> sub) as i32 + 3);
             ((2 * v) >> sub).clamp(low, high)
         };
         let (w, h) = block.size();
         let motion = Mv {
-            col: clamp(selected.col, block.x, w, current.width),
-            row: clamp(selected.row, block.y, h, current.height),
+            col: clamp(selected.col, block.x, w, current.width, sx),
+            row: clamp(selected.row, block.y, h, current.height, sy),
         };
-        let x = if small { tx.x } else { block.x >> sub };
-        let y = if small { tx.y } else { block.y >> sub };
+        let x = if small { tx.x } else { bx };
+        let y = if small { tx.y } else { by };
         Self {
             src: &reference.planes[tx.plane],
             filter: usize::from(block.mode.interp_filter),
             max: (1 << current.color.bit_depth.as_u8()) - 1,
             motion,
-            x: Axis::new(current.width, reference.width, x, sub, motion.col),
-            y: Axis::new(current.height, reference.height, y, sub, motion.row),
+            x: Axis::new(current.width, reference.width, x, sx, motion.col),
+            y: Axis::new(current.height, reference.height, y, sy, motion.row),
         }
     }
 

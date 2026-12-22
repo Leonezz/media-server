@@ -1216,6 +1216,61 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_vp9_configuration_blocks_restart_until_replaced() {
+        use crate::presentation::{ActionKind, MissingDependency, Restart};
+        use ivf_formats::{IvfFrame, IvfHeader};
+
+        let (_, frames) = IvfHeader::decode_prefix(Bytes::from_static(include_bytes!(
+            "../../../decode/tests/vp9.ivf"
+        )))
+        .unwrap();
+        let key = IvfFrame::decode_prefix(frames).unwrap().0.payload;
+        let picture = tag_bytes(9, &[b"\x93vp09", &key]);
+        let truncated = tag_bytes(9, &[b"\x90vp09\0"]);
+        let valid = tag_bytes(9, &[b"\x90vp09", &[0, 31, 0x82, 1, 1, 1, 0, 0]]);
+        let s = video_file_and_capture(&[
+            truncated.clone(),
+            picture.clone(),
+            tag_bytes(9, &[b"\xa3vp09\x88"]),
+            valid,
+            picture.clone(),
+            truncated,
+            picture,
+        ]);
+        let graph = s.presentation();
+        for id in [FrameId(1), FrameId(2), FrameId(6)] {
+            assert_eq!(graph.restart(id), Restart::MissingConfiguration);
+            let frame = s.frame(id).unwrap();
+            assert!(!frame.is_corrupted);
+            assert!(frame.is_error_propagated);
+            let action = graph.actions_for_record(id).next().unwrap();
+            assert_eq!(
+                action.kind,
+                ActionKind::Unresolved(MissingDependency::Configuration)
+            );
+            assert_eq!(action.units, frame.sub_units);
+            assert_eq!(
+                graph.displays_for_record(id).next().unwrap().target,
+                Err(MissingDependency::Configuration)
+            );
+        }
+        assert!(s.nearest_restart_before(FrameId(1)).is_none());
+        assert_eq!(graph.restart(FrameId(4)), Restart::Candidate);
+        assert_eq!(s.nearest_restart_before(FrameId(6)), Some(FrameId(4)));
+        assert_eq!(graph.pictures().len(), 1);
+        assert!(
+            graph
+                .displays_for_record(FrameId(4))
+                .next()
+                .unwrap()
+                .target
+                .is_ok()
+        );
+        let unit = s.sub_units_of(FrameId(1))[0];
+        assert_eq!(s.source.slice_bytes(unit.byte_range.clone()).unwrap(), key);
+    }
+
+    #[test]
     fn enhanced_seek_commands_do_not_create_decoder_configs_or_mask_the_track_codec() {
         let mut draft = IngestDraft::default();
         let mut indexer = FlvTagIndexer::default();

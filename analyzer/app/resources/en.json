@@ -1166,7 +1166,7 @@
   "overview_track_reason_unsupported_hevc_format": "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component",
   "overview_track_reason_unsupported_opus_mapping": "Preview does not support Opus mapping family %{family}",
   "overview_track_reason_unsupported_oti": "Unsupported esds OTI %{oti}",
-  "overview_track_reason_unsupported_vp9_format": "VP9 preview requires profile 0 or 2 with 4:2:0 at 8, 10 or 12 bits",
+  "overview_track_reason_unsupported_vp9_format": "Unsupported VP9 profile, bit depth or chroma sampling in vpcC",
   "overview_track_syntax_only": "Syntax only",
   "overview_tracks": "Tracks and container",
   "overview_transport_absent": "HTTP transport   ·   Not captured (media only)",
