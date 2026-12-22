@@ -18,6 +18,7 @@ use gpui::{
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    scroll::{Scrollbar, ScrollbarMode},
 };
 use rust_i18n::t;
 
@@ -31,6 +32,7 @@ pub(super) struct State {
     view: Option<Span>,
     last: Option<i64>,
     plot: Option<Rc<Plot>>,
+    tracks: gpui::ScrollHandle,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -211,8 +213,20 @@ impl Timeline {
         }
         let lanes = tab.presentation_lanes();
         let bar = timeline_toolbar(&self.services, tab);
+        let rows = plot::Rows {
+            video: lanes.video.is_some(),
+            audio: lanes.audio.len(),
+        };
+        // Even on a short screen show the first two audio lanes in full.
+        // More tracks scroll vertically within the deck.
+        let visible = plot::Rows {
+            audio: rows.audio.min(2),
+            ..rows
+        };
+        let min_height =
+            crate::design::metrics().row + px(11. + visible.min_height()) + Scrollbar::width();
         let body = div()
-            .h(super::timeline_height(window))
+            .h(super::timeline_height(window).max(min_height))
             .w_full()
             .flex()
             .flex_col()
@@ -279,11 +293,9 @@ impl Timeline {
         let scale = Scale {
             total,
             window: span,
-            rows: plot::Rows {
-                video: lanes.video.is_some(),
-                audio: lanes.audio.len(),
-            },
+            rows,
         };
+        let tracks = state.tracks.clone();
         let plot = Plot::cached(&mut state.plot, tab, &lanes, span);
         let ids = plot.audio.iter().map(|p| p.id).collect::<Vec<_>>();
         let drag = self.interaction.drag;
@@ -480,12 +492,23 @@ impl Timeline {
         body.child(bar)
             .child(
                 div()
-                    .id("time-tracks")
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .child(self.clock_canvas(scale, plot, overlay, cx)),
+                    .relative()
+                    .child(
+                        div()
+                            .id("time-tracks")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&tracks)
+                            .child(self.clock_canvas(scale, plot, overlay, cx)),
+                    )
+                    .child(
+                        Scrollbar::vertical(&tracks)
+                            .id("time-tracks-scroll")
+                            .mode(ScrollbarMode::Always),
+                    ),
             )
             .child(
                 div()

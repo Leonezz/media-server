@@ -4,7 +4,7 @@ mod interleave;
 
 use crate::components::slots::RowScroll;
 use gpui::{ScrollDelta, ScrollEvent, ScrollStrategy, uniform_list};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::scroll::Scrollbar;
 use std::{cell::Cell, rc::Rc};
 
 use analyzer_app::{
@@ -380,29 +380,15 @@ impl Order<'_> {
                     .bg(colors::bg_surface())
                     .text_color(colors::text_secondary()),
             )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .pr(Scrollbar::width())
-                    .child(list)
-                    .child(
-                        Scrollbar::vertical(handle)
-                            .id("timing-detail-scroll")
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always),
-                    ),
-            );
+            .child(div().flex_1().min_h_0().w_full().child(list));
         div()
             .flex_1()
-            .min_h(m.row * 8.)
+            .min_h_0()
             .flex()
             .flex_col()
             .w_full()
             .px(m.padding)
-            .py_2()
+            .py_1()
             .border_t_1()
             .border_color(colors::border())
             .child(
@@ -424,12 +410,19 @@ impl Order<'_> {
             )
             .child(
                 div()
-                    .id("track-records")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_x_scroll()
                     .w_full()
-                    .child(table),
+                    .pr(Scrollbar::width())
+                    .child(
+                        div()
+                            .id("track-records")
+                            .size_full()
+                            .overflow_x_scroll()
+                            .child(table),
+                    )
+                    .child(RowScroll::scrollbar("timing-detail-scroll", handle).top(m.row)),
             )
     }
 
@@ -581,8 +574,10 @@ fn clock_readout(
     services: &AppServices,
     tab: &SessionState,
     model: &TimingWindow,
-    wide: bool,
+    width: f32,
 ) -> Div {
+    let wide = width >= 410.;
+    let inline = width >= 670.;
     let p = model.selected();
     let media = tab.session.frame(p.id).is_some_and(|f| {
         matches!(
@@ -657,8 +652,9 @@ fn clock_readout(
     let svc = services.clone();
     let pair = div()
         .flex()
-        .w_full()
-        .flex_none()
+        .min_w_0()
+        .when(inline, |el| el.flex_1())
+        .when(!inline, |el| el.w_full().flex_none())
         .gap(metrics().gap)
         .when(!wide, |el| el.flex_col())
         .child(
@@ -679,7 +675,7 @@ fn clock_readout(
     let mut shortcuts = div()
         .id("clock-shortcuts")
         .overflow_x_scroll()
-        .w_full()
+        .when(!inline, |el| el.w_full())
         .h(metrics().control)
         .flex_none()
         .flex()
@@ -691,7 +687,10 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             tool("clock-previous")
                 .icon(IconName::ArrowLeft)
-                .label(t!("timing_prev_record", record = frame.0).into_owned())
+                .accessibility_label(t!("timing_prev_record", record = frame.0).into_owned())
+                .when(!inline || width >= 1020., |el| {
+                    el.label(t!("timing_prev_record", record = frame.0).into_owned())
+                })
                 .tooltip(t!("timing_prev_hint"))
                 .on_click(move |_, w, cx| {
                     let cmd = if axis == Axis::Decode {
@@ -711,7 +710,10 @@ fn clock_readout(
         shortcuts = shortcuts.child(
             tool("clock-evidence")
                 .icon(IconName::Clock)
-                .label(t!("timing_dts", record = current.0).into_owned())
+                .accessibility_label(t!("timing_dts", record = current.0).into_owned())
+                .when(!inline || width >= 1020., |el| {
+                    el.label(t!("timing_dts", record = current.0).into_owned())
+                })
                 .tooltip(t!("timing_decode_field_hint"))
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
@@ -736,7 +738,7 @@ fn clock_readout(
     }
     div()
         .flex()
-        .flex_col()
+        .when(!inline, |el| el.flex_col())
         .w_full()
         .flex_none()
         .gap_1()
@@ -945,14 +947,27 @@ pub fn render(
     );
     let (model, grid) = viewport.project(tab, active, width);
     let mut bar = toolbar("time-controls").child(mode.flex_none());
+    let heading = |title, help: std::borrow::Cow<'static, str>| {
+        let hint = gpui::SharedString::from(help.clone());
+        data::section(title).child(
+            crate::components::readout("timing-help", help.clone())
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                .min_w_0()
+                .truncate()
+                .text_size(metrics().small)
+                .font_weight(FontWeight::NORMAL)
+                .text_color(colors::text_secondary())
+                .child(help),
+        )
+    };
     let mut details = div()
         .flex_none()
         .w_full()
         .flex()
         .flex_col()
-        .gap(metrics().gap)
+        .gap_1()
         .px(metrics().padding)
-        .py_2()
+        .py_1()
         .text_size(metrics().small);
     let map = if active == TimingMode::ByteMap {
         tab.detailed_record_map()
@@ -963,13 +978,8 @@ pub fn render(
     if let Some(grid) = grid.as_ref() {
         layers = Some(grid.layers);
         details = details
-            .child(data::section(t!("timing_all")))
-            .child(viewport.columns(width, interleave::render(services, tab, grid)))
-            .child(
-                div()
-                    .text_color(colors::text_secondary())
-                    .child(t!("timing_columns")),
-            );
+            .child(heading(t!("timing_all"), t!("timing_columns")))
+            .child(viewport.columns(width, interleave::render(services, tab, grid)));
     } else if active == TimingMode::Interleave {
         details = details.child(div().p_3().child(t!("timing_empty")));
     } else if active == TimingMode::ByteMap
@@ -977,13 +987,8 @@ pub fn render(
     {
         layers = Some(map.layers);
         details = details
-            .child(data::section(t!("timing_aligned")))
-            .child(record_map::render(services, tab, map, width))
-            .child(
-                div()
-                    .text_color(colors::text_secondary())
-                    .child(t!("timing_map_help")),
-            );
+            .child(heading(t!("timing_aligned"), t!("timing_map_help")))
+            .child(record_map::render(services, tab, map, width));
     } else if let Some(lens) = model.as_ref() {
         if lens.available.len() > 1 {
             let picker = clock_picker(services, lens).flex_none();
@@ -1032,13 +1037,17 @@ pub fn render(
             el.child(inspect(services, tab, width))
         });
     if let Some(lens) = model.as_ref() {
-        details = details.child(clock_readout(services, tab, lens, width >= 466.));
+        details = details.child(clock_readout(services, tab, lens, width));
     }
+    // Keep both axes reachable on a short display. An overflowing diagram
+    // scrolls within its own region, never pushing the record list offscreen.
+    let has_records = !tab.timing_rows(active).is_empty();
     let mut body = div()
         .id("timing-tools")
         .flex()
         .flex_col()
-        .flex_1()
+        .when(has_records, |el| el.flex_none().max_h(gpui::relative(0.61)))
+        .when(!has_records, |el| el.flex_1())
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
@@ -1074,9 +1083,6 @@ pub fn render(
                 .child(record_map::render(services, tab, map, width)),
         );
     }
-    if !tab.timing_rows(active).is_empty() {
-        body = body.child(Order::records(services, tab, active, viewport));
-    }
     div()
         .size_full()
         .flex()
@@ -1084,6 +1090,9 @@ pub fn render(
         .bg(colors::bg_panel())
         .child(bar)
         .child(body)
+        .when(has_records, |el| {
+            el.child(Order::records(services, tab, active, viewport))
+        })
 }
 
 #[cfg(test)]

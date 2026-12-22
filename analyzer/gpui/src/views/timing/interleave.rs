@@ -274,14 +274,13 @@ pub(super) fn render(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .py_1()
+        .gap(px(3.))
         .children(rows.into_iter().enumerate().map(|(i, row)| {
             div()
                 .id(("source-layer", i))
                 .flex_none()
                 .w_full()
-                .h(crate::design::metrics().row + px(4.))
+                .h(crate::design::metrics().row)
                 .flex()
                 .items_center()
                 .child(

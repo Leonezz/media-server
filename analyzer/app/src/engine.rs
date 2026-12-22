@@ -920,6 +920,12 @@ impl WorkspaceEngine {
                         .map(|t| t.id)
                         .collect();
                     tab.recompute_visible_frames();
+                    if let Some(id) = only
+                        && let Some(frame) = tab.filtered_track_target(id)
+                    {
+                        effects.extend(tab.select_anchor(EntityAnchor::Frame(frame), true));
+                        self.scroll_to_selection(&mut effects);
+                    }
                 }
             }
             AppCommand::ToggleQuickKeyframes => {

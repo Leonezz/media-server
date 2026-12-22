@@ -630,6 +630,32 @@ impl SessionState {
         self.recompute_visible_frames();
     }
 
+    /// The single-track picker in a record view also moves the inspector.
+    /// A time gap has no syntax of its own, so fall back to the nearest
+    /// visible record in file order. Never clear the user's other filters.
+    pub(crate) fn filtered_track_target(&self, track: TrackId) -> Option<FrameId> {
+        let current = self.inspected_frame();
+        if !matches!(
+            self.analysis_view,
+            AnalysisView::Timing | AnalysisView::Bitstream
+        ) || current.is_some_and(|id| self.frame_visible(id))
+        {
+            return None;
+        }
+        if let Some(EntityAnchor::Frame(id)) = self.media_track_anchor(track)
+            && self.frame_visible(id)
+        {
+            return Some(id);
+        }
+        let rows = self.filter.track_rows(track);
+        let anchor = current.unwrap_or(FrameId(0));
+        let rank = rows.partition_point(|&id| id < anchor);
+        rows[rank.saturating_sub(1)..(rank + 1).min(rows.len())]
+            .iter()
+            .copied()
+            .min_by_key(|id| id.0.abs_diff(anchor.0))
+    }
+
     pub fn recompute_visible_frames(&mut self) {
         self.filter
             .rebuild(&self.session, self.selection.selected_frame);

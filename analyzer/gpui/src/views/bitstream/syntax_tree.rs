@@ -543,11 +543,13 @@ impl BitstreamView {
         visible_nodes: OutlineRows,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        use crate::components::slots::RowScroll;
+        use gpui_kit::component::scroll::Scrollbar;
         let services = self.services.clone();
         let tree_view = view.clone();
         let tab = services.engine.read(cx).active_tab();
         let enclosing_view = tab.packet_branch.as_ref().map(|b| b.parent.clone());
-        let tree_width = self.tree_width;
+        let tree_width = (self.tree_width - Scrollbar::width()).max(px(0.));
         let scale = crate::design::current().text_size.factor();
         let logical_width = tree_width / scale;
         let columns = if logical_width >= px(590.) {
@@ -563,7 +565,7 @@ impl BitstreamView {
             .enumerate()
             .max_by_key(|(_, row)| row.depth)
             .map(|(index, _)| index + visible_nodes.start());
-        gpui::uniform_list(
+        let list = gpui::uniform_list(
             "syntax-tree-scroll",
             visible_nodes.len(),
             move |range, _, cx| {
@@ -600,9 +602,15 @@ impl BitstreamView {
         .with_width_from_item(deepest)
         .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
         .track_scroll(&self.tree_scroll)
-        .flex_1()
-        .min_h_0()
-        .w_full()
+        .size_full();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .pr(Scrollbar::width())
+            .child(list)
+            .child(RowScroll::scrollbar("syntax-vertical", &self.tree_scroll))
     }
 
     /// Timing mounts the very same virtual outline, with no hex canvas,

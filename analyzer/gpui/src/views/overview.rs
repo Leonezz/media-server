@@ -1057,9 +1057,19 @@ mod tests {
         );
         store
             .engine
+            .reduce(AppCommand::SetAnalysisView(AnalysisView::Timing));
+        store
+            .engine
             .reduce(AppCommand::FilterToTrack(Some(tracks[0])));
         assert_eq!(store.active_tab().presentation_lanes().audio.len(), 1);
+        let selected = store.active_tab().inspected_frame().unwrap();
+        assert_eq!(
+            store.active_tab().session.frame(selected).unwrap().track_id,
+            tracks[0]
+        );
+        assert!(store.active_tab().frame_visible(selected));
         store.engine.reduce(AppCommand::FilterToTrack(None));
+        assert_eq!(store.active_tab().inspected_frame(), Some(selected));
         assert_eq!(
             store.active_tab().presentation_lanes().audio.len(),
             tracks.len()

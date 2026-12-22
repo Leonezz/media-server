@@ -23,7 +23,7 @@ use gpui::{
 use gpui_kit::component::{
     ElementExt as _,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
-    scroll::{Scrollbar, ScrollbarMode},
+    scroll::Scrollbar,
     theme::ActiveTheme as _,
     tooltip::Tooltip,
 };
@@ -320,17 +320,10 @@ impl Render for RecordList {
                         .track_scroll(scroll_handle)
                         .h_full(),
                     )
-                    .child(
-                        Scrollbar::vertical(scroll_handle)
-                            .id(("records-scroll", scroll_idx))
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always)
-                            .styles(|s| {
-                                s.thumb(|t| t.bg(colors::text_muted()).radius(px(5.)))
-                                    .thumb_hover(|t| t.bg(colors::accent()).radius(px(5.)))
-                                    .thumb_active(|t| t.bg(colors::accent()).radius(px(5.)))
-                            }),
-                    ),
+                    .child(RowScroll::scrollbar(
+                        ("records-scroll", scroll_idx),
+                        scroll_handle,
+                    )),
             )
             .on_prepaint(move |bounds, window, _| {
                 let next = ListColumns::for_width((bounds.size.width - Scrollbar::width()).into());
