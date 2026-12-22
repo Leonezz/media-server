@@ -66,4 +66,4 @@ cargo run --release -p analyzer-gpui --bin yams-analyzer
 cargo run --release -p analyzer-gpui --bin yams-analyzer --features linux-desktop
 ```
 
-See the [platform dependencies](.github/workflows/yams-packages.yml), [protocol matrix](README.md#协议支持矩阵) and [technical reference in Chinese](docs/reference.md). The [workspace manifest](Cargo.toml#L60) declares MIT. Run `yams-analyzer --decoder-notices` for the bundled decoder notices.
+See the [platform dependencies](.github/workflows/yams-packages.yml), [protocol matrix](README.md#协议支持矩阵) and [technical reference in Chinese](docs/reference.md). The [workspace manifest](Cargo.toml#L60) declares MIT.

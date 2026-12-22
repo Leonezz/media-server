@@ -31,8 +31,7 @@ openh264-sys2.workspace = true
 h264r-common.workspace = true
 h264r-decoder.workspace = true
 
-codec-hevc.workspace = true
-rusty_h265.workspace = true
+codec-hevc = { workspace = true, features = ["decode"] }
 
 codec-av1 = { workspace = true, features = ["decode"] }
 codec-vp8 = { workspace = true, features = ["decode"] }

@@ -1048,6 +1048,45 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_hevc_pixel_opens_the_coding_unit_in_the_second_segment() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+        let session = Inputs::from_source(
+            analyzer_core::ByteSource::from_bytes(
+                "slices.h265",
+                include_bytes!("../../../../decode/tests/open_gop.h265")
+                    .as_slice()
+                    .into(),
+            ),
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+        )
+        .unwrap();
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == analyzer_core::FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let mut decoder = crate::playback().video();
+        let DecodeState::Ready(frame) = decoder.decode_frame(&session, id) else {
+            panic!("expected the cropped multi-slice IDR");
+        };
+        let trace = decoder
+            .trace_prediction(&session, id, &frame, (1, 32), || false)
+            .unwrap();
+        let origin = trace.origin.unwrap();
+        let slices = &session.picture_references(id).unwrap().slices;
+        assert_eq!(origin.unit, slices[1].sub_unit_id);
+        let first = slices[0].sub_unit_id;
+        let mut store =
+            EngineStore::new(vec![("test".into(), None, PreparedSession::new(session))]);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(first)));
+        let path = reveal_origin(&mut store, origin);
+        assert!(path.contains("coding_tree_unit[3].coding_unit["), "{path}");
+    }
+
+    #[test]
     fn an_uninstalled_reader_and_unrelated_codecs_keep_the_ordinary_tree() {
         let session = Inputs::from_bytes("video.ivf", VIDEO.into(), None).unwrap();
         let unit = session.frames[0].sub_units[0];

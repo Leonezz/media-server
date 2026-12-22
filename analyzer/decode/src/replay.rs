@@ -117,6 +117,14 @@ pub(super) struct Replay<D> {
     decoder: D,
 }
 
+impl<D> Replay<D> {
+    /// Original restart and last complete record. Seek still validates the
+    /// source, revision, track and continuity before reusing this cursor.
+    pub(super) fn record_bounds(&self) -> (FrameId, FrameId) {
+        (self.key, self.last)
+    }
+}
+
 pub(super) enum ReplayGoal {
     Picture(DecodePurpose),
     /// Inspect only the selected unit. A damaged prefix is useful evidence,

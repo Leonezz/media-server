@@ -4,6 +4,7 @@ use analyzer_decode::{
     BlockRect, BoundaryStrengths, DecodeState, LoopFilters, MotionVector, Prediction,
     SampleAdaptiveOffset, VideoDecoder,
 };
+use analyzer_inputs::DecoderParameters;
 use analyzer_playback::dependencies::{InputKind, Link, Observation, ReadRole, Stage};
 use analyzer_playback::prediction::{
     CandidateOrigin, Decision, PredictionTrace, TemporalScale, Weight, Weighting,
@@ -11,7 +12,9 @@ use analyzer_playback::prediction::{
 use analyzer_playback::reconstruction::{
     Component, FilterSettings, Reconstruction, ResidualSource, SaoMerge, Scan, TransformKind,
 };
+use codec_hevc::decode::{AccessUnit, Capture, DecodedPicture, Decoder, Segment};
 use tokio_util::bytes::Bytes;
+use wire_codec::{BitCoding, BitHit, BitPos, InspectFocus, SyntaxValue};
 use yams_diagnostics::{DiagnosticReport, Value, find_source};
 
 // libx265, 10 YUV420 pictures, 94x62 cropped from 96x64, two slices per picture.
@@ -37,8 +40,8 @@ const SPLIT: &[u8] = include_bytes!("split.h265");
 // Translation (4*i, 2*i) with bframes=1:b-adapt=0:b-pyramid=0:weightb=1:weightp=0.
 const TEMPORAL: &[u8] = include_bytes!("tmvp.h265");
 
-fn stream(bytes: &'static [u8]) -> (AnalysisSession, Vec<FrameId>) {
-    let source = ByteSource::from_bytes("sample.h265", Bytes::from_static(bytes));
+fn stream(bytes: impl Into<Bytes>) -> (AnalysisSession, Vec<FrameId>) {
+    let source = ByteSource::from_bytes("sample.h265", bytes.into());
     let session =
         analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::HEVC_ANNEX_B)
             .unwrap();
@@ -292,32 +295,74 @@ fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
         for chroma in &filters.planes[1..] {
             assert_eq!(chroma.deblocked, chroma.output());
         }
-        assert_native_filters(FILTERED, &trace);
+        assert_native_filters(FILTERED, &trace, 0xb2ee9c0138c45965);
     }
 }
 
-/// The ordinary backend applies both filters in one call. Compare every
-/// observed sample before any conversion to a displayable 8-bit plane.
-fn assert_native_filters(data: &[u8], trace: &PredictionTrace) {
-    let mut ordinary = rusty_h265::Decoder::new();
-    ordinary.push_annexb(data, None).unwrap();
-    ordinary.flush();
-    assert_native_window(&ordinary.next_frame().unwrap().picture, trace);
+/// Decode without observations, then verify *every* output sample against
+/// FNV-1a goldens of FFmpeg's uncropped native 4:2:0 rawvideo output. These
+/// fixtures have no crop. Values above eight bits are little-endian u16.
+fn plain_pictures(data: &'static [u8], goldens: &[u64]) -> Vec<DecodedPicture> {
+    let (session, ids) = stream(data);
+    let mut decoder = Decoder::default();
+    let mut pictures = Vec::new();
+    for id in ids {
+        let index = session.picture_references(id).unwrap();
+        let segments = index
+            .slices
+            .iter()
+            .map(|slice| {
+                let unit = session.sub_unit(slice.sub_unit_id).unwrap();
+                Segment {
+                    nal: session.source.slice_bytes(unit.byte_range.clone()).unwrap(),
+                    sets: session.hevc_parameter_sets(unit.id).unwrap(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let picture = decoder
+            .decode(
+                AccessUnit {
+                    id: id.0,
+                    segments: &segments,
+                },
+                Capture::default(),
+                || false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(picture.picture.poc, index.poc);
+        pictures.push(picture);
+    }
+    pictures.sort_by_key(|p| p.picture.poc);
+    assert_eq!(pictures.len(), goldens.len());
+    for (p, &expected) in pictures.iter().zip(goldens) {
+        let bytes = if p.image.bit_depth == 8 { 1 } else { 2 };
+        let mut hash = 0xcbf29ce484222325u64;
+        for &value in p.image.planes.iter().flatten() {
+            for &b in &value.to_le_bytes()[..bytes] {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+        }
+        assert_eq!(
+            hash, expected,
+            "native HEVC picture at POC {}",
+            p.picture.poc
+        );
+    }
+    pictures
 }
 
-fn assert_native_window(picture: &rusty_h265::frame::Picture, trace: &PredictionTrace) {
-    for (region, plane) in trace
-        .filters
-        .as_ref()
-        .unwrap()
-        .planes
-        .iter()
-        .zip(&picture.planes)
-    {
+fn assert_native_filters(data: &'static [u8], trace: &PredictionTrace, expected: u64) {
+    assert_native_window(&plain_pictures(data, &[expected])[0], trace);
+}
+
+fn assert_native_window(picture: &DecodedPicture, trace: &PredictionTrace) {
+    for (c, region) in trace.filters.as_ref().unwrap().planes.iter().enumerate() {
         let n = region.rect.width as usize;
         let x = region.rect.x as usize;
         for (dy, row) in region.output().chunks_exact(n).enumerate() {
-            assert_eq!(row, &plane.row(region.rect.y as usize + dy)[x..x + n]);
+            let start = (region.rect.y as usize + dy) * picture.image.stride(c) + x;
+            assert_eq!(row, &picture.image.planes[c][start..start + n]);
         }
     }
 }
@@ -352,12 +397,15 @@ fn filtered_references_survive_cross_slice_windows_and_out_of_order_seeks() {
     ];
     let (session, ids) = stream(MULTI);
     assert_eq!(ids.len(), 4);
-    let mut ordinary = rusty_h265::Decoder::new();
-    ordinary.push_annexb(MULTI, None).unwrap();
-    ordinary.flush();
-    let display: Vec<_> = (0..4)
-        .map(|_| ordinary.next_frame().unwrap().picture)
-        .collect();
+    let display = plain_pictures(
+        MULTI,
+        &[
+            0x23137d3bef0388a5,
+            0xa18edc3b448e5025,
+            0xea372a418d6884a5,
+            0x35570be290342c25,
+        ],
+    );
     let mut primary = analyzer_decode::playback().video();
     let mut replay = analyzer_decode::playback().video();
     // The lower half belongs to the second slice. The 8×8 window reaches
@@ -375,16 +423,19 @@ fn filtered_references_survive_cross_slice_windows_and_out_of_order_seeks() {
             for input in &plane.groups {
                 if let InputKind::Inter { frame, .. } = input.kind {
                     let poc = session.picture_references(frame).unwrap().poc;
-                    let source = &display[poc as usize].planes[c];
+                    let source = &display[poc as usize].image;
                     for r in &input.reads {
-                        assert_eq!(r.value, source.get(r.at.0 as usize, r.at.1 as usize));
+                        assert_eq!(
+                            r.value,
+                            source.planes[c][r.at.1 as usize * source.stride(c) + r.at.0 as usize]
+                        );
                     }
                 }
             }
         }
         assert_eq!(
             session.picture_references(id).unwrap().poc,
-            i64::from(picture.poc)
+            picture.picture.poc
         );
         assert_eq!(trace.block.slice_index, usize::from(point.1 >= 32));
         assert_native_window(picture, &trace);
@@ -399,8 +450,7 @@ fn filtered_references_survive_cross_slice_windows_and_out_of_order_seeks() {
     }
 }
 
-#[test]
-fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
+fn pcm_idr(first_y: u8) -> (AnalysisSession, [[u8; 3]; 2]) {
     // A 32×16 IDR with two 16×16 PCM CTUs, QP 26. The second segment
     // inherits the first segment's header and updated split_cu context.
     // FFmpeg trace_headers confirms dependent_slice_segment_flag=1 at CTU 1.
@@ -412,14 +462,23 @@ fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
         0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x64, 0x20, 0x00, 0x00, 0x00, 0x01,
         0x44, 0x01, 0xe1, 0x71, 0x81, 0xa4, 0x80,
     ];
-    let samples = [[44, 96, 128], [181, 145, 161]];
+    let samples = [[first_y, 96, 128], [181, 145, 161]];
     for (header, [y, cb, cr]) in [
         ([0xaf, 0x86, 0x80], samples[0]),
         ([0x3c, 0x8d, 0], samples[1]),
     ] {
         data.extend([0, 0, 0, 1, 0x28, 1]);
         data.extend(header);
-        data.extend([y; 256]);
+        if y == 0 {
+            // 256 zero luma samples. The first pair follows a nonzero
+            // alignment byte. Every subsequent pair requires an EPB.
+            data.extend([0, 0]);
+            for _ in 1..128 {
+                data.extend([3, 0, 0]);
+            }
+        } else {
+            data.extend([y; 256]);
+        }
         data.extend([cb; 64]);
         data.extend([cr; 64]);
         data.extend([0xfe, 0x80]);
@@ -429,10 +488,52 @@ fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
         analyzer_inputs::formats::HEVC_ANNEX_B,
     )
     .unwrap();
+    (session, samples)
+}
+
+#[test]
+fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
+    let (session, samples) = pcm_idr(44);
     let id = session.frames.last().unwrap().id;
     let picture = session.picture_references(id).unwrap();
     assert_eq!(picture.slices.len(), 2);
     assert!(!picture.slices[0].dependent && picture.slices[1].dependent);
+    let mut origins = Vec::new();
+    for (segment, samples) in samples.iter().enumerate() {
+        let unit = session
+            .sub_unit(picture.slices[segment].sub_unit_id)
+            .unwrap();
+        let inspect = analyzer_decode::playback()
+            .unit_inspector(&session, unit.id)
+            .unwrap();
+        let view = inspect(&session, unit, None, &mut || false).unwrap();
+        assert!(view.error_message.is_none(), "{:?}", view.error_message);
+        let tree = &view.tree;
+        let root = format!("coding_tree_unit[{segment}].coding_unit[{}]", segment * 4);
+        let cu = tree.find_by_path(&root).unwrap();
+        origins.push(cu.span.start.to_wire_bits()..cu.span.end.to_wire_bits());
+        let selected = tree.arithmetic_group(cu.id).unwrap();
+        let page = inspect(&session, unit, Some(selected), &mut || false).unwrap();
+        assert_eq!(page.tree.find_by_path(&root).unwrap().span, cu.span);
+        for (index, offset, field, value) in [
+            (0, 5, "pcm_sample_luma", samples[0]),
+            (256, 261, "pcm_sample_chroma", samples[1]),
+            (320, 325, "pcm_sample_chroma", samples[2]),
+        ] {
+            let node = page
+                .tree
+                .find_by_path(&format!("{root}.pcm_sample[{index}].{field}"))
+                .unwrap();
+            assert_eq!(node.coding, BitCoding::Bits(8));
+            assert_eq!(node.span.byte_range(), offset..offset + 1);
+            assert_eq!(node.value, SyntaxValue::UInt(u64::from(value)));
+            assert_eq!(view.raw_bytes[offset], value);
+            assert_eq!(
+                page.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+    }
     let state = analyzer_decode::playback()
         .video()
         .decode_frame(&session, id);
@@ -445,6 +546,22 @@ fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
         assert_eq!(trace.block.slice_index, slice);
         assert_eq!(trace.slice, picture.slices[slice].sub_unit_id);
         assert_eq!(trace.unit.decision, Decision::Pcm);
+        assert_eq!(trace.block.mode, Prediction::Pcm);
+        assert_eq!(trace.block.evidence.intra_mode, None);
+        assert_eq!(trace.block.evidence.luma_coded, None);
+        let origin = trace.origin.as_ref().unwrap();
+        assert_eq!(origin.bits, origins[slice]);
+        assert_eq!(origin.resolve(&session).unwrap().id, trace.slice);
+        assert_eq!(
+            frame
+                .blocks
+                .as_ref()
+                .unwrap()
+                .region_at(x, 15)
+                .unwrap()
+                .unit,
+            Some(trace.slice)
+        );
         for (c, v) in samples[slice].into_iter().enumerate() {
             let block = trace.reconstruction.planes[c].as_ref().unwrap();
             assert_eq!(block.source, ResidualSource::Pcm);
@@ -508,7 +625,7 @@ fn edge_sao_without_deblocking_preserves_native_ten_bit_chroma() {
             .iter()
             .all(|g| !matches!(g.kind, InputKind::Sao { .. }))
     );
-    assert_native_filters(EDGE, &trace);
+    assert_native_filters(EDGE, &trace, 0x9a7ec7f44c693063);
     let filters = trace.filters.unwrap();
     assert_eq!(
         filters.settings,
@@ -550,11 +667,30 @@ fn starting_at_cra_skips_rasl_but_keeps_trailing_pictures_decodable() {
     let mut decoder = analyzer_decode::playback().video();
     check_picture(&mut decoder, &session, ids[0], 8);
     for &id in &ids[1..4] {
-        assert!(session.picture_references(id).unwrap().skipped_rasl());
-        assert!(matches!(
-            decoder.decode_frame(&session, id),
-            DecodeState::Undecodable { .. }
-        ));
+        let picture = session.picture_references(id).unwrap();
+        assert!(picture.skipped_rasl());
+        let DecodeState::Undecodable { missing_prereq, .. } = decoder.decode_frame(&session, id)
+        else {
+            panic!("random access cannot display a RASL without the previous GOP");
+        };
+        assert_eq!(missing_prereq.stage(), "hevc.seek");
+        for slice in &picture.slices {
+            let unit = session.sub_unit(slice.sub_unit_id).unwrap();
+            let inspect = analyzer_decode::playback()
+                .unit_inspector(&session, unit.id)
+                .unwrap();
+            let view = inspect(&session, unit, None, &mut || false).unwrap();
+            assert_eq!(
+                view.error_message.as_deref(),
+                Some(missing_prereq.summary())
+            );
+            assert!(view.tree.find_by_path("slice_segment_header").is_some());
+            assert!(view.tree.find_by_path("slice_segment_data").is_none());
+            assert_eq!(
+                view.tree.root().unwrap().span.byte_range(),
+                0..unit.byte_range.len()
+            );
+        }
     }
     check_picture(&mut decoder, &session, ids[4], 9);
 }
@@ -1173,7 +1309,7 @@ fn transquant_bypass_preserves_native_residuals_without_fake_dequantization() {
         0xc, 0x2e, 0x70, 0x1, 0x60, 0x1, 0x92, 0x49, 0x25, 0xb8,
     ];
     let observed = trace_one(BYPASS, (0, 0));
-    assert_native_filters(BYPASS, &observed);
+    assert_native_filters(BYPASS, &observed, 0x1663b290ea89fd70);
     assert!(observed.block.evidence.filters.unwrap().bypass);
     for region in &observed.filters.unwrap().planes {
         assert_eq!(region.pre_filter, region.deblocked);
@@ -1252,7 +1388,7 @@ fn twelve_bit_samples_survive_native_reconstruction() {
         0xb4, 0xa7, 0x60,
     ];
     let observed = trace_one(HIGH, (15, 15));
-    assert_native_filters(HIGH, &observed);
+    assert_native_filters(HIGH, &observed, 0xfe88ad50ff83dfa5);
     let trace = observed.reconstruction;
     assert_eq!(trace.bit_depth, 12);
     for (plane, expected) in trace.planes.into_iter().zip([3350, 89, 3014]) {
@@ -1397,6 +1533,127 @@ fn skipped_cus_can_select_the_second_reference() {
 }
 
 #[test]
+fn eos_before_cra_discards_warm_references_and_skips_the_same_leading_pictures_as_a_cold_seek() {
+    let (base, pictures) = stream(OPEN_GOP);
+    let boundary = base.frame(pictures[4]).unwrap().byte_range.end;
+    // EOS_NUT closes the preceding coded video sequence. The next CRA is
+    // a reset even though the parameter sets happen to be identical.
+    let mut bytes = OPEN_GOP.to_vec();
+    bytes.splice(boundary..boundary, [0, 0, 0, 1, 0x48, 1]);
+    let session = analyzer_inputs::Inputs::from_source(
+        ByteSource::from_bytes("eos.h265", bytes.into()),
+        analyzer_inputs::formats::HEVC_ANNEX_B,
+    )
+    .unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| session.picture_references(f.id).is_some())
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 10);
+    assert!(
+        session
+            .picture_references(ids[5])
+            .unwrap()
+            .dpb
+            .marking
+            .is_random_access_reset()
+    );
+    assert!(
+        ids[6..9]
+            .iter()
+            .all(|&id| session.picture_references(id).unwrap().skipped_rasl())
+    );
+    let mut warm = analyzer_decode::playback().video();
+    check_picture(&mut warm, &session, ids[4], POCS[4]);
+    check_picture(&mut warm, &session, ids[5], POCS[5]);
+    let actual = warm.decode_frame(&session, ids[9]);
+    let cold = analyzer_decode::playback()
+        .video()
+        .decode_frame(&session, ids[9]);
+    assert!(cold.frame().is_some());
+    assert_eq!(actual.frame(), cold.frame());
+    for &id in &ids[6..9] {
+        assert!(matches!(
+            warm.decode_frame(&session, id),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+}
+
+#[test]
+fn damaged_rasl_only_blocks_pictures_that_need_the_previous_gop() {
+    let (source, frames) = stream(OPEN_GOP);
+    // The reference RASL's last CABAC byte is missing. Both segment headers
+    // are intact, so a seek from the CRA can still pass the leading pictures.
+    let segment = source.picture_references(frames[6]).unwrap().slices[1].sub_unit_id;
+    let mut bytes = OPEN_GOP.to_vec();
+    bytes.remove(source.sub_unit(segment).unwrap().byte_range.end - 1);
+    let (session, ids) = stream(bytes);
+    assert_eq!(ids, frames);
+    let playback = analyzer_decode::playback();
+    let trailing = ids[9];
+    let cold = playback.video().decode_frame(&session, trailing);
+    let expected = cold.frame().unwrap();
+    for prefix in [&[4][..], &[4, 5]] {
+        let mut warm = playback.video();
+        for &i in prefix {
+            check_picture(&mut warm, &session, ids[i], POCS[i]);
+        }
+        check_picture(&mut warm, &session, trailing, POCS[9]);
+    }
+    let mut probe = playback.video();
+    check_picture(&mut probe, &session, ids[4], POCS[4]);
+    check_picture(&mut probe, &session, ids[5], POCS[5]);
+    let trace = probe
+        .trace_prediction(&session, trailing, expected, (93, 61), || false)
+        .unwrap();
+    let slice = session.picture_references(trailing).unwrap().slices[1].sub_unit_id;
+    assert_eq!(trace.slice, slice);
+    let inspect = playback.unit_inspector(&session, slice).unwrap();
+    let view = inspect(
+        &session,
+        session.sub_unit(slice).unwrap(),
+        None,
+        &mut || false,
+    )
+    .unwrap();
+    assert!(view.error_message.is_none());
+    assert!(view.tree.find_by_path("slice_segment_data").is_some());
+
+    check_picture(&mut probe, &session, ids[4], POCS[4]);
+    let mut polls = 0;
+    let (stopped, blocked) = probe.decode_for_scan(&session, trailing, || {
+        polls += 1;
+        polls == 5
+    });
+    let DecodeState::Undecodable { missing_prereq, .. } = stopped else {
+        panic!("a cancelled restart cannot produce a picture");
+    };
+    assert_eq!(
+        DiagnosticReport::capture(&missing_prereq).code(),
+        "video.cancelled"
+    );
+    assert_eq!(blocked, None);
+    check_picture(&mut probe, &session, trailing, POCS[9]);
+    // Requesting the damaged picture or a dependent RASL must still fail
+    // on the damaged record. Neither failure may poison the next seek.
+    for &id in &ids[6..9] {
+        let DecodeState::Undecodable { missing_prereq, .. } = probe.decode_frame(&session, id)
+        else {
+            panic!("the missing RASL data was ignored");
+        };
+        assert_eq!(missing_prereq.frame_id(), ids[6]);
+        assert!(matches!(
+            find_source::<wire_codec::WireCodecError>(&missing_prereq),
+            Some(wire_codec::WireCodecError::UnexpectedEof { .. })
+        ));
+        check_picture(&mut probe, &session, trailing, POCS[9]);
+    }
+}
+
+#[test]
 fn sequential_cra_rasl_and_trailing_pictures_reuse_the_previous_gop() {
     let (session, ids) = stream(OPEN_GOP);
     let mut decoder = analyzer_decode::playback().video();
@@ -1420,4 +1677,265 @@ fn sequential_cra_rasl_and_trailing_pictures_reuse_the_previous_gop() {
         assert!(visits < cold_visits, "frame {id:?} redecoded the GOP");
         assert_eq!(stepped.frame().unwrap(), fresh.frame().unwrap());
     }
+}
+
+#[test]
+fn thumbnail_selection_follows_the_active_hevc_format() {
+    // libx265 4:4:4, a 32×32 red IDR with no informational SEI.
+    // All three sequences reuse parameter set IDs on one track.
+    const CHROMA_444: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03,
+        0x00, 0x9e, 0x28, 0x00, 0x00, 0x03, 0x00, 0x00, 0x1e, 0xba, 0x02, 0x40, 0x00, 0x00, 0x00,
+        0x01, 0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x28, 0x00, 0x00, 0x03,
+        0x00, 0x00, 0x1e, 0x90, 0x08, 0x41, 0x0b, 0x2d, 0xd5, 0xc9, 0x95, 0xe0, 0x2d, 0x01, 0x00,
+        0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x19, 0x08, 0x00, 0x00, 0x00, 0x01, 0x44,
+        0x01, 0xc1, 0x73, 0x18, 0x30, 0x08, 0x90, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf, 0x78, 0xf7,
+        0x04, 0x03, 0xff, 0xdb, 0xa3, 0xff, 0xed, 0x27, 0xd2, 0xf6, 0xc5, 0x0c,
+    ];
+    let (session, _) = stream([TRANSLATION, CHROMA_444, TRANSLATION].concat());
+    let keys: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert!(keys.iter().all(|f| f.track_id == keys[0].track_id));
+    let playback = analyzer_decode::playback();
+    let mut decoder = playback.video();
+    let middle = keys[1].id;
+    assert!(!decoder.supports_thumbnail(&session, middle));
+    assert!(decoder.decode_frame(&session, middle).frame().is_none());
+    let slice = session.picture_references(middle).unwrap().slices[0].sub_unit_id;
+    let unit = session.sub_unit(slice).unwrap();
+    let inspect = playback.unit_inspector(&session, slice).unwrap();
+    let view = inspect(&session, unit, None, &mut || false).unwrap();
+    assert!(
+        view.tree
+            .find_by_path("slice_segment_header.slice_type")
+            .is_some()
+    );
+    assert_eq!(
+        view.raw_bytes.as_ref(),
+        session.source.slice(unit.byte_range.clone()).unwrap()
+    );
+    for key in [keys[2], keys[0]] {
+        assert!(decoder.supports_thumbnail(&session, key.id));
+        assert!(matches!(
+            decoder.decode_thumbnail(&session, key.id, || false),
+            DecodeState::Ready(_)
+        ));
+    }
+    assert!(!decoder.supports_thumbnail(&session, middle));
+}
+
+#[test]
+fn unit_inspection_keeps_complete_nal_coordinates_through_cra_and_cancellation() {
+    let (session, ids) = stream(OPEN_GOP);
+    let playback = analyzer_decode::playback();
+    let mut cursor = playback.video();
+    check_picture(&mut cursor, &session, ids[4], POCS[4]);
+    for frame in [ids[6], ids[0], ids[5], ids[8]] {
+        let picture = session.picture_references(frame).unwrap();
+        for (i, slice) in picture.slices.iter().enumerate() {
+            let id = slice.sub_unit_id;
+            let unit = session.sub_unit(id).unwrap();
+            let inspect = playback.unit_inspector(&session, id).unwrap();
+            let bytes = session.source.slice_bytes(unit.byte_range.clone()).unwrap();
+            let sets = session.hevc_parameter_sets(id).unwrap();
+            let (_, start) = sets.slice_and_data(&bytes).unwrap();
+            // The stop signal is a pulse during replay, not a permanent flag.
+            let mut polls = 0;
+            let cancelled = inspect(&session, unit, None, &mut || {
+                polls += 1;
+                polls == 5
+            })
+            .unwrap_err();
+            assert_eq!(
+                DiagnosticReport::capture(&cancelled).code(),
+                "video.cancelled"
+            );
+            assert!(
+                inspect(
+                    &session,
+                    unit,
+                    Some(InspectFocus::Byte(bytes.len())),
+                    &mut || false
+                )
+                .is_err()
+            );
+            let mut wrong = unit.clone();
+            wrong.byte_range.start += 1;
+            assert!(inspect(&session, &wrong, None, &mut || false).is_err());
+
+            let first = inspect(&session, unit, None, &mut || false).unwrap();
+            assert!(first.error_message.is_none(), "{:?}", first.error_message);
+            let path = format!("substream[0].symbols.coding_tree_unit[{}]", 3 * i);
+            let ctu = first.tree.find_by_path(&path).unwrap();
+            for focus in [
+                first.tree.arithmetic_group(ctu.id).unwrap(),
+                InspectFocus::Byte(ctu.span.start.byte as usize),
+            ] {
+                let page = inspect(&session, unit, Some(focus), &mut || false).unwrap();
+                assert!(page.belongs_to(&session));
+                assert_eq!(page.target, unit.inspect_target);
+                assert_eq!(page.raw_bytes, bytes);
+                assert!(page.error_message.is_none(), "{:?}", page.error_message);
+                let tree = &page.tree;
+                let root = tree.root().unwrap();
+                assert_eq!(root.span.byte_range(), 0..bytes.len());
+                let payload = tree.find_by_path("ebsp_payload").unwrap();
+                assert_eq!(payload.parent, Some(root.id));
+                assert_eq!(payload.span.byte_range(), 2..bytes.len());
+                assert_eq!(
+                    tree.find_by_path("nal_unit_type").unwrap().span.start,
+                    BitPos::new(0, 1)
+                );
+                assert_eq!(
+                    tree.find_by_path("slice_segment_header")
+                        .unwrap()
+                        .span
+                        .byte_range(),
+                    2..start
+                );
+                assert_eq!(tree.find_by_path(&path).unwrap().span, ctu.span);
+                assert_eq!(
+                    tree.find_by_path("slice_segment_data")
+                        .unwrap()
+                        .span
+                        .byte_range(),
+                    start..bytes.len()
+                );
+                assert!(!tree.output_budget_exhausted);
+            }
+        }
+    }
+    check_picture(&mut cursor, &session, ids[5], POCS[5]);
+}
+
+#[test]
+fn damaged_segment_still_returns_its_own_prefix_and_wire_diagnostic() {
+    let (original, ids) = stream(OPEN_GOP);
+    let owner = original.picture_references(ids[0]).unwrap().slices[1].sub_unit_id;
+    let end = original.sub_unit(owner).unwrap().byte_range.end;
+    let (session, ids) = stream(&OPEN_GOP[..end - 1]);
+    let id = session.picture_references(ids[0]).unwrap().slices[1].sub_unit_id;
+    let unit = session.sub_unit(id).unwrap();
+    let inspect = analyzer_decode::playback()
+        .unit_inspector(&session, id)
+        .unwrap();
+    let view = inspect(&session, unit, None, &mut || false).unwrap();
+    assert!(view.error_message.is_some());
+    assert_eq!(&view.raw_bytes[..], &OPEN_GOP[unit.byte_range.clone()]);
+    assert!(!view.tree.diagnostics.is_empty());
+    assert!(
+        view.tree
+            .find_by_path("slice_segment_header.slice_type")
+            .is_some()
+    );
+    let preload = view
+        .tree
+        .find_by_path("substream[0].symbols.ivl_offset")
+        .unwrap();
+    assert_eq!(preload.coding, BitCoding::Bits(9));
+    assert_eq!(
+        view.tree.node_at_bit(preload.span.start),
+        BitHit::Node(preload.id)
+    );
+}
+
+#[test]
+fn pcm_origin_includes_physical_escapes_and_reopens_the_same_cu() {
+    let (session, _) = pcm_idr(0);
+    let id = session.frames.last().unwrap().id;
+    let playback = analyzer_decode::playback();
+    let state = playback.video().decode_frame(&session, id);
+    let trace = playback
+        .video()
+        .trace_prediction(&session, id, state.frame().unwrap(), (2, 0), || false)
+        .unwrap();
+    let origin = trace.origin.as_ref().unwrap();
+    let unit = origin.resolve(&session).unwrap();
+    assert_eq!(unit.id, trace.slice);
+    let inspect = playback.unit_inspector(&session, unit.id).unwrap();
+    let page = inspect(
+        &session,
+        unit,
+        Some(InspectFocus::Byte((origin.bits.start / 8) as usize)),
+        &mut || false,
+    )
+    .unwrap();
+    let tree = &page.tree;
+    assert_eq!(
+        tree.ebsp_escapes,
+        (0..127).map(|i| 7 + 3 * i).collect::<Vec<_>>()
+    );
+    let cu = tree
+        .find_by_path("coding_tree_unit[0].coding_unit[0]")
+        .unwrap();
+    assert_eq!(
+        origin.bits,
+        cu.span.start.to_wire_bits()..cu.span.end.to_wire_bits()
+    );
+    assert_eq!(
+        origin.bits.end - origin.bits.start,
+        u64::from(cu.span.effective_bits) + 127 * 8
+    );
+    let cb = tree
+        .find_by_path("pcm_sample[256].pcm_sample_chroma")
+        .unwrap();
+    assert_eq!(cb.span.byte_range(), 388..389);
+    assert_eq!(cb.value, SyntaxValue::UInt(96));
+    assert_eq!(
+        tree.node_at_bit(BitPos::from_byte(388)),
+        BitHit::Node(cb.id)
+    );
+    assert!(matches!(
+        tree.node_at_bit(BitPos::from_byte(7)),
+        BitHit::EmulationPreventionByte { .. }
+    ));
+}
+
+#[test]
+fn a_cu_with_no_cabac_refill_keeps_its_slice_without_claiming_adjacent_bits() {
+    let (session, ids) = stream(TRANSLATION);
+    let playback = analyzer_decode::playback();
+    let mut replay = playback.video();
+    let mut saw_empty = false;
+    let mut saw_nonempty = false;
+    for id in ids {
+        let state = playback.video().decode_frame(&session, id);
+        let frame = state.frame().unwrap();
+        let map = frame.blocks.as_ref().unwrap();
+        let slice = session.picture_references(id).unwrap().slices[0].sub_unit_id;
+        let unit = session.sub_unit(slice).unwrap();
+        let inspect = playback.unit_inspector(&session, slice).unwrap();
+        let view = inspect(&session, unit, None, &mut || false).unwrap();
+        for (x, y) in [(0, 0), (32, 32)] {
+            let trace = replay
+                .trace_prediction(&session, id, frame, (x, y), || false)
+                .unwrap();
+            assert_eq!(trace.slice, slice);
+            assert_eq!(map.region_at(x, y).unwrap().unit, Some(slice));
+            let index = trace.block.unit.y / 4 * 16 + trace.block.unit.x / 4;
+            let cu = view
+                .tree
+                .find_by_path(&format!(
+                    "coding_tree_unit[{}].coding_unit[{index}]",
+                    trace.block.address
+                ))
+                .unwrap();
+            let bits = cu.span.start.to_wire_bits()..cu.span.end.to_wire_bits();
+            if bits.is_empty() {
+                saw_empty = true;
+                assert_eq!(cu.span.effective_bits, 0);
+                assert_eq!(trace.origin, None);
+            } else {
+                saw_nonempty = true;
+                let origin = trace.origin.unwrap();
+                assert_eq!(origin.resolve(&session), Some(unit));
+                assert_eq!(origin.bits, bits);
+            }
+        }
+    }
+    assert!(saw_empty && saw_nonempty);
 }

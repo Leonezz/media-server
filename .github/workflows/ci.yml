@@ -118,6 +118,10 @@ jobs:
               fi
             done <<< "$graph"
           done
+          check_deps analyzer-decode 'rusty_h265'
+          check_deps codec-hevc 'rusty_h265|analyzer-[a-z-]+' --features decode
+          cargo test -p codec-hevc --no-default-features
+          cargo test -p codec-hevc --features decode
           cargo test -p analyzer-core --no-default-features --test host
           check_deps analyzer-gpui 'fxprof-processed-profile|pprof'
           check_deps analyzer-gpui 'fxprof-processed-profile|pprof' --features linux-desktop
