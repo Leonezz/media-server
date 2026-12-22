@@ -50,6 +50,7 @@ impl MediaInspector {
                 }
             }),
             cx.observe(&services.engine, |_, _, cx| cx.notify()),
+            cx.observe(&services.video_preview, |_, _, cx| cx.notify()),
             cx.observe(&services.viewport, |this, _, cx| {
                 if this
                     .services
@@ -165,6 +166,17 @@ impl Render for MediaInspector {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
+        if let Some(step) = self.services.video_preview.read(cx).shown() {
+            return outer.child(
+                group()
+                    .child(heading(format!(
+                        "{} · #{}",
+                        t!("inspector_video"),
+                        step.id.0
+                    )))
+                    .child(note(t!("video_play_inspect"))),
+            );
+        }
         if tab.media_gap() {
             return outer.child(details.child(self.gap(cx)));
         }

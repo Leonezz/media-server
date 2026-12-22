@@ -106,10 +106,11 @@ impl MediaStage {
         });
         let previews = cx.observe(&services.previews, |_, _, cx| cx.notify());
         let sub_audio = cx.observe(&services.audio_context, |_, _, cx| cx.notify());
+        let sub_video = cx.observe(&services.video_preview, |_, _, cx| cx.notify());
         Self {
             services,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![sub_engine, sub_vp, sub_audio, previews],
+            _subscriptions: vec![sub_engine, sub_vp, sub_audio, sub_video, previews],
         }
     }
 }
@@ -286,6 +287,9 @@ fn comparison(
 
 impl MediaStage {
     fn stage_content(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if let Some(step) = self.services.video_preview.read(cx).shown() {
+            return crate::views::video::playing(&self.services, step, cx);
+        }
         let store = self.services.engine.read(cx);
         if matches!(
             store.active_tab().analysis_view,

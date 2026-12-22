@@ -617,10 +617,17 @@ impl Render for AnalyzerWorkbench {
                     && (this.focus_handle.is_focused(w)
                         || this.stage.focus_handle(cx).is_focused(w)
                         || this.services.audio_context.read(cx).focus.is_focused(w))
-                    && this
-                        .services
-                        .audio_context
-                        .update(cx, crate::stores::AudioContextStore::toggle_playback)
+                    && match this.services.engine.read(cx).active_tab().analysis_view {
+                        AnalysisView::Video => this
+                            .services
+                            .video_preview
+                            .update(cx, crate::stores::VideoPreview::toggle),
+                        AnalysisView::Audio => this
+                            .services
+                            .audio_context
+                            .update(cx, crate::stores::AudioContextStore::toggle_playback),
+                        _ => false,
+                    }
                 {
                     cx.stop_propagation();
                 }

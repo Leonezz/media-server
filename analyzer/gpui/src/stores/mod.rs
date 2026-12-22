@@ -2,6 +2,7 @@ mod audio_context;
 pub mod engine_store;
 mod playback;
 pub(crate) mod previews;
+mod video_preview;
 pub mod viewport;
 
 use std::collections::{HashMap, HashSet};
@@ -13,6 +14,7 @@ use gpui::{App, Entity, Window};
 pub use audio_context::AudioContextStore;
 pub use engine_store::EngineStore;
 pub(crate) use playback::{ListenChannel, MonitorMode, PlaybackStatus};
+pub(crate) use video_preview::VideoPreview;
 pub use viewport::ViewportStore;
 
 /// Shared command dispatcher bundle injected into GPUI panels and presenters.
@@ -21,6 +23,7 @@ pub struct AppServices {
     pub engine: Entity<EngineStore>,
     pub viewport: Entity<ViewportStore>,
     pub audio_context: Entity<AudioContextStore>,
+    pub(crate) video_preview: Entity<VideoPreview>,
     pub(crate) previews: Entity<previews::Previews>,
 }
 

@@ -73,6 +73,22 @@ pub struct PresentationPoint {
     /// Measured or declared duration, in microseconds. Zero means unavailable.
     pub duration: u32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoStep {
+    pub id: FrameId,
+    /// Absent for elementary streams without a media clock.
+    pub at: Option<i64>,
+}
+
+impl VideoStep {
+    pub fn at_record(session: &AnalysisSession, id: FrameId) -> Self {
+        Self {
+            id,
+            at: session.frame_time(id).map(|t| t.micros()),
+        }
+    }
+}
 impl PresentationPoint {
     pub fn end(self) -> i64 {
         self.at.saturating_add(i64::from(self.duration))
@@ -282,6 +298,45 @@ impl PresentationLanes<'_> {
 }
 
 impl SessionState {
+    /// Use the same order as the time axis, including the record tie-breaker.
+    /// Untimed streams have only a source order. Never invent a timestamp or
+    /// turn a configuration or hidden reconstruction into a visible frame.
+    pub fn video_steps(
+        &self,
+        track: TrackId,
+        after: Option<VideoStep>,
+    ) -> impl Iterator<Item = VideoStep> + '_ {
+        let clock = self.timeline_model.presentation.track(track);
+        // With a partially timestamped stream an unclocked starting record
+        // has no rank on the presentation axis. Stay in source order for
+        // that run instead of silently jumping back to the first timestamp.
+        let source_order = clock.is_none() || after.is_some_and(|p| p.at.is_none());
+        let points = clock
+            .filter(|t| t.kind == TrackKind::Video && !source_order)
+            .map_or(&[][..], PresentationTrack::points);
+        let start = after
+            .and_then(|p| p.at.map(|at| (at, p.id)))
+            .map_or(0, |key| points.partition_point(|p| p.key() <= key));
+        let frames = self.session.track_frames(track);
+        let raw = if source_order {
+            after.map_or(0, |p| frames.partition_point(|&id| id <= p.id))
+        } else {
+            frames.len()
+        };
+        points[start..]
+            .iter()
+            .map(|p| VideoStep {
+                id: p.id,
+                at: Some(p.at),
+            })
+            .chain(frames.range(raw..frames.len()).filter_map(|&id| {
+                let frame = self.session.frame(id)?;
+                matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                    .then_some(VideoStep { id, at: None })
+            }))
+            .filter(|p| self.session.presentation().has_display(p.id) != Some(false))
+    }
+
     pub fn presentation_position(&self) -> Option<(TrackId, i64)> {
         if let analyzer_core::EntityAnchor::TrackTime { track, pts_us } = self.selection.anchor {
             return Some((track, pts_us));
@@ -332,6 +387,41 @@ impl SessionState {
 mod tests {
     use super::*;
     use analyzer_inputs::demo;
+
+    #[test]
+    fn video_preview_keeps_display_order_and_can_resume_an_unclocked_sequence() {
+        let mut session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        session.frames[7].pts_ms = 66;
+        session.frames[9].pts_ms = 54;
+        let video = session.frames[7].track_id;
+        let audio = session.frames[4].track_id;
+        let tab = SessionState::new(crate::SessionId(1), "demo".into(), None, false, session).0;
+        let steps = tab.video_steps(video, None).collect::<Vec<_>>();
+        assert!(
+            steps
+                .windows(2)
+                .all(|pair| (pair[0].at, pair[0].id) < (pair[1].at, pair[1].id))
+        );
+        let seek = steps.iter().position(|p| p.id == FrameId(9)).unwrap();
+        assert!(steps[seek + 1..].iter().any(|p| p.id == FrameId(7)));
+        assert!(
+            tab.video_steps(video, Some(steps[seek]))
+                .eq(steps[seek + 1..].iter().copied())
+        );
+        assert!(tab.video_steps(audio, None).next().is_none());
+        let start = VideoStep {
+            id: FrameId(7),
+            at: None,
+        };
+        let next = tab.video_steps(video, Some(start)).next().unwrap();
+        assert_eq!(
+            next,
+            VideoStep {
+                id: FrameId(9),
+                at: None
+            }
+        );
+    }
 
     #[test]
     fn real_gaps_remain_unselectable_and_exact_boundaries_choose_the_next_frame() {

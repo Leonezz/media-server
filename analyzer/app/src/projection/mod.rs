@@ -22,7 +22,8 @@ pub use overview::{
 mod prediction;
 mod presentation;
 pub use presentation::{
-    PresentationIndex, PresentationLanes, PresentationPoint, PresentationTrack, frame_badge,
+    PresentationIndex, PresentationLanes, PresentationPoint, PresentationTrack, VideoStep,
+    frame_badge,
 };
 mod record_map;
 pub use record_map::{RecordLane, RecordMap, RecordPart, RecordPartKind};

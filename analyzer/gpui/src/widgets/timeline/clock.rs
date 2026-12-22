@@ -252,7 +252,14 @@ impl Timeline {
                 ),
             );
         };
-        let cursor = selected_time(tab, &lanes);
+        let playing = self
+            .services
+            .video_preview
+            .read(cx)
+            .shown()
+            .and_then(|p| p.at)
+            .or_else(|| self.services.audio_context.read(cx).playback_time_us(cx));
+        let cursor = playing.or_else(|| selected_time(tab, &lanes));
         let state = self.clocks.active(engine);
         let mut span = state.view.map_or(total, |range| range.within(total));
         if let Some(fraction) = pan {
@@ -282,8 +289,7 @@ impl Timeline {
         let drag = self.interaction.drag;
         let hover = self.interaction.hover;
         let range = drag.or_else(|| selected_range(tab));
-        let playing = self.services.audio_context.read(cx).playback_time_us(cx);
-        let playhead = playing.or(cursor);
+        let playhead = cursor;
         let focus = playhead
             .filter(|&p| span.contains(p))
             .map_or(0.5, |p| span.fraction(p));

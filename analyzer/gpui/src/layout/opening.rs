@@ -56,6 +56,7 @@ impl AnalyzerWindow {
             previews: cx
                 .new(|cx| crate::stores::previews::Previews::new(engine.clone(), viewport, cx)),
             audio_context: cx.new(|cx| AudioContextStore::new(engine.clone(), cx)),
+            video_preview: cx.new(|cx| crate::stores::VideoPreview::new(engine.clone(), cx)),
         };
         let live_bar = cx.new(|cx| LiveBar::new(services.clone(), window, cx));
         window.set_window_title("YAMS Analyzer");

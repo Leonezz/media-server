@@ -348,6 +348,7 @@ impl Timeline {
         })
         .detach();
         let sub_play = cx.observe(&services.audio_context, |_, _, cx| cx.notify());
+        let sub_video = cx.observe(&services.video_preview, |_, _, cx| cx.notify());
         let sub_engine = cx.observe(&services.engine, |_, _, cx| cx.notify());
         let sub_vp = cx.observe(&services.viewport, |_, _, cx| cx.notify());
         Self {
@@ -359,7 +360,7 @@ impl Timeline {
             interaction: Default::default(),
             waveforms: Default::default(),
             pictures: Default::default(),
-            _subscriptions: vec![sub_engine, sub_vp, sub_play],
+            _subscriptions: vec![sub_engine, sub_vp, sub_play, sub_video],
         }
     }
 }
@@ -382,7 +383,11 @@ impl Render for Timeline {
                 .as_ref()
                 .is_some_and(|layout| layout.mode_changed(tab));
         let layout = TimelineLayout::cached(cache, tab);
-        let selected = layout.selected_position(tab);
+        let playing = self.services.video_preview.read(cx).shown();
+        let selected = match playing {
+            Some(step) => layout.frame_position(tab, step.id),
+            None => layout.selected_position(tab),
+        };
         let selection = selected.map(|i| layout.spans[i]);
         // Wait for the lane's first measurement before consuming a pending reveal.
         let vp = self.services.viewport.read(cx);
@@ -413,7 +418,7 @@ impl Render for Timeline {
                 };
                 (req.seq, row.map(|i| layout.spans[i]))
             });
-        if width > 1. && (mode_changed || reveal.is_some() || pan.is_some()) {
+        if width > 1. && (mode_changed || reveal.is_some() || pan.is_some() || playing.is_some()) {
             self.strip_session = Some(tab.id);
             self.services.viewport.update(cx, |vp, _| {
                 if mode_changed && let Some(span) = selection {
@@ -424,6 +429,11 @@ impl Render for Timeline {
                     if let Some((x0, x1)) = target {
                         vp.ensure_timeline_item_visible(x0, x1, layout.total_width);
                     }
+                }
+                if playing.is_some()
+                    && let Some((x0, x1)) = selection
+                {
+                    vp.ensure_timeline_item_visible(x0, x1, layout.total_width);
                 }
                 if let Some(fraction) = pan {
                     vp.timeline_scroll_x =
