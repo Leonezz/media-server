@@ -251,6 +251,10 @@ impl EngineStore {
             .as_deref()
     }
 
+    pub fn active_prediction_stats(&self) -> Option<analyzer_app::PredictionStats> {
+        self.frame_for(self.active_tab())?.picture.prediction_stats
+    }
+
     pub fn active_reference_usage(&self) -> Option<&ReferenceUsage> {
         self.frame_for(self.active_tab())?
             .picture

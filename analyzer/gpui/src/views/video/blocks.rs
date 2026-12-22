@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use analyzer_app::{AppCommand, StageDataKind, project_video_block};
+use analyzer_app::{AppCommand, PredictionStats, StageDataKind, project_video_block};
 use analyzer_core::EntityAnchor;
 use analyzer_playback::{
     DecodedVideoFrame, GridSampling,
@@ -178,6 +178,29 @@ impl Band {
             Self::Mode(Prediction::Pcm) => ("PCM".into(), colors::text_muted()),
         }
     }
+
+    fn cells(self, stats: PredictionStats) -> u64 {
+        match self {
+            Self::L0 => stats.l0_only,
+            Self::L1 => stats.l1_only,
+            Self::Both => stats.both,
+            Self::NoRef => stats.cells - stats.referenced(),
+            // A partial grid never supplies a whole-picture measurement.
+            Self::Unknown => 0,
+            Self::Mode(Prediction::Intra) => stats.intra,
+            Self::Mode(Prediction::Inter) => stats.inter,
+            Self::Mode(Prediction::Skip) => stats.skip,
+            Self::Mode(Prediction::Direct) => stats.direct,
+            Self::Mode(Prediction::Pcm) => stats.pcm,
+        }
+    }
+}
+
+fn tint(overlay: BlockOverlay, color: Hsla) -> Hsla {
+    match overlay {
+        BlockOverlay::References | BlockOverlay::Prediction => color.opacity(0.54),
+        _ => color,
+    }
 }
 
 fn block_color(overlay: BlockOverlay, block: VideoBlock, depth: u8) -> Option<Hsla> {
@@ -332,12 +355,12 @@ pub(super) fn overview(
             let Some(color) = color else {
                 return Rgba([0; 4]);
             };
-            let color = color.to_rgb();
+            let color = tint(video.blocks, color).to_rgb();
             Rgba([
                 (color.b * 255.) as u8,
                 (color.g * 255.) as u8,
                 (color.r * 255.) as u8,
-                255,
+                (color.a * 255.) as u8,
             ])
         })
     })
@@ -568,7 +591,8 @@ pub(super) fn paint(
                     if (y == rect.y || y == tile.y)
                         && let Some(color) = block_color(video.blocks, block, depth)
                     {
-                        window.paint_quad(fill(image.block_bounds(tile), color));
+                        window
+                            .paint_quad(fill(image.block_bounds(tile), tint(video.blocks, color)));
                     }
                     if (x == rect.x || x == block.unit.x) && (y == rect.y || y == block.unit.y) {
                         let quad = image.block_bounds(block.unit);
@@ -586,7 +610,8 @@ pub(super) fn paint(
             if let Some(edges) = edges
                 && let Ok(path) = edges.build()
             {
-                window.paint_path(path, colors::text_primary().opacity(0.38));
+                let opacity = if step == 4 { 0.15 } else { 0.38 };
+                window.paint_path(path, colors::text_primary().opacity(opacity));
             }
         }
 
@@ -684,6 +709,56 @@ fn swatch(label: impl IntoElement, color: Hsla) -> impl IntoElement {
         .child(label)
 }
 
+fn distribution(mode: BlockOverlay, stats: Option<PredictionStats>) -> Option<AnyElement> {
+    if !matches!(
+        mode,
+        BlockOverlay::Motion | BlockOverlay::References | BlockOverlay::Prediction
+    ) {
+        return None;
+    }
+    let mut row = div().flex_none().flex().items_center().gap_2();
+    let Some(stats) = stats else {
+        return Some(row.child(t!("video_grid_unmeasured")).into_any_element());
+    };
+    let used = stats.referenced();
+    let summary = if stats.intra == stats.cells {
+        t!("video_all_intra", count = stats.cells)
+    } else if used == 0 {
+        t!("video_no_motion", count = stats.cells)
+    } else if mode == BlockOverlay::Motion && stats.displaced == 0 {
+        t!("video_all_static", count = used)
+    } else if mode == BlockOverlay::Motion {
+        t!("video_displaced", moving = stats.displaced, count = used)
+    } else {
+        t!("video_grid_total", count = stats.cells)
+    };
+    row = row.child(summary);
+    if mode != BlockOverlay::Motion {
+        let mut bar = div()
+            .flex()
+            .w(px(88.))
+            .h(px(7.))
+            .rounded_sm()
+            .overflow_hidden();
+        for band in Band::legend(mode) {
+            let count = band.cells(stats);
+            if count == 0 {
+                continue;
+            }
+            let (label, color) = band.swatch();
+            bar = bar.child(
+                div()
+                    .h_full()
+                    .w(gpui::relative(count as f32 / stats.cells as f32))
+                    .bg(color),
+            );
+            row = row.child(swatch(format!("{label} {count}"), color));
+        }
+        row = row.child(bar);
+    }
+    Some(row.into_any_element())
+}
+
 pub(super) fn readout(
     services: &AppServices,
     cx: &App,
@@ -705,6 +780,8 @@ pub(super) fn readout(
         .text_xs()
         .whitespace_nowrap()
         .overflow_x_scroll();
+    let stats = services.engine.read(cx).active_prediction_stats();
+    row = row.children(distribution(video.blocks, stats));
     let Some(block) = video.probe().and_then(|(x, y)| map.at(x, y)) else {
         let details = map.sampling();
         let message = if video.blocks == BlockOverlay::Motion {
@@ -733,9 +810,11 @@ pub(super) fn readout(
                 .child(swatch("L0", motion_color(0)))
                 .child(swatch("L1", motion_color(1)));
         }
-        for band in Band::legend(video.blocks) {
-            let (label, color) = band.swatch();
-            row = row.child(swatch(label, color));
+        if stats.is_none() {
+            for band in Band::legend(video.blocks) {
+                let (label, color) = band.swatch();
+                row = row.child(swatch(label, color));
+            }
         }
         return Some(
             row.text_color(colors::text_secondary())

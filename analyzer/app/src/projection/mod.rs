@@ -43,8 +43,8 @@ pub use reconstruction::{
     project_reconstruction,
 };
 pub use reference_usage::{
-    ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSlot, ReferenceUsage,
-    project_reference_point,
+    PredictionStats, ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSlot,
+    ReferenceUsage, project_reference_point,
 };
 pub use stage::*;
 pub use timeline::*;
