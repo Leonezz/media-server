@@ -283,6 +283,7 @@ impl AudioDecoder for Ac3Decoder {
             check(cancelled)?;
             self.active = Some((access.position, decoder));
             Ok(DecodedAudioChunk {
+                gaps: Vec::new(),
                 layout,
                 sample_rate: cfg.sample_rate(),
                 samples: output.samples,

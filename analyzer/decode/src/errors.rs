@@ -315,10 +315,6 @@ pub(crate) enum AudioIssue {
     MissingChannels,
     #[error("Invalid PCM returned by AAC decoder")]
     InvalidPcm,
-    #[error("Coded frame exceeds the Opus size limit")]
-    FrameLimit(usize),
-    #[error("Decoded Opus duration does not match the packet")]
-    Duration { expected: usize, actual: usize },
     #[context(from = AnalyzerError, diagnostic)]
     #[error("Audio sample data unavailable")]
     Data,
@@ -372,10 +368,6 @@ impl AudioIssue {
         )
     }
 
-    pub(crate) fn opus_reason(error: &::opus::Error) -> Reason {
-        reason!("opus.decoder", status = error.code() as i32)
-    }
-
     #[track_caller]
     pub(crate) fn at(self, frame: &MediaFrame, stage: &'static str) -> DecodeError {
         if matches!(self, Self::Cancelled) {
@@ -421,12 +413,6 @@ impl Diagnostic for AudioIssue {
             Self::AdtsRange => reason!("aac.adts_range"),
             Self::MissingChannels => reason!("aac.missing_channels"),
             Self::InvalidPcm => reason!("aac.invalid_pcm"),
-            Self::FrameLimit(bytes) => reason!("opus.frame_length", bytes = *bytes),
-            Self::Duration { expected, actual } => reason!(
-                "opus.decoded_duration",
-                expected_samples = *expected,
-                actual_samples = *actual
-            ),
             Self::Data(source) => source.diagnostic_or("audio.data"),
             Self::Adts(source) => source.diagnostic_or("aac.adts"),
             Self::AacHeader(source) => source.diagnostic_or("aac.header"),

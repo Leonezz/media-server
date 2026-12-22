@@ -91,7 +91,7 @@ impl Evidence {
         }
         let analysis = store.active_audio_analysis()?.ok()?;
         let sample = match tab.audio_focus.scope {
-            AudioScope::Frame => tab.audio_focus.sample,
+            AudioScope::Frame => tab.audio_focus.frame_sample(analysis.samples_per_channel),
             AudioScope::Context => {
                 let plot = services.audio_context.read(cx).visible_plot(cx);
                 if plot.is_some_and(|p| p.gap_selection().is_some()) {
@@ -394,6 +394,7 @@ mod tests {
             series: Vec::new(),
         };
         DecodedAudioChunk {
+            gaps: Vec::new(),
             sample_rate: 48_000,
             layout: ChannelLayout::stereo(),
             samples: vec![0.; 2 * 1152],
@@ -411,6 +412,22 @@ mod tests {
             })),
         }
         .analysis()
+    }
+
+    #[test]
+    fn switching_to_a_shorter_frame_keeps_its_evidence_without_the_old_cursor() {
+        let focus = analyzer_app::AudioFocus {
+            scope: AudioScope::Frame,
+            sample: Some(1_200),
+            ..Default::default()
+        };
+        let analysis = frame();
+        let selected = focus.frame_sample(analysis.samples_per_channel);
+        let evidence =
+            Evidence::new(SourceId::allocate(), FrameId(4), &analysis, selected).unwrap();
+        assert_eq!(evidence.sample, None);
+        assert!(evidence.matches(&(0..576)));
+        assert_eq!(focus.frame_sample(1_920), Some(1_200));
     }
 
     #[test]

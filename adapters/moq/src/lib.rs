@@ -1525,6 +1525,62 @@ mod tests {
     }
 
     #[test]
+    fn opus_clock_follows_declared_streams_and_survives_a_rejected_object() {
+        use crate::errors::MoqAdapterError;
+        use codec_opus::errors::OpusCodecError;
+
+        let config = AudioConfig::Opus(OpusConfig {
+            channels: ChannelLayout::Channels(3),
+            ..Default::default()
+        });
+        let (track, _) = crate::codec_bridge::build_audio_msf_track(&config, None).unwrap();
+        let mut undeclared = track.clone();
+        undeclared.init_data = None;
+        assert!(matches!(
+            crate::codec_bridge::decode_audio_config_from_track(&undeclared),
+            Err(MoqAdapterError::UnsupportedCodec("missing_opus_head"))
+        ));
+        let mut ingest = MoqIngestEngine::new();
+        let catalog = MsfCatalogDocument::Snapshot(MsfCatalog {
+            tracks: vec![track],
+            ..Default::default()
+        })
+        .to_json_vec()
+        .unwrap();
+        ingest.on_catalog_object(&catalog).unwrap();
+        // 2 × 2.5 ms stereo CBR plus 1 × 5 ms mono. In single-stream
+        // framing the first TOC would imply an odd Code 1 payload.
+        let data = Bytes::from_static(&[0xe5, 2, 0xff, 0xfe, 0xff, 0xfe, 0xeb, 1, 0xff, 0xfe]);
+        let mut send = |id, props: &[LocProperty], packet| {
+            ingest.on_media_object("audio", GroupId(4), ObjectId(id), props, packet)
+        };
+        send(0, &[LocProperty::Timestamp(10_000)], data.clone()).unwrap();
+        let mut bad = data.to_vec();
+        bad[6] = 0xe3; // the second stream covers only 2.5 ms
+        let err = send(1, &[], Bytes::from(bad)).unwrap_err();
+        assert!(matches!(err, MoqAdapterError::DecodeAudioObject(_)));
+        assert!(matches!(
+            yams_diagnostics::find_source::<OpusCodecError>(&err),
+            Some(OpusCodecError::StreamDuration {
+                stream: 1,
+                expected: 240,
+                actual: 120
+            })
+        ));
+        let short = Bytes::from_static(&[0xe4, 2, 0xff, 0xfe, 0xe0, 0xff, 0xfe]);
+        for (id, packet, pts) in [(1, short, 15_000_000), (2, data, 17_500_000)] {
+            let out = send(id, &[], packet.clone()).unwrap();
+            assert_eq!(out.len(), 1);
+            assert!(out[0].inferred_timestamp);
+            assert_eq!(out[0].frame.get_presentation_timestamp_ns(), pts);
+            assert!(
+                matches!(&out[0].frame, MediaFrame::Audio {frame_info, payload}
+                if frame_info.format.channels.count() == 3 && payload == &packet)
+            );
+        }
+    }
+
+    #[test]
     fn test_moq_multichannel_opus_head_init_data_roundtrip() {
         let surround_opus = AudioConfig::Opus(OpusConfig {
             sample_rate: SampleRate::Hz48000,

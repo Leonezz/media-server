@@ -265,7 +265,7 @@ impl FragmentMux {
                     return self.unconfigured_sample("audio");
                 };
                 require_codec(cfg.codec, frame_info.codec_id)?;
-                cfg.validate_sample(payload)?;
+                let packet_ticks = cfg.validate_sample(payload)?;
                 let raw_ts = frame_info.timestamp_nano;
                 let clock = self.audio.clock.unwrap_or_else(|| {
                     let video_end = self.base_ns.map(|base| {
@@ -279,7 +279,7 @@ impl FragmentMux {
                 let translated_ts = clock.decode_time(raw_ts)?;
                 let floor_ns = self.audio_end_ns().or(self.base_ns).unwrap_or_default();
                 let dts_ns = translated_ts.max(floor_ns);
-                let ticks = cfg.sample_ticks(frame_info, payload);
+                let ticks = cfg.sample_ticks(frame_info, packet_ticks);
                 let step_ns = rescale_ticks_to_ns(u64::from(ticks), cfg.timescale.get());
                 let gap = self
                     .audio_tail

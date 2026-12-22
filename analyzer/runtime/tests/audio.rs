@@ -27,6 +27,9 @@ use analyzer_playback::{AudioDecoder, AudioPurpose, ChannelLayout, DecodeError, 
 use analyzer_runtime::context::analyze_audio_context;
 use tokio_util::bytes::Bytes;
 
+#[path = "audio/opus.rs"]
+mod opus;
+
 const MOVIE: &[u8] = include_bytes!("../../decode/tests/audio.mp4");
 
 fn open(bytes: impl Into<Bytes>) -> AnalysisSession {

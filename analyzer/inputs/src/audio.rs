@@ -1,5 +1,7 @@
 //! Audio capabilities installed by the built-in input bundle. A reader
 //! supplies framing, the binding supplies the grammar and the sample clock.
+use std::num::NonZeroU8;
+
 use analyzer_core::{
     CodecId, CodecKind, FrameKind, InspectTarget, Key, SubUnitKind, TrackAnalyzers,
     TrackCapabilityReason, ViewDescriptor, ViewKind,
@@ -13,12 +15,10 @@ use codec_ac3::{Ac3Config, Ac3Frame};
 use codec_common::audio::{AudioCodecCommon, AudioConfig};
 use codec_mp3::Mp3Frame;
 use codec_opus::{
-    dops::OpusSpecificBox,
-    head::OpusHead,
-    packet::{OpusPacket, OpusPacketSummary},
+    access_unit::OpusAccessUnit, dops::OpusSpecificBox, head::OpusHead, toc::OpusToc,
 };
 use tokio_util::bytes::Bytes;
-use wire_codec::{SyntaxTree, WireDecode, WireFrame, WireInspect};
+use wire_codec::{SyntaxTree, WireDecode, WireFrame, WireInspect, WireInspectWith};
 
 mod demuxed;
 pub use demuxed::{DemuxedAudio, DemuxedRecord};
@@ -71,7 +71,9 @@ pub(crate) struct Syntax {
     badge: &'static str,
     configuration: bool,
     watches: &'static [&'static str],
-    pub trace: fn(Bytes) -> Trace,
+    pub trace: fn(Bytes, PacketLayout) -> Trace,
+    /// Fields in this syntax that need decoder context for a complete read.
+    contextual: Option<fn(&wire_codec::SyntaxNode) -> bool>,
 }
 
 impl Syntax {
@@ -100,7 +102,10 @@ impl Syntax {
     }
 }
 
-fn trace<T: WireInspect<Error: From<wire_codec::WireCodecError>>>(bytes: Bytes) -> Trace {
+fn trace<T: WireInspect<Error: From<wire_codec::WireCodecError>>>(
+    bytes: Bytes,
+    _: PacketLayout,
+) -> Trace {
     let report = T::inspect_bytes(bytes);
     (report.tree, report.parsed.err().map(|e| e.to_string()))
 }
@@ -112,6 +117,7 @@ const ASC: Syntax = Syntax {
     badge: "ASC",
     configuration: true,
     watches: &["audio_object_type", "sampling_frequency_index"],
+    contextual: None,
     trace: trace::<AudioSpecificConfig>,
 };
 pub(crate) const ADTS: Syntax = Syntax {
@@ -121,6 +127,7 @@ pub(crate) const ADTS: Syntax = Syntax {
     badge: "ADTS",
     configuration: false,
     watches: &["sampling_frequency_index", "aac_frame_length"],
+    contextual: None,
     trace: trace::<AdtsFrame>,
 };
 const RAW_DATA_BLOCK: Syntax = Syntax {
@@ -130,6 +137,7 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
     badge: "AAC",
     configuration: false,
     watches: &["id_syn_ele", "element_instance_tag"],
+    contextual: None,
     trace: trace::<RawDataBlockPrefix>,
 };
 const OPUS_HEAD: Syntax = Syntax {
@@ -139,6 +147,7 @@ const OPUS_HEAD: Syntax = Syntax {
     badge: "OpusHead",
     configuration: true,
     watches: &["output_channel_count", "pre_skip"],
+    contextual: None,
     trace: trace::<OpusHead>,
 };
 const DOPS: Syntax = Syntax {
@@ -148,6 +157,7 @@ const DOPS: Syntax = Syntax {
     badge: "dOps",
     configuration: true,
     watches: &["output_channel_count", "pre_skip"],
+    contextual: None,
     trace: trace::<OpusSpecificBox>,
 };
 const OPUS_PACKET: Syntax = Syntax {
@@ -157,7 +167,11 @@ const OPUS_PACKET: Syntax = Syntax {
     badge: "Opus",
     configuration: false,
     watches: &["config", "c"],
-    trace: trace::<OpusPacket>,
+    contextual: Some(OpusAccessUnit::is_contextual),
+    trace: |bytes, layout| {
+        let report = OpusAccessUnit::inspect_bytes_with(bytes, layout.streams);
+        (report.tree, report.parsed.err().map(|e| e.to_string()))
+    },
 };
 const MPEG_FRAME: Syntax = Syntax {
     kind: units::MP3_FRAME,
@@ -170,6 +184,7 @@ const MPEG_FRAME: Syntax = Syntax {
         "sampling_frequency_index",
         "main_data_begin",
     ],
+    contextual: Some(|node| node.desc == Mp3Frame::F.main_data.descriptor()),
     trace: trace::<Mp3Frame>,
 };
 const DAC3: Syntax = Syntax {
@@ -179,6 +194,7 @@ const DAC3: Syntax = Syntax {
     badge: "dac3",
     configuration: true,
     watches: &["fscod", "acmod", "lfeon", "bit_rate_code"],
+    contextual: None,
     trace: trace::<Ac3Config>,
 };
 const SYNCFRAME: Syntax = Syntax {
@@ -188,6 +204,7 @@ const SYNCFRAME: Syntax = Syntax {
     badge: "AC-3",
     configuration: false,
     watches: &["fscod", "frmsizecod", "acmod", "lfeon"],
+    contextual: Some(|node| node.desc == Ac3Frame::F.body.descriptor()),
     trace: trace::<Ac3Frame>,
 };
 
@@ -227,7 +244,6 @@ impl yams_diagnostics::Diagnostic for FrameError {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Framing {
-    pub contextual: fn(&wire_codec::SyntaxNode) -> bool,
     pub length: fn(&[u8]) -> Result<Option<usize>, FrameError>,
     pub parse: fn(Bytes) -> Result<ParsedFrame, FrameError>,
     pub views: &'static [ViewDescriptor],
@@ -253,7 +269,50 @@ impl Framing {
     }
 }
 
-type PacketReader = fn(&[u8]) -> Result<PacketInfo, FrameError>;
+/// A declaration can supply the number of independent coded streams and
+/// an output width different from the channel flag of any single frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PacketLayout {
+    streams: NonZeroU8,
+    channels: Option<u16>,
+}
+
+impl Default for PacketLayout {
+    fn default() -> Self {
+        Self {
+            streams: NonZeroU8::MIN,
+            channels: None,
+        }
+    }
+}
+
+impl PacketLayout {
+    fn from_head(head: &OpusHead) -> Self {
+        Self {
+            streams: head.channel_mapping.stream_count(),
+            channels: Some(head.output_channel_count.get().into()),
+        }
+    }
+
+    pub fn for_frame(session: &crate::AnalysisSession, frame: Option<crate::FrameId>) -> Self {
+        use crate::ingest::flv::FlvSession;
+        let Some(frame) = frame.and_then(|id| session.frame(id)) else {
+            return Self::default();
+        };
+        let Some(provider) = binding(&frame.codec) else {
+            return Self::default();
+        };
+        if let Some(config) = effective_audio_config(session, frame.id) {
+            return (provider.packet_layout)(Some(config)).unwrap_or_default();
+        }
+        provider
+            .flv_layout(session.flv_config_at(frame.byte_range.start).audio_mapping)
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) type Declaration = Option<(CodecId, Option<PacketLayout>)>;
+type PacketReader = fn(&[u8], PacketLayout) -> Result<PacketInfo, FrameError>;
 
 /// A sequence header can be inspected even if its declared sample mapping
 /// needs a different packet grammar. Empty announcements carry no updates.
@@ -266,7 +325,7 @@ pub(crate) struct FlvAudio {
 pub(crate) struct HeaderInfo {
     pub rate: Option<u32>,
     pub channels: Option<u16>,
-    pub packet_syntax: bool,
+    pub packet_layout: Option<PacketLayout>,
 }
 
 pub(super) struct PacketInfo {
@@ -284,13 +343,32 @@ impl PacketInfo {
     }
 }
 
-fn opus_packet(bytes: &[u8]) -> Result<PacketInfo, FrameError> {
-    let packet = OpusPacketSummary::inspect(bytes)?;
+fn opus_layout(config: Option<&AudioConfig>) -> Option<PacketLayout> {
+    match config {
+        None => Some(PacketLayout::default()),
+        Some(AudioConfig::Opus(c)) => match &c.channel_mapping {
+            Some(mapping) => Some(PacketLayout {
+                streams: mapping.stream_count(),
+                channels: Some(c.channels.count().into()),
+            }),
+            None if c.channels.count() <= 2 => Some(PacketLayout::default()),
+            // A transport channel count alone does not describe multiplexing.
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn opus_packet(bytes: &[u8], layout: PacketLayout) -> Result<PacketInfo, FrameError> {
+    let samples = OpusAccessUnit::samples_48k(bytes, layout.streams)?;
+    let duration = std::time::Duration::from_micros(u64::from(samples) * 1_000_000 / 48_000);
     Ok(PacketInfo {
         rate: 48_000,
-        channels: u16::from(packet.toc.channels().get()),
-        samples: packet.total_samples_48k(),
-        duration: format!("{:?}", packet.duration()),
+        channels: layout
+            .channels
+            .unwrap_or_else(|| u16::from(OpusToc::from_byte(bytes[0]).channels().get())),
+        samples,
+        duration: format!("{duration:?}"),
     })
 }
 
@@ -299,7 +377,7 @@ pub(crate) struct Binding {
     common: &'static [AudioCodecCommon],
     pub sample: Option<&'static Syntax>,
     /// Packet grammar is independent of the installed PCM backend.
-    accepts_packet: fn(Option<&AudioConfig>) -> bool,
+    packet_layout: fn(Option<&AudioConfig>) -> Option<PacketLayout>,
     pub mp4_config: Option<&'static Syntax>,
     pub flv: Option<FlvAudio>,
     pub framing: Option<Framing>,
@@ -324,14 +402,14 @@ impl Binding {
         (self.limit)(config)
     }
 
-    pub fn flv_syntax(
-        &self,
-        kind: FrameKind,
-        declaration: Option<(CodecId, bool)>,
-    ) -> Option<&'static Syntax> {
-        let allowed = declaration
+    pub fn flv_layout(&self, declaration: Declaration) -> Option<PacketLayout> {
+        declaration
             .filter(|(id, _)| *id == self.id())
-            .map_or_else(|| (self.accepts_packet)(None), |(_, supported)| supported);
+            .map_or_else(|| (self.packet_layout)(None), |(_, layout)| layout)
+    }
+
+    pub fn flv_syntax(&self, kind: FrameKind, declaration: Declaration) -> Option<&'static Syntax> {
+        let allowed = self.flv_layout(declaration).is_some();
         match kind {
             FrameKind::Config => Some(self.flv.as_ref()?.header),
             FrameKind::Audio if allowed => self.sample,
@@ -340,7 +418,8 @@ impl Binding {
     }
 
     fn packet(&self, config: Option<&AudioConfig>) -> Option<&'static Syntax> {
-        self.sample.filter(|_| (self.accepts_packet)(config))
+        self.sample
+            .filter(|_| (self.packet_layout)(config).is_some())
     }
 
     pub fn mp4_syntax(
@@ -373,7 +452,10 @@ pub(crate) static BUILTINS: &[Binding] = &[
         demuxed: demuxed::aac,
         common: &[AudioCodecCommon::AAC],
         sample: Some(&RAW_DATA_BLOCK),
-        accepts_packet: |c| matches!(c, Some(AudioConfig::AAC(asc)) if RawDataBlockPrefix::matches_config(asc)),
+        packet_layout: |c| {
+            matches!(c, Some(AudioConfig::AAC(asc)) if RawDataBlockPrefix::matches_config(asc))
+                .then(PacketLayout::default)
+        },
         mp4_config: Some(&ASC),
         framing: None,
         flv: Some(FlvAudio {
@@ -388,7 +470,8 @@ pub(crate) static BUILTINS: &[Binding] = &[
                         .sampling_frequency
                         .or_else(|| asc.sampling_frequency_index.get_sampling_frequency()),
                     channels: asc.core_channels().map(u16::from),
-                    packet_syntax: RawDataBlockPrefix::matches_config(&asc),
+                    packet_layout: RawDataBlockPrefix::matches_config(&asc)
+                        .then(PacketLayout::default),
                 }))
             },
             read_packet: None,
@@ -409,10 +492,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         independent: None,
         demuxed: demuxed::opus,
         common: &[AudioCodecCommon::OPUS],
-        accepts_packet: |c| {
-            c.is_none_or(|c| matches!(c, AudioConfig::Opus(info)
-            if info.channels.count() <= 2 && info.channel_mapping.as_ref().is_none_or(|mapping| mapping.family() == 0)))
-        },
+        packet_layout: opus_layout,
         sample: Some(&OPUS_PACKET),
         mp4_config: Some(&DOPS),
         framing: None,
@@ -423,7 +503,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
                 Ok(Some(HeaderInfo {
                     rate: Some(48_000),
                     channels: Some(head.output_channel_count.get().into()),
-                    packet_syntax: head.channel_mapping.family() == 0,
+                    packet_layout: Some(PacketLayout::from_head(&head)),
                 }))
             },
             read_packet: Some(opus_packet),
@@ -436,8 +516,10 @@ pub(crate) static BUILTINS: &[Binding] = &[
             let AudioConfig::Opus(opus) = config else {
                 return None;
             };
-            let family = opus.channel_mapping.as_ref().map_or(0, |m| m.family());
-            (!crate::model::supports_opus_preview(family)).then(|| opus_mapping(family))
+            opus.channel_mapping
+                .as_ref()
+                .filter(|m| !m.can_render())
+                .map(|m| opus_mapping(m.family()))
         },
     },
     Binding {
@@ -446,7 +528,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         ),
         codec: MP3,
         common: &[AudioCodecCommon::MP3, AudioCodecCommon::MP38KHZ],
-        accepts_packet: |_| true,
+        packet_layout: |_| Some(PacketLayout::default()),
         sample: Some(&MPEG_FRAME),
         mp4_config: None,
         flv: None,
@@ -454,7 +536,6 @@ pub(crate) static BUILTINS: &[Binding] = &[
         demuxed: demuxed::fixed,
         limit: |_| None,
         framing: Some(Framing {
-            contextual: |node| node.desc == Mp3Frame::F.main_data.descriptor(),
             length: |bytes| Ok(Mp3Frame::peek_frame_len(bytes)?),
             parse: |bytes| {
                 let frame = Mp3Frame::decode_exact(bytes)?;
@@ -481,7 +562,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         independent: None,
         codec: AC3,
         common: &[AudioCodecCommon::AC3],
-        accepts_packet: |_| true,
+        packet_layout: |_| Some(PacketLayout::default()),
         sample: Some(&SYNCFRAME),
         mp4_config: Some(&DAC3),
         flv: None,
@@ -489,7 +570,6 @@ pub(crate) static BUILTINS: &[Binding] = &[
         demuxed: demuxed::fixed,
         limit: |_| None,
         framing: Some(Framing {
-            contextual: |node| node.desc == Ac3Frame::F.body.descriptor(),
             length: |bytes| Ok(Ac3Frame::peek_frame_len(bytes)?),
             parse: |bytes| {
                 let frame = Ac3Frame::decode_exact(bytes)?;
@@ -535,6 +615,12 @@ fn syntaxes() -> impl Iterator<Item = &'static Syntax> {
             .into_iter()
             .flatten()
     }))
+}
+
+pub(crate) fn contextual_unit(node: &wire_codec::SyntaxNode) -> Option<SubUnitKind> {
+    syntaxes()
+        .find(|syntax| syntax.contextual.is_some_and(|matches| matches(node)))
+        .map(|syntax| syntax.kind)
 }
 
 pub(crate) fn by_target(target: InspectTarget) -> Option<&'static Syntax> {

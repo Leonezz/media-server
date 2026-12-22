@@ -644,19 +644,16 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                         let pitch = width / bins as f32;
                                         let h = (media_h - 23.).max(1.);
                                         let center = card_y + 19. + h / 2.;
-                                        window.paint_quad(fill(
-                                            gpui::Bounds::new(
-                                                point(px(card_x + 4.), px(center - 0.5)),
-                                                size(px(width), px(1.)),
-                                            ),
-                                            d.accent.opacity(0.55),
-                                        ));
                                         for i in 0..bins {
-                                            let peak = peaks[i * peaks.len() / bins
+                                            let Some(peak) = peaks[i * peaks.len() / bins
                                                 ..(i + 1) * peaks.len() / bins]
                                                 .iter()
+                                                .flatten()
                                                 .copied()
-                                                .fold(0., f32::max);
+                                                .reduce(f32::max)
+                                            else {
+                                                continue;
+                                            };
                                             let amp = (peak.min(1.) * h / 2.).max(0.5);
                                             window.paint_quad(fill(
                                                 gpui::Bounds::new(

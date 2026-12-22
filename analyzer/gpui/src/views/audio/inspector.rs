@@ -78,10 +78,11 @@ fn levels(analysis: &AudioAnalysis) -> Div {
                 .child(meter(ch.peak)),
         );
     }
-    if analysis
-        .channels
-        .iter()
-        .all(|ch| ch.peak == 0. && ch.rms == 0.)
+    if analysis.gaps.is_empty()
+        && analysis
+            .channels
+            .iter()
+            .all(|ch| ch.peak == 0. && ch.rms == 0.)
     {
         section = section.child(note(t!("audio_silence")));
     } else if analysis.channels.iter().any(|ch| ch.peak >= 1.) {
@@ -171,13 +172,16 @@ fn frame_probe(analysis: &AudioAnalysis, focus: analyzer_app::AudioFocus) -> Opt
     let mut section = group();
     match focus.plot {
         AudioPlot::Waveform => {
-            let sample = focus.sample.filter(|&n| n < analysis.samples_per_channel)?;
+            let sample = focus.frame_sample(analysis.samples_per_channel)?;
             let offset = sample as f64 * 1000. / f64::from(analysis.sample_rate);
             section = section
                 .child(heading(t!("audio_sample_n", sample = sample).into_owned()))
                 .child(value(t!("audio_offset"), format!("+{offset:.6} ms")));
-            for (i, ch) in analysis.channels.iter().enumerate() {
-                let v = *ch.samples.get(sample)?;
+            if analysis.sample(0, sample).is_none() {
+                return Some(section.child(note(t!("audio_missing"))));
+            }
+            for i in 0..analysis.channels.len() {
+                let v = analysis.sample(i, sample)?;
                 section = section.child(value(
                     channel_name(&analysis.layout, i),
                     format!("{} · {} dBFS", pcm_level(v), dbfs(v.abs())),
@@ -211,21 +215,27 @@ fn frame_probe(analysis: &AudioAnalysis, focus: analyzer_app::AudioFocus) -> Opt
 }
 
 fn neighbors(services: &AppServices, data: &Arc<AudioContext>, id: FrameId) -> Option<Div> {
-    let at = data.spans.binary_search_by_key(&id, |s| s.frame_id).ok()?;
-    if data.spans.len() < 2 {
+    let mut first = data.spans.partition_point(|s| s.frame_id < id);
+    let mut last = data.spans.partition_point(|s| s.frame_id <= id);
+    if first == last || last - first == data.spans.len() {
         return None;
+    }
+    // Compare up to two distinct frames on either side even if a packet
+    // contains several measured runs separated by missing audio.
+    for _ in 0..2 {
+        if first > 0 {
+            first -= data.frame_spans(data.spans[first - 1].frame_id).len();
+        }
+        if let Some(next) = data.spans.get(last) {
+            last += data.frame_spans(next.frame_id).len();
+        }
     }
     let layout = &data.pcm.layout;
     let mut panel = group().child(heading(t!("audio_compare"))).child(note(
         t!("audio_rms_layout", layout = layout_name(layout)).into_owned(),
     ));
-    let end = (at + 3).min(data.spans.len());
-    for (i, span) in data.spans[..end]
-        .iter()
-        .enumerate()
-        .skip(at.saturating_sub(2))
-    {
-        if i > at.saturating_sub(2)
+    for (i, span) in data.spans[..last].iter().enumerate().skip(first) {
+        if i > first
             && let Some(prev) = data.spans.get(i - 1)
             && span.samples.start > prev.samples.end
         {
@@ -237,6 +247,9 @@ fn neighbors(services: &AppServices, data: &Arc<AudioContext>, id: FrameId) -> O
             );
         }
         let frame = span.frame_id;
+        if i > first && data.spans[i - 1].frame_id == frame {
+            continue;
+        }
         let readings = (0..layout.len())
             .map(|channel| data.span_rms(frame, channel))
             .collect::<Option<Vec<_>>>()?;

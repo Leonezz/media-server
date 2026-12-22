@@ -39,6 +39,7 @@ pub(super) fn pcm_level(value: f32) -> String {
 
 pub(super) fn waveform(
     samples: std::sync::Arc<[f32]>,
+    gaps: std::sync::Arc<[std::ops::Range<usize>]>,
     color: Hsla,
     channel: usize,
     probe: Option<usize>,
@@ -83,26 +84,42 @@ pub(super) fn waveform(
                         ));
                     };
                     rect(0., h * 0.5 - 0.5, w, 1., colors::border_bright());
-                    let columns = waveform_columns(&samples, w.floor() as usize);
-                    let step = w / columns.len() as f32;
                     let y = |amplitude: f32| (1. - amplitude.clamp(-1., 1.)) * 0.5 * (h - 1.);
+                    let x_at = |index: usize| index as f32 * w / count as f32;
                     let mut trace = PathBuilder::stroke(px(1.));
-                    for (i, (lo, hi)) in columns.enumerate() {
-                        let x = (i as f32 * step).round();
-                        let end = ((i + 1) as f32 * step).round().min(w);
-                        let center = bounds.origin
-                            + point(px((x + end) * 0.5), px(y((lo + hi) * 0.5) + 0.5));
-                        if i == 0 {
-                            trace.move_to(center);
-                        } else {
-                            trace.line_to(center);
-                        }
-                        if lo != hi || count == 1 {
-                            rect(x, y(hi), end - x, y(lo) - y(hi) + 1., color);
+                    for run in analyzer_playback::frame::measured_ranges(&gaps, 0..count) {
+                        let left = x_at(run.start);
+                        let width = x_at(run.end) - left;
+                        let columns =
+                            waveform_columns(&samples[run.clone()], (width as usize).max(1));
+                        let step = width / columns.len() as f32;
+                        for (i, (lo, hi)) in columns.enumerate() {
+                            let x = (left + i as f32 * step).round();
+                            let end = (left + (i + 1) as f32 * step).round().min(w);
+                            let center = bounds.origin
+                                + point(px((x + end) * 0.5), px(y((lo + hi) * 0.5) + 0.5));
+                            if i == 0 {
+                                trace.move_to(center);
+                            } else {
+                                trace.line_to(center);
+                            }
+                            if lo != hi || run.len() == 1 {
+                                rect(x, y(hi), (end - x).max(1.), y(lo) - y(hi) + 1., color);
+                            }
                         }
                     }
                     if let Ok(path) = trace.build() {
                         window.paint_path(path, color);
+                    }
+                    for gap in gaps.iter() {
+                        let left = f32::from(bounds.left());
+                        super::context::paint_gap(
+                            window,
+                            left + x_at(gap.start),
+                            left + x_at(gap.end),
+                            bounds.top().into(),
+                            h,
+                        );
                     }
                     if let Some(index) = probe
                         && let Some(&v) = samples.get(index)

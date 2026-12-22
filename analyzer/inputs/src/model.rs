@@ -91,7 +91,3 @@ pub fn aac_preview_limit(asc: &AudioSpecificConfig) -> Option<TrackCapabilityRea
     }
     None
 }
-
-pub fn supports_opus_preview(mapping_family: u8) -> bool {
-    mapping_family == 0
-}

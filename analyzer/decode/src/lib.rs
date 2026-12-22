@@ -93,7 +93,7 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<AacDecoder>::default(),
         },
         AudioProvider {
-            inspect_unit: None,
+            inspect_unit: Some(opus::inspect_unit),
             codec: OPUS_ID,
             create: || Box::<OpusDecoder>::default(),
         },

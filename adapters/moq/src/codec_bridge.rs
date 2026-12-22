@@ -417,6 +417,10 @@ pub fn decode_audio_config_from_track(
                 }
                 AudioConfig::Opus(OpusConfig::from_opus_head(&head))
             } else {
+                // A channel count alone cannot describe Appendix B framing.
+                if declared.is_some_and(|channels| channels > 2) {
+                    return Err(MoqAdapterError::UnsupportedCodec("missing_opus_head"));
+                }
                 AudioConfig::Opus(OpusConfig {
                     sample_rate: track
                         .samplerate

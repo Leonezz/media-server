@@ -1066,10 +1066,7 @@ mod tests {
             None
         );
         let surround = OpusHead::with_channels_and_sample_rate(6, 48_000, 0).unwrap();
-        assert_eq!(
-            limit(crate::codecs::OPUS, surround.into()),
-            Some(crate::codecs::opus_mapping(1))
-        );
+        assert_eq!(limit(crate::codecs::OPUS, surround.into()), None);
     }
 
     #[test]

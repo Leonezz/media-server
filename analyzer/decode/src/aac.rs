@@ -268,6 +268,7 @@ impl AudioDecoder for AacDecoder {
         stream.at = access.position;
         self.active = Some(stream);
         Ok(DecodedAudioChunk {
+            gaps: Vec::new(),
             sample_rate,
             layout: match channels {
                 1 => analyzer_playback::ChannelLayout::mono(),
@@ -699,6 +700,7 @@ mod tests {
         samples[0] = -0.8;
         samples[1025] = 0.9;
         let audio = DecodedAudioChunk {
+            gaps: Vec::new(),
             sample_rate: 48_000,
             layout: analyzer_playback::ChannelLayout::stereo(),
             probe: None,

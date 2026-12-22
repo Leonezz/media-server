@@ -102,8 +102,8 @@ mod tests {
                 serde_json::json!({"kind":"unsupported_aac_channels","configuration":6}),
             ),
             (
-                opus_mapping(1),
-                serde_json::json!({"kind":"unsupported_opus_mapping","family":1}),
+                opus_mapping(42),
+                serde_json::json!({"kind":"unsupported_opus_mapping","family":42}),
             ),
             (
                 hevc_format(),

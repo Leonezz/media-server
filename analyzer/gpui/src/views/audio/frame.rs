@@ -115,6 +115,21 @@ fn render_channels(
     let focus = tab.audio_focus;
     let show_spectrum = !comparing && focus.plot == AudioPlot::Spectrum;
     let panel = panel.child(toolbar.child(t!("audio_details", duration = duration_ms : {:.2}, rate = analysis.sample_rate, channels = analysis.channels.len(), samples = analysis.samples_per_channel).into_owned()));
+    let panel = panel.when(!analysis.gaps.is_empty(), |p| {
+        let missing: usize = analysis.gaps.iter().map(|g| g.len()).sum();
+        let range = &analysis.spectrum_samples;
+        p.child(
+            div().text_color(colors::warning()).child(
+                t!(
+                    "audio_partial",
+                    missing = missing,
+                    first = range.start,
+                    last = range.end.saturating_sub(1)
+                )
+                .into_owned(),
+            ),
+        )
+    });
     if show_spectrum
         && analysis.channels.iter().any(|ch| {
             let spectrum = &ch.spectrum;
@@ -142,15 +157,20 @@ fn render_channels(
     let interactive = !comparing && tab.analysis_view == AnalysisView::Audio;
     let n = analysis.samples_per_channel;
     let sample = focus
-        .sample
-        .filter(|&i| interactive && !show_spectrum && i < n);
+        .frame_sample(n)
+        .filter(|_| interactive && !show_spectrum);
     let panel = if show_spectrum {
         panel.child(spectrum_control(services, spectrum, bin, fixed.is_some()))
     } else if interactive {
         let caption = sample.map_or_else(
             || t!("audio_click").into_owned(),
             |i| {
-                t!("audio_sample", sample = i, offset = i as f64 * 1000. / f64::from(analysis.sample_rate) : {:.6}).into_owned()
+                let label = t!("audio_sample", sample = i, offset = i as f64 * 1000. / f64::from(analysis.sample_rate) : {:.6});
+                if analysis.sample(0, i).is_some() {
+                    label.into_owned()
+                } else {
+                    format!("{label} · {}", t!("inspector_audio_gap"))
+                }
             },
         );
         panel.child(super::controls::probe_controls(
@@ -215,6 +235,8 @@ pub(super) fn channel_name(layout: &ChannelLayout, i: usize) -> String {
         Some(Speaker::Lfe) => t!("audio_lfe").into_owned(),
         Some(Speaker::SideLeft) => t!("audio_side_left").into_owned(),
         Some(Speaker::SideRight) => t!("audio_side_right").into_owned(),
+        Some(Speaker::BackLeft) => t!("audio_back_left").into_owned(),
+        Some(Speaker::BackRight) => t!("audio_back_right").into_owned(),
         Some(Speaker::BackCenter) => t!("audio_back_center").into_owned(),
         Some(Speaker::Discrete(n)) => {
             t!("audio_channel_n", channel = u32::from(*n) + 1).into_owned()
@@ -301,7 +323,7 @@ impl ChannelPlot<'_> {
                 let peak = dbfs(ch.peak);
                 let rms = dbfs(ch.rms);
                 let amplitude = sample
-                    .and_then(|n| ch.samples.get(n).copied())
+                    .and_then(|n| self.analysis.sample(i, n))
                     .map(pcm_level);
                 let reading = amplitude
                     .as_ref()
@@ -331,9 +353,10 @@ impl ChannelPlot<'_> {
                 };
                 row.child(waveform(
                     ch.samples.clone(),
+                    self.analysis.gaps.clone(),
                     color,
                     i,
-                    sample,
+                    sample.filter(|&n| self.analysis.sample(i, n).is_some()),
                     self.interactive.then_some(self.services),
                 ))
                 .child(

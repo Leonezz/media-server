@@ -126,7 +126,12 @@ pub(super) fn inspect_sample(
     let parsed = if let Some(audio) = crate::audio::binding(&frame.codec) {
         audio
             .mp4_syntax(frame.kind, session.mp4_config(frame.id))
-            .map(|syntax| (syntax.trace)(slice.clone()))
+            .map(|syntax| {
+                (syntax.trace)(
+                    slice.clone(),
+                    crate::audio::PacketLayout::for_frame(session, Some(frame.id)),
+                )
+            })
     } else {
         // An absent AVC/HEVC configuration must never imply a four-byte length.
         let width = session.sample_nalu_length_size(frame.id);

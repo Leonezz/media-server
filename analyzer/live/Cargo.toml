@@ -33,6 +33,7 @@ wire-codec.workspace = true
 
 [dev-dependencies]
 codec-aac.workspace = true
+codec-opus.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber.workspace = true

@@ -60,6 +60,88 @@ fn mux(frames: &[MediaFrame], fragmented: bool) -> Vec<u8> {
 }
 
 #[test]
+fn opus_multistream_uses_dops_framing_for_file_fragment_and_remux_clocks() {
+    use codec_opus::errors::OpusCodecError;
+    use media_core::sample::SampleClock;
+    use mp4_adapter::mux::RemuxSample;
+
+    let channels = ChannelLayout::Channels(3);
+    let config = MediaFrame::audio_config(
+        0,
+        AudioConfig::Opus(OpusConfig {
+            channels,
+            pre_skip: 0,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    // One self-delimited stereo stream (2 × 2.5 ms), then one mono
+    // stream (1 × 5 ms). As a single Code 1 packet the payload is odd.
+    let payload = Bytes::from_static(&[0xe5, 2, 0xff, 0xfe, 0xff, 0xfe, 0xeb, 1, 0xff, 0xfe]);
+    let check = |data: Vec<u8>, ticks| {
+        let mut reader = Mp4Demuxer::open(Cursor::new(data), Default::default()).unwrap();
+        assert!(matches!(
+            reader.next_frame().unwrap(),
+            Some(MediaFrame::Metadata { .. })
+        ));
+        assert!(
+            matches!(reader.next_frame().unwrap(), Some(MediaFrame::AudioConfig {audio_format, ..}) if audio_format.channels.count() == 3)
+        );
+        let unit = reader.next_frame_with_source().unwrap().unwrap();
+        assert!(matches!(unit.frame, MediaFrame::Audio {payload: bytes, ..} if bytes == payload));
+        let SamplePayload::Data { clock, .. } = unit.source.unwrap().payload else {
+            panic!()
+        };
+        assert_eq!((clock.timescale.get(), clock.duration), (48_000, ticks));
+        assert!(reader.next_frame().unwrap().is_none());
+    };
+    let mut info = AudioFrameInfo::new(
+        AudioCodecCommon::OPUS,
+        FrameType::CodedFrames,
+        SampleRate::Hz48000,
+        SampleFormat::S16,
+        channels,
+        0,
+    );
+    for (duration, expected) in [(0, 240), (2_500_000, 120), (20_000_000, 240)] {
+        info.duration_nano = std::num::NonZeroU64::new(duration);
+        let sample = MediaFrame::Audio {
+            frame_info: info.clone(),
+            payload: payload.clone(),
+        };
+        for fragmented in [false, true] {
+            check(mux(&[config.clone(), sample.clone()], fragmented), expected);
+        }
+    }
+    let mut data = Cursor::new(Vec::new());
+    let mut writer = Mp4Muxer::new(&mut data);
+    writer.write_frame(&config).unwrap();
+    let remux = |payload| RemuxSample {
+        payload,
+        clock: SampleClock {
+            timescale: NonZeroU32::new(48_000).unwrap(),
+            dts: 0,
+            composition_offset: 0,
+            duration: 960,
+        },
+        dts_ns: 0,
+        pts_ns: 0,
+        is_sync: true,
+        presentation: None,
+    };
+    // Missing second stream must fail before committing a sample or clock.
+    assert!(matches!(
+        writer.write_sample(&config, remux(payload.slice(..6))),
+        Err(Mp4AdapterError::Opus(OpusCodecError::EmptyPacket))
+    ));
+    writer
+        .write_sample(&config, remux(payload.clone()))
+        .unwrap();
+    assert_eq!(writer.finish().unwrap().audio_frames, 1);
+    check(data.into_inner(), 240);
+}
+
+#[test]
 fn sample_entries_and_clocks_roundtrip_without_inventing_an_audio_configuration() {
     for (codec, raw, label, rate, channels, ticks) in [
         (AudioCodecCommon::MP3, mp3(true), "mp4a.6b", 48_000, 2, 1152),

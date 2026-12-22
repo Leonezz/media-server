@@ -5,6 +5,8 @@ use symphonia_core::dsp::{complex::Complex, fft::Fft};
 
 use crate::DecodedAudioChunk;
 
+pub(crate) const MAX_WINDOW: usize = 8192;
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Spectrum {
     /// One-sided linear amplitude, from DC through Nyquist. A bin-centered
@@ -26,7 +28,7 @@ impl SpectrumAnalyzer {
     pub fn new(frames: usize) -> Self {
         // AAC-LC has 1024 samples, Opus at most 5760. Bound allocations for
         // arbitrary PCM supplied through the public analysis API as well.
-        let len = frames.min(8192);
+        let len = frames.min(MAX_WINDOW);
         let size = len.next_power_of_two().max(4);
         let window = (0..len)
             .map(|i| 0.5 - 0.5 * (TAU * i as f32 / len as f32).cos())
@@ -44,7 +46,15 @@ impl SpectrumAnalyzer {
             return Spectrum::default();
         }
         let stride = audio.layout.len();
-        let samples = audio.samples.iter().skip(channel).step_by(stride).take(len);
+        let run = audio.spectrum_samples();
+        if channel >= stride || run.len() < len {
+            return Spectrum::default();
+        }
+        let samples = audio.samples[run.start * stride..]
+            .iter()
+            .skip(channel)
+            .step_by(stride)
+            .take(len);
         // Remove DC before windowing so a constant offset cannot invent a tone.
         let mean = (samples.clone().map(|s| f64::from(*s)).sum::<f64>() / len as f64) as f32;
         self.buffer.fill(Complex::default());
@@ -111,6 +121,7 @@ mod tests {
             })
             .collect();
         let analysis = DecodedAudioChunk {
+            gaps: Vec::new(),
             sample_rate: 48_000,
             layout: crate::ChannelLayout::stereo(),
             probe: None,
@@ -134,6 +145,7 @@ mod tests {
                 .flat_map(|i| [(TAU * 1500. * i as f32 / 48000.).sin(), 0.125])
                 .collect();
             let result = DecodedAudioChunk {
+                gaps: Vec::new(),
                 sample_rate: 48_000,
                 layout: crate::ChannelLayout::stereo(),
                 probe: None,
@@ -151,9 +163,62 @@ mod tests {
     }
 
     #[test]
+    fn missing_intervals_preserve_coordinates_but_never_enter_measurements() {
+        let mut audio = DecodedAudioChunk {
+            sample_rate: 48_000,
+            layout: crate::ChannelLayout::stereo(),
+            probe: None,
+            // Non-zero placeholders make accidental measurement obvious.
+            samples: vec![9.; 16 * 2],
+            gaps: vec![0..2, 4..6, 6..8],
+        };
+        for n in [2_usize, 3].into_iter().chain(8..16) {
+            audio.samples[n * 2] = if n.is_multiple_of(2) { 0.5 } else { -0.5 };
+            audio.samples[n * 2 + 1] = 0.;
+        }
+        assert!(audio.valid_gaps());
+        let result = audio.analysis();
+        assert_eq!(result.samples_per_channel, 16);
+        assert_eq!(result.spectrum_samples, 8..16);
+        assert_eq!(result.sample(0, 0), None);
+        assert_eq!(result.sample(0, 2), Some(0.5));
+        assert_eq!(result.sample(0, 3), Some(-0.5));
+        assert_eq!(result.sample(1, 7), None);
+        assert_eq!(result.sample(1, 8), Some(0.));
+        assert_eq!(result.sample(2, 8), None);
+        assert_eq!(result.sample(0, 16), None);
+        assert_eq!(result.channels[0].rms, 0.5);
+        assert_eq!(result.channels[0].peak, 0.5);
+        let reference = DecodedAudioChunk {
+            gaps: Vec::new(),
+            samples: audio.samples[8 * 2..].to_vec(),
+            ..audio.clone()
+        }
+        .analysis();
+        assert_eq!(result.channels[0].spectrum, reference.channels[0].spectrum);
+        assert!((result.channels[0].spectrum.magnitudes[4] - 0.5).abs() < 1e-6);
+        assert_eq!(result.channels[1].rms, 0.);
+        assert_eq!(result.channels[1].spectrum.peak_hz, None);
+        assert_eq!(
+            audio.peak_envelope(4),
+            [Some(0.5), None, Some(0.5), Some(0.5)]
+        );
+        for bad in [
+            vec![2..3, 1..2],
+            vec![2..4, 3..6],
+            vec![0..2, 4..4],
+            vec![0..2, 14..17],
+        ] {
+            audio.gaps = bad;
+            assert!(!audio.valid_gaps());
+        }
+    }
+
+    #[test]
     fn silence_and_empty_input_have_no_frequency_peak() {
         for len in [0, 1, 1024] {
             let audio = DecodedAudioChunk {
+                gaps: Vec::new(),
                 sample_rate: 44100,
                 layout: crate::ChannelLayout::mono(),
                 probe: None,

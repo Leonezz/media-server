@@ -176,25 +176,31 @@ fn nearby(
     visible: Range<usize>,
     include_neighbors: bool,
 ) -> Option<Range<usize>> {
-    let index = data
-        .spans
-        .binary_search_by_key(&frame, |s| s.frame_id)
-        .ok()?;
-    let mut range = data.spans[index].samples.clone();
+    let mut range = data.span(frame)?;
     if include_neighbors {
-        if let Some(prev) = index.checked_sub(1).and_then(|i| data.spans.get(i))
+        let before = data.spans.partition_point(|s| s.frame_id < frame);
+        let after = data.spans.partition_point(|s| s.frame_id <= frame);
+        if let Some(prev) = before.checked_sub(1).and_then(|i| data.spans.get(i))
             && prev.samples.end == range.start
         {
             range.start = prev.samples.start;
         }
-        if let Some(next) = data.spans.get(index + 1)
+        if let Some(next) = data.spans.get(after)
             && next.samples.start == range.end
         {
             range.end = next.samples.end;
         }
     }
     let clipped = range.start.max(visible.start)..range.end.min(visible.end);
-    (!clipped.is_empty()).then_some(clipped)
+    let from = data
+        .spans
+        .partition_point(|s| s.samples.end <= clipped.start);
+    (!clipped.is_empty()
+        && data
+            .spans
+            .get(from)
+            .is_some_and(|s| s.samples.start < clipped.end))
+    .then_some(clipped)
 }
 
 /// Display and monitor choices are intentionally independent. Selecting a

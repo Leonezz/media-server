@@ -1,0 +1,446 @@
+//! An independent ISO BMFF sample table exercises the complete dOps path.
+use std::sync::atomic::AtomicBool;
+
+use analyzer_core::{
+    AnalysisSession, EntityAnchor, FrameId, FrameKind, InspectView, inspect_lineage_node,
+};
+use analyzer_decode::playback;
+use analyzer_inputs::{Movie, codecs::OPUS, targets, units};
+use analyzer_playback::{AudioDecoder, AudioPurpose, ChannelLayout, DecodeError, Speaker};
+use analyzer_runtime::context::analyze_audio_context;
+use wire_codec::{BitHit, BitPos, SyntaxValue};
+
+use super::{open, track};
+
+// Three consecutive 5 ms packets from a local libopus 1.6.1 multistream
+// encode at 48 kHz and 112 kb/s in restricted low delay mode. The input
+// tones in Vorbis order were 400, 600, 800, 1000, 1200 and 90 Hz. Each
+// packet holds two coupled streams followed by two uncoupled streams.
+const PACKETS: [&[u8]; 3] = [
+    &[
+        0xec, 0x1a, 0x7e, 0x75, 0x83, 0xc8, 0x59, 0xad, 0xd3, 0xee, 0x39, 0x66, 0x82, 0xd6, 0xac,
+        0x34, 0x81, 0x4d, 0xf0, 0x90, 0xcf, 0xda, 0xd8, 0x56, 0xda, 0x1d, 0x1e, 0x84, 0xec, 0x1b,
+        0x71, 0x04, 0x19, 0x17, 0x76, 0x8c, 0x16, 0x06, 0x71, 0xc9, 0xa8, 0x78, 0x8c, 0xd0, 0xc8,
+        0x1f, 0x9d, 0xdd, 0x21, 0xad, 0xe2, 0x43, 0x67, 0xdf, 0xfb, 0xf2, 0x40, 0xa8, 0x0d, 0x74,
+        0x38, 0x9c, 0xf8, 0x3c, 0x78, 0x28, 0x61, 0xe8, 0x37, 0x8b, 0x92, 0xa4, 0xa8, 0x7d, 0xe4,
+        0x95, 0xe1, 0x8c, 0xe3, 0xb7, 0xc3, 0x80, 0x70, 0xec, 0x71, 0xea, 0x2d, 0xa7,
+    ],
+    &[
+        0xec, 0x17, 0xb3, 0x59, 0x57, 0xc8, 0x08, 0xa5, 0x34, 0x56, 0x37, 0x4c, 0x48, 0xa5, 0x5b,
+        0x02, 0xcc, 0xd3, 0x13, 0x21, 0x02, 0x13, 0xd3, 0x01, 0xb9, 0xec, 0x18, 0xc9, 0x03, 0x84,
+        0x83, 0x70, 0x09, 0x8f, 0xca, 0xf7, 0xa9, 0x09, 0x8c, 0x8e, 0xea, 0x02, 0x71, 0x9b, 0x56,
+        0x9b, 0x14, 0x3b, 0xd7, 0x02, 0xc7, 0xa8, 0x0c, 0xb1, 0x28, 0xa9, 0xea, 0xaa, 0x4a, 0x75,
+        0xb2, 0xff, 0x44, 0x23, 0xd1, 0xa8, 0xf0, 0xdd, 0x05, 0xd8, 0x0e, 0x3f, 0x9f, 0xfc, 0xe2,
+        0x0e, 0x1d,
+    ],
+    &[
+        0xec, 0x18, 0xb3, 0x8c, 0xae, 0x5f, 0xcf, 0x50, 0xfa, 0x5c, 0xbf, 0x1c, 0x65, 0x86, 0x23,
+        0x89, 0x8d, 0x72, 0x8d, 0x07, 0x2e, 0x8a, 0xe7, 0x17, 0xa7, 0xb9, 0xec, 0x1b, 0xc9, 0x41,
+        0x27, 0x62, 0xda, 0x4a, 0x52, 0xbe, 0x96, 0xf9, 0xe2, 0x7d, 0xb0, 0xc0, 0xf1, 0x7a, 0x9c,
+        0x86, 0x2b, 0x77, 0x71, 0xbd, 0x86, 0x48, 0x81, 0xa3, 0x71, 0xa8, 0x0c, 0xb1, 0x58, 0x9c,
+        0x56, 0x4c, 0x7c, 0x6b, 0x98, 0x94, 0x80, 0xab, 0xd1, 0xa8, 0xf3, 0x5f, 0xb6, 0x99, 0x88,
+        0x12, 0x1e, 0x17, 0x64, 0x05, 0x5e, 0x12,
+    ],
+];
+
+// Version 0. Pre-skip spans a complete packet and part of its successor.
+// The original 44.1 kHz rate is informational. Output gain is -3 dB.
+const SURROUND: &[u8] = &[
+    0, 6, 1, 56, 0, 0, 0xac, 0x44, 0xfd, 0, 1, 4, 2, 0, 4, 1, 2, 3, 5,
+];
+const STEREO: &[u8] = &[0, 2, 0, 120, 0, 0, 0xbb, 0x80, 0, 0, 0];
+
+fn movie(dops: &[u8], packets: [&[u8]; 3]) -> AnalysisSession {
+    fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = ((payload.len() + 8) as u32).to_be_bytes();
+        [size.as_slice(), kind, payload].concat()
+    }
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|n| n.to_be_bytes()).collect()
+    }
+
+    // One unfragmented audio track. Its sole chunk is at the start of
+    // mdat, before moov, so the offsets are independent of the dOps size.
+    let ftyp = atom(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
+    let offset = ftyp.len() as u32 + 8;
+    let mdat = atom(b"mdat", &packets.concat());
+    let sizes = packets.map(|p| p.len() as u32);
+    let entry = atom(
+        b"Opus",
+        &[
+            words(&[0, 1, 0, 0, u32::from(dops[1]) << 16 | 16, 0, 48_000 << 16]),
+            atom(b"dOps", dops),
+        ]
+        .concat(),
+    );
+    let stbl = atom(
+        b"stbl",
+        &[
+            atom(b"stsd", &[words(&[0, 1]), entry].concat()),
+            atom(b"stts", &words(&[0, 1, 3, 240])),
+            atom(b"stsc", &words(&[0, 1, 1, 3, 1])),
+            atom(b"stsz", &[words(&[0, 0, 3]), words(&sizes)].concat()),
+            atom(b"stco", &words(&[0, 1, offset])),
+        ]
+        .concat(),
+    );
+    let dref = atom(
+        b"dref",
+        &[words(&[0, 1]), atom(b"url ", &words(&[1]))].concat(),
+    );
+    let minf = atom(
+        b"minf",
+        &[atom(b"smhd", &[0; 8]), atom(b"dinf", &dref), stbl].concat(),
+    );
+    let mdhd = atom(b"mdhd", &words(&[0, 0, 0, 48_000, 720, 0x55c4_0000]));
+    let hdlr = atom(
+        b"hdlr",
+        &[vec![0; 8], b"soun".to_vec(), vec![0; 13]].concat(),
+    );
+    let mdia = atom(b"mdia", &[mdhd, hdlr, minf].concat());
+    let identity = words(&[1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30]);
+    let tkhd = atom(
+        b"tkhd",
+        &[
+            words(&[3, 0, 0, 1, 0, 720, 0, 0, 0, 1 << 24]),
+            identity.clone(),
+            vec![0; 8],
+        ]
+        .concat(),
+    );
+    let trak = atom(b"trak", &[tkhd, mdia].concat());
+    let mvhd = atom(
+        b"mvhd",
+        &[
+            words(&[0, 0, 0, 48_000, 720, 1 << 16, 1 << 24, 0, 0]),
+            identity,
+            vec![0; 24],
+            words(&[2]),
+        ]
+        .concat(),
+    );
+    let moov = atom(b"moov", &[mvhd, trak].concat());
+    open([ftyp, mdat, moov].concat())
+}
+
+fn view(s: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
+    let stack = s.resolve_lineage(anchor);
+    inspect_lineage_node(s, stack.active_node().unwrap()).unwrap()
+}
+
+#[test]
+fn dops_surround_routes_pcm_and_trims_only_the_playback_window() {
+    use Speaker::*;
+    let s = movie(SURROUND, PACKETS);
+    assert_eq!(s.tracks.len(), 1);
+    let t = &s.tracks[0];
+    assert_eq!(t.codec, OPUS);
+    assert_eq!(t.channels, Some(6));
+    assert_eq!(t.timescale, 48_000);
+    assert_eq!(t.sample_rate, Some(48_000));
+    assert_eq!(t.decoder_config.as_deref(), Some(SURROUND));
+    assert!(
+        t.container_info
+            .as_ref()
+            .unwrap()
+            .capabilities
+            .preview_compatible
+    );
+    let ids = track(&s, 1);
+    assert_eq!(ids.len(), 3);
+    let layout = ChannelLayout::new([FrontLeft, FrontCenter, FrontRight, BackLeft, BackRight, Lfe]);
+    let mut decoder = playback().audio();
+    let mut samples = Vec::new();
+    for (i, &id) in ids.iter().enumerate() {
+        let frame = s.frame(id).unwrap();
+        assert_eq!(s.audio_configuration(id), Some(s.frames[0].id));
+        assert_eq!(s.sample_bytes(frame, 256).unwrap().as_ref(), PACKETS[i]);
+        let packet = s.mp4_record(id).unwrap();
+        assert_eq!(packet.dts_ns, i as u64 * 5_000_000);
+        assert_eq!(packet.pts_ns, packet.dts_ns);
+        assert_eq!(s.audio_duration_us(id), Some(5_000));
+        assert_eq!(
+            packet.audible_samples.as_ref(),
+            Some(&[0..0, 72..240, 0..240][i])
+        );
+        let pcm = decoder
+            .decode_request(&s, id, AudioPurpose::Pcm, &mut || false)
+            .unwrap();
+        assert_eq!(pcm.layout, layout);
+        assert_eq!(pcm.sample_rate, 48_000);
+        assert_eq!(pcm.samples.len(), 240 * 6);
+        assert!(pcm.probe.is_none());
+        samples.extend(pcm.samples);
+    }
+    // A cold seek has to restore both stereo streams and both mono
+    // streams, including the first packet which owns no audible samples.
+    let selected = playback().audio().decode_audio(&s, ids[2]).unwrap();
+    assert!(selected.samples == samples[480 * 6..]);
+    let analysis = selected.analysis();
+    assert_eq!(analysis.layout, layout);
+    assert_eq!(analysis.samples_per_channel, 240);
+    assert_eq!(analysis.channels.len(), 6);
+    // Independent libopus multistream decoder, with -3 dB header gain.
+    for (channel, (rms, sample)) in analysis.channels.iter().zip([
+        (0.03837148, -0.06034036),
+        (0.05533372, 0.07865219),
+        (0.06011514, -0.08568109),
+        (0.10002285, 0.08711658),
+        (0.10406728, -0.02270818),
+        (0.13636783, 0.19030951),
+    ]) {
+        assert!((channel.rms - rms).abs() < 0.0001);
+        assert!((channel.samples[219] - sample).abs() < 0.0001);
+    }
+    let probe = analysis.probe.unwrap();
+    assert_eq!(probe.title, "Opus");
+    for (key, expected) in [
+        ("Mapping family", "1"),
+        ("Coded streams", "4"),
+        ("Output channels", "6"),
+        ("Pre-skip", "312 samples"),
+        ("Output gain", "-3.00 dB"),
+        ("Output routing", "0, 4, 1, 2, 3, 5"),
+        ("Final range", "0x055bd234"),
+    ] {
+        assert!(
+            probe
+                .fields
+                .iter()
+                .any(|(name, value)| *name == key && value == expected),
+            "{key}"
+        );
+    }
+    let base = s.frame(ids[2]).unwrap().payload_range.start;
+    assert_eq!(probe.sources.len(), 4);
+    assert_eq!(probe.regions.len(), 8);
+    for (stream, (begin, body, end)) in [(0, 2, 26), (26, 28, 55), (55, 57, 69), (69, 70, 82)]
+        .into_iter()
+        .enumerate()
+    {
+        let toc = &probe.sources[stream];
+        assert_eq!(toc.frame_id, ids[2]);
+        let bit = |offset: usize| (base + offset) as u64 * 8;
+        assert_eq!(toc.bits, bit(begin)..bit(begin + 1));
+        let main = &probe.regions[2 * stream];
+        assert_eq!(main.samples, 0..240);
+        assert_eq!(main.sources.len(), 1);
+        assert_eq!(main.sources[0].frame_id, ids[2]);
+        assert_eq!(main.sources[0].bits, bit(body)..bit(end));
+        let celt = &probe.regions[2 * stream + 1];
+        assert_eq!(celt.samples, main.samples);
+        assert_eq!(celt.sources, main.sources);
+        for label in ["Reconstructed energy · Ch 1", "PVQ pulses"] {
+            let plot = celt.series.iter().find(|p| p.label == label).unwrap();
+            assert!(!plot.values.is_empty());
+            assert!(plot.values.iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(
+            celt.series
+                .iter()
+                .any(|p| p.label == "Reconstructed energy · Ch 2"),
+            stream < 2
+        );
+    }
+    // The continuous window clips pre-skip exactly once. It keeps the
+    // physical frame id and untrimmed sample index for every audible sample.
+    let context =
+        analyze_audio_context(playback(), &s, ids[2], 1, &AtomicBool::new(false)).unwrap();
+    assert_eq!(context.skipped, 0);
+    assert_eq!(context.start_us, 6_500);
+    assert_eq!(context.samples(), 408);
+    assert_eq!(context.frame_sample(0), Some((ids[1], 72)));
+    assert_eq!(context.frame_sample(168), Some((ids[2], 0)));
+    assert_eq!(context.frame_sample(407), Some((ids[2], 239)));
+    assert!(context.pcm.samples == samples[312 * 6..]);
+}
+
+#[test]
+fn dops_keeps_the_informational_input_rate_and_indexed_routing() {
+    let s = movie(SURROUND, PACKETS);
+    let config = &s.frames[0];
+    assert_eq!(config.kind, FrameKind::Config);
+    let unit = s.sub_unit(config.sub_units[0]).unwrap();
+    assert_eq!(unit.kind, units::OPUS_SPECIFIC_BOX);
+    let header = view(&s, EntityAnchor::SubUnit(unit.id));
+    assert_eq!(header.target, targets::OPUS_SPECIFIC_BOX);
+    assert_eq!(header.raw_bytes.as_ref(), SURROUND);
+    assert!(header.error_message.is_none());
+    let node = |path| header.tree.find_by_path(path).unwrap();
+    assert_eq!(node("output_channel_count").value, SyntaxValue::UInt(6));
+    assert_eq!(node("input_sample_rate").value, SyntaxValue::UInt(44_100));
+    assert_eq!(node("pre_skip").value, SyntaxValue::UInt(312));
+    assert_eq!(node("pre_skip").span.byte_range(), 2..4);
+    assert_eq!(node("output_gain").value, SyntaxValue::Int(-768));
+    assert_eq!(node("mapping_family").value, SyntaxValue::UInt(1));
+    assert_eq!(
+        node("channel_mapping.stream_count").value,
+        SyntaxValue::UInt(4)
+    );
+    assert_eq!(
+        node("channel_mapping.coupled_count").value,
+        SyntaxValue::UInt(2)
+    );
+    for (i, &entry) in SURROUND[13..].iter().enumerate() {
+        let route = header
+            .tree
+            .find_by_path(&format!("channel_mapping.mapping_entry[{i}]"))
+            .unwrap();
+        assert_eq!(route.value, SyntaxValue::UInt(entry.into()));
+        assert_eq!(route.span.byte_range(), 13 + i..14 + i);
+        assert_eq!(
+            header.tree.node_at_bit(BitPos::from_byte(13 + i)),
+            BitHit::Node(route.id)
+        );
+    }
+}
+
+fn assert_contextual_streams(s: &AnalysisSession, id: FrameId, boundaries: &[usize]) {
+    let frame = s.frame(id).unwrap();
+    let unit = s.sub_unit(frame.sub_units[0]).unwrap();
+    assert_eq!(unit.kind, units::OPUS_PACKET);
+    assert_eq!(unit.byte_range, frame.payload_range);
+    let read = playback().unit_inspector(s, unit.id).unwrap();
+    for anchor in [EntityAnchor::Frame(id), EntityAnchor::SubUnit(unit.id)] {
+        let initial = view(s, anchor);
+        assert!(initial.error_message.is_none());
+        assert!(!initial.unit_loaded(unit.id));
+        let region = initial.region_for_unit(s, unit.id).unwrap();
+        assert!(
+            initial
+                .tree
+                .find_by_path("celt_header[0].silence")
+                .is_none()
+        );
+        let more = read(s, unit, None, &mut || false).unwrap();
+        let expanded = initial.with_unit_page(s, region, more).unwrap();
+        assert_eq!(expanded.raw_bytes, initial.raw_bytes);
+        assert!(expanded.unit_loaded(unit.id));
+        assert!(expanded.unit_error(unit.id).is_none());
+        assert!(!expanded.tree.is_partial());
+        for (i, range) in boundaries.windows(2).enumerate() {
+            let start = range[0];
+            let end = range[1];
+            let body = start
+                + if end == expanded.raw_bytes.len() {
+                    1
+                } else {
+                    2
+                };
+            let path = format!("streams.stream[{i}]");
+            let frames = format!("{path}.frames");
+            assert_eq!(
+                initial.tree.find_by_path(&path).unwrap().span.byte_range(),
+                start..end
+            );
+            assert_eq!(
+                initial
+                    .tree
+                    .find_by_path(&frames)
+                    .unwrap()
+                    .span
+                    .byte_range(),
+                body..end
+            );
+            let length = expanded.tree.find_by_path(&format!("{path}.frame_length"));
+            if body == start + 2 {
+                let length = length.unwrap();
+                assert_eq!(length.value, SyntaxValue::UInt((end - body) as u64));
+                assert_eq!(
+                    expanded.tree.node_at_bit(BitPos::from_byte(start + 1)),
+                    BitHit::Node(length.id)
+                );
+            } else {
+                assert!(length.is_none());
+            }
+            let symbols = expanded
+                .tree
+                .find_by_path(&format!("{frames}.symbols"))
+                .unwrap();
+            assert_eq!(symbols.span.byte_range(), body..end);
+            let silence = expanded
+                .tree
+                .find_by_path(&format!("{frames}.symbols.celt_header[0].silence"))
+                .unwrap();
+            assert_eq!(silence.value, SyntaxValue::Bool(false));
+            assert_eq!(
+                expanded.backing.local_byte(unit.byte_range.start + body),
+                Some(body)
+            );
+        }
+    }
+}
+
+#[test]
+fn dops_context_expands_each_stream_with_its_own_packet_boundaries() {
+    let s = movie(SURROUND, PACKETS);
+    let ids = track(&s, 1);
+    assert_contextual_streams(&s, ids[2], &[0, 26, 55, 69, 82]);
+
+    // A neighboring sample with an identical declaration owns a different
+    // physical range. Its page cannot be attached to the selected frame.
+    let initial = view(&s, EntityAnchor::Frame(ids[2]));
+    let selected = s.frame(ids[2]).unwrap().sub_units[0];
+    let region = initial.region_for_unit(&s, selected).unwrap();
+    let previous = s.sub_unit(s.frame(ids[1]).unwrap().sub_units[0]).unwrap();
+    let read = playback().unit_inspector(&s, previous.id).unwrap();
+    let other = read(&s, previous, None, &mut || false).unwrap();
+    assert!(initial.with_unit_page(&s, region, other).is_err());
+    assert!(!initial.unit_loaded(selected));
+}
+
+#[test]
+fn dops_family_zero_decodes_a_plain_stereo_packet_without_an_extra_length() {
+    // Remove the Appendix B size byte of the first coupled stream.
+    let stereo = PACKETS.map(|p| [&p[..1], &p[2..2 + usize::from(p[1])]].concat());
+    let s = movie(STEREO, stereo.each_ref().map(Vec::as_slice));
+    let ids = track(&s, 1);
+    assert_eq!(s.tracks[0].channels, Some(2));
+    assert_eq!(
+        s.mp4_record(ids[0]).unwrap().audible_samples,
+        Some(120..240)
+    );
+    let pcm = playback().audio().decode_audio(&s, ids[2]).unwrap();
+    assert_eq!(pcm.layout, ChannelLayout::stereo());
+    assert_eq!(pcm.samples.len(), 480);
+    assert!((pcm.samples[438] + 0.08523302).abs() < 0.0001);
+    assert!((pcm.samples[439] + 0.12102775).abs() < 0.0001);
+    let probe = pcm.probe.unwrap();
+    assert_eq!(probe.sources.len(), 1);
+    assert!(
+        probe
+            .fields
+            .iter()
+            .any(|(name, v)| *name == "Final range" && v == "0x1cb1ef00")
+    );
+    assert_contextual_streams(&s, ids[2], &[0, 25]);
+}
+
+#[test]
+fn dops_rejects_conflicting_stream_durations_without_losing_the_tocs() {
+    use yams_diagnostics::Diagnostic;
+
+    let mut damaged = PACKETS[2].to_vec();
+    damaged[69] = 0xb0; // 10 ms instead of the other streams' 5 ms
+    let s = movie(SURROUND, [PACKETS[0], PACKETS[1], &damaged]);
+    let id = track(&s, 1)[2];
+    let Err(DecodeError::DecoderFailed(error)) = playback().audio().decode_audio(&s, id) else {
+        panic!("conflicting Opus stream durations must fail decoding");
+    };
+    assert_eq!(error.frame_id(), id);
+    assert_eq!(error.diagnostic().unwrap().code(), "opus.stream_duration");
+    let unit = s.frame(id).unwrap().sub_units[0];
+    let initial = view(&s, EntityAnchor::SubUnit(unit));
+    assert!(initial.error_message.is_some());
+    assert_eq!(initial.raw_bytes.as_ref(), damaged.as_slice());
+    let bad = initial
+        .tree
+        .find_by_path("streams.stream[3].toc.bits.config")
+        .unwrap();
+    assert_eq!(bad.value, SyntaxValue::UInt(22));
+    assert_eq!(bad.span.start, BitPos::from_byte(69));
+    assert_eq!(
+        initial.tree.node_at_bit(bad.span.start),
+        BitHit::Node(bad.id)
+    );
+}

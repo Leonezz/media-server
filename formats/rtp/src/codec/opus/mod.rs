@@ -198,12 +198,19 @@ mod tests {
         seq.enqueue(packet(5, &[0x03])).unwrap();
         let error = seq.enqueue(packet(6, &[0xfc, 1])).unwrap_err();
         assert!(matches!(error, RtpError::OpusSequenceFailed(_)));
-        assert!(find_source::<OpusCodecError>(&error).is_some());
-        assert!(
-            DiagnosticReport::capture(&error)
-                .to_string()
-                .contains("sequence=5")
-        );
+        assert!(matches!(
+            find_source::<OpusCodecError>(&error),
+            Some(OpusCodecError::Wire(
+                wire_codec::WireCodecError::UnexpectedEof {
+                    needed: 1,
+                    remaining: 0,
+                    ..
+                }
+            ))
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "wire.unexpected_eof");
+        assert!(report.to_string().contains("sequence=5"));
         seq.enqueue(packet(7, &[])).unwrap();
         let ready = seq.try_dump();
         assert_eq!(ready.len(), 1);

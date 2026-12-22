@@ -207,8 +207,11 @@ impl ContextPlot {
         {
             self.probe = None;
         }
-        if let Some(span) = self.data.span(frame)
-            && (span.end <= self.visible.start || span.start >= self.visible.end)
+        let spans = self.data.frame_spans(frame);
+        if !spans.is_empty()
+            && spans
+                .iter()
+                .all(|s| s.samples.end <= self.visible.start || s.samples.start >= self.visible.end)
         {
             self.visible = 0..self.data.samples();
             self.selection = None;
@@ -260,12 +263,8 @@ impl ReturnProbe {
         {
             return None;
         }
-        let span = data.spans.iter().find(|s| s.frame_id == target.anchor)?;
-        let at = span
-            .samples
-            .start
-            .checked_add(self.sample.checked_sub(span.first_sample)?)?;
-        (span.samples.contains(&at) && at < data.samples()).then_some((at, self.bin))
+        let at = data.context_sample(target.anchor, self.sample)?;
+        Some((at, self.bin))
     }
 }
 

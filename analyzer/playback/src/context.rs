@@ -14,7 +14,8 @@ pub struct AudioSpan {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioChannelPlot {
     /// Signed extrema in equal per-channel time intervals, at most 8192.
-    pub waveform: Vec<(f32, f32)>,
+    /// A bin without measured samples is absent.
+    pub waveform: Vec<Option<(f32, f32)>>,
     /// Column-major, DC to Nyquist, 0..255 representing −96..0 dBFS.
     /// Each column contains the peak of all overlapping Hann windows.
     pub spectrogram: Vec<u8>,
@@ -25,6 +26,7 @@ pub struct AudioContext {
     pub start_us: i64,
     /// Interleaved samples. Only positions covered by spans were decoded.
     pub pcm: DecodedAudioChunk,
+    /// Ordered by frame and time. Each uninterrupted part of a frame owns a span.
     pub spans: Vec<AudioSpan>,
     /// Separate channel planes share a single sample clock. The view can
     /// pool them for a heat map without losing the individual measurements.
@@ -65,16 +67,24 @@ impl AudioContext {
     /// RMS of just the retained part of a frame. The interval never
     /// includes the synthetic samples used for playback across a gap.
     pub fn span_rms(&self, id: FrameId, channel: usize) -> Option<f32> {
-        let range = self.span(id)?;
         let stride = self.pcm.layout.len();
-        if channel >= stride || range.is_empty() || range.end > self.samples() {
+        if channel >= stride {
             return None;
         }
-        let sum: f64 = self.pcm.samples[range.start * stride..range.end * stride]
-            .chunks_exact(stride)
-            .map(|s| f64::from(s[channel]).powi(2))
-            .sum();
-        Some((sum / range.len() as f64).sqrt() as f32)
+        let mut sum = 0.;
+        let mut count = 0;
+        for span in self.frame_spans(id) {
+            let range = &span.samples;
+            if range.end > self.samples() || range.is_empty() {
+                return None;
+            }
+            count += range.len();
+            sum += self.pcm.samples[range.start * stride..range.end * stride]
+                .chunks_exact(stride)
+                .map(|s| f64::from(s[channel]).powi(2))
+                .sum::<f64>();
+        }
+        (count > 0).then(|| (sum / count as f64).sqrt() as f32)
     }
 
     pub fn frequency_hz(&self, bin: usize) -> Option<f64> {
@@ -101,8 +111,24 @@ impl AudioContext {
             .get(offset..offset.checked_add(self.bins)?)
     }
 
+    pub fn frame_spans(&self, id: FrameId) -> &[AudioSpan] {
+        let start = self.spans.partition_point(|s| s.frame_id < id);
+        let end = self.spans.partition_point(|s| s.frame_id <= id);
+        &self.spans[start..end]
+    }
+
+    /// Display extent, including any internal gaps. Use `frame_spans` for measurements.
     pub fn span(&self, id: FrameId) -> Option<Range<usize>> {
-        let i = self.spans.binary_search_by_key(&id, |s| s.frame_id).ok()?;
-        Some(self.spans[i].samples.clone())
+        let spans = self.frame_spans(id);
+        Some(spans.first()?.samples.start..spans.last()?.samples.end)
+    }
+
+    /// Reverse `frame_sample` after clipping and removal of missing intervals.
+    pub fn context_sample(&self, id: FrameId, local: usize) -> Option<usize> {
+        let spans = self.frame_spans(id);
+        let i = spans.partition_point(|span| span.first_sample <= local);
+        let span = spans.get(i.checked_sub(1)?)?;
+        let at = span.samples.start.checked_add(local - span.first_sample)?;
+        (span.samples.contains(&at) && at < self.samples()).then_some(at)
     }
 }

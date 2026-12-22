@@ -352,6 +352,8 @@ impl AmbisonicsLayout {
 #[wire_transient(stream_count)]
 #[wire_transient(coupled_count)]
 #[wire_transient(mapping_entry)]
+#[wire_scope(column)]
+#[wire_scope(row)]
 #[wire_transient(demixing_matrix_q15)]
 #[wire_transient(raw_mapping)]
 pub enum OpusChannelMapping {
@@ -593,8 +595,15 @@ impl OpusChannelMapping {
                     })?;
                 let coeff_count = (ch as usize) * total_decoded;
                 let mut demixing_matrix_q15 = Vec::with_capacity(coeff_count);
-                for _ in 0..coeff_count {
-                    demixing_matrix_q15.push(c.i16_le(mf.demixing_matrix_q15)?);
+                for column in 0..total_decoded {
+                    c.scope_indexed(mf.column, column as u32, |c| {
+                        for row in 0..ch {
+                            demixing_matrix_q15.push(c.scope_indexed(mf.row, row.into(), |c| {
+                                c.i16_le(mf.demixing_matrix_q15)
+                            })?);
+                        }
+                        Ok::<_, OpusCodecError>(())
+                    })?;
                 }
                 Self::Family3ProjectionAmbisonics {
                     layout,
@@ -695,8 +704,10 @@ fn read_mapping_entries_wire<C: ByteCursor>(
 ) -> OpusCodecResult<Vec<ChannelMapEntry>> {
     let mf = &OpusChannelMapping::F;
     let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        out.push(ChannelMapEntry::from_byte(c.u8(mf.mapping_entry)?));
+    for i in 0..count {
+        out.push(ChannelMapEntry::from_byte(
+            c.u8_indexed(mf.mapping_entry, i as u32)?,
+        ));
     }
     Ok(out)
 }

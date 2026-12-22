@@ -17,7 +17,10 @@ impl Audio {
             None => t!("timeline_analyzing").into(),
             Some(None) => t!("timeline_no_samples").into(),
             Some(Some(peaks)) => {
-                let peak = peaks.iter().copied().fold(0., f32::max);
+                if peaks.iter().any(Option::is_none) {
+                    return t!("timeline_partial").into();
+                }
+                let peak = peaks.iter().flatten().copied().fold(0., f32::max);
                 if peak == 0. {
                     t!("timeline_silent").into()
                 } else {
@@ -147,10 +150,16 @@ mod tests {
         let ids = [FrameId(4), FrameId(6)];
         assert_eq!(audio.missing(&a, &ids, drop).unwrap(), ids);
         audio.cache.insert(ids[0], None);
-        audio.cache.insert(ids[1], Some([0.; waveforms::BINS]));
+        audio
+            .cache
+            .insert(ids[1], Some([Some(0.); waveforms::BINS]));
         assert!(audio.missing(&a, &ids, drop).is_none());
         assert!(audio.hint(ids[0]).contains("No decoded samples"));
         assert!(audio.hint(ids[1]).contains("Silence"));
+        let mut partial = [Some(0.); waveforms::BINS];
+        partial[0] = None;
+        audio.cache.insert(ids[1], Some(partial));
+        assert!(audio.hint(ids[1]).contains("Partial"));
         let stop = audio.start(&ids);
         let b = fresh();
         assert!(audio.missing(&b, &ids, drop).is_none());

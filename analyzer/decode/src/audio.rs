@@ -13,6 +13,9 @@ use wire_codec::{InspectFocus, SyntaxTree};
 
 use crate::errors::AudioIssue;
 
+// Match the bound used when collecting a demuxed packet for playback.
+pub(super) const MAX_PACKET_BYTES: usize = 1024 * 1024;
+
 pub(super) fn check(cancelled: &mut dyn FnMut() -> bool) -> Result<(), AudioIssue> {
     if cancelled() {
         Err(AudioIssue::Cancelled)
@@ -223,13 +226,26 @@ pub(super) fn inspect(
             .ok_or(AudioIssue::InvalidUnit)?;
         if session.sub_unit(unit.id) != Some(unit)
             || !frame.sub_units.contains(&unit.id)
-            || unit.byte_range != frame.payload_range
             || unit.frame_id != frame.id
         {
             return Err(AudioIssue::InvalidUnit);
         }
         let access = Access::new(session, frame, codec)?;
-        let bytes = session.sample_bytes(frame, 4096)?;
+        let bytes = if unit.byte_range == frame.payload_range {
+            session.sample_bytes(frame, MAX_PACKET_BYTES)?
+        } else if unit.byte_range == frame.byte_range
+            && session.queries().sample_fragments(frame.id).is_none()
+            && unit.byte_range.len() <= MAX_PACKET_BYTES
+            && unit.byte_range.start <= frame.payload_range.start
+            && frame.payload_range.end <= unit.byte_range.end
+        {
+            // An elementary access unit can include its transport header.
+            // Keep the complete indexed record so the existing field spans
+            // stay relative to the same input after expansion.
+            session.source.slice_bytes(unit.byte_range.clone())?
+        } else {
+            return Err(AudioIssue::InvalidUnit);
+        };
         if matches!(focus, Some(InspectFocus::Byte(offset)) if offset >= bytes.len()) {
             return Err(AudioIssue::InvalidUnit);
         }
