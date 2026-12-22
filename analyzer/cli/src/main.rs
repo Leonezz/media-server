@@ -401,7 +401,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             report(
                 &mut writer,
                 format,
-                catalog::capabilities(session.as_ref(), codec.as_deref(), track, record)?,
+                catalog::capabilities(session.as_ref(), codec.as_deref(), track, record, format)?,
             )?;
         }
         Command::Run {

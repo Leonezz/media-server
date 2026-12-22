@@ -11,11 +11,15 @@ use serde_json::json;
 use yams_diagnostics::Diagnostic;
 
 use super::{DecodeCoverage, Request};
-use crate::{ProbeError, catalog::decode_status, selection::Clock};
+use crate::{
+    ProbeError,
+    catalog::{Availability, decode_status},
+    selection::Clock,
+};
 
 enum Outcome {
     Ready,
-    Unavailable(&'static str),
+    Unavailable(Availability),
     Failed {
         code: &'static str,
         stage: &'static str,
@@ -26,10 +30,10 @@ enum Outcome {
 
 fn failure(error: &FrameError) -> Outcome {
     if error.is_replay_limit() {
-        return Outcome::Unavailable("budget_exceeded");
+        return Outcome::Unavailable(Availability::BudgetExceeded);
     }
     if error.unavailable_codec().is_some() {
-        return Outcome::Unavailable("not_implemented");
+        return Outcome::Unavailable(Availability::NotImplemented);
     }
     Outcome::Failed {
         code: "DECODE_FAILED",
@@ -67,8 +71,8 @@ fn video(cursor: &mut VideoCursor, s: &AnalysisSession, f: &MediaFrame) -> Outco
                 }
             }
             Some(Err(error)) => return failure(&error),
-            Some(Ok(_)) => return Outcome::Unavailable("unverified_reconstruction"),
-            None => return Outcome::Unavailable("not_implemented"),
+            Some(Ok(_)) => return Outcome::Unavailable(Availability::UnverifiedReconstruction),
+            None => return Outcome::Unavailable(Availability::NotImplemented),
         }
     }
     match cursor.decode_cancellable(s, f.id, || false) {
@@ -93,9 +97,13 @@ fn audio(cursor: &mut impl AudioDecoder, s: &AnalysisSession, id: FrameId) -> Ou
         },
         Ok(_) => Outcome::Ready,
         Err(DecodeError::DecoderFailed(error)) => failure(&error),
-        Err(DecodeError::UnsupportedTrack(_)) => Outcome::Unavailable("unsupported_configuration"),
-        Err(DecodeError::Cancelled) => Outcome::Unavailable("cancelled"),
-        Err(DecodeError::FrameNotFound(_)) => Outcome::Unavailable("missing_prerequisite"),
+        Err(DecodeError::UnsupportedTrack(_)) => {
+            Outcome::Unavailable(Availability::UnsupportedConfiguration)
+        }
+        Err(DecodeError::Cancelled) => Outcome::Unavailable(Availability::Cancelled),
+        Err(DecodeError::FrameNotFound(_)) => {
+            Outcome::Unavailable(Availability::MissingPrerequisite)
+        }
     }
 }
 
@@ -122,10 +130,8 @@ pub(super) fn check(
             out.next_record.get_or_insert(f.id);
             continue;
         }
-        let support = s
-            .track(f.track_id)
-            .map_or("missing_prerequisite", |t| decode_status(s, t));
-        let outcome = if support != "available" {
+        let support = decode_status(s, f);
+        let outcome = if support != Availability::Available {
             Outcome::Unavailable(support)
         } else if f.kind == FrameKind::Audio {
             audio(&mut audio_cursor, s, f.id)

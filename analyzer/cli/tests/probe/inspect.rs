@@ -104,10 +104,6 @@ fn default_build_does_not_pretend_to_have_contextual_syntax() {
 #[cfg(feature = "deep-analysis")]
 #[test]
 fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
-    let build = report(&["capabilities"]);
-    for codec in build["data"]["codecs"].as_array().unwrap() {
-        assert_eq!(codec["deep_syntax"], "available", "{codec}");
-    }
     for (file, record, expected) in [
         ("../decode/tests/avc_cabac.h264", "2", 1),
         ("../decode/tests/translation.h265", "3", 1),

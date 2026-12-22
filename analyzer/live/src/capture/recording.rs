@@ -12,7 +12,10 @@ use std::{
 
 use analyzer_core::{AnalysisSession, AnalyzerError, AnalyzerResult, IndexObserver, IndexPhase};
 use client_utils::{
-    errors::ClientUtilsResult, http::native::NativeHttp1Backend, sink::SessionOptions, tap::WireTap,
+    errors::ClientUtilsResult,
+    http::native::NativeHttp1Backend,
+    sink::SessionOptions,
+    tap::{ManifestKind, WireTap},
 };
 use dash_client::client::{DashClient, DashClientConfig};
 use hls_client::client::{HlsClient, HlsClientConfig};
@@ -192,11 +195,15 @@ impl<T: WireTap> SegmentSource<T> for &mut RecordingFiles {
     }
 }
 
-const HLS_EXTENSION: &str = "m3u8";
-const DASH_EXTENSION: &str = "mpd";
+const MANIFESTS: &[(&str, ManifestKind)] = &[
+    ("m3u8", ManifestKind::HlsPlaylist),
+    ("mpd", ManifestKind::DashMpd),
+];
 
-/// Local manifest extensions accepted by the recording reader.
-pub const RECORDING_MANIFESTS: [&str; 2] = [HLS_EXTENSION, DASH_EXTENSION];
+/// Local manifest extensions in the same order as recording dispatch.
+pub fn recording_manifest_extensions() -> impl Iterator<Item = &'static str> {
+    MANIFESTS.iter().map(|&(extension, _)| extension)
+}
 
 pub fn open_recording(path: impl AsRef<Path>) -> AnalyzerResult<AnalysisSession> {
     open_recording_observed(path.as_ref(), &mut ())
@@ -208,10 +215,12 @@ pub fn open_recording_observed(
     path: &Path,
     observer: &mut dyn IndexObserver,
 ) -> AnalyzerResult<AnalysisSession> {
-    let hls = match path.extension().and_then(|s| s.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case(HLS_EXTENSION) => true,
-        Some(ext) if ext.eq_ignore_ascii_case(DASH_EXTENSION) => false,
-        _ => return analyzer_inputs::Inputs::open_observed(path, observer),
+    let extension = path.extension().and_then(|s| s.to_str());
+    let Some(&(_, kind)) = MANIFESTS
+        .iter()
+        .find(|(ext, _)| extension.is_some_and(|selected| selected.eq_ignore_ascii_case(ext)))
+    else {
+        return analyzer_inputs::Inputs::open_observed(path, observer);
     };
     observer.checkpoint(IndexPhase::Opening)?;
     let selected = fs::canonicalize(path).ctx(AnalyzerError::RecordingIo, |error| {
@@ -244,26 +253,29 @@ pub fn open_recording_observed(
         })?;
         let _entered = rt.enter();
         let mut pull = std::pin::pin!(async {
-            if hls {
-                HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
-                    session: SessionOptions::ordered(),
-                    low_latency: false,
-                    ..Default::default()
-                })
-                .with_tap(tap)
-                .pull_with_source(&url, &mut files, &mut sink, None)
-                .await
-                .ctx(AnalyzerError::Manifest, |e| files.failure(e))?;
-            } else {
-                DashClient::<NativeHttp1Backend>::new(DashClientConfig {
-                    session: SessionOptions::ordered(),
-                    low_latency: false,
-                    ..Default::default()
-                })
-                .with_tap(tap)
-                .pull_with_source(&url, &mut files, &mut sink, None)
-                .await
-                .ctx(AnalyzerError::Manifest, |e| files.failure(e))?;
+            match kind {
+                ManifestKind::HlsPlaylist => {
+                    HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+                        session: SessionOptions::ordered(),
+                        low_latency: false,
+                        ..Default::default()
+                    })
+                    .with_tap(tap)
+                    .pull_with_source(&url, &mut files, &mut sink, None)
+                    .await
+                    .ctx(AnalyzerError::Manifest, |e| files.failure(e))?;
+                }
+                ManifestKind::DashMpd => {
+                    DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+                        session: SessionOptions::ordered(),
+                        low_latency: false,
+                        ..Default::default()
+                    })
+                    .with_tap(tap)
+                    .pull_with_source(&url, &mut files, &mut sink, None)
+                    .await
+                    .ctx(AnalyzerError::Manifest, |e| files.failure(e))?;
+                }
             }
             AnalyzerResult::Ok(())
         });

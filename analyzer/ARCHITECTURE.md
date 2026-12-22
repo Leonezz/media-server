@@ -31,6 +31,14 @@ attach optional views to a stable codec ID. A session without a matching analyze
 still exposes the track, its records and the original bytes. Playback is selected
 separately, so picture history and audio timing can be inspected without decoding.
 
+The CLI enumerates the installed readers, local manifest dispatch table,
+live drivers and track bindings. Each advertised codec is checked against
+the playback providers independently. Track checks apply the input's own
+constraints. A record can be a configuration, a media sample or metadata.
+Only a media sample can proceed to decode verification. The catalog and
+Stream Doctor use the same eligibility check. A decoder can still reject
+a particular sample or report partial evidence.
+
 Codec crates own bitstream grammar, parameter sets, picture boundaries and
 reference rules. [Decoder adapters](decode/src/lib.rs) connect reconstruction
 to session records. The CLI and headless app can inspect a stream without
