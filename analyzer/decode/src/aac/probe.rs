@@ -3,7 +3,8 @@
 use analyzer_playback::{AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker};
 use codec_aac::{
     decode::{
-        AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, WindowSequence,
+        AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, OutputProfile,
+        WindowSequence,
     },
     raw_data_block::{LcConfig, RawDataBlockPrefix},
 };
@@ -171,8 +172,7 @@ pub(super) fn build(
     };
     let n = decoded.pcm.len() / layout.len();
     let core = self::layout(config, config.channels())?;
-    let has_ps = config.has_ps() || decoded.sbr.iter().any(|ch| ch.ps.is_some());
-    let has_sbr = config.has_sbr() || !decoded.sbr.is_empty();
+    let has_sbr = decoded.profile != OutputProfile::Lc;
     let mut regions = Vec::new();
     for ch in decoded.channels {
         let channel = usize::from(ch.channel);
@@ -506,12 +506,10 @@ pub(super) fn build(
                 .collect(),
         });
     }
-    let profile = if has_ps {
-        "HE-AACv2"
-    } else if has_sbr {
-        "HE-AAC"
-    } else {
-        "AAC-LC"
+    let profile = match decoded.profile {
+        OutputProfile::Lc => "AAC-LC",
+        OutputProfile::He => "HE-AAC",
+        OutputProfile::HeV2 => "HE-AACv2",
     };
     let probe = AudioProbe {
         title: "AAC",

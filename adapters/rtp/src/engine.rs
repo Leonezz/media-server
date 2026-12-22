@@ -1804,6 +1804,8 @@ mod tests {
             (&[0xeb, 0x09, 0x88, 0], 2_048),
             (&[0x2b, 0x11, 0x8a, 0], 1_920),
             (&[0x11, 0x94], 960),
+            (&[0x31, 0x94, 0], 960), // Scalable, layer 0
+            (&[0xa1, 0x94, 0], 960), // ER AAC Scalable, layer 0
             (&[0x11, 0x90], 1_024),
         ] {
             let config = AudioConfig::from(AudioSpecificConfig::parse(raw).unwrap());

@@ -527,6 +527,33 @@ mod tests {
     }
 
     #[test]
+    fn implicit_ps_output_survives_a_core_only_block_without_inventing_extension_bits() {
+        let mut bytes = include_bytes!("test_he_aac_v2.aac").to_vec();
+        // Same 24 kHz mono core, silent access unit with no fill element.
+        bytes.extend_from_slice(&[0xff, 0xf9, 0x58, 0x40, 0x01, 0x7f, 0xfc, 1, 0x18, 0x20, 7]);
+        let session = analyzer_inputs::Inputs::from_bytes("ps.aac", bytes.into(), None).unwrap();
+        let id = FrameId(6);
+        let chunk = decode(&session, id);
+        assert_eq!(
+            (chunk.sample_rate, chunk.layout.len(), chunk.samples.len()),
+            (48_000, 2, 4096)
+        );
+        let probe = chunk.probe.unwrap();
+        assert!(probe.fields.contains(&("Object type", "HE-AACv2".into())));
+        let output = probe
+            .regions
+            .iter()
+            .find(|r| r.label == "Output PCM")
+            .unwrap();
+        assert_eq!(output.series.len(), 2);
+        assert!(output.series.iter().all(|curve| curve.values.len() == 2048));
+        let view = audio::expanded_unit(&session, id);
+        assert!(view.tree.find_by_path("global_gain").is_some());
+        assert!(view.tree.find_by_path("bs_header_flag").is_none());
+        assert!(view.tree.find_by_path("enable_ps_header").is_none());
+    }
+
+    #[test]
     fn contextual_channel_streams_and_overlap_use_the_original_payload() {
         use wire_codec::{BitHit, SyntaxValue};
         let adts = adts();

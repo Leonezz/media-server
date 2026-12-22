@@ -70,6 +70,8 @@ fn explicit_aac_extensions_use_the_output_clock_for_file_and_fragment_tails() {
         (&[0x2b, 0x11, 0x8a, 0], 1_920),     // 960 core samples
         (&[0x11, 0x90], 1_024),              // AAC-LC
         (&[0x11, 0x94], 960),
+        (&[0x31, 0x94, 0], 960), // AAC Scalable, layer 0
+        (&[0xa1, 0x94, 0], 960), // ER AAC Scalable, layer 0
     ] {
         let asc = AudioSpecificConfig::parse(raw).unwrap();
         let config = MediaFrame::audio_config(0, AudioConfig::from(asc)).unwrap();

@@ -167,8 +167,18 @@ pub struct ChannelEvidence {
     pub overlap: Vec<f32>,
 }
 
+/// Synthesis active for this block, including extensions carried across
+/// access units. Only the current block's actual packets appear in `sbr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputProfile {
+    Lc,
+    He,
+    HeV2,
+}
+
 #[derive(Debug)]
 pub struct DecodedFrame {
+    pub profile: OutputProfile,
     pub first_element: &'static str,
     /// Untrimmed interleaved PCM in normalized sample units. The order is
     /// given by `LcConfig::speakers`, or L/R after parametric stereo.
@@ -371,9 +381,17 @@ impl Decoder {
             frame_index: self.frame_index.wrapping_add(1),
             initial_window_shape: self.initial_window_shape,
         };
+        let profile = if state.sbr.first().is_some_and(sbr::Channel::has_ps) {
+            OutputProfile::HeV2
+        } else if !state.sbr.is_empty() {
+            OutputProfile::He
+        } else {
+            OutputProfile::Lc
+        };
         Ok((
             state,
             DecodedFrame {
+                profile,
                 first_element,
                 pcm,
                 channels,

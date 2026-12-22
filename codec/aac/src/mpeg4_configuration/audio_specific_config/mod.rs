@@ -85,8 +85,10 @@ impl AudioSpecificConfig {
                 | AudioObjectType::AACLC
                 | AudioObjectType::AACSSR
                 | AudioObjectType::AACLTP
+                | AudioObjectType::AACScalable
                 | AudioObjectType::ERAACLC
                 | AudioObjectType::ERAACLTP
+                | AudioObjectType::ERAACScalable
         ) {
             return None;
         }
