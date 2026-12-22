@@ -273,3 +273,27 @@ pub(super) fn inspect(
     };
     run().map_err(|issue| issue.inspection(unit.frame_id))
 }
+
+#[cfg(test)]
+pub(super) fn expanded_unit(session: &AnalysisSession, id: analyzer_core::FrameId) -> InspectView {
+    use analyzer_core::{EntityAnchor, inspect_lineage_node};
+    let unit_id = session.frame(id).unwrap().sub_units[0];
+    let unit = session.sub_unit(unit_id).unwrap();
+    let inspect = crate::playback().unit_inspector(session, unit_id).unwrap();
+    assert!(inspect(session, unit, None, &mut || true).is_err());
+    let stack = session.resolve_lineage(EntityAnchor::SubUnit(unit_id));
+    let initial = inspect_lineage_node(session, stack.active_node().unwrap()).unwrap();
+    let region = initial.region_for_unit(session, unit_id).unwrap();
+    let page = inspect(session, unit, None, &mut || false).unwrap();
+    let view = initial.with_unit_page(session, region, page).unwrap();
+    assert_eq!(initial.raw_bytes, view.raw_bytes);
+    assert!(!initial.unit_loaded(unit_id));
+    assert!(view.unit_loaded(unit_id));
+    assert!(
+        view.unit_error(unit_id).is_none(),
+        "{:?}",
+        view.unit_error(unit_id)
+    );
+    assert!(!view.tree.output_budget_exhausted);
+    view
+}

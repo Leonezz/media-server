@@ -450,29 +450,6 @@ mod tests {
         }
     }
 
-    fn expanded(session: &AnalysisSession, id: FrameId) -> InspectView {
-        use analyzer_core::{EntityAnchor, inspect_lineage_node};
-        let unit_id = session.frame(id).unwrap().sub_units[0];
-        let unit = session.sub_unit(unit_id).unwrap();
-        let inspect = crate::playback().unit_inspector(session, unit_id).unwrap();
-        assert!(inspect(session, unit, None, &mut || true).is_err());
-        let stack = session.resolve_lineage(EntityAnchor::SubUnit(unit_id));
-        let initial = inspect_lineage_node(session, stack.active_node().unwrap()).unwrap();
-        let region = initial.region_for_unit(session, unit_id).unwrap();
-        let page = inspect(session, unit, None, &mut || false).unwrap();
-        let view = initial.with_unit_page(session, region, page).unwrap();
-        assert_eq!(initial.raw_bytes, view.raw_bytes);
-        assert!(!initial.unit_loaded(unit_id));
-        assert!(view.unit_loaded(unit_id));
-        assert!(
-            view.unit_error(unit_id).is_none(),
-            "{:?}",
-            view.unit_error(unit_id)
-        );
-        assert!(!view.tree.output_budget_exhausted);
-        view
-    }
-
     #[test]
     fn he_aac_replays_differential_headers_and_preserves_the_output_clock() {
         // Six Apple AudioToolbox ADTS packets, synthesized 440/880 Hz
@@ -540,7 +517,7 @@ mod tests {
                 plots().any(|s| s.label == "Inter-channel coherence"),
                 profile == "HE-AACv2"
             );
-            let view = expanded(&session, FrameId(5));
+            let view = audio::expanded_unit(&session, FrameId(5));
             assert!(view.tree.find_by_path("bs_header_flag").is_some());
             assert!(view.tree.find_by_path("global_gain").is_some());
             if profile == "HE-AACv2" {
@@ -563,7 +540,7 @@ mod tests {
                 .nth(1)
                 .unwrap();
             let unit = session.sub_unit(frame.sub_units[0]).unwrap();
-            let view = expanded(session, frame.id);
+            let view = audio::expanded_unit(session, frame.id);
             let start = (frame.payload_range.start - unit.byte_range.start) * 8;
             let id = view.tree.find_by_path("element[0].id_syn_ele").unwrap();
             assert_eq!(id.span.start.to_wire_bits() as usize, start);
@@ -803,7 +780,7 @@ mod tests {
         assert!(pcm.probe.is_none());
         assert_eq!(pcm.samples, chunk.samples);
         let probe = chunk.probe.unwrap();
-        let view = expanded(&source, id);
+        let view = audio::expanded_unit(&source, id);
         let mut sequential = AacDecoder::default();
         for (i, start) in block_starts.into_iter().enumerate() {
             let expected = sequential
@@ -842,7 +819,7 @@ mod tests {
         let probe = chunk.probe.unwrap();
         assert_eq!(probe.sources[0].bits, 88..91);
         assert_eq!(probe.sources[1].bits, 136..139);
-        let view = expanded(&session, FrameId(0));
+        let view = audio::expanded_unit(&session, FrameId(0));
         let crc = view
             .tree
             .find_by_path("block[1].raw_data_block_crc")
@@ -869,7 +846,7 @@ mod tests {
         let session =
             analyzer_inputs::Inputs::from_bytes("coupling.aac", frame.repeat(4).into(), None)
                 .unwrap();
-        let view = expanded(&session, FrameId(0));
+        let view = audio::expanded_unit(&session, FrameId(0));
         let field = view
             .tree
             .find_by_path("gain_list[1].common_gain_element")
@@ -947,7 +924,7 @@ mod tests {
             assert_seek_matches(&decode(&source, id), &decode(&reference, id));
         }
         assert!(analyzer_inputs::effective_audio_config(&source, FrameId(2)).is_none());
-        let view = expanded(&source, FrameId(0));
+        let view = audio::expanded_unit(&source, FrameId(0));
         assert!(
             view.tree
                 .nodes

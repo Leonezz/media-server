@@ -411,29 +411,6 @@ mod tests {
         session(file)
     }
 
-    fn expanded(session: &AnalysisSession, id: FrameId) -> InspectView {
-        use analyzer_core::{EntityAnchor, inspect_lineage_node};
-        let unit_id = session.frame(id).unwrap().sub_units[0];
-        let unit = session.sub_unit(unit_id).unwrap();
-        let inspect = crate::playback().unit_inspector(session, unit_id).unwrap();
-        assert!(inspect(session, unit, None, &mut || true).is_err());
-        let stack = session.resolve_lineage(EntityAnchor::SubUnit(unit_id));
-        let initial = inspect_lineage_node(session, stack.active_node().unwrap()).unwrap();
-        let region = initial.region_for_unit(session, unit_id).unwrap();
-        let page = inspect(session, unit, None, &mut || false).unwrap();
-        let view = initial.with_unit_page(session, region, page).unwrap();
-        assert_eq!(initial.raw_bytes, view.raw_bytes);
-        assert!(!initial.unit_loaded(unit_id));
-        assert!(view.unit_loaded(unit_id));
-        assert!(
-            view.unit_error(unit_id).is_none(),
-            "{:?}",
-            view.unit_error(unit_id)
-        );
-        assert!(!view.tree.output_budget_exhausted);
-        view
-    }
-
     #[test]
     fn one_hybrid_packet_links_silk_subframes_and_high_band_pvq_to_the_same_source() {
         use wire_codec::{BitHit, SyntaxValue};
@@ -449,7 +426,7 @@ mod tests {
         let frame = &session.frames[1];
         let id = frame.id;
         assert_eq!(session.audio_duration_us(id), Some(10_000));
-        let view = expanded(&session, id);
+        let view = audio::expanded_unit(&session, id);
         let tail = view
             .tree
             .find_by_path("raw_bits.spectral_shape[18].pvq_codeword")
@@ -535,7 +512,7 @@ mod tests {
             session.audio_properties(frame.id).unwrap().channels,
             Some(6)
         );
-        let view = expanded(&session, frame.id);
+        let view = audio::expanded_unit(&session, frame.id);
         let sample = OpusDecoder::default()
             .decode_audio(&session, frame.id)
             .unwrap();
