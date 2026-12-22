@@ -102,6 +102,7 @@ jobs:
             check_deps "$crate" "$RECONSTRUCTION" --no-default-features
           done
           NATIVE_BACKENDS='vp8-decoder|fabric_av1|fabric_vp9|symphonia-bundle-mp3|symphonia-codec-(mp3|ac3|aac)|minimp3(-sys)?|mpg123(-sys)?|a52(-sys)?|opus|opusic-sys|audiopus_sys|libopus-sys'
+          check_deps analyzer-cli "analyzer-gpui|gpui|$NATIVE_BACKENDS" --features deep-analysis
           check_deps analyzer-decode "$NATIVE_BACKENDS"
           check_deps analyzer-decode 'openh264(-sys2)?|h264r-(decoder|common)'
           check_deps codec-h264 'openh264(-sys2)?|h264r-(decoder|common)|analyzer-[a-z-]+' --features decode
@@ -166,6 +167,8 @@ jobs:
         run: cargo nextest run --workspace --profile ci
       - name: Test CPU profiling, OTLP export and server logging
         run: cargo nextest run -p observability -p yams --features yams/full-observability --profile ci
+      - name: Test headless deep analysis
+        run: cargo nextest run -p analyzer-cli --features deep-analysis --profile ci
       - name: Test Analyzer diagnostics
         run: cargo nextest run -p analyzer-gpui -p analyzer-runtime --features analyzer-gpui/diagnostics --profile ci
       - name: Run doc tests

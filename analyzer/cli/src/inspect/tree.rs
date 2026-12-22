@@ -1,0 +1,241 @@
+//! Only paths, typed scalars and coordinates cross the report boundary.
+//! Free text, diagnostic messages and media buffers stay in the session.
+use analyzer_core::{AnalysisSession, ByteBacking, EntityAnchor, InspectView, LineageNode};
+use serde_json::{Value, json};
+use wire_codec::{BitHit, BitPos, BitSpan, SyntaxNode, SyntaxTree, SyntaxValue};
+
+use super::Request;
+use crate::{ProbeError, output::Report};
+
+pub(super) struct Output<'a> {
+    request: &'a Request,
+    pub report: Report,
+    rows: Vec<Value>,
+    trees: Vec<Value>,
+    layers: Vec<Value>,
+    matched: usize,
+    pub attempted: usize,
+}
+
+impl<'a> Output<'a> {
+    pub fn new(request: &'a Request, s: &AnalysisSession, anchor: EntityAnchor) -> Self {
+        let selection = json!({"anchor":anchor,"sub_unit":request.sub_unit,"deep":request.deep,
+            "offset":request.offset,"byte":request.byte,"bit":request.bit,
+            "domain":request.offset.map(|_|format!("{:?}", request.domain.unwrap_or_default()).to_ascii_lowercase()),
+            "path":request.path,"depth":request.depth,"limit":request.limit.unwrap_or(1000),
+            "cursor":request.cursor.unwrap_or(0)});
+        Self {
+            request,
+            report: Report::new("inspect", Some(s), selection, Value::Null),
+            rows: Vec::new(),
+            trees: Vec::new(),
+            layers: Vec::new(),
+            matched: 0,
+            attempted: 0,
+        }
+    }
+
+    pub fn layer(
+        &mut self,
+        index: usize,
+        sibling: usize,
+        node: &LineageNode,
+        view: &InspectView,
+        focus: Option<BitPos>,
+    ) -> Result<(), ProbeError> {
+        let layer = self.layers.len();
+        let (backing, base) = match &view.backing {
+            ByteBacking::StreamSlice {
+                layer_range,
+                outer_range,
+            } => (
+                json!({"domain":"media","range":layer_range,"outer_range":outer_range}),
+                Some(layer_range.start),
+            ),
+            ByteBacking::Reassembled { source_ranges, .. } => (
+                json!({"domain":"reassembled","source_ranges":source_ranges}),
+                None,
+            ),
+            ByteBacking::Transport { transport_id, .. } => {
+                (json!({"domain":"transport","transport":transport_id}), None)
+            }
+            ByteBacking::Decoded { .. } => (json!({"domain":"decoded"}), None),
+            ByteBacking::Redacted { .. } => (json!({"domain":"redacted"}), None),
+        };
+        let mut meta = json!({"id":layer,"index":index,"sibling":sibling,"role":node.role,
+            "record":node.frame_id,"packet":node.packet_id,"unit_id":node.sub_unit_id,
+            "target":view.target,"length":view.raw_bytes.len(),"backing":backing,
+            "contextual":view.has_unit_pages()});
+        if let Some(pos) = focus {
+            let (hit, escape) = match view.tree.node_at_bit(pos) {
+                BitHit::Node(id) => (Some(id), false),
+                BitHit::EmulationPreventionByte { enclosing_node, .. } => (enclosing_node, true),
+                BitHit::None => (None, false),
+            };
+            meta["hit"] = json!({"byte":pos.byte,"bit":pos.bit,"escape":escape,
+                "node":hit.map(|id|id.0),"path":hit.map(|id|view.tree.logical_node_path(id))});
+            if hit.is_none() && !escape {
+                self.report
+                    .partial(json!({"code":"unresolved_bit","layer":layer}));
+            }
+        }
+        if view.error_message.is_some() {
+            self.report
+                .partial(json!({"code":"parse_error","layer":layer}));
+        }
+        self.layers.push(meta);
+        self.tree(&view.tree, layer, base, None, focus);
+        Ok(())
+    }
+
+    fn tree(
+        &mut self,
+        tree: &SyntaxTree,
+        layer: usize,
+        base: Option<usize>,
+        attachment: Option<Value>,
+        focus: Option<BitPos>,
+    ) {
+        let id = self.trees.len();
+        let coverage = tree.coverage();
+        let diagnostics = tree
+            .diagnostics
+            .iter()
+            .take(128)
+            .map(|d| json!({"node":d.node_id.0,"span":span(d.span,base)}))
+            .collect::<Vec<_>>();
+        self.trees.push(json!({"tree":id,"layer":layer,"attachment":attachment,
+            "nodes":tree.nodes.len(),"omitted_ranges":coverage.omitted_ranges,
+            "omitted_entries":coverage.omitted_entries,"budget_exhausted":coverage.budget_exhausted,
+            "root_ok":coverage.root_ok,"diagnostics":diagnostics,"diagnostic_count":tree.diagnostics.len(),
+            "ebsp_escapes":tree.ebsp_escapes}));
+        if coverage.is_partial() || !coverage.root_ok || !tree.diagnostics.is_empty() {
+            self.report.partial(
+                json!({"code":if coverage.budget_exhausted {"budget_exceeded"}
+                else if !coverage.root_ok || !tree.diagnostics.is_empty() {"syntax_diagnostic"}
+                else {"omitted_ranges"},"tree":id}),
+            );
+        }
+        let target = focus.and_then(|pos| match tree.node_at_bit(pos) {
+            BitHit::Node(id) => Some(id),
+            BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
+            BitHit::None => None,
+        });
+        let cursor = self.request.cursor.unwrap_or(0);
+        let limit = self.request.limit.unwrap_or(1000) as usize;
+        let mut parent_depth = None;
+        for node_id in tree.preorder_ids() {
+            let Some(node) = tree.get(node_id) else {
+                continue;
+            };
+            if parent_depth.is_some_and(|d| node.depth <= d) {
+                parent_depth = None;
+            }
+            if let Some(path) = self.request.path.as_deref() {
+                if parent_depth.is_none() {
+                    let name = tree.logical_node_path(node_id);
+                    if !path_match(&name, path) && !path_match(&tree.node_path(node_id), path) {
+                        continue;
+                    }
+                    parent_depth = Some(node.depth);
+                }
+            } else if focus.is_some() && target != Some(node_id) {
+                continue;
+            }
+            if self
+                .request
+                .depth
+                .is_some_and(|depth| node.depth.saturating_sub(parent_depth.unwrap_or(0)) > depth)
+            {
+                continue;
+            }
+            if self.matched >= cursor && self.rows.len() < limit {
+                self.rows.push(node_row(tree, id, node, base));
+            }
+            self.matched += 1;
+        }
+        // A transformed child owns its own buffer and coordinate system.
+        // Neither the outer media base nor the outer focus carries over.
+        if focus.is_some() && self.request.path.is_none() {
+            return;
+        }
+        for (index, att) in tree.attachments.iter().enumerate() {
+            if self.trees.len() >= 512 {
+                self.report
+                    .partial(json!({"code":"attachment_budget_exceeded"}));
+                break;
+            }
+            let link = json!({"tree":id,"node":att.parent_node.0,
+                "parent_path":tree.logical_node_path(att.parent_node),
+                "index":tree.attachments[..index].iter().filter(|a|a.parent_node==att.parent_node).count(),
+                "length":att.bytes.len(),"domain":"decoded","label":att.label});
+            self.tree(&att.tree, layer, None, Some(link), None);
+        }
+    }
+
+    pub fn finish(mut self) -> Result<Report, ProbeError> {
+        if self.request.deep && self.attempted == 0 {
+            return Err(ProbeError::Unavailable(
+                "no contextual unit in the selected layers, try --layer all or a coded record",
+            ));
+        }
+        if self.matched == 0 && self.request.path.is_some() && self.report.status == "ok" {
+            return Err(ProbeError::Usage(
+                "field path does not exist in the selected syntax",
+            ));
+        }
+        let end = self
+            .request
+            .cursor
+            .unwrap_or(0)
+            .saturating_add(self.rows.len());
+        let next = (end < self.matched).then_some(end);
+        self.report.coverage["matched_nodes"] = self.matched.into();
+        self.report.coverage["unit_reads"] = self.attempted.into();
+        self.report.data = json!({"layers":self.layers,"trees":self.trees,
+            "rows":self.rows,"next_cursor":next});
+        Ok(self.report)
+    }
+}
+
+fn path_match(full: &str, requested: &str) -> bool {
+    full == requested
+        || full
+            .strip_suffix(requested)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn node_row(tree: &SyntaxTree, id: usize, n: &SyntaxNode, base: Option<usize>) -> Value {
+    let (kind, value) = match &n.value {
+        SyntaxValue::Group => ("group", Value::Null),
+        SyntaxValue::Incomplete => ("incomplete", Value::Null),
+        SyntaxValue::Bool(v) => ("bool", json!(v)),
+        SyntaxValue::Int(v) => ("int", json!(v)),
+        SyntaxValue::UInt(v) => ("uint", json!(v)),
+        SyntaxValue::Float(v) => ("float", json!(v)),
+        SyntaxValue::Text(_) => ("redacted", Value::Null),
+        SyntaxValue::BytesRange { start, len } => ("bytes", json!({"start":start,"length":len})),
+        SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            total,
+        } => (
+            "omitted",
+            json!({"start":start_index,"end":end_index,"total":total}),
+        ),
+    };
+    json!({"tree":id, "node":n.id.0, "parent":n.parent.map(|v|v.0),
+        "depth":n.depth,"path":tree.logical_node_path(n.id),"name":n.name(),"index":n.index,
+        "type":kind,"value":value,"coding":format!("{:?}",n.coding),
+        "status":format!("{:?}",n.status),"unit":n.unit(),"span":span(n.span,base)})
+}
+
+fn span(bits: BitSpan, base: Option<usize>) -> Value {
+    let start = bits.start.to_wire_bits();
+    let end = bits.end.to_wire_bits();
+    let media = base
+        .and_then(|v| u64::try_from(v).ok()?.checked_mul(8))
+        .and_then(|v| Some([v.checked_add(start)?, v.checked_add(end)?]));
+    json!({"bits":[start,end],"media_bits":media, "effective_bits":bits.effective_bits,
+        "order":format!("{:?}",bits.bit_order)})
+}

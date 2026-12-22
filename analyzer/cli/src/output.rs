@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::ProbeError;
 
-#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, ValueEnum, PartialEq, Eq)]
 pub enum Format {
     #[default]
     Text,
@@ -73,11 +73,18 @@ impl Report {
                             json!({"event":"row", "schema":self.schema,"data":row})
                         )?;
                     }
+                    let metadata = self
+                        .data
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter(|(k, _)| !matches!(k.as_str(), "rows" | "next_cursor"))
+                        .collect::<std::collections::BTreeMap<_, _>>();
                     writeln!(
                         out,
                         "{}",
                         json!({
-                            "event":"end", "schema":self.schema, "status":self.status,
+                            "event":"end", "metadata":metadata, "schema":self.schema, "status":self.status,
                             "source":self.source, "selection":self.selection,
                             "count":rows.len(), "next_cursor":self.data["next_cursor"],
                             "coverage":self.coverage, "diagnostics": self.diagnostics,

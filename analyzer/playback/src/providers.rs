@@ -83,7 +83,12 @@ pub fn read_unit_page(
     session: &AnalysisSession,
     view: &InspectView,
     region: analyzer_core::inspect::UnitRegion,
-    inspect: UnitInspector,
+    inspect: impl FnOnce(
+        &AnalysisSession,
+        &analyzer_core::SubUnit,
+        Option<analyzer_core::inspect::InspectFocus>,
+        &mut dyn FnMut() -> bool,
+    ) -> Result<InspectView, FrameError>,
     focus: Option<analyzer_core::inspect::InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Option<InspectView>, UnitPageError> {

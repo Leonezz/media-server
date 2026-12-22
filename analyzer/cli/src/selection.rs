@@ -7,6 +7,13 @@ use serde_json::{Value, json};
 
 use crate::ProbeError;
 
+pub fn parse_offset(text: &str) -> Result<usize, &'static str> {
+    text.strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .map_or_else(|| text.parse(), |hex| usize::from_str_radix(hex, 16))
+        .map_err(|_| "expected a positive or zero decimal or hex offset")
+}
+
 pub fn require_track(s: &AnalysisSession, track: Option<u32>) -> Result<(), ProbeError> {
     if track.is_some_and(|id| s.track(TrackId(id)).is_none()) {
         return Err(ProbeError::Usage("track does not exist, see info"));
@@ -104,6 +111,47 @@ impl Clock {
             _ => Ok(()),
         }
     }
+}
+
+/// Resolve a point on a single media track. Never silently pick one of
+/// several tracks or substitute a different clock.
+pub fn at_time(
+    s: &AnalysisSession,
+    track: Option<u32>,
+    time: Time,
+    clock: Clock,
+) -> Result<&MediaFrame, ProbeError> {
+    require_track(s, track)?;
+    clock.check(s)?;
+    let mut tracks = s
+        .tracks
+        .iter()
+        .filter(|t| track.map_or_else(|| s.indexed_samples(t.id) != 0, |id| t.id.0 == id));
+    let t = tracks
+        .next()
+        .ok_or(ProbeError::Unavailable("no indexed media track"))?;
+    if tracks.next().is_some() {
+        return Err(ProbeError::Usage("select one --track for a time lookup"));
+    }
+    s.track_frames(t.id)
+        .iter()
+        .filter_map(|id| s.frame(*id))
+        .filter(|f| {
+            matches!(
+                f.kind,
+                analyzer_core::FrameKind::VideoKey
+                    | analyzer_core::FrameKind::VideoDelta
+                    | analyzer_core::FrameKind::Audio
+                    | analyzer_core::FrameKind::Unit
+            )
+        })
+        .filter(|f| clock != Clock::Pts || s.presentation().has_display(f.id) != Some(false))
+        .filter_map(|f| Some((clock.read(s, f)?.abs_diff(time.0), f)))
+        .min_by_key(|p| p.0)
+        .map(|p| p.1)
+        .ok_or(ProbeError::Unavailable(
+            "no matching timed record on this track",
+        ))
 }
 
 fn parse_records(text: &str) -> Result<Range<u32>, &'static str> {

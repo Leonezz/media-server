@@ -10,7 +10,13 @@ repository.workspace = true
 name = "yams-probe"
 path = "src/main.rs"
 
+[features]
+default = []
+deep-analysis = ["dep:analyzer-decode", "dep:analyzer-playback"]
+
 [dependencies]
+analyzer-decode = { workspace = true, optional = true }
+analyzer-playback = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 analyzer-inputs.workspace = true
