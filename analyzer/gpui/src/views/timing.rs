@@ -954,7 +954,11 @@ pub fn render(
         .px(metrics().padding)
         .py_2()
         .text_size(metrics().small);
-    let map = tab.record_map();
+    let map = if active == TimingMode::ByteMap {
+        tab.detailed_record_map()
+    } else {
+        tab.record_map()
+    };
     let mut layers = None;
     if let Some(grid) = grid.as_ref() {
         layers = Some(grid.layers);

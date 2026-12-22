@@ -634,6 +634,9 @@ impl SessionState {
         self.cancel_unit_request();
         self.unit_failure = None;
         self.packet_branch = None;
+        self.expanded_paths.clear();
+        self.source_folded = false;
+        self.record_folded = false;
         self.watched_fields.clear();
         self.selection.selected_node_id = None;
         self.selection.selected_byte_offset = None;
@@ -679,9 +682,11 @@ impl SessionState {
                     }
                 }
                 if let Some(id) = picked {
+                    // Open only the root and the path to an explicit target.
+                    // Newly decoded subtrees follow the same disclosure rule.
                     for anc_id in view.tree.ancestors_and_self(id) {
                         let path = view.tree.node_path(anc_id);
-                        self.collapsed_paths.remove(&(view.target, path));
+                        self.expanded_paths.insert((view.target, path));
                     }
                 }
                 self.selection.selected_node_id = picked;
@@ -696,8 +701,8 @@ impl SessionState {
                 // Open a new record at its HTTP framing. A byte pick or an explicit
                 // disclosure reveals the packet list inside the payload.
                 if let Some(payload) = view.transport_payload() {
-                    self.collapsed_paths
-                        .insert((view.target, view.tree.node_path(payload)));
+                    self.expanded_paths
+                        .remove(&(view.target, view.tree.node_path(payload)));
                 }
                 self.inspect_view = Some(Arc::new(view));
                 self.refresh_watches();
@@ -730,14 +735,16 @@ impl SessionState {
     pub(crate) fn select_syntax_node(&mut self, id: NodeId) -> Option<NodeId> {
         let view = self.inspect_view.as_ref()?;
         let node = view.tree.get(id)?;
+        self.source_folded = false;
+        self.record_folded = false;
         self.unit_request = None;
         if let Some(failure) = &mut self.unit_failure {
             failure.restore = None;
         }
         if let Some(parent) = node.parent {
             for ancestor in view.tree.ancestors_and_self(parent) {
-                self.collapsed_paths
-                    .remove(&(view.target, view.tree.node_path(ancestor)));
+                self.expanded_paths
+                    .insert((view.target, view.tree.node_path(ancestor)));
             }
         }
         self.live.pin();

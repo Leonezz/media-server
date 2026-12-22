@@ -134,6 +134,8 @@ pub enum AppCommand {
     SetSyntaxScope(crate::SyntaxScope),
     RevealSyntaxField,
     FoldSyntaxRoots,
+    ToggleSyntaxSource,
+    ToggleSyntaxRecord,
     LeavePacket,
     OpenSyntaxAttachment {
         node: NodeId,

@@ -47,6 +47,7 @@ pub enum RecordPartKind {
     Obu,
     Configuration,
     StartCode,
+    Syntax(&'static str),
 }
 
 #[derive(Debug)]
@@ -324,6 +325,83 @@ impl SessionState {
         Some(map)
     }
 
+    /// The dedicated map can afford a deeper projection than the compact
+    /// timing strip. Use only loaded, byte-aligned syntax in the same origin.
+    /// Never trigger a decode or infer field boundaries from a codec label.
+    pub fn detailed_record_map(&self) -> Option<RecordMap> {
+        let mut map = self.record_map()?;
+        let (Some(view), Some(projection)) = (&self.inspect_view, self.media_projection()) else {
+            return Some(map);
+        };
+        let mut levels = std::collections::BTreeMap::<u16, Vec<_>>::new();
+        for node in &view.tree.nodes {
+            let span = node.span;
+            if node.parent.is_none()
+                || span.effective_bits == 0
+                || span.start.bit != 0
+                || span.end.bit != 0
+                || matches!(node.value, wire_codec::SyntaxValue::OmittedRange { .. })
+            {
+                continue;
+            }
+            let local = span.byte_range();
+            let ranges = projection.display_ranges(local.clone());
+            let [range] = ranges.as_slice() else { continue };
+            if range.len() == local.len() && inside(&map.range, range) && range != &map.range {
+                levels
+                    .entry(node.depth)
+                    .or_default()
+                    .push((node, range.clone()));
+            }
+        }
+        let base = map.lanes.len();
+        for (depth, mut fields) in levels {
+            if map.lanes.len() - base == 4 {
+                break;
+            }
+            fields.sort_unstable_by_key(|(node, range)| (range.start, range.end, node.id.0));
+            if fields
+                .windows(2)
+                .any(|pair| pair[0].1.end > pair[1].1.start)
+                || map.lanes.iter().any(|lane| {
+                    lane.parts
+                        .iter()
+                        .map(|part| &part.range)
+                        .eq(fields.iter().map(|(_, range)| range))
+                })
+            {
+                continue;
+            }
+            // A depth may straddle a container/codec boundary. Keep the
+            // layers independent even if they alternate many times.
+            let mut groups = [vec![], vec![], vec![]];
+            for (node, range) in fields {
+                let layer = Self::syntax_layer_at(view, node.id);
+                groups[layer as usize].push((node, range));
+            }
+            for (layer, group) in SyntaxLayer::ALL.into_iter().zip(groups) {
+                if group.is_empty() || map.lanes.len() - base >= 4 {
+                    continue;
+                }
+                let label = group[0]
+                    .0
+                    .parent
+                    .filter(|id| group.iter().all(|(node, _)| node.parent == Some(*id)))
+                    .and_then(|id| view.tree.get(id))
+                    .map(|n| n.display_name())
+                    .unwrap_or_else(|| t!("map_syntax_level", depth = depth));
+                let parts = group
+                    .into_iter()
+                    .map(|(node, range)| {
+                        RecordPart::media(RecordPartKind::Syntax(node.name()), range)
+                    })
+                    .collect();
+                map.lane(layer, &label, parts);
+            }
+        }
+        Some(map)
+    }
+
     fn coded_parts(&self, f: &MediaFrame, mut parts: Vec<RecordPart>) -> Vec<RecordPart> {
         let format = self.session.format;
         let annex = format.uses_start_codes();
@@ -487,6 +565,45 @@ mod tests {
             engine.active_tab().record_map().unwrap().cursor,
             Some(split + 3)
         );
+    }
+
+    #[test]
+    fn detail_levels_are_distinct_nonoverlapping_and_keep_the_media_cursor() {
+        let source = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("example".into(), None, source)]);
+        let mut deepest = 0;
+        for i in 0..engine.active_tab().session.frames.len() {
+            let frame = FrameId(i as u32);
+            engine.reduce(AppCommand::OpenInView {
+                view: AnalysisView::Timing,
+                anchor: EntityAnchor::Frame(frame),
+            });
+            let tab = engine.active_tab();
+            let base = tab.record_map().unwrap().lanes.len();
+            let detail = tab.detailed_record_map().unwrap();
+            assert!(detail.lanes.len() <= base + 4);
+            deepest = deepest.max(detail.lanes.len() - base);
+            for lane in &detail.lanes[base..] {
+                assert!(
+                    lane.parts
+                        .windows(2)
+                        .all(|pair| pair[0].range.end <= pair[1].range.start)
+                );
+                for part in &lane.parts {
+                    assert!(matches!(part.kind, RecordPartKind::Syntax(_)));
+                    assert!(inside(&detail.range, &part.range));
+                    engine.reduce(AppCommand::SelectTimingField {
+                        frame,
+                        field: part.field,
+                    });
+                    assert_eq!(
+                        engine.active_tab().record_map().unwrap().cursor,
+                        Some(part.range.start)
+                    );
+                }
+            }
+        }
+        assert!(deepest >= 2);
     }
 
     #[test]

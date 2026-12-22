@@ -744,6 +744,14 @@ impl WorkspaceEngine {
             AppCommand::FoldSyntaxRoots => {
                 self.active_tab_mut().fold_syntax_roots();
             }
+            AppCommand::ToggleSyntaxSource => {
+                let tab = self.active_tab_mut();
+                tab.source_folded = !tab.source_folded;
+            }
+            AppCommand::ToggleSyntaxRecord => {
+                let tab = self.active_tab_mut();
+                tab.record_folded = !tab.record_folded;
+            }
             AppCommand::RevealSyntaxField => {
                 self.active_tab_mut().reveal_field();
                 self.scroll_to_selection(&mut effects);

@@ -83,6 +83,34 @@ mod tests {
         branch
     }
 
+    // Exercise the same one-level disclosures as the inspector. Expanding
+    // a parent must never request replay for a still-folded descendant.
+    fn open_parents(engine: &mut analyzer_app::WorkspaceEngine, id: NodeId) {
+        let view = engine.active_tab().inspect_view.clone().unwrap();
+        for ancestor in view
+            .tree
+            .ancestors_and_self(id)
+            .into_iter()
+            .take_while(|&a| a != id)
+        {
+            let path = view.tree.node_path(ancestor);
+            if engine.active_tab().is_path_collapsed(view.target, &path) {
+                assert!(
+                    engine
+                        .active_tab()
+                        .visible_syntax_nodes()
+                        .contains(&ancestor)
+                );
+                engine.reduce(AppCommand::TogglePathCollapsed {
+                    target: view.target,
+                    path,
+                });
+                assert!(engine.active_tab().unit_job().is_none());
+            }
+        }
+        assert!(engine.active_tab().visible_syntax_nodes().contains(&id));
+    }
+
     fn complete(store: &mut EngineStore) {
         let job = store
             .active_tab()
@@ -254,11 +282,20 @@ mod tests {
             .tree
             .find_by_path("loop_filter.loop_filter_level")
             .unwrap();
-        assert!(tab.visible_syntax_nodes().contains(&level.id));
+        assert!(!tab.visible_syntax_nodes().contains(&level.id));
+        assert!(
+            tab.syntax_rows()
+                .iter()
+                .filter(|row| { view.tree.ancestors_and_self(row.id).contains(&branch) })
+                .all(
+                    |row| row.id == branch || view.tree.get(row.id).unwrap().parent == Some(branch)
+                )
+        );
         assert!(view.tree.find_by_path("macroblock[0].y_mode").is_some());
         let path = view.tree.node_path(branch);
         let target = view.target;
         let id = level.id;
+        open_parents(&mut store.engine, id);
         for visible in [false, true] {
             store.engine.reduce(AppCommand::TogglePathCollapsed {
                 target,
@@ -420,11 +457,8 @@ mod tests {
             .iter()
             .find(|node| node.name() == "later_symbols" && node.span.byte_range().contains(&offset))
             .unwrap();
-        assert!(
-            tab.syntax_rows()
-                .iter()
-                .any(|r| r.id == last.id && r.deferred)
-        );
+        assert!(!tab.visible_syntax_nodes().contains(&last.id));
+        // A byte jump still resolves a collapsed, deferred descendant.
         store
             .engine
             .reduce(AppCommand::SelectDisplayByte(display - 1));
@@ -832,10 +866,8 @@ mod tests {
         assert_eq!(tab.inspect_error, None);
         let control = view.tree.find_by_path("control_partition").unwrap();
         assert!(tab.visible_syntax_nodes().contains(&control.id));
-        assert!(
-            tab.visible_syntax_nodes()
-                .contains(&view.tree.find_by_path("frame_type").unwrap().id)
-        );
+        let frame_type = view.tree.find_by_path("frame_type").unwrap().id;
+        open_parents(&mut store.engine, frame_type);
     }
 
     #[test]
@@ -1172,10 +1204,11 @@ mod tests {
         let tab = engine.active_tab();
         let view = tab.inspect_view.as_ref().unwrap();
         let tokens = view.tree.find_by_path("token_partitions").unwrap();
-        assert!(tab.visible_syntax_nodes().contains(&tokens.id));
-        assert!(!tab.syntax_rows().iter().any(|r| r.deferred));
+        assert!(!tab.visible_syntax_nodes().contains(&tokens.id));
         let start = tokens.span.start;
         let id = tokens.id;
+        open_parents(&mut engine, id);
+        assert!(!engine.active_tab().syntax_rows().iter().any(|r| r.deferred));
         engine.reduce(AppCommand::SelectBit(start));
         assert_eq!(engine.active_tab().selection.selected_node_id, Some(id));
         assert!(engine.active_tab().unit_job().is_none());
@@ -1328,10 +1361,13 @@ mod tests {
         let original = store.active_tab().inspect_view.clone().unwrap();
         for (tile, unit, byte) in [(1, right, 1496), (0, left, 970)] {
             let tab = store.active_tab();
-            let pre = tab.inspect_view.as_ref().unwrap();
+            let pre = tab.inspect_view.clone().unwrap();
             let region = pre.region_for_unit(&tab.session, unit).unwrap();
+            open_parents(&mut store.engine, region.branch);
             assert!(
-                tab.syntax_rows()
+                store
+                    .active_tab()
+                    .syntax_rows()
                     .iter()
                     .any(|r| r.id == region.branch && r.deferred)
             );

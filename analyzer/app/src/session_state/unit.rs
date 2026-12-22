@@ -56,12 +56,10 @@ impl UnitRequest {
             && (tab.analysis_view == AnalysisView::Timing
                 || (tab.analysis_view == AnalysisView::Bitstream
                     && tab.inspector_tab == InspectorTab::SyntaxHex))
-            && ((tab.collapsed_paths.is_empty()
-                && tab.syntax_scope.layers == crate::SyntaxLayers::ALL)
-                || tab
-                    .syntax_rows()
-                    .iter()
-                    .any(|r| !r.enclosing && r.id == self.node))
+            && tab
+                .syntax_rows()
+                .iter()
+                .any(|r| !r.enclosing && r.id == self.node)
     }
 }
 
@@ -315,8 +313,8 @@ impl SessionState {
         let Some(view) = &self.inspect_view else {
             return false;
         };
-        self.collapsed_paths
-            .remove(&(view.target, view.tree.node_path(node)));
+        self.expanded_paths
+            .insert((view.target, view.tree.node_path(node)));
         self.selection.selected_byte_offset = match &reveal {
             Reveal::Open => None,
             Reveal::Bit(pos) => Some(pos.byte as usize),
