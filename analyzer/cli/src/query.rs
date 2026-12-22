@@ -1,0 +1,348 @@
+//! Indexed, read-only projections. Filtering precedes pagination. A record,
+//! a reconstructed picture and a display event are independent identities.
+use analyzer_core::{
+    AnalysisSession, FieldRegistry, FieldValue, FilterExpr, FrameId, FrameKind, MediaFrame,
+    TrackKind,
+    presentation::ActionKind,
+    schema::{SyntaxLookup, lookup_syntax},
+};
+use clap::{Args, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    InputArgs, ProbeError,
+    catalog::{codec_name, track_row},
+    output::{Format, Report},
+    selection::{Clock, Page, Selection},
+};
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Entity {
+    Tracks,
+    Records,
+    Packets,
+    Transport,
+    Signaling,
+    Units,
+    Configs,
+    Pictures,
+    Displays,
+    Gops,
+    Timing,
+    Issues,
+    Fields,
+}
+
+#[derive(Args)]
+pub struct Query {
+    pub entity: Entity,
+    #[command(flatten)]
+    pub input: InputArgs,
+    #[command(flatten)]
+    pub selection: Selection,
+    /// Filter records using the analyzer expression language (see query fields).
+    #[arg(long = "where", value_name = "EXPR")]
+    pub predicate: Option<String>,
+    /// Project record fields, e.g. frame.type,frame.size,packet.count.
+    #[arg(long, value_delimiter = ',', value_name = "FIELD,...")]
+    pub select: Vec<String>,
+    /// Filter issues by diagnostic code.
+    #[arg(long)]
+    pub code: Option<String>,
+    #[command(flatten)]
+    pub page: Page,
+    #[arg(long, value_enum, default_value_t)]
+    pub format: Format,
+}
+
+pub struct Plan<'a> {
+    query: &'a Query,
+    predicate: Option<FilterExpr>,
+}
+
+fn check_field(field: &str) -> Result<(), ProbeError> {
+    if let Some(path) = field.strip_prefix("syntax.") {
+        if path.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'[' | b']' | b'-'))
+        }) {
+            return Ok(());
+        }
+    } else if FieldRegistry::builtin()
+        .descriptors()
+        .iter()
+        .any(|d| d.key == field)
+    {
+        return Ok(());
+    }
+    Err(ProbeError::Usage("unknown field, see query fields"))
+}
+
+fn check_filter(expr: &FilterExpr) -> Result<(), ProbeError> {
+    match expr {
+        FilterExpr::And(a, b) | FilterExpr::Or(a, b) => {
+            check_filter(a)?;
+            check_filter(b)
+        }
+        FilterExpr::Not(v) => check_filter(v),
+        FilterExpr::Cmp { field, .. } => check_field(field),
+    }
+}
+
+impl Query {
+    pub fn prepare(&self) -> Result<Plan<'_>, ProbeError> {
+        let selection = &self.selection;
+        selection.validate()?;
+        if self.entity != Entity::Fields && !self.input.present() {
+            return Err(ProbeError::Usage("expected a file or --demo"));
+        }
+        match self.entity {
+            Entity::Fields if selection.constrained() || self.input.present() => {
+                return Err(ProbeError::Usage(
+                    "query fields describes the registry and takes no input or selection",
+                ));
+            }
+            Entity::Transport if selection.constrained() => {
+                return Err(ProbeError::Usage(
+                    "transport events have independent IDs and clocks",
+                ));
+            }
+            Entity::Tracks
+                if selection.timed()
+                    || selection.record.is_some()
+                    || selection.records.is_some() =>
+            {
+                return Err(ProbeError::Usage("query tracks accepts --track only"));
+            }
+            _ => {}
+        }
+        if self.entity != Entity::Issues && self.code.is_some() {
+            return Err(ProbeError::Usage("--code applies to query issues"));
+        }
+        if self.entity != Entity::Records && (self.predicate.is_some() || !self.select.is_empty()) {
+            return Err(ProbeError::Usage(
+                "--where and --select apply to query records",
+            ));
+        }
+        if self.select.len() > 64 {
+            return Err(ProbeError::Usage("select at most 64 fields"));
+        }
+        for (i, field) in self.select.iter().enumerate() {
+            check_field(field)?;
+            if self.select[..i].contains(field) {
+                return Err(ProbeError::Usage("duplicate field in --select"));
+            }
+        }
+        let predicate = if let Some(text) = &self.predicate {
+            // The core parser builds a recursive expression. Bound the work before parsing.
+            if text.len() > 4096 || text.matches(['!', '(', '&', '|']).count() > 256 {
+                return Err(ProbeError::Usage("filter expression too large"));
+            }
+            let parsed = FilterExpr::parse(text)?
+                .ok_or(ProbeError::Usage("expected a nonempty --where expression"))?;
+            check_filter(&parsed)?;
+            Some(parsed)
+        } else {
+            None
+        };
+        Ok(Plan {
+            query: self,
+            predicate,
+        })
+    }
+}
+
+impl Plan<'_> {
+    pub fn execute(&self, session: Option<&AnalysisSession>) -> Result<Report, ProbeError> {
+        let q = self.query;
+        let data = if q.entity == Entity::Fields {
+            q.page
+                .collect(FieldRegistry::builtin().descriptors().into_iter().map(|d| {
+                    json!({
+                        "key":d.key, "category":d.category, "type":d.value_type,
+                        "description":d.description,"example":d.example,"values":d.enum_values,
+                    })
+                }))
+        } else {
+            let s = session.ok_or(ProbeError::Usage("expected an input"))?;
+            q.selection.check(s)?;
+            if matches!(q.entity, Entity::Pictures | Entity::Displays) {
+                let track = q.selection.track.or_else(|| {
+                    q.selection
+                        .record
+                        .and_then(|id| s.frame(FrameId(id)))
+                        .map(|f| f.track_id.0)
+                });
+                if !s.tracks.iter().any(|t| {
+                    track.is_none_or(|id| t.id.0 == id)
+                        && crate::catalog::presentation_available(s, t)
+                }) {
+                    return Err(ProbeError::Unavailable(
+                        "no picture and display index for this selection, use query records",
+                    ));
+                }
+            }
+            self.rows(s)
+        };
+        let mut selection = json!(q.selection);
+        selection["entity"] = json!(q.entity);
+        selection["select"] = json!(q.select);
+        selection["cursor"] = q.page.cursor.into();
+        selection["limit"] = q.page.limit.into();
+        let mut report = Report::new("query", session, selection, data);
+        let incomplete = report.data["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| v.get("field_status").is_some())
+            .count();
+        if incomplete != 0 {
+            report.partial(json!({"code":"fields_unavailable","rows":incomplete}));
+        }
+        Ok(report)
+    }
+
+    fn rows(&self, s: &AnalysisSession) -> Value {
+        let q = self.query;
+        let filter = &q.selection;
+        let page = &q.page;
+        let graph = s.presentation();
+        let accept = |id: FrameId| s.frame(id).is_some_and(|f| filter.matches(s, f));
+        let records = || s.frames.iter().filter(|f| filter.matches(s, f));
+        match q.entity {
+            Entity::Fields => unreachable!("no session required"),
+            Entity::Tracks => page.collect(s.tracks.iter()
+                .filter(|t| filter.track.is_none_or(|id| t.id.0 == id)).map(|t| track_row(s,t,true))),
+            Entity::Records => page.collect(records().filter(|f| self.predicate.as_ref().is_none_or(|p| p.matches(f,s)))
+                .map(|f| record_row(s,f,&q.select))),
+            Entity::Timing => page.collect(records().map(|f| timing(s,f))),
+            Entity::Packets => page.collect(s.packets.iter()
+                .filter(|p| !filter.constrained() || p.all_frame_ids().any(accept))
+                .map(|p| json!({"packet":p.id, "protocol":p.protocol,"sequence":p.seq,
+                    "arrival_us":s.has_packet_arrivals.then_some(p.arrival_us),
+                    "range":p.byte_range, "records":p.all_frame_ids().collect::<Vec<_>>(),
+                    "target":p.inspect_target}))),
+            Entity::Transport => page.collect(s.transport.iter().map(|t| json!({
+                "transport":t.id, "protocol":t.protocol,"direction":t.direction,
+                "timestamp_us":t.timestamp_us,"wire_len":t.wire_len(),"unavailable":t.no_bytes_reason(),
+            }))),
+            Entity::Signaling => page.collect(s.signaling.iter()
+                .filter(|e| !filter.constrained() || e.frame_id.is_some_and(accept)).map(|e| json!({
+                    "signaling":e.id,"protocol":e.protocol,"direction":e.direction,
+                    "timestamp_us":e.timestamp_us,"record":e.frame_id, "unavailable":e.no_bytes_reason(),
+                }))),
+            Entity::Units => page.collect(records().flat_map(|f| f.sub_units.iter().enumerate().filter_map(move |(i,id)| {
+                let unit = s.sub_unit(*id)?;
+                Some(json!({"record":f.id,"track":f.track_id,"sub_unit":i,"unit_id":id,
+                    "kind":unit.kind,"target":unit.inspect_target,"range":unit.byte_range,
+                    "action":graph.action_for_unit(*id).map(|a| a.id.0)}))
+            }))),
+            Entity::Configs => page.collect(records().flat_map(|f| {
+                let updates = graph.actions_for_record(f.id).filter_map(|a| match a.kind {
+                    ActionKind::Configure(id) => graph.configuration(id),
+                    _ => None,
+                }).map(|c| json!({"config":c.id.0,"record":c.record,"track":c.track,
+                    "cause":format!("{:?}",c.cause),"generation":c.generation,
+                    "previous":c.previous.map(|v| v.0),"description":c.description,"unit_ids":c.units}));
+                let mut updates = updates.peekable();
+                let raw = f.kind == FrameKind::Config && updates.peek().is_none();
+                updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
+            })),
+            Entity::Pictures => page.collect(graph.pictures().iter().filter_map(|p| {
+                let a = graph.action(p.producer)?;
+                accept(a.record).then(|| json!({"picture":p.id.0,"action":a.id.0,"record":a.record,
+                    "track":a.track,"config":a.configuration.map(|c|c.0),"unit_ids":a.units,
+                    "display":a.display.map(|v| v.0),"temporal":p.layer.map(|l|l.temporal),
+                    "spatial":p.layer.map(|l|l.spatial)}))
+            })),
+            Entity::Displays => page.collect(graph.displays().iter().filter_map(|d| {
+                let a = graph.action(d.trigger)?;
+                let target = d.target.ok();
+                let producer = target.and_then(|id|graph.picture(id)).and_then(|p|graph.action(p.producer));
+                accept(a.record).then(|| json!({"display":d.id.0,"action":a.id.0,"record":a.record,
+                    "track":a.track,"picture":target.map(|v|v.0),"origin_record":producer.map(|p|p.record),
+                    "pts_us":s.display_time(d.id).and_then(|t|t.checked_micros()),
+                    "missing":d.target.err().map(|e|e.to_string())}))
+            })),
+            Entity::Gops => page.collect(gops(s,filter)),
+            Entity::Issues => page.collect(s.diagnostics.iter()
+                .filter(|d| q.code.as_ref().is_none_or(|code| code == &d.code))
+                .filter(|d| !filter.constrained() || d.frame_id.is_some_and(accept)
+                    || d.frame_id.is_none() && d.packet_id.and_then(|id|s.packet(id)).is_some_and(|p|p.all_frame_ids().any(accept)))
+                .map(|d| json!({"issue":d.id,"code":d.code,"severity":d.severity,"record":d.frame_id,
+                    "packet":d.packet_id,"timestamp_ms":d.timestamp_ms,"measured_ms":d.measured_ms,
+                    "threshold_ms":d.threshold_ms}))),
+        }
+    }
+}
+
+pub fn timing(s: &AnalysisSession, f: &MediaFrame) -> Value {
+    let time = s.frame_time(f.id);
+    json!({"record":f.id,"track":f.track_id,
+        "pts_us":Clock::Pts.read(s,f), "dts_us":Clock::Dts.read(s,f),
+        "arrival_us":Clock::Arrival.read(s,f), "duration_ms":f.duration_ms,
+        "clock":time.map(|t|json!({"domain":t.domain,"ticks":t.ticks,
+            "elapsed_ticks":t.elapsed_ticks.to_string(),"numerator":t.numerator,"denominator":t.denominator}))})
+}
+
+fn record_row(s: &AnalysisSession, f: &MediaFrame, select: &[String]) -> Value {
+    if select.is_empty() {
+        return json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
+            "pts_us":Clock::Pts.read(s,f),"dts_us":Clock::Dts.read(s,f),
+            "size":s.frame_byte_len(f.id), "packets":f.packet_ids.len(),"units":f.sub_units.len(),
+            "has_issue":f.is_corrupted || s.has_actionable_frame_issue(f.id),"corrupted":f.is_corrupted});
+    }
+    let mut row = json!({"record":f.id});
+    for field in select {
+        let value = if let Some(path) = field.strip_prefix("syntax.") {
+            match lookup_syntax(path, f, s) {
+                SyntaxLookup::Ambiguous => Err("ambiguous"),
+                SyntaxLookup::Missing => Err("missing"),
+                SyntaxLookup::Value(FieldValue::Str(_)) => Err("redacted"),
+                SyntaxLookup::Value(v) => Ok(v),
+            }
+        } else {
+            FieldRegistry::builtin().eval(field, f, s).ok_or("missing")
+        };
+        row[field] = match value {
+            Ok(FieldValue::Str(v)) => v.into(),
+            Ok(FieldValue::Int(v)) => v.into(),
+            Ok(FieldValue::Bool(v)) => v.into(),
+            Err(status) => {
+                row["field_status"][field] = status.into();
+                Value::Null
+            }
+        };
+    }
+    row
+}
+
+/// Group adjacent picture records on each track. Keep a GOP intact if any
+/// of its members matches, even if its index is reused after a new sequence.
+fn gops<'a>(s: &'a AnalysisSession, filter: &'a Selection) -> impl Iterator<Item = Value> + 'a {
+    s.tracks.iter().filter(|t| t.kind == TrackKind::Video && filter.track.is_none_or(|id|id==t.id.0))
+        .flat_map(move |t| {
+            let mut frames = s.track_frames(t.id).iter().filter_map(|id|s.frame(*id))
+                .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)).peekable();
+            std::iter::from_fn(move || loop {
+                let first = frames.next()?;
+                let mut count = 1;
+                let mut last = first;
+                let mut selected = filter.matches(s,first);
+                while let Some(next) = frames.next_if(|f| f.gop_index==first.gop_index && f.kind!=FrameKind::VideoKey) {
+                    count += 1;
+                    last = next;
+                    selected |= filter.matches(s, next);
+                }
+                if selected {
+                    return Some(json!({"track":t.id,"gop":first.gop_index,"first_record":first.id,
+                        "last_record":last.id,"records":count,"starts_with_key":first.kind==FrameKind::VideoKey,
+                        "start_pts_us":Clock::Pts.read(s,first)}));
+                }
+            })
+        })
+}

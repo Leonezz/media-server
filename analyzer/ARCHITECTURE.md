@@ -24,7 +24,7 @@ common `analyzer-` prefix.
 | [`analyzer-app`](app/src/engine.rs) | `core`, `playback` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
 | [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `playback` | Prepare sessions, poll captures, run decode, audio window and thumbnail jobs, and write exports with caller-supplied services. |
 | [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to GPUI, schedule work and render views. |
-| [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live` | Run `doctor`, `inspect` and `extract` on recordings. Report on a live capture's final snapshot. |
+| [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live` | Discover registered capabilities, query indexed entities, diagnose, inspect and extract recordings. Report on a live capture's final snapshot. |
 
 A reader supplies records and their byte ranges. [Track analyzers](core/src/analysis.rs)
 attach optional views to a stable codec ID. A session without a matching analyzer

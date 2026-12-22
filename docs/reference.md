@@ -243,6 +243,34 @@
 
 原片的报告有 6 个关键帧，错误和警告均为 0。第二条命令沿 MP4 样本、AVCC、NAL 单元展开到 `slice_type: 6 (B)`。导出的片段重新建立索引，包含 102 个视频样本、159 个音频样本和 2 条配置记录。若改为精确起点，开头的帧可能缺少解码所需的参考图。只需分享诊断结论时，可导出报告（macOS **⇧⌘E**），选择 Markdown 或 JSON。
 
+#### 从命令行查询索引
+
+先用 `capabilities` 查看当前构建的文件读取器、本地清单、直播协议和编码分析器。加文件名可以检查具体轨道的索引、预览限制和选中记录。`info` 的统计范围是整份输入，`--track` 只筛选轨道列表。轨道和记录编号从 0 开始，`--record`（也接受 `--frame`）使用全局记录号，`--sub-unit` 是记录内序号。`source_track_id` 仅表示容器里的编号。
+
+```bash
+./yams-probe capabilities --format json
+./yams-probe capabilities train-passage.mp4 --record 453
+./yams-probe info train-passage.mp4 --verbose
+./yams-probe query fields
+./yams-probe query records train-passage.mp4 --where 'frame.type == "key"' --select frame.pts,frame.size --format ndjson
+./yams-probe query timing train-passage.mp4 --track 0 --from 5s --to 6s --clock pts
+./yams-probe query records train-passage.mp4 --record 453 --select 'syntax.unit[0].nal_unit_type,syntax.slice_header.slice_type' --format json
+./yams-probe query issues --demo --code DTS_ROLLBACK
+```
+
+| `query` 对象 | 可查内容 |
+| --- | --- |
+| `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定 |
+| `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
+| `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
+| `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
+
+`--records 100..200` 与 `--from 5s --to 6s` 均左闭右开。时间单位有 `s`、`ms` 和 `us`，默认按 PTS 筛选，也可选 `dts` 或 `arrival`。`frame.pts` 等注册字段沿用毫秒，`timing` 同时保留微秒和索引提供的时基。缺失时间用 `null` 表示。分页默认 100 行，最多 10000 行。将 `data.next_cursor` 传给同一输入和筛选条件的 `--cursor`，直到其为 `null`。
+
+`info`、`capabilities` 和 `query` 接受 `--format text|json|ndjson`。JSON 包含版本化的 `schema`、`status`、`source`、`selection`、`data`、`coverage` 和 `diagnostics`。分页 NDJSON 每项一个 `row` 事件，以 `end` 事件结束。字段缺失、有歧义或文本受保护时，按行返回 `field_status` 和部分结果。分页本身不算缺失。
+
+默认成功退出码为 0，输入读取或分析失败为 1，参数错误为 2。`doctor --fail-on warning|error` 写完原格式报告后，命中阈值返回 3。请求的能力不可用返回 4，`--require-complete` 遇到部分结果时写完报告返回 5。
+
 #### 输入与诊断边界
 
 桌面启动页也提供「HTTP-FLV 示例」，可演练时间戳回退和 NAL 截断。能读取轨道和原始字节的文件，仍可能因编码配置或解码预算而无法预览某些画面。
