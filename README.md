@@ -114,6 +114,17 @@ Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sa
 
 The original clip has 927 records and six keyframes. The report shows zero errors and warnings. The export starts at keyframe #310. To see an intentional timestamp regression, run `./yams-probe doctor --demo --format json` and look for `DTS_ROLLBACK`.
 
+For a build from this branch, check the [available analysis commands](docs/reference.md#从命令行查询索引) on a specific record. The source build below enables `deep-analysis`. Omit that feature for a smaller build with indexing, syntax inspection and diagnostics.
+
+```sh
+./yams-probe capabilities train-passage.mp4 --record 453 --format json
+./yams-probe inspect train-passage.mp4 --record 453 --layer all --deep --format json
+./yams-probe video pixel train-passage.mp4 --record 453 --xy 326,325 --format json
+./yams-probe audio sample train-passage.mp4 --record 452 --channel 0 --sample 512 --format json
+```
+
+On this sample, the native Y value at (326, 325) is 80. The audio command reads sample 512 from the first channel of record #452.
+
 The [film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2) on macOS. The 12.012-second H.264/AAC sample and field sound are adapted from [Benoît Prieur’s train footage](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm) under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
 
 ## Protocol support
@@ -145,7 +156,8 @@ The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 
 Use the repository’s [Rust nightly toolchain](rust-toolchain.toml). Build the three CLI tools distributed in [Releases](https://github.com/Leonezz/media-server/releases) from the workspace root.
 
 ```sh
-cargo build --release -p yams -p analyzer-cli --bin yam_server --bin yam_client --bin yams-probe
+cargo build --release -p yams --bin yam_server --bin yam_client
+cargo build --release -p analyzer-cli --features deep-analysis --bin yams-probe
 ```
 
 Cargo writes the binaries to `target/release/`. The [example configuration](config/config.example.ini) is in the repository’s `config/` directory. For the desktop, install the [platform dependencies](.github/workflows/yams-desktop.yml) and run `cargo run --release -p analyzer-gpui --bin yams-analyzer`. On Linux, add `--features linux-desktop`.
