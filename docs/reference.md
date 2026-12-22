@@ -1,6 +1,6 @@
 # YAMS 使用与技术参考
 
-[返回项目首页](../README.md) · [下载各平台工具](https://yams.zhuwenq.cc/#downloads) · [在线 Studio](https://yams.zhuwenq.cc/studio/)
+[项目首页](../README.zh-CN.md) · [English](../README.md) · [下载各平台工具](https://yams.zhuwenq.cc/#downloads) · [在线 Studio](https://yams.zhuwenq.cc/studio/)
 
 这份参考按产品和协议列出支持范围。首次试用可直接跳到 [Client](#28-yams-client-推拉流与自动化检查)、[Analyzer](#29-yams-analyzer-文件直播与诊断报告)、[下载与校验](#下载校验与发布) 或 [Server 与在线 Studio](#用在线-studio-连接本机)。
 
@@ -152,13 +152,14 @@
 
 | 输入或输出 | 方向 | 视频 | 音频 | 播放约束 |
 | --- | --- | --- | --- | --- |
-| RTMP / Enhanced RTMP | 推拉 | `V_ALL` | AAC / Opus | 部分编码需要增强封装 |
-| RTSP | 推拉 | `V_ALL` | AAC / Opus | 客户端需支持协商的 RTP 载荷 |
+| RTMP / Enhanced RTMP | 推拉 | `V_ALL` | AAC / Opus / MP3 / AC-3 | Opus 和 AC-3 需要增强封装，按客户端能力协商 |
+| RTSP | 推拉 | `V_ALL` | AAC / Opus / MP3 / AC-3 | MP3 走 MPA 载荷，不支持 MPEG-2.5。客户端需支持协商的 RTP 载荷 |
 | WebRTC | WHIP 推流、WHEP 拉流 | `V_ALL` | Opus | 按 SDP 协商，支持 Simulcast 选层 |
 | MoQ | 推拉 | `V_ALL` | AAC / Opus | 浏览器需支持 WebTransport 及对应编解码器 |
-| CMAF | 推流 | `V_ALL` | AAC / Opus | 上传包含初始化段的分片 MP4 |
-| HTTP-FLV | 拉流 | `V_ALL` | AAC / Opus | `standard` 模式仅输出传统 FLV 支持的轨道 |
-| HTTP-fMP4、HLS、DASH | 拉流 | `V_ALL` | AAC / Opus | MP4 适配器支持的样本类型见 [track.rs](../adapters/mp4/src/track.rs)。播放器还需支持对应的初始化配置和分片 |
+| CMAF | 推流 | `V_ALL` | AAC / Opus / AC-3 | 上传包含初始化段的分片 MP4 |
+| HTTP-FLV | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 | `standard` 模式仅输出传统 FLV 支持的轨道 |
+| HTTP-fMP4 | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 | MP4 适配器支持的样本类型见 [track.rs](../adapters/mp4/src/track.rs) |
+| HLS、DASH | 拉流 | `V_ALL` | AAC / Opus / AC-3 | 两者共享 CMAF 分片窗口，播放器还需支持对应的初始化配置和分片 |
 
 表中列出服务端各入口的编码范围。组合两行时先取输入、输出轨道的交集，再检查配置、样本边界和接收端能力。例如 RTMP 输入 H.264 + AAC 时，可以用 HTTP-fMP4 保留两轨，WHEP 将只协商视频。
 
@@ -199,6 +200,7 @@
 | 在没有直播源的电脑上检查媒体管线 | `./yam_client --format json pipe -i synthetic -o stats --max-frames 60` | `frames_forwarded` 和第一个接收端的 `frames_consumed` 均为 60。包含音频和视频，不能据此推断解码质量或网络延迟 |
 | 检测已知视频流 | `./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000` | 先将 `STREAM_URL` 设为可访问的播放地址；`http://` 与 `https://` 地址必须显式传 `--protocol`（按实际协议改为 `httpflv`、`httpfmp4`、`hls`、`dash`、`whep` 或 `moq-wt`）。首个媒体帧到达时间和视频帧总数是两个独立条件，纯音频源应改用 `--min-audio-frames` |
 | 生成本地测试文件 | `./yam_client pipe -i synthetic -o sample.mp4 -o sample.m4s --duration 3s` | 一次写出 MP4 和分片 MP4。请在空目录运行，避免与已有文件冲突 |
+| 检查本机 YAMS Server 跨协议分发 | `./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp` | 先用示例配置启动 Server。自动发现端口、推流、拉流和清理，核对 `passed` 为 2 且 `failed` 为 0。任意用例失败，命令以非零状态退出 |
 | 从直播录制分析样本 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 10s -o capture.flv` | 确认源编码可封装为 FLV，结束后用桌面 Analyzer 打开或运行 `./yams-probe doctor capture.flv` |
 
 推流可选 RTMP、RTSP、WHIP、CMAF 和 MoQ。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
@@ -207,7 +209,7 @@
 
 ### 2.9 YAMS Analyzer 文件、直播与诊断报告
 
-桌面端 `yams-analyzer` 和命令行 `yams-probe` 共用分析能力。选择「打开文件…」或「连接直播…」即可开始，不需要本机运行 YAMS Server。[产品短片与中英文界面](https://yams.zhuwenq.cc/analyzer/)使用 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2) 实机录屏。
+桌面端 `yams-analyzer` 和命令行 `yams-probe` 共用分析能力。选择「打开文件…」或「连接直播…」即可开始，不需要本机运行 YAMS Server。[产品短片与中英文界面](https://yams.zhuwenq.cc/#analyzer)使用 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2) 实机录屏。
 
 #### 用一段实拍 MP4 复现短片
 
@@ -247,10 +249,12 @@
 
 | 输入 | 范围 |
 | --- | --- |
-| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、AAC ADTS、PCAP / PCAPNG、RTSP、SDP |
+| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、AAC ADTS、MP3、AC-3、PCAP / PCAPNG、RTSP、SDP |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |
 | [命令行](../analyzer/cli/src/main.rs) | `doctor` 诊断、`inspect` 查看帧及各层字段、`capture` 限时抓取后生成报告、`extract` 提取片段。使用 `--help` 查看参数 |
+
+从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
 
 各编码的预览与下钻范围如下。
 
@@ -259,6 +263,8 @@
 - [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs)　支持基础层 8、10、12 位 4:2:0，可检查 CTU、CU、预测候选、变换、残差和各滤波阶段的原位深样本。锁定像素可定位到所属切片段和已记录的语法。边界强度描述滤波输入，实际变化由样本对照确认。
 
 - [AAC-LC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs)　桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。Opus 预览支持单声道和立体声。遇到缺口时查看时间戳与提示，区分上下文补齐和原始声音。
+
+- [MP3](../analyzer/decode/src/mp3.rs) 与 [AC-3](../analyzer/decode/src/ac3.rs)　支持音频解码、单元检查与试听。MP3 解码会回查前序帧借用的字节，AC-3 可将 `dac3` 配置与同步帧对照。
 
 - [VP8 画面](../analyzer/decode/src/vp8.rs)　支持 8 位 4:2:0，MP4 的 vpcC 限 Profile 0。IVF 不可见帧更新参考槽，不生成缩略图。锁定像素可查看分区、运动、量化和分量重建，定位到所属宏块的控制位。整帧样本超出采集预算时仍保留预览和宏块图，并按需重放锁定的分量。超过画面分配或重放上限时可继续查看可用的码流语法。
 
@@ -415,7 +421,7 @@ media-server/
 | Analyzer · 便携版 | `yams-analyzer-vX.Y.Z-<平台>.zip` | 供免安装试用、Agent 和应用内更新使用。解压后运行 `YAMS Analyzer.app` 或 `yams-analyzer/yams-analyzer`。Linux 也可以在解压目录运行 `./install.sh`，安装到当前用户的 `~/.local/bin` |
 | Analyzer 命令行版 | `yams-probe-vX.Y.Z-<平台>.tar.gz` | `./yams-probe doctor --demo` |
 | Server | `yam_server-vX.Y.Z-<平台>.tar.gz` | `./yam_server -c config/config.example.ini`，示例配置只监听本机 |
-| Pages | `yams-pages-vX.Y.Z.tar.gz` | 解压到静态站点根目录。`index.html` 与 `en/` 是中英文官网，`analyzer/` 与 `en/analyzer/` 是产品页，`media/analyzer/` 提供短片、字幕、截图和实拍样片。`studio/` 为在线控制台。通过 HTTP 或 HTTPS 提供访问，保留目录结构和 `.vtt` 的 `text/vtt` 类型 |
+| Pages | `yams-pages-vX.Y.Z.tar.gz` | 解压到静态站点根目录。中英文首页通过 `#analyzer` 展示桌面产品，`analyzer/` 与 `en/analyzer/` 仅供旧链接跳转，`media/analyzer/` 提供短片、字幕、截图和实拍样片。`studio/` 为在线控制台。通过 HTTP 或 HTTPS 提供访问，保留目录结构和 `.vtt` 的 `text/vtt` 类型 |
 | 校验清单 | `SHA256SUMS` | 同一版本的每个安装包和归档各有一条 SHA-256。配置更新密钥时另附 `SHA256SUMS.sig` |
 
 命令行产品提供 `macos-aarch64`、`macos-x86_64`、`linux-aarch64` 和 `linux-x86_64` 四个平台的独立包。桌面版不含 Linux ARM64，可使用 `yams-probe`。用 `uname -s` 和 `uname -m` 查看系统和架构。Apple Silicon 对应 `macos-aarch64`。Linux 的预编译包在 Ubuntu 24.04 上构建，较旧的系统可从源码编译。
@@ -452,7 +458,7 @@ macOS 稳定版和 Alpha 都先给 App 做 Developer ID 签名、公证并附加
 
 ### 从源码试用 Client 和 Analyzer
 
-在仓库根目录运行。命令行示例自动退出。桌面版在 macOS 需要本机图形环境和 Xcode 命令行工具，在 Linux 构建时需要 X11、Fontconfig、xkbcommon 和 ALSA 开发库等，完整依赖见[打包流程](../.github/workflows/yams-packages.yml)。
+在仓库根目录运行。命令行示例自动退出。桌面版在 macOS 需要本机图形环境和 Xcode 命令行工具，在 Linux 构建时需要 X11、Fontconfig、xkbcommon 和 ALSA 开发库等，完整依赖见[桌面打包流程](../.github/workflows/yams-desktop.yml)。
 
 ```bash
 cargo run --release --bin yam_client -- --format json pipe -i synthetic -o stats --max-frames 60

@@ -9,17 +9,15 @@ export const locales = [
 
 // Only leaf text is translated. Navigation, commands and metadata work without
 // client-side translation or location-based redirects.
-export function landingPage(template, locale, catalog, section = '') {
+export function landingPage(template, locale, catalog) {
   const doc = parse(template, { scriptingEnabled: false });
   const root = doc.childNodes.find(node => node.tagName === 'html');
   const head = root.childNodes.find(node => node.tagName === 'head');
-  const analyzer = section === 'analyzer/';
-  const path = locale.path + section;
-  const url = origin + path;
-  const prefix = '../'.repeat(path.split('/').length - 1) || './';
+  const url = origin + locale.path;
+  const prefix = locale.path ? '../' : './';
   const mediaDir = 'media/analyzer/' + (locale.lang === 'en' ? 'en/' : 'zh/');
-  const image = origin + (analyzer ? mediaDir + 'share.jpg' : 'studio.webp');
-  let title, description, embedded;
+  const image = origin + 'studio.webp';
+  let title, description, filmTitle, filmDescription, embedded;
 
   function render(node) {
     if (!node.tagName) return;
@@ -37,6 +35,8 @@ export function landingPage(template, locale, catalog, section = '') {
       delete attrs['data-en'];
     }
     if (node.tagName === 'title') title = node.childNodes[0].value;
+    if (attrs.id === 'analyzer-heading') filmTitle = node.childNodes[0].value;
+    if (attrs.id === 'analyzer-description') filmDescription = node.childNodes[0].value;
     if (attrs.name === 'description') description = attrs.content;
     if (attrs.id === 'packages') {
       node.childNodes[0].value = JSON.stringify(catalog).replaceAll('<', '\\u003c');
@@ -68,26 +68,26 @@ export function landingPage(template, locale, catalog, section = '') {
     node.childNodes.forEach(render);
   }
   render(root);
-  if (!title || !description || (!analyzer && !embedded)) throw new Error('Incomplete landing page template');
+  if (!title || !description || !filmTitle || !filmDescription || !embedded) throw new Error('Incomplete landing page template');
 
   const schema = {
     '@context': 'https://schema.org',
     '@graph': [
       { '@type': 'WebSite', '@id': origin + '#site', name: 'YAMS', url: origin, inLanguage: locales.map(l => l.lang) },
       { '@type': 'WebPage', '@id': url + '#page', url, name: title, description, inLanguage: locale.lang,
-        isPartOf: { '@id': origin + '#site' }, mainEntity: { '@id': analyzer ? url + '#app' : origin + '#project' } },
-      analyzer ? {
-        '@type': 'SoftwareApplication', '@id': url + '#app', name: 'YAMS Analyzer', url, description,
-        operatingSystem: 'macOS, Linux', applicationCategory: 'DeveloperApplication', isAccessibleForFree: true,
-        screenshot: origin + mediaDir + 'reference.webp', downloadUrl: origin + locale.path + '#download-analyzer',
-        video: { '@type': 'VideoObject', name: title, description, inLanguage: locale.lang, duration: 'PT36S',
-          thumbnailUrl: image, contentUrl: origin + mediaDir + 'promo.mp4' },
-      } : { '@type': 'SoftwareSourceCode', '@id': origin + '#project', name: 'YAMS', alternateName: 'Yet Another Media Server',
+        isPartOf: { '@id': origin + '#site' }, mainEntity: { '@id': origin + '#project' } },
+      { '@type': 'SoftwareSourceCode', '@id': origin + '#project', name: 'YAMS', alternateName: 'Yet Another Media Server',
         codeRepository: repository, url: origin, programmingLanguage: ['Rust', 'TypeScript'],
         license: 'https://spdx.org/licenses/MIT.html', isAccessibleForFree: true,
         targetProduct: [
           { '@type': 'SoftwareApplication', name: 'YAMS Client', url: url + '#client', operatingSystem: 'macOS, Linux' },
-          { '@type': 'SoftwareApplication', name: 'YAMS Analyzer', url: url + 'analyzer/', operatingSystem: 'macOS, Linux' },
+          { '@type': 'SoftwareApplication', name: 'yams-probe', url: url + '#probe', operatingSystem: 'macOS, Linux' },
+          { '@type': 'SoftwareApplication', name: 'YAMS Analyzer', url: url + '#analyzer',
+            description: filmDescription, operatingSystem: 'macOS, Linux', applicationCategory: 'DeveloperApplication',
+            isAccessibleForFree: true, screenshot: origin + mediaDir + 'reference.webp', downloadUrl: url + '#download-analyzer',
+            video: { '@type': 'VideoObject', name: 'YAMS Analyzer — ' + filmTitle, description: filmDescription,
+              inLanguage: locale.lang, duration: 'PT36S', thumbnailUrl: origin + mediaDir + 'share.jpg',
+              contentUrl: origin + mediaDir + 'promo.mp4' } },
           { '@type': 'SoftwareApplication', name: 'YAMS Server', url: url + '#server', operatingSystem: 'macOS, Linux' },
           { '@type': 'WebApplication', name: 'YAMS Studio', url: origin + 'studio/' },
         ] },
@@ -97,7 +97,7 @@ export function landingPage(template, locale, catalog, section = '') {
     ['og:type', 'website'], ['og:site_name', 'YAMS'], ['og:url', url],
     ['og:title', title], ['og:description', description], ['og:locale', locale.og],
     ['og:locale:alternate', locales.find(item => item.lang !== locale.lang).og],
-    ['og:image', image], ['og:image:alt', analyzer ? title : 'YAMS Studio · RTMP → StreamCenter → RTSP + HTTP-FLV'],
+    ['og:image', image], ['og:image:alt', 'YAMS Studio · RTMP → StreamCenter → RTSP + HTTP-FLV'],
     ['twitter:card', 'summary_large_image'], ['twitter:title', title], ['twitter:description', description],
     ['twitter:image', image],
   ];
@@ -105,10 +105,35 @@ export function landingPage(template, locale, catalog, section = '') {
   const escape = text => text.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
   const tags = [
     `<link rel="canonical" href="${url}">`,
-    ...links.map(l => `<link rel="alternate" hreflang="${l.hreflang}" href="${origin}${l.path}${section}">`),
+    ...links.map(l => `<link rel="alternate" hreflang="${l.hreflang}" href="${origin}${l.path}">`),
     ...metadata.map(([key, value]) => `<meta ${key.startsWith('og:') ? 'property' : 'name'}="${key}" content="${escape(value)}">`),
     `<script type="application/ld+json">${JSON.stringify(schema).replaceAll('<', '\\u003c')}</script>`,
   ];
   head.childNodes.push(...parseFragment(tags.join('\n  ') + '\n').childNodes);
   return serialize(doc);
+}
+
+// Published gallery links and release notes use the former product URLs.
+// Retain the language, fragment and hosting subpath without indexing a second site.
+export function analyzerRedirect(locale) {
+  const label = locale.lang === 'en' ? 'View YAMS Analyzer' : '查看 YAMS Analyzer';
+  return `<!doctype html>
+<html lang="${locale.lang}">
+<head>
+  <meta charset="utf-8">
+  <title>YAMS Analyzer</title>
+  <link rel="canonical" href="${origin}${locale.path}">
+  <meta name="robots" content="noindex">
+  <noscript><meta http-equiv="refresh" content="0; url=../#analyzer"></noscript>
+  <script>
+    const view = location.hash.slice(1);
+    const target = view === 'explore' ? 'reference' : view;
+    const fragment = ['film', 'reference', 'timing', 'bitstream', 'audio', 'export', 'try', 'press'].includes(target)
+      ? '#analyzer-' + target : '#analyzer';
+    location.replace('../' + location.search + fragment);
+  </script>
+</head>
+<body><a href="../#analyzer">${label}</a></body>
+</html>
+`;
 }

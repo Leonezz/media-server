@@ -4,7 +4,7 @@ The CLI (`yams-probe`) and the desktop workbench (`yams-analyzer`) share one mod
 recordings and live captures. Both read an **analysis snapshot**. The workbench adds
 per-tab state, background jobs and interactive views.
 
-For an example of how those layers fit together, [watch the 36-second product film](https://yams.zhuwenq.cc/en/analyzer/#film)
+For an example of how those layers fit together, [watch the 36-second product film](https://yams.zhuwenq.cc/en/#analyzer)
 or open the [train clip](../landing/media/analyzer/train-passage.mp4?raw=1) and go to record **453**.
 The [worked example](../docs/reference.md#analyzer) follows the same selection through
 decoder references, timestamps, the H.264 syntax tree, audio and an MP4 export.

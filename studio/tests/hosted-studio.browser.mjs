@@ -44,7 +44,7 @@ async function checkWebTransport(browser, base, moq) {
   }
 }
 
-async function checkMobileDiagram(page) {
+async function checkMobileLayout(page) {
   const original = page.viewportSize();
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
@@ -52,17 +52,19 @@ async function checkMobileDiagram(page) {
       document.querySelector('#server').scrollIntoView({ behavior: 'instant' });
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const boxes = selector => [...document.querySelectorAll(selector)].map(node => node.getBoundingClientRect());
+      const links = boxes('.tool-links a, #analyzer-film .text-link');
       const buttons = boxes('#egress button');
       const dots = boxes('.circuit .outgoing .terminal-dot');
       const center = box => box.y + box.height / 2;
       return {
         fits: document.documentElement.scrollWidth <= innerWidth,
+        links: links.length === 3 && links.every(box => box.height >= 44),
         spaced: buttons.length > 0 && buttons.every((box, i) =>
           box.height >= 24 && (i === 0 || box.top >= buttons[i - 1].bottom)),
         aligned: dots.length === buttons.length && buttons.every((box, i) => Math.abs(center(box) - center(dots[i])) < 1),
       };
     });
-    assert.deepEqual(layout, { fits: true, spaced: true, aligned: true }, `Server diagram at ${width}px`);
+    assert.deepEqual(layout, { fits: true, links: true, spaced: true, aligned: true }, `Mobile layout at ${width}px`);
   }
   await page.setViewportSize(original);
 }
@@ -91,27 +93,46 @@ if (process.argv.includes('--downloads')) {
 async function checkAnalyzerPage(page) {
   await page.goto(site);
   await page.locator('.trace-sample').click();
-  await page.waitForURL(site + 'analyzer/#film');
-  await page.locator('a[hreflang="en"]').click();
-  await page.waitForURL(site + 'en/analyzer/');
-  assert.equal(await page.locator('video').evaluate(video => video.readyState), 0);
+  await page.waitForURL(site + '#analyzer');
+  await page.locator('.languages summary').click();
+  await page.locator('.languages a[hreflang="en"]').click();
+  await page.waitForURL(site + 'en/#analyzer');
+  const video = page.locator('#analyzer video');
+  assert.equal(await video.evaluate(v => v.readyState), 0);
   const tabs = page.getByRole('tab');
-  await tabs.first().focus();
-  await page.keyboard.press('ArrowLeft');
-  assert.equal(await page.locator('figure:visible').getAttribute('id'), 'export');
-  await page.keyboard.press('Home');
-  for (const tab of await tabs.all()) {
-    await tab.click();
-    const panel = page.locator('figure:visible');
-    assert.equal(await panel.getAttribute('id'), await tab.getAttribute('aria-controls'));
-    await panel.locator('img').evaluate(img => img.decode());
-  }
-  await page.locator('video').evaluate(video => { video.muted = true; });
+  assert.equal(await tabs.count(), 6);
+  await video.evaluate(v => { v.muted = true; });
   await page.locator('.play').click();
   await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
-  assert.deepEqual(await page.locator('video').evaluate(v => [v.duration, v.videoWidth, v.controls]), [36, 1440, true]);
-  await page.locator('video').evaluate(video => video.pause());
-  await page.locator('a.primary[href*="#download-analyzer"]').click();
+  assert.deepEqual(await video.evaluate(v => [v.duration, v.videoWidth, v.controls]), [36, 1440, true]);
+  await page.locator('#analyzer-film a[href="#analyzer-reference"]').click();
+  await page.locator('#analyzer-reference').waitFor();
+  assert.equal(await video.evaluate(v => v.paused), true);
+  await tabs.nth(1).focus();
+  await page.keyboard.press('Home');
+  assert.equal(await page.locator('figure:visible').getAttribute('id'), 'analyzer-film');
+  await page.keyboard.press('ArrowLeft');
+  assert.equal(await page.locator('figure:visible').getAttribute('id'), 'analyzer-export');
+  for (const tab of (await tabs.all()).slice(1)) {
+    await tab.click();
+    const id = await tab.getAttribute('aria-controls');
+    const panel = page.locator('#analyzer figure:visible');
+    assert.equal(await panel.getAttribute('id'), id);
+    assert.equal(page.url(), site + 'en/#' + id);
+    await panel.locator('img').evaluate(img => img.decode());
+  }
+  await page.locator('.languages summary').click();
+  await page.locator('.languages [lang="zh-CN"]').click();
+  await page.waitForURL(site + '#analyzer-export');
+  await page.locator('#analyzer-export').waitFor();
+  for (const [oldURL, target] of [['analyzer/', '#analyzer'], ['analyzer/#explore', '#analyzer-reference'],
+    ['en/analyzer/#audio', 'en/#analyzer-audio'], ['en/analyzer/#press', 'en/#analyzer-press']]) {
+    await page.goto(site + oldURL);
+    await page.waitForURL(site + target);
+    await page.locator(target.slice(target.indexOf('#'))).waitFor();
+  }
+  await page.locator('#analyzer-press[open] a[download]').first().waitFor();
+  await page.locator('#analyzer a.primary[href="#download-analyzer"]').click();
   await page.waitForURL(site + 'en/#download-analyzer');
   await page.locator('#analyzer-start').waitFor();
   assert.equal(await page.locator('#analyzer-start a[download]').evaluate(a => a.href),
@@ -120,7 +141,7 @@ async function checkAnalyzerPage(page) {
 
 async function checkToolSelection(page, requireDownloads = false) {
   await page.goto(site + 'en/#client');
-  await checkMobileDiagram(page);
+  await checkMobileLayout(page);
   await page.locator('#client a[href="#download-client"]').click();
   await page.locator('[data-product="yam_client"][aria-current]').waitFor();
   assert.match(await page.locator('#agent-text').textContent(), /synthetic -o stats --max-frames 60/);
