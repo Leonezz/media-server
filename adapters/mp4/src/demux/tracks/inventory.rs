@@ -52,6 +52,11 @@ impl SampleInterpreter {
         (Self { track: state }, errors)
     }
 
+    /// Keep the edit in source ticks for decoders that refine the PCM clock.
+    pub fn presentation_edit(&self) -> Option<crate::timeline::PresentationEdit> {
+        self.track.edit
+    }
+
     pub fn defaults(&self) -> &TrackFragmentDefaults {
         &self.track.frag
     }

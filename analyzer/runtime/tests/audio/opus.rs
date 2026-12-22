@@ -51,12 +51,38 @@ const SURROUND: &[u8] = &[
 const STEREO: &[u8] = &[0, 2, 0, 120, 0, 0, 0xbb, 0x80, 0, 0, 0];
 
 fn movie(dops: &[u8], packets: [&[u8]; 3]) -> AnalysisSession {
-    single_audio_chunk(b"Opus", dops[1], (b"dOps", dops), 240, &packets)
+    single_audio_chunk(b"Opus", dops[1], (b"dOps", dops), 240, &packets, None)
 }
 
 fn view(s: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
     let stack = s.resolve_lineage(anchor);
     inspect_lineage_node(s, stack.active_node().unwrap()).unwrap()
+}
+
+#[test]
+fn dops_pre_skip_is_the_only_priming_source_even_with_a_movie_edit() {
+    let session = single_audio_chunk(
+        b"Opus",
+        SURROUND[1],
+        (b"dOps", SURROUND),
+        240,
+        &PACKETS,
+        Some((312, 408)),
+    );
+    let ids = track(&session, 1);
+    let projection = session.queries().container().unwrap();
+    for (id, expected) in ids.into_iter().zip([0..0, 72..240, 0..240]) {
+        assert_eq!(projection.audible_samples(id, 48_000), Some(expected));
+        assert!(
+            session
+                .mp4_record(id)
+                .unwrap()
+                .presentation
+                .unwrap()
+                .play_samples
+                .is_none()
+        );
+    }
 }
 
 #[test]

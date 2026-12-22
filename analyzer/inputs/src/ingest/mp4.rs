@@ -130,24 +130,48 @@ pub(crate) struct Mp4Records {
     pub(crate) issues: crate::SnapshotVec<crate::DiagnosticIssue>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
     configs: imbl::HashMap<FrameId, Arc<Encoded>>,
+    // Track IDs are local to an initialization segment. Edits remain in
+    // source ticks across changes of sample description and PCM clock.
+    edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
     pub(crate) presentation_spans: imbl::HashMap<Option<u64>, Range<u64>>,
     duration_ns: Option<u128>,
     declared_duration_ns: Option<u128>,
 }
 
 impl Mp4Records {
+    // Use the configuration bound to this sample, including when replaying
+    // a realigned capture. The current track may have changed descriptions.
+    fn audio_clock(&self, sample: &Mp4Record) -> Option<(AudioCodecCommon, u32)> {
+        let Encoded::AudioConfig {
+            audio_format,
+            config,
+            ..
+        } = self.configs.get(&sample.config?)?.as_ref()
+        else {
+            return None;
+        };
+        Some((config.as_ref().into(), audio_format.sample_rate.as_hz()))
+    }
+
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
         let indexed = sample.audible_samples.as_ref()?;
-        // Use the configuration bound to this sample. A later sample
-        // description may already have changed the track's reported rate.
-        let config = sample.config.and_then(|id| self.configs.get(&id));
-        let Some(Encoded::AudioConfig { audio_format, .. }) = config.map(AsRef::as_ref) else {
+        let Some((codec, rate)) = self.audio_clock(sample) else {
             return Some(indexed.clone());
         };
-        let rate = audio_format.sample_rate.as_hz();
         if rate == output_rate || rate == 0 {
             return Some(indexed.clone());
+        }
+        if let Some(edit) = self
+            .edits
+            .get(&(sample.init, sample.source.track_id))
+            .and_then(|e| e.for_audio(codec))
+        {
+            return clip_samples(
+                sample.clock()?,
+                output_rate,
+                edit.audio_interval(output_rate),
+            );
         }
         audible_samples(
             sample.clock()?,
@@ -564,8 +588,11 @@ impl Mp4Delivery {
         mp4.presentation_spans.clear();
         let records = mp4.frames.clone();
         for (id, record) in &records {
-            let track = draft.frames[id.0 as usize].track_id;
-            mp4.add_duration(record, draft.tracks[track.0 as usize].sample_rate);
+            let rate = mp4.audio_clock(record).map(|(_, rate)| rate).or_else(|| {
+                let track = draft.frames[id.0 as usize].track_id;
+                draft.tracks[track.0 as usize].sample_rate
+            });
+            mp4.add_duration(record, rate);
         }
     }
 }
@@ -661,17 +688,24 @@ impl Mp4Indexer {
                 let rate = frame_info.format.sample_rate.as_hz();
                 track.sample_rate = Some(rate);
                 track.channels = Some(u16::from(frame_info.format.channels.count()));
-                if !state.seen_audio {
-                    state.presentation = if clock.dts == 0 {
-                        frame_info.presentation.or(state.presentation)
-                    } else {
-                        None
-                    };
+                let key = (init, source.track_id);
+                let edits = &mut draft.container_configs.mp4.edits;
+                if !state.seen_audio && clock.dts != 0 {
+                    // A late join must never reapply the track's priming.
+                    edits.remove(&key);
+                    state.presentation = None;
                 }
                 state.seen_audio = true;
-                record.presentation = state.presentation;
+                record.presentation = if let Some(edit) = edits
+                    .get(&key)
+                    .and_then(|e| e.for_audio(frame_info.codec_id))
+                {
+                    edit.audio(rate).diagnose(AnalyzerError::Container)?
+                } else {
+                    state.presentation
+                };
                 record.audible_samples =
-                    audible_samples(clock, rate, state.presentation.map(|edit| (edit, rate)));
+                    audible_samples(clock, rate, record.presentation.map(|edit| (edit, rate)));
             }
             _ => {}
         }
@@ -783,16 +817,6 @@ fn audible_samples(
     rate: u32,
     presentation: Option<(AudioPresentation, u32)>,
 ) -> Option<Range<usize>> {
-    let start = to_pcm(clock, rate, clock.dts.into());
-    let end = if clock.duration > 0 {
-        to_pcm(
-            clock,
-            rate,
-            u128::from(clock.dts) + u128::from(clock.duration),
-        )
-    } else {
-        u128::MAX
-    };
     let (skip, stop) = if let Some((edit, edit_rate)) = presentation {
         let edit_rate = NonZeroU32::new(edit_rate)?;
         let first = u128::from(edit.skip_samples);
@@ -803,8 +827,22 @@ fn audible_samples(
     } else {
         (0, u128::MAX)
     };
-    let first = skip.max(start);
-    let last = stop.min(end);
+    clip_samples(clock, rate, skip..stop)
+}
+
+fn clip_samples(clock: SampleClock, rate: u32, window: Range<u128>) -> Option<Range<usize>> {
+    let start = to_pcm(clock, rate, clock.dts.into());
+    let end = if clock.duration > 0 {
+        to_pcm(
+            clock,
+            rate,
+            u128::from(clock.dts) + u128::from(clock.duration),
+        )
+    } else {
+        u128::MAX
+    };
+    let first = window.start.max(start);
+    let last = window.end.min(end);
     if first >= last {
         return Some(0..0);
     }

@@ -1,6 +1,6 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
-use codec_common::audio::AudioPresentation;
+use codec_common::audio::{AudioCodecCommon, AudioPresentation};
 use media_core::sample::SampleClock;
 use mp4_formats::boxes::{CttsEntries, EditListEntry, TrackBox};
 
@@ -278,8 +278,10 @@ pub fn compute_edit_shift_ns(track: &TrackBox, movie_timescale: NonZeroU32) -> i
     edit_shift_ns
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct PresentationEdit {
+/// A representable track edit in its original movie and media clocks.
+/// Keep these ticks until the output sample rate is known.
+#[derive(Clone, Copy, Debug)]
+pub struct PresentationEdit {
     pub(crate) end_ns: Option<i128>,
     media_timescale: NonZeroU32,
     movie_timescale: NonZeroU32,
@@ -324,26 +326,49 @@ impl PresentationEdit {
         })
     }
 
+    /// Opus carries priming in dOps. Applying the same trim again from
+    /// the edit list would discard decoded samples twice.
+    pub fn for_audio(self, codec: AudioCodecCommon) -> Option<Self> {
+        (codec != AudioCodecCommon::OPUS).then_some(self)
+    }
+
+    fn samples(ticks: u64, timescale: NonZeroU32, sample_rate: u32) -> u128 {
+        let scale = u128::from(timescale.get());
+        (u128::from(ticks) * u128::from(sample_rate) + scale / 2) / scale
+    }
+
+    /// Absolute half-open PCM interval. A decoder may discover a different
+    /// rate from the one in stsd. The original ticks avoid double rounding.
+    pub fn audio_interval(self, sample_rate: u32) -> std::ops::Range<u128> {
+        let start = Self::samples(self.skip_ticks, self.media_timescale, sample_rate);
+        let end = self.duration.map_or(u128::MAX, |length| {
+            start + Self::samples(length.get(), self.movie_timescale, sample_rate)
+        });
+        start..end
+    }
+
     /// The first tfhd can override the default sample description. Convert
     /// only after resolving the packet's actual decoder and PCM sample rate.
-    pub(crate) fn audio(self, sample_rate: u32) -> Mp4AdapterResult<Option<AudioPresentation>> {
-        let samples = |ticks: u64, timescale: NonZeroU32| {
-            let scale = u128::from(timescale.get());
-            u64::try_from((u128::from(ticks) * u128::from(sample_rate) + scale / 2) / scale)
-                .map_err(|_| {
-                    Mp4AdapterError::InvalidSampleTable(
-                        "audio edit exceeds the sample clock".into(),
-                    )
-                })
+    pub fn audio(self, sample_rate: u32) -> Mp4AdapterResult<Option<AudioPresentation>> {
+        let checked = |samples: u128| {
+            u64::try_from(samples).map_err(|_| {
+                Mp4AdapterError::InvalidSampleTable("audio edit exceeds the sample clock".into())
+            })
         };
-        let skip_samples = samples(self.skip_ticks, self.media_timescale)?;
-        let play_samples = if let Some(length) = self.duration {
-            let Some(play) = NonZeroU64::new(samples(length.get(), self.movie_timescale)?) else {
+        let interval = self.audio_interval(sample_rate);
+        let skip_samples = checked(interval.start)?;
+        let play_samples = if self.duration.is_some() {
+            let Some(play) = NonZeroU64::new(checked(interval.end - interval.start)?) else {
                 return Ok(None);
             };
             if skip_samples == 0
                 && self.decoded_ticks != 0
-                && play.get() >= samples(self.decoded_ticks, self.media_timescale)?
+                && play.get()
+                    >= checked(Self::samples(
+                        self.decoded_ticks,
+                        self.media_timescale,
+                        sample_rate,
+                    ))?
             {
                 return Ok(None);
             }
