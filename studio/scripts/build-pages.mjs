@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { zipSync } from 'fflate';
 import { build } from 'vite';
 import { packageCatalog } from './packages.mjs';
-import { landingPage, locales, origin } from './landing.mjs';
+import { analyzerRedirect, landingPage, locales, origin } from './landing.mjs';
 
 const out = 'dist/pages';
 const assets = ['app.js', 'quickstart.js', 'scene.js', 'style.css', 'analyzer.css', 'analyzer.js', 'yams.svg', 'media-server.webp', 'studio.webp'];
@@ -12,14 +12,13 @@ await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });
 const catalog = await packageCatalog(out, process.env);
 const pages = [];
-for (const section of ['', 'analyzer/']) {
-  const template = await readFile(section ? '../landing/analyzer.html' : '../landing/index.html', 'utf8');
-  for (const locale of locales) {
-    const dir = join(out, locale.path, section);
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, 'index.html'), landingPage(template, locale, catalog, section));
-    pages.push(`  <url><loc>${origin}${locale.path}${section}</loc></url>`);
-  }
+const template = await readFile('../landing/index.html', 'utf8');
+for (const locale of locales) {
+  const dir = join(out, locale.path);
+  await mkdir(join(dir, 'analyzer'), { recursive: true });
+  await writeFile(join(dir, 'index.html'), landingPage(template, locale, catalog));
+  await writeFile(join(dir, 'analyzer/index.html'), analyzerRedirect(locale));
+  pages.push(`  <url><loc>${origin}${locale.path}</loc></url>`);
 }
 await writeFile(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">

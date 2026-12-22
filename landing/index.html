@@ -3,13 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="YAMS 是开源 Rust 流媒体工具箱。用 Client 测试 RTMP、RTSP 和 WebRTC 推拉流，用 Analyzer 逐帧诊断 MP4、FLV 和直播，运行本机媒体服务器并从在线 Studio 查看链路。" data-en="Test live streams with YAMS Client, inspect MP4 and FLV frames in Analyzer, or run a Rust media server with RTMP, RTSP, WebRTC, HLS, DASH and an online Studio.">
-  <title data-en="YAMS — Live stream testing, frame analysis and media server">YAMS — 开源推拉流测试、逐帧分析与流媒体服务器</title>
+  <meta name="description" content="YAMS 是开源 Rust 流媒体工具箱。用 Server 分发直播，用 Client 验证不同协议的推拉流，在 Studio 对比播放效果，再用 Analyzer 和 yams-probe 逐帧排查。" data-en="Stream over RTMP, RTSP, WebRTC, HLS and DASH with YAMS Server. Test delivery with Client, compare playback in Studio and inspect frames in Analyzer or yams-probe.">
+  <title data-en="YAMS — Rust media server, stream testing and frame analysis">YAMS — 开源流媒体服务器、推拉流测试与逐帧分析</title>
   <link rel="icon" href="./yams.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./analyzer.css">
   <script defer src="./scene.js"></script>
   <script defer src="./app.js"></script>
   <script defer src="./quickstart.js"></script>
+  <script defer src="./analyzer.js"></script>
 </head>
 <body>
   <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -28,7 +30,7 @@
     <div class="wrap bar">
       <a class="brand" href="#overview"><img src="./yams.svg" width="36" height="36" alt="">YAMS</a>
       <nav id="navigation">
-        <a href="#client">Client</a>
+        <a href="#cli" data-en="CLI tools">命令行</a>
         <a href="#analyzer">Analyzer</a>
         <a href="#server">Server</a>
         <a href="#studio">Studio</a>
@@ -62,8 +64,8 @@
       <div class="wrap toolkit-inner">
         <div class="pitch">
           <p class="eyebrow"><span class="beacon"></span>YAMS &nbsp; / &nbsp; Open source · Rust</p>
-          <h1><span data-en="Test streams.">直播流测试</span> <span data-en="Inspect frames.">与逐帧诊断</span></h1>
-          <p class="lead" data-en="YAMS is an open-source streaming toolkit written in Rust. Test a live URL with Client, inspect a recording in Analyzer, or run a media server and connect from Studio.">YAMS 是用 Rust 编写的开源流媒体工具箱。用 Client 测试推拉流，用 Analyzer 定位异常帧。也可以运行本机媒体服务器，用 Studio 查看直播链路。</p>
+          <h1><span data-en="Stream live video.">多协议分发</span> <span data-en="Inspect frames.">逐帧诊断</span></h1>
+          <p class="lead" data-en="Publish a feed with Client and route it through YAMS Server. Compare playback in Studio, then open a recording in Analyzer to see what happened in a single frame.">用 Client 推流，由 YAMS Server 分发到不同播放器。在 Studio 里对比播放效果，遇到异常时用 Analyzer 打开录制片段，逐帧排查。</p>
           <div class="actions">
             <a class="button primary" href="#downloads"><span data-en="Get YAMS">下载工具</span><svg aria-hidden="true"><use href="#download-icon"/></svg></a>
             <a class="button secondary launch" href="./studio/"><span data-en="Open Studio">打开 Studio</span><svg aria-hidden="true"><use href="#external"/></svg></a>
@@ -73,21 +75,21 @@
         <div class="samples">
           <a class="sample shell-sample" href="#client">
             <span class="sample-bar"><strong><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 5 7 7-7 7m10-1h8"/></svg> YAMS Client</strong><span data-en="Sample output">合成源示例</span></span>
-            <code><b>$</b> ./yam_client --format json pipe -i synthetic -o stats <span>--max-frames 60</span></code>
+            <code><b>$</b> ./yam_client <span>--format json</span> pipe <span>-i synthetic</span> <span>-o stats</span> <span>--max-frames 60</span></code>
             <span class="counts"><span>H.264 <b>23</b></span><span>Opus <b>37</b></span><span data-en="60 frames">60 帧</span></span>
           </a>
-          <a class="sample trace-sample" href="analyzer/#film">
+          <a class="sample trace-sample" href="#analyzer">
             <span class="sample-bar">
               <strong><img src="./analyzer.svg" width="24" height="24" alt="">YAMS Analyzer</strong>
               <span data-en="▶ Watch · 0:36">▶ 看影片 · 0:36</span>
             </span>
-            <img class="frame-pair" src="./media/analyzer/zh/preview.webp" width="1024" height="596" alt="列车挡风玻璃在当前帧和参考帧中的位置" data-en-alt="The train’s windshield in the current frame and its reference">
+            <img class="frame-pair" fetchpriority="high" src="./media/analyzer/zh/preview.webp" width="1024" height="596" alt="列车挡风玻璃在当前帧和参考帧中的位置" data-en-alt="The train’s windshield in the current frame and its reference">
           </a>
         </div>
       </div>
     </section>
 
-    <div class="workflows">
+    <div class="workflows" id="cli">
       <div class="wrap examples-grid">
         <article id="client">
           <p class="eyebrow">YAMS Client</p>
@@ -96,18 +98,22 @@
           <div class="command"><pre><code>./yam_client --format json pipe -i synthetic -o stats --max-frames 60</code></pre></div>
           <details>
             <summary data-en="Check an existing live URL">检查已有直播地址</summary>
-            <p data-en="Set STREAM_URL to your video stream. This check runs for up to ten seconds and requires at least one video frame and a first media frame within three seconds.">把直播地址放进环境变量 STREAM_URL。以下命令检查 10 秒内是否收到视频帧，以及首个媒体帧是否在 3 秒内到达。</p>
-            <div class="command"><pre><code>./yam_client --format json pull "$STREAM_URL" --duration 10s --min-video-frames 1 --max-ttff-ms 3000</code></pre></div>
+            <p data-en="Set STREAM_URL to your HTTP-FLV stream. HTTP and HTTPS URLs require an explicit protocol. This check runs for up to ten seconds and requires at least one video frame and a first media frame within three seconds.">把 HTTP-FLV 地址放进环境变量 STREAM_URL。HTTP 和 HTTPS 地址都要显式指定协议。以下命令检查 10 秒内是否收到视频帧，以及首个媒体帧是否在 3 秒内到达。</p>
+            <div class="command"><pre><code>./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000</code></pre></div>
+          </details>
+          <details>
+            <summary data-en="Test two playback protocols with YAMS Server">用 YAMS Server 验证两种拉流协议</summary>
+            <p><a href="#start" data-en="Start Server">启动 Server</a> <span data-en="with the sample configuration. Client publishes over RTMP, checks HTTP-FLV and RTSP, then removes the test stream. Look for two passes in the report.">时使用示例配置。Client 会用 RTMP 推流，再用 HTTP-FLV 和 RTSP 分别拉流，最后清理测试流。检查报告是否显示两组均通过。</span></p>
+            <div class="command"><pre><code>./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp</code></pre></div>
           </details>
           <div class="tool-links">
             <a class="text-link" href="#download-client"><span data-en="Get Client">下载 Client</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
           </div>
         </article>
-        <article id="analyzer">
-          <p class="eyebrow">YAMS Analyzer</p>
+        <article id="probe">
+          <p class="eyebrow">yams-probe · Analyzer CLI</p>
           <h2 data-en="Which frame went wrong?">如何定位异常帧？</h2>
-          <p data-en="Choose a frame in a file or live stream. Check its timing, follow a pixel to its reference frame and inspect the original bits. Export a short clip for a teammate or run yams-probe for a JSON report.">打开文件或直播流，选中一帧。核对它的时序，从像素追到参考帧，再查看原始比特。可以导出一小段给同事复现，也可以用 yams-probe 生成 JSON 报告。</p>
-          <a class="text-link" href="analyzer/"><span data-en="Watch the film and try the same MP4">看 36 秒短片，用同一份 MP4 跟着试</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+          <p data-en="Check a file or capture a live stream without opening the desktop app. Generate a JSON report, inspect a frame or extract a clip. Try a sample with a known timestamp error.">无需打开桌面应用，就能检查文件或抓取直播，生成 JSON 报告、查看单帧或截取片段。这个内置样本含有一处时间戳异常。</p>
           <div class="command"><pre><code>./yams-probe doctor --demo --format json</code></pre></div>
           <details>
             <summary data-en="Inspect a timestamp error in the CLI test sample">用命令行测试样本检查时间戳错误</summary>
@@ -115,12 +121,152 @@
             <div class="command"><pre><code>./yams-probe inspect --demo --frame 1 --layer 1</code></pre></div>
           </details>
           <div class="tool-links">
-            <a class="text-link" href="#download-analyzer"><span data-en="Get desktop Analyzer">下载桌面版</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
-            <a class="text-link" href="#download-probe"><span data-en="Get yams-probe">下载命令行版</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+            <a class="text-link" href="#download-probe"><span data-en="Get yams-probe">下载 yams-probe</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
           </div>
         </article>
       </div>
     </div>
+
+    <section id="analyzer" aria-labelledby="analyzer-heading">
+      <div class="wrap">
+        <div class="analyzer-intro">
+          <div>
+            <p class="eyebrow"><img src="./analyzer.svg" width="26" height="26" alt="">YAMS Analyzer</p>
+            <h2 id="analyzer-heading" data-en="Trace a frame back to its bits">从一帧画面追到原始比特</h2>
+            <p id="analyzer-description" class="story-copy" data-en="Pick a frame in a recording or live stream. Compare it with its references, inspect the original bits and listen to the same instant. Export a short clip for a teammate.">打开录制文件或直播，选中一帧。对照参考画面，查看原始比特，试听同一时刻的声音，再导出一段能让同事复现问题的视频。</p>
+          </div>
+          <div class="analyzer-install">
+            <a class="button primary" href="#download-analyzer"><span data-en="Get Analyzer">下载 Analyzer</span><svg aria-hidden="true"><use href="#download-icon"/></svg></a>
+            <span>macOS · Linux x86-64 (X11)</span>
+          </div>
+        </div>
+
+        <div class="analyzer-tabs" aria-labelledby="analyzer-heading" hidden>
+          <button type="button" id="tab-film" aria-controls="analyzer-film" data-en="Film · 0:36">短片 · 0:36</button>
+          <button type="button" id="tab-reference" aria-controls="analyzer-reference" data-en="References">参考帧</button>
+          <button type="button" id="tab-timing" aria-controls="analyzer-timing" data-en="Timing">时序</button>
+          <button type="button" id="tab-bitstream" aria-controls="analyzer-bitstream" data-en="Bits">码流</button>
+          <button type="button" id="tab-audio" aria-controls="analyzer-audio" data-en="Audio">音频</button>
+          <button type="button" id="tab-export" aria-controls="analyzer-export" data-en="Export">导出</button>
+        </div>
+        <figure id="analyzer-film">
+          <div class="analyzer-player">
+            <video controls playsinline preload="none" loading="lazy" width="1440" height="810" poster="./media/analyzer/zh/motion.webp"
+                   src="./media/analyzer/zh/promo.mp4" aria-labelledby="film-name">
+              <track kind="captions" src="./media/analyzer/zh/promo.vtt" srclang="zh-CN" label="简体中文">
+            </video>
+            <button class="play" type="button" hidden>
+              <svg width="17" height="18" viewBox="0 0 17 18" fill="currentColor" aria-hidden="true"><path d="M1 1.6a1 1 0 0 1 1.5-.9l13 7.4a1 1 0 0 1 0 1.8l-13 7.4a1 1 0 0 1-1.5-.9Z"/></svg>
+              <span data-en="Watch the film">播放短片</span><span>0:36</span>
+            </button>
+          </div>
+          <figcaption>
+            <small>train-passage.mp4 &nbsp;/&nbsp; #453</small>
+            <h3 id="film-name" data-en="Can a frame use a picture you haven’t seen yet?">还没显示的画面，怎么会成了参考帧？</h3>
+            <p data-en="Watch the windshield as the train passes. Then explore the five views to see where the decoder found its prediction.">留意车头挡风玻璃上的一个像素。看完短片，可以切换五个视图，逐步查找它的预测来源。</p>
+            <a class="text-link" href="#analyzer-reference"><span data-en="Compare the two frames">对照这两帧</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+            <details class="transcript">
+              <summary data-en="Film transcript">影片文字版</summary>
+              <p data-en="Wheels roll and music begins. A train freezes in Analyzer. Motion vectors appear over the cab. A point on the windshield in #453 leads to a matching location in #451.">车轮声和音乐响起，列车定格在 Analyzer 窗口中。运动矢量叠在车头。选中 #453 挡风玻璃上的一个像素，在 #451 上找到对应的预测位置。</p>
+              <p data-en="Lines connect decode and display positions. Selecting slice_type highlights five bits. The music dips as a selection from the waveform plays. Export extends #428–570 back to a keyframe. The train passes and the music fades.">连线对应解码顺序和显示顺序。选中 slice_type，原始字节中有 5 位高亮。拖选波形，音乐减弱，列车声响起。导出时，#428 到 #570 的选区向前对齐关键帧。列车驶过，音乐淡出。</p>
+            </details>
+          </figcaption>
+        </figure>
+        <figure id="analyzer-reference">
+          <a class="analyzer-zoom" href="./media/analyzer/zh/reference.webp">
+            <img loading="lazy" decoding="async" width="2048" height="1192" src="./media/analyzer/zh/reference.webp"
+                 alt="参考帧图中 #453 连向 #443 和 #451，下方并排显示两帧列车画面" data-en-alt="The reference graph for #453 and two side-by-side pictures of the train">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>H.264  /  #453 → #451</small>
+            <h3 data-en="Which frame supplied this pixel?">像素取自哪一帧？</h3>
+            <p data-en="Compare the current picture with its references to see how this block was predicted.">对比当前帧和参考帧，查看这一块画面的预测来源。</p>
+            <p class="how" data-en="Press G, enter 453 and press Return. Press 4, open Reference graph and choose #451. Click the windshield on the left to see where its motion vector lands on the right.">按 G，输入 453，回车后按 4，打开引用图。选择 #451，对照两张画面。点击左侧挡风玻璃，右侧标出运动矢量指向的位置。</p>
+          </figcaption>
+        </figure>
+        <figure id="analyzer-timing">
+          <a class="analyzer-zoom" href="./media/analyzer/zh/timing.webp">
+            <img loading="lazy" decoding="async" width="2048" height="1192" src="./media/analyzer/zh/timing.webp"
+                 alt="时序视图中的交叉连线连接记录对应的解码位置和显示位置" data-en-alt="Crossing lines connect decode and presentation positions for each record">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>DTS → PTS  /  66.7 ms</small>
+            <h3 data-en="Why does a decoded frame wait?">为什么先解码的帧反而后显示？</h3>
+            <p data-en="Compare decode and presentation times to distinguish B-frame reordering from timestamp errors.">对照解码时间与显示时间，区分正常的 B 帧重排和时间戳异常。</p>
+            <p class="how" data-en="Press 2 and follow the lines in the PTS view. #451 decodes first but appears about 67 ms after #453. That order is expected for this clip.">按 2 切到时序，在 PTS 图上跟随同一条连线。#451 先解码，却比 #453 晚显示约 67 毫秒。这段视频的顺序正常。</p>
+          </figcaption>
+        </figure>
+        <figure id="analyzer-bitstream">
+          <a class="analyzer-zoom" href="./media/analyzer/zh/bitstream.webp">
+            <img loading="lazy" decoding="async" width="2048" height="1192" src="./media/analyzer/zh/bitstream.webp"
+                 alt="H.264 语法树中的 slice_type 与十六进制面板里的五个比特同步高亮" data-en-alt="The H.264 slice_type field and its five corresponding bits highlighted in the hex view">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>0x2E7BEB  /  00111</small>
+            <h3 data-en="Which bits identify a B slice?">哪个字段说明它是 B 切片？</h3>
+            <p data-en="Select a syntax field and check it against the source bytes.">在语法树中点选字段，直接核对文件里的原始字节。</p>
+            <p class="how" data-en="Press 3, then J to go to 0x2E7BEB. Select slice_type. The five highlighted bits, 00111, decode to 6 and identify a B slice.">按 3 进入码流，按 J 跳到 0x2E7BEB，再点选 slice_type。高亮的 5 位是 00111，解码为 6，表示 B 切片。</p>
+          </figcaption>
+        </figure>
+        <figure id="analyzer-audio">
+          <a class="analyzer-zoom" href="./media/analyzer/zh/audio.webp">
+            <img loading="lazy" decoding="async" width="2048" height="1192" src="./media/analyzer/zh/audio.webp"
+                 alt="双声道波形和时频图上选中了列车经过的一段声音" data-en-alt="A selected interval across the stereo waveform and spectrogram">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>AAC  /  48 kHz  /  2 ch</small>
+            <h3 data-en="What does this moment sound like?">画面里这几秒，听起来怎样？</h3>
+            <p data-en="Match the picture to the sound at the same instant and listen to just the part you need.">把画面和同一时刻的声音对上，单独试听你关心的部分。</p>
+            <p class="how" data-en="From #453 press 5. Analyzer selects audio record #452 at that time. Drag across the waveform and press Space to hear the train pass.">回到 #453，按 5。Analyzer 会选中覆盖这个时刻的音频记录 #452。在波形上拖选列车经过的一段，按空格试听。</p>
+          </figcaption>
+        </figure>
+        <figure id="analyzer-export">
+          <a class="analyzer-zoom" href="./media/analyzer/zh/export.webp">
+            <img loading="lazy" decoding="async" width="2048" height="1192" src="./media/analyzer/zh/export.webp"
+                 alt="导出对话框对照选定范围、关键帧和包含音视频的实际导出范围" data-en-alt="The export dialog compares the selected range with the keyframe-aligned range for both tracks">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>MP4  /  #310–570</small>
+            <h3 data-en="How much footage does a teammate need?">同事需要整段视频吗？</h3>
+            <p data-en="Share a small, reproducible clip with the original encoding intact.">只发送能复现问题的片段，保留原始编码。</p>
+            <p class="how" data-en="Select #428 through #570 in Timing and open Export. The start moves back to keyframe #310. Check the actual range and export an MP4 with audio.">在时序中选取 #428 到 #570，打开导出。起点会向前对齐到关键帧 #310。核对实际范围，导出带音频的 MP4。</p>
+          </figcaption>
+        </figure>
+
+        <div class="analyzer-resources">
+          <a class="text-link" href="./media/analyzer/train-passage.mp4" download><svg aria-hidden="true"><use href="#download-icon"/></svg><span data-en="Try the same MP4 · 7.1 MiB">下载同一份样片 · 7.1 MiB</span></a>
+          <details id="analyzer-try">
+            <summary data-en="Follow along with record #453">跟着记录 #453 操作</summary>
+            <p data-en="Open the original MP4 in Analyzer. Press G, enter 453 and press Return. Use keys 2–5 to switch views. Record numbers and byte offsets are specific to this file.">用 Analyzer 打开原始 MP4。按 G，输入 453 后回车，按数字键 2 到 5 切换视图。记录号和字节偏移只对应这份文件。</p>
+            <p><a href="#download-probe" data-en="Get yams-probe">下载 yams-probe</a> · <span data-en="Run these commands beside the MP4, with a new output filename.">在样片目录里运行以下命令，请用新的文件名导出。</span></p>
+            <div class="command"><pre><code>./yams-probe doctor train-passage.mp4 --format json
+./yams-probe inspect train-passage.mp4 --frame 453
+./yams-probe extract train-passage.mp4 \
+  --start 428 --end 570 --output train-clip.mp4</code></pre></div>
+            <p><span data-en="12.012 s · H.264 + AAC · Filmed by">12.012 秒 · H.264 + AAC · 拍摄</span>
+              <a href="https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm">Benoît Prieur</a> · <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>
+            </p>
+          </details>
+          <details id="analyzer-press">
+            <summary data-en="Press kit and film downloads">媒体素材与短片下载</summary>
+            <p><span data-en="Recorded on macOS with">录自 macOS 版</span>
+              <a href="https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2">YAMS Analyzer v0.1.0-alpha.2</a> ·
+              <span data-en="The kit includes both films, captions, screenshots, icons and credits.">媒体包包含中英文影片、字幕、截图、图标和素材署名。</span>
+            </p>
+            <div class="analyzer-press-links">
+              <a href="./media/analyzer/zh/promo.mp4" download="YAMS-Analyzer.mp4" data-en="36 s film · MP4">36 秒短片 · MP4</a>
+              <a href="./media/analyzer/gallery.mp4" download="YAMS-Analyzer-15s.mp4" data-en="15 s silent cut · MP4">15 秒静音短片 · MP4</a>
+              <a href="./media/analyzer/press.zip" download="YAMS-Analyzer-Press.zip" data-en="Press kit · ZIP">下载媒体包 · ZIP</a>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
 
     <section id="server" class="journey">
       <div class="waypoint" id="architecture"></div>
@@ -376,7 +522,7 @@
             <p class="step-help" id="deb-install" data-en="On Ubuntu or Debian with X11, open the DEB in your software installer. Launch YAMS Analyzer from the app menu. For other distributions, try the ZIP.">Ubuntu 或 Debian 的 X11 桌面可用软件安装器打开 DEB，安装后在应用菜单启动 YAMS Analyzer。其他发行版可试用 ZIP。</p>
             <p class="step-help" id="mac-preview">
               <span data-en="macOS may block this ad hoc signed preview.">此预览版使用临时签名，macOS 可能阻止打开。</span>
-              <a href="https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2" data-en="Download the notarized v0.1.0-alpha.2 DMG instead ↗">下载已公证的 v0.1.0-alpha.2 DMG ↗</a>
+              <a href="https://github.com/Leonezz/media-server/releases" data-en="Get a notarized DMG from Releases ↗">前往 Releases 下载已公证的 DMG ↗</a>
             </p>
             <details id="verify-installer">
               <summary data-en="Verify the installer in the download directory">在下载目录校验安装包</summary>
@@ -395,7 +541,7 @@
           <p id="run-hint" class="step-help"></p>
           <p id="analyzer-start" class="step-help" hidden>
             <a href="./media/analyzer/train-passage.mp4" download data-en="Download the train clip (7.1 MiB)">下载列车样片（7.1 MiB）</a> ·
-            <a href="analyzer/#explore" data-en="Follow record #453 across views">跟着记录 #453 切换视图</a>
+            <a href="#analyzer-reference" data-en="Follow record #453 across views">跟着记录 #453 切换视图</a>
           </p>
         </div>
         <div class="step" id="studio-start" hidden>
@@ -423,7 +569,7 @@
         </details>
         <details>
           <summary><strong data-en="What can Analyzer open?">Analyzer 能打开什么？</strong><i></i></summary>
-          <p data-en="Open MP4, fMP4, CMAF, FLV, H.264 or HEVC Annex B, AAC ADTS and local HLS or DASH recordings. For a media-only fragment, open the matching initialization file with it. Live capture supports RTMP, RTSP, HTTP-FLV, HTTP-fMP4, HLS, DASH and MoQ.">本地可以打开 MP4、fMP4、CMAF、FLV、H.264 或 HEVC 的 Annex B 码流、AAC ADTS，以及 HLS 和 DASH 点播录制。单独检查媒体分片时，请同时打开对应的初始化文件。直播抓取支持 RTMP、RTSP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。</p>
+          <p data-en="Open MP4, fMP4, CMAF, FLV, IVF, H.264 or HEVC Annex B, AV1 OBU, AAC ADTS, MP3, AC-3 and local HLS or DASH recordings. For a media-only fragment, open the matching initialization file with it. Live capture supports RTMP, RTSP, HTTP-FLV, HTTP-fMP4, HLS, DASH and MoQ.">本地可以打开 MP4、fMP4、CMAF、FLV、IVF、H.264 或 HEVC 的 Annex B 码流、AV1 OBU、AAC ADTS、MP3、AC-3，以及 HLS 和 DASH 点播录制。单独检查媒体分片时，请同时打开对应的初始化文件。直播抓取支持 RTMP、RTSP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。</p>
         </details>
         <details>
           <summary><strong data-en="Does the media server transcode?">跨协议分发会转码吗？</strong><i></i></summary>
@@ -449,6 +595,7 @@
     <div class="wrap">
       <a class="brand" href="#overview"><img src="./yams.svg" width="28" height="28" alt="">YAMS</a>
       <span>MIT License</span>
+      <a href="#analyzer-press" data-en="Press kit">媒体素材</a>
       <a href="https://github.com/Leonezz/media-server/releases">Releases</a>
       <a href="https://github.com/Leonezz/media-server" target="_blank" rel="noopener">GitHub<svg class="out" aria-hidden="true"><use href="#external"/></svg></a>
       <a href="#overview"><span data-en="Back to top">回到顶部</span><svg class="up" aria-hidden="true"><use href="#arrow"/></svg></a>

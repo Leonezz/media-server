@@ -7,7 +7,7 @@ Trace a frame to its references and original bits, then share a clip your team c
 
 YAMS Analyzer is an open-source desktop inspector for recordings and live streams. Compare a pixel with its prediction source, follow a frame from decode to display and check individual bits in the file. Listen to a selected interval, then export a clip that starts at a keyframe. Available for macOS and x86-64 Linux with X11.
 
-Pause a passing train. Which frame helped predict the pixel on its windshield? Use YAMS Analyzer to follow the motion vector, check the original bits and share a clip your team can replay. https://yams.zhuwenq.cc/en/analyzer/
+Pause a passing train. Which frame helped predict the pixel on its windshield? Use YAMS Analyzer to follow the motion vector, check the original bits and share a clip your team can replay. https://yams.zhuwenq.cc/en/#analyzer
 
 Image descriptions
 
@@ -31,7 +31,7 @@ export.webp   /   Export   /   The export dialog compares the selected range wit
 
 YAMS Analyzer 是一款开源桌面音视频分析工具。打开录制文件或连接直播，选中一个像素就能对照它的参考画面。沿着时序图查看一帧何时解码、何时显示，在码流树中核对它对应的原始比特。还可以试听同一时刻的声音，导出从关键帧开始的片段，交给同事复现。
 
-一辆列车经过，画面停在挡风玻璃上。解码器从哪一帧借来了这个像素？用 YAMS Analyzer 顺着运动矢量找到参考画面，核对码流中的五个比特，再截一段能重现现场的视频。https://yams.zhuwenq.cc/analyzer/
+一辆列车经过，画面停在挡风玻璃上。解码器从哪一帧借来了这个像素？用 YAMS Analyzer 顺着运动矢量找到参考画面，核对码流中的五个比特，再截一段能重现现场的视频。https://yams.zhuwenq.cc/#analyzer
 
 截图说明
 
@@ -50,8 +50,8 @@ export.webp   /   导出   /   导出对话框对照选定范围、关键帧和�
 ––––––
 
 YAMS Analyzer
-https://yams.zhuwenq.cc/en/analyzer/
-https://yams.zhuwenq.cc/analyzer/
+https://yams.zhuwenq.cc/en/#analyzer
+https://yams.zhuwenq.cc/#analyzer
 https://github.com/Leonezz/media-server
 https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2
 

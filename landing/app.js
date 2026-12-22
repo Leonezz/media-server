@@ -46,8 +46,7 @@ let activeSection = -1;
 
 function updateNavigation() {
   const marker = header.offsetHeight + 48;
-  let current = sections.findLastIndex(section => section.getBoundingClientRect().top <= marker);
-  if (current === 1 && sections[0].offsetTop === sections[1].offsetTop && location.hash !== '#analyzer') current = 0;
+  const current = sections.findLastIndex(section => section.getBoundingClientRect().top <= marker);
   if (current === activeSection) return;
   activeSection = current;
   links.forEach((link, index) => {

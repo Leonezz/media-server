@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parse } from 'parse5';
-import { landingPage, locales, origin } from '../scripts/landing.mjs';
+import { analyzerRedirect, landingPage, locales, origin } from '../scripts/landing.mjs';
 import { previewRun } from '../scripts/preview-run.mjs';
 import { packageCatalog, repository } from '../scripts/packages.mjs';
 
@@ -22,26 +22,31 @@ function elementsOf(html) {
   return elements;
 }
 
-test('Analyzer keeps localized media and downloads within the same site under a subpath', async () => {
-  const source = await readFile(new URL('../../landing/analyzer.html', import.meta.url), 'utf8');
+test('Analyzer is a section of each landing page with local media and downloads under a subpath', async () => {
   const base = origin + 'media-server/';
   for (const locale of locales) {
-    const url = base + locale.path + 'analyzer/';
-    const html = landingPage(source, locale, null, 'analyzer/');
+    const url = base + locale.path;
+    const html = landingPage(template, locale, null);
     const nodes = elementsOf(html);
-    const canonical = origin + locale.path + 'analyzer/';
+    const canonical = origin + locale.path;
     const lang = locale.lang === 'en' ? 'en' : 'zh';
     const media = base + 'media/analyzer/' + lang + '/';
     assert.doesNotMatch(html, / data-en(?:-alt)?=/);
     assert.equal(nodes.find(n => n.rel === 'canonical').href, canonical);
     assert.equal(nodes.find(n => n.property === 'og:url').content, canonical);
     assert.deepEqual(nodes.filter(n => n.rel === 'alternate').map(n => n.href),
-      [origin + 'analyzer/', origin + 'en/analyzer/', origin + 'analyzer/']);
+      [origin, origin + 'en/', origin]);
     const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])['@graph'];
-    assert.equal(graph.find(n => n['@type'] === 'SoftwareApplication').video.contentUrl,
+    const project = graph.find(n => n['@type'] === 'SoftwareSourceCode');
+    const analyzer = project.targetProduct.find(p => p.name === 'YAMS Analyzer');
+    assert.equal(analyzer.url, canonical + '#analyzer');
+    assert.equal(analyzer.downloadUrl, canonical + '#download-analyzer');
+    assert.equal(analyzer.video.contentUrl,
       origin + 'media/analyzer/' + lang + '/promo.mp4');
-    const links = nodes.filter(n => n.tag === 'a').map(n => new URL(n.href, url).href);
-    assert.ok(links.includes(base + locale.path + '#download-analyzer'));
+    const links = nodes.filter(n => n.tag === 'a' && n.href).map(n => new URL(n.href, url).href);
+    assert.ok(links.includes(url + '#download-analyzer'));
+    assert.ok(links.includes(url + '#analyzer'));
+    assert.ok(!links.some(link => link.startsWith(url + 'analyzer/')));
     assert.ok(links.includes(base + locale.path + '#download-probe'));
     for (const name of ['train-passage.mp4', 'gallery.mp4', 'press.zip']) {
       assert.ok(links.includes(base + 'media/analyzer/' + name));
@@ -49,14 +54,19 @@ test('Analyzer keeps localized media and downloads within the same site under a 
     assert.ok(links.includes(repository + '/releases/tag/v0.1.0-alpha.2'));
     const video = nodes.find(n => n.tag === 'video');
     assert.equal(video.preload, 'none');
+    assert.equal(video.loading, 'lazy');
     assert.ok('controls' in video && !('autoplay' in video));
     assert.equal(new URL(video.src, url).href, media + 'promo.mp4');
     assert.equal(new URL(video.poster, url).href, media + 'motion.webp');
     const track = nodes.find(n => n.tag === 'track');
     assert.equal(track.srclang, locale.lang);
     assert.equal(new URL(track.src, url).href, media + 'promo.vtt');
-    const pages = nodes.filter(n => n.tag === 'figure');
-    assert.deepEqual(nodes.filter(n => n['aria-controls']).map(n => n['aria-controls']), pages.map(n => n.id));
+    const views = nodes.filter(n => n.tag === 'figure');
+    assert.deepEqual(nodes.filter(n => n['aria-controls']?.startsWith('analyzer-')).map(n => n['aria-controls']),
+      views.map(n => n.id));
+    assert.equal(views[0].id, 'analyzer-film');
+    const pages = views.slice(1).map(n => ({ ...n, id: n.id.slice('analyzer-'.length) }));
+    assert.deepEqual(pages.map(p => p.id), ['reference', 'timing', 'bitstream', 'audio', 'export']);
     for (const figure of pages) {
       assert.ok(!('hidden' in figure), 'All screenshots are readable without JavaScript');
       const src = media + figure.id + '.webp';
@@ -66,6 +76,16 @@ test('Analyzer keeps localized media and downloads within the same site under a 
     for (const name of ['share.jpg', 'preview.webp', 'motion.webp', 'promo.vtt', 'promo.mp4', ...pages.map(n => n.id + '.webp')]) {
       await access(new URL('../../landing/media/analyzer/' + lang + '/' + name, import.meta.url));
     }
+  }
+});
+
+test('former Analyzer routes have one local fallback link and no duplicate content', () => {
+  for (const locale of locales) {
+    const nodes = elementsOf(analyzerRedirect(locale));
+    assert.equal(nodes.find(n => n.rel === 'canonical').href, origin + locale.path);
+    assert.equal(nodes.find(n => n.name === 'robots').content, 'noindex');
+    assert.equal(nodes.find(n => n.tag === 'a').href, '../#analyzer');
+    assert.equal(nodes.some(n => n.tag === 'video' || n.tag === 'main'), false);
   }
 });
 
@@ -94,8 +114,10 @@ test('both locales render complete, linked pages without JavaScript', () => {
     assert.match(html, locale.lang === 'en' ? /Which frame went wrong\?/ : /如何定位异常帧/);
     assert.match(html, /yam_client --format json pipe -i synthetic/);
     assert.match(html, /yams-probe doctor --demo/);
+    assert.match(html, /pull "\$STREAM_URL" --protocol httpflv/);
+    assert.match(html, /matrix --ingest rtmp --egress httpflv,rtsp/);
     assert.equal(new URL(elements.find(el => el.class?.includes('trace-sample')).href, url).href,
-      url + 'analyzer/#film');
+      url + '#analyzer');
     for (const link of elements.filter(el => el.tag === 'a' && el.href)) {
       if (link.href.startsWith('#')) assert.ok(ids.includes(link.href.slice(1)), link.href);
       if (link.hreflang) assert.equal(new URL(link.href, url).href, link.lang === 'en' ? origin + 'en/' : origin);
@@ -104,7 +126,7 @@ test('both locales render complete, linked pages without JavaScript', () => {
     const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])['@graph'];
     const project = graph.find(item => item['@type'] === 'SoftwareSourceCode');
     assert.equal(project.codeRepository, repository);
-    assert.deepEqual(project.targetProduct.map(p => p.name), ['YAMS Client', 'YAMS Analyzer', 'YAMS Server', 'YAMS Studio']);
+    assert.deepEqual(project.targetProduct.map(p => p.name), ['YAMS Client', 'yams-probe', 'YAMS Analyzer', 'YAMS Server', 'YAMS Studio']);
   }
 });
 
@@ -241,7 +263,7 @@ test('Pages only reuses complete master previews with unchanged native inputs', 
     })[path.split('?')[0]], repo, 'new');
   }
   assert.equal(select(), 41);
-  assert.equal(select({ files: [{ filename: 'README.en.md' }, { filename: 'analyzer/ARCHITECTURE.md' }] }), 41);
+  assert.equal(select({ files: [{ filename: 'README.zh-CN.md', previous_filename: 'README.en.md' }, { filename: 'analyzer/ARCHITECTURE.md' }] }), 41);
   assert.equal(select({ meta: { event: 'workflow_dispatch' } }), 41);
   for (const meta of [{ event: 'pull_request' }, { event: 'workflow_run' }, { head_branch: 'topic' },
     { path: '.github/workflows/yams-release.yml' }, { head_repository: { full_name: 'another/repo' } },

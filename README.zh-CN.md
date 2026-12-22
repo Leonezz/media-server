@@ -1,0 +1,168 @@
+# YAMS
+
+[English](README.md) · **简体中文**　|　[项目官网](https://yams.zhuwenq.cc/) · [下载工具](https://yams.zhuwenq.cc/#downloads) · [GitHub Releases](https://github.com/Leonezz/media-server/releases) · [打开 Studio](https://yams.zhuwenq.cc/studio/)
+
+[![CI](https://github.com/Leonezz/media-server/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Leonezz/media-server/actions/workflows/ci.yml)
+[![GitHub Pages](https://github.com/Leonezz/media-server/actions/workflows/pages.yml/badge.svg?branch=master)](https://github.com/Leonezz/media-server/actions/workflows/pages.yml)
+[![Rust 2024 · nightly](https://img.shields.io/badge/Rust-2024%20%C2%B7%20nightly-b7410e?logo=rust&logoColor=white)](rust-toolchain.toml)
+[![macOS · Linux](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-2563a6)](https://github.com/Leonezz/media-server/releases)
+[![MIT License](https://img.shields.io/badge/license-MIT-087858)](Cargo.toml)
+
+**YAMS（Yet Another Media Server）** 是用 Rust 编写的开源流媒体工具箱。把一路直播分发到不同协议的播放器。遇到播放异常时，可以沿着服务端会话找到对应的录制片段，再逐帧检查画面、声音和原始比特。
+
+| 你想做什么？ | 从哪个工具开始？ |
+| --- | --- |
+| 接收摄像头或编码器的推流，保留原始编码，分发给浏览器和播放器 | [YAMS Server](#yams-server) · `yam_server` |
+| 用文件推流、录制直播，或在 CI 里验证多种推拉流组合 | [YAMS Client](#yams-client) · `yam_client` |
+| 同屏对比播放效果，查看推流端到各订阅端的链路 | [YAMS Studio](#yams-studio) · 浏览器 |
+| 对照同一时刻的时序、参考画面、码流和声音 | [YAMS Analyzer](#yams-analyzer) · 桌面应用 |
+| 抓取直播、生成 JSON 诊断报告或导出能复现问题的片段 | [yams-probe](#yams-probe) · Analyzer 命令行版 |
+
+[![Studio 展示 RTMP 推流端、StreamCenter 和使用 RTSP 与 HTTP-FLV 的两个订阅端](landing/studio.webp)](https://yams.zhuwenq.cc/#studio)
+
+## 快速上手
+
+按需[下载工具](https://yams.zhuwenq.cc/#downloads)或[从源码构建](#从源码构建)。命令行工具提供 macOS 和 Linux 的 Arm64、x86-64 版本。从 [GitHub Releases](https://github.com/Leonezz/media-server/releases) 下载时，请用同一版本的 `SHA256SUMS` 校验各个文件。桌面版支持 macOS 和使用 X11 的 x86-64 Linux。
+
+解压后，在各自可执行文件所在的目录运行命令。Client、桌面版 Analyzer 和 yams-probe 均可独立使用，无需先启动 YAMS Server。
+
+### YAMS Server
+
+用压缩包里的[示例配置](config/config.example.ini)启动 [YAMS Server](https://yams.zhuwenq.cc/#server)。默认只监听本机回环地址。保留这个终端。
+
+```sh
+./yam_server -c config/config.example.ini
+```
+
+### YAMS Client
+
+另开一个终端，测试跨协议分发。[YAMS Client](https://yams.zhuwenq.cc/#client) 通过 `http://127.0.0.1:8000` 查询本机服务的端口，用 RTMP 推送测试流，再分别用 HTTP-FLV 和 RTSP 拉流。
+
+```sh
+./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp
+```
+
+报告中应看到 `"passed": 2` 和 `"failed": 0`。每组结果都列出编码、帧数、首帧到达时间以及测试流是否已清理。任一组失败时，命令以非零状态退出。这一步验证媒体帧能否送达。要检查解码后的画面，可以用 Analyzer 打开录制文件。
+
+<details>
+<summary>测试 WebRTC、离线试用 Client 或检查已有直播地址</summary>
+
+保持服务端运行，执行 `./yam_client --format json matrix --ingest whip --egress whep` 验证 WebRTC 推拉流。追加 `--include-advanced` 还会测试 Simulcast 切层、ICE 重启、ICE over TCP 和 MoQ FETCH。
+
+在本机生成合计 60 帧的音视频。JSON 报告中的 `frames_forwarded` 应为 60。
+
+```sh
+./yam_client --format json pipe -i synthetic -o stats --max-frames 60
+```
+
+把 `STREAM_URL` 设为 HTTP-FLV 视频流地址。下面的检查要求首个媒体帧在 3 秒内到达，且 10 秒内至少收到一个视频帧。
+
+```sh
+./yam_client --format json pull "$STREAM_URL" --protocol httpflv \
+  --duration 10s --min-video-frames 1 --max-ttff-ms 3000
+```
+
+HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况选用 `httpfmp4`、`hls`、`dash`、`whep` 或 `moq-wt`。
+
+</details>
+
+### YAMS Studio
+
+用实拍视频看看整条链路。把[列车样片](landing/media/analyzer/train-passage.mp4?raw=1)放到 `yam_client` 所在目录，循环推流。
+
+```sh
+./yam_client push rtmp://127.0.0.1:1935/live/demo --source mp4 --input train-passage.mp4 --loop
+```
+
+在运行服务的电脑上[打开 Studio](https://yams.zhuwenq.cc/studio/)，确认 `http://127.0.0.1:8000` 并连接。浏览器若询问，请允许本地网络访问。打开 `live/demo`，查看推流端、码率和帧率。浏览器支持相应编码时，可以同屏对比 HTTP-FLV 和 HTTP-fMP4 的播放效果。在线版只连接手动确认的本机服务。管理远程服务器时，请[在本地运行 Studio](docs/reference.md#可选的本地-studio-开发环境)。
+
+在第三个终端拉流 5 秒，保存到一个新文件。为保证能从关键帧开始解码，文件里还可能包含稍早的关键帧及其后的部分画面。
+
+```sh
+./yam_client --format json pull http://127.0.0.1:8000/live_stream/v1/live/demo.flv \
+  --protocol httpflv --duration 5s --expect-video h264 --expect-audio aac \
+  --min-video-frames 1 --min-audio-frames 1 -o capture.flv
+```
+
+检查 `assertions_passed` 和音视频帧数。体验结束后，先在推流终端按 **Ctrl+C**，再停止服务端。
+
+### YAMS Analyzer
+
+打开 `capture.flv`，检查实际收到的音视频。要跟着短片操作，请打开[原始列车样片](landing/media/analyzer/train-passage.mp4?raw=1)。录制或重新封装会改变记录号和字节偏移。
+
+[![对照当前帧和参考帧中的列车挡风玻璃，点击观看 36 秒 Analyzer 短片](landing/media/analyzer/zh/preview.webp)](https://yams.zhuwenq.cc/#analyzer)
+
+**[看 36 秒短片](https://yams.zhuwenq.cc/#analyzer)** · [查看五个分析视图](https://yams.zhuwenq.cc/#analyzer-reference) · [下载 Analyzer](https://yams.zhuwenq.cc/#download-analyzer) · [媒体素材](https://yams.zhuwenq.cc/#analyzer-press)
+
+1. 按 **G**，输入 **453** 并回车。按 **4** 进入视频视图，在引用图里选中 **#451**，对照两帧中挡风玻璃的位置。
+2. 按 **2** 查看时序。#451 先解码，显示时间却比 #453 晚约 67 毫秒。这是正常的 B 帧重排。
+3. 按 **3** 打开码流，按 **J** 跳到 `0x2E7BEB`。在 `slice_header` 下选中 `slice_type`。高亮的 5 个比特 `00111` 解码为 6，表示 B 切片。
+
+还可以切到音频视图试听同一时段，或从前一个关键帧开始导出片段。画面预览和块级分析能力取决于编码与档次。详见[操作示例与支持范围](docs/reference.md#analyzer)。
+
+### yams-probe
+
+把[命令行工具](https://yams.zhuwenq.cc/#download-probe)和原始样片放在同一目录。导出时请使用尚不存在的文件名。
+
+```sh
+./yams-probe doctor train-passage.mp4 --format json
+./yams-probe inspect train-passage.mp4 --frame 453
+./yams-probe extract train-passage.mp4 --start 428 --end 570 --output train-clip.mp4
+```
+
+原始样片包含 927 条记录和 6 个关键帧，诊断结果为零错误、零警告。导出片段从关键帧 #310 开始。想看看时间戳异常如何呈现，可以运行 `./yams-probe doctor --demo --format json`。内置测试样本故意让时间戳回退，报告中会出现 `DTS_ROLLBACK`。
+
+[短片](landing/media/analyzer/zh/promo.mp4?raw=1)录自 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2)。12.012 秒的 H.264/AAC 样片及现场声节选自 [Benoît Prieur 拍摄的列车视频](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm)，采用 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)。
+
+## 协议支持矩阵
+
+| 协议 | Server | Client | Analyzer 直播抓取 | Studio |
+| --- | --- | --- | --- | --- |
+| RTMP / Enhanced RTMP | 接收、分发 | 推流、拉流 | 支持 | 观测会话、生成命令 |
+| RTSP | 接收、分发 | 推流、拉流 | 支持 | 观测会话、生成命令 |
+| WebRTC · WHIP | 接收 | 推流 | — | 推流 |
+| WebRTC · WHEP | 分发 | 拉流 | — | 播放、选层 |
+| Media over QUIC | 接收、分发 | 推流、拉流 | 支持 | 通过 WebTransport 推流、播放 |
+| CMAF | 接收 | 推流 | — | 上传分片 MP4 |
+| HTTP-FLV / HTTP-fMP4 | 分发 | 拉流 | 支持 | 播放 |
+| HLS / MPEG-DASH | 分发 | 拉流 | 支持 | 播放 |
+
+**Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。
+
+项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3 和 AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵)
+
+## 模块如何协作
+
+- [服务端](servers/)和[客户端](clients/)驱动协议会话。[适配器](adapters/)负责报文、容器样本与[媒体帧](media-core/)之间的转换。[StreamCenter](streamcenter/)负责注册、订阅、关键帧回放和 Simulcast 选层。
+- [Wire](wire/) 提供字节和比特游标，[格式库](formats/)和[编码库](codec/)描述语法。以 [FLV 标签读取](formats/flv/src/tag/reader.rs)为例，普通解析和字段检查共用一份语法，Analyzer 因此能把字段定位到实际读取的原始字节。
+- [Studio](studio/) 从服务端读取实时状态、事件和指标。[Analyzer 与 yams-probe](analyzer/ARCHITECTURE.md) 共用文件和直播抓取的分析模型，独立于服务端运行。
+
+## 从源码构建
+
+在仓库根目录使用项目指定的 [Rust nightly 工具链](rust-toolchain.toml)构建三个命令行工具。
+
+```sh
+cargo build --release -p yams -p analyzer-cli --bin yam_server --bin yam_client --bin yams-probe
+```
+
+可执行文件输出到 `target/release/`，[示例配置](config/config.example.ini)在仓库的 `config/` 目录。桌面端需先安装[平台依赖](.github/workflows/yams-desktop.yml)，再运行 `cargo run --release -p analyzer-gpui --bin yams-analyzer`。Linux 需追加 `--features linux-desktop`。
+
+使用 Node.js 22，在 `studio/` 中依次执行 `npm ci` 和 `npm run build:pages`，即可在 `studio/dist/pages/` 得到中英文官网和 Studio。也可直接部署 [Releases](https://github.com/Leonezz/media-server/releases) 中的 `yams-pages` 压缩包。
+
+[设计文档](docs/design/) · [使用与技术参考](docs/reference.md) · [监控配置](config/monitoring/) · [反馈问题](https://github.com/Leonezz/media-server/issues)
+
+[工作区清单](Cargo.toml)声明 MIT 许可证。运行 `yams-analyzer --decoder-notices` 查看随应用分发的解码器声明。
+
+<details>
+<summary>项目 Token 用量</summary>
+
+<p>
+  <img alt="leonezz/media-server top model" src="https://tokens.zhuwenq.cc/u/leonezz/badge.svg?project=leonezz%2Fmedia-server&metric=model&theme=auto" height="24" />
+  <img alt="leonezz/media-server turns" src="https://tokens.zhuwenq.cc/u/leonezz/badge.svg?project=leonezz%2Fmedia-server&metric=messages&theme=auto" height="24" />
+  <img alt="leonezz/media-server spend" src="https://tokens.zhuwenq.cc/u/leonezz/badge.svg?project=leonezz%2Fmedia-server&metric=cost&theme=auto" height="24" />
+  <img alt="leonezz/media-server built with" src="https://tokens.zhuwenq.cc/u/leonezz/badge.svg?project=leonezz%2Fmedia-server&metric=tokens&label=built%20with&theme=auto" height="24" />
+</p>
+
+<img alt="leonezz/media-server project card" src="https://tokens.zhuwenq.cc/u/leonezz/card.svg?project=leonezz%2Fmedia-server&theme=auto" width="520" height="240" />
+
+</details>

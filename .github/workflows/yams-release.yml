@@ -174,9 +174,9 @@ jobs:
           按系统和架构选择安装包，使用同版本的 SHA256SUMS 校验。
 
           - **Client** · \`yam_client\` 可直接测试推拉流。运行 \`./yam_client pipe -i synthetic -o stats --max-frames 60\`。
-          - **Analyzer** · [看 36 秒短片](https://yams.zhuwenq.cc/analyzer/)或下载[列车样片](https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_REF_NAME/landing/media/analyzer/train-passage.mp4)。打开文件后按 G 定位到记录 453。macOS 打开已公证的 DMG，将 YAMS Analyzer 拖入「应用程序」。Ubuntu / Debian x86_64 可安装 DEB。ZIP 用于免安装试用和应用内更新。命令行版可运行 \`./yams-probe inspect train-passage.mp4 --frame 453\`。
+          - **Analyzer** · [看 36 秒短片](https://yams.zhuwenq.cc/#analyzer)或下载[列车样片](https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_REF_NAME/landing/media/analyzer/train-passage.mp4)。打开文件后按 G 定位到记录 453。macOS 打开已公证的 DMG，将 YAMS Analyzer 拖入「应用程序」。Ubuntu / Debian x86_64 可安装 DEB。ZIP 用于免安装试用和应用内更新。命令行版可运行 \`./yams-probe inspect train-passage.mp4 --frame 453\`。
           - **Server** · 在解压目录执行 \`./yam_server -c config/config.example.ini\`，在[在线 Studio](https://yams.zhuwenq.cc/studio/) 连接本机。
-          - **Pages** · \`yams-pages\` 包含中英文官网、Analyzer 产品页、影片、样片和 Studio，可解压到同一静态站点根目录。
+          - **Pages** · \`yams-pages\` 包含中英文官网（含 Analyzer 短片与样片）和 Studio，可解压到同一静态站点根目录。
 
           $note [使用指南](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/reference.md)
           EOF

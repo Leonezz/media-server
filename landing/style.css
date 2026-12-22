@@ -504,6 +504,7 @@ article p:not(.eyebrow), .protocol-list p, .section-intro > p:not(.eyebrow) {
 .examples-grid .command { display: flex; align-items: center; min-height: 77px; margin-top: 20px; }
 .examples-grid details { margin-top: 13px; font-size: 14px; }
 .examples-grid summary { padding-block: 8px; color: var(--green); }
+.examples-grid details a { color: var(--green); text-decoration: underline; text-underline-offset: 3px; }
 .examples-grid summary::before { content: '+'; margin-right: 8px; }
 .examples-grid [open] summary::before { content: '−'; }
 .tool-links { margin-top: auto; display: flex; flex-wrap: wrap; gap: 0 28px; }

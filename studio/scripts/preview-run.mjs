@@ -4,7 +4,7 @@ const platforms = ['linux-x86_64', 'linux-aarch64', 'macos-aarch64', 'macos-x86_
 const expected = platforms.flatMap(p => p === 'linux-aarch64' ? [p] : [p, 'desktop-' + p]);
 
 function siteOnly(path) {
-  return /^(?:landing\/|studio\/|docs\/|README(?:\.en)?\.md$|analyzer\/ARCHITECTURE\.md$|\.github\/workflows\/(?:pages|yams-release)\.yml$)/.test(path);
+  return /^(?:landing\/|studio\/|docs\/|README(?:\.en|\.zh-CN)?\.md$|analyzer\/ARCHITECTURE\.md$|\.github\/workflows\/(?:pages|yams-release)\.yml$)/.test(path);
 }
 
 export function previewRun(api, repository, head) {
