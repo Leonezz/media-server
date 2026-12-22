@@ -38,7 +38,7 @@ use syntax::Syntax;
 
 pub use inspect::{Block, CaptureMode, Inspection, ProbeError, References, Sample, SecondOrder};
 pub use picture::{Component, Picture, Plane};
-pub use prediction::{Direction, Intra, Luma, Motion, Prediction, Split, Vector};
+pub use prediction::{Direction, Intra, Luma, Motion, MotionComponent, Prediction, Split, Vector};
 pub use predictor::{Read, Tap};
 pub use transform::{Quantizer, SCAN};
 
@@ -65,6 +65,16 @@ pub enum DecodeError {
     ColorSpace,
     #[error("VP8 picture {width}×{height} exceeds the decoded sample limit")]
     Dimensions { width: u16, height: u16 },
+    #[error(
+        "VP8 macroblock {macroblock}{} has {component:?} motion {value} outside the quarter-pixel range",
+        .subblock.map_or_else(String::new, |n| format!(", subblock {n}"))
+    )]
+    MotionVector {
+        macroblock: u32,
+        subblock: Option<u8>,
+        component: MotionComponent,
+        value: i32,
+    },
     #[error("reserved VP8 copy mode for {0:?}")]
     InvalidCopy(Reference),
     #[error("VP8 decode cancelled")]
@@ -193,13 +203,16 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
                     b.invalid(Vp8KeyFrameHeader::F.color_space, "reserved VP8 color space");
                     return Err(DecodeError::ColorSpace);
                 }
-                Geometry::new(key.width.get(), key.height.get())?
+                Geometry::new(key.width.get(), key.height.get())
             }
-            Vp8FrameKind::Inter => previous.ok_or(DecodeError::NeedKeyframe)?.size,
+            Vp8FrameKind::Inter => Ok(previous.ok_or(DecodeError::NeedKeyframe)?.size),
         };
         let initial = previous.map(|h| h.context).unwrap_or_default();
         let mut context = initial;
         let ctl = Control::read(b, header.is_keyframe(), &mut context)?;
+        // The compressed header is bounded and independent of plane
+        // storage. Keep it inspectable even when the picture is too large.
+        let size = size?;
         c.scope(Vp8Frame::F.token_partitions, |c| {
             read_partitions(c, ctl.partitions, streams)
         })?;
@@ -228,10 +241,8 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
             recording,
             ..
         } = frame;
-        let before = recording
-            .as_ref()
-            .and_then(|r| r.levels.as_ref())
-            .map(|_| pixels.clone());
+        let mut inspection =
+            recording.map(|r| r.before_filter(&header, ctl.filter, size, sources, &pixels));
         ctl.filter.apply(
             &mut pixels,
             size,
@@ -243,8 +254,11 @@ impl<Id: Copy> FrameRequest<'_, '_, Id> {
             return Err(DecodeError::Cancelled);
         }
         let picture = Arc::new(pixels);
-        let inspection = recording
-            .map(|r| r.finish(header.version, ctl.filter, size, sources, before, &picture));
+        if ctl.filter.enabled
+            && let Some(inspection) = &mut inspection
+        {
+            inspection.after_filter(&picture);
+        }
         let prior = previous.map_or([None; 3], |h| h.origins.map(Some));
         let mut next = [self.origin; 3];
         let mut slots = std::array::from_fn(|_| picture.clone());
@@ -289,9 +303,15 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    fn block(&mut self, index: usize, neighbors: &Neighbors, b: &mut Bool) -> Block {
+    fn block(
+        &mut self,
+        index: usize,
+        neighbors: &Neighbors,
+        b: &mut Bool,
+    ) -> Result<Block, DecodeError> {
         let f = Syntax::F;
         let ctl = self.ctl;
+        let start = b.shifted_bits() as u32;
         if let Some([split, low, high]) = ctl.map_update {
             let upper = b.flag(f.segment_id_msb, split);
             let bit = b.flag(f.segment_id_lsb, if upper { high } else { low });
@@ -300,14 +320,16 @@ impl Frame<'_> {
         let segment = ctl.segmentation.then_some(self.segments[index]);
         let group = usize::from(segment.unwrap_or(0));
         let skip = ctl.skip.map(|rate| b.flag(f.mb_skip_coeff, rate));
-        let prediction = neighbors.read(b, ctl, &self.context.probabilities, self.size.at(index));
-        Block {
+        let prediction =
+            neighbors.read(b, ctl, &self.context.probabilities, self.size.at(index))?;
+        Ok(Block {
+            control: [start, b.shifted_bits() as u32],
             segment,
             skip,
             prediction,
             quantizer: ctl.quantizers[group],
             level: ctl.filter.level(group, prediction),
-        }
+        })
     }
 
     fn rows(
@@ -331,7 +353,7 @@ impl Frame<'_> {
                 neighbors.above = above[x];
                 let block = b.scope(Syntax::F.macroblock, address, |b| {
                     self.block(index, &neighbors, b)
-                });
+                })?;
                 if b.exhausted() {
                     return Err(DecodeError::Truncated);
                 }
@@ -363,10 +385,7 @@ impl Frame<'_> {
                     });
                 }
                 if let Some(r) = &mut self.recording {
-                    r.blocks.push(block);
-                    if let Some(raw) = &mut r.levels {
-                        raw.push(levels);
-                    }
+                    r.record(index, block, &levels);
                 }
             }
         }

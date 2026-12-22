@@ -67,6 +67,12 @@ impl VideoIssue {
                     None => &"Missing picture dependency",
                 }
             }
+            VideoIssue::Vp8(source) => {
+                match find_source::<codec_vp8::decode::DecodeError>(source) {
+                    Some(error @ codec_vp8::decode::DecodeError::MotionVector { .. }) => error,
+                    _ => self,
+                }
+            }
             VideoIssue::Index(source) => match find_source::<ReferenceError>(source) {
                 Some(error) => error,
                 None => &"Video reference index unavailable",
@@ -229,14 +235,15 @@ fn vp8_failure(source: &ContextError) -> (&'static str, &'static str) {
                 }),
             ),
         ) => ("vp8.truncated", "Truncated VP8 partition"),
-        Some(
-            DecodeError::Dimensions { .. }
-            | DecodeError::ColorSpace
-            | DecodeError::Header(codec_vp8::errors::Vp8CodecError::InvalidVersion(_)),
-        ) => (
-            "vp8.unsupported",
-            "Unsupported VP8 version, color space or dimensions",
+        Some(DecodeError::Dimensions { .. }) => (
+            "vp8.dimensions",
+            "VP8 picture exceeds the padded allocation limit. Bitstream inspection is available.",
         ),
+        Some(DecodeError::MotionVector { .. }) => ("vp8.motion", "VP8 motion vector out of range"),
+        Some(
+            DecodeError::ColorSpace
+            | DecodeError::Header(codec_vp8::errors::Vp8CodecError::InvalidVersion(_)),
+        ) => ("vp8.unsupported", "Unsupported VP8 version or color space"),
         _ => ("vp8.decoder", "Invalid VP8 picture data"),
     }
 }

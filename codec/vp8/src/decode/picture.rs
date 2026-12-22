@@ -46,6 +46,11 @@ impl Geometry {
         self.columns * self.rows
     }
 
+    pub fn index(self, x: u32, y: u32) -> Option<usize> {
+        (x < self.width && y < self.height)
+            .then(|| y as usize / 16 * self.columns + x as usize / 16)
+    }
+
     pub fn at(self, index: usize) -> Position {
         Position {
             column: index % self.columns,
