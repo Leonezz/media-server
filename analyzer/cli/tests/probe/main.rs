@@ -37,5 +37,6 @@ mod audio;
 mod compare;
 mod diagnosis;
 mod inspect;
+mod plan;
 mod query;
 mod video;

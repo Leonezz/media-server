@@ -157,23 +157,21 @@ impl Evaluation<'_> {
         Ok(())
     }
 
+    pub fn json(&self) -> Result<Value, ProbeError> {
+        let mut value = serde_json::to_value(&self.findings)?;
+        if let Some(scope) = &self.scope {
+            value["scope"] = scope.clone();
+            value["coverage"] = json!({"complete":self.complete(),"decode":self.decode});
+        }
+        Ok(value)
+    }
+
     pub fn render(&self, format: ReportFormat, verbose: bool) -> Result<String, ProbeError> {
         let Some(scope) = &self.scope else {
             return Ok(render_findings(&self.findings, format, verbose)?);
         };
         if format == ReportFormat::Json {
-            #[derive(Serialize)]
-            struct Scoped<'a> {
-                #[serde(flatten)]
-                report: &'a DoctorReport<'a>,
-                scope: &'a Value,
-                coverage: Value,
-            }
-            return Ok(serde_json::to_string_pretty(&Scoped {
-                report: &self.findings,
-                scope,
-                coverage: json!({"complete":self.complete(),"decode":self.decode}),
-            })?);
+            return Ok(serde_json::to_string_pretty(&self.json()?)?);
         }
         let mut output = render_findings(&self.findings, format, verbose)?;
         writeln!(output, "\nChecks and selection  {scope}").expect("writing a String");
