@@ -148,6 +148,10 @@ impl Default for Bindings {
     }
 }
 impl Bindings {
+    pub fn codecs(self) -> impl Iterator<Item = &'static CodecKind> {
+        self.0.iter().map(|b| &b.codec)
+    }
+
     pub fn install(self, into: &mut TrackAnalyzers) -> Result<(), RegistrationError> {
         // Only publish the complete set. A collision must not leave a
         // partly installed source, even when another provider precedes it.

@@ -128,7 +128,12 @@ impl FieldRegistry {
                         example: "frame.pts >= 1000",
                         enum_values: &[],
                     },
-                    eval: |frame, _| Some(FieldValue::Int(frame.pts_ms)),
+                    eval: |frame, session| {
+                        session
+                            .frame_time(frame.id)
+                            .and_then(|time| time.checked_micros())?;
+                        Some(FieldValue::Int(frame.pts_ms))
+                    },
                 },
                 BuiltinFieldEntry {
                     descriptor: FieldDescriptor {
@@ -139,7 +144,10 @@ impl FieldRegistry {
                         example: "frame.dts >= 0",
                         enum_values: &[],
                     },
-                    eval: |frame, _| Some(FieldValue::Int(frame.dts_ms)),
+                    eval: |frame, session| {
+                        session.decode_time_us(frame.id)?;
+                        Some(FieldValue::Int(frame.dts_ms))
+                    },
                 },
                 BuiltinFieldEntry {
                     descriptor: FieldDescriptor {
@@ -150,7 +158,13 @@ impl FieldRegistry {
                         example: "frame.cts != 0",
                         enum_values: &[],
                     },
-                    eval: |frame, _| Some(FieldValue::Int(frame.cts_ms)),
+                    eval: |frame, session| {
+                        session.decode_time_us(frame.id)?;
+                        session
+                            .frame_time(frame.id)
+                            .and_then(|time| time.checked_micros())?;
+                        Some(FieldValue::Int(frame.cts_ms))
+                    },
                 },
                 BuiltinFieldEntry {
                     descriptor: FieldDescriptor {

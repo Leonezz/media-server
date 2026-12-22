@@ -8,7 +8,7 @@ mod drivers;
 mod recording;
 pub use client_utils::http::redact_url;
 use drivers::{Driver, Pull};
-pub use recording::{open_recording, open_recording_observed};
+pub use recording::{RECORDING_MANIFESTS, open_recording, open_recording_observed};
 
 pub use analyzer_core::LiveProtocol;
 use analyzer_core::{AnalysisSession, InputFormat};
