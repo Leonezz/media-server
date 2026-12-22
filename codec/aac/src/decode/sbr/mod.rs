@@ -149,6 +149,23 @@ pub(super) struct Channel {
     stereo: Option<ps::State>,
 }
 
+/// A later block in the same ADTS frame can already refer to an earlier
+/// packet, even though no synthesis state has been committed yet.
+#[derive(Clone, Copy)]
+pub(super) enum History<'a> {
+    Rendered(&'a [Channel]),
+    Parsed(&'a [Packet]),
+}
+
+impl<'a> History<'a> {
+    fn previous(self, channel: usize) -> Option<&'a Packet> {
+        match self {
+            Self::Rendered(channels) => channels.get(channel)?.last.as_ref(),
+            Self::Parsed(packets) => packets.iter().find(|p| usize::from(p.channel) == channel),
+        }
+    }
+}
+
 impl Channel {
     pub(super) fn has_ps(&self) -> bool {
         self.stereo.is_some()

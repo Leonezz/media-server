@@ -54,11 +54,7 @@ pub(in crate::decode) fn read(
     let f = &Fields::F;
     let start = r.pos - 4;
     let history = r.history;
-    let previous = |n: usize| {
-        history
-            .get(channel as usize + n)
-            .and_then(|c| c.last.as_ref())
-    };
+    let previous = |n: usize| history.previous(channel as usize + n);
     if crc {
         r.bits(b, f.bs_sbr_crc_bits, 10)?;
     }

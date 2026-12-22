@@ -7,11 +7,10 @@ mod extensions;
 use std::ops::Range;
 
 use wire_codec::{
-    BitCursor, BitRead, ByteCursor, FieldSpec, InspectLabel, StructSchema, WireInspectWith,
-    WireSchema,
+    BitCursor, ByteCursor, FieldSpec, InspectLabel, StructSchema, WireInspectWith, WireSchema,
 };
 
-use super::{ChannelEvidence, DecodeError, Decoder, sbr};
+use super::{ChannelEvidence, DecodeError, Decoder, adts::Checksum, sbr};
 use crate::{
     errors::AACCodecError,
     mpeg4_configuration::program_config_element::ProgramConfigElement,
@@ -25,7 +24,7 @@ pub(super) struct Input<'a> {
     pub(super) pos: usize,
     pub(super) limit: usize,
     pub(super) config: LcConfig,
-    pub(super) history: &'a [sbr::Channel],
+    pub(super) history: sbr::History<'a>,
     data: &'a [u8],
 }
 
@@ -210,7 +209,7 @@ impl WireInspectWith<LcConfig> for RawDataBlock {
     const SCHEMA: &'static StructSchema = &RawDataBlockUnit::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, config: LcConfig) -> Result<Self, DecodeError> {
-        Self::parse(c, config, &[])
+        Self::parse(c, config, sbr::History::Rendered(&[]), None)
     }
 }
 
@@ -219,15 +218,21 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
     const SCHEMA: &'static StructSchema = &RawDataBlockUnit::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, decoder: &Decoder) -> Result<Self, DecodeError> {
-        Self::parse(c, decoder.config, &decoder.sbr)
+        Self::parse(
+            c,
+            decoder.config,
+            sbr::History::Rendered(&decoder.sbr),
+            None,
+        )
     }
 }
 
 impl RawDataBlock {
-    fn parse(
+    pub(super) fn parse(
         c: &mut impl ByteCursor,
         config: LcConfig,
-        history: &[sbr::Channel],
+        history: sbr::History<'_>,
+        crc: Option<&mut Checksum>,
     ) -> Result<Self, DecodeError> {
         let bytes = c.remaining();
         // ISO/IEC 14496-3 §4.5.3. A decoder buffer can hold 6144 bits
@@ -239,118 +244,171 @@ impl RawDataBlock {
         let mut probe = vec![0u8; bytes + 4];
         c.peek_up_to(&mut probe[..bytes]);
         c.msb_bits(RawDataBlockUnit::F.elements, bytes, |b| {
-            let mut input = Input {
-                pos: 0,
-                limit: usize::MAX,
-                config,
-                history,
-                data: &probe,
-            };
-            let mut block = Self {
-                first_element: "",
-                channels: Vec::with_capacity(config.channels()),
-                sbr: Vec::new(),
-            };
-            let mut audio_index = 0;
-            let mut preceding = None;
-            let f = &Self::F;
-            for index in 0.. {
-                let done = b.scope_indexed(f.element, index, |b| {
-                    let start = input.pos;
-                    let last = preceding.take();
-                    let kind = input.labeled(b, f.id_syn_ele, 3, &Kind::ALL)?;
-                    if index == 0 {
-                        block.first_element = kind.name();
+            Self::parse_bits(b, config, history, &probe, true, crc)
+        })
+    }
+
+    /// Unprotected multi-block ADTS has no lengths. Commit precisely the
+    /// integral number of bytes ending at ID_END and its alignment.
+    pub(super) fn parse_adts_prefix(
+        c: &mut impl ByteCursor,
+        config: LcConfig,
+        history: sbr::History<'_>,
+    ) -> Result<Self, DecodeError> {
+        // aac_frame_length is a 13-bit count, including the ADTS header.
+        const MAX: usize = (1 << 13) - 1;
+        let bytes = c.remaining().min(MAX);
+        let mut probe = vec![0u8; bytes + 4];
+        c.peek_up_to(&mut probe[..bytes]);
+        c.msb_prefix::<MAX, _, _, _, _>(RawDataBlockUnit::F.elements, |b| {
+            Self::parse_bits(b, config, history, &probe, false, None)
+        })
+    }
+
+    fn parse_bits(
+        b: &mut impl BitCursor,
+        config: LcConfig,
+        history: sbr::History<'_>,
+        probe: &[u8],
+        exact: bool,
+        mut crc: Option<&mut Checksum>,
+    ) -> Result<Self, DecodeError> {
+        let bytes = probe.len() - 4;
+        let mut input = Input {
+            pos: 0,
+            limit: usize::MAX,
+            config,
+            history,
+            data: probe,
+        };
+        let mut block = Self {
+            first_element: "",
+            channels: Vec::with_capacity(config.channels()),
+            sbr: Vec::new(),
+        };
+        let mut audio_index = 0;
+        let mut preceding = None;
+        let f = &Self::F;
+        for index in 0.. {
+            let done = b.scope_indexed(f.element, index, |b| {
+                let start = input.pos;
+                let last = preceding.take();
+                let kind = input.labeled(b, f.id_syn_ele, 3, &Kind::ALL)?;
+                if index == 0 {
+                    block.first_element = kind.name();
+                }
+                let layout_error = || DecodeError::Layout {
+                    bit: start,
+                    channels: config.channels(),
+                };
+                match kind {
+                    Kind::End => {
+                        if block.channels.len() != config.channels() {
+                            return Err(b.field_error(f.id_syn_ele, layout_error()));
+                        }
+                        return Ok(true);
                     }
-                    let layout_error = || DecodeError::Layout {
-                        bit: start,
-                        channels: config.channels(),
-                    };
-                    match kind {
-                        Kind::End => {
-                            if block.channels.len() != config.channels() {
-                                return Err(b.field_error(f.id_syn_ele, layout_error()));
-                            }
-                            return Ok(true);
+                    Kind::Data => {
+                        b.scope(f.data_stream_element, |b| extensions::data(b, &mut input))?
+                    }
+                    Kind::Fill => b.scope(f.fill_element, |b| {
+                        extensions::fill(b, &mut input, last, &mut block.sbr)
+                    })?,
+                    Kind::Coupling => {
+                        return Err(b.field_error(
+                            f.id_syn_ele,
+                            DecodeError::Unsupported {
+                                tool: "channel coupling",
+                                bit: start,
+                            },
+                        ));
+                    }
+                    Kind::ProgramConfig => {
+                        if index != 0 {
+                            return Err(input.invalid(b, f.id_syn_ele, start, 5));
                         }
-                        Kind::Data => {
-                            b.scope(f.data_stream_element, |b| extensions::data(b, &mut input))?
-                        }
-                        Kind::Fill => b.scope(f.fill_element, |b| {
-                            extensions::fill(b, &mut input, last, &mut block.sbr)
-                        })?,
-                        Kind::Coupling => {
-                            return Err(b.field_error(
-                                f.id_syn_ele,
-                                DecodeError::Unsupported {
-                                    tool: "channel coupling",
-                                    bit: start,
-                                },
-                            ));
-                        }
-                        Kind::ProgramConfig => {
-                            if index != 0 {
-                                return Err(input.invalid(b, f.id_syn_ele, start, 5));
-                            }
-                            b.scope(f.program_config_element, |b| {
-                                let pce = ProgramConfigElement::decode_bits_cursor(b).map_err(
-                                    |error| match error {
+                        b.scope(f.program_config_element, |b| {
+                            let pce =
+                                ProgramConfigElement::decode_bits_cursor(b).map_err(|error| {
+                                    match error {
                                         AACCodecError::Wire(e) => DecodeError::Wire(e),
                                         other => DecodeError::Program(other),
-                                    },
-                                )?;
-                                config.validate_program(&pce).map_err(|error| {
-                                    b.field_error(
-                                        ProgramConfigElement::F.element_instance_tag,
-                                        DecodeError::Config(error),
-                                    )
-                                })?;
-                                // PCE always ends byte-aligned. Resynchronize the
-                                // non-consuming prefix-code lookahead with the
-                                // authoritative cursor after its variable comment.
-                                let mut remaining = 0;
-                                let mut upper = bytes;
-                                while remaining < upper {
-                                    let middle = (remaining + upper).div_ceil(2);
-                                    if b.has_bits(8 * middle) {
-                                        remaining = middle;
-                                    } else {
-                                        upper = middle - 1;
                                     }
+                                })?;
+                            config.validate_program(&pce).map_err(|error| {
+                                b.field_error(
+                                    ProgramConfigElement::F.element_instance_tag,
+                                    DecodeError::Config(error),
+                                )
+                            })?;
+                            // PCE always ends byte-aligned. Resynchronize the
+                            // non-consuming prefix-code lookahead with the
+                            // authoritative cursor after its variable comment.
+                            let mut remaining = 0;
+                            let mut upper = bytes;
+                            while remaining < upper {
+                                let middle = (remaining + upper).div_ceil(2);
+                                if b.has_bits(8 * middle) {
+                                    remaining = middle;
+                                } else {
+                                    upper = middle - 1;
                                 }
-                                input.pos = (bytes - remaining) * 8;
-                                Ok::<_, DecodeError>(())
-                            })?;
-                        }
-                        Single | Pair | LowFrequency => {
-                            let scope = match kind {
-                                Single => f.single_channel_element,
-                                Pair => f.channel_pair_element,
-                                _ => f.lfe_channel_element,
-                            };
-                            let channel = b.scope(scope, |b| {
-                                block.audio(b, &mut input, start, kind, audio_index)
-                            })?;
-                            audio_index += 1;
-                            if kind != LowFrequency {
-                                preceding = Some((channel, kind == Pair));
                             }
+                            input.pos = (bytes - remaining) * 8;
+                            Ok::<_, DecodeError>(())
+                        })?;
+                    }
+                    Single | Pair | LowFrequency => {
+                        let scope = match kind {
+                            Single => f.single_channel_element,
+                            Pair => f.channel_pair_element,
+                            _ => f.lfe_channel_element,
+                        };
+                        let channel = b.scope(scope, |b| {
+                            block.audio(b, &mut input, start, kind, audio_index)
+                        })?;
+                        audio_index += 1;
+                        if kind != LowFrequency {
+                            preceding = Some((channel, kind == Pair));
                         }
                     }
-                    Ok(false)
-                })?;
-                if done {
-                    break;
                 }
+                if let Some(sum) = crc.as_deref_mut() {
+                    let body = start + 3..input.pos;
+                    match kind {
+                        Single | Pair | LowFrequency => {
+                            sum.feed(probe, body, 192);
+                            if kind == Pair {
+                                let right = block.channels.last().expect("complete pair");
+                                sum.feed(probe, right.bits.clone(), 128);
+                            }
+                        }
+                        Kind::ProgramConfig | Kind::Data => {
+                            sum.feed(probe, body.clone(), body.len())
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(false)
+            })?;
+            if done {
+                break;
             }
-            input.align(b)?;
-            if input.pos < bytes * 8 {
-                let start = input.pos;
-                let extra = input.read(b, f.trailing_data, 8)?;
-                return Err(input.invalid(b, f.trailing_data, start, extra));
-            }
-            Ok(block)
-        })
+        }
+        input.align(b)?;
+        let limit = 768 * config.channels();
+        if input.pos / 8 > limit {
+            return Err(DecodeError::FrameSize {
+                bytes: input.pos / 8,
+                limit,
+            });
+        }
+        if exact && input.pos < bytes * 8 {
+            let start = input.pos;
+            let extra = input.read(b, f.trailing_data, 8)?;
+            return Err(input.invalid(b, f.trailing_data, start, extra));
+        }
+        Ok(block)
     }
 }
 

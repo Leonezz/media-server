@@ -2,7 +2,7 @@ use super::*;
 
 // Consecutive raw data blocks from AudioToolbox HE-AAC at 48 kb/s,
 // 44.1 kHz, 9 and 11.8 kHz on separate channels and a shared 17 kHz tone.
-const HE: [&[u8]; 4] = [
+pub(super) const HE: [&[u8]; 4] = [
     &[
         0x21, 0x20, 0x03, 0x40, 0x68, 0x1b, 0x77, 0xdb, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x0d,
         0x18, 0x00, 0x0c, 0x00, 0x38,
@@ -47,7 +47,7 @@ const HE: [&[u8]; 4] = [
     ],
 ];
 
-fn high_efficiency() -> Decoder {
+pub(super) fn high_efficiency() -> Decoder {
     let asc = AudioSpecificConfig::parse(&[0x13, 0x90]).unwrap();
     Decoder::try_new(&asc)
         .unwrap()

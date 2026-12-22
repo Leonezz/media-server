@@ -4,6 +4,7 @@
 //! packet boundaries come from the caller. Syntax positions are in bits from
 //! the start of the raw data block, excluding any transport header.
 
+mod adts;
 mod bands;
 mod books;
 mod filterbank;
@@ -16,13 +17,16 @@ use std::ops::Range;
 
 use thiserror::Error;
 use tokio_util::bytes::Bytes;
-use wire_codec::{ByteReader, InspectReport, SyntaxTree, WireCodecError, WireInspectWith};
+use wire_codec::{
+    ByteReader, InspectOptions, InspectReport, SyntaxTree, WireCodecError, WireInspectWith,
+};
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::{
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     raw_data_block::{LcConfig, LcConfigError},
 };
+pub use adts::AdtsBlock;
 use filterbank::Overlap;
 pub use sbr::{Envelope, PsEnvelope, PsEvidence, SbrEvidence};
 pub use syntax::RawDataBlock;
@@ -35,6 +39,14 @@ pub enum DecodeError {
     Wire(#[from] WireCodecError),
     #[error("AAC program configuration: {0}")]
     Program(#[source] crate::errors::AACCodecError),
+    #[error("AAC transport header: {0}")]
+    Adts(#[source] crate::errors::AACCodecError),
+    #[error("AAC CRC at bit {bit}: expected {expected:#06x}, got {actual:#06x}")]
+    Checksum {
+        bit: usize,
+        expected: u16,
+        actual: u16,
+    },
     #[error("AAC raw data block of {bytes} bytes exceeds the limit of {limit} bytes")]
     FrameSize { bytes: usize, limit: usize },
     #[error("invalid AAC {field} at bit {bit}: {value}")]
@@ -58,7 +70,12 @@ impl Diagnostic for DecodeError {
         Some(match *self {
             Self::Config(ref e) => return e.diagnostic(),
             Self::Wire(ref e) => return e.diagnostic(),
-            Self::Program(ref e) => return e.diagnostic(),
+            Self::Program(ref e) | Self::Adts(ref e) => return e.diagnostic(),
+            Self::Checksum {
+                bit,
+                expected,
+                actual,
+            } => reason!("aac.checksum", bit, expected, actual),
             Self::FrameSize { bytes, limit } => reason!("aac.frame_size", bytes, limit),
             Self::Invalid { field, bit, value } => reason!("aac.invalid_field", field, bit, value),
             Self::Unsupported { tool, bit } => reason!("aac.unsupported_tool", tool, bit),
@@ -244,7 +261,15 @@ impl Decoder {
 
     /// Inspect with the active extension predictors, without advancing them.
     pub fn inspect(&self, bytes: Bytes) -> InspectReport<RawDataBlock, DecodeError> {
-        RawDataBlock::inspect_bytes_with(bytes, self)
+        self.inspect_with_options(bytes, InspectOptions::default())
+    }
+
+    pub fn inspect_with_options(
+        &self,
+        bytes: Bytes,
+        options: InspectOptions,
+    ) -> InspectReport<RawDataBlock, DecodeError> {
+        RawDataBlock::inspect_bytes_with_options(bytes, self, options)
     }
 
     /// Return the same PCM and evidence with the exact syntax trace attached.
@@ -255,10 +280,21 @@ impl Decoder {
 
     fn reconstruct(
         &mut self,
-        mut raw: RawDataBlock,
+        raw: RawDataBlock,
         tree: Option<SyntaxTree>,
         evidence: bool,
     ) -> Result<DecodedFrame, DecodeError> {
+        let (next, frame) = self.synthesize(raw, tree, evidence)?;
+        *self = next;
+        Ok(frame)
+    }
+
+    fn synthesize(
+        &self,
+        mut raw: RawDataBlock,
+        tree: Option<SyntaxTree>,
+        evidence: bool,
+    ) -> Result<(Self, DecodedFrame), DecodeError> {
         // Stage all mutable state so an invalid block or late numerical error
         // cannot change either the overlap or the next noise vector.
         let first_element = raw.first_element;
@@ -296,21 +332,30 @@ impl Decoder {
             next.push(state);
         }
         let mut sbr = Vec::new();
+        let mut extension_history = Vec::new();
         if self.config.has_sbr() || !self.sbr.is_empty() || !packets.is_empty() {
             let rendered = sbr::render(&self.sbr, packets, &pcm, self.config, evidence)?;
-            self.sbr = rendered.channels;
+            extension_history = rendered.channels;
             pcm = rendered.pcm;
             sbr = rendered.evidence;
         }
-        self.history = next;
-        self.frame_index = self.frame_index.wrapping_add(1);
-        Ok(DecodedFrame {
-            first_element,
-            pcm,
-            channels,
-            sbr,
-            tree,
-        })
+        let state = Self {
+            config: self.config,
+            history: next,
+            sbr: extension_history,
+            frame_index: self.frame_index.wrapping_add(1),
+            initial_window_shape: self.initial_window_shape,
+        };
+        Ok((
+            state,
+            DecodedFrame {
+                first_element,
+                pcm,
+                channels,
+                sbr,
+                tree,
+            },
+        ))
     }
 }
 

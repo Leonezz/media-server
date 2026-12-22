@@ -3,7 +3,7 @@
 
 use wire_codec::{
     BitCursor, BitEncode, BitWrite, ByteCursor, ByteReader, FieldSpec, MsbBitReader, MsbBitWriter,
-    StructSchema, WireInspect, WireSchema,
+    StructSchema, SyntaxNode, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -202,7 +202,8 @@ impl AdtsHeader {
 #[wire_scope(position)]
 #[wire_scope(block)]
 #[wire_scope(raw_data_block)]
-#[wire_transient(raw_data_blocks)]
+#[wire_scope(raw_data_blocks)]
+#[wire_transient(coded_blocks)]
 pub struct AdtsFrame {
     pub header: AdtsHeader,
     /// Byte offsets of blocks 1..3 relative to block 0.
@@ -219,22 +220,16 @@ impl AdtsFrame {
     pub fn parse(bytes: &[u8]) -> AACCodecResult<Self> {
         Self::decode_wire(&mut ByteReader::new(bytes))
     }
-}
 
-fn payload<C: ByteCursor>(c: &mut C, field: FieldSpec, len: usize) -> AACCodecResult<()> {
-    if C::TRACING {
-        c.bytes(field, len)?;
-    } else {
-        c.advance(field, len)?;
+    /// Scopes that a decoder can replace with their fully traced AAC syntax.
+    pub fn is_contextual(node: &SyntaxNode) -> bool {
+        let f = &Self::F;
+        node.desc == f.raw_data_block.descriptor()
+            || node.desc == f.raw_data_blocks.descriptor()
+            || node.desc == f.block.descriptor()
     }
-    Ok(())
-}
 
-impl WireInspect for AdtsFrame {
-    type Error = AACCodecError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> AACCodecResult<Self> {
+    pub(crate) fn read_envelope(c: &mut impl ByteCursor) -> AACCodecResult<Self> {
         let f = &Self::F;
         let header = AdtsHeader::read(c, true)?;
         let count = header.block_count();
@@ -250,13 +245,6 @@ impl WireInspect for AdtsFrame {
         if !block_crcs {
             if !header.protection_absent {
                 frame.crc_check = Some(c.u16_be(f.crc_check)?);
-            }
-            // Without a position table the individual boundaries require an
-            // AAC entropy decoder. Do not infer them from bytes in the payload.
-            if count == 1 {
-                c.sub_bytes(f.raw_data_block, len, RawDataBlockPrefix::decode_wire)?;
-            } else {
-                payload(c, f.raw_data_blocks, len)?;
             }
             return Ok(frame);
         }
@@ -284,24 +272,62 @@ impl WireInspect for AdtsFrame {
             Ok(())
         })?;
 
-        let mut start = 0;
-        for i in 0..count {
-            let end = frame
-                .raw_data_block_position
+        Ok(frame)
+    }
+
+    /// The validated position table includes each preceding block's CRC.
+    pub(crate) fn protected_len(&self, index: usize) -> usize {
+        let offset = |i: usize| {
+            self.raw_data_block_position
                 .get(i)
                 .copied()
                 .flatten()
-                .map_or(len, usize::from);
-            let crc = c.scope_indexed(f.block, i as u32, |c| -> AACCodecResult<u16> {
-                c.sub_bytes(
-                    f.raw_data_block,
-                    end - start - 2,
-                    RawDataBlockPrefix::decode_wire,
-                )?;
-                Ok(c.u16_be(f.raw_data_block_crc)?)
-            })?;
-            frame.raw_data_block_crc[i] = Some(crc);
-            start = end;
+                .map_or(
+                    self.header.aac_frame_length - self.header.payload_offset(),
+                    usize::from,
+                )
+        };
+        let start = index.checked_sub(1).map_or(0, offset);
+        offset(index) - start - 2
+    }
+}
+
+fn payload<C: ByteCursor>(c: &mut C, field: FieldSpec, len: usize) -> AACCodecResult<()> {
+    if C::TRACING {
+        c.bytes(field, len)?;
+    } else {
+        c.advance(field, len)?;
+    }
+    Ok(())
+}
+
+impl WireInspect for AdtsFrame {
+    type Error = AACCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> AACCodecResult<Self> {
+        let f = &Self::F;
+        let mut frame = Self::read_envelope(c)?;
+        let header = frame.header;
+        let count = header.block_count();
+        let len = header.aac_frame_length - header.payload_offset();
+        if count == 1 {
+            c.sub_bytes(f.raw_data_block, len, RawDataBlockPrefix::decode_wire)?;
+        } else if header.protection_absent {
+            // Only the AAC grammar can locate the individual ID_END markers.
+            c.sub_bytes(f.raw_data_blocks, len, |c| payload(c, f.coded_blocks, len))?;
+        } else {
+            for i in 0..count {
+                let crc = c.scope_indexed(f.block, i as u32, |c| -> AACCodecResult<u16> {
+                    c.sub_bytes(
+                        f.raw_data_block,
+                        frame.protected_len(i),
+                        RawDataBlockPrefix::decode_wire,
+                    )?;
+                    Ok(c.u16_be(f.raw_data_block_crc)?)
+                })?;
+                frame.raw_data_block_crc[i] = Some(crc);
+            }
         }
         Ok(frame)
     }
