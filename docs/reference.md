@@ -402,8 +402,12 @@
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --duration 10s --follow
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --duration 1.5s --plan analysis.json
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --max-records 5000 --require-complete --format json
+./yams-probe capture moqt://127.0.0.1:4443/moq/live/demo --cert-sha256 "$MOQ_CERT_SHA256" --follow
+./yams-probe capture https://127.0.0.1:4443/moq/live/demo --protocol moq --cert-sha256 "$MOQ_CERT_SHA256" --follow
 ```
 
+- MoQ 地址包含路由、应用和流名三段。上例分别使用原生 QUIC 和 WebTransport。默认使用系统信任根。连接自己启动的本机示例服务时，可从该实例的 `/rest/v1/server-info` 获取 `moq.cert_sha256_hashes` 中的当前值，核对后将它赋给 `MOQ_CERT_SHA256`。远端服务请通过可信渠道取得指纹。
+- `--cert-sha256` 仅对本次 MoQ 连接生效，取值为叶证书的 64 位十六进制 SHA-256 指纹。轮换时可重复传入，任一匹配即可。任一项格式有误或用于其他协议时，在连接前返回 2。指纹不匹配时握手失败，返回 1。可用 `capabilities --format json` 的 `data.protocols[].cert_sha256` 检查支持情况。
 - 默认抓取 5 秒，输出 Stream Doctor 报告。`--plan` 在连接前检查计划，在停止并处理完尾部数据后执行一次，默认输出 JSON。计划中引用的轨道和记录必须与实际直播匹配。JSON 的 `capture` 对象给出结束原因、预算和完整性。
 - `--follow` 使用 NDJSON，每条事件带有 `yams.capture.v1`。先发送 `start`，快照变化时发送 `snapshot` 摘要，最后发送同一版本的 `report` 和 `end`。首版标记 `initial`，只有索引确认保留先前所有记录时才标记 `append` 并附上 `base_revision`。`replace` 表示先前索引已失效。单独指定 `--format ndjson` 只提供最终快照和报告。
 - 正常结束原因为 `eof` 或 `duration`。默认上限为 64 MiB 或 200000 条记录，`--max-bytes` 和 `--max-records` 可调整。预算包括排队数据、协议记录和重组成本，可能高于媒体大小。到达上限保留已接收的前缀，标记 `limit` 和 `partial`，指定 `--require-complete` 时退出 5。Ctrl+C 会先结束抓取并输出已有快照，再以 130 退出。拉流失败返回 1。

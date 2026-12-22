@@ -330,3 +330,48 @@ fn interrupt_delivers_the_last_snapshot_before_exiting_130() {
     assert_eq!(end["exit_code"], 130);
     assert_eq!(end["coverage"]["complete"], false);
 }
+
+#[test]
+fn capture_rejects_invalid_or_unrelated_certificate_pins_before_start() {
+    let valid = "Af".repeat(32);
+    for (protocol, url, pin, code) in [
+        (
+            "moq",
+            "moqt://127.0.0.1:1/moq/live/PRIVATE",
+            "PRIVATE",
+            "capture.invalid_certificate_pin",
+        ),
+        (
+            "moq",
+            "https://127.0.0.1:1/moq/live/PRIVATE",
+            &"Z".repeat(64),
+            "capture.invalid_certificate_pin",
+        ),
+        (
+            "httpflv",
+            "https://127.0.0.1:1/live/PRIVATE.flv",
+            &valid,
+            "capture.certificate_pins_unsupported",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_yams-probe"))
+            .args([
+                "capture",
+                url,
+                "--protocol",
+                protocol,
+                "--follow",
+                "--cert-sha256",
+                &valid,
+                "--cert-sha256",
+                pin,
+            ])
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(error.contains(code), "{error}");
+        assert!(!error.contains("PRIVATE") && !error.contains(&valid));
+    }
+}

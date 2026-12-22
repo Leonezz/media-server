@@ -68,6 +68,11 @@ pub fn available_protocols() -> impl Iterator<Item = LiveProtocol> {
     drivers::installed().iter().map(|d| d.protocol)
 }
 
+/// Whether capture can pin the leaf certificate for this protocol.
+pub fn supports_certificate_pins(protocol: LiveProtocol) -> bool {
+    protocol == analyzer_inputs::protocols::MOQ
+}
+
 pub fn choices_for_scheme(scheme: &str) -> Vec<LiveProtocol> {
     available_protocols()
         .filter(|p| p.accepts_scheme(scheme))
@@ -176,11 +181,14 @@ pub struct CaptureUsage {
 
 /// Fixed at connection time so a capture never starts or stops recording
 /// HTTP messages halfway through a chunk.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CaptureOptions {
     pub protocol: Option<LiveProtocol>,
     pub limits: CaptureLimits,
     pub strip_transport: bool,
+    /// Explicit SHA-256 leaf certificate pins for this MoQ connection only.
+    /// Empty uses the normal system trust roots.
+    pub moq_cert_sha256: Vec<String>,
 }
 
 enum Input {
@@ -636,6 +644,7 @@ impl LiveCaptureHandle {
         if !parsed_url.has_host() {
             return Err(LiveCaptureError::MissingHost);
         }
+        let moq_verification = drivers::moq_verification(protocol, options.moq_cert_sha256)?;
         let display_name = redact_url(&url);
         let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
         let feed = Arc::new(Feed::new(format, options.limits, accumulator.stats().2));
@@ -658,6 +667,7 @@ impl LiveCaptureHandle {
             url,
             parsed_url,
             strip: options.strip_transport,
+            moq_verification,
             feed: feed.clone(),
             control_rx,
         }));

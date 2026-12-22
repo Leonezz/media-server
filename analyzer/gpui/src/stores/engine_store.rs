@@ -106,6 +106,12 @@ fn start_failure(error: &LiveCaptureError) -> Notice {
         LiveCaptureError::StripTransportUnsupported => {
             Notice::new(|locale| t!("capture_strip_unsupported", locale = locale))
         }
+        LiveCaptureError::CertificatePinsUnsupported => {
+            Notice::new(|locale| t!("capture_pins_unsupported", locale = locale))
+        }
+        LiveCaptureError::InvalidCertificatePin { .. } => {
+            Notice::new(|locale| t!("capture_pin_invalid", locale = locale))
+        }
         LiveCaptureError::ControlFull(_) => {
             Notice::new(|locale| t!("capture_queue_full", locale = locale))
         }

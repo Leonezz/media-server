@@ -2,6 +2,7 @@
 //! type of the byte stream. The supervisor owns stop, cancellation and EOF.
 use super::*;
 use analyzer_inputs::protocols;
+use moq_client::client::MoqCertVerification;
 use std::pin::Pin;
 
 type CaptureTask = Pin<Box<dyn Future<Output = Result<(), CaptureFailure>> + Send>>;
@@ -15,6 +16,7 @@ pub(super) struct Pull {
     pub url: String,
     pub parsed_url: Url,
     pub strip: bool,
+    pub moq_verification: MoqCertVerification,
     pub feed: Arc<Feed>,
     pub control_rx: mpsc::Receiver<ClientControl>,
 }
@@ -223,12 +225,33 @@ async fn rtsp(pull: Pull) -> Result<(), CaptureFailure> {
     )
 }
 
+/// Check the complete list before allocating the capture or opening a socket.
+/// A malformed rotation pin must never be silently dropped.
+pub(super) fn moq_verification(
+    protocol: LiveProtocol,
+    hashes: Vec<String>,
+) -> LiveCaptureResult<MoqCertVerification> {
+    if hashes.is_empty() {
+        return Ok(MoqCertVerification::SystemRoots);
+    }
+    if !supports_certificate_pins(protocol) {
+        return Err(LiveCaptureError::CertificatePinsUnsupported);
+    }
+    for (i, hash) in hashes.iter().enumerate() {
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(LiveCaptureError::InvalidCertificatePin { index: i + 1 });
+        }
+    }
+    Ok(MoqCertVerification::PinnedSha256Hex(hashes))
+}
+
 async fn moq(pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         url,
         strip,
         feed,
         control_rx,
+        moq_verification,
         ..
     } = pull;
     let sink = CaptureWriter(feed.clone());
@@ -237,6 +260,7 @@ async fn moq(pull: Pull) -> Result<(), CaptureFailure> {
     capture_result(
         MoqClient::new(MoqClientConfig {
             session,
+            cert_verification: moq_verification,
             ..Default::default()
         })
         .with_tap(tap)
@@ -250,6 +274,34 @@ async fn moq(pull: Pull) -> Result<(), CaptureFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moq_verification_requires_each_pin_and_defaults_to_system_roots() {
+        assert!(matches!(
+            moq_verification(protocols::MOQ, vec![]).unwrap(),
+            MoqCertVerification::SystemRoots
+        ));
+        let hashes = vec!["aB".repeat(32), "F4".repeat(32)];
+        assert!(matches!(
+            moq_verification(protocols::MOQ, hashes.clone()).unwrap(),
+            MoqCertVerification::PinnedSha256Hex(h) if h == hashes
+        ));
+        assert!(matches!(
+            moq_verification(protocols::HLS, hashes.clone()),
+            Err(LiveCaptureError::CertificatePinsUnsupported)
+        ));
+        for invalid in [
+            String::new(),
+            "0".repeat(63),
+            "0".repeat(65),
+            "g".repeat(64),
+        ] {
+            assert!(matches!(
+                moq_verification(protocols::MOQ, vec![hashes[0].clone(), invalid]),
+                Err(LiveCaptureError::InvalidCertificatePin { index: 2 })
+            ));
+        }
+    }
+
     #[test]
     fn installation_rejects_duplicate_ids_but_allows_shared_schemes() {
         assert!(checked(&[]).unwrap().is_empty());
