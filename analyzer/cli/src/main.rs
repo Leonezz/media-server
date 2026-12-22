@@ -395,7 +395,13 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                     audio: audio_track.map(TrackId),
                 })
             };
-            let length = analyzer_core::export::write_sample(&session, request, &output, &inputs)?;
+            let length = analyzer_core::export::write_sample(
+                &session,
+                request,
+                &output,
+                &inputs,
+                analyzer_core::export::ExistingFile::Reject,
+            )?;
             writeln!(
                 writer,
                 "Extracted {} bytes to {} (snap_to_gop_idr={})",
