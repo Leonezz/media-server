@@ -256,46 +256,66 @@ impl ScrollTrack {
     }
 
     fn render(&self, width: f32, content: f32, position: f32) -> Div {
-        let scrollable = width > 0. && content > width;
-        let handle = TimelineScroll {
-            viewport: px(width),
-            content: px(content),
+        horizontal_scroll(
+            "timeline-pan",
+            self.generation,
+            self.pending.clone(),
+            width,
+            content,
             position,
-            pending: self.pending.clone(),
-        };
-        let hint = if scrollable {
-            t!("timeline_scroll")
-        } else {
-            t!("timeline_scroll_fit")
-        };
-        let strip = crate::components::readout("timeline-pan", hint.clone())
-            .relative()
-            .size_full()
-            .tooltip(move |w, cx| Tooltip::new(gpui::SharedString::from(hint.clone())).build(w, cx))
-            .when(scrollable, |el| {
-                el.child(
-                    Scrollbar::horizontal(&handle)
-                        .id(("timeline-scrollbar", self.generation))
-                        .viewport_from_layout()
-                        .mode(ScrollbarMode::Always)
-                        .styles(|s| {
-                            s.thumb(|t| t.bg(colors::text_muted()).radius(px(5.)))
-                                .thumb_hover(|t| t.bg(colors::accent()).radius(px(5.)))
-                                .thumb_active(|t| t.bg(colors::accent()).radius(px(5.)))
-                        }),
-                )
-            })
-            .when(!scrollable, |el| {
-                el.flex()
-                    .items_center()
-                    .child(div().w_full().h(px(3.)).rounded_full().bg(colors::border()))
-            });
-        div()
-            .w_full()
-            .flex_none()
-            .h(Scrollbar::width())
-            .child(strip)
+        )
     }
+}
+
+/// Use the same normalized scroll position and pointer capture on the
+/// presentation axis and on the independently browsable timing columns.
+pub(crate) fn horizontal_scroll(
+    id: &'static str,
+    generation: usize,
+    pending: Rc<Cell<Option<f32>>>,
+    width: f32,
+    content: f32,
+    position: f32,
+) -> Div {
+    let scrollable = width > 0. && content > width;
+    let handle = TimelineScroll {
+        viewport: px(width),
+        content: px(content),
+        position,
+        pending,
+    };
+    let hint = if scrollable {
+        t!("timeline_scroll")
+    } else {
+        t!("timeline_scroll_fit")
+    };
+    let strip = crate::components::readout(id, hint.clone())
+        .relative()
+        .size_full()
+        .tooltip(move |w, cx| Tooltip::new(gpui::SharedString::from(hint.clone())).build(w, cx))
+        .when(scrollable, |el| {
+            el.child(
+                Scrollbar::horizontal(&handle)
+                    .id((id, generation))
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always)
+                    .styles(|s| {
+                        s.thumb(|t| t.bg(colors::text_muted()).radius(px(5.)))
+                            .thumb_hover(|t| t.bg(colors::accent()).radius(px(5.)))
+                            .thumb_active(|t| t.bg(colors::accent()).radius(px(5.)))
+                    }),
+            )
+        })
+        .when(!scrollable, |el| {
+            el.flex()
+                .items_center()
+                .child(div().w_full().h(px(3.)).rounded_full().bg(colors::border()))
+        });
+    div()
+        .w_full()
+        .flex_none()
+        .h(Scrollbar::width())
+        .child(strip)
 }
 
 fn timeline_height(window: &Window) -> Pixels {

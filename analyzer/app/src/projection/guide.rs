@@ -500,6 +500,11 @@ mod tests {
             view: AnalysisView::Timing,
             anchor: EntityAnchor::Frame(frame),
         });
+        assert_eq!(
+            engine.active_tab().context_guide().title,
+            "Interleaved records"
+        );
+        engine.reduce(AppCommand::SetTimingMode(crate::TimingMode::Track));
         let before = engine.active_tab().context_guide();
         assert_eq!(before.title, "DTS regression");
         assert!(before.body.contains("99 ms") && before.body.contains("90 ms"));

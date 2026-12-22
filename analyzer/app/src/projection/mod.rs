@@ -49,7 +49,7 @@ pub use reference_usage::{
 pub use stage::*;
 pub use timeline::*;
 pub use timing::{
-    TimingPoint, TimingWindow, event_time, format_micros, previous_media, timing_window,
+    TimingPoint, TimingRows, TimingWindow, event_time, format_micros, previous_media, timing_window,
 };
 
 /// Logical navigation target emitted by contextual semantic actions on syntax or metadata nodes.

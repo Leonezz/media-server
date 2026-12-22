@@ -45,6 +45,7 @@ pub struct FilterState {
     stable_since: u64,
     last_video: Option<FrameId>,
     track_tails: HashMap<TrackId, FrameId>,
+    track_rows: HashMap<TrackId, Vec<FrameId>>,
     pub filter_mode: FilterMode,
     pub hidden_tracks: HashSet<TrackId>,
     pub quick_filter: QuickFilter,
@@ -91,6 +92,13 @@ impl FilterState {
         }
     }
 
+    pub(crate) fn track_rows(&self, track: TrackId) -> &[FrameId] {
+        self.track_rows
+            .get(&track)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     pub(super) fn fill_rows(&mut self, session: &AnalysisSession, start: usize) {
         for frame in session.frames.range(start..) {
             if self.hidden_tracks.contains(&frame.track_id) {
@@ -106,6 +114,10 @@ impl FilterState {
             }
             if self.filter_mode == FilterMode::Highlight || matched {
                 self.visible_frame_ids.push((frame.id, matched));
+                self.track_rows
+                    .entry(frame.track_id)
+                    .or_default()
+                    .push(frame.id);
                 if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
                     self.last_video = Some(frame.id);
                 }
@@ -132,6 +144,7 @@ impl FilterState {
         self.filter_matches.clear();
         self.last_video = None;
         self.track_tails.clear();
+        self.track_rows.clear();
         self.fill_rows(session, 0);
         self.publish(selected, false);
     }
@@ -155,6 +168,7 @@ impl FilterState {
         self.filter_matches = prepared.filter_matches;
         self.last_video = prepared.last_video;
         self.track_tails = prepared.track_tails;
+        self.track_rows = prepared.track_rows;
         self.publish(selected, false);
     }
 

@@ -182,7 +182,7 @@ impl Column<'_> {
         let button = match self.row {
             Row::Record => self.button(
                 0,
-                format!("#{}", point.id.0),
+                format!("T{} · #{}", point.track.0, point.id.0),
                 t!("timing_source_order", track = point.track.0).into_owned(),
                 if point.damaged {
                     colors::danger()
@@ -297,7 +297,7 @@ pub(super) fn render(
                         selected,
                         row,
                         entry,
-                        current: column == model.selected,
+                        current: Some(column) == model.selected,
                     }
                     .cell()
                 }))

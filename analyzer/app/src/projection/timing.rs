@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, TrackId};
 use rust_i18n::t;
 
-use crate::{SessionState, TimelineAxisMode as Axis};
+use crate::{SessionState, TimelineAxisMode as Axis, TimingMode};
 
 impl Axis {
     pub fn label(self) -> Cow<'static, str> {
@@ -109,7 +109,8 @@ impl TimingPoint {
 pub struct TimingWindow {
     pub points: Vec<TimingPoint>,
     pub order: Vec<usize>,
-    pub selected: usize,
+    focus: TimingPoint,
+    pub selected: Option<usize>,
     pub clock: Axis,
     pub available: Vec<Axis>,
     pub previous: Option<TimingPoint>,
@@ -117,7 +118,7 @@ pub struct TimingWindow {
 
 impl TimingWindow {
     pub fn selected(&self) -> &TimingPoint {
-        &self.points[self.selected]
+        &self.focus
     }
     pub fn delta(&self, clock: Axis) -> Option<i64> {
         self.selected()
@@ -145,48 +146,84 @@ pub fn previous_media(session: &AnalysisSession, id: FrameId) -> Option<TimingPo
         .and_then(|&fid| TimingPoint::new(session, fid))
 }
 
-/// Keep visible records under the pointer. Only recenter on a jump outside
-/// the window, and always fill the last window when fewer records remain.
-pub(super) fn timing_range(
-    len: usize,
-    selected: usize,
-    count: usize,
-    first: Option<usize>,
-) -> Option<std::ops::Range<usize>> {
-    if selected >= len {
-        return None;
+/// A rank in these rows is a viewport coordinate, never a frame id.
+/// Both axes share the filtered source order, even when time goes backwards.
+#[derive(Clone, Copy)]
+pub enum TimingRows<'a> {
+    Interleaved(&'a [(FrameId, bool)]),
+    Track(&'a [FrameId]),
+}
+
+impl SessionState {
+    pub fn timing_rows(&self, mode: TimingMode) -> TimingRows<'_> {
+        if mode == TimingMode::Track {
+            let ids = self
+                .inspected_frame()
+                .and_then(|id| self.session.frame(id))
+                .map(|f| self.filter.track_rows(f.track_id))
+                .unwrap_or_default();
+            TimingRows::Track(ids)
+        } else {
+            TimingRows::Interleaved(&self.filter.visible_frame_ids)
+        }
     }
-    let count = count.clamp(1, 31).min(len);
-    let start = first
-        .filter(|&start| start <= selected && selected - start < count)
-        .unwrap_or_else(|| selected.saturating_sub(count / 2))
-        .min(len - count);
-    Some(start..start + count)
+}
+
+impl TimingRows<'_> {
+    pub fn len(self) -> usize {
+        match self {
+            Self::Interleaved(rows) => rows.len(),
+            Self::Track(ids) => ids.len(),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(self, row: usize) -> Option<FrameId> {
+        match self {
+            Self::Interleaved(rows) => rows.get(row).map(|&(id, _)| id),
+            Self::Track(ids) => ids.get(row).copied(),
+        }
+    }
+
+    pub fn rank(self, id: FrameId) -> usize {
+        match self {
+            Self::Interleaved(rows) => rows.partition_point(|&(f, _)| f < id),
+            Self::Track(ids) => ids.partition_point(|&f| f < id),
+        }
+    }
+
+    pub(super) fn window(
+        self,
+        selected: Option<FrameId>,
+        count: usize,
+        first: Option<usize>,
+    ) -> std::ops::Range<usize> {
+        let count = count.clamp(1, 31).min(self.len());
+        let start = first
+            .unwrap_or_else(|| selected.map_or(0, |id| self.rank(id).saturating_sub(count / 2)))
+            .min(self.len() - count);
+        start..start + count
+    }
 }
 
 pub fn timing_window(
     tab: &SessionState,
     count: usize,
-    first: Option<FrameId>,
+    first: Option<usize>,
 ) -> Option<TimingWindow> {
     let session = &tab.session;
     let id = tab.inspected_frame()?;
     let current = session.frame(id)?;
-    let frames = session.track_frames(current.track_id);
-    let index = frames.partition_point(|&fid| fid < id);
-    if frames.get(index) != Some(&id) {
-        return None;
-    }
-    let first = first.and_then(|id| {
-        let start = frames.partition_point(|&fid| fid < id);
-        (frames.get(start) == Some(&id)).then_some(start)
-    });
-    let range = timing_range(frames.len(), index, count, first)?;
-    let points: Vec<_> = frames
-        .range(range)
-        .filter_map(|&fid| TimingPoint::new(session, fid))
+    let focus = TimingPoint::new(session, id)?;
+    let rows = tab.timing_rows(TimingMode::Track);
+    let points: Vec<_> = rows
+        .window(Some(id), count, first)
+        .filter_map(|row| TimingPoint::new(session, rows.get(row)?))
         .collect();
-    let selected = points.iter().position(|p| p.id == id)?;
+    let selected = points.iter().position(|p| p.id == id);
     let available: Vec<_> = [
         Axis::Source,
         Axis::Decode,
@@ -195,7 +232,7 @@ pub fn timing_window(
         Axis::PictureOrder,
     ]
     .into_iter()
-    .filter(|&a| points[selected].value(a).is_some())
+    .filter(|&a| focus.value(a).is_some())
     .collect();
     let clock = if available.contains(&tab.timeline_axis) {
         tab.timeline_axis
@@ -232,6 +269,7 @@ pub fn timing_window(
         points,
         order,
         selected,
+        focus,
         clock,
         available,
         previous,
@@ -258,8 +296,8 @@ mod tests {
         tab.select_anchor(EntityAnchor::Frame(ids[2]), true);
         let before = timing_window(&tab, 5, None).unwrap();
         tab.select_anchor(EntityAnchor::Frame(ids[4]), true);
-        let after = timing_window(&tab, 5, Some(before.points[0].id)).unwrap();
-        assert_eq!(after.selected, 4);
+        let after = timing_window(&tab, 5, Some(0)).unwrap();
+        assert_eq!(after.selected, Some(4));
         assert!(
             before
                 .points
@@ -268,17 +306,18 @@ mod tests {
                 .eq(after.points.iter().map(|p| p.id))
         );
         tab.select_anchor(EntityAnchor::Frame(ids[7]), true);
-        let outside = timing_window(&tab, 5, Some(after.points[0].id)).unwrap();
+        let scrolled = timing_window(&tab, 5, Some(0)).unwrap();
+        assert!(scrolled.selected.is_none());
+        assert_eq!(scrolled.selected().id, ids[7]);
+        let outside = timing_window(&tab, 5, None).unwrap();
         assert_eq!(outside.selected().id, ids[7]);
         assert_ne!(outside.points[0].id, ids[0]);
 
         tab.select_anchor(EntityAnchor::Frame(FrameId(4)), true);
         let grid = tab.interleave_window(5, None).unwrap();
         tab.select_anchor(EntityAnchor::Frame(FrameId(6)), true);
-        let next = tab
-            .interleave_window(5, Some(grid.records[0].point.id))
-            .unwrap();
-        assert_eq!(next.selected, 4);
+        let next = tab.interleave_window(5, Some(2)).unwrap();
+        assert_eq!(next.selected, Some(4));
         assert!(
             grid.records
                 .iter()
@@ -336,7 +375,7 @@ mod tests {
                 .all(|p| p.track == model.selected().track)
         );
         assert_ne!(model.order, (0..model.points.len()).collect::<Vec<_>>());
-        assert_eq!(model.points[model.selected].id, id);
+        assert_eq!(model.points[model.selected.unwrap()].id, id);
         assert!(tab.session.next_clean_keyframe(id).is_some());
         tab.timeline_axis = Axis::Source;
         let plain = timing_window(&tab, 1000, None).unwrap();
