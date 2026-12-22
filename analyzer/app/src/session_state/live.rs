@@ -23,7 +23,7 @@ fn replay_damage_changed(
         Some(lists) if lists.picture(id).is_some() => lists.replay_start(current, id),
         // A damaged picture can have no lists at all. Check the enclosing GOP
         // for late loss even though the sample cannot be replayed from lists.
-        _ => current.nearest_keyframe_before(id),
+        _ => current.nearest_restart_before(id),
     };
     let Some(start) = start else { return false };
     let ids = current.track_frames(frame.track_id);
@@ -143,7 +143,7 @@ impl SessionState {
 
     fn follow_live_tail(&mut self) -> Vec<AppEffect> {
         if self.live.following
-            && let Some(fid) = self.filter.tail_for(self.analysis_view)
+            && let Some(fid) = self.tail_for(self.analysis_view)
             && self.selection.anchor != EntityAnchor::Frame(fid)
         {
             return self.select_anchor(EntityAnchor::Frame(fid), false);
@@ -269,7 +269,7 @@ impl SessionState {
         }
         let frame_changed = selection.selected_frame.is_some_and(|id| {
             previous.frame(id) != current.frame(id)
-                || previous.nearest_keyframe_before(id) != current.nearest_keyframe_before(id)
+                || previous.nearest_restart_before(id) != current.nearest_restart_before(id)
                 // Loss in the preceding GOP can turn a pinned HEVC RASL
                 // into a skipped picture even when the CRA is unchanged.
                 || (!current.extends_revision(previous.revision)

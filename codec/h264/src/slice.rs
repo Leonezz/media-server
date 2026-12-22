@@ -12,7 +12,7 @@ pub use parameters::AvcParameterSets;
 pub use parameters::AvcParameterSets as ParameterSets;
 pub use parameters::pps_sps_id;
 use references::RefLimits;
-pub use references::{Mmco, RefMarking, RefModification};
+pub use references::{Mmco, PredictionWeights, RefMarking, RefModification, Weight};
 use wire_codec::{
     BitCursor, FieldSpec, InspectLabel, InspectReport, SyntaxValue, WireSchema,
     inspect::{OwnedRbspBitReader, TracedBitSource},
@@ -33,7 +33,7 @@ fn invalid(message: impl Into<String>) -> H264CodecError {
 
 // Return the first malformed start-code emulation sequence. Only inspect
 // parameter sets or the bounded header prefix, never scan the coded picture.
-fn invalid_escape(body: &[u8]) -> Option<usize> {
+pub(crate) fn invalid_escape(body: &[u8]) -> Option<usize> {
     let mut zeros = 0;
     for (i, &v) in body.iter().enumerate() {
         if zeros == 2 && (v < 3 || (v == 3 && body.get(i + 1).is_none_or(|&next| next > 3))) {
@@ -80,7 +80,6 @@ pub enum SliceType {
 #[wire(name = "slice_header")]
 #[wire_transient(colour_plane_id)]
 #[wire_scope(poc)]
-#[wire_transient(direct_spatial_mv_pred_flag)]
 #[wire_transient(num_ref_idx_active_override_flag)]
 #[wire_transient(num_ref_idx_l0_active_minus1)]
 #[wire_transient(num_ref_idx_l1_active_minus1)]
@@ -109,7 +108,6 @@ pub enum SliceType {
 #[wire_transient(chroma_weight_l1)]
 #[wire_transient(chroma_offset_l1)]
 #[wire_scope(dec_ref_pic_marking)]
-#[wire_transient(no_output_of_prior_pics_flag)]
 #[wire_transient(long_term_reference_flag)]
 #[wire_transient(adaptive_ref_pic_marking_mode_flag)]
 #[wire_scope(operation)]
@@ -117,7 +115,6 @@ pub enum SliceType {
 #[wire_transient(difference_of_pic_nums_minus1)]
 #[wire_transient(long_term_frame_idx)]
 #[wire_transient(max_long_term_frame_idx_plus1)]
-#[wire_transient(cabac_init_idc)]
 #[wire_computed(slice_qp_y)]
 #[wire_transient(sp_for_switch_flag)]
 #[wire_transient(slice_qs_delta)]
@@ -136,6 +133,7 @@ pub struct SliceHeader {
     pub delta_pic_order_cnt_bottom: i64,
     pub delta_pic_order_cnt: [i64; 2],
     pub redundant_pic_cnt: u8,
+    pub direct_spatial_mv_pred_flag: Option<bool>,
     #[wire(skip)]
     bottom_field_pic_order_in_frame_present_flag: bool,
     /// Actual L0 / L1 counts, including PPS defaults. Unused lists are empty.
@@ -145,6 +143,10 @@ pub struct SliceHeader {
     pub modifications: [Vec<RefModification>; 2],
     #[wire(skip)]
     pub marking: RefMarking,
+    #[wire(skip)]
+    pub prediction_weights: Option<PredictionWeights>,
+    pub no_output_of_prior_pics_flag: Option<bool>,
+    pub cabac_init_idc: Option<u8>,
     pub slice_qp_delta: i64,
     pub disable_deblocking_filter_idc: Option<u8>,
     pub slice_alpha_c0_offset_div2: Option<i64>,
@@ -222,7 +224,7 @@ impl SliceHeader {
         report
     }
 
-    fn read<'a>(
+    pub(crate) fn read<'a>(
         c: &mut impl BitCursor,
         header: NaluHeader,
         sets: Option<&'a AvcParameterSets>,
@@ -246,14 +248,14 @@ impl SliceHeader {
         let pic_parameter_set_id = ue(c, f.pic_parameter_set_id, 255)? as u8;
         let (_, p) = sets
             .and_then(|s| s.pictures.get(&pic_parameter_set_id))
-            .ok_or_else(|| {
-                invalid(format!(
-                    "missing H.264 PPS #{pic_parameter_set_id} for slice header"
-                ))
+            .ok_or(H264CodecError::MissingPps {
+                id: pic_parameter_set_id,
             })?;
         let (_, s) = sets
             .and_then(|sets| sets.sequences.get(&p.seq_parameter_set_id))
-            .ok_or_else(|| invalid(format!("missing H.264 SPS #{}", p.seq_parameter_set_id)))?;
+            .ok_or(H264CodecError::MissingSps {
+                id: p.seq_parameter_set_id,
+            })?;
         if idr && (header.nal_ref_idc == 0 || !matches!(slice_type, I | SI)) {
             return Err(invalid("invalid IDR reference or slice type"));
         }
@@ -311,9 +313,10 @@ impl SliceHeader {
         } else {
             0
         };
-        if slice_type == B {
-            c.bit(f.direct_spatial_mv_pred_flag)?;
-        }
+        let direct_spatial_mv_pred_flag = (slice_type == B)
+            .then(|| c.bit(f.direct_spatial_mv_pred_flag))
+            .transpose()?;
+        let mut prediction_weights = None;
         let limits = RefLimits::new(s, field);
         let mut active_refs = [0; 2];
         let mut modifications = [Vec::new(), Vec::new()];
@@ -348,13 +351,22 @@ impl SliceHeader {
             {
                 let chroma = !separate_planes
                     && s.get_chroma_format_idc() != Some(ChromaFormatIdc::Monochrome);
-                c.scope(f.pred_weight_table, |c| Self::weights(c, lists, chroma))?;
+                prediction_weights =
+                    Some(c.scope(f.pred_weight_table, |c| Self::weights(c, lists, chroma))?);
             }
         }
-        let marking = if header.nal_ref_idc != 0 {
-            c.scope(f.dec_ref_pic_marking, |c| Self::marking(c, idr, &limits))?
+        let (marking, no_output_of_prior_pics_flag) = if header.nal_ref_idc != 0 {
+            c.scope(f.dec_ref_pic_marking, |c| -> H264CodecResult<_> {
+                if idr {
+                    let discard = c.bit(f.no_output_of_prior_pics_flag)?;
+                    let long_term = c.bit(f.long_term_reference_flag)?;
+                    Ok((RefMarking::Idr { long_term }, Some(discard)))
+                } else {
+                    Ok((Self::non_idr_marking(c, &limits)?, None))
+                }
+            })?
         } else {
-            RefMarking::None
+            (RefMarking::None, None)
         };
         if let Some(width) = s.log2_max_pic_order_cnt_lsb_minus4
             && s.pic_order_cnt_type == 0
@@ -363,9 +375,11 @@ impl SliceHeader {
         {
             return Err(invalid("delta_pic_order_cnt_bottom too small for MMCO 5"));
         }
-        if p.entropy_coding_mode_flag && !matches!(slice_type, I | SI) {
-            ue(c, f.cabac_init_idc, 2)?;
-        }
+        let cabac_init_idc = if p.entropy_coding_mode_flag && !matches!(slice_type, I | SI) {
+            Some(ue(c, f.cabac_init_idc, 2)? as u8)
+        } else {
+            None
+        };
         let base_qp = 26 + i64::from(p.pic_init_qp_minus26);
         let min_qp = -6 * s.get_bit_depth_luma_minus8().unwrap_or(0) as i64;
         let slice_qp_delta = se(c, f.slice_qp_delta, min_qp - base_qp, 51 - base_qp)?;
@@ -428,6 +442,10 @@ impl SliceHeader {
             active_refs,
             modifications,
             marking,
+            prediction_weights,
+            direct_spatial_mv_pred_flag,
+            no_output_of_prior_pics_flag,
+            cabac_init_idc,
             slice_qp_delta,
             disable_deblocking_filter_idc,
             slice_alpha_c0_offset_div2,

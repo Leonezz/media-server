@@ -110,11 +110,18 @@ impl<'a> Entropy<'a> {
         }
     }
 
+    /// Normalized bits consumed by the arithmetic coder, excluding lookahead.
+    #[inline]
+    pub(super) fn position(&self) -> usize {
+        self.decoder.pos
+    }
+
     #[inline]
     fn record(&mut self, field: FieldSpec, value: SyntaxValue) -> Result<(), TileError> {
         let bit = self.decoder.data.len() * 8;
-        let exhausted = self.decoder.pos >= bit;
-        self.trace.symbol(field, value, self.decoder.pos, exhausted);
+        let pos = self.position();
+        let exhausted = pos >= bit;
+        self.trace.symbol(field, value, pos, exhausted);
         if exhausted {
             Err(TileError::Truncated { bit })
         } else {
@@ -230,7 +237,7 @@ impl<'a> Entropy<'a> {
     pub(super) fn finish(&mut self) -> Result<(), TileError> {
         let f = &End::F;
         let data = self.decoder.data;
-        let pos = self.decoder.pos;
+        let pos = self.position();
         let Some(byte) = data.get(pos / 8) else {
             self.trace
                 .symbol(f.trailing_one_bit, SyntaxValue::Incomplete, pos, true);

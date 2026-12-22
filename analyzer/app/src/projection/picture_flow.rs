@@ -14,6 +14,10 @@ pub struct PresentationRow {
     pub action: PresentationLink,
     pub picture: Option<PresentationLink>,
     pub display: Option<PresentationLink>,
+    /// Each coded input is a separate selection, including units contributed
+    /// by a later record. Do not synthesize a range between disjoint inputs.
+    pub units: Vec<PresentationLink>,
+    pub units_omitted: usize,
     pub note: String,
 }
 pub struct PresentationPanel {
@@ -41,16 +45,18 @@ pub fn project_presentation(
         })
     };
     let picture = |id: PictureId| {
-        let producer = graph.action(graph.picture(id)?.producer)?;
-        link(
-            AnalysisEntity::Picture(id),
-            t!(
-                "presentation_picture",
-                id = id.0,
-                record = producer.record.0
-            )
-            .into_owned(),
+        let picture = graph.picture(id)?;
+        let producer = graph.action(picture.producer)?;
+        let mut name = t!(
+            "presentation_picture",
+            id = id.0,
+            record = producer.record.0
         )
+        .into_owned();
+        if let Some(layer) = picture.layer {
+            name.push_str(&format!(" · T{} S{}", layer.temporal, layer.spatial));
+        }
+        link(AnalysisEntity::Picture(id), name)
     };
     let display = |event: &DisplayEvent| {
         let trigger = graph.action(event.trigger)?;
@@ -97,7 +103,22 @@ pub fn project_presentation(
             ActionKind::Unresolved(reason) => (None, event, reason.to_string()),
             ActionKind::Configure(_) => continue,
         };
+        const MAX_UNITS: usize = 8;
+        let units = action
+            .units
+            .iter()
+            .take(MAX_UNITS)
+            .filter_map(|&id| {
+                let unit = session.sub_unit(id)?;
+                link(
+                    AnalysisEntity::Unit(id),
+                    format!("#{} · {}", unit.frame_id.0, unit.label),
+                )
+            })
+            .collect::<Vec<_>>();
         rows.push(PresentationRow {
+            units_omitted: action.units.len() - units.len(),
+            units,
             action: link(
                 AnalysisEntity::Action(action.id),
                 t!(
@@ -174,6 +195,19 @@ mod tests {
         use analyzer_core::{EntityAnchor, presentation::DecodeActionId};
         let s = with_first_record(&[0x84, 0, 0x80, 0x8a, 0xc1, 3, 1, 0xc1]);
         let panel = project_presentation(&s, FrameId(0)).unwrap();
+        assert_eq!(panel.rows.len(), 2);
+        for (row, range) in panel.rows.iter().zip([44..47, 47..48]) {
+            assert_eq!(row.units_omitted, 0);
+            assert_eq!(row.units.len(), 1);
+            let EntityAnchor::SubUnit(id) = s.resolve_analysis(row.units[0].key).unwrap() else {
+                panic!("missing input unit")
+            };
+            assert_eq!(s.sub_unit(id).unwrap().byte_range, range);
+            assert_eq!(
+                AnalysisEntity::Action(s.presentation().action_for_unit(id).unwrap().id),
+                row.action.key.entity
+            );
+        }
         let picture = panel.rows[0].picture.as_ref().unwrap().key;
         let display = panel.rows[1].display.as_ref().unwrap().key;
         let (mut engine, _) = WorkspaceEngine::new(vec![("sample".into(), None, s)]);

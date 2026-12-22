@@ -24,11 +24,12 @@ pub fn sequence(
     session: &crate::AnalysisSession,
     id: ConfigurationId,
 ) -> Option<&codec_av1::seq::Av1SequenceHeader> {
-    session
-        .builtin()?
-        .video(crate::codecs::AV1_ID)?
-        .producers
-        .sequence(id)
+    use super::presentation::{Av1, Producers};
+    let track = session.presentation().configuration(id)?.track;
+    let analyzer = session.builtin()?.analyzers.video(crate::codecs::AV1_ID)?;
+    (analyzer as &dyn std::any::Any)
+        .downcast_ref::<Producers<Av1>>()?
+        .sequence(track, id)
 }
 
 // Preserve the original public entry point for downstream callers.
@@ -194,7 +195,7 @@ pub(super) fn ingest_av1_obu_observed(
 
 /// Maps codec-owned AV1 sequence state to source offsets and frame IDs.
 #[derive(Debug, Default, Clone)]
-pub struct Av1Index {
+pub(crate) struct Av1Index {
     sequence: Av1SequenceState,
 }
 
@@ -230,10 +231,6 @@ impl Av1Index {
 
     pub fn invalidate(&mut self) {
         self.sequence.invalidate();
-    }
-
-    pub fn needs_sequence(&self) -> bool {
-        self.sequence.needs_sequence()
     }
 
     pub fn install(&mut self, sequence: &codec_av1::seq::Av1SequenceHeader) {

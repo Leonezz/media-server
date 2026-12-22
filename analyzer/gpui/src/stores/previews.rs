@@ -202,7 +202,6 @@ impl Previews {
         } else if tab.analysis_view == AnalysisView::Video
             && tab.video_focus.graph.is_some()
             && store.engine.secondary_tab().is_none()
-            && store.active_prediction().is_none()
         {
             store
                 .reference_window(self.page)

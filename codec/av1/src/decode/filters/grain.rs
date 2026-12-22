@@ -29,8 +29,11 @@ struct Texture {
 }
 
 impl Texture {
-    fn generate(grain: &FilmGrain, plane: usize, depth: u8, luma: Option<&Texture>) -> Self {
-        let (stride, rows) = if plane == 0 { (82, 73) } else { (44, 38) };
+    fn generate(grain: &FilmGrain, plane: usize, src: &Frame, luma: Option<&Texture>) -> Self {
+        let (sx, sy) = src.color.subsampling(plane);
+        let depth = src.bit_depth;
+        let stride = if sx == 0 { 82 } else { 44 };
+        let rows = if sy == 0 { 73 } else { 38 };
         let bound = 1 << (depth - 1);
         let mut samples = vec![0; stride * rows];
         if !grain.points[plane].is_empty() || (plane > 0 && grain.chroma_scaling_from_luma) {
@@ -57,15 +60,15 @@ impl Texture {
                     if let Some(y_texture) = luma
                         && !grain.points[0].is_empty()
                     {
-                        let lx = 3 + 2 * (x - 3);
-                        let ly = 3 + 2 * (y - 3);
+                        let lx = 3 + ((x - 3) << sx);
+                        let ly = 3 + ((y - 3) << sy);
                         let mut area = 0;
-                        for dy in 0..2 {
-                            for dx in 0..2 {
+                        for dy in 0..=sy {
+                            for dx in 0..=sx {
                                 area += y_texture.at(lx + dx, ly + dy);
                             }
                         }
-                        sum += rounded(area, 2) * i32::from(weights[k]);
+                        sum += rounded(area, (sx + sy) as u8) * i32::from(weights[k]);
                     }
                     let v = &mut samples[y * stride + x];
                     *v = (*v + rounded(sum, grain.ar_coeff_shift)).clamp(-bound, bound - 1);
@@ -83,8 +86,8 @@ impl Texture {
         self.samples[y * self.stride + x]
     }
 
-    fn overlap(&self, old: i32, new: i32, index: usize, chroma: bool) -> i32 {
-        let (a, b) = if chroma {
+    fn overlap(&self, old: i32, new: i32, index: usize, subsampled: bool) -> i32 {
+        let (a, b) = if subsampled {
             (23, 22)
         } else if index == 0 {
             (27, 17)
@@ -141,9 +144,16 @@ impl Synthesis<'_> {
             return sample;
         }
         let luma = &self.src.planes[0];
-        let a = i32::from(luma.at(2 * x, 2 * y));
-        let b = i32::from(luma.at((2 * x + 1).min(luma.width - 1), 2 * y));
-        let avg = (a + b + 1) >> 1;
+        let (sx, sy) = self.src.color.subsampling(plane);
+        let (u, v) = (x << sx, y << sy);
+        // §7.18.3.5 averages horizontally only, even for 4:2:0.
+        let a = i32::from(luma.at(u, v));
+        let avg = if sx == 0 {
+            a
+        } else {
+            let b = i32::from(luma.at((u + 1).min(luma.width - 1), v));
+            (a + b + 1) >> 1
+        };
         if self.grain.chroma_scaling_from_luma {
             return avg;
         }
@@ -182,37 +192,38 @@ impl Synthesis<'_> {
         };
         let dst = &mut out.planes[plane];
         let width = dst.width;
-        let extent = if chroma { 16 } else { 32 };
-        let overlap = extent / 16;
-        let mut stripe = vec![0; width * (extent + overlap)];
-        let mut tail = vec![0; width * overlap];
-        for (index, y0) in (0..dst.height).step_by(extent).enumerate() {
+        let (sx, sy) = self.src.color.subsampling(plane);
+        let (block_w, block_h) = (32 >> sx, 32 >> sy);
+        let (overlap_x, overlap_y) = (2 >> sx, 2 >> sy);
+        let mut stripe = vec![0; width * (block_h + overlap_y)];
+        let mut tail = vec![0; width * overlap_y];
+        for (index, y0) in (0..dst.height).step_by(block_h).enumerate() {
             check_cancelled(cancelled)?;
             let mut random = Random::stripe(grain.seed, index);
-            for x0 in (0..width).step_by(extent) {
+            for x0 in (0..width).step_by(block_w) {
                 let pattern = random.next(8);
-                let offset = |v| if chroma { 6 + v } else { 9 + 2 * v };
-                let ox = offset(pattern >> 4);
-                let oy = offset(pattern & 15);
+                let offset = |v, sub| if sub == 1 { 6 + v } else { 9 + 2 * v };
+                let ox = offset(pattern >> 4, sx);
+                let oy = offset(pattern & 15, sy);
                 for (row, line) in stripe.chunks_exact_mut(width).enumerate() {
-                    let end = width.min(x0 + extent + overlap);
+                    let end = width.min(x0 + block_w + overlap_x);
                     for (col, dst) in line[x0..end].iter_mut().enumerate() {
                         let noise = texture.at(ox + col, oy + row);
-                        *dst = if grain.overlap_flag && x0 > 0 && col < overlap {
-                            texture.overlap(*dst, noise, col, chroma)
+                        *dst = if grain.overlap_flag && x0 > 0 && col < overlap_x {
+                            texture.overlap(*dst, noise, col, sx == 1)
                         } else {
                             noise
                         };
                     }
                 }
             }
-            for row in 0..extent.min(dst.height - y0) {
+            for row in 0..block_h.min(dst.height - y0) {
                 let y = y0 + row;
                 for x in 0..width {
                     let index = row * width + x;
                     let mut noise = stripe[index];
-                    if grain.overlap_flag && y0 > 0 && row < overlap {
-                        noise = texture.overlap(tail[index], noise, row, chroma);
+                    if grain.overlap_flag && y0 > 0 && row < overlap_y {
+                        noise = texture.overlap(tail[index], noise, row, sy == 1);
                     }
                     let sample = i32::from(self.src.planes[plane].at(x, y));
                     let value = self.scale_input(plane, x, y, sample);
@@ -221,7 +232,7 @@ impl Synthesis<'_> {
                 }
             }
             if grain.overlap_flag {
-                tail.copy_from_slice(&stripe[extent * width..]);
+                tail.copy_from_slice(&stripe[block_h * width..]);
             }
         }
         Ok(())
@@ -240,11 +251,11 @@ pub(super) fn run(
         src,
         identity: sequence.color_config.matrix_coefficients.as_u8() == 0,
     };
-    let luma = Texture::generate(grain, 0, src.bit_depth, None);
+    let luma = Texture::generate(grain, 0, src, None);
     synthesis.plane(0, &luma, &mut out, cancelled)?;
-    for plane in 1..3 {
+    for plane in 1..src.planes.len() {
         check_cancelled(cancelled)?;
-        let chroma = Texture::generate(grain, plane, src.bit_depth, Some(&luma));
+        let chroma = Texture::generate(grain, plane, src, Some(&luma));
         synthesis.plane(plane, &chroma, &mut out, cancelled)?;
     }
     Ok(out)

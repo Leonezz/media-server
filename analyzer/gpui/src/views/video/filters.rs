@@ -10,10 +10,7 @@ use crate::{
 };
 use analyzer_app::{FilterReport, FilterStep, ReconstructionSelection, project_filters};
 use analyzer_playback::prediction::PredictionTrace;
-use gpui::{
-    AnyElement, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement as _, Styled, assets::IconName, div, px,
-};
+use gpui::{AnyElement, Div, Hsla, IntoElement, ParentElement, Styled, assets::IconName, div, px};
 use gpui_kit::component::button::Button;
 use rust_i18n::t;
 
@@ -39,18 +36,24 @@ fn controls(
     report: Option<&FilterReport>,
 ) -> Div {
     let (x, y) = trace.visible;
-    let mut controls = row().child(component_picker(services, selection)).child(
-        div()
-            .text_color(colors::warning())
-            .child(t!("filter_view_pixel", x = x, y = y).into_owned()),
-    );
+    let mut controls = row()
+        .child(component_picker(
+            services,
+            selection,
+            trace.reconstruction.layout,
+        ))
+        .child(
+            div()
+                .text_color(colors::warning())
+                .child(t!("filter_view_pixel", x = x, y = y).into_owned()),
+        );
     let Some(report) = report else {
         return controls;
     };
     let side = report.area.width;
     let depth = trace.reconstruction.bit_depth;
     if report.choices.len() > 1 {
-        let mut stages = control_group();
+        let mut stages = control_group().max_w_full().flex_wrap();
         for &step in report.choices {
             let mut next = selection;
             next.filter_step = Some(step);
@@ -144,7 +147,7 @@ fn panel(
     div()
         .flex_1()
         .flex_basis(width)
-        .min_w(width)
+        .min_w_0()
         .border_1()
         .border_color(colors::border())
         .rounded_md()
@@ -183,8 +186,7 @@ pub(super) fn render(
     let depth = trace.reconstruction.bit_depth;
     let content = div()
         .w_full()
-        .min_w(px(320.))
-        .px_2()
+        .flex_none()
         .py_1()
         .flex()
         .flex_col()
@@ -246,10 +248,5 @@ pub(super) fn render(
         }
         Err(reason) => content.child(div().p_2().text_color(colors::warning()).child(reason)),
     };
-    div()
-        .id("filter-detail")
-        .size_full()
-        .overflow_scroll()
-        .child(content)
-        .into_any_element()
+    content.into_any_element()
 }

@@ -10,7 +10,26 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
             nearest_keyframe,
         }) => {
             let tab = store.active_tab();
-            if let Some(codec) = missing_prereq.unavailable_codec() {
+            let capability = tab
+                .selection
+                .selected_frame
+                .and_then(|id| tab.session.frame(id))
+                .and_then(|frame| tab.session.track(frame.track_id))
+                .and_then(|track| track.container_info.as_ref())
+                .map(|info| &info.capabilities)
+                .filter(|caps| !caps.preview_compatible)
+                .and_then(|caps| caps.reason.as_ref())
+                .filter(|reason| {
+                    matches!(
+                        reason,
+                        analyzer_core::TrackCapabilityReason::PreviewLimit(_)
+                    )
+                });
+            if let Some(reason) = missing_prereq
+                .unavailable_codec()
+                .map(|codec| t!("overview_track_reason_no_decoder", codec = codec).into_owned())
+                .or_else(|| capability.map(analyzer_app::format_track_capability_reason))
+            {
                 return div()
                     .max_w(px(440.))
                     .p_4()
@@ -24,10 +43,16 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(colors::text_primary())
-                            .child(
-                                t!("overview_track_reason_no_decoder", codec = codec).into_owned(),
-                            ),
+                            .child(reason),
                     )
+                    .when(capability.is_some(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors::text_secondary())
+                                .child(missing_prereq.to_string()),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -41,7 +66,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
                     })
                     .into_any_element();
             }
-            let key_opt = *nearest_keyframe;
+            let key_opt = nearest_keyframe.filter(|id| Some(*id) != tab.selection.selected_frame);
             let msg = missing_prereq.to_string();
             let svc = services.clone();
             div()
@@ -170,11 +195,15 @@ pub(super) fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoE
             cx.stop_propagation();
         })
         .on_scroll(move |ev: &gpui::ScrollEvent, _w, cx| {
-            let dy = match ev.delta {
-                ScrollDelta::Pixels(p) => f32::from(p.y),
-                ScrollDelta::Lines(l) => l.y * 20.,
-            };
-            if dy.abs() > 0.1 {
+            let delta = ev.delta.pixel_delta(px(20.));
+            if cfg!(target_os = "macos") || ev.delta.precise() {
+                let mut moved = false;
+                update_video(&vp_scroll, cx, |video| moved = video.scroll_by(delta));
+                if moved {
+                    cx.stop_propagation();
+                }
+            } else if delta.y.abs() > px(0.1) {
+                let dy = f32::from(delta.y);
                 update_video(&vp_scroll, cx, |video| {
                     video.zoom_by((dy / 180.).exp().clamp(0.5, 2.), Some(ev.position));
                 });

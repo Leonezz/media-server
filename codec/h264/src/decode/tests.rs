@@ -1,0 +1,808 @@
+use std::{collections::BTreeMap, env, fs, path::Path};
+
+use codec_h26x::annexb::find_annexb_nalu_ranges;
+use tokio_util::bytes::Bytes;
+
+use super::*;
+use crate::{
+    picture::{NalPlacement, PictureBoundary},
+    slice::AvcParameterSets,
+};
+
+#[derive(Default)]
+struct AccessUnit(Vec<(Bytes, AvcParameterSets)>);
+
+impl AccessUnit {
+    fn slices(&self) -> Vec<Slice<'_>> {
+        self.0
+            .iter()
+            .map(|(nal, parameters)| Slice { nal, parameters })
+            .collect()
+    }
+}
+
+fn stream(data: Bytes) -> Vec<AccessUnit> {
+    let mut units = Vec::new();
+    let mut current = AccessUnit::default();
+    let mut boundary = PictureBoundary::default();
+    let mut sets = AvcParameterSets::default();
+    for (_, range) in find_annexb_nalu_ranges(&data) {
+        let nal = data.slice(range);
+        if boundary.observe(nal.clone()) != NalPlacement::SamePicture && !current.0.is_empty() {
+            units.push(std::mem::take(&mut current));
+        }
+        match nal[0] & 31 {
+            1 | 5 => current.0.push((nal, sets.clone())),
+            7 | 8 => {
+                sets.observe_bytes(nal);
+            }
+            _ => {}
+        }
+    }
+    if !current.0.is_empty() {
+        units.push(current);
+    }
+    units
+}
+
+// One 16×16 baseline frame. mb_type ue(25), alignment and raw I420.
+// Insert a single escaped 00 00 01 into the luma samples.
+fn pcm() -> Vec<u8> {
+    let mut data = vec![
+        0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xdd, 0xe8, 0x40, 0, 0, 3, 0, 0x40, 0, 0, 0x0c, 0x83,
+        0xc4, 0x89, 0xe0, 0, 0, 1, 0x68, 0xce, 6, 0x4b, 0x20, 0, 0, 1, 0x65, 0x88, 0x84, 0xa0,
+        0xd0,
+    ];
+    data.extend([0, 0, 3, 1]);
+    data.extend([74; 253]);
+    data.extend([96; 64]);
+    data.extend([147; 64]);
+    data.push(0x80);
+    data
+}
+
+#[test]
+fn conformance_inputs_preserve_nals_with_annex_b_padding() {
+    // Byte stream inputs may pad every SPS, PPS and slice, including
+    // the final NAL. Those bytes are never part of the parameter set RBSP.
+    let original = Bytes::from(pcm());
+    let mut padded = Vec::new();
+    for (_, range) in find_annexb_nalu_ranges(&original) {
+        padded.extend([0, 0, 0, 1]);
+        padded.extend(&original[range]);
+        padded.extend([0; 3]);
+    }
+    let expected = stream(original);
+    let actual = stream(padded.into());
+    assert_eq!(actual.len(), 1);
+    let slices = actual[0].slices();
+    assert_eq!(slices[0].nal, expected[0].slices()[0].nal);
+    let frame = Decoder::default()
+        .decode(0, &slices, Capture::default(), || false)
+        .unwrap();
+    assert_eq!(frame.slices[0].macroblocks, 1);
+}
+
+#[test]
+fn pcm_observation_uses_physical_nal_positions() {
+    let aus = stream(pcm().into());
+    let slices = aus[0].slices();
+    let plain = Decoder::default()
+        .decode(0, &slices, Capture::default(), || false)
+        .unwrap();
+    let report = Decoder::default().inspect(
+        0,
+        &slices,
+        0,
+        Capture {
+            blocks: true,
+            point: Some((1, 2)),
+        },
+        || false,
+    );
+    let observed = report.parsed.unwrap();
+    assert_eq!(plain.pixels, observed.pixels);
+    assert_eq!(plain.ready, observed.ready);
+    assert!(plain.blocks.is_none() && plain.sample.is_none());
+    assert_eq!(observed.blocks.unwrap()[0].mode, Mode::Pcm);
+    let sample = observed.sample.unwrap();
+    assert_eq!(sample.unit.method, Method::Pcm);
+    assert_eq!(&sample.planes[0].pre_filter[..4], &[0, 0, 1, 74]);
+    assert_eq!(sample.planes[1].pre_filter, [96; 64]);
+    assert_eq!(sample.planes[2].pre_filter, [147; 64]);
+    assert!(
+        sample
+            .planes
+            .iter()
+            .all(|p| p.prediction.is_empty() && p.transform.is_none())
+    );
+    let pcm = report
+        .tree
+        .find_by_path("body.symbols.macroblock[0].pcm_plane[0]")
+        .unwrap();
+    assert_eq!(pcm.span.byte_range(), 5..262);
+    assert_eq!(pcm.span.effective_bits, 256 * 8);
+    assert_eq!(report.tree.ebsp_escapes, [7]);
+    assert!(matches!(
+        report
+            .tree
+            .node_at_bit(wire_codec::BitPos { byte: 7, bit: 0 }),
+        wire_codec::BitHit::EmulationPreventionByte { .. }
+    ));
+    let mb_type = report
+        .tree
+        .find_by_path("body.symbols.macroblock[0].mb_type.code_num")
+        .unwrap();
+    assert_eq!(
+        report.tree.node_at_bit(mb_type.span.start),
+        wire_codec::BitHit::Node(mb_type.id)
+    );
+    assert_eq!(
+        report.tree.root().unwrap().span.byte_range(),
+        0..slices[0].nal.len()
+    );
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("header.bits.nal_unit_type")
+            .unwrap()
+            .span
+            .start
+            .to_wire_bits(),
+        3
+    );
+}
+
+// One 16×16 Baseline I_PCM IDR. The SPS allows frame_num gaps and the
+// VUI limits both reordering and DPB capacity to three frames.
+fn frame_num_gap(p: &[u8]) -> Vec<AccessUnit> {
+    let mut bytes = vec![
+        0, 0, 1, 103, 66, 192, 10, 217, 62, 128, 109, 14, 28, 66, 64, 0, 0, 1, 104, 206, 56, 128,
+        0, 0, 1, 101, 184, 72, 104,
+    ];
+    bytes.extend([74; 256]);
+    bytes.extend([96; 64]);
+    bytes.extend([147; 64]);
+    bytes.extend([128, 0, 0, 1]);
+    bytes.extend(p);
+    stream(bytes.into())
+}
+
+#[test]
+fn inferred_frames_never_acquire_pixels_or_output_identities() {
+    // A skipped P macroblock, frame_num 2. Subtracting 2 selects the IDR
+    // past the inferred slot. FFmpeg also produces two identical I420 frames.
+    let units = frame_num_gap(&[0x41, 0xe4, 0xd1, 0x15]);
+    let mut decoder = Decoder::default();
+    let first = decoder
+        .decode(42, &units[0].slices(), Capture::default(), || false)
+        .unwrap();
+    let capture = Capture {
+        blocks: true,
+        point: Some((0, 0)),
+    };
+    let mut trace = decoder.clone();
+    let slices = units[1].slices();
+    let second = decoder.decode(7, &slices, capture, || false).unwrap();
+    let report = trace.inspect(7, &slices, 0, capture, || false);
+    let observed = report.parsed.unwrap();
+    assert!(report.tree.diagnostics.is_empty());
+    assert_eq!(second.picture.prediction_poc, 4);
+    assert_eq!(second.picture.slices[0].lists[0], [Some(42)]);
+    assert_eq!(second.pixels, first.pixels);
+    assert_eq!(second.pixels, observed.pixels);
+    assert_eq!(second.sample, observed.sample);
+    assert_eq!(second.blocks.unwrap()[0].mode, Mode::Skip);
+    for (plane, expected) in second.pixels.planes.iter().zip([74, 96, 147]) {
+        assert!(plane.visible_rows().flatten().all(|&v| v == expected));
+    }
+    assert_eq!(
+        first
+            .ready
+            .into_iter()
+            .chain(second.ready)
+            .chain(decoder.drain())
+            .collect::<Vec<_>>(),
+        [42, 7]
+    );
+
+    // No modification would read the inferred L0[0]. Explicitly selecting
+    // that slot (subtract 1) is itself forbidden by §8.2.5.2.
+    for (suffix, explicit) in [
+        (&[0x41, 0xe4, 0x2a][..], false),
+        (&[0x41, 0xe4, 0xe4, 0x54], true),
+    ] {
+        let units = frame_num_gap(suffix);
+        decoder
+            .decode(42, &units[0].slices(), Capture::default(), || false)
+            .unwrap();
+        let error = decoder
+            .decode(7, &units[1].slices(), capture, || false)
+            .unwrap_err();
+        if explicit {
+            assert!(matches!(error, DecodeError::Header(_)));
+        } else {
+            assert!(
+                matches!(error, DecodeError::Macroblock { address: 0, source, .. } if matches!(*source, DecodeError::MissingReference { list: 0, index: 0 }))
+            );
+        }
+        assert!(decoder.tracker.retained_references().next().is_none());
+        assert!(decoder.drain().is_empty());
+    }
+}
+
+#[test]
+fn gap_storage_bumps_pending_output_before_the_current_picture_marks_references() {
+    // Non-reference P (frame_num 1), then reference P (frame_num 3).
+    // Two inferred short-term frames force output of 0 and 1. The current
+    // picture then forgets both inferred entries with MMCO 1.
+    let units = frame_num_gap(&[1, 226, 84, 0, 0, 1, 65, 230, 217, 42, 150, 160]);
+    let mut decoder = Decoder::default();
+    let mut decode = |id: usize| {
+        decoder
+            .decode(id as u32, &units[id].slices(), Capture::default(), || false)
+            .unwrap()
+    };
+    assert!(decode(0).ready.is_empty());
+    assert!(decode(1).ready.is_empty());
+    let third = decode(2);
+    assert_eq!(third.picture.poc, 6);
+    assert_eq!(third.ready, [0, 1]);
+    assert_eq!(decoder.tracker.reference_count(), 2);
+    assert_eq!(decoder.drain(), [2]);
+}
+
+fn compare(path: &Path) {
+    let stream = stream(fs::read(path).unwrap().into());
+    let expected = fs::read(path.with_extension("yuv")).unwrap();
+    assert!(!stream.is_empty());
+    let mut decoded = BTreeMap::new();
+    let mut order = Vec::new();
+    let mut decoder = Decoder::default();
+    for (id, au) in stream.iter().enumerate() {
+        let picture = decoder
+            .decode(id as u32, &au.slices(), Capture::default(), || false)
+            .unwrap_or_else(|e| panic!("{path:?} picture {id}: {e:?}"));
+        decoded.insert(picture.id, picture.pixels);
+        for id in picture.discarded {
+            decoded.remove(&id);
+        }
+        order.extend(picture.ready);
+    }
+    order.extend(decoder.drain());
+    assert!(decoder.drain().is_empty());
+    let mut offset = 0;
+    for id in order {
+        for (component, plane) in decoded.remove(&id).unwrap().planes.iter().enumerate() {
+            for (row, samples) in plane.visible_rows().enumerate() {
+                let next = &expected[offset..offset + samples.len()];
+                if let Some((x, (got, want))) = samples
+                    .iter()
+                    .zip(next)
+                    .enumerate()
+                    .find(|(_, (x, y))| x != y)
+                {
+                    panic!(
+                        "{path:?} picture {id}, plane {component}, ({x},{row}) decoded {got}, expected {want}"
+                    );
+                }
+                offset += samples.len();
+            }
+        }
+    }
+    assert_eq!(offset, expected.len(), "{path:?}");
+    assert!(decoded.is_empty());
+}
+
+/// Point AVC_TEST_STREAMS at a directory of paired .264 and planar .yuv
+/// files (ITU-T H.264.1 or independently decoded reference pictures).
+#[test]
+#[ignore = "external AVC conformance bitstreams"]
+fn compare_all_visible_samples_in_display_order() {
+    let folder = env::var_os("AVC_TEST_STREAMS").expect("set AVC_TEST_STREAMS");
+    let mut count = 0;
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "264") {
+            compare(&path);
+            count += 1;
+        }
+    }
+    assert!(count > 0);
+}
+
+// Two squares, encoded independently by libx264 (threads=1, ipratio=1,
+// qp=32, keyint=1, deblock=1,1). Reference rows are independent FFmpeg
+// output. The first square is Y/Cb/Cr 64/96/170, the second 72/104/162.
+const TWO: [&[u8]; 2] = [
+    &[
+        0, 0, 0, 1, 103, 66, 192, 10, 220, 186, 16, 0, 0, 3, 0, 16, 0, 0, 3, 0, 32, 241, 34, 120,
+        0, 0, 0, 1, 104, 206, 6, 75, 32, 0, 0, 1, 101, 136, 132, 210, 17, 138, 0, 2, 5, 177, 192,
+        0, 220, 112, 0, 16, 4, 136, 197, 12, 115, 28, 28,
+    ],
+    &[
+        0, 0, 0, 1, 103, 77, 64, 10, 220, 186, 16, 0, 0, 3, 0, 16, 0, 0, 3, 0, 32, 241, 34, 120, 0,
+        0, 0, 1, 104, 238, 6, 75, 32, 0, 0, 1, 101, 136, 132, 210, 254, 94, 30, 4, 254, 52, 129,
+        58, 26, 91, 35, 80, 111, 160, 225,
+    ],
+];
+
+#[test]
+fn both_entropy_modes_preserve_the_filter_inputs_and_output() {
+    for (index, bytes) in TWO.into_iter().enumerate() {
+        let units = stream(Bytes::from_static(bytes));
+        let slices = units[0].slices();
+        let capture = Capture {
+            blocks: true,
+            point: Some((16, 0)),
+        };
+        let plain = Decoder::default()
+            .decode(2, &slices, capture, || false)
+            .unwrap();
+        let report = Decoder::default().inspect(2, &slices, 0, capture, || false);
+        let frame = report.parsed.unwrap();
+        assert_eq!(plain.pixels, frame.pixels);
+        assert_eq!(plain.sample, frame.sample);
+        assert_eq!(plain.blocks, frame.blocks);
+        assert_eq!(frame.slices[0].cabac, index == 1);
+        assert_eq!(frame.slices[0].macroblocks, 2);
+        assert_eq!(
+            report.tree.root().unwrap().span.byte_range(),
+            0..slices[0].nal.len()
+        );
+        let mut y = [65; 32];
+        y[13..19].copy_from_slice(&[66, 67, 68, 69, 70, 71]);
+        y[19..].fill(72);
+        assert!(frame.pixels.planes[0].visible_rows().all(|row| row == y));
+        assert!(frame.pixels.planes[1].visible_rows().all(|row| row
+            == [
+                97, 97, 97, 97, 97, 97, 97, 99, 102, 104, 104, 104, 104, 104, 104, 104
+            ]));
+        assert!(frame.pixels.planes[2].visible_rows().all(|row| row
+            == [
+                171, 171, 171, 171, 171, 171, 171, 169, 164, 162, 162, 162, 162, 162, 162, 162
+            ]));
+        let selected = frame.sample.unwrap();
+        assert_eq!(
+            selected.planes[0].filter.before[..8],
+            [65, 65, 65, 65, 72, 72, 72, 72]
+        );
+        assert_eq!(
+            selected.planes[0].filter.after[..8],
+            [65, 66, 67, 68, 69, 70, 71, 72]
+        );
+        assert!(selected.planes[0].inputs.iter().any(|g| matches!(
+            g.source,
+            Source::Deblock {
+                strength: 4,
+                vertical: true,
+                before: 72,
+                after: 69,
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn excessive_slice_counts_stop_before_header_or_picture_allocations() {
+    let parameters = AvcParameterSets::default();
+    let slices = vec![
+        Slice {
+            nal: &[],
+            parameters: &parameters
+        };
+        MAX_SLICES + 1
+    ];
+    let mut decoder = Decoder::default();
+    assert!(matches!(
+        decoder.decode(0, &slices, Capture::default(), || false),
+        Err(DecodeError::Limit("slice count"))
+    ));
+    assert!(matches!(
+        decoder
+            .inspect(0, &slices, 0, Capture::default(), || false)
+            .parsed,
+        Err(DecodeError::Limit("slice count"))
+    ));
+    assert!(decoder.drain().is_empty());
+}
+
+#[test]
+fn failure_and_cancellation_do_not_install_a_partial_picture() {
+    for bytes in TWO {
+        let units = stream(Bytes::from_static(bytes));
+        let slices = units[0].slices();
+        for n in 1..slices[0].nal.len() {
+            let short = [Slice {
+                nal: &slices[0].nal[..n],
+                ..slices[0]
+            }];
+            let mut a = Decoder::default();
+            let mut b = Decoder::default();
+            let plain = a
+                .decode(0, &short, Capture::default(), || false)
+                .unwrap_err();
+            let report = b.inspect(0, &short, 0, Capture::default(), || false);
+            let traced = report.parsed.unwrap_err();
+            if n == slices[0].nal.len() / 2 {
+                let tree = report.tree;
+                let diagnostic = tree.diagnostics.first().unwrap();
+                let node = tree.get(diagnostic.node_id).unwrap();
+                assert_eq!(node.status, wire_codec::NodeStatus::Truncated, "{traced:?}");
+                assert_eq!(node.span, diagnostic.span);
+                assert!(node.span.end.to_wire_bits() <= n as u64 * 8);
+                assert!(tree.find_by_path("header.bits.nal_unit_type").is_some());
+                assert!(tree.find_by_path("body.symbols.macroblock[0]").is_some());
+            }
+            assert_eq!(
+                std::mem::discriminant(&plain),
+                std::mem::discriminant(&traced)
+            );
+            assert!(a.drain().is_empty() && b.drain().is_empty());
+        }
+        let mut decoder = Decoder::default();
+        let mut polls = 0;
+        let cancelled = decoder.decode(1, &slices, Capture::default(), || {
+            polls += 1;
+            polls >= 5
+        });
+        assert!(matches!(cancelled, Err(DecodeError::Cancelled)));
+        assert!(decoder.tracker.retained_references().next().is_none());
+        assert!(
+            decoder
+                .decode(1, &slices, Capture::default(), || false)
+                .is_ok()
+        );
+    }
+}
+
+// Fourteen pixels of right crop and two rows of bottom crop, two slices
+// per frame. libx264: 34x30, qp=24, bframes=1, b-adapt=0, b-pyramid=none,
+// ref=1, direct=spatial, weightp=0, weightb=0, no-deblock=1.
+const CROPPED: &[u8] = &[
+    0, 0, 0, 1, 103, 77, 64, 10, 246, 107, 196, 84, 32, 0, 0, 3, 0, 32, 0, 0, 6, 65, 226, 68, 167,
+    0, 0, 0, 1, 104, 238, 11, 44, 128, 0, 0, 1, 101, 136, 132, 3, 175, 254, 109, 11, 204, 178, 58,
+    169, 146, 208, 146, 150, 163, 46, 74, 232, 159, 0, 0, 1, 101, 32, 136, 64, 58, 254, 109, 11,
+    204, 178, 58, 169, 146, 208, 146, 150, 163, 46, 74, 232, 159, 0, 0, 0, 1, 65, 154, 40, 53, 252,
+    174, 83, 224, 122, 254, 105, 205, 9, 44, 41, 79, 25, 125, 201, 220, 0, 0, 1, 65, 33, 162, 131,
+    95, 252, 174, 83, 224, 122, 254, 105, 205, 9, 44, 41, 79, 25, 125, 201, 220, 0, 0, 0, 1, 1,
+    158, 69, 18, 47, 180, 129, 0, 0, 1, 1, 33, 228, 81, 34, 180, 129,
+];
+
+#[test]
+fn coded_and_display_order_are_independent_across_multislice_b_and_drain() {
+    let units = stream(Bytes::from_static(CROPPED));
+    assert_eq!(units.len(), 3);
+    let mut plain = Decoder::default();
+    let mut traced = Decoder::default();
+    let mut output = Vec::new();
+    for (i, au) in units.iter().enumerate() {
+        let slices = au.slices();
+        assert_eq!(slices.len(), 2);
+        let id = [43, 23, 81][i];
+        let image = plain
+            .decode(id, &slices, Capture::default(), || false)
+            .unwrap();
+        let report = traced.inspect(
+            id,
+            &slices,
+            1,
+            Capture {
+                blocks: true,
+                point: Some((33, 29)),
+            },
+            || false,
+        );
+        let observed = report.parsed.unwrap();
+        assert_eq!(image.pixels, observed.pixels);
+        assert_eq!(image.ready, observed.ready);
+        assert_eq!(image.id, id);
+        assert_eq!(image.picture.poc, [0, 4, 2][i]);
+        assert_eq!(image.slices[1].first_mb, 3);
+        let map = observed.blocks.unwrap();
+        for (address, block) in map.iter().enumerate() {
+            assert_eq!(block.slice_index, address as u32 / 3);
+        }
+        assert_eq!(
+            image.pixels.geometry.crop,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 34,
+                height: 30
+            }
+        );
+        for (c, plane) in image.pixels.planes.iter().enumerate() {
+            let value = [[16, 176, 96][i], 92, 168][c];
+            assert_eq!(plane.visible_rows().count(), if c == 0 { 30 } else { 15 });
+            for row in plane.visible_rows() {
+                assert_eq!(row.len(), if c == 0 { 34 } else { 17 });
+                assert!(row.iter().all(|&v| v == value));
+            }
+        }
+        let field = report
+            .tree
+            .find_by_path("slice_header.first_mb_in_slice")
+            .unwrap();
+        assert_eq!(field.value, wire_codec::SyntaxValue::UInt(3));
+        assert!(
+            report
+                .tree
+                .find_by_path("body.symbols.macroblock[5]")
+                .is_some()
+        );
+        if i == 2 {
+            let probe = observed.sample.unwrap();
+            assert_eq!(map[5].mode, Mode::Skip);
+            assert!(
+                probe
+                    .unit
+                    .motion
+                    .iter()
+                    .all(|m| m.is_some_and(|v| v.difference.is_none() && !v.index_coded))
+            );
+            for inputs in probe.planes {
+                assert_eq!(
+                    inputs
+                        .inputs
+                        .iter()
+                        .filter_map(|g| match g.source {
+                            Source::Inter { picture, .. } => Some(picture),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                    [43, 23]
+                );
+            }
+        }
+        output.extend(image.ready);
+    }
+    assert_eq!(output, [43, 81]);
+    assert_eq!(plain.drain(), [23]);
+    assert_eq!(traced.drain(), [23]);
+    assert!(plain.drain().is_empty());
+}
+
+#[test]
+fn incomplete_and_overlapping_slices_clear_prior_references() {
+    let units = stream(Bytes::from_static(CROPPED));
+    for duplicate in [false, true] {
+        let mut decoder = Decoder::default();
+        decoder
+            .decode(0, &units[0].slices(), Capture::default(), || false)
+            .unwrap();
+        let mut slices = units[1].slices();
+        if duplicate {
+            slices[1] = slices[0];
+        } else {
+            slices.truncate(1);
+        }
+        let error = decoder
+            .decode(1, &slices, Capture::default(), || false)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DecodeError::Invalid("missing macroblocks" | "overlapping slices")
+        ));
+        assert!(decoder.tracker.retained_references().next().is_none());
+        assert!(matches!(
+            decoder.decode(2, &units[2].slices(), Capture::default(), || false),
+            Err(DecodeError::Header(_))
+        ));
+        assert!(decoder.drain().is_empty());
+    }
+}
+
+fn check_nal_coverage(tree: &wire_codec::SyntaxTree, bytes: &[u8]) {
+    use wire_codec::{BitCoding, BitHit};
+    assert!(tree.diagnostics.is_empty(), "{:?}", tree.diagnostics);
+    assert!(tree.omitted_ranges().is_empty());
+    let root = tree.root().unwrap();
+    assert_eq!(root.span.byte_range(), 0..bytes.len());
+    let mut next = 0;
+    for n in &tree.nodes {
+        if let Some(parent) = n.parent {
+            let span = tree.get(parent).unwrap().span;
+            assert!(
+                n.span.start.to_wire_bits() >= span.start.to_wire_bits(),
+                "{}",
+                n.name()
+            );
+            assert!(
+                n.span.end.to_wire_bits() <= span.end.to_wire_bits(),
+                "{}",
+                n.name()
+            );
+        }
+        if n.coding == BitCoding::Computed {
+            assert_eq!(n.span.effective_bits, 0);
+        }
+        if n.span.effective_bits == 0
+            || matches!(
+                n.coding,
+                BitCoding::Group | BitCoding::Computed | BitCoding::Blob
+            )
+            || tree.nodes.iter().any(|child| child.parent == Some(n.id))
+        {
+            continue;
+        }
+        assert_eq!(
+            tree.node_at_bit(n.span.start),
+            BitHit::Node(n.id),
+            "{}",
+            tree.node_path(n.id)
+        );
+        next += n.span.effective_bits as usize;
+    }
+    assert_eq!(next + 8 * tree.ebsp_escapes.len(), bytes.len() * 8);
+    for byte in 0..bytes.len() as u32 {
+        for bit in 0..8 {
+            match tree.node_at_bit(wire_codec::BitPos::new(byte, bit)) {
+                BitHit::Node(id) => {
+                    let leaf = tree.get(id).unwrap();
+                    assert!(
+                        !matches!(
+                            leaf.coding,
+                            BitCoding::Group | BitCoding::Blob | BitCoding::Computed
+                        ),
+                        "unattributed bit {byte}:{bit} at {}",
+                        tree.node_path(id)
+                    );
+                }
+                BitHit::EmulationPreventionByte { .. } => assert_eq!(bytes[byte as usize], 3),
+                BitHit::None => panic!("missing bit {byte}:{bit}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_macroblock_links_match_physical_ranges_in_both_entropy_modes() {
+    use wire_codec::{BitCoding, InspectFocus, InspectOptions};
+    for data in [TWO[0].to_vec(), TWO[1].to_vec(), pcm()] {
+        let units = stream(data.into());
+        let slices = units[0].slices();
+        let nal = slices[0].nal;
+        let plain = Decoder::default()
+            .decode(11, &slices, Capture::default(), || false)
+            .unwrap();
+        for address in 0..plain.slices[0].macroblocks {
+            let capture = Capture {
+                blocks: true,
+                point: Some((16 * address, 0)),
+            };
+            let request = || Decoder::default().inspect(11, &slices, 0, capture, || false);
+            let report = request();
+            let decoded = report.parsed.unwrap();
+            assert_eq!(decoded.pixels, plain.pixels);
+            check_nal_coverage(&report.tree, nal);
+            let element = report
+                .tree
+                .find_by_path(&format!("body.symbols.macroblock[{address}]"))
+                .unwrap();
+            let origin = decoded.sample.as_ref().unwrap().origin.clone().unwrap();
+            assert_eq!(
+                origin,
+                element.span.start.to_wire_bits()..element.span.end.to_wire_bits()
+            );
+            let focus = report.tree.arithmetic_group(element.id).unwrap();
+            let InspectFocus::Group { scope, index } = focus else {
+                panic!("expected a macroblock")
+            };
+            assert_eq!((scope, index), (Syntax::F.macroblock, address));
+            for focus in [focus, InspectFocus::Byte((origin.start / 8) as usize)] {
+                let options = InspectOptions::new().with_arithmetic_page(focus, 4);
+                let page = Decoder::default().inspect_with_options(
+                    11,
+                    &slices,
+                    0,
+                    capture,
+                    options,
+                    || false,
+                );
+                let actual = page.parsed.unwrap();
+                assert_eq!(actual.pixels, plain.pixels);
+                assert_eq!(actual.sample, decoded.sample);
+                assert_eq!(actual.blocks, decoded.blocks);
+                assert!(
+                    page.tree.diagnostics.is_empty(),
+                    "{:?}",
+                    page.tree.diagnostics
+                );
+                let header = page
+                    .tree
+                    .find_by_path("slice_header.first_mb_in_slice")
+                    .unwrap();
+                assert_eq!(header.coding, BitCoding::Ue);
+                assert_eq!(
+                    page.tree.node_at_bit(header.span.start),
+                    wire_codec::BitHit::Node(header.id)
+                );
+                let group = page
+                    .tree
+                    .find_by_path(&report.tree.node_path(element.id))
+                    .unwrap();
+                assert_eq!(group.span, element.span);
+                assert_eq!(page.tree.ebsp_escapes, report.tree.ebsp_escapes);
+            }
+            let kind = if plain.slices[0].cabac {
+                "cabac_bin"
+            } else {
+                "code_num"
+            };
+            let code = report.tree.nodes.iter().find(|n| n.name() == kind).unwrap();
+            assert_eq!(
+                code.coding,
+                if plain.slices[0].cabac {
+                    BitCoding::Arithmetic
+                } else {
+                    BitCoding::Ue
+                }
+            );
+        }
+    }
+}
+
+// Constant 32×16 I420, Y=83, Cb=Cr=128, repeated unchanged. The two
+// substreams differ only in entropy mode, generated with reference count 1.
+#[test]
+fn skip_links_follow_the_actual_run_or_the_retired_cabac_bits() {
+    const CAVLC: &[u8] = &[
+        0, 0, 0, 1, 103, 100, 0, 10, 172, 180, 93, 8, 0, 0, 3, 0, 8, 0, 0, 3, 1, 144, 120, 145, 53,
+        0, 0, 0, 1, 104, 206, 11, 44, 139, 0, 0, 1, 101, 136, 132, 58, 38, 40, 0, 8, 86, 201, 224,
+        0, 0, 0, 1, 65, 154, 34, 156,
+    ];
+    const CABAC: &[u8] = &[
+        0, 0, 0, 1, 103, 100, 0, 10, 172, 180, 93, 8, 0, 0, 3, 0, 8, 0, 0, 3, 1, 144, 120, 145, 53,
+        0, 0, 0, 1, 104, 238, 11, 44, 139, 0, 0, 1, 101, 136, 132, 58, 254, 229, 69, 230, 88, 98,
+        180, 130, 121, 0, 0, 0, 1, 65, 154, 35, 95, 93, 64,
+    ];
+    for data in [CAVLC, CABAC] {
+        let units = stream(Bytes::from_static(data));
+        let mut decoder = Decoder::default();
+        let first = decoder
+            .decode(1, &units[0].slices(), Capture::default(), || false)
+            .unwrap();
+        let slices = units[1].slices();
+        for address in 0..2 {
+            let request = Capture {
+                blocks: true,
+                point: Some((address * 16, 0)),
+            };
+            let plain = decoder
+                .clone()
+                .decode(2, &slices, request, || false)
+                .unwrap();
+            let report = decoder.clone().inspect(2, &slices, 0, request, || false);
+            let observed = report.parsed.unwrap();
+            assert_eq!(first.pixels, observed.pixels);
+            assert_eq!(plain.sample, observed.sample);
+            assert!(
+                observed
+                    .blocks
+                    .unwrap()
+                    .iter()
+                    .all(|m| m.mode == Mode::Skip)
+            );
+            check_nal_coverage(&report.tree, slices[0].nal);
+            let origin = observed.sample.unwrap().origin;
+            let owner = if data == CAVLC {
+                let run = report
+                    .tree
+                    .find_by_path("body.symbols.mb_skip_run")
+                    .unwrap();
+                assert_eq!(run.value, wire_codec::SyntaxValue::UInt(2));
+                assert_eq!(run.span.effective_bits, 3);
+                run
+            } else {
+                report
+                    .tree
+                    .find_by_path(&format!("body.symbols.macroblock[{address}]"))
+                    .unwrap()
+            };
+            let span = owner.span.start.to_wire_bits()..owner.span.end.to_wire_bits();
+            assert_eq!(origin, (!span.is_empty()).then_some(span));
+        }
+    }
+}

@@ -19,6 +19,9 @@ pub enum Vp9CodecError {
     #[error("invalid VP9 superframe index marker {actual:#04x}")]
     InvalidIndexMarker { actual: u8 },
 
+    #[error("VP9 probability context {0} has not been initialized")]
+    MissingContext(u8),
+
     #[error("empty VP9 frame")]
     EmptyFrame,
 
@@ -42,8 +45,17 @@ pub enum Vp9CodecError {
     #[error("invalid VP9 profile value: {0} (must be 0..=3)")]
     InvalidProfile(u8),
 
-    #[error("invalid VP9 3-bit color_space value: {0} (must be 0..=7)")]
+    #[error("invalid or reserved VP9 color_space value: {0}")]
     InvalidColorSpace(u8),
+
+    #[error("VP9 profile {profile} cannot use subsampling_x={x}, subsampling_y={y}")]
+    InvalidSampling { profile: u8, x: bool, y: bool },
+
+    #[error("VP9 profile {profile} cannot use {depth}-bit samples")]
+    InvalidDepth { profile: u8, depth: u8 },
+
+    #[error("VP9 sRGB requires full-range 4:4:4 samples")]
+    InvalidSrgbFormat,
 
     #[error(
         "VP9 superframe index declares {declared} bytes across {count} frames, payload has {actual} bytes"
@@ -76,6 +88,7 @@ impl Diagnostic for Vp9CodecError {
                 .diagnostic_or("vp9.frame_header")
                 .field("frame_index", index),
             Self::InvalidIndexMarker { actual } => reason!("vp9.index_marker", actual),
+            Self::MissingContext(index) => reason!("vp9.context", index),
             Self::EmptyFrame => reason!("vp9.empty_frame"),
             Self::InvalidFrameMarker(marker) => reason!("vp9.frame_marker", marker),
             Self::NonZeroReservedBit { .. } => reason!("vp9.reserved_bit"),
@@ -84,6 +97,9 @@ impl Diagnostic for Vp9CodecError {
             Self::UnrepresentableChroma440 => reason!("vp9.chroma_440"),
             Self::InvalidProfile(profile) => reason!("vp9.profile", profile),
             Self::InvalidColorSpace(value) => reason!("vp9.color_space", value),
+            Self::InvalidSampling { profile, x, y } => reason!("vp9.sampling", profile, x, y),
+            Self::InvalidDepth { profile, depth } => reason!("vp9.depth", profile, depth),
+            Self::InvalidSrgbFormat => reason!("vp9.srgb_format"),
             Self::SuperframeSize {
                 declared,
                 actual,

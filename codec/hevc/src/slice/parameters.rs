@@ -22,7 +22,70 @@ use crate::{
 #[wire_transient(scaling_list_delta_coef)]
 struct ScalingList;
 
-fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<()> {
+// Table 7-6 in diagonal scan order, intra then inter.
+const DEFAULT_SCALE: [[u8; 64]; 2] = [
+    [
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19,
+        20, 21, 20, 19, 21, 24, 22, 22, 24, 24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35,
+        35, 31, 29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+    ],
+    [
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 20, 20,
+        20, 20, 20, 20, 20, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28,
+        28, 28, 28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+    ],
+];
+
+/// Resolved values in diagonal scan order, including copied defaults.
+/// The 16x16 and 32x32 transforms have a separate DC scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScalingMatrix {
+    pub dc: u8,
+    pub coefficients: [u8; 64],
+}
+
+impl ScalingMatrix {
+    pub(crate) const fn inferred(size: usize, id: usize) -> Self {
+        Self {
+            dc: 16,
+            coefficients: if size == 0 {
+                [16; 64]
+            } else {
+                DEFAULT_SCALE[(id >= 3) as usize]
+            },
+        }
+    }
+}
+
+pub(crate) type ScalingLists = Box<[[ScalingMatrix; 6]; 4]>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pcm {
+    pub depths: [u8; 2],
+    pub min_log2: u8,
+    pub max_log2: u8,
+    pub filter_disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RangeTools {
+    pub skip_rotation: bool,
+    pub skip_context: bool,
+    pub implicit_rdpcm: bool,
+    pub explicit_rdpcm: bool,
+    pub extended_precision: bool,
+    pub intra_smoothing_disabled: bool,
+    pub high_precision_offsets: bool,
+    pub persistent_rice: bool,
+    pub bypass_alignment: bool,
+}
+
+fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<ScalingLists> {
+    // Resolve the source matrix before applying prediction (7-42, 7-43).
+    // An inter list can copy an intra default, including through a chain.
+    let mut lists = Box::new(std::array::from_fn(|size| {
+        std::array::from_fn(|id| ScalingMatrix::inferred(size, id))
+    }));
     let f = ScalingList::F;
     b.scope(f.scaling_list_data, |b| {
         for size in 0..4 {
@@ -30,22 +93,47 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<()> {
                 let step = if size == 3 { 3 } else { 1 };
                 for matrix in (0..6).step_by(step) {
                     b.scope_indexed(f.matrix, matrix, |b| -> HevcCodecResult<()> {
+                        let row = &mut lists[size as usize];
+                        let index = matrix as usize;
                         if !b.bit(f.scaling_list_pred_mode_flag)? {
-                            ue(
+                            let back = ue(
                                 b,
                                 f.scaling_list_pred_matrix_id_delta,
                                 u64::from(matrix) / step as u64,
-                            )?;
-                        } else {
-                            if size > 1 {
-                                se(b, f.scaling_list_dc_coef_minus8, -7, 247)?;
+                            )? as usize
+                                * step;
+                            if back != 0 {
+                                row[index] = row[index - back];
                             }
+                        } else {
+                            let dc = if size > 1 {
+                                (se(b, f.scaling_list_dc_coef_minus8, -7, 247)? + 8) as u8
+                            } else {
+                                8
+                            };
+                            let mut coefficients = [0; 64];
+                            let mut next = dc;
                             let count = if size == 0 { 16 } else { 64 };
                             for i in 0..count {
-                                b.scope_indexed(f.coefficient, i, |b| {
-                                    se(b, f.scaling_list_delta_coef, -128, 127)
+                                next = b.scope_indexed(f.coefficient, i, |b| {
+                                    b.try_map_se(f.scaling_list_delta_coef, |delta| {
+                                        let delta = i8::try_from(delta).map_err(|_| {
+                                            WireCodecError::InvalidData(
+                                                "HEVC scaling list delta outside -128..=127",
+                                            )
+                                        })?;
+                                        let coefficient = next.wrapping_add_signed(delta);
+                                        if coefficient == 0 {
+                                            return Err(WireCodecError::InvalidData(
+                                                "zero HEVC scaling list coefficient",
+                                            ));
+                                        }
+                                        Ok(coefficient)
+                                    })
                                 })?;
+                                coefficients[i as usize] = next;
                             }
+                            row[index] = ScalingMatrix { dc, coefficients };
                         }
                         Ok(())
                     })?;
@@ -53,25 +141,20 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<()> {
                 Ok(())
             })?;
         }
-        Ok(())
+        Ok(lists)
     })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire_transient(log2_min_luma_transform_block_size_minus2)]
 #[wire_transient(log2_diff_max_min_luma_transform_block_size)]
-#[wire_transient(max_transform_hierarchy_depth_inter)]
-#[wire_transient(max_transform_hierarchy_depth_intra)]
-#[wire_transient(scaling_list_enabled_flag)]
 #[wire_transient(sps_scaling_list_data_present_flag)]
-#[wire_transient(amp_enabled_flag)]
 #[wire_transient(pcm_enabled_flag)]
 #[wire_transient(pcm_sample_bit_depth_luma_minus1)]
 #[wire_transient(pcm_sample_bit_depth_chroma_minus1)]
 #[wire_transient(log2_min_pcm_luma_coding_block_size_minus3)]
 #[wire_transient(log2_diff_max_min_pcm_luma_coding_block_size)]
 #[wire_transient(pcm_loop_filter_disabled_flag)]
-#[wire_transient(strong_intra_smoothing_enabled_flag)]
 #[wire_transient(vui_parameters_present_flag)]
 #[wire_scope(vui_parameters)]
 #[wire_transient(sps_extension_present_flag)]
@@ -79,6 +162,16 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<()> {
 #[wire_transient(sps_multilayer_extension_flag)]
 #[wire_transient(sps_3d_extension_flag)]
 #[wire_transient(sps_extension_4bits)]
+#[wire_scope(sps_range_extension)]
+#[wire_transient(transform_skip_rotation_enabled_flag)]
+#[wire_transient(transform_skip_context_enabled_flag)]
+#[wire_transient(implicit_rdpcm_enabled_flag)]
+#[wire_transient(explicit_rdpcm_enabled_flag)]
+#[wire_transient(extended_precision_processing_flag)]
+#[wire_transient(intra_smoothing_disabled_flag)]
+#[wire_transient(high_precision_offsets_enabled_flag)]
+#[wire_transient(persistent_rice_adaptation_enabled_flag)]
+#[wire_transient(cabac_bypass_alignment_enabled_flag)]
 pub(crate) struct SliceSps {
     #[wire(skip)]
     pub(crate) sps: HevcSps,
@@ -89,14 +182,33 @@ pub(crate) struct SliceSps {
     #[wire(skip)]
     pub(crate) pic_size_in_ctbs: u64,
     #[wire(skip)]
-    pub(super) pic_height_in_ctbs: u64,
-    pub(super) sample_adaptive_offset_enabled_flag: bool,
-    pub(super) sps_temporal_mvp_enabled_flag: bool,
-    pub(super) sps_scc_extension_flag: bool,
+    pub(crate) pic_height_in_ctbs: u64,
+    pub(crate) sample_adaptive_offset_enabled_flag: bool,
+    pub(crate) sps_temporal_mvp_enabled_flag: bool,
+    pub(crate) sps_scc_extension_flag: bool,
     #[wire(skip)]
     pub(super) rps: ReferenceSets,
     #[wire(skip)]
     pub(crate) vui: Vui,
+    #[wire(skip)]
+    pub(crate) min_cb_log2: u8,
+    #[wire(skip)]
+    pub(crate) ctb_log2: u8,
+    #[wire(skip)]
+    pub(crate) min_tb_log2: u8,
+    #[wire(skip)]
+    pub(crate) max_tb_log2: u8,
+    pub(crate) max_transform_hierarchy_depth_inter: u8,
+    pub(crate) max_transform_hierarchy_depth_intra: u8,
+    pub(crate) amp_enabled_flag: bool,
+    pub(crate) strong_intra_smoothing_enabled_flag: bool,
+    pub(crate) scaling_list_enabled_flag: bool,
+    #[wire(skip)]
+    pub(crate) scaling_lists: Option<ScalingLists>,
+    #[wire(skip)]
+    pub(crate) pcm: Option<Pcm>,
+    #[wire(skip)]
+    pub(crate) range: RangeTools,
 }
 
 impl SliceSps {
@@ -143,76 +255,117 @@ impl SliceSps {
         let f = Self::F;
         let ctb_log2 = u64::from(size.ilog2());
         let min_tb_log2 = ue(b, f.log2_min_luma_transform_block_size_minus2, min_log2 - 3)? + 2;
-        ue(
-            b,
-            f.log2_diff_max_min_luma_transform_block_size,
-            ctb_log2.min(5) - min_tb_log2,
-        )?;
-        ue(
+        let max_tb_log2 = min_tb_log2
+            + ue(
+                b,
+                f.log2_diff_max_min_luma_transform_block_size,
+                ctb_log2.min(5) - min_tb_log2,
+            )?;
+        let max_transform_hierarchy_depth_inter = ue(
             b,
             f.max_transform_hierarchy_depth_inter,
             ctb_log2 - min_tb_log2,
         )?;
-        ue(
+        let max_transform_hierarchy_depth_intra = ue(
             b,
             f.max_transform_hierarchy_depth_intra,
             ctb_log2 - min_tb_log2,
         )?;
-        if b.bit(f.scaling_list_enabled_flag)? && b.bit(f.sps_scaling_list_data_present_flag)? {
-            scaling_list_data(b)?;
-        }
-        b.bit(f.amp_enabled_flag)?;
+        let scaling_list_enabled_flag = b.bit(f.scaling_list_enabled_flag)?;
+        let scaling_lists =
+            if scaling_list_enabled_flag && b.bit(f.sps_scaling_list_data_present_flag)? {
+                Some(scaling_list_data(b)?)
+            } else {
+                None
+            };
+        let amp_enabled_flag = b.bit(f.amp_enabled_flag)?;
         let sample_adaptive_offset_enabled_flag = b.bit(f.sample_adaptive_offset_enabled_flag)?;
-        if b.bit(f.pcm_enabled_flag)? {
+        let pcm = if b.bit(f.pcm_enabled_flag)? {
             let chroma = !sps.separate_colour_plane_flag
                 && sps.chroma_format_idc != HevcChromaFormatIdc::Monochrome;
-            for (field, depth) in [
+            let mut depths = [0; 2];
+            for (target, (field, depth)) in depths.iter_mut().zip([
                 (f.pcm_sample_bit_depth_luma_minus1, Some(sps.bit_depth_luma)),
                 (
                     f.pcm_sample_bit_depth_chroma_minus1,
                     chroma.then_some(sps.bit_depth_chroma),
                 ),
-            ] {
-                b.try_map_bits(field, 4, |v| {
+            ]) {
+                *target = b.try_map_bits(field, 4, |v| {
                     if depth.is_some_and(|depth| v >= u64::from(depth.get())) {
                         return Err(WireCodecError::InvalidData(
                             "HEVC PCM sample depth exceeds coded bit depth",
                         ));
                     }
-                    Ok(v)
+                    Ok(v as u8 + 1)
                 })?;
             }
             let max_pcm = ctb_log2.min(5) - 3;
             let min_pcm = ue(b, f.log2_min_pcm_luma_coding_block_size_minus3, max_pcm)?;
-            ue(
+            let diff = ue(
                 b,
                 f.log2_diff_max_min_pcm_luma_coding_block_size,
                 max_pcm - min_pcm,
             )?;
-            b.bit(f.pcm_loop_filter_disabled_flag)?;
-        }
+            Some(Pcm {
+                depths,
+                min_log2: 3 + min_pcm as u8,
+                max_log2: 3 + (min_pcm + diff) as u8,
+                filter_disabled: b.bit(f.pcm_loop_filter_disabled_flag)?,
+            })
+        } else {
+            None
+        };
         let rps = ReferenceSets::decode_sps(b, poc_lsb_bits)?;
         let sps_temporal_mvp_enabled_flag = b.bit(f.sps_temporal_mvp_enabled_flag)?;
-        b.bit(f.strong_intra_smoothing_enabled_flag)?;
+        let strong_intra_smoothing_enabled_flag = b.bit(f.strong_intra_smoothing_enabled_flag)?;
         let vui = if b.bit(f.vui_parameters_present_flag)? {
             b.scope(f.vui_parameters, |b| Vui::decode(b, max))?
         } else {
             Vui::default()
         };
         // Read the extension selector even when profile_idc is unspecified.
-        // The extension bodies remain on the enclosing EBSP payload.
+        // The range extension precedes any other extension payloads.
+        let mut range = RangeTools::default();
         let sps_scc_extension_flag = if b.bit(f.sps_extension_present_flag)? {
-            b.bit(f.sps_range_extension_flag)?;
+            let has_range = b.bit(f.sps_range_extension_flag)?;
             b.bit(f.sps_multilayer_extension_flag)?;
             b.bit(f.sps_3d_extension_flag)?;
             let scc = b.bit(f.sps_scc_extension_flag)?;
             b.bits(f.sps_extension_4bits, 4)?;
+            if has_range {
+                range = b.scope(f.sps_range_extension, |b| -> HevcCodecResult<_> {
+                    Ok(RangeTools {
+                        skip_rotation: b.bit(f.transform_skip_rotation_enabled_flag)?,
+                        skip_context: b.bit(f.transform_skip_context_enabled_flag)?,
+                        implicit_rdpcm: b.bit(f.implicit_rdpcm_enabled_flag)?,
+                        explicit_rdpcm: b.bit(f.explicit_rdpcm_enabled_flag)?,
+                        extended_precision: b.bit(f.extended_precision_processing_flag)?,
+                        intra_smoothing_disabled: b.bit(f.intra_smoothing_disabled_flag)?,
+                        high_precision_offsets: b.bit(f.high_precision_offsets_enabled_flag)?,
+                        persistent_rice: b.bit(f.persistent_rice_adaptation_enabled_flag)?,
+                        bypass_alignment: b.bit(f.cabac_bypass_alignment_enabled_flag)?,
+                    })
+                })?;
+            }
             scc
         } else {
             false
         };
         Ok(Self {
             sps,
+            min_cb_log2: min_log2 as u8,
+            ctb_log2: ctb_log2 as u8,
+            min_tb_log2: min_tb_log2 as u8,
+            max_tb_log2: max_tb_log2 as u8,
+            max_transform_hierarchy_depth_inter: max_transform_hierarchy_depth_inter as u8,
+            max_transform_hierarchy_depth_intra: max_transform_hierarchy_depth_intra as u8,
+            amp_enabled_flag,
+            strong_intra_smoothing_enabled_flag,
+            scaling_list_enabled_flag,
+            scaling_lists,
+            pcm,
+            range,
             poc_lsb_bits,
             max_dec_pic_buffering,
             pic_size_in_ctbs: cols * rows,
@@ -227,23 +380,15 @@ impl SliceSps {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, WireSchema)]
-#[wire_transient(sign_data_hiding_enabled_flag)]
-#[wire_transient(constrained_intra_pred_flag)]
-#[wire_transient(transform_skip_enabled_flag)]
 #[wire_transient(cu_qp_delta_enabled_flag)]
 #[wire_transient(diff_cu_qp_delta_depth)]
-#[wire_transient(transquant_bypass_enabled_flag)]
 #[wire_transient(uniform_spacing_flag)]
 #[wire_scope(column)]
 #[wire_transient(column_width_minus1)]
 #[wire_scope(row)]
 #[wire_transient(row_height_minus1)]
-#[wire_transient(loop_filter_across_tiles_enabled_flag)]
 #[wire_transient(deblocking_filter_control_present_flag)]
-#[wire_transient(pps_beta_offset_div2)]
-#[wire_transient(pps_tc_offset_div2)]
 #[wire_transient(pps_scaling_list_data_present_flag)]
-#[wire_transient(log2_parallel_merge_level_minus2)]
 #[wire_transient(pps_extension_present_flag)]
 #[wire_transient(pps_range_extension_flag)]
 #[wire_transient(pps_multilayer_extension_flag)]
@@ -251,7 +396,6 @@ impl SliceSps {
 #[wire_transient(pps_scc_extension_flag)]
 #[wire_transient(pps_extension_4bits)]
 #[wire_scope(pps_range_extension)]
-#[wire_transient(log2_max_transform_skip_block_size_minus2)]
 #[wire_transient(cross_component_prediction_enabled_flag)]
 #[wire_transient(diff_cu_chroma_qp_offset_depth)]
 #[wire_transient(chroma_qp_offset_list_len_minus1)]
@@ -266,25 +410,48 @@ impl SliceSps {
 pub(crate) struct SlicePps {
     #[wire(skip)]
     pub(crate) pps: HevcPps,
-    pub(super) cabac_init_present_flag: bool,
-    pub(super) num_ref_idx_l0_default_active_minus1: u8,
-    pub(super) num_ref_idx_l1_default_active_minus1: u8,
-    pub(super) init_qp_minus26: i64,
-    pub(super) pps_cb_qp_offset: i64,
-    pub(super) pps_cr_qp_offset: i64,
-    pub(super) pps_slice_chroma_qp_offsets_present_flag: bool,
-    pub(super) weighted_pred_flag: bool,
-    pub(super) weighted_bipred_flag: bool,
-    pub(super) tiles_enabled_flag: bool,
-    pub(super) entropy_coding_sync_enabled_flag: bool,
-    pub(super) num_tile_columns_minus1: u32,
-    pub(super) num_tile_rows_minus1: u32,
-    pub(super) pps_loop_filter_across_slices_enabled_flag: bool,
-    pub(super) deblocking_filter_override_enabled_flag: bool,
-    pub(super) pps_deblocking_filter_disabled_flag: bool,
-    pub(super) lists_modification_present_flag: bool,
-    pub(super) slice_segment_header_extension_present_flag: bool,
-    pub(super) chroma_qp_offset_list_enabled_flag: bool,
+    pub(crate) cabac_init_present_flag: bool,
+    pub(crate) num_ref_idx_l0_default_active_minus1: u8,
+    pub(crate) num_ref_idx_l1_default_active_minus1: u8,
+    pub(crate) init_qp_minus26: i64,
+    pub(crate) pps_cb_qp_offset: i64,
+    pub(crate) pps_cr_qp_offset: i64,
+    pub(crate) pps_slice_chroma_qp_offsets_present_flag: bool,
+    pub(crate) weighted_pred_flag: bool,
+    pub(crate) weighted_bipred_flag: bool,
+    pub(crate) tiles_enabled_flag: bool,
+    pub(crate) entropy_coding_sync_enabled_flag: bool,
+    pub(crate) num_tile_columns_minus1: u32,
+    pub(crate) num_tile_rows_minus1: u32,
+    pub(crate) pps_loop_filter_across_slices_enabled_flag: bool,
+    pub(crate) deblocking_filter_override_enabled_flag: bool,
+    pub(crate) pps_deblocking_filter_disabled_flag: bool,
+    pub(crate) lists_modification_present_flag: bool,
+    pub(crate) slice_segment_header_extension_present_flag: bool,
+    pub(crate) chroma_qp_offset_list_enabled_flag: bool,
+    pub(crate) sign_data_hiding_enabled_flag: bool,
+    pub(crate) constrained_intra_pred_flag: bool,
+    pub(crate) transform_skip_enabled_flag: bool,
+    pub(crate) transquant_bypass_enabled_flag: bool,
+    pub(crate) loop_filter_across_tiles_enabled_flag: bool,
+    pub(crate) pps_beta_offset_div2: i8,
+    pub(crate) pps_tc_offset_div2: i8,
+    #[wire(skip)]
+    pub(crate) cu_qp_delta_depth: Option<u8>,
+    #[wire(skip)]
+    pub(crate) column_widths: Vec<u64>,
+    #[wire(skip)]
+    pub(crate) row_heights: Vec<u64>,
+    #[wire(skip)]
+    pub(crate) scaling_lists: Option<ScalingLists>,
+    pub(crate) log2_parallel_merge_level_minus2: u8,
+    pub(crate) log2_max_transform_skip_block_size_minus2: u8,
+    #[wire(skip)]
+    pub(crate) sao_scale: [u8; 2],
+    #[wire(skip)]
+    pub(crate) chroma_depth: u8,
+    #[wire(skip)]
+    pub(crate) chroma_offsets: Vec<[i8; 2]>,
 }
 
 impl SlicePps {
@@ -296,17 +463,17 @@ impl SlicePps {
             pps: HevcPps::decode_rbsp(b)?,
             ..Self::default()
         };
-        b.bit(f.sign_data_hiding_enabled_flag)?;
+        out.sign_data_hiding_enabled_flag = b.bit(f.sign_data_hiding_enabled_flag)?;
         out.cabac_init_present_flag = b.bit(f.cabac_init_present_flag)?;
         out.num_ref_idx_l0_default_active_minus1 =
             ue(b, f.num_ref_idx_l0_default_active_minus1, 14)? as u8;
         out.num_ref_idx_l1_default_active_minus1 =
             ue(b, f.num_ref_idx_l1_default_active_minus1, 14)? as u8;
         out.init_qp_minus26 = se(b, f.init_qp_minus26, -74, 25)?;
-        b.bit(f.constrained_intra_pred_flag)?;
-        let transform_skip = b.bit(f.transform_skip_enabled_flag)?;
+        out.constrained_intra_pred_flag = b.bit(f.constrained_intra_pred_flag)?;
+        out.transform_skip_enabled_flag = b.bit(f.transform_skip_enabled_flag)?;
         if b.bit(f.cu_qp_delta_enabled_flag)? {
-            ue(b, f.diff_cu_qp_delta_depth, 3)?;
+            out.cu_qp_delta_depth = Some(ue(b, f.diff_cu_qp_delta_depth, 3)? as u8);
         }
         out.pps_cb_qp_offset = se(b, f.pps_cb_qp_offset, -12, 12)?;
         out.pps_cr_qp_offset = se(b, f.pps_cr_qp_offset, -12, 12)?;
@@ -314,7 +481,7 @@ impl SlicePps {
             b.bit(f.pps_slice_chroma_qp_offsets_present_flag)?;
         out.weighted_pred_flag = b.bit(f.weighted_pred_flag)?;
         out.weighted_bipred_flag = b.bit(f.weighted_bipred_flag)?;
-        b.bit(f.transquant_bypass_enabled_flag)?;
+        out.transquant_bypass_enabled_flag = b.bit(f.transquant_bypass_enabled_flag)?;
         out.tiles_enabled_flag = b.bit(f.tiles_enabled_flag)?;
         out.entropy_coding_sync_enabled_flag = b.bit(f.entropy_coding_sync_enabled_flag)?;
         if out.tiles_enabled_flag {
@@ -323,17 +490,20 @@ impl SlicePps {
             out.num_tile_rows_minus1 = ue(b, f.num_tile_rows_minus1, 21)? as u32;
             if !b.bit(f.uniform_spacing_flag)? {
                 for i in 0..out.num_tile_columns_minus1 {
-                    b.scope_indexed(f.column, i, |b| {
+                    let size = b.scope_indexed(f.column, i, |b| {
                         ue(b, f.column_width_minus1, u64::from(u32::MAX))
                     })?;
+                    out.column_widths.push(size + 1);
                 }
                 for i in 0..out.num_tile_rows_minus1 {
-                    b.scope_indexed(f.row, i, |b| {
+                    let size = b.scope_indexed(f.row, i, |b| {
                         ue(b, f.row_height_minus1, u64::from(u32::MAX))
                     })?;
+                    out.row_heights.push(size + 1);
                 }
             }
-            b.bit(f.loop_filter_across_tiles_enabled_flag)?;
+            out.loop_filter_across_tiles_enabled_flag =
+                b.bit(f.loop_filter_across_tiles_enabled_flag)?;
         }
         out.pps_loop_filter_across_slices_enabled_flag =
             b.bit(f.pps_loop_filter_across_slices_enabled_flag)?;
@@ -343,15 +513,15 @@ impl SlicePps {
             out.pps_deblocking_filter_disabled_flag =
                 b.bit(f.pps_deblocking_filter_disabled_flag)?;
             if !out.pps_deblocking_filter_disabled_flag {
-                se(b, f.pps_beta_offset_div2, -6, 6)?;
-                se(b, f.pps_tc_offset_div2, -6, 6)?;
+                out.pps_beta_offset_div2 = se(b, f.pps_beta_offset_div2, -6, 6)? as i8;
+                out.pps_tc_offset_div2 = se(b, f.pps_tc_offset_div2, -6, 6)? as i8;
             }
         }
         if b.bit(f.pps_scaling_list_data_present_flag)? {
-            scaling_list_data(b)?;
+            out.scaling_lists = Some(scaling_list_data(b)?);
         }
         out.lists_modification_present_flag = b.bit(f.lists_modification_present_flag)?;
-        ue(b, f.log2_parallel_merge_level_minus2, 4)?;
+        out.log2_parallel_merge_level_minus2 = ue(b, f.log2_parallel_merge_level_minus2, 4)? as u8;
         out.slice_segment_header_extension_present_flag =
             b.bit(f.slice_segment_header_extension_present_flag)?;
         if b.bit(f.pps_extension_present_flag)? {
@@ -361,9 +531,7 @@ impl SlicePps {
             let scc = b.bit(f.pps_scc_extension_flag)?;
             let reserved = b.bits(f.pps_extension_4bits, 4)?;
             if range {
-                out.chroma_qp_offset_list_enabled_flag = b.scope(f.pps_range_extension, |b| {
-                    Self::range_extension(b, transform_skip)
-                })?;
+                b.scope(f.pps_range_extension, |b| out.range_extension(b))?;
             }
             if multilayer || three_d || scc || reserved != 0 {
                 return Err(WireCodecError::InvalidData(
@@ -396,27 +564,32 @@ impl SlicePps {
         Ok(out)
     }
 
-    fn range_extension(b: &mut impl BitCursor, transform_skip: bool) -> HevcCodecResult<bool> {
+    fn range_extension(&mut self, b: &mut impl BitCursor) -> HevcCodecResult<()> {
         let f = Self::F;
-        if transform_skip {
-            ue(b, f.log2_max_transform_skip_block_size_minus2, 3)?;
+        if self.transform_skip_enabled_flag {
+            self.log2_max_transform_skip_block_size_minus2 =
+                ue(b, f.log2_max_transform_skip_block_size_minus2, 3)? as u8;
         }
         b.bit(f.cross_component_prediction_enabled_flag)?;
-        let enabled = b.bit(f.chroma_qp_offset_list_enabled_flag)?;
-        if enabled {
-            ue(b, f.diff_cu_chroma_qp_offset_depth, 3)?;
+        self.chroma_qp_offset_list_enabled_flag = b.bit(f.chroma_qp_offset_list_enabled_flag)?;
+        if self.chroma_qp_offset_list_enabled_flag {
+            self.chroma_depth = ue(b, f.diff_cu_chroma_qp_offset_depth, 3)? as u8;
             let last = ue(b, f.chroma_qp_offset_list_len_minus1, 5)? as u32;
             for i in 0..=last {
                 b.scope_indexed(f.chroma_offset, i, |b| -> HevcCodecResult<()> {
-                    se(b, f.cb_qp_offset_list, -12, 12)?;
-                    se(b, f.cr_qp_offset_list, -12, 12)?;
+                    self.chroma_offsets.push([
+                        se(b, f.cb_qp_offset_list, -12, 12)? as i8,
+                        se(b, f.cr_qp_offset_list, -12, 12)? as i8,
+                    ]);
                     Ok(())
                 })?;
             }
         }
-        ue(b, f.log2_sao_offset_scale_luma, 6)?;
-        ue(b, f.log2_sao_offset_scale_chroma, 6)?;
-        Ok(enabled)
+        self.sao_scale = [
+            ue(b, f.log2_sao_offset_scale_luma, 6)? as u8,
+            ue(b, f.log2_sao_offset_scale_chroma, 6)? as u8,
+        ];
+        Ok(())
     }
 }
 
@@ -431,8 +604,9 @@ mod tests {
         // 16 explicit deltas in the first matrix and 64 plus DC in the last.
         // The 18 intervening matrices use the default predictor.
         w.write_bit(true);
-        for _ in 0..16 {
-            w.write_se(-1).unwrap();
+        for i in 0..16 {
+            // The modulo-256 update may wrap but cannot produce zero.
+            w.write_se(if i == 7 { -2 } else { -1 }).unwrap();
         }
         for _ in 0..18 {
             w.write_bit(false);
@@ -443,6 +617,59 @@ mod tests {
         for _ in 0..64 {
             w.write_se(0).unwrap();
         }
+    }
+
+    #[test]
+    fn inter_scaling_lists_can_inherit_an_intra_default() {
+        // The 8×8 inter matrices 3 and 4 copy matrix 1 and matrix 3.
+        // At 32×32 matrix 3 copies matrix 0 using a delta of one.
+        let raw = [0x55, 0x55, 0x4c, 0x95, 0x55, 0x48];
+        let plain = scaling_list_data(&mut RbspBitReader::new(&raw)).unwrap();
+        let report = inspect_rbsp(HevcPps::F.pps_rbsp, &raw, |b| scaling_list_data(b));
+        assert_eq!(report.parsed.unwrap(), plain);
+        assert_eq!(plain[1][3], plain[1][1]);
+        assert_eq!(plain[1][4], plain[1][1]);
+        assert_eq!(plain[1][3].coefficients[63], 115);
+        assert_eq!(plain[1][5].coefficients[63], 91);
+        assert_eq!(plain[3][3], plain[3][0]);
+        let delta = report
+            .tree
+            .find_by_path("scaling_list_data.size[1].matrix[3].scaling_list_pred_matrix_id_delta")
+            .unwrap();
+        assert_eq!(delta.value, wire_codec::SyntaxValue::UInt(2));
+        assert_eq!(delta.span.start, wire_codec::BitPos::new(2, 3));
+        assert_eq!(
+            report.tree.node_at_bit(delta.span.start),
+            wire_codec::BitHit::Node(delta.id)
+        );
+    }
+
+    #[test]
+    fn a_scaling_list_cannot_wrap_through_zero() {
+        let mut w = MsbBitWriter::new();
+        w.write_bit(true);
+        for _ in 0..8 {
+            w.write_se(-1).unwrap();
+        }
+        let raw = w.into_ebsp_bytes();
+        let plain = scaling_list_data(&mut RbspBitReader::new(&raw)).unwrap_err();
+        let report = inspect_rbsp(HevcPps::F.pps_rbsp, &raw, |b| scaling_list_data(b));
+        for error in [plain, report.parsed.unwrap_err()] {
+            assert!(matches!(
+                error,
+                HevcCodecError::Wire(WireCodecError::InvalidData(
+                    "zero HEVC scaling list coefficient"
+                ))
+            ));
+        }
+        let node = report
+            .tree
+            .find_by_path(
+                "scaling_list_data.size[0].matrix[0].coefficient[7].scaling_list_delta_coef",
+            )
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
     }
 
     #[test]
@@ -479,6 +706,18 @@ mod tests {
         assert_eq!(report.parsed.unwrap(), plain);
         assert_eq!((plain.pic_size_in_ctbs, plain.pic_height_in_ctbs), (60, 6));
         assert!(plain.sample_adaptive_offset_enabled_flag && plain.sps_temporal_mvp_enabled_flag);
+        assert_eq!((plain.min_cb_log2, plain.ctb_log2), (3, 6));
+        assert_eq!((plain.min_tb_log2, plain.max_tb_log2), (2, 5));
+        assert!(plain.strong_intra_smoothing_enabled_flag);
+        let pcm = plain.pcm.unwrap();
+        assert_eq!((pcm.depths, pcm.min_log2, pcm.max_log2), ([8, 8], 3, 5));
+        assert!(pcm.filter_disabled);
+        let lists = plain.scaling_lists.unwrap();
+        let first = lists[0][0].coefficients;
+        assert_eq!((first[0], first[7], first[15]), (7, 255, 247));
+        assert_eq!(lists[1][2], ScalingMatrix::inferred(1, 2));
+        assert_eq!(lists[3][3].dc, 16);
+        assert_eq!(lists[3][3].coefficients, [16; 64]);
         for path in [
             "scaling_list_data.size[0].matrix[0].coefficient[15].scaling_list_delta_coef",
             "scaling_list_data.size[3].matrix[3].coefficient[63].scaling_list_delta_coef",
@@ -548,6 +787,15 @@ mod tests {
             (-4, -2, 3)
         );
         assert!(plain.weighted_pred_flag && plain.weighted_bipred_flag);
+        assert_eq!(plain.column_widths, [3]);
+        assert_eq!(plain.row_heights, [4]);
+        assert_eq!(plain.cu_qp_delta_depth, Some(1));
+        assert_eq!(plain.chroma_offsets, [[-12, 12], [1, -1]]);
+        assert_eq!(
+            (plain.pps_beta_offset_div2, plain.pps_tc_offset_div2),
+            (-1, 2)
+        );
+        assert_eq!(plain.log2_max_transform_skip_block_size_minus2, 1);
         assert!(
             plain.deblocking_filter_override_enabled_flag
                 && !plain.pps_deblocking_filter_disabled_flag

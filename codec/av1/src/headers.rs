@@ -117,6 +117,9 @@ pub struct HeaderContext<'a> {
     pub obu_type: Av1ObuType,
     pub extension: Option<Av1ObuExtensionHeader>,
     pub references: [Option<&'a FrameHeader>; 8],
+    /// Last committed current_frame_id, including pictures that refreshed no
+    /// slots. None at a sequence start or when frame IDs are disabled.
+    pub previous_frame_id: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -213,7 +216,8 @@ impl FrameSyntax {
             extension: ctx.extension,
         };
         let mut flags = PrefixFlags::default();
-        let prefix = Av1FrameHeaderPrefix::decode_bits(b, prefix_ctx, &mut flags)?;
+        let prefix =
+            Av1FrameHeaderPrefix::decode_bits(b, prefix_ctx, ctx.previous_frame_id, &mut flags)?;
         let pf = &Av1FrameHeaderPrefix::F;
         let Av1FrameAction::Coded {
             kind,

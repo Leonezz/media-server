@@ -6,28 +6,7 @@ pub use analyzer_core::inspect::*;
 use http::inspect as inspect_http;
 mod mp4;
 
-use codec_av1::{
-    av1c::Av1CodecConfigurationRecord,
-    frame::{Av1FrameContext, Av1FrameHeaderPrefix},
-    obu::{Av1Obu, Av1ObuStream, Av1ObuType},
-    seq::Av1SequenceHeader,
-};
-use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, avcc::AvccNaluStream,
-    nalu::NalUnit, sps::Sps,
-};
-use codec_hevc::{
-    hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
-    nalu::HevcNalUnit,
-};
-use codec_vp8::{
-    frame::Vp8Frame,
-    vpcc::{VpCodec, VpCodecConfigurationRecord},
-};
-use codec_vp9::{
-    header::Vp9Frame,
-    superframe::{Vp9Superframe, Vp9SuperframeIndex},
-};
+use crate::video::{Bindings, Framing};
 use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
@@ -45,12 +24,12 @@ use stun_formats::message::Message as StunMessage;
 use tokio_util::bytes::Bytes;
 use turn_formats::channel_data::ChannelData as TurnChannelData;
 use wire_codec::{
-    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireDecode, WireInspect,
+    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireInspect,
     WireInspectWith, WireSchema,
 };
 
 use crate::{
-    ByteBacking, CodecKind, FrameKind, PayloadKind,
+    ByteBacking, FrameKind, PayloadKind,
     errors::AnalyzerResult,
     index::parameters::VideoParameters,
     ingest::flv::{FlvConfig, classify_audio_header, classify_video_header},
@@ -84,40 +63,23 @@ impl Inspector for crate::index::SessionIndex {
         }
     }
     fn profile(&self, target: InspectTarget) -> SyntaxProfile {
-        crate::syntax::profile(target)
+        crate::syntax::profile(self.container_configs.video, target)
     }
-    fn contextual_unit(&self, node: &wire_codec::SyntaxNode) -> Option<crate::SubUnitKind> {
+    fn contextual_unit(
+        &self,
+        node: &wire_codec::SyntaxNode,
+        enclosing: &[u8],
+    ) -> Option<crate::SubUnitKind> {
         if let Some(binding) = crate::audio::BUILTINS
             .iter()
             .find(|b| b.framing.is_some_and(|grammar| (grammar.contextual)(node)))
         {
             return Some(binding.sample?.kind);
         }
-        if node.desc == Vp8Frame::F.compressed_data.descriptor() {
-            return Some(crate::units::VP8_FRAME);
-        }
-        if node.desc == Vp9Frame::F.coded_frame.descriptor() {
-            return Some(crate::units::VP9_FRAME);
-        }
-        let f = &Av1Obu::F;
-        let kind = if node.desc == f.frame_payload.descriptor() {
-            Av1ObuType::Frame
-        } else if node.desc == f.header_payload.descriptor() {
-            Av1ObuType::FrameHeader
-        } else if node.desc == f.redundant_payload.descriptor() {
-            Av1ObuType::RedundantFrameHeader
-        } else if node.desc == f.tile_payload.descriptor() {
-            Av1ObuType::TileGroup
-        } else {
-            return None;
-        };
-        Some(crate::SubUnitKind::Tagged {
-            schema: crate::units::AV1_OBU,
-            code: kind.as_u8(),
-        })
+        self.container_configs.video.contextual(node, enclosing)
     }
     fn unit(&self, kind: crate::SubUnitKind) -> UnitProfile {
-        crate::syntax::unit(kind)
+        crate::syntax::unit(self.container_configs.video, kind)
     }
     fn packet_role(&self, session: &AnalysisSession, p: &crate::PacketRecord) -> RecordRole {
         use crate::Movie;
@@ -161,16 +123,24 @@ fn inspect_builtin(
     frame: Option<crate::FrameId>,
 ) -> AnalyzerResult<InspectView> {
     let slice = backing.bytes(session)?;
-    let parameters = match (&backing, target) {
-        (
-            ByteBacking::StreamSlice { layer_range, .. },
-            crate::targets::FLV_TAG
-            | crate::targets::MP4_SAMPLE
-            | crate::targets::ANNEX_B
-            | crate::targets::H264_NALU
-            | crate::targets::H264_PPS
-            | crate::targets::HEVC_NALU,
-        ) => session.video_parameters(frame, layer_range.start),
+    let bindings = Bindings::from_session(session);
+    let media = frame.and_then(|id| session.frame(id));
+    let syntax = bindings.inspector(media.map(|f| &f.codec), target);
+    let projection = syntax
+        .and(media)
+        .and_then(|frame| crate::ingest::projected_units(session, frame));
+    let parameters = match projection {
+        // A projection's ordering key belongs to the verified unit. A forged
+        // fragment list or a failed source cannot borrow another unit's sets.
+        Some(Ok(units)) => units
+            .iter()
+            .find(|unit| unit.target == target && unit.backing == backing)
+            .map_or(&VideoParameters::Missing, |unit| {
+                session.video_parameters(frame, unit.before)
+            }),
+        None if let ByteBacking::StreamSlice { layer_range, .. } = &backing => {
+            session.video_parameters(frame, layer_range.start)
+        }
         _ => &VideoParameters::Missing,
     };
     let (raw_bytes, mut tree, mut error_message) = match target {
@@ -195,72 +165,25 @@ fn inspect_builtin(
                 }
                 _ => FlvConfig::default(),
             };
-            inspect_flv_tag_tree(&slice, context, parameters)
+            inspect_flv_tag_tree(bindings, &slice, context, parameters)
         }
         crate::targets::ANNEX_B | crate::targets::IVF_HEADER | crate::targets::IVF_FRAME => {
             framing::inspect(session, target, &slice, frame, parameters)
         }
-        crate::targets::VP_CODEC_CONFIG
-            if let Some(codec) = frame
-                .and_then(|id| session.frame(id))
-                .and_then(|f| vp_codec(&f.codec)) =>
-        {
-            from_report(
-                &slice,
-                VpCodecConfigurationRecord::inspect_vpcc_flexible(slice.clone(), codec),
-            )
-        }
-        crate::targets::VP_CODEC_CONFIG if slice.len() == 8 => from_report(
-            &slice,
-            codec_vp8::vpcc::VpCodecConfigurationRecord::inspect_bytes(slice.clone()),
-        ),
-        crate::targets::VP_CODEC_CONFIG => from_report(
-            &slice,
-            codec_vp8::vpcc::VpcCFullBox::inspect_bytes(slice.clone()),
-        ),
-        crate::targets::H264_NALU => from_report(
-            &slice,
-            NalUnit::inspect_bytes_with(slice.clone(), parameters.avc()),
-        ),
-        crate::targets::H264_SPS | crate::targets::H264_PPS => {
-            // Standalone parameter-set views use body-relative coordinates.
-            let skip = NalUnit::HEADER_LEN.min(slice.len());
+        _ if let Some(syntax) = syntax => {
+            let skip = syntax.prefix.min(slice.len());
             if let ByteBacking::StreamSlice { layer_range, .. } = &mut backing {
                 layer_range.start += skip;
             }
-            let body = slice.slice(skip..);
-            if target == crate::targets::H264_SPS {
-                from_report(&body, Sps::inspect_bytes(body.clone()))
+            let bytes = slice.slice(skip..);
+            let (tree, error) = if media.is_none()
+                && let Some(trace) = syntax.standalone
+            {
+                trace(bytes.clone())
             } else {
-                from_report(&body, parameters.avc().inspect_pps(body.clone()))
-            }
-        }
-        crate::targets::H264_AVCC_CONFIG => from_report(
-            &slice,
-            AvcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
-        ),
-        crate::targets::HEVC_NALU => from_report(
-            &slice,
-            HevcNalUnit::inspect_bytes_with(slice.clone(), parameters.hevc()),
-        ),
-        crate::targets::HEVC_HVCC_CONFIG => from_report(
-            &slice,
-            HevcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
-        ),
-        crate::targets::AV1_CONFIG => from_report(
-            &slice,
-            Av1CodecConfigurationRecord::inspect_checked(slice.clone()),
-        ),
-        crate::targets::AV1_OBU => from_report(&slice, Av1Obu::inspect_bytes(slice.clone())),
-        crate::targets::AV1_SEQUENCE_HEADER => {
-            from_report(&slice, Av1SequenceHeader::inspect_bytes(slice.clone()))
-        }
-        crate::targets::VP8_FRAME => from_report(&slice, Vp8Frame::inspect_bytes(slice.clone())),
-        crate::targets::VP9_SUPERFRAME_INDEX => {
-            from_report(&slice, Vp9SuperframeIndex::inspect_bytes(slice.clone()))
-        }
-        crate::targets::VP9_FRAME_HEADER => {
-            from_report(&slice, Vp9Superframe::inspect_sample(slice.clone()))
+                (syntax.trace)(bytes.clone(), parameters)
+            };
+            (bytes, tree, error)
         }
         crate::targets::RTP_PACKET => inspect_rtp_packet(&slice),
         crate::targets::RTP_H264_PACKET => {
@@ -298,22 +221,22 @@ fn inspect_builtin(
         },
     };
 
-    if matches!(
-        target,
-        crate::targets::MP4_SAMPLE
-            | crate::targets::IVF_FRAME
-            | crate::targets::FLV_TAG
-            | crate::targets::AV1_OBU
-    ) && let Some(frame) = frame
-        .and_then(|id| session.frame(id))
-        .filter(|f| f.codec == crate::codecs::AV1)
+    if let Some(frame) = media
+        && let Some(binding) = bindings.get(&frame.codec)
+        && let Some(mount) = binding.mount
+        && (binding.syntax(target).is_some()
+            && binding
+                .configuration
+                .as_ref()
+                .is_none_or(|config| config.target != target)
+            || crate::syntax::profile(bindings, target).embeds_units)
         && let ByteBacking::StreamSlice { layer_range, .. } = &backing
     {
-        let failure = mount_frame_headers(session, frame, layer_range.start, &raw_bytes, &mut tree);
+        let failure = mount(session, frame, layer_range.start, &raw_bytes, &mut tree);
         error_message = error_message.or(failure);
     }
 
-    Ok(InspectView::new(
+    let mut view = InspectView::new(
         session,
         target,
         label,
@@ -321,96 +244,12 @@ fn inspect_builtin(
         raw_bytes,
         tree,
         error_message,
-    ))
-}
-/// Only the sequence active at the selected unit can establish its
-/// conditional header fields. A later sequence must not change this view.
-fn mount_frame_headers(
-    session: &AnalysisSession,
-    frame: &crate::MediaFrame,
-    base: usize,
-    raw: &Bytes,
-    tree: &mut SyntaxTree,
-) -> Option<String> {
-    let payloads: std::collections::HashMap<_, _> = tree
-        .nodes
-        .iter()
-        .filter(|n| n.name() == "payload")
-        .map(|n| (n.span.byte_range(), n.id))
-        .collect();
-    let mut error = None;
-    for &id in &frame.sub_units {
-        let Some(unit) = session.sub_unit(id) else {
-            continue;
-        };
-        if !matches!(
-            unit.kind,
-            crate::SubUnitKind::Tagged {
-                schema: crate::units::AV1_OBU,
-                code: 3 | 6
-            }
-        ) || unit.byte_range.start < base
-            || unit.byte_range.end - base > raw.len()
-        {
-            continue;
-        }
-        let Some(seq) = session
-            .presentation()
-            .action_for_unit(id)
-            .and_then(|a| a.configuration)
-            .and_then(|c| crate::ingest::av1::sequence(session, c))
-        else {
-            continue;
-        };
-        let end = unit.byte_range.end - base;
-        let Ok(obu) = Av1Obu::decode_exact(raw.slice(unit.byte_range.start - base..end)) else {
-            // The outer OBU inspector owns a framing failure.
-            continue;
-        };
-        if !matches!(
-            obu.header.obu_type,
-            Av1ObuType::Frame | Av1ObuType::FrameHeader
-        ) {
-            continue;
-        }
-        let start = end - obu.payload.len();
-        let Some(&parent) = payloads.get(&(start..end)) else {
-            continue;
-        };
-        let (report, _) = Av1FrameHeaderPrefix::inspect_prefix_with(
-            obu.payload,
-            Av1FrameContext {
-                sequence: seq,
-                obu_type: obu.header.obu_type,
-                extension: obu.header.extension,
-            },
-        );
-        if let Err(e) = report.parsed {
-            error.get_or_insert_with(|| e.to_string());
-        }
-        // Keep the same field paths before and after the full contextual
-        // read. The standalone prefix root is outside the OBU grammar.
-        let roots: Vec<_> = report
-            .tree
-            .nodes
-            .iter()
-            .filter(|n| n.parent == Some(wire_codec::NodeId(0)))
-            .map(|n| n.id)
-            .collect();
-        if let Err(e) = tree.try_graft(
-            parent,
-            wire_codec::Graft::Selected {
-                tree: &report.tree,
-                roots: &roots,
-                byte_shift: start as u32,
-            },
-        ) {
-            error.get_or_insert_with(|| e.to_string());
-        }
+    );
+    if let Some(binding) = media.and_then(|f| bindings.get(&f.codec)) {
+        view.profile.codec_roots = binding.roots;
     }
-    error
+    Ok(view)
 }
-
 fn inspect_rtp_packet(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
     let report = RtpTrivialPacket::inspect_bytes(slice.clone());
     let Ok(packet) = &report.parsed else {
@@ -452,6 +291,7 @@ fn inspect_rtp_packet(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
 }
 
 fn inspect_flv_tag_tree(
+    bindings: Bindings,
     slice: &Bytes,
     config: FlvConfig,
     parameters: &VideoParameters,
@@ -492,7 +332,8 @@ fn inspect_flv_tag_tree(
         let error = inspect_tag_frames(&mut tree, parent, range.start, body, syntax, framing);
         return (slice.clone(), tree, error);
     }
-    let Some((child, err)) = inspect_flv_payload(tag.body_with_filter.body, config, parameters)
+    let Some((child, err)) =
+        inspect_flv_payload(bindings, tag.body_with_filter.body, config, parameters)
     else {
         return (slice.clone(), tree, None);
     };
@@ -551,61 +392,27 @@ fn trace<T, E: std::fmt::Display>(report: InspectReport<T, E>) -> (SyntaxTree, O
     (report.tree, report.parsed.err().map(|e| e.to_string()))
 }
 
-/// Length prefixes, in-band parameter changes and codec syntax belong to
-/// the video sample regardless of the enclosing container.
-fn inspect_video_sample(
-    codec: CodecKind,
-    body: Bytes,
-    width: u8,
-    parameters: &VideoParameters,
-) -> Option<(SyntaxTree, Option<String>)> {
-    Some(match codec {
-        crate::codecs::AVC => trace(AvccNaluStream::inspect_bytes_with(
-            body,
-            (width, parameters.avc()),
-        )),
-        crate::codecs::HEVC => trace(HvccNaluStream::inspect_bytes_with(
-            body,
-            (width, parameters.hevc()),
-        )),
-        crate::codecs::AV1 => trace(Av1ObuStream::inspect_bytes(body)),
-        crate::codecs::VP8 => trace(Vp8Frame::inspect_bytes(body)),
-        crate::codecs::VP9 => trace(Vp9Superframe::inspect_sample(body)),
-        _ => return None,
-    })
-}
-
-fn vp_codec(codec: &CodecKind) -> Option<VpCodec> {
-    match codec.id() {
-        Some(crate::codecs::VP8_ID) => Some(VpCodec::Vp8),
-        Some(crate::codecs::VP9_ID) => Some(VpCodec::Vp9),
-        _ => None,
-    }
-}
-
 fn inspect_flv_payload(
+    bindings: Bindings,
     body: FLVTagBody,
     config: FlvConfig,
     parameters: &VideoParameters,
 ) -> Option<(SyntaxTree, Option<String>)> {
     Some(match body {
         FLVTagBody::Video { header, body } => {
-            let (codec, kind, _, sequence, _) = classify_video_header(&header);
+            let (codec, kind, _, sequence, _) = classify_video_header(&header, bindings);
             if kind == FrameKind::Signaling || (!sequence && body.is_empty()) {
                 return None;
             }
-            if !sequence {
-                let width = config.nalu_length_size(&codec).unwrap_or(0);
-                return inspect_video_sample(codec, body, width, parameters);
-            }
-            match codec {
-                crate::codecs::AVC => trace(AvcDecoderConfigurationRecord::inspect_bytes(body)),
-                crate::codecs::HEVC => trace(HevcDecoderConfigurationRecord::inspect_bytes(body)),
-                crate::codecs::AV1 => trace(Av1CodecConfigurationRecord::inspect_checked(body)),
-                crate::codecs::VP8 | crate::codecs::VP9 => trace(
-                    VpCodecConfigurationRecord::inspect_vpcc_flexible(body, vp_codec(&codec)?),
-                ),
-                _ => return None,
+            let binding = bindings.get(&codec)?;
+            if sequence {
+                (binding.configuration.as_ref()?.trace)(body, parameters)
+            } else {
+                (binding.sample)(
+                    body,
+                    Framing::Sample(config.nalu_length_size(binding.common)),
+                    parameters,
+                )
             }
         }
         FLVTagBody::Audio { header, body } => {

@@ -1,12 +1,264 @@
 use super::*;
 use rust_i18n::t;
 
-fn project_rows(tab: &analyzer_app::SessionState) -> Vec<SyntaxRow> {
+/// The outer list is indexed, not parsed. Only the active branch owns a
+/// syntax arena. Keep the arena's ids, byte origin and budgets unchanged.
+struct OutlineRows {
+    local: Vec<SyntaxRow>,
+    source: bool,
+    header: bool,
+    packets: bool,
+    item_count: usize,
+    active: Option<usize>,
+    only_path: bool,
+}
+
+impl OutlineRows {
+    fn new(tab: &SessionState, mut local: Vec<SyntaxRow>) -> Self {
+        let session = &tab.session;
+        let view = tab.inspect_view.as_ref();
+        let physical = view.and_then(|v| match &v.backing {
+            ByteBacking::StreamSlice { layer_range, .. } if tab.packet_branch.is_none() => {
+                Some(layer_range)
+            }
+            _ => None,
+        });
+        // A decoded attachment or a separate wire transcript has its own
+        // address space. Never synthesize a continuous file range for it.
+        let source = physical.is_some();
+        let header = session
+            .container_header_range
+            .as_ref()
+            .is_some_and(|r| !r.is_empty());
+        let packets = !session.packets.is_empty();
+        let active = physical.and_then(|range| {
+            let contains =
+                |r: &std::ops::Range<usize>| r.start <= range.start && range.end <= r.end;
+            if header
+                && session
+                    .container_header_range
+                    .as_ref()
+                    .is_some_and(contains)
+            {
+                return Some(0);
+            }
+            let frame = tab.inspected_frame().and_then(|id| session.frame(id));
+            let index = if packets {
+                let owns = |id: &analyzer_core::PacketId| {
+                    session.packet(*id).is_some_and(|p| contains(&p.byte_range))
+                };
+                tab.inspected_packet()
+                    .filter(owns)
+                    .or_else(|| {
+                        session
+                            .enclosing_packet(frame?)
+                            .map(|(id, _)| id)
+                            .filter(owns)
+                    })
+                    .or_else(|| {
+                        tab.selection
+                            .lineage_stack
+                            .active_node()?
+                            .packet_id
+                            .filter(owns)
+                    })
+                    .or_else(|| frame?.packet_ids.iter().copied().find(owns))?
+                    .0
+            } else {
+                frame.filter(|f| contains(&f.byte_range))?.id.0
+            };
+            Some(index as usize + usize::from(header))
+        });
+        let only_path = tab.syntax_scope.path_only;
+        let item_count = if !source || tab.source_folded {
+            0
+        } else if only_path {
+            usize::from(active.is_some())
+        } else {
+            usize::from(header)
+                + if packets {
+                    session.packets.len()
+                } else {
+                    session.frames.len()
+                }
+        };
+        if source {
+            for row in &mut local {
+                row.depth += 1 + usize::from(active.is_some());
+            }
+        }
+        Self {
+            local,
+            source,
+            header,
+            packets,
+            item_count,
+            active,
+            only_path,
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.source) + self.item_count + self.local.len()
+    }
+
+    fn start(&self) -> usize {
+        if !self.source {
+            return 0;
+        }
+        1 + self
+            .active
+            .map_or(0, |i| if self.only_path { 1 } else { i + 1 })
+    }
+
+    fn position(&self, id: NodeId) -> Option<usize> {
+        self.local
+            .iter()
+            .position(|row| !row.enclosing && row.id == id)
+            .map(|i| self.start() + i)
+    }
+
+    fn local_row(&self, index: usize) -> Option<SyntaxRow> {
+        index
+            .checked_sub(self.start())
+            .and_then(|i| self.local.get(i).copied())
+    }
+
+    fn item_index(&self, index: usize) -> Option<usize> {
+        if index == 0 || index >= self.len() || self.local_row(index).is_some() {
+            return None;
+        }
+        if self.only_path {
+            return self.active;
+        }
+        Some(
+            index
+                - 1
+                - if index >= self.start() {
+                    self.local.len()
+                } else {
+                    0
+                },
+        )
+    }
+
+    fn entry(
+        &self,
+        tab: &SessionState,
+        index: usize,
+    ) -> Option<(String, std::ops::Range<usize>, EntityAnchor)> {
+        let session = &tab.session;
+        if index == 0 && self.header {
+            return Some((
+                t!("syntax_source_header").into_owned(),
+                session.container_header_range.clone()?,
+                EntityAnchor::ContainerHeader,
+            ));
+        }
+        let at = index.checked_sub(usize::from(self.header))?;
+        if self.packets {
+            let p = session.packets.get(at)?;
+            Some((
+                p.summary.clone(),
+                p.byte_range.clone(),
+                EntityAnchor::Packet(p.id),
+            ))
+        } else {
+            let frame = session.frames.get(at)?;
+            Some((
+                format!("T{} · #{}  {}", frame.track_id.0, frame.id.0, frame.summary),
+                frame.byte_range.clone(),
+                EntityAnchor::Frame(frame.id),
+            ))
+        }
+    }
+
+    fn outer_row(
+        &self,
+        index: usize,
+        tab: &SessionState,
+        services: &AppServices,
+        width: gpui::Pixels,
+    ) -> gpui::AnyElement {
+        use crate::components::outline;
+        let depth = usize::from(index != 0);
+        let (label, range, expanded, action, disclosure) = if index == 0 {
+            (
+                tab.title.clone(),
+                0..tab.session.source.len(),
+                !tab.source_folded,
+                AppCommand::ToggleSyntaxSource,
+                AppCommand::ToggleSyntaxSource,
+            )
+        } else {
+            let Some(item) = self.item_index(index) else {
+                return div().into_any_element();
+            };
+            let Some((label, range, anchor)) = self.entry(tab, item) else {
+                return div().into_any_element();
+            };
+            let current = self.active == Some(item);
+            let show = AppCommand::SelectAnchor(anchor);
+            let toggle = if current {
+                AppCommand::ToggleSyntaxRecord
+            } else {
+                show.clone()
+            };
+            let action = if current && anchor == tab.selection.anchor {
+                toggle.clone()
+            } else {
+                show
+            };
+            (label, range, current && !tab.record_folded, action, toggle)
+        };
+        let size = crate::components::bytes(range.len());
+        let hint = format!("{label} · 0x{:X}–0x{:X} · {size}", range.start, range.end);
+        let dispatch = |command: AppCommand| {
+            let owner = attachments::TreeOwner::new(tab);
+            let services = services.clone();
+            move |_: &gpui::ClickEvent, w: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                if owner.current(&services, cx) {
+                    services.dispatch(command.clone(), Some(w), cx);
+                }
+            }
+        };
+        outline::item(("source-item", index), hint, false, depth, Some(expanded))
+            .on_click(dispatch(action))
+            .child(outline::indent(depth, width))
+            .child(
+                outline::disclosure(("source-disclosure", index), expanded)
+                    .on_click(dispatch(disclosure)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if expanded {
+                        colors::accent()
+                    } else {
+                        colors::text_primary()
+                    })
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(colors::text_secondary())
+                    .child(size),
+            )
+            .into_any_element()
+    }
+}
+
+fn project_rows(tab: &analyzer_app::SessionState) -> OutlineRows {
     #[cfg(feature = "diagnostics")]
     let span = tracing::trace_span!(target: "analyzer::perf", "Project syntax",
         session = tab.id.0, rows = tracing::field::Empty)
     .entered();
-    let rows = tab.syntax_rows();
+    let rows = OutlineRows::new(tab, tab.syntax_rows());
     #[cfg(feature = "diagnostics")]
     span.record("rows", rows.len());
     rows
@@ -27,11 +279,7 @@ impl BitstreamView {
             .selection
             .selected_node_id
             .and_then(|id| view.tree.get(id));
-        let row = selected_node.and_then(|n| {
-            visible_nodes
-                .iter()
-                .position(|r| !r.enclosing && r.id == n.id)
-        });
+        let row = selected_node.and_then(|n| visible_nodes.position(n.id));
         let reveal_byte = self.reveal.update(tab, row, store.last_scroll.as_ref());
         if let Some(index) = row.filter(|_| reveal_byte.is_some()) {
             self.path_scroll.scroll_to_item(1);
@@ -45,6 +293,7 @@ impl BitstreamView {
         let reveal = self.services.clone();
         let tree_width = self.tree_width;
         let panel = cx.entity().downgrade();
+        let top = self.tree_scroll.clone();
         let tree_pane = div()
             .id("syntax-outline")
             .role(gpui::Role::Tree)
@@ -88,6 +337,15 @@ impl BitstreamView {
                         )
                     })
                     .child(div().flex_1())
+                    .when(visible_nodes.source, |el| {
+                        el.child(
+                            icon_button("tree-top", IconName::ArrowUp, t!("syntax_source_top"))
+                                .on_click(move |_, w, _| {
+                                    top.scroll_to_item(0, ScrollStrategy::Center);
+                                    w.refresh();
+                                }),
+                        )
+                    })
                     .when(hidden, |el| {
                         el.child(
                             action("reveal-current")
@@ -282,14 +540,16 @@ impl BitstreamView {
     fn outline_rows(
         &self,
         view: &Arc<InspectView>,
-        visible_nodes: Vec<SyntaxRow>,
+        visible_nodes: OutlineRows,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        use crate::components::slots::RowScroll;
+        use gpui_kit::component::scroll::Scrollbar;
         let services = self.services.clone();
         let tree_view = view.clone();
         let tab = services.engine.read(cx).active_tab();
         let enclosing_view = tab.packet_branch.as_ref().map(|b| b.parent.clone());
-        let tree_width = self.tree_width;
+        let tree_width = (self.tree_width - Scrollbar::width()).max(px(0.));
         let scale = crate::design::current().text_size.factor();
         let logical_width = tree_width / scale;
         let columns = if logical_width >= px(590.) {
@@ -300,11 +560,12 @@ impl BitstreamView {
             172.
         };
         let deepest = visible_nodes
+            .local
             .iter()
             .enumerate()
             .max_by_key(|(_, row)| row.depth)
-            .map(|(index, _)| index);
-        gpui::uniform_list(
+            .map(|(index, _)| index + visible_nodes.start());
+        let list = gpui::uniform_list(
             "syntax-tree-scroll",
             visible_nodes.len(),
             move |range, _, cx| {
@@ -315,7 +576,9 @@ impl BitstreamView {
                 let tab = services.engine.read(cx).active_tab();
                 range
                     .map(|index| {
-                        let row = visible_nodes[index];
+                        let Some(row) = visible_nodes.local_row(index) else {
+                            return visible_nodes.outer_row(index, tab, &services, logical_width);
+                        };
                         let owner = if row.enclosing {
                             enclosing_view.as_ref().unwrap_or(&tree_view)
                         } else {
@@ -339,9 +602,15 @@ impl BitstreamView {
         .with_width_from_item(deepest)
         .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
         .track_scroll(&self.tree_scroll)
-        .flex_1()
-        .min_h_0()
-        .w_full()
+        .size_full();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .pr(Scrollbar::width())
+            .child(list)
+            .child(RowScroll::scrollbar("syntax-vertical", &self.tree_scroll))
     }
 
     /// Timing mounts the very same virtual outline, with no hex canvas,
@@ -388,9 +657,7 @@ impl BitstreamView {
         };
         let rows = project_rows(tab);
         let selected = tab.selection.selected_node_id;
-        let row = rows
-            .iter()
-            .position(|r| !r.enclosing && Some(r.id) == selected);
+        let row = selected.and_then(|id| rows.position(id));
         if self
             .reveal
             .update(tab, row, store.last_scroll.as_ref())
@@ -486,5 +753,69 @@ impl BitstreamView {
             .when(self.focus_handle.is_focused(window), |el| {
                 el.text_color(colors::text_primary())
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_core::FrameId;
+
+    #[test]
+    fn source_outline_mounts_the_active_sample_only_in_its_enclosing_packet() {
+        let bytes = include_bytes!("../../../../decode/tests/audio.mp4").as_slice();
+        let session = analyzer_inputs::Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
+        let (mut engine, _) =
+            analyzer_app::WorkspaceEngine::new(vec![("audio".into(), None, session)]);
+        let frame = FrameId(3);
+        engine.reduce(AppCommand::OpenInView {
+            view: analyzer_app::AnalysisView::Bitstream,
+            anchor: EntityAnchor::Frame(frame),
+        });
+        let tab = engine.active_tab();
+        let (packet, _) = tab
+            .session
+            .enclosing_packet(tab.session.frame(frame).unwrap())
+            .unwrap();
+        let rows = project_rows(tab);
+        assert!(rows.source);
+        assert!(rows.local.iter().all(|r| (2..=3).contains(&r.depth)));
+        assert_eq!(rows.item_count, tab.session.packets.len());
+        assert_eq!(rows.len(), rows.local.len() + rows.item_count + 1);
+        let at = rows
+            .position(tab.selection.selected_node_id.unwrap())
+            .unwrap();
+        let mut packets = Vec::new();
+        for i in 1..rows.len() {
+            if let Some(item) = rows.item_index(i) {
+                let (_, bytes, anchor) = rows.entry(tab, item).unwrap();
+                assert!(!bytes.is_empty());
+                if i + 1 == at {
+                    assert_eq!(anchor, EntityAnchor::Packet(packet));
+                }
+                packets.push(anchor);
+            } else {
+                assert!(rows.local_row(i).is_some());
+            }
+        }
+        assert!(
+            packets.iter().copied().eq(tab
+                .session
+                .packets
+                .iter()
+                .map(|p| EntityAnchor::Packet(p.id)))
+        );
+        let before = tab.current_position();
+        engine.reduce(AppCommand::ToggleSyntaxRecord);
+        assert_eq!(project_rows(engine.active_tab()).len(), 1 + packets.len());
+        engine.reduce(AppCommand::ToggleSyntaxSource);
+        assert_eq!(project_rows(engine.active_tab()).len(), 1);
+        engine.reduce(AppCommand::RevealSyntaxField);
+        assert_eq!(engine.active_tab().current_position(), before);
+        assert_eq!(project_rows(engine.active_tab()).len(), rows.len());
+        engine.reduce(AppCommand::SelectAnchor(packets[0]));
+        let tab = engine.active_tab();
+        assert_eq!(project_rows(tab).active, Some(0));
+        assert!(tab.syntax_rows().iter().all(|r| r.depth <= 1));
     }
 }

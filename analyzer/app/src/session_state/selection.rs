@@ -352,6 +352,8 @@ impl SessionState {
             .zip(selection.selected_node_id)
             .map(|(view, id)| self.field_position(view, id));
         NavEntry {
+            audio_track: self.navigation.audio_track,
+            video_track: self.navigation.video_track,
             anchor: selection.anchor,
             role: selection.preferred_role,
             codec_unit: selection.active_codec_unit(),
@@ -391,6 +393,8 @@ impl SessionState {
             )
         };
         self.analysis_view = entry.view;
+        self.navigation.audio_track = entry.audio_track;
+        self.navigation.video_track = entry.video_track;
         self.video_focus = entry.video;
         self.audio_focus = entry.audio;
         self.aligned_from = entry.aligned_from;
@@ -554,6 +558,7 @@ impl SessionState {
                 _ if matches!(anchor, EntityAnchor::TrackTime { .. }) => self.analysis_view,
                 _ => AnalysisView::Bitstream,
             };
+            self.remember_media_track();
         }
         effects
     }
@@ -629,6 +634,9 @@ impl SessionState {
         self.cancel_unit_request();
         self.unit_failure = None;
         self.packet_branch = None;
+        self.expanded_paths.clear();
+        self.source_folded = false;
+        self.record_folded = false;
         self.watched_fields.clear();
         self.selection.selected_node_id = None;
         self.selection.selected_byte_offset = None;
@@ -674,9 +682,11 @@ impl SessionState {
                     }
                 }
                 if let Some(id) = picked {
+                    // Open only the root and the path to an explicit target.
+                    // Newly decoded subtrees follow the same disclosure rule.
                     for anc_id in view.tree.ancestors_and_self(id) {
                         let path = view.tree.node_path(anc_id);
-                        self.collapsed_paths.remove(&(view.target, path));
+                        self.expanded_paths.insert((view.target, path));
                     }
                 }
                 self.selection.selected_node_id = picked;
@@ -691,8 +701,8 @@ impl SessionState {
                 // Open a new record at its HTTP framing. A byte pick or an explicit
                 // disclosure reveals the packet list inside the payload.
                 if let Some(payload) = view.transport_payload() {
-                    self.collapsed_paths
-                        .insert((view.target, view.tree.node_path(payload)));
+                    self.expanded_paths
+                        .remove(&(view.target, view.tree.node_path(payload)));
                 }
                 self.inspect_view = Some(Arc::new(view));
                 self.refresh_watches();
@@ -725,20 +735,77 @@ impl SessionState {
     pub(crate) fn select_syntax_node(&mut self, id: NodeId) -> Option<NodeId> {
         let view = self.inspect_view.as_ref()?;
         let node = view.tree.get(id)?;
+        self.source_folded = false;
+        self.record_folded = false;
         self.unit_request = None;
         if let Some(failure) = &mut self.unit_failure {
             failure.restore = None;
         }
         if let Some(parent) = node.parent {
             for ancestor in view.tree.ancestors_and_self(parent) {
-                self.collapsed_paths
-                    .remove(&(view.target, view.tree.node_path(ancestor)));
+                self.expanded_paths
+                    .insert((view.target, view.tree.node_path(ancestor)));
             }
         }
         self.live.pin();
         self.selection.selected_node_id = Some(id);
         self.selection.selected_byte_offset = None;
         Some(id)
+    }
+
+    pub(crate) fn reveal_unit_source(
+        &mut self,
+        origin: analyzer_playback::prediction::UnitOrigin,
+    ) -> Vec<AppEffect> {
+        let Some(frame) = origin
+            .resolve(&self.session)
+            .and_then(|unit| self.session.frame(unit.frame_id))
+        else {
+            return Vec::new();
+        };
+        let Some(current) = self
+            .selection
+            .selected_frame
+            .and_then(|id| self.session.frame(id))
+        else {
+            return Vec::new();
+        };
+        if current.track_id != frame.track_id || current.codec != frame.codec {
+            return Vec::new();
+        }
+        let anchor = EntityAnchor::SubUnit(origin.unit);
+        let effects = self.open_in_view(AnalysisView::Bitstream, anchor);
+        if self.selection.anchor != anchor || self.analysis_view != AnalysisView::Bitstream {
+            return effects;
+        }
+        if let Some(slot) = self.selection.lineage_stack.slots.iter().position(|s| {
+            s.role == LayerRole::CodecUnit
+                && s.siblings
+                    .iter()
+                    .any(|n| n.sub_unit_id == Some(origin.unit))
+        }) {
+            self.selection
+                .restore_codec_unit(origin.unit, LayerRole::CodecUnit);
+            self.select_lineage_slot(slot);
+        }
+        // Only a verified mounted unit can convert a local bit coordinate
+        // into this view. A fragmented sample can have many physical ranges.
+        let Some(byte) = self
+            .inspect_view
+            .as_ref()
+            .and_then(|view| view.region_for_unit(&self.session, origin.unit))
+            .and_then(|region| {
+                region
+                    .start
+                    .checked_add(u32::try_from(origin.bits.start / 8).ok()?)
+            })
+        else {
+            return effects;
+        };
+        self.select_bit(BitPos::new(byte, (origin.bits.start % 8) as u8));
+        self.inspector_data_mode = InspectorDataMode::ForceHex;
+        self.ensure_field_visible();
+        effects
     }
 
     pub(crate) fn reveal_audio_source(
@@ -913,6 +980,70 @@ mod tests {
     use analyzer_inputs::{
         HttpPartKind, SignalingEvent, TransportEvent, TransportId, WireRecord, demo,
     };
+
+    #[test]
+    fn block_links_are_local_to_the_exact_input_revision_and_coded_unit() {
+        use analyzer_playback::prediction::UnitOrigin;
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "linked.h264",
+            include_bytes!("../../../decode/tests/avc_cavlc.h264")
+                .as_slice()
+                .into(),
+            Some(std::path::Path::new("linked.h264")),
+        )
+        .unwrap();
+        let frame = session
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.kind == analyzer_core::FrameKind::VideoKey)
+            .unwrap();
+        let slices = &session.picture_references(frame.id).unwrap().slices;
+        let first = slices[0].sub_unit_id;
+        let unit = slices[1].sub_unit_id;
+        let link = UnitOrigin {
+            source_id: session.source_id,
+            revision: session.revision,
+            unit,
+            bits: 41..47,
+        };
+        let mut tab = SessionState::new(SessionId(1), "linked".into(), None, false, session).0;
+        tab.select_anchor(EntityAnchor::SubUnit(first), true);
+        for stale in [
+            UnitOrigin {
+                source_id: analyzer_core::SourceId::allocate(),
+                ..link.clone()
+            },
+            UnitOrigin {
+                revision: u64::MAX,
+                ..link.clone()
+            },
+            UnitOrigin {
+                unit: SubUnitId(u32::MAX),
+                ..link.clone()
+            },
+            UnitOrigin {
+                bits: 6..6,
+                ..link.clone()
+            },
+            UnitOrigin {
+                bits: 41..u64::MAX,
+                ..link.clone()
+            },
+        ] {
+            assert!(tab.reveal_unit_source(stale).is_empty());
+            assert_eq!(tab.selection.anchor, EntityAnchor::SubUnit(first));
+        }
+        tab.reveal_unit_source(link);
+        assert_eq!(tab.selection.selected_sub_unit, Some(unit));
+        let view = tab.inspect_view.as_ref().unwrap();
+        let region = view.region_for_unit(&tab.session, unit).unwrap();
+        assert_eq!(
+            tab.selection.selected_byte_offset,
+            Some(region.start as usize + 5)
+        );
+        assert_eq!(tab.inspector_data_mode, InspectorDataMode::ForceHex);
+    }
 
     #[test]
     fn annex_b_nal_and_packet_selection_stay_paired_after_restoring_a_sibling() {

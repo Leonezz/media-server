@@ -6,6 +6,7 @@ pub mod dependencies;
 pub mod files;
 pub mod reference_scan;
 pub mod thumbnails;
+pub mod video_preview;
 pub mod waveforms;
 
 use std::{

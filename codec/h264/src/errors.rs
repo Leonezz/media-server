@@ -18,6 +18,8 @@ pub enum H264CodecError {
     ParameterField { field: &'static str },
     #[error("invalid AVC parameter set escape at byte {offset}")]
     ParameterEscape { offset: usize },
+    #[error("missing H.264 PPS #{id} for slice header")]
+    MissingPps { id: u8 },
     #[error("PPS requires unavailable SPS {id}")]
     MissingSps { id: u8 },
     #[error("AVC {field} value {actual} outside {min}..={max}", min = u8::MIN, max = u8::MAX)]
@@ -58,6 +60,7 @@ impl Diagnostic for H264CodecError {
             Self::ForbiddenZeroBitSet(_) => reason!("h264.forbidden_bit"),
             Self::ParameterField { field } => reason!("h264.parameter_field", field),
             Self::ParameterEscape { offset } => reason!("h264.parameter_escape", offset),
+            Self::MissingPps { id } => reason!("h264.missing_pps", id),
             Self::MissingSps { id } => reason!("h264.missing_sps", id),
             Self::UnknownNaluType(kind) => reason!("h264.nalu_type", kind),
             Self::UnsignedByteRange {

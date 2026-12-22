@@ -489,7 +489,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                 let delta = if dx.abs() >= dy.abs() { dx } else { dy };
                 if delta.abs() > 0.1 {
                     vp_scroll.update(cx, |vp, cx| {
-                        if ev.modifiers.control || ev.modifiers.platform {
+                        if crate::interaction::timeline_scroll_zoom(ev) {
                             let x = f32::from(ev.position.x - vp.timeline_bounds.get().origin.x);
                             let factor = (delta / 200.).exp().clamp(0.5, 2.);
                             vp.zoom_timeline_at(vp.timeline_zoom * factor, x, total_width);

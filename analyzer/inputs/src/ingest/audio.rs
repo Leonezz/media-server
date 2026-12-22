@@ -392,6 +392,11 @@ pub(super) fn read(
                 error.diagnostic_or("audio.frame").code()
             ),
         };
+        stream.draft.container_configs.project = Some(|configs, id| {
+            Some(super::RecordMetadata::epoch(
+                configs.elementary.at(id)?.epoch,
+            ))
+        });
         stream.draft.container_configs.elementary.record(
             FrameId(record_id(index)?),
             result.ok(),

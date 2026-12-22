@@ -100,6 +100,8 @@ Open `capture.flv` to inspect what came back. To follow the film exactly, open t
 
 Use Audio to listen to the same interval, or export a clip starting at the previous keyframe. Picture previews and block-level detail depend on the codec and profile. See [Analyzer architecture and limits](analyzer/ARCHITECTURE.md).
 
+**In builds from `master`**, select a track in Video or Audio. With a single video picture open, press **Space** for a silent preview in presentation order. Press **Space** again to inspect the picture on screen.
+
 ### yams-probe
 
 Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sample. Use a fresh filename for the output.
@@ -152,7 +154,7 @@ Run `npm ci` and `npm run build:pages` in `studio/` with Node.js 22 to build the
 
 [Design notes](docs/design/) · [Technical reference (中文)](docs/reference.md) · [Monitoring](config/monitoring/) · [Report an issue](https://github.com/Leonezz/media-server/issues)
 
-The [workspace manifest](Cargo.toml) declares MIT. Run `yams-analyzer --decoder-notices` for bundled decoder notices.
+The [workspace manifest](Cargo.toml) declares MIT.
 
 <details>
 <summary>Project token usage</summary>

@@ -40,6 +40,7 @@ pub enum AppCommand {
     // Workspace navigation
     SetEditingInput(bool),
     SetAnalysisView(AnalysisView),
+    SelectMediaTrack(TrackId),
     /// A cross-view drill-down is a single Back step.
     OpenInView {
         view: AnalysisView,
@@ -69,6 +70,7 @@ pub enum AppCommand {
     SetAudioSample(Option<usize>),
     /// Follow one physical fragment of the evidence for a decoded sample.
     RevealAudioSource(analyzer_playback::AudioOrigin),
+    RevealUnitSource(analyzer_playback::prediction::UnitOrigin),
     SetVideoComparison(Option<crate::VideoComparison>),
     SwapPinnedFrame {
         from: FrameId,
@@ -132,6 +134,8 @@ pub enum AppCommand {
     SetSyntaxScope(crate::SyntaxScope),
     RevealSyntaxField,
     FoldSyntaxRoots,
+    ToggleSyntaxSource,
+    ToggleSyntaxRecord,
     LeavePacket,
     OpenSyntaxAttachment {
         node: NodeId,
@@ -168,6 +172,8 @@ pub enum AppCommand {
     ApplyFilterPreset(FilterPreset),
     ToggleFilterMode,
     ToggleTrackFilter(TrackId),
+    /// Show one track, or restore all tracks without clearing a record query.
+    FilterToTrack(Option<TrackId>),
     ToggleQuickKeyframes,
     ToggleQuickErrors,
     ToggleQuickVideo,

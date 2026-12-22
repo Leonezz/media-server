@@ -7,29 +7,28 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+analyzer-core.workspace = true
 analyzer-playback.workspace = true
 analyzer-inputs.workspace = true
 yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror.workspace = true
 tracing.workspace = true
 tokio-util.workspace = true
-openh264.workspace = true
-openh264-sys2.workspace = true
-h264r-common.workspace = true
-h264r-decoder.workspace = true
-rusty_h265.workspace = true
+wire-codec.workspace = true
+codec-common.workspace = true
+
 symphonia-core.workspace = true
 symphonia-codec-aac.workspace = true
 opus.workspace = true
 codec-aac.workspace = true
 codec-opus.workspace = true
-codec-common.workspace = true
 codec-mp3 = { workspace = true, features = ["decode"] }
 codec-ac3 = { workspace = true, features = ["decode"] }
-analyzer-core.workspace = true
-wire-codec.workspace = true
-codec-h264.workspace = true
-codec-hevc.workspace = true
+
+codec-h264 = { workspace = true, features = ["decode"] }
+
+codec-hevc = { workspace = true, features = ["decode"] }
+
 codec-av1 = { workspace = true, features = ["decode"] }
 codec-vp8 = { workspace = true, features = ["decode"] }
 codec-vp9 = { workspace = true, features = ["decode"] }

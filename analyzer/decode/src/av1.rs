@@ -8,12 +8,12 @@ use crate::{
     video::{DecodePurpose, PictureDecoder},
 };
 use analyzer_core::{
-    AnalysisSession, FrameId, MediaFrame, SubUnitId, SubUnitKind,
+    AnalysisSession, FrameId, MediaFrame, SourceId, SubUnitId, SubUnitKind,
     presentation::{ActionKind, ConfigurationId, DecodeAction, MissingDependency, PictureId},
 };
 use analyzer_inputs::units;
 use analyzer_playback::{
-    DecodedVideoFrame, FrameError,
+    DecodedVideoFrame, FrameError, PlaneLayout,
     frame::YuvMatrix,
     regions::{PictureUse, PictureUses},
 };
@@ -44,6 +44,9 @@ struct State {
 mod blocks;
 
 struct Map {
+    source_id: SourceId,
+    revision: u64,
+    layout: PlaneLayout,
     grain: Option<Arc<Frame>>,
     picture: PictureId,
     units: Vec<SubUnitId>,
@@ -337,6 +340,9 @@ impl Av1Decoder {
                         }
                         if let Some(inspection) = read.inspection {
                             observation = Some(Map {
+                                source_id: s.source_id,
+                                revision: s.revision,
+                                layout: plane_layout(read.color),
                                 picture,
                                 grain: None,
                                 units: tile_units(s, a),
@@ -375,6 +381,10 @@ impl Av1Decoder {
     }
 }
 
+fn plane_layout(color: Av1ColorConfig) -> PlaneLayout {
+    PlaneLayout::from_subsampling(color.mono_chrome, color.subsampling_x, color.subsampling_y)
+}
+
 fn preview(
     record: &MediaFrame,
     picture: Arc<Frame>,
@@ -389,13 +399,16 @@ fn preview(
     }
     let depth = picture.bit_depth;
     let plane = |p: usize| {
-        picture.planes[p]
-            .rows()
+        let Some(src) = picture.planes.get(p) else {
+            return Vec::new();
+        };
+        src.rows()
             .flatten()
             .map(|&v| (v >> (depth - 8)) as u8)
             .collect()
     };
     DecodedVideoFrame {
+        layout: plane_layout(color),
         blocks: map.map(analyzer_playback::BlockMap::new),
         block_error: None,
         source_bit_depth: depth,

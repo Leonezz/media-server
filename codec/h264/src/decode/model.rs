@@ -1,0 +1,329 @@
+//! Codec-owned picture, macroblock and optional point observations. Positions
+//! are absolute in the coded picture unless explicitly marked as visible.
+
+use std::sync::Arc;
+
+use super::{
+    DecodeError::{Invalid, Limit, Unsupported},
+    Result, Sample,
+};
+use crate::{
+    picture::Picture,
+    slice::{AvcParameterSets, SliceHeader, SliceType},
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+};
+
+/// A complete type 1 or 5 NAL (no Annex B start code or length prefix).
+#[derive(Clone, Copy)]
+pub struct Slice<'a> {
+    pub nal: &'a [u8],
+    pub parameters: &'a AvcParameterSets,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capture {
+    /// Retain the macroblock map after the picture has been filtered.
+    pub blocks: bool,
+    /// Coded luma coordinates inside the visible crop, before display translation.
+    pub point: Option<(u32, u32)>,
+}
+
+#[derive(Debug)]
+pub struct DecodedPicture {
+    /// Input identity, independent of presentation order and frame_num wrap.
+    pub id: u32,
+    pub picture: Picture,
+    /// Identities released in presentation order by the decoded picture buffer.
+    pub ready: Vec<u32>,
+    /// Pending pictures discarded by no_output_of_prior_pics_flag.
+    pub discarded: Vec<u32>,
+    pub pixels: Arc<Pixels>,
+    /// VUI values from the active sequence, not from a different sample description.
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: bool,
+    pub slices: Vec<SliceInfo>,
+    /// Raster order, including the coded padding outside the visible window.
+    pub blocks: Option<Vec<Macroblock>>,
+    pub sample: Option<Sample>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Rect {
+    pub(super) fn square(x: usize, y: usize, size: usize) -> Self {
+        Self {
+            x: x as u32,
+            y: y as u32,
+            width: size as u32,
+            height: size as u32,
+        }
+    }
+
+    pub(super) fn contains(self, (x, y): (u32, u32)) -> bool {
+        x >= self.x && y >= self.y && x - self.x < self.width && y - self.y < self.height
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub width: u32,
+    pub height: u32,
+    pub crop: Rect,
+    pub bit_depth: u8,
+    pub chroma: ChromaFormatIdc,
+}
+
+impl Geometry {
+    pub(super) fn from_sps(sps: &Sps) -> Result<Self> {
+        if !sps.frame_mbs_only() {
+            return Err(Unsupported("field coding or MBAFF"));
+        }
+        let chroma = sps
+            .get_chroma_format_idc()
+            .unwrap_or(ChromaFormatIdc::Chroma420);
+        if !matches!(
+            chroma,
+            ChromaFormatIdc::Monochrome | ChromaFormatIdc::Chroma420
+        ) {
+            return Err(Unsupported("chroma format"));
+        }
+        if sps.get_bit_depth_luma_minus8().unwrap_or(0) != 0
+            || sps.get_bit_depth_chroma_minus8().unwrap_or(0) != 0
+        {
+            return Err(Unsupported("sample bit depth"));
+        }
+        let mb_width = sps.pic_width_in_mbs_minus1.saturating_add(1);
+        let mb_height = sps.pic_height_in_map_units_minus1.saturating_add(1);
+        // Annex A level 6.2 MaxFS. Bound each dimension too, before allocating
+        // even a row of pixels or narrowing to the public coordinate type.
+        if mb_width > 1055 || mb_height > 1055 || mb_width * mb_height > 139264 {
+            return Err(Limit("picture dimensions"));
+        }
+        let width = sps.get_video_width();
+        let height = sps.get_video_height();
+        if width == 0 || height == 0 {
+            return Err(Invalid("frame crop"));
+        }
+        let scale = if chroma == ChromaFormatIdc::Chroma420 {
+            2
+        } else {
+            1
+        };
+        let (x, y) = sps.frame_cropping.as_ref().map_or((0, 0), |crop| {
+            (
+                crop.frame_crop_left_offset * scale,
+                crop.frame_crop_top_offset * scale,
+            )
+        });
+        Ok(Self {
+            width: mb_width as u32 * 16,
+            height: mb_height as u32 * 16,
+            crop: Rect {
+                x: x as u32,
+                y: y as u32,
+                width: width as u32,
+                height: height as u32,
+            },
+            bit_depth: 8,
+            chroma,
+        })
+    }
+
+    pub fn plane_count(self) -> usize {
+        if self.chroma == ChromaFormatIdc::Monochrome {
+            1
+        } else {
+            3
+        }
+    }
+
+    pub(super) fn stride(self) -> usize {
+        self.width as usize / 16
+    }
+
+    pub(super) fn count(self) -> usize {
+        self.stride() * (self.height as usize / 16)
+    }
+
+    pub(super) fn origin(self, address: usize) -> [usize; 2] {
+        [
+            16 * (address % self.stride()),
+            16 * (address / self.stride()),
+        ]
+    }
+}
+
+/// Native Y, Cb and Cr, with no chroma synthesis for monochrome sequences.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pixels {
+    pub geometry: Geometry,
+    pub planes: Vec<Plane>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plane {
+    pub width: usize,
+    pub height: usize,
+    pub crop: Rect,
+    pub samples: Vec<u8>,
+}
+
+impl Plane {
+    pub fn visible_rows(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let x = self.crop.x as usize;
+        let end = x + self.crop.width as usize;
+        self.samples
+            .chunks_exact(self.width)
+            .skip(self.crop.y as usize)
+            .take(self.crop.height as usize)
+            .map(move |r| &r[x..end])
+    }
+
+    pub(super) fn at(&self, x: usize, y: usize) -> u8 {
+        self.samples[y * self.width + x]
+    }
+
+    pub(super) fn region(&self, rect: Rect) -> Vec<u8> {
+        let mut out = Vec::with_capacity((rect.width * rect.height) as usize);
+        for y in rect.y..rect.y + rect.height {
+            let start = y as usize * self.width + rect.x as usize;
+            out.extend_from_slice(&self.samples[start..start + rect.width as usize]);
+        }
+        out
+    }
+}
+
+impl Pixels {
+    pub(super) fn new(geometry: Geometry) -> Self {
+        let planes = (0..geometry.plane_count())
+            .map(|component| {
+                let shift = usize::from(component != 0);
+                let width = (geometry.width as usize) >> shift;
+                let height = (geometry.height as usize) >> shift;
+                let crop = geometry.crop;
+                Plane {
+                    width,
+                    height,
+                    samples: vec![0; width * height],
+                    crop: Rect {
+                        x: crop.x >> shift,
+                        y: crop.y >> shift,
+                        width: crop.width >> shift,
+                        height: crop.height >> shift,
+                    },
+                }
+            })
+            .collect();
+        Self { geometry, planes }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliceInfo {
+    pub kind: SliceType,
+    pub cabac: bool,
+    pub first_mb: u32,
+    pub macroblocks: u32,
+    pub initial_qp: u8,
+    /// Some encoders set spare low bits in the final arithmetic byte.
+    /// They carry no bins. Retain this nonconformance without dropping
+    /// otherwise complete pictures.
+    pub nonzero_cabac_alignment: bool,
+    pub filter: Filter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Filter {
+    pub disable_idc: u8,
+    pub alpha_c0: i8,
+    pub beta: i8,
+}
+
+impl From<&SliceHeader> for Filter {
+    fn from(h: &SliceHeader) -> Self {
+        Self {
+            disable_idc: h.disable_deblocking_filter_idc.unwrap_or(0),
+            alpha_c0: 2 * h.slice_alpha_c0_offset_div2.unwrap_or(0) as i8,
+            beta: 2 * h.slice_beta_offset_div2.unwrap_or(0) as i8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    IntraNxN,
+    Intra16(u8),
+    Pcm,
+    Inter,
+    Direct,
+    Skip,
+}
+
+impl Mode {
+    pub fn intra(self) -> bool {
+        matches!(self, Self::IntraNxN | Self::Intra16(_) | Self::Pcm)
+    }
+}
+
+/// All sub-block arrays are in raster order, including the CAVLC 8×8
+/// sub-lists. DC belongs to the whole component, independently of AC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Macroblock {
+    pub slice_index: u32,
+    pub mode: Mode,
+    /// Absent for skips. Raw syntax is kept separate from the effective mode.
+    pub mb_type: Option<u8>,
+    pub sub_mb_type: Option<[u8; 4]>,
+    pub qp: [u8; 3],
+    pub pattern: u8,
+    pub transform_8x8: Option<bool>,
+    pub intra_modes: [u8; 16],
+    pub chroma_mode: Option<u8>,
+    pub luma: [u8; 16],
+    pub chroma_ac: [[u8; 4]; 2],
+    pub dc: [u8; 3],
+    pub cells: [Cell; 16],
+}
+
+impl Macroblock {
+    pub(super) fn new(slice_index: u32) -> Self {
+        Self {
+            slice_index,
+            mode: Mode::Skip,
+            mb_type: None,
+            sub_mb_type: None,
+            qp: [0; 3],
+            pattern: 0,
+            transform_8x8: None,
+            intra_modes: [2; 16],
+            chroma_mode: None,
+            luma: [0; 16],
+            chroma_ac: [[0; 4]; 2],
+            dc: [0; 3],
+            cells: [Cell::default(); 16],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cell {
+    pub direct: bool,
+    pub motion: [Option<Motion>; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Motion {
+    pub index: u8,
+    /// True only if a ref_idx syntax element selected this slot.
+    pub index_coded: bool,
+    /// Quarter-luma-sample units.
+    pub vector: [i16; 2],
+    /// None for skip and direct even when their displacement is nonzero.
+    pub difference: Option<[i16; 2]>,
+}

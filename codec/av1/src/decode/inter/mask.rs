@@ -44,16 +44,16 @@ pub(super) fn difference(a: i32, b: i32, bits: u32, invert: bool) -> i32 {
 }
 
 pub(super) fn at(mask: &[u8], area: Area, x: usize, y: usize) -> i32 {
-    if area.plane == 0 {
-        return i32::from(mask[y * area.w + x]);
+    // Average the corresponding luma mask exactly once (§7.11.3.12).
+    let stride = area.w << area.sx;
+    let start = (y << area.sy) * stride + (x << area.sx);
+    let mut sum = 0;
+    for dy in 0..=area.sy {
+        for dx in 0..=area.sx {
+            sum += i32::from(mask[start + dy * stride + dx]);
+        }
     }
-    let stride = area.w * 2;
-    let k = 2 * (y * stride + x);
-    let sum = [k, k + 1, k + stride, k + stride + 1]
-        .map(|i| i32::from(mask[i]))
-        .into_iter()
-        .sum();
-    round2(sum, 2)
+    round2(sum, (area.sx + area.sy) as u32)
 }
 
 fn specification(w: usize, h: usize, index: u8) -> (u8, usize, usize) {

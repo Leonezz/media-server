@@ -59,6 +59,7 @@ pub(super) fn display_bytes(value: &SyntaxValue, meaning: Option<&str>) -> usize
 pub(crate) struct SyntaxTreeBuilder {
     tree: SyntaxTree,
     scope_stack: Vec<NodeId>,
+    escaped_partitions: Vec<NodeId>,
     usage: Usage,
     omitted: bool,
 }
@@ -384,7 +385,13 @@ impl SyntaxTreeBuilder {
         mut tree: SyntaxTree,
     ) {
         if !self.tree.get(parent).is_some_and(|node| {
-            node.span.start.byte == start && node.span.wire_bits() == tree.nodes[0].span.wire_bits()
+            // A separately inspected prefix may end in the middle of the
+            // first symbol byte. The partition still belongs to this exact
+            // field and ends at its declared physical end.
+            let span = tree.nodes[0].span;
+            node.span.start.byte == start
+                && span.start.to_wire_bits() <= span.end.to_wire_bits()
+                && node.span.wire_bits() == span.end.to_wire_bits()
         }) {
             self.push_diagnostic(
                 NodeId(0),
@@ -413,6 +420,9 @@ impl SyntaxTreeBuilder {
         if clipped {
             tree.nodes.truncate(free);
             tree.diagnostics.retain(|d| d.node_id.index() < free);
+        }
+        if !tree.ebsp_escapes.is_empty() {
+            self.escaped_partitions.push(parent);
         }
         self.mount_at_node(parent, start, start, tree);
         self.omitted |= clipped;
@@ -510,6 +520,22 @@ impl SyntaxTreeBuilder {
         };
 
         self.exit_scope(NodeId(0), end, effective_bits, err_status);
+
+        // Detached partitions can close out of order, while an unrelated
+        // sibling is open. Adjust their actual enclosing byte fields once
+        // all scopes have their final ends, without charging that sibling.
+        for partition in self.escaped_partitions {
+            let mut ancestor = Some(partition);
+            while let Some(id) = ancestor {
+                let node = &mut self.tree.nodes[id.index()];
+                crate::inspect::arithmetic::account_escapes(
+                    &mut node.span,
+                    &self.tree.ebsp_escapes,
+                    false,
+                );
+                ancestor = node.parent;
+            }
+        }
 
         // A mounted subtree may already have reported its own exhaustion.
         self.tree.output_budget_exhausted |= self.omitted;

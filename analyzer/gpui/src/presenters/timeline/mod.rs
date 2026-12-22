@@ -222,6 +222,7 @@ impl TimelineLayout {
             TimelineDimension::Frames | TimelineDimension::Time => locate(fid.0 as usize),
             TimelineDimension::Packets => tab
                 .inspected_packet()
+                .filter(|_| tab.inspected_frame() == Some(fid))
                 .and_then(|id| locate(id.0 as usize))
                 .or_else(|| {
                     tab.session

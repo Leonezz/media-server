@@ -46,7 +46,7 @@ pub struct InterleavedRecord {
 #[derive(Clone, Debug)]
 pub struct InterleaveWindow {
     pub records: Vec<InterleavedRecord>,
-    pub selected: usize,
+    pub selected: Option<usize>,
     pub layers: SyntaxLayers,
     pub transport: Cow<'static, str>,
     pub container: &'static str,
@@ -139,20 +139,19 @@ impl SessionState {
     pub fn interleave_window(
         &self,
         count: usize,
-        first: Option<FrameId>,
+        first: Option<usize>,
     ) -> Option<InterleaveWindow> {
         let session = &self.session;
-        let selected = self.inspected_frame()?.0 as usize;
-        let range = super::timing::timing_range(
-            session.frames.len(),
-            selected,
-            count,
-            first.map(|id| id.0 as usize),
-        )?;
-        let start = range.start;
+        let selected = self.inspected_frame();
+        let rows = self.timing_rows(crate::TimingMode::Interleave);
+        let range = rows.window(selected, count, first);
+        if range.is_empty() {
+            return None;
+        }
         let mut layers = SyntaxLayers::NONE;
         let mut records = Vec::with_capacity(range.len());
-        for f in session.frames.range(range) {
+        for index in range {
+            let f = session.frame(rows.get(index)?)?;
             let point = TimingPoint::new(session, f.id)?;
             let transport = self.transport_parts(f);
             let tag = match session.format.layout() {
@@ -202,8 +201,8 @@ impl SessionState {
             });
         }
         Some(InterleaveWindow {
+            selected: records.iter().position(|r| Some(r.point.id) == selected),
             records,
-            selected: selected - start,
             layers,
             transport: if session.supports_wire_mapping() {
                 session.wire_protocol().unwrap_or("Transport").into()
@@ -489,7 +488,7 @@ mod tests {
         assert!(grid.records.iter().any(|r| r.kind == FrameKind::Audio));
         assert!(grid.records.iter().all(|r| r.point.arrival.is_none()));
         assert_eq!(grid.layers, SyntaxLayers::ALL);
-        let column = &grid.records[grid.selected];
+        let column = &grid.records[grid.selected.unwrap()];
         assert_eq!(column.point.id, frame);
         assert_eq!(column.tag.as_deref(), Some("Video"));
         assert_eq!(column.transport.len(), 2);
@@ -592,7 +591,7 @@ mod tests {
         }
         let tab = engine.active_tab();
         let grid = tab.interleave_window(3, None).unwrap();
-        let second = grid.records[grid.selected].transport[1].field;
+        let second = grid.records[grid.selected.unwrap()].transport[1].field;
         assert_eq!(dispatch(&mut engine, second), "nalu_length");
         let id = engine.active_tab().selection.selected_node_id.unwrap();
         let layers = SyntaxLayers::ALL.with(SyntaxLayer::Container, false);

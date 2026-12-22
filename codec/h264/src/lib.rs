@@ -1,5 +1,7 @@
 pub mod avc_decoder_configuration_record;
 pub mod avcc;
+#[cfg(feature = "decode")]
+pub mod decode;
 pub mod errors;
 pub mod nalu;
 pub mod nalu_header;

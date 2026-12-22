@@ -157,11 +157,13 @@ impl Reader<'_> {
         };
         self.charge::<Leaf>(1)?;
         self.scope(Partition::F.block, y * self.h.mi_cols + x, |reader| {
+            let bit = reader.r.position();
             let predicted = reader.read_modes(&mut b)?;
             let start = reader.out.transforms.len();
             b.transforms.start = start;
             reader.residual(&b)?;
             b.transforms = start..reader.out.transforms.len();
+            b.syntax = Leaf::block_span(bit..reader.r.position());
             let id = reader.out.blocks.len() as u32 + 1;
             reader.fill(x, y, w, h, |cell| {
                 cell.block = id;

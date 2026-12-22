@@ -52,6 +52,7 @@ fn setup<'a>(bytes: &'a [u8], slots: &Slots) -> (FrameContext, &'a [u8]) {
         sequence: &seq,
         obu_type: Av1ObuType::Frame,
         extension: None,
+        previous_frame_id: None,
         references: slots
             .each_ref()
             .map(|r| r.as_ref().map(|(header, _)| header)),
@@ -365,6 +366,7 @@ fn adjacent_tiles_have_independent_entropy_and_prediction_boundaries() {
             sequence: &sequence,
             obu_type,
             extension: None,
+            previous_frame_id: None,
             references: [None; 8],
         };
         let (FrameSyntax::Coded(h), rest) =

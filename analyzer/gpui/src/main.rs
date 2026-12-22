@@ -30,20 +30,12 @@ use analyzer_decode::playback;
 
 fn main() -> ExitCode {
     let option = std::env::args_os().nth(1);
-    let output = match option.as_deref().and_then(|s| s.to_str()) {
-        Some("--version") => Some(writeln!(
+    if option.as_deref().and_then(|s| s.to_str()) == Some("--version") {
+        let result = writeln!(
             io::stdout().lock(),
             "YAMS Analyzer {}",
             platform::update::VERSION
-        )),
-        Some("--decoder-notices") => Some(
-            io::stdout()
-                .lock()
-                .write_all(analyzer_decode::DECODER_NOTICES.as_bytes()),
-        ),
-        _ => None,
-    };
-    if let Some(result) = output {
+        );
         if let Err(error) = result {
             let report = DiagnosticReport::capture(&error)
                 .with_fallback(error.diagnostic_or("analyzer.output"));
@@ -79,6 +71,9 @@ fn main() -> ExitCode {
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
+        // The single workbench owns all tabs and jobs. A later Dock launch must
+        // start a fresh window, even on platforms that normally keep the app alive.
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             platform::language::LanguageSettings::init(cx);

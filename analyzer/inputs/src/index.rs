@@ -1,8 +1,7 @@
-use analyzer_core::{Key, ViewDescriptor, ViewKind};
 pub(crate) mod audio;
 pub(crate) mod parameters;
 pub mod references;
-mod video;
+pub(crate) mod video;
 
 use crate::{
     AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, InputFormat, Navigation,
@@ -30,7 +29,7 @@ impl BuiltinSession for AnalysisSession {
 }
 
 fn fragmented(format: InputFormat, frame: &crate::MediaFrame) -> bool {
-    matches!(format, crate::formats::PCAP | crate::formats::PCAP_NG) && frame.packet_ids.len() > 1
+    format.profile.boundary == crate::RecordBoundary::Fragment && frame.packet_ids.len() > 1
 }
 
 impl SessionIndex {
@@ -57,27 +56,44 @@ impl SessionIndex {
             base,
             observer,
             |presentation, frame| {
-                let record = record_context(format, source, draft, frame);
+                let metadata = draft.container_configs.metadata(frame.id);
+                let boundary = format.profile.boundary;
+                let sample = metadata.sample
+                    || frame.kind == FrameKind::Audio
+                    || (boundary == crate::RecordBoundary::AccessUnit
+                        && matches!(
+                            frame.kind,
+                            FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Unit
+                        ));
+                let configs = &draft.container_configs;
+                let projection = configs.packet_units.and_then(|read| {
+                    read(
+                        configs,
+                        crate::ingest::UnitInput::draft(source, draft, frame),
+                    )
+                });
+                let record = crate::RecordContext {
+                    format,
+                    source,
+                    frame,
+                    units: &draft.sub_units,
+                    projected: projection.as_ref().map(Result::as_deref),
+                    sample,
+                    epoch: metadata.binding.and_then(|b| b.discontinuity),
+                    description: metadata.description,
+                };
                 let analyzer_core::RecordAnalysis {
                     recovered_key,
                     configuration,
                 } = index.analyzers.observe(record, presentation)?;
-                let dts_us = draft
-                    .container_configs
-                    .mp4
-                    .frames
-                    .get(&frame.id)
-                    .map_or_else(
-                        || {
-                            if frame.kind == FrameKind::Audio
-                                && let Some(time) = draft.frame_times.get(&frame.id)
-                            {
-                                return time.micros();
-                            }
-                            frame.dts_ms.saturating_mul(1000)
-                        },
-                        |r| (r.dts_ns / 1000) as i64,
-                    );
+                let dts_us = metadata.decode_us.unwrap_or_else(|| {
+                    if frame.kind == FrameKind::Audio
+                        && let Some(time) = draft.frame_times.get(&frame.id)
+                    {
+                        return time.micros();
+                    }
+                    frame.dts_ms.saturating_mul(1000)
+                });
                 Ok(RecordPolicy {
                     recovered_key,
                     decode_us: format.has_dts().then_some(dts_us),
@@ -120,8 +136,8 @@ impl crate::SessionQueries for SessionIndex {
         )
     }
     fn decode_time_us(&self, session: &AnalysisSession, id: FrameId) -> Option<i64> {
-        if let Some(record) = self.container_configs.mp4.frames.get(&id) {
-            return Some((record.dts_ns / 1000) as i64);
+        if let Some(dts) = self.container_configs.metadata(id).decode_us {
+            return Some(dts);
         }
         let frame = session.frame(id)?;
         (self.format == crate::formats::FLV).then(|| {
@@ -185,26 +201,11 @@ impl crate::SessionQueries for SessionIndex {
 }
 
 impl crate::ContainerProjection for SessionIndex {
+    fn is_video_metadata(&self, id: FrameId) -> bool {
+        self.container_configs.video_metadata.contains(&id)
+    }
     fn sample_binding(&self, id: FrameId) -> Option<analyzer_core::SampleBinding> {
-        if let Some(run) = self.container_configs.elementary.at(id) {
-            return Some(analyzer_core::SampleBinding {
-                discontinuity: Some(run.epoch),
-                ..Default::default()
-            });
-        }
-        if let Some(packet) = self.container_configs.pcap.audio(id) {
-            return Some(analyzer_core::SampleBinding {
-                discontinuity: Some(packet.epoch),
-                ..Default::default()
-            });
-        }
-        let record = self.container_configs.mp4.frames.get(&id)?;
-        Some(analyzer_core::SampleBinding {
-            configuration: record.config,
-            generation: Some(record.source.generation),
-            description: Some(record.source.description_index),
-            discontinuity: record.discontinuity_sequence,
-        })
+        self.container_configs.metadata(id).binding
     }
     fn presentations(&self) -> usize {
         self.container_configs.mp4.presentation_spans.len()
@@ -238,57 +239,8 @@ impl crate::ContainerProjection for SessionIndex {
     }
 }
 
-fn record_context<'a>(
-    format: InputFormat,
-    source: &'a crate::ByteSource,
-    draft: &'a IngestDraft,
-    frame: &'a crate::MediaFrame,
-) -> crate::RecordContext<'a> {
-    let mp4 = draft.container_configs.mp4.frames.get(&frame.id);
-    let sample = frame.kind == FrameKind::Audio
-        || match format {
-            crate::formats::MP4 => mp4.is_some_and(|m| m.clock().is_some()),
-            crate::formats::IVF => true,
-            crate::formats::FLV | crate::formats::ADTS => matches!(
-                frame.kind,
-                FrameKind::Audio | FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Unit
-            ),
-            _ => false,
-        };
-    crate::RecordContext {
-        format,
-        source,
-        frame,
-        units: &draft.sub_units,
-        sample,
-        epoch: mp4
-            .and_then(|m| m.discontinuity_sequence)
-            .or_else(|| {
-                draft
-                    .container_configs
-                    .pcap
-                    .audio(frame.id)
-                    .map(|r| r.epoch)
-            })
-            .or_else(|| {
-                draft
-                    .container_configs
-                    .elementary
-                    .at(frame.id)
-                    .map(|r| r.epoch)
-            }),
-        description: mp4.map(|m| crate::SampleDescription {
-            index: m.source.description_index,
-            generation: m.source.generation,
-            has_configuration: m.config.is_some(),
-            supported: m.status == crate::ingest::mp4::Mp4DescriptionStatus::Supported,
-            in_band: matches!(m.source.payload, media_core::sample::SamplePayload::InBand),
-        }),
-    }
-}
-
 impl SessionIndex {
-    pub(crate) fn video(&self, codec: crate::CodecId) -> Option<&video::Video> {
+    pub(crate) fn video(&self, codec: crate::CodecId) -> Option<&video::NalVideo> {
         (self.analyzers.video(codec)? as &dyn std::any::Any).downcast_ref()
     }
     pub(crate) fn picture(&self, frame: &crate::MediaFrame) -> Option<&crate::PictureReferences> {
@@ -300,61 +252,10 @@ impl SessionIndex {
 }
 
 pub fn analyzers() -> crate::TrackAnalyzers {
-    use crate::codecs::*;
-    use crate::ingest::presentation::{av1, vp8, vp9};
-    use video::Video;
     let mut providers = crate::TrackAnalyzers::default();
-    providers
-        .register_video(AVC_ID, Video::with_lists())
-        .expect("unique AVC provider");
-    providers
-        .register_video(HEVC_ID, Video::with_lists())
-        .expect("unique HEVC provider");
-    providers
-        .register_video(
-            VP8_ID,
-            Video::temporal(
-                vp8,
-                const {
-                    &[ViewDescriptor {
-                        key: Key::literal("vp8-visibility"),
-                        title: "Frame visibility",
-                        kind: ViewKind::Presentation,
-                    }]
-                },
-            ),
-        )
-        .expect("unique VP8 provider");
-    providers
-        .register_video(
-            VP9_ID,
-            Video::temporal(
-                vp9,
-                const {
-                    &[ViewDescriptor {
-                        key: Key::literal("vp9-superframe"),
-                        title: "Superframe and display order",
-                        kind: ViewKind::Presentation,
-                    }]
-                },
-            ),
-        )
-        .expect("unique VP9 provider");
-    providers
-        .register_video(
-            AV1_ID,
-            Video::temporal(
-                av1,
-                const {
-                    &[ViewDescriptor {
-                        key: Key::literal("av1-pictures"),
-                        title: "Picture assembly and redisplay",
-                        kind: ViewKind::Presentation,
-                    }]
-                },
-            ),
-        )
-        .expect("unique AV1 provider");
+    crate::video::Bindings::default()
+        .install(&mut providers)
+        .expect("distinct built-in video capabilities");
     for binding in crate::audio::BUILTINS {
         (binding.install)(&mut providers, binding);
     }

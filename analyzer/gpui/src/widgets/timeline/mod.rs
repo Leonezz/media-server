@@ -256,46 +256,66 @@ impl ScrollTrack {
     }
 
     fn render(&self, width: f32, content: f32, position: f32) -> Div {
-        let scrollable = width > 0. && content > width;
-        let handle = TimelineScroll {
-            viewport: px(width),
-            content: px(content),
+        horizontal_scroll(
+            "timeline-pan",
+            self.generation,
+            self.pending.clone(),
+            width,
+            content,
             position,
-            pending: self.pending.clone(),
-        };
-        let hint = if scrollable {
-            t!("timeline_scroll")
-        } else {
-            t!("timeline_scroll_fit")
-        };
-        let strip = crate::components::readout("timeline-pan", hint.clone())
-            .relative()
-            .size_full()
-            .tooltip(move |w, cx| Tooltip::new(gpui::SharedString::from(hint.clone())).build(w, cx))
-            .when(scrollable, |el| {
-                el.child(
-                    Scrollbar::horizontal(&handle)
-                        .id(("timeline-scrollbar", self.generation))
-                        .viewport_from_layout()
-                        .mode(ScrollbarMode::Always)
-                        .styles(|s| {
-                            s.thumb(|t| t.bg(colors::text_muted()).radius(px(5.)))
-                                .thumb_hover(|t| t.bg(colors::accent()).radius(px(5.)))
-                                .thumb_active(|t| t.bg(colors::accent()).radius(px(5.)))
-                        }),
-                )
-            })
-            .when(!scrollable, |el| {
-                el.flex()
-                    .items_center()
-                    .child(div().w_full().h(px(3.)).rounded_full().bg(colors::border()))
-            });
-        div()
-            .w_full()
-            .flex_none()
-            .h(Scrollbar::width())
-            .child(strip)
+        )
     }
+}
+
+/// Use the same normalized scroll position and pointer capture on the
+/// presentation axis and on the independently browsable timing columns.
+pub(crate) fn horizontal_scroll(
+    id: &'static str,
+    generation: usize,
+    pending: Rc<Cell<Option<f32>>>,
+    width: f32,
+    content: f32,
+    position: f32,
+) -> Div {
+    let scrollable = width > 0. && content > width;
+    let handle = TimelineScroll {
+        viewport: px(width),
+        content: px(content),
+        position,
+        pending,
+    };
+    let hint = if scrollable {
+        t!("timeline_scroll")
+    } else {
+        t!("timeline_scroll_fit")
+    };
+    let strip = crate::components::readout(id, hint.clone())
+        .relative()
+        .size_full()
+        .tooltip(move |w, cx| Tooltip::new(gpui::SharedString::from(hint.clone())).build(w, cx))
+        .when(scrollable, |el| {
+            el.child(
+                Scrollbar::horizontal(&handle)
+                    .id((id, generation))
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always)
+                    .styles(|s| {
+                        s.thumb(|t| t.bg(colors::text_muted()).radius(px(5.)))
+                            .thumb_hover(|t| t.bg(colors::accent()).radius(px(5.)))
+                            .thumb_active(|t| t.bg(colors::accent()).radius(px(5.)))
+                    }),
+            )
+        })
+        .when(!scrollable, |el| {
+            el.flex()
+                .items_center()
+                .child(div().w_full().h(px(3.)).rounded_full().bg(colors::border()))
+        });
+    div()
+        .w_full()
+        .flex_none()
+        .h(Scrollbar::width())
+        .child(strip)
 }
 
 fn timeline_height(window: &Window) -> Pixels {
@@ -328,6 +348,7 @@ impl Timeline {
         })
         .detach();
         let sub_play = cx.observe(&services.audio_context, |_, _, cx| cx.notify());
+        let sub_video = cx.observe(&services.video_preview, |_, _, cx| cx.notify());
         let sub_engine = cx.observe(&services.engine, |_, _, cx| cx.notify());
         let sub_vp = cx.observe(&services.viewport, |_, _, cx| cx.notify());
         Self {
@@ -339,7 +360,7 @@ impl Timeline {
             interaction: Default::default(),
             waveforms: Default::default(),
             pictures: Default::default(),
-            _subscriptions: vec![sub_engine, sub_vp, sub_play],
+            _subscriptions: vec![sub_engine, sub_vp, sub_play, sub_video],
         }
     }
 }
@@ -362,7 +383,11 @@ impl Render for Timeline {
                 .as_ref()
                 .is_some_and(|layout| layout.mode_changed(tab));
         let layout = TimelineLayout::cached(cache, tab);
-        let selected = layout.selected_position(tab);
+        let playing = self.services.video_preview.read(cx).shown();
+        let selected = match playing {
+            Some(step) => layout.frame_position(tab, step.id),
+            None => layout.selected_position(tab),
+        };
         let selection = selected.map(|i| layout.spans[i]);
         // Wait for the lane's first measurement before consuming a pending reveal.
         let vp = self.services.viewport.read(cx);
@@ -393,7 +418,7 @@ impl Render for Timeline {
                 };
                 (req.seq, row.map(|i| layout.spans[i]))
             });
-        if width > 1. && (mode_changed || reveal.is_some() || pan.is_some()) {
+        if width > 1. && (mode_changed || reveal.is_some() || pan.is_some() || playing.is_some()) {
             self.strip_session = Some(tab.id);
             self.services.viewport.update(cx, |vp, _| {
                 if mode_changed && let Some(span) = selection {
@@ -404,6 +429,11 @@ impl Render for Timeline {
                     if let Some((x0, x1)) = target {
                         vp.ensure_timeline_item_visible(x0, x1, layout.total_width);
                     }
+                }
+                if playing.is_some()
+                    && let Some((x0, x1)) = selection
+                {
+                    vp.ensure_timeline_item_visible(x0, x1, layout.total_width);
                 }
                 if let Some(fraction) = pan {
                     vp.timeline_scroll_x =

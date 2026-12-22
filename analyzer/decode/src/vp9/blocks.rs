@@ -1,9 +1,10 @@
 use std::{any::Any, fmt, num::NonZeroU8};
 
 use analyzer_playback::{
-    BlockProbe, CodingRegion,
+    BlockProbe, CodingRegion, PlaneLayout,
     dependencies::Point,
     model::{BlockRect, PictureGeometry},
+    prediction::UnitOrigin,
     reconstruction::Component,
     regions::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
@@ -128,6 +129,19 @@ impl Map {
 }
 
 impl RegionProbe for Map {
+    fn origin(&self, point: Point) -> Option<UnitOrigin> {
+        Some(UnitOrigin {
+            source_id: self.source_id,
+            revision: self.revision,
+            unit: self.unit,
+            bits: self.leaf(point)?.syntax_bits()?,
+        })
+    }
+
+    fn plane_layout(&self) -> PlaneLayout {
+        super::plane_layout(self.frame.color)
+    }
+
     fn layout(&self, point: Point) -> Option<RegionLayout> {
         let leaf = self.leaf(point)?;
         let clip = |mut r: BlockRect| {
@@ -181,7 +195,11 @@ impl RegionProbe for Map {
             ("Partition", path),
             (
                 "TX · Y / UV",
-                format!("{} / {}", 4 << mi.tx_size, 4 << mi.uv_tx_size()),
+                format!(
+                    "{} / {}",
+                    4 << mi.tx_size,
+                    4 << mi.plane_tx_size(1, self.frame.color)
+                ),
             ),
             (
                 "segment_id",

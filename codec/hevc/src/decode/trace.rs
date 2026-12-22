@@ -1,0 +1,199 @@
+//! Optional synchronous evidence at one coded luma position. Observations
+//! are tentative until the access unit succeeds. Borrowed arrays contain the
+//! samples actually seen by the kernel, at the indicated stage.
+
+use super::{Image, Motion, Rect};
+use crate::slice::Weight;
+use wire_codec::BitSpan;
+
+pub struct Watch<'a> {
+    /// Coded coordinates, before the SPS conformance crop.
+    pub point: (usize, usize),
+    pub observer: &'a mut dyn Observer,
+}
+
+impl Watch<'_> {
+    pub(super) fn component(&self, c: usize) -> (usize, usize) {
+        let shift = usize::from(c != 0);
+        (self.point.0 >> shift, self.point.1 >> shift)
+    }
+}
+
+pub trait Observer {
+    fn prediction(&mut self, unit: Prediction);
+    fn residual(&mut self, block: Residual<'_>);
+    fn inputs(&mut self, c: usize, reads: Inputs<'_>);
+    fn stage(&mut self, stage: Stage, image: &Image);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    BeforeDeblocking,
+    Deblocked,
+    AfterSao,
+}
+
+/// Physical input consumed by CABAC for the selected CU. A bin can use
+/// bits already in the arithmetic registers, so the enclosing substream
+/// identifies the shared prefix needed for an independent replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub segment: usize,
+    pub substream: usize,
+    pub ctu_address: usize,
+    pub substream_offset: u32,
+    pub cu: BitSpan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateSource {
+    Neighbor(&'static str),
+    Temporal,
+    Pair(usize, usize),
+    Zero,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub source: CandidateSource,
+    pub motion: [Option<Motion>; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Predictor {
+    pub candidates: [(CandidateSource, [i16; 2]); 2],
+    pub selected: usize,
+    pub mvd: [i32; 2],
+    pub inferred_zero: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Temporal {
+    pub list: usize,
+    pub index: usize,
+    pub position: (usize, usize),
+    pub vector: (usize, Motion),
+    pub reference_poc: i64,
+    /// Clipped td and tb, and the fixed-point scaling factor.
+    pub scale: Option<[i32; 3]>,
+    pub destination: usize,
+    pub predictor: [i16; 2],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Pcm,
+    Intra {
+        mode: u8,
+        most_probable: [u8; 3],
+        selected: Option<usize>,
+    },
+    Merge {
+        selected: usize,
+        candidates: Vec<Candidate>,
+        suppressed_l1: bool,
+    },
+    Amvp([Option<Predictor>; 2]),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Prediction {
+    pub rect: Rect,
+    pub partition: &'static str,
+    pub index: usize,
+    pub decision: Decision,
+    pub motion: [Option<Motion>; 2],
+    pub weights: Option<[Option<[Weight; 3]>; 2]>,
+    pub temporal: Vec<Temporal>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scan {
+    Diagonal,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransformKind {
+    Dct,
+    Dst,
+    Skip,
+    Bypass,
+}
+
+pub struct Transform<'a> {
+    pub kind: TransformKind,
+    pub qp: Option<i32>,
+    pub scan: Scan,
+    pub scan_to_raster: &'a [u16],
+    pub levels: &'a [i32],
+    pub dequantized: Option<&'a [i32]>,
+    pub before_modification: Option<&'a [i32]>,
+    pub predictor: &'a [u16],
+    pub residual: &'a [i32],
+}
+
+pub enum Residual<'a> {
+    Pcm(Rect),
+    Skip(Rect),
+    NoTree(Rect),
+    Uncoded {
+        c: usize,
+        rect: Rect,
+    },
+    Coded {
+        c: usize,
+        rect: Rect,
+        transform: Transform<'a>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sample {
+    pub at: (usize, usize),
+    pub value: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tap {
+    pub sample: Sample,
+    pub requested: (i32, i32),
+    pub weights: [i16; 2],
+}
+
+pub enum Inputs<'a> {
+    Intra {
+        rect: Rect,
+        mode: u8,
+        top: &'a [Option<u16>],
+        left: &'a [Option<u16>],
+        corner: Option<u16>,
+    },
+    Inter {
+        list: usize,
+        motion: Motion,
+        frame: u32,
+        image: &'a Image,
+        phase: [u8; 2],
+        interpolated: i32,
+        fractional_bits: u8,
+        taps: &'a [Tap],
+    },
+    Deblock {
+        vertical: bool,
+        edge: (usize, usize),
+        order: u64,
+        strength: u8,
+        before: u16,
+        after: u16,
+        samples: &'a [Sample],
+    },
+    Sao {
+        edge_class: Option<u8>,
+        offset: i16,
+        center: Sample,
+        after: u16,
+        neighbors: &'a [Sample],
+    },
+}

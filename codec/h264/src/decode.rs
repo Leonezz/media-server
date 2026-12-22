@@ -1,0 +1,326 @@
+//! Progressive AVC picture decoding (ITU-T H.264, clauses 7–9).
+//!
+//! The decoder consumes complete, explicitly identified access units, each
+//! with its own parameter-set snapshot. It does not own a demuxer or clock.
+
+mod deblock;
+mod entropy;
+mod inspect;
+mod inter;
+mod intra;
+mod model;
+mod neighbours;
+mod order;
+mod probe;
+mod reference;
+mod residual;
+mod slice_data;
+#[cfg(test)]
+mod tests;
+mod transform;
+
+pub use model::*;
+pub use probe::*;
+
+use std::sync::Arc;
+
+use thiserror::Error;
+use wire_codec::{BitCursor, WireCodecError, inspect::OwnedRbspBitReader};
+
+use self::{
+    entropy::Syntax,
+    inspect::Selection,
+    order::{Limits, Output},
+    probe::Probe,
+    reference::Store,
+    slice_data::SliceData,
+};
+use crate::{
+    errors::H264CodecError,
+    nalu_header::NaluHeader,
+    picture::PictureTracker,
+    pps::Pps,
+    slice::{SliceHeader, SliceType, invalid_escape},
+    sps::Sps,
+};
+
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("AVC picture header")]
+    Header(#[from] H264CodecError),
+    #[error("AVC slice data")]
+    Wire(#[from] WireCodecError),
+    #[error("invalid AVC {0}")]
+    Invalid(&'static str),
+    #[error("unsupported AVC {0}")]
+    Unsupported(&'static str),
+    #[error("AVC {0} budget exceeded")]
+    Limit(&'static str),
+    #[error("AVC reference unavailable in L{list} at index {index}")]
+    MissingReference { list: usize, index: u8 },
+    #[error("multiple AVC pictures in one access unit")]
+    MultiplePictures,
+    #[error("AVC picture decode cancelled")]
+    Cancelled,
+    #[error("AVC slice {slice}, macroblock {address}")]
+    Macroblock {
+        slice: u32,
+        address: usize,
+        #[source]
+        source: Box<DecodeError>,
+    },
+}
+
+/// The adapter can reject an oversized access unit while collecting its
+/// slices, before constructing per-slice parameter snapshots.
+pub const MAX_SLICES: usize = 16_384;
+
+const MAX_ACCESS_UNIT_BYTES: usize = 64 << 20;
+
+type Result<T> = std::result::Result<T, DecodeError>;
+
+/// One coded video sequence. Cloning a cursor shares immutable reference
+/// planes, never a partially reconstructed macroblock.
+#[derive(Clone, Default)]
+pub struct Decoder {
+    tracker: PictureTracker,
+    store: Store,
+    output: Output,
+}
+
+struct Header<'a> {
+    syntax: SliceHeader,
+    pps: &'a Pps,
+    sps: &'a Sps,
+}
+
+fn header<'a>(c: &mut impl BitCursor, input: Slice<'a>) -> Result<Header<'a>> {
+    let raw = input
+        .nal
+        .first()
+        .copied()
+        .ok_or(DecodeError::Invalid("empty slice NAL"))?;
+    let nal = c.scope(Syntax::F.nal_header, |c| NaluHeader::read_fields(c, raw))?;
+    let (syntax, sps) = c.scope(Syntax::F.slice_header, |c| {
+        SliceHeader::read(c, nal, Some(input.parameters))
+    })?;
+    resolve(input, syntax, sps)
+}
+
+fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<Header<'a>> {
+    let pps = input
+        .parameters
+        .picture(syntax.pic_parameter_set_id)
+        .ok_or(DecodeError::Invalid("missing PPS"))?;
+    if pps.num_slice_groups_minus1 != 0 {
+        return Err(DecodeError::Unsupported("slice groups"));
+    }
+    if syntax.redundant_pic_cnt != 0 {
+        return Err(DecodeError::Unsupported("redundant slice"));
+    }
+    if !matches!(
+        syntax.slice_type,
+        SliceType::I | SliceType::P | SliceType::B
+    ) {
+        return Err(DecodeError::Unsupported("switching slice"));
+    }
+    Ok(Header { syntax, pps, sps })
+}
+
+fn check_cancelled(cancel: &mut dyn FnMut() -> bool) -> Result<()> {
+    if cancel() {
+        Err(DecodeError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+impl Decoder {
+    /// Consume one complete picture in decoding order. Pixels are returned
+    /// immediately under the input identity, even when display is delayed.
+    /// Use ready and drain() when presentation order is required.
+    pub fn decode(
+        &mut self,
+        id: u32,
+        slices: &[Slice<'_>],
+        capture: Capture,
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<DecodedPicture> {
+        self.transaction(id, slices, capture, &mut cancel, None)
+    }
+
+    /// Finish this stream. Release every buffered display identity once,
+    /// then forget reference pictures and POC state.
+    pub fn drain(&mut self) -> Vec<u32> {
+        let ready = self.output.drain();
+        *self = Self::default();
+        ready
+    }
+
+    fn transaction<'a>(
+        &mut self,
+        id: u32,
+        slices: &[Slice<'a>],
+        capture: Capture,
+        cancel: &mut dyn FnMut() -> bool,
+        inspect: Option<Selection<'a, '_, '_>>,
+    ) -> Result<DecodedPicture> {
+        let mut candidate = self.clone();
+        match candidate.picture(id, slices, capture, cancel, inspect) {
+            Ok(frame) => {
+                *self = candidate;
+                Ok(frame)
+            }
+            Err(error) => {
+                // Cancellation can retry the same input. Damage invalidates the
+                // dependency chain, so the next picture must be an IDR.
+                if !matches!(error, DecodeError::Cancelled) {
+                    *self = Self::default();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn picture<'a>(
+        &mut self,
+        id: u32,
+        slices: &[Slice<'a>],
+        capture: Capture,
+        cancel: &mut dyn FnMut() -> bool,
+        mut inspect: Option<Selection<'a, '_, '_>>,
+    ) -> Result<DecodedPicture> {
+        use DecodeError::{Invalid, Limit};
+        check_cancelled(cancel)?;
+        if slices.is_empty() {
+            return Err(Invalid("empty access unit"));
+        }
+        if slices.len() > MAX_SLICES {
+            return Err(Limit("slice count"));
+        }
+        let mut bytes_left = MAX_ACCESS_UNIT_BYTES;
+        let mut headers = Vec::with_capacity(slices.len());
+        for (i, &slice) in slices.iter().enumerate() {
+            if i != 0 && i.is_multiple_of(64) {
+                check_cancelled(cancel)?;
+            }
+            bytes_left = bytes_left
+                .checked_sub(slice.nal.len())
+                .ok_or(Limit("access unit bytes"))?;
+            let mut plain = OwnedRbspBitReader::new(slice.nal);
+            let parsed = if let Some(selected) = inspect.as_mut().filter(|s| s.index == i) {
+                selected
+                    .header
+                    .take()
+                    .ok_or(Invalid("duplicate selected slice"))??
+            } else {
+                header(&mut plain, slice)?
+            };
+            headers.push((parsed, plain));
+        }
+
+        let first = &headers[0].0;
+        if headers[1..]
+            .iter()
+            .any(|(h, _)| !first.syntax.same_picture(&h.syntax))
+        {
+            return Err(DecodeError::MultiplePictures);
+        }
+        let geometry = Geometry::from_sps(first.sps)?;
+        let signal = first
+            .sps
+            .vui_parameters
+            .as_ref()
+            .and_then(|vui| vui.video_signal_type.as_ref());
+        let full_range = signal.is_some_and(|v| v.video_full_range_flag);
+        let matrix_coefficients = signal
+            .and_then(|v| v.colour_description.as_ref())
+            .map(|c| c.matrix_coefficients);
+        if slices.len() > geometry.count() {
+            return Err(Invalid("slice count exceeds macroblocks"));
+        }
+        let limits = Limits::new(first.sps, geometry.count())?;
+        let discard = first.syntax.no_output_of_prior_pics_flag.unwrap_or(false);
+        if first.syntax.idr_pic_id.is_none() && self.store.by_id(id).is_some() {
+            return Err(Invalid("duplicate reference identity"));
+        }
+        let mut ready = Vec::new();
+        let picture = self.tracker.push_with_gaps(
+            id,
+            headers.iter().map(|(h, _)| Ok((h.syntax.clone(), h.sps))),
+            |tracker| self.output.bump(tracker, &limits, &mut ready),
+        )?;
+        let mut probe = capture.point.map(|p| Probe::new(geometry, p)).transpose()?;
+        check_cancelled(cancel)?;
+        let mut pixels = Pixels::new(geometry);
+        let mut blocks = vec![Macroblock::new(u32::MAX); geometry.count()];
+        let mut infos = Vec::with_capacity(slices.len());
+        for (index, (h, mut plain)) in headers.into_iter().enumerate() {
+            check_cancelled(cancel)?;
+            if Geometry::from_sps(h.sps)? != geometry {
+                return Err(Invalid("slice geometry changed within a picture"));
+            }
+            let mut data = SliceData {
+                nal: slices[index].nal,
+                header: &h.syntax,
+                pps: h.pps,
+                sps: h.sps,
+                index: index as u32,
+                picture: &picture,
+                store: &self.store,
+                pixels: &mut pixels,
+                blocks: &mut blocks,
+                probe: probe.as_mut(),
+                cancel,
+            };
+            let info = if let Some(selected) = inspect.as_mut().filter(|s| s.index == index) {
+                data.read(selected.cursor)?
+            } else {
+                data.read(&mut plain)?
+            };
+            let body = &slices[index].nal[1..];
+            if let Some(pos) = invalid_escape(body)
+                && !(info.cabac && pos + 1 == body.len() && body[pos] == 3)
+            {
+                return Err(Invalid("emulation prevention sequence"));
+            }
+            infos.push(info);
+        }
+        if blocks.iter().any(|m| m.slice_index == u32::MAX) {
+            return Err(Invalid("missing macroblocks"));
+        }
+        check_cancelled(cancel)?;
+        if let Some(p) = &mut probe {
+            p.before_filter(&pixels);
+        }
+        check_cancelled(cancel)?;
+        deblock::picture(
+            &mut pixels,
+            &blocks,
+            &picture,
+            &infos,
+            probe.as_mut(),
+            cancel,
+        )?;
+        let sample = probe.map(|p| p.finish(&pixels)).transpose()?;
+        let pixels = Arc::new(pixels);
+        self.store
+            .update(&self.tracker, id, &picture, &pixels, &blocks);
+        let (ready, discarded) =
+            self.output
+                .push(id, &picture, &self.tracker, limits, discard, ready)?;
+        check_cancelled(cancel)?;
+        Ok(DecodedPicture {
+            id,
+            picture,
+            ready,
+            discarded,
+            pixels,
+            matrix_coefficients,
+            full_range,
+            slices: infos,
+            blocks: capture.blocks.then_some(blocks),
+            sample,
+        })
+    }
+}

@@ -1,0 +1,324 @@
+//! One locked sample. A superseded worker keeps its slot until it stops.
+//! The stage observes both the viewport and completed decodes, so a lock
+//! restored before pixels arrive is handled the same as a mouse click.
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use analyzer_core::{AnalysisSession, SourceId};
+use analyzer_playback::{
+    DecodeState, PredictionError,
+    dependencies::Point,
+    reconstruction::Component,
+    regions::{EvidenceError, SampleEvidence},
+};
+use analyzer_runtime::decode::{DecodeKey, DecodedPicture};
+use gpui::Context;
+
+use super::EngineStore;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    key: DecodeKey,
+    source: SourceId,
+    revision: u64,
+    point: Point,
+    component: Component,
+}
+
+type Outcome = Result<SampleEvidence, PredictionError>;
+
+struct RegionJob {
+    target: Target,
+    stop: Arc<AtomicBool>,
+    session: Arc<AnalysisSession>,
+    picture: DecodedPicture,
+}
+
+impl RegionJob {
+    fn run(self) -> Outcome {
+        self.picture.replay_region(
+            &self.session,
+            self.target.point,
+            self.target.component,
+            || self.stop.load(Ordering::Relaxed),
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Selection {
+    target: Option<Target>,
+    running: Option<Arc<AtomicBool>>,
+    result: Option<Outcome>,
+}
+
+impl Selection {
+    pub(super) fn clear(&mut self) {
+        self.target = None;
+        self.result = None;
+        if let Some(stop) = &self.running {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn start(&mut self, target: Target) -> Option<Arc<AtomicBool>> {
+        if self.target != Some(target) {
+            self.clear();
+            self.target = Some(target);
+        }
+        if self.result.is_some() || self.running.is_some() {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.running = Some(stop.clone());
+        Some(stop)
+    }
+
+    fn finish(&mut self, target: Target, result: Outcome) {
+        if let Some(stop) = self.running.take()
+            && !stop.load(Ordering::Relaxed)
+            && self.target == Some(target)
+        {
+            self.result = Some(result);
+        }
+    }
+}
+
+impl Drop for Selection {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl EngineStore {
+    fn region_target(&self, point: Point, component: Component) -> Option<Target> {
+        let tab = self.engine.try_active_tab()?;
+        let frame = self.frame_for(tab)?;
+        let DecodeState::Ready(decoded) = &*frame.picture.state else {
+            return None;
+        };
+        let probe = decoded.blocks.as_ref()?.regions()?;
+        probe.sample_replay()?;
+        let component = if decoded.layout.sampling(component).is_some() {
+            component
+        } else {
+            Component::Y
+        };
+        let mut target = Target {
+            key: frame.key,
+            source: tab.session.source_id,
+            revision: tab.session.revision,
+            point,
+            component,
+        };
+        if let Some(prior) = self.region.target
+            && prior.source == target.source
+            && tab.session.extends_revision(prior.revision)
+        {
+            target.revision = prior.revision;
+        }
+        Some(target)
+    }
+
+    pub(crate) fn active_region(&self, point: Point, component: Component) -> Option<&Outcome> {
+        let target = self.region_target(point, component)?;
+        self.region
+            .result
+            .as_ref()
+            .filter(|_| self.region.target == Some(target))
+    }
+
+    fn region_job(&mut self, lock: Option<Point>, component: Component) -> Option<RegionJob> {
+        let Some(target) = lock.and_then(|p| self.region_target(p, component)) else {
+            self.region.clear();
+            return None;
+        };
+        if self.region.target != Some(target) {
+            let probe = self
+                .active_decode_state()
+                .and_then(DecodeState::frame)
+                .and_then(|frame| frame.blocks.as_ref())
+                .and_then(|blocks| blocks.regions());
+            if !matches!(
+                probe.map(|p| p.sample(target.point, target.component)),
+                Some(Err(EvidenceError::Budget | EvidenceError::NotCaptured))
+            ) {
+                self.region.clear();
+                return None;
+            }
+        }
+        let stop = self.region.start(target)?;
+        let tab = self.active_tab();
+        let frame = self.frame_for(tab).expect("selected region has a picture");
+        Some(RegionJob {
+            target,
+            stop,
+            session: tab.session.clone(),
+            picture: frame.picture.clone(),
+        })
+    }
+
+    pub(crate) fn sync_region(
+        &mut self,
+        lock: Option<Point>,
+        component: Component,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.region_job(lock, component) else {
+            return;
+        };
+        let target = job.target;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { job.run() })
+                .await;
+            // The store may have gone away with its window.
+            let _ = this.update(cx, |store, cx| {
+                store.region.finish(target, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_app::{DecodeGen, SessionId};
+    use analyzer_core::FrameId;
+    use analyzer_playback::ChannelView;
+    use analyzer_runtime::decode::DecodeMode;
+
+    #[test]
+    fn a_4k_vp8_lock_requests_only_the_missing_component_after_display() {
+        use super::super::DisplayFrame;
+        use analyzer_app::{AppCommand, PreparedSession};
+        use analyzer_core::EntityAnchor;
+        use analyzer_runtime::decode::DecodeOutput;
+
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "sample.ivf",
+            include_bytes!("../../../../decode/tests/vp8-4k.ivf")
+                .as_slice()
+                .into(),
+            None,
+        )
+        .unwrap();
+        let mut store = EngineStore::new(vec![("vp8".into(), None, PreparedSession::new(session))]);
+        let frame_id = FrameId(0);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)));
+        let point = (3839, 2159);
+        let component = Component::Cr;
+        assert!(store.region_job(Some(point), component).is_none());
+
+        let tab = store.active_tab();
+        let key = DecodeKey {
+            session_id: tab.id,
+            frame_id,
+            decode_gen: tab.decode_gen,
+            mode: DecodeMode::Video(store.active_channel_view()),
+            action: tab.decode_action,
+        };
+        let session = tab.session.clone();
+        store.decode.enqueue(key, session, None);
+        let completed = store.decode.next_job(key.session_id).unwrap().run();
+        let Some(DecodeOutput::Video(rendered)) = store.decode.finish(completed) else {
+            panic!("4K decode produced no video");
+        };
+        store
+            .engine
+            .apply_event(analyzer_app::AppEvent::FrameDecoded(rendered.summary()));
+        store.caches.entry(key.session_id).or_default().frame = Some(DisplayFrame::new(rendered));
+        let probe = store
+            .active_decode_state()
+            .unwrap()
+            .frame()
+            .unwrap()
+            .blocks
+            .as_ref()
+            .unwrap()
+            .regions()
+            .unwrap();
+        assert_eq!(probe.sample(point, component), Err(EvidenceError::Budget));
+        assert!(probe.details(point).is_some());
+
+        let job = store.region_job(Some(point), component).unwrap();
+        assert!(store.region_job(Some(point), component).is_none());
+        let target = job.target;
+        store.region.finish(target, job.run());
+        let sample = store
+            .active_region(point, component)
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        let output = sample
+            .stages
+            .last()
+            .map_or(&sample.block.pre_filter, |stage| &stage.values);
+        assert_eq!(output[sample.selected], 245);
+        assert!(store.region_job(Some(point), component).is_none());
+        assert!(store.active_region(point, Component::Cb).is_none());
+        let next = store.region_job(Some(point), Component::Cb).unwrap();
+        assert!(store.active_region(point, component).is_none());
+        assert!(store.region_job(None, component).is_none());
+        assert!(next.stop.load(Ordering::Relaxed));
+        assert!(next.run().is_err());
+    }
+
+    #[test]
+    fn a_superseded_sample_cannot_replace_a_newer_lock_even_if_the_user_returns() {
+        let a = Target {
+            key: DecodeKey {
+                session_id: SessionId(1),
+                frame_id: FrameId(3),
+                decode_gen: DecodeGen(2),
+                mode: DecodeMode::Video(ChannelView::Rgb),
+                action: None,
+            },
+            source: SourceId::allocate(),
+            revision: 4,
+            point: (3, 1),
+            component: Component::Y,
+        };
+        let mut view = Selection::default();
+        for other in [
+            Target { point: (4, 1), ..a },
+            Target {
+                component: Component::Cr,
+                ..a
+            },
+            Target { revision: 5, ..a },
+            Target {
+                source: SourceId::allocate(),
+                ..a
+            },
+        ] {
+            let stop = view.start(a).unwrap();
+            assert!(view.start(a).is_none());
+            assert!(!stop.load(Ordering::Relaxed));
+            assert!(view.start(other).is_none());
+            assert!(stop.load(Ordering::Relaxed));
+            assert!(view.start(a).is_none());
+            view.finish(a, Err("late".into()));
+            assert!(view.result.is_none());
+        }
+        let stop = view.start(a).unwrap();
+        view.finish(a, Err("current".into()));
+        assert!(matches!(
+            view.result,
+            Some(Err(PredictionError::Unavailable("current")))
+        ));
+        assert!(view.start(a).is_none());
+        assert!(!stop.load(Ordering::Relaxed));
+        view.clear();
+        let stop = view.start(a).unwrap();
+        drop(view);
+        assert!(stop.load(Ordering::Relaxed));
+    }
+}

@@ -18,7 +18,14 @@ use crate::{
 };
 
 fn row() -> Div {
-    div().w_full().flex_none().flex().items_center().gap_2()
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_2()
+        .gap_y_1()
 }
 
 fn controls(services: &AppServices, view: &PredictionView) -> Div {
@@ -46,7 +53,7 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
             .tooltip(t!("trace_region"));
         region = region.child(request(button, Limits { side, ..limits }));
     }
-    let mut depth = control_group();
+    let mut depth = control_group().max_w_full().flex_wrap();
     for (n, label) in [
         t!("dep_direct"),
         t!("dep_one_layer"),
@@ -86,7 +93,16 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
         .border_b_1()
         .border_color(colors::border())
         .text_color(colors::text_secondary())
-        .child(component_picker(services, view.selection))
+        .when_some(
+            view.result.as_ref().and_then(|r| r.as_ref().ok()),
+            |row, trace| {
+                row.child(component_picker(
+                    services,
+                    view.selection,
+                    trace.reconstruction.layout,
+                ))
+            },
+        )
         .child(
             div()
                 .text_color(colors::warning())
@@ -147,12 +163,11 @@ fn navigation(
     selected: usize,
 ) -> impl IntoElement {
     div()
-        .w(px(191.) * crate::design::current().text_size.factor())
+        .w_full()
         .flex_none()
-        .h_full()
         .flex()
         .flex_col()
-        .border_r_1()
+        .border_b_1()
         .border_color(colors::border())
         .bg(colors::bg_panel())
         .child(
@@ -166,8 +181,7 @@ fn navigation(
             div()
                 .id("dependency-nodes")
                 .w_full()
-                .flex_1()
-                .min_h_0()
+                .max_h(metrics().row * 7.)
                 .overflow_y_scroll()
                 .children(
                     report
@@ -220,7 +234,7 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
                 .text_color(colors::text_secondary())
                 .child(group.detail),
         );
-    let mut content = div()
+    let content = div()
         .w_full()
         .flex_none()
         .flex()
@@ -230,18 +244,6 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
         .border_color(colors::border())
         .overflow_hidden()
         .child(header);
-    if !group.rows.is_empty() {
-        content = content.child(
-            row()
-                .px_2()
-                .py_1()
-                .text_color(colors::text_secondary())
-                .child(div().w(px(144.)).flex_none().child(t!("trace_coordinates")))
-                .child(div().w(px(54.)).child(t!("trace_value")))
-                .child(div().flex_1().child(t!("trace_usage")))
-                .child(div().w(px(104.)).child(t!("stage_source"))),
-        );
-    }
     content.children(group.rows.into_iter().enumerate().map(|(i, read)| {
         let link = if let Some(target) = read.target {
             let engine = services.engine.clone();
@@ -280,8 +282,9 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
             .child(
                 div()
                     .id(("coded-position", index * 256 + i))
-                    .w(px(144.))
-                    .flex_none()
+                    .flex_1()
+                    .flex_basis(px(102.))
+                    .min_w_0()
                     .truncate()
                     .tooltip(move |window, cx| Tooltip::new(position.clone()).build(window, cx))
                     .when(read.extended, |el| el.text_color(colors::warning()))
@@ -289,13 +292,19 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
             )
             .child(
                 div()
-                    .w(px(54.))
+                    .min_w(px(32.))
                     .flex_none()
                     .text_color(colors::config())
                     .child(read.value.to_string()),
             )
-            .child(div().flex_1().child(read.role))
-            .child(div().w(px(104.)).flex_none().child(link))
+            .child(
+                div()
+                    .flex_1()
+                    .flex_basis(px(94.))
+                    .min_w_0()
+                    .child(read.role),
+            )
+            .child(link)
     }))
 }
 
@@ -307,11 +316,8 @@ fn details(
     let state = &view.dependencies;
     let selected = state.selected;
     let mut panel = div()
-        .id(("dependency-details", selected))
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .overflow_y_scroll()
+        .w_full()
+        .flex_none()
         .flex()
         .flex_col()
         .gap_2()
@@ -361,9 +367,7 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
     let state = &view.dependencies;
     let mut body = div()
         .w_full()
-        .h_full()
-        .min_w(px(660.) * crate::design::current().text_size.factor())
-        .min_h(px(178.))
+        .flex_none()
         .flex()
         .flex_col()
         .text_size(metrics().small)
@@ -381,9 +385,9 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
         };
         let main = div()
             .w_full()
-            .flex_1()
-            .min_h_0()
+            .flex_none()
             .flex()
+            .flex_col()
             .child(list)
             .child(details(services, view, report));
         body = body.child(main).child(
@@ -403,10 +407,5 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
                 .child(state.empty_message()),
         );
     }
-    div()
-        .id("dependency-view")
-        .size_full()
-        .overflow_scroll()
-        .child(body)
-        .into_any_element()
+    body.into_any_element()
 }

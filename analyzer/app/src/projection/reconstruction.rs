@@ -4,7 +4,8 @@
 use std::borrow::Cow;
 
 use analyzer_playback::reconstruction::{
-    Component, Reconstruction, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
+    Component, FilterRegion, Reconstruction, ReconstructionBlock, ResidualSource, Scan, Transform,
+    TransformKind,
 };
 use rust_i18n::t;
 
@@ -154,13 +155,81 @@ pub struct BlockMatrix {
 
 fn transform_name(t: &Transform) -> Cow<'static, str> {
     match t.kind {
-        TransformKind::Avc4x4 | TransformKind::Avc8x8 => t!("recon_avc"),
+        TransformKind::Integer(name) => t!("recon_integer", name = name),
         TransformKind::Named(name) => name.into(),
         TransformKind::Dct => "DCT".into(),
         TransformKind::Dst => "DST".into(),
         TransformKind::TransformSkip => t!("recon_skip"),
         TransformKind::TransquantBypass => t!("recon_bypass"),
     }
+}
+
+/// A compact comparison at the lock, independent of the cursors in the
+/// larger matrices. All stages use the same component sample coordinates.
+pub struct SamplePatch {
+    pub columns: usize,
+    pub locked: usize,
+    pub prediction: Option<(Vec<i32>, Vec<i32>)>,
+    pub pre_filter: Vec<i32>,
+    pub output: Option<Vec<i32>>,
+}
+
+pub fn sample_patch(
+    data: &Reconstruction,
+    coded: (u32, u32),
+    component: Component,
+    filter: Option<&FilterRegion>,
+) -> Option<SamplePatch> {
+    let block = data.planes[component as usize].as_ref().ok()?;
+    let (px, py) = data.layout.point(component, coded)?;
+    let area = block.rect;
+    let (x, y) = (px.checked_sub(area.x)?, py.checked_sub(area.y)?);
+    if x >= area.width || y >= area.height {
+        return None;
+    }
+    let filter = filter.filter(|f| f.index_at((px, py)).is_some());
+    // At cropped edges a native filter window can cover fewer samples than
+    // the transform block. Compare only their actual intersection.
+    let mut x0 = px - x % 4;
+    let mut y0 = py - y % 4;
+    let mut x1 = x0.saturating_add(4).min(area.x.checked_add(area.width)?);
+    let mut y1 = y0.saturating_add(4).min(area.y.checked_add(area.height)?);
+    if let Some(f) = filter {
+        x0 = x0.max(f.rect.x);
+        y0 = y0.max(f.rect.y);
+        x1 = x1.min(f.rect.x.checked_add(f.rect.width)?);
+        y1 = y1.min(f.rect.y.checked_add(f.rect.height)?);
+    }
+    let columns = (x1 - x0) as usize;
+    let mut patch = SamplePatch {
+        columns,
+        locked: (py - y0) as usize * columns + (px - x0) as usize,
+        prediction: (block.source != ResidualSource::Pcm).then(|| (Vec::new(), Vec::new())),
+        pre_filter: Vec::new(),
+        output: filter.map(|_| Vec::new()),
+    };
+    for row in y0..y1 {
+        for col in x0..x1 {
+            let i = (row - area.y) as usize * area.width as usize + (col - area.x) as usize;
+            if let Some((pred, delta)) = &mut patch.prediction {
+                pred.push(i32::from(*block.predictor.get(i)?));
+                delta.push(*block.residual.get(i)?);
+            }
+            let sample = *block.pre_filter.get(i)?;
+            patch.pre_filter.push(i32::from(sample));
+            if let (Some(f), Some(output)) = (filter, &mut patch.output) {
+                let j = f.index_at((col, row))?;
+                if f.pre_filter.get(j) == Some(&sample)
+                    && let Some(&value) = f.output().get(j)
+                {
+                    output.push(i32::from(value));
+                } else {
+                    patch.output = None;
+                }
+            }
+        }
+    }
+    Some(patch)
 }
 
 pub fn project_reconstruction(
@@ -172,7 +241,10 @@ pub fn project_reconstruction(
         .as_ref()
         .map_err(|&e| e)?;
     let area = block.rect;
-    let (px, py) = selection.component.point(coded);
+    let (px, py) = data
+        .layout
+        .point(selection.component, coded)
+        .ok_or_else(|| t!("recon_outside"))?;
     let (x, y) = (px.wrapping_sub(area.x), py.wrapping_sub(area.y));
     if x >= area.width || y >= area.height {
         return Err(t!("recon_outside"));
@@ -470,7 +542,7 @@ mod tests {
                 height: 4,
             },
             source: ResidualSource::Coded(Box::new(Transform {
-                kind: TransformKind::Avc4x4,
+                kind: TransformKind::Integer("AVC"),
                 qp: Some(22),
                 scan: Scan::Zigzag,
                 scan_to_raster: vec![1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15],
@@ -490,9 +562,63 @@ mod tests {
             pre_filter: [106, 111, 121, 126].repeat(4),
         };
         Reconstruction {
+            layout: analyzer_playback::PlaneLayout::Yuv420,
             bit_depth: 8,
             planes: [Err("Missing Y"), Ok(block), Err("Missing Cr")],
         }
+    }
+
+    #[test]
+    fn locked_patch_uses_native_chroma_and_only_matching_filter_observations() {
+        let mut data = chroma();
+        let filter = FilterRegion {
+            rect: BlockRect {
+                x: 5,
+                y: 2,
+                width: 2,
+                height: 1,
+            },
+            pre_filter: vec![111, 121],
+            deblocked: vec![113, 120],
+            after_sao: Some(vec![114, 120]),
+        };
+        let project = |data: &Reconstruction, filter: Option<&FilterRegion>| {
+            sample_patch(data, (12, 5), Component::Cb, filter).unwrap()
+        };
+        let patch = project(&data, Some(&filter));
+        assert_eq!((patch.columns, patch.locked), (2, 1));
+        assert_eq!(patch.prediction.unwrap(), (vec![128, 128], vec![-17, -7]));
+        assert_eq!(patch.pre_filter, [111, 121]);
+        assert_eq!(patch.output.unwrap(), [114, 120]);
+        let block = data.planes[1].as_mut().unwrap();
+        block.source = ResidualSource::Pcm;
+        block.predictor.clear();
+        block.residual.clear();
+        block.pre_filter[10] = 110;
+        let pcm = project(&data, Some(&filter));
+        assert!(pcm.prediction.is_none() && pcm.output.is_none());
+        assert_eq!(pcm.pre_filter[pcm.locked], 110);
+        assert_eq!(project(&data, None).locked, 10);
+        assert!(sample_patch(&data, (0, 0), Component::Cb, None).is_none());
+    }
+
+    #[test]
+    fn component_markers_follow_the_captured_plane_layout() {
+        use analyzer_playback::PlaneLayout::*;
+        let mut data = chroma();
+        let selection = ReconstructionSelection::default().component(Component::Cb);
+        for (layout, point) in [
+            (Yuv420, (15, 5)),
+            (Yuv422, (15, 2)),
+            (Yuv440, (7, 5)),
+            (Yuv444, (7, 2)),
+        ] {
+            data.layout = layout;
+            let view = project_reconstruction(&data, point, selection).unwrap();
+            assert_eq!(view.samples.marker, Some(11));
+        }
+        data.layout = Monochrome;
+        assert!(project_reconstruction(&data, (15, 5), selection).is_err());
     }
 
     #[test]

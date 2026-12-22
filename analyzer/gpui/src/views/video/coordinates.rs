@@ -34,16 +34,12 @@ fn target(store: &EngineStore) -> Option<Target> {
         return None;
     };
     let f = store.active_decode_state().and_then(DecodeState::frame)?;
-    (store.engine.secondary_tab().is_none()
-        && store.active_prediction().is_none()
-        && f.width > 0
-        && f.height > 0)
-        .then_some(Target {
-            session: tab.id,
-            id: frame_id,
-            width: f.width,
-            height: f.height,
-        })
+    (store.engine.secondary_tab().is_none() && f.width > 0 && f.height > 0).then_some(Target {
+        session: tab.id,
+        id: frame_id,
+        width: f.width,
+        height: f.height,
+    })
 }
 
 fn coordinates(s: &str, w: u32, h: u32) -> Result<(u32, u32), Cow<'static, str>> {

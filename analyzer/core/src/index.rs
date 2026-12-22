@@ -128,6 +128,9 @@ pub struct Navigation {
     prioritized_issues: Arc<[DiagnosticId]>,
     configs: HashMap<TrackId, SnapshotVec<FrameId>>,
     clean_keys: HashMap<TrackId, SnapshotVec<FrameId>>,
+    // Additional cold decoder entry points. Keep GOP/export semantics and
+    // avoid duplicating the ordinary keyframe index on every track.
+    other_restarts: HashMap<TrackId, SnapshotVec<FrameId>>,
     track_gop: HashMap<TrackId, TrackGopTracker>,
     track_frames: HashMap<TrackId, SnapshotVec<FrameId>>,
     indexed_samples: HashMap<TrackId, usize>,
@@ -263,13 +266,14 @@ impl Navigation {
             }
             if frame.kind == FrameKind::VideoKey {
                 index.keys += 1;
-                if index.presentation.restart(frame.id) == crate::presentation::Restart::Candidate {
-                    index
-                        .clean_keys
-                        .entry(frame.track_id)
-                        .or_default()
-                        .push(frame.id);
-                }
+            }
+            if index.presentation.restart(frame.id) == crate::presentation::Restart::Candidate {
+                let entries = match frame.kind {
+                    FrameKind::VideoKey => &mut index.clean_keys,
+                    FrameKind::VideoDelta => &mut index.other_restarts,
+                    _ => continue,
+                };
+                entries.entry(frame.track_id).or_default().push(frame.id);
             }
         }
         for packet in draft.packets.range(base.map_or(0, |s| s.packets.len())..) {
@@ -595,9 +599,25 @@ impl AnalysisSession {
 
     pub fn nearest_keyframe_before(&self, frame_id: FrameId) -> Option<FrameId> {
         let track = self.frame(frame_id)?.track_id;
-        let keys = self.navigation().clean_keys.get(&track)?;
-        let at = keys.partition_point(|id| *id <= frame_id);
-        keys.get(at.checked_sub(1)?).copied()
+        Self::latest_entry(self.navigation().clean_keys.get(&track), frame_id)
+    }
+
+    /// Last candidate for a cold replay on this track, including the record
+    /// itself. A provider may establish all required state without producing
+    /// a keyframe. Replay must still verify configuration and continuity.
+    pub fn nearest_restart_before(&self, frame_id: FrameId) -> Option<FrameId> {
+        let track = self.frame(frame_id)?.track_id;
+        let index = self.navigation();
+        Self::latest_entry(index.clean_keys.get(&track), frame_id).max(Self::latest_entry(
+            index.other_restarts.get(&track),
+            frame_id,
+        ))
+    }
+
+    fn latest_entry(entries: Option<&SnapshotVec<FrameId>>, frame_id: FrameId) -> Option<FrameId> {
+        let entries = entries?;
+        let at = entries.partition_point(|id| *id <= frame_id);
+        entries.get(at.checked_sub(1)?).copied()
     }
 
     /// Independent recovery point on this exact track, strictly after the

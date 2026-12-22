@@ -18,6 +18,7 @@ use gpui::{
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    scroll::{Scrollbar, ScrollbarMode},
 };
 use rust_i18n::t;
 
@@ -31,20 +32,24 @@ pub(super) struct State {
     view: Option<Span>,
     last: Option<i64>,
     plot: Option<Rc<Plot>>,
+    tracks: gpui::ScrollHandle,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Cursor {
     time: i64,
-    audio: bool,
+    audio: Option<usize>,
 }
 impl Cursor {
     fn target(self, tab: &SessionState) -> Option<EntityAnchor> {
         let lanes = tab.presentation_lanes();
-        let lane = if self.audio { lanes.audio } else { lanes.video }?;
+        let lane = match self.audio {
+            Some(row) => *lanes.audio.get(row)?,
+            None => lanes.video?,
+        };
         match lane.hit(self.time) {
             Some(p) => tab.frame_visible(p.id).then_some(EntityAnchor::Frame(p.id)),
-            None if self.audio => Some(EntityAnchor::TrackTime {
+            None if self.audio.is_some() => Some(EntityAnchor::TrackTime {
                 track: lane.id,
                 pts_us: self.time,
             }),
@@ -95,8 +100,7 @@ impl Interaction {
 struct Scale {
     total: Span,
     window: Span,
-    both: bool,
-    only_audio: bool,
+    rows: plot::Rows,
 }
 
 impl Scale {
@@ -112,7 +116,10 @@ impl Scale {
         let fraction = self.fraction(bounds, p);
         let y = f32::from(p.y - bounds.origin.y);
         let h = f32::from(bounds.size.height);
-        let audio = self.only_audio || (self.both && y >= plot::split(h, true));
+        if y < plot::RULER || y >= h {
+            return None;
+        }
+        let audio = self.rows.audio_at(y, h);
         Some(Cursor {
             audio,
             time: self.window.at(fraction),
@@ -120,12 +127,12 @@ impl Scale {
     }
 }
 
-fn selected_time(tab: &SessionState, lanes: PresentationLanes<'_>) -> Option<i64> {
+fn selected_time(tab: &SessionState, lanes: &PresentationLanes<'_>) -> Option<i64> {
     let (track, time) = tab.presentation_position()?;
     lanes
         .video
         .into_iter()
-        .chain(lanes.audio)
+        .chain(lanes.audio.iter().copied())
         .any(|lane| lane.id == track)
         .then_some(time)
 }
@@ -182,7 +189,7 @@ impl Timeline {
             item.label(&tab.session),
             bytes(item.byte_len)
         );
-        if p.audio && self.waveforms.cache.contains_key(&id) {
+        if p.audio.is_some() && self.waveforms.cache.contains_key(&id) {
             s.push_str("   ·   ");
             s.push_str(&self.waveforms.hint(id));
         }
@@ -206,8 +213,20 @@ impl Timeline {
         }
         let lanes = tab.presentation_lanes();
         let bar = timeline_toolbar(&self.services, tab);
+        let rows = plot::Rows {
+            video: lanes.video.is_some(),
+            audio: lanes.audio.len(),
+        };
+        // Even on a short screen show the first two audio lanes in full.
+        // More tracks scroll vertically within the deck.
+        let visible = plot::Rows {
+            audio: rows.audio.min(2),
+            ..rows
+        };
+        let min_height =
+            crate::design::metrics().row + px(11. + visible.min_height()) + Scrollbar::width();
         let body = div()
-            .h(super::timeline_height(window))
+            .h(super::timeline_height(window).max(min_height))
             .w_full()
             .flex()
             .flex_col()
@@ -247,7 +266,14 @@ impl Timeline {
                 ),
             );
         };
-        let cursor = selected_time(tab, lanes);
+        let playing = self
+            .services
+            .video_preview
+            .read(cx)
+            .shown()
+            .and_then(|p| p.at)
+            .or_else(|| self.services.audio_context.read(cx).playback_time_us(cx));
+        let cursor = playing.or_else(|| selected_time(tab, &lanes));
         let state = self.clocks.active(engine);
         let mut span = state.view.map_or(total, |range| range.within(total));
         if let Some(fraction) = pan {
@@ -267,16 +293,15 @@ impl Timeline {
         let scale = Scale {
             total,
             window: span,
-            both: lanes.video.is_some() && lanes.audio.is_some(),
-            only_audio: lanes.video.is_none(),
+            rows,
         };
-        let plot = Plot::cached(&mut state.plot, tab, lanes, span);
+        let tracks = state.tracks.clone();
+        let plot = Plot::cached(&mut state.plot, tab, &lanes, span);
         let ids = plot.audio.iter().map(|p| p.id).collect::<Vec<_>>();
         let drag = self.interaction.drag;
         let hover = self.interaction.hover;
         let range = drag.or_else(|| selected_range(tab));
-        let playing = self.services.audio_context.read(cx).playback_time_us(cx);
-        let playhead = playing.or(cursor);
+        let playhead = cursor;
         let focus = playhead
             .filter(|&p| span.contains(p))
             .map_or(0.5, |p| span.fraction(p));
@@ -288,7 +313,7 @@ impl Timeline {
             )
             .into_owned()
         } else if let Some(p) = hover {
-            if !p.audio
+            if p.audio.is_none()
                 && let Some(total) = plot.column_summary(p.time)
             {
                 let at = display_time(p.time);
@@ -310,7 +335,10 @@ impl Timeline {
         let width =
             f32::from(bounds.get().size.width) / crate::design::current().text_size.factor();
         let zoom = total.duration() as f64 / span.duration() as f64;
-        let local = lanes.video.or(lanes.audio).is_some_and(|t| t.local_clock);
+        let local = lanes
+            .video
+            .or(lanes.audio.first().copied())
+            .is_some_and(|t| t.local_clock);
         let control = |id: &'static str, icon, hint: Cow<'static, str>, range: Span| {
             Button::new(id)
                 .icon(icon)
@@ -453,6 +481,7 @@ impl Timeline {
             playhead,
             range,
             hover: hover.map(|p| p.time),
+            selected: tab.media_track(analyzer_core::TrackKind::Audio),
             audio: plot.audio_bars(&self.waveforms.cache),
         };
         let width = (f32::from(bounds.get().size.width) - plot::LEGEND - plot::RIGHT).max(0.);
@@ -461,7 +490,26 @@ impl Timeline {
             .render(width, width * zoom as f32, span.scroll_position(total));
         self.schedule_media(&ids, &[], window, cx);
         body.child(bar)
-            .child(self.clock_canvas(scale, plot, overlay, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .child(
+                        div()
+                            .id("time-tracks")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&tracks)
+                            .child(self.clock_canvas(scale, plot, overlay, cx)),
+                    )
+                    .child(
+                        Scrollbar::vertical(&tracks)
+                            .id("time-tracks-scroll")
+                            .mode(ScrollbarMode::Always),
+                    ),
+            )
             .child(
                 div()
                     .w_full()
@@ -484,7 +532,9 @@ impl Timeline {
             .id("presentation-time")
             .role(gpui::Role::Group)
             .aria_label(plot.description())
-            .flex_1()
+            .h_full()
+            .min_h(px(scale.rows.min_height()))
+            .flex_none()
             .w_full()
             .overflow_hidden()
             .cursor_pointer()
@@ -523,7 +573,7 @@ impl Timeline {
                     let start = ev
                         .modifiers
                         .shift
-                        .then(|| selected_time(tab, tab.presentation_lanes()))
+                        .then(|| selected_time(tab, &tab.presentation_lanes()))
                         .flatten();
                     ui.down = Some(Press {
                         time: start.unwrap_or(p.time),
@@ -573,7 +623,13 @@ impl Timeline {
                 };
                 let delta = if dx.abs() > dy.abs() { dx } else { dy };
                 let b = this.interaction.bounds.get();
-                let span = if ev.modifiers.control || ev.modifiers.platform {
+                if dy.abs() > dx.abs()
+                    && f32::from(b.size.height) <= scale.rows.min_height() + 0.5
+                    && !crate::interaction::timeline_scroll_zoom(ev)
+                {
+                    return;
+                }
+                let span = if crate::interaction::timeline_scroll_zoom(ev) {
                     scale.window.zoom(
                         scale.total,
                         (delta / 200.).exp().clamp(0.5, 2.),

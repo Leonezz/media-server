@@ -85,7 +85,7 @@ impl FrameContext {
             height: h.height,
             intra: h.is_intra(),
             alt_hint: h.ref_order_hint[6],
-            segments: if h.segmentation.enabled {
+            segments: if h.segmentation.enabled && h.segmentation.update_map {
                 vec![0; cells]
             } else {
                 Vec::new()
@@ -185,6 +185,15 @@ impl FrameContext {
         debug_assert_eq!(self.next_tile, self.h.tile_info.count());
         if let Some(tables) = self.saved {
             self.next.tables = tables;
+        }
+        // §7.4: the minimum across a merged block is its effective segment,
+        // not a new map. Save the original per-MI IDs for later splits. A
+        // missing or differently sized primary reference means all zeros.
+        if self.h.segmentation.enabled
+            && !self.h.segmentation.update_map
+            && let Some(prior) = self.prev
+        {
+            self.next.segments = prior.0.segments.clone();
         }
         History(Arc::new(self.next))
     }

@@ -47,7 +47,7 @@ fn deblock_uses_transform_edges_and_avoids_skipped_interiors() {
     h.loop_filter.delta_enabled = false;
     h.loop_filter.level = [24, 0, 0, 0];
     let mut t = tile(&h);
-    let mut frame = Frame::new(16, 8, 8).unwrap();
+    let mut frame = Frame::new(16, 8, sequence().color_config).unwrap();
     for y in 0..8 {
         for x in 0..16 {
             frame.planes[0].set(x, y, if x < 8 { 96 } else { 104 });
@@ -114,7 +114,7 @@ fn cdef_filters_only_non_skipped_blocks_and_keeps_the_source_immutable() {
         y: 0,
         index: 0,
     });
-    let mut source = Frame::new(8, 8, 8).unwrap();
+    let mut source = Frame::new(8, 8, sequence().color_config).unwrap();
     source.planes[0].data.fill(128);
     source.planes[0].set(3, 3, 132);
     let filtered = cdef::run(&h, std::slice::from_ref(&t), &source, &mut || false)
@@ -136,7 +136,7 @@ fn superres_uses_native_phase_and_accounts_for_padded_columns_at_the_right_edge(
     let mut h = frame_header(85, 96);
     h.upscaled_width = 128;
     h.superres_denom = 12;
-    let mut frame = Frame::new(85, 96, 8).unwrap();
+    let mut frame = Frame::new(85, 96, sequence().color_config).unwrap();
     for (plane, p) in frame.planes.iter_mut().enumerate() {
         let scale = Upscale::new(&h, u32::from(plane != 0));
         for x in 0..=scale.last as usize {
@@ -169,6 +169,41 @@ fn superres_uses_native_phase_and_accounts_for_padded_columns_at_the_right_edge(
 }
 
 #[test]
+fn self_guided_restoration_preserves_twelve_bit_intermediates() {
+    let mut h = frame_header(8, 8);
+    h.restoration.unit_size = [64, 32, 32];
+    h.restoration.frame_restoration_type = [2, 0, 0];
+    let mut t = tile(&h);
+    t.restoration.push(Restoration {
+        plane: 0,
+        row: 0,
+        col: 0,
+        kind: 2,
+        wiener: [[0; 3]; 2],
+        sgr_set: 0,
+        sgr_xqd: [0; 2],
+    });
+    let mut src = Frame::new(
+        8,
+        8,
+        crate::seq::Av1ColorConfig {
+            bit_depth: Av1BitDepth::Bit12,
+            ..sequence().color_config
+        },
+    )
+    .unwrap();
+    src.planes[0].data.fill(3072);
+    // A flat neighborhood has slope 1. The Q12 reciprocal products
+    // exceed i32::MAX for both radii, before rounding to 783169 / 784125.
+    for (weights, expected) in [([0, 0], 3071), ([31, 97], 3073)] {
+        t.restoration[0].sgr_xqd = weights;
+        let out =
+            restoration::run(&h, std::slice::from_ref(&t), &src, &src, &mut || false).unwrap();
+        assert!(out.planes[0].rows().flatten().all(|&v| v == expected));
+    }
+}
+
+#[test]
 fn restoration_uses_pre_cdef_rows_only_when_a_kernel_crosses_a_stripe() {
     let mut h = frame_header(8, 64);
     h.restoration.unit_size = [64, 32, 32];
@@ -183,7 +218,15 @@ fn restoration_uses_pre_cdef_rows_only_when_a_kernel_crosses_a_stripe() {
         sgr_set: 0,
         sgr_xqd: [0; 2],
     });
-    let mut before = Frame::new(8, 64, 10).unwrap();
+    let mut before = Frame::new(
+        8,
+        64,
+        crate::seq::Av1ColorConfig {
+            bit_depth: Av1BitDepth::Bit10,
+            ..sequence().color_config
+        },
+    )
+    .unwrap();
     let mut after = before.clone();
     before.planes[0].data.fill(80);
     after.planes[0].data.fill(400);
@@ -238,7 +281,7 @@ fn seeded_grain_preserves_the_reference_and_matches_both_sides_of_overlaps() {
         ),
     ] {
         seq.color_config.bit_depth = Av1BitDepth::try_from_u8(depth).unwrap();
-        let mut src = Frame::new(66, 50, depth).unwrap();
+        let mut src = Frame::new(66, 50, seq.color_config).unwrap();
         let mid = (1 << (depth - 1)) - 1;
         for p in &mut src.planes {
             p.data.fill(mid);
@@ -272,7 +315,7 @@ fn seeded_grain_preserves_the_reference_and_matches_both_sides_of_overlaps() {
 #[test]
 fn cancellation_prevents_filter_or_display_commit() {
     let h = frame_header(66, 50);
-    let frame = Frame::new(66, 50, 8).unwrap();
+    let frame = Frame::new(66, 50, sequence().color_config).unwrap();
     assert!(matches!(
         apply(&sequence(), &h, &[], frame.clone(), true, &mut || true),
         Err(TileError::Cancelled)

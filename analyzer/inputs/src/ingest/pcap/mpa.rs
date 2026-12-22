@@ -326,6 +326,7 @@ impl Capture {
             ),
         });
         draft.frame_times.insert(id, time);
+        super::PcapRecords::install(draft);
         draft.container_configs.pcap.audio.insert(
             id,
             AudioRecord {

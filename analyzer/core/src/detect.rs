@@ -23,6 +23,25 @@ pub enum Clocks {
     None,
 }
 
+/// What the reader can attest about the media bytes in a record.
+/// A physical unit can start a picture without ending one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RecordBoundary {
+    #[default]
+    Unit,
+    AccessUnit,
+    Fragment,
+}
+
+/// A complete description replaces earlier parameter sets. Incremental
+/// announcements leave other identifiers active on the same track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ConfigurationUpdate {
+    #[default]
+    Replace,
+    Merge,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FormatProfile {
     pub label: &'static str,
@@ -30,6 +49,8 @@ pub struct FormatProfile {
     pub layout: RecordLayout,
     pub extension: Option<&'static str>,
     pub clocks: Clocks,
+    pub boundary: RecordBoundary,
+    pub configuration_update: ConfigurationUpdate,
     pub container_fields: &'static [&'static str],
     pub decode_fields: &'static [&'static str],
     pub presentation_fields: &'static [&'static str],
@@ -43,6 +64,8 @@ impl FormatProfile {
             layout: RecordLayout::Opaque,
             extension: None,
             clocks: Clocks::Both,
+            boundary: RecordBoundary::Unit,
+            configuration_update: ConfigurationUpdate::Replace,
             container_fields: &[],
             decode_fields: &[],
             presentation_fields: &[],

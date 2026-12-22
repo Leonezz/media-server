@@ -134,14 +134,19 @@ impl Map {
         if point.0 as usize >= h.upscaled_width || point.1 as usize >= h.height {
             return Err(EvidenceError::OutsidePicture);
         }
-        let s = self
-            .inspection
-            .samples
-            .as_ref()
-            .ok_or(EvidenceError::Budget)?;
+        let output = self
+            .layout
+            .point(component, point)
+            .ok_or(EvidenceError::OutsidePicture)?;
+        let s = self.inspection.samples.as_ref().ok_or_else(|| {
+            if self.inspection.samples_limited() {
+                EvidenceError::Budget
+            } else {
+                EvidenceError::NotCaptured
+            }
+        })?;
         let plane = component as usize;
-        let output = component.point(point);
-        let scale = self.scale(plane);
+        let scale = self.scale(component);
         let (x, y) = (scale.map_or(output.0, |k| k.coded(output.0)), output.1);
         let (_, b, tx) = self
             .inspection

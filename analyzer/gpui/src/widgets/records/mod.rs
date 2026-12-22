@@ -23,6 +23,7 @@ use gpui::{
 use gpui_kit::component::{
     ElementExt as _,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+    scroll::Scrollbar,
     theme::ActiveTheme as _,
     tooltip::Tooltip,
 };
@@ -251,62 +252,81 @@ impl Render for RecordList {
                 )
             })
             .when(active_tab == ListViewTab::MediaFrames, |el| {
-                el.child(columns.frame_header(tab))
+                el.child(
+                    div()
+                        .pr(Scrollbar::width())
+                        .child(columns.frame_header(tab)),
+                )
             })
             .child(
-                div().flex_1().min_h_0().w_full().child(
-                    uniform_list(
-                        "record-list",
-                        visible_len,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let Some(rows) = display_rows.upgrade() else {
-                                return Vec::new();
-                            };
-                            if rows.key != RowsKey::new(this.services.engine.read(cx).active_tab())
-                            {
-                                return Vec::new();
-                            }
-                            let tab = this.services.engine.read(cx).active_tab();
-                            #[cfg(feature = "diagnostics")]
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pr(Scrollbar::width())
+                    .child(
+                        uniform_list(
+                            "record-list",
+                            visible_len,
+                            cx.processor(
+                                move |this, range: std::ops::Range<usize>, _window, cx| {
+                                    let Some(rows) = display_rows.upgrade() else {
+                                        return Vec::new();
+                                    };
+                                    if rows.key
+                                        != RowsKey::new(this.services.engine.read(cx).active_tab())
+                                    {
+                                        return Vec::new();
+                                    }
+                                    let tab = this.services.engine.read(cx).active_tab();
+                                    #[cfg(feature = "diagnostics")]
                             let batch =
                                 tracing::trace_span!(target: "analyzer::perf", "Record rows",
                                 session = tab.id.0, first = range.start, requested = range.len(),
                                 rows = tracing::field::Empty)
                                 .entered();
-                            let items = range
-                                .filter_map(|row_idx| Some((row_idx, rows.item(tab, row_idx)?)))
-                                .collect::<Vec<_>>();
-                            #[cfg(feature = "diagnostics")]
-                            batch.record("rows", items.len());
-                            let max_bytes = items
-                                .iter()
-                                .filter_map(|(_, item)| match item {
-                                    ListDisplayRow::Frame { frame_id, .. } => {
-                                        Some(tab.session.frame_byte_len(*frame_id))
-                                    }
-                                    _ => None,
-                                })
-                                .max()
-                                .unwrap_or_default();
-                            items
-                                .into_iter()
-                                .map(|(row_idx, item)| {
-                                    let position = RowPosition {
-                                        index: row_idx,
-                                        selected: Some(row_idx) == cursor,
-                                    };
-                                    this.render_display_row(position, &item, max_bytes, cx)
-                                        .into_any_element()
-                                })
-                                .collect()
-                        }),
+                                    let items = range
+                                        .filter_map(|row_idx| {
+                                            Some((row_idx, rows.item(tab, row_idx)?))
+                                        })
+                                        .collect::<Vec<_>>();
+                                    #[cfg(feature = "diagnostics")]
+                                    batch.record("rows", items.len());
+                                    let max_bytes = items
+                                        .iter()
+                                        .filter_map(|(_, item)| match item {
+                                            ListDisplayRow::Frame { frame_id, .. } => {
+                                                Some(tab.session.frame_byte_len(*frame_id))
+                                            }
+                                            _ => None,
+                                        })
+                                        .max()
+                                        .unwrap_or_default();
+                                    items
+                                        .into_iter()
+                                        .map(|(row_idx, item)| {
+                                            let position = RowPosition {
+                                                index: row_idx,
+                                                selected: Some(row_idx) == cursor,
+                                            };
+                                            this.render_display_row(position, &item, max_bytes, cx)
+                                                .into_any_element()
+                                        })
+                                        .collect()
+                                },
+                            ),
+                        )
+                        .track_scroll(scroll_handle)
+                        .h_full(),
                     )
-                    .track_scroll(scroll_handle)
-                    .h_full(),
-                ),
+                    .child(RowScroll::scrollbar(
+                        ("records-scroll", scroll_idx),
+                        scroll_handle,
+                    )),
             )
             .on_prepaint(move |bounds, window, _| {
-                let next = ListColumns::for_width(bounds.size.width.into());
+                let next = ListColumns::for_width((bounds.size.width - Scrollbar::width()).into());
                 if measured.replace(next) != next {
                     window.request_animation_frame();
                 }

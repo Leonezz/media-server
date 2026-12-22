@@ -79,11 +79,7 @@ pub(super) fn picture(
     capture: Capture,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Reconstructed, TileError> {
-    let frame = Frame::new(
-        header.width,
-        header.height,
-        seq.color_config.bit_depth.as_u8(),
-    )?;
+    let frame = Frame::new(header.width, header.height, seq.color_config)?;
     let recording = if capture == Capture::Samples {
         Recording::new(&frame, header.upscaled_width, tiles)
     } else {
@@ -138,8 +134,10 @@ impl Context<'_> {
         predictor: &mut [i32],
         residual: &mut [i32],
     ) -> Result<(), TileError> {
-        let area = Area::transform(tx);
-        let Area { plane, x, y, w, h } = area;
+        let area = Area::transform(tx, self.seq.color_config);
+        let Area {
+            plane, x, y, w, h, ..
+        } = area;
         let picture = &mut self.result.frame;
         let depth = picture.bit_depth;
         let capture = &mut self.result.recording;

@@ -242,6 +242,52 @@ struct SliceUsage {
     slots: [Vec<Option<SlotUsage>>; 2],
 }
 
+/// Whole-picture counts on the visible luma grid. A cell with two lists
+/// counts once. Displacement and reference use are independent facts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PredictionStats {
+    pub cells: u64,
+    pub intra: u64,
+    pub inter: u64,
+    pub skip: u64,
+    pub direct: u64,
+    pub pcm: u64,
+    pub l0_only: u64,
+    pub l1_only: u64,
+    pub both: u64,
+    pub displaced: u64,
+}
+
+impl PredictionStats {
+    pub fn referenced(self) -> u64 {
+        self.l0_only + self.l1_only + self.both
+    }
+
+    fn observe(&mut self, mode: Prediction, motion: [Option<MotionVector>; 2]) {
+        self.cells += 1;
+        match mode {
+            Prediction::Intra => self.intra += 1,
+            Prediction::Inter => self.inter += 1,
+            Prediction::Skip => self.skip += 1,
+            Prediction::Direct => self.direct += 1,
+            Prediction::Pcm => self.pcm += 1,
+        }
+        match motion {
+            [Some(_), Some(_)] => self.both += 1,
+            [Some(_), None] => self.l0_only += 1,
+            [None, Some(_)] => self.l1_only += 1,
+            [None, None] => {}
+        }
+        if motion
+            .into_iter()
+            .flatten()
+            .any(|mv| mv.dx != 0 || mv.dy != 0)
+        {
+            self.displaced += 1;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ReferenceUsage {
     slices: Vec<SliceUsage>,
@@ -256,16 +302,39 @@ impl ReferenceUsage {
         picture: &PictureReferences,
         width: u32,
         height: u32,
-        mut probe: impl FnMut(u32, u32) -> Option<PredictionCell>,
+        probe: impl FnMut(u32, u32) -> Option<PredictionCell>,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
-        if width == 0 || height == 0 || picture.skipped_rasl() || cancelled() {
+        if !picture
+            .slices
+            .iter()
+            .any(|s| s.lists.iter().any(|l| !l.is_empty()))
+        {
+            return None;
+        }
+        Self::measure(Some(picture), width, height, probe, cancelled)?.1
+    }
+
+    /// Reuse the same grid walk to describe motion even when an intra
+    /// picture has no list, or reference targets could not be resolved.
+    pub fn measure(
+        picture: Option<&PictureReferences>,
+        width: u32,
+        height: u32,
+        mut probe: impl FnMut(u32, u32) -> Option<PredictionCell>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<(PredictionStats, Option<Self>)> {
+        if width == 0
+            || height == 0
+            || picture.is_some_and(PictureReferences::skipped_rasl)
+            || cancelled()
+        {
             return None;
         }
         let mut targets = BTreeMap::new();
-        let mut slices = picture
-            .slices
-            .iter()
+        let slices = picture
+            .into_iter()
+            .flat_map(|p| p.slices.iter())
             .map(|slice| SliceUsage {
                 total: VisibleArea::default(),
                 slots: slice.lists.each_ref().map(|list| {
@@ -283,14 +352,15 @@ impl ReferenceUsage {
                 }),
             })
             .collect::<Vec<_>>();
-        if targets.is_empty() {
-            // No slots to measure (including IDR). Avoid visiting the grid.
-            return None;
-        }
+        let mut usage = (!targets.is_empty()).then_some(Self {
+            slices,
+            targets,
+            total: VisibleArea::default(),
+        });
+        let mut stats = PredictionStats::default();
 
         // Step by the clipped extent. A conformance window may start in the
         // middle of a 4×4 cell, so a fixed step from (0, 0) misses the far edge.
-        let mut total = VisibleArea::default();
         let mut y = 0;
         while y < height {
             if cancelled() {
@@ -321,30 +391,42 @@ impl ReferenceUsage {
                     return None;
                 }
                 let area = u64::from(cell.width) * u64::from(cell.height);
-                let slice = slices.get_mut(slice_index)?;
-                total.add_cell(area);
-                slice.total.add_cell(area);
-                let mut previous = None;
-                for (list, mv) in motion.into_iter().enumerate() {
-                    let Some(mv) = mv else { continue };
-                    let slot = slice.slots[list]
-                        .get_mut(usize::from(mv.ref_idx))?
-                        .as_mut()?;
-                    slot.used.add_cell(area);
-                    if previous != Some(slot.frame) {
-                        targets.get_mut(&slot.frame)?.add_cell(area);
-                        previous = Some(slot.frame);
-                    }
+                stats.observe(mode, motion);
+                if let Some(refs) = &mut usage
+                    && refs.observe(slice_index, motion, area).is_none()
+                {
+                    // Keep complete grid counts but publish no partial slots.
+                    usage = None;
                 }
                 x += cell.width;
             }
             y += row_height;
         }
-        Some(Self {
-            slices,
-            targets,
-            total,
-        })
+        (!cancelled()).then_some((stats, usage))
+    }
+
+    fn observe(
+        &mut self,
+        slice: usize,
+        motion: [Option<MotionVector>; 2],
+        area: u64,
+    ) -> Option<()> {
+        let slice = self.slices.get_mut(slice)?;
+        self.total.add_cell(area);
+        slice.total.add_cell(area);
+        let mut previous = None;
+        for (list, mv) in motion.into_iter().enumerate() {
+            let Some(mv) = mv else { continue };
+            let slot = slice.slots[list]
+                .get_mut(usize::from(mv.ref_idx))?
+                .as_mut()?;
+            slot.used.add_cell(area);
+            if previous != Some(slot.frame) {
+                self.targets.get_mut(&slot.frame)?.add_cell(area);
+                previous = Some(slot.frame);
+            }
+        }
+        Some(())
     }
 
     /// One active L0/L1 slot, relative to the selected slice's visible area.
@@ -570,6 +652,35 @@ mod tests {
             assert_eq!(project_reference_point((0, 0), mv, FULL, invalid), None);
             assert_eq!(project_reference_point((0, 0), mv, invalid, FULL), None);
         }
+    }
+
+    #[test]
+    fn no_list_zero_displacement_and_moving_biprediction_are_distinct() {
+        let (still, usage) =
+            ReferenceUsage::measure(Some(&picture()), 7, 6, probe, || false).unwrap();
+        assert!(usage.is_some());
+        assert_eq!(
+            (still.cells, still.intra, still.skip, still.both),
+            (6, 2, 4, 4)
+        );
+        assert_eq!((still.referenced(), still.displaced), (4, 0));
+        let (moving, usage) = ReferenceUsage::measure(
+            None,
+            7,
+            6,
+            |x, y| {
+                let mut cell = probe(x, y)?;
+                for mv in cell.motion.iter_mut().flatten() {
+                    mv.dx = -1;
+                }
+                Some(cell)
+            },
+            || false,
+        )
+        .unwrap();
+        assert!(usage.is_none());
+        assert_eq!(moving.displaced, 4);
+        assert!(ReferenceUsage::measure(None, 7, 6, |_, _| None, || false).is_none());
     }
 
     #[test]

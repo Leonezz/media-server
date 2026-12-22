@@ -117,17 +117,22 @@ impl Warp {
         Self::global([tx, ty, a, b, c, d].map(|v| v as i32))
     }
 
-    pub(super) fn kernel(&self, origin: [usize; 2], point: [usize; 2], sub: usize) -> Kernel {
+    pub(super) fn kernel(
+        &self,
+        origin: [usize; 2],
+        point: [usize; 2],
+        (sub_x, sub_y): (usize, usize),
+    ) -> Kernel {
         // The center of each 8x8 patch is projected once, even for a patch
         // clipped to the right or bottom boundary of the prediction block.
         let [x, y] = point.map(|v| v as i64);
         let dx = ((x - origin[0] as i64) & 7) - 4;
         let dy = ((y - origin[1] as i64) & 7) - 4;
-        let cx = (x - dx) << sub;
-        let cy = (y - dy) << sub;
+        let cx = (x - dx) << sub_x;
+        let cy = (y - dy) << sub_y;
         let [tx, ty, a, b, c, d] = self.params.map(i64::from);
-        let x4 = (a * cx + b * cy + tx) >> sub;
-        let y4 = (c * cx + d * cy + ty) >> sub;
+        let x4 = (a * cx + b * cy + tx) >> sub_x;
+        let y4 = (c * cx + d * cy + ty) >> sub_y;
         let [alpha, beta, gamma, delta] = self.shear.map(i64::from);
         // Filter phases use Round2 (ties toward +infinity), unlike the
         // signed rounding used while estimating the matrix.
@@ -152,11 +157,11 @@ mod tests {
         let warp = Warp::global([24576, -8192, 65536, 0, 0, 65536]).unwrap();
         for sample in [[12, 12], [19, 19], [20, 20], [26, 29]] {
             let [x, y] = sample.map(|v| v as i64);
-            for sub in 0..=1 {
-                let k = warp.kernel([12, 12], sample, sub);
+            for (sx, sy) in [(0, 0), (1, 0), (1, 1)] {
+                let k = warp.kernel([12, 12], sample, (sx, sy));
                 assert_eq!(k.center, [x, y - 1]);
-                assert_eq!(k.horizontal, [WARPED[64 + (24 >> sub)]; 8]);
-                assert_eq!(k.vertical, WARPED[128 - (8 >> sub)]);
+                assert_eq!(k.horizontal, [WARPED[64 + (24 >> sx)]; 8]);
+                assert_eq!(k.vertical, WARPED[128 - (8 >> sy)]);
             }
         }
     }
@@ -167,12 +172,12 @@ mod tests {
         // 1/2048 in the vertical scale, rounded up to one 1/1024 step.
         let warp = Warp::global([0, 0, 65536, 1024, -2048, 65536]).unwrap();
         assert_eq!(warp.shear, [0, 1024, -2048, 64]);
-        let y = warp.kernel([0, 0], [0, 0], 0);
+        let y = warp.kernel([0, 0], [0, 0], (0, 0));
         assert_eq!(y.center, [0, -1]);
         assert_eq!(y.horizontal, std::array::from_fn(|j| WARPED[61 + j]));
         assert_eq!(y.vertical, WARPED[128]);
 
-        let uv = warp.kernel([8, 8], [11, 10], 1);
+        let uv = warp.kernel([8, 8], [11, 10], (1, 1));
         assert_eq!(uv.center, [11, 9]);
         assert_eq!(uv.horizontal, std::array::from_fn(|j| WARPED[71 + j]));
         assert_eq!(uv.vertical, WARPED[106]);

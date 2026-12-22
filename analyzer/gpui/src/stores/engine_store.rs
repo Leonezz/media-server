@@ -2,6 +2,7 @@ mod comparison;
 mod export;
 mod files;
 mod prediction;
+mod regions;
 mod scan;
 mod unit_syntax;
 
@@ -154,6 +155,7 @@ pub struct EngineStore {
     scan: scan::ScanState,
     unit_running: bool,
     prediction: Option<PredictionView>,
+    region: regions::Selection,
     // One parked pre-picture DPB for this workbench, never one per tab.
     prediction_replay: Option<(DecodeKey, analyzer_playback::VideoCursor)>,
     caches: HashMap<SessionId, SessionCache>,
@@ -187,6 +189,7 @@ impl EngineStore {
             scan: Default::default(),
             unit_running: false,
             prediction: None,
+            region: Default::default(),
             prediction_replay: None,
             caches: HashMap::new(),
             live_handles: HashMap::new(),
@@ -246,6 +249,10 @@ impl EngineStore {
             .picture
             .histogram
             .as_deref()
+    }
+
+    pub fn active_prediction_stats(&self) -> Option<analyzer_app::PredictionStats> {
+        self.frame_for(self.active_tab())?.picture.prediction_stats
     }
 
     pub fn active_reference_usage(&self) -> Option<&ReferenceUsage> {
@@ -473,6 +480,7 @@ impl EngineStore {
             self.release_pair(cx);
             self.scan.clear_source();
             self.prediction_replay = None;
+            self.region.clear();
             self.cancel_prediction();
         }
         self.decode.retain(|key| {

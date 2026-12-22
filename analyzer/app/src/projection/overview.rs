@@ -317,32 +317,10 @@ impl SessionState {
                         (None, status, None)
                     };
                 let open = if indexed_samples > 0
-                    && let Some(first) = session.nearest_presentation(track.id, i64::MIN)
+                    && let Some(anchor) = self.media_track_anchor(track.id)
                     && view != AnalysisView::Bitstream
                 {
                     if multiple {
-                        // Explicit track clicks must not select the first sibling
-                        // of the same kind or invent a shared RTP time origin.
-                        let lanes = &self.timeline_model.presentation;
-                        let anchor = self
-                            .presentation_position()
-                            .and_then(|(origin, at)| {
-                                let lane = lanes.track(track.id)?;
-                                if origin != track.id
-                                    && (lane.local_clock
-                                        || lanes.track(origin).is_some_and(|t| t.local_clock))
-                                {
-                                    return None;
-                                }
-                                Some(lane.covering(at).map_or(
-                                    EntityAnchor::TrackTime {
-                                        track: track.id,
-                                        pts_us: at,
-                                    },
-                                    |p| EntityAnchor::Frame(p.id),
-                                ))
-                            })
-                            .unwrap_or(EntityAnchor::Frame(first));
                         AppCommand::OpenInView { view, anchor }
                     } else {
                         AppCommand::SetAnalysisView(view)
@@ -681,10 +659,10 @@ mod tests {
     fn preview_limit_localizes_fields_and_falls_back_to_the_provider_summary() {
         use analyzer_core::{Key, model::PreviewLimit};
 
-        let known = PreviewLimit::new(Key::literal("unsupported_avc_profile"), "fallback")
-            .with_field(Key::literal("profile_idc"), 244);
+        let known = PreviewLimit::new(Key::literal("unsupported_opus_mapping"), "fallback")
+            .with_field(Key::literal("family"), 255);
         let text = format_track_capability_reason(&TrackCapabilityReason::PreviewLimit(known));
-        assert!(text.contains("244") && !text.contains("%{"), "{text}");
+        assert!(text.contains("255") && !text.contains("%{"), "{text}");
 
         let extension = PreviewLimit::new(Key::literal("custom_limit"), "unsupported mode");
         assert_eq!(

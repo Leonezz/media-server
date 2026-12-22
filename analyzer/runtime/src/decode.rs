@@ -8,10 +8,12 @@ use std::{
 
 use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
 use analyzer_core::{AnalysisSession, FrameId, SourceId};
-use analyzer_playback::prediction::PredictionTrace;
 use analyzer_playback::{
     AudioAnalysis, AudioCursor, AudioDecoder, ChannelView, DecodeResult, DecodeState, Playback,
     PredictionError, VideoCursor, YuvHistogram,
+};
+use analyzer_playback::{
+    prediction::PredictionTrace, reconstruction::Component, regions::SampleEvidence,
 };
 use image::RgbaImage;
 
@@ -55,10 +57,65 @@ pub struct DecodedPicture {
     pub state: Arc<DecodeState>,
     pub histogram: Option<Arc<YuvHistogram>>,
     /// Shared with the decoded planes across channel changes and verified appends.
+    pub prediction_stats: Option<analyzer_app::PredictionStats>,
     pub reference_usage: Option<Arc<ReferenceUsage>>,
 }
 
 impl DecodedPicture {
+    fn verified_picture(
+        &self,
+        session: &AnalysisSession,
+    ) -> Result<&analyzer_playback::DecodedVideoFrame, PredictionError> {
+        if self.source != session.source_id
+            || (session.revision != self.revision && !session.extends_revision(self.revision))
+        {
+            return Err("The source changed after this picture was decoded".into());
+        }
+        let DecodeState::Ready(frame) = &*self.state else {
+            return Err("Prediction requires an undamaged picture".into());
+        };
+        Ok(frame)
+    }
+
+    /// This never takes a playback cursor. A region provider can restore
+    /// references on a bounded private timeline for this one component.
+    pub fn replay_region(
+        &self,
+        session: &AnalysisSession,
+        point: (u32, u32),
+        component: Component,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<SampleEvidence, PredictionError> {
+        let frame = self.verified_picture(session)?;
+        if point.0 >= frame.width
+            || point.1 >= frame.height
+            || frame.layout.sampling(component).is_none()
+        {
+            return Err("Sample is outside the requested plane".into());
+        }
+        let replay = frame
+            .blocks
+            .as_ref()
+            .and_then(|blocks| blocks.regions())
+            .and_then(|regions| regions.sample_replay())
+            .ok_or("No selected sample replay for this picture")?;
+        if cancelled() {
+            return Err("Sample request cancelled".into());
+        }
+        let evidence = replay(
+            session,
+            self.decoded_for.frame_id,
+            frame,
+            point,
+            component,
+            &mut cancelled,
+        )?;
+        if cancelled() {
+            return Err("Sample request cancelled".into());
+        }
+        Ok(evidence)
+    }
+
     /// Run on a background executor. A single-location replay shares the
     /// displayed planes for verification, never the foreground decoder cursor.
     pub fn trace_prediction(
@@ -82,15 +139,8 @@ impl DecodedPicture {
         if !self.playback.same_set(decoder.playback()) {
             return Err("The prediction decoder has changed".into());
         }
-        if self.source != session.source_id
-            || (session.revision != self.revision && !session.extends_revision(self.revision))
-        {
-            return Err("The source changed after this picture was decoded".into());
-        }
+        let frame = self.verified_picture(session)?;
         let id = self.decoded_for.frame_id;
-        let DecodeState::Ready(frame) = &*self.state else {
-            return Err("Prediction requires an undamaged picture".into());
-        };
         crate::reference_scan::replay_picture(session, id).map_err(|s| s.label())?;
         decoder.trace_prediction(session, id, frame, point, cancelled)
     }
@@ -231,6 +281,7 @@ impl DecodeJob {
                     decoded_for: key,
                     state: Arc::new(state),
                     histogram: None,
+                    prediction_stats: None,
                     reference_usage: None,
                 }
             };
@@ -244,19 +295,20 @@ impl DecodeJob {
                 // can distinguish an unused candidate from missing observations.
                 if matches!(&*picture.state, DecodeState::Ready(_))
                     && let Some(map) = frame.blocks.as_ref().and_then(|m| m.motion_grid())
-                    && let Some(refs) = session.picture_references(key.frame_id)
                 {
                     #[cfg(feature = "diagnostics")]
                     let _references =
                         tracing::trace_span!(target: "analyzer::perf", "Reference usage").entered();
-                    picture.reference_usage = ReferenceUsage::analyze(
-                        refs,
+                    if let Some((stats, references)) = ReferenceUsage::measure(
+                        session.picture_references(key.frame_id),
                         frame.width,
                         frame.height,
                         |x, y| map.prediction_at(x, y),
                         cancelled,
-                    )
-                    .map(Arc::new);
+                    ) {
+                        picture.prediction_stats = Some(stats);
+                        picture.reference_usage = references.map(Arc::new);
+                    }
                 }
                 if cancelled() {
                     return None;
@@ -753,6 +805,18 @@ mod tests {
                 .trace_prediction(&session(), point, || false)
                 .is_err()
         );
+        assert!(matches!(
+            picture.replay_region(&session(), point, Component::Y, || false),
+            Err(PredictionError::Unavailable(
+                "The source changed after this picture was decoded"
+            ))
+        ));
+        assert!(matches!(
+            picture.replay_region(&input, (u32::MAX, 0), Component::Y, || false),
+            Err(PredictionError::Unavailable(
+                "Sample is outside the requested plane"
+            ))
+        ));
         assert!(picture.trace_prediction(&input, point, || true).is_err());
         let trace = picture.trace_prediction(&input, point, || false).unwrap();
         assert_eq!(trace.frame, key.frame_id);
@@ -952,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn avc_coverage_distinguishes_unused_bipredicted_and_unavailable() {
+    fn avc_coverage_distinguishes_unused_bipredicted_and_intra_slices() {
         let bytes = include_bytes!("../../decode/tests/avc_cabac.h264");
         let p = render_annex_b(bytes, analyzer_inputs::formats::AVC_ANNEX_B, 1);
         let coverage = p.reference_usage.unwrap().slot(0, 0, 0).unwrap();
@@ -970,8 +1034,23 @@ mod tests {
 
         let bytes = include_bytes!("../../decode/tests/avc_cavlc.h264");
         let multi = render_annex_b(bytes, analyzer_inputs::formats::AVC_ANNEX_B, 2);
-        assert!(matches!(&*multi.state, DecodeState::Ready(frame) if frame.blocks.is_none()));
+        // This IDR has two independent slice owners and no reference slots.
+        // The absence of reference-use counts must not hide its block map.
+        let DecodeState::Ready(frame) = &*multi.state else {
+            panic!("expected the multi-slice AVC picture");
+        };
+        let map = frame.blocks.as_ref().unwrap();
+        let owners = [31, 32].map(|y| map.region_at(0, y).unwrap().unit.unwrap());
+        assert_ne!(owners[0], owners[1]);
+        for (slice, y) in [31, 32].into_iter().enumerate() {
+            let cell = map.at(0, y).unwrap();
+            assert_eq!(cell.slice_index, slice);
+            assert_eq!(cell.motion, [None, None]);
+        }
         assert!(multi.reference_usage.is_none());
+        let stats = multi.prediction_stats.unwrap();
+        assert_eq!(stats.referenced(), 0);
+        assert!(stats.cells > 0 && stats.intra + stats.pcm == stats.cells);
     }
 
     #[test]

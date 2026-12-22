@@ -57,22 +57,27 @@ impl WireInspect for NaluHeader {
         let f = &Self::F;
         let mut raw = [0u8; 1];
         let _ = c.peek_up_to(&mut raw);
-        c.msb_fields::<1, _, _, H264CodecError, _>(f.bits, |b| {
-            let forbidden_zero_bit = b.try_map_bit(f.forbidden_zero_bit, |bit| {
-                if bit {
-                    return Err(H264CodecError::ForbiddenZeroBitSet(raw[0]));
-                }
-                Ok(bit)
-            })?;
-            let nal_ref_idc = b.u8_bits(f.nal_ref_idc, 2)?;
-            let nal_unit_type = b.try_map_bits(f.nal_unit_type, 5, |v| {
-                NALUType::try_from((v as u8) & H264_NALU_TYPE_U8_MASK)
-            })?;
-            Ok(Self {
-                forbidden_zero_bit,
-                nal_ref_idc,
-                nal_unit_type,
-            })
+        c.msb_fields::<1, _, _, H264CodecError, _>(f.bits, |b| Self::read_fields(b, raw[0]))
+    }
+}
+
+impl NaluHeader {
+    pub(crate) fn read_fields(b: &mut impl BitCursor, raw: u8) -> Result<Self, H264CodecError> {
+        let f = &Self::F;
+        let forbidden_zero_bit = b.try_map_bit(f.forbidden_zero_bit, |bit| {
+            if bit {
+                return Err(H264CodecError::ForbiddenZeroBitSet(raw));
+            }
+            Ok(bit)
+        })?;
+        let nal_ref_idc = b.u8_bits(f.nal_ref_idc, 2)?;
+        let nal_unit_type = b.try_map_bits(f.nal_unit_type, 5, |v| {
+            NALUType::try_from((v as u8) & H264_NALU_TYPE_U8_MASK)
+        })?;
+        Ok(Self {
+            forbidden_zero_bit,
+            nal_ref_idc,
+            nal_unit_type,
         })
     }
 }

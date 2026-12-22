@@ -57,6 +57,29 @@ impl Vp9Profile {
     pub const fn allows_non_420(self) -> bool {
         matches!(self, Self::Profile1 | Self::Profile3)
     }
+
+    fn check_space(self, space: Vp9ColorSpace) -> Vp9CodecResult<Vp9ColorSpace> {
+        match space {
+            Vp9ColorSpace::Reserved => Err(Vp9CodecError::InvalidColorSpace(space.as_u8())),
+            Vp9ColorSpace::Srgb if !self.allows_non_420() => {
+                Err(Vp9CodecError::InvalidSrgbProfile(self.as_u8()))
+            }
+            _ => Ok(space),
+        }
+    }
+
+    fn check_sampling(self, x: bool, y: bool) -> Vp9CodecResult<()> {
+        // §7.2.2: profiles 0 and 2 imply 4:2:0. Profiles 1 and 3 require
+        // at least one full-resolution chroma axis.
+        if self.allows_non_420() == (x && y) {
+            return Err(Vp9CodecError::InvalidSampling {
+                profile: self.as_u8(),
+                x,
+                y,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl TryFrom<u8> for Vp9Profile {
@@ -270,6 +293,45 @@ impl Default for Vp9ColorConfig {
 }
 
 impl Vp9ColorConfig {
+    /// Log2 horizontal and vertical sample spacing on the native plane.
+    #[cfg(feature = "decode")]
+    pub(crate) fn subsampling(self, plane: usize) -> (usize, usize) {
+        if plane == 0 {
+            (0, 0)
+        } else {
+            (
+                usize::from(self.subsampling_x),
+                usize::from(self.subsampling_y),
+            )
+        }
+    }
+
+    pub(crate) fn validate_for(self, profile: Vp9Profile) -> Vp9CodecResult<()> {
+        profile.check_space(self.color_space)?;
+        let depth = self.bit_depth.as_u8();
+        if profile.is_high_bit_depth() != (depth > 8) {
+            return Err(Vp9CodecError::InvalidDepth {
+                profile: profile.as_u8(),
+                depth,
+            });
+        }
+        if self.color_space == Vp9ColorSpace::Srgb
+            && (!self.color_range.is_full_range() || self.subsampling_x || self.subsampling_y)
+        {
+            return Err(Vp9CodecError::InvalidSrgbFormat);
+        }
+        profile.check_sampling(self.subsampling_x, self.subsampling_y)
+    }
+
+    /// Raw VP9 signals sample spacing only. Both vpcC siting values
+    /// describe 4:2:0, while neither can stand in for raw 4:4:0.
+    pub fn matches_vpcc_sampling(&self, declared: VpChromaSubsampling) -> bool {
+        use VpChromaSubsampling::*;
+        self.vpcc_chroma_subsampling().is_ok_and(|raw| {
+            raw == declared || (raw == Yuv420Vertical && declared == Yuv420Colocated)
+        })
+    }
+
     /// Map `(subsampling_x, subsampling_y)` to `VPCodecConfigurationRecord` [`VpChromaSubsampling`].
     #[inline]
     pub const fn vpcc_chroma_subsampling(&self) -> Vp9CodecResult<VpChromaSubsampling> {
@@ -339,6 +401,9 @@ pub enum Vp9FrameHeaderKind {
 #[wire_transient(error_resilient_mode)]
 #[wire_transient(intra_only)]
 #[wire_transient(reset_frame_context)]
+#[wire_transient(refresh_frame_context)]
+#[wire_transient(frame_parallel_decoding_mode)]
+#[wire_transient(frame_context_idx)]
 #[wire_transient(frame_sync_code, hex)]
 #[wire_transient(ten_or_twelve_bit)]
 #[wire_transient(color_space)]
@@ -376,6 +441,24 @@ impl Vp9FrameHeader {
     #[inline]
     pub const fn is_keyframe(&self) -> bool {
         matches!(self.kind, Vp9FrameHeaderKind::KeyFrame { .. })
+    }
+
+    pub(crate) const fn resilient(&self) -> bool {
+        match self.kind {
+            Vp9FrameHeaderKind::KeyFrame {
+                error_resilient_mode,
+                ..
+            }
+            | Vp9FrameHeaderKind::IntraOnly {
+                error_resilient_mode,
+                ..
+            }
+            | Vp9FrameHeaderKind::InterFrame {
+                error_resilient_mode,
+                ..
+            } => error_resilient_mode,
+            Vp9FrameHeaderKind::ShowExistingFrame { .. } => false,
+        }
     }
 
     pub const fn shown(&self) -> bool {
@@ -692,6 +775,71 @@ impl CodedFrame {
     }
 }
 
+/// What the first frame in a sample establishes for a cold decoder (§8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vp9Restart {
+    /// All contexts and reference slots are initialized by this frame.
+    Independent,
+    /// This frame initializes its own context. Later frames may still
+    /// require earlier state, so only start here at a sequence boundary.
+    SequenceStart,
+    /// Needs at least one previously initialized context or reference.
+    Dependent,
+}
+
+pub(crate) struct ContextControl {
+    #[cfg(feature = "decode")]
+    pub refresh: bool,
+    #[cfg(feature = "decode")]
+    pub parallel: bool,
+    pub index: usize,
+    pub reset_mask: u8,
+}
+
+impl ContextControl {
+    // §6.2 saves defaults at the signaled index *before* redirecting an
+    // intra frame to context zero. A stateless probe has no prior mask.
+    pub(crate) fn read(
+        b: &mut impl BitCursor,
+        h: &Vp9FrameHeader,
+        reset: u8,
+        initialized: Option<u8>,
+    ) -> Vp9CodecResult<Self> {
+        let f = Vp9FrameHeader::F;
+        let resilient = h.resilient();
+        let independent = h.intra_info().is_some() || resilient;
+        let _refresh = !resilient && b.bit(f.refresh_frame_context)?;
+        let _parallel = resilient || b.bit(f.frame_parallel_decoding_mode)?;
+        let mut control = Self {
+            #[cfg(feature = "decode")]
+            refresh: _refresh,
+            #[cfg(feature = "decode")]
+            parallel: _parallel,
+            index: 0,
+            reset_mask: 0,
+        };
+        b.try_map_bits(f.frame_context_idx, 2, |v| {
+            let signaled = v as u8;
+            if independent {
+                if h.is_keyframe() || resilient || reset == 3 {
+                    control.reset_mask = 0x0f;
+                } else if reset == 2 {
+                    control.reset_mask = 1 << signaled;
+                }
+            } else {
+                control.index = usize::from(signaled);
+            }
+            if let Some(ready) = initialized
+                && (ready | control.reset_mask) & (1 << control.index) == 0
+            {
+                return Err(Vp9CodecError::MissingContext(control.index as u8));
+            }
+            Ok(signaled)
+        })?;
+        Ok(control)
+    }
+}
+
 /// One delimited frame. A stateless read exposes the independently
 /// interpretable prefix and owns the entire range of the contextual data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -703,6 +851,8 @@ impl CodedFrame {
 pub struct Vp9Frame {
     #[wire(skip)]
     pub header: Vp9FrameHeader,
+    #[wire(skip)]
+    pub restart: Vp9Restart,
 }
 
 impl WireInspect for Vp9Frame {
@@ -710,21 +860,40 @@ impl WireInspect for Vp9Frame {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Vp9CodecResult<Self> {
-        let header = match FrameStart::read_wire(c)? {
-            FrameStart::Existing(header) => header,
+        match FrameStart::read_wire(c)? {
+            FrameStart::Existing(header) => Ok(Self {
+                header,
+                restart: Vp9Restart::Dependent,
+            }),
             FrameStart::Coded(start) => c.scope(Self::F.coded_frame, |c| {
-                let header = c.msb_prefix::<16, _, _, _, _>(Self::F.uncompressed_header, |b| {
-                    let (header, _) = start.read_summary(b)?;
+                let frame = c.msb_prefix::<16, _, _, _, _>(Self::F.uncompressed_header, |b| {
+                    let (header, reset) = start.read_summary(b)?;
+                    let restart = match header.kind {
+                        Vp9FrameHeaderKind::KeyFrame { .. } => Vp9Restart::Independent,
+                        Vp9FrameHeaderKind::IntraOnly {
+                            refresh_frame_flags,
+                            ..
+                        } => {
+                            let ctx = ContextControl::read(b, &header, reset, None)?;
+                            if ctx.reset_mask == 0x0f && refresh_frame_flags == 0xff {
+                                Vp9Restart::Independent
+                            } else if ctx.reset_mask & (1 << ctx.index) != 0 {
+                                Vp9Restart::SequenceStart
+                            } else {
+                                Vp9Restart::Dependent
+                            }
+                        }
+                        _ => Vp9Restart::Dependent,
+                    };
                     b.align_byte(Vp9FrameHeader::F.unparsed_header_bits);
-                    Ok::<_, Vp9CodecError>(header)
+                    Ok::<_, Vp9CodecError>(Self { header, restart })
                 })?;
                 if c.has_remaining() {
                     c.remaining_bytes(Self::F.frame_data);
                 }
-                Ok::<_, Vp9CodecError>(header)
-            })?,
-        };
-        Ok(Self { header })
+                Ok::<_, Vp9CodecError>(frame)
+            }),
+        }
     }
 }
 
@@ -788,13 +957,16 @@ fn read_color_config_cursor<C: BitCursor>(
         VpBitDepth::Bit8
     };
     let color_space = b.try_map_bits(f.color_space, 3, |v| {
-        Ok::<_, Vp9CodecError>(Vp9ColorSpace::from_3bits(v as u8))
+        profile.check_space(Vp9ColorSpace::from_3bits(v as u8))
     })?;
     if color_space != Vp9ColorSpace::Srgb {
         let color_range = Vp9ColorRange::from_bool(b.bit(f.color_range)?);
         let (subsampling_x, subsampling_y) = if profile.allows_non_420() {
             let sx = b.bit(f.subsampling_x)?;
-            let sy = b.bit(f.subsampling_y)?;
+            let sy = b.try_map_bit(f.subsampling_y, |sy| {
+                profile.check_sampling(sx, sy)?;
+                Ok::<_, Vp9CodecError>(sy)
+            })?;
             let _res = b.try_map_bit(f.reserved_zero, |bit| {
                 if bit {
                     return Err(Vp9CodecError::NonZeroReservedBit {
@@ -815,9 +987,6 @@ fn read_color_config_cursor<C: BitCursor>(
             subsampling_y,
         })
     } else {
-        if !profile.allows_non_420() {
-            return Err(Vp9CodecError::InvalidSrgbProfile(profile.as_u8()));
-        }
         let _res = b.try_map_bit(f.reserved_zero, |bit| {
             if bit {
                 return Err(Vp9CodecError::NonZeroReservedBit {
@@ -841,6 +1010,7 @@ fn write_color_config(
     profile: Vp9Profile,
     cc: &Vp9ColorConfig,
 ) -> Vp9CodecResult<()> {
+    cc.validate_for(profile)?;
     if profile.is_high_bit_depth() {
         bw.write_bit(cc.bit_depth == VpBitDepth::Bit12);
     }
@@ -853,9 +1023,6 @@ fn write_color_config(
             bw.write_bit(false);
         }
     } else {
-        if !profile.allows_non_420() {
-            return Err(Vp9CodecError::InvalidSrgbProfile(profile.as_u8()));
-        }
         bw.write_bit(false);
     }
     Ok(())

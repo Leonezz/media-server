@@ -70,11 +70,11 @@ fn stop(link: Link) -> Cow<'static, str> {
 fn role(role: ReadRole) -> String {
     match role {
         ReadRole::Fir([x, y]) => format!("H {x} · V {y}"),
-        ReadRole::AvcFull => t!("dep_integer").into(),
-        ReadRole::AvcHorizontal(k) => t!("dep_horizontal", taps = k).into_owned(),
-        ReadRole::AvcVertical(k) => t!("dep_vertical", taps = k).into_owned(),
-        ReadRole::AvcDiagonal([x, y]) => t!("dep_diagonal", width = x, height = y).into_owned(),
-        ReadRole::AvcSharedRow([x, y]) => t!("dep_combined", width = x, height = y).into_owned(),
+        ReadRole::IntegerSample => t!("dep_integer").into(),
+        ReadRole::HorizontalTap(k) => t!("dep_horizontal", taps = k).into_owned(),
+        ReadRole::VerticalTap(k) => t!("dep_vertical", taps = k).into_owned(),
+        ReadRole::DiagonalTap([x, y]) => t!("dep_diagonal", width = x, height = y).into_owned(),
+        ReadRole::SharedRow([x, y]) => t!("dep_combined", width = x, height = y).into_owned(),
         ReadRole::LoadedOnly => t!("dep_read_only").into(),
         ReadRole::Top => t!("dep_above").into(),
         ReadRole::Left => t!("dep_left").into(),

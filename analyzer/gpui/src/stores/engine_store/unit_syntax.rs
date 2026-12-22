@@ -83,6 +83,34 @@ mod tests {
         branch
     }
 
+    // Exercise the same one-level disclosures as the inspector. Expanding
+    // a parent must never request replay for a still-folded descendant.
+    fn open_parents(engine: &mut analyzer_app::WorkspaceEngine, id: NodeId) {
+        let view = engine.active_tab().inspect_view.clone().unwrap();
+        for ancestor in view
+            .tree
+            .ancestors_and_self(id)
+            .into_iter()
+            .take_while(|&a| a != id)
+        {
+            let path = view.tree.node_path(ancestor);
+            if engine.active_tab().is_path_collapsed(view.target, &path) {
+                assert!(
+                    engine
+                        .active_tab()
+                        .visible_syntax_nodes()
+                        .contains(&ancestor)
+                );
+                engine.reduce(AppCommand::TogglePathCollapsed {
+                    target: view.target,
+                    path,
+                });
+                assert!(engine.active_tab().unit_job().is_none());
+            }
+        }
+        assert!(engine.active_tab().visible_syntax_nodes().contains(&id));
+    }
+
     fn complete(store: &mut EngineStore) {
         let job = store
             .active_tab()
@@ -91,6 +119,49 @@ mod tests {
         let result = job.run().expect("cancelled");
         assert!(store.engine.active_tab_mut().finish_unit(result));
         assert!(store.active_tab().unit_job().is_none());
+    }
+
+    #[test]
+    fn a_locked_avc_pixel_opens_the_producing_macroblock_in_the_second_slice() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+
+        let session = Inputs::from_bytes(
+            "multi.h264",
+            include_bytes!("../../../../decode/tests/avc_cavlc.h264")
+                .as_slice()
+                .into(),
+            Some(std::path::Path::new("multi.h264")),
+        )
+        .unwrap();
+        let id = session.frames.last().unwrap().id;
+        let mut decoder = crate::playback().video();
+        let DecodeState::Ready(frame) = decoder.decode_frame(&session, id) else {
+            panic!("multi-slice test picture");
+        };
+        let trace = decoder
+            .trace_prediction(&session, id, &frame, (1, 32), || false)
+            .unwrap();
+        assert_eq!(trace.block.address, 8);
+        let origin = trace.origin.unwrap();
+        let slices = &session.picture_references(id).unwrap().slices;
+        let first = slices[0].sub_unit_id;
+        let second = slices[1].sub_unit_id;
+        assert_eq!(origin.unit, second);
+        let mut store =
+            EngineStore::new(vec![("test".into(), None, PreparedSession::new(session))]);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(first)));
+        let path = reveal_origin(&mut store, origin);
+        assert!(
+            store
+                .active_tab()
+                .inspect_view
+                .as_ref()
+                .unwrap()
+                .unit_loaded(second)
+        );
+        assert!(path.contains("macroblock[8]"), "{path}");
     }
 
     #[test]
@@ -148,6 +219,35 @@ mod tests {
     }
 
     #[test]
+    fn a_split_motion_block_opens_its_own_control_partition() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+        let mut store = open(include_bytes!("../../../../decode/tests/vp8-motion.ivf"));
+        let display = FrameId(3);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(display)));
+        let session = &store.active_tab().session;
+        let DecodeState::Ready(frame) = crate::playback().video().decode_frame(session, display)
+        else {
+            panic!("expected a split-motion picture");
+        };
+        let origin = frame
+            .blocks
+            .as_ref()
+            .unwrap()
+            .regions()
+            .unwrap()
+            .origin((264, 0))
+            .unwrap();
+        assert_eq!(origin.resolve(session).unwrap().frame_id, display);
+        let path = reveal_origin(&mut store, origin);
+        assert!(
+            path.contains("control_partition.symbols.macroblock[16]"),
+            "{path}"
+        );
+    }
+
+    #[test]
     fn disclosure_enriches_only_the_selected_branch_without_changing_records() {
         let mut store = open(VIDEO);
         let branch = select(&mut store, 0);
@@ -182,11 +282,20 @@ mod tests {
             .tree
             .find_by_path("loop_filter.loop_filter_level")
             .unwrap();
-        assert!(tab.visible_syntax_nodes().contains(&level.id));
+        assert!(!tab.visible_syntax_nodes().contains(&level.id));
+        assert!(
+            tab.syntax_rows()
+                .iter()
+                .filter(|row| { view.tree.ancestors_and_self(row.id).contains(&branch) })
+                .all(
+                    |row| row.id == branch || view.tree.get(row.id).unwrap().parent == Some(branch)
+                )
+        );
         assert!(view.tree.find_by_path("macroblock[0].y_mode").is_some());
         let path = view.tree.node_path(branch);
         let target = view.target;
         let id = level.id;
+        open_parents(&mut store.engine, id);
         for visible in [false, true] {
             store.engine.reduce(AppCommand::TogglePathCollapsed {
                 target,
@@ -198,6 +307,58 @@ mod tests {
             );
             assert!(store.active_tab().unit_job().is_none());
         }
+    }
+
+    fn reveal_origin(
+        store: &mut EngineStore,
+        origin: analyzer_playback::prediction::UnitOrigin,
+    ) -> String {
+        store
+            .engine
+            .reduce(AppCommand::RevealUnitSource(origin.clone()));
+        complete(store);
+        let tab = store.active_tab();
+        let view = tab.inspect_view.as_ref().unwrap();
+        let unit = origin.resolve(&tab.session).unwrap();
+        let region = view.region_for_unit(&tab.session, unit.id).unwrap();
+        let local = (origin.bits.start / 8) as usize;
+        let byte = region.start as usize + local;
+        assert_eq!(
+            view.raw_bytes[byte],
+            tab.session.source.as_slice()[unit.byte_range.start + local]
+        );
+        assert_eq!(tab.selection.selected_byte_offset, Some(byte));
+        let selected = tab.selection.selected_node_id.unwrap();
+        assert!(tab.visible_syntax_nodes().contains(&selected));
+        let pos = BitPos::new(byte as u32, (origin.bits.start % 8) as u8);
+        assert!(view.tree.get(selected).unwrap().span.contains_bit(pos));
+        view.tree.node_path(selected)
+    }
+
+    #[test]
+    fn a_unit_relative_bit_can_open_a_late_page_from_another_record() {
+        let mut store = open(LARGE);
+        let session = &store.active_tab().session;
+        let unit = session.sub_unit(session.frames[0].sub_units[0]).unwrap();
+        let bit = ((unit.byte_range.len() - 16) * 8 + 5) as u64;
+        let origin = analyzer_playback::prediction::UnitOrigin {
+            source_id: session.source_id,
+            revision: session.revision,
+            unit: unit.id,
+            bits: bit..bit + 1,
+        };
+        select(&mut store, 1);
+        let path = reveal_origin(&mut store, origin);
+        assert!(path.contains("token_partition"), "{path}");
+        assert!(
+            store
+                .active_tab()
+                .inspect_view
+                .as_ref()
+                .unwrap()
+                .tree
+                .has_omitted_ranges()
+        );
     }
 
     #[test]
@@ -296,11 +457,8 @@ mod tests {
             .iter()
             .find(|node| node.name() == "later_symbols" && node.span.byte_range().contains(&offset))
             .unwrap();
-        assert!(
-            tab.syntax_rows()
-                .iter()
-                .any(|r| r.id == last.id && r.deferred)
-        );
+        assert!(!tab.visible_syntax_nodes().contains(&last.id));
+        // A byte jump still resolves a collapsed, deferred descendant.
         store
             .engine
             .reduce(AppCommand::SelectDisplayByte(display - 1));
@@ -471,6 +629,31 @@ mod tests {
                 assert_eq!(tree.diagnostics[0].node_id, color.id);
             }
         }
+    }
+
+    #[test]
+    fn a_redisplayed_vp9_pixel_opens_the_hidden_producers_block() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+        let mut store = open(include_bytes!("../../../../decode/tests/vp9-440-refs.ivf"));
+        let display = FrameId(3);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(display)));
+        let session = &store.active_tab().session;
+        let DecodeState::Ready(frame) = crate::playback().video().decode_frame(session, display)
+        else {
+            panic!("expected a redisplayed picture");
+        };
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let origin = probe.origin((129, 96)).unwrap();
+        assert_eq!(origin.bits, 22184..22224);
+        assert_eq!(origin.resolve(session).unwrap().frame_id, FrameId(1));
+        let path = reveal_origin(&mut store, origin);
+        assert_eq!(
+            store.active_tab().selection.selected_frame,
+            Some(FrameId(1))
+        );
+        assert!(path.contains("block[220]"), "{path}");
     }
 
     #[test]
@@ -683,10 +866,8 @@ mod tests {
         assert_eq!(tab.inspect_error, None);
         let control = view.tree.find_by_path("control_partition").unwrap();
         assert!(tab.visible_syntax_nodes().contains(&control.id));
-        assert!(
-            tab.visible_syntax_nodes()
-                .contains(&view.tree.find_by_path("frame_type").unwrap().id)
-        );
+        let frame_type = view.tree.find_by_path("frame_type").unwrap().id;
+        open_parents(&mut store.engine, frame_type);
     }
 
     #[test]
@@ -924,7 +1105,7 @@ mod tests {
             let original = store.active_tab().inspect_view.clone().unwrap();
             let field = original
                 .tree
-                .find_by_path("macroblock[0].sub_mv_ref[2]")
+                .find_by_path("macroblock[0].subblock[2].sub_mv_ref")
                 .unwrap();
             let path = original.tree.node_path(field.id);
             store.engine.reduce(AppCommand::SelectSyntaxNode(field.id));
@@ -971,6 +1152,45 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_hevc_pixel_opens_the_coding_unit_in_the_second_segment() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+        let session = Inputs::from_source(
+            analyzer_core::ByteSource::from_bytes(
+                "slices.h265",
+                include_bytes!("../../../../decode/tests/open_gop.h265")
+                    .as_slice()
+                    .into(),
+            ),
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+        )
+        .unwrap();
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == analyzer_core::FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let mut decoder = crate::playback().video();
+        let DecodeState::Ready(frame) = decoder.decode_frame(&session, id) else {
+            panic!("expected the cropped multi-slice IDR");
+        };
+        let trace = decoder
+            .trace_prediction(&session, id, &frame, (1, 32), || false)
+            .unwrap();
+        let origin = trace.origin.unwrap();
+        let slices = &session.picture_references(id).unwrap().slices;
+        assert_eq!(origin.unit, slices[1].sub_unit_id);
+        let first = slices[0].sub_unit_id;
+        let mut store =
+            EngineStore::new(vec![("test".into(), None, PreparedSession::new(session))]);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(first)));
+        let path = reveal_origin(&mut store, origin);
+        assert!(path.contains("coding_tree_unit[3].coding_unit["), "{path}");
+    }
+
+    #[test]
     fn an_uninstalled_reader_and_unrelated_codecs_keep_the_ordinary_tree() {
         let session = Inputs::from_bytes("video.ivf", VIDEO.into(), None).unwrap();
         let unit = session.frames[0].sub_units[0];
@@ -984,10 +1204,11 @@ mod tests {
         let tab = engine.active_tab();
         let view = tab.inspect_view.as_ref().unwrap();
         let tokens = view.tree.find_by_path("token_partitions").unwrap();
-        assert!(tab.visible_syntax_nodes().contains(&tokens.id));
-        assert!(!tab.syntax_rows().iter().any(|r| r.deferred));
+        assert!(!tab.visible_syntax_nodes().contains(&tokens.id));
         let start = tokens.span.start;
         let id = tokens.id;
+        open_parents(&mut engine, id);
+        assert!(!engine.active_tab().syntax_rows().iter().any(|r| r.deferred));
         engine.reduce(AppCommand::SelectBit(start));
         assert_eq!(engine.active_tab().selection.selected_node_id, Some(id));
         assert!(engine.active_tab().unit_job().is_none());
@@ -1097,6 +1318,36 @@ mod tests {
     }
 
     #[test]
+    fn an_av1_redisplay_opens_the_one_bit_block_in_the_producing_obu() {
+        use analyzer_playback::{DecodeState, VideoDecoder};
+        let mut store = open(include_bytes!("../../../../decode/tests/av1-ref.ivf"));
+        let display = FrameId(4);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(display)));
+        let session = &store.active_tab().session;
+        let DecodeState::Ready(frame) = crate::playback().video().decode_frame(session, display)
+        else {
+            panic!("expected a redisplayed picture");
+        };
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let origin = probe.origin((127, 95)).unwrap();
+        assert_eq!(origin.bits, 2932..2933);
+        let graph = session.presentation();
+        let picture = graph.picture(graph.displays()[4].target.unwrap()).unwrap();
+        let action = graph.action(picture.producer).unwrap();
+        assert!(action.display.is_none());
+        assert_eq!(action.record, FrameId(1));
+        assert_eq!(origin.unit, action.units[0]);
+        let path = reveal_origin(&mut store, origin);
+        assert_eq!(
+            store.active_tab().selection.selected_frame,
+            Some(FrameId(1))
+        );
+        assert!(path.contains("block[668]"), "{path}");
+    }
+
+    #[test]
     fn av1_expands_both_tile_groups_from_their_own_hex_ranges() {
         let mut store = open(include_bytes!("../../../../decode/tests/av1-tiles.ivf"));
         store
@@ -1110,10 +1361,13 @@ mod tests {
         let original = store.active_tab().inspect_view.clone().unwrap();
         for (tile, unit, byte) in [(1, right, 1496), (0, left, 970)] {
             let tab = store.active_tab();
-            let pre = tab.inspect_view.as_ref().unwrap();
+            let pre = tab.inspect_view.clone().unwrap();
             let region = pre.region_for_unit(&tab.session, unit).unwrap();
+            open_parents(&mut store.engine, region.branch);
             assert!(
-                tab.syntax_rows()
+                store
+                    .active_tab()
+                    .syntax_rows()
                     .iter()
                     .any(|r| r.id == region.branch && r.deferred)
             );

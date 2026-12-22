@@ -605,6 +605,10 @@ impl StreamDoctor {
                         FrameKind::Config => {
                             state.seen_anchor = true;
                         }
+                        FrameKind::VideoDelta if restart == Some(Restart::Candidate) => {
+                            state.seen_anchor = true;
+                            state.broken_gop = false;
+                        }
                         FrameKind::VideoKey => {
                             state.seen_anchor = true;
                             state.broken_gop = frame.is_corrupted;

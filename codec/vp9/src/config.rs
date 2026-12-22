@@ -29,6 +29,7 @@ pub fn vpcc_from_vp9_intra_info(
     info: &Vp9IntraFrameInfo,
     level_override: Option<VpLevel>,
 ) -> Vp9CodecResult<VpCodecConfigurationRecord> {
+    info.color_config.validate_for(profile)?;
     let (cp, tc, mc) = info.color_config.color_space.to_cicp_triplet();
     let level =
         level_override.unwrap_or_else(|| estimate_vp9_level(info.width.get(), info.height.get()));

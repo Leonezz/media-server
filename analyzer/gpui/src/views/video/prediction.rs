@@ -7,21 +7,21 @@ use analyzer_core::{EntityAnchor, FrameId};
 use analyzer_decode::DecodeState;
 use analyzer_playback::prediction::PredictionTrace;
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, Corners, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement as _, Styled, assets::IconName, canvas, div, outline,
-    prelude::FluentBuilder, px, size,
+    AnyElement, App, BorderStyle, Bounds, Corners, IntoElement, ParentElement, Styled, canvas, div,
+    outline, prelude::FluentBuilder, px, size,
 };
 use gpui_kit::component::{Disableable as _, Sizable as _, button::Button};
 use rust_i18n::t;
 
 use crate::{
-    components::slots::{StageShell, StageSlotContribution},
+    components::heading,
     design::colors,
     stores::{
         AppServices, EngineStore,
         engine_store::{PredictionView, TracePage},
         viewport::VideoGeometry,
     },
+    widgets::inspector::group as section,
 };
 
 fn detail_image(store: &EngineStore, trace: &PredictionTrace) -> Option<AnyElement> {
@@ -33,8 +33,8 @@ fn detail_image(store: &EngineStore, trace: &PredictionTrace) -> Option<AnyEleme
     let sample = trace.visible;
     Some(
         div()
-            .w(px(144.))
-            .h(px(100.))
+            .w(px(96.))
+            .h(px(80.))
             .flex_none()
             .bg(colors::bg_canvas())
             .rounded_sm()
@@ -86,7 +86,6 @@ fn link_button(services: &AppServices, link: DecisionLink, index: usize) -> Butt
             .tooltip(t!("prediction_compare_hint"))
             .on_click(move |_, _, cx| {
                 svc.engine.update(cx, |store, cx| {
-                    store.close_prediction(cx);
                     store.compare_reference(slot, cx);
                 });
             }),
@@ -94,8 +93,6 @@ fn link_button(services: &AppServices, link: DecisionLink, index: usize) -> Butt
             .label(t!("prediction_open", frame = target.0).into_owned())
             .tooltip(t!("prediction_open_hint"))
             .on_click(move |_, window, cx| {
-                svc.engine
-                    .update(cx, |store, cx| store.close_prediction(cx));
                 svc.dispatch(
                     AppCommand::SelectAnchor(EntityAnchor::Frame(target)),
                     Some(window),
@@ -133,11 +130,13 @@ fn group(services: &AppServices, group: DecisionGroup) -> impl IntoElement {
                 .py_1()
                 .flex()
                 .items_center()
-                .gap_2()
+                .flex_wrap()
+                .gap_x_2()
+                .gap_y_1()
                 .when(row.selected, |el| el.bg(colors::field_dim()))
                 .child(
                     div()
-                        .w(px(105.))
+                        .w(px(72.))
                         .flex_none()
                         .text_color(if row.selected {
                             colors::config()
@@ -146,7 +145,13 @@ fn group(services: &AppServices, group: DecisionGroup) -> impl IntoElement {
                         })
                         .child(row.label),
                 )
-                .child(div().flex_1().min_w_0().child(row.value))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex_basis(px(90.))
+                        .min_w_0()
+                        .child(row.value),
+                )
                 .when(row.selected, |el| {
                     el.child(
                         div()
@@ -182,14 +187,17 @@ fn detail(
     };
     let summary = div()
         .flex_1()
-        .flex_basis(px(396.))
+        .flex_basis(px(286.))
+        .min_w_0()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_3()
         .when_some(detail_image(store, trace), |el, image| el.child(image))
         .child(
             div()
                 .flex_1()
+                .flex_basis(px(110.))
                 .min_w_0()
                 .flex()
                 .flex_col()
@@ -204,58 +212,53 @@ fn detail(
                 .child(div().text_color(colors::warning()).child(probe)),
         );
     div()
-        .id("prediction-detail")
-        .size_full()
-        .overflow_scroll()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_xs()
         .child(
             div()
                 .w_full()
-                .min_w(px(450.))
-                .p_3()
+                .flex_none()
                 .flex()
-                .flex_col()
-                .gap_2()
-                .text_xs()
-                .child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_3()
-                        .child(summary)
-                        .when_some(report.motion, |el, motion| {
-                            el.child(
-                                div()
-                                    .flex_1()
-                                    .flex_basis(px(348.))
-                                    .child(group(services, motion)),
-                            )
-                        }),
-                )
-                .when(trace.unit.motion != [None; 2], |el| {
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(summary)
+                .when_some(report.motion, |el, motion| {
                     el.child(
                         div()
-                            .text_color(colors::text_secondary())
-                            .child(t!("prediction_hint")),
+                            .flex_1()
+                            .flex_basis(px(250.))
+                            .min_w_0()
+                            .child(group(services, motion)),
                     )
-                })
-                .child(
+                }),
+        )
+        .when(trace.unit.motion != [None; 2], |el| {
+            el.child(
+                div()
+                    .text_color(colors::text_secondary())
+                    .child(t!("prediction_hint")),
+            )
+        })
+        .child(
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap_2()
+                .children(report.groups.into_iter().map(|data| {
                     div()
-                        .w_full()
-                        .flex_none()
-                        .flex()
-                        .flex_wrap()
-                        .items_start()
-                        .gap_2()
-                        .children(report.groups.into_iter().map(|data| {
-                            div()
-                                .flex_1()
-                                .flex_basis(px(395.))
-                                .child(group(services, data))
-                        })),
-                ),
+                        .flex_1()
+                        .flex_basis(px(245.))
+                        .min_w_0()
+                        .child(group(services, data))
+                })),
         )
         .into_any_element()
 }
@@ -272,12 +275,7 @@ fn slice_label(root: FrameId, target: FrameId, index: Option<usize>) -> String {
     }
 }
 
-pub(super) fn render(
-    services: &AppServices,
-    view: &PredictionView,
-    contributions: Vec<StageSlotContribution>,
-    cx: &App,
-) -> AnyElement {
+pub(super) fn render(services: &AppServices, view: &PredictionView, cx: &App) -> AnyElement {
     let store = services.engine.read(cx);
     let message = |text: String| {
         div()
@@ -304,18 +302,17 @@ pub(super) fn render(
             TracePage::Dependencies => super::dependencies::render(services, view),
         },
     };
-    let engine = services.engine.clone();
-    let mut shell = StageShell::new(body).header_left(
-        Button::new("exit-prediction")
-            .icon(IconName::ChevronLeft)
-            .label(t!("prediction_back"))
-            .xsmall()
-            .outline()
-            .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.close_prediction(cx))),
-    );
+    let mut shell = section().gap_2().text_xs();
+    let mut title = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .child(heading(t!("region_samples")));
     if let Some(Ok(trace)) = &view.result {
         let engine = services.engine.clone();
-        shell = shell.header_left(crate::components::segmented(
+        let pages = crate::components::segmented(
             "trace-page",
             t!("prediction_evidence"),
             view.page,
@@ -330,7 +327,9 @@ pub(super) fn render(
                     store.update_trace_view(cx, |active, _| *active = page)
                 })
             },
-        ));
+        )
+        .max_w_full()
+        .flex_wrap();
         let svc = services.clone();
         let selected = view
             .dependencies
@@ -352,8 +351,9 @@ pub(super) fn render(
             (trace.frame, trace.slice, Some(trace.block.slice_index))
         };
         let target = EntityAnchor::SubUnit(unit);
+        let origin = selected.map_or(&trace.origin, |node| &node.origin).clone();
         let valid = session.sub_unit(unit).is_some_and(|s| s.frame_id == frame);
-        shell = shell.header_right(
+        title = title.child(
             Button::new("prediction-slice")
                 .label(slice_label(trace.frame, frame, index))
                 .disabled(!valid)
@@ -361,20 +361,30 @@ pub(super) fn render(
                 .xsmall()
                 .outline()
                 .on_click(move |_, window, cx| {
-                    svc.engine
-                        .update(cx, |store, cx| store.close_prediction(cx));
                     svc.dispatch(
-                        AppCommand::OpenInView {
-                            view: AnalysisView::Bitstream,
-                            anchor: target,
+                        match &origin {
+                            Some(link) => AppCommand::RevealUnitSource(link.clone()),
+                            None => AppCommand::OpenInView {
+                                view: AnalysisView::Bitstream,
+                                anchor: target,
+                            },
                         },
                         Some(window),
                         cx,
                     );
                 }),
         );
+        shell = shell
+            .child(title)
+            .children(super::matrix::locked_sample(
+                trace,
+                view.selection.component,
+            ))
+            .child(pages);
+    } else {
+        shell = shell.child(title);
     }
-    shell.with_contributions(contributions).into_any_element()
+    shell.child(body).into_any_element()
 }
 
 #[cfg(test)]

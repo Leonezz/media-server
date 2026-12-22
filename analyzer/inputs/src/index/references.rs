@@ -76,6 +76,15 @@ impl ReferenceIndex {
         self.pictures.get(&id)?.as_deref().ok()
     }
 
+    pub(super) fn interrupt(&mut self, track: TrackId) {
+        self.tracks.remove(&track);
+    }
+
+    pub(super) fn reject(&mut self, frame: &MediaFrame, error: ReferenceError) {
+        self.interrupt(frame.track_id);
+        self.pictures.insert(frame.id, Err(Arc::new(error)));
+    }
+
     pub(super) fn observe(
         &mut self,
         frame: &MediaFrame,
@@ -85,11 +94,7 @@ impl ReferenceIndex {
     ) {
         let track = frame.track_id;
         if frame.is_corrupted {
-            self.tracks.remove(&track);
-            self.pictures.insert(
-                frame.id,
-                Err(Arc::new(ReferenceError::Damaged { frame: frame.id })),
-            );
+            self.reject(frame, ReferenceError::Damaged { frame: frame.id });
             return;
         }
         let mut slices = Vec::new();
@@ -402,6 +407,11 @@ fn frame_lists(lists: [Vec<Option<u32>>; 2]) -> [Vec<Option<FrameId>>; 2] {
 }
 
 pub trait DecoderParameters {
+    /// Resolve at the start of this NAL. An in-band update only affects
+    /// subsequent units, even when several updates occupy the same record.
+    fn avc_parameter_sets(&self, unit: SubUnitId) -> Option<&codec_h264::slice::AvcParameterSets>;
+    fn hevc_parameter_sets(&self, unit: SubUnitId)
+    -> Option<&codec_hevc::slice::HevcParameterSets>;
     fn has_multiple_avc_pictures(&self, id: FrameId) -> bool;
     fn avc_decoder_parameters(&self, id: FrameId) -> Option<&codec_h264::slice::AvcParameterSets>;
     fn hevc_decoder_parameters(
@@ -411,6 +421,39 @@ pub trait DecoderParameters {
 }
 
 impl DecoderParameters for AnalysisSession {
+    fn avc_parameter_sets(&self, id: SubUnitId) -> Option<&codec_h264::slice::AvcParameterSets> {
+        let unit = self.sub_unit(id)?;
+        if !matches!(
+            unit.kind,
+            SubUnitKind::Tagged {
+                schema: crate::units::H264_NALU,
+                ..
+            }
+        ) {
+            return None;
+        }
+        match self.video_parameters(Some(unit.frame_id), unit.byte_range.start) {
+            VideoParameters::Avc(sets) => Some(sets),
+            _ => None,
+        }
+    }
+    fn hevc_parameter_sets(&self, id: SubUnitId) -> Option<&codec_hevc::slice::HevcParameterSets> {
+        let unit = self.sub_unit(id)?;
+        if !matches!(
+            unit.kind,
+            SubUnitKind::Tagged {
+                schema: crate::units::HEVC_NALU,
+                ..
+            }
+        ) {
+            return None;
+        }
+        match self.video_parameters(Some(unit.frame_id), unit.byte_range.start) {
+            VideoParameters::Hevc(sets) => Some(sets),
+            _ => None,
+        }
+    }
+
     /// A successful picture index has already verified every slice identity.
     /// If the DPB could not be reconstructed, compare only parseable VCL
     /// headers against the parameter sets active at each NAL. An unsupported
@@ -457,10 +500,7 @@ impl DecoderParameters for AnalysisSession {
                 matches!(unit.kind, SubUnitKind::Tagged{schema:crate::units::H264_NALU,code:nal_type}
                 if NALUType::from_header_byte(nal_type).is_vcl())
             })?;
-        match self.video_parameters(Some(id), first.byte_range.start) {
-            VideoParameters::Avc(sets) => Some(sets),
-            _ => None,
-        }
+        self.avc_parameter_sets(first.id)
     }
 
     /// Resolve the active PPS and its dependencies at the first slice. A
@@ -473,9 +513,7 @@ impl DecoderParameters for AnalysisSession {
         let PictureDetails::ReferenceSet { pps_id, .. } = picture.details else {
             return None;
         };
-        let first = self.sub_unit(picture.slices.first()?.sub_unit_id)?;
-        self.video_parameters(Some(id), first.byte_range.start)
-            .hevc()
+        self.hevc_parameter_sets(picture.slices.first()?.sub_unit_id)?
             .decoder_parameters(pps_id)
     }
 }
@@ -934,6 +972,21 @@ mod tests {
             replay.picture_references(FrameId(9)),
             appended.picture_references(FrameId(9))
         );
+    }
+
+    #[test]
+    fn resolved_sets_belong_to_the_exact_coded_unit_and_codec() {
+        let s =
+            crate::Inputs::from_source(source(&[SPS, PPS, IDR, P]), crate::formats::AVC_ANNEX_B)
+                .unwrap();
+        let coded = s.picture_references(FrameId(2)).unwrap().slices[0].sub_unit_id;
+        assert!(std::ptr::eq(
+            s.avc_parameter_sets(coded).unwrap(),
+            s.avc_decoder_parameters(FrameId(2)).unwrap()
+        ));
+        assert!(s.hevc_parameter_sets(coded).is_none());
+        assert!(s.avc_parameter_sets(SubUnitId(0)).is_none());
+        assert!(s.avc_parameter_sets(SubUnitId(u32::MAX)).is_none());
     }
 
     #[test]

@@ -12,6 +12,8 @@ use super::{
 };
 use crate::{errors::Av1CodecError, seq::Av1SequenceHeader};
 
+mod profiles;
+
 // Three red 16x16 frames, aomenc --cpu-used=8 --cq-level=28 --lag-in-frames=0.
 // The sequence payload excludes its envelope. Each frame includes its own
 // OBU type and size. dav1d produces Y=81, Cb=90, Cr=240 for every sample.
@@ -56,6 +58,229 @@ fn red(unit: &Unit) {
     assert!(Arc::ptr_eq(display, &unit.reference));
     for (plane, value) in display.planes.iter().zip([81, 90, 240]) {
         assert!(plane.rows().flatten().all(|&v| v == value));
+    }
+}
+
+// The red frame vectors with three-bit frame IDs and two-bit deltas.
+// Every inter frame references key 7 in slot 0 and refreshes no slots.
+const ID_SEQ: &[u8] = &[0, 0, 0, 1, 0x9f, 0xfc, 3, 0x6b, 0xe6, 1, 0];
+const KEY_7: &[u8] = &[
+    0x32, 0x17, 0x13, 0x80, 0x11, 0x80, 0, 0, 0x40, 0, 0, 0, 0, 0x57, 0xb6, 0xd8, 0xb6, 0x1c, 0xe3,
+    0xc0, 0x1a, 0xef, 0xed, 0xf5, 0x80,
+];
+const INTER_0: &[u8] = &[
+    0x32, 0x14, 0x30, 0, 0x78, 0, 0, 0, 0, 0, 0x23, 0x5c, 0, 0, 1, 0x20, 0, 0, 0x40, 0, 0x76, 0x90,
+];
+const INTER_1: &[u8] = &[
+    0x32, 0x14, 0x30, 0x40, 0x78, 0, 0x21, 8, 0x42, 0x10, 0xa3, 0x5c, 0, 0, 1, 0x20, 0, 0, 0x40, 0,
+    0x76, 0x90,
+];
+const INTER_3: &[u8] = &[
+    0x32, 0x14, 0x30, 0xc0, 0x78, 0, 0x63, 0x18, 0xc6, 0x31, 0xa3, 0x5c, 0, 0, 1, 0x20, 0, 0, 0x40,
+    0, 0x76, 0x90,
+];
+const HIDDEN_6: &[u8] = &[
+    0x32, 0x18, 8, 0xc0, 0, 0x24, 0x60, 0, 0, 0x10, 0, 0, 0, 0, 0x57, 0xb6, 0xd8, 0xb6, 0x1c, 0xe3,
+    0xc0, 0x1a, 0xef, 0xed, 0xf5, 0x80,
+];
+const HIDDEN_7: &[u8] = &[
+    0x32, 0x18, 8, 0xe0, 0, 0x44, 0x60, 0, 0, 0x10, 0, 0, 0, 0, 0x57, 0xb6, 0xd8, 0xb6, 0x1c, 0xe3,
+    0xc0, 0x1a, 0xef, 0xed, 0xf5, 0x80,
+];
+
+fn assert_invalid_id(error: DecodeError) {
+    assert!(
+        matches!(
+            error,
+            DecodeError::Header(Av1CodecError::InvalidFrameHeader {
+                field: "current_frame_id",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn frame_ids_advance_on_commit_even_without_a_slot_refresh() {
+    let mut full = decoder(ID_SEQ);
+    let mut syntax = SyntaxReader::new(full.sequence().clone());
+    // Repeated shown keys reset the sequence. A delta of four leaves the
+    // reference valid, but is exactly half the frame-ID range and illegal.
+    for (obu, valid) in [
+        (KEY_7, true),
+        (KEY_7, true),
+        (INTER_3, false),
+        (INTER_0, true),
+        (INTER_0, false),
+        (INTER_1, true),
+    ] {
+        if obu == INTER_0 && valid {
+            let extra = [obu, &[0]].concat();
+            assert!(matches!(
+                read(&mut full, &extra),
+                Err(DecodeError::Wire(WireCodecError::TrailingBytes(1)))
+            ));
+        }
+        let report = ParsedObu::inspect_slice_with(
+            obu,
+            SyntaxRequest {
+                reader: &mut syntax,
+                cancelled: &mut || false,
+            },
+        );
+        let node = report
+            .tree
+            .find_by_path("payload.uncompressed_header.current_frame_id")
+            .unwrap();
+        assert_eq!(node.span.wire_bits(), 3);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        if valid {
+            let picture = read(&mut full, obu).unwrap().unwrap();
+            red(&picture);
+            assert_eq!(
+                report.parsed.unwrap().picture.unwrap().header,
+                picture.header
+            );
+        } else {
+            assert_invalid_id(read(&mut full, obu).err().unwrap());
+            assert_invalid_id(report.parsed.err().unwrap());
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.span.start.to_wire_bits(), 23);
+        }
+    }
+}
+
+#[test]
+fn only_a_key_redisplay_loads_the_saved_frame_id() {
+    let mut full = decoder(ID_SEQ);
+    // A hidden key is exempt only when it is the first frame (§7.6).
+    read(&mut full, HIDDEN_6).unwrap();
+    assert_invalid_id(read(&mut full, HIDDEN_6).err().unwrap());
+    read(&mut full, HIDDEN_7).unwrap();
+    let shown = read(&mut full, &[0x1a, 1, 0x8d]).unwrap().unwrap();
+    assert_eq!((shown.redisplay, shown.refresh), (Some(0), 0xff));
+    read(&mut full, HIDDEN_7).unwrap();
+
+    read(&mut full, KEY_7).unwrap();
+    let mut refresh = INTER_0.to_vec();
+    refresh[5] = 0x10; // refresh_frame_flags = 2.
+    read(&mut full, &refresh).unwrap();
+    read(&mut full, INTER_1).unwrap();
+    let shown = read(&mut full, &[0x1a, 1, 0x91]).unwrap().unwrap();
+    assert_eq!((shown.redisplay, shown.refresh), (Some(1), 0));
+    assert_invalid_id(read(&mut full, INTER_1).err().unwrap());
+}
+
+#[test]
+fn inherited_segment_map_survives_merged_then_split_blocks() {
+    // 8x8, hand-authored tile symbols. The first key assigns ALT_Q +48 on
+    // the right. The next two pictures disable map updates, first merging
+    // four leaves and refreshing slot 1, then splitting from that slot.
+    // The final luma transforms have identical IDTX coefficients. dav1d
+    // reconstructs 156 on the left and 184 on the right at their origins.
+    // The second key has no segmentation map, so all IDs must be zero.
+    let seq: &[u8] = &[0, 0, 0, 1, 0x9b, 0xb9, 0xb5, 0xf3, 0, 0x80];
+    let segmented: &[u8] = &[
+        0x32, 0x19, 0x10, 1, 0x8c, 4, 2, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xed, 0xac,
+        0x4e, 0xaa, 0xde, 0x30,
+    ];
+    let merge: &[u8] = &[
+        0x32, 0x13, 0x30, 2, 0, 0x80, 0, 0, 0x46, 0xb8, 4, 0, 0, 0x90, 0, 0, 0x20, 0, 0, 0x2d, 0xc0,
+    ];
+    let split: &[u8] = &[
+        0x32, 0x18, 0x30, 4, 1, 4, 0, 0, 0x46, 0xb8, 4, 0, 0, 0x90, 0, 0, 0x20, 0, 0xee, 0x78,
+        0x10, 0x89, 0x91, 0xe2, 0x0e, 0x20,
+    ];
+    let plain: &[u8] = &[0x32, 0x0b, 0x10, 1, 0x8c, 0, 0, 2, 0, 0, 0, 5, 0x48];
+    for (key, has_map, sample) in [(segmented, true, 184), (plain, false, 156)] {
+        let mut full = decoder(seq);
+        let mut symbols = SyntaxReader::new(full.sequence().clone());
+        let mut untraced = SyntaxReader::new(full.sequence().clone());
+        let parse = |reader: &mut SyntaxReader, bytes: &[u8]| {
+            ParsedObu::decode_with_exact(
+                bytes,
+                SyntaxRequest {
+                    reader,
+                    cancelled: &mut || false,
+                },
+            )
+        };
+        for (index, bytes) in [key, merge, split].into_iter().enumerate() {
+            if index == 2 {
+                // A failed replacement key must not erase the refreshed map.
+                let extra = [plain, &[0]].concat();
+                assert!(matches!(
+                    parse(&mut untraced, &extra),
+                    Err(DecodeError::Wire(WireCodecError::TrailingBytes(1)))
+                ));
+                assert!(matches!(
+                    read(&mut full, &extra),
+                    Err(DecodeError::Wire(WireCodecError::TrailingBytes(1)))
+                ));
+            }
+            let parsed = parse(&mut untraced, bytes).unwrap().picture.unwrap();
+            let traced = ParsedObu::inspect_slice_with(
+                bytes,
+                SyntaxRequest {
+                    reader: &mut symbols,
+                    cancelled: &mut || false,
+                },
+            );
+            let syntax = traced.parsed.unwrap().picture.unwrap();
+            let picture = read(&mut full, bytes).unwrap().unwrap();
+            assert_eq!(parsed.header, syntax.header);
+            assert_eq!(parsed.tiles, syntax.tiles);
+            assert_eq!(syntax.header, picture.header);
+            assert_eq!(syntax.tiles, picture.inspection.unwrap().tiles);
+            let map = traced.tree.find_by_path(
+                "payload.uncompressed_header.segmentation_params.segmentation_update_map",
+            );
+            if index == 0 {
+                assert!(map.is_none());
+            } else {
+                let map = map.unwrap();
+                assert_eq!(map.value, SyntaxValue::Bool(false));
+                assert_eq!(
+                    traced.tree.node_at_bit(map.span.start),
+                    BitHit::Node(map.id)
+                );
+                assert_eq!(syntax.header.ref_frame_idx[0], (index - 1) as u8);
+            }
+            let expected: &[(u8, u8)] = match index {
+                0 if !has_map => &[(0, 24)],
+                0 => &[(0, 24), (1, 72), (0, 24), (1, 72)],
+                1 => &[(0, 112)],
+                _ if !has_map => &[(0, 112); 4],
+                _ => &[(0, 112), (1, 160), (0, 112), (1, 160)],
+            };
+            let actual = syntax.tiles[0]
+                .blocks
+                .iter()
+                .map(|b| (b.segment, b.qindex))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            for (i, b) in syntax.tiles[0].blocks.iter().enumerate() {
+                let side = if expected.len() == 1 { 8 } else { 4 };
+                assert_eq!((b.width, b.height), (side, side));
+                assert_eq!((b.x, b.y), (i as u16 % 2 * 4, i as u16 / 2 * 4));
+            }
+            for (plane, p) in picture.display.unwrap().planes.iter().enumerate() {
+                for (y, row) in p.rows().enumerate() {
+                    for (x, &v) in row.iter().enumerate() {
+                        let expected = if index == 2 && plane == 0 && y % 4 == 0 && x % 4 == 0 {
+                            if x == 0 { 156 } else { sample }
+                        } else {
+                            128
+                        };
+                        assert_eq!(v, expected, "frame {index}, plane {plane} ({x}, {y})");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -410,6 +635,58 @@ const LEFT: &[u8] = &[0x22, 2, 0x80, 0x2e];
 const RIGHT: &[u8] = &[0x22, 2, 0xe0, 0x2e];
 
 #[test]
+fn block_spans_include_the_actual_obu_envelope_and_tile_size_prefix() {
+    // The same neutral 128×64 key frame in one combined OBU. Its two
+    // single-byte tiles follow the group header and tile_size_minus_1.
+    let payload = [0x10, 0, 0xc3, 0x80, 0, 0, 0x24, 0, 0, 0, 0, 0, 0x2e, 0x2e];
+    for envelope in [
+        &[0x30][..], // externally delimited
+        &[0x32, 14],
+        &[0x36, 0, 0x8e, 0], // extension and two-byte ULEB128
+    ] {
+        let obu = [envelope, &payload].concat();
+        let unit = read(&mut decoder(WIDE), &obu).unwrap().unwrap();
+        let map = unit.inspection.unwrap();
+        assert_eq!(map.block_count(), 2);
+        assert_eq!(map.block_bits(2), None);
+        let mut syntax = SyntaxReader::new(decoder(WIDE).sequence().clone());
+        let report = ParsedObu::inspect_slice_with(
+            &obu,
+            SyntaxRequest {
+                reader: &mut syntax,
+                cancelled: &mut || false,
+            },
+        );
+        assert_eq!(report.parsed.unwrap().picture.unwrap().tiles, map.tiles);
+        for t in 0..2 {
+            let offset = envelope.len() + 12 + t;
+            assert_eq!(map.tiles[t].bounds.range, offset..offset + 1);
+            let (index, block, _) = map.at(0, t * 64, 0).unwrap();
+            assert_eq!((index, usize::from(block.tile), block.group), (t, t, 0));
+            let path = format!("payload.tile[{t}].tile_data.symbols.block[{}]", t * 16);
+            let scope = report.tree.find_by_path(&path).unwrap();
+            let bits = map.block_bits(index).unwrap();
+            assert_eq!(
+                scope.span.start.to_wire_bits()..scope.span.end.to_wire_bits(),
+                bits
+            );
+            assert_eq!(scope.span.byte_range(), offset..offset + 1);
+            assert_eq!(scope.span.start, BitPos::new(offset as u32, 1));
+            assert_eq!(scope.span.end, BitPos::new(offset as u32, 6));
+            let skip = report.tree.find_by_path(&format!("{path}.skip")).unwrap();
+            assert_eq!(skip.value, SyntaxValue::Bool(false));
+            assert_eq!(skip.span.start, skip.span.end);
+            let BitHit::Node(id) = report.tree.node_at_bit(scope.span.start) else {
+                panic!("the first block bit should select the luma mode")
+            };
+            let symbol = &report.tree.nodes[id.index()];
+            assert_eq!(symbol.parent, Some(scope.id));
+            assert_eq!(symbol.name(), "intra_frame_y_mode");
+        }
+    }
+}
+
+#[test]
 fn an_identical_header_copy_preserves_the_pending_tiles() {
     let mut d = decoder(WIDE);
     assert!(read(&mut d, HEADER).unwrap().is_none());
@@ -431,9 +708,18 @@ fn an_identical_header_copy_preserves_the_pending_tiles() {
     let completed = last.parsed.unwrap().picture.unwrap();
     let map = completed.inspection.unwrap();
     assert_eq!(map.block_count(), 2);
+    let block = last
+        .tree
+        .find_by_path("payload.tile[1].tile_data.symbols.block[16]")
+        .unwrap();
     for (x, group) in [(0, 0), (64, 1)] {
-        let (_, b, _) = map.at(0, x, 0).unwrap();
+        let (index, b, _) = map.at(0, x, 0).unwrap();
         assert_eq!((b.tile, b.group), (group, group));
+        // Equal tile streams at the same local offset in two distinct OBUs.
+        assert_eq!(
+            map.block_bits(index).unwrap(),
+            block.span.start.to_wire_bits()..block.span.end.to_wire_bits()
+        );
     }
     let bit = last
         .tree

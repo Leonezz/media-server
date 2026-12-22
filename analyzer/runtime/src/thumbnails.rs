@@ -83,6 +83,20 @@ fn thumbnail(
     // converting a full-size BGRA image for every 4K/8K keyframe.
     let sw = (2 * width).min(frame.width);
     let sh = (2 * height).min(frame.height);
+    let src = sample_picture(frame, sw, sh, stopped)?;
+    if (sw, sh) == (width, height) {
+        Some(src)
+    } else {
+        Some(resize(&src, width, height, FilterType::Triangle))
+    }
+}
+
+pub(super) fn sample_picture(
+    frame: &analyzer_playback::DecodedVideoFrame,
+    sw: u32,
+    sh: u32,
+    stopped: impl Fn() -> bool,
+) -> Option<RgbaImage> {
     let mut src = RgbaImage::new(sw, sh);
     for (y, row) in src.rows_mut().enumerate() {
         if y % 16 == 0 && stopped() {
@@ -95,11 +109,7 @@ fn thumbnail(
             *sample = Rgba([pixel.b, pixel.g, pixel.r, 255]);
         }
     }
-    if (sw, sh) == (width, height) {
-        Some(src)
-    } else {
-        Some(resize(&src, width, height, FilterType::Triangle))
-    }
+    Some(src)
 }
 
 #[cfg(test)]

@@ -100,6 +100,8 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 还可以切到音频视图试听同一时段，或从前一个关键帧开始导出片段。画面预览和块级分析能力取决于编码与档次。详见[操作示例与支持范围](docs/reference.md#analyzer)。
 
+**从 `master` 构建的版本**可以在视频和音频视图中分别选轨。在视频单画面下，按 **空格** 开始静音预览。画面按显示顺序播放，再按一次空格即可暂停并检查当前帧。
+
 ### yams-probe
 
 把[命令行工具](https://yams.zhuwenq.cc/#download-probe)和原始样片放在同一目录。导出时请使用尚不存在的文件名。
@@ -152,7 +154,7 @@ cargo build --release -p yams -p analyzer-cli --bin yam_server --bin yam_client 
 
 [设计文档](docs/design/) · [使用与技术参考](docs/reference.md) · [监控配置](config/monitoring/) · [反馈问题](https://github.com/Leonezz/media-server/issues)
 
-[工作区清单](Cargo.toml)声明 MIT 许可证。运行 `yams-analyzer --decoder-notices` 查看随应用分发的解码器声明。
+[工作区清单](Cargo.toml)声明 MIT 许可证。
 
 <details>
 <summary>项目 Token 用量</summary>
