@@ -1,0 +1,407 @@
+//! AAC-LC raw data blocks and synthesis (ISO/IEC 14496-3, subpart 4).
+//!
+//! Each decoder owns one continuous elementary stream. Configuration and
+//! packet boundaries come from the caller. Syntax positions are in bits from
+//! the start of the raw data block, excluding any transport header.
+
+mod adts;
+mod bands;
+mod books;
+mod checksum;
+mod filterbank;
+mod huffman;
+mod sbr;
+mod spectral;
+mod syntax;
+
+use std::ops::Range;
+
+use thiserror::Error;
+use tokio_util::bytes::Bytes;
+use wire_codec::{
+    ByteReader, InspectOptions, InspectReport, SyntaxTree, WireCodecError, WireInspectWith,
+};
+use yams_diagnostics::{Diagnostic, Reason, reason};
+
+use crate::{
+    mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+    raw_data_block::{LcConfig, LcConfigError},
+};
+pub use adts::AdtsBlock;
+use filterbank::Overlap;
+pub use sbr::{Envelope, PsEnvelope, PsEvidence, SbrEvidence};
+pub use syntax::{CouplingEvidence, CouplingPoint, CouplingTarget, RawDataBlock};
+
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("AAC configuration: {0}")]
+    Config(#[from] LcConfigError),
+    #[error("AAC raw data block: {0}")]
+    Wire(#[from] WireCodecError),
+    #[error("AAC program configuration: {0}")]
+    Program(#[source] crate::errors::AACCodecError),
+    #[error("AAC transport header: {0}")]
+    Adts(#[source] crate::errors::AACCodecError),
+    #[error("AAC CRC at bit {bit}: expected {expected:#06x}, got {actual:#06x}")]
+    Checksum {
+        bit: usize,
+        expected: u16,
+        actual: u16,
+    },
+    #[error("AAC raw data block of {bytes} bytes exceeds the limit of {limit} bytes")]
+    FrameSize { bytes: usize, limit: usize },
+    #[error("invalid AAC {field} at bit {bit}: {value}")]
+    Invalid {
+        field: &'static str,
+        bit: usize,
+        value: i64,
+    },
+    #[error("unsupported AAC {tool} at bit {bit}")]
+    Unsupported { tool: &'static str, bit: usize },
+    #[error("AAC extension at bit {bit} needs an earlier header or differential reference")]
+    MissingHeader { bit: usize },
+    #[error("AAC element at bit {bit} does not fit the {channels}-channel layout")]
+    Layout { bit: usize, channels: usize },
+    #[error("AAC channel {channel} produced a non-finite signal")]
+    NonFinite { channel: u8 },
+}
+
+impl Diagnostic for DecodeError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Config(ref e) => return e.diagnostic(),
+            Self::Wire(ref e) => return e.diagnostic(),
+            Self::Program(ref e) | Self::Adts(ref e) => return e.diagnostic(),
+            Self::Checksum {
+                bit,
+                expected,
+                actual,
+            } => reason!("aac.checksum", bit, expected, actual),
+            Self::FrameSize { bytes, limit } => reason!("aac.frame_size", bytes, limit),
+            Self::Invalid { field, bit, value } => reason!("aac.invalid_field", field, bit, value),
+            Self::Unsupported { tool, bit } => reason!("aac.unsupported_tool", tool, bit),
+            Self::MissingHeader { bit } => reason!("aac.missing_header", bit),
+            Self::Layout { bit, channels } => reason!("aac.channel_layout", bit, channels),
+            Self::NonFinite { channel } => reason!("aac.non_finite", channel),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WindowSequence {
+    OnlyLong,
+    LongStart,
+    EightShort,
+    LongStop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
+pub enum WindowShape {
+    Sine,
+    KaiserBessel,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BandEvidence {
+    pub window: u8,
+    pub band: u8,
+    /// Half-open range in the channel's deinterleaved spectral arrays.
+    pub lines: Range<usize>,
+    pub codebook: u8,
+    /// Reconstructed DPCM scalefactor, intensity position or PNS energy index.
+    pub scalefactor: i16,
+    /// Inverse quantization multiplier, signed stereo ratio or noise amplitude.
+    pub gain: f32,
+    /// Sum of squared spectral values after stereo, PNS and TNS.
+    pub energy: f32,
+    pub mid_side: bool,
+    pub intensity: bool,
+    pub noise: bool,
+    /// Codewords, signs and escapes. Empty when no coefficients were sent.
+    pub bits: Range<usize>,
+    /// Differential codeword, or the first absolute noise energy.
+    pub scale_bits: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TnsFilter {
+    pub window: u8,
+    pub bits: Range<usize>,
+    pub lines: Range<usize>,
+    pub reverse: bool,
+    /// LPC coefficients in ascending delay order, without the leading one.
+    pub coefficients: Vec<f32>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ChannelEvidence {
+    /// Output index after rearranging elements into interleaved speaker order.
+    pub channel: u8,
+    pub element: &'static str,
+    pub tag: u8,
+    /// Identifier and tag, including shared window and stereo control if present.
+    pub header_bits: Range<usize>,
+    /// The individual_channel_stream, excluding the shared header.
+    pub bits: Range<usize>,
+    pub common_window: bool,
+    pub ms_mask_present: u8,
+    pub global_gain: u8,
+    pub window_sequence: WindowSequence,
+    pub window_shape: WindowShape,
+    pub max_sfb: u8,
+    pub window_groups: Vec<u8>,
+    pub tns_filters: Vec<TnsFilter>,
+    pub pulses: u8,
+    /// One entry per window and scalefactor band, in transmission order.
+    pub bands: Vec<BandEvidence>,
+    /// Corrected for pulse escapes, separated into natural window order.
+    pub quantized: Vec<i16>,
+    /// Input to the inverse transform, after stereo, PNS and TNS.
+    pub spectrum: Vec<f32>,
+    /// Unwindowed time samples, concatenating the eight short blocks if used.
+    pub imdct: Vec<f32>,
+    /// Current block aligned on the 2N output grid, including short overlaps.
+    pub windowed: Vec<f32>,
+    /// Tail of the prior windowed block added to the first N current samples.
+    pub overlap: Vec<f32>,
+}
+
+/// Synthesis active for this block, including extensions carried across
+/// access units. Only the current block's actual packets appear in `sbr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputProfile {
+    Lc,
+    He,
+    HeV2,
+}
+
+#[derive(Debug)]
+pub struct DecodedFrame {
+    pub profile: OutputProfile,
+    pub first_element: &'static str,
+    /// Untrimmed interleaved PCM in normalized sample units. The order is
+    /// given by `LcConfig::speakers`, or L/R after parametric stereo.
+    pub pcm: Vec<f32>,
+    pub channels: Vec<ChannelEvidence>,
+    /// Auxiliary channel elements and their actual routed gain lists.
+    pub coupling: Vec<CouplingEvidence>,
+    pub sbr: Vec<SbrEvidence>,
+    pub tree: Option<SyntaxTree>,
+}
+
+pub struct Decoder {
+    config: LcConfig,
+    history: Vec<Overlap>,
+    coupling_history: Vec<Overlap>,
+    sbr: Vec<sbr::Channel>,
+    frame_index: u64,
+    initial_window_shape: Option<WindowShape>,
+}
+
+impl Decoder {
+    pub fn try_new(asc: &AudioSpecificConfig) -> Result<Self, DecodeError> {
+        Ok(Self::new(asc.try_into()?))
+    }
+
+    pub fn new(config: LcConfig) -> Self {
+        Self {
+            config,
+            history: Vec::new(),
+            coupling_history: Vec::new(),
+            sbr: Vec::new(),
+            frame_index: 0,
+            initial_window_shape: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.coupling_history.clear();
+        self.sbr.clear();
+        self.frame_index = 0;
+    }
+
+    /// An excerpt cut midstream may start without the preceding window.
+    /// Override its missing shape, for example to match a player that
+    /// initializes a cold filterbank with a sine window. Without an
+    /// override the first block uses its own shape on both sides (§4.6.11).
+    pub fn with_initial_window_shape(mut self, shape: WindowShape) -> Self {
+        self.initial_window_shape = Some(shape);
+        self
+    }
+
+    /// Select the next coded block's position in the elementary stream. A
+    /// stable ordinal keeps PNS reproducible on a seek with bounded pre-roll.
+    /// Successful decodes advance automatically.
+    pub fn set_frame_index(&mut self, index: u64) {
+        self.frame_index = index;
+    }
+
+    /// Configuration of the core coder, before bandwidth or stereo extension.
+    pub fn config(&self) -> LcConfig {
+        self.config
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        if self.sbr.is_empty() || self.config.has_sbr() {
+            self.config.output_sample_rate()
+        } else {
+            self.config.sample_rate() * 2
+        }
+    }
+
+    pub fn channels(&self) -> usize {
+        if self.sbr.first().is_some_and(sbr::Channel::has_ps) {
+            2
+        } else {
+            self.config.output_channels()
+        }
+    }
+
+    pub fn samples_per_frame(&self) -> usize {
+        self.config.samples_per_frame() * (self.sample_rate() / self.config.sample_rate()) as usize
+    }
+
+    /// Synthesize one raw data block without allocating a syntax tree.
+    pub fn decode(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
+        let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
+        self.reconstruct(raw, None, true)
+    }
+
+    /// Playback and pre-roll need no history snapshots or analysis series.
+    pub fn decode_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
+        let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
+        Ok(self.reconstruct(raw, None, false)?.pcm)
+    }
+
+    /// Inspect with the active extension predictors, without advancing them.
+    pub fn inspect(&self, bytes: Bytes) -> InspectReport<RawDataBlock, DecodeError> {
+        self.inspect_with_options(bytes, InspectOptions::default())
+    }
+
+    pub fn inspect_with_options(
+        &self,
+        bytes: Bytes,
+        options: InspectOptions,
+    ) -> InspectReport<RawDataBlock, DecodeError> {
+        RawDataBlock::inspect_bytes_with_options(bytes, self, options)
+    }
+
+    /// Return the same PCM and evidence with the exact syntax trace attached.
+    pub fn decode_inspected(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
+        let report = self.inspect(bytes);
+        self.reconstruct(report.parsed?, Some(report.tree), true)
+    }
+
+    fn reconstruct(
+        &mut self,
+        raw: RawDataBlock,
+        tree: Option<SyntaxTree>,
+        evidence: bool,
+    ) -> Result<DecodedFrame, DecodeError> {
+        let (next, frame) = self.synthesize(raw, tree, evidence)?;
+        *self = next;
+        Ok(frame)
+    }
+
+    fn synthesize(
+        &self,
+        mut raw: RawDataBlock,
+        tree: Option<SyntaxTree>,
+        evidence: bool,
+    ) -> Result<(Self, DecodedFrame), DecodeError> {
+        // Stage all mutable state so an invalid block or late numerical error
+        // cannot change either the overlap or the next noise vector.
+        let first_element = raw.first_element;
+        let mut noise = spectral::Noise::new(self.frame_index);
+        raw.spectra(&mut noise, evidence)?;
+        let mut channels = raw.channels;
+        let mut coupling = raw.coupling;
+        let packets = raw.sbr;
+        let count = self.config.channels();
+        let mut pcm = vec![0.; count * self.config.samples_per_frame()];
+        let mut next = Vec::with_capacity(count);
+        for (index, ch) in channels.iter_mut().enumerate() {
+            let previous = self.history.get(index);
+            if previous.is_some_and(|state| state.tag != ch.tag) {
+                return Err(DecodeError::Layout {
+                    bit: ch.header_bits.start,
+                    channels: count,
+                });
+            }
+            let state = filterbank::synthesize(ch, previous, self.initial_window_shape, evidence);
+            for (i, &head) in ch
+                .windowed
+                .iter()
+                .take(self.config.samples_per_frame())
+                .enumerate()
+            {
+                let tail = previous.map_or(0., |state| state.samples[i]);
+                let sample = head + tail;
+                if !sample.is_finite() {
+                    return Err(DecodeError::NonFinite {
+                        channel: ch.channel,
+                    });
+                }
+                pcm[i * count + index] = sample;
+            }
+            next.push(state);
+        }
+        let mut coupling_history = Vec::new();
+        for cce in &mut coupling {
+            if cce.point == CouplingPoint::TimeDomain {
+                let previous = self
+                    .coupling_history
+                    .iter()
+                    .find(|v| v.tag == cce.source.tag);
+                let state = filterbank::synthesize(
+                    &mut cce.source,
+                    previous,
+                    self.initial_window_shape,
+                    evidence,
+                );
+                cce.mix_samples(&mut pcm, count, previous)?;
+                coupling_history.push(state);
+            }
+        }
+        let mut sbr = Vec::new();
+        let mut extension_history = Vec::new();
+        if self.config.has_sbr() || !self.sbr.is_empty() || !packets.is_empty() {
+            let rendered = sbr::render(&self.sbr, packets, &pcm, self.config, evidence)?;
+            extension_history = rendered.channels;
+            pcm = rendered.pcm;
+            sbr = rendered.evidence;
+        }
+        let state = Self {
+            config: self.config,
+            history: next,
+            coupling_history,
+            sbr: extension_history,
+            frame_index: self.frame_index.wrapping_add(1),
+            initial_window_shape: self.initial_window_shape,
+        };
+        let profile = if state.sbr.first().is_some_and(sbr::Channel::has_ps) {
+            OutputProfile::HeV2
+        } else if !state.sbr.is_empty() {
+            OutputProfile::He
+        } else {
+            OutputProfile::Lc
+        };
+        Ok((
+            state,
+            DecodedFrame {
+                profile,
+                first_element,
+                pcm,
+                channels,
+                coupling,
+                sbr,
+                tree,
+            },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;

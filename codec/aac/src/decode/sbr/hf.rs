@@ -1,0 +1,277 @@
+//! §4.6.18.6–7. The inverse filter is fitted to the low-band signal.
+//! The envelope adjuster operates on the target high-band grid, with
+//! independent noise, tonal and smoothing state per channel.
+
+use std::ops::Range;
+
+use num::complex::Complex64 as C;
+
+use super::{Packet, qmf::Row, tables::NOISE};
+
+fn predictor(low: &[Row], band: usize) -> (C, C) {
+    let (mut r01, mut r02, mut r12) = (C::default(), C::default(), C::default());
+    let (mut r11, mut r22) = (0., 0.);
+    for slice in low.windows(3) {
+        let (a, b, c) = (slice[2][band], slice[1][band], slice[0][band]);
+        r01 += a * b.conj();
+        r02 += a * c.conj();
+        r12 += b * c.conj();
+        r11 += b.norm_sqr();
+        r22 += c.norm_sqr();
+    }
+    let d = r11 * r22 - r12.norm_sqr() / 1.000001;
+    let second = if d == 0. {
+        C::default()
+    } else {
+        (r01 * r12 - r02 * r11) / d
+    };
+    let first = if r11 == 0. {
+        C::default()
+    } else {
+        -(r01 + second * r12.conj()) / r11
+    };
+    if first.norm_sqr() >= 16. || second.norm_sqr() >= 16. {
+        (C::default(), C::default())
+    } else {
+        (first, second)
+    }
+}
+
+fn chirp(old: u8, mode: u8, previous: f64) -> f64 {
+    let value = match (old, mode) {
+        (0, 1) | (1, 0) => 0.6,
+        (_, 0) => 0.,
+        (_, 1) => 0.75,
+        (_, 2) => 0.9,
+        _ => 0.98,
+    };
+    let weight = if value < previous { 0.75 } else { 0.90625 };
+    let smoothed = weight * value + (1. - weight) * previous;
+    if smoothed < 1. / 64. { 0. } else { smoothed }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Level {
+    gain: f64,
+    noise: f64,
+    sine: f64,
+}
+
+type Curve = [Level; 64];
+
+#[derive(Default, Clone)]
+pub(super) struct Adjustment {
+    bw: [f64; 5],
+    previous_tones: u64,
+    noise_index: usize,
+    phase: usize,
+    tail: Vec<Row>,
+    curves: Vec<Curve>,
+}
+
+impl Adjustment {
+    pub fn process(&mut self, low: &[Row], packet: &Packet, previous: Option<&Packet>) -> Vec<Row> {
+        let slots = low.len() - 8;
+        let reset = previous.is_none_or(|prev| {
+            let (a, b) = (packet.settings, prev.settings);
+            a.bs_start_freq != b.bs_start_freq
+                || a.bs_stop_freq != b.bs_stop_freq
+                || a.bs_xover_band != b.bs_xover_band
+                || a.extra1 != b.extra1
+        });
+        if reset {
+            self.noise_index = 0;
+            self.curves.clear();
+        }
+        for (i, &mode) in packet.invf.iter().enumerate() {
+            let old = previous.and_then(|p| p.invf.get(i)).copied().unwrap_or(0);
+            self.bw[i] = chirp(old, mode, self.bw[i]);
+        }
+        let mut rows = self.generate(low, packet);
+        let previous_attack = previous.is_some_and(|p| p.grid.attack == Some(p.grid.high.len()));
+        let mut last_tones = 0;
+        for (i, borders) in packet.grid.borders.windows(2).enumerate() {
+            let time = borders[0]..borders[1];
+            let attack = packet.grid.attack == Some(i) || (i == 0 && previous_attack);
+            let tones = self.tones(packet, i);
+            let levels = levels(&rows[time.clone()], packet, i, tones, attack);
+            let smooth = packet.settings.extra2.is_some_and(|s| !s.bs_smoothing_mode);
+            self.assemble(
+                &mut rows[time],
+                &levels,
+                packet.bands.range(),
+                attack,
+                smooth,
+            );
+            last_tones = tones;
+        }
+        self.previous_tones = last_tones;
+        // Variable trailing grids can extend six subband samples into
+        // the next block. Newly signalled borders must not overwrite them.
+        rows[..self.tail.len()].copy_from_slice(&self.tail);
+        let end = *packet
+            .grid
+            .borders
+            .last()
+            .expect("grid with two or more borders");
+        self.tail = rows[slots..end].to_vec();
+        rows
+    }
+
+    fn generate(&self, low: &[Row], p: &Packet) -> Vec<Row> {
+        let mut rows = low[2..].to_vec();
+        let start = p.bands.range().start;
+        for row in &mut rows {
+            row[start..].fill(C::default());
+        }
+        let mut predictors = [None; 32];
+        let time = p.grid.borders[0]..p.grid.borders[p.grid.high.len()];
+        for (m, source) in p.bands.patches.iter().cloned().flatten().enumerate() {
+            let k = start + m;
+            let (a, b) = *predictors[source].get_or_insert_with(|| predictor(low, source));
+            let group = p.bands.noise.partition_point(|&edge| edge as usize <= k) - 1;
+            let bw = self.bw[group];
+            let (a, b) = (a * bw, b * bw * bw);
+            for t in time.clone() {
+                rows[t][k] = low[t + 2][source] + a * low[t + 1][source] + b * low[t][source];
+            }
+        }
+        rows
+    }
+
+    fn tones(&self, p: &Packet, envelope: usize) -> u64 {
+        let mut tones = 0;
+        for (range, &active) in p.bands.high.windows(2).zip(&p.harmonics) {
+            let center = (range[0] + range[1]) / 2;
+            if active
+                && (p.grid.attack.is_none_or(|i| envelope >= i)
+                    || self.previous_tones & (1 << center) != 0)
+            {
+                tones |= 1 << center;
+            }
+        }
+        tones
+    }
+
+    fn assemble(
+        &mut self,
+        rows: &mut [Row],
+        levels: &Curve,
+        bands: Range<usize>,
+        attack: bool,
+        smooth: bool,
+    ) {
+        const WEIGHTS: [f64; 5] = [
+            1. / 3.,
+            0.30150283239582,
+            0.21816949906249,
+            0.11516383427084,
+            0.03183050093751,
+        ];
+        if self.curves.is_empty() {
+            self.curves.resize(4, *levels);
+        }
+        for row in rows {
+            for k in bands.clone() {
+                let Level {
+                    mut gain,
+                    mut noise,
+                    sine,
+                } = levels[k];
+                if smooth && !attack {
+                    gain *= WEIGHTS[0];
+                    noise *= WEIGHTS[0];
+                    for (prev, &weight) in self.curves.iter().zip(&WEIGHTS[1..]) {
+                        gain += weight * prev[k].gain;
+                        noise += weight * prev[k].noise;
+                    }
+                }
+                row[k] *= gain;
+                self.noise_index = (self.noise_index + 1) & 511;
+                if sine != 0. {
+                    let odd = if k % 2 == 0 { 1. } else { -1. };
+                    match self.phase {
+                        0 => row[k].re += sine,
+                        1 => row[k].im += odd * sine,
+                        2 => row[k].re -= sine,
+                        _ => row[k].im -= odd * sine,
+                    }
+                } else if !attack {
+                    let (re, im) = NOISE[self.noise_index];
+                    row[k] += C::new(f64::from(re), f64::from(im)) * (noise / 2147483648.);
+                }
+            }
+            self.phase = (self.phase + 1) & 3;
+            self.curves.rotate_right(1);
+            self.curves[0] = *levels;
+        }
+    }
+}
+
+fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve {
+    let mut target = [0.; 64];
+    let mut measured = [0.; 64];
+    let mut result = [Level::default(); 64];
+    for k in p.bands.range() {
+        measured[k] = rows.iter().map(|row| row[k].norm_sqr()).sum::<f64>() / rows.len() as f64;
+    }
+    let noise = &p.noise[usize::from(i >= p.grid.middle)];
+    let grid = p.bands.grid(p.grid.high[i]);
+    for (bounds, &energy) in grid.windows(2).zip(&p.energy[i]) {
+        let k = bounds[0] as usize..bounds[1] as usize;
+        if p.settings.extra2.is_some_and(|s| !s.bs_interpol_freq) {
+            let average = measured[k.clone()].iter().sum::<f64>() / k.len() as f64;
+            measured[k.clone()].fill(average);
+        }
+        let tonal = k.clone().any(|j| tones & (1 << j) != 0);
+        for j in k {
+            target[j] = energy;
+            let q = noise[p.bands.noise.partition_point(|&x| x as usize <= j) - 1];
+            let signal = energy / (1. + q);
+            let residual = signal * q;
+            let adjusted = if tonal {
+                residual
+            } else if attack {
+                energy
+            } else {
+                signal
+            };
+            result[j] = Level {
+                gain: (adjusted / (1. + measured[j])).sqrt(),
+                noise: residual.sqrt(),
+                sine: if tones & (1 << j) != 0 {
+                    signal.sqrt()
+                } else {
+                    0.
+                },
+            };
+        }
+    }
+    let setting = p.settings.extra2.map_or(2, |s| s.bs_limiter_gains);
+    let ceiling = [0.70795, 1., 1.41254, 1e10][setting as usize];
+    for edges in p.bands.limiter.windows(2) {
+        let range = edges[0] as usize..edges[1] as usize;
+        let power = 1e-12 + target[range.clone()].iter().sum::<f64>();
+        let raw = 1e-12 + measured[range.clone()].iter().sum::<f64>();
+        let limit = ((power / raw).sqrt() * ceiling).min(1e5);
+        let mut delivered = 1e-12;
+        for k in range.clone() {
+            let v = &mut result[k];
+            if v.gain > limit {
+                v.noise *= limit / v.gain;
+                v.gain = limit;
+            }
+            delivered += measured[k] * v.gain.powi(2) + v.sine.powi(2);
+            if v.sine == 0. && !attack {
+                delivered += v.noise.powi(2);
+            }
+        }
+        let boost = (power / delivered).sqrt().min(1.584893192);
+        for v in &mut result[range] {
+            v.gain *= boost;
+            v.noise *= boost;
+            v.sine *= boost;
+        }
+    }
+    result
+}

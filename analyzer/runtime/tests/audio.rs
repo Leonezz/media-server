@@ -36,6 +36,136 @@ fn open(bytes: impl Into<Bytes>) -> AnalysisSession {
     Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap()
 }
 
+struct AudioChunk<'a> {
+    channels: u8,
+    config: &'a [u8],
+    packets: &'a [&'a [u8]],
+}
+
+fn single_audio_chunk(
+    kind: &[u8; 4],
+    channels: u8,
+    config: (&[u8; 4], &[u8]),
+    ticks: u32,
+    packets: &[&[u8]],
+    edit: Option<(u32, u32)>,
+) -> AnalysisSession {
+    audio_movie(
+        kind,
+        config.0,
+        ticks,
+        &[AudioChunk {
+            channels,
+            config: config.1,
+            packets,
+        }],
+        edit,
+    )
+}
+
+fn audio_movie(
+    kind: &[u8; 4],
+    config_box: &[u8; 4],
+    ticks: u32,
+    chunks: &[AudioChunk<'_>],
+    edit: Option<(u32, u32)>,
+) -> AnalysisSession {
+    fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = ((payload.len() + 8) as u32).to_be_bytes();
+        [size.as_slice(), kind, payload].concat()
+    }
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|n| n.to_be_bytes()).collect()
+    }
+
+    // One description per chunk. mdat precedes moov so a description
+    // change cannot alter any of the sample offsets.
+    let ftyp = atom(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
+    let mut data = Vec::new();
+    let mut sizes = Vec::new();
+    let mut stsd = words(&[0, chunks.len() as u32]);
+    let mut stsc = vec![0, chunks.len() as u32];
+    let mut stco = vec![0, chunks.len() as u32];
+    for (i, chunk) in chunks.iter().enumerate() {
+        let index = (i + 1) as u32;
+        let mut entry = words(&[
+            0,
+            1,
+            0,
+            0,
+            u32::from(chunk.channels) << 16 | 16,
+            0,
+            48_000 << 16,
+        ]);
+        entry.extend(atom(config_box, chunk.config));
+        stsd.extend(atom(kind, &entry));
+        stsc.extend([index, chunk.packets.len() as u32, index]);
+        stco.push((ftyp.len() + 8 + data.len()) as u32);
+        for bytes in chunk.packets {
+            sizes.push(bytes.len() as u32);
+            data.extend_from_slice(bytes);
+        }
+    }
+    let mdat = atom(b"mdat", &data);
+    let count = sizes.len() as u32;
+    let duration = count * ticks;
+    let stbl = atom(
+        b"stbl",
+        &[
+            atom(b"stsd", &stsd),
+            atom(b"stts", &words(&[0, 1, count, ticks])),
+            atom(b"stsc", &words(&stsc)),
+            atom(b"stsz", &[words(&[0, 0, count]), words(&sizes)].concat()),
+            atom(b"stco", &words(&stco)),
+        ]
+        .concat(),
+    );
+    let dref = atom(
+        b"dref",
+        &[words(&[0, 1]), atom(b"url ", &words(&[1]))].concat(),
+    );
+    let minf = atom(
+        b"minf",
+        &[atom(b"smhd", &[0; 8]), atom(b"dinf", &dref), stbl].concat(),
+    );
+    let mdhd = atom(b"mdhd", &words(&[0, 0, 0, 48_000, duration, 0x55c4_0000]));
+    let hdlr = atom(
+        b"hdlr",
+        &[vec![0; 8], b"soun".to_vec(), vec![0; 13]].concat(),
+    );
+    let mdia = atom(b"mdia", &[mdhd, hdlr, minf].concat());
+    let identity = words(&[1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30]);
+    let edts = edit.map_or_else(Vec::new, |(start, len)| {
+        atom(
+            b"edts",
+            &atom(b"elst", &words(&[0, 1, len, start, 1 << 16])),
+        )
+    });
+    let duration = edit.map_or(duration, |(_, len)| len);
+    let tkhd = atom(
+        b"tkhd",
+        &[
+            words(&[3, 0, 0, 1, 0, duration, 0, 0, 0, 1 << 24]),
+            identity.clone(),
+            vec![0; 8],
+        ]
+        .concat(),
+    );
+    let trak = atom(b"trak", &[tkhd, edts, mdia].concat());
+    let mvhd = atom(
+        b"mvhd",
+        &[
+            words(&[0, 0, 0, 48_000, duration, 1 << 16, 1 << 24, 0, 0]),
+            identity,
+            vec![0; 24],
+            words(&[2]),
+        ]
+        .concat(),
+    );
+    let moov = atom(b"moov", &[mvhd, trak].concat());
+    open([ftyp, mdat, moov].concat())
+}
+
 fn track(s: &AnalysisSession, source_id: u32) -> Vec<FrameId> {
     let t = s
         .tracks
@@ -55,6 +185,171 @@ fn compressed(s: &AnalysisSession, ids: &[FrameId]) -> Vec<u8> {
         result.extend_from_slice(&s.sample_bytes(s.frame(id).unwrap(), 4096).unwrap());
     }
     result
+}
+
+#[test]
+fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
+    use wire_codec::BitHit;
+
+    let adts = Inputs::from_bytes(
+        "ps.aac",
+        Bytes::from_static(include_bytes!("../../decode/src/test_he_aac_v2.aac")),
+        None,
+    )
+    .unwrap();
+    let packets: Vec<_> = adts
+        .frames
+        .iter()
+        .map(|f| adts.source.slice(f.payload_range.clone()).unwrap())
+        .collect();
+    // ES_Descriptor / MPEG-4 Audio DecoderConfig / explicit PS ASC /
+    // predefined SLConfig. The mono 24 kHz core produces 48 kHz stereo.
+    let esds = [
+        0, 0, 0, 0, 3, 27, 0, 0, 0, 4, 19, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 0xeb,
+        0x09, 0x88, 0, 6, 1, 2,
+    ];
+    let movie = single_audio_chunk(b"mp4a", 2, (b"esds", &esds), 2_048, &packets, None);
+    let ids = track(&movie, 1);
+    assert_eq!(ids.len(), 6);
+    let t = &movie.tracks[0];
+    assert_eq!(t.codec, analyzer_inputs::codecs::AAC);
+    assert_eq!((t.sample_rate, t.channels), (Some(48_000), Some(2)));
+    assert_eq!(t.decoder_config.as_deref(), Some(&esds[26..30]));
+    assert!(
+        t.container_info
+            .as_ref()
+            .unwrap()
+            .capabilities
+            .preview_compatible
+    );
+    let mut reference = playback().audio();
+    let mut expected = Vec::new();
+    for (&id, source) in ids.iter().zip(adts.frames.iter()) {
+        assert_eq!(movie.audio_duration_us(id), Some(42_667));
+        assert_eq!(
+            movie.mp4_record(id).unwrap().audible_samples,
+            Some(0..2_048)
+        );
+        expected.extend(reference.decode_audio(&adts, source.id).unwrap().samples);
+    }
+    let id = ids[5];
+    let context =
+        analyze_audio_context(playback(), &movie, id, 1, &AtomicBool::new(false)).unwrap();
+    assert_eq!(context.skipped, 0);
+    assert_eq!(context.samples(), 6 * 2_048);
+    assert_eq!(context.pcm.layout, ChannelLayout::stereo());
+    assert_eq!(context.pcm.samples, expected);
+    assert_eq!(context.frame_sample(5 * 2_048), Some((id, 0)));
+
+    // Same packets. The ASC declares only the mono 24 kHz LC core.
+    // The SBR/PS extension becomes known when a packet is decoded.
+    let mut implicit = esds.to_vec();
+    implicit[5] -= 2; // ES_Descriptor
+    implicit[10] -= 2; // DecoderConfigDescriptor
+    implicit[25] = 2; // DecoderSpecificInfo
+    implicit.splice(26..30, [0x13, 0x08]);
+    let core = single_audio_chunk(b"mp4a", 1, (b"esds", &implicit), 2_048, &packets, None);
+    let core_ids = track(&core, 1);
+    let core_id = core_ids[5];
+    assert_eq!(core.tracks[0].sample_rate, Some(24_000));
+    assert_eq!(
+        core.mp4_record(core_id).unwrap().audible_samples,
+        Some(0..1_024)
+    );
+    let decoded =
+        analyze_audio_context(playback(), &core, core_id, 1, &AtomicBool::new(false)).unwrap();
+    assert_eq!(decoded.pcm.sample_rate, 48_000);
+    assert_eq!(decoded.samples(), 6 * 2_048);
+    assert_eq!(decoded.frame_sample(2_047), Some((core_ids[0], 2_047)));
+    assert_eq!(decoded.pcm.samples, expected);
+
+    // A movie or media tick can be half a core sample. Rounding the
+    // interval to 24 kHz before the decoder reports 48 kHz loses an endpoint.
+    for (skip, play) in [(0, 12_287), (1, 12_287), (3, 12_281)] {
+        let trimmed = single_audio_chunk(
+            b"mp4a",
+            1,
+            (b"esds", &implicit),
+            2_048,
+            &packets,
+            Some((skip, play)),
+        );
+        let frames = track(&trimmed, 1);
+        let clipped =
+            analyze_audio_context(playback(), &trimmed, frames[5], 1, &AtomicBool::new(false))
+                .unwrap();
+        assert_eq!(clipped.samples(), play as usize);
+        assert_eq!(clipped.frame_sample(0), Some((frames[0], skip as usize)));
+        assert!(clipped.pcm.samples == expected[2 * skip as usize..2 * (skip + play) as usize]);
+    }
+
+    // Switch sample descriptions mid-track. Neither the first nor the
+    // final declared clock is a valid substitute for each packet's binding.
+    for reverse in [false, true] {
+        let mut chunks = [
+            AudioChunk {
+                channels: 1,
+                config: &implicit,
+                packets: &packets[..2],
+            },
+            AudioChunk {
+                channels: 2,
+                config: &esds,
+                packets: &packets[2..],
+            },
+        ];
+        if reverse {
+            chunks[0].packets = &packets[2..];
+            chunks[1].packets = &packets[..2];
+            chunks.reverse();
+        }
+        let changed = audio_movie(b"mp4a", b"esds", 2_048, &chunks, Some((0, 8_191)));
+        let ids = track(&changed, 1);
+        assert_eq!(ids.len(), 6);
+        assert_ne!(
+            changed.audio_configuration(ids[1]),
+            changed.audio_configuration(ids[2])
+        );
+        let projection = changed.queries().container().unwrap();
+        for (id, end) in ids.into_iter().zip([2048, 2048, 2048, 2047, 0, 0]) {
+            assert_eq!(projection.audible_samples(id, 48_000), Some(0..end));
+        }
+    }
+
+    let selected = playback().audio().decode_audio(&movie, id).unwrap();
+    let probe = selected.probe.unwrap();
+    let ps = probe
+        .regions
+        .iter()
+        .find(|r| r.label.starts_with("Parametric stereo"))
+        .unwrap();
+    assert!(
+        ps.series
+            .iter()
+            .any(|s| s.label == "Inter-channel coherence")
+    );
+    let unit = movie
+        .sub_unit(movie.frame(id).unwrap().sub_units[0])
+        .unwrap();
+    let stack = movie.resolve_lineage(EntityAnchor::Frame(id));
+    let initial = inspect_lineage_node(&movie, stack.active_node().unwrap()).unwrap();
+    let region = initial.region_for_unit(&movie, unit.id).unwrap();
+    let read = playback().unit_inspector(&movie, unit.id).unwrap();
+    let more = read(&movie, unit, None, &mut || false).unwrap();
+    let expanded = initial.with_unit_page(&movie, region, more).unwrap();
+    assert_eq!(initial.raw_bytes, expanded.raw_bytes);
+    assert!(expanded.unit_error(unit.id).is_none());
+    let header = expanded.tree.find_by_path("enable_ps_header").unwrap();
+    assert_eq!(
+        expanded.tree.node_at_bit(header.span.start),
+        BitHit::Node(header.id)
+    );
+    let bit = unit.byte_range.start as u64 * 8 + header.span.start.to_wire_bits();
+    assert!(
+        ps.sources
+            .iter()
+            .any(|s| s.frame_id == id && s.bits.contains(&bit))
+    );
 }
 
 #[test]

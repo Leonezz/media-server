@@ -1,9 +1,7 @@
 //! Audio coverage for cross-track seeks. Parse each FLV configuration once
 //! and keep its duration with the historical configuration ID.
 use super::*;
-use codec_aac::mpeg4_configuration::audio_specific_config::{
-    AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
-};
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 
 fn samples(count: u64, rate: u32) -> Option<u64> {
     (rate > 0).then(|| (count * 1_000_000).div_ceil(u64::from(rate)))
@@ -15,25 +13,23 @@ pub(super) fn asc_duration(source: &crate::ByteSource, header: &crate::MediaFram
     configured_duration(&asc)
 }
 
-pub(crate) fn configured_duration(asc: &AudioSpecificConfig) -> Option<u64> {
-    let SpecificConfig::Ga(config) = &asc.specific_config else {
-        return None;
-    };
-    if !matches!(
-        asc.audio_object_type,
-        AudioObjectType::AACMain
-            | AudioObjectType::AACLC
-            | AudioObjectType::AACSSR
-            | AudioObjectType::AACLTP
-            | AudioObjectType::ERAACLC
-            | AudioObjectType::ERAACLTP
-    ) {
-        return None;
+/// Preserve independently readable metadata even for an unsupported profile.
+pub(crate) fn aac_output(asc: &AudioSpecificConfig) -> (Option<u32>, Option<u16>) {
+    match codec_common::audio::AudioFormat::try_from(asc) {
+        Ok(format) => (
+            Some(format.sample_rate.as_hz()),
+            Some(format.channels.count().into()),
+        ),
+        Err(_) => (
+            asc.sampling_frequency
+                .or_else(|| asc.sampling_frequency_index.get_sampling_frequency()),
+            asc.core_channels().map(u16::from),
+        ),
     }
-    let rate = asc
-        .sampling_frequency
-        .or_else(|| asc.sampling_frequency_index.get_sampling_frequency())?;
-    samples(if config.frame_length_flag { 960 } else { 1024 }, rate)
+}
+
+pub(crate) fn configured_duration(asc: &AudioSpecificConfig) -> Option<u64> {
+    samples(asc.output_samples_per_frame()?.into(), aac_output(asc).0?)
 }
 
 impl SessionIndex {
@@ -114,7 +110,14 @@ impl AudioAnalyzer for Aac {
             .ok()?;
             return Some(crate::AudioProperties {
                 sample_rate: Some(header.sample_rate),
-                channels: header.channels(),
+                channels: header.channels().or_else(|| {
+                    let codec_common::audio::AudioConfig::AAC(asc) =
+                        crate::effective_audio_config(session, frame.id)?
+                    else {
+                        return None;
+                    };
+                    asc.core_channels().map(u16::from)
+                }),
                 bit_rate: None,
             });
         }
@@ -131,11 +134,10 @@ impl AudioAnalyzer for Aac {
                 .ok()?,
             )
         };
+        let (sample_rate, channels) = aac_output(&asc);
         Some(crate::AudioProperties {
-            sample_rate: asc
-                .sampling_frequency
-                .or_else(|| asc.sampling_frequency_index.get_sampling_frequency()),
-            channels: asc.core_channels().map(u16::from),
+            sample_rate,
+            channels,
             bit_rate: None,
         })
     }

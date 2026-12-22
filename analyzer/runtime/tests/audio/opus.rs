@@ -10,7 +10,7 @@ use analyzer_playback::{AudioDecoder, AudioPurpose, ChannelLayout, DecodeError, 
 use analyzer_runtime::context::analyze_audio_context;
 use wire_codec::{BitHit, BitPos, SyntaxValue};
 
-use super::{open, track};
+use super::{single_audio_chunk, track};
 
 // Three consecutive 5 ms packets from a local libopus 1.6.1 multistream
 // encode at 48 kHz and 112 kb/s in restricted low delay mode. The input
@@ -51,81 +51,38 @@ const SURROUND: &[u8] = &[
 const STEREO: &[u8] = &[0, 2, 0, 120, 0, 0, 0xbb, 0x80, 0, 0, 0];
 
 fn movie(dops: &[u8], packets: [&[u8]; 3]) -> AnalysisSession {
-    fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let size = ((payload.len() + 8) as u32).to_be_bytes();
-        [size.as_slice(), kind, payload].concat()
-    }
-    fn words(values: &[u32]) -> Vec<u8> {
-        values.iter().flat_map(|n| n.to_be_bytes()).collect()
-    }
-
-    // One unfragmented audio track. Its sole chunk is at the start of
-    // mdat, before moov, so the offsets are independent of the dOps size.
-    let ftyp = atom(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
-    let offset = ftyp.len() as u32 + 8;
-    let mdat = atom(b"mdat", &packets.concat());
-    let sizes = packets.map(|p| p.len() as u32);
-    let entry = atom(
-        b"Opus",
-        &[
-            words(&[0, 1, 0, 0, u32::from(dops[1]) << 16 | 16, 0, 48_000 << 16]),
-            atom(b"dOps", dops),
-        ]
-        .concat(),
-    );
-    let stbl = atom(
-        b"stbl",
-        &[
-            atom(b"stsd", &[words(&[0, 1]), entry].concat()),
-            atom(b"stts", &words(&[0, 1, 3, 240])),
-            atom(b"stsc", &words(&[0, 1, 1, 3, 1])),
-            atom(b"stsz", &[words(&[0, 0, 3]), words(&sizes)].concat()),
-            atom(b"stco", &words(&[0, 1, offset])),
-        ]
-        .concat(),
-    );
-    let dref = atom(
-        b"dref",
-        &[words(&[0, 1]), atom(b"url ", &words(&[1]))].concat(),
-    );
-    let minf = atom(
-        b"minf",
-        &[atom(b"smhd", &[0; 8]), atom(b"dinf", &dref), stbl].concat(),
-    );
-    let mdhd = atom(b"mdhd", &words(&[0, 0, 0, 48_000, 720, 0x55c4_0000]));
-    let hdlr = atom(
-        b"hdlr",
-        &[vec![0; 8], b"soun".to_vec(), vec![0; 13]].concat(),
-    );
-    let mdia = atom(b"mdia", &[mdhd, hdlr, minf].concat());
-    let identity = words(&[1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30]);
-    let tkhd = atom(
-        b"tkhd",
-        &[
-            words(&[3, 0, 0, 1, 0, 720, 0, 0, 0, 1 << 24]),
-            identity.clone(),
-            vec![0; 8],
-        ]
-        .concat(),
-    );
-    let trak = atom(b"trak", &[tkhd, mdia].concat());
-    let mvhd = atom(
-        b"mvhd",
-        &[
-            words(&[0, 0, 0, 48_000, 720, 1 << 16, 1 << 24, 0, 0]),
-            identity,
-            vec![0; 24],
-            words(&[2]),
-        ]
-        .concat(),
-    );
-    let moov = atom(b"moov", &[mvhd, trak].concat());
-    open([ftyp, mdat, moov].concat())
+    single_audio_chunk(b"Opus", dops[1], (b"dOps", dops), 240, &packets, None)
 }
 
 fn view(s: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
     let stack = s.resolve_lineage(anchor);
     inspect_lineage_node(s, stack.active_node().unwrap()).unwrap()
+}
+
+#[test]
+fn dops_pre_skip_is_the_only_priming_source_even_with_a_movie_edit() {
+    let session = single_audio_chunk(
+        b"Opus",
+        SURROUND[1],
+        (b"dOps", SURROUND),
+        240,
+        &PACKETS,
+        Some((312, 408)),
+    );
+    let ids = track(&session, 1);
+    let projection = session.queries().container().unwrap();
+    for (id, expected) in ids.into_iter().zip([0..0, 72..240, 0..240]) {
+        assert_eq!(projection.audible_samples(id, 48_000), Some(expected));
+        assert!(
+            session
+                .mp4_record(id)
+                .unwrap()
+                .presentation
+                .unwrap()
+                .play_samples
+                .is_none()
+        );
+    }
 }
 
 #[test]

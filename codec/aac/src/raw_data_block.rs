@@ -1,11 +1,242 @@
 //! Leading syntax of an externally delimited AAC raw_data_block().
 //! ISO/IEC 13818-7 §8.2.1. Remaining elements require entropy decoding.
+mod routing;
+
+use routing::Routing;
+pub use routing::Speaker;
+
 use tokio_util::bytes::Buf;
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, StructSchema, SyntaxNode, WireDecode, WireInspect,
+    WireSchema,
+};
+use yams_diagnostics::{Diagnostic, Reason, reason};
+
+use crate::{
+    errors::{AACCodecError, AACCodecResult},
+    mpeg4_configuration::audio_specific_config::{
+        AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
+        sampling_frequency_index::SamplingFrequencyIndex,
+    },
 };
 
-use crate::errors::{AACCodecError, AACCodecResult};
+/// A checked AAC-LC configuration, available even without the synthesis feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LcConfig {
+    sample_rate: u32,
+    layout: u8,
+    routing: Routing,
+    samples_per_frame: usize,
+    output_rate: Option<u32>,
+    ps: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LcConfigError {
+    #[error("expected an AAC-LC core with supported extension signalling")]
+    Profile,
+    #[error("unsupported AAC channel configuration {0}")]
+    Channels(u8),
+    #[error("no AAC scalefactor band layout for the configured sample rate")]
+    SampleRate,
+    #[error("AAC-LC stream depends on another core coder")]
+    CoreCoder,
+}
+
+impl Diagnostic for LcConfigError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Profile => reason!("aac.lc_profile"),
+            Self::Channels(index) => reason!("aac.lc_channels", index),
+            Self::SampleRate => reason!("aac.lc_sample_rate"),
+            Self::CoreCoder => reason!("aac.lc_core_coder"),
+        })
+    }
+}
+
+impl TryFrom<&AudioSpecificConfig> for LcConfig {
+    type Error = LcConfigError;
+
+    fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
+        let SpecificConfig::Ga(ga) = &asc.specific_config else {
+            return Err(LcConfigError::Profile);
+        };
+        if asc.audio_object_type != AudioObjectType::AACLC {
+            return Err(LcConfigError::Profile);
+        }
+        if ga.depends_on_core_coder {
+            return Err(LcConfigError::CoreCoder);
+        }
+        let layout = asc.channel_configuration;
+        let sample_rate = match asc.sampling_frequency_index {
+            SamplingFrequencyIndex::Escape => asc
+                .sampling_frequency
+                .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some()),
+            index => index.get_sampling_frequency(),
+        }
+        .ok_or(LcConfigError::SampleRate)?;
+        let routing = if layout == 0 {
+            let pce = ga
+                .program_config_element
+                .as_ref()
+                .ok_or(LcConfigError::Channels(0))?;
+            Routing::from_pce(pce, sample_rate)?
+        } else {
+            Routing::indexed(layout)?
+        };
+        let sync = asc.sync_extension_audio_object_type5.as_ref();
+        let ps =
+            asc.ps_present_flag == 1 || sync.is_some_and(|ext| ext.ps_present_flag == Some(true));
+        let sbr = asc.sbr_present_flag == 1 || sync.is_some_and(|ext| ext.sbr_present_flag);
+        let output_rate = if sbr {
+            let (index, explicit) = if let Some(ext) = sync {
+                (
+                    ext.extension_sampling_frequency_index,
+                    ext.extension_sampling_frequency,
+                )
+            } else {
+                (
+                    asc.extension_sampling_frequency_index,
+                    asc.extension_sampling_frequency,
+                )
+            };
+            let rate = match index {
+                Some(SamplingFrequencyIndex::Escape) => explicit,
+                Some(index) => index.get_sampling_frequency(),
+                None => None,
+            }
+            .ok_or(LcConfigError::SampleRate)?;
+            if (rate != sample_rate && rate != sample_rate * 2)
+                || SamplingFrequencyIndex::get_sampling_frequency_index(sample_rate * 2).is_none()
+            {
+                return Err(LcConfigError::SampleRate);
+            }
+            Some(rate)
+        } else {
+            None
+        };
+        let config = Self {
+            sample_rate,
+            layout,
+            routing,
+            samples_per_frame: ga.aac_core_samples() as usize,
+            output_rate,
+            ps,
+        };
+        if ps && (!sbr || !config.has_mono_core()) {
+            return Err(LcConfigError::Profile);
+        }
+        Ok(config)
+    }
+}
+
+impl LcConfig {
+    pub const fn sample_rate(self) -> u32 {
+        self.sample_rate
+    }
+
+    pub const fn channels(self) -> usize {
+        self.routing.channels()
+    }
+
+    // Both explicit and in-band PS operate on a single front SCE. A PCE
+    // may describe that same core without using channelConfiguration 1.
+    pub(crate) fn has_mono_core(&self) -> bool {
+        self.speakers() == [Speaker::FrontCenter]
+    }
+
+    /// Core speakers in output PCM order, before parametric stereo.
+    pub fn speakers(&self) -> &[Speaker] {
+        self.routing.speakers()
+    }
+
+    /// Original channelConfiguration index. Zero denotes a PCE, whose
+    /// actual positions are available through `speakers()`.
+    pub const fn layout(self) -> u8 {
+        self.layout
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn channel(&self, index: usize, id: u8, tag: u8) -> Option<u8> {
+        self.routing.channel(index, id, tag)
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn accepts_coupling(&self, tag: u8, independent: bool) -> bool {
+        self.layout != 0 || self.routing.declares_coupling(tag, independent)
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn validate_program(
+        &self,
+        pce: &crate::mpeg4_configuration::program_config_element::ProgramConfigElement,
+    ) -> Result<(), LcConfigError> {
+        let program = Routing::from_pce(pce, self.sample_rate)?;
+        if program.speakers() != self.speakers() || (self.layout == 0 && program != self.routing) {
+            return Err(LcConfigError::Channels(self.layout));
+        }
+        Ok(())
+    }
+
+    pub const fn samples_per_frame(self) -> usize {
+        self.samples_per_frame
+    }
+
+    /// Explicit ASC signalling. In-band extensions can additionally be
+    /// discovered when a decoder processes the first access units.
+    pub const fn has_sbr(self) -> bool {
+        self.output_rate.is_some()
+    }
+
+    pub const fn has_ps(self) -> bool {
+        self.ps
+    }
+
+    pub const fn output_sample_rate(self) -> u32 {
+        match self.output_rate {
+            Some(rate) => rate,
+            None => self.sample_rate,
+        }
+    }
+
+    pub const fn output_channels(self) -> usize {
+        if self.ps { 2 } else { self.channels() }
+    }
+
+    pub const fn output_samples_per_frame(self) -> usize {
+        self.samples_per_frame * (self.output_sample_rate() / self.sample_rate) as usize
+    }
+}
+
+/// Stable scope for replacing a packet's first-element preview with the
+/// complete, context-dependent syntax over exactly the same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "aac_raw_data_block")]
+#[wire_scope(elements)]
+pub struct RawDataBlockUnit(#[wire(skip)] pub RawDataBlockPrefix);
+
+impl RawDataBlockUnit {
+    pub fn is_contextual(node: &SyntaxNode) -> bool {
+        node.desc == Self::F.elements.descriptor()
+    }
+}
+
+impl WireInspect for RawDataBlockUnit {
+    type Error = AACCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> AACCodecResult<Self> {
+        c.scope(Self::F.elements, RawDataBlockPrefix::decode_wire)
+            .map(Self)
+    }
+}
+
+impl WireDecode for RawDataBlockUnit {
+    type Error = AACCodecError;
+    fn decode<B: Buf + Clone>(c: &mut ByteReader<B>) -> AACCodecResult<Self> {
+        Self::decode_wire(c)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "aac_raw_data_block")]
@@ -27,10 +258,7 @@ impl RawDataBlockPrefix {
     pub const ID_BITS: u32 = 3;
 
     /// Error-resilient object types have their own element ordering.
-    pub fn matches_config(
-        config: &crate::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-    ) -> bool {
-        use crate::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType;
+    pub fn matches_config(config: &AudioSpecificConfig) -> bool {
         matches!(
             config.audio_object_type,
             AudioObjectType::AACMain

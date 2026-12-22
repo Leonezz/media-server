@@ -32,3 +32,10 @@ pub struct GASpecificConfig {
     pub extension: Option<GAExtension>,
     // }
 }
+
+impl GASpecificConfig {
+    /// Long transform length for the AAC core profiles that use 1024/960.
+    pub(crate) const fn aac_core_samples(&self) -> u32 {
+        if self.frame_length_flag { 960 } else { 1024 }
+    }
+}

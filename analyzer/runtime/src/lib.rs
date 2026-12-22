@@ -122,10 +122,27 @@ fn wave_mask(layout: &ChannelLayout) -> u32 {
             Speaker::Lfe => 8,
             Speaker::BackLeft => 0x10,
             Speaker::BackRight => 0x20,
+            Speaker::FrontLeftOfCenter => 0x40,
+            Speaker::FrontRightOfCenter => 0x80,
             Speaker::BackCenter => 0x100,
             Speaker::SideLeft => 0x200,
             Speaker::SideRight => 0x400,
-            Speaker::DualMonoLeft | Speaker::DualMonoRight | Speaker::Discrete(_) => return 0,
+            Speaker::TopCenter => 0x800,
+            Speaker::TopFrontLeft => 0x1000,
+            Speaker::TopFrontCenter => 0x2000,
+            Speaker::TopFrontRight => 0x4000,
+            Speaker::TopBackLeft => 0x8000,
+            Speaker::TopBackCenter => 0x10000,
+            Speaker::TopBackRight => 0x20000,
+            Speaker::Lfe2
+            | Speaker::TopSideLeft
+            | Speaker::TopSideRight
+            | Speaker::BottomFrontCenter
+            | Speaker::BottomFrontLeft
+            | Speaker::BottomFrontRight
+            | Speaker::DualMonoLeft
+            | Speaker::DualMonoRight
+            | Speaker::Discrete(_) => return 0,
         };
         if bit <= mask {
             return 0;
@@ -280,6 +297,33 @@ mod tests {
         let rear =
             ChannelLayout::new([FrontLeft, FrontRight, FrontCenter, Lfe, BackLeft, BackRight]);
         assert_eq!(wave_mask(&rear), 0x3f);
+        let wide = ChannelLayout::new([
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            Lfe,
+            BackLeft,
+            BackRight,
+            FrontLeftOfCenter,
+            FrontRightOfCenter,
+        ]);
+        assert_eq!(wave_mask(&wide), 0xff);
+        let height = ChannelLayout::new([
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            Lfe,
+            BackLeft,
+            BackRight,
+            TopFrontLeft,
+            TopFrontRight,
+        ]);
+        assert_eq!(wave_mask(&height), 0x503f);
+        assert_eq!(
+            wave_mask(&ChannelLayout::new([TopCenter, TopSideLeft, Lfe2])),
+            0
+        );
+        assert_eq!((wide.label(6), wide.label(7)), ("FLC".into(), "FRC".into()));
         assert_eq!((rear.label(4), rear.label(5)), ("BL".into(), "BR".into()));
         assert_eq!(wave_mask(&ChannelLayout::surround_5_1()), 0x60f);
         assert_eq!(wave_mask(&ChannelLayout::new([BackRight, BackLeft])), 0);

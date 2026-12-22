@@ -260,7 +260,7 @@ fn window(
             let end = session
                 .queries()
                 .container()
-                .and_then(|projection| projection.audible_samples(last.id))
+                .and_then(|projection| projection.audible_samples(last.id, chunk.sample_rate))
                 .map_or(samples, |r| r.end.min(samples));
             let duration = (end as i64 * 1_000_000) / i64::from(chunk.sample_rate);
             let end = last.us.saturating_add(duration).min(limit);
@@ -365,9 +365,9 @@ fn decode_window(
         let audible = session
             .queries()
             .container()
-            .and_then(|projection| projection.audible_samples(stamp.id));
-        let first_sample = audible.map_or(0, |r| r.start.min(length));
-        let end_sample = audible.map_or(length, |r| r.end.min(length));
+            .and_then(|projection| projection.audible_samples(stamp.id, rate));
+        let first_sample = audible.as_ref().map_or(0, |r| r.start.min(length));
+        let end_sample = audible.as_ref().map_or(length, |r| r.end.min(length));
         if end_sample <= first_sample {
             // A priming packet has already warmed the decoder. It owns no playback span.
             last_gap = None;

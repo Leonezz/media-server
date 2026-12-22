@@ -1,0 +1,261 @@
+//! ISO/IEC 14496-3 §4.6.11. The synthesis transform and both symmetric
+//! half-windows depend on the coefficient count, never on a particular stream.
+
+use std::{f64::consts::PI, sync::OnceLock};
+
+use num::complex::Complex64;
+
+use super::{ChannelEvidence, WindowSequence, WindowShape};
+
+pub(super) struct Overlap {
+    pub tag: u8,
+    pub samples: Vec<f32>,
+    shape: WindowShape,
+}
+
+struct Transform {
+    rotations: Vec<Complex64>,
+    fft: Fourier,
+    sine: Vec<f32>,
+    kbd: Vec<f32>,
+}
+
+impl Transform {
+    fn for_size(n: usize) -> &'static Self {
+        static LONG: OnceLock<Transform> = OnceLock::new();
+        static SHORT: OnceLock<Transform> = OnceLock::new();
+        static LONG_960: OnceLock<Transform> = OnceLock::new();
+        static SHORT_120: OnceLock<Transform> = OnceLock::new();
+        let plan = match n {
+            1024 => &LONG,
+            128 => &SHORT,
+            960 => &LONG_960,
+            120 => &SHORT_120,
+            _ => unreachable!("validated transform size"),
+        };
+        plan.get_or_init(|| Self::new(n))
+    }
+
+    fn new(n: usize) -> Self {
+        let unit = PI / n as f64;
+        let rotations = (0..n / 2)
+            .map(|i| Complex64::from_polar(1., unit * (i as f64 + 0.125)))
+            .collect();
+        let sine = (0..n)
+            .map(|i| ((i as f64 + 0.5) * unit * 0.5).sin() as f32)
+            .collect();
+        let alpha = if n <= 128 { 6. } else { 4. };
+        let mut prefix = Vec::with_capacity(n);
+        let mut sum = 0.;
+        for i in 0..=n {
+            let t = 2. * i as f64 / n as f64 - 1.;
+            sum += bessel_i0(PI * alpha * (1. - t * t).sqrt());
+            if i < n {
+                prefix.push(sum);
+            }
+        }
+        let kbd = prefix
+            .into_iter()
+            .map(|v| (v / sum).sqrt() as f32)
+            .collect();
+        Self {
+            rotations,
+            fft: Fourier::new(n / 2),
+            sine,
+            kbd,
+        }
+    }
+
+    fn window(&self, shape: WindowShape) -> &[f32] {
+        match shape {
+            WindowShape::Sine => &self.sine,
+            WindowShape::KaiserBessel => &self.kbd,
+        }
+    }
+
+    /// Fold the cosine transform into n/2 complex bins. Pairing input
+    /// coefficient 2j with n-1-2j turns the second cosine into a sine.
+    /// The same rotations then yield DCT-IV outputs 2k and n-1-2k as
+    /// the real and imaginary components. Unfold with the IMDCT shift.
+    fn inverse(&self, spectrum: &[f32], out: &mut [f32], scratch: &mut [Complex64]) {
+        let n = spectrum.len();
+        let h = n / 2;
+        let (input, bins) = scratch.split_at_mut(h);
+        for (j, value) in input.iter_mut().enumerate() {
+            let even = spectrum[2 * j];
+            let odd = spectrum[n - 1 - 2 * j];
+            *value = Complex64::new(even.into(), -f64::from(odd)) * self.rotations[j];
+        }
+        self.fft.run(input, bins);
+        // 2 / (2n) is the ISO synthesis factor. Convert signed 16-bit
+        // sample units to normalized floats without clipping or AGC.
+        let scale = 1. / (n as f64 * 32768.);
+        for (j, &bin) in bins.iter().enumerate() {
+            let pair = bin * self.rotations[j] * scale;
+            for (k, v) in [(2 * j, pair.re as f32), (n - 1 - 2 * j, pair.im as f32)] {
+                out[3 * h - 1 - k] = -v;
+                if k < h {
+                    out[3 * h + k] = -v;
+                } else {
+                    out[k - h] = v;
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct Fourier {
+    roots: Vec<Complex64>,
+}
+
+impl Fourier {
+    pub(super) fn new(n: usize) -> Self {
+        Self {
+            roots: (0..n)
+                .map(|i| Complex64::from_polar(1., (2. * PI / n as f64) * i as f64))
+                .collect(),
+        }
+    }
+
+    pub(super) fn run(&self, input: &[Complex64], out: &mut [Complex64]) {
+        debug_assert_eq!(input.len(), self.roots.len());
+        debug_assert_eq!(out.len(), self.roots.len());
+        self.fft(input, out, 1);
+    }
+
+    /// Unscaled, positive-sign mixed-radix DFT. The two LC frame lengths
+    /// need only factors of 2, 3 and 5. Recursion writes into disjoint bins.
+    fn fft(&self, input: &[Complex64], out: &mut [Complex64], stride: usize) {
+        if out.len() == 1 {
+            out[0] = input[0];
+            return;
+        }
+        let radix = if out.len().is_multiple_of(2) {
+            2
+        } else if out.len().is_multiple_of(3) {
+            3
+        } else {
+            5
+        };
+        let m = out.len() / radix;
+        for (r, part) in out.chunks_exact_mut(m).enumerate() {
+            self.fft(&input[r * stride..], part, stride * radix);
+        }
+        for i in 0..m {
+            if radix == 2 {
+                let even = out[i];
+                let odd = out[m + i] * self.roots[i * stride];
+                out[i] = even + odd;
+                out[m + i] = even - odd;
+            } else {
+                let mut combined = [Complex64::default(); 5];
+                for (k, v) in combined.iter_mut().take(radix).enumerate() {
+                    for r in 0..radix {
+                        let phase = (i + k * m) * r * stride % self.roots.len();
+                        *v += out[i + r * m] * self.roots[phase];
+                    }
+                }
+                for (k, &v) in combined.iter().take(radix).enumerate() {
+                    out[i + k * m] = v;
+                }
+            }
+        }
+    }
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let mut term = 1.;
+    let mut total = 1.;
+    for k in 1..=64 {
+        term *= (x / (2. * f64::from(k))).powi(2);
+        total += term;
+        if term < total * f64::EPSILON {
+            break;
+        }
+    }
+    total
+}
+
+pub(super) fn synthesize(
+    ch: &mut ChannelEvidence,
+    previous: Option<&Overlap>,
+    initial: Option<WindowShape>,
+    evidence: bool,
+) -> Overlap {
+    let n = ch.spectrum.len();
+    let short = n / 8;
+    let inset = (n - short) / 2;
+    let previous_shape = previous
+        .map(|s| s.shape)
+        .or(initial)
+        .unwrap_or(ch.window_shape);
+    let short_plan = Transform::for_size(short);
+    let mut windowed = vec![0.; 2 * n];
+    let mut imdct = vec![0.; 2 * n];
+    if ch.window_sequence == WindowSequence::EightShort {
+        let mut scratch = vec![Complex64::default(); short];
+        for (i, (spectrum, raw)) in ch
+            .spectrum
+            .chunks_exact(short)
+            .zip(imdct.chunks_exact_mut(2 * short))
+            .enumerate()
+        {
+            short_plan.inverse(spectrum, raw, &mut scratch);
+            let start = inset + i * short;
+            let left = short_plan.window(if i == 0 {
+                previous_shape
+            } else {
+                ch.window_shape
+            });
+            let right = short_plan.window(ch.window_shape);
+            for j in 0..short {
+                windowed[start + j] += raw[j] * left[j];
+                windowed[start + short + j] += raw[short + j] * right[short - 1 - j];
+            }
+        }
+    } else {
+        let plan = Transform::for_size(n);
+        plan.inverse(&ch.spectrum, &mut imdct, &mut vec![Complex64::default(); n]);
+        let rising = |i: usize, shape, switched| {
+            if !switched {
+                plan.window(shape)[i]
+            } else if i < inset {
+                0.
+            } else if i < inset + short {
+                short_plan.window(shape)[i - inset]
+            } else {
+                1.
+            }
+        };
+        for i in 0..n {
+            windowed[i] = imdct[i]
+                * rising(
+                    i,
+                    previous_shape,
+                    ch.window_sequence == WindowSequence::LongStop,
+                );
+            let j = 2 * n - 1 - i;
+            windowed[j] = imdct[j]
+                * rising(
+                    i,
+                    ch.window_shape,
+                    ch.window_sequence == WindowSequence::LongStart,
+                );
+        }
+    }
+    if evidence {
+        ch.imdct = imdct;
+        ch.overlap = previous.map_or_else(|| vec![0.; n], |s| s.samples.clone());
+    }
+    let samples = if evidence {
+        windowed[n..].to_vec()
+    } else {
+        windowed.split_off(n)
+    };
+    ch.windowed = windowed;
+    Overlap {
+        tag: ch.tag,
+        samples,
+        shape: ch.window_shape,
+    }
+}

@@ -8,8 +8,9 @@ use analyzer_core::{
     inspect::{RecordRole, SyntaxProfile, SyntaxScope, UnitProfile, UnitRole},
 };
 use codec_aac::{
-    adts::AdtsFrame, mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-    raw_data_block::RawDataBlockPrefix,
+    adts::AdtsFrame,
+    mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+    raw_data_block::{RawDataBlockPrefix, RawDataBlockUnit},
 };
 use codec_ac3::{Ac3Config, Ac3Frame};
 use codec_common::audio::{AudioCodecCommon, AudioConfig};
@@ -43,6 +44,9 @@ pub fn effective_audio_config(
         && let Some(config) = containers.negotiated.get(&header)
     {
         return Some(&config.config);
+    }
+    if let Some(config) = containers.adts.program(id) {
+        return Some(config);
     }
     if let Some(run) = containers.elementary.at(id) {
         return Some(&run.info.config);
@@ -127,7 +131,7 @@ pub(crate) const ADTS: Syntax = Syntax {
     badge: "ADTS",
     configuration: false,
     watches: &["sampling_frequency_index", "aac_frame_length"],
-    contextual: None,
+    contextual: Some(AdtsFrame::is_contextual),
     trace: trace::<AdtsFrame>,
 };
 const RAW_DATA_BLOCK: Syntax = Syntax {
@@ -137,8 +141,8 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
     badge: "AAC",
     configuration: false,
     watches: &["id_syn_ele", "element_instance_tag"],
-    contextual: None,
-    trace: trace::<RawDataBlockPrefix>,
+    contextual: Some(RawDataBlockUnit::is_contextual),
+    trace: trace::<RawDataBlockUnit>,
 };
 const OPUS_HEAD: Syntax = Syntax {
     kind: units::OPUS_HEAD,
@@ -465,11 +469,10 @@ pub(crate) static BUILTINS: &[Binding] = &[
                     return Ok(None);
                 }
                 let asc = AudioSpecificConfig::parse(&payload)?;
+                let (rate, channels) = crate::index::audio::aac_output(&asc);
                 Ok(Some(HeaderInfo {
-                    rate: asc
-                        .sampling_frequency
-                        .or_else(|| asc.sampling_frequency_index.get_sampling_frequency()),
-                    channels: asc.core_channels().map(u16::from),
+                    rate,
+                    channels,
                     packet_layout: RawDataBlockPrefix::matches_config(&asc)
                         .then(PacketLayout::default),
                 }))

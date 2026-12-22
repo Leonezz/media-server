@@ -17,9 +17,7 @@ tokio-util.workspace = true
 wire-codec.workspace = true
 codec-common.workspace = true
 
-symphonia-core.workspace = true
-symphonia-codec-aac.workspace = true
-codec-aac.workspace = true
+codec-aac = { workspace = true, features = ["decode"] }
 codec-opus = { workspace = true, features = ["decode"] }
 codec-mp3 = { workspace = true, features = ["decode"] }
 codec-ac3 = { workspace = true, features = ["decode"] }

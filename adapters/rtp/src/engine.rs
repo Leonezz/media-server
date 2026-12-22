@@ -3,7 +3,6 @@
 
 use std::time::{Duration, Instant};
 
-use codec_aac::mpeg4_configuration::audio_specific_config::SpecificConfig;
 use codec_common::audio::{AudioConfig, AudioFormat, ChannelLayout, SampleFormat};
 use codec_common::errors::CodecCommonError;
 use media_core::MediaFrame;
@@ -433,10 +432,8 @@ impl RtpIngestTrackEngine {
                 asc,
                 format,
             } => {
-                if let SpecificConfig::Ga(ga) = &asc.specific_config {
-                    params
-                        .constant_duration
-                        .get_or_insert(if ga.frame_length_flag { 960 } else { 1024 });
+                if params.constant_duration.is_none() {
+                    params.constant_duration = asc.output_samples_per_frame().map(u64::from);
                 }
                 let initial_buf = if params.max_displacement.unwrap_or(0) > 0 {
                     10
@@ -1794,6 +1791,75 @@ mod tests {
                 assert_eq!(frame.as_ref(), raw_vp8.as_slice());
             }
             other => panic!("expected VP8 MediaFrame::Video, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn aggregated_aac_uses_the_signalled_clock_for_every_access_unit() {
+        use crate::sdp::RtpMediaParameters;
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+
+        for (raw, step) in [
+            (&[0x2b, 0x11, 0x88, 0][..], 2_048_u64),
+            (&[0xeb, 0x09, 0x88, 0], 2_048),
+            (&[0x2b, 0x11, 0x8a, 0], 1_920),
+            (&[0x11, 0x94], 960),
+            (&[0x31, 0x94, 0], 960), // Scalable, layer 0
+            (&[0xa1, 0x94, 0], 960), // ER AAC Scalable, layer 0
+            (&[0x11, 0x90], 1_024),
+        ] {
+            let config = AudioConfig::from(AudioSpecificConfig::parse(raw).unwrap());
+            let offer = RtpMediaParameters::from_audio_config(&config).unwrap();
+            assert_eq!(offer.rtpmap.clock_rate, 48_000);
+            assert_eq!(offer.rtpmap.encoding_params, Some(2));
+            let mut fmtp = offer.fmtp.unwrap();
+            let original = fmtp.params.clone();
+            if step != 1_024 {
+                assert!(
+                    original
+                        .split(';')
+                        .any(|field| field == format!("constantDuration={step}"))
+                );
+            }
+            // A peer may omit constantDuration or negotiate a different one.
+            let basic = original
+                .split(';')
+                .filter(|s| !s.starts_with("constantDuration="))
+                .collect::<Vec<_>>()
+                .join(";");
+            for (params, duration) in [
+                (basic.clone(), step),
+                (original, step),
+                (format!("{basic};constantDuration=1440"), 1_440),
+            ] {
+                fmtp.params = params;
+                let mut ingest = RtpIngestTrackEngine::from_sdp(
+                    SDPMediaType::Audio,
+                    &offer.rtpmap,
+                    Some(&fmtp),
+                    64,
+                    Duration::from_millis(100),
+                )
+                .unwrap();
+                // Two one-byte AUs, sizeLength 13, index lengths 3.
+                let packet = rtp_packet(
+                    1,
+                    10,
+                    123,
+                    offer.rtpmap.payload_type,
+                    &[0, 32, 0, 8, 0, 8, 0xe0, 0xe0],
+                );
+                let frames = ingest
+                    .push_rtp(Instant::now(), packet)
+                    .unwrap()
+                    .into_media_frames();
+                assert_eq!(frames.len(), 3);
+                assert_eq!(frames[1].get_presentation_timestamp_ns(), 0);
+                assert_eq!(
+                    frames[2].get_presentation_timestamp_ns(),
+                    duration * 1_000_000_000 / 48_000
+                );
+            }
         }
     }
 

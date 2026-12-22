@@ -42,6 +42,7 @@ pub struct ContainerConfigs {
     pub(crate) video_metadata: imbl::HashSet<FrameId>,
     pub(crate) flv: flv::FlvConfigs,
     pub(crate) elementary: audio::Runs,
+    pub(crate) adts: adts::Index,
     pub(crate) negotiated: imbl::HashMap<FrameId, crate::audio::NegotiatedAudio>,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,

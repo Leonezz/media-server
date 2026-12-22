@@ -534,6 +534,13 @@ impl Mp4Stream {
                 .iter()
                 .any(|d| d.status == Mp4DescriptionStatus::Supported);
             self.indexer.tracks.insert((init, track_id), Track::new(id));
+            if let Some(edit) = reader.presentation_edit() {
+                draft
+                    .container_configs
+                    .mp4
+                    .edits
+                    .insert((init, track_id), edit);
+            }
             self.defaults.insert(track_id, reader.defaults().clone());
             if let Some((source, frame)) = reader.initial_configuration() {
                 self.indexer.push(

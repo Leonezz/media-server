@@ -404,9 +404,8 @@ impl SelectedTrack {
                 frame_info.duration_nano = NonZeroU64::new(sample.duration_ns);
                 // This hint belongs to the first encoded packet only. A
                 // receiver joining at a later tfdt must not skip it again.
-                if *codec != AudioCodecCommon::OPUS
-                    && sample.dts_ns == self.frag.edit_shift_ns + timeline_shift_ns
-                    && let Some(edit) = self.edit
+                if sample.dts_ns == self.frag.edit_shift_ns + timeline_shift_ns
+                    && let Some(edit) = self.edit.and_then(|e| e.for_audio(*codec))
                 {
                     frame_info.presentation = edit.audio(format.sample_rate.as_hz())?;
                 }

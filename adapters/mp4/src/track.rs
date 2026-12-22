@@ -4,7 +4,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use codec_aac::mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig};
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_ac3::Ac3Config;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_common::{
@@ -539,10 +539,7 @@ pub fn apply_audio_presentation(
 /// Default sample duration for the track description, in media clock ticks.
 pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> u32 {
     match config {
-        AudioConfig::AAC(asc) => match &asc.specific_config {
-            SpecificConfig::Ga(ga) if ga.frame_length_flag => 960,
-            _ => 1_024,
-        },
+        AudioConfig::AAC(asc) => asc.output_samples_per_frame().unwrap_or(1_024),
         AudioConfig::Opus(_) => 960,
         AudioConfig::Mp3(mp3) => mp3.samples_per_frame(),
         AudioConfig::Ac3(ac3) => ac3.samples_per_frame(),
