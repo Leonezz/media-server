@@ -22,13 +22,15 @@ pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
     };
     let video = &services.viewport.read(cx).video;
     let locked = video.locked.is_some();
-    let interactive = store.engine.secondary_tab().is_none() && store.active_prediction().is_none();
+    let interactive = store.engine.secondary_tab().is_none();
     let mut probe = group()
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .flex_wrap()
                 .child(heading(if locked {
                     t!("pixel_pinned")
                 } else {
@@ -130,9 +132,6 @@ impl StageContributor for BlockEvidenceContributor {
         };
         let services = ctx.services;
         let store = services.engine.read(cx);
-        if store.active_prediction().is_some() {
-            return Vec::new();
-        }
         let Some(frame) = store.active_decode_state().and_then(DecodeState::frame) else {
             return Vec::new();
         };
@@ -201,9 +200,14 @@ impl StageContributor for BlockEvidenceContributor {
         let video = &services.viewport.read(cx).video;
         let (x, y) = video.probe()?;
         frame.probe_pixel(x, y)?;
-        let interactive =
-            store.engine.secondary_tab().is_none() && store.active_prediction().is_none();
+        let interactive = store.engine.secondary_tab().is_none();
         let locked = video.locked.is_some();
+        if let Some(view) = store
+            .active_prediction()
+            .filter(|v| Some(v.point) == video.locked)
+        {
+            content = content.child(prediction::render(services, view, cx));
+        }
         if let Some(block) = map.at(x, y) {
             content = content.child(block_details(
                 services,
@@ -336,20 +340,6 @@ fn block_details(
         } else {
             section = section.child(note(t!("pixel_no_source")));
         }
-    }
-    if can_act && let Some(point) = services.viewport.read(cx).video.locked {
-        let engine = services.engine.clone();
-        section = section.child(
-            crate::components::action("probe-trace-inspector")
-                .w_full()
-                .outline()
-                .label(t!("pixel_trace"))
-                .tooltip(t!("pixel_trace_hint"))
-                .disabled(store.prediction_busy())
-                .on_click(move |_, _, cx| {
-                    engine.update(cx, |store, cx| store.start_prediction(point, cx))
-                }),
-        );
     }
     let mut links = div().flex().flex_wrap().items_center().gap_1();
     if let Some(s) = slice {

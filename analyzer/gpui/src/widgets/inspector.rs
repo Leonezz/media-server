@@ -213,13 +213,15 @@ impl Render for MediaInspector {
                 div()
                     .flex_none()
                     .p_2()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
                     .border_t_1()
                     .border_color(colors::border())
                     .child(
                         Button::new("inspect-frame-bitstream")
                             .small()
                             .ghost()
-                            .w_full()
                             .label(if audio {
                                 t!("inspector_check_audio")
                             } else {
@@ -290,6 +292,7 @@ pub(crate) fn group() -> Div {
         .w_full()
         .flex()
         .flex_col()
+        .items_start()
         .gap_1()
         .px_3()
         .py_2()
@@ -304,6 +307,7 @@ pub(crate) fn value(
     let label = label.into();
     let text = text.into();
     readout(label.clone(), format!("{label} · {text}"))
+        .w_full()
         .flex()
         .flex_none()
         .items_center()
@@ -318,6 +322,7 @@ pub(crate) fn value(
 
 pub(crate) fn note(text: impl Into<gpui::SharedString>) -> Div {
     div()
+        .max_w_full()
         .text_size(metrics().small)
         .text_color(colors::text_secondary())
         .child(text.into())

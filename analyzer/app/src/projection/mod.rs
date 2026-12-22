@@ -40,7 +40,7 @@ pub use prediction::{
 };
 pub use reconstruction::{
     BlockMatrix, MatrixField, MatrixStage, ReconstructionReport, ReconstructionSelection,
-    project_reconstruction,
+    SamplePatch, project_reconstruction, sample_patch,
 };
 pub use reference_usage::{
     PredictionStats, ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSlot,

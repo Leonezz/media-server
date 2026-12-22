@@ -1,4 +1,4 @@
-//! One opt-in decision trace, bounded to a single displayed frame and point.
+//! One locked-probe decision trace, bounded to a single displayed frame and point.
 
 use std::sync::{
     Arc,
@@ -222,11 +222,6 @@ impl EngineStore {
         }
     }
 
-    pub(crate) fn close_prediction(&mut self, cx: &mut Context<Self>) {
-        self.cancel_prediction();
-        cx.notify();
-    }
-
     pub(crate) fn select_dependency(&mut self, node: usize, cx: &mut Context<Self>) {
         if let Some(view) = self.active_prediction_mut()
             && view
@@ -405,11 +400,28 @@ impl EngineStore {
         }
     }
 
-    pub(crate) fn start_prediction(&mut self, point: (u32, u32), cx: &mut Context<Self>) {
-        let tab = self.active_tab();
-        if self.prediction.is_some() || self.engine.secondary_tab().is_some() {
-            return;
+    /// A pending replay owns its slot through cancellation. The caller observes
+    /// completion and resubmits only the latest lock, never a queue of clicks.
+    fn change_probe(&mut self, point: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        if let Some(view) = self.active_prediction()
+            && Some(view.point) == point
+        {
+            return None;
         }
+        self.cancel_prediction();
+        point.filter(|_| !self.prediction_busy())
+    }
+
+    pub(crate) fn sync_prediction(&mut self, lock: Option<(u32, u32)>, cx: &mut Context<Self>) {
+        let target = lock.filter(|_| {
+            self.engine.try_active_tab().is_some_and(|tab| {
+                tab.analysis_view == analyzer_app::AnalysisView::Video && !tab.media_gap()
+            }) && self.engine.secondary_tab().is_none()
+        });
+        let Some(point) = self.change_probe(target) else {
+            return;
+        };
+        let tab = self.active_tab();
         let Some(frame) = self.frame_for(tab) else {
             return;
         };
@@ -640,9 +652,19 @@ mod tests {
         let select = |id| AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(id)));
         store.engine.reduce(select(4));
         begin(&mut store);
-        store.cancel_prediction();
+        assert_eq!(store.change_probe(Some((32, 32))), None);
+        assert!(store.active_prediction().is_some());
+        assert_eq!(store.change_probe(Some((33, 32))), None);
         assert!(store.prediction_busy() && store.active_prediction().is_none());
+        assert_eq!(store.change_probe(Some((34, 32))), None);
         store.finish_prediction(Err("Cancelled".into()));
+        assert!(store.prediction.is_none());
+        assert_eq!(store.change_probe(Some((34, 32))), Some((34, 32)));
+        begin(&mut store);
+        store.finish_prediction(Err("Unavailable".into()));
+        assert_eq!(store.change_probe(Some((32, 32))), None);
+        assert!(store.active_prediction().is_some());
+        assert_eq!(store.change_probe(None), None);
         assert!(store.prediction.is_none());
         begin(&mut store);
         store.engine.reduce(select(3));

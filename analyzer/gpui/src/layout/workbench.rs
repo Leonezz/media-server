@@ -88,7 +88,7 @@ impl AnalyzerWorkbench {
                 tab.id,
                 tab.analysis_view,
                 tab.media_gap(),
-                store.active_prediction().is_some(),
+                tab.video_focus.probe,
                 store.engine.secondary_tab().is_some(),
             )
         };
@@ -103,10 +103,14 @@ impl AnalyzerWorkbench {
             let changed = (next.0, next.1) != (current.0, current.1);
             // Replacing the contents of the same view can also unmount the
             // focused control (e.g. a channel button when recalling a gap).
-            let replaced = next != current;
+            let replaced = changed || next.2 != current.2 || next.4 != current.4;
             // Timing hosts cross-source previews in the inspector. Reveal
             // that region once on entering comparison, including in drawers.
             let reveal_pair = next.1 == AnalysisView::Timing && next.4 && (!current.4 || changed);
+            // Reveal the inline reconstruction once per new lock. A later
+            // decode or replay must not reopen a drawer the user dismissed.
+            let reveal_probe =
+                next.1 == AnalysisView::Video && !next.4 && next.3.is_some() && next.3 != current.3;
             current = next;
             if changed {
                 this.services
@@ -116,7 +120,7 @@ impl AnalyzerWorkbench {
                     .update(cx, |timeline, cx| timeline.cancel_time_drag(cx));
                 this.views.reset_transient();
             }
-            if reveal_pair {
+            if reveal_pair || reveal_probe {
                 this.views.reveal_panel(
                     next.1,
                     crate::design::layout::Panel::Inspector,

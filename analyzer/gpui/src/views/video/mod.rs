@@ -69,7 +69,7 @@ impl StageContributor for PictureFlowContributor {
         };
         let store = ctx.services.engine.read(cx);
         let tab = store.active_tab();
-        if store.active_prediction().is_some() || tab.selection.selected_frame != Some(*frame_id) {
+        if tab.selection.selected_frame != Some(*frame_id) {
             return Vec::new();
         }
         let Some(panel) = analyzer_app::project_presentation(&tab.session, *frame_id) else {
@@ -390,9 +390,6 @@ fn render_video_stage(
     let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
         return div().into_any_element();
     };
-    if let Some(prediction) = store.active_prediction() {
-        return prediction::render(services, prediction, contributions, cx);
-    }
     let decoded = store.active_decode_state().and_then(DecodeState::frame);
     let scene = store.reference_window(vp.video.reference_graph);
     let mut body = div()

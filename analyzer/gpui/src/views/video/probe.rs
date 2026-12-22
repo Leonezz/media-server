@@ -34,11 +34,6 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
         None
     };
     let locked = vp.video.locked.is_some();
-    let trace_point = vp.video.locked.filter(|_| {
-        store.engine.secondary_tab().is_none()
-            && matches!(store.active_decode_state(), Some(DecodeState::Ready(frame)) if frame.blocks.as_ref().is_some_and(|map| map.motion_grid().is_some()))
-    });
-    let engine = services.engine.clone();
     let vp_unlock = services.viewport.clone();
     let vp_center = services.viewport.clone();
     let m = crate::design::metrics();
@@ -124,20 +119,6 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                                 t!("probe_help")
                             } else {
                                 t!("probe_waiting")
-                            }),
-                    )
-                })
-                .when_some(trace_point, |el, point| {
-                    el.child(
-                        Button::new("trace-prediction")
-                            .flex_none()
-                            .label(t!("probe_trace"))
-                            .tooltip(t!("probe_trace_hint"))
-                            .xsmall()
-                            .outline()
-                            .disabled(store.prediction_busy())
-                            .on_click(move |_, _, cx| {
-                                engine.update(cx, |store, cx| store.start_prediction(point, cx));
                             }),
                     )
                 })
