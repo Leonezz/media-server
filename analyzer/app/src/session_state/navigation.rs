@@ -1,8 +1,11 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use analyzer_core::{
     AnalysisSession, AnalyzerError, EntityAnchor, ExportCapability, ExportRange, FilterExpr,
-    FilterMode, FrameId, FrameKind, QuickFilter, TrackId,
+    FilterMode, FrameId, FrameKind, QuickFilter, TrackId, TrackKind,
 };
 
 use super::SessionState;
@@ -13,6 +16,8 @@ use crate::{
 
 pub struct NavigationState {
     pub history: NavHistory,
+    pub(super) audio_track: Option<TrackId>,
+    pub(super) video_track: Option<TrackId>,
     /// User-pinned locations are independent of the export range and field watches.
     positions: Vec<NavEntry>,
     last_position: Option<usize>,
@@ -24,6 +29,8 @@ impl Default for NavigationState {
     fn default() -> Self {
         Self {
             history: NavHistory::new(64),
+            audio_track: None,
+            video_track: None,
             positions: Vec::new(),
             last_position: None,
             range: None,
@@ -37,7 +44,7 @@ pub struct FilterState {
     pub revision: u64,
     stable_since: u64,
     last_video: Option<FrameId>,
-    last_audio: Option<FrameId>,
+    track_tails: HashMap<TrackId, FrameId>,
     pub filter_mode: FilterMode,
     pub hidden_tracks: HashSet<TrackId>,
     pub quick_filter: QuickFilter,
@@ -101,8 +108,12 @@ impl FilterState {
                 self.visible_frame_ids.push((frame.id, matched));
                 if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
                     self.last_video = Some(frame.id);
-                } else if frame.kind == FrameKind::Audio {
-                    self.last_audio = Some(frame.id);
+                }
+                if matches!(
+                    frame.kind,
+                    FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+                ) {
+                    self.track_tails.insert(frame.track_id, frame.id);
                 }
             }
         }
@@ -120,7 +131,7 @@ impl FilterState {
         self.visible_frame_ids.clear();
         self.filter_matches.clear();
         self.last_video = None;
-        self.last_audio = None;
+        self.track_tails.clear();
         self.fill_rows(session, 0);
         self.publish(selected, false);
     }
@@ -143,7 +154,7 @@ impl FilterState {
         self.visible_frame_ids = prepared.visible_frame_ids;
         self.filter_matches = prepared.filter_matches;
         self.last_video = prepared.last_video;
-        self.last_audio = prepared.last_audio;
+        self.track_tails = prepared.track_tails;
         self.publish(selected, false);
     }
 
@@ -173,14 +184,6 @@ impl FilterState {
             Err(i) => i.saturating_add_signed(delta),
         };
         Some(rows[idx.min(last)].0)
-    }
-
-    pub(super) fn tail_for(&self, view: AnalysisView) -> Option<FrameId> {
-        match view {
-            AnalysisView::Video => self.last_video,
-            AnalysisView::Audio => self.last_audio,
-            _ => self.tail(),
-        }
     }
 
     pub(super) fn tail(&self) -> Option<FrameId> {
@@ -286,11 +289,103 @@ impl SessionState {
         })
     }
 
+    /// An explicit media selection survives visits to other views. A clock
+    /// gap belongs to its requested track, even when a sibling has samples.
+    pub fn media_track(&self, kind: TrackKind) -> Option<TrackId> {
+        let preferred = match kind {
+            TrackKind::Video => self.navigation.video_track,
+            TrackKind::Audio => self.navigation.audio_track,
+            _ => return None,
+        };
+        let current = match self.selection.anchor {
+            EntityAnchor::TrackTime { track, .. } => Some(track),
+            _ => self
+                .inspected_frame()
+                .and_then(|id| self.session.frame(id))
+                .map(|f| f.track_id),
+        };
+        let eligible = |id: TrackId| {
+            self.session.track(id).is_some_and(|t| t.kind == kind)
+                && self.session.nearest_presentation(id, i64::MIN).is_some()
+        };
+        current
+            .filter(|&id| eligible(id))
+            .or_else(|| preferred.filter(|&id| eligible(id)))
+            .or_else(|| {
+                self.session
+                    .tracks
+                    .iter()
+                    .map(|t| t.id)
+                    .find(|&id| !self.filter.hidden_tracks.contains(&id) && eligible(id))
+            })
+            .or_else(|| {
+                self.session
+                    .tracks
+                    .iter()
+                    .map(|t| t.id)
+                    .find(|&id| eligible(id))
+            })
+    }
+
+    pub(super) fn remember_media_track(&mut self) {
+        let Some(kind) = self.analysis_view.track_kind() else {
+            return;
+        };
+        // A single-track view has no choice to remember. Visiting it must
+        // not change the identity of a previously bookmarked position.
+        if self
+            .session
+            .tracks
+            .iter()
+            .filter(|t| t.kind == kind)
+            .nth(1)
+            .is_none()
+        {
+            return;
+        }
+        match self.analysis_view {
+            AnalysisView::Audio => self.navigation.audio_track = self.media_track(TrackKind::Audio),
+            AnalysisView::Video => self.navigation.video_track = self.media_track(TrackKind::Video),
+            _ => {}
+        }
+    }
+
+    /// Resolve at the same instant only when both tracks share a clock.
+    /// Explicitly choosing an unrelated clock opens its first presentation.
+    pub fn media_track_anchor(&self, track: TrackId) -> Option<EntityAnchor> {
+        let lanes = &self.timeline_model.presentation;
+        if let Some((origin, at)) = self.presentation_position()
+            && let Some(lane) = lanes.track(track)
+            && (origin == track
+                || (!lane.local_clock && !lanes.track(origin).is_some_and(|t| t.local_clock)))
+        {
+            return Some(
+                lane.covering(at)
+                    .map_or(EntityAnchor::TrackTime { track, pts_us: at }, |p| {
+                        EntityAnchor::Frame(p.id)
+                    }),
+            );
+        }
+        self.session
+            .nearest_presentation(track, i64::MIN)
+            .map(EntityAnchor::Frame)
+    }
+
+    pub(super) fn tail_for(&self, view: AnalysisView) -> Option<FrameId> {
+        if let Some(kind) = view.track_kind() {
+            let id = self.media_track(kind)?;
+            self.filter.track_tails.get(&id).copied()
+        } else {
+            self.filter.tail()
+        }
+    }
+
     fn view_frame(&self, view: AnalysisView) -> Option<FrameId> {
         let kind = view.track_kind()?;
         if self.live.following {
-            return self.filter.tail_for(view);
+            return self.tail_for(view);
         }
+        let chosen = self.media_track(kind)?;
         let origin = self
             .aligned_from
             .or_else(|| self.inspected_frame())
@@ -300,7 +395,7 @@ impl SessionState {
                 frame.kind,
                 FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
             )
-            && self.session.track(frame.track_id)?.kind == kind
+            && frame.track_id == chosen
         {
             return Some(frame.id);
         }
@@ -318,11 +413,7 @@ impl SessionState {
         }
         // No time is available for matching. An explicit view choice may
         // open the first record without claiming cross-track synchronization.
-        self.session
-            .tracks
-            .iter()
-            .filter(|t| t.kind == kind)
-            .find_map(|t| self.session.nearest_presentation(t.id, i64::MIN))
+        self.session.nearest_presentation(chosen, i64::MIN)
     }
 
     fn comparable_tracks(
@@ -331,10 +422,11 @@ impl SessionState {
         kind: analyzer_core::TrackKind,
     ) -> impl Iterator<Item = &crate::PresentationTrack> {
         let index = &self.timeline_model.presentation;
+        let chosen = self.media_track(kind);
         let local = index.track(origin).is_some_and(|t| t.local_clock);
         index
             .tracks()
-            .filter(move |t| t.kind == kind && (t.id == origin || (!t.local_clock && !local)))
+            .filter(move |t| Some(t.id) == chosen && (t.id == origin || (!t.local_clock && !local)))
     }
 
     /// Never present the previous decoded frame as evidence for a known gap.
@@ -374,6 +466,7 @@ impl SessionState {
         let original = self.current_position();
         self.navigation.history.push(original);
         self.analysis_view = view;
+        self.remember_media_track();
         // Preserve the existing tree, byte selection, and in-flight tasks
         // whenever the current entity already supplies the requested data.
         if !self.media_gap() {
@@ -384,6 +477,8 @@ impl SessionState {
             && let Some(mut position) = self.navigation.history.previous_frame(id).cloned()
         {
             position.view = view;
+            position.audio_track = self.navigation.audio_track;
+            position.video_track = self.navigation.video_track;
             return self.restore_position(&position);
         }
         let from = self
@@ -579,10 +674,7 @@ impl SessionState {
             self.session
                 .step_presentation(id, delta, |id| self.frame_visible(id))
         } else if let Some(kind) = self.analysis_view.track_kind() {
-            let track = selected
-                .and_then(|id| self.session.frame(id))
-                .map(|f| f.track_id)
-                .filter(|_| !self.media_gap());
+            let track = self.media_track(kind);
             let accepts = |&&(id, _): &&(FrameId, bool)| {
                 self.session
                     .frame(id)

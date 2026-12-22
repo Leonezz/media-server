@@ -40,6 +40,7 @@ pub enum AppCommand {
     // Workspace navigation
     SetEditingInput(bool),
     SetAnalysisView(AnalysisView),
+    SelectMediaTrack(TrackId),
     /// A cross-view drill-down is a single Back step.
     OpenInView {
         view: AnalysisView,
@@ -169,6 +170,8 @@ pub enum AppCommand {
     ApplyFilterPreset(FilterPreset),
     ToggleFilterMode,
     ToggleTrackFilter(TrackId),
+    /// Show one track, or restore all tracks without clearing a record query.
+    FilterToTrack(Option<TrackId>),
     ToggleQuickKeyframes,
     ToggleQuickErrors,
     ToggleQuickVideo,

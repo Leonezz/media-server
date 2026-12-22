@@ -245,24 +245,24 @@ impl PresentationIndex {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct PresentationLanes<'a> {
     pub video: Option<&'a PresentationTrack>,
-    pub audio: Option<&'a PresentationTrack>,
+    pub audio: Vec<&'a PresentationTrack>,
 }
 
 impl PresentationLanes<'_> {
-    pub fn extent(self) -> Option<Range<i64>> {
+    pub fn extent(&self) -> Option<Range<i64>> {
         self.video
             .into_iter()
-            .chain(self.audio)
+            .chain(self.audio.iter().copied())
             .map(|track| track.extent())
             .reduce(|l, r| l.start.min(r.start)..l.end.max(r.end))
     }
     /// A time selection maps to the smallest continuous source interval
     /// covering all matching records, including reordered B frames.
     pub(crate) fn records(
-        self,
+        &self,
         first: i64,
         last: i64,
         visible: impl Fn(FrameId) -> bool,
@@ -270,7 +270,7 @@ impl PresentationLanes<'_> {
         let (lo, hi) = (first.min(last), first.max(last));
         self.video
             .into_iter()
-            .chain(self.audio)
+            .chain(self.audio.iter().copied())
             .flat_map(|track| track.visible(lo..hi))
             // Durations can differ across a configuration boundary. A short
             // audio frame can have ended even if an earlier one overlaps.
@@ -308,22 +308,23 @@ impl SessionState {
             .and_then(|id| index.track(id))
             .filter(|t| visible(t))
             .or_else(|| index.tracks().find(|t| visible(t)));
-        let lane = |kind| {
-            let main = main?;
-            if main.kind == kind {
-                Some(main)
-            } else if main.local_clock {
-                None
-            } else {
+        let comparable = |t: &PresentationTrack| {
+            visible(t) && main.is_some_and(|m| m.id == t.id || (!m.local_clock && !t.local_clock))
+        };
+        let video = self
+            .media_track(TrackKind::Video)
+            .and_then(|id| index.track(id))
+            .filter(|t| comparable(t))
+            .or_else(|| {
                 index
                     .tracks()
-                    .find(|track| !track.local_clock && track.kind == kind && visible(track))
-            }
-        };
-        PresentationLanes {
-            video: lane(TrackKind::Video),
-            audio: lane(TrackKind::Audio),
-        }
+                    .find(|t| t.kind == TrackKind::Video && comparable(t))
+            });
+        let audio = index
+            .tracks()
+            .filter(|t| t.kind == TrackKind::Audio && comparable(t))
+            .collect();
+        PresentationLanes { video, audio }
     }
 }
 
@@ -361,7 +362,7 @@ mod tests {
         assert_eq!(ids, [9, 7]);
         let lanes = PresentationLanes {
             video: Some(video),
-            audio: Some(track),
+            audio: vec![track],
         };
         // Audio #6 starts before the drag but still plays at 54 ms.
         assert_eq!(track.hit(54_000).unwrap().id, FrameId(6));
@@ -369,7 +370,7 @@ mod tests {
         assert_eq!(
             PresentationLanes {
                 video: Some(video),
-                audio: None
+                audio: Vec::new()
             }
             .records(66_000, 54_000, |_| true),
             Some((7, 9))

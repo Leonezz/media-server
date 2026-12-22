@@ -352,6 +352,8 @@ impl SessionState {
             .zip(selection.selected_node_id)
             .map(|(view, id)| self.field_position(view, id));
         NavEntry {
+            audio_track: self.navigation.audio_track,
+            video_track: self.navigation.video_track,
             anchor: selection.anchor,
             role: selection.preferred_role,
             codec_unit: selection.active_codec_unit(),
@@ -391,6 +393,8 @@ impl SessionState {
             )
         };
         self.analysis_view = entry.view;
+        self.navigation.audio_track = entry.audio_track;
+        self.navigation.video_track = entry.video_track;
         self.video_focus = entry.video;
         self.audio_focus = entry.audio;
         self.aligned_from = entry.aligned_from;
@@ -554,6 +558,7 @@ impl SessionState {
                 _ if matches!(anchor, EntityAnchor::TrackTime { .. }) => self.analysis_view,
                 _ => AnalysisView::Bitstream,
             };
+            self.remember_media_track();
         }
         effects
     }

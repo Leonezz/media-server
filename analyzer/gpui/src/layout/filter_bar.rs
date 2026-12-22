@@ -159,7 +159,7 @@ impl FilterBar {
             (_, _, Some(rate)) => format!(" {rate} Hz"),
             _ => String::new(),
         };
-        let label = format!("{prefix}#{} {}{detail}", id.0, track.codec.short_name());
+        let label = format!("{prefix} · T{} {}{detail}", id.0, track.codec.short_name());
         let toggle = self.services.clone();
         let services = self.services.clone();
         let button = Button::new(("filter-track", id.0 as usize))

@@ -37,11 +37,11 @@ pub(super) fn interval_label(us: i64) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Key {
     revision: ViewRevision,
     video: Option<TrackId>,
-    audio: Option<TrackId>,
+    audio: Vec<TrackId>,
     span: Span,
 }
 
@@ -56,6 +56,11 @@ pub(super) struct Plot {
     key: Key,
     pub(super) video: VideoHistogram,
     pub audio: Vec<PresentationPoint>,
+    lanes: Vec<AudioLane>,
+}
+
+struct AudioLane {
+    points: std::ops::Range<usize>,
     coverage: Vec<(f32, f32)>,
 }
 
@@ -63,12 +68,12 @@ impl Plot {
     pub fn cached(
         cache: &mut Option<Rc<Self>>,
         tab: &SessionState,
-        lanes: PresentationLanes<'_>,
+        lanes: &PresentationLanes<'_>,
         span: Span,
     ) -> Rc<Self> {
         let key = Key {
             revision: ViewRevision::new(tab),
-            audio: lanes.audio.map(|t| t.id),
+            audio: lanes.audio.iter().map(|t| t.id).collect(),
             video: lanes.video.map(|t| t.id),
             span,
         };
@@ -81,10 +86,15 @@ impl Plot {
             VideoHistogram::visible(tab, track, span.start, span.end, VIDEO_LIMIT)
         });
         let mut audio = Vec::new();
-        let mut coverage = Vec::new();
-        if let Some(track) = lanes.audio {
+        // Share one bounded PCM budget across tracks. A dense track can
+        // show coverage while a sparse sibling still shows measured peaks.
+        let budget = PCM_LIMIT / lanes.audio.len().max(1);
+        let mut rows_by_track = Vec::with_capacity(lanes.audio.len());
+        for track in &lanes.audio {
+            let begin = audio.len();
+            let mut coverage = Vec::new();
             let rows = track.visible(span.start..span.end);
-            if rows.len() <= PCM_LIMIT {
+            if rows.len() <= budget {
                 audio.extend(rows.iter().filter(|p| tab.frame_visible(p.id)).copied());
             } else {
                 // With thousands of frames per screen, show indexed coverage.
@@ -104,12 +114,16 @@ impl Plot {
                     }
                 }
             }
+            rows_by_track.push(AudioLane {
+                points: begin..audio.len(),
+                coverage,
+            });
         }
         let plot = Rc::new(Self {
             key,
             video,
             audio,
-            coverage,
+            lanes: rows_by_track,
         });
         *cache = Some(plot.clone());
         plot
@@ -155,7 +169,7 @@ impl Plot {
                 label.push_str(&t!("timeline_by_time"));
             }
         }
-        if self.key.audio.is_some() {
+        if !self.key.audio.is_empty() {
             label.push_str(&if self.audio_coverage() {
                 t!("timeline_coverage_desc")
             } else {
@@ -166,7 +180,7 @@ impl Plot {
     }
 
     pub fn audio_coverage(&self) -> bool {
-        !self.coverage.is_empty()
+        self.lanes.iter().any(|lane| !lane.coverage.is_empty())
     }
 
     pub fn audio_bars(&self, cache: &HashMap<FrameId, Option<Envelope>>) -> Vec<AudioBar> {
@@ -186,6 +200,7 @@ pub(super) struct Overlay {
     pub range: Option<(i64, i64)>,
     pub hover: Option<i64>,
     pub audio: Vec<AudioBar>,
+    pub selected: Option<TrackId>,
 }
 
 fn rect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, color: Hsla) {
@@ -223,11 +238,34 @@ fn text(window: &mut Window, cx: &mut App, x: f32, y: f32, s: &str, muted: bool)
 pub(super) const LEGEND: f32 = 76.;
 pub(super) const RIGHT: f32 = 13.;
 pub(super) const RULER: f32 = 21.;
-pub(super) fn split(height: f32, both: bool) -> f32 {
-    if both {
-        RULER + (height - RULER) * 0.55
-    } else {
-        height
+/// The same geometry drives painting and hit-testing for every row.
+#[derive(Clone, Copy)]
+pub(super) struct Rows {
+    pub video: bool,
+    pub audio: usize,
+}
+
+impl Rows {
+    pub fn min_height(self) -> f32 {
+        RULER + self.audio as f32 * 26. + if self.video { 34. } else { 0. }
+    }
+
+    pub fn video_end(self, height: f32) -> f32 {
+        if !self.video {
+            return RULER;
+        }
+        if self.audio == 0 {
+            return height;
+        }
+        RULER + ((height - RULER) * 0.55).min((height - RULER - self.audio as f32 * 26.).max(0.))
+    }
+
+    pub fn audio_at(self, y: f32, height: f32) -> Option<usize> {
+        let top = self.video_end(height);
+        if self.audio == 0 || y < top || y >= height {
+            return None;
+        }
+        Some((((y - top) / (height - top) * self.audio as f32) as usize).min(self.audio - 1))
     }
 }
 
@@ -243,7 +281,11 @@ impl Plot {
             return;
         }
         let x = |time| x0 + span.fraction(time).clamp(0., 1.) * width;
-        let middle = top + split(h, self.key.video.is_some() && self.key.audio.is_some());
+        let rows = Rows {
+            video: self.key.video.is_some(),
+            audio: self.key.audio.len(),
+        };
+        let middle = top + rows.video_end(h);
         let bottom = top + h;
         let baseline = top + RULER;
         rect(w, x0, baseline, width, h - RULER, colors::bg_panel());
@@ -346,17 +388,26 @@ impl Plot {
                 prior = center;
             }
         }
-        if let Some(track) = self.key.audio {
-            let start = if self.key.video.is_some() {
-                middle
-            } else {
-                baseline
-            };
+        for (row, (track, lane)) in self.key.audio.iter().zip(&self.lanes).enumerate() {
+            let height = (bottom - middle) / rows.audio as f32;
+            let start = middle + height * row as f32;
+            let bottom = start + height;
+            if overlay.selected == Some(*track) {
+                rect(
+                    w,
+                    left,
+                    start,
+                    LEGEND,
+                    height,
+                    colors::accent().opacity(0.12),
+                );
+                rect(w, left, start, 2., height, colors::accent());
+            }
             let amp = (bottom - start) * 0.5 - 4.;
             let mid = (start + bottom) * 0.5;
             rect(w, left, start, width + LEGEND, 1., colors::border());
             if bottom - start < 38. {
-                let label = if self.audio_coverage() {
+                let label = if !lane.coverage.is_empty() {
                     t!("timeline_coverage")
                 } else {
                     "PCM".into()
@@ -366,7 +417,7 @@ impl Plot {
                     cx,
                     left + 9.,
                     start + 5.,
-                    &format!("A{} {label}", track.0),
+                    &format!("T{} {label}", track.0),
                     false,
                 );
             } else {
@@ -383,7 +434,7 @@ impl Plot {
                     cx,
                     left + 10.,
                     start + 20.,
-                    &if self.audio_coverage() {
+                    &if !lane.coverage.is_empty() {
                         t!("timeline_coverage")
                     } else {
                         t!("timeline_peak")
@@ -391,7 +442,7 @@ impl Plot {
                     true,
                 );
             }
-            for &(a, b) in &self.coverage {
+            for &(a, b) in &lane.coverage {
                 rect(
                     w,
                     x0 + a * width,
@@ -401,7 +452,7 @@ impl Plot {
                     colors::audio().opacity(0.6),
                 );
             }
-            for bar in &overlay.audio {
+            for bar in &overlay.audio[lane.points.clone()] {
                 let p = bar.point;
                 let l = x(p.at);
                 let r = x(p.end());
@@ -484,6 +535,20 @@ mod tests {
     }
 
     #[test]
+    fn each_row_has_an_independent_hit_region() {
+        for video in [false, true] {
+            let rows = Rows { video, audio: 4 };
+            let height = rows.min_height() + 80.;
+            let start = rows.video_end(height);
+            assert_eq!(rows.audio_at(start - 1., height), None);
+            for lane in 0..4 {
+                let y = start + (height - start) * (lane as f32 + 0.5) / 4.;
+                assert_eq!(rows.audio_at(y, height), Some(lane));
+            }
+        }
+    }
+
+    #[test]
     fn compact_readout_shares_the_visible_frame_filter_with_its_columns() {
         use analyzer_inputs::demo;
         let session =
@@ -500,14 +565,17 @@ mod tests {
         let track = lanes.video.unwrap();
         let span = Span::from(track.extent());
         let mut cache = None;
-        let exact = Plot::cached(&mut cache, &tab, lanes, span);
+        let exact = Plot::cached(&mut cache, &tab, &lanes, span);
         assert!(exact.video.interval_us.is_none());
         assert!(exact.column_summary(span.start).is_none());
         let mut plot = Plot {
-            key: exact.key,
+            key: exact.key.clone(),
             video: VideoHistogram::visible(&tab, track, span.start, span.end, 2),
             audio: Vec::new(),
-            coverage: Vec::new(),
+            lanes: vec![AudioLane {
+                points: 0..0,
+                coverage: Vec::new(),
+            }],
         };
         assert!(plot.description().contains("colored by frame type"));
         let col = plot.video.column_at(span.start).unwrap();
@@ -517,7 +585,7 @@ mod tests {
         assert!(label.contains("Other"));
         assert!(!label.contains("P "));
         assert!(!plot.audio_coverage());
-        plot.coverage.push((0., 1.));
+        plot.lanes[0].coverage.push((0., 1.));
         assert!(plot.description().contains("Audio coverage"));
     }
 }

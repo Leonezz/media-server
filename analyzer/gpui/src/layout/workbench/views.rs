@@ -16,7 +16,7 @@ use crate::{
     views::{overview, timing},
     widgets::guide::GuideStrip,
 };
-use analyzer_app::{AnalysisView, AppCommand};
+use analyzer_app::{AnalysisView, AppCommand, SessionState};
 use analyzer_core::EntityAnchor;
 use gpui::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
@@ -25,7 +25,9 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{
-    Disableable as _, Icon,
+    Disableable as _, Icon, Sizable as _,
+    button::Button,
+    menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{ResizableState, h_resizable, resizable_panel},
 };
 use rust_i18n::t;
@@ -322,6 +324,129 @@ impl AnalyzerWorkbench {
             }))
     }
 
+    fn track_picker(&self, tab: &SessionState, compact: bool) -> Option<impl IntoElement + use<>> {
+        let kind = tab.analysis_view.track_kind();
+        if tab.analysis_view == AnalysisView::Overview {
+            return None;
+        }
+        let active = kind.and_then(|kind| tab.media_track(kind));
+        let tracks = tab
+            .session
+            .tracks
+            .iter()
+            .filter(|track| kind.is_none_or(|k| track.kind == k))
+            .collect::<Vec<_>>();
+        if tracks.len() < 2 && tab.filter.hidden_tracks.is_empty() {
+            return None;
+        }
+        let visible = |id| !tab.filter.hidden_tracks.contains(&id);
+        let current = if kind.is_some() {
+            active
+        } else {
+            let mut shown = tracks.iter().filter(|t| visible(t.id));
+            shown
+                .next()
+                .filter(|_| shown.next().is_none())
+                .map(|t| t.id)
+        };
+        let caption = if let Some(track) = current.and_then(|id| tab.session.track(id)) {
+            if compact {
+                format!("T{}", track.id.0)
+            } else {
+                format!("T{} · {}", track.id.0, track.codec.short_name())
+            }
+        } else if tab.filter.hidden_tracks.is_empty() {
+            t!("tracks_all").into_owned()
+        } else {
+            t!(
+                "tracks_visible",
+                count = tracks.iter().filter(|t| visible(t.id)).count(),
+                total = tracks.len()
+            )
+            .into_owned()
+        };
+        let hint = if kind.is_some() {
+            t!("tracks_choose")
+        } else {
+            t!("tracks_filter")
+        };
+        let view = tab.analysis_view;
+        let session = tab.id;
+        let services = self.services.clone();
+        Some(
+            Button::new("view-tracks")
+                .xsmall()
+                .outline()
+                .flex_none()
+                .label(caption)
+                .dropdown_caret(true)
+                .tooltip(hint.clone())
+                .accessibility_label(hint)
+                .dropdown_menu(move |mut menu, _, cx| {
+                    let tab = services.engine.read(cx).active_tab();
+                    let send = |cmd: AppCommand| {
+                        let services = services.clone();
+                        move |_: &gpui::ClickEvent, w: &mut Window, cx: &mut App| {
+                            let tab = services.engine.read(cx).active_tab();
+                            if tab.id == session && tab.analysis_view == view {
+                                services.dispatch(cmd.clone(), Some(w), cx);
+                            }
+                        }
+                    };
+                    if kind.is_none() {
+                        menu = menu
+                            .item(
+                                PopupMenuItem::new(t!("tracks_all"))
+                                    .checked(tab.filter.hidden_tracks.is_empty())
+                                    .on_click(send(AppCommand::FilterToTrack(None))),
+                            )
+                            .separator();
+                    }
+                    for track in tab
+                        .session
+                        .tracks
+                        .iter()
+                        .filter(|t| kind.is_none_or(|k| k == t.kind))
+                    {
+                        let id = track.id;
+                        let mut label = format!("T{} · {}", id.0, track.codec.short_name());
+                        if let Some(ch) = track.channels {
+                            label.push_str(&format!(" · {ch} ch"));
+                        }
+                        if let Some(rate) = track.sample_rate {
+                            label.push_str(&format!(" · {rate} Hz"));
+                        }
+                        if let Some(lang) = track
+                            .container_info
+                            .as_ref()
+                            .and_then(|i| i.language.as_deref())
+                            && lang != "und"
+                        {
+                            label.push_str(&format!(" · {lang}"));
+                        }
+                        if tab.filter.hidden_tracks.contains(&id) {
+                            label.push_str(&t!("tracks_hidden"));
+                        }
+                        let command = if kind.is_some() {
+                            AppCommand::SelectMediaTrack(id)
+                        } else {
+                            AppCommand::FilterToTrack(Some(id))
+                        };
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .disabled(
+                                    kind.is_some()
+                                        && tab.session.nearest_presentation(id, i64::MIN).is_none(),
+                                )
+                                .checked(current == Some(id))
+                                .on_click(send(command)),
+                        );
+                    }
+                    menu
+                }),
+        )
+    }
+
     fn view_bar(
         &self,
         view: AnalysisView,
@@ -343,6 +468,7 @@ impl AnalyzerWorkbench {
                 let _ = owner.update(cx, |this, cx| this.show_view(item, w, cx));
             },
         );
+        let picker = self.track_picker(tab, layout.compact);
         let focus = self.views.state.focus_only;
         let active_filter =
             !tab.filter.filter_input.is_empty() || !tab.filter.hidden_tracks.is_empty();
@@ -468,9 +594,20 @@ impl AnalyzerWorkbench {
                         .child(history)
                         .child(tools),
                 )
-                .child(div().w_full().flex().child(tabs))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .child(tabs)
+                        .children(picker),
+                )
         } else {
-            nav.child(history).child(divider()).child(tabs).child(tools)
+            nav.child(history)
+                .child(divider())
+                .child(tabs)
+                .children(picker)
+                .child(tools)
         }
     }
 
