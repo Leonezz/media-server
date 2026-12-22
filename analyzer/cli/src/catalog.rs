@@ -187,6 +187,11 @@ pub fn capabilities(
             if kind==TrackKind::Video {
                 let lists=c.id().is_some_and(|id|providers.views(id).iter().any(|v|v.kind==analyzer_core::ViewKind::References));
                 entry["video"]=video_probes(c,lists);
+            } else if kind==TrackKind::Audio {
+                let decode=provider(kind,c,false);
+                entry["audio"]=json!({"frame":decode,"sample":decode,"waveform":decode,
+                    "spectrum":decode,"spectrogram":decode,"wav":decode, "windows_s":[1,5,10,30],
+                    "max_wav_seconds":30, "sample_index":"per_channel"});
             }
             entry
         })

@@ -168,7 +168,9 @@ jobs:
         with:
           product: cli
       - name: Build the server, client and headless analyzer
-        run: cargo build --locked --release -p yams -p analyzer-cli --bin yam_server --bin yam_client --bin yams-probe
+        run: |
+          cargo build --locked --release -p yams --bin yam_server --bin yam_client
+          cargo build --locked --release -p analyzer-cli --features deep-analysis --bin yams-probe
       - name: Package and test the extracted binaries
         timeout-minutes: 3
         run: |
@@ -190,7 +192,12 @@ jobs:
           done
           (cd dist && shasum -a 256 *.tar.gz > "SHA256SUMS-$PLATFORM")
 
-          "$unpack/yams-probe-v$VERSION-$PLATFORM/yams-probe" doctor --demo --format json |
+          probe="$unpack/yams-probe-v$VERSION-$PLATFORM/yams-probe"
+          "$probe" video pixel analyzer/decode/tests/translation.h265 --record 5 --xy 20,30 --format json |
+            jq -e '.data.native.value == 179'
+          "$probe" audio sample analyzer/decode/src/test_opus.flv --record 1 --sample 512 --format json |
+            jq -e '.data.probe.title == "Opus" and (.data.value | type) == "number"'
+          "$probe" doctor --demo --format json |
             jq -e 'any(.diagnostics[]; .code == "DTS_ROLLBACK")'
           "$unpack/yam_client-v$VERSION-$PLATFORM/yam_client" --format json pipe -i synthetic -o stats --max-frames 60 |
             jq -e '.frames_forwarded == 60 and .sinks[0].frames_consumed == 60'

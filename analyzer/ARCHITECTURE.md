@@ -50,6 +50,14 @@ remain separate from native samples. File publication goes through core's
 atomic writer. The CLI rejects existing paths, including concurrent creates,
 while the desktop save dialog permits confirmed replacement.
 
+Audio sample probes use untrimmed access-unit coordinates and return the
+physical bit ranges retained by each provider. The context worker owns
+timeline clipping, rounding, contiguous measurements and display bin
+boundaries. A centered display can shift at EOF. A fixed CLI WAV interval
+requires full coverage in one format epoch and never fills gaps. The package
+workflow builds a decoder-enabled probe independently of the server and
+client. Default source builds retain lightweight dependency checks.
+
 ## Composition contract
 
 Compose a host from independent capabilities. A protocol, a container, a codec,
