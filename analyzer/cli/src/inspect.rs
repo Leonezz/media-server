@@ -106,7 +106,7 @@ pub struct Request {
     /// Match a complete field path or suffix and return its subtree.
     #[arg(long)]
     pub path: Option<String>,
-    /// Read context-dependent codec syntax using the installed decoder.
+    /// Read contextual syntax. An indexed --path can load a folded arithmetic group.
     #[arg(long)]
     pub deep: bool,
     /// Maximum depth below the selected field or tree root.
