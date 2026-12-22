@@ -363,9 +363,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             Mp4AdapterError::InvalidSampleTable("missing audio config".to_owned())
         })?;
         let timescale = acfg.timescale.get();
-        acfg.validate_sample(payload)?;
+        let packet_ticks = acfg.validate_sample(payload)?;
         let edit = acfg.audio_edit(info)?;
-        let intrinsic_ticks = acfg.sample_ticks(info, payload);
+        let intrinsic_ticks = acfg.sample_ticks(info, packet_ticks);
         self.ensure_file_header()?;
         if self.audio_samples.is_empty() {
             self.audio_presentation = edit;

@@ -1,4 +1,7 @@
-use std::{fmt::Write as _, num::NonZeroU32};
+use std::{
+    fmt::Write as _,
+    num::{NonZeroU8, NonZeroU32},
+};
 
 use bytes::Bytes;
 use codec_aac::mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig};
@@ -533,19 +536,16 @@ pub fn apply_audio_presentation(
     Ok(None)
 }
 
-/// Derive `(default_sample_ticks, is_opus)` in audio track timescale units for an [`AudioConfig`].
-pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> (u32, bool) {
+/// Default sample duration for the track description, in media clock ticks.
+pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> u32 {
     match config {
-        AudioConfig::AAC(asc) => {
-            let samples_per_frame = match &asc.specific_config {
-                SpecificConfig::Ga(ga) if ga.frame_length_flag => 960,
-                _ => 1_024,
-            };
-            (samples_per_frame, false)
-        }
-        AudioConfig::Opus(_) => (960, true),
-        AudioConfig::Mp3(mp3) => (mp3.samples_per_frame(), false),
-        AudioConfig::Ac3(ac3) => (ac3.samples_per_frame(), false),
+        AudioConfig::AAC(asc) => match &asc.specific_config {
+            SpecificConfig::Ga(ga) if ga.frame_length_flag => 960,
+            _ => 1_024,
+        },
+        AudioConfig::Opus(_) => 960,
+        AudioConfig::Mp3(mp3) => mp3.samples_per_frame(),
+        AudioConfig::Ac3(ac3) => ac3.samples_per_frame(),
     }
 }
 
@@ -555,6 +555,14 @@ pub fn encode_audio_sample_entry(
     _track_id: u32,
     config: &AudioConfig,
 ) -> Mp4AdapterResult<(SampleEntry, NonZeroU32)> {
+    let (entry, timescale, _) = encode_audio_entry_with_layout(config)?;
+    Ok((entry, timescale))
+}
+
+/// Retain the stream count from the exact mapping written to dOps.
+pub(crate) fn encode_audio_entry_with_layout(
+    config: &AudioConfig,
+) -> Mp4AdapterResult<(SampleEntry, NonZeroU32, Option<NonZeroU8>)> {
     let fmt = config.audio_format()?;
     let channels = u16::from(fmt.channels.count());
     let sample_rate_hz = fmt.sample_rate.as_hz();
@@ -581,11 +589,13 @@ pub fn encode_audio_sample_entry(
                     chnl: None,
                 },
                 timescale,
+                None,
             ))
         }
         AudioConfig::Opus(opus) => {
             let head = opus.to_opus_head()?;
-            let dops = OpusSpecificBox::from(&head).encode_to_bytes()?;
+            let streams = head.channel_mapping.stream_count();
+            let dops = OpusSpecificBox::from(head).encode_to_bytes()?;
             // ISO BMFF Opus tracks always use 48 kHz media clock timescale per §4.1.
             Ok((
                 SampleEntry::Opus {
@@ -595,6 +605,7 @@ pub fn encode_audio_sample_entry(
                     chnl: None,
                 },
                 NonZeroU32::new(48_000).expect("Opus media clock"),
+                Some(streams),
             ))
         }
         AudioConfig::Mp3(mp3) => {
@@ -615,6 +626,7 @@ pub fn encode_audio_sample_entry(
                     chnl: None,
                 },
                 NonZeroU32::new(sample_rate_hz).expect("checked MPEG Audio sample rate"),
+                None,
             ))
         }
         AudioConfig::Ac3(ac3) => Ok((
@@ -626,6 +638,7 @@ pub fn encode_audio_sample_entry(
                 chnl: None,
             },
             NonZeroU32::new(sample_rate_hz).expect("checked AC-3 sample rate"),
+            None,
         )),
     }
 }

@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    num::NonZeroU64,
+    num::{NonZeroU8, NonZeroU64},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -8,12 +8,13 @@ use std::{
 use codec_av1::{obu::encode_av1_obus, seq::inspect_av1_sample};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
-    audio::{AudioCodecCommon, AudioFrameInfo},
+    audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
     video::{
         Av1VideoConfig, InbandAvcParameterSets, VideoCodecCommon, VideoConfig, VideoFrameInfo,
         VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig,
     },
 };
+use codec_opus::access_unit::OpusAccessUnit;
 use codec_vp8::frame::Vp8Frame;
 use codec_vp9::config::inspect_vp9_sample;
 use media_core::{MediaFrame, StreamMetadata};
@@ -923,8 +924,12 @@ impl MoqIngestEngine {
                     return Err(MoqAdapterError::UnsupportedCodec("missing_audio_config"));
                 };
                 let codec_id = AudioCodecCommon::from(config.as_ref());
-                if codec_id == AudioCodecCommon::OPUS {
-                    let summary = codec_opus::packet::OpusPacketSummary::inspect(&payload).ctx(
+                if let AudioConfig::Opus(opus) = config.as_ref() {
+                    let streams = opus
+                        .channel_mapping
+                        .as_ref()
+                        .map_or(NonZeroU8::MIN, |m| m.stream_count());
+                    let samples = OpusAccessUnit::samples_48k(&payload, streams).ctx(
                         MoqAdapterError::DecodeAudioObject,
                         |e| {
                             frame!(
@@ -937,7 +942,7 @@ impl MoqIngestEngine {
                             .with_reason(e.diagnostic())
                         },
                     )?;
-                    let delta = u64::from(summary.total_samples_48k()) * 1_000_000_000 / 48_000;
+                    let delta = u64::from(samples) * 1_000_000_000 / 48_000;
                     if let Some(next) = object_id.0.checked_add(1)
                         && let Some(pts) = pts_nano.checked_add(delta)
                     {

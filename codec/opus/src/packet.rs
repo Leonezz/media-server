@@ -20,7 +20,7 @@ pub const MAX_OPUS_PACKET_SAMPLES_48K: u32 = 5_760;
 /// Maximum number of sub-frames allowed in an Opus packet (`120 ms / 2.5 ms = 48`).
 pub const MAX_OPUS_FRAMES_PER_PACKET: usize = 48;
 
-/// Maximum non-final VBR frame size representable by RFC 6716 §3.2.1 2-byte length coding (`4 * 255 + 255`).
+/// Maximum size of any frame (RFC 6716 §3.2.1 and R2) (`4 * 255 + 255`).
 pub const MAX_CODED_FRAME_LEN: usize = 1_275;
 
 /// Concrete RFC 6716 §3.2 packet framing mode (`Code 0`..=`Code 3`).
@@ -99,7 +99,7 @@ impl From<OpusFramePacking> for OpusFrameCountCode {
     }
 }
 
-/// Zero-allocation O(1) packet header summary (TOC, frame count, 48 kHz sample count, packing mode).
+/// Zero-allocation packet header summary (TOC, frame count, 48 kHz sample count, packing mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpusPacketSummary {
     pub toc: OpusToc,
@@ -109,101 +109,28 @@ pub struct OpusPacketSummary {
 }
 
 impl OpusPacketSummary {
-    /// Inspect an Opus packet header without allocating or slicing sub-frames, while still
-    /// enforcing RFC 6716 `[R1]..[R7]` structural invariants.
+    /// Validate a complete, normally framed Opus packet (RFC 6716 R1–R7).
     pub fn inspect(raw: &[u8]) -> OpusCodecResult<Self> {
-        let mut reader = ByteReader::from_slice(raw);
-        if !reader.has_remaining() {
-            return Err(OpusCodecError::EmptyPacket);
-        }
-        let packet_byte_len = raw.len();
-        let toc = OpusToc::from_byte(reader.read_u8()?);
+        Self::inspect_stream(&mut ByteReader::from_slice(raw), false)
+    }
 
-        let (frame_count, packing) = match toc.frame_count_code {
-            OpusFrameCountCode::SingleFrame => {
-                (NonZeroU8::new(1).unwrap(), OpusFramePacking::SingleFrame)
-            }
-            OpusFrameCountCode::TwoEqualFrames => {
-                if !reader.remaining().is_multiple_of(2) {
-                    return Err(OpusCodecError::OddCode1PayloadLength(reader.remaining()));
-                }
-                (NonZeroU8::new(2).unwrap(), OpusFramePacking::TwoEqualFrames)
-            }
-            OpusFrameCountCode::TwoDifferentFrames => {
-                let n1 = read_frame_length(&mut reader)?;
-                if reader.remaining() < n1 {
-                    return Err(OpusCodecError::InvalidCode3Packet(
-                        "Code 2 first frame length exceeds packet boundary".to_owned(),
-                    ));
-                }
-                (
-                    NonZeroU8::new(2).unwrap(),
-                    OpusFramePacking::TwoVariableFrames,
-                )
-            }
-            OpusFrameCountCode::ArbitraryFrames => {
-                if !reader.has_remaining() {
-                    return Err(OpusCodecError::InvalidCode3Packet(
-                        "Code 3 packet missing frame count byte".to_owned(),
-                    ));
-                }
-                let fc_byte = reader.read_u8()?;
-                let vbr = (fc_byte & 0x80) != 0;
-                let has_pad = (fc_byte & 0x40) != 0;
-                let m =
-                    NonZeroU8::new(fc_byte & 0x3F).ok_or(OpusCodecError::InvalidFrameCount(0))?;
-                let pad_opt = if has_pad {
-                    Some(read_padding_data_len_cursor(&mut reader)?)
-                } else {
-                    None
-                };
-                let pad_data_len = pad_opt.unwrap_or(0);
-                if reader.remaining() < pad_data_len {
-                    return Err(OpusCodecError::InvalidCode3Packet(format!(
-                        "Code 3 padding data ({pad_data_len}) exceeds remaining bytes ({})",
-                        reader.remaining()
-                    )));
-                }
-                let unpadded_rem = reader.remaining() - pad_data_len;
-                let mut frame_reader = reader.split_sub_reader(unpadded_rem)?;
-                if vbr {
-                    let mut consumed = 0usize;
-                    for _ in 0..(m.get() as usize - 1) {
-                        let n = read_frame_length(&mut frame_reader)?;
-                        consumed = consumed.saturating_add(n);
-                        if consumed > frame_reader.remaining() {
-                            return Err(OpusCodecError::InvalidCode3Packet(
-                                "Code 3 VBR frame lengths exceed unpadded payload".to_owned(),
-                            ));
-                        }
-                    }
-                } else if !unpadded_rem.is_multiple_of(m.get() as usize) {
-                    return Err(OpusCodecError::InvalidCode3Packet(format!(
-                        "Code 3 CBR payload ({unpadded_rem} bytes) is not a multiple of M={m}"
-                    )));
-                }
-                (
-                    m,
-                    OpusFramePacking::ArbitraryFrames {
-                        vbr,
-                        padding_data_len: pad_opt,
-                    },
-                )
-            }
-        };
+    /// Read only the TOC and, for Code 3, its frame count. This is the
+    /// per-channel duration of an **already validated** packet or multistream
+    /// access unit. It does not validate lengths, padding, or later streams.
+    /// Use [`Self::inspect`] or [`crate::access_unit::OpusAccessUnit::samples_48k`]
+    /// to validate the complete input first.
+    pub fn samples_48k_from_header(data: &[u8]) -> OpusCodecResult<u32> {
+        let header = Header::read(&mut ByteReader::from_slice(data))?;
+        Ok(u32::from(header.count.get()) * header.toc.frame_duration().samples_48k())
+    }
 
-        let total_samples = u32::from(frame_count.get()) * toc.frame_duration().samples_48k();
-        if total_samples > MAX_OPUS_PACKET_SAMPLES_48K {
-            return Err(OpusCodecError::PacketDurationExceeds120Ms {
-                total_samples_48k: total_samples,
-            });
-        }
-
-        Ok(Self {
-            toc,
-            frame_count,
-            packing,
-            packet_byte_len,
+    pub(crate) fn inspect_stream(
+        cursor: &mut impl ByteCursor,
+        delimited: bool,
+    ) -> OpusCodecResult<Self> {
+        walk_packet(cursor, delimited, |cursor, _, _, len| {
+            cursor.advance(OpusPacket::F.frames, len)?;
+            Ok(())
         })
     }
 
@@ -293,74 +220,77 @@ impl OpusPacket {
     }
 
     pub fn validate(&self) -> OpusCodecResult<()> {
+        self.validated_len().map(|_| ())
+    }
+
+    // The size hint can be requested before encode() validates the packet.
+    // Keep both paths on the same checks, including for public field edits.
+    fn validated_len(&self) -> OpusCodecResult<usize> {
         let m = self.frames.len();
-        if m == 0 || m > MAX_OPUS_FRAMES_PER_PACKET {
-            return Err(OpusCodecError::InvalidFrameCount(m));
+        checked_count(self.config, m)?;
+        if let Some(frame) = self
+            .frames
+            .iter()
+            .find(|frame| frame.len() > MAX_CODED_FRAME_LEN)
+        {
+            return Err(OpusCodecError::FrameLengthTooLarge(frame.len()));
         }
-        let total_samples = self.total_samples_48k();
-        if total_samples > MAX_OPUS_PACKET_SAMPLES_48K {
-            return Err(OpusCodecError::PacketDurationExceeds120Ms {
-                total_samples_48k: total_samples,
-            });
-        }
+        let inconsistent = |reason| OpusCodecError::InconsistentFramePacking {
+            packing: self.packing,
+            frame_count: m,
+            reason,
+        };
+        // At most 48 frames of 1275 bytes and two length bytes each. Only
+        // the optional padding can overflow a packet or a buffer capacity.
+        let mut len = 1 + self.frames.iter().map(Bytes::len).sum::<usize>();
         match self.packing {
             OpusFramePacking::SingleFrame => {
                 if m != 1 {
-                    return Err(OpusCodecError::InconsistentFramePacking {
-                        packing: self.packing,
-                        frame_count: m,
-                        reason: "Code 0 requires exactly 1 frame",
-                    });
+                    return Err(inconsistent("Code 0 requires exactly 1 frame"));
                 }
             }
             OpusFramePacking::TwoEqualFrames => {
                 if m != 2 {
-                    return Err(OpusCodecError::InconsistentFramePacking {
-                        packing: self.packing,
-                        frame_count: m,
-                        reason: "Code 1 requires exactly 2 frames",
-                    });
+                    return Err(inconsistent("Code 1 requires exactly 2 frames"));
                 }
                 if self.frames[0].len() != self.frames[1].len() {
-                    return Err(OpusCodecError::InconsistentFramePacking {
-                        packing: self.packing,
-                        frame_count: m,
-                        reason: "Code 1 requires both frames to have identical byte length",
-                    });
+                    return Err(inconsistent(
+                        "Code 1 requires both frames to have identical byte length",
+                    ));
                 }
             }
             OpusFramePacking::TwoVariableFrames => {
                 if m != 2 {
-                    return Err(OpusCodecError::InconsistentFramePacking {
-                        packing: self.packing,
-                        frame_count: m,
-                        reason: "Code 2 requires exactly 2 frames",
-                    });
+                    return Err(inconsistent("Code 2 requires exactly 2 frames"));
                 }
-                if self.frames[0].len() > MAX_CODED_FRAME_LEN {
-                    return Err(OpusCodecError::FrameLengthTooLarge(self.frames[0].len()));
-                }
+                len += coded_frame_length_size(self.frames[0].len());
             }
-            OpusFramePacking::ArbitraryFrames { vbr, .. } => {
+            OpusFramePacking::ArbitraryFrames {
+                vbr,
+                padding_data_len,
+            } => {
+                len += 1;
                 if vbr {
-                    for f in &self.frames[..m - 1] {
-                        if f.len() > MAX_CODED_FRAME_LEN {
-                            return Err(OpusCodecError::FrameLengthTooLarge(f.len()));
-                        }
-                    }
-                } else {
-                    let first_len = self.frames[0].len();
-                    if self.frames.iter().any(|f| f.len() != first_len) {
-                        return Err(OpusCodecError::InconsistentFramePacking {
-                            packing: self.packing,
-                            frame_count: m,
-                            reason: "Code 3 CBR requires all frames to have identical byte length",
-                        });
-                    }
+                    len += self.frames[..m - 1]
+                        .iter()
+                        .map(|f| coded_frame_length_size(f.len()))
+                        .sum::<usize>();
+                } else if self.frames.iter().any(|f| f.len() != self.frames[0].len()) {
+                    return Err(inconsistent(
+                        "Code 3 CBR requires all frames to have identical byte length",
+                    ));
+                }
+                if let Some(padding) = padding_data_len {
+                    let indicators = padding_indicator_byte_count(padding);
+                    len = len
+                        .checked_add(indicators)
+                        .and_then(|n| n.checked_add(padding))
+                        .filter(|&n| n <= isize::MAX as usize && u32::try_from(indicators).is_ok())
+                        .ok_or(OpusCodecError::PacketSizeOverflow { padding })?;
                 }
             }
         }
-        Ok(())
+        Ok(len)
     }
 
     #[inline]
@@ -440,34 +370,59 @@ fn frame_has_silk_lbrr(frame: &[u8], silk_subframes: u32, stereo: bool) -> bool 
 
 /// RFC 6716 §3.2.1 1- or 2-byte frame length decoder (`0..=1275`).
 pub fn read_frame_length<B: Buf + Clone>(reader: &mut ByteReader<B>) -> OpusCodecResult<usize> {
-    read_frame_length_cursor(reader, None)
+    read_frame_length_cursor(reader, None, 0, |_, _| Ok(()))
 }
 
-fn read_frame_length_cursor<C: ByteCursor>(c: &mut C, idx: Option<u32>) -> OpusCodecResult<usize> {
+// Validate while the final byte of the length is still the active Wire
+// field. A missing byte without padding is a normal truncated cursor read.
+fn read_frame_length_cursor<C: ByteCursor>(
+    c: &mut C,
+    idx: Option<u32>,
+    padding: usize,
+    validate: impl FnOnce(usize, usize) -> OpusCodecResult<()>,
+) -> OpusCodecResult<usize> {
     let f = &OpusPacket::F;
-    let mut peek = [0u8; 1];
-    if c.peek_up_to(&mut peek) == 1 && peek[0] < 252 {
-        let b1 = match idx {
-            Some(i) => c.u8_indexed(f.frame_length, i)? as usize,
-            None => c.u8(f.frame_length)? as usize,
-        };
-        return Ok(b1);
+    // The padding length has been validated. Do not read through it when
+    // a VBR length or a self-delimiting length is missing.
+    let available = c.remaining() - padding;
+    let overlap = |needed| OpusCodecError::Code3LengthOverlapsPadding {
+        index: idx.unwrap_or(0) as usize,
+        needed,
+        available,
+    };
+    if padding != 0 && available == 0 {
+        return Err(overlap(1));
     }
-    let read_two = |lc: &mut C| -> OpusCodecResult<usize> {
-        let b1 = lc.u8(f.frame_length_b1)? as usize;
-        if b1 < 252 {
-            return Ok(b1);
+    let mut first = [0];
+    let two_bytes = c.peek_up_to(&mut first) == 1 && first[0] >= 252;
+    let read = |c: &mut C| -> OpusCodecResult<usize> {
+        if !two_bytes {
+            return c.try_map_u8(f.frame_length, |raw| {
+                let len = usize::from(raw);
+                validate(len, available - 1)?;
+                Ok(len)
+            });
         }
-        let b2 = lc.u8(f.frame_length_b2)? as usize;
-        let len = b2 * 4 + b1;
-        lc.computed(f.frame_length_decoded, || {
+        let b1 = c.try_map_u8(f.frame_length_b1, |raw| {
+            if padding != 0 && available < 2 {
+                return Err(overlap(2));
+            }
+            Ok(usize::from(raw))
+        })?;
+        let len = c.try_map_u8(f.frame_length_b2, |raw| -> OpusCodecResult<usize> {
+            let len = b1 + 4 * usize::from(raw);
+            validate(len, available - 2)?;
+            Ok(len)
+        })?;
+        c.computed(f.frame_length_decoded, || {
             (wire_codec::SyntaxValue::UInt(len as u64), None)
         });
         Ok(len)
     };
     match idx {
-        Some(i) => c.scope_indexed(f.frame_length_entry, i, read_two),
-        None => c.scope(f.frame_length_entry, read_two),
+        Some(i) => c.scope_indexed(f.frame_length_entry, i, read),
+        None if two_bytes => c.scope(f.frame_length_entry, read),
+        None => read(c),
     }
 }
 
@@ -494,24 +449,22 @@ const fn coded_frame_length_size(len: usize) -> usize {
 }
 
 fn read_padding_data_len_cursor<C: ByteCursor>(c: &mut C) -> OpusCodecResult<usize> {
-    let mut pad_data_len = 0usize;
+    let mut padding = 0usize;
     let mut idx = 0u32;
     loop {
-        let val = c
-            .u8_indexed(OpusPacket::F.padding_len_indicator, idx)
-            .map_err(|_| {
-                OpusCodecError::InvalidCode3Packet("truncated Code 3 padding length".to_owned())
-            })?;
-        idx += 1;
-        if val == 255 {
-            pad_data_len = pad_data_len.checked_add(254).ok_or_else(|| {
-                OpusCodecError::InvalidCode3Packet("Code 3 padding length overflow".to_owned())
-            })?;
-        } else {
-            pad_data_len = pad_data_len.checked_add(val as usize).ok_or_else(|| {
-                OpusCodecError::InvalidCode3Packet("Code 3 padding length overflow".to_owned())
-            })?;
-            return Ok(pad_data_len);
+        let val = c.u8_indexed(OpusPacket::F.padding_len_indicator, idx)?;
+        idx = idx
+            .checked_add(1)
+            .ok_or(OpusCodecError::PacketSizeOverflow { padding })?;
+        padding = padding
+            .checked_add(usize::from(val.min(254)))
+            .ok_or(OpusCodecError::PacketSizeOverflow { padding })?;
+        if val != 255 {
+            let available = c.remaining();
+            if padding > available {
+                return Err(OpusCodecError::Code3PaddingOverrun { padding, available });
+            }
+            return Ok(padding);
         }
     }
 }
@@ -533,128 +486,193 @@ const fn padding_indicator_byte_count(pad_data_len: usize) -> usize {
     }
 }
 
+fn checked_count(config: OpusTocConfig, count: usize) -> OpusCodecResult<NonZeroU8> {
+    let count = u8::try_from(count)
+        .ok()
+        .filter(|&n| usize::from(n) <= MAX_OPUS_FRAMES_PER_PACKET)
+        .and_then(NonZeroU8::new)
+        .ok_or(OpusCodecError::InvalidFrameCount(count))?;
+    let total_samples_48k = u32::from(count.get()) * config.frame_duration().samples_48k();
+    if total_samples_48k > MAX_OPUS_PACKET_SAMPLES_48K {
+        return Err(OpusCodecError::PacketDurationExceeds120Ms { total_samples_48k });
+    }
+    Ok(count)
+}
+
+// The timing prefix ends before the first padding length indicator.
+struct Header {
+    toc: OpusToc,
+    count: NonZeroU8,
+    vbr: bool,
+    padded: bool,
+}
+
+impl Header {
+    fn read(c: &mut impl ByteCursor) -> OpusCodecResult<Self> {
+        let f = &OpusPacket::F;
+        let toc = c.scope(f.toc, OpusToc::decode_wire)?;
+        let (count, vbr, padded) = match toc.frame_count_code {
+            OpusFrameCountCode::SingleFrame => (NonZeroU8::MIN, false, false),
+            OpusFrameCountCode::TwoEqualFrames | OpusFrameCountCode::TwoDifferentFrames => (
+                NonZeroU8::new(2).unwrap(),
+                toc.frame_count_code == OpusFrameCountCode::TwoDifferentFrames,
+                false,
+            ),
+            OpusFrameCountCode::ArbitraryFrames => {
+                c.msb_fields::<1, _, _, OpusCodecError, _>(f.code3_header, |bits| {
+                    let vbr = bits.bit(f.vbr)?;
+                    let padded = bits.bit(f.padding_flag)?;
+                    let count = bits.try_map_bits(f.frame_count, 6, |n| {
+                        checked_count(toc.config, n as usize)
+                    })?;
+                    Ok((count, vbr, padded))
+                })?
+            }
+        };
+        Ok(Self {
+            toc,
+            count,
+            vbr,
+            padded,
+        })
+    }
+}
+
+/// Framing, summary, self-delimited streams and synthesis all visit the same
+/// ordered fields. No length is inferred from the contents of a coded frame.
+pub(crate) fn walk_packet<C, E>(
+    c: &mut C,
+    delimited: bool,
+    mut frame: impl FnMut(&mut C, OpusToc, usize, usize) -> Result<(), E>,
+) -> Result<OpusPacketSummary, E>
+where
+    C: ByteCursor,
+    E: From<OpusCodecError> + std::fmt::Display,
+{
+    let start = c.remaining();
+    let f = &OpusPacket::F;
+    let Header {
+        toc,
+        count,
+        vbr,
+        padded,
+    } = Header::read(c)?;
+    let padding_data_len = padded
+        .then(|| read_padding_data_len_cursor(c))
+        .transpose()?;
+    let packing = match toc.frame_count_code {
+        OpusFrameCountCode::SingleFrame => OpusFramePacking::SingleFrame,
+        OpusFrameCountCode::TwoEqualFrames => OpusFramePacking::TwoEqualFrames,
+        OpusFrameCountCode::TwoDifferentFrames => OpusFramePacking::TwoVariableFrames,
+        OpusFrameCountCode::ArbitraryFrames => OpusFramePacking::ArbitraryFrames {
+            vbr,
+            padding_data_len,
+        },
+    };
+    let padding = padding_data_len.unwrap_or(0);
+    let mut payload = |c: &mut C| -> Result<(), E> {
+        let mut lengths = [0usize; MAX_OPUS_FRAMES_PER_PACKET];
+        let lengths = &mut lengths[..usize::from(count.get())];
+        let frame_count = lengths.len();
+        let explicit = if vbr { frame_count - 1 } else { 0 };
+        // In Appendix B an additional length is present immediately before
+        // the frame data. For CBR it applies to every frame of this stream.
+        let entries = explicit + usize::from(delimited);
+        let copies = if vbr { 1 } else { frame_count };
+        let mut declared = 0;
+        for (index, len) in lengths[..entries].iter_mut().enumerate() {
+            let idx = (entries > 1 || toc.frame_count_code == OpusFrameCountCode::ArbitraryFrames)
+                .then_some(index as u32);
+            *len = read_frame_length_cursor(c, idx, padding, |len, available| {
+                // Bounded by 48 frames of at most 1275 bytes each.
+                declared += len * copies;
+                if declared > available {
+                    return Err(OpusCodecError::FrameDataOverrun {
+                        code: toc.frame_count_code,
+                        index,
+                        frame_count,
+                        required: declared,
+                        available,
+                        self_delimited: delimited,
+                    });
+                }
+                Ok(())
+            })?;
+        }
+        if !delimited {
+            let available = c.remaining() - padding;
+            if vbr {
+                lengths[explicit] = available - declared;
+            } else if !available.is_multiple_of(frame_count) {
+                return Err(match packing {
+                    OpusFramePacking::TwoEqualFrames => {
+                        OpusCodecError::OddCode1PayloadLength(available)
+                    }
+                    _ => OpusCodecError::Code3CbrLength {
+                        payload: available,
+                        frame_count,
+                    },
+                }
+                .into());
+            } else {
+                lengths[0] = available / frame_count;
+            }
+        }
+        if !vbr {
+            let each = lengths[0];
+            lengths.fill(each);
+        }
+        if let Some(&oversized) = lengths.iter().find(|&&n| n > MAX_CODED_FRAME_LEN) {
+            return Err(OpusCodecError::FrameLengthTooLarge(oversized).into());
+        }
+        for (i, &len) in lengths.iter().enumerate() {
+            frame(c, toc, i, len)?;
+        }
+        Ok(())
+    };
+    if matches!(packing, OpusFramePacking::ArbitraryFrames { .. }) {
+        c.scope(f.code3_payload, payload)?;
+    } else {
+        payload(c)?;
+    }
+    if padding != 0 {
+        c.advance(f.padding_bytes, padding)
+            .map_err(OpusCodecError::from)?;
+    }
+    Ok(OpusPacketSummary {
+        toc,
+        frame_count: count,
+        packing,
+        packet_byte_len: start - c.remaining(),
+    })
+}
+
+impl OpusPacket {
+    pub(crate) fn read_stream<C: ByteCursor>(c: &mut C, delimited: bool) -> OpusCodecResult<Self> {
+        let mut frames = Vec::new();
+        let info = walk_packet::<_, OpusCodecError>(c, delimited, |c, toc, index, len| {
+            frames.push(if toc.frame_count_code == OpusFrameCountCode::SingleFrame {
+                c.bytes(Self::F.frames, len)?
+            } else {
+                c.bytes_indexed(Self::F.frames, index as u32, len)?
+            });
+            Ok(())
+        })?;
+        Ok(Self {
+            config: info.toc.config,
+            channel_mode: info.toc.channel_mode,
+            packing: info.packing,
+            frames,
+        })
+    }
+}
+
 impl WireInspect for OpusPacket {
     type Error = OpusCodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        let f = &Self::F;
-        if !c.has_remaining() {
-            return Err(OpusCodecError::EmptyPacket);
-        }
-        let toc = c.scope(f.toc, OpusToc::decode_wire)?;
-
-        let (packing, frames) = match toc.frame_count_code {
-            OpusFrameCountCode::SingleFrame => (
-                OpusFramePacking::SingleFrame,
-                vec![c.remaining_bytes(f.frames)],
-            ),
-            OpusFrameCountCode::TwoEqualFrames => {
-                let rem = c.remaining();
-                if !rem.is_multiple_of(2) {
-                    return Err(OpusCodecError::OddCode1PayloadLength(rem));
-                }
-                let half = rem / 2;
-                let f1 = c.bytes_indexed(f.frames, 0, half)?;
-                let f2 = c.bytes_indexed(f.frames, 1, half)?;
-                (OpusFramePacking::TwoEqualFrames, vec![f1, f2])
-            }
-            OpusFrameCountCode::TwoDifferentFrames => {
-                let n1 = read_frame_length_cursor(c, None)?;
-                if c.remaining() < n1 {
-                    return Err(OpusCodecError::InvalidCode3Packet(
-                        "Code 2 first frame length exceeds remaining packet bytes".to_owned(),
-                    ));
-                }
-                let f1 = c.bytes_indexed(f.frames, 0, n1)?;
-                let rem = c.remaining();
-                let f2 = c.bytes_indexed(f.frames, 1, rem)?;
-                (OpusFramePacking::TwoVariableFrames, vec![f1, f2])
-            }
-            OpusFrameCountCode::ArbitraryFrames => {
-                if !c.has_remaining() {
-                    return Err(OpusCodecError::InvalidCode3Packet(
-                        "Code 3 packet missing frame count byte".to_owned(),
-                    ));
-                }
-                let (vbr, has_pad, m) =
-                    c.msb_fields::<1, _, _, OpusCodecError, _>(f.code3_header, |b| {
-                        let vbr = b.bit(f.vbr)?;
-                        let has_pad = b.bit(f.padding_flag)?;
-                        let m = b.try_map_bits(f.frame_count, 6, |v| {
-                            let m = v as usize;
-                            if m == 0 {
-                                return Err(OpusCodecError::InvalidFrameCount(0));
-                            }
-                            Ok(m)
-                        })?;
-                        Ok((vbr, has_pad, m))
-                    })?;
-
-                let pad_opt = if has_pad {
-                    Some(read_padding_data_len_cursor(c)?)
-                } else {
-                    None
-                };
-                let pad_len = pad_opt.unwrap_or(0);
-                if c.remaining() < pad_len {
-                    return Err(OpusCodecError::InvalidCode3Packet(format!(
-                        "Code 3 padding data ({pad_len}) exceeds remaining bytes ({})",
-                        c.remaining()
-                    )));
-                }
-                let unpadded_len = c.remaining() - pad_len;
-                let frames = c.sub_bytes(f.code3_payload, unpadded_len, |fc| {
-                    let mut frames = Vec::with_capacity(m);
-                    if vbr {
-                        let mut lengths = Vec::with_capacity(m - 1);
-                        let mut sum = 0usize;
-                        for idx in 0..(m - 1) {
-                            let n = read_frame_length_cursor(fc, Some(idx as u32))?;
-                            sum = sum.checked_add(n).ok_or_else(|| {
-                                OpusCodecError::InvalidCode3Packet(
-                                    "VBR length sum overflow".to_owned(),
-                                )
-                            })?;
-                            lengths.push(n);
-                        }
-                        if sum > fc.remaining() {
-                            return Err(OpusCodecError::InvalidCode3Packet(
-                                "Code 3 VBR frame lengths exceed unpadded payload".to_owned(),
-                            ));
-                        }
-                        for (idx, n) in lengths.into_iter().enumerate() {
-                            frames.push(fc.bytes_indexed(f.frames, idx as u32, n)?);
-                        }
-                        let tail_len = fc.remaining();
-                        frames.push(fc.bytes_indexed(f.frames, (m - 1) as u32, tail_len)?);
-                    } else {
-                        if !unpadded_len.is_multiple_of(m) {
-                            return Err(OpusCodecError::InvalidCode3Packet(format!(
-                                "Code 3 CBR payload ({unpadded_len} bytes) is not a multiple of M={m}"
-                            )));
-                        }
-                        let each = unpadded_len / m;
-                        for idx in 0..m {
-                            frames.push(fc.bytes_indexed(f.frames, idx as u32, each)?);
-                        }
-                    }
-                    Ok::<_, OpusCodecError>(frames)
-                })?;
-                if pad_len > 0 {
-                    c.advance(f.padding_bytes, pad_len)?;
-                }
-                (
-                    OpusFramePacking::ArbitraryFrames {
-                        vbr,
-                        padding_data_len: pad_opt,
-                    },
-                    frames,
-                )
-            }
-        };
-
-        Self::with_packing(toc.config, toc.channel_mode, packing, frames)
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> OpusCodecResult<Self> {
+        Self::read_stream(c, false)
     }
 }
 
@@ -671,7 +689,12 @@ impl WireEncode for OpusPacket {
     type Error = OpusCodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.validate()?;
+        let len = self.validated_len()?;
+        if writer.len() > isize::MAX as usize - len {
+            return Err(OpusCodecError::PacketSizeOverflow {
+                padding: self.packing.padding_data_len().unwrap_or(0),
+            });
+        }
         writer.write_u8(self.toc().to_byte());
 
         match self.packing {
@@ -715,29 +738,214 @@ impl WireEncode for OpusPacket {
     }
 
     fn encoded_size_hint(&self) -> usize {
-        let payload_sum: usize = self.frames.iter().map(Bytes::len).sum();
-        match self.packing {
-            OpusFramePacking::SingleFrame | OpusFramePacking::TwoEqualFrames => 1 + payload_sum,
-            OpusFramePacking::TwoVariableFrames => {
-                let n1 = self.frames.first().map_or(0, Bytes::len);
-                1 + coded_frame_length_size(n1) + payload_sum
+        // An invalid packet will fail before encode writes any bytes.
+        self.validated_len().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use tokio_util::bytes::BytesMut;
+    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, WireCodecError};
+
+    #[test]
+    fn invalid_duration_stops_at_frame_count_before_padding() {
+        let data = Bytes::from_static(&[0xfb, 0x47, 0xff]);
+        let mut plain = ByteReader::from_slice(&data);
+        let (report, suffix) = OpusPacket::inspect_prefix(data.clone());
+        for err in [
+            OpusPacket::decode(&mut plain).unwrap_err(),
+            report.parsed.unwrap_err(),
+            OpusPacketSummary::inspect(&data).unwrap_err(),
+            OpusPacketSummary::samples_48k_from_header(&data).unwrap_err(),
+        ] {
+            assert!(matches!(
+                err,
+                OpusCodecError::PacketDurationExceeds120Ms {
+                    total_samples_48k: 6720
+                }
+            ));
+        }
+        assert_eq!(plain.into_inner(), &data[2..]);
+        assert_eq!(suffix, data.slice(2..));
+        let tree = report.tree;
+        let count = tree.find_by_path("code3_header.frame_count").unwrap();
+        assert_eq!(count.status, NodeStatus::Invalid);
+        assert_eq!(count.value, SyntaxValue::UInt(7));
+        assert_eq!(count.span.start, BitPos::new(1, 2));
+        assert_eq!(count.span.end, BitPos::new(2, 0));
+        assert_eq!(tree.node_at_bit(BitPos::new(1, 7)), BitHit::Node(count.id));
+        assert_eq!(tree.diagnostics[0].node_id, count.id);
+        assert_eq!(tree.diagnostics[0].span, count.span);
+        assert!(tree.find_by_path("padding_len_indicator[0]").is_none());
+    }
+
+    #[test]
+    fn variable_length_overrun_identifies_the_declaring_byte() {
+        for (raw, path, offset, required) in [
+            (&[0xfa, 3, 0xff, 0xfe][..], "frame_length", 1, 3),
+            (
+                &[0xfa, 252, 1, 0xff, 0xfe],
+                "frame_length_entry.frame_length_b2",
+                2,
+                256,
+            ),
+        ] {
+            let mut plain = ByteReader::from_slice(raw);
+            let (report, suffix) = OpusPacket::inspect_prefix(Bytes::copy_from_slice(raw));
+            for err in [
+                OpusPacket::decode(&mut plain).unwrap_err(),
+                report.parsed.unwrap_err(),
+                OpusPacketSummary::inspect(raw).unwrap_err(),
+            ] {
+                assert!(matches!(err, OpusCodecError::FrameDataOverrun {
+                    code: OpusFrameCountCode::TwoDifferentFrames,
+                    index: 0, frame_count: 2, required: n, available: 2, self_delimited: false,
+                } if n == required));
             }
-            OpusFramePacking::ArbitraryFrames {
-                vbr,
-                padding_data_len,
-            } => {
-                let m = self.frames.len();
-                let vbr_hdr: usize = if vbr && m > 1 {
-                    self.frames[..m - 1]
-                        .iter()
-                        .map(|f| coded_frame_length_size(f.len()))
-                        .sum()
-                } else {
-                    0
-                };
-                let pad_bytes = padding_data_len.map_or(0, |p| padding_indicator_byte_count(p) + p);
-                2 + vbr_hdr + payload_sum + pad_bytes
+            assert_eq!(plain.into_inner(), &raw[offset + 1..]);
+            assert_eq!(suffix.as_ref(), &raw[offset + 1..]);
+            let bad = report.tree.find_by_path(path).unwrap();
+            assert_eq!(bad.status, NodeStatus::Invalid);
+            assert_eq!(bad.value, SyntaxValue::UInt(raw[offset].into()));
+            assert_eq!(bad.span.byte_range(), offset..offset + 1);
+            assert_eq!(report.tree.diagnostics[0].node_id, bad.id);
+            assert_eq!(
+                report.tree.node_at_bit(bad.span.start),
+                BitHit::Node(bad.id)
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_vbr_lengths_share_a_scope_for_both_widths() {
+        let mut data = vec![0xe3, 0x83, 1, 252, 0, 0xa1];
+        data.resize(258, 0xa2);
+        data.push(0xa3);
+        let data = Bytes::from(data);
+        let report = OpusPacket::inspect_bytes(data.clone());
+        let packet = report.parsed.unwrap();
+        assert_eq!(
+            packet.frames,
+            [data.slice(5..6), data.slice(6..258), data.slice(258..)]
+        );
+        assert_eq!(packet.encode_to_bytes().unwrap(), data);
+        for (index, range, parts) in [
+            (0, 2..3, &["frame_length"][..]),
+            (1, 3..5, &["frame_length_b1", "frame_length_b2"]),
+        ] {
+            let path = format!("code3_payload.frame_length_entry[{index}]");
+            let entry = report.tree.find_by_path(&path).unwrap();
+            assert_eq!(entry.span.byte_range(), range);
+            for (offset, part) in range.zip(parts) {
+                let node = report.tree.find_by_path(&format!("{path}.{part}")).unwrap();
+                assert_eq!(node.value, SyntaxValue::UInt(data[offset].into()));
+                assert_eq!(node.span.byte_range(), offset..offset + 1);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
             }
+        }
+        let length = report
+            .tree
+            .find_by_path("code3_payload.frame_length_entry[1].frame_length_decoded")
+            .unwrap();
+        assert_eq!(length.value, SyntaxValue::UInt(252));
+        assert_eq!(length.span.wire_bits(), 0);
+    }
+
+    #[test]
+    fn missing_length_bytes_and_padding_boundaries_are_distinct() {
+        for (data, path) in [
+            (&[0xfa][..], "frame_length"),
+            (&[0xfa, 0xfc], "frame_length_entry.frame_length_b2"),
+            (&[0xfb, 0x41, 0xff], "padding_len_indicator[1]"),
+        ] {
+            let report = OpusPacket::inspect_bytes(Bytes::copy_from_slice(data));
+            for err in [
+                OpusPacket::decode_exact(data).unwrap_err(),
+                OpusPacketSummary::inspect(data).unwrap_err(),
+                report.parsed.unwrap_err(),
+            ] {
+                assert!(matches!(
+                    err,
+                    OpusCodecError::Wire(WireCodecError::UnexpectedEof {
+                        needed: 1,
+                        remaining: 0,
+                        ..
+                    })
+                ));
+            }
+            let missing = report.tree.find_by_path(path).unwrap();
+            assert_eq!(missing.status, NodeStatus::Truncated);
+            assert_eq!(missing.span.byte_range(), data.len()..data.len());
+            assert_eq!(report.tree.diagnostics[0].node_id, missing.id);
+        }
+        let (report, suffix) =
+            OpusPacket::inspect_prefix(Bytes::from_static(&[0xfb, 0xc2, 1, 252, 0]));
+        assert!(matches!(
+            report.parsed,
+            Err(OpusCodecError::Code3LengthOverlapsPadding {
+                index: 0,
+                needed: 2,
+                available: 1,
+            })
+        ));
+        assert_eq!(&suffix[..], &[0]);
+        let first = report
+            .tree
+            .find_by_path("code3_payload.frame_length_entry[0].frame_length_b1")
+            .unwrap();
+        assert_eq!(first.status, NodeStatus::Invalid);
+        assert_eq!(first.span.byte_range(), 3..4);
+        assert!(matches!(
+            OpusPacketSummary::inspect(&[0xfb, 0x41, 3, 0]),
+            Err(OpusCodecError::Code3PaddingOverrun {
+                padding: 3,
+                available: 1
+            })
+        ));
+        assert!(matches!(
+            OpusPacketSummary::inspect(&[0xfb, 0x02, 0]),
+            Err(OpusCodecError::Code3CbrLength {
+                frame_count: 2,
+                payload: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn padded_size_is_checked_before_reserving_or_writing() {
+        let packet = OpusPacket::from_frames(
+            OpusTocConfig::CeltFb20Ms,
+            OpusChannelMode::Mono,
+            vec![Bytes::from_static(b"a"), Bytes::from_static(b"bc")],
+        )
+        .unwrap();
+        for padding in [usize::MAX, isize::MAX as usize] {
+            let invalid = packet.clone().with_padding_data_len(padding);
+            let mut buf = BytesMut::from(&b"prefix"[..]);
+            assert_eq!(invalid.encoded_size_hint(), 0);
+            for err in [
+                invalid.validate().unwrap_err(),
+                invalid.encode_to_bytes().unwrap_err(),
+                invalid.encode(&mut ByteWriter::new(&mut buf)).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(err, OpusCodecError::PacketSizeOverflow {padding: n} if n == padding)
+                );
+            }
+            assert_eq!(&buf[..], b"prefix");
+        }
+        for (padding, indicators) in [(0, 1), (1, 1), (254, 1), (255, 2), (508, 2), (509, 3)] {
+            let padded = packet.clone().with_padding_data_len(padding);
+            let encoded = padded.encode_to_bytes().unwrap();
+            assert_eq!(encoded.len(), 6 + indicators + padding);
+            assert_eq!(padded.encoded_size_hint(), encoded.len());
+            assert_eq!(OpusPacket::decode_exact(encoded).unwrap(), padded);
         }
     }
 }

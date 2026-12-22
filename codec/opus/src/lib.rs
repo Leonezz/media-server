@@ -5,6 +5,9 @@
 //! - **RFC 7845 §5.2**: Comment Header ([`tags::OpusTags`], [`tags::OpusCommentTag`], R128 gain tags)
 //! - **Opus in ISO BMFF §4.3.2**: `dOps` [`dops::OpusSpecificBox`]
 
+pub mod access_unit;
+#[cfg(feature = "decode")]
+pub mod decode;
 pub mod dops;
 pub mod errors;
 pub mod head;

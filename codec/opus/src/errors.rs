@@ -33,6 +33,13 @@ pub enum OpusCodecError {
     #[error("opus internal frame length {0} exceeds RFC 6716 §3.2.1 1275-byte limit")]
     FrameLengthTooLarge(usize),
 
+    #[error("Opus stream {stream} has {actual} samples, expected {expected} at 48 kHz")]
+    StreamDuration {
+        stream: u8,
+        expected: u32,
+        actual: u32,
+    },
+
     #[error("inconsistent opus frame packing {packing:?} for {frame_count} frame(s): {reason}")]
     InconsistentFramePacking {
         packing: crate::packet::OpusFramePacking,
@@ -40,8 +47,36 @@ pub enum OpusCodecError {
         reason: &'static str,
     },
 
-    #[error("invalid RFC 6716 Code 3 packet: {0}")]
-    InvalidCode3Packet(String),
+    #[error(
+        "Opus Code {} length at frame {index} of {frame_count} requires {required} frame bytes, only {available} available (self-delimited: {self_delimited})",
+        .code.to_bits()
+    )]
+    FrameDataOverrun {
+        code: crate::toc::OpusFrameCountCode,
+        index: usize,
+        frame_count: usize,
+        required: usize,
+        available: usize,
+        self_delimited: bool,
+    },
+
+    #[error("Opus Code 3 CBR payload of {payload} bytes cannot contain {frame_count} equal frames")]
+    Code3CbrLength { payload: usize, frame_count: usize },
+
+    #[error("Opus Code 3 declares {padding} padding bytes, only {available} available")]
+    Code3PaddingOverrun { padding: usize, available: usize },
+
+    #[error(
+        "Opus Code 3 length at frame {index} needs {needed} bytes, only {available} before padding"
+    )]
+    Code3LengthOverlapsPadding {
+        index: usize,
+        needed: usize,
+        available: usize,
+    },
+
+    #[error("Opus packet size cannot be represented with {padding} padding bytes")]
+    PacketSizeOverflow { padding: usize },
 
     #[error("invalid opus frame count {0} (must be in 1..=48)")]
     InvalidFrameCount(usize),
@@ -115,11 +150,46 @@ impl Diagnostic for OpusCodecError {
             Self::InvalidTocConfigIndex(index) => reason!("opus.toc_index", index),
             Self::InvalidFrameCountCode(code) => reason!("opus.frame_count_code", code),
             Self::OddCode1PayloadLength(bytes) => reason!("opus.code1_length", bytes),
+            Self::StreamDuration {
+                stream,
+                expected,
+                actual,
+            } => reason!("opus.stream_duration", stream, expected, actual),
             Self::FrameLengthTooLarge(bytes) => reason!("opus.frame_length", bytes),
             Self::InconsistentFramePacking { frame_count, .. } => {
                 reason!("opus.packing", frame_count)
             }
-            Self::InvalidCode3Packet(_) => reason!("opus.code3_packet"),
+            Self::FrameDataOverrun {
+                code,
+                index,
+                frame_count,
+                required,
+                available,
+                self_delimited,
+            } => {
+                reason!(
+                    "opus.frame_overrun",
+                    code = code.to_bits(),
+                    index,
+                    frame_count,
+                    required,
+                    available,
+                    self_delimited
+                )
+            }
+            Self::Code3CbrLength {
+                payload,
+                frame_count,
+            } => reason!("opus.code3_cbr_length", payload, frame_count),
+            Self::Code3PaddingOverrun { padding, available } => {
+                reason!("opus.code3_padding", padding, available)
+            }
+            Self::Code3LengthOverlapsPadding {
+                index,
+                needed,
+                available,
+            } => reason!("opus.code3_length_overlap", index, needed, available),
+            Self::PacketSizeOverflow { padding } => reason!("opus.packet_size", padding),
             Self::InvalidFrameCount(count) => reason!("opus.frame_count", count),
             Self::PacketDurationExceeds120Ms { total_samples_48k } => {
                 reason!("opus.packet_duration", total_samples_48k)

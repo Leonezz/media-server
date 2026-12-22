@@ -9,20 +9,25 @@ pub use file::{Mp4Muxer, RemuxSample};
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};
 pub(crate) use tracks::{Input, PendingSample, Track, TrackSelection};
 
-use std::{io::Write, num::NonZeroU32, sync::Arc};
+use std::{
+    io::Write,
+    num::{NonZeroU8, NonZeroU32},
+    sync::Arc,
+};
 
 use bytes::{Bytes, BytesMut};
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
     video::{VideoCodecCommon, VideoFrameUnit},
 };
+use codec_opus::access_unit::OpusAccessUnit;
 use media_core::MediaFrame;
 use mp4_formats::boxes::SampleEntry;
 use wire_codec::{ByteWriter, NaluPackaging, WireEncodeWith};
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::{audio_default_sample_ticks, encode_audio_sample_entry},
+    track::{audio_default_sample_ticks, encode_audio_entry_with_layout},
 };
 
 pub(crate) const MOVIE_TIMESCALE: u32 = 1_000;
@@ -69,15 +74,14 @@ fn encode_video_sample_payload(
 }
 
 pub(crate) fn build_mux_audio_config(config: &AudioConfig) -> Mp4AdapterResult<MuxAudioConfig> {
-    let (entry, timescale) = encode_audio_sample_entry(0, config)?;
-    let (default_sample_ticks, is_opus) = audio_default_sample_ticks(config);
+    let (entry, timescale, opus_streams) = encode_audio_entry_with_layout(config)?;
     Ok(MuxAudioConfig {
         config: Arc::new(config.clone()),
         codec: AudioCodecCommon::from(config),
         entry,
         timescale,
-        default_sample_ticks,
-        is_opus,
+        default_sample_ticks: audio_default_sample_ticks(config),
+        opus_streams,
     })
 }
 
@@ -97,14 +101,18 @@ pub(crate) struct MuxAudioConfig {
     pub(crate) entry: SampleEntry,
     pub(crate) timescale: NonZeroU32,
     pub(crate) default_sample_ticks: u32,
-    pub(crate) is_opus: bool,
+    opus_streams: Option<NonZeroU8>,
 }
 
 impl MuxAudioConfig {
-    /// In-band headers must describe the same stream as the stsd we emit.
-    fn validate_sample(&self, payload: &Bytes) -> Mp4AdapterResult<()> {
+    /// Validate against the emitted sample description and return the
+    /// intrinsic duration. An Opus sample may contain multiple packets.
+    fn validate_sample(&self, payload: &Bytes) -> Mp4AdapterResult<u32> {
+        if let Some(streams) = self.opus_streams {
+            return Ok(OpusAccessUnit::samples_48k(payload, streams)?);
+        }
         if !matches!(self.codec, AudioCodecCommon::MP3 | AudioCodecCommon::AC3) {
-            return Ok(());
+            return Ok(self.default_sample_ticks);
         }
         let actual = AudioConfig::from_inband_frame(self.codec, payload.clone())?;
         if !self.config.same_stream_config(&actual) {
@@ -112,7 +120,7 @@ impl MuxAudioConfig {
                 codec: self.codec.get_codec_name(),
             });
         }
-        Ok(())
+        Ok(self.default_sample_ticks)
     }
 
     fn audio_edit(&self, info: &AudioFrameInfo) -> Mp4AdapterResult<Option<timing::AudioEdit>> {
@@ -137,15 +145,8 @@ impl MuxAudioConfig {
     }
 
     /// Trim encoder padding without interpreting a timestamp gap as a longer packet.
-    fn sample_ticks(&self, info: &AudioFrameInfo, payload: &[u8]) -> u32 {
-        let packet = if self.is_opus {
-            codec_opus::packet::OpusPacketSummary::inspect(payload)
-                .map(|summary| summary.total_samples_48k())
-                .unwrap_or(self.default_sample_ticks)
-        } else {
-            self.default_sample_ticks
-        }
-        .max(1);
+    fn sample_ticks(&self, info: &AudioFrameInfo, packet: u32) -> u32 {
+        let packet = packet.max(1);
         info.duration_nano.map_or(packet, |duration| {
             timing::rescale_ns_to_ticks(duration.get(), self.timescale.get())
                 .clamp(1, u64::from(packet)) as u32

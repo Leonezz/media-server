@@ -499,8 +499,10 @@ impl AudioConfig {
     pub fn audio_format(&self) -> CodecCommonResult<AudioFormat> {
         match self {
             Self::AAC(config) => config.as_ref().try_into(),
+            // RFC 7845 §5.1.1. The original capture rate in OpusHead or
+            // dOps is informational. Pre-skip and decoded PCM use 48 kHz.
             Self::Opus(config) => Ok(AudioFormat {
-                sample_rate: config.sample_rate,
+                sample_rate: SampleRate::Hz48000,
                 sample_format: SampleFormat::S16,
                 channels: config.channels,
             }),
@@ -593,6 +595,17 @@ mod tests {
                 "aac.channel_configuration"
             );
         }
+    }
+
+    #[test]
+    fn opus_input_rate_is_preserved_independently_of_the_pcm_clock() {
+        let head =
+            codec_opus::head::OpusHead::with_channels_and_sample_rate(6, 44_100, 312).unwrap();
+        let config = OpusConfig::from_opus_head(&head);
+        assert_eq!(config.to_opus_head().unwrap(), head);
+        let format = AudioConfig::Opus(config).audio_format().unwrap();
+        assert_eq!(format.sample_rate, SampleRate::Hz48000);
+        assert_eq!(format.channels.count(), 6);
     }
 
     #[test]
