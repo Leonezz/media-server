@@ -1,4 +1,5 @@
 mod audio;
+mod capture;
 mod catalog;
 mod compare;
 mod doctor;
@@ -15,14 +16,13 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
-    time::{Duration, Instant},
 };
 
 use analyzer_inputs::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, Expansion,
     ExpansionError, FrameId, demo, format_view_text, inspect_lineage_node,
 };
-use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveProtocol};
+use analyzer_live::LiveCaptureError;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use tracing_subscriber::{
@@ -140,36 +140,8 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         format: output::Format,
     },
-    /// Pull and diagnose HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP or MoQ.
-    Capture {
-        #[arg(value_name = "URL")]
-        url: String,
-        /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme).
-        #[arg(long, value_parser=parse_protocol)]
-        protocol: Option<LiveProtocol>,
-        /// Omit HTTP and connection records. Keep FLV tags or MP4 boxes and HLS/DASH manifests.
-        #[arg(long)]
-        strip_transport: bool,
-        /// Maximum capture duration in seconds before stopping cleanly.
-        #[arg(long, default_value_t = 5)]
-        duration: u64,
-        #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
-        format: ReportFormat,
-    },
-}
-
-fn parse_protocol(name: &str) -> Result<LiveProtocol, String> {
-    analyzer_live::available_protocols()
-        .find(|protocol| protocol.id.as_str() == name)
-        .ok_or_else(|| {
-            format!(
-                "choose a protocol from {}",
-                analyzer_live::available_protocols()
-                    .map(|p| p.id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        })
+    /// Pull a live stream, follow revisions or analyze its final snapshot.
+    Capture(capture::Request),
 }
 
 #[derive(Args, Default)]
@@ -261,6 +233,11 @@ enum ProbeError {
     Analyze(#[from] AnalyzerError),
     #[error("{}", .0.public_message())]
     Capture(#[from] LiveCaptureError),
+    #[context]
+    #[error("could not monitor the live capture")]
+    CaptureMonitor,
+    #[error("capture interrupted")]
+    Interrupted,
     #[error("capture duration exceeds the clock range")]
     DurationOverflow,
     #[context(from = tracing_subscriber::util::TryInitError)]
@@ -298,6 +275,7 @@ impl ProbeError {
             | Self::Audio(_)
             | Self::AudioContext(_) => 4,
             Self::Incomplete => 5,
+            Self::Interrupted => 130,
             _ => 1,
         }
     }
@@ -331,6 +309,11 @@ impl ProbeError {
             Self::Logger(_) => {
                 let report =
                     DiagnosticReport::capture(self).with_fallback(reason!("logger.subscriber"));
+                format!("{self} ({report})")
+            }
+            Self::CaptureMonitor(_) => {
+                let report =
+                    DiagnosticReport::capture(self).with_fallback(reason!("probe.capture_monitor"));
                 format!("{self} ({report})")
             }
             Self::PlanRead(_) => {
@@ -531,35 +514,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 request.run(&session, &input, cli.require_complete)?,
             )?;
         }
-        Command::Capture {
-            url,
-            protocol,
-            strip_transport,
-            duration,
-            format,
-        } => {
-            let deadline = Instant::now()
-                .checked_add(Duration::from_secs(duration.max(1)))
-                .ok_or(ProbeError::DurationOverflow)?;
-            let handle = LiveCaptureHandle::start_with_options(
-                url,
-                CaptureOptions {
-                    protocol,
-                    strip_transport,
-                    ..CaptureOptions::default()
-                },
-            )?;
-            while !handle.status().is_terminal() {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                std::thread::sleep(remaining.min(Duration::from_millis(100)));
-            }
-            handle.stop_and_wait(Duration::from_secs(3))?;
-            let session = handle.snapshot()?;
-            let output = render_doctor_report(&session, format, false)?;
-            writeln!(writer, "{output}")?;
-        }
+        Command::Capture(request) => request.run(&mut writer, cli.require_complete)?,
     }
     writer.flush()?;
     Ok(())
@@ -1117,11 +1072,11 @@ mod tests {
             let cli = Cli::try_parse_from(args).unwrap();
             assert!(matches!(
                 cli.command,
-                Command::Capture {
+                Command::Capture(capture::Request {
                     protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
                     strip_transport,
                     ..
-                } if strip_transport == strip
+                }) if strip_transport == strip
             ));
         }
 
@@ -1365,7 +1320,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cap_cli.command,
-            Command::Capture { duration: 3, .. }
+            Command::Capture(capture::Request { duration, .. }) if duration==std::time::Duration::from_secs(3)
         ));
     }
 

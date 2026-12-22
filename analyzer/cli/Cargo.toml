@@ -15,6 +15,7 @@ default = []
 deep-analysis = ["dep:analyzer-decode", "dep:analyzer-playback", "dep:analyzer-runtime", "dep:image"]
 
 [dependencies]
+tokio = { workspace = true, features = ["rt", "signal", "time", "macros"] }
 analyzer-runtime = { workspace = true, optional = true }
 image = { workspace = true, optional = true, features = ["png"] }
 analyzer-decode = { workspace = true, optional = true }

@@ -80,6 +80,16 @@ impl Plan {
         format: Format,
         strict: bool,
     ) -> Result<(), ProbeError> {
+        let (report, error) = self.evaluate(session, strict)?;
+        report.write(out, format, false)?;
+        error.map_or(Ok(()), Err)
+    }
+
+    pub fn evaluate(
+        &self,
+        session: &AnalysisSession,
+        strict: bool,
+    ) -> Result<(Report, Option<ProbeError>), ProbeError> {
         let mut rows = Vec::new();
         let mut remaining = MAX_RESULT_BYTES;
         let mut first = None;
@@ -104,11 +114,7 @@ impl Plan {
         if incomplete > 0 {
             report.partial(json!({"code":"incomplete_requests","count":incomplete}));
         }
-        report.write(out, format, false)?;
-        if let Some(error) = first {
-            return Err(error);
-        }
-        Ok(())
+        Ok((report, first))
     }
 }
 

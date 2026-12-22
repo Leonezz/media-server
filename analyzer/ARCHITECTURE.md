@@ -24,7 +24,7 @@ common `analyzer-` prefix.
 | [`analyzer-app`](app/src/engine.rs) | `core`, `playback` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
 | [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `playback` | Prepare sessions, poll captures, run decode, audio window and thumbnail jobs, and write exports with caller-supplied services. |
 | [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to GPUI, schedule work and render views. |
-| [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live`, optionally `playback`, `decode` and `runtime` | Discover registered capabilities, query indexed entities, diagnose, inspect and extract recordings. Report on a live capture's final snapshot. |
+| [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live`, optionally `playback`, `decode` and `runtime` | Discover registered capabilities, query indexed entities, diagnose, inspect and extract recordings. Follow live revisions and run one analysis plan on the final snapshot. |
 
 A reader supplies records and their byte ranges. [Track analyzers](core/src/analysis.rs)
 attach optional views to a stable codec ID. A session without a matching analyzer
@@ -753,6 +753,14 @@ the indexed size of the current snapshot. Capture budget includes queued inputs,
 protocol records and reassembly. An HTTP chunk and its reconstructed FLV tags
 can therefore both contribute to the budget. Freezing holds the indexed size
 steady while received counts and budget use continue to advance.
+
+The [CLI capture monitor](cli/src/capture.rs) flushes NDJSON summaries as revisions
+change. A snapshot can extend the last emitted revision only for the same
+`SourceId` and a certified stable prefix. A duration limit, interrupt or broken
+output pipe still goes through `stop_and_wait`. After the worker stops, the
+monitor drains the final snapshot and evaluates the plan once. Capture budget
+exhaustion and interruption mark the result partial. A pull error retains its
+own failure status even when some records were indexed successfully.
 
 - HTTP-FLV shares [`FlvTagIndexer`](inputs/src/ingest/flv.rs) with file ingest. It reconstructs
   the FLV header and `PreviousTagSize` around accepted tags. RTMP, RTSP and MoQ join
