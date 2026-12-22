@@ -524,6 +524,7 @@ article p:not(.eyebrow), .protocol-list p, .section-intro > p:not(.eyebrow) {
 .section-intro h2 { margin: 14px 0 20px; font-size: clamp(36px, 3.2vw, 48px); line-height: 1.2; letter-spacing: -.04em; }
 .section-intro > p:not(.eyebrow) { font-size: 17px; }
 .text-link { color: var(--green); display: inline-flex; align-items: center; gap: 7px; margin-top: 24px; font-size: 15px; font-weight: 600; }
+.tool-links .text-link, #analyzer figcaption .text-link { min-height: 2.75rem; margin-top: 12px; }
 .text-link svg { width: 16px; height: 16px; }
 .text-link:hover, footer a:not(.brand):hover { text-decoration: underline; text-underline-offset: 5px; }
 .protocol-list { border-top: 1px solid var(--line); }

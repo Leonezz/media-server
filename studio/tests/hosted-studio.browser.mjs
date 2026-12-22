@@ -44,7 +44,7 @@ async function checkWebTransport(browser, base, moq) {
   }
 }
 
-async function checkMobileDiagram(page) {
+async function checkMobileLayout(page) {
   const original = page.viewportSize();
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 });
@@ -52,17 +52,19 @@ async function checkMobileDiagram(page) {
       document.querySelector('#server').scrollIntoView({ behavior: 'instant' });
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const boxes = selector => [...document.querySelectorAll(selector)].map(node => node.getBoundingClientRect());
+      const links = boxes('.tool-links a, #analyzer-film .text-link');
       const buttons = boxes('#egress button');
       const dots = boxes('.circuit .outgoing .terminal-dot');
       const center = box => box.y + box.height / 2;
       return {
         fits: document.documentElement.scrollWidth <= innerWidth,
+        links: links.length === 3 && links.every(box => box.height >= 44),
         spaced: buttons.length > 0 && buttons.every((box, i) =>
           box.height >= 24 && (i === 0 || box.top >= buttons[i - 1].bottom)),
         aligned: dots.length === buttons.length && buttons.every((box, i) => Math.abs(center(box) - center(dots[i])) < 1),
       };
     });
-    assert.deepEqual(layout, { fits: true, spaced: true, aligned: true }, `Server diagram at ${width}px`);
+    assert.deepEqual(layout, { fits: true, links: true, spaced: true, aligned: true }, `Mobile layout at ${width}px`);
   }
   await page.setViewportSize(original);
 }
@@ -139,7 +141,7 @@ async function checkAnalyzerPage(page) {
 
 async function checkToolSelection(page, requireDownloads = false) {
   await page.goto(site + 'en/#client');
-  await checkMobileDiagram(page);
+  await checkMobileLayout(page);
   await page.locator('#client a[href="#download-client"]').click();
   await page.locator('[data-product="yam_client"][aria-current]').waitFor();
   assert.match(await page.locator('#agent-text').textContent(), /synthetic -o stats --max-frames 60/);
