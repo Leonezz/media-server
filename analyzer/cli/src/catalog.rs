@@ -123,6 +123,37 @@ fn matches_codec(codec: &CodecKind, filter: Option<&str>) -> bool {
     })
 }
 
+fn video_probes(codec: &CodecKind, candidates: bool) -> Value {
+    let decode = provider(TrackKind::Video, codec, false);
+    let mut probes = json!({"frame":decode,"histogram":decode,
+        "candidate_lists":if candidates {"available"}else{"not_applicable"},
+        "blocks":decode,"motion":decode,"verified_references":decode,"pixel":decode,"trace":decode});
+    #[cfg(feature = "deep-analysis")]
+    if let Some(video) = codec
+        .id()
+        .and_then(|id| analyzer_decode::playback().video_provider(id))
+    {
+        use analyzer_playback::VideoProbes;
+        match video.probes {
+            VideoProbes::PreviewOnly => {
+                for op in ["blocks", "motion", "verified_references", "trace"] {
+                    probes[op] = "not_implemented".into();
+                }
+            }
+            VideoProbes::MotionGrid => {
+                probes["motion_model"] = "reference_lists".into();
+                probes["max_trace_depth"] = analyzer_playback::dependencies::MAX_DEPTH.into();
+            }
+            VideoProbes::Regions => {
+                probes["motion_model"] = "picture_slots".into();
+                probes["max_trace_depth"] = 0.into();
+            }
+        }
+    }
+    probes["coordinate_space"] = "visible_luma".into();
+    probes
+}
+
 pub fn capabilities(
     session: Option<&AnalysisSession>,
     codec: Option<&str>,
@@ -151,8 +182,13 @@ pub fn capabilities(
                 .flat_map(|id| providers.views(id))
                 .map(|v| json!({"key":v.key, "title":v.title}))
                 .collect();
-            json!({"id":codec_name(c),"label":c.short_name(),"kind":kind,
-                   "views":views, "decode":provider(kind,c,false), "deep_syntax":provider(kind,c,true)})
+            let mut entry=json!({"id":codec_name(c),"label":c.short_name(),"kind":kind,
+                   "views":views, "decode":provider(kind,c,false), "deep_syntax":provider(kind,c,true)});
+            if kind==TrackKind::Video {
+                let lists=c.id().is_some_and(|id|providers.views(id).iter().any(|v|v.kind==analyzer_core::ViewKind::References));
+                entry["video"]=video_probes(c,lists);
+            }
+            entry
         })
         .collect();
     if codecs.is_empty() && codec.is_some() {
@@ -166,6 +202,7 @@ pub fn capabilities(
         "protocols":protocols, "codecs":codecs
     });
     if let Some(s) = session {
+        data["export"] = format!("{:?}", s.export_capability()).into();
         selection::require_track(s, track)?;
         let frame = record
             .map(|id| selection::record(s, id, track))

@@ -3,6 +3,7 @@ mod inspect;
 mod output;
 mod query;
 mod selection;
+mod video;
 
 use analyzer_inputs::Movie;
 use std::{
@@ -69,6 +70,15 @@ enum Command {
     },
     /// List indexed entities or discover filter fields with "query fields".
     Query(query::Query),
+    /// Analyze decoded video or inspect indexed reference candidates.
+    Video {
+        #[command(flatten)]
+        request: video::Request,
+        #[command(flatten)]
+        input: InputArgs,
+        #[arg(long, value_enum, default_value_t)]
+        format: output::Format,
+    },
     /// Run Stream Doctor anomaly diagnosis on a capture file or built-in demo stream.
     Doctor {
         #[command(flatten)]
@@ -168,6 +178,9 @@ enum ReportFormat {
 }
 
 impl InputArgs {
+    fn paths(&self) -> Vec<PathBuf> {
+        self.file.iter().chain(&self.init).cloned().collect()
+    }
     fn present(&self) -> bool {
         self.file.is_some() || self.demo
     }
@@ -190,6 +203,18 @@ enum ProbeError {
     Gate,
     #[error("could not resolve --expand or --byte in this syntax")]
     Expand(#[from] ExpansionError),
+    #[cfg(feature = "deep-analysis")]
+    #[error("frame #{} could not be decoded at {}", .0.frame_id().0, .0.stage())]
+    Frame(#[from] analyzer_playback::FrameError),
+    #[cfg(feature = "deep-analysis")]
+    #[error("could not verify prediction inputs")]
+    Prediction(#[from] analyzer_playback::PredictionError),
+    #[cfg(feature = "deep-analysis")]
+    #[error("could not build the requested pixel dependency graph")]
+    Graph(#[from] analyzer_playback::dependencies::DependencyError),
+    #[cfg(feature = "deep-analysis")]
+    #[error("could not encode the PNG")]
+    Png(#[from] image::ImageError),
     #[error("analysis is incomplete")]
     Incomplete,
     #[error("could not serialize the report")]
@@ -219,6 +244,8 @@ impl ProbeError {
             }
             Self::Gate => 3,
             Self::Unavailable(_) => 4,
+            #[cfg(feature = "deep-analysis")]
+            Self::Frame(_) | Self::Prediction(_) | Self::Graph(_) => 4,
             Self::Incomplete => 5,
             _ => 1,
         })
@@ -227,6 +254,12 @@ impl ProbeError {
     fn public_message(&self) -> String {
         match self {
             Self::Analyze(error) => error.public_message(),
+            #[cfg(feature = "deep-analysis")]
+            Self::Frame(error) => {
+                let report = DiagnosticReport::capture(error)
+                    .with_fallback(error.diagnostic_or("probe.video"));
+                format!("{self} ({report})")
+            }
             Self::Expand(error) => {
                 let report = DiagnosticReport::capture(error)
                     .with_fallback(error.diagnostic_or("analyzer.inspect.expand_failed"));
@@ -320,6 +353,15 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 catalog::capabilities(session.as_ref(), codec.as_deref(), track, record)?,
             )?;
         }
+        Command::Video {
+            request,
+            input,
+            format,
+        } => {
+            request.validate()?;
+            let session = load_session(&input)?;
+            report(&mut writer, format, request.run(&session, &input)?)?;
+        }
         Command::Query(query) => {
             let query_plan = query.prepare()?;
             let session = query
@@ -386,7 +428,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 end_frame: end,
                 snap_to_gop_idr: !no_snap_idr,
             };
-            let inputs: Vec<_> = input.file.into_iter().chain(input.init).collect();
+            let inputs = input.paths();
             let request = if video_track.is_none() && audio_track.is_none() {
                 range.into()
             } else {

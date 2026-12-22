@@ -51,26 +51,31 @@ pub fn playback() -> analyzer_playback::Playback {
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
+            probes: analyzer_playback::VideoProbes::MotionGrid,
             inspect_unit: Some(avc::inspect_unit),
             codec: AVC_ID,
             create: || Box::<video::Decoder<avc::AvcDecoder>>::default(),
         },
         VideoProvider {
+            probes: analyzer_playback::VideoProbes::MotionGrid,
             inspect_unit: Some(hevc::inspect_unit),
             codec: HEVC_ID,
             create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
         },
         VideoProvider {
+            probes: analyzer_playback::VideoProbes::Regions,
             inspect_unit: Some(vp8::inspect_unit),
             codec: VP8_ID,
             create: || Box::<video::Decoder<vp8::Vp8Decoder>>::default(),
         },
         VideoProvider {
+            probes: analyzer_playback::VideoProbes::Regions,
             inspect_unit: Some(av1::inspect_unit),
             codec: AV1_ID,
             create: || Box::<video::Decoder<av1::Av1Decoder>>::default(),
         },
         VideoProvider {
+            probes: analyzer_playback::VideoProbes::Regions,
             inspect_unit: Some(vp9::inspect_unit),
             codec: VP9_ID,
             create: || Box::<video::Decoder<vp9::Vp9Decoder>>::default(),
@@ -116,6 +121,7 @@ mod tests {
         use analyzer_playback::{Playback, VideoProvider};
 
         const WITH_INSPECTOR: VideoProvider = VideoProvider {
+            probes: analyzer_playback::VideoProbes::PreviewOnly,
             codec: AV1_ID,
             create: || panic!("syntax capability lookup created a picture decoder"),
             inspect_unit: Some(|_, unit, focus, cancelled| {

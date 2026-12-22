@@ -12,9 +12,11 @@ path = "src/main.rs"
 
 [features]
 default = []
-deep-analysis = ["dep:analyzer-decode", "dep:analyzer-playback"]
+deep-analysis = ["dep:analyzer-decode", "dep:analyzer-playback", "dep:analyzer-runtime", "dep:image"]
 
 [dependencies]
+analyzer-runtime = { workspace = true, optional = true }
+image = { workspace = true, optional = true, features = ["png"] }
 analyzer-decode = { workspace = true, optional = true }
 analyzer-playback = { workspace = true, optional = true }
 serde.workspace = true
@@ -31,4 +33,5 @@ observability = { workspace = true, features = ["host-logging"] }
 wire-codec.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 analyzer-inputs = { workspace = true, features = ["test-support"] }

@@ -481,3 +481,220 @@ fn mp3_reservoir_attachment_keeps_a_local_coordinate_system() {
     assert_eq!(rows["data"]["rows"][0]["tree"], 1);
     assert!(rows["data"]["rows"][0]["span"]["media_bits"].is_null());
 }
+
+const HEVC: &str = "../decode/tests/translation.h265";
+
+#[test]
+fn candidate_slots_are_queryable_without_decoding() {
+    let capabilities = report(&["capabilities", "--codec", "hevc"]);
+    let video = &capabilities["data"]["codecs"][0]["video"];
+    assert_eq!(video["candidate_lists"], "available");
+    #[cfg(feature = "deep-analysis")]
+    {
+        assert_eq!(video["motion_model"], "reference_lists");
+        assert_eq!(video["max_trace_depth"], 3);
+        let vp9 = report(&["capabilities", "--codec", "vp9"]);
+        let probes = &vp9["data"]["codecs"][0]["video"];
+        assert_eq!(probes["motion_model"], "picture_slots");
+        assert_eq!(probes["max_trace_depth"], 0);
+    }
+    #[cfg(not(feature = "deep-analysis"))]
+    assert_eq!(video["frame"], "not_built");
+    let result = report(&[
+        "video",
+        "refs",
+        HEVC,
+        "--record",
+        "5",
+        "--mode",
+        "candidates",
+    ]);
+    let rows = result["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["reference"], 4);
+    assert_eq!(rows[1]["reference"], 3);
+    assert_eq!(rows[1]["slot"], 1);
+    let users = report(&[
+        "video",
+        "refs",
+        HEVC,
+        "--record",
+        "4",
+        "--direction",
+        "users",
+    ]);
+    assert_eq!(users["data"]["rows"][0]["record"], 5);
+    probe(
+        &[
+            "video",
+            "refs",
+            VP9,
+            "--record",
+            "1",
+            "--mode",
+            "candidates",
+        ],
+        4,
+    );
+    probe(
+        &["video", "frame", VP9, "--picture", "2", "--record", "1"],
+        2,
+    );
+    probe(&["video", "pixel", HEVC, "--record", "5"], 2);
+    probe(&["video", "frame", HEVC, "--record", "5", "--xy", "5,5"], 2);
+    #[cfg(not(feature = "deep-analysis"))]
+    probe(&["video", "pixel", HEVC, "--record", "5", "--xy", "5,5"], 4);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn references_use_measured_coverage_and_keep_hidden_pictures() {
+    let actual = report(&["video", "refs", HEVC, "--record", "5", "--mode", "used"]);
+    let rows = actual["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["reference"], 3);
+    assert_eq!(rows[0]["coverage"]["used"], 4096);
+    let unused = report(&[
+        "video",
+        "refs",
+        HEVC,
+        "--record",
+        "4",
+        "--mode",
+        "used",
+        "--direction",
+        "users",
+    ]);
+    assert_eq!(unused["data"]["rows"], json!([]));
+    assert_eq!(unused["coverage"]["complete"], true);
+    let users = report(&[
+        "video",
+        "refs",
+        VP9,
+        "--picture",
+        "1",
+        "--mode",
+        "used",
+        "--direction",
+        "users",
+    ]);
+    assert_eq!(
+        users["data"]["rows"][0],
+        json!({"record":1,"picture":2,"reference":1,"reference_picture":1})
+    );
+    let inputs = report(&["video", "refs", VP9, "--display", "1", "--mode", "used"]);
+    assert!(
+        inputs["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["reference_picture"] == 1)
+    );
+    probe(&["video", "frame", VP9, "--picture", "1"], 4);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn displayed_png_pixels_and_histograms_match_and_writes_do_not_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame.png");
+    let args = [
+        "video",
+        "frame",
+        VP9,
+        "--display",
+        "1",
+        "-o",
+        path.to_str().unwrap(),
+    ];
+    let saved = report(&args);
+    assert_eq!(saved["selection"]["picture"], 2);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(saved["data"]["png_bytes"], bytes.len());
+    let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    assert_eq!(image.dimensions(), (128, 98));
+    let pixel = report(&["video", "pixel", VP9, "--picture", "2", "--xy", "20,30"]);
+    assert_eq!(
+        pixel["data"]["preview"]["rgb"],
+        json!(&image.get_pixel(20, 30).0[..3])
+    );
+    let counts = report(&["video", "histogram", VP9, "--display", "1"]);
+    let sum = |plane: &str| {
+        counts["data"][plane]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(sum("y"), 128 * 98);
+    assert_eq!(sum("cb"), 64 * 49);
+    std::fs::write(&path, b"existing file").unwrap();
+    probe(&args, 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    probe(
+        &["video", "pixel", VP9, "--display", "1", "--xy", "128,98"],
+        2,
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn native_pixel_trace_and_cropped_partitions_are_bounded() {
+    let pixel = report(&["video", "pixel", HEVC, "--record", "5", "--xy", "20,30"]);
+    assert_eq!(pixel["data"]["native"]["value"], 179);
+    let trace = report(&[
+        "video", "trace", HEVC, "--record", "5", "--xy", "20,30", "--depth", "1",
+    ]);
+    let graph = &trace["data"]["graph"];
+    assert_eq!(graph["schema"], "yams.pixel-dependencies.v1");
+    assert_eq!(graph["nodes"][0]["value"], 179);
+    assert_eq!(graph["nodes"][1]["address"]["frame"], 3);
+    let block = report(&["video", "blocks", HEVC, "--record", "5", "--xy", "0,0"]);
+    assert_eq!(block["data"]["rows"][0]["l0"]["slot"], 1);
+    let grid = report(&[
+        "video", "motion", HEVC, "--record", "5", "--limit", "2", "--cursor", "1",
+    ]);
+    assert_eq!(grid["data"]["rows"][0]["rect"]["x"], 4);
+    assert_eq!(grid["data"]["next_cursor"], 3);
+    for operation in ["blocks", "motion"] {
+        let cells = report(&[
+            "video",
+            operation,
+            VP9,
+            "--display",
+            "1",
+            "--limit",
+            "10000",
+        ]);
+        let mut covered = vec![0; 128 * 98];
+        for row in cells["data"]["rows"].as_array().unwrap() {
+            let n = |k: &str| row["rect"][k].as_u64().unwrap() as usize;
+            for y in n("y")..n("y") + n("height") {
+                for x in n("x")..n("x") + n("width") {
+                    assert!(x < 128 && y < 98);
+                    covered[128 * y + x] += 1;
+                }
+            }
+        }
+        assert!(covered.iter().all(|v| *v == 1));
+    }
+    let direct = json_status(
+        &[
+            "video",
+            "trace",
+            "../decode/tests/av1-tiles.ivf",
+            "--record",
+            "0",
+            "--xy",
+            "3,3",
+            "--depth",
+            "1",
+            "--require-complete",
+        ],
+        5,
+    );
+    assert_eq!(direct["data"]["native"]["stages"][0]["name"], "CDEF");
+    assert_eq!(direct["diagnostics"][0]["available_depth"], 0);
+}
