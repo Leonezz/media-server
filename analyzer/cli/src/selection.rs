@@ -253,6 +253,21 @@ impl Selection {
                 .is_some_and(|v| self.contains_time(v))
     }
 
+    pub fn matches_issue(
+        &self,
+        s: &AnalysisSession,
+        issue: &analyzer_core::DiagnosticIssue,
+    ) -> bool {
+        let accept = |id| s.frame(id).is_some_and(|f| self.matches(s, f));
+        !self.constrained()
+            || issue.frame_id.is_some_and(accept)
+            || issue.frame_id.is_none()
+                && issue
+                    .packet_id
+                    .and_then(|id| s.packet(id))
+                    .is_some_and(|p| p.all_frame_ids().any(accept))
+    }
+
     pub fn contains_time(&self, us: i64) -> bool {
         self.from.is_none_or(|a| a.0 <= us) && self.to.is_none_or(|b| us < b.0)
     }

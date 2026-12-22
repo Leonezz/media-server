@@ -225,165 +225,211 @@ struct DoctorDiagnosticCounts {
     info_count: usize,
 }
 
+/// A report can restrict the indexed diagnostics and include observations
+/// from an additional check without changing session navigation or issue IDs.
 #[derive(Serialize)]
-struct DoctorJsonReport<'a> {
+pub struct DoctorReport<'a> {
+    #[serde(skip)]
+    pub source: &'a AnalysisSession,
     session: &'a str,
-    summary: &'a crate::model::SessionSummary,
+    pub summary: crate::SessionSummary,
     diagnostic_counts: DoctorDiagnosticCounts,
-    tracks: &'a [crate::model::MediaTrack],
-    diagnostic_groups: &'a [crate::DiagnosticGroup],
-    diagnostics: &'a crate::SnapshotVec<crate::DiagnosticIssue>,
+    tracks: &'a [crate::MediaTrack],
+    pub diagnostic_groups: std::borrow::Cow<'a, [crate::DiagnosticGroup]>,
+    pub diagnostics: crate::SnapshotVec<crate::DiagnosticIssue>,
 }
 
 pub fn export_doctor_json(session: &AnalysisSession) -> AnalyzerResult<String> {
-    let diagnostic_groups = session.diagnostic_groups();
-    let diagnostic_counts = DoctorDiagnosticCounts {
-        total_events: session.diagnostics.len(),
-        group_count: diagnostic_groups.len(),
-        error_count: session.summary.error_count,
-        warning_count: session.summary.warning_count,
-        info_count: session.summary.info_count,
-    };
-    let report = DoctorJsonReport {
-        session: &session.name,
-        summary: &session.summary,
-        diagnostic_counts,
-        tracks: &session.tracks,
-        diagnostic_groups,
-        diagnostics: &session.diagnostics,
-    };
-    serde_json::to_string_pretty(&report).ctx(AnalyzerError::DoctorJson, |_| {
-        frame!(
-            "analyzer.doctor_json",
-            tracks = session.tracks.len(),
-            issues = session.diagnostics.len()
-        )
-    })
+    DoctorReport::new(session).json()
 }
 
 pub fn export_doctor_markdown(session: &AnalysisSession) -> String {
-    let mut out = String::new();
-    let groups = session.diagnostic_groups();
-    let total_events = session.diagnostics.len();
-    let group_word = if groups.len() == 1 { "group" } else { "groups" };
-    let _ = writeln!(out, "# YAMS Stream Doctor Report: `{}`\n", session.name);
-    let _ = writeln!(
-        out,
-        "- **Format**: {}\n- **Size**: {} bytes\n- **Duration**: {} ms\n- **Frames**: {} ({} keyframes)\n- **Diagnostics**: {} errors, {} warnings, {} observations ({total_events} total events across {} {group_word})\n",
-        session.summary.format.short_label(),
-        session.summary.total_bytes,
-        session.summary.duration_ms,
-        session.summary.frame_count,
-        session.summary.keyframe_count,
-        session.summary.error_count,
-        session.summary.warning_count,
-        session.summary.info_count,
-        groups.len(),
-    );
+    DoctorReport::new(session).markdown()
+}
 
-    let _ = writeln!(out, "## Tracks");
-    for track in &session.tracks {
-        let track_num = track.id.0;
-        let indexed_samples = session.indexed_samples(track.id);
-        let gop_range = session
-            .track_gop_stats(track.id)
-            .and_then(|s| crate::format_duration_range_ms(s.min_interval_ms, s.max_interval_ms));
-        if let Some(info) = &track.container_info {
-            let mut details = info.describe_details(indexed_samples);
-            if let Some(range) = gop_range {
-                let _ = write!(details, "; GOP {range}");
+impl<'a> DoctorReport<'a> {
+    pub fn new(session: &'a AnalysisSession) -> Self {
+        Self {
+            source: session,
+            session: &session.name,
+            summary: session.summary.clone(),
+            diagnostic_counts: DoctorDiagnosticCounts {
+                total_events: session.diagnostics.len(),
+                group_count: session.diagnostic_groups().len(),
+                error_count: session.summary.error_count,
+                warning_count: session.summary.warning_count,
+                info_count: session.summary.info_count,
+            },
+            tracks: &session.tracks,
+            diagnostic_groups: session.diagnostic_groups().into(),
+            diagnostics: session.diagnostics.clone(),
+        }
+    }
+
+    pub fn with_findings(
+        mut self,
+        diagnostics: crate::SnapshotVec<crate::DiagnosticIssue>,
+        groups: Vec<crate::DiagnosticGroup>,
+    ) -> Self {
+        use crate::DiagnosticSeverity;
+        let mut counts = DoctorDiagnosticCounts {
+            total_events: diagnostics.len(),
+            group_count: groups.len(),
+            error_count: 0,
+            warning_count: 0,
+            info_count: 0,
+        };
+        for issue in &diagnostics {
+            match issue.severity {
+                DiagnosticSeverity::Error => counts.error_count += 1,
+                DiagnosticSeverity::Warning => counts.warning_count += 1,
+                DiagnosticSeverity::Info => counts.info_count += 1,
             }
-            let _ = writeln!(
-                out,
-                "- `--track {track_num}` {} ({:?}, {}) — {details}",
-                track.label,
-                track.kind,
-                track.codec.short_name(),
-            );
-        } else if let Some(range) = gop_range {
-            let _ = writeln!(
-                out,
-                "- `--track {track_num}` {} ({:?}, {}) — GOP {range}",
-                track.label,
-                track.kind,
-                track.codec.short_name(),
-            );
+        }
+        self.summary.error_count = counts.error_count;
+        self.summary.warning_count = counts.warning_count;
+        self.summary.info_count = counts.info_count;
+        self.diagnostics = diagnostics;
+        self.diagnostic_groups = groups.into();
+        self.diagnostic_counts = counts;
+        self
+    }
+
+    pub fn json(&self) -> AnalyzerResult<String> {
+        serde_json::to_string_pretty(self).ctx(AnalyzerError::DoctorJson, |_| {
+            frame!(
+                "analyzer.doctor_json",
+                tracks = self.tracks.len(),
+                issues = self.diagnostics.len()
+            )
+        })
+    }
+
+    pub fn markdown(&self) -> String {
+        let session = self.source;
+        let mut out = String::new();
+        let groups = self.diagnostic_groups.as_ref();
+        let total_events = self.diagnostics.len();
+        let group_word = if groups.len() == 1 { "group" } else { "groups" };
+        let _ = writeln!(out, "# YAMS Stream Doctor Report: `{}`\n", session.name);
+        let _ = writeln!(
+            out,
+            "- **Format**: {}\n- **Size**: {} bytes\n- **Duration**: {} ms\n- **Frames**: {} ({} keyframes)\n- **Diagnostics**: {} errors, {} warnings, {} observations ({total_events} total events across {} {group_word})\n",
+            self.summary.format.short_label(),
+            self.summary.total_bytes,
+            self.summary.duration_ms,
+            self.summary.frame_count,
+            self.summary.keyframe_count,
+            self.summary.error_count,
+            self.summary.warning_count,
+            self.summary.info_count,
+            groups.len(),
+        );
+
+        let _ = writeln!(out, "## Tracks");
+        for track in &session.tracks {
+            let track_num = track.id.0;
+            let indexed_samples = session.indexed_samples(track.id);
+            let gop_range = session.track_gop_stats(track.id).and_then(|s| {
+                crate::format_duration_range_ms(s.min_interval_ms, s.max_interval_ms)
+            });
+            if let Some(info) = &track.container_info {
+                let mut details = info.describe_details(indexed_samples);
+                if let Some(range) = gop_range {
+                    let _ = write!(details, "; GOP {range}");
+                }
+                let _ = writeln!(
+                    out,
+                    "- `--track {track_num}` {} ({:?}, {}) — {details}",
+                    track.label,
+                    track.kind,
+                    track.codec.short_name(),
+                );
+            } else if let Some(range) = gop_range {
+                let _ = writeln!(
+                    out,
+                    "- `--track {track_num}` {} ({:?}, {}) — GOP {range}",
+                    track.label,
+                    track.kind,
+                    track.codec.short_name(),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "- `--track {track_num}` {} ({:?}, {})",
+                    track.label,
+                    track.kind,
+                    track.codec.short_name()
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "\n## Diagnostic Groups ({} {group_word}, {total_events} events)",
+            groups.len(),
+        );
+        if groups.is_empty() {
+            let _ = writeln!(out, "_No anomalies or observations detected._");
         } else {
-            let _ = writeln!(
-                out,
-                "- `--track {track_num}` {} ({:?}, {})",
-                track.label,
-                track.kind,
-                track.codec.short_name()
-            );
+            for group in groups {
+                let scope = group
+                    .track_id
+                    .map(|id| format!("track #{}", id.0))
+                    .or_else(|| group.stream_label.clone())
+                    .unwrap_or_else(|| "session".to_owned());
+                let worst = match (group.worst_frame_id, group.worst_packet_id) {
+                    (Some(frame), _) => format!("frame #{}", frame.0),
+                    (None, Some(packet)) => format!("packet #{}", packet.0),
+                    (None, None) => "session".to_owned(),
+                };
+                let mut details = vec![format!("{} occurrences", group.count)];
+                if let Some(range) =
+                    crate::format_duration_range_ms(group.min_measured_ms, group.max_measured_ms)
+                {
+                    details.push(format!("range {range}"));
+                }
+                if let Some(threshold) = group.threshold_ms {
+                    details.push(format!("threshold {threshold} ms"));
+                }
+                match group.worst_timestamp_ms {
+                    Some(ts) => details.push(format!("worst {worst} @ {ts} ms")),
+                    None => details.push(format!("worst {worst}")),
+                }
+                let _ = writeln!(
+                    out,
+                    "- **[{}] `{}`** ({}; {}): {} — {}",
+                    group.severity.label(),
+                    group.code,
+                    scope,
+                    details.join("; "),
+                    group.title,
+                    group.summary,
+                );
+            }
         }
-    }
 
-    let _ = writeln!(
-        out,
-        "\n## Diagnostic Groups ({} {group_word}, {total_events} events)",
-        groups.len(),
-    );
-    if groups.is_empty() {
-        let _ = writeln!(out, "_No anomalies or observations detected._");
-    } else {
-        for group in groups {
-            let scope = group
-                .track_id
-                .map(|id| format!("track #{}", id.0))
-                .or_else(|| group.stream_label.clone())
-                .unwrap_or_else(|| "session".to_owned());
-            let worst = match (group.worst_frame_id, group.worst_packet_id) {
-                (Some(frame), _) => format!("frame #{}", frame.0),
-                (None, Some(packet)) => format!("packet #{}", packet.0),
-                (None, None) => "session".to_owned(),
-            };
-            let mut details = vec![format!("{} occurrences", group.count)];
-            if let Some(range) =
-                crate::format_duration_range_ms(group.min_measured_ms, group.max_measured_ms)
-            {
-                details.push(format!("range {range}"));
+        if !self.diagnostics.is_empty() {
+            let _ = writeln!(out, "\n## All Diagnostic Events ({total_events})");
+            for issue in &self.diagnostics {
+                let frame_ref = match (issue.frame_id, issue.packet_id) {
+                    (Some(id), _) => format!("frame #{}", id.0),
+                    (None, Some(id)) => format!("packet #{}", id.0),
+                    (None, None) => "session".to_owned(),
+                };
+                let _ = writeln!(
+                    out,
+                    "- **[{}] `{}`** ({}): {} — {}",
+                    issue.severity.label(),
+                    issue.code,
+                    frame_ref,
+                    issue.title,
+                    issue.detail
+                );
             }
-            if let Some(threshold) = group.threshold_ms {
-                details.push(format!("threshold {threshold} ms"));
-            }
-            match group.worst_timestamp_ms {
-                Some(ts) => details.push(format!("worst {worst} @ {ts} ms")),
-                None => details.push(format!("worst {worst}")),
-            }
-            let _ = writeln!(
-                out,
-                "- **[{}] `{}`** ({}; {}): {} — {}",
-                group.severity.label(),
-                group.code,
-                scope,
-                details.join("; "),
-                group.title,
-                group.summary,
-            );
         }
+        out
     }
-
-    if !session.diagnostics.is_empty() {
-        let _ = writeln!(out, "\n## All Diagnostic Events ({total_events})");
-        for issue in &session.diagnostics {
-            let frame_ref = match (issue.frame_id, issue.packet_id) {
-                (Some(id), _) => format!("frame #{}", id.0),
-                (None, Some(id)) => format!("packet #{}", id.0),
-                (None, None) => "session".to_owned(),
-            };
-            let _ = writeln!(
-                out,
-                "- **[{}] `{}`** ({}): {} — {}",
-                issue.severity.label(),
-                issue.code,
-                frame_ref,
-                issue.title,
-                issue.detail
-            );
-        }
-    }
-    out
 }
 
 /// Never truncate a memory-mapped input (including through a hard link or symlink).

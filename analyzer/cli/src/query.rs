@@ -271,8 +271,7 @@ impl Plan<'_> {
             Entity::Gops => page.collect(gops(s,filter)),
             Entity::Issues => page.collect(s.diagnostics.iter()
                 .filter(|d| q.code.as_ref().is_none_or(|code| code == &d.code))
-                .filter(|d| !filter.constrained() || d.frame_id.is_some_and(accept)
-                    || d.frame_id.is_none() && d.packet_id.and_then(|id|s.packet(id)).is_some_and(|p|p.all_frame_ids().any(accept)))
+                .filter(|d|filter.matches_issue(s,d))
                 .map(|d| json!({"issue":d.id,"code":d.code,"severity":d.severity,"record":d.frame_id,
                     "packet":d.packet_id,"timestamp_ms":d.timestamp_ms,"measured_ms":d.measured_ms,
                     "threshold_ms":d.threshold_ms}))),

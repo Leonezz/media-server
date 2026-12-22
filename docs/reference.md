@@ -321,6 +321,17 @@
 - `waveform` 输出每个区间的有符号极值。`spectrogram` 输出从直流到奈奎斯特频率的各列，0 到 255 对应 −96 到 0 dBFS。两者支持 1、5、10、30 秒窗口，默认 5 秒。缺失区间见 `window.gaps`，整列缺失时数值为 `null`。`spectrum` 默认返回单帧连续采样的线性幅度，显式指定窗口时返回所选帧首个有效采样所在列的量化频谱。
 - WAV 保留原始声道顺序、采样率和 32 位浮点值。按 PTS 指定左闭右开的区间，最长 30 秒，边界按原始采样时钟就近取整。范围越界、解码缺口或配置切换导致覆盖不足时不写文件。样片的 5 到 8 秒应有每声道 144,000 个采样。
 
+#### 按范围诊断和验证解码
+
+```bash
+./yams-probe doctor --demo --check timing,references --format json --fail-on error
+./yams-probe doctor train-passage.mp4 --track 1 --from 5s --to 6s --decode --decode-limit 64 --require-complete --format json
+```
+
+不带筛选参数时保留原有报告。可用 `--check timing|references|integrity|transport` 选择时间戳、参考关系、数据完整性、传输检查，多个组用逗号分隔。筛选后的报告仅统计所选事件，文件信息和轨道清单仍描述整份输入。`--fail-on` 基于报告内的实际严重程度判断。第一条示例会输出时间戳回退，随后以 3 退出。
+
+`--decode` 额外验证音视频数据，默认按记录顺序检查 32 条，最多 512 条。记录有多幅重建图像时校验解码器给出的图像与索引一致。查看 `coverage.decode` 中的检查数、失败数、不可用数和预算外记录数。可从 `next_record` 开始下一段。解码失败计入已检查和错误数。未覆盖所有请求时，`--require-complete` 使进程以 5 退出，已触发的严重程度门槛优先。新增诊断的 ID 仅在当前报告内有效，用 `--record` 复查。异常同时保留请求记录和实际失败的前置记录。
+
 #### 输入与诊断边界
 
 桌面启动页也提供「HTTP-FLV 示例」，可演练时间戳回退和 NAL 截断。能读取轨道和原始字节的文件，仍可能因编码配置或解码预算而无法预览某些画面。
