@@ -71,6 +71,9 @@ fn main() -> ExitCode {
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
+        // The single workbench owns all tabs and jobs. A later Dock launch must
+        // start a fresh window, even on platforms that normally keep the app alive.
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             platform::language::LanguageSettings::init(cx);

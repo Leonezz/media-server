@@ -3,6 +3,12 @@
 use crate::design::layout::{Docking, Panel, Panels};
 use analyzer_app::AnalysisView;
 
+/// On a Mac, pinch is a distinct event. Even a modified trackpad scroll
+/// moves the viewport, just like a drag of the scrollbar.
+pub fn timeline_scroll_zoom(event: &gpui::ScrollEvent) -> bool {
+    !cfg!(target_os = "macos") && (event.modifiers.control || event.modifiers.platform)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Transient {
     pub drawer: Option<Panel>,

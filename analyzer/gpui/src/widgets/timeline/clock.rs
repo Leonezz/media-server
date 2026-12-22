@@ -573,7 +573,7 @@ impl Timeline {
                 };
                 let delta = if dx.abs() > dy.abs() { dx } else { dy };
                 let b = this.interaction.bounds.get();
-                let span = if ev.modifiers.control || ev.modifiers.platform {
+                let span = if crate::interaction::timeline_scroll_zoom(ev) {
                     scale.window.zoom(
                         scale.total,
                         (delta / 200.).exp().clamp(0.5, 2.),

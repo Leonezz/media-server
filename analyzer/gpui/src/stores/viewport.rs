@@ -505,6 +505,18 @@ impl VideoViewport {
         self.drag.is_some_and(|d| d.moved) && self.can_pan()
     }
 
+    /// Leave a scroll at the edge to the enclosing panel. A gesture must
+    /// never unlock the probe or turn an in-progress drag into a click.
+    pub fn scroll_by(&mut self, delta: Point<Pixels>) -> bool {
+        if !self.can_pan() || self.drag.is_some() {
+            return false;
+        }
+        let before = self.pan;
+        self.pan += delta;
+        self.clamp_pan();
+        self.pan != before
+    }
+
     pub fn press(&mut self, pos: Point<Pixels>) {
         self.drag = self.pixel_at(pos).map(|_| VideoDrag {
             start: pos,
@@ -916,6 +928,37 @@ mod tests {
         view.release(None);
         assert_eq!(view.locked, Some((320, 240)));
         assert!(!view.panning());
+    }
+
+    #[test]
+    fn scrolling_pans_both_axes_without_zooming_or_releasing_the_pixel() {
+        let mut view = preview((640, 480), 1.);
+        let delta = point(px(30.), px(-20.));
+        assert!(!view.scroll_by(delta));
+        let center = view.viewport.center();
+        view.press(center);
+        view.release(Some(center));
+        view.zoom_by(2., None);
+        let zoom = view.zoom;
+        let bounds = view.geometry().unwrap().bounds;
+        assert!(view.scroll_by(delta));
+        assert_eq!(
+            view.geometry().unwrap().bounds.origin,
+            bounds.origin + delta
+        );
+        assert_eq!(view.zoom, zoom);
+        assert_eq!(view.locked, Some((320, 240)));
+        let end = point(px(5000.), px(-5000.));
+        assert!(view.scroll_by(end));
+        assert!(!view.scroll_by(end));
+        assert_eq!(
+            view.geometry().unwrap().bounds.origin.x,
+            view.viewport.origin.x
+        );
+        assert_eq!(
+            view.geometry().unwrap().bounds.bottom(),
+            view.viewport.bottom()
+        );
     }
 
     #[test]

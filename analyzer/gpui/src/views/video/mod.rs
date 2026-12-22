@@ -25,8 +25,8 @@ use analyzer_decode::{ChannelView, DecodeState};
 use analyzer_playback::{DecodedVideoFrame, PlaneLayout, YuvMatrix};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, PinchEvent, ScrollDelta, StatefulInteractiveElement as _, Styled,
-    Window, assets::IconName, canvas, div, outline, prelude::FluentBuilder, px, rgb, size,
+    MouseButton, ParentElement, PinchEvent, StatefulInteractiveElement as _, Styled, Window,
+    assets::IconName, canvas, div, outline, prelude::FluentBuilder, px, rgb, size,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
