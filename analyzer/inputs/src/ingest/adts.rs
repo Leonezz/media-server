@@ -1,15 +1,98 @@
 use codec_aac::{
     adts::{AdtsFrame, AdtsHeader},
     errors::AACCodecError,
+    mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
 };
+use codec_common::audio::AudioConfig;
 use wire_codec::WireCodecError;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
+    AnalysisSession, FrameId,
     errors::{AnalyzerError, AnalyzerResult},
+    index::BuiltinSession,
     ingest::IngestDraft,
     source::ByteSource,
 };
+
+/// Ordinary single-block ADTS needs no auxiliary storage. Only remember
+/// in-band program changes and extra blocks that affect random access.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Index {
+    programs: imbl::OrdMap<FrameId, Option<AudioConfig>>,
+    additional_blocks: imbl::OrdMap<FrameId, u64>,
+}
+
+impl Index {
+    pub(crate) fn program(&self, id: FrameId) -> Option<&AudioConfig> {
+        self.programs.get_prev(&id)?.1.as_ref()
+    }
+
+    fn extra_before(&self, id: FrameId) -> u64 {
+        self.additional_blocks
+            .get_prev(&id)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    fn observe(
+        &mut self,
+        id: FrameId,
+        header: Option<AdtsHeader>,
+        payload: &[u8],
+        previous: Option<AdtsHeader>,
+        damaged: bool,
+    ) -> Result<(), AACCodecError> {
+        let Some(h) = header else {
+            self.end_program(id);
+            return Ok(());
+        };
+        let extra = h.number_of_raw_data_blocks_in_frame;
+        if extra > 0
+            && let Some(next) = id.0.checked_add(1)
+        {
+            self.additional_blocks
+                .insert(FrameId(next), self.extra_before(id) + u64::from(extra));
+        }
+        if h.channel_configuration != 0 || damaged {
+            self.end_program(id);
+            return Ok(());
+        }
+        let bytes = h.audio_specific_config_with_pce(payload)?;
+        if let Some(bytes) = bytes {
+            let asc = AudioSpecificConfig::parse(&bytes)?;
+            let config = AudioConfig::AAC(Box::new(asc));
+            if !self
+                .program(id)
+                .is_some_and(|old| old.same_decoder_config(&config))
+            {
+                self.programs.insert(id, Some(config));
+            }
+        } else if !previous.is_some_and(|p| {
+            p.profile == h.profile
+                && p.sampling_frequency_index == h.sampling_frequency_index
+                && p.channel_configuration == 0
+        }) {
+            self.end_program(id);
+        }
+        Ok(())
+    }
+
+    fn end_program(&mut self, id: FrameId) {
+        if self.program(id).is_some() {
+            self.programs.insert(id, None);
+        }
+    }
+}
+
+/// Ordinal of the first coded block, including earlier multi-block records.
+/// The elementary reader produces exactly one track and one frame per record.
+pub fn raw_block_index(session: &AnalysisSession, id: FrameId) -> Option<u64> {
+    if session.format != crate::formats::ADTS {
+        return None;
+    }
+    let index = &session.builtin()?.container_configs.adts;
+    Some(u64::from(session.frame(id)?.id.0) + index.extra_before(id))
+}
 
 /// Ingest raw ISO/IEC 13818-7 AAC ADTS frames (`0xFFF` syncword).
 pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
@@ -53,6 +136,7 @@ pub(super) fn ingest_aac_adts_observed(
         sample_rate,
         channels,
     );
+    let mut previous = None;
     let mut offset = 0;
     while offset < bytes.len() {
         observer.checkpoint(crate::IndexPhase::Reading {
@@ -73,9 +157,35 @@ pub(super) fn ingest_aac_adts_observed(
         let end = offset + len;
         let payload_start = offset + header.map_or(len, |h| h.payload_offset().min(len));
         let index = stream.len();
-        let summary = match &parsed {
-            Ok(_) => format!("AAC ADTS #{} ({len}B)", index),
-            Err(err) => format!(
+        let id = FrameId(
+            u32::try_from(index)
+                .map_err(|_| AnalyzerError::InvalidRange("Too many ADTS records".into()))?,
+        );
+        let adts = &mut stream.draft.container_configs.adts;
+        let observation = adts.observe(
+            id,
+            header,
+            &bytes[payload_start..end],
+            previous,
+            parsed.is_err(),
+        );
+        if observation.is_err() {
+            adts.end_program(id);
+        }
+        previous = header;
+        if index == 0
+            && let Some(AudioConfig::AAC(asc)) = adts.program(id)
+        {
+            let track = &mut stream.draft.tracks[0];
+            track.channels = asc.core_channels().map(u16::from);
+            if let (Some(rate), Some(count)) = (track.sample_rate, track.channels) {
+                track.label = format!("AAC ADTS ({rate}Hz, {count}ch)");
+            }
+        }
+        let error = parsed.as_ref().err().or_else(|| observation.as_ref().err());
+        let summary = match error {
+            None => format!("AAC ADTS #{} ({len}B)", index),
+            Some(err) => format!(
                 "AAC ADTS #{} · {} at byte {offset}",
                 index,
                 err.diagnostic_or("aac.frame").code()
@@ -86,7 +196,7 @@ pub(super) fn ingest_aac_adts_observed(
             range: offset..end,
             payload_start,
             clock: header.map(|h| (h.sample_rate, 1024 * h.block_count() as u32)),
-            damaged: parsed.is_err(),
+            damaged: error.is_some(),
             summary,
         })?;
         offset = end;
@@ -100,7 +210,7 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
-    use crate::{FrameId, PacketId, SubUnitId};
+    use crate::{PacketId, SubUnitId};
 
     const SINGLE: [u8; 9] = [0xff, 0xf1, 0x4c, 0x80, 1, 0x3f, 0xfc, 0xaa, 0xbb];
     const PROTECTED: [u8; 17] = [

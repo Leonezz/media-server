@@ -1,23 +1,22 @@
-//! AAC-LC uses the sample-bound ASC, a negotiated configuration or the selected ADTS header.
-use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame};
+//! AAC uses the sample-bound ASC, a negotiated configuration or the selected ADTS header.
+mod probe;
+
+use std::sync::Arc;
+
+use analyzer_core::{AnalysisSession, FrameId, FrameKind, InspectView, MediaFrame, SubUnit};
+use analyzer_inputs::{codecs::AAC_ID, units};
+use analyzer_playback::{AudioPurpose, FrameError, MAX_ANALYSIS_RECORDS};
 use codec_aac::{
     adts::AdtsFrame,
-    mpeg4_configuration::audio_specific_config::{
-        AudioSpecificConfig, audio_object_type::AudioObjectType,
-    },
-    raw_data_block::RawDataBlockPrefix,
-};
-use symphonia_codec_aac::AacDecoder as Decoder;
-use symphonia_core::{
-    codecs::audio::{AudioCodecParameters, AudioDecoder as _, well_known::CODEC_ID_AAC},
-    packet::PacketRef,
-    units::{Duration, Timestamp},
+    decode::{Decoder, WindowShape},
+    mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+    raw_data_block::LcConfig,
 };
 use tokio_util::bytes::Bytes;
-use wire_codec::{BitDecode, MsbBitReader, WireDecode};
+use wire_codec::InspectFocus;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use crate::audio::{Access, Position, check};
+use crate::audio::{self, Access, MAX_PACKET_BYTES, Position, check};
 use crate::{AudioDecoder, DecodeError, DecodeResult, DecodedAudioChunk, errors::AudioIssue};
 
 /// A contiguous run keeps the decoder's overlap buffer. A seek replays a bounded
@@ -33,17 +32,20 @@ struct Stream {
     decoder: Decoder,
 }
 
+fn is_adts(session: &AnalysisSession, frame: &MediaFrame) -> bool {
+    frame.sub_units.iter().any(|&id| {
+        session
+            .sub_unit(id)
+            .is_some_and(|unit| unit.kind == units::AAC_ADTS_FRAME)
+    })
+}
+
 fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioIssue> {
     if frame.kind != FrameKind::Audio || frame.codec != analyzer_inputs::codecs::AAC {
         return Err(AudioIssue::Unsupported("Expected an AAC audio frame"));
     }
     let damaged = frame.is_corrupted || frame.payload_range.is_empty();
-    let adts = frame.sub_units.iter().any(|&id| {
-        session
-            .sub_unit(id)
-            .is_some_and(|unit| unit.kind == analyzer_inputs::units::AAC_ADTS_FRAME)
-    });
-    if !adts {
+    if !is_adts(session, frame) {
         if damaged {
             return Err(AudioIssue::Damaged);
         }
@@ -104,68 +106,221 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> Result<Bytes, AudioI
         if damaged {
             return Err(AudioIssue::Damaged);
         }
-        if header.block_count() != 1 {
-            return Err(AudioIssue::Unsupported(
-                "ADTS with multiple raw data blocks",
-            ));
-        }
         if header.aac_frame_length != bytes.len()
             || frame.payload_range.start != frame.byte_range.start + header.payload_offset()
             || frame.payload_range.end != frame.byte_range.end
         {
             return Err(AudioIssue::AdtsRange);
         }
-        header
-            .audio_specific_config()
-            .map(|asc| Bytes::copy_from_slice(&asc))
-            .ok_or(AudioIssue::Unsupported(
-                "ADTS with an in-band program config element",
-            ))
+        if let Some(asc) = header.audio_specific_config() {
+            return Ok(Bytes::copy_from_slice(&asc));
+        }
+        if let Some(codec_common::audio::AudioConfig::AAC(asc)) =
+            analyzer_inputs::effective_audio_config(session, frame.id)
+        {
+            return asc.to_bytes().diagnose(AudioIssue::AacHeader);
+        }
+        Err(AudioIssue::MissingHeader)
     }
 }
 
+fn checked_config(bytes: &[u8]) -> Result<LcConfig, AudioIssue> {
+    let asc = AudioSpecificConfig::parse(bytes).diagnose(AudioIssue::ObjectType)?;
+    Ok(LcConfig::try_from(&asc)?)
+}
+
 fn open_decoder(config: &[u8]) -> Result<Decoder, AudioIssue> {
-    let object_type = AudioObjectType::decode_bits(&mut MsbBitReader::new(config))
-        .diagnose(AudioIssue::ObjectType)?;
-    if !analyzer_inputs::model::supports_aac_preview_profile(object_type) {
-        return Err(AudioIssue::Unsupported("Only AAC-LC is supported"));
+    // A capture can start mid-stream without the preceding window shape.
+    // Use the sine left half for an unprimed seek, as in FFmpeg. A warm
+    // decoder always uses the previous block's signalled right half.
+    Ok(Decoder::new(checked_config(config)?).with_initial_window_shape(WindowShape::Sine))
+}
+
+// PNS needs the same noise realization on a seek and during continuous
+// decoding. Interleaved video, network packet numbers and config records
+// must not enter the ordinal of a coded block.
+fn ordinal(session: &AnalysisSession, frame: &MediaFrame) -> u64 {
+    if let Some(index) = analyzer_inputs::ingest::adts::raw_block_index(session, frame.id) {
+        return index;
     }
-    let mut params = AudioCodecParameters::new();
-    params
-        .for_codec(CODEC_ID_AAC)
-        .with_extra_data(config.into());
-    Ok(Decoder::try_new(&params, &Default::default())?)
+    let track = session.track_frames(frame.track_id);
+    let index = track.partition_point(|&id| id < frame.id);
+    let start = session
+        .sample_binding(frame)
+        .configuration
+        .map_or(0, |configuration| {
+            track.partition_point(|&id| id <= configuration)
+        });
+    index.saturating_sub(start) as u64
+}
+
+enum Sample {
+    Adts(Bytes),
+    Raw(Bytes),
+}
+
+impl Sample {
+    fn read(access: &Access<'_>) -> Result<Self, AudioIssue> {
+        Ok(if is_adts(access.session, access.frame) {
+            // The ADTS decoder owns block boundaries and CRC coverage.
+            Self::Adts(
+                access
+                    .session
+                    .source
+                    .slice_bytes(access.frame.byte_range.clone())?,
+            )
+        } else {
+            Self::Raw(
+                access
+                    .session
+                    .sample_bytes(access.frame, MAX_PACKET_BYTES)?,
+            )
+        })
+    }
+
+    fn pcm(self, decoder: &mut Decoder) -> Result<Vec<f32>, codec_aac::decode::DecodeError> {
+        match self {
+            Self::Adts(bytes) => decoder.decode_adts_pcm(bytes),
+            Self::Raw(bytes) => decoder.decode_pcm(bytes),
+        }
+    }
 }
 
 fn feed(
     decoder: &mut Decoder,
-    session: &AnalysisSession,
-    frame: &MediaFrame,
-) -> Result<RawDataBlockPrefix, AudioIssue> {
-    let payload = session.sample_bytes(frame, 1024 * 1024)?;
-    let prefix =
-        RawDataBlockPrefix::decode_exact(payload.clone()).diagnose(AudioIssue::AacBlock)?;
-    if payload.len() < 2 || prefix.starts_with_end() {
-        return Err(AudioIssue::MissingChannels);
-    }
-    let packet = PacketRef::new(
-        frame.track_id.0,
-        Timestamp::new(frame.pts_ms),
-        Duration::new(frame.duration_ms.unwrap_or(0).max(0) as u64),
-        &payload,
-    );
-    decoder
-        .decode_ref(&packet)
-        .map(|_| prefix)
-        .ctx(AudioIssue::AacBackend, |_| {
-            // A failed packet has no samples. The decoder still owns the stream's PCM layout.
-            let buf = decoder.last_decoded();
-            frame!(
-                "aac.decode",
-                rate_hz = buf.spec().rate(),
-                channels = buf.spec().channels().count()
+    access: &Access<'_>,
+    purpose: AudioPurpose,
+) -> Result<DecodedAudioChunk, AudioIssue> {
+    let sample = Sample::read(access)?;
+    decoder.set_frame_index(ordinal(access.session, access.frame));
+    let sample_rate = decoder.sample_rate();
+    let channels = decoder.channels();
+    let context = |error: &codec_aac::decode::DecodeError| {
+        frame!("aac.decode", rate_hz = sample_rate, channels).with_reason(error.diagnostic())
+    };
+    let (samples, layout, probe) = match (purpose, sample) {
+        (AudioPurpose::Analysis, Sample::Raw(payload)) => {
+            let bytes = 0..payload.len();
+            let decoded = decoder
+                .decode(payload)
+                .ctx(AudioIssue::AacBackend, context)?;
+            let layout = probe::layout(decoder.config(), decoder.channels())?;
+            let (samples, probe) = probe::build(
+                access,
+                decoded,
+                &layout,
+                decoder.sample_rate(),
+                decoder.config(),
+                bytes,
+            )?;
+            (samples, layout, Some(probe))
+        }
+        (AudioPurpose::Analysis, Sample::Adts(bytes)) => {
+            let blocks = decoder
+                .decode_adts(bytes)
+                .ctx(AudioIssue::AacBackend, context)?;
+            let layout = probe::layout(decoder.config(), decoder.channels())?;
+            let (samples, probe) = probe::adts(
+                access,
+                blocks,
+                &layout,
+                decoder.sample_rate(),
+                decoder.config(),
+            )?;
+            (samples, layout, Some(probe))
+        }
+        (AudioPurpose::Pcm, sample) => {
+            let pcm = sample.pcm(decoder).ctx(AudioIssue::AacBackend, context)?;
+            (
+                pcm,
+                probe::layout(decoder.config(), decoder.channels())?,
+                None,
             )
-        })
+        }
+    };
+    let probe = probe.map(|mut probe| {
+        probe.fields.push((
+            "Samples per channel",
+            (samples.len() / layout.len()).to_string(),
+        ));
+        Arc::new(probe)
+    });
+    Ok(DecodedAudioChunk {
+        gaps: Vec::new(),
+        sample_rate: decoder.sample_rate(),
+        layout,
+        samples,
+        probe,
+    })
+}
+
+/// Two predecessors restore the window shape and overlap for LC. SBR/PS
+/// headers and envelope deltas can depend on a more distant access unit.
+/// Only replay within the same track, configuration and uninterrupted run.
+fn prime(
+    access: &Access<'_>,
+    asc: &Bytes,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<Decoder, AudioIssue> {
+    let mut decoder = open_decoder(asc)?;
+    let mut depth = 0;
+    // A new SBR header resets the transmitted tables, but neither the
+    // QMF synthesis delay nor the PS decorrelator. Warm those filters
+    // before the selected interval even when a fresh header is nearby.
+    const EXTENSION_HISTORY: usize = 32;
+    let mut extension = decoder.config().has_sbr();
+    for distance in 1..=MAX_ANALYSIS_RECORDS {
+        check(stop)?;
+        let prior = match access.prior(distance) {
+            Ok(Some(previous)) => previous,
+            Ok(None) | Err(AudioIssue::History(_)) => break,
+            Err(error) => return Err(error),
+        };
+        if !config(access.session, prior.frame).is_ok_and(|c| c == *asc) {
+            break;
+        }
+        depth = distance;
+        if depth < 2 || (extension && depth < EXTENSION_HISTORY) {
+            continue;
+        }
+        let sample = Sample::read(&prior)?;
+        decoder.set_frame_index(ordinal(access.session, prior.frame));
+        match sample.pcm(&mut decoder) {
+            Ok(_)
+                if depth < EXTENSION_HISTORY
+                    && (decoder.sample_rate() != decoder.config().sample_rate()
+                        || decoder.channels() != decoder.config().channels()) =>
+            {
+                extension = true;
+                decoder.reset();
+            }
+            Ok(_) => {
+                depth -= 1;
+                break;
+            }
+            Err(codec_aac::decode::DecodeError::MissingHeader { .. }) => {
+                extension = true;
+            }
+            // The decoder stages state, so no predictor survives a damaged
+            // predecessor. Resume with the next independently usable unit.
+            Err(_) => {
+                depth -= 1;
+                break;
+            }
+        }
+    }
+    for distance in (1..=depth).rev() {
+        check(stop)?;
+        let prior = access.prior(distance)?.ok_or(AudioIssue::InvalidUnit)?;
+        let sample = Sample::read(&prior)?;
+        decoder.set_frame_index(ordinal(access.session, prior.frame));
+        if sample.pcm(&mut decoder).is_err() {
+            decoder.reset();
+        }
+    }
+    check(stop)?;
+    decoder.set_frame_index(ordinal(access.session, access.frame));
+    Ok(decoder)
 }
 
 impl AudioDecoder for AacDecoder {
@@ -184,101 +339,75 @@ impl AudioDecoder for AacDecoder {
             .frame(frame_id)
             .ok_or(DecodeError::FrameNotFound(frame_id.0))?;
         let asc = config(session, frame).map_err(|issue| issue.at(frame, "aac.config"))?;
-        let access = Access::new(session, frame, analyzer_inputs::codecs::AAC_ID)
+        let access = Access::new(session, frame, AAC_ID)
             .map_err(|issue| issue.at(frame, "aac.sample"))?
             .in_coded_order();
         let mut stream = match previous.filter(|s| s.config == asc && access.follows(s.at)) {
             Some(stream) => stream,
-            None => {
-                let mut decoder =
-                    open_decoder(&asc).map_err(|issue| issue.at(frame, "aac.open"))?;
-                let mut history = Vec::with_capacity(2);
-                for distance in 1..=2 {
-                    check(cancelled).map_err(|issue| issue.at(frame, "aac.seek"))?;
-                    let prior = match access.prior(distance) {
-                        Ok(Some(previous)) => previous,
-                        Ok(None) | Err(AudioIssue::History(_)) => break,
-                        Err(issue) => return Err(issue.at(frame, "aac.seek")),
-                    };
-                    if !config(session, prior.frame).is_ok_and(|c| c == asc) {
-                        break;
-                    }
-                    history.push(prior.frame);
-                }
-                for prior in history.into_iter().rev() {
-                    if cancelled() {
-                        return Err(DecodeError::Cancelled);
-                    }
-                    if feed(&mut decoder, session, prior).is_err() {
-                        // A predictor failing inside the warm-up cannot supply
-                        // overlap. Restart at the next independently coded block.
-                        decoder =
-                            open_decoder(&asc).map_err(|issue| issue.at(frame, "aac.reopen"))?;
-                    }
-                }
-                Box::new(Stream {
-                    at: access.position,
-                    config: asc,
-                    decoder,
-                })
-            }
+            None => Box::new(Stream {
+                at: access.position,
+                decoder: prime(&access, &asc, cancelled)
+                    .map_err(|issue| issue.at(frame, "aac.seek"))?,
+                config: asc,
+            }),
         };
         if cancelled() {
             return Err(DecodeError::Cancelled);
         }
         // A failed decode must never publish the previous output or reuse a
         // partially updated decoder on the next selection.
-        let first = feed(&mut stream.decoder, session, frame)
+        let output = feed(&mut stream.decoder, &access, purpose)
             .map_err(|issue| issue.at(frame, "aac.decode"))?;
-        let buf = stream.decoder.last_decoded();
-        let sample_rate = buf.spec().rate();
-        let channels = buf.spec().channels().count();
-        let mut samples = vec![0.0_f32; buf.frames() * channels];
-        buf.copy_to_slice_interleaved(&mut samples);
-        if samples.is_empty() || !samples.iter().all(|s| s.is_finite()) {
-            return Err(AudioIssue::InvalidPcm.at(frame, "aac.pcm"));
-        }
         if cancelled() {
             return Err(DecodeError::Cancelled);
         }
-        let probe = if purpose == analyzer_playback::AudioPurpose::Analysis {
-            let asc = AudioSpecificConfig::parse(&stream.config)
-                .diagnose(AudioIssue::AacHeader)
-                .map_err(|issue| issue.at(frame, "aac.configuration"))?;
-            Some(std::sync::Arc::new(analyzer_playback::AudioProbe {
-                title: "AAC",
-                fields: vec![
-                    ("Object type", format!("{:?}", asc.audio_object_type)),
-                    ("First element", first.element_name().to_owned()),
-                    (
-                        "Channel configuration",
-                        asc.channel_configuration.to_string(),
-                    ),
-                    ("Sampling rate", format!("{sample_rate} Hz")),
-                    ("Samples per channel", buf.frames().to_string()),
-                ],
-                regions: Vec::new(),
-                sources: access
-                    .origins(0..RawDataBlockPrefix::ID_BITS as usize)
-                    .map_err(|issue| issue.at(frame, "aac.source"))?,
-            }))
-        } else {
-            None
-        };
         stream.at = access.position;
         self.active = Some(stream);
-        Ok(DecodedAudioChunk {
-            gaps: Vec::new(),
-            sample_rate,
-            layout: match channels {
-                1 => analyzer_playback::ChannelLayout::mono(),
-                2 => analyzer_playback::ChannelLayout::stereo(),
-                n => analyzer_playback::ChannelLayout::discrete(n as u16),
-            },
-            probe,
-            samples,
-        })
+        Ok(output)
     }
+}
+
+pub(super) fn inspect_unit(
+    session: &AnalysisSession,
+    unit: &SubUnit,
+    focus: Option<InspectFocus>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<InspectView, FrameError> {
+    audio::inspect(
+        session,
+        unit,
+        AAC_ID,
+        focus,
+        cancelled,
+        |access, bytes, stop| {
+            let adts = unit.kind == units::AAC_ADTS_FRAME;
+            if !adts && unit.kind != units::AAC_RAW_DATA_BLOCK {
+                return Err(AudioIssue::InvalidUnit);
+            }
+            let asc = config(session, access.frame)?;
+            let decoder = open_decoder(&asc)?;
+            // The codec returns transport-relative spans for a complete ADTS
+            // record and raw-block-relative spans for an unframed sample.
+            let inspect = |decoder: &Decoder| {
+                if adts {
+                    let report = decoder.inspect_adts(bytes.clone());
+                    (report.tree, report.parsed.err())
+                } else {
+                    let report = decoder.inspect(bytes.clone());
+                    (report.tree, report.parsed.err())
+                }
+            };
+            let (tree, error) = match inspect(&decoder) {
+                (_, Some(codec_aac::decode::DecodeError::MissingHeader { .. })) => {
+                    let coded = Access::new(session, access.frame, AAC_ID)?.in_coded_order();
+                    inspect(&prime(&coded, &asc, stop)?)
+                }
+                report => report,
+            };
+            let error = error.map(|error| error.to_string());
+            Ok((tree, error))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -299,11 +428,18 @@ mod tests {
     #[test]
     fn inventory_agrees_with_the_aac_preview_backend() {
         for (bytes, supported) in [
-            (&[0x11, 0x88][..], true),             // mono
-            (&[0x11, 0x90, 0x56, 0xe5, 0], true),  // stereo
-            (&[0x11, 0xb0, 0x56, 0xe5, 0], false), // 5.1
-            (&[0x11, 0x94], false),                // 960 samples
-            (&[0x2b, 0x11, 0x88, 0], false),       // explicit HE-AAC
+            (&[0x11, 0x88][..], true),            // mono
+            (&[0x11, 0x90, 0x56, 0xe5, 0], true), // stereo
+            (&[0x11, 0xb0, 0x56, 0xe5, 0], true), // 5.1
+            (&[0x11, 0x94], true),                // 960 samples
+            (&[0x11, 0xb8], true),                // 7.1 wide
+            (&[0x2b, 0x11, 0x88, 0], true),       // explicit HE-AAC
+            (&[0xeb, 0x09, 0x88, 0], true),       // explicit HE-AACv2
+            (&[0x11, 0xd8], true),                // 6.1
+            (&[0x11, 0xe0], true),                // 7.1
+            (&[0x11, 0xe8], true),                // 22.2
+            (&[0x11, 0xf0], true),                // 5.1.2
+            (&[0x09, 0x90], false),               // AAC Main
         ] {
             let asc = AudioSpecificConfig::parse(bytes).unwrap();
             assert_eq!(
@@ -311,6 +447,164 @@ mod tests {
                 supported
             );
             assert_eq!(open_decoder(bytes).is_ok(), supported);
+        }
+    }
+
+    fn expanded(session: &AnalysisSession, id: FrameId) -> InspectView {
+        use analyzer_core::{EntityAnchor, inspect_lineage_node};
+        let unit_id = session.frame(id).unwrap().sub_units[0];
+        let unit = session.sub_unit(unit_id).unwrap();
+        let inspect = crate::playback().unit_inspector(session, unit_id).unwrap();
+        assert!(inspect(session, unit, None, &mut || true).is_err());
+        let stack = session.resolve_lineage(EntityAnchor::SubUnit(unit_id));
+        let initial = inspect_lineage_node(session, stack.active_node().unwrap()).unwrap();
+        let region = initial.region_for_unit(session, unit_id).unwrap();
+        let page = inspect(session, unit, None, &mut || false).unwrap();
+        let view = initial.with_unit_page(session, region, page).unwrap();
+        assert_eq!(initial.raw_bytes, view.raw_bytes);
+        assert!(!initial.unit_loaded(unit_id));
+        assert!(view.unit_loaded(unit_id));
+        assert!(
+            view.unit_error(unit_id).is_none(),
+            "{:?}",
+            view.unit_error(unit_id)
+        );
+        assert!(!view.tree.output_budget_exhausted);
+        view
+    }
+
+    #[test]
+    fn he_aac_replays_differential_headers_and_preserves_the_output_clock() {
+        // Six Apple AudioToolbox ADTS packets, synthesized 440/880 Hz
+        // stereo at 48 kHz, aach 64 kbit/s and aacp 32 kbit/s. The four
+        // independent FFmpeg f32le values belong to the last output block.
+        for (data, profile, reference) in [
+            (
+                include_bytes!("test_he_aac.aac").as_slice(),
+                "HE-AAC",
+                [0.231101, -0.156782, -0.159866, 0.065460],
+            ),
+            (
+                include_bytes!("test_he_aac_v2.aac").as_slice(),
+                "HE-AACv2",
+                [0.212194, -0.163789, -0.145633, 0.056075],
+            ),
+        ] {
+            let session =
+                analyzer_inputs::Inputs::from_bytes("he.aac", Bytes::from_static(data), None)
+                    .unwrap();
+            assert_eq!(session.frames.len(), 6);
+            let mut playback = AacDecoder::default();
+            let mut last = None;
+            for frame in session.frames.iter() {
+                let chunk = playback
+                    .decode_request(&session, frame.id, AudioPurpose::Pcm, &mut || false)
+                    .unwrap();
+                assert!(chunk.probe.is_none());
+                assert_eq!(chunk.sample_rate, 48_000);
+                assert_eq!(chunk.layout, analyzer_playback::ChannelLayout::stereo());
+                assert_eq!(chunk.samples.len(), 4096);
+                assert_eq!(session.audio_duration_us(frame.id), Some(42_667));
+                last = Some(chunk.samples);
+            }
+            let seek = decode(&session, FrameId(5));
+            let continuous = last.unwrap();
+            for (i, expected) in [6, 1223, 2456, 3317].into_iter().zip(reference) {
+                assert!(
+                    (continuous[i] - expected).abs() < 0.00001,
+                    "{profile} sample {i} = {}",
+                    continuous[i]
+                );
+            }
+            let peak_difference = seek
+                .samples
+                .iter()
+                .zip(&continuous)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0_f32, f32::max);
+            assert!(
+                peak_difference < 1e-5,
+                "{profile} seek error {peak_difference}"
+            );
+            let probe = seek.probe.unwrap();
+            assert!(probe.fields.contains(&("Object type", profile.into())));
+            assert!(
+                probe
+                    .regions
+                    .iter()
+                    .all(|r| !r.samples.is_empty() && r.samples.end <= 2048)
+            );
+            let plots = || probe.regions.iter().flat_map(|r| &r.series);
+            assert!(plots().any(|s| s.label == "Envelope energy" && !s.values.is_empty()));
+            assert_eq!(
+                plots().any(|s| s.label == "Inter-channel coherence"),
+                profile == "HE-AACv2"
+            );
+            let view = expanded(&session, FrameId(5));
+            assert!(view.tree.find_by_path("bs_header_flag").is_some());
+            assert!(view.tree.find_by_path("global_gain").is_some());
+            if profile == "HE-AACv2" {
+                assert!(view.tree.find_by_path("enable_ps_header").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn contextual_channel_streams_and_overlap_use_the_original_payload() {
+        use wire_codec::{BitHit, SyntaxValue};
+        let adts = adts();
+        let flv =
+            analyzer_inputs::Inputs::from_bytes("tone.flv", build_demo_flv_bytes(), None).unwrap();
+        for session in [&adts, &flv] {
+            let frame = session
+                .frames
+                .iter()
+                .filter(|f| f.kind == FrameKind::Audio)
+                .nth(1)
+                .unwrap();
+            let unit = session.sub_unit(frame.sub_units[0]).unwrap();
+            let view = expanded(session, frame.id);
+            let start = (frame.payload_range.start - unit.byte_range.start) * 8;
+            let id = view.tree.find_by_path("element[0].id_syn_ele").unwrap();
+            assert_eq!(id.span.start.to_wire_bits() as usize, start);
+            assert_eq!(id.span.wire_bits(), 3);
+            let field = view.tree.find_by_path("global_gain").unwrap();
+            assert_eq!(
+                view.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+            let chunk = decode(session, frame.id);
+            let probe = chunk.probe.unwrap();
+            let region = &probe.regions[0];
+            let global = region
+                .fields
+                .iter()
+                .find(|f| f.0 == "global_gain")
+                .unwrap()
+                .1
+                .parse::<u64>()
+                .unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(global));
+            let plot = |name: &str| {
+                &region
+                    .series
+                    .iter()
+                    .find(|p| p.label == name)
+                    .unwrap()
+                    .values
+            };
+            assert_eq!(plot("Quantized coefficients").len(), 1024);
+            assert_eq!(plot("Inverse MDCT").len(), 2048);
+            assert_eq!(plot("Windowed block").len(), 2048);
+            let previous = plot("Prior overlap");
+            assert!(previous.iter().any(|&x| x != 0.));
+            for (i, (&head, &tail)) in plot("Windowed block").iter().zip(previous).enumerate() {
+                assert_eq!(head + tail, chunk.samples[i * 2]);
+                assert_eq!(chunk.samples[i * 2], plot("PCM")[i]);
+            }
+            assert!(region.sources.iter().all(|o| o.frame_id == frame.id
+                && o.bits.start >= frame.payload_range.start as u64 * 8
+                && o.bits.end <= frame.payload_range.end as u64 * 8));
         }
     }
 
@@ -441,7 +735,7 @@ mod tests {
         // A silent FFmpeg AAC-LC access unit, 44.1 kHz mono.
         for head in [
             &[0xff, 0xf1, 0x50, 0x40, 0x01, 0x7f, 0xfc][..],
-            &[0xff, 0xf0, 0x50, 0x40, 0x01, 0xbf, 0xfc, 0, 0][..],
+            &[0xff, 0xf0, 0x50, 0x40, 0x01, 0xbf, 0xfc, 0x2a, 0x42][..],
         ] {
             let bytes = [head, &[1, 0x18, 0x20, 7]].concat();
             let session =
@@ -473,7 +767,197 @@ mod tests {
     }
 
     #[test]
-    fn adts_decoder_checks_frame_boundaries_and_rejects_unsupported_layouts() {
+    fn a_multi_block_record_preserves_per_block_timing_sources_and_seek_history() {
+        let original = adts();
+        let first = &original.frames[0];
+        let mut bytes = original
+            .source
+            .slice(first.byte_range.start..first.payload_range.start)
+            .unwrap()
+            .to_vec();
+        let mut block_starts = Vec::new();
+        for frame in original.frames.iter().take(3) {
+            block_starts.push(bytes.len());
+            bytes.extend_from_slice(original.source.slice(frame.payload_range.clone()).unwrap());
+        }
+        let size = bytes.len();
+        bytes[3] = (bytes[3] & 0xfc) | ((size >> 11) as u8 & 3);
+        bytes[4] = (size >> 3) as u8;
+        bytes[5] = (bytes[5] & 31) | (((size & 7) as u8) << 5);
+        bytes[6] = (bytes[6] & 0xfc) | 2;
+        bytes.extend_from_slice(
+            original
+                .source
+                .slice(original.frames[3].byte_range.start..original.source.as_slice().len())
+                .unwrap(),
+        );
+        let source = analyzer_inputs::Inputs::from_bytes("three.aac", bytes.into(), None).unwrap();
+        let id = FrameId(0);
+        assert_eq!(source.audio_duration_us(id), Some(64_000));
+        assert_eq!(ordinal(&source, &source.frames[1]), 3);
+        let chunk = decode(&source, id);
+        assert_eq!(chunk.samples.len(), 3 * 1024 * 2);
+        let pcm = AacDecoder::default()
+            .decode_request(&source, id, AudioPurpose::Pcm, &mut || false)
+            .unwrap();
+        assert!(pcm.probe.is_none());
+        assert_eq!(pcm.samples, chunk.samples);
+        let probe = chunk.probe.unwrap();
+        let view = expanded(&source, id);
+        let mut sequential = AacDecoder::default();
+        for (i, start) in block_starts.into_iter().enumerate() {
+            let expected = sequential
+                .decode_audio(&original, FrameId(i as u32))
+                .unwrap();
+            assert_eq!(&chunk.samples[i * 2048..(i + 1) * 2048], expected.samples);
+            let src = &probe.sources[i];
+            assert_eq!(src.bits, (start * 8) as u64..(start * 8 + 3) as u64);
+            let block = view
+                .tree
+                .find_by_path(&format!("raw_data_blocks.block[{i}].raw_data_block"))
+                .unwrap();
+            assert_eq!(block.span.byte_range().start, start);
+            assert!(
+                probe
+                    .regions
+                    .iter()
+                    .any(|region| region.label.starts_with(&format!("Block {i} · "))
+                        && region.samples == (i * 1024..(i + 1) * 1024))
+            );
+        }
+        assert_seek_matches(&decode(&source, FrameId(1)), &decode(&original, FrameId(3)));
+    }
+
+    #[test]
+    fn two_protected_blocks_do_not_expose_crc_words_as_audio() {
+        // Independent CRC-16 for the ADTS header and two identical mono
+        // silent single-channel elements. Each position includes its CRC.
+        let data = Bytes::from_static(&[
+            0xff, 0xf0, 0x50, 0x40, 0x02, 0xff, 0xfd, 0, 6, 0x25, 0x8d, 1, 0x18, 0x20, 7, 0xd1,
+            0x87, 1, 0x18, 0x20, 7, 0xd1, 0x87,
+        ]);
+        let session = analyzer_inputs::Inputs::from_bytes("protected.aac", data, None).unwrap();
+        let chunk = decode(&session, FrameId(0));
+        assert_eq!(chunk.samples, vec![0.; 2048]);
+        let probe = chunk.probe.unwrap();
+        assert_eq!(probe.sources[0].bits, 88..91);
+        assert_eq!(probe.sources[1].bits, 136..139);
+        let view = expanded(&session, FrameId(0));
+        let crc = view
+            .tree
+            .find_by_path("block[1].raw_data_block_crc")
+            .unwrap();
+        assert_eq!(crc.span.byte_range(), 21..23);
+        assert!(
+            probe
+                .regions
+                .iter()
+                .flat_map(|r| &r.sources)
+                .all(|src| src.bits.end <= 120 || src.bits.start >= 136 && src.bits.end <= 168)
+        );
+    }
+
+    #[test]
+    fn a_coupling_source_drives_two_declared_speakers_with_distinct_gains() {
+        // PCE declares 5.1 and a dependent CCE. All six program inputs are
+        // silent. The CCE feeds the front pair with unity and 2× gains.
+        let frame = &[
+            0xff, 0xf1, 0x4c, 0x0, 0x5, 0xdf, 0xfc, 0xa0, 0x99, 0x0, 0xa0, 0x40, 0x21, 0x10, 0x0,
+            0x0, 0x0, 0xc8, 0x0, 0x1, 0x3, 0x20, 0x0, 0xc, 0x80, 0x0, 0x11, 0x32, 0x0, 0x0, 0xc8,
+            0x0, 0x3, 0x6, 0x40, 0x0, 0x10, 0x4, 0x3b, 0xbc, 0x2, 0xc0, 0xa1, 0x8, 0x41, 0x9c,
+        ];
+        let session =
+            analyzer_inputs::Inputs::from_bytes("coupling.aac", frame.repeat(4).into(), None)
+                .unwrap();
+        let view = expanded(&session, FrameId(0));
+        let field = view
+            .tree
+            .find_by_path("gain_list[1].common_gain_element")
+            .unwrap();
+        let mut decoder = AacDecoder::default();
+        let mut peaks = [0_f32; 6];
+        for id in 0..4 {
+            let chunk = decoder.decode_audio(&session, FrameId(id)).unwrap();
+            assert_eq!(chunk.layout.len(), 6);
+            for row in chunk.samples.as_chunks::<6>().0 {
+                for (peak, &sample) in peaks.iter_mut().zip(row) {
+                    *peak = peak.max(sample.abs());
+                }
+            }
+            let probe = chunk.probe.unwrap();
+            let region = |label: &str| probe.regions.iter().find(|r| r.label == label).unwrap();
+            assert_eq!(region("CCE 0 → FL").series[0].values, [1.]);
+            let right = region("CCE 0 → FR");
+            assert_eq!(right.series[0].values, [2.]);
+            assert!(
+                right
+                    .fields
+                    .contains(&("Coupling point", "After TNS".into()))
+            );
+            if id == 0 {
+                assert!(
+                    right
+                        .sources
+                        .iter()
+                        .any(|s| s.bits.contains(&field.span.start.to_wire_bits()))
+                );
+            }
+        }
+        // Independent FFmpeg f32le peak measurements on the four records.
+        assert!((peaks[0] - 0.1249906).abs() < 1e-6);
+        assert!((peaks[1] - 0.2499812).abs() < 1e-6);
+        assert_eq!(peaks[2..], [0.; 4]);
+    }
+
+    #[test]
+    fn adts_program_applies_to_later_frames_and_stops_at_a_configuration_change() {
+        // A stereo PCE, followed by a frame with channelConfiguration=0 and no PCE.
+        // The same raw blocks are valid with a conventional stereo ADTS header.
+        let mut bytes = DEMO_AAC_ADTS.to_vec();
+        let header = codec_aac::adts::AdtsHeader::parse(&bytes).unwrap();
+        let mut program = vec![0xa0, 0x98, 0x80, 0, 4, 0, 0];
+        let first_len = header.aac_frame_length + program.len();
+        let second_start = first_len;
+        let third_start = second_start
+            + codec_aac::adts::AdtsHeader::parse(&bytes[header.aac_frame_length..])
+                .unwrap()
+                .aac_frame_length;
+        bytes.splice(
+            header.payload_offset()..header.payload_offset(),
+            program.drain(..),
+        );
+        bytes[3] = (first_len >> 11) as u8 & 3;
+        bytes[4] = (first_len >> 3) as u8;
+        bytes[5] = (bytes[5] & 31) | (((first_len & 7) as u8) << 5);
+        bytes[second_start + 3] &= 0x3f;
+        assert_eq!(
+            codec_aac::adts::AdtsHeader::parse(&bytes[third_start..])
+                .unwrap()
+                .channel_configuration,
+            2
+        );
+        let source =
+            analyzer_inputs::Inputs::from_bytes("program.aac", bytes.into(), None).unwrap();
+        let reference = adts();
+        assert_eq!(source.tracks[0].channels, Some(2));
+        for id in [FrameId(0), FrameId(1)] {
+            assert_eq!(source.audio_properties(id).unwrap().channels, Some(2));
+            let asc = config(&source, &source.frames[id.0 as usize]).unwrap();
+            assert_eq!(checked_config(&asc).unwrap().layout(), 0);
+            assert_seek_matches(&decode(&source, id), &decode(&reference, id));
+        }
+        assert!(analyzer_inputs::effective_audio_config(&source, FrameId(2)).is_none());
+        let view = expanded(&source, FrameId(0));
+        assert!(
+            view.tree
+                .nodes
+                .iter()
+                .any(|n| n.display_name() == "program_config_element")
+        );
+    }
+
+    #[test]
+    fn adts_decoder_checks_frame_boundaries_and_rejects_damaged_headers() {
         let session = adts();
         let mut frame = session.frames[0].clone();
         assert_eq!(&config(&session, &frame).unwrap()[..], &[0x11, 0x90]);
@@ -492,19 +976,25 @@ mod tests {
             0xff, 0xf0, 0x4c, 0x80, 2, 0x3f, 0xfd, 0, 3, 0, 1, 0xe0, 0, 2, 0xe0, 0, 3,
         ]);
         let pce = Bytes::from_static(&[0xff, 0xf1, 0x4c, 0, 1, 0x3f, 0xfc, 0xa0, 0]);
-        for bytes in [protected, pce] {
-            let session = analyzer_inputs::Inputs::from_bytes("layout.aac", bytes, None).unwrap();
-            assert!(matches!(
-                config(&session, &session.frames[0]),
-                Err(AudioIssue::Unsupported(_))
-            ));
-        }
+        let bad_crc = analyzer_inputs::Inputs::from_bytes("checksum.aac", protected, None).unwrap();
+        let error = AacDecoder::default()
+            .decode_audio(&bad_crc, FrameId(0))
+            .unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<codec_aac::decode::DecodeError>(&error),
+            Some(codec_aac::decode::DecodeError::Checksum { .. })
+        ));
+        let bad_pce = analyzer_inputs::Inputs::from_bytes("layout.aac", pce, None).unwrap();
+        assert!(matches!(
+            config(&bad_pce, &bad_pce.frames[0]),
+            Err(AudioIssue::Damaged)
+        ));
     }
 
     #[test]
     fn malformed_header_and_backend_failure_keep_their_sources_and_sample_context() {
+        use codec_aac::decode::DecodeError as BackendError;
         use codec_aac::errors::AACCodecError;
-        use symphonia_core::errors::Error as BackendError;
         use yams_diagnostics::{DiagnosticReport, find_source};
 
         let source = adts();
@@ -532,25 +1022,27 @@ mod tests {
             assert!(decoder.active.is_none());
         }
 
-        // A coupling channel element is valid framing but unsupported by Symphonia.
+        // An early ID_END cannot satisfy the two declared channels.
         let mut bytes = DEMO_AAC_ADTS.to_vec();
-        bytes[source.frames[1].payload_range.start] = 0x40;
+        bytes[source.frames[1].payload_range.start] = 0xe0;
         let broken =
             analyzer_inputs::Inputs::from_bytes("private.aac", bytes.into(), None).unwrap();
         decoder.decode_audio(&broken, FrameId(0)).unwrap();
         let error = decoder.decode_audio(&broken, FrameId(1)).unwrap_err();
         assert!(matches!(
             find_source::<BackendError>(&error),
-            Some(BackendError::Unsupported(_))
+            Some(BackendError::Layout {
+                bit: 0,
+                channels: 2
+            })
         ));
         let report = DiagnosticReport::capture(&error);
-        assert_eq!(report.code(), "aac.unsupported");
+        assert_eq!(report.code(), "aac.channel_layout");
         assert!(report.to_string().contains("stage=aac.decode"));
         assert!(report.to_string().contains("rate_hz=48000"));
         assert!(report.to_string().contains("channels=2"));
         assert!(report.to_string().contains("frame_id=1"));
         let rendered = format!("{error} {error:?} {report}");
-        assert!(!rendered.contains("coupling channel element"));
         assert!(!rendered.contains("private.aac"));
         assert!(decoder.active.is_none());
         // A failed warm-up is a prediction boundary, not a failed selection.

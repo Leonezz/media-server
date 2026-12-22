@@ -4,9 +4,7 @@ use crate::{
     AnalyzerResult, ByteSource, InputFormat, SessionBuilder, SessionOrigin, detect_format, ingest,
 };
 pub use analyzer_core::model::*;
-use codec_aac::mpeg4_configuration::audio_specific_config::{
-    AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
-};
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use tokio_util::bytes::Bytes;
 
 /// Static composition of the built-in recording readers.
@@ -70,24 +68,14 @@ pub fn supports_hevc_preview_format(chroma_idc: u8, luma_depth: u8, chroma_depth
     chroma_idc == 1 && luma_depth == chroma_depth && matches!(luma_depth, 8 | 10 | 12)
 }
 
-pub fn supports_aac_preview_profile(object_type: AudioObjectType) -> bool {
-    object_type == AudioObjectType::AACLC
-}
-
-/// Mirror Symphonia's configuration checks without constructing a decoder during indexing.
+/// Use the same checked configuration as the optional decoder. Indexing
+/// compressed samples and resolving their syntax never installs a decoder.
 pub fn aac_preview_limit(asc: &AudioSpecificConfig) -> Option<TrackCapabilityReason> {
-    // An explicit SBR/PS wrapper can contain an AAC-LC core.
-    if asc.extension_audio_object_type == AudioObjectType::SBR
-        || !supports_aac_preview_profile(asc.audio_object_type)
-    {
-        return Some(crate::codecs::aac_profile());
-    }
-    // Configuration 0 requires a program config element, unsupported even for stereo.
-    if !matches!(asc.channel_configuration, 1 | 2) {
-        return Some(crate::codecs::aac_channels(asc.channel_configuration));
-    }
-    if matches!(&asc.specific_config, SpecificConfig::Ga(ga) if ga.frame_length_flag) {
-        return Some(crate::codecs::aac_frame_length());
-    }
-    None
+    use codec_aac::raw_data_block::{LcConfig, LcConfigError};
+    LcConfig::try_from(asc).err().map(|error| match error {
+        LcConfigError::Profile => crate::codecs::aac_profile(),
+        LcConfigError::Channels(channels) => crate::codecs::aac_channels(channels),
+        LcConfigError::SampleRate => crate::codecs::aac_sample_rate(),
+        LcConfigError::CoreCoder => crate::codecs::aac_core_coder(),
+    })
 }

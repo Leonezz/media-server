@@ -203,10 +203,12 @@ fn stereo_matrix(layout: &ChannelLayout) -> Vec<[f32; 2]> {
             FrontLeft => [1., 0.],
             FrontRight => [0., 1.],
             FrontCenter => [SIDE; 2],
-            SideLeft | BackLeft => [SIDE, 0.],
-            SideRight | BackRight => [0., SIDE],
-            BackCenter => [0.5; 2],
-            Lfe | DualMonoLeft | DualMonoRight | Discrete(_) => [0.; 2],
+            SideLeft | BackLeft | FrontLeftOfCenter | TopFrontLeft | TopBackLeft | TopSideLeft
+            | BottomFrontLeft => [SIDE, 0.],
+            SideRight | BackRight | FrontRightOfCenter | TopFrontRight | TopBackRight
+            | TopSideRight | BottomFrontRight => [0., SIDE],
+            BackCenter | TopCenter | TopFrontCenter | TopBackCenter | BottomFrontCenter => [0.5; 2],
+            Lfe | Lfe2 | DualMonoLeft | DualMonoRight | Discrete(_) => [0.; 2],
         })
         .collect();
     let [left, right] = gains

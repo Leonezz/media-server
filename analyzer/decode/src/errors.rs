@@ -311,10 +311,6 @@ pub(crate) enum AudioIssue {
     InvalidHeader(u32),
     #[error("ADTS payload does not match its header")]
     AdtsRange,
-    #[error("Missing AAC channel data")]
-    MissingChannels,
-    #[error("Invalid PCM returned by AAC decoder")]
-    InvalidPcm,
     #[context(from = AnalyzerError, diagnostic)]
     #[error("Audio sample data unavailable")]
     Data,
@@ -324,9 +320,9 @@ pub(crate) enum AudioIssue {
     #[context]
     #[error("Invalid AAC sequence header")]
     AacHeader,
-    #[context]
-    #[error("Invalid AAC raw data block")]
-    AacBlock,
+    #[context(from = wire_codec::GraftError, diagnostic)]
+    #[error("Cannot expand the selected audio syntax")]
+    AudioSyntax,
     #[context]
     #[error("Unsupported AAC object type")]
     ObjectType,
@@ -336,11 +332,11 @@ pub(crate) enum AudioIssue {
     #[context]
     #[error("Invalid Opus sequence header")]
     OpusHeader,
-    #[context(from = symphonia_core::errors::Error)]
-    #[error("Cannot open AAC-LC (mono/stereo) · {}", aac_failure(.0).1)]
+    #[context(from = codec_aac::raw_data_block::LcConfigError, diagnostic)]
+    #[error("Unsupported AAC decoder configuration")]
     AacInit,
     #[context]
-    #[error("{}", aac_failure(.0).1)]
+    #[error("{}", aac_failure(.0))]
     AacBackend,
     #[context]
     #[error("Opus decoder failed")]
@@ -384,7 +380,9 @@ impl AudioIssue {
         )
         .with_reason(self.diagnostic());
         let wrap = match self {
-            Self::Unsupported(_) | Self::ObjectType(_) => DecodeError::UnsupportedTrack,
+            Self::Unsupported(_) | Self::ObjectType(_) | Self::AacInit(_) => {
+                DecodeError::UnsupportedTrack
+            }
             _ => DecodeError::DecoderFailed,
         };
         wrap(FrameError::new(
@@ -411,30 +409,32 @@ impl Diagnostic for AudioIssue {
             Self::MissingHeader => reason!("audio.missing_header"),
             Self::InvalidHeader(id) => reason!("audio.invalid_header", header_id = *id),
             Self::AdtsRange => reason!("aac.adts_range"),
-            Self::MissingChannels => reason!("aac.missing_channels"),
-            Self::InvalidPcm => reason!("aac.invalid_pcm"),
             Self::Data(source) => source.diagnostic_or("audio.data"),
             Self::Adts(source) => source.diagnostic_or("aac.adts"),
             Self::AacHeader(source) => source.diagnostic_or("aac.header"),
-            Self::AacBlock(source) => source.diagnostic_or("aac.raw_data_block"),
+            Self::AudioSyntax(source) => source.diagnostic_or("audio.syntax"),
             Self::ObjectType(source) => source.diagnostic_or("aac.object_type"),
             Self::OpusPacket(source) => source.diagnostic_or("opus.packet"),
             Self::OpusHeader(source) => source.diagnostic_or("opus.header"),
-            Self::AacInit(source) | Self::AacBackend(source) => aac_failure(source).0,
+            Self::AacInit(source) | Self::AacBackend(source) => source.diagnostic_or("aac.decoder"),
             Self::OpusBackend(source) => source.diagnostic_or("opus.decoder"),
         })
     }
 }
 
-fn aac_failure(source: &ContextError) -> (Reason, &'static str) {
-    use symphonia_core::errors::Error;
-    match find_source::<Error>(source) {
-        Some(Error::IoError(error)) => (error.diagnostic_or("aac.io"), "Cannot read AAC data"),
-        Some(Error::DecodeError(_)) => (reason!("aac.invalid_data"), "Invalid AAC data"),
-        Some(Error::Unsupported(_)) => (reason!("aac.unsupported"), "Unsupported AAC feature"),
-        Some(Error::LimitError(_)) => (reason!("aac.limit"), "AAC decoder limit exceeded"),
-        Some(Error::ResetRequired) => (reason!("aac.reset"), "AAC decoder needs a reset"),
-        _ => (reason!("aac.decoder"), "AAC decoder failed"),
+fn aac_failure(source: &ContextError) -> &'static str {
+    use codec_aac::decode::DecodeError;
+    match find_source::<DecodeError>(source) {
+        Some(DecodeError::MissingHeader { .. }) => {
+            "Missing previous AAC extension header or envelope"
+        }
+        Some(DecodeError::Unsupported { .. }) => "Unsupported AAC coding tool",
+        Some(DecodeError::FrameSize { .. }) => "AAC raw data block exceeds its channel budget",
+        Some(DecodeError::Layout { .. }) => "AAC channel elements disagree with configuration",
+        Some(DecodeError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })) => {
+            "Truncated AAC data"
+        }
+        _ => "Invalid AAC data",
     }
 }
 

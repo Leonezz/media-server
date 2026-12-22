@@ -1,0 +1,530 @@
+//! The channel stream carries coefficients in window-group order. Keep the
+//! band index separate from the deinterleaved bin and the PCM sample index.
+use analyzer_playback::{AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker};
+use codec_aac::{
+    decode::{
+        AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, WindowSequence,
+    },
+    raw_data_block::{LcConfig, RawDataBlockPrefix},
+};
+
+use crate::{audio::Access, errors::AudioIssue};
+
+pub(super) fn layout(config: LcConfig, output: usize) -> Result<ChannelLayout, AudioIssue> {
+    use codec_aac::raw_data_block::Speaker as Position;
+
+    if config.channels() == 1 && output == 2 {
+        // Parametric stereo expands a mono core after SBR.
+        return Ok(ChannelLayout::stereo());
+    }
+    if config.channels() != output {
+        return Err(AudioIssue::Configuration);
+    }
+    if config.speakers() == [Position::FrontCenter] {
+        return Ok(ChannelLayout::mono());
+    }
+    let speakers: Vec<_> = config
+        .speakers()
+        .iter()
+        .map(|speaker| match speaker {
+            Position::FrontLeft => Speaker::FrontLeft,
+            Position::FrontRight => Speaker::FrontRight,
+            Position::FrontCenter => Speaker::FrontCenter,
+            Position::Lfe => Speaker::Lfe,
+            Position::BackLeft => Speaker::BackLeft,
+            Position::BackRight => Speaker::BackRight,
+            Position::FrontLeftOfCenter => Speaker::FrontLeftOfCenter,
+            Position::FrontRightOfCenter => Speaker::FrontRightOfCenter,
+            Position::BackCenter => Speaker::BackCenter,
+            Position::SideLeft => Speaker::SideLeft,
+            Position::SideRight => Speaker::SideRight,
+            Position::TopCenter => Speaker::TopCenter,
+            Position::TopFrontLeft => Speaker::TopFrontLeft,
+            Position::TopFrontCenter => Speaker::TopFrontCenter,
+            Position::TopFrontRight => Speaker::TopFrontRight,
+            Position::TopBackLeft => Speaker::TopBackLeft,
+            Position::TopBackCenter => Speaker::TopBackCenter,
+            Position::TopBackRight => Speaker::TopBackRight,
+            Position::Lfe2 => Speaker::Lfe2,
+            Position::TopSideLeft => Speaker::TopSideLeft,
+            Position::TopSideRight => Speaker::TopSideRight,
+            Position::BottomFrontCenter => Speaker::BottomFrontCenter,
+            Position::BottomFrontLeft => Speaker::BottomFrontLeft,
+            Position::BottomFrontRight => Speaker::BottomFrontRight,
+        })
+        .collect();
+    Ok(ChannelLayout::new(speakers))
+}
+
+fn plot(label: &str, axis: &'static str, unit: &'static str, values: Vec<f32>) -> AudioSeries {
+    AudioSeries {
+        label: label.into(),
+        axis,
+        first_index: 0,
+        unit,
+        values,
+    }
+}
+
+fn spectra(ch: &ChannelEvidence) -> Vec<AudioSeries> {
+    let bands = &ch.bands;
+    let band = |label: &str, unit, f: fn(&BandEvidence) -> f32| {
+        plot(label, "Window / band", unit, bands.iter().map(f).collect())
+    };
+    let mut series = vec![
+        band("Spectral energy", "Σx²", |b| b.energy),
+        band("Scalefactor / noise / intensity index", "index", |b| {
+            b.scalefactor.into()
+        }),
+        band("Gain", "×", |b| b.gain),
+        band("Codebook", "index", |b| b.codebook.into()),
+        band("Scale bits", "bits", |b| b.scale_bits.len() as f32),
+        band("Spectral bits", "bits", |b| b.bits.len() as f32),
+        band("Scalefactor band", "band", |b| b.band.into()),
+        band("First spectral line", "line", |b| b.lines.start as f32),
+        band("Spectral lines", "lines", |b| b.lines.len() as f32),
+    ];
+    if ch.window_sequence == WindowSequence::EightShort {
+        series.push(band("Short window", "index", |b| b.window.into()));
+    }
+    if ch.ms_mask_present != 0 {
+        series.push(band("Mid/side stereo", "flag", |b| {
+            u8::from(b.mid_side).into()
+        }));
+    }
+    if bands.iter().any(|b| b.intensity) {
+        series.push(band("Intensity stereo", "flag", |b| {
+            u8::from(b.intensity).into()
+        }));
+    }
+    if bands.iter().any(|b| b.noise) {
+        series.push(band("Perceptual noise substitution", "flag", |b| {
+            u8::from(b.noise).into()
+        }));
+    }
+    series
+}
+
+pub(super) fn adts(
+    access: &Access<'_>,
+    blocks: Vec<AdtsBlock>,
+    layout: &ChannelLayout,
+    rate: u32,
+    config: LcConfig,
+) -> Result<(Vec<f32>, AudioProbe), AudioIssue> {
+    let offset = access
+        .frame
+        .payload_range
+        .start
+        .checked_sub(access.frame.byte_range.start)
+        .ok_or(AudioIssue::InvalidUnit)?;
+    let count = blocks.len();
+    let total = blocks.last().ok_or(AudioIssue::InvalidUnit)?.samples.end;
+    let mut samples = if count > 1 {
+        Vec::with_capacity(total * layout.len())
+    } else {
+        Vec::new()
+    };
+    let mut probe: Option<AudioProbe> = None;
+    for (index, block) in blocks.into_iter().enumerate() {
+        let first = block
+            .bytes
+            .start
+            .checked_sub(offset)
+            .ok_or(AudioIssue::InvalidUnit)?;
+        let bytes = first..first + block.bytes.len();
+        let (pcm, mut part) = build(access, block.frame, layout, rate, config, bytes)?;
+        if count == 1 {
+            return Ok((pcm, part));
+        }
+        for region in &mut part.regions {
+            region.label = format!("Block {index} · {}", region.label);
+            region.samples.start += block.samples.start;
+            region.samples.end += block.samples.start;
+        }
+        if let Some(probe) = &mut probe {
+            probe.regions.extend(part.regions);
+            probe.sources.extend(part.sources);
+        } else {
+            part.fields.push(("Raw data blocks", count.to_string()));
+            probe = Some(part);
+        }
+        samples.extend(pcm);
+    }
+    Ok((samples, probe.ok_or(AudioIssue::InvalidUnit)?))
+}
+
+pub(super) fn build(
+    access: &Access<'_>,
+    decoded: DecodedFrame,
+    layout: &ChannelLayout,
+    rate: u32,
+    config: LcConfig,
+    bytes: std::ops::Range<usize>,
+) -> Result<(Vec<f32>, AudioProbe), AudioIssue> {
+    let origins = |bits: std::ops::Range<usize>| {
+        if bits.end > bytes.len() * 8 {
+            return Err(AudioIssue::InvalidUnit);
+        }
+        let base = bytes.start * 8;
+        access.origins(base + bits.start..base + bits.end)
+    };
+    let n = decoded.pcm.len() / layout.len();
+    let core = self::layout(config, config.channels())?;
+    let has_ps = config.has_ps() || decoded.sbr.iter().any(|ch| ch.ps.is_some());
+    let has_sbr = config.has_sbr() || !decoded.sbr.is_empty();
+    let mut regions = Vec::new();
+    for ch in decoded.channels {
+        let channel = usize::from(ch.channel);
+        let mut sources = origins(ch.header_bits.clone())?;
+        sources.extend(origins(ch.bits.clone())?);
+        let mut series = spectra(&ch);
+        series.extend([
+            plot(
+                "Quantized coefficients",
+                "Spectral line",
+                "index",
+                ch.quantized.into_iter().map(f32::from).collect(),
+            ),
+            plot(
+                "Reconstructed spectrum",
+                "Spectral line",
+                "amplitude",
+                ch.spectrum,
+            ),
+            plot("Inverse MDCT", "Transform output", "amplitude", ch.imdct),
+            plot("Windowed block", "Window position", "FS", ch.windowed),
+            plot("Prior overlap", "Core sample", "FS", ch.overlap),
+        ]);
+        if !has_sbr {
+            series.push(plot(
+                "PCM",
+                "Core sample",
+                "FS",
+                decoded
+                    .pcm
+                    .iter()
+                    .skip(channel)
+                    .step_by(layout.len())
+                    .copied()
+                    .collect(),
+            ));
+        }
+        let speaker = core.label(channel);
+        regions.push(AudioRegion {
+            label: format!("{} {} · {speaker}", ch.element, ch.tag),
+            samples: 0..n,
+            sources,
+            fields: vec![
+                ("Window sequence", format!("{:?}", ch.window_sequence)),
+                ("Window shape", format!("{:?}", ch.window_shape)),
+                ("Window groups", format!("{:?}", ch.window_groups)),
+                ("global_gain", ch.global_gain.to_string()),
+                ("max_sfb", ch.max_sfb.to_string()),
+                ("common_window", ch.common_window.to_string()),
+                ("ms_mask_present", ch.ms_mask_present.to_string()),
+                (
+                    "PNS bands",
+                    ch.bands.iter().filter(|b| b.noise).count().to_string(),
+                ),
+                (
+                    "Intensity bands",
+                    ch.bands.iter().filter(|b| b.intensity).count().to_string(),
+                ),
+                ("TNS filters", ch.tns_filters.len().to_string()),
+                ("Pulses", ch.pulses.to_string()),
+                ("Channel stream", format!("{} bits", ch.bits.len())),
+            ],
+            series,
+        });
+        // TNS operates across spectral lines. It has no independent PCM
+        // sub-interval, even when the frame contains eight short windows.
+        for (i, filter) in ch.tns_filters.into_iter().enumerate() {
+            regions.push(AudioRegion {
+                label: format!("TNS {i} · {speaker}"),
+                samples: 0..n,
+                fields: vec![
+                    ("Window", filter.window.to_string()),
+                    (
+                        "Lines",
+                        format!("{}..{}", filter.lines.start, filter.lines.end),
+                    ),
+                    ("Order", filter.coefficients.len().to_string()),
+                    (
+                        "Direction",
+                        if filter.reverse { "Reverse" } else { "Forward" }.into(),
+                    ),
+                ],
+                sources: origins(filter.bits)?,
+                series: vec![AudioSeries {
+                    first_index: 1,
+                    ..plot("LPC coefficients", "Delay", "×", filter.coefficients)
+                }],
+            });
+        }
+    }
+    // A coupling channel contributes to one or more program channels.
+    // It has no speaker of its own. Keep the source spectrum, selection
+    // flags and gain lists separate from the post-coupling output.
+    for coupling in decoded.coupling {
+        let source = coupling.source;
+        let tag = source.tag;
+        let point = match coupling.point {
+            CouplingPoint::BeforeTns => "Before TNS",
+            CouplingPoint::AfterTns => "After TNS",
+            CouplingPoint::TimeDomain => "After overlap-add",
+        };
+        let mut series = spectra(&source);
+        series.extend([
+            plot(
+                "Quantized coefficients",
+                "Spectral line",
+                "index",
+                source.quantized.into_iter().map(f32::from).collect(),
+            ),
+            plot(
+                "Coupling spectrum",
+                "Spectral line",
+                "amplitude",
+                source.spectrum,
+            ),
+        ]);
+        if coupling.point == CouplingPoint::TimeDomain {
+            series.push(plot(
+                "Windowed block",
+                "Window position",
+                "FS",
+                source.windowed,
+            ));
+            series.push(plot("Prior overlap", "Core sample", "FS", source.overlap));
+        }
+        regions.push(AudioRegion {
+            label: format!("CCE {tag} · Source"),
+            samples: 0..n,
+            sources: origins(coupling.bits)?,
+            fields: vec![
+                ("Coupling point", point.into()),
+                ("Gain lists", coupling.targets.len().to_string()),
+                ("global_gain", source.global_gain.to_string()),
+            ],
+            series,
+        });
+        for (index, target) in coupling.targets.into_iter().enumerate() {
+            let outputs = target
+                .channels
+                .iter()
+                .map(|&i| core.label(usize::from(i)))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let mut sources = origins(target.selection_bits)?;
+            let implicit = target.bits.is_empty();
+            sources.extend(origins(target.bits)?);
+            let per_band = target.gains.len() > 1;
+            regions.push(AudioRegion {
+                label: format!("CCE {tag} → {outputs}"),
+                samples: 0..n,
+                sources,
+                fields: vec![
+                    (
+                        "Target element",
+                        format!("{} {}", target.element, target.tag),
+                    ),
+                    ("Coupling point", point.into()),
+                    ("Gain list", index.to_string()),
+                    (
+                        "Gain coding",
+                        if implicit {
+                            "Implicit unity"
+                        } else if per_band {
+                            "Per band"
+                        } else {
+                            "Common"
+                        }
+                        .into(),
+                    ),
+                ],
+                series: vec![plot(
+                    "Coupling gain",
+                    if per_band { "Window / band" } else { "Target" },
+                    "×",
+                    target.gains,
+                )],
+            });
+        }
+    }
+    // Each QMF time slot spans 32 core samples. A variable-resolution
+    // grid can extend beyond the end of the current output block.
+    let slot = 32 * n / config.samples_per_frame();
+    let interval =
+        |slots: &std::ops::Range<usize>| (slots.start * slot).min(n)..(slots.end * slot).min(n);
+    for ext in decoded.sbr {
+        let speaker = core.label(usize::from(ext.channel));
+        let extension_sources = origins(ext.bits)?;
+        let qmf_hz = config.sample_rate() as f32 / 64.;
+        let edges = |name, axis, bands: &[u8]| {
+            plot(
+                name,
+                axis,
+                "Hz",
+                bands.iter().map(|&b| f32::from(b) * qmf_hz).collect(),
+            )
+        };
+        regions.push(AudioRegion {
+            label: format!("SBR · {speaker}"),
+            samples: 0..n,
+            sources: extension_sources.clone(),
+            fields: vec![
+                (
+                    "Header",
+                    if ext.header {
+                        "In this frame"
+                    } else {
+                        "Inherited"
+                    }
+                    .into(),
+                ),
+                ("Coupling", ext.coupled.to_string()),
+                (
+                    "Crossover",
+                    format!("{} Hz · QMF {}", qmf_hz * f32::from(ext.kx), ext.kx),
+                ),
+                ("Envelopes", ext.envelopes.len().to_string()),
+            ],
+            series: vec![
+                edges("High-resolution grid", "High band edge", &ext.high_bands),
+                edges("Low-resolution grid", "Low band edge", &ext.low_bands),
+                edges("Noise grid", "Noise band edge", &ext.noise_bands),
+                plot(
+                    "Inverse filtering",
+                    "Noise band",
+                    "mode",
+                    ext.inverse_filter.iter().copied().map(f32::from).collect(),
+                ),
+                plot(
+                    "Harmonic addition",
+                    "High band",
+                    "flag",
+                    ext.harmonic
+                        .iter()
+                        .map(|&x| f32::from(u8::from(x)))
+                        .collect(),
+                ),
+            ],
+        });
+        for (i, e) in ext.envelopes.into_iter().enumerate() {
+            let samples = interval(&e.slots);
+            if samples.is_empty() {
+                continue;
+            }
+            let bands = if e.high_resolution {
+                &ext.high_bands
+            } else {
+                &ext.low_bands
+            };
+            let count = e.energy.len();
+            if bands.len() != count + 1 {
+                return Err(AudioIssue::Configuration);
+            }
+            regions.push(AudioRegion {
+                label: format!("SBR {i} · {speaker}"),
+                samples,
+                sources: extension_sources.clone(),
+                fields: vec![
+                    ("QMF slots", format!("{}..{}", e.slots.start, e.slots.end)),
+                    (
+                        "Resolution",
+                        if e.high_resolution { "High" } else { "Low" }.into(),
+                    ),
+                ],
+                series: vec![
+                    plot("Envelope energy", "SBR band", "energy", e.energy),
+                    edges("Lower edge", "SBR band", &bands[..count]),
+                    edges("Upper edge", "SBR band", &bands[1..]),
+                    plot("Noise-to-signal ratio", "Noise band", "×", e.noise),
+                ],
+            });
+        }
+        if let Some(ps) = ext.ps {
+            let sources = origins(ps.bits)?;
+            for (i, e) in ps.envelopes.into_iter().enumerate() {
+                let samples = interval(&e.slots);
+                if samples.is_empty() {
+                    continue;
+                }
+                let mut series = vec![
+                    plot("Intensity difference", "IID band", "dB", e.iid_db),
+                    plot("Inter-channel coherence", "ICC band", "ρ", e.icc),
+                    plot("Inter-channel phase", "Phase band", "rad", e.ipd),
+                    plot("Overall phase", "Phase band", "rad", e.opd),
+                ];
+                series.retain(|plot| !plot.values.is_empty());
+                let mode = |m: Option<u8>| m.map_or_else(|| "Off".into(), |v| v.to_string());
+                regions.push(AudioRegion {
+                    label: format!("Parametric stereo · {i}"),
+                    samples,
+                    sources: sources.clone(),
+                    fields: vec![
+                        (
+                            "Header",
+                            if ps.header {
+                                "In this frame"
+                            } else {
+                                "Inherited"
+                            }
+                            .into(),
+                        ),
+                        ("QMF slots", format!("{}..{}", e.slots.start, e.slots.end)),
+                        ("IID mode", mode(ps.iid_mode)),
+                        ("ICC mode", mode(ps.icc_mode)),
+                    ],
+                    series,
+                });
+            }
+        }
+    }
+    if has_sbr {
+        regions.push(AudioRegion {
+            label: "Output PCM".into(),
+            samples: 0..n,
+            sources: origins(0..bytes.len() * 8)?,
+            fields: vec![("Output rate", format!("{rate} Hz"))],
+            series: (0..layout.len())
+                .map(|i| {
+                    plot(
+                        &format!("PCM · {}", layout.label(i)),
+                        "Output sample",
+                        "FS",
+                        decoded
+                            .pcm
+                            .iter()
+                            .skip(i)
+                            .step_by(layout.len())
+                            .copied()
+                            .collect(),
+                    )
+                })
+                .collect(),
+        });
+    }
+    let profile = if has_ps {
+        "HE-AACv2"
+    } else if has_sbr {
+        "HE-AAC"
+    } else {
+        "AAC-LC"
+    };
+    let probe = AudioProbe {
+        title: "AAC",
+        fields: vec![
+            ("Object type", profile.into()),
+            ("Core sampling rate", format!("{} Hz", config.sample_rate())),
+            ("Core channels", core.len().to_string()),
+            ("First element", decoded.first_element.into()),
+            ("Channel configuration", config.layout().to_string()),
+            ("Sampling rate", format!("{rate} Hz")),
+        ],
+        sources: origins(0..RawDataBlockPrefix::ID_BITS as usize)?,
+        regions,
+    };
+    Ok((decoded.pcm, probe))
+}

@@ -151,7 +151,6 @@ image = { version = "0.25", default-features = false }
 openh264 = "0.9.10"
 openh264-sys2 = "0.9.10"
 symphonia-core = "0.6.1"
-symphonia-codec-aac = "0.6.1"
 opus = "0.4.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 

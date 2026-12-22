@@ -88,7 +88,7 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<Ac3Decoder>::default(),
         },
         AudioProvider {
-            inspect_unit: None,
+            inspect_unit: Some(aac::inspect_unit),
             codec: AAC_ID,
             create: || Box::<AacDecoder>::default(),
         },

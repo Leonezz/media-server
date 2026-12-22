@@ -283,6 +283,15 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
     fn try_from(
         value: &codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     ) -> Result<Self, Self::Error> {
+        // Explicit SBR and PS change the output clock and channel count.
+        // The core configuration still determines the compressed duration.
+        if let Ok(config) = codec_aac::raw_data_block::LcConfig::try_from(value) {
+            return Ok(Self {
+                sample_rate: SampleRate::from_hz(config.output_sample_rate()),
+                sample_format: SampleFormat::S16,
+                channels: ChannelLayout::from_count(config.output_channels() as u8),
+            });
+        }
         let sample_rate = match value.sampling_frequency_index {
             AACSamplingFrequencyIndex::Escape => {
                 let hz = value
@@ -574,6 +583,17 @@ mod tests {
             SampleRate::try_from(AACSamplingFrequencyIndex::F8000).unwrap(),
             SampleRate::Hz8000
         );
+    }
+
+    #[test]
+    fn aac_format_reports_the_signalled_output_instead_of_the_core() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        for raw in [[0x2b, 0x11, 0x88, 0], [0xeb, 0x09, 0x88, 0]] {
+            let asc = AudioSpecificConfig::parse(&raw).unwrap();
+            let fmt = AudioFormat::try_from(&asc).unwrap();
+            assert_eq!(fmt.sample_rate, SampleRate::Hz48000);
+            assert_eq!(fmt.channels, ChannelLayout::Stereo);
+        }
     }
 
     #[test]

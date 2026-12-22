@@ -1051,16 +1051,12 @@ mod tests {
         };
         assert_eq!(aac(&[0x11, 0x90]), None);
         assert_eq!(aac(&[0x11, 0x90, 0x56, 0xe5, 0]), None);
-        assert_eq!(
-            aac(&[0x11, 0xb0, 0x56, 0xe5, 0]),
-            Some(crate::codecs::aac_channels(6))
-        );
-        assert_eq!(aac(&[0x11, 0x94]), Some(crate::codecs::aac_frame_length()));
-        // The nested AAC-LC core alone does not make explicit HE-AAC playable.
-        assert_eq!(
-            aac(&[0x2b, 0x11, 0x88, 0]),
-            Some(crate::codecs::aac_profile())
-        );
+        assert_eq!(aac(&[0x11, 0xb0, 0x56, 0xe5, 0]), None);
+        assert_eq!(aac(&[0x11, 0x94]), None);
+        assert_eq!(aac(&[0x11, 0xb8]), None);
+        assert_eq!(aac(&[0x2b, 0x11, 0x88, 0]), None);
+        assert_eq!(aac(&[0xeb, 0x09, 0x88, 0]), None);
+        assert_eq!(aac(&[0x09, 0x90]), Some(crate::codecs::aac_profile()));
         assert_eq!(
             limit(crate::codecs::OPUS, OpusHead::stereo_48k(0).into()),
             None

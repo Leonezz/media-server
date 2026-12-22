@@ -25,22 +25,28 @@ pub const AC3: CodecKind = CodecKind::known(AC3_ID, "AC-3");
 pub(crate) fn aac_profile() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_aac_profile"),
-        "Preview requires AAC-LC",
+        "Preview supports AAC-LC, HE-AAC and HE-AACv2",
     ))
 }
 pub(crate) fn aac_channels(configuration: u8) -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(
         PreviewLimit::new(
             Key::literal("unsupported_aac_channels"),
-            format!("AAC preview requires mono or stereo (channelConfiguration {configuration})"),
+            format!("AAC preview does not support channelConfiguration {configuration}"),
         )
         .with_field(Key::literal("configuration"), configuration.into()),
     )
 }
-pub(crate) fn aac_frame_length() -> TrackCapabilityReason {
+pub(crate) fn aac_sample_rate() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
-        Key::literal("unsupported_aac_frame_length"),
-        "AAC preview requires 1024 samples per frame",
+        Key::literal("unsupported_aac_sample_rate"),
+        "AAC has no scalefactor band layout at this sample rate",
+    ))
+}
+pub(crate) fn aac_core_coder() -> TrackCapabilityReason {
+    TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+        Key::literal("unsupported_aac_core_coder"),
+        "AAC preview cannot use a dependent core coder",
     ))
 }
 pub(crate) fn avc_format() -> TrackCapabilityReason {
@@ -98,8 +104,8 @@ mod tests {
                 serde_json::json!({"kind":"unsupported_avc_format"}),
             ),
             (
-                aac_channels(6),
-                serde_json::json!({"kind":"unsupported_aac_channels","configuration":6}),
+                aac_channels(15),
+                serde_json::json!({"kind":"unsupported_aac_channels","configuration":15}),
             ),
             (
                 opus_mapping(42),
