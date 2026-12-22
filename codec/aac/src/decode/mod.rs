@@ -30,7 +30,7 @@ use crate::{
 pub use adts::AdtsBlock;
 use filterbank::Overlap;
 pub use sbr::{Envelope, PsEnvelope, PsEvidence, SbrEvidence};
-pub use syntax::RawDataBlock;
+pub use syntax::{CouplingEvidence, CouplingPoint, CouplingTarget, RawDataBlock};
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
@@ -174,6 +174,8 @@ pub struct DecodedFrame {
     /// given by `LcConfig::speakers`, or L/R after parametric stereo.
     pub pcm: Vec<f32>,
     pub channels: Vec<ChannelEvidence>,
+    /// Auxiliary channel elements and their actual routed gain lists.
+    pub coupling: Vec<CouplingEvidence>,
     pub sbr: Vec<SbrEvidence>,
     pub tree: Option<SyntaxTree>,
 }
@@ -181,6 +183,7 @@ pub struct DecodedFrame {
 pub struct Decoder {
     config: LcConfig,
     history: Vec<Overlap>,
+    coupling_history: Vec<Overlap>,
     sbr: Vec<sbr::Channel>,
     frame_index: u64,
     initial_window_shape: Option<WindowShape>,
@@ -195,6 +198,7 @@ impl Decoder {
         Self {
             config,
             history: Vec::new(),
+            coupling_history: Vec::new(),
             sbr: Vec::new(),
             frame_index: 0,
             initial_window_shape: None,
@@ -203,6 +207,7 @@ impl Decoder {
 
     pub fn reset(&mut self) {
         self.history.clear();
+        self.coupling_history.clear();
         self.sbr.clear();
         self.frame_index = 0;
     }
@@ -299,10 +304,11 @@ impl Decoder {
         // Stage all mutable state so an invalid block or late numerical error
         // cannot change either the overlap or the next noise vector.
         let first_element = raw.first_element;
-        let packets = std::mem::take(&mut raw.sbr);
         let mut noise = spectral::Noise::new(self.frame_index);
-        let mut channels = raw.spectra(&mut noise, evidence)?;
-        channels.sort_unstable_by_key(|e| e.channel);
+        raw.spectra(&mut noise, evidence)?;
+        let mut channels = raw.channels;
+        let mut coupling = raw.coupling;
+        let packets = raw.sbr;
         let count = self.config.channels();
         let mut pcm = vec![0.; count * self.config.samples_per_frame()];
         let mut next = Vec::with_capacity(count);
@@ -332,6 +338,23 @@ impl Decoder {
             }
             next.push(state);
         }
+        let mut coupling_history = Vec::new();
+        for cce in &mut coupling {
+            if cce.point == CouplingPoint::TimeDomain {
+                let previous = self
+                    .coupling_history
+                    .iter()
+                    .find(|v| v.tag == cce.source.tag);
+                let state = filterbank::synthesize(
+                    &mut cce.source,
+                    previous,
+                    self.initial_window_shape,
+                    evidence,
+                );
+                cce.mix_samples(&mut pcm, count, previous)?;
+                coupling_history.push(state);
+            }
+        }
         let mut sbr = Vec::new();
         let mut extension_history = Vec::new();
         if self.config.has_sbr() || !self.sbr.is_empty() || !packets.is_empty() {
@@ -343,6 +366,7 @@ impl Decoder {
         let state = Self {
             config: self.config,
             history: next,
+            coupling_history,
             sbr: extension_history,
             frame_index: self.frame_index.wrapping_add(1),
             initial_window_shape: self.initial_window_shape,
@@ -353,6 +377,7 @@ impl Decoder {
                 first_element,
                 pcm,
                 channels,
+                coupling,
                 sbr,
                 tree,
             },

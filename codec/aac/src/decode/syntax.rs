@@ -2,7 +2,10 @@
 //! ISO/IEC 14496-3 Tables 4.3–4.11 and 4.44–4.53.
 
 mod channel;
+mod coupling;
 mod extensions;
+
+pub use coupling::{CouplingEvidence, CouplingPoint, CouplingTarget};
 
 use std::ops::Range;
 
@@ -185,6 +188,7 @@ struct Element {
 #[wire_scope(element)]
 #[wire_scope(single_channel_element)]
 #[wire_scope(channel_pair_element)]
+#[wire_scope(coupling_channel_element)]
 #[wire_scope(lfe_channel_element)]
 #[wire_scope(data_stream_element)]
 #[wire_scope(program_config_element)]
@@ -200,6 +204,8 @@ pub struct RawDataBlock {
     pub first_element: &'static str,
     #[wire(skip)]
     pub(super) channels: Vec<ChannelEvidence>,
+    #[wire(skip)]
+    pub(super) coupling: Vec<CouplingEvidence>,
     #[wire(skip)]
     pub(super) sbr: Vec<sbr::Packet>,
 }
@@ -284,6 +290,7 @@ impl RawDataBlock {
         let mut block = Self {
             first_element: "",
             channels: Vec::with_capacity(config.channels()),
+            coupling: Vec::new(),
             sbr: Vec::new(),
         };
         let mut audio_index = 0;
@@ -306,6 +313,12 @@ impl RawDataBlock {
                         if block.channels.len() != config.channels() {
                             return Err(b.field_error(f.id_syn_ele, layout_error()));
                         }
+                        // A CCE can precede the channels it addresses.
+                        for coupling in &mut block.coupling {
+                            coupling
+                                .resolve(&block.channels)
+                                .map_err(|error| b.field_error(f.id_syn_ele, error))?;
+                        }
                         return Ok(true);
                     }
                     Kind::Data => {
@@ -315,13 +328,10 @@ impl RawDataBlock {
                         extensions::fill(b, &mut input, last, &mut block.sbr)
                     })?,
                     Kind::Coupling => {
-                        return Err(b.field_error(
-                            f.id_syn_ele,
-                            DecodeError::Unsupported {
-                                tool: "channel coupling",
-                                bit: start,
-                            },
-                        ));
+                        let cce = b.scope(f.coupling_channel_element, |b| {
+                            coupling::read(b, &mut input, start, &block.coupling)
+                        })?;
+                        block.coupling.push(cce);
                     }
                     Kind::ProgramConfig => {
                         if index != 0 {
@@ -376,7 +386,7 @@ impl RawDataBlock {
                 if let Some(sum) = crc.as_deref_mut() {
                     let body = start + 3..input.pos;
                     match kind {
-                        Single | Pair | LowFrequency => {
+                        Single | Pair | LowFrequency | Kind::Coupling => {
                             sum.feed(probe, body, 192);
                             if kind == Pair {
                                 let right = block.channels.last().expect("complete pair");

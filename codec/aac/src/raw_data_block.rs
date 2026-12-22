@@ -155,6 +155,11 @@ impl LcConfig {
     }
 
     #[cfg(feature = "decode")]
+    pub(crate) fn accepts_coupling(&self, tag: u8, independent: bool) -> bool {
+        self.layout != 0 || self.routing.declares_coupling(tag, independent)
+    }
+
+    #[cfg(feature = "decode")]
     pub(crate) fn validate_program(
         &self,
         pce: &crate::mpeg4_configuration::program_config_element::ProgramConfigElement,

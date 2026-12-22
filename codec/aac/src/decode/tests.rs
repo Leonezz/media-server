@@ -1,4 +1,5 @@
 mod adts;
+mod coupling;
 mod extensions;
 mod routing;
 

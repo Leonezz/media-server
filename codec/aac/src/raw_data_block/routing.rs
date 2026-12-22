@@ -82,6 +82,7 @@ pub(super) struct Routing {
     len: u8,
     speakers: [Speaker; 24],
     channels: u8,
+    coupling: [Option<bool>; 16],
 }
 
 impl Routing {
@@ -91,6 +92,7 @@ impl Routing {
             len: 0,
             speakers: [FrontCenter; 24],
             channels: 0,
+            coupling: [None; 16],
         }
     }
 
@@ -194,7 +196,21 @@ impl Routing {
             };
             output.push(Bass(speaker), Some(tag))?;
         }
+        for cc in &pce.valid_cc_elements {
+            let slot = output
+                .coupling
+                .get_mut(usize::from(cc.tag_select))
+                .ok_or(LcConfigError::Channels(0))?;
+            if slot.replace(cc.is_ind_sw).is_some() {
+                return Err(LcConfigError::Channels(0));
+            }
+        }
         output.finish()
+    }
+
+    #[cfg(feature = "decode")]
+    pub(super) fn declares_coupling(&self, tag: u8, independent: bool) -> bool {
+        self.coupling[usize::from(tag)] == Some(independent)
     }
 
     fn place(

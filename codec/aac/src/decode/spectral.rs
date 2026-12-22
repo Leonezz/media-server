@@ -1,7 +1,10 @@
 //! AAC-LC spectral reconstruction before the filterbank. See ISO/IEC
 //! 14496-3 §§4.6.1–2, 4.6.8–9 and 4.6.13.
 
-use super::{ChannelEvidence, DecodeError, RawDataBlock, TnsFilter};
+use super::{
+    ChannelEvidence, CouplingEvidence, CouplingPoint, DecodeError, RawDataBlock, TnsFilter,
+    filterbank::Overlap,
+};
 
 /// PNS specifies noise energy and correlation, leaving the random generator
 /// to the decoder. The elementary-stream ordinal chooses a repeatable vector
@@ -35,11 +38,7 @@ impl Noise {
 }
 
 impl RawDataBlock {
-    pub(super) fn spectra(
-        mut self,
-        noise: &mut Noise,
-        evidence: bool,
-    ) -> Result<Vec<ChannelEvidence>, DecodeError> {
+    pub(super) fn spectra(&mut self, noise: &mut Noise, evidence: bool) -> Result<(), DecodeError> {
         for channel in &mut self.channels {
             inverse_quantize(channel, noise);
         }
@@ -57,26 +56,99 @@ impl RawDataBlock {
                 remaining = rest;
             }
         }
+        self.channels.sort_unstable_by_key(|ch| ch.channel);
+        for coupling in &mut self.coupling {
+            inverse_quantize(&mut coupling.source, noise);
+            filter(&mut coupling.source);
+            finish(&mut coupling.source, evidence)?;
+            if coupling.point == CouplingPoint::BeforeTns {
+                coupling.mix_spectra(&mut self.channels);
+            }
+        }
         for channel in &mut self.channels {
-            for filter in &channel.tns_filters {
-                tns(&mut channel.spectrum[filter.lines.clone()], filter);
+            filter(channel);
+        }
+        for coupling in &self.coupling {
+            if coupling.point == CouplingPoint::AfterTns {
+                coupling.mix_spectra(&mut self.channels);
             }
-            if !channel.spectrum.iter().all(|v| v.is_finite()) {
-                return Err(DecodeError::NonFinite {
-                    channel: channel.channel,
-                });
-            }
-            if evidence {
-                for band in &mut channel.bands {
-                    let sum: f64 = channel.spectrum[band.lines.clone()]
-                        .iter()
-                        .map(|&v| f64::from(v).powi(2))
-                        .sum();
-                    band.energy = sum.min(f64::from(f32::MAX)) as f32;
+        }
+        for channel in &mut self.channels {
+            finish(channel, evidence)?;
+        }
+        Ok(())
+    }
+}
+
+fn filter(channel: &mut ChannelEvidence) {
+    for filter in &channel.tns_filters {
+        tns(&mut channel.spectrum[filter.lines.clone()], filter);
+    }
+}
+
+fn finish(channel: &mut ChannelEvidence, evidence: bool) -> Result<(), DecodeError> {
+    if !channel.spectrum.iter().all(|v| v.is_finite()) {
+        return Err(DecodeError::NonFinite {
+            channel: channel.channel,
+        });
+    }
+    if evidence {
+        for band in &mut channel.bands {
+            let sum: f64 = channel.spectrum[band.lines.clone()]
+                .iter()
+                .map(|&v| f64::from(v).powi(2))
+                .sum();
+            band.energy = sum.min(f64::from(f32::MAX)) as f32;
+        }
+    }
+    Ok(())
+}
+
+impl CouplingEvidence {
+    fn mix_spectra(&self, channels: &mut [ChannelEvidence]) {
+        // The CCE's own band table determines which lines it contributes.
+        // The target may use different groupings or have no coded bands.
+        for target in &self.targets {
+            for &index in &target.channels {
+                let dst = &mut channels[usize::from(index)].spectrum;
+                for (i, band) in self.source.bands.iter().enumerate() {
+                    if band.codebook == 0 {
+                        continue;
+                    }
+                    let gain = if target.gains.len() == 1 {
+                        target.gains[0]
+                    } else {
+                        target.gains[i]
+                    };
+                    for line in band.lines.clone() {
+                        dst[line] += gain * self.source.spectrum[line];
+                    }
                 }
             }
         }
-        Ok(self.channels)
+    }
+
+    /// Independent switching has its own filterbank and overlap state.
+    pub(super) fn mix_samples(
+        &self,
+        pcm: &mut [f32],
+        width: usize,
+        previous: Option<&Overlap>,
+    ) -> Result<(), DecodeError> {
+        for (i, samples) in pcm.chunks_exact_mut(width).enumerate() {
+            let signal = self.source.windowed[i] + previous.map_or(0., |p| p.samples[i]);
+            for target in &self.targets {
+                let addition = signal * target.gains[0];
+                for &channel in &target.channels {
+                    let value = &mut samples[usize::from(channel)];
+                    *value += addition;
+                    if !value.is_finite() {
+                        return Err(DecodeError::NonFinite { channel });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
