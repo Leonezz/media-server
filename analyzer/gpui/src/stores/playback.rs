@@ -174,7 +174,7 @@ impl MonitorMode {
             }
             speakers
                 if speakers.iter().any(|s| matches!(s, Discrete(_)))
-                    || speakers.iter().all(|s| matches!(s, Lfe)) =>
+                    || speakers.iter().all(|s| matches!(s, Lfe | Lfe2)) =>
             {
                 Self::Discrete
             }
@@ -790,6 +790,30 @@ mod tests {
     }
 
     #[test]
+    fn height_and_lower_channels_keep_their_side_in_a_normalized_monitor_mix() {
+        use Speaker::*;
+        let layout = ChannelLayout::new([
+            TopSideLeft,
+            TopSideRight,
+            TopFrontCenter,
+            BottomFrontLeft,
+            BottomFrontRight,
+            Lfe,
+            Lfe2,
+        ]);
+        let gains = stereo_matrix(&layout);
+        assert_eq!(gains[0], gains[3]);
+        assert_eq!(gains[1], gains[4]);
+        assert_eq!((gains[0][1], gains[1][0]), (0., 0.));
+        assert_eq!(gains[2][0], gains[2][1]);
+        assert!(gains[2][0] > 0.);
+        assert_eq!(gains[5..], [[0.; 2]; 2]);
+        for side in 0..2 {
+            assert!((gains.iter().map(|g| g[side]).sum::<f32>() - 1.).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn monitor_uses_speaker_positions_even_when_front_right_precedes_front_left() {
         use Speaker::*;
         let layout = ChannelLayout::new([FrontRight, BackCenter, FrontLeft, Lfe]);
@@ -808,6 +832,10 @@ mod tests {
                 MonitorMode::DualMono,
             ),
             (ChannelLayout::discrete(2), MonitorMode::Discrete),
+            (
+                ChannelLayout::new([Speaker::Lfe, Speaker::Lfe2]),
+                MonitorMode::Discrete,
+            ),
             (
                 ChannelLayout::new([Speaker::FrontCenter, Speaker::Discrete(1)]),
                 MonitorMode::Discrete,
