@@ -157,8 +157,8 @@ fn render_channels(
     let interactive = !comparing && tab.analysis_view == AnalysisView::Audio;
     let n = analysis.samples_per_channel;
     let sample = focus
-        .sample
-        .filter(|&i| interactive && !show_spectrum && i < n);
+        .frame_sample(n)
+        .filter(|_| interactive && !show_spectrum);
     let panel = if show_spectrum {
         panel.child(spectrum_control(services, spectrum, bin, fixed.is_some()))
     } else if interactive {

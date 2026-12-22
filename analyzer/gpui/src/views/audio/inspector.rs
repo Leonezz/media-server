@@ -172,7 +172,7 @@ fn frame_probe(analysis: &AudioAnalysis, focus: analyzer_app::AudioFocus) -> Opt
     let mut section = group();
     match focus.plot {
         AudioPlot::Waveform => {
-            let sample = focus.sample.filter(|&n| n < analysis.samples_per_channel)?;
+            let sample = focus.frame_sample(analysis.samples_per_channel)?;
             let offset = sample as f64 * 1000. / f64::from(analysis.sample_rate);
             section = section
                 .child(heading(t!("audio_sample_n", sample = sample).into_owned()))

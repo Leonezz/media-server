@@ -335,6 +335,14 @@ pub struct AudioFocus {
     pub seconds: u32,
 }
 
+impl AudioFocus {
+    /// A selection can outlive its frame. Keep it in navigation history,
+    /// but leave a shorter frame unpinned if it has no corresponding sample.
+    pub fn frame_sample(self, samples_per_channel: usize) -> Option<usize> {
+        self.sample.filter(|&i| i < samples_per_channel)
+    }
+}
+
 impl Default for AudioFocus {
     fn default() -> Self {
         Self {
