@@ -72,6 +72,8 @@ pub(crate) struct Syntax {
     configuration: bool,
     watches: &'static [&'static str],
     pub trace: fn(Bytes) -> Trace,
+    /// Fields in this syntax that need decoder context for a complete read.
+    contextual: Option<fn(&wire_codec::SyntaxNode) -> bool>,
 }
 
 impl Syntax {
@@ -112,6 +114,7 @@ const ASC: Syntax = Syntax {
     badge: "ASC",
     configuration: true,
     watches: &["audio_object_type", "sampling_frequency_index"],
+    contextual: None,
     trace: trace::<AudioSpecificConfig>,
 };
 pub(crate) const ADTS: Syntax = Syntax {
@@ -121,6 +124,7 @@ pub(crate) const ADTS: Syntax = Syntax {
     badge: "ADTS",
     configuration: false,
     watches: &["sampling_frequency_index", "aac_frame_length"],
+    contextual: None,
     trace: trace::<AdtsFrame>,
 };
 const RAW_DATA_BLOCK: Syntax = Syntax {
@@ -130,6 +134,7 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
     badge: "AAC",
     configuration: false,
     watches: &["id_syn_ele", "element_instance_tag"],
+    contextual: None,
     trace: trace::<RawDataBlockPrefix>,
 };
 const OPUS_HEAD: Syntax = Syntax {
@@ -139,6 +144,7 @@ const OPUS_HEAD: Syntax = Syntax {
     badge: "OpusHead",
     configuration: true,
     watches: &["output_channel_count", "pre_skip"],
+    contextual: None,
     trace: trace::<OpusHead>,
 };
 const DOPS: Syntax = Syntax {
@@ -148,6 +154,7 @@ const DOPS: Syntax = Syntax {
     badge: "dOps",
     configuration: true,
     watches: &["output_channel_count", "pre_skip"],
+    contextual: None,
     trace: trace::<OpusSpecificBox>,
 };
 const OPUS_PACKET: Syntax = Syntax {
@@ -157,6 +164,7 @@ const OPUS_PACKET: Syntax = Syntax {
     badge: "Opus",
     configuration: false,
     watches: &["config", "c"],
+    contextual: None,
     trace: trace::<OpusPacket>,
 };
 const MPEG_FRAME: Syntax = Syntax {
@@ -170,6 +178,7 @@ const MPEG_FRAME: Syntax = Syntax {
         "sampling_frequency_index",
         "main_data_begin",
     ],
+    contextual: Some(|node| node.desc == Mp3Frame::F.main_data.descriptor()),
     trace: trace::<Mp3Frame>,
 };
 const DAC3: Syntax = Syntax {
@@ -179,6 +188,7 @@ const DAC3: Syntax = Syntax {
     badge: "dac3",
     configuration: true,
     watches: &["fscod", "acmod", "lfeon", "bit_rate_code"],
+    contextual: None,
     trace: trace::<Ac3Config>,
 };
 const SYNCFRAME: Syntax = Syntax {
@@ -188,6 +198,7 @@ const SYNCFRAME: Syntax = Syntax {
     badge: "AC-3",
     configuration: false,
     watches: &["fscod", "frmsizecod", "acmod", "lfeon"],
+    contextual: Some(|node| node.desc == Ac3Frame::F.body.descriptor()),
     trace: trace::<Ac3Frame>,
 };
 
@@ -227,7 +238,6 @@ impl yams_diagnostics::Diagnostic for FrameError {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Framing {
-    pub contextual: fn(&wire_codec::SyntaxNode) -> bool,
     pub length: fn(&[u8]) -> Result<Option<usize>, FrameError>,
     pub parse: fn(Bytes) -> Result<ParsedFrame, FrameError>,
     pub views: &'static [ViewDescriptor],
@@ -454,7 +464,6 @@ pub(crate) static BUILTINS: &[Binding] = &[
         demuxed: demuxed::fixed,
         limit: |_| None,
         framing: Some(Framing {
-            contextual: |node| node.desc == Mp3Frame::F.main_data.descriptor(),
             length: |bytes| Ok(Mp3Frame::peek_frame_len(bytes)?),
             parse: |bytes| {
                 let frame = Mp3Frame::decode_exact(bytes)?;
@@ -489,7 +498,6 @@ pub(crate) static BUILTINS: &[Binding] = &[
         demuxed: demuxed::fixed,
         limit: |_| None,
         framing: Some(Framing {
-            contextual: |node| node.desc == Ac3Frame::F.body.descriptor(),
             length: |bytes| Ok(Ac3Frame::peek_frame_len(bytes)?),
             parse: |bytes| {
                 let frame = Ac3Frame::decode_exact(bytes)?;
@@ -535,6 +543,12 @@ fn syntaxes() -> impl Iterator<Item = &'static Syntax> {
             .into_iter()
             .flatten()
     }))
+}
+
+pub(crate) fn contextual_unit(node: &wire_codec::SyntaxNode) -> Option<SubUnitKind> {
+    syntaxes()
+        .find(|syntax| syntax.contextual.is_some_and(|matches| matches(node)))
+        .map(|syntax| syntax.kind)
 }
 
 pub(crate) fn by_target(target: InspectTarget) -> Option<&'static Syntax> {

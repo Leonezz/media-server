@@ -118,6 +118,8 @@ fn wave_mask(layout: &ChannelLayout) -> u32 {
             Speaker::FrontRight => 2,
             Speaker::FrontCenter | Speaker::Mono => 4,
             Speaker::Lfe => 8,
+            Speaker::BackLeft => 0x10,
+            Speaker::BackRight => 0x20,
             Speaker::BackCenter => 0x100,
             Speaker::SideLeft => 0x200,
             Speaker::SideRight => 0x400,
@@ -234,6 +236,17 @@ mod tests {
         for bad in [1..1, 1..5, usize::MAX - 1..usize::MAX] {
             assert!(wave_bytes(&pcm, bad).is_err());
         }
+    }
+
+    #[test]
+    fn wave_speaker_mask_distinguishes_back_and_side_channels() {
+        use Speaker::*;
+        let rear =
+            ChannelLayout::new([FrontLeft, FrontRight, FrontCenter, Lfe, BackLeft, BackRight]);
+        assert_eq!(wave_mask(&rear), 0x3f);
+        assert_eq!((rear.label(4), rear.label(5)), ("BL".into(), "BR".into()));
+        assert_eq!(wave_mask(&ChannelLayout::surround_5_1()), 0x60f);
+        assert_eq!(wave_mask(&ChannelLayout::new([BackRight, BackLeft])), 0);
     }
 
     #[test]

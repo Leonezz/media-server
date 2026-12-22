@@ -61,6 +61,8 @@
   "appearance_theme": "Theme",
   "audio_actual": "Actual window",
   "audio_analysis": "Single-frame analysis",
+  "audio_back_left": "Back left · BL",
+  "audio_back_right": "Back right · BR",
   "audio_back_center": "Back center · BC",
   "audio_bad_pcm": "Empty or invalid PCM",
   "audio_bin": "%{label} · Bin %{bin} · %{frequency} Hz",

@@ -203,8 +203,8 @@ fn stereo_matrix(layout: &ChannelLayout) -> Vec<[f32; 2]> {
             FrontLeft => [1., 0.],
             FrontRight => [0., 1.],
             FrontCenter => [SIDE; 2],
-            SideLeft => [SIDE, 0.],
-            SideRight => [0., SIDE],
+            SideLeft | BackLeft => [SIDE, 0.],
+            SideRight | BackRight => [0., SIDE],
             BackCenter => [0.5; 2],
             Lfe | DualMonoLeft | DualMonoRight | Discrete(_) => [0.; 2],
         })
@@ -771,6 +771,19 @@ mod tests {
             [0., 0., -0.25, -0.25]
         );
         assert_eq!(data.pcm.samples, original);
+    }
+
+    #[test]
+    fn rear_and_side_channels_feed_the_corresponding_monitor() {
+        use Speaker::*;
+        let gains = stereo_matrix(&ChannelLayout::new([
+            BackLeft, BackRight, SideLeft, SideRight,
+        ]));
+        assert_eq!(gains[0], gains[2]);
+        assert_eq!(gains[1], gains[3]);
+        assert_eq!((gains[0][1], gains[1][0]), (0., 0.));
+        assert!((gains[0][0] - 0.5).abs() < 1e-6);
+        assert!((gains[1][1] - 0.5).abs() < 1e-6);
     }
 
     #[test]

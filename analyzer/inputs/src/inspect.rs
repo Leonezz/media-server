@@ -70,11 +70,8 @@ impl Inspector for crate::index::SessionIndex {
         node: &wire_codec::SyntaxNode,
         enclosing: &[u8],
     ) -> Option<crate::SubUnitKind> {
-        if let Some(binding) = crate::audio::BUILTINS
-            .iter()
-            .find(|b| b.framing.is_some_and(|grammar| (grammar.contextual)(node)))
-        {
-            return Some(binding.sample?.kind);
+        if let Some(kind) = crate::audio::contextual_unit(node) {
+            return Some(kind);
         }
         self.container_configs.video.contextual(node, enclosing)
     }

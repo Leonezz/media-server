@@ -61,6 +61,8 @@
   "appearance_theme": "外观",
   "audio_actual": "实际窗口",
   "audio_analysis": "单帧分析",
+  "audio_back_left": "左后方 · BL",
+  "audio_back_right": "右后方 · BR",
   "audio_back_center": "后中置 · BC",
   "audio_bad_pcm": "PCM 为空或无效",
   "audio_bin": "%{label} · 频点 %{bin} · %{frequency} Hz",

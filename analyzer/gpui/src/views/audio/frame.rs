@@ -215,6 +215,8 @@ pub(super) fn channel_name(layout: &ChannelLayout, i: usize) -> String {
         Some(Speaker::Lfe) => t!("audio_lfe").into_owned(),
         Some(Speaker::SideLeft) => t!("audio_side_left").into_owned(),
         Some(Speaker::SideRight) => t!("audio_side_right").into_owned(),
+        Some(Speaker::BackLeft) => t!("audio_back_left").into_owned(),
+        Some(Speaker::BackRight) => t!("audio_back_right").into_owned(),
         Some(Speaker::BackCenter) => t!("audio_back_center").into_owned(),
         Some(Speaker::Discrete(n)) => {
             t!("audio_channel_n", channel = u32::from(*n) + 1).into_owned()
