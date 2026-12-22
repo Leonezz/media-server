@@ -344,6 +344,21 @@
 - `--dry-run` 不打开目标文件。上例的双轨计划从记录 310 开始，包含 102 条视频记录和 159 条音频记录。MP4 重封装时 `source_sample_bytes` 只统计输入样本，实际写出后 `file_bytes` 才包含新容器的开销。
 - 已知受损样本随计划报告，使用 `--require-complete` 时拒绝写出这样的切片。导出能力与初始化、轨道、起始样本以及源格式有关，无法切片时保留输入。
 
+#### 比较两份文件或两条记录
+
+```bash
+./yams-probe compare streams train-passage.mp4 train-clip.mp4 --format json
+./yams-probe compare timing train-passage.mp4 train-clip.mp4 --align pts --track 0 --tolerance 20ms --limit 20
+./yams-probe compare fields train-passage.mp4 --left-record 453 --right-record 451 --layer unit --path slice_header.slice_type --format json
+./yams-probe compare frames train-passage.mp4 --left-record 453 --right-record 451 --format json
+./yams-probe compare audio before.mp4 after.mp4 --from 5s --to 8s --format json
+```
+
+- `streams` 按媒体种类和出现顺序并排显示轨道属性。多轨文件可显式指定 `--left-track` 和 `--right-track`。`--left-init` 和 `--right-init` 各自提供初始化分片。
+- `timing` 在同类媒体中按 PTS、DTS 或实际到达时间找最近记录，偏差为右侧减左侧，单位为微秒。等距时取记录号较小者。不会自动平移两份文件的时间原点。超过 `--tolerance` 的行保留偏差并标为未匹配。无时钟的输入可选 `--align record` 按相同全局记录号精确匹配。
+- `fields` 和 `frames` 可显式选两条记录，省略右侧文件表示在同一份输入内比较。也可提供两份输入，仅指定左侧记录，让右侧按时钟匹配。上例的 `slice_type` 从 6 变为 5。字段比较保留各自的位坐标，支持 `--deep` 和 `--changes-only`。每侧最多比较 10,000 个语法节点，可用 `--layer` 和 `--path` 缩小范围。隐藏的文本、原始字节范围或不完整的字段不会被判定为相等。
+- `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。画面预览相等不能证明高位深原生像素完全相同。
+
 #### 输入与诊断边界
 
 桌面启动页也提供「HTTP-FLV 示例」，可演练时间戳回退和 NAL 截断。能读取轨道和原始字节的文件，仍可能因编码配置或解码预算而无法预览某些画面。
@@ -353,7 +368,7 @@
 | [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、AAC ADTS、MP3、AC-3、PCAP / PCAPNG、RTSP、SDP |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |
-| [命令行](../analyzer/cli/src/main.rs) | `info` 查看输入，`capabilities` 检查可用能力，`query` 查询索引，`inspect` 追踪语法，`video` 和 `audio` 查看解码数据，`doctor` 诊断，`capture` 抓取，`extract` 检查并写出片段。使用 `--help` 查看参数 |
+| [命令行](../analyzer/cli/src/main.rs) | `info` 查看输入，`capabilities` 检查可用能力，`query` 查询索引，`inspect` 追踪语法，`video` 和 `audio` 查看解码数据，`compare` 比较两侧数据，`doctor` 诊断，`capture` 抓取，`extract` 检查并写出片段。使用 `--help` 查看参数 |
 
 从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
 

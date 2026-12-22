@@ -28,6 +28,10 @@ pub struct Report {
     pub diagnostics: Vec<Value>,
 }
 
+pub fn source(s: &AnalysisSession) -> Value {
+    json!({"name":s.name,"revision":s.revision,"format":s.format})
+}
+
 impl Report {
     pub fn new(
         command: &str,
@@ -38,11 +42,7 @@ impl Report {
         Self {
             schema: format!("yams.{command}.v1"),
             status: "ok",
-            source: session.map_or(Value::Null, |s| {
-                json!({
-                    "name": s.name, "revision": s.revision, "format": s.format
-                })
-            }),
+            source: session.map_or(Value::Null, source),
             selection,
             data,
             coverage: json!({"complete": true}),
@@ -95,7 +95,19 @@ impl Report {
                 }
             }
             Format::Text => {
-                if let Some(source) = self.source["name"].as_str() {
+                if let (Some(left), Some(right)) = (
+                    self.source["left"]["name"].as_str(),
+                    self.source["right"]["name"].as_str(),
+                ) {
+                    writeln!(
+                        out,
+                        "{}  {} ↔ {}  {}",
+                        self.schema,
+                        left.escape_default(),
+                        right.escape_default(),
+                        self.status
+                    )?;
+                } else if let Some(source) = self.source["name"].as_str() {
                     writeln!(
                         out,
                         "{}  {}  {}",

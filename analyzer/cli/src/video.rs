@@ -1,7 +1,7 @@
 //! Reference candidates come from the index. All other video evidence is
 //! requested from the host's installed playback providers.
 #[cfg(feature = "deep-analysis")]
-mod decode;
+pub(crate) mod decode;
 mod references;
 #[cfg(feature = "deep-analysis")]
 mod samples;

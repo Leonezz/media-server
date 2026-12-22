@@ -1,0 +1,125 @@
+use std::ops::Range;
+
+use analyzer_core::{AnalysisSession, FrameId};
+use analyzer_playback::reconstruction::Component;
+use serde_json::{Value, json};
+
+use super::{Records, Sources};
+use crate::{
+    ProbeError, audio,
+    output::Report,
+    video::{Target, decode},
+};
+
+fn offsets(values: impl Iterator<Item = f64>) -> Result<Value, ProbeError> {
+    let mut count = 0usize;
+    let mut changed = 0usize;
+    let mut first = None;
+    let mut peak = 0f64;
+    let mut power = 0f64;
+    let mut absolute = 0f64;
+    for value in values {
+        if !value.is_finite() {
+            return Err(ProbeError::Unavailable("non-finite decoded value"));
+        }
+        if value != 0. {
+            first.get_or_insert(count);
+            changed += 1;
+        }
+        peak = peak.max(value.abs());
+        absolute += value.abs();
+        power += value * value;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(ProbeError::Unavailable("no paired samples"));
+    }
+    Ok(
+        json!({"samples":count,"changed":changed,"first_changed":first,"max_abs":peak,
+        "mean_abs":absolute/count as f64,"rms":(power/count as f64).sqrt()}),
+    )
+}
+
+pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError> {
+    let frame = |source: &AnalysisSession, id: FrameId| {
+        let target = Target::resolve(
+            source,
+            Some(id.0),
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+        )?;
+        let (frame, damage) = decode::decode(source, target)?;
+        if let Some(reason) = damage {
+            return Err(ProbeError::Frame(reason));
+        }
+        Ok(frame)
+    };
+    let a = frame(s.left, ids.left)?;
+    let b = frame(s.right, ids.right)?;
+    if (a.width, a.height, a.layout, a.matrix) != (b.width, b.height, b.layout, b.matrix) {
+        return Err(ProbeError::Unavailable(
+            "video geometry, plane layout or color matrix differs",
+        ));
+    }
+    let mut rows = Vec::new();
+    for (component, left, right) in [
+        (Component::Y, &a.y_plane, &b.y_plane),
+        (Component::Cb, &a.u_plane, &b.u_plane),
+        (Component::Cr, &a.v_plane, &b.v_plane),
+    ] {
+        let Some((w, h)) = a.layout.dimensions(component, (a.width, a.height)) else {
+            continue;
+        };
+        if left.len() != right.len() || left.len() as u64 != u64::from(w) * u64::from(h) {
+            return Err(ProbeError::Unavailable("incomplete preview planes"));
+        }
+        let stats = offsets(
+            left.iter()
+                .zip(right)
+                .map(|(&x, &y)| f64::from(y) - f64::from(x)),
+        )?;
+        rows.push(
+            json!({"plane":a.component_name(component),"width":w,"height":h,"difference":stats}),
+        );
+    }
+    Ok(Report::new(
+        "compare.frames",
+        Some(s.left),
+        ids.selection(),
+        json!({
+        "measurement":"preview_u8","layout":a.layout,"matrix":format!("{:?}",a.matrix),
+        "left_bit_depth":a.source_bit_depth,"right_bit_depth":b.source_bit_depth,"rows":rows}),
+    ))
+}
+
+pub(super) fn audio(s: &Sources<'_>, range: Range<i64>) -> Result<Report, ProbeError> {
+    let (left, a) = audio::decode::interval(s.left, s.filter.left_track, range.clone())?;
+    let (right, b) = audio::decode::interval(s.right, s.filter.right_track, range.clone())?;
+    if a.sample_rate != b.sample_rate || a.layout != b.layout || a.samples.len() != b.samples.len()
+    {
+        return Err(ProbeError::Unavailable(
+            "native sample rate, channel layout or length differs",
+        ));
+    }
+    let stride = a.layout.len();
+    let mut rows = Vec::new();
+    for channel in 0..stride {
+        let stats = offsets(
+            a.samples
+                .chunks_exact(stride)
+                .zip(b.samples.chunks_exact(stride))
+                .map(|(x, y)| f64::from(y[channel]) - f64::from(x[channel])),
+        )?;
+        rows.push(json!({"channel":channel,"speaker":a.layout.label(channel),"difference":stats}));
+    }
+    Ok(Report::new(
+        "compare.audio",
+        Some(s.left),
+        json!({"from_us":range.start,"to_us":range.end,
+        "left_track":left,"right_track":right}),
+        json!({"measurement":"native_f32","sample_rate":a.sample_rate,"rows":rows}),
+    ))
+}
