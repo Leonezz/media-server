@@ -211,7 +211,16 @@ pub struct Completion {
 
 impl DecodeJob {
     /// Runs on a background executor. Neither decoding nor PCM analysis holds UI locks.
-    pub fn run(mut self) -> Completion {
+    pub fn run(self) -> Completion {
+        self.execute(true)
+    }
+
+    /// Retain the source planes and measurements without allocating a BGRA preview.
+    pub fn run_analysis(self) -> Completion {
+        self.execute(false)
+    }
+
+    fn execute(mut self, render: bool) -> Completion {
         let Request {
             key,
             session,
@@ -321,7 +330,7 @@ impl DecodeJob {
             if cancelled() {
                 return None;
             }
-            let bgra = picture.state.frame().and_then(|frame| {
+            let bgra = picture.state.frame().filter(|_| render).and_then(|frame| {
                 #[cfg(feature = "diagnostics")]
                 let _convert = tracing::trace_span!(target: "analyzer::perf", "BGRA conversion",
                     width = frame.width, height = frame.height)
@@ -604,6 +613,27 @@ mod tests {
         queue.enqueue(hidden, session, None);
         assert!(queue.finish(late).is_none());
     }
+    #[test]
+    fn analysis_retains_measurements_without_allocating_a_display_image() {
+        let (session, key) = fixture();
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
+        queue.enqueue(key, session.clone(), None);
+        let done = queue.next_job(key.session_id).unwrap().run_analysis();
+        let measured = finish_video(&mut queue, done);
+        assert!(measured.picture.state.frame().is_some());
+        assert!(measured.picture.histogram.is_some());
+        assert!(measured.bgra.is_none());
+
+        queue.enqueue(key, session, Some(measured.picture.clone()));
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let displayed = finish_video(&mut queue, done);
+        assert!(Arc::ptr_eq(
+            &measured.picture.state,
+            &displayed.picture.state
+        ));
+        assert!(displayed.bgra.is_some());
+    }
+
     #[test]
     fn stale_result_waiting_for_delivery_is_discarded_and_seeks_coalesce() {
         let (session, mut key) = fixture();
