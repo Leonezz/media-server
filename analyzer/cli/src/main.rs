@@ -1,5 +1,6 @@
 mod audio;
 mod catalog;
+mod compare;
 mod doctor;
 mod extract;
 mod inspect;
@@ -72,6 +73,8 @@ enum Command {
     },
     /// List indexed entities or discover filter fields with "query fields".
     Query(query::Query),
+    /// Compare stream inventories, timing, syntax, video previews or native audio.
+    Compare(compare::Compare),
     /// Analyze audio frames, samples, spectra and time windows, or save native PCM.
     Audio {
         #[command(flatten)]
@@ -155,7 +158,7 @@ fn parse_protocol(name: &str) -> Result<LiveProtocol, String> {
         })
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct InputArgs {
     /// Local recording, manifest or bitstream. See "capabilities" for supported readers.
     #[arg(value_name = "FILE", conflicts_with = "demo")]
@@ -380,6 +383,9 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 format,
                 catalog::capabilities(session.as_ref(), codec.as_deref(), track, record)?,
             )?;
+        }
+        Command::Compare(compare) => {
+            report(&mut writer, compare.format, compare.run()?)?;
         }
         Command::Audio {
             request,

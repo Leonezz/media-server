@@ -173,13 +173,17 @@ impl<'a> Output<'a> {
         }
     }
 
-    pub fn finish(mut self) -> Result<Report, ProbeError> {
+    pub fn finish(mut self, allow_absent_path: bool) -> Result<Report, ProbeError> {
         if self.request.deep && self.attempted == 0 {
             return Err(ProbeError::Unavailable(
                 "no contextual unit in the selected layers, try --layer all or a coded record",
             ));
         }
-        if self.matched == 0 && self.request.path.is_some() && self.report.status == "ok" {
+        if !allow_absent_path
+            && self.matched == 0
+            && self.request.path.is_some()
+            && self.report.status == "ok"
+        {
             return Err(ProbeError::Usage(
                 "field path does not exist in the selected syntax",
             ));

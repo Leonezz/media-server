@@ -226,6 +226,15 @@ impl Request {
     }
 
     pub fn inspect(&self, s: &AnalysisSession) -> Result<Report, ProbeError> {
+        self.read(s, false)
+    }
+
+    /// A conditional field can be present on just one side of a comparison.
+    pub(crate) fn compare_fields(&self, s: &AnalysisSession) -> Result<Report, ProbeError> {
+        self.read(s, true)
+    }
+
+    fn read(&self, s: &AnalysisSession, allow_absent_path: bool) -> Result<Report, ProbeError> {
         self.validate()?;
         let mut anchor = self.anchor(s)?;
         if let Some(i) = self.sub_unit {
@@ -332,7 +341,7 @@ impl Request {
                 "no selected layer contains the requested expansion",
             ));
         }
-        output.finish()
+        output.finish(allow_absent_path)
     }
 }
 
