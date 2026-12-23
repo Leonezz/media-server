@@ -15,7 +15,7 @@
 | 接收摄像头或编码器的推流，保留原始编码，分发给浏览器和播放器 | [YAMS Server](#yams-server) · `yam_server`（可选用 [Studio 控制台](#yams-studio)） |
 | 用文件推流、录制直播，或在 CI 里验证多种推拉流组合 | [YAMS Client](#yams-client) · `yam_client` |
 | 对照同一时刻的时序、参考画面、码流和声音 | [YAMS Analyzer](#yams-analyzer) · 桌面应用 |
-| 抓取直播、生成 JSON 诊断报告或导出能复现问题的片段 | [yams-probe](#yams-probe) · Analyzer 命令行版 |
+| 在终端里逐帧检查、抓取直播或生成 JSON 诊断报告 | [yams-probe](#yams-probe) · CLI 和 TUI |
 
 ## 快速上手
 
@@ -109,7 +109,17 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 ### yams-probe
 
-运行 `./yams-probe tui --demo` 打开[终端工作区](docs/reference.md#在终端交互分析)。按 `i` 浏览问题，`Enter` 选中，`?` 查看快捷键。也可以运行 `./yams-probe tui train-passage.mp4 --record 453 --view video` 打开下方样片。按 `g`，输入 `pixel:326,325` 并回车，按 `r` 查看该像素的重建过程。按 `y` 查看当前选择对应的 CLI 命令。
+运行 `./yams-probe tui --demo` 打开[终端工作区](docs/reference.md#在终端交互分析)。按 `i` 浏览问题，`Enter` 选中，`?` 查看快捷键。
+
+[![yams-probe 终端界面并排显示记录 #453、H.264 语法树中选中的 slice_type = 6 和字节 0x9E 中对应的 5 个比特](landing/media/analyzer/tui-bitstream.webp)](landing/media/analyzer/tui-bitstream.webp?raw=1)
+
+在原始[列车样片](landing/media/analyzer/train-passage.mp4?raw=1)所在目录运行下方命令。按 `g`，输入 `0x2E7BEB.1` 后回车，即可看到图中的高亮位置。这里的 5 个比特 `00111` 表示 `slice_type = 6`。
+
+```sh
+./yams-probe tui train-passage.mp4 --record 453 --view bitstream
+```
+
+按 `4` 查看[视频与参考帧](landing/media/analyzer/tui-video.webp?raw=1)。用 `g` 跳到 `pixel:326,325`，按 `r` 查看像素重建过程。按 `5` 查看[音频波形](landing/media/analyzer/tui-audio.webp?raw=1)，用 `g` 跳到 `sample:512,0`。按 `y` 查看当前选择对应的 CLI 命令。
 
 把[命令行工具](https://yams.zhuwenq.cc/#download-probe)和原始样片放在同一目录。导出时请使用尚不存在的文件名。
 

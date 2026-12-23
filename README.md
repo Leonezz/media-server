@@ -15,7 +15,7 @@
 | Route a camera or encoder feed to browsers and players without transcoding | [YAMS Server](#yams-server) · `yam_server` with the optional [Studio console](#yams-studio) |
 | Publish a file, record a stream or test a set of protocol pairs in CI | [YAMS Client](#yams-client) · `yam_client` |
 | Inspect the timing, reference pictures, bitstream and audio at one instant | [YAMS Analyzer](#yams-analyzer) · desktop |
-| Capture a live stream, produce a JSON report or extract a reproducible clip | [yams-probe](#yams-probe) · Analyzer CLI |
+| Inspect a frame in the terminal, capture a live stream or generate a JSON report | [yams-probe](#yams-probe) · CLI and TUI |
 
 ## Quick start
 
@@ -109,11 +109,17 @@ Use Audio to listen to the same interval, or export a clip starting at the previ
 
 ### yams-probe
 
-Open the [terminal workspace](docs/reference.md#在终端交互分析) with `./yams-probe tui --demo`.
-Press `i` to browse issues, `Enter` to select one and `?` for help. On the sample below,
-try `./yams-probe tui train-passage.mp4 --record 453 --view video`. Press `g`, enter
-`pixel:326,325`, press `Enter`, then press `r` to inspect the pixel’s reconstruction.
-Use `y` to review a CLI command for the current selection.
+Open the [terminal workspace](docs/reference.md#在终端交互分析) with `./yams-probe tui --demo`. Press `i` to browse issues, `Enter` to select one and `?` for help.
+
+[![yams-probe TUI showing record #453, the H.264 syntax tree with slice_type = 6 selected, and the five matching bits in byte 0x9E](landing/media/analyzer/tui-bitstream.webp)](landing/media/analyzer/tui-bitstream.webp?raw=1)
+
+To reproduce this view, run the command below next to the original [train clip](landing/media/analyzer/train-passage.mp4?raw=1). Press `g`, type `0x2E7BEB.1` and press `Enter`. The five highlighted bits `00111` encode `slice_type = 6`.
+
+```sh
+./yams-probe tui train-passage.mp4 --record 453 --view bitstream
+```
+
+Press `4` for [video and reference pictures](landing/media/analyzer/tui-video.webp?raw=1). Use `g` to jump to `pixel:326,325`, then press `r` to inspect its reconstruction. Press `5` for the [audio waveform](landing/media/analyzer/tui-audio.webp?raw=1) and use `g` to jump to `sample:512,0`. Press `y` to review a CLI command for the current selection.
 
 Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sample. Use a fresh filename for the output.
 

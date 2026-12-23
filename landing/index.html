@@ -121,12 +121,71 @@
           </details>
           <div class="tool-links">
             <a class="text-link" href="#download-probe"><span data-en="Get yams-probe">下载 yams-probe</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+            <a class="text-link" href="#probe-tui"><span data-en="Explore the TUI">查看终端界面</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
           </div>
         </article>
       </div>
+
+      <section class="wrap analyzer-guide" id="probe-tui" aria-labelledby="probe-heading">
+        <div class="analyzer-intro">
+          <div>
+            <p class="eyebrow">yams-probe · TUI</p>
+            <h2 id="probe-heading" data-en="Inspect frames in the terminal">在终端里逐帧检查</h2>
+            <p data-en="Run the commands beside the original clip with a build that includes tui and deep-analysis.">使用启用了 tui 和 deep-analysis 的 yams-probe，在原始样片所在目录运行下方命令。</p>
+          </div>
+          <a class="text-link" href="./media/analyzer/train-passage.mp4" download><svg aria-hidden="true"><use href="#download-icon"/></svg><span data-en="Get the train clip · 7.1 MiB">下载列车样片 · 7.1 MiB</span></a>
+        </div>
+        <div class="analyzer-tabs" aria-labelledby="probe-heading" hidden>
+          <button type="button" id="tab-probe-bitstream" aria-controls="probe-bitstream" data-en="3 · Bitstream">3 · 码流</button>
+          <button type="button" id="tab-probe-video" aria-controls="probe-video" data-en="4 · Video">4 · 视频</button>
+          <button type="button" id="tab-probe-audio" aria-controls="probe-audio" data-en="5 · Audio">5 · 音频</button>
+        </div>
+        <figure id="probe-bitstream">
+          <a class="tui-screen" href="./media/analyzer/tui-bitstream.webp">
+            <img loading="lazy" decoding="async" width="2452" height="1392" src="./media/analyzer/tui-bitstream.webp"
+                 alt="记录 #453、H.264 语法树中选中的 slice_type 和字节 0x9E 中对应的 5 个比特" data-en-alt="Record #453, the selected slice_type in the H.264 syntax tree, and its five bits in byte 0x9E">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>H.264 / #453</small>
+            <h3 data-en="What do these five bits mean?">这 5 个比特表示什么？</h3>
+            <p data-en="The syntax tree and the hex view highlight the same field. Here, 00111 encodes slice_type = 6, a B slice.">语法树和十六进制视图会同步高亮字段。这里的 00111 表示 slice_type = 6，对应 B 切片。</p>
+            <div class="command"><pre><code><span>./yams-probe tui</span> <span>train-passage.mp4</span> <span>--record 453</span> <span>--view bitstream</span></code></pre></div>
+            <p class="how" data-en="Press g, type 0x2E7BEB.1 and press Enter to jump to the first bit of the field.">按 g，输入 0x2E7BEB.1 后回车，跳到字段的第一个比特。</p>
+          </figcaption>
+        </figure>
+        <figure id="probe-video">
+          <a class="tui-screen" href="./media/analyzer/tui-video.webp">
+            <img loading="lazy" decoding="async" width="2452" height="1392" src="./media/analyzer/tui-video.webp"
+                 alt="H.264 字符画预览标出像素 (326, 325)，右侧显示亮度 Y 为 80 和两张参考帧" data-en-alt="An ASCII preview marks pixel (326, 325) next to its luma value of 80 and two reference pictures">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>H.264 / #453</small>
+            <h3 data-en="Which pictures predict this pixel?">这个像素用到了哪些参考帧？</h3>
+            <p data-en="At (326, 325), the decoder uses pictures #443 and #451 to predict a luma value of 80.">在 (326, 325) 处，解码器用 #443 和 #451 两张参考帧预测出亮度值 80。</p>
+            <div class="command"><pre><code><span>./yams-probe tui</span> <span>train-passage.mp4</span> <span>--record 453</span> <span>--view video</span></code></pre></div>
+            <p class="how" data-en="Press g, type pixel:326,325 and press Enter. Press r to inspect the prediction, residual and output.">按 g，输入 pixel:326,325 后回车。按 r 查看预测值、残差和输出值。</p>
+          </figcaption>
+        </figure>
+        <figure id="probe-audio">
+          <a class="tui-screen" href="./media/analyzer/tui-audio.webp">
+            <img loading="lazy" decoding="async" width="2452" height="1392" src="./media/analyzer/tui-audio.webp"
+                 alt="记录 #452 的左声道波形，光标停在采样点 512，右侧显示峰值、均方根和 AAC 参数" data-en-alt="Left-channel waveform for record #452 with the cursor at sample 512 beside peak, RMS and AAC details">
+            <span data-en="Full size ↗">查看大图 ↗</span>
+          </a>
+          <figcaption>
+            <small>AAC / #452</small>
+            <h3 data-en="What is the value at the cursor?">光标处的采样值是多少？</h3>
+            <p data-en="The left channel has 1,024 samples in this record. The cursor reads +0.1667288 at sample 512.">这条记录的左声道有 1024 个采样点。光标停在采样点 512，读数为 +0.1667288。</p>
+            <div class="command"><pre><code><span>./yams-probe tui</span> <span>train-passage.mp4</span> <span>--record 452</span> <span>--view audio</span></code></pre></div>
+            <p class="how" data-en="Press g, type sample:512,0 and press Enter. Press w to switch between the waveform and spectrum.">按 g，输入 sample:512,0 后回车。按 w 在波形和频谱之间切换。</p>
+          </figcaption>
+        </figure>
+      </section>
     </div>
 
-    <section id="analyzer" aria-labelledby="analyzer-heading">
+    <section class="analyzer-guide" id="analyzer" aria-labelledby="analyzer-heading">
       <div class="wrap">
         <div class="analyzer-intro">
           <div>

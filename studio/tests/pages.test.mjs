@@ -61,7 +61,7 @@ test('Analyzer is a section of each landing page with local media and downloads 
     const track = nodes.find(n => n.tag === 'track');
     assert.equal(track.srclang, locale.lang);
     assert.equal(new URL(track.src, url).href, media + 'promo.vtt');
-    const views = nodes.filter(n => n.tag === 'figure');
+    const views = nodes.filter(n => n.tag === 'figure' && n.id.startsWith('analyzer-'));
     assert.deepEqual(nodes.filter(n => n['aria-controls']?.startsWith('analyzer-')).map(n => n['aria-controls']),
       views.map(n => n.id));
     assert.equal(views[0].id, 'analyzer-film');
@@ -75,6 +75,32 @@ test('Analyzer is a section of each landing page with local media and downloads 
     }
     for (const name of ['share.jpg', 'preview.webp', 'motion.webp', 'promo.vtt', 'promo.mp4', ...pages.map(n => n.id + '.webp')]) {
       await access(new URL('../../landing/media/analyzer/' + lang + '/' + name, import.meta.url));
+    }
+  }
+});
+
+test('the TUI guide links the original screenshots and works without JavaScript in both languages', async () => {
+  const base = origin + 'media-server/';
+  for (const locale of locales) {
+    const html = landingPage(template, locale, null);
+    const url = base + locale.path;
+    const nodes = elementsOf(html);
+    const links = nodes.filter(n => n.tag === 'a' && n.href).map(n => new URL(n.href, url).href);
+    assert.ok(links.includes(url + '#probe-tui'));
+    const panels = nodes.filter(n => n.tag === 'figure' && n.id.startsWith('probe-'));
+    assert.deepEqual(panels.map(n => n.id), ['probe-bitstream', 'probe-video', 'probe-audio']);
+    assert.deepEqual(nodes.filter(n => n['aria-controls']?.startsWith('probe-')).map(n => n['aria-controls']),
+      panels.map(n => n.id));
+    for (const panel of panels) {
+      const view = panel.id.slice('probe-'.length);
+      const path = 'media/analyzer/tui-' + view + '.webp';
+      const image = nodes.find(n => n.tag === 'img' && new URL(n.src, url).href === base + path);
+      assert.ok(!('hidden' in panel));
+      assert.ok(image.alt);
+      assert.equal(/\p{Script=Han}/u.test(image.alt), locale.lang !== 'en');
+      assert.equal(image.loading, 'lazy');
+      assert.ok(links.includes(base + path));
+      await access(new URL('../../landing/' + path, import.meta.url));
     }
   }
 });

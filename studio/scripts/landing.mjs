@@ -82,7 +82,8 @@ export function landingPage(template, locale, catalog) {
         license: 'https://spdx.org/licenses/MIT.html', isAccessibleForFree: true,
         targetProduct: [
           { '@type': 'SoftwareApplication', name: 'YAMS Client', url: url + '#client', operatingSystem: 'macOS, Linux' },
-          { '@type': 'SoftwareApplication', name: 'yams-probe', url: url + '#probe', operatingSystem: 'macOS, Linux' },
+          { '@type': 'SoftwareApplication', name: 'yams-probe', url: url + '#probe', operatingSystem: 'macOS, Linux',
+            screenshot: origin + 'media/analyzer/tui-bitstream.webp', downloadUrl: url + '#download-probe' },
           { '@type': 'SoftwareApplication', name: 'YAMS Analyzer', url: url + '#analyzer',
             description: filmDescription, operatingSystem: 'macOS, Linux', applicationCategory: 'DeveloperApplication',
             isAccessibleForFree: true, screenshot: origin + mediaDir + 'reference.webp', downloadUrl: url + '#download-analyzer',

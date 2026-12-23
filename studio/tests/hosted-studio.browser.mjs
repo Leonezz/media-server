@@ -52,13 +52,13 @@ async function checkMobileLayout(page) {
       document.querySelector('#server').scrollIntoView({ behavior: 'instant' });
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const boxes = selector => [...document.querySelectorAll(selector)].map(node => node.getBoundingClientRect());
-      const links = boxes('.tool-links a, #analyzer-film .text-link');
+      const links = boxes('.tool-links a, #probe-tui .text-link, #analyzer-film .text-link');
       const buttons = boxes('#egress button');
       const dots = boxes('.circuit .outgoing .terminal-dot');
       const center = box => box.y + box.height / 2;
       return {
         fits: document.documentElement.scrollWidth <= innerWidth,
-        links: links.length === 3 && links.every(box => box.height >= 44),
+        links: links.length === 5 && links.every(box => box.height >= 44),
         spaced: buttons.length > 0 && buttons.every((box, i) =>
           box.height >= 24 && (i === 0 || box.top >= buttons[i - 1].bottom)),
         aligned: dots.length === buttons.length && buttons.every((box, i) => Math.abs(center(box) - center(dots[i])) < 1),
@@ -99,7 +99,7 @@ async function checkAnalyzerPage(page) {
   await page.waitForURL(site + 'en/#analyzer');
   const video = page.locator('#analyzer video');
   assert.equal(await video.evaluate(v => v.readyState), 0);
-  const tabs = page.getByRole('tab');
+  const tabs = page.locator('#analyzer').getByRole('tab');
   assert.equal(await tabs.count(), 6);
   await video.evaluate(v => { v.muted = true; });
   await page.locator('.play').click();
@@ -110,9 +110,9 @@ async function checkAnalyzerPage(page) {
   assert.equal(await video.evaluate(v => v.paused), true);
   await tabs.nth(1).focus();
   await page.keyboard.press('Home');
-  assert.equal(await page.locator('figure:visible').getAttribute('id'), 'analyzer-film');
+  assert.equal(await page.locator('#analyzer figure:visible').getAttribute('id'), 'analyzer-film');
   await page.keyboard.press('ArrowLeft');
-  assert.equal(await page.locator('figure:visible').getAttribute('id'), 'analyzer-export');
+  assert.equal(await page.locator('#analyzer figure:visible').getAttribute('id'), 'analyzer-export');
   for (const tab of (await tabs.all()).slice(1)) {
     await tab.click();
     const id = await tab.getAttribute('aria-controls');
@@ -139,7 +139,33 @@ async function checkAnalyzerPage(page) {
     site + 'media/analyzer/train-passage.mp4');
 }
 
+async function checkProbeGuide(page) {
+  await page.goto(site + '#probe');
+  await page.locator('#probe a[href="#probe-tui"]').click();
+  await page.waitForURL(site + '#probe-tui');
+  const guide = page.locator('#probe-tui');
+  const tabs = guide.getByRole('tab');
+  assert.equal(await tabs.count(), 3);
+  await tabs.first().focus();
+  for (const view of ['bitstream', 'video', 'audio']) {
+    if (view !== 'bitstream') await page.keyboard.press('ArrowRight');
+    const panel = guide.locator('figure:visible');
+    assert.equal(await panel.getAttribute('id'), 'probe-' + view);
+    const record = view === 'audio' ? 452 : 453;
+    assert.equal(await panel.locator('.command code').textContent(),
+      `./yams-probe tui train-passage.mp4 --record ${record} --view ${view}`);
+    await panel.locator('img').evaluate(img => img.decode());
+    assert.equal(await panel.locator('a').evaluate(a => a.href), site + 'media/analyzer/tui-' + view + '.webp');
+  }
+  await page.locator('.languages summary').click();
+  await page.locator('.languages a[hreflang="en"]').click();
+  await page.waitForURL(site + 'en/#probe-audio');
+  await page.locator('#probe-audio').waitFor();
+  assert.equal(await page.locator('#analyzer figure:visible').getAttribute('id'), 'analyzer-film');
+}
+
 async function checkToolSelection(page, requireDownloads = false) {
+  await checkProbeGuide(page);
   await page.goto(site + 'en/#server');
   assert.equal(await page.locator('#navigation a[href="#studio"]').count(), 0);
   await page.locator('#server a[href="#studio"]').click();
