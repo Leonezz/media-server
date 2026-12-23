@@ -109,6 +109,8 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 ### yams-probe
 
+需要[在终端交互分析](docs/reference.md#在终端交互分析)时，使用 `cargo build -p analyzer-cli --features tui` 构建。运行 `./target/debug/yams-probe tui --demo`，按 `i` 浏览问题，按 `?` 查看快捷键。
+
 把[命令行工具](https://yams.zhuwenq.cc/#download-probe)和原始样片放在同一目录。导出时请使用尚不存在的文件名。
 
 ```sh

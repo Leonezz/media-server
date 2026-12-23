@@ -109,6 +109,10 @@ Use Audio to listen to the same interval, or export a clip starting at the previ
 
 ### yams-probe
 
+For an [interactive terminal](docs/reference.md#在终端交互分析), build with
+`cargo build -p analyzer-cli --features tui`. Run `./target/debug/yams-probe tui --demo`,
+press `i` to browse issues and `?` for keys.
+
 Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sample. Use a fresh filename for the output.
 
 ```sh

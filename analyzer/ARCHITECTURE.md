@@ -24,7 +24,14 @@ common `analyzer-` prefix.
 | [`analyzer-app`](app/src/engine.rs) | `core`, `playback` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
 | [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `playback` | Prepare sessions, poll captures, run decode, audio window and thumbnail jobs, and write exports with caller-supplied services. |
 | [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to GPUI, schedule work and render views. |
-| [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live`, optionally `playback`, `decode` and `runtime` | Discover registered capabilities, query indexed entities, diagnose, inspect and extract recordings. Follow live revisions and run one analysis plan on the final snapshot. |
+| [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live`, optionally `playback`, `decode`, `runtime` and `tui` | Discover registered capabilities, query indexed entities, diagnose, inspect and extract recordings. Follow live revisions and run one analysis plan on the final snapshot. |
+| [`analyzer-tui`](tui/src/lib.rs) | `app`, `core`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to a terminal and own its input, background jobs and screen lifetime. |
+
+The optional `tui` feature installs the interactive subcommand. Terminal input
+edits and row previews are local. Committing a selection submits a workspace
+command, so a location, its history and marks stay with the recording. File
+indexing publishes at most one replaceable prefix. The host cancels and joins
+the worker on shutdown and restores the screen before reporting an error.
 
 A reader supplies records and their byte ranges. [Track analyzers](core/src/analysis.rs)
 attach optional views to a stable codec ID. A session without a matching analyzer
