@@ -95,11 +95,15 @@ fn check_filter(expr: &FilterExpr) -> Result<(), ProbeError> {
 
 impl Query {
     pub fn prepare(&self) -> Result<Plan<'_>, ProbeError> {
-        let selection = &self.selection;
-        selection.validate()?;
         if self.entity != Entity::Fields && !self.input.present() {
             return Err(ProbeError::Usage("expected a file or --demo"));
         }
+        self.prepare_indexed()
+    }
+
+    pub fn prepare_indexed(&self) -> Result<Plan<'_>, ProbeError> {
+        let selection = &self.selection;
+        selection.validate()?;
         match self.entity {
             Entity::Fields if selection.constrained() || self.input.present() => {
                 return Err(ProbeError::Usage(

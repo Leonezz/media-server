@@ -58,6 +58,14 @@ requires full coverage in one format epoch and never fills gaps. The package
 workflow builds a decoder-enabled probe independently of the server and
 client. Default source builds retain lightweight dependency checks.
 
+The CLI's read-only plan binds one immutable session for the lifetime of a
+batch or a JSON-lines connection. Structured arguments go through the same
+Clap definitions, selection validation and analysis functions as individual
+commands. The host alone opens the input and chooses output. Plans admit
+neither new inputs nor file destinations. Decode cursors and syntax nodes
+remain local to each query. A failed query cannot replace the snapshot or
+consume a later request's response.
+
 ## Composition contract
 
 Compose a host from independent capabilities. A protocol, a container, a codec,

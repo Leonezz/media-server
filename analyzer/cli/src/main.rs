@@ -5,6 +5,7 @@ mod doctor;
 mod extract;
 mod inspect;
 mod output;
+mod plan;
 mod query;
 mod selection;
 mod video;
@@ -73,6 +74,19 @@ enum Command {
     },
     /// List indexed entities or discover filter fields with "query fields".
     Query(query::Query),
+    /// Run a versioned read-only plan or process JSON lines on one indexed recording.
+    Run {
+        #[command(flatten)]
+        input: InputArgs,
+        /// JSON plan file, or - for stdin.
+        #[arg(long, required_unless_present = "stdio", conflicts_with = "stdio")]
+        plan: Option<PathBuf>,
+        /// One JSON request per line on stdin, one JSON reply per line on stdout.
+        #[arg(long)]
+        stdio: bool,
+        #[arg(long, value_enum)]
+        format: Option<output::Format>,
+    },
     /// Compare stream inventories, timing, syntax, video previews or native audio.
     Compare(compare::Compare),
     /// Analyze audio frames, samples, spectra and time windows, or save native PCM.
@@ -227,6 +241,18 @@ enum ProbeError {
     #[cfg(feature = "deep-analysis")]
     #[error("could not encode the PNG")]
     Png(#[from] image::ImageError),
+    #[error("invalid analysis plan at line {}, column {}",.0.line(),.0.column())]
+    PlanJson(#[source] serde_json::Error),
+    #[error("invalid options in analysis request {number} ({kind:?})")]
+    PlanOptions {
+        number: usize,
+        kind: clap::error::ErrorKind,
+        #[source]
+        source: clap::Error,
+    },
+    #[context]
+    #[error("could not read analysis requests")]
+    PlanRead,
     #[error("analysis is incomplete")]
     Incomplete,
     #[error("could not serialize the report")]
@@ -247,8 +273,14 @@ enum ProbeError {
 
 impl ProbeError {
     fn exit_code(&self) -> ExitCode {
-        ExitCode::from(match self {
-            Self::Usage(_)
+        ExitCode::from(self.status())
+    }
+
+    fn status(&self) -> u8 {
+        match self {
+            Self::PlanJson(_)
+            | Self::PlanOptions { .. }
+            | Self::Usage(_)
             | Self::Expand(_)
             | Self::DurationOverflow
             | Self::Analyze(
@@ -267,7 +299,7 @@ impl ProbeError {
             | Self::AudioContext(_) => 4,
             Self::Incomplete => 5,
             _ => 1,
-        })
+        }
     }
 
     fn public_message(&self) -> String {
@@ -299,6 +331,11 @@ impl ProbeError {
             Self::Logger(_) => {
                 let report =
                     DiagnosticReport::capture(self).with_fallback(reason!("logger.subscriber"));
+                format!("{self} ({report})")
+            }
+            Self::PlanRead(_) => {
+                let report =
+                    DiagnosticReport::capture(self).with_fallback(reason!("probe.read_plan"));
                 format!("{self} ({report})")
             }
             Self::Output(_) => {
@@ -383,6 +420,33 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 format,
                 catalog::capabilities(session.as_ref(), codec.as_deref(), track, record)?,
             )?;
+        }
+        Command::Run {
+            input,
+            plan,
+            stdio,
+            format,
+        } => {
+            let format = format.unwrap_or(if stdio {
+                output::Format::Ndjson
+            } else {
+                output::Format::Json
+            });
+            if stdio && format != output::Format::Ndjson {
+                return Err(ProbeError::Usage("--stdio requires ndjson output"));
+            }
+            let batch = plan.as_deref().map(plan::Plan::open).transpose()?;
+            let session = load_session(&input)?;
+            if let Some(batch) = batch {
+                batch.write(&session, &mut writer, format, cli.require_complete)?;
+            } else {
+                plan::serve(
+                    &session,
+                    io::stdin().lock(),
+                    &mut writer,
+                    cli.require_complete,
+                )?;
+            }
         }
         Command::Compare(compare) => {
             report(&mut writer, compare.format, compare.run()?)?;
