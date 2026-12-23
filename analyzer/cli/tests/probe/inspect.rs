@@ -203,3 +203,87 @@ fn mp3_reservoir_attachment_keeps_a_local_coordinate_system() {
     assert_eq!(rows["data"]["rows"][0]["tree"], 1);
     assert!(rows["data"]["rows"][0]["span"]["media_bits"].is_null());
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn indexed_paths_replay_folded_groups_without_guessing_a_byte() {
+    let vp8 = "../decode/tests/vp8.ivf";
+    let args = ["inspect", vp8, "--record", "0", "--layer", "unit", "--deep"];
+    let read = |path: &str, extra: &[&str]| {
+        let mut cmd = args.to_vec();
+        cmd.extend(["--path", path, "--depth", "0"]);
+        cmd.extend_from_slice(extra);
+        report(&cmd)
+    };
+    // The default page contains control data for [8] but only the first
+    // token macroblock. A suffix lookup must not lose the second occurrence.
+    let both = read("macroblock[8]", &[]);
+    let hits = both["data"]["rows"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["span"]["bits"], json!([1950, 1956]));
+    assert_eq!(hits[1]["span"]["bits"], json!([8743, 8764]));
+    assert_eq!(both["coverage"]["unit_reads"], 2);
+    // A zero-bit arithmetic decision can be found by group, independently
+    // of the lookahead byte of the partition.
+    let path = "token_partition[0].symbols.macroblock[8].transform[24].more_coefficients";
+    let group = read(path, &[]);
+    let located = read(path, &["--byte", "1021"]);
+    assert_eq!(located["coverage"]["unit_reads"], 1);
+    assert_eq!(group["coverage"]["unit_reads"], 2);
+    let value = &group["data"]["rows"][0];
+    assert_eq!(value["value"], false);
+    assert_eq!(value["span"]["media_bits"], json!([9095, 9095]));
+    for key in ["path", "value", "span", "coding"] {
+        assert_eq!(value[key], located["data"]["rows"][0][key]);
+    }
+    assert_eq!(read("macroblock[0]", &[])["coverage"]["unit_reads"], 1);
+    assert_eq!(
+        read("control_partition.symbols.macroblock[8]", &[])["coverage"]["unit_reads"],
+        1
+    );
+    let all = report(&[
+        "inspect", vp8, "--record", "0", "--deep", "--layer", "all", "--path", path,
+    ]);
+    assert_eq!(all["coverage"]["unit_reads"], 2);
+    assert!(all["data"]["rows"].as_array().unwrap().len() >= 2);
+    // Two VP9 pictures in one record have different partition lengths.
+    // Page one is sufficient for only one of the two requested superblocks.
+    let vp9 = report(&[
+        "inspect",
+        VP9,
+        "--record",
+        "1",
+        "--deep",
+        "--layer",
+        "unit",
+        "--path",
+        "superblock[3]",
+        "--depth",
+        "0",
+    ]);
+    assert_eq!(vp9["coverage"]["unit_reads"], 3);
+    assert_eq!(
+        vp9["data"]["rows"][0]["span"]["media_bits"],
+        json!([30710, 32774])
+    );
+    assert_eq!(
+        vp9["data"]["rows"][1]["span"]["media_bits"],
+        json!([34085, 34382])
+    );
+    let diff = report(&[
+        "compare",
+        "fields",
+        vp8,
+        "--left-record",
+        "0",
+        "--right-record",
+        "0",
+        "--deep",
+        "--layer",
+        "unit",
+        "--path",
+        path,
+    ]);
+    assert_eq!(diff["data"]["counts"]["equal"], 1);
+    assert_eq!(diff["data"]["rows"][0]["left"]["span"], value["span"]);
+}

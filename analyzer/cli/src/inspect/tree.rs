@@ -8,7 +8,7 @@ use super::Request;
 use crate::{ProbeError, output::Report};
 
 pub(super) struct Output<'a> {
-    request: &'a Request,
+    pub(super) request: &'a Request,
     pub report: Report,
     rows: Vec<Value>,
     trees: Vec<Value>,
@@ -202,7 +202,7 @@ impl<'a> Output<'a> {
     }
 }
 
-fn path_match(full: &str, requested: &str) -> bool {
+pub(super) fn path_match(full: &str, requested: &str) -> bool {
     full == requested
         || full
             .strip_suffix(requested)

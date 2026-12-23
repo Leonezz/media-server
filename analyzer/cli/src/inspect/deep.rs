@@ -1,15 +1,17 @@
+use std::collections::{BTreeMap, HashSet};
+
 use analyzer_core::{AnalysisSession, EntityAnchor, InspectView, LineageNode};
 use analyzer_playback::{UnitPageError, read_unit_page};
 use serde_json::json;
-use wire_codec::{BitPos, InspectFocus, SyntaxTree};
+use wire_codec::{BitPos, InspectFocus, SyntaxTree, SyntaxValue};
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
-use super::tree::Output;
+use super::tree::{Output, path_match};
 use crate::ProbeError;
 
 const MAX_UNIT_READS: usize = 32;
 
-// One request owns the cache. The same unit can occur inside a complete
+// One request and field path own the cache. A unit can occur in a complete
 // sample and again in its own layer. Avoid replaying its reference chain.
 type PageEntry = (
     analyzer_core::SubUnitId,
@@ -21,6 +23,74 @@ type PageEntry = (
 pub(super) struct Pages {
     entries: Vec<PageEntry>,
     nodes: usize,
+}
+
+/// A folded range counts symbols, not group IDs. Resolve the requested
+/// group through a visible sibling's schema, independently for every
+/// partition. A control partition can already have the requested group
+/// while a token partition in the same unit still needs a replay.
+fn folded_group(tree: &SyntaxTree, path: &str) -> Option<InspectFocus> {
+    if !path.contains('[') || !tree.has_omitted_ranges() {
+        return None;
+    }
+    let folded: HashSet<_> = tree
+        .omitted_ranges()
+        .iter()
+        .filter_map(|n| n.parent)
+        .collect();
+    let mut candidates = BTreeMap::new();
+    for node in &tree.nodes {
+        let Some(parent) = node.parent.filter(|p| folded.contains(p)) else {
+            continue;
+        };
+        if node.index.is_none() || !matches!(node.value, SyntaxValue::Group) {
+            continue;
+        }
+        let Some(InspectFocus::Group { scope, index }) = tree.arithmetic_group(node.id) else {
+            continue;
+        };
+        let focus = candidates
+            .entry((parent.0, node.name()))
+            .or_insert_with(|| {
+                let branch = tree.logical_node_path(parent);
+                let index = requested_group(path, &branch, node.name())?;
+                Some(InspectFocus::Group { scope, index })
+            });
+        if matches!(*focus, Some(InspectFocus::Group { index: n, .. }) if index == n) {
+            // Already materialized in this partition. Keep checking others.
+            *focus = None;
+        }
+    }
+    candidates.into_values().flatten().next()
+}
+
+fn requested_group(path: &str, branch: &str, name: &str) -> Option<u32> {
+    path.match_indices('[').find_map(|(pos, _)| {
+        let (prefix, group) = path[..pos].rsplit_once('.').unwrap_or(("", &path[..pos]));
+        // The initial unit tree lacks any outer frame/container prefix.
+        if group != name
+            || !(prefix.is_empty() || path_match(branch, prefix) || path_match(prefix, branch))
+        {
+            return None;
+        }
+        let (index, rest) = path[pos + 1..].split_once(']')?;
+        if !rest.is_empty() && !rest.starts_with('.') {
+            return None;
+        }
+        index.parse().ok()
+    })
+}
+
+fn read_failure(
+    out: &mut Output<'_>,
+    unit: analyzer_core::SubUnitId,
+    error: &analyzer_playback::FrameError,
+) {
+    let report =
+        DiagnosticReport::capture(error).with_fallback(error.diagnostic_or("probe.inspect_unit"));
+    out.report
+        .partial(json!({"code":"unit_read_failed","unit_id":unit,
+        "record":error.frame_id(),"stage":error.stage(),"reason":report.code()}));
 }
 
 pub(super) fn load(
@@ -96,7 +166,27 @@ pub(super) fn load(
                     return result;
                 }
                 out.attempted += 1;
-                let detail = reader(session, sub, focus, cancelled);
+                let mut detail = reader(session, sub, focus, cancelled);
+                if focus.is_none()
+                    && let Ok(initial) = &detail
+                    && initial.error_message.is_none()
+                    && let Some(group) = out
+                        .request
+                        .path
+                        .as_deref()
+                        .and_then(|path| folded_group(&initial.tree, path))
+                {
+                    if out.attempted < MAX_UNIT_READS {
+                        out.attempted += 1;
+                        match reader(session, sub, Some(group), cancelled) {
+                            Ok(page) => detail = Ok(page),
+                            Err(error) => read_failure(out, unit, &error),
+                        }
+                    } else {
+                        out.report
+                            .partial(json!({"code":"unit_budget_exceeded","limit":MAX_UNIT_READS}));
+                    }
+                }
                 if let Ok(detail) = &detail {
                     if pages.nodes + detail.tree.nodes.len() > SyntaxTree::MAX_NODES {
                         pages.entries.clear();
@@ -119,13 +209,7 @@ pub(super) fn load(
                 *view = page;
             }
             Ok(None) => return Err(ProbeError::Unavailable("unit inspection cancelled")),
-            Err(UnitPageError::Read(error)) => {
-                let report = DiagnosticReport::capture(&error)
-                    .with_fallback(error.diagnostic_or("probe.inspect_unit"));
-                out.report
-                    .partial(json!({"code":"unit_read_failed","unit_id":unit,
-                    "record":error.frame_id(),"stage":error.stage(),"reason":report.code()}));
-            }
+            Err(UnitPageError::Read(error)) => read_failure(out, unit, &error),
             Err(UnitPageError::Expand(error)) => {
                 let report = DiagnosticReport::capture(&error)
                     .with_fallback(error.diagnostic_or("probe.attach_unit"));

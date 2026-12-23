@@ -38,7 +38,11 @@ linking a reconstruction backend. The CLI's optional `deep-analysis` feature
 installs the decoder bundle. Both hosts use [the same cancellable page read](playback/src/providers.rs)
 to reconstruct and mount contextual syntax. A probe request can reuse a decoded
 unit for several layers of one immutable snapshot. Each graft resolves the unit
-again because node IDs are local to the current tree.
+again because node IDs are local to the current tree. For indexed field paths,
+the CLI can use a visible arithmetic group's schema to request a folded
+sibling in another page. Each partition is checked independently, even when
+another partition already has the requested index. An explicit byte focus
+takes precedence. Replays count against the same per-request read budget.
 
 Video decoders declare their probe model on the installed provider. The CLI
 reads reference-list candidates from the index and asks the same bounded
