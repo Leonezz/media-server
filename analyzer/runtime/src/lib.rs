@@ -72,17 +72,22 @@ impl Export {
         path: &Path,
         open_recordings: &[PathBuf],
     ) -> AnalyzerResult<()> {
-        use analyzer_core::export::write_export;
+        use analyzer_core::export::{ExistingFile, write_export};
 
         match self {
-            Self::Slice(range) => {
-                analyzer_core::export::write_sample(session, *range, path, open_recordings)
-                    .map(|_| ())
-            }
+            Self::Slice(range) => analyzer_core::export::write_sample(
+                session,
+                *range,
+                path,
+                open_recordings,
+                ExistingFile::Replace,
+            )
+            .map(|_| ()),
             Self::Audio { context, samples } => write_export(
                 path,
                 &wave_bytes(&context.pcm, samples.clone())?,
                 open_recordings,
+                ExistingFile::Replace,
             ),
             Self::Dependencies(graph) => {
                 if !graph.belongs_to(session) {
@@ -93,6 +98,7 @@ impl Export {
                     path,
                     &graph.json().diagnose(AnalyzerError::Dependency)?,
                     open_recordings,
+                    ExistingFile::Replace,
                 )
             }
             Self::Report => {
@@ -104,7 +110,12 @@ impl Export {
                 } else {
                     export_doctor_markdown(session)
                 };
-                write_export(path, report.as_bytes(), open_recordings)
+                write_export(
+                    path,
+                    report.as_bytes(),
+                    open_recordings,
+                    ExistingFile::Replace,
+                )
             }
         }
     }

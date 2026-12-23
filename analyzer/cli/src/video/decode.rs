@@ -1,0 +1,214 @@
+use analyzer_core::{
+    AnalysisSession,
+    model::{BlockRect, MotionVector},
+};
+use analyzer_playback::{
+    BlockMap, ChannelView, DecodeState, DecodedVideoFrame, regions::Displacement,
+};
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use serde_json::{Value, json};
+
+use super::{Operation, Request, Target};
+use crate::{InputArgs, ProbeError, output::Report};
+
+pub(crate) fn decode(
+    s: &AnalysisSession,
+    target: Target,
+) -> Result<(DecodedVideoFrame, Option<analyzer_playback::FrameError>), ProbeError> {
+    if target.action.is_some_and(|a| {
+        s.presentation()
+            .action(a)
+            .is_none_or(|v| v.display.is_none())
+    }) {
+        return Err(ProbeError::Unavailable(
+            "hidden picture has no preview, use video refs or select a --display",
+        ));
+    }
+    let mut cursor = analyzer_decode::playback().video();
+    match cursor.decode_selection(s, target.record, target.action, || false) {
+        DecodeState::Ready(frame) => Ok((frame, None)),
+        DecodeState::CorruptedBestEffort { frame, reason } => Ok((frame, Some(reason))),
+        DecodeState::Undecodable { missing_prereq, .. } => Err(missing_prereq.into()),
+    }
+}
+
+pub(super) fn run(
+    s: &AnalysisSession,
+    target: Target,
+    q: &Request,
+    input: &InputArgs,
+) -> Result<Report, ProbeError> {
+    let (frame, damage) = decode(s, target)?;
+    let command = match q.operation {
+        Operation::Frame => "video.frame",
+        Operation::Blocks => "video.blocks",
+        Operation::Motion => "video.motion",
+        Operation::Histogram => "video.histogram",
+        Operation::Pixel => "video.pixel",
+        Operation::Trace => "video.trace",
+        Operation::Refs => unreachable!("handled by reference index"),
+    };
+    let mut report = target.report(s, command);
+    let info = json!({"width":frame.width,"height":frame.height,"source_bit_depth":frame.source_bit_depth,
+        "preview_bit_depth":8,"layout":frame.layout,"matrix":format!("{:?}",frame.matrix),
+        "pts_us":s.frame(target.record).and_then(|f|crate::selection::Clock::Pts.read(s,f)),
+        "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});
+    if let Some(reason) = damage {
+        if !matches!(q.operation, Operation::Frame | Operation::Histogram) {
+            return Err(reason.into());
+        }
+        report
+            .partial(json!({"code":"corrupted","record":reason.frame_id(),"stage":reason.stage()}));
+    }
+    if let Some((x, y)) = q.xy {
+        if x >= frame.width || y >= frame.height {
+            return Err(ProbeError::Usage("--xy outside the visible picture"));
+        }
+        report.selection["xy"] = json!([x, y]);
+    }
+    match q.operation {
+        Operation::Frame => {
+            if let Some(path) = &q.output {
+                let mut png = Vec::new();
+                PngEncoder::new(&mut png).write_image(
+                    &frame.to_rgba(ChannelView::Rgb),
+                    frame.width,
+                    frame.height,
+                    ExtendedColorType::Rgba8,
+                )?;
+                analyzer_core::export::write_export(
+                    path,
+                    &png,
+                    &input.paths(),
+                    analyzer_core::export::ExistingFile::Reject,
+                )?;
+                report.data["png_bytes"] = png.len().into();
+            }
+        }
+        Operation::Histogram => {
+            let h = frame.yuv_histogram();
+            report.data = json!({"bin_width":4,"y":h.y_bins.as_slice(),
+                "cb":(!frame.u_plane.is_empty()).then_some(h.u_bins.as_slice()),
+                "cr":(!frame.v_plane.is_empty()).then_some(h.v_bins.as_slice())});
+        }
+        Operation::Blocks | Operation::Motion => {
+            let blocks = frame.blocks.as_ref().ok_or(ProbeError::Unavailable(
+                "decoder did not capture a block map",
+            ))?;
+            report.data = block_rows(blocks, q)?;
+        }
+        Operation::Pixel | Operation::Trace => {
+            super::samples::probe(s, target, &frame, q, &mut report)?
+        }
+        Operation::Refs => unreachable!("handled by reference index"),
+    }
+    report.data["frame"] = info;
+    Ok(report)
+}
+
+pub(super) fn vector(v: Displacement) -> Value {
+    json!({"delta":v.delta,"denominator":v.denominator.get()})
+}
+
+fn motion(v: Option<MotionVector>) -> Value {
+    v.map_or(
+        Value::Null,
+        |v| json!({"delta":[v.dx,v.dy],"denominator":4,"slot":v.ref_idx}),
+    )
+}
+
+fn bounds(map: &BlockMap, point: (u32, u32), motion: bool) -> Option<BlockRect> {
+    let (x, y) = point;
+    if let Some(grid) = map.motion_grid() {
+        return if motion {
+            Some(grid.prediction_at(x, y)?.cell)
+        } else {
+            Some(grid.at(x, y)?.unit)
+        };
+    }
+    if motion {
+        Some(map.regions()?.layout(point)?.prediction)
+    } else {
+        Some(map.region_at(x, y)?.rect)
+    }
+}
+
+fn row(map: &BlockMap, point: (u32, u32), rect: BlockRect) -> Value {
+    let (x, y) = point;
+    if let Some(b) = map.at(x, y) {
+        let e = b.evidence;
+        return json!({"rect":rect,"grid":b.grid,"address":b.address,"unit":b.unit,
+            "slice":b.slice_index,"mode":format!("{:?}",b.mode),"qp_y":b.qp_y,"slice_qp_y":b.slice_qp_y,
+            "l0":motion(b.motion[0]),"l1":motion(b.motion[1]),"entropy":e.entropy,
+            "tile":e.tile,"intra_mode":e.intra_mode,"transform_size":e.transform_size,
+            "luma_coded":e.luma_coded,"unit_id":map.region_at(x,y).and_then(|r|r.unit)});
+    }
+    let region = map.region_at(x, y);
+    let mut row =
+        json!({"rect":rect,"index":region.map(|r|r.index),"unit_id":region.and_then(|r|r.unit)});
+    if let Some(probe) = map.regions() {
+        row["origin"] = json!(probe.origin(point));
+        if let Some(layout) = probe.layout(point) {
+            row["prediction"] = json!(layout.prediction);
+            row["transform"] = json!(layout.transform);
+        }
+        if let Some(detail) = probe.details(point) {
+            row["picture"] = detail.picture.0.into();
+            row["mode"] = detail.mode.into();
+            row["fields"] = json!(detail.fields);
+            row["slots"] = json!(
+                detail
+                    .slots
+                    .iter()
+                    .map(|slot| json!({"slot":slot.name,
+                "before":slot.before.map(|p|p.0),"after":slot.after.map(|p|p.0),
+                "motion":slot.motion.map(vector)}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut vectors = Vec::new();
+        probe.visit_motion(point, &mut |v| vectors.push(vector(v)));
+        row["vectors"] = Value::Array(vectors);
+    }
+    row
+}
+
+/// Follow the actual clipped partition boundaries, including mixed-size
+/// rows and cropped cells. Emit a rectangle once, at its top-left corner.
+fn block_rows(map: &BlockMap, q: &Request) -> Result<Value, ProbeError> {
+    let motion = q.operation == Operation::Motion;
+    let missing =
+        || ProbeError::Unavailable("no verified coding or motion region at this location");
+    if let Some(point) = q.xy {
+        let rect = bounds(map, point, motion).ok_or_else(missing)?;
+        return Ok(q.page.collect([row(map, point, rect)]));
+    }
+    let size = map.picture_geometry().crop;
+    let (mut y, mut seen) = (0, 0usize);
+    let mut rows = Vec::new();
+    while y < size.height {
+        let mut next_y = size.height;
+        let mut x = 0;
+        while x < size.width {
+            let rect = bounds(map, (x, y), motion).ok_or_else(missing)?;
+            let end_x = rect.x.checked_add(rect.width).ok_or_else(missing)?;
+            let end_y = rect.y.checked_add(rect.height).ok_or_else(missing)?;
+            if rect.x > x || rect.y > y || end_x <= x || end_y <= y {
+                return Err(missing());
+            }
+            if rect.y == y && rect.x == x {
+                if seen >= q.page.cursor {
+                    if rows.len() == q.page.limit as usize {
+                        return Ok(json!({"rows":rows,"next_cursor":seen}));
+                    }
+                    rows.push(row(map, (x, y), rect));
+                }
+                seen += 1;
+            }
+            next_y = next_y.min(end_y);
+            x = end_x;
+        }
+        y = next_y;
+    }
+    Ok(json!({"rows":rows,"next_cursor":null}))
+}

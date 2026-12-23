@@ -183,17 +183,27 @@ pub fn export_sample_bytes(
     Ok(out.into_inner().into())
 }
 
+/// The save dialog can confirm replacement. Non-interactive hosts only
+/// publish a new file, including if a concurrent writer wins the race.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExistingFile {
+    Reject,
+    Replace,
+}
+
 pub fn write_sample(
     session: &AnalysisSession,
     range: impl Into<ExportRequest>,
     path: &std::path::Path,
     inputs: &[std::path::PathBuf],
+    existing: ExistingFile,
 ) -> AnalyzerResult<usize> {
     let PreparedExport { plan, writer } = session.prepare_clip(range.into())?;
     let mut written = 0;
     write_atomic(
         path,
         inputs.iter().chain(session.source.input_files()),
+        existing,
         |output| {
             let mut buffered = std::io::BufWriter::with_capacity(128 * 1024, output);
             written = writer.write(session, &plan, &mut buffered)?;
@@ -382,8 +392,9 @@ pub fn write_export(
     path: &std::path::Path,
     data: &[u8],
     inputs: &[std::path::PathBuf],
+    existing: ExistingFile,
 ) -> AnalyzerResult<()> {
-    write_atomic(path, inputs, |output| {
+    write_atomic(path, inputs, existing, |output| {
         output
             .write_all(data)
             .ctx(AnalyzerError::ExportIo, |error| {
@@ -395,6 +406,7 @@ pub fn write_export(
 fn write_atomic<'a>(
     path: &std::path::Path,
     inputs: impl IntoIterator<Item = &'a std::path::PathBuf>,
+    existing: ExistingFile,
     write: impl FnOnce(&mut std::fs::File) -> AnalyzerResult<()>,
 ) -> AnalyzerResult<()> {
     let check =
@@ -407,6 +419,10 @@ fn write_atomic<'a>(
                 return Err(AnalyzerError::ProtectedRecording);
             }
         }
+        if existing == ExistingFile::Reject {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+                .ctx(AnalyzerError::ExportIo, check);
+        }
     }
     let dir = path
         .parent()
@@ -417,11 +433,35 @@ fn write_atomic<'a>(
             frame!("export.create").with_reason(error.diagnostic())
         })?;
     write(output.as_file_mut())?;
-    output
-        .persist(path)
-        .map_err(|err| err.error)
-        .ctx(AnalyzerError::ExportIo, |error| {
-            frame!("export.persist").with_reason(error.diagnostic())
-        })?;
+    match existing {
+        ExistingFile::Reject => output.persist_noclobber(path),
+        ExistingFile::Replace => output.persist(path),
+    }
+    .map_err(|err| err.error)
+    .ctx(AnalyzerError::ExportIo, |error| {
+        frame!("export.persist").with_reason(error.diagnostic())
+    })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noninteractive_export_cannot_replace_a_concurrent_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        let error = write_atomic(&path, &[], ExistingFile::Reject, |staged| {
+            staged.write_all(b"staged").unwrap();
+            std::fs::write(&path, b"concurrent").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(error, AnalyzerError::ExportIo(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"concurrent");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        write_export(&path, b"confirmed", &[], ExistingFile::Replace).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"confirmed");
+    }
 }

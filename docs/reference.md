@@ -286,6 +286,26 @@
 - 入口可选 `--record`、`--packet`、`--transport`、`--signaling`、`--issue`、`--picture`、`--display`、`--track`，或按 `--time` 在单条轨道上找最近的记录。`--byte` 相对单层，`--offset` 默认相对媒体源，实录收发流可指定 `--domain rx|tx`，单层局部坐标可用 `--domain local`。
 - 源码构建时使用 `cargo build --release -p analyzer-cli --features deep-analysis` 启用解码器。用 `capabilities` 查构建能力，再运行 `./target/release/yams-probe inspect landing/media/analyzer/train-passage.mp4 --record 453 --layer all --deep --format json`。深读需要从有效配置和参考图像恢复状态。按字节重新定位可载入对应的算术编码页。一次请求至多检查 128 个层内对象，执行 32 次单元读取，达到限制后保留已取得的字段和覆盖信息。
 
+#### 解码、参考关系和像素追踪
+
+以下命令以启用了 `deep-analysis` 的构建和同一份样片为例。仅查参考候选列表时可使用轻量构建。
+
+```bash
+./yams-probe video frame train-passage.mp4 --record 453 -o frame.png
+./yams-probe video refs train-passage.mp4 --record 453 --mode candidates
+./yams-probe video refs train-passage.mp4 --record 453 --mode used --direction inputs
+./yams-probe video blocks train-passage.mp4 --record 453 --xy 326,325
+./yams-probe video motion train-passage.mp4 --record 453 --limit 10 --format ndjson
+./yams-probe video histogram train-passage.mp4 --record 453 --format json
+./yams-probe video pixel train-passage.mp4 --record 453 --xy 326,325 --component y --format json
+./yams-probe video trace train-passage.mp4 --record 453 --xy 326,325 --depth 2 --format json
+```
+
+- `--xy` 是可见亮度平面上的零基坐标。预览和 PNG 为 8 位，`native` 保留解码器的原始分量精度。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。
+- `--mode candidates` 读取 AVC / HEVC 的参考列表。用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
+- VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
+- 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。
+
 #### 输入与诊断边界
 
 桌面启动页也提供「HTTP-FLV 示例」，可演练时间戳回退和 NAL 截断。能读取轨道和原始字节的文件，仍可能因编码配置或解码预算而无法预览某些画面。

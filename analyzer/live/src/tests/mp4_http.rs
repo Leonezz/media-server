@@ -1362,12 +1362,25 @@ fn recordings_keep_original_resource_offsets_sample_clocks_and_protect_all_files
         let alias = root.join(format!("{name}.alias"));
         fs::hard_link(body, &alias).unwrap();
         for destination in [&manifest, head, body, &alias] {
-            let err =
-                analyzer_core::export::write_sample(&session, range, destination, &[]).unwrap_err();
+            let err = analyzer_core::export::write_sample(
+                &session,
+                range,
+                destination,
+                &[],
+                analyzer_core::export::ExistingFile::Replace,
+            )
+            .unwrap_err();
             assert!(err.to_string().contains("open recording"), "{err}");
         }
         let exported = root.join("out.mp4");
-        analyzer_core::export::write_sample(&session, range, &exported, &[]).unwrap();
+        analyzer_core::export::write_sample(
+            &session,
+            range,
+            &exported,
+            &[],
+            analyzer_core::export::ExistingFile::Replace,
+        )
+        .unwrap();
         assert_eq!(
             open_recording(&exported).unwrap().frames.len(),
             local.frames.len()

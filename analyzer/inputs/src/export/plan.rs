@@ -610,7 +610,17 @@ mod tests {
                     assert_eq!(plan.first_picture, first(picture));
                     if start == 4 && end == 7 {
                         assert_eq!(plan.configurations(), &[FrameId(1), FrameId(2)]);
-                        assert_eq!(write_sample(&s, range, &path, &[]).unwrap(), bytes.len());
+                        assert_eq!(
+                            write_sample(
+                                &s,
+                                range,
+                                &path,
+                                &[],
+                                analyzer_core::export::ExistingFile::Replace
+                            )
+                            .unwrap(),
+                            bytes.len()
+                        );
                         assert_eq!(std::fs::read(&path).unwrap(), bytes);
                     }
                 }
@@ -687,7 +697,14 @@ mod tests {
             let original = &raw[s.frames[start].byte_range.start..s.frames[end].byte_range.end];
             assert_eq!(plan.total_bytes, original.len());
             assert_eq!(export_sample_bytes(&s, range).unwrap(), original);
-            let error = write_sample(&s, range, &path, std::slice::from_ref(&path)).unwrap_err();
+            let error = write_sample(
+                &s,
+                range,
+                &path,
+                std::slice::from_ref(&path),
+                analyzer_core::export::ExistingFile::Replace,
+            )
+            .unwrap_err();
             assert!(matches!(error, crate::AnalyzerError::ProtectedRecording));
             assert!(
                 error

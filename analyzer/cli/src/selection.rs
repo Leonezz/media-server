@@ -21,6 +21,26 @@ pub fn require_track(s: &AnalysisSession, track: Option<u32>) -> Result<(), Prob
     Ok(())
 }
 
+pub fn media_track(
+    s: &AnalysisSession,
+    track: Option<u32>,
+    kind: analyzer_core::TrackKind,
+) -> Result<TrackId, ProbeError> {
+    require_track(s, track)?;
+    let mut matches = s.tracks.iter().filter(|t| {
+        t.kind == kind && track.map_or_else(|| s.indexed_samples(t.id) > 0, |id| t.id.0 == id)
+    });
+    let first = matches
+        .next()
+        .ok_or(ProbeError::Unavailable("no matching media track"))?;
+    if matches.next().is_some() {
+        return Err(ProbeError::Usage(
+            "select --track to disambiguate multiple media tracks",
+        ));
+    }
+    Ok(first.id)
+}
+
 pub fn record(s: &AnalysisSession, id: u32, track: Option<u32>) -> Result<&MediaFrame, ProbeError> {
     let frame = s
         .frame(FrameId(id))

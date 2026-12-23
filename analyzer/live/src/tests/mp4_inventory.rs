@@ -217,7 +217,13 @@ fn unsupported_and_encrypted_descriptions_cannot_open_an_output() {
         assert!(session.clean_keyframes(video.track_id).is_empty());
         let range = whole(&session);
         assert!(matches!(
-            write_sample(&session, range, &destination, &[]),
+            write_sample(
+                &session,
+                range,
+                &destination,
+                &[],
+                analyzer_core::export::ExistingFile::Replace
+            ),
             Err(AnalyzerError::InvalidRange(_))
         ));
         assert!(!destination.exists());

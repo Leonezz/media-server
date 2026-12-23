@@ -24,7 +24,7 @@ common `analyzer-` prefix.
 | [`analyzer-app`](app/src/engine.rs) | `core`, `playback` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
 | [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `playback` | Prepare sessions, poll captures, run decode, audio window and thumbnail jobs, and write exports with caller-supplied services. |
 | [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to GPUI, schedule work and render views. |
-| [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live`, optionally `playback` and `decode` | Discover registered capabilities, query indexed entities, diagnose, inspect and extract recordings. Report on a live capture's final snapshot. |
+| [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live`, optionally `playback`, `decode` and `runtime` | Discover registered capabilities, query indexed entities, diagnose, inspect and extract recordings. Report on a live capture's final snapshot. |
 
 A reader supplies records and their byte ranges. [Track analyzers](core/src/analysis.rs)
 attach optional views to a stable codec ID. A session without a matching analyzer
@@ -39,6 +39,16 @@ installs the decoder bundle. Both hosts use [the same cancellable page read](pla
 to reconstruct and mount contextual syntax. A probe request can reuse a decoded
 unit for several layers of one immutable snapshot. Each graft resolves the unit
 again because node IDs are local to the current tree.
+
+Video decoders declare their probe model on the installed provider. The CLI
+reads reference-list candidates from the index and asks the same bounded
+reference scanner as the desktop for measured usage. A scan distinguishes a
+display event from its producing picture, including hidden pictures. The
+motion grid can replay recursive component dependencies. Picture-slot
+providers expose native regions and direct sample inputs. Preview values
+remain separate from native samples. File publication goes through core's
+atomic writer. The CLI rejects existing paths, including concurrent creates,
+while the desktop save dialog permits confirmed replacement.
 
 ## Composition contract
 

@@ -107,7 +107,19 @@ pub fn read_unit_page(
         .map_err(UnitPageError::Expand)
 }
 
+/// Evidence a backend can request independently of preview. A particular
+/// picture may still exceed its budget or be missing a prerequisite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoProbes {
+    PreviewOnly,
+    /// List-indexed motion cells and recursive sample dependencies.
+    MotionGrid,
+    /// Native coding regions, direct sample reads and picture slot usage.
+    Regions,
+}
+
 pub struct VideoProvider {
+    pub probes: VideoProbes,
     pub inspect_unit: Option<UnitInspector>,
     pub codec: CodecId,
     pub create: fn() -> Box<dyn VideoBackend>,
@@ -458,6 +470,7 @@ mod tests {
     use super::*;
     const CODEC: CodecId = CodecId::literal("example");
     const VIDEO: VideoProvider = VideoProvider {
+        probes: VideoProbes::PreviewOnly,
         inspect_unit: None,
         codec: CODEC,
         create: || panic!("factory must not run at registration"),

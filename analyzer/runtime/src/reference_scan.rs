@@ -84,6 +84,14 @@ impl ReferenceScan {
         self.picture_users.get(&id).map_or(&[], Vec::as_slice)
     }
 
+    /// The inverse of verified picture uses. Multiple reconstructions can
+    /// belong to one record, including a hidden picture.
+    pub fn picture_inputs(&self, id: PictureId) -> impl Iterator<Item = PictureId> + '_ {
+        self.picture_users
+            .iter()
+            .filter_map(move |(&input, users)| users.contains(&id).then_some(input))
+    }
+
     pub fn frame(&self, id: FrameId) -> Option<&ScanFrame> {
         let i = self.frames.binary_search_by_key(&id, |f| f.id).ok()?;
         self.frames.get(i)
