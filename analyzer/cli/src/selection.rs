@@ -174,7 +174,7 @@ pub fn at_time(
         ))
 }
 
-fn parse_records(text: &str) -> Result<Range<u32>, &'static str> {
+pub fn parse_records(text: &str) -> Result<Range<u32>, &'static str> {
     let invalid = "expected a nonempty half-open range, e.g. 100..200";
     let (a, b) = text.split_once("..").ok_or(invalid)?;
     let range = a.parse().map_err(|_| invalid)?..b.parse().map_err(|_| invalid)?;
@@ -251,6 +251,21 @@ impl Selection {
                 .unwrap_or_default()
                 .read(s, frame)
                 .is_some_and(|v| self.contains_time(v))
+    }
+
+    pub fn matches_issue(
+        &self,
+        s: &AnalysisSession,
+        issue: &analyzer_core::DiagnosticIssue,
+    ) -> bool {
+        let accept = |id| s.frame(id).is_some_and(|f| self.matches(s, f));
+        !self.constrained()
+            || issue.frame_id.is_some_and(accept)
+            || issue.frame_id.is_none()
+                && issue
+                    .packet_id
+                    .and_then(|id| s.packet(id))
+                    .is_some_and(|p| p.all_frame_ids().any(accept))
     }
 
     pub fn contains_time(&self, us: i64) -> bool {

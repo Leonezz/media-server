@@ -1,5 +1,7 @@
 mod audio;
 mod catalog;
+mod doctor;
+mod extract;
 mod inspect;
 mod output;
 mod query;
@@ -16,8 +18,7 @@ use std::{
 
 use analyzer_inputs::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, Expansion,
-    ExpansionError, ExportRange, ExportTracks, FrameId, TrackId, demo, export_doctor_json,
-    export_doctor_markdown, format_view_text, inspect_lineage_node,
+    ExpansionError, FrameId, demo, format_view_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveProtocol};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -98,6 +99,8 @@ enum Command {
         /// Include every individual diagnostic event in text output.
         #[arg(long)]
         verbose: bool,
+        #[command(flatten)]
+        request: doctor::Request,
         /// Return code 3 after reporting any diagnostic at or above this severity.
         #[arg(long, value_enum)]
         fail_on: Option<Threshold>,
@@ -115,20 +118,10 @@ enum Command {
     Extract {
         #[command(flatten)]
         input: InputArgs,
-        #[arg(long)]
-        start: usize,
-        #[arg(long)]
-        end: usize,
-        #[arg(long, default_value_t = false)]
-        no_snap_idr: bool,
-        /// Zero-based MP4 video track number from doctor. Omit audio for video only.
-        #[arg(long)]
-        video_track: Option<u32>,
-        /// Zero-based MP4 audio track number from doctor. Omit video for audio only.
-        #[arg(long)]
-        audio_track: Option<u32>,
-        #[arg(short, long)]
-        output: PathBuf,
+        #[command(flatten)]
+        request: extract::Request,
+        #[arg(long, value_enum, default_value_t)]
+        format: output::Format,
     },
     /// Pull and diagnose HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP or MoQ.
     Capture {
@@ -255,9 +248,12 @@ impl ProbeError {
             Self::Usage(_)
             | Self::Expand(_)
             | Self::DurationOverflow
-            | Self::Analyze(AnalyzerError::InvalidRange(_) | AnalyzerError::FilterSyntax { .. }) => {
-                2
-            }
+            | Self::Analyze(
+                AnalyzerError::InvalidRange(_)
+                | AnalyzerError::FilterSyntax { .. }
+                | AnalyzerError::AmbiguousTracks { .. }
+                | AnalyzerError::InvalidTrackSelection,
+            ) => 2,
             Self::Gate => 3,
             Self::Unavailable(_) => 4,
             #[cfg(feature = "deep-analysis")]
@@ -421,17 +417,15 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
             format,
             verbose,
             fail_on,
+            request,
         } => {
+            request.validate()?;
             let session = load_session(&input)?;
-            let output = render_doctor_report(&session, format, verbose)?;
+            let result = request.evaluate(&session)?;
+            let output = result.render(format, verbose)?;
             writeln!(writer, "{output}")?;
-            if fail_on.is_some_and(|level| match level {
-                Threshold::Warning => session.summary.actionable_count() > 0,
-                Threshold::Error => session.summary.error_count > 0,
-            }) {
-                writer.flush()?;
-                return Err(ProbeError::Gate);
-            }
+            writer.flush()?;
+            result.check_exit(fail_on, cli.require_complete)?;
         }
         Command::Inspect {
             input,
@@ -456,41 +450,15 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
         }
         Command::Extract {
             input,
-            start,
-            end,
-            no_snap_idr,
-            video_track,
-            audio_track,
-            output,
+            request,
+            format,
         } => {
+            request.validate()?;
             let session = load_session(&input)?;
-            let range = ExportRange {
-                start_frame: start,
-                end_frame: end,
-                snap_to_gop_idr: !no_snap_idr,
-            };
-            let inputs = input.paths();
-            let request = if video_track.is_none() && audio_track.is_none() {
-                range.into()
-            } else {
-                range.with_tracks(ExportTracks {
-                    video: video_track.map(TrackId),
-                    audio: audio_track.map(TrackId),
-                })
-            };
-            let length = analyzer_core::export::write_sample(
-                &session,
-                request,
-                &output,
-                &inputs,
-                analyzer_core::export::ExistingFile::Reject,
-            )?;
-            writeln!(
-                writer,
-                "Extracted {} bytes to {} (snap_to_gop_idr={})",
-                length,
-                output.display(),
-                !no_snap_idr
+            report(
+                &mut writer,
+                format,
+                request.run(&session, &input, cli.require_complete)?,
             )?;
         }
         Command::Capture {
@@ -532,9 +500,22 @@ fn render_doctor_report(
     format: ReportFormat,
     verbose: bool,
 ) -> AnalyzerResult<String> {
+    render_findings(
+        &analyzer_core::export::DoctorReport::new(session),
+        format,
+        verbose,
+    )
+}
+
+fn render_findings(
+    report: &analyzer_core::export::DoctorReport<'_>,
+    format: ReportFormat,
+    verbose: bool,
+) -> AnalyzerResult<String> {
+    let session = report.source;
     match format {
-        ReportFormat::Json => export_doctor_json(session),
-        ReportFormat::Markdown => Ok(export_doctor_markdown(session)),
+        ReportFormat::Json => report.json(),
+        ReportFormat::Markdown => Ok(report.markdown()),
         ReportFormat::Text => {
             let mut out = String::new();
             use std::fmt::Write;
@@ -542,11 +523,11 @@ fn render_doctor_report(
                 out,
                 "Session: {} | Format: {} | Size: {} B | Duration: {} ms | Frames: {} (Key: {})",
                 session.name,
-                session.summary.format.short_label(),
-                session.summary.total_bytes,
-                session.summary.duration_ms,
-                session.summary.frame_count,
-                session.summary.keyframe_count,
+                report.summary.format.short_label(),
+                report.summary.total_bytes,
+                report.summary.duration_ms,
+                report.summary.frame_count,
+                report.summary.keyframe_count,
             );
             let _ = writeln!(out, "Tracks:");
             for t in &session.tracks {
@@ -585,15 +566,15 @@ fn render_doctor_report(
                     );
                 }
             }
-            let groups = session.diagnostic_groups();
-            let total_events = session.diagnostics.len();
+            let groups = report.diagnostic_groups.as_ref();
+            let total_events = report.diagnostics.len();
             let group_word = if groups.len() == 1 { "group" } else { "groups" };
             let _ = writeln!(
                 out,
                 "Diagnostics ({} errors, {} warnings, {} notes; {total_events} events across {} {group_word}):",
-                session.summary.error_count,
-                session.summary.warning_count,
-                session.summary.info_count,
+                report.summary.error_count,
+                report.summary.warning_count,
+                report.summary.info_count,
                 groups.len(),
             );
             for group in groups {
@@ -628,9 +609,9 @@ fn render_doctor_report(
                     group.title,
                 );
             }
-            if verbose && !session.diagnostics.is_empty() {
+            if verbose && !report.diagnostics.is_empty() {
                 let _ = writeln!(out, "Events ({total_events}):");
-                for issue in &session.diagnostics {
+                for issue in &report.diagnostics {
                     let frame_str = match (issue.frame_id, issue.packet_id) {
                         (Some(f), _) => format!("frame #{}", f.0),
                         (None, Some(p)) => format!("packet #{}", p.0),
@@ -962,7 +943,7 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::PacketId;
+    use analyzer_core::{PacketId, TrackId};
 
     #[test]
     fn extract_keeps_zero_based_mp4_track_ids_and_omitted_kinds() {
@@ -988,8 +969,12 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).unwrap();
             let Command::Extract {
-                video_track,
-                audio_track,
+                request:
+                    extract::Request {
+                        video_track,
+                        audio_track,
+                        ..
+                    },
                 ..
             } = cli.command
             else {

@@ -336,6 +336,33 @@ pub fn scan_references(
     })
 }
 
+/// Only accept measurements for all reconstructions in this record, with
+/// backwards dependencies within the same track. A stale response cannot
+/// stand in for a different picture or omit a hidden one.
+pub fn verified_picture_uses(
+    session: &AnalysisSession,
+    id: FrameId,
+    uses: &[analyzer_playback::regions::PictureUse],
+) -> bool {
+    let Some(frame) = session.frame(id) else {
+        return false;
+    };
+    let graph = session.presentation();
+    let producer = |id| graph.action(graph.picture(id)?.producer);
+    let expected = graph
+        .actions_for_record(id)
+        .filter_map(|action| match action.kind {
+            ActionKind::Reconstruct(picture) => Some(picture),
+            _ => None,
+        });
+    expected.eq(uses.iter().map(|u| u.picture))
+        && uses.iter().all(|u| {
+            u.references
+                .iter()
+                .all(|&p| p < u.picture && producer(p).is_some_and(|a| a.track == frame.track_id))
+        })
+}
+
 /// Direct observations from a picture-oriented decoder. Never synthesize
 /// reference lists or interpret a redisplay as inter prediction.
 fn scan_pictures(
@@ -406,19 +433,7 @@ fn scan_pictures(
         };
         // Publish a row atomically and only if it covers all reconstructions
         // in indexed order. A stale response cannot alias a different sample.
-        let expected = graph
-            .actions_for_record(id)
-            .filter_map(|action| match action.kind {
-                ActionKind::Reconstruct(picture) => Some(picture),
-                _ => None,
-            });
-        let valid = expected.eq(uses.iter().map(|u| u.picture))
-            && uses.iter().all(|u| {
-                u.references.iter().all(|&p| {
-                    p < u.picture && producer(p).is_some_and(|a| a.track == frame.track_id)
-                })
-            });
-        if !valid {
+        if !verified_picture_uses(session, id, &uses) {
             row.status = ScanStatus::Unavailable;
             continue;
         }

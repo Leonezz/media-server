@@ -161,7 +161,9 @@ pub fn group_diagnostics<'a>(
     group_diagnostics_inner(diagnostics, resolve_track, |_| None)
 }
 
-pub(crate) fn group_diagnostics_for_records<'a>(
+/// Group a scoped or extended report using the original track and RTP
+/// packet identities, even for findings with no media-frame link.
+pub fn group_diagnostics_for_records<'a>(
     diagnostics: impl IntoIterator<Item = &'a DiagnosticIssue>,
     frames: &crate::SnapshotVec<MediaFrame>,
     packets: &crate::SnapshotVec<PacketRecord>,
