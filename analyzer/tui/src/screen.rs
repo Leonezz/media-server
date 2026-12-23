@@ -41,6 +41,8 @@ const HELP: &[&str] = &[
     "m    M             Mark this position / go to next mark",
     "Backspace    F     Back / forward through visited anchors",
     "o    T    x        Open a file, next tab, close current tab",
+    "P    L    S        Freeze updates, follow / pin, stop capture",
+    "                   Capture budgets still apply while frozen",
     "/                  Find an action by name, ↑↓ choose and Enter run",
     "?                  Toggle help",
     "q    Ctrl-C        Quit / interrupt",
@@ -79,6 +81,11 @@ impl Workspace {
             if let Some(job) = &self.opening {
                 frame.render_widget(Line::raw(job.progress()), context);
             }
+            if let Some(live) = &self.live {
+                frame.render_widget(Line::raw(live.status()), context);
+                frame.render_widget(Line::styled(" S stop    q quit", DIM), keys);
+                return;
+            }
             frame.render_widget(Line::styled(" Esc cancel    q quit", DIM), keys);
             return;
         };
@@ -113,6 +120,23 @@ impl Workspace {
                 format!(" {} {} ", i + 1, item.label_in("en")),
                 style,
             ));
+        }
+        let capture = self.live.as_ref().filter(|l| l.session_id() == tab.id);
+        if let Some(live) = capture {
+            let phase = if live.partial {
+                "SNAPSHOT partial"
+            } else if live.done() {
+                "SNAPSHOT"
+            } else if !tab.live.is_live {
+                "STOPPING"
+            } else if tab.live.paused {
+                "FROZEN"
+            } else if tab.live.following {
+                "FOLLOW"
+            } else {
+                "PINNED"
+            };
+            header.push(Span::styled(format!(" {phase} "), ACCENT));
         }
         header.push(Span::styled(format!("{tabs}{}", clean(&tab.title)), DIM));
         frame.render_widget(Line::from(header), heading);
@@ -172,6 +196,8 @@ impl Workspace {
                 "Preview  ·  Enter select    Esc cancel    Selection unchanged".into(),
                 ACCENT,
             )
+        } else if let Some(live) = capture.filter(|l| l.partial) {
+            (live.status().to_owned(), WARNING)
         } else if view.track_kind().is_some() && !self.deep {
             (
                 "Decoding disabled · build with --features tui,deep-analysis".into(),
@@ -198,6 +224,9 @@ impl Workspace {
                 clean(notice.text("en")),
                 if *is_error { WARNING } else { ACCENT },
             )
+        } else if let Some(live) = capture {
+            let style = if live.partial { WARNING } else { DIM };
+            (live.status().to_owned(), style)
         } else if tab.filter.has_active_query() {
             (
                 format!(
@@ -231,6 +260,9 @@ impl Workspace {
             editor.render(frame, keys);
         } else {
             let hints = match keys.width {
+                _ if tab.live.is_live && self.focus == Focus::List => {
+                    " P freeze   L follow/pin   S stop   ? help   q quit"
+                }
                 0..=58 => " ? help  Tab focus  g go  q quit",
                 _ if view == AnalysisView::Bitstream && self.focus == Focus::Main => {
                     " ? help   Tab bytes   ←→ fold   , . layer   w watch   q quit"

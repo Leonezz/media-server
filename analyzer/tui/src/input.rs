@@ -43,6 +43,9 @@ const ACTIONS: &[(&str, KeyCode)] = &[
     ("Back in history", KeyCode::Backspace),
     ("Forward in history", KeyCode::Char('F')),
     ("Open another recording", KeyCode::Char('o')),
+    ("Pause or resume live updates", KeyCode::Char('P')),
+    ("Follow live tail / pin selection", KeyCode::Char('L')),
+    ("Stop live capture", KeyCode::Char('S')),
     ("Toggle full panel", KeyCode::Char('f')),
     ("Show keyboard help", KeyCode::Char('?')),
 ];

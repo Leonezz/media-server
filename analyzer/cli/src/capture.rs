@@ -19,10 +19,8 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{ProbeError, ReportFormat, doctor, plan::Plan, render_doctor_report, selection::Time};
 
-#[derive(Args)]
-pub struct Request {
-    #[arg(value_name = "URL")]
-    url: String,
+#[derive(Args, Default)]
+pub(super) struct CaptureArgs {
     /// Required for HTTP(S). Other protocols can be derived from the scheme.
     #[arg(long, value_parser = parse_protocol)]
     pub protocol: Option<LiveProtocol>,
@@ -32,15 +30,50 @@ pub struct Request {
     /// Omit connection records while keeping media and manifest records.
     #[arg(long)]
     pub strip_transport: bool,
-    /// Stop after this interval (5s, 250ms or a whole number of seconds).
-    #[arg(long, value_parser = parse_duration, default_value = "5s")]
-    pub duration: Duration,
     /// Stop at this capture budget in bytes (default 64 MiB).
     #[arg(long)]
     max_bytes: Option<NonZeroUsize>,
     /// Stop at this capture record budget (default 200000).
     #[arg(long)]
     max_records: Option<NonZeroUsize>,
+}
+
+impl CaptureArgs {
+    #[cfg(feature = "tui")]
+    pub(super) fn specified(&self) -> bool {
+        self.protocol.is_some()
+            || self.strip_transport
+            || !self.cert_sha256.is_empty()
+            || self.max_bytes.is_some()
+            || self.max_records.is_some()
+    }
+
+    pub(super) fn options(self) -> CaptureOptions {
+        let mut limits = CaptureLimits::default();
+        if let Some(n) = self.max_bytes {
+            limits.max_bytes = n.get();
+        }
+        if let Some(n) = self.max_records {
+            limits.max_records = n.get();
+        }
+        CaptureOptions {
+            protocol: self.protocol,
+            strip_transport: self.strip_transport,
+            moq_cert_sha256: self.cert_sha256,
+            limits,
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct Request {
+    #[arg(value_name = "URL")]
+    url: String,
+    #[command(flatten)]
+    pub(super) connection: CaptureArgs,
+    /// Stop after this interval (5s, 250ms or a whole number of seconds).
+    #[arg(long, value_parser = parse_duration, default_value = "5s")]
+    pub duration: Duration,
     /// Flush NDJSON revision summaries during capture.
     #[arg(long)]
     follow: bool,
@@ -123,13 +156,6 @@ impl Request {
             return Err(ProbeError::Usage("--plan requires JSON or NDJSON output"));
         }
         let plan = self.plan.as_deref().map(Plan::open).transpose()?;
-        let mut limits = CaptureLimits::default();
-        if let Some(n) = self.max_bytes {
-            limits.max_bytes = n.get();
-        }
-        if let Some(n) = self.max_records {
-            limits.max_records = n.get();
-        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -137,15 +163,7 @@ impl Request {
         let deadline = Instant::now()
             .checked_add(self.duration)
             .ok_or(ProbeError::DurationOverflow)?;
-        let handle = LiveCaptureHandle::start_with_options(
-            self.url,
-            CaptureOptions {
-                protocol: self.protocol,
-                strip_transport: self.strip_transport,
-                moq_cert_sha256: self.cert_sha256,
-                limits,
-            },
-        )?;
+        let handle = LiveCaptureHandle::start_with_options(self.url, self.connection.options())?;
         let mut monitor = Monitor {
             handle: &handle,
             out,

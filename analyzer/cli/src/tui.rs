@@ -1,7 +1,7 @@
 use analyzer_tui::{AnalysisView, Error, Source};
 use clap::{Args, ValueEnum};
 
-use crate::{InputArgs, ProbeError};
+use crate::{InputArgs, ProbeError, capture::CaptureArgs};
 
 #[derive(Args)]
 pub(super) struct Request {
@@ -13,6 +13,8 @@ pub(super) struct Request {
     /// Select the initial workspace view.
     #[arg(long, value_enum)]
     view: Option<View>,
+    #[command(flatten, next_help_heading = "Live URL options")]
+    connection: CaptureArgs,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -26,6 +28,23 @@ enum View {
 
 impl Request {
     fn source(self) -> Result<Source, ProbeError> {
+        if let Some(path) = &self.input.file
+            && let Some(url) = path.to_str().filter(|s| s.contains("://"))
+        {
+            if self.input.init.is_some() || self.record.is_some() {
+                return Err(ProbeError::Usage("--init and --record require a recording"));
+            }
+            let mut options = self.connection.options();
+            let (protocol, _) = analyzer_live::resolve_protocol(url, options.protocol)?;
+            options.protocol = Some(protocol);
+            return Ok(Source::Live {
+                url: url.to_owned(),
+                options,
+            });
+        }
+        if self.connection.specified() {
+            return Err(ProbeError::Usage("capture options require a live URL"));
+        }
         if self.input.demo {
             return Ok(Source::Demo);
         }
@@ -33,7 +52,7 @@ impl Request {
             path: self
                 .input
                 .file
-                .ok_or(ProbeError::Usage("tui requires FILE or --demo"))?,
+                .ok_or(ProbeError::Usage("tui requires FILE, URL or --demo"))?,
             init: self.input.init,
         })
     }
@@ -58,6 +77,7 @@ impl Request {
         let playback = analyzer_playback::Playback::default();
         analyzer_tui::run(self.source()?, record, view, playback).map_err(|error| match error {
             Error::Analyze(source) => ProbeError::Analyze(source),
+            Error::Capture(source) => ProbeError::Capture(source),
             Error::Invalid(reason) => ProbeError::Usage(reason),
             other => ProbeError::Terminal(other),
         })
@@ -83,6 +103,49 @@ mod tests {
             panic!("expected interactive command")
         };
         request
+    }
+
+    #[test]
+    fn live_protocol_selection_is_shared_and_local_inputs_reject_capture_only_flags() {
+        let url = "https://user:PRIVATE@localhost/a.flv?sig=PRIVATE";
+        let err = request(&[url]).run(false).unwrap_err();
+        assert!(matches!(
+            err,
+            ProbeError::Capture(analyzer_live::LiveCaptureError::ProtocolRequired)
+        ));
+        assert!(!err.public_message().contains("PRIVATE"));
+        for invalid in [
+            &["--demo", "--max-bytes", "8"][..],
+            &["clip.mp4", "--strip-transport"],
+            &[url, "--record", "1"],
+            &[url, "--init", "init.mp4"],
+            &["clip.mp4", "--protocol", "httpflv"],
+        ] {
+            assert_eq!(request(invalid).run(false).unwrap_err().status(), 2);
+        }
+        let args = request(&[
+            url,
+            "--protocol",
+            "httpflv",
+            "--strip-transport",
+            "--max-records",
+            "19",
+            "--max-bytes",
+            "2048",
+        ]);
+        let Source::Live { options, .. } = args.source().unwrap() else {
+            panic!("expected live source")
+        };
+        assert!(options.strip_transport);
+        assert_eq!(options.limits.max_records, 19);
+        assert_eq!(options.limits.max_bytes, 2048);
+        assert_eq!(options.protocol.unwrap().id.as_str(), "httpflv");
+        let Source::Live { options, .. } =
+            request(&["rtmp://localhost/app/stream"]).source().unwrap()
+        else {
+            panic!("expected RTMP")
+        };
+        assert_eq!(options.protocol.unwrap().id.as_str(), "rtmp");
     }
 
     #[test]

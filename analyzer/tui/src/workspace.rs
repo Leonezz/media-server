@@ -12,6 +12,7 @@ use crate::{
     audio::Audio,
     browse::Browser,
     input::{Editor, Mode, ProbePoint, locate},
+    live::Live,
     media::Media,
     open::Opening,
     syntax::{Syntax, UnitWorker},
@@ -52,6 +53,7 @@ pub(super) struct Workspace {
     pub notice: Option<String>,
     pub overview_scroll: usize,
     pub opening: Option<Opening>,
+    pub live: Option<Live>,
     initial: Option<(Option<u32>, Option<AnalysisView>)>,
     pub monochrome: bool,
 }
@@ -64,7 +66,15 @@ impl Workspace {
         playback: analyzer_playback::Playback,
     ) -> Result<Self, Error> {
         let mut paths = vec![];
+        let mut capture = None;
         let sessions = match source {
+            Source::Live { url, options } => {
+                if record.is_some() {
+                    return Err(Error::Invalid("--record requires a recording"));
+                }
+                capture = Some((url, options));
+                Vec::new()
+            }
             Source::Demo => {
                 let session = Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)?;
                 vec![("demo.flv".to_owned(), None, session)]
@@ -92,11 +102,15 @@ impl Workspace {
             notice: None,
             overview_scroll: 0,
             opening: None,
+            live: None,
             initial: Some((record, view)),
             monochrome: std::env::var_os("NO_COLOR").is_some_and(|s| !s.is_empty()),
         };
         app.effects(effects)?;
-        if paths.is_empty() {
+        if let Some((url, options)) = capture {
+            app.initial = None;
+            app.live = Some(Live::open(&mut app.engine, url, options, view)?);
+        } else if paths.is_empty() {
             app.set_initial()?;
         } else {
             app.dispatch(AppCommand::OpenPaths(paths))?;
@@ -142,12 +156,17 @@ impl Workspace {
     }
 
     pub fn busy(&self) -> bool {
-        self.opening.is_some() || self.units.busy() || self.media.busy() || self.video.busy()
+        self.opening.is_some()
+            || self.units.busy()
+            || self.media.busy()
+            || self.video.busy()
+            || self.live.as_ref().is_some_and(|l| !l.done())
     }
 
     pub fn close(&mut self) -> Result<(), Error> {
         let mut first = Ok(());
         for result in [
+            self.close_live(),
             self.close_file(),
             self.units.close(&mut self.engine),
             self.media.close(),
@@ -164,6 +183,13 @@ impl Workspace {
         first
     }
 
+    fn close_live(&mut self) -> Result<(), Error> {
+        if let Some(mut live) = self.live.take() {
+            live.close()?;
+        }
+        Ok(())
+    }
+
     fn close_file(&mut self) -> Result<(), Error> {
         if let Some(mut job) = self.opening.take() {
             job.close()?;
@@ -173,6 +199,8 @@ impl Workspace {
 
     pub fn poll(&mut self) -> Result<bool, Error> {
         let files = self.poll_file()?;
+        let live = self.poll_live()?;
+        let initialized = self.apply_live_view()?;
         let syntax = self.units.poll(&mut self.engine, &mut self.syntax)?;
         let media = self.media.poll(&mut self.engine)?;
         let replay = self.video.poll(
@@ -180,7 +208,53 @@ impl Workspace {
                 .try_active_tab()
                 .filter(|t| t.analysis_view == AnalysisView::Video),
         )?;
-        Ok(files || syntax || media || replay)
+        Ok(files || live || initialized || syntax || media || replay)
+    }
+
+    fn poll_live(&mut self) -> Result<bool, Error> {
+        let Some(live) = self.live.as_mut().filter(|l| !l.done()) else {
+            return Ok(false);
+        };
+        let id = live.session_id();
+        let status = live.status().to_owned();
+        // A hidden or frozen tab must still consume its final publication.
+        let event = match live.poll(self.engine.tab_by_id(id)) {
+            Ok(Some(event)) => event,
+            Ok(None) => return Ok(status != live.status()),
+            Err(Error::Capture(error)) if self.engine.tabs.len() > 1 => {
+                self.dispatch(AppCommand::CloseTab(id))?;
+                self.notice = Some(error.public_message());
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        };
+        let effects = self.engine.apply_event(event);
+        self.effects(effects)?;
+        Ok(true)
+    }
+
+    // The first timed sample can arrive at EOF while another tab has focus.
+    fn apply_live_view(&mut self) -> Result<bool, Error> {
+        if let Some(live) = self.live.as_mut()
+            && let Some(view) = live.initial_view
+            && self
+                .engine
+                .try_active_tab()
+                .is_some_and(|tab| tab.id == live.session_id())
+        {
+            // Live sources generally publish a header before the first sample.
+            if self.engine.active_tab().view_available(view) {
+                live.initial_view = None;
+                self.focus = Focus::Main;
+                self.dispatch(AppCommand::SetAnalysisView(view))?;
+                return Ok(true);
+            } else if live.done() {
+                live.initial_view = None;
+                self.notice = Some("Capture ended without a timed track for that view".into());
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn poll_file(&mut self) -> Result<bool, Error> {
@@ -226,6 +300,12 @@ impl Workspace {
                         job.request_time(target);
                     }
                 }
+                AppEffect::StopLiveCapture { session_id } => {
+                    if let Some(live) = self.live.as_mut().filter(|l| l.session_id() == session_id)
+                    {
+                        live.stop();
+                    }
+                }
                 // The browser projects scroll positions from the committed anchor.
                 // Media::poll coalesces decode effects against the committed view.
                 AppEffect::Scroll(_) | AppEffect::DecodeFrame { .. } => {}
@@ -238,6 +318,18 @@ impl Workspace {
     fn dispatch(&mut self, command: AppCommand) -> Result<(), Error> {
         let before = self.engine.active_tab;
         let effects = self.engine.reduce(command);
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|l| self.engine.tab_by_id(l.session_id()).is_none())
+        {
+            match self.close_live() {
+                Err(Error::Capture(error @ analyzer_live::LiveCaptureError::Session(_))) => {
+                    self.notice = Some(error.public_message());
+                }
+                result => result?,
+            }
+        }
         if self.engine.active_tab != before {
             self.overview_scroll = 0;
         }
@@ -410,6 +502,13 @@ impl Workspace {
         if key == Char('q') {
             return Ok(false);
         }
+        if self.engine.try_active_tab().is_none()
+            && matches!(key, Char('S') | Esc)
+            && let Some(live) = &mut self.live
+        {
+            live.stop();
+            return Ok(true);
+        }
         if key == Esc && self.opening.is_some() && !self.browser.has_preview() && !self.full {
             let task_id = self.opening.as_ref().expect("active job").task_id();
             self.dispatch(Cmd::CancelOpen(task_id))?;
@@ -421,6 +520,14 @@ impl Workspace {
         };
         let view = tab.analysis_view;
         let command = match key {
+            Char('P') if tab.live.is_live => {
+                if let Some(live) = self.live.as_mut().filter(|l| l.session_id() == tab.id) {
+                    live.pause(!tab.live.paused);
+                }
+                Some(Cmd::ToggleLivePause)
+            }
+            Char('L') if tab.live.is_live => Some(Cmd::SetLiveFollow(!tab.live.following)),
+            Char('S') if tab.live.is_live => Some(Cmd::StopLiveCapture),
             Char('?') => {
                 self.help = Some(0);
                 None
@@ -455,6 +562,9 @@ impl Workspace {
                 }
                 self.browser.reset();
                 self.focus = Focus::Main;
+                if let Some(live) = self.live.as_mut().filter(|l| l.session_id() == tab.id) {
+                    live.initial_view = None;
+                }
                 Some(Cmd::SetAnalysisView(target))
             }
             Char('i') => {
@@ -543,7 +653,17 @@ impl Workspace {
                 None
             }
             _ if self.focus != Focus::Detail => {
-                self.browser.key(key, tab, self.focus == Focus::Main)
+                let command = self.browser.key(key, tab, self.focus == Focus::Main);
+                // Anchor-changing tail updates must not discard a preselection.
+                if command.is_none()
+                    && tab.live.is_live
+                    && tab.live.following
+                    && self.browser.has_preview()
+                {
+                    Some(Cmd::SetLiveFollow(false))
+                } else {
+                    command
+                }
             }
             _ => {
                 self.browser.detail_key(key);
