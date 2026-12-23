@@ -3,6 +3,9 @@ name: Build and package YAMS Analyzer
 on:
   workflow_call:
     inputs:
+      local_build:
+        type: boolean
+        default: false
       runner:
         required: true
         type: string
@@ -48,9 +51,14 @@ env:
 
 jobs:
   compile:
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.local_build && (startsWith(inputs.platform, 'linux-') && 'local-linux' || 'local-mac') || inputs.runner }}
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
     outputs:
       checksum: ${{ steps.bundle.outputs.checksum }}
+      native_check: ${{ steps.bundle.outputs.native_check }}
     env:
       YAMS_ANALYZER_UPDATE_KEY: ${{ inputs.public_key }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -66,28 +74,37 @@ jobs:
           product: desktop
       - &linux-deps
         name: Install Linux desktop dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config cmake \
             libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev \
             libxcb1-dev libx11-dev desktop-file-utils dpkg-dev
-      - name: Build and test the desktop app
+      - name: Build the desktop app and its native tests
         run: |
           flags=(--locked --release -p analyzer-gpui --bin yams-analyzer)
           if [[ "$RUNNER_OS" == Linux ]]; then flags+=(--features linux-desktop); fi
           cargo build "${flags[@]}"
-          cargo test "${flags[@]}" --lib
-          # Carry the exact, already compiled libtest binary across the signing
-          # boundary. The location varies with Cargo's build directory layout.
-          test_exe=$(cargo test "${flags[@]}" --no-run --message-format=json-render-diagnostics |
-            jq -ers '[.[] | select(.reason == "compiler-artifact" and .profile.test
-              and .target.name == "yams-analyzer") | .executable] | select(length == 1) | .[0]')
-          install -m 755 "$test_exe" "$RUNNER_TEMP/update-test"
+          cargo test "${flags[@]}" --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
+          copy_test() {
+            local executable
+            executable=$(jq -ers --arg name "$1" '[.[] | select(.reason == "compiler-artifact" and .profile.test
+              and .target.name == $name and .executable) | .executable] | select(length == 1) | .[0]' "$RUNNER_TEMP/tests.json")
+            install -m 755 "$executable" "$RUNNER_TEMP/$2"
+          }
+          copy_test analyzer_gpui lib-test
+          copy_test yams-analyzer update-test
       - id: bundle
         name: Bind the native binaries to this build
         run: |
-          COPYFILE_DISABLE=1 tar -czf native.tar.gz -C target/release yams-analyzer -C "$RUNNER_TEMP" update-test
+          if [[ "$PLATFORM" == macos-aarch64 ]]; then
+            test "$(uname -m)" = arm64
+            exe="$YAMS_RELEASE_DIR/yams-analyzer"
+            test "$("$exe" --version)" = "YAMS Analyzer $YAMS_ANALYZER_VERSION"
+            digest=$(shasum -a 256 "$exe" | cut -d ' ' -f1)
+            echo "native_check=arm64:$YAMS_ANALYZER_VERSION:$digest" >> "$GITHUB_OUTPUT"
+          fi
+          COPYFILE_DISABLE=1 tar -czf native.tar.gz -C "$YAMS_RELEASE_DIR" yams-analyzer -C "$RUNNER_TEMP" update-test lib-test
           echo "checksum=$(shasum -a 256 native.tar.gz | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -101,18 +118,25 @@ jobs:
   # Each platform waits only for its own compile job.
   package:
     needs: compile
-    runs-on: ${{ inputs.runner }}
+    # Keep Developer ID and notarization credentials on ephemeral hosted
+    # machines. Sign both Mach-O architectures there, then run each natively.
+    runs-on: ${{ inputs.local_build && inputs.platform == 'macos-aarch64' && 'macos-15-intel' || inputs.runner }}
+    env:
+      NATIVE_CHECK: ${{ inputs.local_build && inputs.platform == 'macos-aarch64' && needs.compile.outputs.native_check || '' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yams-build-inputs
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &download-native
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yams-native-${{ inputs.platform }}
-      - name: Verify and extract this run's native binaries
+      - &extract-native
+        name: Verify and extract this run's native binaries
         env:
           CHECKSUM: ${{ needs.compile.outputs.checksum }}
         run: |
@@ -121,6 +145,13 @@ jobs:
           tar -xzf native.tar.gz -C target/release
           test -x target/release/yams-analyzer && test -x target/release/update-test
       - *linux-deps
+      - &test-native
+        name: Execute the complete app and library test suites on native hardware
+        if: inputs.platform != 'macos-aarch64' || runner.arch == 'ARM64'
+        working-directory: analyzer/gpui
+        run: |
+          "$GITHUB_WORKSPACE/target/release/lib-test"
+          "$GITHUB_WORKSPACE/target/release/update-test"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: runner.os == 'macOS'
         with:
@@ -132,7 +163,7 @@ jobs:
         if: runner.os == 'Linux' || github.event_name != 'push' || github.ref_type != 'tag'
         run: |
           python3 analyzer/gpui/packaging/package.py --version "$YAMS_ANALYZER_VERSION" \
-            --iconset Analyzer.iconset --background installer.png
+            --iconset Analyzer.iconset --background installer.png --macos-native-check "$NATIVE_CHECK"
       - name: Package macOS release
         if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
         env:
@@ -161,7 +192,7 @@ jobs:
           security list-keychains -d user -s "$keychain"
           identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
           args=(--version "$YAMS_ANALYZER_VERSION" --iconset Analyzer.iconset --background installer.png
-            --identity "${identity:?No Developer ID Application identity}")
+            --macos-native-check "$NATIVE_CHECK" --identity "${identity:?No Developer ID Application identity}")
           if [[ -n "$NOTARY_KEY_BASE64$NOTARY_KEY_ID$NOTARY_ISSUER" ]]; then
             : "${NOTARY_KEY_BASE64:?Missing App Store Connect P8}"
             : "${NOTARY_KEY_ID:?Missing key ID}" "${NOTARY_ISSUER:?Missing issuer ID}"
@@ -178,7 +209,9 @@ jobs:
           unset CERTIFICATE CERT_PASSWORD NOTARY_KEY_BASE64 NOTARY_APPLE_ID NOTARY_TEAM_ID NOTARY_APP_PASSWORD
           umask 022
           python3 analyzer/gpui/packaging/package.py "${args[@]}"
-      - name: Verify the installer and exercise the ZIP updater
+      - &test-installer
+        name: Verify the installer and exercise the ZIP updater
+        if: inputs.platform != 'macos-aarch64' || runner.arch == 'ARM64'
         run: |
           zip="target/analyzer-dist/yams-analyzer-v$YAMS_ANALYZER_VERSION-$PLATFORM.zip"
           scratch=$(mktemp -d)
@@ -218,11 +251,41 @@ jobs:
           # libtest exits successfully even when a filter matches zero tests.
           test "$(target/release/update-test --exact "$test_case" --list --format terse)" = "$test_case: test"
           target/release/update-test --ignored --exact "$test_case"
-          cd target/analyzer-dist
-          shasum -a 256 "${installer##*/}" "${zip##*/}" > "SHA256SUMS-desktop-$PLATFORM"
+      - name: Checksum the installer and ZIP
+        working-directory: target/analyzer-dist
+        run: |
+          base="yams-analyzer-v$YAMS_ANALYZER_VERSION-$PLATFORM"
+          ext=dmg
+          if [[ "$RUNNER_OS" == Linux ]]; then ext=deb; fi
+          shasum -a 256 "$base.$ext" "$base.zip" > "SHA256SUMS-desktop-$PLATFORM"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yams-packages-desktop-${{ inputs.platform }}
           path: target/analyzer-dist/
           compression-level: 0
           if-no-files-found: error
+
+  verify-apple-silicon:
+    if: inputs.local_build && inputs.platform == 'macos-aarch64'
+    needs: [compile, package]
+    runs-on: local-mac
+    defaults:
+      run:
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+    steps:
+      - *checkout
+      - *download-native
+      - *extract-native
+      - name: Require a native Apple Silicon validator
+        run: |
+          test "$(uname -m)" = arm64
+          test "$RUNNER_ARCH" = ARM64
+      - *test-native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: yams-packages-desktop-${{ inputs.platform }}
+          path: target/analyzer-dist
+      - name: Verify the assembled package checksums
+        working-directory: target/analyzer-dist
+        run: shasum -a 256 -c "SHA256SUMS-desktop-$PLATFORM"
+      - *test-installer

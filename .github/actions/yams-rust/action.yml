@@ -8,13 +8,73 @@ runs:
   using: composite
   steps:
     - name: Select the release toolchain
-      shell: bash
+      shell: /bin/bash --noprofile --norc -eo pipefail {0}
       # Avoid switching compilers in the middle of a run or invalidating all
       # native caches every night. Keep developer and lint toolchains separate.
-      run: echo "RUSTUP_TOOLCHAIN=nightly-2026-12-20" >> "$GITHUB_ENV"
+      run: |
+        echo "RUSTUP_TOOLCHAIN=nightly-2026-12-20" >> "$GITHUB_ENV"
+        echo "YAMS_RELEASE_DIR=target/release" >> "$GITHUB_ENV"
     - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+      if: runner.environment != 'self-hosted'
       with:
         toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+    - name: Configure the local release target
+      if: runner.environment == 'self-hosted'
+      shell: /bin/bash --noprofile --norc -eo pipefail {0}
+      run: |
+        export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+        printf '%s\n' /bin /usr/bin /opt/homebrew/bin "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        case "$PLATFORM" in
+          macos-aarch64) target=aarch64-apple-darwin ;;
+          macos-x86_64) target=x86_64-apple-darwin ;;
+          linux-aarch64) target=aarch64-unknown-linux-gnu ;;
+          linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+          *) echo "::error::Unsupported local release target $PLATFORM"; exit 1 ;;
+        esac
+        # A dedicated runner keeps its default toolchain. Reuse dependencies
+        # across the CLI and desktop builds outside the disposable checkout.
+        rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update --target "$target"
+        build="$(dirname "$GITHUB_WORKSPACE")/yams-release-target"
+        {
+          echo "CARGO_BUILD_TARGET=$target"
+          echo "CARGO_TARGET_DIR=$build"
+          echo "YAMS_RELEASE_DIR=$build/$target/release"
+          echo "CARGO_BUILD_JOBS=2"
+          echo "RUSTFLAGS=-Zthreads=2"
+          echo "CARGO_NET_RETRY=6"
+        } >> "$GITHUB_ENV"
+        df -h "$RUNNER_TEMP"
+    - name: Stage Linux tools without modifying the host
+      if: runner.environment == 'self-hosted' && runner.os == 'Linux'
+      shell: /bin/bash --noprofile --norc -eo pipefail {0}
+      run: |
+        root="$RUNNER_TEMP/tools"
+        mkdir -p "$root"
+        cd "$root"
+        packages=(cmake cmake-data libjsoncpp25 librhash0 libuv1t64 libarchive13t64 nasm)
+        if [[ "$PLATFORM" == linux-aarch64 ]]; then
+          packages+=(gcc-aarch64-linux-gnu g++-aarch64-linux-gnu gcc-13-aarch64-linux-gnu
+            g++-13-aarch64-linux-gnu cpp-13-aarch64-linux-gnu binutils-aarch64-linux-gnu
+            libgcc-13-dev-arm64-cross libstdc++-13-dev-arm64-cross libc6-dev-arm64-cross
+            linux-libc-dev-arm64-cross libc6-arm64-cross libgcc-s1-arm64-cross libstdc++6-arm64-cross)
+        fi
+        apt-get -o Acquire::Retries=3 download "${packages[@]}"
+        for deb in *.deb; do dpkg-deb -x "$deb" .; done
+        echo "$root/usr/bin" >> "$GITHUB_PATH"
+        echo "LD_LIBRARY_PATH=$root/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        if [[ "$PLATFORM" == linux-aarch64 ]]; then
+          for tool in gcc g++; do
+            printf '#!/bin/sh\nexec "%s/usr/bin/aarch64-linux-gnu-%s" --sysroot="%s" "$@"\n' \
+              "$root" "$tool" "$root" > "$root/$tool"
+            chmod +x "$root/$tool"
+          done
+          {
+            echo "CC_aarch64_unknown_linux_gnu=$root/gcc"
+            echo "CXX_aarch64_unknown_linux_gnu=$root/g++"
+            echo "AR_aarch64_unknown_linux_gnu=$root/usr/bin/aarch64-linux-gnu-ar"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$root/gcc"
+          } >> "$GITHUB_ENV"
+        fi
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       if: inputs.product != ''
       with:
@@ -22,7 +82,7 @@ runs:
     # rust-cache keys by OS, architecture, compiler, environment and manifests.
     # Do not store workspace binaries, signing inputs or tag-specific caches.
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      if: inputs.product != ''
+      if: inputs.product != '' && runner.environment != 'self-hosted'
       id: deps
       with:
         shared-key: yams-release-${{ inputs.product }}
@@ -33,7 +93,7 @@ runs:
               (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     - name: Record build inputs
       if: inputs.product != ''
-      shell: bash
+      shell: /bin/bash --noprofile --norc -eo pipefail {0}
       env:
         CACHE_HIT: ${{ steps.deps.outputs.cache-hit }}
       run: |

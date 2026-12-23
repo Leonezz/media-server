@@ -2,6 +2,7 @@
 """Build an Analyzer installer and its matching ZIP for in-app updates."""
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -84,14 +85,14 @@ def notarize(upload, target, credentials):
     run("xcrun", "stapler", "validate", target)
 
 
-def macos_app(stage, binary, version, identity, credentials, icons):
+def macos_app(stage, binary, version, identity, credentials, icons, machine):
     root = stage / f"{APP}.app"
     contents = root / "Contents"
     resources = contents / "Resources"
     resources.mkdir(parents=True)
     place_binary(binary, contents / "MacOS")
     # Xcode 16 treats every argument after -verify_arch as an architecture.
-    run("lipo", binary, "-verify_arch", platform.machine())
+    run("lipo", binary, "-verify_arch", machine)
     for line in output("otool", "-L", binary).splitlines()[1:]:
         if not line.strip().startswith(("/System/Library/", "/usr/lib/")):
             raise ValueError(f"Non-system dynamic library: {line}")
@@ -215,6 +216,7 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("target/analyzer-dist"))
     parser.add_argument("--iconset", type=Path, help="Pre-rendered Analyzer.iconset directory")
     parser.add_argument("--background", type=Path, help="Pre-rendered installer.png with @2x sibling")
+    parser.add_argument("--macos-native-check", help="Architecture, version and SHA-256 checked on the native Mac")
     parser.add_argument("--identity", default="-", help="macOS Developer ID or '-' for ad hoc")
     auth = parser.add_mutually_exclusive_group()
     auth.add_argument("--notarize", action="store_true", help="Use NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER")
@@ -234,10 +236,22 @@ def main():
             credentials = ["--key", os.environ["NOTARY_KEY"], "--key-id",
                            os.environ["NOTARY_KEY_ID"], "--issuer", os.environ["NOTARY_ISSUER"]]
     binary = args.binary.resolve(strict=True)
-    if output(binary, "--version") != f"{APP} {args.version}":
-        parser.error("Rebuild with YAMS_ANALYZER_VERSION matching --version")
     system = {"Darwin": "macos", "Linux": "linux"}[platform.system()]
-    arch = {"arm64": "aarch64", "x86_64": "x86_64", "aarch64": "aarch64"}[platform.machine()]
+    machine = platform.machine()
+    if args.macos_native_check:
+        # The signing host may not be able to run this Mach-O. Bind the native
+        # version check to the exact file, then test the signed ZIP on that Mac.
+        if system != "macos":
+            parser.error("--macos-native-check requires macOS")
+        machine = output("lipo", "-archs", binary)
+        with binary.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        expected = f"{machine}:{args.version}:{digest}"
+        if machine not in {"arm64", "x86_64"} or args.macos_native_check != expected:
+            parser.error("Native check does not match the Mach-O architecture, version or digest")
+    elif output(binary, "--version") != f"{APP} {args.version}":
+        parser.error("Rebuild with YAMS_ANALYZER_VERSION matching --version")
+    arch = {"arm64": "aarch64", "x86_64": "x86_64", "aarch64": "aarch64"}[machine]
     args.out.mkdir(parents=True, exist_ok=True)
     name = f"{EXE}-v{args.version}-{system}-{arch}"
     with tempfile.TemporaryDirectory(dir=args.out) as scratch:
@@ -247,7 +261,7 @@ def main():
             icons = stage / "Analyzer.iconset"
             render_iconset(icons)
         if system == "macos":
-            root = macos_app(stage, binary, args.version, args.identity, credentials, icons)
+            root = macos_app(stage, binary, args.version, args.identity, credentials, icons, machine)
             installer = stage / f"{name}.dmg"
             background = args.background or render_background(stage)
             macos_dmg(root, installer, background, args.identity, credentials)
