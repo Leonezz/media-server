@@ -8,19 +8,6 @@ on:
         type: choice
         options: ['4', '3']
         default: '4'
-  pull_request:
-    paths:
-      - .github/workflows/yams-release.yml
-      - .github/workflows/yams-packages.yml
-      - .github/workflows/yams-desktop.yml
-      - .github/actions/yams-rust/**
-      - analyzer/gpui/assets/analyzer.svg
-      - analyzer/gpui/packaging/**
-      - analyzer/gpui/src/platform/update.rs
-      - analyzer/gpui/src/platform/update/**
-      - studio/scripts/packages.mjs
-      - studio/scripts/build-pages.mjs
-      - studio/tests/hosted-studio.browser.mjs
   push:
     tags: ["v[0-9]*"]
 
