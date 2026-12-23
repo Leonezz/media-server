@@ -11,6 +11,8 @@ name = "yams-probe"
 path = "src/main.rs"
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
 analyzer-inputs.workspace = true
 yams-diagnostics = { workspace = true, features = ["macros"] }
 clap = { workspace = true, features = ["derive"] }
@@ -24,4 +26,3 @@ wire-codec.workspace = true
 
 [dev-dependencies]
 analyzer-inputs = { workspace = true, features = ["test-support"] }
-serde_json.workspace = true

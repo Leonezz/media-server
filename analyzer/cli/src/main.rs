@@ -1,3 +1,8 @@
+mod catalog;
+mod output;
+mod query;
+mod selection;
+
 use analyzer_inputs::Movie;
 use std::{
     io::{self, Write},
@@ -27,12 +32,42 @@ use yams_diagnostics::{Diagnostic, DiagnosticReport, reason, with_context};
     about = "YAMS headless multi-layer media stream diagnostic & syntax inspection CLI"
 )]
 struct Cli {
+    /// Exit with code 5 when the requested analysis is only partially available.
+    #[arg(long, global = true)]
+    require_complete: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Describe the input, inventory, clocks and indexed tracks.
+    Info {
+        #[command(flatten)]
+        input: InputArgs,
+        #[arg(long)]
+        track: Option<u32>,
+        #[arg(long)]
+        verbose: bool,
+        #[arg(long, value_enum, default_value_t)]
+        format: output::Format,
+    },
+    /// Discover registered readers, protocols and analyzers. Optionally check a source.
+    Capabilities {
+        #[command(flatten)]
+        input: InputArgs,
+        /// Limit to a codec reported by this build (case-insensitive).
+        #[arg(long)]
+        codec: Option<String>,
+        #[arg(long)]
+        track: Option<u32>,
+        #[arg(long, visible_alias = "frame")]
+        record: Option<u32>,
+        #[arg(long, value_enum, default_value_t)]
+        format: output::Format,
+    },
+    /// List indexed entities or discover filter fields with "query fields".
+    Query(query::Query),
     /// Run Stream Doctor anomaly diagnosis on a capture file or built-in demo stream.
     Doctor {
         #[command(flatten)]
@@ -42,13 +77,16 @@ enum Command {
         /// Include every individual diagnostic event in text output.
         #[arg(long)]
         verbose: bool,
+        /// Return code 3 after reporting any diagnostic at or above this severity.
+        #[arg(long, value_enum)]
+        fail_on: Option<Threshold>,
     },
     /// Inspect a frame, track, container packet (including MP4 boxes), or signaling message.
     Inspect {
         #[command(flatten)]
         input: InputArgs,
         /// Zero-based frame number (defaults to 0 when no packet or signaling is selected).
-        #[arg(long, group = "anchor")]
+        #[arg(long = "record", visible_alias = "frame", group = "anchor")]
         frame: Option<u32>,
         /// Zero-based packet number. Also works on initialization-only and media-only files.
         #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
@@ -125,11 +163,16 @@ fn parse_protocol(name: &str) -> Result<LiveProtocol, String> {
 
 #[derive(Args)]
 struct InputArgs {
-    /// Recording or bitstream (IVF, AV1 OBU, MP4, fMP4, CMAF, local VOD .m3u8/.mpd, FLV, .h264, .h265).
-    #[arg(value_name = "FILE", required_unless_present = "demo")]
+    /// Local recording, manifest or bitstream. See "capabilities" for supported readers.
+    #[arg(value_name = "FILE", conflicts_with = "demo")]
     file: Option<PathBuf>,
     /// Matching initialization file for a media-only CMAF/fMP4 segment.
-    #[arg(long, value_name = "INIT_MP4", conflicts_with = "demo")]
+    #[arg(
+        long,
+        value_name = "INIT_MP4",
+        conflicts_with = "demo",
+        requires = "file"
+    )]
     init: Option<PathBuf>,
     /// Load built-in self-contained demo FLV stream with intentional anomalies.
     #[arg(long, default_value_t = false)]
@@ -143,9 +186,31 @@ enum ReportFormat {
     Markdown,
 }
 
+impl InputArgs {
+    fn present(&self) -> bool {
+        self.file.is_some() || self.demo
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Threshold {
+    Warning,
+    Error,
+}
+
 #[with_context]
 #[derive(Debug, Error)]
 enum ProbeError {
+    #[error("{0}")]
+    Usage(&'static str),
+    #[error("{0}")]
+    Unavailable(&'static str),
+    #[error("diagnostics reached the configured --fail-on severity")]
+    Gate,
+    #[error("analysis is incomplete")]
+    Incomplete,
+    #[error("could not serialize the report")]
+    Json(#[from] serde_json::Error),
     #[error("{0}")]
     Analyze(#[from] AnalyzerError),
     #[error("{}", .0.public_message())]
@@ -161,6 +226,20 @@ enum ProbeError {
 }
 
 impl ProbeError {
+    fn exit_code(&self) -> ExitCode {
+        ExitCode::from(match self {
+            Self::Usage(_)
+            | Self::DurationOverflow
+            | Self::Analyze(AnalyzerError::InvalidRange(_) | AnalyzerError::FilterSyntax { .. }) => {
+                2
+            }
+            Self::Gate => 3,
+            Self::Unavailable(_) => 4,
+            Self::Incomplete => 5,
+            _ => 1,
+        })
+    }
+
     fn public_message(&self) -> String {
         match self {
             Self::Analyze(error) => error.public_message(),
@@ -182,7 +261,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Err(error) = setup_logger().and_then(|()| run(cli, io::stdout())) {
         let _ = writeln!(io::stderr().lock(), "error: {}", error.public_message());
-        return ExitCode::FAILURE;
+        return error.exit_code();
     }
     ExitCode::SUCCESS
 }
@@ -221,15 +300,66 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
 }
 
 fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
+    let report = |writer: &mut _, format, report: output::Report| {
+        report.write(writer, format, cli.require_complete)
+    };
     match cli.command {
+        Command::Info {
+            input,
+            track,
+            verbose,
+            format,
+        } => {
+            let session = load_session(&input)?;
+            report(
+                &mut writer,
+                format,
+                catalog::info(&session, track, verbose)?,
+            )?;
+        }
+        Command::Capabilities {
+            input,
+            codec,
+            track,
+            record,
+            format,
+        } => {
+            let session = input.present().then(|| load_session(&input)).transpose()?;
+            report(
+                &mut writer,
+                format,
+                catalog::capabilities(session.as_ref(), codec.as_deref(), track, record)?,
+            )?;
+        }
+        Command::Query(query) => {
+            let query_plan = query.prepare()?;
+            let session = query
+                .input
+                .present()
+                .then(|| load_session(&query.input))
+                .transpose()?;
+            report(
+                &mut writer,
+                query.format,
+                query_plan.execute(session.as_ref())?,
+            )?;
+        }
         Command::Doctor {
             input,
             format,
             verbose,
+            fail_on,
         } => {
             let session = load_session(&input)?;
             let output = render_doctor_report(&session, format, verbose)?;
             writeln!(writer, "{output}")?;
+            if fail_on.is_some_and(|level| match level {
+                Threshold::Warning => session.summary.actionable_count() > 0,
+                Threshold::Error => session.summary.error_count > 0,
+            }) {
+                writer.flush()?;
+                return Err(ProbeError::Gate);
+            }
         }
         Command::Inspect {
             input,
@@ -1060,6 +1190,7 @@ mod tests {
             input,
             format,
             verbose,
+            ..
         } = cli.command
         else {
             panic!("expected Doctor command");

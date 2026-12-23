@@ -192,6 +192,12 @@ impl<T: WireTap> SegmentSource<T> for &mut RecordingFiles {
     }
 }
 
+const HLS_EXTENSION: &str = "m3u8";
+const DASH_EXTENSION: &str = "mpd";
+
+/// Local manifest extensions accepted by the recording reader.
+pub const RECORDING_MANIFESTS: [&str; 2] = [HLS_EXTENSION, DASH_EXTENSION];
+
 pub fn open_recording(path: impl AsRef<Path>) -> AnalyzerResult<AnalysisSession> {
     open_recording_observed(path.as_ref(), &mut ())
 }
@@ -203,8 +209,8 @@ pub fn open_recording_observed(
     observer: &mut dyn IndexObserver,
 ) -> AnalyzerResult<AnalysisSession> {
     let hls = match path.extension().and_then(|s| s.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("m3u8") => true,
-        Some(ext) if ext.eq_ignore_ascii_case("mpd") => false,
+        Some(ext) if ext.eq_ignore_ascii_case(HLS_EXTENSION) => true,
+        Some(ext) if ext.eq_ignore_ascii_case(DASH_EXTENSION) => false,
         _ => return analyzer_inputs::Inputs::open_observed(path, observer),
     };
     observer.checkpoint(IndexPhase::Opening)?;

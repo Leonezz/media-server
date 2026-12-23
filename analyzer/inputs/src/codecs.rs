@@ -2,6 +2,20 @@
 use analyzer_core::{CodecKind, Key, TrackCapabilityReason, model::PreviewLimit};
 use media_core::MediaFrame as Encoded;
 
+/// Codecs installed by the input bundle, in provider order. Decoders are
+/// installed independently by the host.
+pub fn available() -> impl Iterator<Item = (analyzer_core::TrackKind, &'static CodecKind)> {
+    use analyzer_core::TrackKind;
+    crate::video::Bindings::default()
+        .codecs()
+        .map(|codec| (TrackKind::Video, codec))
+        .chain(
+            crate::audio::BUILTINS
+                .iter()
+                .map(|b| (TrackKind::Audio, &b.codec)),
+        )
+}
+
 pub const AVC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("H264");
 pub const AVC: CodecKind = CodecKind::known(AVC_ID, "H.264");
 pub const HEVC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Hevc");
