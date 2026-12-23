@@ -11,14 +11,12 @@ use gpui::{
 use gpui_kit::component::button::Button;
 use rust_i18n::t;
 
-use super::matrix::{Grid, component_picker, select, sign_key};
+use super::matrix::{Grid, select, sign_key};
 use crate::{
     components::{choice, control_group, icon_button, toggle, tool},
     design::colors,
     stores::AppServices,
 };
-
-const GRID: f32 = 160.;
 
 fn stage_tip(stage: MatrixStage) -> Cow<'static, str> {
     match stage {
@@ -68,8 +66,6 @@ fn step(
 
 fn panel() -> gpui::Div {
     div()
-        .flex_1()
-        .flex_basis(px(380.))
         .min_w_0()
         .border_1()
         .border_color(colors::border())
@@ -84,6 +80,7 @@ fn matrix_panel(
     selection: ReconstructionSelection,
     matrix: BlockMatrix,
     depth: u8,
+    extent: f32,
 ) -> impl IntoElement {
     let samples = matrix.stage.is_sample();
     let signed = !matches!(
@@ -188,8 +185,7 @@ fn matrix_panel(
             },
         );
     let grid = Grid {
-        width: GRID,
-        height: GRID,
+        side: extent,
         columns: matrix.side,
         values: matrix.values,
         selected: matrix.selected,
@@ -225,6 +221,7 @@ fn matrix_panel(
                 .gap_2()
                 .flex_wrap()
                 .items_start()
+                .justify_center()
                 .child(grid.render(signed, depth, move |index, cx| {
                     select(&svc, selection.cell(matrix.stage, index), cx)
                 }))
@@ -236,23 +233,10 @@ pub(super) fn render(
     services: &AppServices,
     trace: &PredictionTrace,
     selection: ReconstructionSelection,
+    layout: crate::design::layout::InspectorLayout,
 ) -> AnyElement {
-    let (x, y) = trace.visible;
     let depth = trace.reconstruction.bit_depth;
-    let picker = component_picker(services, selection, trace.reconstruction.layout);
     let report = project_reconstruction(&trace.reconstruction, trace.coded, selection);
-    let mut controls = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .flex_wrap()
-        .gap_2()
-        .child(picker)
-        .child(
-            div()
-                .text_color(colors::warning())
-                .child(t!("filter_view_pixel", x = x, y = y).into_owned()),
-        );
     let mut content = div()
         .w_full()
         .flex_none()
@@ -262,35 +246,47 @@ pub(super) fn render(
         .text_xs();
     match report {
         Ok(report) => {
-            controls = controls.child(
-                div()
-                    .text_color(colors::text_secondary())
-                    .child(report.summary),
-            );
             let show_signs = report.coefficients.is_ok()
                 || matches!(
                     report.samples.stage,
                     MatrixStage::Residual | MatrixStage::Inverse
                 );
+            let columns = layout.columns(256., 1 + usize::from(report.coefficients.is_ok()));
+            let width = layout.column_width(columns, 8.);
+            // At a medium width the readings fit alongside the matrix. At a
+            // smaller width they wrap beneath it and the grid gets the full row.
+            let extent = (if width >= 352. {
+                width - 185.
+            } else {
+                width - 20.
+            })
+            .clamp(64., 238.);
             let right = match report.coefficients {
-                Ok(m) => matrix_panel(services, selection, m, depth).into_any_element(),
-                Err(reason) => panel()
-                    .p_3()
-                    .gap_2()
-                    .justify_center()
-                    .child(t!("transform_empty"))
-                    .child(div().text_color(colors::text_secondary()).child(reason))
-                    .into_any_element(),
+                Ok(m) => matrix_panel(services, selection, m, depth, extent).into_any_element(),
+                Err(reason) => {
+                    crate::widgets::inspector::note(format!("{} · {reason}", t!("transform_empty")))
+                        .into_any_element()
+                }
             };
             content = content
-                .child(controls)
+                .child(
+                    div()
+                        .text_color(colors::text_secondary())
+                        .child(report.summary),
+                )
                 .child(
                     div()
                         .w_full()
-                        .flex()
-                        .flex_wrap()
+                        .grid()
+                        .grid_cols(columns)
                         .gap_2()
-                        .child(matrix_panel(services, selection, report.samples, depth))
+                        .child(matrix_panel(
+                            services,
+                            selection,
+                            report.samples,
+                            depth,
+                            extent,
+                        ))
                         .child(right),
                 )
                 .child(
@@ -306,9 +302,7 @@ pub(super) fn render(
                 );
         }
         Err(reason) => {
-            content = content
-                .child(controls)
-                .child(div().p_2().text_color(colors::warning()).child(reason))
+            content = content.child(div().p_2().text_color(colors::warning()).child(reason))
         }
     }
     content.into_any_element()

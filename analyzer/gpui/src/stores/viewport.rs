@@ -133,11 +133,54 @@ impl TimelineGesture {
     }
 }
 
+/// A measurement lane is independent of the output mixer and spectrogram.
+/// Retain an ordinal only while the source, track and speaker order match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChannelReading {
+    session: SessionId,
+    source: SourceId,
+    track: analyzer_core::TrackId,
+    layout: analyzer_playback::ChannelLayout,
+    pub index: usize,
+}
+
+impl ChannelReading {
+    pub(crate) fn at(
+        tab: &SessionState,
+        analysis: &analyzer_playback::AudioAnalysis,
+        index: usize,
+    ) -> Option<Self> {
+        let analyzer_app::StageDataKind::Audio { frame_id, .. } = tab.stage_data else {
+            return None;
+        };
+        let track = tab.session.frame(frame_id)?.track_id;
+        (index < analysis.channels.len() && analysis.channels.len() == analysis.layout.len()).then(
+            || Self {
+                session: tab.id,
+                source: tab.session.source_id,
+                track,
+                layout: analysis.layout.clone(),
+                index,
+            },
+        )
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        tab: &SessionState,
+        analysis: &analyzer_playback::AudioAnalysis,
+    ) -> Option<usize> {
+        (Self::at(tab, analysis, self.index).as_ref() == Some(self)).then_some(self.index)
+    }
+}
+
 /// Ephemeral, high-frequency UI/viewport state local to the GPUI frontend.
 ///
 /// Kept isolated from [`analyzer_app::WorkspaceEngine`] so 60Hz hover probing and horizontal
 /// scroll only repaint the active stage/timeline panel and never leak UI ephemera into headless state.
 pub struct ViewportStore {
+    pub(crate) audio_reading: Option<ChannelReading>,
+    pub(crate) preview_reading: Option<ChannelReading>,
     pub video: VideoViewport,
     /// Measure the entire stage, even when the paired pictures split its canvas.
     pub stage_size: Rc<Cell<gpui::Size<Pixels>>>,
@@ -158,6 +201,8 @@ impl Default for ViewportStore {
     fn default() -> Self {
         Self {
             video: VideoViewport::default(),
+            audio_reading: None,
+            preview_reading: None,
             stage_size: Rc::default(),
             show_histogram: false,
             last_consumed_scroll_seq: 0,
@@ -647,6 +692,49 @@ impl VideoGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_channel_reading_follows_one_track_and_speaker_order() {
+        use analyzer_playback::{ChannelLayout, DecodedAudioChunk};
+        let bytes = include_bytes!("../../../decode/tests/audio.mp4");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("audio.mp4", bytes.as_slice().into(), None)
+                .unwrap();
+        let (mut tab, _) = SessionState::new(SessionId(1), "audio".into(), None, false, session);
+        let mut audio = DecodedAudioChunk {
+            layout: ChannelLayout::stereo(),
+            sample_rate: 48_000,
+            samples: vec![0.; 1024],
+            probe: None,
+            gaps: Vec::new(),
+        }
+        .analysis();
+        tab.select_anchor(EntityAnchor::Frame(FrameId(5)), true);
+        let reading = ChannelReading::at(&tab, &audio, 1).unwrap();
+        assert!(ChannelReading::at(&tab, &audio, 2).is_none());
+        let track = tab.session.frame(FrameId(5)).unwrap().track_id;
+        let next = tab
+            .session
+            .frames
+            .iter()
+            .find(|f| {
+                f.track_id == track
+                    && f.id > FrameId(5)
+                    && f.kind == analyzer_core::FrameKind::Audio
+            })
+            .unwrap()
+            .id;
+        tab.select_anchor(EntityAnchor::Frame(next), true);
+        assert_eq!(reading.resolve(&tab, &audio), Some(1));
+        audio.layout = ChannelLayout::discrete(2);
+        assert_eq!(reading.resolve(&tab, &audio), None);
+        audio.layout = ChannelLayout::stereo();
+        tab.select_anchor(EntityAnchor::Frame(FrameId(6)), true);
+        assert_eq!(reading.resolve(&tab, &audio), None);
+        tab.select_anchor(EntityAnchor::Frame(FrameId(5)), true);
+        tab.id = SessionId(2);
+        assert_eq!(reading.resolve(&tab, &audio), None);
+    }
 
     fn preview(dims: (u32, u32), dpr: f32) -> VideoViewport {
         let mut view = VideoViewport::default();

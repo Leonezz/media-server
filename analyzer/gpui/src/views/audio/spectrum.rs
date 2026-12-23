@@ -124,10 +124,20 @@ pub(super) fn dominant(analysis: &analyzer_playback::AudioAnalysis) -> Option<us
     analysis
         .channels
         .iter()
-        .flat_map(|ch| ch.spectrum.magnitudes.iter().copied().enumerate().skip(1))
-        .filter(|(_, v)| v.is_finite() && *v >= 10_f32.powf(SPECTRUM_FLOOR_DB / 20.))
+        .filter_map(|ch| strongest_bin(&ch.spectrum))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(bin, _)| bin)
+}
+
+pub(super) fn strongest_bin(spectrum: &Spectrum) -> Option<(usize, f32)> {
+    spectrum
+        .magnitudes
+        .iter()
+        .copied()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, v)| v.is_finite() && *v >= 10_f32.powf(SPECTRUM_FLOOR_DB / 20.))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 pub(super) fn spectrum_control(

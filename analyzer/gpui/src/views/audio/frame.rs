@@ -4,7 +4,12 @@ use std::borrow::Cow;
 use super::spectrum::{frequency_axis, peak_frequency, spectrum_control, spectrum_trace};
 use super::waveform::{pcm_level, waveform};
 use super::*;
+use crate::stores::viewport::ChannelReading;
 use analyzer_playback::{AudioAnalysis, ChannelAnalysis, ChannelLayout, Speaker};
+use gpui_kit::component::{
+    menu::{DropdownMenu as _, PopupMenuItem},
+    scroll::ScrollableElement as _,
+};
 use rust_i18n::t;
 pub(super) fn dbfs(value: f32) -> String {
     if !value.is_finite() || value < 0. {
@@ -19,6 +24,93 @@ pub(super) fn dbfs(value: f32) -> String {
     } else {
         format!("{db:.1}")
     }
+}
+
+/// The preview has its own cursor. Only the explicit "View audio" action
+/// transfers it to the full inspector.
+pub(crate) fn channel_index(
+    services: &AppServices,
+    tab: &analyzer_app::SessionState,
+    analysis: &AudioAnalysis,
+    cx: &App,
+) -> usize {
+    let vp = services.viewport.read(cx);
+    let reading = if tab.analysis_view == AnalysisView::Timing {
+        &vp.preview_reading
+    } else {
+        &vp.audio_reading
+    };
+    reading
+        .as_ref()
+        .and_then(|r| r.resolve(tab, analysis))
+        .unwrap_or(0)
+}
+
+pub(crate) fn choose_channel(
+    services: &AppServices,
+    reading: ChannelReading,
+    preview: bool,
+    cx: &mut App,
+) {
+    let store = services.engine.read(cx);
+    let Some(tab) = store.engine.try_active_tab() else {
+        return;
+    };
+    let Some(Ok(analysis)) = store.audio_for(tab) else {
+        return;
+    };
+    if reading.resolve(tab, analysis).is_none() {
+        return;
+    }
+    services.viewport.update(cx, |vp, cx| {
+        let cursor = if preview {
+            &mut vp.preview_reading
+        } else {
+            &mut vp.audio_reading
+        };
+        if cursor.as_ref() != Some(&reading) {
+            *cursor = Some(reading);
+            cx.notify()
+        }
+    });
+}
+
+pub(super) fn channel_picker(
+    services: &AppServices,
+    tab: &analyzer_app::SessionState,
+    analysis: &AudioAnalysis,
+    index: usize,
+) -> impl IntoElement + use<> {
+    let preview = tab.analysis_view == AnalysisView::Timing;
+    let entries = (0..analysis.channels.len())
+        .filter_map(|i| {
+            Some((
+                channel_name(&analysis.layout, i),
+                ChannelReading::at(tab, analysis, i)?,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let svc = services.clone();
+    crate::components::action(if preview {
+        "preview-channel"
+    } else {
+        "inspector-channel"
+    })
+    .max_w_full()
+    .label(channel_name(&analysis.layout, index))
+    .tooltip(t!("inspector_channel_hint"))
+    .dropdown_caret(entries.len() > 1)
+    .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+        for (name, item) in entries.iter().cloned() {
+            let svc = svc.clone();
+            menu = menu.item(
+                PopupMenuItem::new(name)
+                    .checked(item.index == index)
+                    .on_click(move |_, _, cx| choose_channel(&svc, item.clone(), preview, cx)),
+            );
+        }
+        menu
+    })
 }
 
 pub(super) fn render_pcm(
@@ -43,9 +135,7 @@ pub(crate) fn compare(
     cx: &App,
 ) -> AnyElement {
     let panel = div()
-        .id(("compare-audio", tab.id.0 as usize))
         .size_full()
-        .overflow_y_scroll()
         .p_2()
         .flex()
         .flex_col()
@@ -61,6 +151,8 @@ pub(crate) fn compare(
             true,
             cx,
         ))
+        .overflow_y_scrollbar()
+        .id(("compare-audio", tab.id.0 as usize))
         .into_any_element()
 }
 
@@ -114,6 +206,17 @@ fn render_channels(
     let duration_ms = analysis.samples_per_channel as f64 * 1000. / analysis.sample_rate as f64;
     let focus = tab.audio_focus;
     let show_spectrum = !comparing && focus.plot == AudioPlot::Spectrum;
+    let primary = services.engine.read(cx).engine.secondary_tab().is_none();
+    let index = channel_index(services, tab, analysis, cx);
+    let toolbar = if comparing
+        && primary
+        && tab.analysis_view == AnalysisView::Timing
+        && analysis.channels.len() > 1
+    {
+        toolbar.child(channel_picker(services, tab, analysis, index))
+    } else {
+        toolbar
+    };
     let panel = panel.child(toolbar.child(t!("audio_details", duration = duration_ms : {:.2}, rate = analysis.sample_rate, channels = analysis.channels.len(), samples = analysis.samples_per_channel).into_owned()));
     let panel = panel.when(!analysis.gaps.is_empty(), |p| {
         let missing: usize = analysis.gaps.iter().map(|g| g.len()).sum();
@@ -195,10 +298,11 @@ fn render_channels(
         analysis,
         probe,
         interactive,
+        reading: primary.then_some(index),
         meter_width: rems(if interactive { 10.5 } else { 9.5 }),
     };
     panel
-        .when(interactive, |p| p.flex_grow(1.))
+        .flex_grow(1.)
         .children(
             analysis
                 .channels
@@ -221,6 +325,7 @@ struct ChannelPlot<'a> {
     analysis: &'a AudioAnalysis,
     probe: FrameProbe,
     interactive: bool,
+    reading: Option<usize>,
     meter_width: gpui::Rems,
 }
 
@@ -293,26 +398,20 @@ impl ChannelPlot<'_> {
     }
 
     fn row(&self, i: usize, ch: &ChannelAnalysis, cx: &App) -> gpui::Div {
-        let count = self.analysis.channels.len();
         let label = channel_name(&self.analysis.layout, i);
         let color = if i.is_multiple_of(2) {
             colors::audio()
         } else {
             colors::config()
         };
-        // Share the available height between channels. Keep a three-line
-        // meter readable at large text sizes and scroll only below that floor.
+        // Share excess height equally. Three lines hold the channel,
+        // peak and RMS in both the timing preview and the full inspector.
         let row = div()
             .w_full()
-            .flex_none()
+            .min_h(rems(3.2))
+            .flex_1()
             .flex()
-            .bg(colors::bg_panel())
-            .when(self.interactive, |el| {
-                el.flex_grow(1.).flex_basis(px(0.)).min_h(rems(3.2))
-            })
-            .when(!self.interactive, |el| {
-                el.h(rems(if count == 1 { 7.75 } else { 4. }))
-            });
+            .bg(colors::bg_panel());
         let mono = cx.theme().mono_font_family.clone();
         let meter = |text| {
             crate::components::readout(("channel-meter", i), text)
@@ -323,7 +422,11 @@ impl ChannelPlot<'_> {
                 .flex_col()
                 .line_height(rems(1.))
                 .justify_center()
-                .bg(colors::bg_surface())
+                .bg(if self.reading == Some(i) {
+                    colors::accent_dim()
+                } else {
+                    colors::bg_surface()
+                })
         };
         let channel = div().text_color(color).child(self.analysis.layout.label(i));
         let header = div().flex().items_center().justify_between().child(channel);

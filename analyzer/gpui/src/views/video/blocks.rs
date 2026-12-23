@@ -18,6 +18,7 @@ use gpui::{
 use gpui_kit::component::{
     Sizable as _,
     button::Button,
+    chart::PieChart,
     menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
 };
@@ -25,11 +26,13 @@ use image::{Rgba, RgbaImage};
 use rust_i18n::t;
 
 use crate::{
-    design::colors,
+    components::heading,
+    design::{colors, layout::InspectorLayout, metrics},
     stores::{
         AppServices, EngineStore,
         viewport::{BlockOverlay, VideoGeometry, VideoViewport},
     },
+    widgets::inspector::{group, note, section_title, stack},
 };
 
 pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bool) -> AnyElement {
@@ -100,13 +103,21 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
         .into_any_element()
 }
 
-fn qp_color(qp: i8, depth: u8) -> Hsla {
-    let low = -6. * f32::from(depth.saturating_sub(8));
-    let t = ((f32::from(qp) - low) / (51. - low)).clamp(0., 1.);
+pub(super) fn qp_range(depth: u8) -> (i16, i16) {
+    (-6 * i16::from(depth.saturating_sub(8)), 51)
+}
+
+pub(super) fn qp_position(qp: i8, depth: u8) -> f32 {
+    let (low, high) = qp_range(depth);
+    (f32::from(i16::from(qp) - low) / f32::from(high - low)).clamp(0., 1.)
+}
+
+pub(super) fn qp_color(qp: i8, depth: u8) -> Hsla {
+    let t = qp_position(qp, depth);
     hsla((1. - t) * 0.63, 0.87, 0.54, 1.)
 }
 
-fn motion_color(list: usize) -> Hsla {
+pub(super) fn motion_color(list: usize) -> Hsla {
     if list == 0 {
         colors::config()
     } else {
@@ -214,12 +225,12 @@ fn block_color(overlay: BlockOverlay, block: VideoBlock, depth: u8) -> Option<Hs
     Band::at(overlay, block.mode, block.motion).map(|band| band.swatch().1)
 }
 
-fn motion_delta(mv: MotionVector, scale: f32) -> Point<Pixels> {
+pub(super) fn motion_delta(mv: MotionVector, scale: f32) -> Point<Pixels> {
     let offset = |n: i16| px(f32::from(n) * 0.25 * scale);
     point(offset(mv.dx), offset(mv.dy))
 }
 
-fn arrow(window: &mut Window, start: Point<Pixels>, delta: Point<Pixels>, color: Hsla) {
+pub(super) fn arrow(window: &mut Window, start: Point<Pixels>, delta: Point<Pixels>, color: Hsla) {
     let (x, y) = (f32::from(delta.x), f32::from(delta.y));
     let length = x.hypot(y);
     if length == 0. {
@@ -709,19 +720,9 @@ fn swatch(label: impl IntoElement, color: Hsla) -> impl IntoElement {
         .child(label)
 }
 
-fn distribution(mode: BlockOverlay, stats: Option<PredictionStats>) -> Option<AnyElement> {
-    if !matches!(
-        mode,
-        BlockOverlay::Motion | BlockOverlay::References | BlockOverlay::Prediction
-    ) {
-        return None;
-    }
-    let mut row = div().flex_none().flex().items_center().gap_2();
-    let Some(stats) = stats else {
-        return Some(row.child(t!("video_grid_unmeasured")).into_any_element());
-    };
+fn distribution_summary(mode: BlockOverlay, stats: PredictionStats) -> Cow<'static, str> {
     let used = stats.referenced();
-    let summary = if stats.intra == stats.cells {
+    if stats.intra == stats.cells {
         t!("video_all_intra", count = stats.cells)
     } else if used == 0 {
         t!("video_no_motion", count = stats.cells)
@@ -731,30 +732,173 @@ fn distribution(mode: BlockOverlay, stats: Option<PredictionStats>) -> Option<An
         t!("video_displaced", moving = stats.displaced, count = used)
     } else {
         t!("video_grid_total", count = stats.cells)
-    };
-    row = row.child(summary);
-    if mode != BlockOverlay::Motion {
-        let mut bar = div()
-            .flex()
-            .w(px(88.))
-            .h(px(7.))
-            .rounded_sm()
-            .overflow_hidden();
-        for band in Band::legend(mode) {
-            let count = band.cells(stats);
-            if count == 0 {
-                continue;
-            }
-            let (label, color) = band.swatch();
-            bar = bar.child(
-                div()
-                    .h_full()
-                    .w(gpui::relative(count as f32 / stats.cells as f32))
-                    .bg(color),
-            );
-            row = row.child(swatch(format!("{label} {count}"), color));
+    }
+}
+
+/// The overlay legend and the sidebar describe the same visible grid. A
+/// bidirectional cell occupies one segment, even if both vectors are zero.
+fn distribution_bar(mode: BlockOverlay, stats: PredictionStats) -> (gpui::Div, gpui::Div) {
+    let mut bar = div().flex().h(px(7.)).rounded_sm().overflow_hidden();
+    let mut legend = div().flex().items_center().gap_2();
+    for band in Band::legend(mode) {
+        let count = band.cells(stats);
+        if count == 0 {
+            continue;
         }
-        row = row.child(bar);
+        let (label, color) = band.swatch();
+        bar = bar.child(
+            div()
+                .h_full()
+                .w(gpui::relative(count as f32 / stats.cells as f32))
+                .bg(color),
+        );
+        legend = legend.child(swatch(format!("{label} {count}"), color));
+    }
+    (bar, legend)
+}
+
+/// One entry per visible cell, never one per motion vector. The on-picture
+/// legend and the chart share both classification and colour.
+fn breakdown(mode: BlockOverlay, stats: PredictionStats, width: f32) -> gpui::Div {
+    let prediction = mode == BlockOverlay::Prediction;
+    let id = if prediction {
+        "picture-modes"
+    } else {
+        "picture-lists"
+    };
+    let title = if prediction {
+        t!("inspector_prediction_modes")
+    } else {
+        t!("inspector_lists")
+    };
+    let rows: Vec<_> = Band::legend(mode)
+        .iter()
+        .copied()
+        .filter_map(|band| {
+            let count = band.cells(stats);
+            let (name, color) = band.swatch();
+            (count > 0).then(|| (name.into_owned(), color, count))
+        })
+        .collect();
+    let percentage = move |n: u64| super::references::fraction_label(n, stats.cells, 2);
+    let legend =
+        stack()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .children(rows.iter().map(|(name, color, count)| {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .text_size(metrics().small)
+                    .child(swatch(name.clone(), *color))
+                    .child(div().flex_1())
+                    .child(div().child(count.to_string()))
+                    .child(
+                        note(percentage(*count))
+                            .min_w(metrics().small * 4.6)
+                            .text_right(),
+                    )
+            }));
+    let mut body = stack().child(heading(title.clone()));
+    if width < 246. {
+        let (bar, _) = distribution_bar(mode, stats);
+        body = body.child(bar.w_full()).child(legend);
+    } else {
+        let chart = PieChart::new(rows)
+            .id(id)
+            .accessibility_label(title.into_owned())
+            .value(|row| row.2 as f32)
+            .color(|row| row.1)
+            .inner_radius_ratio(0.68)
+            .tooltip_name(|row| row.0.clone().into())
+            .tooltip_value(move |row, _, _| format!("{} · {}", row.2, percentage(row.2)).into())
+            .appear(false);
+        let side =
+            px((width * 0.31).clamp(72., 116.) * crate::design::current().text_size.factor());
+        body = body.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().size(side).flex_none().child(chart))
+                .child(legend),
+        );
+    }
+    body
+}
+
+pub(super) fn picture_summary(
+    stats: PredictionStats,
+    overlay: BlockOverlay,
+    layout: InspectorLayout,
+) -> gpui::Div {
+    let mut charts = [BlockOverlay::Prediction, BlockOverlay::References];
+    if matches!(overlay, BlockOverlay::References | BlockOverlay::Motion) {
+        charts.swap(0, 1);
+    }
+    let columns = layout.columns(263., charts.len());
+    let width = (layout.content + 12.) / f32::from(columns) - 12.;
+    let used = stats.referenced();
+    let mut section = group()
+        .child(section_title(
+            t!("video_grid_total", count = stats.cells),
+            "4 × 4 px",
+        ))
+        .child(note(distribution_summary(BlockOverlay::Motion, stats)));
+    if used != 0 {
+        let ratio = stats.displaced as f64 / used as f64;
+        section = section
+            .child(section_title(
+                t!("inspector_displaced"),
+                super::references::fraction_label(stats.displaced, used, 2),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .bg(colors::bg_canvas())
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(ratio as f32))
+                            .bg(colors::accent()),
+                    ),
+            );
+    }
+    section
+        .child(
+            div()
+                .w_full()
+                .grid()
+                .grid_cols(columns)
+                .gap_3()
+                .children(charts.map(|mode| breakdown(mode, stats, width))),
+        )
+        .child(note(t!("inspector_count_once")))
+}
+
+fn distribution(mode: BlockOverlay, stats: Option<PredictionStats>) -> Option<AnyElement> {
+    if !matches!(
+        mode,
+        BlockOverlay::Motion | BlockOverlay::References | BlockOverlay::Prediction
+    ) {
+        return None;
+    }
+    let mut row = div().flex_none().flex().items_center().gap_2();
+    let Some(stats) = stats.filter(|s| s.cells > 0) else {
+        return Some(row.child(t!("video_grid_unmeasured")).into_any_element());
+    };
+    row = row.child(distribution_summary(mode, stats));
+    if mode != BlockOverlay::Motion {
+        let (bar, legend) = distribution_bar(mode, stats);
+        row = row.child(legend).child(bar.w(px(88.)));
     }
     Some(row.into_any_element())
 }
@@ -892,6 +1036,37 @@ pub(super) fn readout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_distributions_cover_the_picture_without_double_counting_lists() {
+        let stats = PredictionStats {
+            cells: 10,
+            intra: 2,
+            skip: 3,
+            direct: 1,
+            pcm: 1,
+            inter: 3,
+            l0_only: 3,
+            l1_only: 2,
+            both: 2,
+            displaced: 0,
+        };
+        for mode in [BlockOverlay::Prediction, BlockOverlay::References] {
+            assert_eq!(
+                Band::legend(mode)
+                    .iter()
+                    .map(|band| band.cells(stats))
+                    .sum::<u64>(),
+                stats.cells
+            );
+        }
+        assert_eq!(Band::Both.cells(stats), 2);
+        assert_eq!(Band::NoRef.cells(stats), 3);
+        assert_eq!(
+            distribution_summary(BlockOverlay::Motion, stats),
+            t!("video_all_static", count = 7)
+        );
+    }
 
     #[test]
     fn zoomed_out_region_overlay_reaches_the_last_row_and_column() {

@@ -42,6 +42,35 @@ pub struct PaneWidth {
     pub max: Pixels,
 }
 
+/// Inner width of the measured inspector, in the same text-scaled logical
+/// pixels as the workspace. A docked pane and a drawer use the same rules.
+#[derive(Clone, Copy, Debug)]
+pub struct InspectorLayout {
+    pub content: f32,
+}
+
+impl InspectorLayout {
+    pub fn new(panel: f32) -> Self {
+        let inset = f32::from(super::metrics().padding) * 2. / super::current().text_size.factor();
+        Self {
+            content: (panel - inset).max(0.),
+        }
+    }
+
+    /// Space for a chart inside a grid cell, in physical layout units.
+    pub fn column_width(self, columns: u16, gap: f32) -> f32 {
+        let width = self.content * super::current().text_size.factor();
+        let count = f32::from(columns.max(1));
+        ((width + gap) / count - gap).max(0.)
+    }
+
+    /// Prefer balanced rows over leaving a single item on the last line.
+    pub fn columns(self, min_width: f32, count: usize) -> u16 {
+        let fit = ((self.content / min_width) as usize).clamp(1, count.max(1));
+        count.div_ceil(count.div_ceil(fit).max(1)).max(1) as u16
+    }
+}
+
 /// Which regions can stay beside the work surface at this text size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Docking {
@@ -161,6 +190,29 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_uses_its_own_width_and_balances_the_last_row() {
+        let columns = |width, count| InspectorLayout::new(width).columns(124., count);
+        assert_eq!(columns(0., 0), 1);
+        assert_eq!(columns(211., 6), 1);
+        assert_eq!(columns(310., 6), 2);
+        assert_eq!(columns(480., 4), 2);
+        assert_eq!(columns(710., 8), 4);
+        assert_eq!(columns(1100., 3), 3);
+        for width in [211., 310., 480., 710., 1100.] {
+            let layout = InspectorLayout::new(width);
+            for items in 1..=32 {
+                let columns = layout.columns(124., items) as usize;
+                assert!((1..=items).contains(&columns));
+                assert!(columns == 1 || columns as f32 * 124. <= layout.content);
+                assert_eq!(
+                    items.div_ceil(columns),
+                    items.div_ceil((layout.content / 124.).floor() as usize)
+                );
+            }
+        }
+    }
 
     #[test]
     fn records_are_opt_in_and_evidence_belongs_beside_its_view() {

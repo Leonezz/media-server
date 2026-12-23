@@ -10,7 +10,12 @@ pub trait StageContributor: Send + Sync {
 
     /// Optional detail for the same selection. A provider can expose
     /// frame-level facts even when it has no navigation controls to add.
-    fn inspect(&self, _ctx: &StageRenderContext<'_>, _cx: &App) -> Option<AnyElement> {
+    fn inspect(
+        &self,
+        _ctx: &StageRenderContext<'_>,
+        _layout: crate::design::layout::InspectorLayout,
+        _cx: &App,
+    ) -> Option<AnyElement> {
         None
     }
 

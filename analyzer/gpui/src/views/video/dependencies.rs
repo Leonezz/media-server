@@ -2,19 +2,21 @@
 //! decoder cursor. A completed graph stays readable during deeper replays.
 
 use analyzer_app::{DependencyGroup, DependencyReport, project_dependencies};
-use analyzer_playback::dependencies::Limits;
+use analyzer_playback::dependencies::{DependencyGraph, InputKind, Limits, Link};
 use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, assets::IconName, div, prelude::FluentBuilder, px,
 };
-use gpui_kit::component::{Disableable as _, button::Button, tooltip::Tooltip};
+use gpui_kit::component::{
+    Disableable as _, button::Button, scroll::ScrollableElement as _, tooltip::Tooltip,
+};
 use rust_i18n::t;
 
-use super::matrix::component_picker;
 use crate::{
-    components::{action, choice, control_group, toggle, tool},
-    design::{colors, metrics},
+    components::{action, choice, control_group, data::action_row, heading, icon_button},
+    design::{colors, layout::InspectorLayout, metrics},
     stores::{AppServices, engine_store::PredictionView},
+    widgets::inspector::{note, stack},
 };
 
 fn row() -> Div {
@@ -92,22 +94,7 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
         .bg(colors::bg_panel())
         .border_b_1()
         .border_color(colors::border())
-        .text_color(colors::text_secondary())
-        .when_some(
-            view.result.as_ref().and_then(|r| r.as_ref().ok()),
-            |row, trace| {
-                row.child(component_picker(
-                    services,
-                    view.selection,
-                    trace.reconstruction.layout,
-                ))
-            },
-        )
-        .child(
-            div()
-                .text_color(colors::warning())
-                .child(t!("trace_visible", x = view.point.0, y = view.point.1).into_owned()),
-        );
+        .text_color(colors::text_secondary());
     if state.graph.as_ref().is_some_and(|g| g.focused) {
         let engine = engine.clone();
         toolbar = toolbar
@@ -124,10 +111,26 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
             .child(t!("trace_single"));
     } else {
         toolbar = toolbar
-            .child(t!("dep_region"))
-            .child(region)
-            .child(t!("trace_depth"))
-            .child(depth);
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .max_w_full()
+                    .child(t!("dep_region"))
+                    .child(region),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .max_w_full()
+                    .child(t!("trace_depth"))
+                    .child(depth),
+            );
     }
     toolbar = toolbar.child(div().flex_1());
     if pending.is_some() {
@@ -159,78 +162,79 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
 
 fn navigation(
     services: &AppServices,
+    graph: &DependencyGraph,
     report: &DependencyReport,
     selected: usize,
-) -> impl IntoElement {
-    div()
+) -> Div {
+    let header = note(report.summary.clone()).py_1().px_2();
+    if report.nodes.len() <= 1 {
+        return header;
+    }
+    let mut nodes = div()
+        .id("dependency-nodes")
         .w_full()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .border_b_1()
-        .border_color(colors::border())
-        .bg(colors::bg_panel())
-        .child(
-            row()
-                .px_2()
-                .py_1()
-                .text_color(colors::text_secondary())
-                .child(report.summary.clone()),
-        )
-        .child(
-            div()
-                .id("dependency-nodes")
-                .w_full()
-                .max_h(metrics().row * 7.)
-                .overflow_y_scroll()
-                .children(
-                    report
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (location, stage))| {
-                            let engine = services.engine.clone();
-                            div()
-                                .w_full()
-                                .py_1()
-                                .px_2()
-                                .border_l_2()
-                                .border_color(if i == selected {
-                                    colors::field()
-                                } else {
-                                    colors::bg_panel()
-                                })
-                                .when(i == selected, |el| el.bg(colors::field_dim()))
-                                .child(
-                                    toggle(tool(("dependency-node", i)), i == selected)
-                                        .label(location.clone())
-                                        .tooltip(t!("trace_upstream"))
-                                        .on_click(move |_, _, cx| {
-                                            engine.update(cx, |store, cx| {
-                                                store.select_dependency(i, cx)
-                                            })
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .pl_1()
-                                        .text_color(colors::text_secondary())
-                                        .child(stage.clone()),
-                                )
-                        }),
-                ),
-        )
+        .max_h(metrics().row * 8.);
+    for (i, (location, stage)) in report.nodes.iter().enumerate() {
+        let engine = services.engine.clone();
+        let node = &graph.nodes[i];
+        // A region can have several roots. Connect adjacent cards only on
+        // a verified replay path, never because two rows happen to be near.
+        let connected = graph.focused
+            && i > 0
+            && graph.nodes[i - 1]
+                .operations
+                .iter()
+                .flat_map(|op| &op.edges)
+                .any(|edge| edge.link == Link::Node(i));
+        let active = i == selected;
+        let ink = if active {
+            colors::accent()
+        } else {
+            colors::text_secondary()
+        };
+        nodes = nodes.child(
+            action_row(
+                ("dependency-node", i),
+                format!("{location} · {stage} · {}", node.value),
+            )
+            .py_1()
+            .when(active, |el| el.bg(colors::accent_dim()))
+            .child(heading(if connected { "↓" } else { "•" }).text_color(ink))
+            .child(
+                stack()
+                    .flex_1()
+                    .gap_0()
+                    .child(heading(location.clone()).text_color(ink))
+                    .child(note(stage.clone())),
+            )
+            .child(heading(node.value.to_string()))
+            .on_click(move |_, _, cx| engine.update(cx, |s, cx| s.select_dependency(i, cx))),
+        );
+    }
+    stack()
+        .gap_1()
+        .child(header)
+        .child(nodes.overflow_y_scrollbar())
 }
 
 fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: bool) -> Div {
-    let header = row()
-        .flex_wrap()
+    let header = div()
+        .w_full()
+        .flex()
+        .flex_col()
         .px_2()
         .py_1()
         .bg(colors::bg_elevated())
-        .child(div().text_color(colors::config()).child(group.title))
         .child(
             div()
+                .max_w_full()
+                .text_color(colors::config())
+                .child(group.title),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .max_w_full()
                 .text_color(colors::text_secondary())
                 .child(group.detail),
         );
@@ -257,17 +261,15 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
                 .into_any_element()
         } else if let Some(input) = read.follow {
             let engine = services.engine.clone();
-            action(("dependency-follow", index * 256 + i))
-                .outline()
-                .label(t!("trace_inputs"))
-                .tooltip(
-                    t!("trace_replay", title = read.status, target = read.position).into_owned(),
-                )
-                .disabled(pending)
-                .on_click(move |_, _, cx| {
-                    engine.update(cx, |store, cx| store.follow_input(input, cx))
-                })
-                .into_any_element()
+            icon_button(
+                ("dependency-follow", index * 256 + i),
+                IconName::ArrowUpRight,
+                format!("{} · {}", t!("trace_inputs"), read.position),
+            )
+            .tooltip(t!("trace_replay", title = read.status, target = read.position).into_owned())
+            .disabled(pending)
+            .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.follow_input(input, cx)))
+            .into_any_element()
         } else {
             div()
                 .text_color(colors::text_secondary())
@@ -283,7 +285,7 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
                 div()
                     .id(("coded-position", index * 256 + i))
                     .flex_1()
-                    .flex_basis(px(102.))
+                    .flex_basis(px(76.))
                     .min_w_0()
                     .truncate()
                     .tooltip(move |window, cx| Tooltip::new(position.clone()).build(window, cx))
@@ -300,7 +302,7 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
             .child(
                 div()
                     .flex_1()
-                    .flex_basis(px(94.))
+                    .flex_basis(px(65.))
                     .min_w_0()
                     .child(read.role),
             )
@@ -312,6 +314,8 @@ fn details(
     services: &AppServices,
     view: &PredictionView,
     report: DependencyReport,
+    graph: &DependencyGraph,
+    layout: InspectorLayout,
 ) -> impl IntoElement {
     let state = &view.dependencies;
     let selected = state.selected;
@@ -354,16 +358,41 @@ fn details(
                 .child(t!("trace_raw")),
         );
     }
-    panel.children(
-        report
-            .groups
-            .into_iter()
-            .enumerate()
-            .map(|(i, g)| group(services, g, i, state.pending().is_some())),
+    let node = &graph.nodes[selected];
+    for op in &node.operations {
+        if let InputKind::Intra { block, .. } = op.kind {
+            panel = panel.children(super::prediction::neighbors(
+                block,
+                node.address.at,
+                op.edges.iter().map(|edge| edge.read),
+                node.predictor.map(i32::from),
+                layout.content,
+            ));
+        }
+    }
+    let groups = report.groups;
+    let columns = layout.columns(310., groups.len());
+    panel.child(
+        div()
+            .w_full()
+            .grid()
+            .grid_cols(columns)
+            .items_start()
+            .gap_2()
+            .children(
+                groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, g)| group(services, g, i, state.pending().is_some())),
+            ),
     )
 }
 
-pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElement {
+pub(super) fn render(
+    services: &AppServices,
+    view: &PredictionView,
+    layout: InspectorLayout,
+) -> AnyElement {
     let state = &view.dependencies;
     let mut body = div()
         .w_full()
@@ -372,24 +401,38 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
         .flex_col()
         .text_size(metrics().small)
         .child(controls(services, view));
-    if let Some(report) = state
-        .graph
-        .as_ref()
-        .and_then(|graph| project_dependencies(graph, state.selected))
+    if let Some(graph) = state.graph.as_ref()
+        && let Some(report) = project_dependencies(graph, state.selected)
     {
-        let list = navigation(services, &report, state.selected);
+        let list = navigation(services, graph, &report, state.selected);
         let hint = if state.graph.as_ref().is_some_and(|g| g.focused) {
             t!("trace_switch")
         } else {
             t!("trace_help")
         };
+        let split = report.nodes.len() > 1 && layout.content >= 620.;
         let main = div()
             .w_full()
             .flex_none()
             .flex()
-            .flex_col()
-            .child(list)
-            .child(details(services, view, report));
+            .when(!split, |el| el.flex_col())
+            .child(
+                div()
+                    .flex_none()
+                    .when(split, |el| {
+                        el.w(px(230.)).border_r_1().border_color(colors::border())
+                    })
+                    .child(list),
+            )
+            .child(div().flex_1().min_w_0().child(details(
+                services,
+                view,
+                report,
+                graph,
+                InspectorLayout {
+                    content: layout.content - if split { 246. } else { 16. },
+                },
+            )));
         body = body.child(main).child(
             row()
                 .px_2()

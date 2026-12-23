@@ -55,19 +55,27 @@ fn detail(graph: &ReferenceGraph<'_>) -> String {
 
 /// Preserve the difference between no use, a small measured area, and no data.
 fn percent(area: ReferenceCoverage) -> String {
-    if area.used == 0 {
+    fraction_label(area.used, area.total, 1)
+}
+
+pub(super) fn fraction_label(used: u64, total: u64, precision: usize) -> String {
+    if total == 0 || used > total {
+        return "—".into();
+    }
+    if used == 0 {
         return "0%".into();
     }
-    if area.used == area.total {
+    if used == total {
         return "100%".into();
     }
-    let pct = 100. * area.used as f64 / area.total as f64;
-    if pct < 0.1 {
-        "<0.1%".into()
-    } else if pct > 99.9 {
-        ">99.9%".into()
+    let limit = 10_f64.powi(-(precision as i32));
+    let pct = 100. * used as f64 / total as f64;
+    if pct < limit {
+        format!("<{limit:.precision$}%")
+    } else if pct > 100. - limit {
+        format!(">{:.precision$}%", 100. - limit)
     } else {
-        format!("{pct:.1}%")
+        format!("{pct:.precision$}%")
     }
 }
 
@@ -160,6 +168,57 @@ fn jump(services: &AppServices, button: Button, target: EntityAnchor) -> Button 
     button.on_click(move |_, window, cx| {
         services.dispatch(AppCommand::SelectAnchor(target), Some(window), cx);
     })
+}
+
+/// Keep listed dependents distinct from confirmed users. Reuse the graph's
+/// reverse edge labels, including unmeasured, verified zero and partial scans.
+pub(super) fn candidates(
+    services: &AppServices,
+    store: &crate::stores::EngineStore,
+) -> Option<gpui::Div> {
+    use crate::{
+        components::data::action_row,
+        widgets::inspector::{disclosure, group, note, stack},
+    };
+    let graph = store.reference_window(None)?.graph;
+    let count = graph.dependents.len();
+    if count == 0 {
+        return None;
+    }
+    let tab = store.active_tab();
+    let scan = store.active_reference_scan();
+    let mut body = stack().child(note(t!("inspector_candidates_explain")));
+    for i in ReferenceWindow::page_range(0, count) {
+        let id = graph.dependents[i];
+        let slice = graph.dependent_target(i).map(|(_, slice)| slice);
+        let item = reverse::readout(tab, scan, graph.frame, id, slice);
+        let service = services.clone();
+        let target = item.anchor;
+        body = body.child(
+            action_row(("inspect-dependent", i), item.hint)
+                .px_1()
+                .py_1()
+                .flex_wrap()
+                .justify_between()
+                .child(location(tab, id))
+                .child(note(item.label))
+                .on_click(move |_, w, cx| {
+                    service.dispatch(AppCommand::SelectAnchor(target), Some(w), cx)
+                }),
+        );
+    }
+    if count > ReferenceWindow::PAGE {
+        body = body.child(note(t!(
+            "inspector_candidates_more",
+            count = ReferenceWindow::PAGE
+        )));
+    }
+    Some(group().child(disclosure(
+        "inspect-dependent-frames",
+        t!("inspector_candidates"),
+        t!("inspector_candidates_count", count = count),
+        body,
+    )))
 }
 
 fn reference_buffer(
@@ -701,6 +760,10 @@ mod tests {
         assert_eq!(label(3250), "32.5%");
         assert_eq!(label(9999), ">99.9%");
         assert_eq!(label(10_000), "100%");
+        assert_eq!(fraction_label(0, 0, 2), "—");
+        assert_eq!(fraction_label(1, 1_000_000, 2), "<0.01%");
+        assert_eq!(fraction_label(999_999, 1_000_000, 2), ">99.99%");
+        assert_eq!(fraction_label(3_182_336, 3_185_152, 2), "99.91%");
     }
 
     #[test]

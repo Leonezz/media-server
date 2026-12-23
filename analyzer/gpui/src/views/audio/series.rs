@@ -6,7 +6,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use analyzer_playback::{AudioProbe, AudioSeries};
 use gpui::{
     App, Bounds, InteractiveElement, IntoElement, MouseButton, ParentElement, RenderOnce, Styled,
-    Window, assets::IconName, canvas, div, fill, point, px, rems, size,
+    Window, assets::IconName, canvas, div, fill, point, px, size,
 };
 use gpui_kit::component::Disableable as _;
 use rust_i18n::t;
@@ -14,7 +14,7 @@ use rust_i18n::t;
 use super::waveform::sample_at;
 use crate::{
     components::{choice, icon_button, readout},
-    design::{colors, metrics},
+    design::{colors, layout::InspectorLayout, metrics},
     widgets::inspector::note,
 };
 
@@ -24,6 +24,7 @@ pub(super) struct SeriesChart {
     region: usize,
     columns: Vec<usize>,
     cursor: gpui::Entity<Cursor>,
+    layout: InspectorLayout,
 }
 
 #[derive(Default)]
@@ -73,6 +74,7 @@ impl SeriesChart {
     pub(super) fn for_region(
         probe: &Arc<AudioProbe>,
         region: usize,
+        layout: InspectorLayout,
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<Self> {
@@ -95,6 +97,7 @@ impl SeriesChart {
                     region,
                     columns,
                     cursor,
+                    layout,
                 }
             })
             .collect()
@@ -198,11 +201,19 @@ impl RenderOnce for SeriesChart {
                     )
                     .child(step(true)),
             );
-        let mut metrics_list = div().w_full().flex().flex_col().gap_1();
+        let mut metrics_list = div()
+            .w_full()
+            .grid()
+            .grid_cols(self.layout.columns(224., self.columns.len()))
+            .gap_1();
         for &n in &self.columns {
             let item = &columns[n];
             let text = reading(item, index);
             let label = item.label.clone();
+            if self.columns.len() == 1 {
+                metrics_list = metrics_list.child(crate::widgets::inspector::value(label, text));
+                break;
+            }
             let hint = t!("audio_series_show", name = label, value = text).into_owned();
             let state = self.cursor.clone();
             metrics_list = metrics_list.child(
@@ -241,7 +252,7 @@ impl RenderOnce for SeriesChart {
                     .id("series-plot")
                     .cursor_crosshair()
                     .w_full()
-                    .h(rems(3.5))
+                    .h(px((self.layout.content * 0.2).clamp(64., 134.)))
                     .bg(colors::bg_canvas())
                     .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
                         let (x, width) = hit.get();

@@ -1,16 +1,204 @@
 //! A probe always refers to the visible luma origin, including for cropped pictures.
 use super::*;
 use crate::{
-    components::{heading, readout},
-    widgets::inspector::{group, note, value},
+    components::{heading, readout, toolbar_icon},
+    design::{layout::InspectorLayout, metrics},
+    stores::viewport::BlockOverlay,
+    widgets::inspector::{disclosure, facts, group, headline, note, stack, value},
 };
 use analyzer_app::{AnalysisView, ReferenceSlot};
-use analyzer_core::FrameId;
-use analyzer_playback::model::VideoBlock;
-use gpui::Div;
+use analyzer_playback::PixelSample;
+use analyzer_playback::reconstruction::Component;
+use gpui::{Div, FontWeight, fill, point};
 use rust_i18n::t;
 
-pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
+const LENS_SIDE: usize = 9;
+
+/// Coordinates use the visible, cropped picture. Leave cells beyond its
+/// edges empty so the lens never invents neighbors for the selected pixel.
+fn neighborhood(
+    frame: &DecodedVideoFrame,
+    pixel: PixelSample,
+) -> [Option<u32>; LENS_SIDE * LENS_SIDE] {
+    let radius = (LENS_SIDE / 2) as i32;
+    std::array::from_fn(|i| {
+        let x = pixel
+            .x
+            .checked_add_signed((i % LENS_SIDE) as i32 - radius)?;
+        let y = pixel
+            .y
+            .checked_add_signed((i / LENS_SIDE) as i32 - radius)?;
+        let sample = frame.probe_pixel(x, y)?;
+        Some(u32::from_be_bytes([0, sample.r, sample.g, sample.b]))
+    })
+}
+
+fn lens(frame: &DecodedVideoFrame, pixel: PixelSample, side: f32) -> impl IntoElement {
+    let cells = neighborhood(frame, pixel);
+    div()
+        .flex_none()
+        .size(px(side))
+        .overflow_hidden()
+        .rounded_md()
+        .bg(colors::bg_canvas())
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let pitch = bounds.size.width / LENS_SIDE as f32;
+                    for (i, color) in cells.iter().enumerate() {
+                        let Some(color) = color else { continue };
+                        let cell = Bounds::new(
+                            bounds.origin
+                                + point(
+                                    pitch * (i % LENS_SIDE) as f32,
+                                    pitch * (i / LENS_SIDE) as f32,
+                                ),
+                            size(pitch, pitch),
+                        );
+                        window.paint_quad(fill(cell.inset(px(0.35)), rgb(*color)));
+                        if i == cells.len() / 2 {
+                            window.paint_quad(outline(cell, rgb(0xffffff), BorderStyle::Solid));
+                            window.paint_quad(outline(
+                                cell.inset(px(1.)),
+                                rgb(0x111827),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+fn picture_format(frame: &DecodedVideoFrame) -> String {
+    format!(
+        "{} × {} · {} · {} bit",
+        frame.width,
+        frame.height,
+        frame.layout.label(),
+        frame.source_bit_depth
+    )
+}
+
+fn color_conversion(frame: &DecodedVideoFrame) -> String {
+    if frame.matrix.full_range() {
+        t!("pixel_rgb_full", matrix = frame.matrix.label())
+    } else {
+        t!("pixel_rgb", matrix = frame.matrix.label())
+    }
+    .into_owned()
+}
+
+fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: InspectorLayout) -> Div {
+    let swatch = u32::from_be_bytes([0, pixel.r, pixel.g, pixel.b]);
+    let wide = layout.content >= 420.;
+    let side = (layout.content * 0.23).clamp(50., 86.);
+    let values = [pixel.luma_y, pixel.chroma_u, pixel.chroma_v];
+    let planes = div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_3()
+        .gap_y_1()
+        .children(
+            frame
+                .layout
+                .components()
+                .iter()
+                .zip(values)
+                .map(|(&component, v)| {
+                    let name = frame.component_name(component);
+                    readout(name, format!("{name} {v}"))
+                        .flex()
+                        .flex_col()
+                        .child(note(name))
+                        .child(
+                            headline(v.to_string()).when(component == Component::Y, |el| {
+                                el.text_color(colors::accent())
+                            }),
+                        )
+                }),
+        );
+    let color = readout("probe-rgb", format!("RGB ≈ #{swatch:06X}"))
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .size(metrics().font + px(1.))
+                .border_1()
+                .border_color(colors::border_bright())
+                .rounded_sm()
+                .bg(rgb(swatch)),
+        )
+        .child(note(format!("≈ #{swatch:06X}")));
+    let mut row = div()
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_3()
+        .child(lens(frame, pixel, side));
+    if wide {
+        row = row.child(planes.flex_1().gap_x_5()).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(color)
+                .child(note(format!("RGB ≈ {}, {}, {}", pixel.r, pixel.g, pixel.b)))
+                .child(note(format!(
+                    "{} × {} · {} · {} bit",
+                    frame.width,
+                    frame.height,
+                    frame.layout.label(),
+                    frame.source_bit_depth
+                ))),
+        );
+    } else {
+        row = row.child(stack().flex_1().gap_1().child(planes).child(color));
+    }
+    row
+}
+
+pub(crate) fn color_details(
+    services: &AppServices,
+    layout: InspectorLayout,
+    cx: &App,
+) -> Option<Div> {
+    let frame = services.engine.read(cx).active_decode_state()?.frame()?;
+    let (x, y) = services.viewport.read(cx).video.probe()?;
+    let pixel = frame.probe_pixel(x, y)?;
+    let mut fields = vec![
+        (
+            t!("stage_resolution"),
+            format!("{} × {}", frame.width, frame.height),
+        ),
+        (
+            "RGB ≈".into(),
+            format!("{}, {}, {}", pixel.r, pixel.g, pixel.b),
+        ),
+    ];
+    if frame.matrix != YuvMatrix::Identity
+        && let Some((u, v)) = frame.layout.point(Component::Cb, (x, y))
+    {
+        fields.push((t!("inspector_chroma_pos"), format!("({u}, {v})")));
+    }
+    Some(
+        group().child(disclosure(
+            "color-sampling",
+            t!("inspector_color"),
+            format!("{} · {} bit", frame.layout.label(), frame.source_bit_depth),
+            stack()
+                .child(facts(layout, fields))
+                .child(note(color_conversion(frame))),
+        )),
+    )
+}
+
+pub(crate) fn measurements(services: &AppServices, layout: InspectorLayout, cx: &App) -> Div {
     let store = services.engine.read(cx);
     let state = store.active_decode_state();
     let Some(frame) = state.and_then(DecodeState::frame) else {
@@ -18,98 +206,105 @@ pub(crate) fn measurements(services: &AppServices, cx: &App) -> Div {
             Some(DecodeState::Undecodable { missing_prereq, .. }) => missing_prereq.to_string(),
             _ => t!("pixel_decoding").into_owned(),
         };
-        return group().child(note(reason));
+        let mut section = group().child(note(reason));
+        if let StageDataKind::Video { meta, .. } = &store.active_tab().stage_data {
+            let mut fields = vec![(
+                t!("stage_codec"),
+                format!("{} · {}", meta.codec, meta.kind_badge),
+            )];
+            if let Some((width, height)) = meta.dimensions {
+                fields.push((
+                    t!("inspector_track_dimensions"),
+                    format!("{width} × {height}"),
+                ));
+            }
+            section = section.child(facts(layout, fields));
+        }
+        return section;
     };
     let video = &services.viewport.read(cx).video;
     let locked = video.locked.is_some();
     let interactive = store.engine.secondary_tab().is_none();
-    let mut probe = group()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .flex_wrap()
-                .child(heading(if locked {
-                    t!("pixel_pinned")
-                } else {
-                    t!("pixel_probe")
-                }))
-                .when(interactive, |row| {
-                    let svc = services.clone();
-                    row.child(
-                        Button::new("edit-coordinates")
-                            .xsmall()
-                            .outline()
-                            .label(t!("trace_coordinates"))
-                            .tooltip(t!("pixel_pin"))
-                            .on_click(move |_, w, cx| super::coordinates::open(svc.clone(), w, cx)),
+    let sampled = video.probe().and_then(|(x, y)| frame.probe_pixel(x, y));
+    let mut probe = group().child(
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_x_2()
+                    .flex_wrap()
+                    .child(heading(if sampled.is_none() {
+                        t!("inspector_whole")
+                    } else if locked {
+                        t!("pixel_pinned")
+                    } else {
+                        t!("pixel_probe")
+                    }))
+                    .when_some(sampled, |row, pixel| {
+                        row.child(
+                            readout("probe-xy", format!("X {}, Y {}", pixel.x, pixel.y))
+                                .text_size(metrics().font)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors::accent())
+                                .child(format!("({}, {})", pixel.x, pixel.y)),
+                        )
+                    }),
+            )
+            .when(locked && interactive, |row| {
+                let vp = services.viewport.clone();
+                row.child(
+                    Button::new("unlock-inspector")
+                        .xsmall()
+                        .ghost()
+                        .label(t!("probe_unlock"))
+                        .tooltip(t!("probe_unlock_hint"))
+                        .on_click(move |_, _, cx| {
+                            super::update_video(&vp, cx, |v| v.locked = None)
+                        }),
+                )
+            })
+            .when(interactive, |row| {
+                let svc = services.clone();
+                row.child(
+                    toolbar_icon(
+                        Button::new("edit-coordinates").xsmall().outline(),
+                        IconName::LocateFixed,
+                        t!("trace_coordinates"),
+                        layout.content < 340.,
                     )
-                }),
-        )
-        .child(value(
-            t!("stage_resolution"),
-            format!(
-                "{} × {} · {}",
-                frame.width,
-                frame.height,
-                frame.layout.label()
-            ),
-        ));
-    if frame.source_bit_depth != 8 {
+                    .tooltip(t!("pixel_pin"))
+                    .on_click(move |_, w, cx| super::coordinates::open(svc.clone(), w, cx)),
+                )
+            }),
+    );
+    if matches!(state, Some(DecodeState::CorruptedBestEffort { .. })) {
+        probe = probe.child(note(t!("pixel_damaged")).text_color(colors::warning()));
+    }
+    probe = if let Some(pixel) = sampled {
+        probe.child(sample_readout(frame, pixel, layout))
+    } else {
+        probe
+            .child(headline(picture_format(frame)))
+            .child(note(color_conversion(frame)))
+            .child(note(if interactive {
+                t!("pixel_help")
+            } else {
+                t!("pixel_current")
+            }))
+    };
+    if sampled.is_some() && frame.source_bit_depth != 8 {
         let depth = t!("pixel_depth", depth = frame.source_bit_depth).into_owned();
         probe = probe.child(readout("pixel-depth", depth.clone()).child(note(depth)));
     }
-    if matches!(state, Some(DecodeState::CorruptedBestEffort { .. })) {
-        probe = probe.child(note(t!("pixel_damaged")));
-    }
-    let mut content = div().w_full().flex_none().flex().flex_col();
-    let sampled = video.probe().and_then(|(x, y)| frame.probe_pixel(x, y));
-    if let Some(pixel) = sampled {
-        let (planes, values) = super::probe::sample_values(frame, &pixel);
-        let swatch = u32::from_be_bytes([0, pixel.r, pixel.g, pixel.b]);
-        probe = probe
-            .child(value("X, Y", format!("{}, {}", pixel.x, pixel.y)))
-            .child(value(planes, values))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(px(13.))
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(colors::border_bright())
-                            .bg(rgb(swatch)),
-                    )
-                    .child(
-                        value(
-                            "RGB ≈",
-                            format!("{}  {}  {}   #{swatch:06X}", pixel.r, pixel.g, pixel.b),
-                        )
-                        .flex_1(),
-                    ),
-            )
-            .child(note(
-                if frame.matrix.full_range() {
-                    t!("pixel_rgb_full", matrix = frame.matrix.label())
-                } else {
-                    t!("pixel_rgb", matrix = frame.matrix.label())
-                }
-                .into_owned(),
-            ));
-        content = content.child(probe);
-    } else {
-        content = content.child(probe.child(note(if interactive {
-            t!("pixel_help")
-        } else {
-            t!("pixel_current")
-        })));
-    }
-    content
+    div().w_full().flex_none().flex().flex_col().child(probe)
 }
 
 /// The preview owns both optional views. A provider may supply either
@@ -166,7 +361,12 @@ impl StageContributor for BlockEvidenceContributor {
         )]
     }
 
-    fn inspect(&self, ctx: &StageRenderContext<'_>, cx: &App) -> Option<AnyElement> {
+    fn inspect(
+        &self,
+        ctx: &StageRenderContext<'_>,
+        layout: InspectorLayout,
+        cx: &App,
+    ) -> Option<AnyElement> {
         let StageDataKind::Video { frame_id, .. } = ctx.stage else {
             return None;
         };
@@ -178,6 +378,16 @@ impl StageContributor for BlockEvidenceContributor {
             return super::regions::hidden(services, id, cx).map(IntoElement::into_any_element);
         };
         let mut content = div().w_full().flex_none().flex().flex_col();
+        let video = &services.viewport.read(cx).video;
+        let candidates = || {
+            if video.blocks == crate::stores::viewport::BlockOverlay::References
+                || store.active_tab().video_focus.graph.is_some()
+            {
+                super::references::candidates(services, store)
+            } else {
+                None
+            }
+        };
         let Some(map) = frame.blocks.as_ref() else {
             content = content.child(
                 group()
@@ -195,27 +405,75 @@ impl StageContributor for BlockEvidenceContributor {
                             .unwrap_or_else(|| t!("pixel_no_blocks").into_owned()),
                     )),
             );
-            return Some(content.into_any_element());
+            return Some(content.children(candidates()).into_any_element());
         };
-        let video = &services.viewport.read(cx).video;
-        let (x, y) = video.probe()?;
+        let Some((x, y)) = video.probe() else {
+            let overview = match store.active_prediction_stats().filter(|s| s.cells > 0) {
+                Some(stats) => Some(blocks::picture_summary(stats, video.blocks, layout)),
+                None if map.motion_grid().is_some() => {
+                    Some(group().child(note(t!("inspector_incomplete"))))
+                }
+                None => None,
+            };
+            return Some(
+                content
+                    .children(overview)
+                    .children(candidates())
+                    .into_any_element(),
+            );
+        };
         frame.probe_pixel(x, y)?;
-        let interactive = store.engine.secondary_tab().is_none();
-        let locked = video.locked.is_some();
-        if let Some(view) = store
+        let view = store
             .active_prediction()
-            .filter(|v| Some(v.point) == video.locked)
+            .filter(|v| Some(v.point) == video.locked);
+        let block = map.at(x, y);
+        let overlay = if block.is_some() {
+            video.blocks
+        } else {
+            BlockOverlay::Off
+        };
+        let mut visible_slice = None;
+        if overlay == BlockOverlay::Off
+            && let Some(view) = view
         {
-            content = content.child(prediction::render(services, view, cx));
+            let panel = prediction::render(services, view, layout, cx);
+            content = content.child(panel.element);
+            visible_slice = panel.slice;
         }
-        if let Some(block) = map.at(x, y) {
-            content = content.child(block_details(
+        if let Some(block) = block {
+            let trace = view.and_then(|v| v.result.as_ref()?.as_ref().ok());
+            let can_act = store.engine.secondary_tab().is_none()
+                && video.locked.is_some()
+                && matches!(state, Some(DecodeState::Ready(_)));
+            let detail = super::block_detail::BlockDetail {
                 services,
+                store,
                 id,
                 block,
-                interactive && locked && matches!(state, Some(DecodeState::Ready(_))),
-                cx,
-            ));
+                point: (x, y),
+                trace,
+                layout,
+                can_act,
+                depth: frame.source_bit_depth,
+                crop: map.picture_geometry().crop,
+            };
+            content = content.child(detail.render(overlay, visible_slice));
+            if overlay != BlockOverlay::Off && video.locked.is_some() && view.is_some() {
+                let vp = services.viewport.clone();
+                content = content.child(
+                    group().child(
+                        Button::new("block-open-probe")
+                            .small()
+                            .outline()
+                            .label(t!("inspector_open_pixel"))
+                            .on_click(move |_, _, cx| {
+                                super::update_video(&vp, cx, |v| v.blocks = BlockOverlay::Off)
+                            }),
+                    ),
+                );
+            }
+        } else if map.motion_grid().is_some() {
+            content = content.child(group().child(note(t!("inspector_incomplete"))));
         }
         if let Some(region) = map.region_at(x, y)
             && (map.motion_grid().is_none() || map.regions().is_some())
@@ -260,107 +518,127 @@ impl StageContributor for BlockEvidenceContributor {
             content = content.child(section);
         }
         if let Some(regions) = map.regions() {
-            content = content.child(super::regions::inspect(services, id, regions, (x, y), cx));
+            content = content.child(super::regions::inspect(
+                services,
+                id,
+                regions,
+                (x, y),
+                layout,
+                cx,
+            ));
         }
-        Some(content.into_any_element())
+        Some(content.children(candidates()).into_any_element())
     }
 }
 
-fn block_details(
-    services: &AppServices,
-    id: FrameId,
-    b: VideoBlock,
-    can_act: bool,
-    cx: &App,
-) -> Div {
-    let store = services.engine.read(cx);
-    let session = &store.active_tab().session;
-    let slice = session
-        .picture_references(id)
-        .and_then(|p| p.slices.get(b.slice_index));
-    let title = analyzer_app::block_title(&b);
-    let mut section = group()
-        .child(heading(title))
-        .child(value(t!("pixel_prediction"), format!("{:?}", b.mode)))
-        .child(value(
-            t!("pixel_unit"),
-            format!("{} × {}", b.unit_size, b.unit_size),
-        ))
-        .child(value(
-            t!("pixel_qp"),
-            format!("{} / {}", b.qp_y, b.slice_qp_y),
-        ));
-    for (list, mv) in b.motion.into_iter().enumerate() {
-        let Some(mv) = mv else { continue };
-        let slot = ReferenceSlot {
-            list,
-            slice: b.slice_index,
-            index: usize::from(mv.ref_idx),
+/// Counts are slice-local. The fraction is meaningful only with a measured
+/// denominator, and the exact integer counts remain visible at all widths.
+pub(super) fn coverage(
+    store: &crate::stores::EngineStore,
+    slot: ReferenceSlot,
+    layout: InspectorLayout,
+) -> Option<Div> {
+    let usage = store
+        .active_reference_usage()?
+        .slot(slot.slice, slot.list, slot.index)?;
+    let list = slot.list;
+    let bars = [
+        (
+            t!("pixel_cell", list = list),
+            usage.used_cells,
+            usage.total_cells,
+        ),
+        (t!("pixel_luma", list = list), usage.used, usage.total),
+    ];
+    Some(
+        div()
+            .w_full()
+            .grid()
+            .grid_cols(layout.columns(239., 2))
+            .gap_2()
+            .flex_none()
+            .children(bars.into_iter().map(|(label, used, total)| {
+                let ratio = if total == 0 || used > total {
+                    None
+                } else {
+                    Some(used as f64 / total as f64)
+                };
+                let count = format!("{used} / {total}");
+                readout(
+                    gpui::SharedString::from(label.clone()),
+                    format!("{label} · {count}"),
+                )
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x_2()
+                        .items_center()
+                        .child(note(label))
+                        .child(div().text_size(metrics().small).child(count))
+                        .when_some(ratio, |row, _| {
+                            row.child(
+                                div()
+                                    .text_size(metrics().small)
+                                    .text_color(blocks::motion_color(list))
+                                    .child(super::references::fraction_label(used, total, 2)),
+                            )
+                        }),
+                )
+                .when_some(ratio, |el, fraction| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .bg(colors::bg_canvas())
+                            .rounded_full()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(fraction as f32))
+                                    .bg(blocks::motion_color(list)),
+                            ),
+                    )
+                })
+            })),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lens_matches_visible_rgb_and_leaves_missing_neighbors_empty() {
+        let frame = DecodedVideoFrame {
+            blocks: None,
+            block_error: None,
+            source_bit_depth: 8,
+            layout: PlaneLayout::Yuv444,
+            matrix: YuvMatrix::Identity,
+            width: 2,
+            height: 2,
+            y_plane: vec![2, 5, 8, 11],
+            u_plane: vec![3, 6, 9, 12],
+            v_plane: vec![1, 4, 7, 10],
+            pts_ms: 0,
+            label: String::new(),
         };
-        let target = slice.and_then(|s| s.lists[list].get(slot.index).copied().flatten());
-        section = section.child(value(
-            format!("L{list}[{}]", slot.index),
-            format!(
-                "({:+}, {:+}) px",
-                f32::from(mv.dx) / 4.,
-                f32::from(mv.dy) / 4.
-            ),
-        ));
-        if let Some(target) = target {
-            let engine = services.engine.clone();
-            section = section.child(
-                Button::new(("inspect-slot", list))
-                    .small()
-                    .ghost()
-                    .label(t!("pixel_compare", frame = target.0).into_owned())
-                    .disabled(!can_act)
-                    .tooltip(if can_act {
-                        t!("pixel_motion")
-                    } else {
-                        t!("pixel_select")
-                    })
-                    .on_click(move |_, _, cx| {
-                        engine.update(cx, |store, cx| store.compare_reference(slot, cx))
-                    }),
+        for (x, y) in [(0, 0), (1, 1)] {
+            let cells = neighborhood(&frame, frame.probe_pixel(x, y).unwrap());
+            let first = cells.len() / 2 - y as usize * LENS_SIDE - x as usize;
+            assert_eq!(cells.iter().flatten().count(), 4);
+            assert_eq!(&cells[first..first + 2], &[Some(0x010203), Some(0x040506)]);
+            assert_eq!(
+                &cells[first + LENS_SIDE..first + LENS_SIDE + 2],
+                &[Some(0x070809), Some(0x0a0b0c)]
             );
-            if let Some(usage) = store
-                .active_reference_usage()
-                .and_then(|u| u.slot(slot.slice, slot.list, slot.index))
-            {
-                section = section
-                    .child(value(
-                        t!("pixel_cell", list = list).into_owned(),
-                        format!("{} / {}", usage.used_cells, usage.total_cells),
-                    ))
-                    .child(value(
-                        t!("pixel_luma", list = list).into_owned(),
-                        format!("{} / {}", usage.used, usage.total),
-                    ));
-            }
-        } else {
-            section = section.child(note(t!("pixel_no_source")));
         }
     }
-    let mut links = div().flex().flex_wrap().items_center().gap_1();
-    if let Some(s) = slice {
-        let svc = services.clone();
-        let unit = s.sub_unit_id;
-        links = links.child(
-            Button::new("inspect-block-slice")
-                .xsmall()
-                .outline()
-                .label(t!("video_slice", slice = b.slice_index + 1).into_owned())
-                .on_click(move |_, w, cx| {
-                    svc.dispatch(
-                        AppCommand::OpenInView {
-                            view: AnalysisView::Bitstream,
-                            anchor: EntityAnchor::SubUnit(unit),
-                        },
-                        Some(w),
-                        cx,
-                    )
-                }),
-        );
-    }
-    section.child(links)
 }

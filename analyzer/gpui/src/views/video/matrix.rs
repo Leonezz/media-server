@@ -4,7 +4,11 @@
 use std::borrow::Cow;
 use std::{cell::Cell, rc::Rc};
 
-use crate::{components::segmented, design::colors, stores::AppServices};
+use crate::{
+    components::{readout, segmented},
+    design::{colors, layout::InspectorLayout, metrics},
+    stores::AppServices,
+};
 use analyzer_app::{ReconstructionSelection, sample_patch};
 use analyzer_playback::{prediction::PredictionTrace, reconstruction::Component};
 use gpui::{
@@ -90,20 +94,179 @@ impl Scale {
     }
 }
 
-/// Keep the native values beside matching, bounded neighborhoods. The outline
-/// always marks the lock, even when a detail matrix has a different cursor.
-pub(super) fn locked_sample(trace: &PredictionTrace, component: Component) -> Option<Div> {
+/// Keep samples square in both the replay summary and interactive grids.
+fn fitted_size(side: f32, columns: usize, rows: usize) -> (f32, f32) {
+    let pitch = side / columns.max(rows) as f32;
+    (pitch * columns as f32, pitch * rows as f32)
+}
+
+pub(super) fn locked_patch(
+    trace: &PredictionTrace,
+    component: Component,
+) -> Option<analyzer_app::SamplePatch> {
     let filter = trace
         .filters
         .as_ref()
         .ok()
         .map(|f| &f.planes[component as usize]);
-    let patch = sample_patch(&trace.reconstruction, trace.coded, component, filter)?;
+    sample_patch(&trace.reconstruction, trace.coded, component, filter)
+}
+
+/// Apply the decoder's *observed* values. A missing output is not a zero
+/// change, and the addition may have been clipped to the native bit depth.
+fn explanation(patch: &analyzer_app::SamplePatch) -> Option<String> {
+    let i = patch.locked;
+    let before = *patch.pre_filter.get(i)?;
+    let mut answer = match patch.prediction.as_ref() {
+        Some((pred, residual)) => {
+            let (p, r) = (*pred.get(i)?, *residual.get(i)?);
+            if p.checked_add(r) != Some(before) {
+                t!(
+                    "inspector_clipped",
+                    p = p,
+                    r = format!("{r:+}"),
+                    value = before
+                )
+                .into_owned()
+            } else if r == 0 {
+                t!("inspector_no_residual", value = p).into_owned()
+            } else {
+                format!("{p} {r:+} = {before}")
+            }
+        }
+        None => format!("PCM {before}"),
+    };
+    if let Some(output) = patch.output.as_ref() {
+        let delta = output.get(i)?.checked_sub(before)?;
+        answer.push_str(" · ");
+        if delta == 0 {
+            answer.push_str(&t!("inspector_no_delta"))
+        } else {
+            answer.push_str(&t!("inspector_filter_delta", delta = format!("{delta:+}")))
+        }
+    }
+    Some(answer)
+}
+
+pub(super) struct LockedSample {
+    pub summary: Div,
+    pub comparison: Option<Div>,
+}
+
+/// A lock is stable even when a matrix cursor inspects a different cell.
+/// The compact formula is always visible. Only the two relevant stages
+/// expand into aligned native sample grids.
+pub(super) fn locked_sample(
+    trace: &PredictionTrace,
+    component: Component,
+    page: crate::stores::engine_store::TracePage,
+    layout: InspectorLayout,
+) -> Option<LockedSample> {
+    use crate::stores::engine_store::TracePage;
+    use crate::widgets::inspector::{note, stack};
+    let patch = locked_patch(trace, component)?;
+    let answer = explanation(&patch)?;
     let (cols, selected) = (patch.columns, patch.locked);
     let depth = trace.reconstruction.bit_depth;
+    let count =
+        1 + usize::from(patch.output.is_some()) + 2 * usize::from(patch.prediction.is_some());
+    let columns = layout.columns(58., count);
+    let scale_factor = crate::design::current().text_size.factor();
+    let side = (((layout.content - 16.) / 2. - 6.).clamp(28., 140.) * scale_factor).floor();
+    let summary = |label: Cow<'static, str>, v: i32, signed: bool, primary: bool| {
+        let text = if signed {
+            format!("{v:+}")
+        } else {
+            v.to_string()
+        };
+        readout(
+            gpui::SharedString::from(label.clone()),
+            format!("{label} {text}"),
+        )
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .items_center()
+        .child(note(label))
+        .child(
+            div()
+                .text_size(metrics().heading)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if primary {
+                    colors::accent()
+                } else {
+                    colors::text_primary()
+                })
+                .child(text),
+        )
+    };
+    let mut formula = div()
+        .w_full()
+        .flex_none()
+        .grid()
+        .grid_cols(columns)
+        .gap_1()
+        .py_2()
+        .rounded_md()
+        .bg(colors::bg_canvas());
+    if let Some((pred, residual)) = &patch.prediction {
+        formula = formula
+            .child(summary(
+                t!("recon_prediction"),
+                *pred.get(selected)?,
+                false,
+                false,
+            ))
+            .child(summary(
+                t!("recon_residual"),
+                *residual.get(selected)?,
+                true,
+                false,
+            ));
+    }
+    formula = formula.child(summary(
+        t!("pixel_unfiltered"),
+        *patch.pre_filter.get(selected)?,
+        false,
+        patch.output.is_none(),
+    ));
+    if let Some(output) = &patch.output {
+        formula = formula.child(summary(
+            t!("pixel_filtered"),
+            *output.get(selected)?,
+            false,
+            true,
+        ));
+    }
+    let mut sample = LockedSample {
+        summary: stack()
+            .child(crate::components::heading(answer))
+            .child(formula),
+        comparison: None,
+    };
+    let pair = match page {
+        TracePage::Reconstruction => patch.prediction.map(|(p, r)| {
+            [
+                (t!("recon_prediction"), p, false),
+                (t!("recon_residual"), r, true),
+            ]
+        }),
+        TracePage::Filters => patch.output.map(|out| {
+            [
+                (t!("pixel_unfiltered"), patch.pre_filter, false),
+                (t!("pixel_filtered"), out, false),
+            ]
+        }),
+        _ => None,
+    };
+    let Some(pair) = pair else {
+        return Some(sample);
+    };
     let tile = |label: Cow<'static, str>, values: Vec<i32>, signed: bool| {
         let scale = Scale::new(signed, &values, depth)?;
         let rows = values.len() / cols;
+        let (width, height) = fitted_size(side, cols, rows);
         let value = *values.get(selected)?;
         let text = if signed {
             format!("{value:+}")
@@ -112,61 +275,57 @@ pub(super) fn locked_sample(trace: &PredictionTrace, component: Component) -> Op
         };
         let image = canvas(
             |_, _, _| (),
-            move |area, _, window, _| {
+            move |area, _, window, cx| {
                 let w = area.size.width / cols as f32;
                 let h = area.size.height / rows as f32;
                 for (i, value) in values.iter().enumerate() {
                     let origin = area.origin + point(w * (i % cols) as f32, h * (i / cols) as f32);
                     let cell = Bounds::new(origin, size(w, h));
-                    window.paint_quad(fill(cell.inset(px(0.4)), scale.color(*value).0));
+                    let (bg, fg) = scale.color(*value);
+                    window.paint_quad(fill(cell.inset(px(0.45)), bg));
+                    if w >= px(22.) && h >= px(16.) {
+                        draw_label(window, cx, cell, value.to_string(), fg);
+                    }
                     if i == selected {
                         window.paint_quad(outline(cell, colors::warning(), BorderStyle::Solid));
+                        window.paint_quad(outline(cell.inset(px(1.)), fg, BorderStyle::Solid));
                     }
                 }
             },
         )
-        .w(px(11. * cols as f32))
-        .h(px(11. * rows as f32));
+        .w(px(width))
+        .h(px(height));
         Some(
-            div()
-                .flex_1()
-                .flex_basis(px(52.))
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_1()
-                .child(image)
-                .child(div().text_color(colors::text_primary()).child(text))
-                .child(div().text_color(colors::text_secondary()).child(label)),
-        )
-    };
-    let mut row = div().w_full().flex().flex_wrap().gap_1().items_start();
-    if let Some((prediction, residual)) = patch.prediction {
-        row = row
-            .child(tile(t!("recon_prediction"), prediction, false)?)
-            .child(tile(t!("recon_residual"), residual, true)?);
-    }
-    row = row.child(tile(t!("dep_unfiltered"), patch.pre_filter, false)?);
-    if let Some(output) = patch.output {
-        row = row.child(tile(t!("pixel_filtered"), output, false)?);
-    }
-    Some(
-        div()
-            .w_full()
-            .p_1()
-            .rounded_md()
-            .bg(colors::bg_canvas())
+            readout(
+                gpui::SharedString::from(label.clone()),
+                format!("{label} · {text}"),
+            )
+            .min_w_0()
             .flex()
             .flex_col()
+            .items_center()
+            .justify_end()
+            .text_center()
             .gap_1()
-            .child(div().text_color(colors::text_secondary()).child(t!(
-                "pixel_patch",
-                plane = format!("{component:?}"),
-                depth = depth
-            )))
-            .child(row),
-    )
+            .child(
+                div()
+                    .text_color(colors::text_secondary())
+                    .text_size(metrics().small)
+                    .child(label),
+            )
+            .child(image),
+        )
+    };
+    let mut row = div().w_full().grid().grid_cols(2).gap_2();
+    for (label, values, signed) in pair {
+        row = row.child(tile(label, values, signed)?);
+    }
+    sample.comparison = Some(stack().child(row).child(note(t!(
+        "pixel_patch",
+        plane = format!("{component:?}"),
+        depth = depth
+    ))));
+    Some(sample)
 }
 
 fn hit(
@@ -226,7 +385,7 @@ impl GridWindow {
     }
 }
 
-fn draw_label(
+pub(super) fn draw_label(
     window: &mut Window,
     cx: &mut App,
     bounds: Bounds<Pixels>,
@@ -260,8 +419,7 @@ fn draw_label(
 }
 
 pub(super) struct Grid {
-    pub width: f32,
-    pub height: f32,
+    pub side: f32,
     pub columns: usize,
     pub values: Vec<i32>,
     pub selected: usize,
@@ -277,16 +435,17 @@ impl Grid {
         depth: u8,
         on_select: impl Fn(usize, &mut App) + Clone + 'static,
     ) -> impl IntoElement {
+        let view = GridWindow::new(self.columns, self.values.len(), self.selected, self.zoom);
+        let (width, height) = view.map_or((self.side, self.side), |grid| {
+            fitted_size(self.side, grid.columns, grid.rows)
+        });
         let panel = div()
-            .w(px(self.width))
+            .w(px(width))
             .max_w_full()
-            .h(px(self.height))
+            .h(px(height))
             .flex_none()
             .bg(colors::bg_canvas());
-        let (Some(scale), Some(view)) = (
-            Scale::new(signed, &self.values, depth),
-            GridWindow::new(self.columns, self.values.len(), self.selected, self.zoom),
-        ) else {
+        let (Some(scale), Some(view)) = (Scale::new(signed, &self.values, depth), view) else {
             return panel
                 .text_color(colors::warning())
                 .child(t!("matrix_empty"));
@@ -340,7 +499,10 @@ impl Grid {
                                 bounds.inset(gap),
                                 if dc { colors::warning_dim() } else { bg },
                             ));
-                            if n <= 8 && w >= px(5. * value.to_string().len() as f32 + 2.) {
+                            if n <= 8
+                                && h >= px(14.)
+                                && w >= px(5. * value.to_string().len() as f32 + 2.)
+                            {
                                 draw_label(
                                     window,
                                     cx,
@@ -407,6 +569,43 @@ mod tests {
     const GRID: f32 = 160.;
 
     #[test]
+    fn explanation_uses_the_lock_and_does_not_invent_a_missing_filter_result() {
+        let mut patch = analyzer_app::SamplePatch {
+            columns: 2,
+            locked: 1,
+            prediction: Some((vec![80, 226], vec![5, 0])),
+            pre_filter: vec![85, 226],
+            output: None,
+        };
+        let zero = t!("inspector_no_residual", value = 226);
+        assert_eq!(explanation(&patch).unwrap(), zero);
+        patch.output = Some(vec![84, 226]);
+        assert_eq!(
+            explanation(&patch).unwrap(),
+            format!("{zero} · {}", t!("inspector_no_delta"))
+        );
+        patch.locked = 0;
+        assert_eq!(
+            explanation(&patch).unwrap(),
+            format!(
+                "80 +5 = 85 · {}",
+                t!("inspector_filter_delta", delta = "-1")
+            )
+        );
+        patch.pre_filter[0] = 255;
+        patch.prediction = Some((vec![254], vec![5]));
+        patch.output = None;
+        assert_eq!(
+            explanation(&patch).unwrap(),
+            t!("inspector_clipped", p = 254, r = "+5", value = 255)
+        );
+        patch.prediction = None;
+        assert_eq!(explanation(&patch).unwrap(), "PCM 255");
+        patch.locked = 4;
+        assert_eq!(explanation(&patch), None);
+    }
+
+    #[test]
     fn matrix_hit_testing_respects_half_open_edges_and_scroll_offsets() {
         let wide = Bounds::new(point(px(60.), px(10.)), size(px(224.), px(176.)));
         assert_eq!(hit(wide, point(px(172.), px(98.)), 8, 8), Some(36));
@@ -426,6 +625,9 @@ mod tests {
 
     #[test]
     fn rectangular_matrices_keep_raster_positions_across_zoom_and_expanded_edges() {
+        assert_eq!(fitted_size(96., 4, 4), (96., 96.));
+        assert_eq!(fitted_size(96., 4, 2), (96., 48.));
+        assert_eq!(fitted_size(96., 2, 4), (48., 96.));
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(128.), px(104.)));
         assert_eq!(hit(bounds, point(px(64.), px(52.)), 8, 4), Some(20));
         assert_eq!(hit(bounds, point(px(127.), px(103.)), 13, 8), Some(103));
