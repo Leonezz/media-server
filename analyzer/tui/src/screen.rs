@@ -270,6 +270,12 @@ impl Workspace {
                 _ if view == AnalysisView::Bitstream && self.focus == Focus::Detail => {
                     " ? help   Shift-Tab tree   Space bits   b domain   q quit"
                 }
+                _ if view == AnalysisView::Video
+                    && self.focus != Focus::List
+                    && !crate::video::Video::can_replay(self.media.picture(tab)) =>
+                {
+                    " ? help   Tab focus   s syntax   [ ] step   q quit"
+                }
                 _ if view == AnalysisView::Video && self.focus == Focus::Main => {
                     " ? help   g pixel:x,y   p plane   s syntax   r trace   q quit"
                 }

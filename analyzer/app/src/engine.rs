@@ -517,6 +517,13 @@ impl WorkspaceEngine {
                     tab.audio_focus.sample = sample;
                 }
             }
+            AppCommand::SetAudioCursor { channel, sample } => {
+                let tab = self.active_tab_mut();
+                if matches!(tab.stage_data, crate::StageDataKind::Audio { .. }) {
+                    tab.audio_focus.channel = channel;
+                    tab.audio_focus.sample = sample;
+                }
+            }
             AppCommand::SetSpectrumBin(bin) => {
                 let tab = self.active_tab_mut();
                 if matches!(tab.stage_data, crate::StageDataKind::Audio { .. }) {
@@ -717,8 +724,7 @@ impl WorkspaceEngine {
                 } else if self.live_bar_open {
                     self.live_bar_open = false;
                 } else {
-                    self.active_tab_mut().selection.selected_node_id = None;
-                    self.active_tab_mut().selection.selected_byte_offset = None;
+                    self.active_tab_mut().selection.clear_field();
                 }
             }
             AppCommand::SelectLineageSlot(slot_idx) => {

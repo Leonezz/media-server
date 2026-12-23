@@ -67,6 +67,11 @@ fn probes_align_by_presentation_time_and_keep_failed_selections_recoverable() {
         *picture.state,
         analyzer_playback::DecodeState::Ready(_)
     ));
+    press(&mut app, &[Char('r')]);
+    assert!(app.focus == Focus::Main);
+    assert!(app.notice.as_deref().unwrap().contains("fully decoded"));
+    let unavailable = screen(&mut app, 76, 22);
+    assert!(!unavailable.contains("r trace"), "{unavailable}");
     press(&mut app, &[Char('5')]);
     settle(&mut app);
     let tab = app.engine.active_tab();
@@ -101,6 +106,36 @@ fn probes_align_by_presentation_time_and_keep_failed_selections_recoverable() {
         app.engine.active_tab().selection.selected_frame,
         Some(FrameId(11))
     );
+    app.close().unwrap();
+}
+
+#[test]
+fn a_position_mark_keeps_its_channel_and_sample_across_source_navigation() {
+    let mut app = Workspace::new(
+        Source::Demo,
+        Some(8),
+        Some(AnalysisView::Audio),
+        analyzer_decode::playback(),
+    )
+    .unwrap();
+    settle(&mut app);
+    press(&mut app, &[Char('g')]);
+    assert!(app.paste("sample:912,1"));
+    press(&mut app, &[Enter, Char('m'), Up, Char('m')]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.audio_focus.channel, 0);
+    assert_eq!(tab.position_count(), 2);
+    press(&mut app, &[Char('M')]);
+    settle(&mut app);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.audio_focus.channel, 1);
+    assert_eq!(tab.audio_focus.sample, Some(912));
+    assert!(screen(&mut app, 140, 25).contains("ch 1"));
+    press(&mut app, &[Enter, Backspace]);
+    settle(&mut app);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.audio_focus.channel, 1);
+    assert_eq!(tab.audio_focus.sample, Some(912));
     app.close().unwrap();
 }
 
@@ -142,6 +177,17 @@ fn video_only_recording_preserves_pixel_and_anchor_on_invalid_input_or_missing_t
     press(&mut app, &[Backspace]);
     settle(&mut app);
     assert_eq!(app.video.point(), Some((2, 2)));
+    use analyzer_playback::reconstruction::Component;
+    press(&mut app, &[Char('4'), Char('m'), Char('p'), Char('m')]);
+    assert_eq!(app.engine.active_tab().position_count(), 2);
+    assert_eq!(app.engine.active_tab().video_focus.component, Component::Cb);
+    press(&mut app, &[Char('M')]);
+    settle(&mut app);
+    assert_eq!(app.engine.active_tab().video_focus.component, Component::Y);
+    assert_eq!(app.video.component(), Component::Y);
+    press(&mut app, &[Char('M')]);
+    settle(&mut app);
+    assert_eq!(app.video.component(), Component::Cb);
     app.close().unwrap();
 }
 
@@ -331,7 +377,10 @@ fn byte_and_field_addresses_open_the_same_real_header_and_preserve_history() {
     let target = field.id;
     press(&mut app, &[Backspace]);
     assert_eq!(app.engine.active_tab().current_position(), before);
-    press(&mut app, &[Char('F'), Char('g')]);
+    assert_eq!(app.engine.active_tab().selection.selected_bit(), None);
+    press(&mut app, &[Char('F')]);
+    assert!(screen(&mut app, 145, 27).contains("Local 0x0:1"));
+    press(&mut app, &[Char('g')]);
     app.paste(&name);
     press(&mut app, &[Enter]);
     assert!(app.editor.is_none(), "{:?}", app.notice);
@@ -339,9 +388,74 @@ fn byte_and_field_addresses_open_the_same_real_header_and_preserve_history() {
         app.engine.active_tab().selection.selected_node_id,
         Some(target)
     );
+    assert_eq!(app.engine.active_tab().selection.selected_bit(), None);
+    assert!(!screen(&mut app, 145, 27).contains("Local 0x0:"));
     assert!(app.focus == Focus::Main);
     for width in [36, 81, 131] {
         let tree = screen(&mut app, width, 21);
         assert!(tree.contains("Syntax"), "{tree}");
     }
+}
+
+#[test]
+fn bit_history_and_marks_distinguish_positions_within_one_field_and_byte() {
+    use wire_codec::BitPos;
+
+    let mut app = demo();
+    let mut positions = Vec::new();
+    for bit in [0, 7] {
+        press(&mut app, &[Char('g')]);
+        assert!(app.paste(&format!("0x0.{bit}")));
+        press(&mut app, &[Enter, Char('m')]);
+        let tab = app.engine.active_tab();
+        assert_eq!(tab.selection.selected_bit(), Some(BitPos::new(0, bit)));
+        positions.push(tab.current_position());
+    }
+    assert_eq!(app.engine.active_tab().position_count(), 2);
+    for (key, expected) in [(Backspace, 0), (Char('F'), 1), (Char('M'), 0)] {
+        press(&mut app, &[key]);
+        assert_eq!(
+            app.engine.active_tab().current_position(),
+            positions[expected]
+        );
+    }
+    press(&mut app, &[Char('g')]);
+    assert!(app.paste("0x0"));
+    press(&mut app, &[Enter]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_byte_offset, Some(0));
+    assert_eq!(tab.selection.selected_bit(), None);
+    press(&mut app, &[Backspace]);
+    assert_eq!(app.engine.active_tab().current_position(), positions[0]);
+}
+
+#[test]
+fn bit_jumps_restore_plain_bytes_and_cross_record_edges_without_rounding() {
+    use wire_codec::BitPos;
+
+    let mut app = demo();
+    for query in ["0x9", "0x9.0", "0x9.0"] {
+        press(&mut app, &[Char('g')]);
+        assert!(app.paste(query));
+        press(&mut app, &[Enter]);
+    }
+    let pointer = app.engine.active_tab().current_position();
+    assert_eq!(pointer.anchor, EntityAnchor::SourceBytes(9));
+    // Repeating an identical address is a no-op. A byte and bit zero differ.
+    press(&mut app, &[Backspace]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_byte_offset, Some(0));
+    assert_eq!(tab.selection.selected_bit(), None);
+    assert_eq!(tab.adjacent_display_byte(0), Some(9));
+    press(&mut app, &[Char('F')]);
+    assert_eq!(app.engine.active_tab().current_position(), pointer);
+    press(&mut app, &[Left]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_bit(), Some(BitPos::new(8, 7)));
+    assert_eq!(tab.adjacent_display_byte(0), Some(8));
+    assert!(screen(&mut app, 145, 27).contains("Local 0x8:7"));
+    press(&mut app, &[Right]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_bit(), Some(BitPos::new(0, 0)));
+    assert_eq!(tab.current_position(), pointer);
 }

@@ -284,12 +284,13 @@ impl SessionState {
     }
 
     pub(crate) fn select_display_byte(&mut self, offset: usize) -> Vec<AppEffect> {
-        self.select_display_byte_with_history(offset, true)
+        self.select_display_position(offset, None, true)
     }
 
-    pub(crate) fn select_display_byte_with_history(
+    pub(crate) fn select_display_position(
         &mut self,
         offset: usize,
+        bit: Option<u8>,
         record_history: bool,
     ) -> Vec<AppEffect> {
         let projection = self.navigation_bytes();
@@ -297,7 +298,7 @@ impl SessionState {
             return vec![];
         }
         if let Some(local) = projection.to_local(offset) {
-            self.inspect_payload_byte(local);
+            self.inspect_payload_position(local, bit);
             return vec![];
         }
         if let Some((id, local)) = projection
@@ -312,7 +313,7 @@ impl SessionState {
                 .then(|| self.current_position());
             let effects = self.select_anchor(anchor, record_history);
             self.byte_domain = Some(projection.domain);
-            self.inspect_payload_byte(local);
+            self.inspect_payload_position(local, bit);
             if let Some(before) = before
                 && before != self.current_position()
             {
@@ -329,7 +330,7 @@ impl SessionState {
                 self.inspect_view.as_ref().map(|v| &v.backing)
                 && layer_range.contains(&offset)
             {
-                self.select_byte_offset(offset - layer_range.start);
+                self.select_local_position(offset - layer_range.start, bit);
             }
             return effects;
         }

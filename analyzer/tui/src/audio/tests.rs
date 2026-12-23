@@ -91,7 +91,7 @@ fn real_aac_uses_independent_channel_sample_and_fft_axes() {
         .locate(engine.active_tab(), Some(&result), 912, Some(1))
         .unwrap();
     engine.reduce(command);
-    assert_eq!(ui.channel(), 1);
+    assert_eq!(engine.active_tab().audio_focus.channel, 1);
     let tab = engine.active_tab();
     let text = screen(&mut ui, tab, Some(&result), false, 62, 16);
     assert!(
@@ -113,10 +113,12 @@ fn real_aac_uses_independent_channel_sample_and_fft_axes() {
         ui.locate(tab, Some(&result), analysis.samples_per_channel, Some(0)),
         Err("Sample index out of range")
     );
-    assert_eq!(ui.channel(), 1);
-    assert_eq!(ui.key(Up, tab, Some(&result), false), None);
-    assert_eq!(ui.channel(), 0);
-    let plot = ui.key(Char('w'), tab, Some(&result), false).unwrap();
+    assert_eq!(tab.audio_focus.channel, 1);
+    engine.reduce(ui.key(Up, tab, Some(&result), false).unwrap());
+    assert_eq!(engine.active_tab().audio_focus.channel, 0);
+    let plot = ui
+        .key(Char('w'), engine.active_tab(), Some(&result), false)
+        .unwrap();
     engine.reduce(plot);
     let bin = ui
         .key(End, engine.active_tab(), Some(&result), false)

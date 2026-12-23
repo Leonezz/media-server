@@ -185,11 +185,6 @@ impl Editor {
     }
 }
 
-pub(super) struct Destination {
-    pub command: AppCommand,
-    pub bit: Option<(usize, u8)>,
-}
-
 pub(super) enum ProbePoint {
     Pixel(u32, u32),
     Sample(usize, Option<usize>),
@@ -222,7 +217,7 @@ impl ProbePoint {
     }
 }
 
-pub(super) fn locate(tab: &SessionState, query: &str) -> Result<Destination, String> {
+pub(super) fn locate(tab: &SessionState, query: &str) -> Result<AppCommand, String> {
     let query = query.trim();
     if let Some(value) = query
         .strip_prefix("0x")
@@ -241,22 +236,18 @@ pub(super) fn locate(tab: &SessionState, query: &str) -> Result<Destination, Str
         };
         let offset = usize::from_str_radix(byte, 16).map_err(|_| "Invalid hex address")?;
         let location = tab
-            .byte_location(offset)
+            .address_location(offset, bit)
             .ok_or("Unmapped address in the displayed byte domain")?;
-        return Ok(Destination {
-            command: AppCommand::Locate(location),
-            bit: bit.map(|n| (offset, n)),
-        });
+        return Ok(AppCommand::Locate(location));
     }
-    let command = if query.contains(':')
+    if query.contains(':')
         || query.starts_with(['#', '+', '-'])
         || query.starts_with(|c: char| c.is_ascii_digit())
     {
-        entity(tab, query).map_err(str::to_owned)?
+        entity(tab, query).map_err(str::to_owned)
     } else {
-        crate::syntax::find_field(tab, query)?
-    };
-    Ok(Destination { command, bit: None })
+        crate::syntax::find_field(tab, query)
+    }
 }
 
 fn entity(tab: &SessionState, query: &str) -> Result<AppCommand, &'static str> {

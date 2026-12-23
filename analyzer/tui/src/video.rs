@@ -33,6 +33,7 @@ type Point = (u32, u32);
 pub(crate) struct Video {
     owner: Option<(SessionId, DecodeGen, FrameId)>,
     saved: Option<Point>,
+    saved_component: Component,
     point: Option<Point>,
     component: Component,
     probe: Probe,
@@ -58,6 +59,22 @@ impl Video {
 
     pub(crate) fn point(&self) -> Option<Point> {
         self.point
+    }
+
+    pub(crate) fn component(&self) -> Component {
+        self.component
+    }
+
+    pub(crate) fn commit(&mut self, focus: &mut analyzer_app::VideoFocus) {
+        // A mark can be recalled before the next paint, even on the same frame.
+        focus.probe = self.point();
+        focus.component = self.component();
+        self.saved = focus.probe;
+        self.saved_component = focus.component;
+    }
+
+    pub(crate) fn can_replay(picture: Option<&DecodedPicture>) -> bool {
+        picture.is_some_and(|p| matches!(&*p.state, DecodeState::Ready(_)))
     }
 
     pub(crate) fn locate(
@@ -89,6 +106,10 @@ impl Video {
             return;
         };
         let owner = Some((tab.id, tab.decode_gen, frame_id));
+        if self.owner != owner || self.saved_component != tab.video_focus.component {
+            self.component = tab.video_focus.component;
+            self.saved_component = self.component;
+        }
         if self.owner != owner {
             self.owner = owner;
             self.references = References::default();
@@ -334,7 +355,12 @@ impl Video {
         } else {
             "s  Record syntax"
         };
-        lines.push(Line::styled(format!("{source} · r replay"), DIM));
+        let replay = if Self::can_replay(picture) {
+            " · r replay"
+        } else {
+            ""
+        };
+        lines.push(Line::styled(format!("{source}{replay}"), DIM));
         self.references.append(
             &mut lines,
             area.height as usize,

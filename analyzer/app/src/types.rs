@@ -299,6 +299,8 @@ impl VideoComparison {
 pub struct VideoFocus {
     pub graph: Option<ReferenceScope>,
     pub probe: Option<(u32, u32)>,
+    #[serde(default)]
+    pub component: analyzer_playback::reconstruction::Component,
     pub comparison: Option<VideoComparison>,
 }
 
@@ -307,6 +309,7 @@ impl Default for VideoFocus {
         Self {
             graph: Some(ReferenceScope::Picture),
             probe: None,
+            component: Default::default(),
             comparison: None,
         }
     }
@@ -330,6 +333,8 @@ pub enum AudioPlot {
 pub struct AudioFocus {
     pub scope: AudioScope,
     pub plot: AudioPlot,
+    #[serde(default)]
+    pub channel: usize,
     pub bin: Option<usize>,
     pub sample: Option<usize>,
     pub seconds: u32,
@@ -348,6 +353,7 @@ impl Default for AudioFocus {
         Self {
             scope: AudioScope::Context,
             plot: AudioPlot::Waveform,
+            channel: 0,
             bin: None,
             sample: None,
             seconds: 5,
@@ -380,10 +386,13 @@ pub struct FieldPosition {
     pub target: InspectTarget,
     pub path: String,
     pub byte: Option<usize>,
+    /// Explicit bit within `byte`. A field or byte selection has no bit cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit: Option<u8>,
     /// Local byte used to reveal a folded field, independent of a hex cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_byte: Option<usize>,
-    /// Bit within the requested byte while its semantic path is still unknown.
+    /// Position used to resolve a pending page, including byte-only requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_bit: Option<u8>,
     pub embedded_packet: Option<PacketId>,

@@ -1,7 +1,5 @@
 //! Grid addresses belong to the displayed source. The application takes
 //! display offsets for bytes and physical, tree-local positions for bits.
-use std::sync::{Arc, Weak};
-
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
@@ -22,34 +20,25 @@ use crate::ui::{ACCENT, DIM, SELECTED, WARNING, clean, panel, wrap_lines};
 #[derive(Default)]
 pub(super) struct BytesPane {
     bit_mode: bool,
-    pick: Option<(Weak<InspectView>, BitPos)>,
     columns: usize,
     rows: usize,
 }
 
 impl BytesPane {
     pub(super) fn remember_bit(&mut self, tab: &SessionState, pos: BitPos) {
-        self.bit_mode = true;
-        self.bind_pick(tab, pos);
+        // The engine owns the address. Only the arrow-key mode is local.
+        self.bit_mode = pos.bit < 8
+            && tab
+                .inspect_view
+                .as_ref()
+                .is_some_and(|view| (pos.byte as usize) < view.raw_bytes.len());
     }
 
-    pub(super) fn bind_pick(&mut self, tab: &SessionState, pos: BitPos) {
-        self.pick = tab.inspect_view.as_ref().map(|v| (Arc::downgrade(v), pos));
-    }
-
-    pub(super) fn picked_bit(&self, tab: &SessionState) -> Option<BitPos> {
-        let (owner, pos) = self.pick.as_ref()?;
-        (owner.ptr_eq(&Arc::downgrade(tab.inspect_view.as_ref()?))
-            && tab.selection.selected_byte_offset == Some(pos.byte as usize)
-            && pos.bit < 8)
-            .then_some(*pos)
-    }
-
-    fn bit(&self, tab: &SessionState, local: usize) -> u8 {
+    fn start_bit(tab: &SessionState, local: usize) -> u8 {
         let Some(view) = &tab.inspect_view else {
             return 0;
         };
-        if let Some(pos) = self.picked_bit(tab)
+        if let Some(pos) = tab.selection.selected_bit()
             && pos.byte as usize == local
         {
             return pos.bit;
@@ -88,7 +77,7 @@ impl BytesPane {
         let current = tab.adjacent_display_byte(0).unwrap_or(0);
         let mut bit = map
             .to_local(current)
-            .map_or(0, |local| self.bit(tab, local));
+            .map_or(0, |local| Self::start_bit(tab, local));
         let next = match key {
             Home => 0,
             End => end,
@@ -115,16 +104,17 @@ impl BytesPane {
             Enter => current,
             _ => return None,
         };
-        if self.bit_mode
-            && let Some(local) = map.to_local(next)
-        {
-            let pos = BitPos::new(u32::try_from(local).ok()?, bit);
-            self.remember_bit(tab, pos);
-            return Some(AppCommand::SelectBit(pos));
+        if self.bit_mode {
+            if let Some(local) = map.to_local(next) {
+                let pos = BitPos::new(u32::try_from(local).ok()?, bit);
+                return Some(AppCommand::SelectBit(pos));
+            }
+            // Resolve the position against the new owner in a single history
+            // step. Moving left across a record boundary lands on bit 7.
+            return tab
+                .address_location(next, Some(bit))
+                .map(AppCommand::Locate);
         }
-        // Crossing records or a framing gap needs a new owner before a local
-        // bit hit can be resolved. Let the reducer navigate to that byte.
-        self.pick = None;
         Some(AppCommand::SelectDisplayByte(next))
     }
 
@@ -136,7 +126,6 @@ impl BytesPane {
         focused: bool,
     ) {
         let Some(view) = &tab.inspect_view else {
-            self.pick = None;
             let inner = panel(frame, area, "Hex / Bits", focused);
             frame.render_widget(Paragraph::new("No bytes selected").style(DIM), inner);
             return;
@@ -191,16 +180,17 @@ impl BytesPane {
             }
         }
         if let Some(local) = local {
-            let bit = self.bit(tab, local);
+            let bit = tab.selection.selected_bit().map(|pos| pos.bit);
             let visible = !private && show_byte(tab, view, &map, Some(local));
             let display = match (map.domain, mapped) {
                 (ByteDomain::Local, _) => String::new(),
                 (_, Some(at)) => format!(" · 0x{at:X}"),
                 (_, None) => " · unmapped".into(),
             };
-            lines.push(Line::from(format!("Local 0x{local:X}:{bit}{display}")));
+            let suffix = bit.map_or_else(String::new, |bit| format!(":{bit}"));
+            lines.push(Line::from(format!("Local 0x{local:X}{suffix}{display}")));
             if visible && let Some(&byte) = view.raw_bytes.get(local) {
-                lines.push(bit_line(view, span, local, bit, byte, self.bit_mode));
+                lines.push(bit_line(view, span, local, bit, byte));
             }
         }
         if !private && !map.source.is_empty() {
@@ -289,9 +279,8 @@ fn bit_line(
     view: &InspectView,
     span: BitSpan,
     local: usize,
-    bit: u8,
+    bit: Option<u8>,
     byte: u8,
-    active: bool,
 ) -> Line<'static> {
     let escape = is_escape(view, local);
     let mut cells = Vec::with_capacity(10);
@@ -300,7 +289,7 @@ fn bit_line(
             BitOrder::Msb0 => 7 - i,
             BitOrder::Lsb0 => i,
         };
-        let style = if active && bit == i {
+        let style = if bit == Some(i) {
             SELECTED
         } else if escape {
             WARNING

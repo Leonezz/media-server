@@ -107,6 +107,7 @@ mod tests {
         engine.active_tab_mut().video_focus = VideoFocus {
             graph: Some(ReferenceScope::Block),
             probe: Some((264, 136)),
+            component: analyzer_playback::reconstruction::Component::Cb,
             comparison: Some(VideoComparison::Reference(ReferenceSlot {
                 slice: 0,
                 list: 1,
@@ -435,6 +436,7 @@ mod tests {
         let offset = position.byte as usize;
         assert_ne!(position.bit, 0);
         engine.reduce(AppCommand::SelectByteOffset(offset));
+        assert_eq!(engine.active_tab().selection.selected_bit(), None);
         assert_ne!(
             engine.active_tab().selection.selected_node_id,
             Some(field.id)
@@ -443,12 +445,14 @@ mod tests {
         let selection = &engine.active_tab().selection;
         assert_eq!(selection.selected_node_id, Some(field.id));
         assert_eq!(selection.selected_byte_offset, Some(offset));
+        assert_eq!(selection.selected_bit(), Some(position));
         for command in [
             AppCommand::SelectBit(wire_codec::BitPos::new(position.byte, 8)),
             AppCommand::SelectByteOffset(view.raw_bytes.len()),
             AppCommand::SelectSyntaxNode(wire_codec::NodeId(u32::MAX)),
         ] {
             assert!(engine.reduce(command).is_empty());
+            assert_eq!(engine.active_tab().selection.selected_bit(), Some(position));
             assert_eq!(
                 engine.active_tab().selection.selected_node_id,
                 Some(field.id)
@@ -457,9 +461,11 @@ mod tests {
         engine.reduce(AppCommand::ClearSelection);
         assert!(engine.active_tab().selection.selected_node_id.is_none());
         assert!(engine.active_tab().selection.selected_byte_offset.is_none());
+        assert_eq!(engine.active_tab().selection.selected_bit(), None);
         engine.reduce(AppCommand::SelectBit(position));
         engine.reduce(AppCommand::StepFrame(1));
         assert!(engine.active_tab().selection.selected_byte_offset.is_none());
+        assert_eq!(engine.active_tab().selection.selected_bit(), None);
     }
 
     #[test]
@@ -1862,6 +1868,7 @@ mod tests {
         };
         let focus = VideoFocus {
             probe: Some((32, 32)),
+            component: analyzer_playback::reconstruction::Component::Cr,
             comparison: Some(VideoComparison::Reference(slot)),
             graph: Some(ReferenceScope::Block),
         };

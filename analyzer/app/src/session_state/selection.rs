@@ -25,11 +25,30 @@ pub struct SelectionState {
     pub selected_node_id: Option<NodeId>,
     /// Byte picked in the current inspection buffer, including within a large field.
     pub selected_byte_offset: Option<usize>,
+    pub(super) bit_offset: Option<u8>,
     pub lineage_stack: LineageStack,
     pub preferred_role: LayerRole,
 }
 
 impl SelectionState {
+    /// Exact local address, independent of the first bit of the selected field.
+    pub fn selected_bit(&self) -> Option<BitPos> {
+        Some(BitPos::new(
+            self.selected_byte_offset?.try_into().ok()?,
+            self.bit_offset?,
+        ))
+    }
+
+    pub(super) fn set_cursor(&mut self, byte: Option<usize>, bit: Option<u8>) {
+        self.selected_byte_offset = byte;
+        self.bit_offset = bit.filter(|&b| b < 8 && byte.is_some());
+    }
+
+    pub(crate) fn clear_field(&mut self) {
+        self.selected_node_id = None;
+        self.set_cursor(None, None);
+    }
+
     pub(super) fn resolve(
         session: &AnalysisSession,
         anchor: EntityAnchor,
@@ -90,6 +109,7 @@ impl SelectionState {
             selected_issue,
             selected_node_id: None,
             selected_byte_offset: None,
+            bit_offset: None,
             lineage_stack,
             preferred_role,
         }
@@ -282,9 +302,10 @@ impl SessionState {
             })
             .map_or(EntityAnchor::ContainerHeader, EntityAnchor::Packet);
         self.list_tab = ListViewTab::Packets;
+        let bit = self.selection.bit_offset;
         let effects = self.select_anchor(anchor, false);
         if let Some((_, offset)) = mapped {
-            self.select_byte_offset(offset);
+            self.select_local_position(offset, bit);
         }
         effects
     }
@@ -332,6 +353,7 @@ impl SessionState {
                 target: self.session.packet(packet)?.inspect_target,
                 path,
                 byte,
+                bit: field.bit.filter(|_| byte.is_some()),
                 context_byte: field.context_byte.and_then(|b| b.checked_sub(start)),
                 pending_bit: field.pending_bit,
                 embedded_packet: None,
@@ -408,8 +430,7 @@ impl SessionState {
         if let Some(field) = &entry.field {
             self.restore_field(field);
         } else {
-            self.selection.selected_node_id = None;
-            self.selection.selected_byte_offset = None;
+            self.selection.clear_field();
         }
         effects
     }
@@ -449,8 +470,10 @@ impl SessionState {
                 .as_ref()
                 .is_some_and(|v| v.target == field.target && byte < v.raw_bytes.len())
         {
-            if let Some(bit) = field.pending_bit.filter(|bit| *bit < 8) {
-                self.select_bit(BitPos::new(byte as u32, bit));
+            if let Some(bit) = field.pending_bit.filter(|bit| *bit < 8)
+                && let Ok(local) = u32::try_from(byte)
+            {
+                self.select_position(BitPos::new(local, bit), field.bit.is_some());
                 return;
             }
             self.reveal_syntax(Expansion::Byte(byte));
@@ -478,7 +501,7 @@ impl SessionState {
                 *byte < view.raw_bytes.len() && node.span.byte_range().contains(byte)
             });
             self.select_syntax_node(node.id);
-            self.selection.selected_byte_offset = byte;
+            self.selection.set_cursor(byte, field.bit);
         }
     }
 
@@ -638,8 +661,7 @@ impl SessionState {
         self.source_folded = false;
         self.record_folded = false;
         self.watched_fields.clear();
-        self.selection.selected_node_id = None;
-        self.selection.selected_byte_offset = None;
+        self.selection.clear_field();
         let Some(active_node) = self.selection.lineage_stack.active_node().cloned() else {
             self.inspect_view = None;
             self.inspect_error = None;
@@ -749,8 +771,18 @@ impl SessionState {
         }
         self.live.pin();
         self.selection.selected_node_id = Some(id);
-        self.selection.selected_byte_offset = None;
+        self.selection.set_cursor(None, None);
         Some(id)
+    }
+
+    /// A replacement arena or disclosure changes the selected row without
+    /// changing the local address that was requested in this buffer.
+    pub(super) fn reselect_at_cursor(&mut self, id: NodeId) {
+        let byte = self.selection.selected_byte_offset;
+        let bit = self.selection.bit_offset;
+        if self.select_syntax_node(id).is_some() {
+            self.selection.set_cursor(byte, bit);
+        }
     }
 
     pub(crate) fn reveal_unit_source(
@@ -876,7 +908,18 @@ impl SessionState {
     }
 
     pub fn select_byte_offset(&mut self, byte_idx: usize) -> Option<NodeId> {
-        self.select_bit(BitPos::new(byte_idx.try_into().ok()?, 0))
+        self.select_local_position(byte_idx, None)
+    }
+
+    pub(crate) fn select_local_position(
+        &mut self,
+        byte_idx: usize,
+        bit: Option<u8>,
+    ) -> Option<NodeId> {
+        self.select_position(
+            BitPos::new(byte_idx.try_into().ok()?, bit.unwrap_or(0)),
+            bit.is_some(),
+        )
     }
 
     /// A byte-range action can refer to a container with a more specific field
@@ -903,18 +946,22 @@ impl SessionState {
             Some(id) => self.select_syntax_node(id)?,
             None => self.select_byte_offset(range.start)?,
         };
-        self.selection.selected_byte_offset = Some(range.start);
+        self.selection.set_cursor(Some(range.start), None);
         self.inspector_data_mode = InspectorDataMode::ForceHex;
         Some(id)
     }
 
     pub(crate) fn select_bit(&mut self, pos: BitPos) -> Option<NodeId> {
+        self.select_position(pos, true)
+    }
+
+    fn select_position(&mut self, pos: BitPos, explicit_bit: bool) -> Option<NodeId> {
         let byte_idx = pos.byte as usize;
-        self.reveal_syntax(Expansion::Byte(byte_idx));
-        let view = self.inspect_view.as_ref()?;
-        if pos.bit >= 8 || byte_idx >= view.raw_bytes.len() {
+        if pos.bit >= 8 || byte_idx >= self.inspect_view.as_ref()?.raw_bytes.len() {
             return None;
         }
+        self.reveal_syntax(Expansion::Byte(byte_idx));
+        let view = self.inspect_view.as_ref()?;
         let hit = match view.tree.node_at_bit(pos) {
             BitHit::Node(id) => Some(id),
             BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
@@ -928,11 +975,13 @@ impl SessionState {
                 .map(|n| n.id),
         };
         let hit = hit?;
-        if self.request_unit_at(hit, pos, None) {
-            return self.selection.selected_node_id;
-        }
-        let id = self.select_syntax_node(hit)?;
-        self.selection.selected_byte_offset = Some(byte_idx);
+        let id = if self.request_unit_at(hit, pos, None) {
+            self.selection.selected_node_id?
+        } else {
+            self.select_syntax_node(hit)?
+        };
+        self.selection
+            .set_cursor(Some(byte_idx), explicit_bit.then_some(pos.bit));
         Some(id)
     }
 
@@ -1042,7 +1091,15 @@ mod tests {
             tab.selection.selected_byte_offset,
             Some(region.start as usize + 5)
         );
+        let pos = BitPos::new(region.start + 5, 1);
+        assert_eq!(tab.selection.selected_bit(), Some(pos));
         assert_eq!(tab.inspector_data_mode, InspectorDataMode::ForceHex);
+        tab.navigate_back();
+        assert_eq!(tab.selection.selected_sub_unit, Some(first));
+        assert_eq!(tab.selection.selected_bit(), None);
+        tab.navigate_forward();
+        assert_eq!(tab.selection.selected_sub_unit, Some(unit));
+        assert_eq!(tab.selection.selected_bit(), Some(pos));
     }
 
     #[test]
@@ -1416,6 +1473,7 @@ mod tests {
             target: analyzer_inputs::targets::ISOBMFF_BOX,
             path: "ctts.entries[16242].sample_offset".to_owned(),
             byte: Some(last_offset_byte),
+            bit: None,
             context_byte: None,
             pending_bit: None,
             embedded_packet: None,
