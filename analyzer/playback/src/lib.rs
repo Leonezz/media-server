@@ -16,7 +16,7 @@ pub use context::{AudioChannelPlot, AudioContext, AudioSpan};
 mod providers;
 pub use providers::{
     AudioCursor, AudioProvider, DecodePurpose, DuplicateProvider, MAX_ANALYSIS_RECORDS, Playback,
-    UnitInspector, VideoBackend, VideoCursor, VideoProvider,
+    UnitInspector, UnitPageError, VideoBackend, VideoCursor, VideoProvider, read_unit_page,
 };
 
 pub mod errors;

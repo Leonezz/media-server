@@ -1,4 +1,5 @@
 mod catalog;
+mod inspect;
 mod output;
 mod query;
 mod selection;
@@ -13,8 +14,8 @@ use std::{
 
 use analyzer_inputs::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteBacking, EntityAnchor, Expansion,
-    ExpansionError, ExportRange, ExportTracks, FrameId, PacketId, SignalingId, TrackId, demo,
-    export_doctor_json, export_doctor_markdown, format_view_text, inspect_lineage_node,
+    ExpansionError, ExportRange, ExportTracks, FrameId, TrackId, demo, export_doctor_json,
+    export_doctor_markdown, format_view_text, inspect_lineage_node,
 };
 use analyzer_live::{CaptureOptions, LiveCaptureError, LiveCaptureHandle, LiveProtocol};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -85,30 +86,10 @@ enum Command {
     Inspect {
         #[command(flatten)]
         input: InputArgs,
-        /// Zero-based frame number (defaults to 0 when no packet or signaling is selected).
-        #[arg(long = "record", visible_alias = "frame", group = "anchor")]
-        frame: Option<u32>,
-        /// Zero-based packet number. Also works on initialization-only and media-only files.
-        #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
-        packet: Option<u32>,
-        /// Zero-based signaling message number.
-        #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
-        signaling: Option<u32>,
-        /// Zero-based selector printed by doctor. The MP4 source track ID can repeat across initializations.
-        #[arg(long, group = "anchor", conflicts_with = "sub_unit")]
-        track: Option<u32>,
-        /// Override the selected layer (0 = outermost, increasing toward codec units).
-        #[arg(long)]
-        layer: Option<usize>,
-        /// Optional sub-unit index inside the frame to build lineage from.
-        #[arg(long)]
-        sub_unit: Option<usize>,
-        /// Lazily expand an omitted MP4 table entry or half-open range (e.g. `ctts.entries[16242]` or `ctts.entries[16192..16243]`).
-        #[arg(long = "expand", value_name = "PATH")]
-        expand: Vec<String>,
-        /// Expand and highlight the field covering this relative byte offset inside the inspected box.
-        #[arg(long = "byte", value_name = "OFFSET")]
-        byte: Option<usize>,
+        #[command(flatten)]
+        request: inspect::Request,
+        #[arg(long, value_enum, default_value_t)]
+        format: output::Format,
     },
     /// Extract a media slice, optionally starting at the preceding random access point.
     Extract {
@@ -207,6 +188,8 @@ enum ProbeError {
     Unavailable(&'static str),
     #[error("diagnostics reached the configured --fail-on severity")]
     Gate,
+    #[error("could not resolve --expand or --byte in this syntax")]
+    Expand(#[from] ExpansionError),
     #[error("analysis is incomplete")]
     Incomplete,
     #[error("could not serialize the report")]
@@ -229,6 +212,7 @@ impl ProbeError {
     fn exit_code(&self) -> ExitCode {
         ExitCode::from(match self {
             Self::Usage(_)
+            | Self::Expand(_)
             | Self::DurationOverflow
             | Self::Analyze(AnalyzerError::InvalidRange(_) | AnalyzerError::FilterSyntax { .. }) => {
                 2
@@ -243,6 +227,11 @@ impl ProbeError {
     fn public_message(&self) -> String {
         match self {
             Self::Analyze(error) => error.public_message(),
+            Self::Expand(error) => {
+                let report = DiagnosticReport::capture(error)
+                    .with_fallback(error.diagnostic_or("analyzer.inspect.expand_failed"));
+                format!("{self} ({report})")
+            }
             Self::Logger(_) => {
                 let report =
                     DiagnosticReport::capture(self).with_fallback(reason!("logger.subscriber"));
@@ -363,27 +352,24 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
         }
         Command::Inspect {
             input,
-            frame,
-            packet,
-            signaling,
-            track,
-            layer,
-            sub_unit,
-            expand,
-            byte,
+            request,
+            format,
         } => {
+            request.validate()?;
             let session = load_session(&input)?;
-            let anchor = if let Some(id) = packet {
-                EntityAnchor::Packet(PacketId(id))
-            } else if let Some(id) = signaling {
-                EntityAnchor::Signaling(SignalingId(id))
-            } else if let Some(id) = track {
-                EntityAnchor::TrackConfig(TrackId(id))
+            if format == output::Format::Text && !cli.require_complete && request.classic() {
+                let out = render_inspect_report(
+                    &session,
+                    request.anchor(&session)?,
+                    request.sub_unit,
+                    request.layer_index(),
+                    &request.expand,
+                    request.byte,
+                )?;
+                write!(writer, "{out}")?;
             } else {
-                EntityAnchor::Frame(FrameId(frame.unwrap_or(0)))
-            };
-            let out = render_inspect_report(&session, anchor, sub_unit, layer, &expand, byte)?;
-            write!(writer, "{out}")?;
+                report(&mut writer, format, request.inspect(&session)?)?;
+            }
         }
         Command::Extract {
             input,
@@ -583,7 +569,7 @@ fn render_inspect_report(
     layer_idx: Option<usize>,
     expand: &[String],
     byte_offset: Option<usize>,
-) -> AnalyzerResult<String> {
+) -> Result<String, ProbeError> {
     use std::fmt::Write as _;
 
     if let EntityAnchor::TrackConfig(id) = selection
@@ -593,7 +579,8 @@ fn render_inspect_report(
             "track index {} out of range ({} tracks)",
             id.0,
             session.tracks.len()
-        )));
+        ))
+        .into());
     }
     let anchor = if let (EntityAnchor::Frame(frame_id), Some(su_idx)) = (selection, sub_unit_idx) {
         let subs = session.sub_units_of(frame_id);
@@ -616,7 +603,8 @@ fn render_inspect_report(
             session.frames.len(),
             session.packets.len(),
             session.signaling.len()
-        )));
+        ))
+        .into());
     }
     let layer_idx = layer_idx.unwrap_or(stack.active_slot);
     let layer = stack
@@ -635,19 +623,19 @@ fn render_inspect_report(
         if offset >= view.raw_bytes.len() {
             return Err(AnalyzerError::InvalidRange(format!(
                 "byte offset {offset} out of range for {} ({} bytes)",
-                view.label,
+                view.profile.badge,
                 view.raw_bytes.len()
-            )));
+            ))
+            .into());
         }
-        view.expand(session, Expansion::Byte(offset))
-            .map_err(|err| expand_error(&format!("--byte {offset}"), &err))?;
+        view.expand(session, Expansion::Byte(offset))?;
     }
     for path in expand {
         // Expansion succeeds only once every named entry and trailing field exists.
-        view.expand(session, Expansion::Path(path))
-            .map_err(|err| expand_error(&format!("--expand '{path}'"), &err))?;
+        view.expand(session, Expansion::Path(path))?;
     }
 
+    inspect::protect_text(&mut view);
     let location = match &view.backing {
         ByteBacking::StreamSlice { layer_range, .. } => {
             if let Some((file, at)) = session.source.relative_file_position(layer_range.start) {
@@ -760,12 +748,6 @@ fn append_presentation(out: &mut String, session: &AnalysisSession, anchor: Enti
 }
 
 /// Render an expansion failure, keeping its typed source chain in the safe report.
-fn expand_error(what: &str, err: &ExpansionError) -> AnalyzerError {
-    let report = DiagnosticReport::capture(err)
-        .with_fallback(err.diagnostic_or("analyzer.inspect.expand_failed"));
-    AnalyzerError::InvalidRange(format!("{what}: {err} ({report})"))
-}
-
 fn is_box_wrapper_segment(seg: &str) -> bool {
     seg == "box_payload"
         || seg == "child_box"
@@ -891,6 +873,7 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use analyzer_core::PacketId;
 
     #[test]
     fn extract_keeps_zero_based_mp4_track_ids_and_omitted_kinds() {
@@ -1060,8 +1043,11 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Inspect {
-                packet: Some(0),
-                layer: None,
+                request: inspect::Request {
+                    packet: Some(0),
+                    layer: None,
+                    ..
+                },
                 ..
             }
         ));
@@ -1255,7 +1241,11 @@ mod tests {
             "123",
         ])
         .unwrap();
-        let Command::Inspect { expand, byte, .. } = cli.command else {
+        let Command::Inspect {
+            request: inspect::Request { expand, byte, .. },
+            ..
+        } = cli.command
+        else {
             panic!("expected Inspect command");
         };
         assert_eq!(
@@ -1378,9 +1368,13 @@ mod tests {
                 None,
             )
             .unwrap_err();
-            let msg = err.to_string();
+            let msg = err.public_message();
+            let ProbeError::Expand(source) = &err else {
+                panic!("unexpected type: {msg}");
+            };
+            assert!(source.to_string().contains(expected_msg));
             assert!(msg.contains("--expand"), "{bad}: {msg}");
-            assert!(msg.contains(expected_msg), "{bad}: {msg}");
+            assert!(!msg.contains("nonexistent"), "{bad}: {msg}");
             assert!(msg.contains(expected_code), "{bad}: {msg}");
             assert!(!msg.contains("unclassified"), "{bad}: {msg}");
         }
@@ -1463,7 +1457,10 @@ mod tests {
             Cli::try_parse_from(["yams-probe", "inspect", "eac3.mp4", "--track", "0"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Inspect { track: Some(0), .. }
+            Command::Inspect {
+                request: inspect::Request { track: Some(0), .. },
+                ..
+            }
         ));
         assert!(
             Cli::try_parse_from([

@@ -277,3 +277,207 @@ fn invalid_selectors_are_rejected_before_opening_the_input() {
         assert!(probe(&args, 2).is_empty());
     }
 }
+
+#[test]
+fn physical_bit_hit_and_two_local_paths_refer_to_the_same_field() {
+    let hit = report(&["inspect", TRAIN, "--offset", "0x2E7BEB", "--bit", "1"]);
+    let node = &hit["data"]["rows"][0];
+    assert_eq!(node["path"], "slice_header.slice_type");
+    assert_eq!(node["type"], "uint");
+    assert_eq!(node["value"], 6);
+    assert_eq!(node["span"]["effective_bits"], 5);
+    assert_eq!(node["span"]["media_bits"], json!([24371033, 24371038]));
+    let rows = report(&[
+        "inspect",
+        TRAIN,
+        "--record",
+        "453",
+        "--layer",
+        "all",
+        "--path",
+        "slice_header.slice_type",
+    ])["data"]["rows"]
+        .clone();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["span"]["media_bits"], rows[1]["span"]["media_bits"]);
+    assert_ne!(rows[0]["span"]["bits"], rows[1]["span"]["bits"]);
+    let relative = report(&[
+        "inspect", TRAIN, "--record", "453", "--layer", "unit", "--byte", "1", "--bit", "1",
+    ]);
+    assert_eq!(relative["data"]["rows"][0]["span"], node["span"]);
+    let by_time = report(&[
+        "inspect",
+        TRAIN,
+        "--track",
+        "0",
+        "--time",
+        "5872.533ms",
+        "--path",
+        "slice_header.slice_type",
+    ]);
+    assert_eq!(by_time["selection"]["anchor"]["Frame"], 453);
+}
+
+#[test]
+fn structured_syntax_selectors_are_scoped_and_validate_before_reading() {
+    let args = [
+        "inspect", VP9, "--record", "1", "--layer", "unit", "--depth", "0",
+    ];
+    let all = report(&args);
+    assert_eq!(all["data"]["layers"].as_array().unwrap().len(), 3);
+    assert_eq!(all["data"]["rows"].as_array().unwrap().len(), 3);
+    for (selector, id) in [("--picture", "2"), ("--display", "1")] {
+        let selected = report(&[
+            "inspect", VP9, selector, id, "--layer", "unit", "--limit", "1",
+        ]);
+        assert_eq!(selected["data"]["layers"][0]["unit_id"], 2);
+        assert_eq!(selected["data"]["layers"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(
+        report(&["inspect", "--demo", "--issue", "1", "--limit", "1"])["data"]["layers"][0]["record"],
+        11
+    );
+    for pair in [
+        &["--bit", "1"][..],
+        &["--offset", "0", "--bit", "8"],
+        &["--byte", "0", "--offset", "0"],
+        &["--layer", "all", "--byte", "2"],
+        &["--display", "1", "--record", "1"],
+        &["--time", "1s", "--packet", "0"],
+        &["--layer", "unknown"],
+    ] {
+        let mut args = vec!["inspect", "missing.mp4"];
+        args.extend(pair);
+        probe(&args, 2);
+    }
+    probe(
+        &[
+            "inspect",
+            VP9,
+            "--record",
+            "1",
+            "--layer",
+            "unit",
+            "--path",
+            "no.such.field",
+        ],
+        2,
+    );
+    probe(
+        &[
+            "inspect", TRAIN, "--record", "453", "--offset", "0", "--layer", "unit",
+        ],
+        2,
+    );
+}
+
+#[cfg(not(feature = "deep-analysis"))]
+#[test]
+fn default_build_does_not_pretend_to_have_contextual_syntax() {
+    let build = report(&["capabilities", "--codec", "vp9"]);
+    assert_eq!(build["data"]["codecs"][0]["deep_syntax"], "not_built");
+    probe(&["inspect", VP9, "--record", "1", "--deep"], 4);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
+    let build = report(&["capabilities"]);
+    for codec in build["data"]["codecs"].as_array().unwrap() {
+        assert_eq!(codec["deep_syntax"], "available", "{codec}");
+    }
+    for (file, record, expected) in [
+        ("../decode/tests/avc_cabac.h264", "2", 1),
+        ("../decode/tests/translation.h265", "3", 1),
+        ("../decode/tests/vp8.ivf", "0", 1),
+        (VP9, "1", 2),
+        ("../decode/tests/av1-tiles.ivf", "0", 3),
+        (TRAIN, "452", 1),
+        ("../decode/src/test_opus.flv", "1", 1),
+        ("../decode/tests/audio.mp4", "1", 1),
+        ("../decode/tests/audio.mp4", "3", 1),
+    ] {
+        let output = report(&[
+            "inspect", file, "--record", record, "--layer", "all", "--deep", "--limit", "2",
+        ]);
+        assert_eq!(output["coverage"]["unit_reads"], expected, "{file}");
+        assert!(
+            output["data"]["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["contextual"] == true),
+            "{file}"
+        );
+        assert!(
+            output["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] == "omitted_ranges"),
+            "{file}"
+        );
+    }
+    let page = report(&[
+        "inspect",
+        "../decode/tests/avc_cabac.h264",
+        "--record",
+        "2",
+        "--deep",
+        "--path",
+        "cabac_bin",
+        "--limit",
+        "2",
+    ]);
+    assert_eq!(page["data"]["rows"][0]["name"], "cabac_bin");
+    assert_eq!(page["data"]["next_cursor"], 2);
+    let prefix = json_status(
+        &[
+            "inspect",
+            VP9,
+            "--record",
+            "1",
+            "--layer",
+            "frame",
+            "--deep",
+            "--require-complete",
+            "--limit",
+            "2",
+        ],
+        5,
+    );
+    assert_eq!(prefix["diagnostics"][0]["code"], "omitted_ranges");
+    assert_eq!(prefix["data"]["rows"].as_array().unwrap().len(), 2);
+    probe(
+        &["inspect", VP9, "--record", "1", "--sub-unit", "2", "--deep"],
+        4,
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn mp3_reservoir_attachment_keeps_a_local_coordinate_system() {
+    let file = "../decode/tests/audio.mp4";
+    let result = report(&[
+        "inspect", file, "--record", "1", "--layer", "unit", "--deep", "--limit", "1",
+    ]);
+    let parent = &result["data"]["trees"][0];
+    let child = &result["data"]["trees"][1];
+    assert_eq!(child["attachment"]["label"], "Layer III main data");
+    assert_eq!(child["attachment"]["domain"], "decoded");
+    let rows = report(&[
+        "inspect",
+        file,
+        "--record",
+        "1",
+        "--layer",
+        "unit",
+        "--deep",
+        "--cursor",
+        &parent["nodes"].to_string(),
+        "--limit",
+        "2",
+    ]);
+    assert_eq!(rows["data"]["rows"][0]["tree"], 1);
+    assert!(rows["data"]["rows"][0]["span"]["media_bits"].is_null());
+}

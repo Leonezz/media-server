@@ -21,6 +21,55 @@ pub fn presentation_available(s: &AnalysisSession, t: &MediaTrack) -> bool {
         })
 }
 
+fn provider(kind: TrackKind, codec: &CodecKind, inspect: bool) -> &'static str {
+    if !matches!(kind, TrackKind::Video | TrackKind::Audio) {
+        return "not_applicable";
+    }
+    #[cfg(not(feature = "deep-analysis"))]
+    {
+        let _ = (codec, inspect);
+        "not_built"
+    }
+    #[cfg(feature = "deep-analysis")]
+    {
+        let Some(id) = codec.id() else {
+            return "not_implemented";
+        };
+        let playback = analyzer_decode::playback();
+        let supported = match kind {
+            TrackKind::Audio => playback
+                .audio_provider(id)
+                .is_some_and(|p| !inspect || p.inspect_unit.is_some()),
+            TrackKind::Video => playback
+                .video_provider(id)
+                .is_some_and(|p| !inspect || p.inspect_unit.is_some()),
+            _ => false,
+        };
+        if supported {
+            "available"
+        } else {
+            "not_implemented"
+        }
+    }
+}
+
+pub fn decode_status(s: &AnalysisSession, t: &MediaTrack) -> &'static str {
+    let status = provider(t.kind, &t.codec, false);
+    if status != "available" {
+        return status;
+    }
+    if s.indexed_samples(t.id) == 0 {
+        return "missing_prerequisite";
+    }
+    if t.container_info
+        .as_ref()
+        .is_some_and(|info| !info.capabilities.preview_compatible)
+    {
+        return "unsupported_configuration";
+    }
+    "available"
+}
+
 pub fn track_row(s: &AnalysisSession, t: &MediaTrack, verbose: bool) -> Value {
     let mut row = json!({
         "track":t.id, "source_track_id":t.source_track_id, "kind":t.kind,
@@ -103,7 +152,7 @@ pub fn capabilities(
                 .map(|v| json!({"key":v.key, "title":v.title}))
                 .collect();
             json!({"id":codec_name(c),"label":c.short_name(),"kind":kind,
-                   "views":views, "decode":"not_built"})
+                   "views":views, "decode":provider(kind,c,false), "deep_syntax":provider(kind,c,true)})
         })
         .collect();
     if codecs.is_empty() && codec.is_some() {
@@ -129,12 +178,8 @@ pub fn capabilities(
             .filter(|t| selected.is_none_or(|id| id == t.id.0) && matches_codec(&t.codec, codec))
         {
             let mut row = track_row(s, t, true);
-            row["decode"] = if matches!(t.kind, TrackKind::Video | TrackKind::Audio) {
-                "not_built"
-            } else {
-                "not_applicable"
-            }
-            .into();
+            row["decode"] = decode_status(s, t).into();
+            row["deep_syntax"] = provider(t.kind, &t.codec, true).into();
             tracks.push(row);
         }
         if tracks.is_empty() && codec.is_some() {
@@ -147,6 +192,17 @@ pub fn capabilities(
                 "pictures":s.presentation().actions_for_record(f.id).filter(|a|
                     matches!(a.kind, analyzer_core::presentation::ActionKind::Reconstruct(_))).count(),
                 "displays":s.presentation().displays_for_record(f.id).count()});
+            #[cfg(feature = "deep-analysis")]
+            {
+                let playback = analyzer_decode::playback();
+                let candidates = f
+                    .sub_units
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, id)| playback.unit_inspector(s, *id).map(|_| index))
+                    .collect::<Vec<_>>();
+                data["record"]["contextual_candidates"] = json!(candidates);
+            }
         }
     } else if track.is_some() || record.is_some() {
         return Err(ProbeError::Usage("--track and --record require an input"));

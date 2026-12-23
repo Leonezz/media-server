@@ -271,6 +271,21 @@
 
 默认成功退出码为 0，输入读取或分析失败为 1，参数错误为 2。`doctor --fail-on warning|error` 写完原格式报告后，命中阈值返回 3。请求的能力不可用返回 4，`--require-complete` 遇到部分结果时写完报告返回 5。
 
+#### 从原始位定位到编码语法
+
+```bash
+./yams-probe inspect train-passage.mp4 --offset 0x2E7BEB --bit 1 --format json
+./yams-probe inspect train-passage.mp4 --record 453 --layer all --path slice_header.slice_type --format json
+./yams-probe inspect train-passage.mp4 --record 453 --layer unit --byte 1 --bit 1 --format json
+./yams-probe inspect train-passage.mp4 --track 0 --time 5872.533ms --layer frame --depth 2
+```
+
+前三条可交叉核对同一字段。首条从媒体源反查，第二条同时给出样本和单元内的路径，第三条使用单元内坐标。`span.bits` 是树内位范围，`span.media_bits` 只用于连续映射到媒体源的树。两者均为左闭右开。比特序见 `span.order`，`effective_bits` 排除转义字节。重组数据保留各段 `source_ranges`，转换后的附件以 `tree`、`node` 和 `index` 关联父字段，独立计数。
+
+- `--layer` 支持从 0 开始的层号、`container`、`transport`、`frame`、`config`、`unit`、`signaling` 和 `all`。按名称或 `all` 可列出同层兄弟节点。`--path` 匹配完整路径或后缀并包含子树，可用 `--depth 0` 仅看匹配字段。`--expand` 可重复指定省略的 MP4 表项。结构化输出默认每页 1000 个节点，使用 `--limit` 和 `--cursor` 翻页。
+- 入口可选 `--record`、`--packet`、`--transport`、`--signaling`、`--issue`、`--picture`、`--display`、`--track`，或按 `--time` 在单条轨道上找最近的记录。`--byte` 相对单层，`--offset` 默认相对媒体源，实录收发流可指定 `--domain rx|tx`，单层局部坐标可用 `--domain local`。
+- 源码构建时使用 `cargo build --release -p analyzer-cli --features deep-analysis` 启用解码器。用 `capabilities` 查构建能力，再运行 `./target/release/yams-probe inspect landing/media/analyzer/train-passage.mp4 --record 453 --layer all --deep --format json`。深读需要从有效配置和参考图像恢复状态。按字节重新定位可载入对应的算术编码页。一次请求至多检查 128 个层内对象，执行 32 次单元读取，达到限制后保留已取得的字段和覆盖信息。
+
 #### 输入与诊断边界
 
 桌面启动页也提供「HTTP-FLV 示例」，可演练时间戳回退和 NAL 截断。能读取轨道和原始字节的文件，仍可能因编码配置或解码预算而无法预览某些画面。
