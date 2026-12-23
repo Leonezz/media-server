@@ -1,6 +1,8 @@
 use analyzer_tui::{AnalysisView, Error, Source};
 use clap::{Args, ValueEnum};
 
+mod replay;
+
 use crate::{InputArgs, ProbeError, capture::CaptureArgs};
 
 #[derive(Args)]
@@ -75,11 +77,13 @@ impl Request {
         let playback = analyzer_decode::playback();
         #[cfg(not(feature = "deep-analysis"))]
         let playback = analyzer_playback::Playback::default();
-        analyzer_tui::run(self.source()?, record, view, playback).map_err(|error| match error {
-            Error::Analyze(source) => ProbeError::Analyze(source),
-            Error::Capture(source) => ProbeError::Capture(source),
-            Error::Invalid(reason) => ProbeError::Usage(reason),
-            other => ProbeError::Terminal(other),
+        analyzer_tui::run(self.source()?, record, view, playback, replay::recipe).map_err(|error| {
+            match error {
+                Error::Analyze(source) => ProbeError::Analyze(source),
+                Error::Capture(source) => ProbeError::Capture(source),
+                Error::Invalid(reason) => ProbeError::Usage(reason),
+                other => ProbeError::Terminal(other),
+            }
         })
     }
 }

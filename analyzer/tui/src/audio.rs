@@ -162,6 +162,21 @@ impl Unavailable<'_> {
 }
 
 impl Audio {
+    pub(crate) fn cursor(
+        &mut self,
+        tab: &SessionState,
+        result: Option<&AnalyzedAudio>,
+    ) -> Option<crate::AudioCursor> {
+        let view = self.view(tab, result).ok()?;
+        if view.plot == AudioPlot::Spectrum && view.plane().spectrum.magnitudes.is_empty() {
+            return None;
+        }
+        Some(crate::AudioCursor {
+            channel: view.channel,
+            sample: view.sample,
+            bin: view.bin,
+        })
+    }
     /// Never pair a previous completion with a new record, even across a
     /// re-open with matching dense record IDs.
     fn view<'a>(

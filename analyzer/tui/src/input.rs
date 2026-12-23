@@ -10,7 +10,10 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::ui::{ACCENT, clean};
+use crate::{
+    export::{Kind, safe_path_input},
+    ui::{ACCENT, clean},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -18,10 +21,12 @@ pub(super) enum Mode {
     Filter,
     Actions,
     Open,
+    Save(Kind),
 }
 
 pub(super) struct Editor {
     pub mode: Mode,
+    pub source: analyzer_app::SessionId,
     text: String,
     cursor: usize,
     choice: usize,
@@ -43,6 +48,13 @@ const ACTIONS: &[(&str, KeyCode)] = &[
     ("Back in history", KeyCode::Backspace),
     ("Forward in history", KeyCode::Char('F')),
     ("Open another recording", KeyCode::Char('o')),
+    ("Compare with another recording", KeyCode::Char('C')),
+    ("Mark range start", KeyCode::Char('I')),
+    ("Mark range end", KeyCode::Char('O')),
+    ("Clear marked range", KeyCode::Char('R')),
+    ("Export a clip", KeyCode::Char('e')),
+    ("Save diagnostic report", KeyCode::Char('D')),
+    ("Reproduce as CLI command or JSON plan", KeyCode::Char('y')),
     ("Pause or resume live updates", KeyCode::Char('P')),
     ("Follow live tail / pin selection", KeyCode::Char('L')),
     ("Stop live capture", KeyCode::Char('S')),
@@ -51,9 +63,10 @@ const ACTIONS: &[(&str, KeyCode)] = &[
 ];
 
 impl Editor {
-    pub fn new(mode: Mode, text: String) -> Self {
+    pub fn new(mode: Mode, text: String, source: analyzer_app::SessionId) -> Self {
         Self {
             mode,
+            source,
             cursor: text.len(),
             text,
             choice: 0,
@@ -62,6 +75,14 @@ impl Editor {
 
     pub fn value(&self) -> &str {
         &self.text
+    }
+
+    pub fn stale(&self, active: analyzer_app::SessionId) -> bool {
+        self.mode != Mode::Open && self.source != active
+    }
+
+    pub fn accepts_path(&self) -> bool {
+        !matches!(self.mode, Mode::Open | Mode::Save(_)) || safe_path_input(&self.text)
     }
 
     fn left(&self) -> usize {
@@ -136,6 +157,12 @@ impl Editor {
             }
             Mode::Filter => r#"frame.type == "key"   ·   empty clears the query"#.into(),
             Mode::Open => "Local path   ·   Enter open in new tab   Esc cancel".into(),
+            Mode::Save(Kind::Clip) => {
+                "New clip path   ·   Enter review before writing   Esc cancel".into()
+            }
+            Mode::Save(Kind::Report) => {
+                "New report path (.md or .json)   ·   Enter review   Esc cancel".into()
+            }
             Mode::Actions => {
                 let total = self.matches().count();
                 self.matches().nth(self.choice).map_or_else(
@@ -162,7 +189,16 @@ impl Editor {
             Mode::Filter => "Filter  ",
             Mode::Actions => "Action  ",
             Mode::Open => "Open  ",
+            Mode::Save(Kind::Clip) => "Clip  ",
+            Mode::Save(Kind::Report) => "Report  ",
         };
+        if !self.accepts_path() {
+            frame.render_widget(
+                Line::styled("Local path required · Esc cancel", ACCENT),
+                area,
+            );
+            return;
+        }
         let mut start = self.cursor;
         let mut x = prompt.width();
         for (i, cluster) in self.text[..self.cursor].grapheme_indices(true).rev() {
@@ -310,7 +346,11 @@ mod tests {
 
     #[test]
     fn edits_whole_graphemes_and_rejects_oversize_or_multiline_paste() {
-        let mut editor = Editor::new(Mode::Locate, "中a\u{301}🙂".into());
+        let mut editor = Editor::new(
+            Mode::Locate,
+            "中a\u{301}🙂".into(),
+            analyzer_app::SessionId(0),
+        );
         editor.edit(KeyCode::Left);
         editor.edit(KeyCode::Backspace);
         assert_eq!(editor.value(), "中🙂");

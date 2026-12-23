@@ -8,13 +8,16 @@ use analyzer_inputs::{Inputs, demo};
 use crossterm::event::KeyCode;
 
 use crate::{
-    Error, Source,
+    Error, RecipeBuilder, Replay, Source,
     audio::Audio,
     browse::Browser,
+    compare::Compare,
+    export::{Export, Kind},
     input::{Editor, Mode, ProbePoint, locate},
     live::Live,
     media::Media,
     open::Opening,
+    recipe::{self, Launch, Preview},
     syntax::{Syntax, UnitWorker},
     video::Video,
 };
@@ -40,6 +43,12 @@ impl Focus {
 pub(super) struct Workspace {
     pub engine: WorkspaceEngine,
     pub browser: Browser,
+    pub comparison: Option<Compare>,
+    pub export: Export,
+    pub preview: Option<Preview>,
+    pub make_recipe: Option<RecipeBuilder>,
+    pub print_on_exit: Option<String>,
+    launch: Launch,
     pub syntax: Syntax,
     pub units: UnitWorker,
     pub media: Media,
@@ -65,6 +74,7 @@ impl Workspace {
         view: Option<AnalysisView>,
         playback: analyzer_playback::Playback,
     ) -> Result<Self, Error> {
+        let launch = Launch::new(&source);
         let mut paths = vec![];
         let mut capture = None;
         let sessions = match source {
@@ -89,6 +99,12 @@ impl Workspace {
         let mut app = Self {
             engine: engine.with_playback(playback),
             browser: Browser::default(),
+            comparison: None,
+            export: Export::default(),
+            preview: None,
+            make_recipe: None,
+            print_on_exit: None,
+            launch,
             syntax: Syntax::default(),
             units: UnitWorker::default(),
             media: Media::new(playback),
@@ -122,6 +138,7 @@ impl Workspace {
         let Some((record, view)) = self.initial.take() else {
             return Ok(());
         };
+        self.launch.session = Some(self.engine.active_tab);
         if let Some(view) = view
             && !self.engine.active_tab().view_available(view)
         {
@@ -157,6 +174,7 @@ impl Workspace {
 
     pub fn busy(&self) -> bool {
         self.opening.is_some()
+            || self.export.busy()
             || self.units.busy()
             || self.media.busy()
             || self.video.busy()
@@ -166,6 +184,7 @@ impl Workspace {
     pub fn close(&mut self) -> Result<(), Error> {
         let mut first = Ok(());
         for result in [
+            self.export.close(),
             self.close_live(),
             self.close_file(),
             self.units.close(&mut self.engine),
@@ -199,8 +218,18 @@ impl Workspace {
 
     pub fn poll(&mut self) -> Result<bool, Error> {
         let files = self.poll_file()?;
+        let export = self.export.poll()?;
         let live = self.poll_live()?;
         let initialized = self.apply_live_view()?;
+        if (files || live)
+            && self.engine.tabs.len() >= 2
+            && (self.engine.secondary_tab.is_none() || !self.engine.sync_link.locked)
+            && let Some(compare) = &mut self.comparison
+        {
+            for command in compare.open(&self.engine) {
+                self.dispatch(command)?;
+            }
+        }
         let syntax = self.units.poll(&mut self.engine)?;
         let media = self.media.poll(&mut self.engine)?;
         let replay = self.video.poll(
@@ -208,7 +237,7 @@ impl Workspace {
                 .try_active_tab()
                 .filter(|t| t.analysis_view == AnalysisView::Video),
         )?;
-        Ok(files || live || initialized || syntax || media || replay)
+        Ok(files || live || initialized || syntax || media || replay || export)
     }
 
     fn poll_live(&mut self) -> Result<bool, Error> {
@@ -391,6 +420,12 @@ impl Workspace {
         let editor = self.editor.as_mut().expect("input mode");
         match code {
             KeyCode::Esc => self.editor = None,
+            KeyCode::Enter if editor.stale(self.engine.active_tab) => {
+                // Keep keystrokes in the editor until Enter or Esc. Closing it
+                // during background work would turn typed text into shortcuts.
+                self.editor = None;
+                self.notice = Some("Source changed · input cancelled".into());
+            }
             KeyCode::Enter => {
                 let value = editor.value().trim();
                 let command = match editor.mode {
@@ -449,8 +484,32 @@ impl Workspace {
                             AppCommand::SetFilterInput(value.to_owned())
                         }
                     }
+                    Mode::Save(kind) => {
+                        let path = PathBuf::from(editor.value());
+                        let mut protected = self.engine.protected_recordings();
+                        if let Some(id) = self.launch.session
+                            && self.engine.tab_by_id(id).is_some()
+                        {
+                            protected.extend(self.launch.init.iter().cloned());
+                        }
+                        let partial = self
+                            .live
+                            .as_ref()
+                            .is_some_and(|l| l.session_id() == self.engine.active_tab && l.partial);
+                        match self.export.prepare(
+                            kind,
+                            path,
+                            self.engine.active_tab(),
+                            protected,
+                            partial,
+                        ) {
+                            Ok(()) => self.editor = None,
+                            Err(reason) => self.notice = Some(reason),
+                        }
+                        return Ok(true);
+                    }
                     Mode::Open => {
-                        if value.is_empty() || value.contains("://") {
+                        if value.is_empty() || !editor.accepts_path() {
                             self.notice = Some("Enter a local recording path".into());
                             return Ok(true);
                         }
@@ -476,7 +535,28 @@ impl Workspace {
         } else {
             String::new()
         };
-        self.editor = Some(Editor::new(mode, text));
+        self.editor = Some(Editor::new(mode, text, self.engine.active_tab));
+    }
+
+    fn show_recipe(&mut self) -> Result<(), &'static str> {
+        let tab = self.engine.active_tab();
+        let first = self.launch.session == Some(tab.id);
+        let recipe = self.make_recipe.ok_or("No CLI binding in this host")?(Replay {
+            tab,
+            init: self.launch.init.as_deref().filter(|_| first),
+            demo: first && self.launch.demo,
+            deep: self.deep,
+            bit: tab.selection.selected_bit(),
+            pixel: if Video::can_replay(self.media.picture(tab)) {
+                self.video.point()
+            } else {
+                None
+            },
+            component: self.video.component(),
+            audio: self.audio.cursor(tab, self.media.audio(tab)),
+        })?;
+        self.preview = Some(Preview::new(recipe)?);
+        Ok(())
     }
 
     pub fn key(&mut self, key: KeyCode) -> Result<bool, Error> {
@@ -485,6 +565,35 @@ impl Workspace {
         self.notice = None;
         if self.editor.is_some() {
             return self.edit(key);
+        }
+        if self.export.active() {
+            self.export.key(key)?;
+            return Ok(true);
+        }
+        if let Some(preview) = &mut self.preview {
+            match preview.key(key) {
+                recipe::Action::Close => self.preview = None,
+                recipe::Action::Print(text) => {
+                    self.print_on_exit = Some(text);
+                    return Ok(false);
+                }
+                recipe::Action::Stay => {}
+            }
+            return Ok(true);
+        }
+        if let Some(compare) = &mut self.comparison {
+            if matches!(key, Esc | Char('q' | 'C' | 'o')) {
+                self.comparison = None;
+                self.dispatch(Cmd::SetSecondaryTab(None))?;
+                if key == Char('o') {
+                    return self.key(key);
+                }
+            } else {
+                for command in compare.key(key, &self.engine) {
+                    self.dispatch(command)?;
+                }
+            }
+            return Ok(true);
         }
         if let Some(top) = &mut self.help {
             match key {
@@ -519,6 +628,61 @@ impl Workspace {
         };
         let view = tab.analysis_view;
         let command = match key {
+            Char('I' | 'O' | 'e' | 'y' | 'C') if self.browser.has_preview() => {
+                self.notice =
+                    Some("Commit the preview with Enter or cancel it with Esc first".into());
+                None
+            }
+            Char('y') => {
+                if let Err(reason) = self.show_recipe() {
+                    self.notice = Some(reason.into());
+                }
+                None
+            }
+            Char('C') => {
+                let mut compare = Compare::default();
+                for command in compare.open(&self.engine) {
+                    self.dispatch(command)?;
+                }
+                self.comparison = Some(compare);
+                None
+            }
+            Char('I' | 'O') => {
+                let Some(index) = tab
+                    .inspected_frame()
+                    .and_then(|id| tab.session.frame(id))
+                    .map(|f| f.index)
+                else {
+                    self.notice = Some("Select a record before setting a range".into());
+                    return Ok(true);
+                };
+                let start = if key == Char('I') {
+                    index
+                } else if let Some((start, _)) = tab.frame_range() {
+                    start
+                } else {
+                    self.notice = Some("Press I at the first record before setting O".into());
+                    return Ok(true);
+                };
+                Some(Cmd::SetFrameRange((start, index)))
+            }
+            Char('R') => Some(Cmd::ClearRange),
+            Char('e') if tab.frame_range().is_none() => {
+                self.notice = Some("Use I and O to mark the inclusive clip range first".into());
+                None
+            }
+            Char('e') if tab.effective_export_range().is_none() => {
+                self.notice = Some("No clip exporter for this recording".into());
+                None
+            }
+            Char('e' | 'D') => {
+                self.prompt(Mode::Save(if key == Char('e') {
+                    Kind::Clip
+                } else {
+                    Kind::Report
+                }));
+                None
+            }
             Char('P') if tab.live.is_live => {
                 if let Some(live) = self.live.as_mut().filter(|l| l.session_id() == tab.id) {
                     live.pause(!tab.live.paused);
