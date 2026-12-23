@@ -22,8 +22,7 @@ use ratatui::{
 use analyzer_app::SessionState;
 use analyzer_core::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ExportPlan, ExportRange,
-    export::{ExistingFile, write_export},
-    export_doctor_json, export_doctor_markdown,
+    export::{DoctorReport, ExistingFile, write_export},
 };
 
 use crate::{
@@ -47,6 +46,7 @@ enum Job {
     },
     Report {
         json: bool,
+        label: String,
     },
 }
 
@@ -110,6 +110,7 @@ impl Export {
             return Err("Finish the current export first".into());
         }
         let destination = display_local_path(&path)?.to_owned();
+        let title = local_name(&tab.title).unwrap_or("Recording");
         let job = match kind {
             Kind::Clip => Job::Clip {
                 marked: tab
@@ -120,6 +121,9 @@ impl Export {
                     .ok_or("No clip exporter for this recording")?,
             },
             Kind::Report => Job::Report {
+                // Stopped HTTP-FLV recordings can be reconstructed snapshots.
+                // Their internal name still contains the host and port.
+                label: local_name(&tab.session.name).unwrap_or(title).to_owned(),
                 json: path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
@@ -148,13 +152,6 @@ impl Export {
         self.confirm_visible.set(false);
         self.destination = destination;
         self.rows.clear();
-        // Check the entire title before taking a basename. The last component
-        // of an otherwise hidden URL may itself be a signed resource.
-        let title = display_local_path(Path::new(&tab.title))
-            .ok()
-            .and_then(|s| s.rsplit(['/', '\\']).next())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Recording");
         self.rows
             .push(Line::raw(format!("Session #{} · {title}", tab.id.0)));
         let (status, style) = if tab.coverage.is_some() {
@@ -365,7 +362,7 @@ impl Job {
                 approve(clip_rows(clip.plan(), marked))?;
                 clip.write(path, &protected, ExistingFile::Reject)
             }
-            Self::Report { json } => {
+            Self::Report { json, label } => {
                 let format = if json { "JSON" } else { "Markdown" };
                 approve(vec![
                     Line::styled(format!("Stream Doctor · {format}"), ACCENT),
@@ -380,10 +377,11 @@ impl Job {
                         session.summary.error_count, session.summary.warning_count
                     )),
                 ])?;
+                let doctor = DoctorReport::new(session).with_session_label(&label);
                 let report = if json {
-                    export_doctor_json(session)?
+                    doctor.json()?
                 } else {
-                    export_doctor_markdown(session)
+                    doctor.markdown()
                 };
                 protected.extend(session.source.input_files().cloned());
                 write_export(path, report.as_bytes(), &protected, ExistingFile::Reject)?;
@@ -445,6 +443,16 @@ fn clip_rows(plan: &ExportPlan, (start, end): (usize, usize)) -> Preview {
         ));
     }
     rows
+}
+
+// Validate the whole input before taking a basename. The last component of
+// an otherwise hidden URL may itself be a signed resource.
+fn local_name(text: &str) -> Option<&str> {
+    display_local_path(Path::new(text))
+        .ok()?
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// Both interactive saves and copyable requests must show a local path

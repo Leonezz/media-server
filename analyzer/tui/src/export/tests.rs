@@ -6,7 +6,7 @@ use std::{
 use ratatui::{Terminal, backend::TestBackend};
 
 use analyzer_app::{AppCommand, WorkspaceEngine};
-use analyzer_core::export_sample_bytes;
+use analyzer_core::{export_doctor_json, export_doctor_markdown, export_sample_bytes};
 use analyzer_inputs::{Inputs, demo};
 
 use super::*;
@@ -189,6 +189,37 @@ fn a_partial_report_keeps_its_session_and_revision_across_same_named_tabs() {
     assert!(saved.contains("Export complete") && saved.contains("partial capture"));
     assert!(saved.contains(&format!("Session #{} · capture.flv", original.0)));
     assert_eq!(fs::read_to_string(path).unwrap(), expected);
+}
+
+#[test]
+fn reports_keep_capture_hosts_out_of_both_formats_after_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    for (ext, live) in [("json", true), ("md", true), ("json", false), ("md", false)] {
+        let mut app = engine();
+        let tab = app.active_tab_mut();
+        tab.live.is_live = live;
+        tab.title = "HTTP-FLV capture".into();
+        // Live handles already omit paths and credentials, but keep the authority.
+        // A stopped HTTP-FLV snapshot is reconstructed and no longer marked live.
+        let session = Arc::make_mut(&mut tab.session);
+        session.name = "http://PRIVATE.example:8181".into();
+        session.origin = analyzer_core::SessionOrigin::Reconstructed;
+        let original = tab.session.name.clone();
+        let path = dir.path().join(format!("report-{live}.{ext}"));
+        let mut export = Export::default();
+        export
+            .prepare(Kind::Report, path.clone(), tab, vec![], false)
+            .unwrap();
+        settle(&mut export);
+        assert!(screen(&export, 120, 24).contains("HTTP-FLV capture"));
+        export.key(KeyCode::Enter).unwrap();
+        export.close().unwrap();
+        let report = fs::read_to_string(path).unwrap();
+        assert!(report.contains("HTTP-FLV capture"));
+        assert!(!report.contains("PRIVATE") && !report.contains(":8181"));
+        assert!(report.contains("DTS_ROLLBACK"));
+        assert_eq!(tab.session.name, original);
+    }
 }
 
 #[test]

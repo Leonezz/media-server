@@ -294,6 +294,13 @@ impl<'a> DoctorReport<'a> {
         }
     }
 
+    /// Use the host's public label in JSON and Markdown without changing the
+    /// recording used to compute findings and track statistics.
+    pub fn with_session_label(mut self, label: &'a str) -> Self {
+        self.session = label;
+        self
+    }
+
     pub fn with_findings(
         mut self,
         diagnostics: crate::SnapshotVec<crate::DiagnosticIssue>,
@@ -339,7 +346,7 @@ impl<'a> DoctorReport<'a> {
         let groups = self.diagnostic_groups.as_ref();
         let total_events = self.diagnostics.len();
         let group_word = if groups.len() == 1 { "group" } else { "groups" };
-        let _ = writeln!(out, "# YAMS Stream Doctor Report: `{}`\n", session.name);
+        let _ = writeln!(out, "# YAMS Stream Doctor Report: `{}`\n", self.session);
         let _ = writeln!(
             out,
             "- **Format**: {}\n- **Size**: {} bytes\n- **Duration**: {} ms\n- **Frames**: {} ({} keyframes)\n- **Diagnostics**: {} errors, {} warnings, {} observations ({total_events} total events across {} {group_word})\n",
