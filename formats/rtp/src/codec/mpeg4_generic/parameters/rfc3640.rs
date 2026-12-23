@@ -7,6 +7,7 @@ use tokio_util::bytes::Bytes;
 use wire_codec::WireSchema;
 
 #[derive(Clone, WireSchema)]
+#[wire(spec = media_standards::RFC3640, syntax = "4.4.1", semantics = "4.1")]
 #[wire(name = "rtp_mpeg4_fmtp")]
 pub struct RtpMpeg4Fmtp {
     #[wire(skip)]

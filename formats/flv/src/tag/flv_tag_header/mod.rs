@@ -7,9 +7,13 @@ pub mod writer;
 
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, InspectLabel)]
+#[inspect(table = "flv.tag_type", spec = media_standards::FLV_10_1, clause = "Annex E.4.1")]
 pub enum FLVTagType {
+    /// Audio tag with a sound format header.
     Audio = 8,
+    /// Video tag with a frame type and video format header.
     Video = 9,
+    /// Script data such as stream metadata.
     Script = 18,
 }
 
@@ -33,15 +37,22 @@ impl TryFrom<u8> for FLVTagType {
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "flv_tag_header")]
+#[wire(name = "flv_tag_header", spec = media_standards::FLV_10_1, syntax = "Annex E.4.1")]
 #[wire_scope(tag_flags)]
 #[wire_transient(reserved_2bits)]
-#[wire_transient(timestamp_low24)]
-#[wire_transient(timestamp_extended)]
-#[wire_transient(stream_id)]
+#[wire_transient(
+    timestamp_low24,
+    unit = "ms",
+    doc = "Low 24 bits of the tag timestamp."
+)]
+#[wire_transient(timestamp_extended, doc = "High byte of the tag timestamp.")]
+#[wire_transient(stream_id, note = "Must be zero.", constraint = "Annex E.4.1")]
 #[wire_computed(effective_timestamp_ms, doc = "Combined 31-bit FLV timestamp in ms")]
 pub struct FLVTagHeader {
+    /// Selects the payload grammar following the tag header.
+    #[wire(values = FLVTagType)]
     pub tag_type: FLVTagType,
+    /// Bytes in the tag body, excluding the tag header and PreviousTagSize.
     #[wire(unit = "bytes")]
     pub data_size: u32,
     #[wire(unit = "ms")]

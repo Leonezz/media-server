@@ -50,7 +50,7 @@ impl TryFrom<u8> for SDESItemType {
 }
 
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "sdes_body")]
+#[wire(name = "sdes_body", spec = media_standards::RFC3550, syntax = "6.5")]
 #[wire_transient(prefix_length)]
 pub struct SDESBody {
     length: u8,
@@ -144,7 +144,7 @@ impl WireEncode for SDESBody {
 }
 
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "sdes_item")]
+#[wire(name = "sdes_item", spec = media_standards::RFC3550, syntax = "6.5")]
 pub struct SDESItem {
     item_type: SDESItemType,
     item_body: SDESBody,
@@ -196,7 +196,7 @@ impl WireEncode for SDESItem {
 }
 
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "sdes_chunk")]
+#[wire(name = "sdes_chunk", spec = media_standards::RFC3550, syntax = "6.5")]
 #[wire_transient(item_type)]
 #[wire_transient(padding)]
 #[wire_scope(item_body)]
@@ -311,7 +311,7 @@ impl WireEncode for SDESChunk {
 ///        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
 /// ```
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "rtcp_sdes_packet")]
+#[wire(name = "rtcp_sdes_packet", spec = media_standards::RFC3550, syntax = "6.5")]
 pub struct RtcpSourceDescriptionPacket {
     #[wire(rename = "chunk")]
     chunks: Vec<SDESChunk>,

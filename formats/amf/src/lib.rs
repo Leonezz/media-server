@@ -123,8 +123,8 @@ impl ExpandedValue for amf3::Value {
 
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "amf_value")]
-#[wire_scope(amf0)]
-#[wire_scope(amf3)]
+#[wire_scope(amf0, spec = media_standards::AMF0, syntax = "2")]
+#[wire_scope(amf3, spec = media_standards::AMF3, syntax = "3")]
 pub enum Value {
     AMF0Value(amf0::Value),
     AMF3Value(amf3::Value),

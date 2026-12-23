@@ -5,6 +5,7 @@ use wire_codec::WireSchema;
 use super::{Leaf, Mv, Result, TileError, WarpSample, cdf::Model, stack::Stack, state::Reader};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_scope(motion_vector)]
 #[wire_scope(mv_component)]
 #[wire_transient(drl_mode)]

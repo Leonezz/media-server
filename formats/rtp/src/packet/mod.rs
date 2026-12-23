@@ -11,7 +11,7 @@ use wire_codec::{
 use crate::{errors::RtpError, header::RtpHeader, util::padding::rtp_get_padding_size};
 
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "rtp_trivial_packet")]
+#[wire(name = "rtp_trivial_packet", spec = media_standards::RFC3550, syntax = "5.1")]
 #[wire_transient(padding_bytes)]
 pub struct RtpTrivialPacket {
     pub header: RtpHeader,

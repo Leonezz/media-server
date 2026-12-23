@@ -12,9 +12,9 @@ use crate::{
     header::{FullBoxHeader, encode_box},
 };
 
-/// ISO/IEC 14496-12 §12.1.2 `VideoMediaHeaderBox` (`vmhd` FullBox payload).
+/// `VideoMediaHeaderBox` (`vmhd` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "vmhd")]
+#[wire(name = "vmhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.2")]
 pub struct VideoMediaHeaderBox {
     pub full_header: FullBoxHeader,
     pub graphics_mode: u16,
@@ -78,9 +78,9 @@ impl WireEncode for VideoMediaHeaderBox {
     }
 }
 
-/// ISO/IEC 14496-12 §12.2.2 `SoundMediaHeaderBox` (`smhd` FullBox payload).
+/// `SoundMediaHeaderBox` (`smhd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "smhd")]
+#[wire(name = "smhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.2")]
 #[wire_transient(reserved)]
 pub struct SoundMediaHeaderBox {
     pub full_header: FullBoxHeader,
@@ -129,9 +129,9 @@ impl WireEncode for SoundMediaHeaderBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.4.5.2 `NullMediaHeaderBox` (`nmhd` FullBox payload).
+/// `NullMediaHeaderBox` (`nmhd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "nmhd")]
+#[wire(name = "nmhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.5.2")]
 pub struct NullMediaHeaderBox {
     pub full_header: FullBoxHeader,
 }
@@ -170,9 +170,9 @@ impl WireEncode for NullMediaHeaderBox {
     }
 }
 
-/// ISO/IEC 14496-12 §12.6.2 `SubtitleMediaHeaderBox` (`sthd` FullBox payload).
+/// `SubtitleMediaHeaderBox` (`sthd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sthd")]
+#[wire(name = "sthd", spec = media_standards::ISO_14496_12_2022, syntax = "12.6.2")]
 pub struct SubtitleMediaHeaderBox {
     pub full_header: FullBoxHeader,
 }
@@ -211,9 +211,9 @@ impl WireEncode for SubtitleMediaHeaderBox {
     }
 }
 
-/// ISO/IEC 14496-12 §12.4.2 `HintMediaHeaderBox` (`hmhd` FullBox payload).
+/// `HintMediaHeaderBox` (`hmhd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "hmhd")]
+#[wire(name = "hmhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.4.3")]
 #[wire_transient(reserved)]
 pub struct HintMediaHeaderBox {
     pub full_header: FullBoxHeader,

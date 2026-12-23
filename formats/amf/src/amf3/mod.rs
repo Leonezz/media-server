@@ -36,7 +36,7 @@ mod amf3_marker {
 }
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
-#[wire(name = "amf3_value")]
+#[wire(name = "amf3_value", spec = media_standards::AMF3, syntax = "3")]
 #[wire_transient(marker, hex)]
 #[wire_transient(u29)]
 #[wire_transient(double)]

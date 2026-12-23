@@ -21,6 +21,10 @@ pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};
 pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len};
 pub use byte_writer::ByteWriter;
 pub use errors::{TextFieldError, WireCodecError, WireCodecResult};
+pub use inspect::semantics::{
+    AnchorStyle, InspectValues, NodeSemantics, Publisher, RefOrigin, RefRole, Semantics, Spec,
+    SpecRef, ValueInfo, ValueKey, ValueStatus, ValueTable,
+};
 pub use inspect::{
     ArithmeticTrace, BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos,
     BitReadCursor, BitSpan, ByteCursor, ComputedSpec, Coverage, DEFAULT_TABLE_INLINE_LIMIT,

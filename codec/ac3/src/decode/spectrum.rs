@@ -4,6 +4,7 @@ use super::{SpectrumInfo, block::invalid, coupling::Coupling, remaining};
 use crate::Ac3Error;
 
 #[derive(WireSchema)]
+#[wire(id = "spectrum")]
 #[wire_transient(cplexpstr)]
 #[wire_scope(strategy)]
 #[wire_transient(chexpstr)]

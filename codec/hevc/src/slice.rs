@@ -333,6 +333,7 @@ pub struct IndependentSlice {
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.6.1", semantics = "7.4.7")]
 #[wire_scope(slice_segment_header)]
 #[wire_transient(first_slice_segment_in_pic_flag)]
 #[wire_transient(no_output_of_prior_pics_flag)]

@@ -40,7 +40,7 @@ impl std::fmt::Debug for SpropParameterSets {
 }
 
 #[derive(Clone, Default, WireSchema)]
-#[wire(name = "rtp_h264_fmtp")]
+#[wire(name = "rtp_h264_fmtp", spec = media_standards::RFC6184, syntax = "8.2", semantics = "8.1")]
 #[wire_transient(parameter_set)]
 #[wire_transient(set_separator)]
 pub struct RtpH264Fmtp {

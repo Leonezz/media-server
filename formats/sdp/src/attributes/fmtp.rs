@@ -5,7 +5,7 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 use crate::errors::SDPError;
 
 #[derive(Clone, WireSchema)]
-#[wire(name = "fmtp")]
+#[wire(name = "fmtp", spec = media_standards::RFC8866, syntax = "6.15")]
 #[wire_transient(space)]
 pub struct FormatParameters {
     pub fmt: u8,

@@ -12,7 +12,7 @@ use crate::{
 
 /// Single reference child inside `TrackReferenceBox` (`tref`), e.g. `cdsc`, `sync`, `dpnd`, `subt`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "tref_entry")]
+#[wire(name = "tref_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.3.3")]
 pub struct TrackReferenceTypeBox {
     #[wire(fourcc)]
     pub reference_type: FourCC,
@@ -59,9 +59,9 @@ impl WireEncode for TrackReferenceTypeBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.3.3 `TrackReferenceBox` (`tref`).
+/// `TrackReferenceBox` (`tref`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "tref")]
+#[wire(name = "tref", spec = media_standards::ISO_14496_12_2022, syntax = "8.3.3")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]

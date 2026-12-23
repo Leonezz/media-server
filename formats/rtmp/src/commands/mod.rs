@@ -317,6 +317,7 @@ impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.1")]
 pub struct ConnectCommandRequest {
     pub command_name: String, // "connect"
     pub transaction_id: u8,   // always 1
@@ -336,6 +337,7 @@ impl ConnectCommandRequest {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.1")]
 pub struct ConnectCommandResponse {
     // command_name: String, // "_result" or "_error"
     pub success: bool,
@@ -345,6 +347,7 @@ pub struct ConnectCommandResponse {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.2")]
 pub struct CallCommandRequest {
     pub procedure_name: String,
     pub transaction_id: f64,
@@ -353,6 +356,7 @@ pub struct CallCommandRequest {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.2")]
 pub struct CallCommandResponse {
     pub command_name: String,
     pub transaction_id: f64,
@@ -361,6 +365,7 @@ pub struct CallCommandResponse {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.3")]
 pub struct CreateStreamCommandRequest {
     pub command_name: String, // "createStream"
     pub transaction_id: f64,
@@ -378,6 +383,7 @@ impl CreateStreamCommandRequest {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.3")]
 pub struct CreateStreamCommandResponse {
     // command_name: String, // "_result" or "_error"
     pub success: bool,
@@ -387,6 +393,7 @@ pub struct CreateStreamCommandResponse {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2")]
 pub struct OnStatusCommand {
     pub command_name: String, // "onStatus"
     pub transaction_id: u8,   // 0
@@ -395,6 +402,7 @@ pub struct OnStatusCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.1")]
 pub struct PlayCommand {
     _command_name: String, // "play"
     _transaction_id: u8,   // 0
@@ -419,6 +427,7 @@ impl PlayCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.2")]
 pub struct Play2Command {
     _command_name: String, // "play2"
     _transaction_id: u8,   // 0
@@ -437,6 +446,7 @@ impl Play2Command {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.3")]
 pub struct DeleteStreamCommand {
     _command_name: String, // "deleteStream"
     _transaction_id: u8,   // 0
@@ -455,6 +465,7 @@ impl DeleteStreamCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.4")]
 pub struct ReceiveAudioCommand {
     _command_name: String, // "receiveAudio"
     _transaction_id: u8,   // 0
@@ -473,6 +484,7 @@ impl ReceiveAudioCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.5")]
 pub struct ReceiveVideoCommand {
     _command_name: String, // "receiveVideo"
     _transaction_id: u8,   // 0
@@ -491,6 +503,7 @@ impl ReceiveVideoCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.6")]
 pub struct PublishCommand {
     _command_name: String, // "publish"
     _transaction_id: u8,   // 0
@@ -511,6 +524,7 @@ impl PublishCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.7")]
 pub struct SeekCommand {
     _command_name: String, // "seek"
     _transaction_id: u8,   // 0
@@ -529,6 +543,7 @@ impl SeekCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.8")]
 pub struct PauseCommand {
     _command_name: String, // "pause"
     _transaction_id: u8,   // 0
@@ -549,6 +564,7 @@ impl PauseCommand {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2")]
 pub enum RtmpC2SCommands {
     Connect(ConnectCommandRequest),
     Call(CallCommandRequest),
@@ -564,6 +580,7 @@ pub enum RtmpC2SCommands {
 }
 
 #[derive(Debug, WireSchema)]
+#[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2")]
 pub enum RtmpS2CCommands {
     Connect(ConnectCommandResponse),
     Call(CallCommandResponse),

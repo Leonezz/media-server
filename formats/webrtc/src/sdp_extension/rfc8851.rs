@@ -59,7 +59,7 @@ impl fmt::Display for RidDirection {
 
 /// RFC 8851 media-level `a=rid:<id> <send|recv> [pt=...;max-width=...;...]` attribute.
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_rid")]
+#[wire(name = "sdp_rid", spec = media_standards::RFC8851, syntax = "4")]
 pub struct Rid {
     pub id: String,
     pub direction: RidDirection,

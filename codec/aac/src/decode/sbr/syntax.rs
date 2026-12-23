@@ -6,6 +6,7 @@ use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 use super::{Bands, DecodeError, Grid, Input, Packet, SbrHeader, tables::DELTAS};
 
 #[derive(WireSchema)]
+#[wire(id = "sbr")]
 #[wire_transient(bs_sbr_crc_bits, hex)]
 #[wire_transient(bs_header_flag)]
 #[wire_scope(sbr_header)]

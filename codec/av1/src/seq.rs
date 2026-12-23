@@ -338,9 +338,9 @@ impl From<Av1ChromaSamplePosition> for u8 {
     }
 }
 
-/// Parsed AV1 §5.5.2 `color_config()`.
+/// AV1 `color_config()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "color_config")]
+#[wire(name = "color_config", spec = media_standards::AV1, syntax = "5.5.2", semantics = "6.4.2")]
 #[wire_transient(high_bitdepth)]
 #[wire_transient(twelve_bit)]
 pub struct Av1ColorConfig {
@@ -414,8 +414,9 @@ impl Default for Av1ColorConfig {
     }
 }
 
-/// Parsed AV1 §5.5.1 `sequence_header_obu()`.
+/// AV1 `sequence_header_obu()`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire(spec = media_standards::AV1, syntax = "5.5.1", semantics = "6.4.1")]
 #[wire(name = "sequence_header_obu")]
 #[wire_scope(seq_bits)]
 #[wire_scope(operating_point)]

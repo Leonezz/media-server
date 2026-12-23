@@ -15,6 +15,7 @@ use super::{DecodeError::Invalid, Result};
 use crate::slice::SliceType;
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::H264_2026, syntax = "7.3.5", semantics = "7.4.5")]
 #[wire(name = "coded_slice")]
 #[wire_scope(nal_header)]
 #[wire_scope(slice_header)]

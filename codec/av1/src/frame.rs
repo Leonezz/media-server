@@ -38,7 +38,7 @@ pub enum Av1FrameAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "av1_frame_header_prefix")]
+#[wire(name = "av1_frame_header_prefix", spec = media_standards::AV1, syntax = "5.9.2")]
 #[wire_scope(uncompressed_header)]
 #[wire_scope(operating_point)]
 #[wire_scope(reference)]

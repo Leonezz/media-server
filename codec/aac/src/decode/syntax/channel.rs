@@ -12,6 +12,7 @@ use crate::decode::{
 };
 
 #[derive(WireSchema)]
+#[wire(id = "individual_channel")]
 #[wire_scope(ics_info)]
 #[wire_transient(ics_reserved_bit)]
 #[wire_transient(window_sequence)]

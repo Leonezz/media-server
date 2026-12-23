@@ -84,7 +84,7 @@ pub enum AggregatedPayload {
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_aggregation_nal_units")]
+#[wire(name = "rtp_h264_aggregation_nal_units", spec = media_standards::RFC6184, syntax = "5.7")]
 #[wire_scope(stap_a)]
 #[wire_scope(stap_b)]
 #[wire_scope(mtap16)]

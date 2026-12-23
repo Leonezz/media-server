@@ -9,6 +9,7 @@ const MAX_REFS: u32 = 15;
 const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.7", semantics = "7.4.8")]
 #[wire_transient(num_short_term_ref_pic_sets)]
 #[wire_scope(st_ref_pic_set)]
 #[wire_transient(inter_ref_pic_set_prediction_flag)]

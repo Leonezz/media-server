@@ -9,7 +9,7 @@ pub mod reader;
 pub mod writer;
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_user_control_event")]
+#[wire(name = "rtmp_user_control_event", spec = media_standards::ADOBE_RTMP, syntax = "7.1.7")]
 #[wire_transient(event_type)]
 #[wire_transient(stream_id)]
 #[wire_transient(buffer_length)]

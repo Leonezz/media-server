@@ -425,9 +425,9 @@ impl From<HevcSubLayerCountMinus1> for u8 {
 
 impl InspectLabel for HevcSubLayerCountMinus1 {}
 
-/// Parsed ITU-T H.265 §7.3.3 `profile_tier_level(1, maxNumSubLayersMinus1)` and
-/// ISO/IEC 14496-15 Annex E.3 RFC 6381 `hvc1.<params>` / `hev1.<params>` representation.
+/// HEVC profile, tier and level for the bitstream and sub-layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.3", reference(spec = media_standards::ISO_14496_15_2022, role = informative, clause = "Annex E.3"))]
 #[wire(name = "profile_tier_level")]
 #[wire_transient(prefix)]
 #[wire_transient(separator)]

@@ -145,6 +145,7 @@ impl From<StreamType> for u8 {
 }
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::ISO_14496_1_2010)]
 #[wire_transient(size_byte, hex)]
 struct ExpandableSizeHelper;
 
@@ -214,8 +215,9 @@ fn write_tagged_descriptor(
     Ok(())
 }
 
-/// ISO/IEC 14496-1 §7.2.6.6 `DecoderConfigDescriptor` (tag `0x04`).
+/// `DecoderConfigDescriptor` (tag `0x04`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_1_2010, syntax = "7.2.6.6")]
 #[wire(name = "decoder_config_descriptor")]
 #[wire_scope(stream_flags)]
 #[wire_transient(reserved_1bit)]
@@ -327,9 +329,9 @@ impl DecoderConfigDescriptor {
     }
 }
 
-/// ISO/IEC 14496-1 §7.2.6.5 `ES_Descriptor` (tag `0x03`).
+/// `ES_Descriptor` (tag `0x03`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "es_descriptor")]
+#[wire(name = "es_descriptor", spec = media_standards::ISO_14496_1_2010, syntax = "7.2.6.5")]
 #[wire_scope(es_flags)]
 #[wire_transient(url_length, unit = "bytes")]
 #[wire_scope(sub_descriptor)]
@@ -498,9 +500,9 @@ impl EsDescriptor {
     }
 }
 
-/// ISO/IEC 14496-14 §5.6 `ESDBox` (`esds` FullBox payload).
+/// `ESDBox` (`esds` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "esds")]
+#[wire(name = "esds", spec = media_standards::ISO_14496_14_2020, syntax = "6.7.2")]
 #[wire_transient(descriptor_tag, hex)]
 #[wire_transient(descriptor_size_byte, hex)]
 #[wire_computed(descriptor_size, unit = "bytes")]

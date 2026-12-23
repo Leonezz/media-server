@@ -4,6 +4,7 @@ use wire_codec::WireSchema;
 use super::{Leaf, Result, cdf::Model, state::Reader};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_transient(segment_id)]
 #[wire_transient(seg_id_predicted)]
 #[wire_transient(skip_mode)]

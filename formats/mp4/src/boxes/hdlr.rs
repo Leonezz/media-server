@@ -49,9 +49,9 @@ impl From<HandlerType> for FourCC {
     }
 }
 
-/// ISO/IEC 14496-12 §8.4.3 `HandlerBox` (`hdlr` FullBox payload).
+/// `HandlerBox` (`hdlr` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hdlr")]
+#[wire(name = "hdlr", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.3")]
 #[wire_transient(pre_defined)]
 #[wire_transient(reserved)]
 pub struct HandlerBox {

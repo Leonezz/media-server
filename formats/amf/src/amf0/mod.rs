@@ -35,7 +35,7 @@ mod amf0_marker {
 }
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
-#[wire(name = "amf0_value")]
+#[wire(name = "amf0_value", spec = media_standards::AMF0, syntax = "2")]
 #[wire_transient(marker, hex)]
 #[wire_transient(number)]
 #[wire_transient(boolean)]

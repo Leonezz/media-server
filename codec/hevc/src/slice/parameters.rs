@@ -10,8 +10,9 @@ use crate::{
     vui::Vui,
 };
 
-/// H.265 §7.3.4. Only sizes 0..3 and matrices 0 and 3 at size 3 are present.
+/// HEVC scaling list data. At size 3 only matrices 0 and 3 are present.
 #[derive(WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.4")]
 #[wire_scope(scaling_list_data)]
 #[wire_scope(size)]
 #[wire_scope(matrix)]
@@ -146,6 +147,7 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<ScalingLists> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.2.2.1", semantics = "7.4.3.2.1")]
 #[wire_transient(log2_min_luma_transform_block_size_minus2)]
 #[wire_transient(log2_diff_max_min_luma_transform_block_size)]
 #[wire_transient(sps_scaling_list_data_present_flag)]
@@ -380,6 +382,7 @@ impl SliceSps {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "7.3.2.3.1", semantics = "7.4.3.3.1")]
 #[wire_transient(cu_qp_delta_enabled_flag)]
 #[wire_transient(diff_cu_qp_delta_depth)]
 #[wire_transient(uniform_spacing_flag)]

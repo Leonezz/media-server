@@ -16,7 +16,7 @@ pub mod video_tag_header_info;
 pub mod writer;
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "flv_tag")]
+#[wire(name = "flv_tag", spec = media_standards::FLV_10_1, syntax = "Annex E.4.1")]
 pub struct FLVTag {
     pub tag_header: FLVTagHeader,
     pub body_with_filter: FLVTagBodyWithFilter,

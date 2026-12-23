@@ -45,7 +45,7 @@ pub mod writer;
 /// }
 ///
 #[derive(WireSchema)]
-#[wire(name = "rtmp_user_message_body")]
+#[wire(name = "rtmp_user_message_body", spec = media_standards::ADOBE_RTMP, syntax = "7.1")]
 #[wire_scope(payload)]
 #[wire_scope(command)]
 #[wire_transient(metadata)]

@@ -15,12 +15,19 @@ use super::{
 };
 
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "rtcp_sender_info")]
+#[wire(name = "rtcp_sender_info", spec = media_standards::RFC3550, syntax = "6.4.1")]
 pub struct SenderInfo {
+    /// NTP time corresponding to the RTP timestamp in this report.
     #[wire(hex)]
     pub ntp_timestamp: SimpleNtp,
+    /// Sampling clock value for the same instant as the NTP timestamp.
+    #[wire(unit = "RTP clock ticks")]
     pub rtp_timestamp: u32,
+    /// RTP data packets sent by this source since transmission began.
+    #[wire(unit = "packets")]
     pub sender_packet_count: u32,
+    /// RTP payload bytes sent by this source, excluding headers and padding.
+    #[wire(unit = "bytes")]
     pub sender_octet_count: u32,
 }
 
@@ -111,7 +118,7 @@ impl WireEncode for SenderInfo {
 ///        +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "rtcp_sender_report")]
+#[wire(name = "rtcp_sender_report", spec = media_standards::RFC3550, syntax = "6.4.1")]
 pub struct RtcpSenderReport {
     #[wire(hex)]
     pub sender_ssrc: u32,

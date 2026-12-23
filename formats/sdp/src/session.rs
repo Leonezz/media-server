@@ -105,7 +105,7 @@ impl fmt::Display for SDPAddrType {
 }
 
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "sdp_origin")]
+#[wire(name = "sdp_origin", spec = media_standards::RFC8866, syntax = "5.2")]
 pub struct SDPOrigin {
     pub user_name: String,
     pub session_id: u64,
@@ -172,7 +172,7 @@ impl fmt::Display for SDPAddress {
 }
 
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "sdp_connection")]
+#[wire(name = "sdp_connection", spec = media_standards::RFC8866, syntax = "5.7")]
 #[wire_transient(address)]
 #[wire_transient(ttl)]
 #[wire_transient(range)]
@@ -245,7 +245,7 @@ impl fmt::Display for SDPBandwidthType {
 /// 5.8. Bandwidth Information ("b=")
 /// b=<bwtype>:<bandwidth>
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "sdp_bandwidth")]
+#[wire(name = "sdp_bandwidth", spec = media_standards::RFC8866, syntax = "5.8")]
 pub struct SDPBandWidthInformation {
     pub bw_type: SDPBandwidthType,
     pub bandwidth: u64,
@@ -532,7 +532,7 @@ impl From<&str> for SDPMediaProtocol {
 }
 
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "sdp_media_line")]
+#[wire(name = "sdp_media_line", spec = media_standards::RFC8866, syntax = "5.14")]
 pub struct SDPMediaLine {
     pub media_type: SDPMediaType,
     pub port: SDPRangedPort,
@@ -593,7 +593,7 @@ pub trait SDPAttrManager {
 }
 
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "sdp_media")]
+#[wire(name = "sdp_media", spec = media_standards::RFC8866, syntax = "5.14")]
 pub struct SDPMediaDescription {
     pub media_line: SDPMediaLine,
     pub media_title: Option<SDPSessionInformation>,
@@ -695,7 +695,7 @@ impl fmt::Display for SDPMediaDescription {
 }
 
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "sdp")]
+#[wire(name = "sdp", spec = media_standards::RFC8866, syntax = "5")]
 #[wire_transient(start_time)]
 #[wire_transient(stop_time)]
 #[wire_transient(repeat_times)]

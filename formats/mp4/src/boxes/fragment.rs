@@ -18,9 +18,9 @@ use crate::{
     header::{FullBoxHeader, decode_child_boxes, encode_box, finish_exact_sub},
 };
 
-/// ISO/IEC 14496-12 §8.8.3.1 32-bit `SampleFlags` bitfield.
+/// 32-bit `SampleFlags` bitfield.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, WireSchema)]
-#[wire(name = "sample_flags")]
+#[wire(name = "sample_flags", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.3")]
 #[wire_scope(bits)]
 #[wire_transient(reserved_4bits)]
 pub struct SampleFlags {
@@ -138,9 +138,9 @@ impl WireEncode for SampleFlags {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.2 `MovieExtendsHeaderBox` (`mehd` FullBox payload).
+/// `MovieExtendsHeaderBox` (`mehd` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mehd")]
+#[wire(name = "mehd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.2")]
 pub struct MovieExtendsHeaderBox {
     pub full_header: FullBoxHeader,
     #[wire(unit = "ticks")]
@@ -199,9 +199,9 @@ impl WireEncode for MovieExtendsHeaderBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.3 `TrackExtendsBox` (`trex` FullBox payload).
+/// `TrackExtendsBox` (`trex` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "trex")]
+#[wire(name = "trex", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.3")]
 pub struct TrackExtendsBox {
     pub full_header: FullBoxHeader,
     pub track_id: u32,
@@ -259,9 +259,9 @@ impl WireEncode for TrackExtendsBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.1 `MovieExtendsBox` (`mvex`).
+/// `MovieExtendsBox` (`mvex`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, WireSchema)]
-#[wire(name = "mvex")]
+#[wire(name = "mvex", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.1")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -353,9 +353,9 @@ impl WireEncode for MovieExtendsBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.5 `MovieFragmentHeaderBox` (`mfhd` FullBox payload).
+/// `MovieFragmentHeaderBox` (`mfhd` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mfhd")]
+#[wire(name = "mfhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.5")]
 pub struct MovieFragmentHeaderBox {
     pub full_header: FullBoxHeader,
     pub sequence_number: u32,
@@ -408,9 +408,9 @@ impl TfhdFlags {
     pub const DEFAULT_BASE_IS_MOOF: u32 = 0x02_0000;
 }
 
-/// ISO/IEC 14496-12 §8.8.7 `TrackFragmentHeaderBox` (`tfhd` FullBox payload).
+/// `TrackFragmentHeaderBox` (`tfhd` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfhd")]
+#[wire(name = "tfhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.7")]
 pub struct TrackFragmentHeaderBox {
     pub full_header: FullBoxHeader,
     pub track_id: u32,
@@ -546,9 +546,9 @@ impl WireEncode for TrackFragmentHeaderBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.12 `TrackFragmentBaseMediaDecodeTimeBox` (`tfdt` FullBox payload).
+/// `TrackFragmentBaseMediaDecodeTimeBox` (`tfdt` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfdt")]
+#[wire(name = "tfdt", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.12")]
 pub struct TrackFragmentDecodeTimeBox {
     pub full_header: FullBoxHeader,
     #[wire(unit = "ticks")]
@@ -625,7 +625,7 @@ impl TrunFlags {
 
 /// Single sample entry inside `TrackRunBox` (`trun`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, WireSchema)]
-#[wire(name = "trun_sample")]
+#[wire(name = "trun_sample", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.8")]
 pub struct TrunSample {
     #[wire(unit = "ticks")]
     pub duration: Option<u32>,
@@ -701,9 +701,9 @@ impl WireInspectWith<(u8, u32)> for TrunSample {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.8 `TrackRunBox` (`trun` FullBox payload).
+/// `TrackRunBox` (`trun` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "trun")]
+#[wire(name = "trun", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.8")]
 pub struct TrackRunBox {
     pub full_header: FullBoxHeader,
     pub sample_count: u32,
@@ -889,9 +889,9 @@ impl WireEncode for TrackRunBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.6 `TrackFragmentBox` (`traf`).
+/// `TrackFragmentBox` (`traf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "traf")]
+#[wire(name = "traf", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.6")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -1040,9 +1040,9 @@ impl WireEncode for TrackFragmentBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.4 `MovieFragmentBox` (`moof`).
+/// `MovieFragmentBox` (`moof`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "moof")]
+#[wire(name = "moof", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.4")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]

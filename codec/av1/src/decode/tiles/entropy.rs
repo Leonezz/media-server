@@ -9,6 +9,7 @@ use super::{
 };
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::AV1, syntax = "8.2")]
 #[wire_transient(trailing_one_bit)]
 #[wire_transient(padding_zero_bits)]
 struct End;

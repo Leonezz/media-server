@@ -12,6 +12,7 @@ use crate::{
 };
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 #[wire_transient(bp_seq_parameter_set_id)]
 #[wire_transient(irap_cpb_params_present_flag)]
 #[wire_transient(cpb_delay_offset)]

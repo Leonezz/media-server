@@ -15,7 +15,7 @@ const MAX_AXIS: usize = 64;
 const MAX_TILES: usize = 512;
 
 #[derive(WireSchema)]
-#[wire(name = "tile_info")]
+#[wire(name = "tile_info", spec = media_standards::AV1, syntax = "5.9.15")]
 #[wire_transient(uniform_tile_spacing_flag)]
 #[wire_scope(column)]
 #[wire_scope(row)]
@@ -161,7 +161,7 @@ impl TileInfo {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "tile_group")]
+#[wire(name = "tile_group", spec = media_standards::AV1, syntax = "5.11")]
 #[wire_scope(tile_group_header)]
 #[wire_transient(tile_start_and_end_present_flag)]
 #[wire_transient(tg_start)]

@@ -4,6 +4,7 @@ use wire_codec::WireSchema;
 use super::{Leaf, Palette, Result, cdf::Model, state::Reader};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_transient(has_palette_y)]
 #[wire_transient(has_palette_uv)]
 #[wire_transient(palette_size_y_minus_2)]

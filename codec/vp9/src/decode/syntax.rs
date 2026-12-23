@@ -2,7 +2,7 @@
 use wire_codec::WireSchema;
 
 #[derive(WireSchema)]
-#[wire(name = "vp9_frame")]
+#[wire(name = "vp9_frame", id = "vp9_frame_syntax")]
 #[wire_scope(reference)]
 #[wire_scope(loop_filter_params)]
 #[wire_scope(ref_delta)]

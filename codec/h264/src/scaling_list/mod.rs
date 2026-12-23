@@ -5,6 +5,7 @@ use wire_codec::{BitCursor, BitRead, BitReadCursor, FieldSpec, WireSchema};
 use crate::errors::{H264CodecError, H264CodecResult};
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct SeqScalingMatrix {
     pub(crate) seq_scaling_list_present_flag: [bool; 12], // u(1)
     // if seq_scaling_list_present_flag[i]
@@ -15,6 +16,7 @@ pub struct SeqScalingMatrix {
 }
 
 #[derive(Debug, Clone, Copy, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1.1", semantics = "7.4.2.1.1.1")]
 #[wire(name = "scaling_list")]
 pub struct ScalingListRaw<const C: usize> {
     pub(crate) delta_scale: [Option<i64>; C], // for write only

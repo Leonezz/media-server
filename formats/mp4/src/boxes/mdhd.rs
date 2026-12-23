@@ -8,9 +8,9 @@ use wire_codec::{
 
 use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
 
-/// ISO/IEC 14496-12 §8.4.2 `MediaHeaderBox` (`mdhd` FullBox payload).
+/// `MediaHeaderBox` (`mdhd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mdhd")]
+#[wire(name = "mdhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.2")]
 #[wire_transient(pre_defined)]
 pub struct MediaHeaderBox {
     pub full_header: FullBoxHeader,

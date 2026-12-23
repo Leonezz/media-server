@@ -239,7 +239,7 @@ impl WireDecode for RawDataBlockUnit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "aac_raw_data_block")]
+#[wire(name = "aac_raw_data_block", id = "aac_raw_data_block_prefix")]
 #[wire_scope(first_element)]
 #[wire_transient(common_window)]
 #[wire_transient(ind_sw_cce_flag)]

@@ -383,9 +383,9 @@ pub enum Vp9FrameHeaderKind {
     },
 }
 
-/// Parsed VP9 §6.2 uncompressed frame header summary.
+/// Uncompressed VP9 frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vp9_uncompressed_header")]
+#[wire(name = "vp9_uncompressed_header", spec = media_standards::VP9, syntax = "6.2")]
 #[wire_scope(header_bits)]
 #[wire_transient(unparsed_header_bits)]
 #[wire_transient(zero_bit)]

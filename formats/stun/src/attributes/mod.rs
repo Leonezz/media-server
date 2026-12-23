@@ -56,12 +56,12 @@ pub trait StunAttributeExt: Sized {
     }
 }
 
-/// Raw RFC 8489 §14 STUN Attribute TLV.
+/// Raw STUN Attribute TLV.
 ///
 /// `value` stores the unpadded payload bytes; [`WireEncode`] writes `value.len()` as
 /// the 16-bit Length field and appends 0-3 zero bytes to align on a 4-byte boundary.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stun_raw_attribute")]
+#[wire(name = "stun_raw_attribute", spec = media_standards::RFC8489, syntax = "14")]
 #[wire_transient(length, unit = "bytes")]
 #[wire_transient(padding)]
 pub struct RawAttribute {

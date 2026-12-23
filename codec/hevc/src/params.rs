@@ -408,9 +408,9 @@ impl From<HevcChromaFormatIdc> for u8 {
     }
 }
 
-/// ITU-T H.265 §7.3.2.2.1 `conformance_window` cropping offsets (in chroma-subsampled units).
+/// HEVC `conformance_window` cropping offsets (in chroma-subsampled units).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "conformance_window")]
+#[wire(name = "conformance_window", spec = media_standards::H265_V10, syntax = "7.3.2.2.1")]
 pub struct HevcConformanceWindow {
     #[wire(rename = "conf_win_left_offset")]
     pub left_offset: u32,
@@ -422,9 +422,9 @@ pub struct HevcConformanceWindow {
     pub bottom_offset: u32,
 }
 
-/// Parsed ITU-T H.265 §7.3.2.1 Video Parameter Set (`VPS_NUT`, type `32`).
+/// HEVC Video Parameter Set (`VPS_NUT`, type `32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "hevc_vps_nalu")]
+#[wire(name = "hevc_vps_nalu", spec = media_standards::H265_V10, syntax = "7.3.2.1")]
 #[wire_scope(vps_rbsp)]
 #[wire_transient(vps_reserved_0xffff_16bits, hex)]
 pub struct HevcVps {
@@ -578,9 +578,9 @@ impl From<HevcVps> for HevcNalUnit {
     }
 }
 
-/// Parsed ITU-T H.265 §7.3.2.2.1 Sequence Parameter Set (`SPS_NUT`, type `33`).
+/// HEVC Sequence Parameter Set (`SPS_NUT`, type `33`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "hevc_sps_nalu")]
+#[wire(name = "hevc_sps_nalu", spec = media_standards::H265_V10, syntax = "7.3.2.2.1")]
 #[wire_scope(sps_rbsp)]
 #[wire_transient(log2_max_pic_order_cnt_lsb_minus4)]
 #[wire_transient(sps_sub_layer_ordering_info_present_flag)]
@@ -595,7 +595,7 @@ impl From<HevcVps> for HevcNalUnit {
     cropped_resolution,
     doc = "Display resolution after SubWidthC/SubHeightC crop"
 )]
-#[wire_computed(rfc6381_codec, doc = "ISO/IEC 14496-15 Annex E.3 codec string")]
+#[wire_computed(rfc6381_codec, doc = "HEVC codec string derived from profile, tier, level and compatibility flags.", spec = media_standards::ISO_14496_15_2022, semantics = "Annex E.3")]
 pub struct HevcSps {
     #[wire(rename = "sps_video_parameter_set_id")]
     pub vps_id: HevcVpsId,
@@ -877,9 +877,9 @@ impl From<HevcSps> for HevcNalUnit {
     }
 }
 
-/// Parsed ITU-T H.265 §7.3.2.3.1 Picture Parameter Set (`PPS_NUT`, type `34`).
+/// HEVC Picture Parameter Set (`PPS_NUT`, type `34`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "hevc_pps_nalu")]
+#[wire(name = "hevc_pps_nalu", spec = media_standards::H265_V10, syntax = "7.3.2.3.1")]
 #[wire_scope(pps_rbsp)]
 pub struct HevcPps {
     #[wire(rename = "pps_pic_parameter_set_id")]

@@ -123,7 +123,7 @@ pub struct HeaderContext<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "av1_frame_header")]
+#[wire(name = "av1_frame_header", spec = media_standards::AV1, syntax = "5.9")]
 #[wire_scope(uncompressed_header)]
 #[wire_scope(alignment)]
 #[wire_transient(zero_bit)]

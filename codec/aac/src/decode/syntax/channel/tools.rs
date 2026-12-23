@@ -8,6 +8,7 @@ use super::{DecodeError, Input, WindowInfo, WindowSequence};
 use crate::decode::TnsFilter;
 
 #[derive(WireSchema)]
+#[wire(id = "channel_tools")]
 #[wire_transient(number_pulse)]
 #[wire_transient(pulse_start_sfb)]
 #[wire_scope(pulse)]

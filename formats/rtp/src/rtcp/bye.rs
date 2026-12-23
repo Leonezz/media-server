@@ -26,7 +26,7 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 ///       +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "rtcp_bye_packet")]
+#[wire(name = "rtcp_bye_packet", spec = media_standards::RFC3550, syntax = "6.6")]
 #[wire_transient(reason_length)]
 #[wire_transient(padding)]
 pub struct RtcpByePacket {

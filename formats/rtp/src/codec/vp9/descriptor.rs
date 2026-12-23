@@ -407,8 +407,9 @@ impl Vp9PictureGroupEntry {
     }
 }
 
-/// RFC 9628 §4.2.1 Scalability Structure (`SS`, present when `V = 1`).
+/// Scalability Structure (`SS`, present when `V = 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire(spec = media_standards::RFC9628, syntax = "4.2.1")]
 #[wire_transient(ss_header)]
 #[wire_transient(ss_width)]
 #[wire_transient(ss_height)]
@@ -569,9 +570,9 @@ impl Vp9ScalabilityStructure {
     }
 }
 
-/// Normative RFC 9628 §4.2 VP9 RTP Payload Descriptor.
+/// VP9 RTP Payload Descriptor.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vp9_payload_descriptor")]
+#[wire(name = "vp9_payload_descriptor", spec = media_standards::RFC9628, syntax = "4.2")]
 #[wire_transient(header_byte)]
 #[wire_transient(i)]
 #[wire_transient(p)]

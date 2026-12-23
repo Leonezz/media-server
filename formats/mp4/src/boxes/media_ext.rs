@@ -27,9 +27,9 @@ pub enum ColourType {
     },
 }
 
-/// ISO/IEC 14496-12 §12.1.5 `ColourInformationBox` (`colr`).
+/// `ColourInformationBox` (`colr`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "colr")]
+#[wire(name = "colr", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.5")]
 #[wire_transient(colour_type)]
 #[wire_transient(colour_primaries)]
 #[wire_transient(transfer_characteristics)]
@@ -127,9 +127,9 @@ impl WireEncode for ColourInformationBox {
     }
 }
 
-/// ISO/IEC 14496-12 §12.1.4 `CleanApertureBox` (`clap`).
+/// `CleanApertureBox` (`clap`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "clap")]
+#[wire(name = "clap", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.4")]
 pub struct CleanApertureBox {
     pub clean_aperture_width_n: u32,
     pub clean_aperture_width_d: u32,
@@ -187,7 +187,7 @@ impl WireEncode for CleanApertureBox {
 
 /// CTA-861.3 / ISO BMFF `ContentLightLevelBox` (`clli`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "clli")]
+#[wire(name = "clli", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.6")]
 pub struct ContentLightLevelBox {
     pub max_content_light_level: u16,
     pub max_pic_average_light_level: u16,
@@ -227,7 +227,7 @@ impl WireEncode for ContentLightLevelBox {
 
 /// SMPTE ST 2086 / CTA-861.3 `MasteringDisplayColourVolumeBox` (`mdcv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mdcv")]
+#[wire(name = "mdcv", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.7")]
 pub struct MasteringDisplayColourVolumeBox {
     pub display_primaries: [(u16, u16); 3],
     pub white_point: (u16, u16),
@@ -337,7 +337,7 @@ impl WireEncode for FieldHandlingBox {
 
 /// Speaker position entry inside `ChannelLayoutBox` (`chnl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl_position")]
+#[wire(name = "chnl_position", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.4")]
 pub struct ChannelPosition {
     pub speaker_position: u8,
     pub azimuth: Option<i16>,
@@ -364,9 +364,9 @@ impl WireInspect for ChannelPosition {
     }
 }
 
-/// ISO/IEC 14496-12 §12.2.4 `ChannelLayoutBox` (`chnl` FullBox payload).
+/// `ChannelLayoutBox` (`chnl` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl")]
+#[wire(name = "chnl", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.4")]
 pub struct ChannelLayoutBox {
     pub full_header: FullBoxHeader,
     pub stream_structure: u8,

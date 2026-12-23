@@ -12,6 +12,7 @@ use super::{
 use crate::{Ac3Config, Ac3Error};
 
 #[derive(WireSchema)]
+#[wire(id = "audio_block")]
 #[wire_scope(switch)]
 #[wire_transient(blksw)]
 #[wire_scope(noise)]

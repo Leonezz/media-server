@@ -13,6 +13,7 @@ mod sps_test;
 pub mod writer;
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct ProfileIdcRelated {
     pub chroma_format_idc: ChromaFormatIdc, // ue(v), should be in [0, 3]
     // if( chroma_format_idc == 3 ) {
@@ -29,6 +30,7 @@ pub struct ProfileIdcRelated {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct PicOrderCntType1 {
     pub delta_pic_order_always_zero_flag: bool, // u(1)
     pub offset_for_non_ref_pic: i64,            // se(v)
@@ -39,6 +41,7 @@ pub struct PicOrderCntType1 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct FrameCropping {
     pub frame_crop_left_offset: u64,   // ue(v)
     pub frame_crop_right_offset: u64,  // ue(v)
@@ -46,9 +49,9 @@ pub struct FrameCropping {
     pub frame_crop_bottom_offset: u64, // ue(v)
 }
 
-/// @see: Recommendation  ITU-T H.264 (V15) (08/2024)   – Coding of moving video
-/// Section 7.3.2.1.1 Sequence parameter set data syntax
+/// Sequence parameter set data.
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 #[wire(name = "h264_sps")]
 #[wire_scope(rbsp)]
 pub struct Sps {

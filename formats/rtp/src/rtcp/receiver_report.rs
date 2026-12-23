@@ -15,7 +15,7 @@ use super::{
 };
 
 #[derive(Debug, Default, Clone, WireSchema)]
-#[wire(name = "rtcp_receiver_report")]
+#[wire(name = "rtcp_receiver_report", spec = media_standards::RFC3550, syntax = "6.4.2")]
 pub struct RtcpReceiverReport {
     #[wire(hex)]
     pub sender_ssrc: u32,

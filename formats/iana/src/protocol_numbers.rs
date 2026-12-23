@@ -1,5 +1,6 @@
-use crate::rfc_url;
 use std::fmt;
+
+use wire_codec::{SpecRef, ValueInfo, ValueKey, ValueStatus};
 
 /// https://www.iana.org/assignments/protocol-numbers/protocol-numbers.xhtml
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,7 +40,7 @@ impl fmt::Debug for Protocol {
                 .field("keyword", &p.keyword)
                 .field("protocol_name", &p.protocol_name)
                 .field("ipv6_extension_header", &p.ipv6_extension_header)
-                .field("reference", &p.reference)
+                .field("refs", &p.refs)
                 .field("deprecated", &p.deprecated)
                 .finish()
         } else {
@@ -55,7 +56,9 @@ pub struct ProtocolInfo {
     pub keyword: &'static str,
     pub protocol_name: &'static str,
     pub ipv6_extension_header: bool,
-    pub reference: &'static str,
+    pub refs: &'static [SpecRef],
+    /// Original registry attribution when it is not a standard.
+    pub registration_note: Option<&'static str>,
     pub deprecated: bool,
 }
 
@@ -83,7 +86,7 @@ pub trait ProtocolNumberStatic {
     const KEYWORD: &'static str;
     const PROTOCOL_NAME: &'static str;
     const IPV6_EXTENSION_HEADER: bool;
-    const REFERENCE: &'static str;
+    const REFS: &'static [SpecRef];
     const DEPRECATED: bool;
 }
 
@@ -102,7 +105,7 @@ pub fn from_protocol(protocol: Protocol) -> Option<&'static ProtocolInfo> {
 }
 
 macro_rules! define_protocol_numbers {
-    ($(($number:expr, $name:ident, $deprecated:expr, $protocol:expr, $ipv6:expr, $reference:expr)),* $(,)?) => {
+    ($(($number:expr, $name:ident, $deprecated:expr, $protocol:expr, $ipv6:expr, $refs:expr $(, $note:literal)?)),* $(,)?) => {
         $(
             #[allow(non_camel_case_types)]
             pub struct $name;
@@ -121,7 +124,7 @@ macro_rules! define_protocol_numbers {
                         .field("protocol_name", &$protocol)
                         .field("ipv6_extension_header", &$ipv6)
                         .field("deprecated", &$deprecated)
-                        .field("reference", &$reference)
+                        .field("refs", &Self::REFS)
                         .finish()
                 }
             }
@@ -132,7 +135,7 @@ macro_rules! define_protocol_numbers {
                 const KEYWORD: &'static str = stringify!($name);
                 const PROTOCOL_NAME: &'static str = $protocol;
                 const IPV6_EXTENSION_HEADER: bool = $ipv6;
-                const REFERENCE: &'static str = $reference;
+                const REFS: &'static [SpecRef] = $refs;
                 const DEPRECATED: bool = $deprecated;
             }
         )*
@@ -145,7 +148,8 @@ macro_rules! define_protocol_numbers {
                     keyword: stringify!($name),
                     protocol_name: $protocol,
                     ipv6_extension_header: $ipv6,
-                    reference: $reference,
+                    refs: $refs,
+                    registration_note: registration_note!($($note)?),
                     deprecated: $deprecated,
                 },
             )*
@@ -160,7 +164,7 @@ define_protocol_numbers!(
         false,
         "IPv6 Hop-by-Hop Option",
         true,
-        rfc_url!(rfc8200)
+        refs!(RFC8200)
     ),
     (
         1,
@@ -168,7 +172,7 @@ define_protocol_numbers!(
         false,
         "Internet Control Message",
         false,
-        rfc_url!(rfc792)
+        refs!(RFC792)
     ),
     (
         2,
@@ -176,32 +180,19 @@ define_protocol_numbers!(
         false,
         "Internet Group Management",
         false,
-        rfc_url!(rfc1112)
+        refs!(RFC1112)
     ),
-    (3, GGP, false, "Gateway-to-Gateway", false, rfc_url!(rfc823)),
-    (
-        4,
-        IPv4,
-        false,
-        "IPv4 encapsulation",
-        false,
-        rfc_url!(rfc2003)
-    ),
-    (5, ST, false, "Stream", false, rfc_url!(rfc1190, rfc1819)),
-    (
-        6,
-        TCP,
-        false,
-        "Transmission Control",
-        false,
-        rfc_url!(rfc9293)
-    ),
+    (3, GGP, false, "Gateway-to-Gateway", false, refs!(RFC823)),
+    (4, IPv4, false, "IPv4 encapsulation", false, refs!(RFC2003)),
+    (5, ST, false, "Stream", false, refs!(RFC1190, RFC1819)),
+    (6, TCP, false, "Transmission Control", false, refs!(RFC9293)),
     (
         7,
         CBT,
         false,
         "CBT",
         false,
+        &[],
         "[Tony Ballardie](mailto:A.Ballardie&cs.ucl.ac.uk)"
     ),
     (
@@ -210,11 +201,8 @@ define_protocol_numbers!(
         false,
         "Exterior Gateway Protocol",
         false,
-        concat!(
-            rfc_url!(rfc888),
-            ",",
-            "[David Mills](mailto:Mills&huey.udel.edu)"
-        )
+        refs!(RFC888),
+        "[David Mills](mailto:Mills&huey.udel.edu)"
     ),
     (
         9,
@@ -222,6 +210,7 @@ define_protocol_numbers!(
         false,
         "any private interior gateway (used by Cisco for their IGRP)",
         false,
+        &[],
         "[Internet Assigned Numbers Authority](mailto:iana&iana.org)"
     ),
     (
@@ -230,6 +219,7 @@ define_protocol_numbers!(
         false,
         "BBN RCC Monitoring",
         false,
+        &[],
         "[Steve Chipman](mailto:Chipman&f.bbn.com)"
     ),
     (
@@ -238,11 +228,8 @@ define_protocol_numbers!(
         false,
         "Network Voice Protocol",
         false,
-        concat!(
-            rfc_url!(rfc741),
-            ",",
-            "[Steve Casner](mailto:casner&isi.edu)"
-        )
+        refs!(RFC741),
+        "[Steve Casner](mailto:casner&isi.edu)"
     ),
     (
         12,
@@ -250,6 +237,7 @@ define_protocol_numbers!(
         false,
         "PUP",
         false,
+        &[],
         "[Boggs, D., J. Shoch, E. Taft, and R. Metcalfe, \"PUP: An Internetwork Architecture\", XEROX Palo Alto Research Center, CSL-79-10, July 1979; also in IEEE Transactions on Communication, Volume COM-28, Number 4, April 1980.][[XEROX]]"
     ),
     (
@@ -258,6 +246,7 @@ define_protocol_numbers!(
         true,
         "ARGUS",
         false,
+        &[],
         "[Robert W. Scheifler](mailto:rscheifler&comcast.net)"
     ),
     (
@@ -266,6 +255,7 @@ define_protocol_numbers!(
         false,
         "EMCON",
         false,
+        &[],
         "[Bich Nguyen](mailto:bitnguyen&gmail.com)"
     ),
     (
@@ -274,6 +264,7 @@ define_protocol_numbers!(
         false,
         "Cross Net Debugger",
         false,
+        &[],
         "[Haverty, J., \"XNET Formats for Internet Protocol Version 4\", IEN 158, October 1980.][Jack Haverty](mailto:jhaverty&oracle.com)"
     ),
     (
@@ -282,6 +273,7 @@ define_protocol_numbers!(
         false,
         "Chaos",
         false,
+        &[],
         "[J. Noel Chiappa](mailto:JNC&xx.lcs.mit.edu)"
     ),
     (
@@ -290,7 +282,8 @@ define_protocol_numbers!(
         false,
         "User Datagram",
         false,
-        concat!(rfc_url!(rfc768), ",", "[Jon Postel](mailto:postel&isi.edu)")
+        refs!(RFC768),
+        "[Jon Postel](mailto:postel&isi.edu)"
     ),
     (
         18,
@@ -298,6 +291,7 @@ define_protocol_numbers!(
         false,
         "Multiplexing",
         false,
+        &[],
         "[Cohen, D. and J. Postel, \"Multiplexing Protocol\", IEN 90, USC/Information Sciences Institute, May 1979.][Jon Postel](mailto:postel&isi.edu)"
     ),
     (
@@ -306,6 +300,7 @@ define_protocol_numbers!(
         false,
         "DCN Measurement Subsystems",
         false,
+        &[],
         "[David Mills](mailto:Mills&huey.udel.edu)"
     ),
     (
@@ -314,11 +309,8 @@ define_protocol_numbers!(
         false,
         "Host Monitoring",
         false,
-        concat!(
-            rfc_url!(rfc869),
-            ",",
-            "[Bob Hinden](mailto:bob.hinden&gmail.com)"
-        )
+        refs!(RFC869),
+        "[Bob Hinden](mailto:bob.hinden&gmail.com)"
     ),
     (
         21,
@@ -326,6 +318,7 @@ define_protocol_numbers!(
         false,
         "Packet Radio Measurement",
         false,
+        &[],
         "[Zaw-Sing Su](mailto:ZSu&tsca.istc.sri.)"
     ),
     (
@@ -334,6 +327,7 @@ define_protocol_numbers!(
         false,
         "XEROX NS IDP",
         false,
+        &[],
         "[\"The Ethernet, A Local Area Network: Data Link Layer and Physical Layer Specification\", \
     AA-K759B-TK, Digital Equipment Corporation, Maynard, MA. \
     Also as: \"The Ethernet - A Local Area Network\", Version 1.0, Digital Equipment Corporation, \
@@ -349,6 +343,7 @@ define_protocol_numbers!(
         false,
         "Trunk-1",
         false,
+        &[],
         "[Barry Boehm](mailto:boehm&arpa.mil)"
     ),
     (
@@ -357,6 +352,7 @@ define_protocol_numbers!(
         false,
         "Trunk-2",
         false,
+        &[],
         "[Barry Boehm](mailto:boehm&arpa.mil)"
     ),
     (
@@ -365,6 +361,7 @@ define_protocol_numbers!(
         false,
         "Leaf-1",
         false,
+        &[],
         "[Barry Boehm](mailto:boehm&arpa.mil)"
     ),
     (
@@ -373,6 +370,7 @@ define_protocol_numbers!(
         false,
         "Leaf-2",
         false,
+        &[],
         "[Barry Boehm](mailto:boehm&arpa.mil)"
     ),
     (
@@ -381,11 +379,8 @@ define_protocol_numbers!(
         false,
         "Reliable Data Protocol",
         false,
-        concat!(
-            rfc_url!(rfc908),
-            ",",
-            "[Bob Hinden](mailto:bob.hinden&gmail.com)"
-        )
+        refs!(RFC908),
+        "[Bob Hinden](mailto:bob.hinden&gmail.com)"
     ),
     (
         28,
@@ -393,11 +388,8 @@ define_protocol_numbers!(
         false,
         "Internet Reliable Transaction",
         false,
-        concat!(
-            rfc_url!(rfc938),
-            ",",
-            "[Trudy Miller](mailto:Trudy&acc.com)"
-        )
+        refs!(RFC938),
+        "[Trudy Miller](mailto:Trudy&acc.com)"
     ),
     (
         29,
@@ -405,11 +397,8 @@ define_protocol_numbers!(
         false,
         "ISO Transport Protocol Class 4",
         false,
-        concat!(
-            rfc_url!(rfc905),
-            ",",
-            "[Robert Cole](mailto:robert&CS.UCL.AC.UK)"
-        )
+        refs!(RFC905),
+        "[Robert Cole](mailto:robert&CS.UCL.AC.UK)"
     ),
     (
         30,
@@ -417,11 +406,8 @@ define_protocol_numbers!(
         false,
         "Bulk Data Transfer Protocol",
         false,
-        concat!(
-            rfc_url!(rfc969),
-            ",",
-            "[David Clark](mailto:ddc&lcs.mit.edu)"
-        )
+        refs!(RFC969),
+        "[David Clark](mailto:ddc&lcs.mit.edu)"
     ),
     (
         31,
@@ -429,6 +415,7 @@ define_protocol_numbers!(
         false,
         "MFE Network Services Protocol",
         false,
+        &[],
         "[Shuttleworth, B., \"A Documentary of MFENet, a National Computer Network\", \
     UCRL-52317, Lawrence Livermore Labs, Livermore, California, June 1977.]\
     [Barry Howard](mailto:Howard&nmfecc.llnl.gov)"
@@ -439,6 +426,7 @@ define_protocol_numbers!(
         false,
         "MERIT Internodal Protocol",
         false,
+        &[],
         "[Hans-Werner Braun](mailto:HWB&mcr.umich.edu)"
     ),
     (
@@ -447,7 +435,7 @@ define_protocol_numbers!(
         false,
         "Datagram Congestion Control Protocol",
         false,
-        rfc_url!(rfc4340)
+        refs!(RFC4340)
     ),
     (
         34,
@@ -455,6 +443,7 @@ define_protocol_numbers!(
         false,
         "Third Party Connect Protocol",
         false,
+        &[],
         "[Stuart A. Friedberg](mailto:stuart&cs.wisc.edu)"
     ),
     (
@@ -463,6 +452,7 @@ define_protocol_numbers!(
         false,
         "Inter-Domain Policy Routing Protocol",
         false,
+        &[],
         "[Martha Steenstrup](mailto:MSteenst&bbn.com)"
     ),
     (
@@ -471,6 +461,7 @@ define_protocol_numbers!(
         false,
         "XTP",
         false,
+        &[],
         "[Greg Chesson](mailto:Greg&sgi.com)"
     ),
     (
@@ -479,6 +470,7 @@ define_protocol_numbers!(
         false,
         "Datagram Delivery Protocol",
         false,
+        &[],
         "[Wesley Craig](mailto:Wesley.Craig&terminator.cc.umich.edu)"
     ),
     (
@@ -487,6 +479,7 @@ define_protocol_numbers!(
         false,
         "IDPR Control Message Transport Proto",
         false,
+        &[],
         "[Martha Steenstrup](mailto:MSteenst&bbn.com)"
     ),
     (
@@ -495,6 +488,7 @@ define_protocol_numbers!(
         false,
         "TP++ Transport Protocol",
         false,
+        &[],
         "[Dirk Fromhein](mailto:df&watershed.com)"
     ),
     (
@@ -503,22 +497,17 @@ define_protocol_numbers!(
         false,
         "IL Transport Protocol",
         false,
+        &[],
         "[Dave Presotto](mailto:presotto&plan9.att.com)"
     ),
-    (
-        41,
-        IPv6,
-        false,
-        "IPv6 encapsulation",
-        false,
-        rfc_url!(rfc2473)
-    ),
+    (41, IPv6, false, "IPv6 encapsulation", false, refs!(RFC2473)),
     (
         42,
         SDRP,
         false,
         "Source Demand Routing Protocol",
         false,
+        &[],
         "[Deborah Estrin](mailto:estrin&usc.edu)"
     ),
     (
@@ -527,6 +516,7 @@ define_protocol_numbers!(
         false,
         "Routing Header for IPv6",
         true,
+        &[],
         "[Steve Deering](mailto:deering&parc.xerox.com)"
     ),
     (
@@ -535,6 +525,7 @@ define_protocol_numbers!(
         false,
         "Fragment Header for IPv6",
         true,
+        &[],
         "[Steve Deering](mailto:deering&parc.xerox.com)"
     ),
     (
@@ -543,6 +534,7 @@ define_protocol_numbers!(
         false,
         "Inter-Domain Routing Protocol",
         false,
+        &[],
         "[Sue Hares](mailto:skh&merit.edu)"
     ),
     (
@@ -551,11 +543,8 @@ define_protocol_numbers!(
         false,
         "Reservation Protocol",
         false,
-        concat!(
-            rfc_url!(rfc2205, rfc3209),
-            ",",
-            "[Bob Braden](mailto:braden&isi.edu)"
-        )
+        refs!(RFC2205, RFC3209),
+        "[Bob Braden](mailto:braden&isi.edu)"
     ),
     (
         47,
@@ -563,7 +552,8 @@ define_protocol_numbers!(
         false,
         "Generic Routing Encapsulation",
         false,
-        concat!(rfc_url!(rfc2784), ",", "[Tony Li](mailto:tony.li&tony.li)")
+        refs!(RFC2784),
+        "[Tony Li](mailto:tony.li&tony.li)"
     ),
     (
         48,
@@ -571,31 +561,25 @@ define_protocol_numbers!(
         false,
         "Dynamic Source Routing Protocol",
         false,
-        rfc_url!(rfc4728)
+        refs!(RFC4728)
     ),
-    (49, BNA, false, "BNA", false, "[Gary Salamon]"),
+    (49, BNA, false, "BNA", false, &[], "[Gary Salamon]"),
     (
         50,
         ESP,
         false,
         "Encap Security Payload",
         true,
-        rfc_url!(rfc4303)
+        refs!(RFC4303)
     ),
-    (
-        51,
-        AH,
-        false,
-        "Authentication Header",
-        true,
-        rfc_url!(rfc4302)
-    ),
+    (51, AH, false, "Authentication Header", true, refs!(RFC4302)),
     (
         52,
         I_NLSP,
         false,
         "Integrated Net Layer Security TUBA",
         false,
+        &[],
         "[K. Robert Glenn](mailto:glenn&osi.ncsl.nist.gov)"
     ),
     (
@@ -604,6 +588,7 @@ define_protocol_numbers!(
         true,
         "IP with Encryption",
         false,
+        &[],
         "[John Ioannidis](mailto:ji&tla.org)"
     ),
     (
@@ -612,7 +597,7 @@ define_protocol_numbers!(
         false,
         "NBMA Address Resolution Protocol",
         false,
-        rfc_url!(rfc1735)
+        refs!(RFC1735)
     ),
     (
         55,
@@ -620,11 +605,8 @@ define_protocol_numbers!(
         false,
         "Minimal IPv4 Encapsulation",
         false,
-        concat!(
-            rfc_url!(rfc2004),
-            ",",
-            "[Charlie Perkins](mailto:perk&watson.ibm.com)"
-        )
+        refs!(RFC2004),
+        "[Charlie Perkins](mailto:perk&watson.ibm.com)"
     ),
     (
         56,
@@ -632,6 +614,7 @@ define_protocol_numbers!(
         false,
         "Transport Layer Security Protocol using Kryptonet key management",
         false,
+        &[],
         "[Christer Oberg](mailto:chg&bull.se)"
     ),
     (
@@ -640,23 +623,17 @@ define_protocol_numbers!(
         false,
         "SKIP",
         false,
+        &[],
         "[Tom Markson](mailto:markson&osmosys.ingog.com)"
     ),
-    (
-        58,
-        IPv6_ICMP,
-        false,
-        "ICMP for IPv6",
-        false,
-        rfc_url!(rfc8200)
-    ),
+    (58, IPv6_ICMP, false, "ICMP for IPv6", false, refs!(RFC8200)),
     (
         59,
         IPv6_NoNxt,
         false,
         "No Next Header for IPv6",
         false,
-        rfc_url!(rfc8200)
+        refs!(RFC8200)
     ),
     (
         60,
@@ -664,7 +641,7 @@ define_protocol_numbers!(
         false,
         "Destination Options for IPv6",
         true,
-        rfc_url!(rfc8200)
+        refs!(RFC8200)
     ),
     (
         61,
@@ -672,6 +649,7 @@ define_protocol_numbers!(
         false,
         "any host internal protocol",
         false,
+        &[],
         "[Internet Assigned Numbers Authority](mailto:iana&iana.org)"
     ),
     (
@@ -680,6 +658,7 @@ define_protocol_numbers!(
         false,
         "CFTP",
         false,
+        &[],
         "[Forsdick, H., \"CFTP\", Network Message, Bolt Beranek and Newman, January 1982.]\
     [Harry Forsdick](mailto:Forsdick&bbn.com)"
     ),
@@ -689,6 +668,7 @@ define_protocol_numbers!(
         false,
         "any local network",
         false,
+        &[],
         "[Internet Assigned Numbers Authority](mailto:iana&iana.org)"
     ),
     (
@@ -697,15 +677,17 @@ define_protocol_numbers!(
         false,
         "SATNET and Backroom EXPAK",
         false,
+        &[],
         "[Steven Blumenthal](mailto:BLUMENTHAL&vax.bbn.com)"
     ),
-    (65, KRYPTOLAN, false, "Kryptolan", false, "[Paul Liu]"),
+    (65, KRYPTOLAN, false, "Kryptolan", false, &[], "[Paul Liu]"),
     (
         66,
         RVD,
         false,
         "MIT Remote Virtual Disk Protocol",
         false,
+        &[],
         "[Michael Greenwald](mailto:Greenwald&scrc-stony-brook.symbolics.com)"
     ),
     (
@@ -714,6 +696,7 @@ define_protocol_numbers!(
         false,
         "Internet Pluribus Packet Core",
         false,
+        &[],
         "[Steven Blumenthal](mailto:BLUMENTHAL&vax.bbn.com)"
     ),
     (
@@ -722,6 +705,7 @@ define_protocol_numbers!(
         false,
         "any distributed file system",
         false,
+        &[],
         "[Internet Assigned Numbers Authority](mailto:iana&iana.org)"
     ),
     (
@@ -730,6 +714,7 @@ define_protocol_numbers!(
         false,
         "SATNET Monitoring",
         false,
+        &[],
         "[Steven Blumenthal](mailto:BLUMENTHAL&vax.bbn.com)"
     ),
     (
@@ -738,6 +723,7 @@ define_protocol_numbers!(
         false,
         "VISA Protocol",
         false,
+        &[],
         "[Gene Tsudik](mailto:tsudik&usc.edu)"
     ),
     (
@@ -746,6 +732,7 @@ define_protocol_numbers!(
         false,
         "Internet Packet Core Utility",
         false,
+        &[],
         "[Steven Blumenthal](mailto:BLUMENTHAL&vax.bbn.com)"
     ),
     (
@@ -754,6 +741,7 @@ define_protocol_numbers!(
         false,
         "Computer Protocol Network Executive",
         false,
+        &[],
         "[David Mittnacht]"
     ),
     (
@@ -762,6 +750,7 @@ define_protocol_numbers!(
         false,
         "Computer Protocol Heart Beat",
         false,
+        &[],
         "[David Mittnacht]"
     ),
     (
@@ -770,6 +759,7 @@ define_protocol_numbers!(
         false,
         "Wang Span Network",
         false,
+        &[],
         "[Victor Dafoulas]"
     ),
     (
@@ -778,6 +768,7 @@ define_protocol_numbers!(
         false,
         "Packet Video Protocol",
         false,
+        &[],
         "[Steve Casner](mailto:casner&isi.edu)"
     ),
     (
@@ -786,6 +777,7 @@ define_protocol_numbers!(
         false,
         "Backroom SATNET Monitoring",
         false,
+        &[],
         "[Steven Blumenthal](mailto:BLUMENTHAL&vax.bbn.com)"
     ),
     (
@@ -794,6 +786,7 @@ define_protocol_numbers!(
         false,
         "SUN ND PROTOCOL-Temporary",
         false,
+        &[],
         "[William Melohn](mailto:Melohn&sun.com)"
     ),
     (
@@ -802,6 +795,7 @@ define_protocol_numbers!(
         false,
         "WIDEBAND Monitoring",
         false,
+        &[],
         "[Steven Blumenthal](mailto:BLUMENTHAL&vax.bbn.com)"
     ),
     (
@@ -810,6 +804,7 @@ define_protocol_numbers!(
         false,
         "WIDEBAND EXPAK",
         false,
+        &[],
         "[Steven Blumenthal](mailto:BLUMENTHAL&vax.bbn.com)"
     ),
     (
@@ -818,6 +813,7 @@ define_protocol_numbers!(
         false,
         "ISO Internet Protocol",
         false,
+        &[],
         "[Marshall T. Rose](mailto:mrose&dbc.mtview.ca.us)"
     ),
     (
@@ -826,6 +822,7 @@ define_protocol_numbers!(
         false,
         "VMTP",
         false,
+        &[],
         "[Dave Cheriton](mailto:cheriton&pescadero.stanford.edu)"
     ),
     (
@@ -834,15 +831,17 @@ define_protocol_numbers!(
         false,
         "SECURE-VMTP",
         false,
+        &[],
         "[Dave Cheriton](mailto:cheriton&pescadero.stanford.edu)"
     ),
-    (83, VINES, false, "VINES", false, "[Brian Horn]"),
+    (83, VINES, false, "VINES", false, &[], "[Brian Horn]"),
     (
         84,
         IPTM,
         false,
         "Internet Protocol Traffic Manager",
         false,
+        &[],
         "[Jim Stevens](mailto:jasteven&rockwellcollins.com),\
     note: Until March 2023, value 84 was also assigned to TTP (Transaction Transport Protocol)."
     ),
@@ -852,6 +851,7 @@ define_protocol_numbers!(
         false,
         "NSFNET-IGP",
         false,
+        &[],
         "[Hans-Werner Braun](mailto:HWB&mcr.umich.edu)"
     ),
     (
@@ -860,6 +860,7 @@ define_protocol_numbers!(
         false,
         "Dissimilar Gateway Protocol",
         false,
+        &[],
         "[M/A-COM Government Systems, \"Dissimilar Gateway Protocol Specification, Draft Version\", \
     Contract no. CS901145, November 16, 1987.][Mike_Little]"
     ),
@@ -869,20 +870,18 @@ define_protocol_numbers!(
         false,
         "TCF",
         false,
+        &[],
         "[Guillermo A. Loyola](mailto:LOYOLA&ibm.com)"
     ),
-    (88, EIGRP, false, "EIGRP", false, rfc_url!(rfc7868)),
+    (88, EIGRP, false, "EIGRP", false, refs!(RFC7868)),
     (
         89,
         OSPFIGP,
         false,
         "OSPFIGP",
         false,
-        concat!(
-            rfc_url!(rfc1583, rfc2328, rfc5340),
-            ",",
-            "[John Moy](mailto:jmoy&proteon.com)"
-        )
+        refs!(RFC1583, RFC2328, RFC5340),
+        "[John Moy](mailto:jmoy&proteon.com)"
     ),
     (
         90,
@@ -890,6 +889,7 @@ define_protocol_numbers!(
         false,
         "Sprite RPC Protocol",
         false,
+        &[],
         "[Welch, B., \"The Sprite Remote Procedure Call System\", \
     Technical Report, UCB/Computer Science Dept., 86/302, University of California at Berkeley, June 1986.][Bruce Willins]"
     ),
@@ -899,6 +899,7 @@ define_protocol_numbers!(
         false,
         "Locus Address Resolution Protocol",
         false,
+        &[],
         "[Brian Horn]"
     ),
     (
@@ -907,6 +908,7 @@ define_protocol_numbers!(
         false,
         "Multicast Transport Protocol",
         false,
+        &[],
         "[Susie Armstrong](mailto:Armstrong.wbst128&xerox.com)"
     ),
     (
@@ -915,6 +917,7 @@ define_protocol_numbers!(
         false,
         "AX.25 Frames",
         false,
+        &[],
         "[Brian Kantor](mailto:brian&ucsd.edu)"
     ),
     (
@@ -923,6 +926,7 @@ define_protocol_numbers!(
         false,
         "IP-within-IP Encapsulation Protocol",
         false,
+        &[],
         "[John Ioannidis](mailto:ji&tla.org)"
     ),
     (
@@ -931,6 +935,7 @@ define_protocol_numbers!(
         true,
         "Mobile Internetworking Control Pro.",
         false,
+        &[],
         "[John Ioannidis](mailto:ji&tla.org)"
     ),
     (
@@ -939,6 +944,7 @@ define_protocol_numbers!(
         false,
         "Semaphore Communications Sec. Pro.",
         false,
+        &[],
         "[Howard Hart](mailto:hch&hybrid.com)"
     ),
     (
@@ -947,7 +953,7 @@ define_protocol_numbers!(
         false,
         "Ethernet-within-IP Encapsulation",
         false,
-        rfc_url!(rfc3378)
+        refs!(RFC3378)
     ),
     (
         98,
@@ -955,11 +961,8 @@ define_protocol_numbers!(
         false,
         "Encapsulation Header",
         false,
-        concat!(
-            rfc_url!(rfc1241),
-            ",",
-            "[Robert Woodburn](mailto:woody&cseic.saic.com)"
-        )
+        refs!(RFC1241),
+        "[Robert Woodburn](mailto:woody&cseic.saic.com)"
     ),
     (
         99,
@@ -967,15 +970,17 @@ define_protocol_numbers!(
         false,
         "any private encryption scheme",
         false,
+        &[],
         "[Internet Assigned Numbers Authority](mailto:iana&iana.org)"
     ),
-    (100, GMTP, false, "GMTP", false, "[[RXB5]]"),
+    (100, GMTP, false, "GMTP", false, &[], "[[RXB5]]"),
     (
         101,
         IFMP,
         false,
         "Ipsilon Flow Management Protocol",
         false,
+        &[],
         "[Bob Hinden](mailto:bob.hinden&gmail.com),[November 1995, 1997.]"
     ),
     (
@@ -984,6 +989,7 @@ define_protocol_numbers!(
         false,
         "PNNI over IP",
         false,
+        &[],
         "[Ross Callon](mailto:rcallon&baynetworks.com)"
     ),
     (
@@ -992,11 +998,8 @@ define_protocol_numbers!(
         false,
         "Protocol Independent Multicast",
         false,
-        concat!(
-            rfc_url!(rfc7761),
-            ",",
-            "[Dino Farinacci](mailto:dino&cisco.com)"
-        )
+        refs!(RFC7761),
+        "[Dino Farinacci](mailto:dino&cisco.com)"
     ),
     (
         104,
@@ -1004,6 +1007,7 @@ define_protocol_numbers!(
         false,
         "ARIS",
         false,
+        &[],
         "[Nancy Feldman](mailto:nkf&vnet.ibm.com)"
     ),
     (
@@ -1012,6 +1016,7 @@ define_protocol_numbers!(
         false,
         "SCPS",
         false,
+        &[],
         "[Robert Durst](mailto:durst&mitre.org)"
     ),
     (
@@ -1020,6 +1025,7 @@ define_protocol_numbers!(
         false,
         "QNX",
         false,
+        &[],
         "[Michael Hunter](mailto:mphunter&qnx.com)"
     ),
     (
@@ -1028,6 +1034,7 @@ define_protocol_numbers!(
         false,
         "Active Networks",
         false,
+        &[],
         "[Bob Braden](mailto:braden&isi.edu)"
     ),
     (
@@ -1036,7 +1043,7 @@ define_protocol_numbers!(
         false,
         "IP Payload Compression Protocol",
         false,
-        rfc_url!(rfc2393)
+        refs!(RFC2393)
     ),
     (
         109,
@@ -1044,6 +1051,7 @@ define_protocol_numbers!(
         false,
         "Sitara Networks Protocol",
         false,
+        &[],
         "[Manickam R. Sridhar](mailto:msridhar&sitaranetworks.com)"
     ),
     (
@@ -1052,6 +1060,7 @@ define_protocol_numbers!(
         false,
         "Compaq Peer Protocol",
         false,
+        &[],
         "[Victor Volpe](mailto:vvolpe&smtp.microcom.com)"
     ),
     (
@@ -1060,6 +1069,7 @@ define_protocol_numbers!(
         false,
         "IPX in IP",
         false,
+        &[],
         "[CJ Lee](mailto:cj_lee&novell.com)"
     ),
     (
@@ -1068,7 +1078,7 @@ define_protocol_numbers!(
         false,
         "Virtual Router Redundancy Protocol",
         false,
-        rfc_url!(rfc9568)
+        refs!(RFC9568)
     ),
     (
         113,
@@ -1076,6 +1086,7 @@ define_protocol_numbers!(
         false,
         "PGM Reliable Transport Protocol",
         false,
+        &[],
         "[Tony Speakman](mailto:speakman&cisco.com)"
     ),
     (
@@ -1084,6 +1095,7 @@ define_protocol_numbers!(
         false,
         "any 0-hop protocol",
         false,
+        &[],
         "[Internet Assigned Numbers Authority](mailto:iana&iana.org)"
     ),
     (
@@ -1092,11 +1104,8 @@ define_protocol_numbers!(
         false,
         "Layer Two Tunneling Protocol",
         false,
-        concat!(
-            rfc_url!(rfc3931),
-            ",",
-            "[Bernard Aboba](mailto:bernarda&microsoft.com)"
-        )
+        refs!(RFC3931),
+        "[Bernard Aboba](mailto:bernarda&microsoft.com)"
     ),
     (
         116,
@@ -1104,6 +1113,7 @@ define_protocol_numbers!(
         false,
         "D-II Data Exchange (DDX)",
         false,
+        &[],
         "[John Worley](mailto:worley&milehigh.net)"
     ),
     (
@@ -1112,6 +1122,7 @@ define_protocol_numbers!(
         false,
         "Interactive Agent Transfer Protocol",
         false,
+        &[],
         "[John Murphy](mailto:john.m.murphy&mci.com)"
     ),
     (
@@ -1120,6 +1131,7 @@ define_protocol_numbers!(
         false,
         "Schedule Transfer Protocol",
         false,
+        &[],
         "[Jean-Michel Pittet](mailto:jmp&gandalf.engr.sgi.com)"
     ),
     (
@@ -1128,6 +1140,7 @@ define_protocol_numbers!(
         false,
         "SpectraLink Radio Protocol",
         false,
+        &[],
         "[Mark Hamilton](mailto:mah&spectralink.com)"
     ),
     (
@@ -1136,6 +1149,7 @@ define_protocol_numbers!(
         false,
         "UTI",
         false,
+        &[],
         "[Peter Lothberg](mailto:roll&stupi.se)"
     ),
     (
@@ -1144,6 +1158,7 @@ define_protocol_numbers!(
         false,
         "Simple Message Protocol",
         false,
+        &[],
         "[Leif Ekblad](mailto:leif&rdos.net)"
     ),
     (
@@ -1152,8 +1167,8 @@ define_protocol_numbers!(
         true,
         "Simple Multicast Protocol",
         false,
-        "[Jon Crowcroft](mailto:jon&cs.ucl.ac.uk),\
-[draft-perlman-simple-multicast-03](https://datatracker.ietf.org/doc/draft-perlman-simple-multicast/03/)"
+        refs!(SIMPLE_MULTICAST_03),
+        "[Jon Crowcroft](mailto:jon&cs.ucl.ac.uk)"
     ),
     (
         123,
@@ -1161,6 +1176,7 @@ define_protocol_numbers!(
         false,
         "Performance Transparency Protocol",
         false,
+        &[],
         "[Michael Welzl](mailto:michael&tk.uni-linz.ac.at)"
     ),
     (
@@ -1169,6 +1185,7 @@ define_protocol_numbers!(
         false,
         "",
         false,
+        &[],
         "[Tony Przygienda](mailto:prz&siara.com)"
     ),
     (
@@ -1177,6 +1194,7 @@ define_protocol_numbers!(
         false,
         "",
         false,
+        &[],
         "[Criag Partridge](mailto:craig&bbn.com)"
     ),
     (
@@ -1185,6 +1203,7 @@ define_protocol_numbers!(
         false,
         "Combat Radio Transport Protocol",
         false,
+        &[],
         "[Robert Sautter](mailto:rsautter&acdnj.itt.com)"
     ),
     (
@@ -1193,6 +1212,7 @@ define_protocol_numbers!(
         false,
         "Combat Radio User Datagram",
         false,
+        &[],
         "[Robert Sautter](mailto:rsautter&acdnj.itt.com)"
     ),
     (
@@ -1201,15 +1221,17 @@ define_protocol_numbers!(
         false,
         "",
         false,
+        &[],
         "[Kurt Waber](mailto:kurt.waber&swisscom.com)"
     ),
-    (129, IPLT, false, "", false, "[[Hollbach]]"),
+    (129, IPLT, false, "", false, &[], "[[Hollbach]]"),
     (
         130,
         SPS,
         false,
         "Secure Packet Shield",
         false,
+        &[],
         "[Bill McIntosh](mailto:BMcIntosh&fortresstech.com)"
     ),
     (
@@ -1218,6 +1240,7 @@ define_protocol_numbers!(
         false,
         "Private IP Encapsulation within IP",
         false,
+        &[],
         "[Bernhard Petri](mailto:bernhard.petri&siemens.com)"
     ),
     (
@@ -1226,6 +1249,7 @@ define_protocol_numbers!(
         false,
         "Stream Control Transmission Protocol",
         false,
+        &[],
         "[Randall R. Stewart](mailto:rrs&lakerest.net)"
     ),
     (
@@ -1234,40 +1258,30 @@ define_protocol_numbers!(
         false,
         "Fibre Channel",
         false,
-        concat!(
-            "[Murali Rajagopal](mailto:murali&gadzoox.com)",
-            ",",
-            rfc_url!(rfc6172)
-        )
+        refs!(RFC6172),
+        "[Murali Rajagopal](mailto:murali&gadzoox.com)"
     ),
-    (134, RSVP_E2E_IGNORE, false, "", false, rfc_url!(rfc3175)),
-    (135, Mobility_Header, false, "", true, rfc_url!(rfc6275)),
-    (136, UDPLite, false, "", false, rfc_url!(rfc3828)),
-    (137, MPLS_in_IP, false, "", false, rfc_url!(rfc4023)),
-    (
-        138,
-        manet,
-        false,
-        "MANET Protocols",
-        false,
-        rfc_url!(rfc5498)
-    ),
+    (134, RSVP_E2E_IGNORE, false, "", false, refs!(RFC3175)),
+    (135, Mobility_Header, false, "", true, refs!(RFC6275)),
+    (136, UDPLite, false, "", false, refs!(RFC3828)),
+    (137, MPLS_in_IP, false, "", false, refs!(RFC4023)),
+    (138, manet, false, "MANET Protocols", false, refs!(RFC5498)),
     (
         139,
         HIP,
         false,
         "Host Identity Protocol",
         true,
-        rfc_url!(rfc7401)
+        refs!(RFC7401)
     ),
-    (140, Shim6, false, "Shim6 Protocol", true, rfc_url!(rfc5533)),
+    (140, Shim6, false, "Shim6 Protocol", true, refs!(RFC5533)),
     (
         141,
         WESP,
         false,
         "Wrapped Encapsulating Security Payload",
         false,
-        rfc_url!(rfc5840)
+        refs!(RFC5840)
     ),
     (
         142,
@@ -1275,16 +1289,16 @@ define_protocol_numbers!(
         false,
         "Robust Header Compression",
         false,
-        rfc_url!(rfc5858)
+        refs!(RFC5858)
     ),
-    (143, Ethernet, false, "Ethernet", false, rfc_url!(rfc8986)),
+    (143, Ethernet, false, "Ethernet", false, refs!(RFC8986)),
     (
         144,
         AGGFRAG,
         false,
         "AGGFRAG encapsulation payload for ESP",
         false,
-        rfc_url!(rfc9347)
+        refs!(RFC9347)
     ),
     (
         145,
@@ -1292,7 +1306,7 @@ define_protocol_numbers!(
         false,
         "Network Service Header",
         false,
-        rfc_url!(rfc9491)
+        refs!(RFC9491)
     ),
     (
         146,
@@ -1300,6 +1314,7 @@ define_protocol_numbers!(
         false,
         "Homa",
         false,
+        &[],
         "[HomaModule],\
 [John Ousterhout](mailto:john.ousterhout&gmail.com)"
     ),
@@ -1309,8 +1324,26 @@ define_protocol_numbers!(
         false,
         "Bit-stream Emulation",
         true,
-        rfc_url!(rfc9801)
+        refs!(RFC9801)
     ),
+);
+
+inspect_registry!(
+    Protocol,
+    "iana.protocol_number",
+    IANA_PROTOCOL_NUMBERS,
+    REGISTERED_PROTOCOLS,
+    |row| ValueInfo {
+        key: ValueKey::Exact(row.decimal as u64),
+        label: row.keyword,
+        summary: Some(row.protocol_name),
+        status: if row.deprecated {
+            ValueStatus::Deprecated
+        } else {
+            ValueStatus::Assigned
+        },
+        refs: row.refs,
+    }
 );
 
 #[cfg(test)]

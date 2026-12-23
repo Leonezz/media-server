@@ -9,7 +9,7 @@ pub mod packet_size;
 pub mod reader;
 pub mod writer;
 #[derive(WireSchema)]
-#[wire(name = "access_unit")]
+#[wire(name = "access_unit", spec = media_standards::RFC3640, syntax = "3.2.3")]
 pub struct AccessUnit {
     #[wire(skip)]
     pub header: AuHeader,
@@ -32,7 +32,7 @@ impl fmt::Debug for AccessUnit {
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "access_unit_fragment")]
+#[wire(name = "access_unit_fragment", spec = media_standards::RFC3640, syntax = "3.2.3.1")]
 pub struct AccessUnitFragment {
     #[wire(skip)]
     pub header: AuHeader,
@@ -68,7 +68,7 @@ impl AccessUnitFragment {
 /// |-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, WireSchema)]
-#[wire(name = "access_unit_section")]
+#[wire(name = "access_unit_section", spec = media_standards::RFC3640, syntax = "3.2.3")]
 #[wire_scope(fragment)]
 #[wire_scope(access_unit)]
 pub struct AccessUnitSection {

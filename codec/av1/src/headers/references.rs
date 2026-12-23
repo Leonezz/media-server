@@ -9,13 +9,17 @@ use crate::{
 };
 
 #[derive(WireSchema)]
-#[wire(name = "frame_references")]
+#[wire(name = "frame_references", spec = media_standards::AV1, syntax = "5.9.2")]
 #[wire_transient(frame_refs_short_signaling)]
 #[wire_transient(last_frame_idx)]
 #[wire_transient(gold_frame_idx)]
 #[wire_scope(reference)]
 #[wire_transient(ref_frame_idx)]
-#[wire_computed(derived_ref_frame_idx, rename = "ref_frame_idx")]
+#[wire_computed(
+    derived_ref_frame_idx,
+    rename = "ref_frame_idx",
+    id = "derived_ref_frame_idx"
+)]
 #[wire_transient(delta_frame_id_minus_1)]
 #[wire_computed(order_hint)]
 #[wire_scope(size_reference)]

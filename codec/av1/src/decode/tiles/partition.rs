@@ -4,6 +4,7 @@ use wire_codec::WireSchema;
 use super::{Leaf, Result, TileError, cdf::Model, state::Reader};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_scope(partition_node)]
 #[wire_scope(block)]
 #[wire_transient(partition)]

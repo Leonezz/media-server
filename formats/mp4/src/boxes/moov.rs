@@ -23,9 +23,9 @@ use crate::{
     },
 };
 
-/// ISO/IEC 14496-12 §8.6.5 `EditBox` (`edts`).
+/// `EditBox` (`edts`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "edts")]
+#[wire(name = "edts", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.5")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -77,9 +77,9 @@ impl WireEncode for EditBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.5.1 `SampleTableBox` (`stbl`).
+/// `SampleTableBox` (`stbl`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stbl")]
+#[wire(name = "stbl", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.1")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -286,9 +286,9 @@ impl WireEncode for SampleTableBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.4.4 `MediaInformationBox` (`minf`).
+/// `MediaInformationBox` (`minf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "minf")]
+#[wire(name = "minf", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.4")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -414,9 +414,9 @@ impl MediaInformationBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.4.1 `MediaBox` (`mdia`).
+/// `MediaBox` (`mdia`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mdia")]
+#[wire(name = "mdia", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.1")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -517,9 +517,9 @@ impl WireEncode for MediaBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.3.1 `TrackBox` (`trak`).
+/// `TrackBox` (`trak`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "trak")]
+#[wire(name = "trak", spec = media_standards::ISO_14496_12_2022, syntax = "8.3.1")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -648,9 +648,9 @@ impl WireEncode for TrackBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.2.1 `MovieBox` (`moov`).
+/// `MovieBox` (`moov`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "moov")]
+#[wire(name = "moov", spec = media_standards::ISO_14496_12_2022, syntax = "8.2.1")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]

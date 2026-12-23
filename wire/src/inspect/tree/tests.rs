@@ -11,7 +11,9 @@ const ROOT_DESC: FieldDescriptor = FieldDescriptor {
     role: FieldRole::Scope,
     display: DisplayHint::Default,
     unit: None,
-    doc: None,
+    key: "test/outer@1",
+    semantics: &crate::Semantics::NONE,
+    owner: None,
 };
 const PAYLOAD_DESC: FieldDescriptor = FieldDescriptor {
     name: "payload",
@@ -19,7 +21,9 @@ const PAYLOAD_DESC: FieldDescriptor = FieldDescriptor {
     role: FieldRole::Transient,
     display: DisplayHint::Default,
     unit: Some("bytes"),
-    doc: None,
+    key: "test/payload@1",
+    semantics: &crate::Semantics::NONE,
+    owner: None,
 };
 const TAIL_DESC: FieldDescriptor = FieldDescriptor {
     name: "tail",
@@ -27,7 +31,9 @@ const TAIL_DESC: FieldDescriptor = FieldDescriptor {
     role: FieldRole::Stored,
     display: DisplayHint::Default,
     unit: None,
-    doc: None,
+    key: "test/tail@1",
+    semantics: &crate::Semantics::NONE,
+    owner: None,
 };
 const CHILD_ROOT_DESC: FieldDescriptor = FieldDescriptor {
     name: "inner",
@@ -35,7 +41,9 @@ const CHILD_ROOT_DESC: FieldDescriptor = FieldDescriptor {
     role: FieldRole::Scope,
     display: DisplayHint::Default,
     unit: None,
-    doc: None,
+    key: "test/inner@1",
+    semantics: &crate::Semantics::NONE,
+    owner: None,
 };
 const CHILD_FIELD_DESC: FieldDescriptor = FieldDescriptor {
     name: "profile",
@@ -43,7 +51,9 @@ const CHILD_FIELD_DESC: FieldDescriptor = FieldDescriptor {
     role: FieldRole::Stored,
     display: DisplayHint::Default,
     unit: None,
-    doc: None,
+    key: "test/profile@1",
+    semantics: &crate::Semantics::NONE,
+    owner: None,
 };
 
 #[test]

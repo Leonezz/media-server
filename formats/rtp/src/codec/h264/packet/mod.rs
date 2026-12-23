@@ -75,7 +75,7 @@ impl AvcParameters {
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_packet")]
+#[wire(name = "rtp_h264_packet", spec = media_standards::RFC6184, syntax = "5")]
 #[wire_transient(padding_bytes)]
 pub struct RtpH264Packet {
     pub header: RtpHeader,

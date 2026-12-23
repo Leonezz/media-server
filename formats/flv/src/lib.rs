@@ -24,6 +24,57 @@ mod tests {
     };
 
     #[test]
+    fn declared_tag_and_packet_codes_agree_with_typed_decoding() {
+        use wire_codec::{InspectLabel, InspectValues};
+
+        fn check<T: InspectLabel + InspectValues + TryFrom<u8>>() {
+            for code in 0..=u8::MAX {
+                let entry = T::TABLE.lookup(u64::from(code));
+                match T::try_from(code) {
+                    Ok(typed) => {
+                        assert_eq!(entry, typed.value_info());
+                        assert_eq!(entry.unwrap().label, typed.inspect_label().unwrap());
+                    }
+                    Err(_) => assert!(entry.is_none()),
+                }
+            }
+        }
+        check::<FLVTagType>();
+        check::<AVCPacketType>();
+    }
+
+    #[test]
+    fn aac_semantics_keep_the_original_code_even_when_the_decoder_normalizes_it() {
+        use wire_codec::{InspectLabel, SyntaxValue};
+
+        use crate::tag::audio_tag_header::{AACPacketType, AudioTagHeader};
+
+        for code in 0..=u8::MAX {
+            let raw = [0xaf, code];
+            let report = AudioTagHeader::inspect_slice(&raw);
+            let AudioTagHeader::Legacy(header) = report.parsed.unwrap() else {
+                panic!("expected a legacy AAC packet")
+            };
+            let typed = header.aac_packet_type.unwrap();
+            let node = report.tree.find_by_path("aac_packet_type").unwrap();
+            assert_eq!(node.span.byte_range(), 1..2);
+            assert_eq!(node.value, SyntaxValue::UInt(u64::from(code)));
+            if code <= 1 {
+                assert_eq!(node.value_info(), typed.value_info());
+                assert_eq!(
+                    node.value_info().unwrap().label,
+                    typed.inspect_label().unwrap()
+                );
+            } else {
+                // The legacy decoder folds every nonzero byte into AACRaw.
+                assert_eq!(typed, AACPacketType::AACRaw);
+                assert!(node.value_info().is_none());
+                assert!(node.semantics().refs().next().is_some());
+            }
+        }
+    }
+
+    #[test]
     fn video_composition_time_is_signed_and_round_trips_all_three_bytes() {
         use wire_codec::SyntaxValue;
 
@@ -82,6 +133,12 @@ mod tests {
         let encoded_script = script_tag.encode_to_bytes().unwrap();
         let hdr_report = FLVTagHeader::inspect_slice(&encoded_script[..FLVTagHeader::LEN]);
         assert!(hdr_report.is_ok(), "tree:\n{}", hdr_report.tree);
+        let kind = hdr_report.tree.find_by_path("tag_flags.tag_type").unwrap();
+        assert_eq!(kind.value_info().unwrap().label, "Script");
+        assert_eq!(
+            kind.semantics().refs().next().unwrap().citation(),
+            "Adobe Flash Video Annex E.4.1"
+        );
         assert_eq!(
             hdr_report
                 .tree

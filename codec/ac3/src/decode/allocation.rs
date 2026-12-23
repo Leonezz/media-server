@@ -12,6 +12,7 @@ use super::{
 use crate::Ac3Error;
 
 #[derive(WireSchema)]
+#[wire(id = "bit_allocation")]
 #[wire_transient(baie)]
 #[wire_transient(sdcycod)]
 #[wire_transient(fdcycod)]

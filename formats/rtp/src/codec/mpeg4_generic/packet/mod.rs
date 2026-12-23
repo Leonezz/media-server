@@ -18,7 +18,7 @@ use super::{
 };
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_mpeg4_generic_packet")]
+#[wire(name = "rtp_mpeg4_generic_packet", spec = media_standards::RFC3640, syntax = "3.2")]
 pub struct RtpMpeg4GenericPacket {
     #[wire(skip)]
     pub header: RtpHeader,

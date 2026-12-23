@@ -14,7 +14,7 @@ pub mod writer;
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///         Payload for the "Set Chunk Size" protocol message
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_set_chunk_size")]
+#[wire(name = "rtmp_set_chunk_size", spec = media_standards::ADOBE_RTMP, syntax = "5.4.1")]
 pub struct SetChunkSize {
     pub chunk_size: u32, // 31 bits, in [1, 0xFFFFFF]
 }
@@ -26,7 +26,7 @@ pub struct SetChunkSize {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///         Payload for the "Abort Message" protocol message
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_abort_message")]
+#[wire(name = "rtmp_abort_message", spec = media_standards::ADOBE_RTMP, syntax = "5.4.2")]
 pub struct AbortMessage {
     pub chunk_stream_id: u32,
 }
@@ -38,7 +38,7 @@ pub struct AbortMessage {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///        Payload for the "Acknowledgement" protocol message
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_acknowledgement")]
+#[wire(name = "rtmp_acknowledgement", spec = media_standards::ADOBE_RTMP, syntax = "5.4.3")]
 pub struct Acknowledgement {
     pub sequence_number: u32,
 }
@@ -50,7 +50,7 @@ pub struct Acknowledgement {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ///  Payload for the "Window Acknowledgement Size" protocol message
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_window_ack_size")]
+#[wire(name = "rtmp_window_ack_size", spec = media_standards::ADOBE_RTMP, syntax = "5.4.4")]
 pub struct WindowAckSize {
     pub size: u32,
 }
@@ -119,14 +119,14 @@ impl TryFrom<u8> for SetPeerBandWidthLimitType {
 /// +-+-+-+-+-+-+-+-+
 ///       Payload for the "Set Peer Bandwidth" protocol message
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtmp_set_peer_bandwidth")]
+#[wire(name = "rtmp_set_peer_bandwidth", spec = media_standards::ADOBE_RTMP, syntax = "5.4.5")]
 pub struct SetPeerBandwidth {
     pub size: u32,
     pub limit_type: SetPeerBandWidthLimitType,
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtmp_protocol_control_message")]
+#[wire(name = "rtmp_protocol_control_message", spec = media_standards::ADOBE_RTMP, syntax = "5.4")]
 #[wire_scope(body)]
 pub enum ProtocolControlMessage {
     SetChunkSize(SetChunkSize),

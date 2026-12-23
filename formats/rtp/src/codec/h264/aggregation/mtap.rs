@@ -51,7 +51,7 @@ impl<T: Into<u32>> From<(NalUnit, u8, T)> for MtapNalUnit<T> {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_mtap16")]
+#[wire(name = "rtp_h264_mtap16", spec = media_standards::RFC6184, syntax = "5.7.2")]
 #[wire_transient(nal_size)]
 #[wire_transient(don_diff)]
 #[wire_transient(ts_offset)]
@@ -154,7 +154,7 @@ impl WireEncode for Mtap16Format {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_mtap24")]
+#[wire(name = "rtp_h264_mtap24", spec = media_standards::RFC6184, syntax = "5.7.2")]
 #[wire_transient(nal_size)]
 #[wire_transient(don_diff)]
 #[wire_transient(ts_offset)]

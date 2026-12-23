@@ -12,9 +12,9 @@ use crate::{
     header::{FullBoxHeader, RawBox, decode_child_boxes, encode_box, finish_exact_sub},
 };
 
-/// ISO/IEC 23001-7 §8.1 `ProtectionSystemSpecificHeaderBox` (`pssh` FullBox payload).
+/// `ProtectionSystemSpecificHeaderBox` (`pssh` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "pssh")]
+#[wire(name = "pssh", spec = media_standards::ISO_23001_7_2023, syntax = "8.1")]
 #[wire_transient(kid_count)]
 #[wire_transient(data_size)]
 pub struct ProtectionSystemSpecificHeaderBox {
@@ -117,9 +117,9 @@ impl WireEncode for ProtectionSystemSpecificHeaderBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.2 `OriginalFormatBox` (`frma`).
+/// `OriginalFormatBox` (`frma`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "frma")]
+#[wire(name = "frma", spec = media_standards::ISO_14496_12_2022, syntax = "8.12.3")]
 pub struct OriginalFormatBox {
     #[wire(fourcc)]
     pub data_format: FourCC,
@@ -155,9 +155,9 @@ impl WireEncode for OriginalFormatBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.5 `SchemeTypeBox` (`schm` FullBox payload).
+/// `SchemeTypeBox` (`schm` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "schm")]
+#[wire(name = "schm", spec = media_standards::ISO_14496_12_2022, syntax = "8.12.6")]
 pub struct SchemeTypeBox {
     pub full_header: FullBoxHeader,
     #[wire(fourcc)]
@@ -247,9 +247,9 @@ impl WireEncode for SchemeTypeBox {
     }
 }
 
-/// ISO/IEC 23001-7 §8.2 `TrackEncryptionBox` (`tenc` FullBox payload).
+/// `TrackEncryptionBox` (`tenc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "tenc")]
+#[wire(name = "tenc", spec = media_standards::ISO_23001_7_2023, syntax = "8.2")]
 #[wire_transient(reserved)]
 #[wire_scope(pattern)]
 #[wire_transient(pattern_reserved)]
@@ -374,9 +374,9 @@ impl WireEncode for TrackEncryptionBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.6 `SchemeInformationBox` (`schi`).
+/// `SchemeInformationBox` (`schi`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "schi")]
+#[wire(name = "schi", spec = media_standards::ISO_14496_12_2022, syntax = "8.12.7")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -434,9 +434,9 @@ impl WireEncode for SchemeInformationBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.12.1 `ProtectionSchemeInfoBox` (`sinf`).
+/// `ProtectionSchemeInfoBox` (`sinf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sinf")]
+#[wire(name = "sinf", spec = media_standards::ISO_14496_12_2022, syntax = "8.12.2")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -520,9 +520,9 @@ impl WireEncode for ProtectionSchemeInfoBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.8 `SampleAuxiliaryInformationSizesBox` (`saiz` FullBox payload).
+/// `SampleAuxiliaryInformationSizesBox` (`saiz` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "saiz")]
+#[wire(name = "saiz", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.8")]
 pub struct SampleAuxiliaryInformationSizesBox {
     pub full_header: FullBoxHeader,
     #[wire(fourcc)]
@@ -643,9 +643,9 @@ impl WireEncode for SampleAuxiliaryInformationSizesBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.9 `SampleAuxiliaryInformationOffsetsBox` (`saio` FullBox payload).
+/// `SampleAuxiliaryInformationOffsetsBox` (`saio` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "saio")]
+#[wire(name = "saio", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.9")]
 #[wire_transient(entry_count)]
 pub struct SampleAuxiliaryInformationOffsetsBox {
     pub full_header: FullBoxHeader,
@@ -779,9 +779,9 @@ pub struct SampleEncryptionEntry {
     pub subsamples: Vec<SampleEncryptionSubsample>,
 }
 
-/// ISO/IEC 23001-7 §7.2 `SampleEncryptionBox` (`senc` FullBox payload).
+/// `SampleEncryptionBox` (`senc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "senc")]
+#[wire(name = "senc", spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
 pub struct SampleEncryptionBox {
     pub full_header: FullBoxHeader,
     pub sample_count: u32,

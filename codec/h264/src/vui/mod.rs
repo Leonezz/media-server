@@ -10,6 +10,7 @@ mod test_vui;
 pub mod writer;
 
 #[derive(Debug, Clone, Copy, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
 pub struct AspectRatioInfoExtendedSAR {
     pub sar_width: u16,  // u(16)
     pub sar_height: u16, // u(16)
@@ -93,6 +94,7 @@ impl From<AspectRatioIdc> for u8 {
 }
 
 #[derive(Debug, Clone, Copy, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
 pub struct AspectRatioInfo {
     pub aspect_ratio_idc: AspectRatioIdc, // u(8), see: Table E-1 – Meaning of sample aspect ratio indicator
     // if aspect_ratio_idc == Extended_SAR {
@@ -101,6 +103,7 @@ pub struct AspectRatioInfo {
 }
 
 #[derive(Debug, Clone, Copy, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
 pub struct ColourDescription {
     pub colour_primaries: u8, // u(8), see: Table E-3 – Colour primaries interpretation using colour_primaries syntax element
     pub transfer_characteristics: u8, // u(8), see: Table E-4 – Transfer characteristics interpretation using transfer_characteristics syntax element
@@ -155,6 +158,7 @@ impl From<VideoFormat> for u8 {
 }
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
 pub struct VideoSignalType {
     pub video_format: VideoFormat, // u(3), see: Table E-2 – Meaning of video_format
     pub video_full_range_flag: bool, // u(1)
@@ -166,12 +170,14 @@ pub struct VideoSignalType {
 }
 
 #[derive(Debug, Clone, Copy, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
 pub struct ChromaLocInfo {
     pub chroma_sample_loc_type_top_field: u8, // ue(v), in [0, 5]
     pub chroma_sample_loc_type_bottom_field: u8, // ue(v), in [0, 5]
 }
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
 pub struct TimingInfo {
     pub num_units_in_tick: u32,      // u(32), in (0, )
     pub time_scale: u32,             // u(32), in (0, )
@@ -179,6 +185,7 @@ pub struct TimingInfo {
 }
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
 pub struct BitstreamRestriction {
     pub motion_vectors_over_pic_boundaries_flag: bool, // u(1),
     pub max_bytes_per_pic_denom: u8,                   // ue(v), in [0, 16]
@@ -189,9 +196,9 @@ pub struct BitstreamRestriction {
     pub max_dec_frame_buffering: u64,                  // ue(v)
 }
 
-/// @see: Recommendation  ITU-T H.264 (V15) (08/2024)   – Coding of moving video
-/// Section E.1.1 VUI parameters syntax
+/// VUI parameters.
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
 #[wire(name = "h264_vui_parameters")]
 #[wire_scope(rbsp)]
 pub struct VuiParameters {

@@ -28,7 +28,7 @@ use crate::codec::h264::{errors::RtpH264Error, util};
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_stap_a")]
+#[wire(name = "rtp_h264_stap_a", spec = media_standards::RFC6184, syntax = "5.7.1")]
 #[wire_transient(nal_size)]
 #[wire_transient(nal_header)]
 #[wire_transient(nal_unit)]
@@ -101,7 +101,7 @@ impl WireEncode for StapAFormat {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_stap_b")]
+#[wire(name = "rtp_h264_stap_b", spec = media_standards::RFC6184, syntax = "5.7.1")]
 #[wire_transient(nal_size)]
 #[wire_transient(nal_header)]
 #[wire_transient(nal_unit)]

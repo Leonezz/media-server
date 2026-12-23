@@ -24,7 +24,7 @@ pub const EXTMAP_URI_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_RTP_STREAM_ID;
 pub const EXTMAP_URI_REPAIRED_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_REPAIRED_RTP_STREAM_ID;
 
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_extmap")]
+#[wire(name = "sdp_extmap", spec = media_standards::RFC8285, syntax = "5")]
 pub struct ExtMap {
     pub id: u16,
     pub direction: Option<String>,

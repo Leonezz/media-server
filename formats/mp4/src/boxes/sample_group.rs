@@ -40,9 +40,9 @@ impl InspectLabel for SampleDependencyFlags {
     }
 }
 
-/// ISO/IEC 14496-12 §8.6.4 `SampleDependencyTypeBox` (`sdtp` FullBox payload).
+/// `SampleDependencyTypeBox` (`sdtp` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sdtp")]
+#[wire(name = "sdtp", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.4")]
 pub struct SampleDependencyTypeBox {
     pub full_header: FullBoxHeader,
     pub samples: Vec<SampleDependencyFlags>,
@@ -95,7 +95,7 @@ impl WireEncode for SampleDependencyTypeBox {
 
 /// Entry inside `SampleToGroupBox` (`sbgp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sbgp_entry")]
+#[wire(name = "sbgp_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.9.2")]
 pub struct SampleToGroupEntry {
     pub sample_count: u32,
     pub group_description_index: u32,
@@ -114,9 +114,9 @@ impl WireInspect for SampleToGroupEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.9.2 `SampleToGroupBox` (`sbgp` FullBox payload).
+/// `SampleToGroupBox` (`sbgp` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sbgp")]
+#[wire(name = "sbgp", spec = media_standards::ISO_14496_12_2022, syntax = "8.9.2")]
 #[wire_transient(entry_count)]
 pub struct SampleToGroupBox {
     pub full_header: FullBoxHeader,
@@ -203,7 +203,7 @@ impl WireEncode for SampleToGroupBox {
 
 /// Entry payload inside `SampleGroupDescriptionBox` (`sgpd`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sgpd_entry")]
+#[wire(name = "sgpd_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.9.3")]
 pub struct SampleGroupDescriptionEntry {
     pub payload: Bytes,
 }
@@ -219,9 +219,9 @@ impl SampleGroupDescriptionEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.9.3 `SampleGroupDescriptionBox` (`sgpd` FullBox payload).
+/// `SampleGroupDescriptionBox` (`sgpd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sgpd")]
+#[wire(name = "sgpd", spec = media_standards::ISO_14496_12_2022, syntax = "8.9.3")]
 #[wire_transient(entry_count)]
 #[wire_transient(description_length)]
 #[wire_transient(entry_payload)]

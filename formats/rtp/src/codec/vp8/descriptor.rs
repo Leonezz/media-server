@@ -325,9 +325,9 @@ impl From<Vp8TemporalKeyField> for u8 {
     }
 }
 
-/// Normative RFC 7741 §4.2 VP8 RTP Payload Descriptor (`1..=6` octets).
+/// VP8 RTP Payload Descriptor (`1..=6` octets).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vp8_payload_descriptor")]
+#[wire(name = "vp8_payload_descriptor", spec = media_standards::RFC7741, syntax = "4.2")]
 #[wire_transient(header_byte)]
 #[wire_transient(x)]
 #[wire_transient(r1)]

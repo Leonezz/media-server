@@ -128,7 +128,7 @@ impl From<FuIndicator> for u8 {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "rtp_h264_fu_a")]
+#[wire(name = "rtp_h264_fu_a", spec = media_standards::RFC6184, syntax = "5.8")]
 pub struct FUAPacket {
     #[wire(skip)]
     pub indicator: FuIndicator,
@@ -204,7 +204,7 @@ impl WireEncode for FUAPacket {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_fu_b")]
+#[wire(name = "rtp_h264_fu_b", spec = media_standards::RFC6184, syntax = "5.8")]
 pub struct FUBPacket {
     #[wire(skip)]
     pub indicator: FuIndicator,
@@ -270,7 +270,7 @@ impl WireEncode for FUBPacket {
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_fragmented_unit")]
+#[wire(name = "rtp_h264_fragmented_unit", spec = media_standards::RFC6184, syntax = "5.8")]
 pub enum FragmentedUnit {
     FuA(FUAPacket),
     FuB(FUBPacket),

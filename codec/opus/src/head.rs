@@ -346,8 +346,9 @@ impl AmbisonicsLayout {
     }
 }
 
-/// Normative RFC 7845 §5.1.1 & RFC 8486 Channel Mapping Family and multistream routing table.
+/// Opus channel mapping family and multistream routing table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[wire(spec = media_standards::RFC7845, syntax = "5.1.1", reference(spec = media_standards::RFC8486, role = semantics))]
 #[wire(name = "channel_mapping_table")]
 #[wire_transient(stream_count)]
 #[wire_transient(coupled_count)]
@@ -767,10 +768,15 @@ fn validate_mapping_entries(
     Ok(())
 }
 
-/// RFC 7845 §5.1 Opus Identification Header (`OpusHead`).
+/// Opus Identification Header (`OpusHead`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "opus_head")]
-#[wire_transient(magic_signature, doc = "MUST be b\"OpusHead\"")]
+#[wire(name = "opus_head", spec = media_standards::RFC7845, syntax = "5.1")]
+#[wire_transient(
+    magic_signature,
+    doc = "Identification header signature.",
+    note = "Must be OpusHead.",
+    constraint = "5.1"
+)]
 #[wire_transient(mapping_family)]
 pub struct OpusHead {
     pub version: OpusHeadVersion,
@@ -778,8 +784,8 @@ pub struct OpusHead {
     /// Number of samples (at 48 kHz) to discard from decoder output at startup.
     #[wire(unit = "samples")]
     pub pre_skip: u16,
-    /// Informational original input sample rate in Hz (`None` = `0` / unspecified per RFC 7845 §5.1.1).
-    #[wire(unit = "Hz")]
+    /// Original input sample rate. Zero denotes an unspecified rate.
+    #[wire(unit = "Hz", semantics = "5.1")]
     pub input_sample_rate: Option<NonZeroU32>,
     /// Output gain in Q7.8 dB ([`Q7_8Db::UNITY`] for `0 dB`).
     pub output_gain: Q7_8Db,

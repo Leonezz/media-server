@@ -26,12 +26,12 @@ pub const TAG_R128_ALBUM_GAIN: &str = "R128_ALBUM_GAIN";
 /// Maximum comment count accepted to prevent excessive allocation on malformed untrusted inputs.
 const MAX_COMMENT_COUNT: usize = 4_096;
 
-/// Validated Vorbis/Opus `FIELD=VALUE` user comment tag (RFC 7845 §5.2).
+/// Validated Vorbis/Opus `FIELD=VALUE` user comment tag.
 ///
 /// Field names consist of printable ASCII `0x20..=0x7D` excluding `'='` (`0x3D`) and are
 /// compared case-insensitively per Vorbis Comment / RFC 7845 §5.2 rules.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "comment")]
+#[wire(name = "comment", spec = media_standards::RFC7845, syntax = "5.2")]
 #[wire_transient(delimiter)]
 pub struct OpusCommentTag {
     pub field: String,
@@ -116,9 +116,9 @@ impl fmt::Display for OpusCommentTag {
     }
 }
 
-/// RFC 7845 §5.2 Comment Header (`OpusTags`).
+/// Comment Header (`OpusTags`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "opus_tags")]
+#[wire(name = "opus_tags", spec = media_standards::RFC7845, syntax = "5.2")]
 #[wire_transient(magic_signature, doc = "MUST be b\"OpusTags\"")]
 #[wire_transient(vendor_length, unit = "bytes")]
 #[wire_transient(user_comment_list_length)]

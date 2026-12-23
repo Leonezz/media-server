@@ -111,6 +111,7 @@ impl Probability {
 macro_rules! contexts {
     ($($name:ident : $n:literal => $values:expr;)*) => {
         #[derive(WireSchema)]
+        #[wire(id = "hevc_cabac_decision", spec = media_standards::H265_V11, semantics = "9.3")]
         $(#[wire_transient($name)])*
         struct Decision;
 
@@ -150,6 +151,7 @@ pub(super) use tables::Models;
 use tables::{LPS_RANGE, NEXT_LPS};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::H265_V11, syntax = "7.3.8", semantics = "9.3")]
 #[wire(name = "slice_segment_data")]
 #[wire_transient(substream)]
 #[wire_scope(coding_tree_unit)]

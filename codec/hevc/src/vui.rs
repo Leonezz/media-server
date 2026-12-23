@@ -8,6 +8,7 @@ use crate::slice::ue;
 const MAX_UE: u64 = u32::MAX as u64 - 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 #[wire_transient(aspect_ratio_info_present_flag)]
 #[wire_transient(aspect_ratio_idc)]
 #[wire_transient(sar_width)]
@@ -137,6 +138,7 @@ pub(crate) struct Delays {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
 #[wire_transient(sub_pic_hrd_params_present_flag)]
 #[wire_transient(tick_divisor_minus2)]
 #[wire_transient(du_cpb_removal_delay_increment_length_minus1)]

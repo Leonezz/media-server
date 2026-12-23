@@ -7,7 +7,7 @@ use super::{FrameHeader, GlobalMotion, invalid, inverse_recenter};
 use crate::errors::Av1CodecResult;
 
 #[derive(WireSchema)]
-#[wire(name = "global_motion_params")]
+#[wire(name = "global_motion_params", spec = media_standards::AV1, syntax = "5.9.24")]
 #[wire_scope(reference)]
 #[wire_transient(is_global)]
 #[wire_transient(is_rot_zoom)]

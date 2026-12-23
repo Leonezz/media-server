@@ -13,7 +13,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "stts_entry")]
+#[wire(name = "stts_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.2")]
 pub struct SttsEntry {
     pub sample_count: u32,
     #[wire(unit = "ticks")]
@@ -33,9 +33,9 @@ impl WireInspect for SttsEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.6.1.2 `TimeToSampleBox` (`stts` FullBox payload).
+/// `TimeToSampleBox` (`stts` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stts")]
+#[wire(name = "stts", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.2")]
 #[wire_transient(entry_count)]
 pub struct TimeToSampleBox {
     pub full_header: FullBoxHeader,
@@ -96,7 +96,7 @@ impl WireEncode for TimeToSampleBox {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "ctts_entry_v0")]
+#[wire(name = "ctts_entry_v0", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.3")]
 pub struct CttsEntryV0 {
     pub sample_count: u32,
     #[wire(unit = "ticks")]
@@ -117,7 +117,7 @@ impl WireInspect for CttsEntryV0 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "ctts_entry_v1")]
+#[wire(name = "ctts_entry_v1", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.3")]
 pub struct CttsEntryV1 {
     pub sample_count: u32,
     #[wire(unit = "ticks")]
@@ -143,9 +143,9 @@ pub enum CttsEntries {
     V1(Vec<CttsEntryV1>),
 }
 
-/// ISO/IEC 14496-12 §8.6.1.3 `CompositionOffsetBox` (`ctts` FullBox payload).
+/// `CompositionOffsetBox` (`ctts` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ctts")]
+#[wire(name = "ctts", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.1.3")]
 #[wire_transient(entry_count)]
 pub struct CompositionOffsetBox {
     pub full_header: FullBoxHeader,
@@ -231,7 +231,7 @@ impl WireEncode for CompositionOffsetBox {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "stsc_entry")]
+#[wire(name = "stsc_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.4")]
 pub struct StscEntry {
     pub first_chunk: NonZeroU32,
     pub samples_per_chunk: u32,
@@ -267,9 +267,9 @@ impl WireInspect for StscEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.4 `SampleToChunkBox` (`stsc` FullBox payload).
+/// `SampleToChunkBox` (`stsc` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stsc")]
+#[wire(name = "stsc", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.4")]
 #[wire_transient(entry_count)]
 pub struct SampleToChunkBox {
     pub full_header: FullBoxHeader,
@@ -339,9 +339,9 @@ pub enum SampleSizeMode {
     Variable(Vec<u32>),
 }
 
-/// ISO/IEC 14496-12 §8.7.3.2 `SampleSizeBox` (`stsz` FullBox payload).
+/// `SampleSizeBox` (`stsz` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stsz")]
+#[wire(name = "stsz", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.3.2")]
 #[wire_transient(sample_size, unit = "bytes")]
 #[wire_transient(sample_count)]
 #[wire_transient(entry_size, unit = "bytes")]
@@ -454,9 +454,9 @@ impl WireEncode for SampleSizeBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.3.3 `CompactSampleSizeBox` (`stz2` FullBox payload).
+/// `CompactSampleSizeBox` (`stz2` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stz2")]
+#[wire(name = "stz2", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.3.3")]
 #[wire_transient(padding)]
 #[wire_transient(reserved)]
 #[wire_transient(sample_count)]
@@ -586,9 +586,9 @@ impl WireEncode for CompactSampleSizeBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.5 `ChunkOffsetBox` (`stco` 32-bit or `co64` 64-bit).
+/// `ChunkOffsetBox` (`stco` 32-bit or `co64` 64-bit).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "chunk_offset_box")]
+#[wire(name = "chunk_offset_box", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.5")]
 #[wire_transient(entry_count)]
 pub struct ChunkOffsetBox {
     pub full_header: FullBoxHeader,
@@ -668,9 +668,9 @@ impl ChunkOffsetBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.6.2 `SyncSampleBox` (`stss` FullBox payload, 1-based sample numbers).
+/// `SyncSampleBox` (`stss` FullBox payload, 1-based sample numbers).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stss")]
+#[wire(name = "stss", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.2")]
 #[wire_transient(entry_count)]
 #[wire_scope(entry)]
 pub struct SyncSampleBox {

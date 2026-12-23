@@ -14,6 +14,7 @@ use super::{
 };
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_transient(all_zero)]
 #[wire_transient(intra_tx_type)]
 #[wire_transient(inter_tx_type)]

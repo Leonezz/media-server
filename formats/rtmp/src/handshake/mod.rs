@@ -9,13 +9,13 @@ pub mod reader;
 pub mod writer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtmp_c0s0_packet")]
+#[wire(name = "rtmp_c0s0_packet", spec = media_standards::ADOBE_RTMP, syntax = "5.2.2")]
 pub struct C0S0Packet {
     pub version: Version,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtmp_c1s1_packet")]
+#[wire(name = "rtmp_c1s1_packet", spec = media_standards::ADOBE_RTMP, syntax = "5.2.3")]
 pub struct C1S1Packet {
     pub timestamp: time::Duration,
     pub zeros: u32,
@@ -23,7 +23,7 @@ pub struct C1S1Packet {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtmp_c2s2_packet")]
+#[wire(name = "rtmp_c2s2_packet", spec = media_standards::ADOBE_RTMP, syntax = "5.2.4")]
 pub struct C2S2Packet {
     pub timestamp: time::Duration,
     pub timestamp2: time::Duration,

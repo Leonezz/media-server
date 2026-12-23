@@ -1,0 +1,10 @@
+[package]
+name = "media-standards"
+description = "Edition-pinned standards and registry references for media syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+wire-codec = { workspace = true }

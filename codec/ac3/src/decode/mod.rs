@@ -183,6 +183,7 @@ impl Decoder {
 struct Pending<'a>(&'a mut Decoder);
 
 #[derive(WireSchema)]
+#[wire(id = "frame")]
 #[wire_scope(bits)]
 #[wire_scope(audblk)]
 #[wire_scope(fill)]

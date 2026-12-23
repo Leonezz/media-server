@@ -7,6 +7,7 @@ use wire_codec::{BitCursor, FieldSpec, SyntaxTree, WireCodecError, WireCodecResu
 use crate::{slice::AvcParameterSets, sps::Sps, vui::hrd_parameters::HrdParameters};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
 #[wire_transient(seq_parameter_set_id)]
 #[wire_scope(nal_hrd)]
 #[wire_scope(vcl_hrd)]

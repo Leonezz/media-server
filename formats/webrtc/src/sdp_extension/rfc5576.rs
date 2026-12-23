@@ -10,7 +10,7 @@ use sdp_formats::{
 use super::rfc8830::Msid;
 
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_ssrc")]
+#[wire(name = "sdp_ssrc", spec = media_standards::RFC5576, syntax = "4.1")]
 pub struct Ssrc {
     pub id: u32,
     pub attribute: String,
@@ -164,9 +164,9 @@ impl fmt::Display for SsrcGroupSemantics {
     }
 }
 
-/// RFC 5576 §4.2 `a=ssrc-group:<semantics> <ssrc-id> ...` attribute.
+/// `a=ssrc-group:<semantics> <ssrc-id> ...` attribute.
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_ssrc_group")]
+#[wire(name = "sdp_ssrc_group", spec = media_standards::RFC5576, syntax = "4.2")]
 pub struct SsrcGroup {
     pub semantics: SsrcGroupSemantics,
     #[wire(rename = "ssrc")]

@@ -8,8 +8,9 @@ use sdp_formats::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_group")]
+#[wire(name = "sdp_group", spec = media_standards::RFC5888, syntax = "5")]
 pub struct Group {
+    #[wire(reference(spec = media_standards::RFC8843, role = informative, clause = "5"))]
     pub semantics: String,
     #[wire(rename = "mid")]
     pub mids: Vec<String>,

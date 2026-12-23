@@ -54,9 +54,9 @@ pub fn sanitize_msid_token(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// RFC 8830 §2 media-level `a=msid:<msid-id> [<msid-appdata>]` attribute.
+/// media-level `a=msid:<msid-id> [<msid-appdata>]` attribute.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::WireSchema)]
-#[wire(name = "sdp_msid")]
+#[wire(name = "sdp_msid", spec = media_standards::RFC8830, syntax = "2")]
 #[wire_transient(extra)]
 pub struct Msid {
     pub id: String,

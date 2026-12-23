@@ -98,7 +98,7 @@ fn write_be_uint(
 
 /// Entry inside `SegmentIndexBox` (`sidx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sidx_reference")]
+#[wire(name = "sidx_reference", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.3")]
 #[wire_scope(word0)]
 #[wire_scope(word2)]
 pub struct SegmentIndexReference {
@@ -141,9 +141,9 @@ impl WireInspect for SegmentIndexReference {
     }
 }
 
-/// ISO/IEC 14496-12 §8.16.3 `SegmentIndexBox` (`sidx` FullBox payload).
+/// `SegmentIndexBox` (`sidx` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sidx")]
+#[wire(name = "sidx", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.3")]
 #[wire_transient(reserved)]
 #[wire_transient(reference_count)]
 pub struct SegmentIndexBox {
@@ -273,7 +273,7 @@ impl WireEncode for SegmentIndexBox {
 
 /// Level-assigned byte range inside a `Subsegment`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "ssix_range")]
+#[wire(name = "ssix_range", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.4")]
 pub struct SubsegmentRange {
     pub level: u8,
     pub range_size: u32,
@@ -294,7 +294,7 @@ impl WireInspect for SubsegmentRange {
 
 /// Single subsegment inside `SubsegmentIndexBox` (`ssix`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ssix_subsegment")]
+#[wire(name = "ssix_subsegment", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.4")]
 #[wire_transient(range_count)]
 pub struct Subsegment {
     pub ranges: Vec<SubsegmentRange>,
@@ -325,9 +325,9 @@ impl WireInspect for Subsegment {
     }
 }
 
-/// ISO/IEC 14496-12 §8.16.4 `SubsegmentIndexBox` (`ssix` FullBox payload).
+/// `SubsegmentIndexBox` (`ssix` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ssix")]
+#[wire(name = "ssix", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.4")]
 #[wire_transient(subsegment_count)]
 pub struct SubsegmentIndexBox {
     pub full_header: FullBoxHeader,
@@ -403,9 +403,9 @@ impl WireEncode for SubsegmentIndexBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.16.5 `ProducerReferenceTimeBox` (`prft` FullBox payload).
+/// `ProducerReferenceTimeBox` (`prft` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "prft")]
+#[wire(name = "prft", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.5")]
 pub struct ProducerReferenceTimeBox {
     pub full_header: FullBoxHeader,
     pub reference_track_id: u32,
@@ -468,9 +468,9 @@ impl WireEncode for ProducerReferenceTimeBox {
     }
 }
 
-/// ISO/IEC 23009-1 §5.10.3.3 `EventMessageBox` (`emsg` FullBox v0/v1 payload).
+/// `EventMessageBox` (`emsg` FullBox v0/v1 payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "emsg")]
+#[wire(name = "emsg", spec = media_standards::ISO_23009_1_2022, syntax = "5.10.3.3")]
 pub struct EventMessageBox {
     pub full_header: FullBoxHeader,
     pub scheme_id_uri: String,
@@ -614,7 +614,7 @@ impl WireEncode for EventMessageBox {
 
 /// Entry inside `TrackFragmentRandomAccessBox` (`tfra`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfra_entry")]
+#[wire(name = "tfra_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.10")]
 pub struct TrackFragmentRandomAccessEntry {
     pub time: u64,
     pub moof_offset: u64,
@@ -663,9 +663,9 @@ impl WireInspectWith<TfraDecodeCtx> for TrackFragmentRandomAccessEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.10 `TrackFragmentRandomAccessBox` (`tfra` FullBox payload).
+/// `TrackFragmentRandomAccessBox` (`tfra` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfra")]
+#[wire(name = "tfra", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.10")]
 #[wire_scope(length_sizes)]
 #[wire_transient(reserved)]
 #[wire_transient(number_of_entry)]
@@ -801,9 +801,9 @@ impl WireEncode for TrackFragmentRandomAccessBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.11 `MovieFragmentRandomAccessOffsetBox` (`mfro` FullBox payload).
+/// `MovieFragmentRandomAccessOffsetBox` (`mfro` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mfro")]
+#[wire(name = "mfro", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.11")]
 pub struct MovieFragmentRandomAccessOffsetBox {
     pub full_header: FullBoxHeader,
     pub size: u32,
@@ -852,9 +852,9 @@ impl WireEncode for MovieFragmentRandomAccessOffsetBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.9 `MovieFragmentRandomAccessBox` (`mfra`).
+/// `MovieFragmentRandomAccessBox` (`mfra`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mfra")]
+#[wire(name = "mfra", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.9")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -968,7 +968,7 @@ impl LevelAssignmentKind {
 
 /// Entry inside `LevelAssignmentBox` (`leva`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "leva_level")]
+#[wire(name = "leva_level", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.13")]
 #[wire_scope(flags_byte)]
 #[wire_transient(assignment_type)]
 #[wire_transient(grouping_type)]
@@ -1035,9 +1035,9 @@ impl WireInspect for LevelAssignment {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.13 `LevelAssignmentBox` (`leva` FullBox payload).
+/// `LevelAssignmentBox` (`leva` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "leva")]
+#[wire(name = "leva", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.13")]
 #[wire_transient(level_count)]
 pub struct LevelAssignmentBox {
     pub full_header: FullBoxHeader,
@@ -1134,9 +1134,9 @@ impl WireEncode for LevelAssignmentBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.8.15 `TrackExtensionPropertiesBox` (`trep` FullBox payload).
+/// `TrackExtensionPropertiesBox` (`trep` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "trep")]
+#[wire(name = "trep", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.15")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]

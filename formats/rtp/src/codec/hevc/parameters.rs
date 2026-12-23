@@ -19,9 +19,9 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
 use crate::{codec::fmtp, errors::RtpError};
 
-/// Normative RFC 7798 §7.1 HEVC SDP `a=fmtp` parameter set.
+/// HEVC SDP `a=fmtp` parameter set.
 #[derive(Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hevc_fmtp")]
+#[wire(name = "hevc_fmtp", spec = media_standards::RFC7798, syntax = "7.2.1", semantics = "7.1")]
 #[wire_transient(vps_separator)]
 #[wire_transient(sps_separator)]
 #[wire_transient(pps_separator)]

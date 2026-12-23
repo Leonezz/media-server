@@ -295,9 +295,9 @@ impl Vp8Clamping {
     }
 }
 
-/// Parsed RFC 6386 §9.1 & §9.2 keyframe header fields.
+/// VP8 keyframe header fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "keyframe_header")]
+#[wire(name = "keyframe_header", spec = media_standards::RFC6386, syntax = "9.1", syntax = "9.2")]
 #[wire_scope(horizontal_size_code)]
 #[wire_scope(vertical_size_code)]
 #[wire_transient(start_code, doc = "RFC 6386 3-byte keyframe sync code 0x9D 0x01 0x2A")]
@@ -360,9 +360,9 @@ impl Vp8FrameKind {
     }
 }
 
-/// Parsed RFC 6386 §9.1 uncompressed VP8 frame header (`3` bytes for interframes, `10` bytes for keyframes).
+/// uncompressed VP8 frame header (`3` bytes for interframes, `10` bytes for keyframes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vp8_frame_header")]
+#[wire(name = "vp8_frame_header", spec = media_standards::RFC6386, syntax = "9.1")]
 #[wire_scope(frame_tag)]
 #[wire_scope(keyframe_header)]
 #[wire_transient(frame_type, doc = "0 = keyframe, 1 = interframe")]

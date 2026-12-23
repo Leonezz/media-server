@@ -25,7 +25,7 @@ pub const TURN_CHANNEL_DATA_HEADER_LEN: usize = 4;
 // |                               |
 // +-------------------------------+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "turn_channel_data")]
+#[wire(name = "turn_channel_data", spec = media_standards::RFC8656, syntax = "12.4")]
 #[wire_transient(padding)]
 pub struct ChannelData {
     #[wire(hex)]

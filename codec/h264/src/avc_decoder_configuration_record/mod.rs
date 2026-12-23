@@ -41,7 +41,7 @@ impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
 }
 
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "sps_ext_related")]
+#[wire(name = "sps_ext_related", spec = media_standards::ISO_14496_15_2022, syntax = "5.3.3.1")]
 #[wire_scope(chroma_format_byte)]
 #[wire_scope(bit_depth_luma_byte)]
 #[wire_scope(bit_depth_chroma_byte)]
@@ -49,7 +49,11 @@ impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
 #[wire_transient(reserved_5_bits_1)]
 #[wire_transient(reserved_5_bits_1_chroma)]
 #[wire_transient(num_of_sequence_parameter_ext)]
-#[wire_transient(nalu_length, unit = "bytes")]
+#[wire_transient(
+    nalu_length,
+    unit = "bytes",
+    doc = "Length of a parameter-set NAL unit, encoded as a fixed 16-bit integer."
+)]
 #[wire_transient(nalu_bytes)]
 pub struct SpsExtRelated {
     pub chroma_format_idc: ChromaFormatIdc,
@@ -114,16 +118,23 @@ impl SpsExtRelated {
     }
 }
 
-/// @see Information technology - Coding of audio-visual objects Part 15:  Advanced Video Coding (AVC) file format
-/// Section 5.2.4.1.1 Syntax
+/// AVC decoder configuration record (`avcC`).
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "avc_decoder_configuration_record")]
+#[wire(name = "avc_decoder_configuration_record", spec = media_standards::ISO_14496_15_2022, syntax = "5.3.3.1")]
 #[wire_scope(nalu_length_size_byte)]
 #[wire_scope(sps_count_byte)]
-#[wire_transient(nalu_length, unit = "bytes")]
+#[wire_transient(
+    nalu_length,
+    unit = "bytes",
+    doc = "Length of a parameter-set NAL unit, encoded as a fixed 16-bit integer."
+)]
 #[wire_transient(nalu_bytes)]
 pub struct AvcDecoderConfigurationRecord {
-    pub configuration_version: u8, // u(8), equal to 1
+    #[wire(
+        constraint = "5.3.3.1",
+        note = "Must be one for this configuration record."
+    )]
+    pub configuration_version: u8,
     #[wire(rename = "AVCProfileIndication")]
     pub avc_profile_indication: u8, // u(8)
     #[wire(hex)]
@@ -132,7 +143,12 @@ pub struct AvcDecoderConfigurationRecord {
     pub avc_level_indication: u8, // u(8)
     #[allow(unused)]
     pub reserved_6_bits_1: u8, // u(6), equal to 1
-    #[wire(rename = "lengthSizeMinusOne")]
+    /// Sample NAL length prefix width in bytes minus one.
+    #[wire(
+        rename = "lengthSizeMinusOne",
+        constraint = "5.3.3.1",
+        note = "Permitted widths are 1, 2 and 4 bytes."
+    )]
     pub length_size_minus_one: u8, // u(2), in {0, 1, 3}
     #[allow(unused)]
     pub reserved_3_bits_1: u8, // u(3), equal to 1
@@ -361,6 +377,25 @@ mod tests {
         assert_eq!(&wire[entries[0].2.clone()], sps_ebsp.as_ref());
         assert_eq!(&wire[entries[1].2.clone()], pps_ebsp.as_ref());
         let decoded = AvcDecoderConfigurationRecord::decode_exact(wire.clone()).unwrap();
+        let report = AvcDecoderConfigurationRecord::inspect_bytes(wire.clone());
+        assert!(report.parsed.is_ok());
+        let lengths = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.desc.key
+                    == AvcDecoderConfigurationRecord::F
+                        .nalu_length
+                        .descriptor()
+                        .key
+            })
+            .map(|node| node.span.byte_range())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lengths,
+            [6..8, (entries[1].2.start - 2)..entries[1].2.start]
+        );
         assert_eq!(decoded.avc_profile_indication, 100);
         assert_eq!(decoded.sequence_parameter_sets.len(), 1);
         assert_eq!(decoded.picture_parameter_sets.len(), 1);

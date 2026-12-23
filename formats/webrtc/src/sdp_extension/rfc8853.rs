@@ -78,7 +78,7 @@ impl fmt::Display for SimulcastStream {
 
 /// RFC 8853 media-level `a=simulcast:` attribute.
 #[derive(Debug, Clone, Default, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_simulcast")]
+#[wire(name = "sdp_simulcast", spec = media_standards::RFC8853, syntax = "5.1")]
 #[wire_transient(direction)]
 #[wire_transient(list)]
 pub struct Simulcast {

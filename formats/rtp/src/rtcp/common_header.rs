@@ -12,15 +12,21 @@ use crate::{
 use super::payload_types::RtcpPayloadType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtcp_common_header")]
+#[wire(name = "rtcp_common_header", spec = media_standards::RFC3550, syntax = "6.4.1")]
 #[wire_scope(flags)]
 pub struct RtcpCommonHeader {
+    /// RTCP protocol version.
+    #[wire(constraint = "6.4.1", note = "This specification defines version 2.")]
     pub version: u8,
+    /// The last octet of a padded packet holds the padding length.
     pub padding: bool,
+    /// Packet-specific count, subtype or feedback format.
     #[wire(rename = "RC")]
     pub count: u8,
+    /// RTCP packet type. This uses a separate registry from the RTP payload type.
+    #[wire(values = iana_formats::rtp_parameters::RtcpPacketType)]
     pub payload_type: RtcpPayloadType,
-    /// The length of this RTCP packet in 32-bit words minus one,
+    /// Packet length in 32-bit words minus one, including the header and any padding.
     #[wire(unit = "words - 1")]
     pub length: u16,
 }
@@ -116,5 +122,27 @@ impl WireEncode for RtcpCommonHeader {
     #[inline]
     fn encoded_size_hint(&self) -> usize {
         Self::LEN
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtcp_packet_type_uses_the_control_registry() {
+        let raw = [0x80, 200, 0, 6];
+        let report = RtcpCommonHeader::inspect_slice(&raw);
+        assert_eq!(
+            report.parsed.unwrap(),
+            RtcpCommonHeader::decode_exact(&raw[..]).unwrap()
+        );
+        let pt = report.tree.find_by_path("payload_type").unwrap();
+        assert_eq!(pt.span.byte_range(), 1..2);
+        assert_eq!(pt.value_info().unwrap().label, "SR");
+        assert_eq!(
+            pt.semantics().refs().next().unwrap().citation(),
+            "RFC 3550 §6.4.1"
+        );
     }
 }

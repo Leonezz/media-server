@@ -9,7 +9,7 @@ use crate::{
 };
 
 #[derive(WireSchema)]
-#[wire(name = "quantization_params")]
+#[wire(name = "quantization_params", spec = media_standards::AV1, syntax = "5.9.12")]
 #[wire_transient(base_q_idx)]
 #[wire_scope(delta_q_y_dc)]
 #[wire_scope(delta_q_u_dc)]
@@ -79,7 +79,7 @@ impl Quantization {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "segmentation_params")]
+#[wire(name = "segmentation_params", spec = media_standards::AV1, syntax = "5.9.14")]
 #[wire_transient(segmentation_enabled)]
 #[wire_transient(segmentation_update_map)]
 #[wire_transient(segmentation_temporal_update)]
@@ -154,7 +154,7 @@ impl Segmentation {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "loop_filter_params")]
+#[wire(name = "loop_filter_params", spec = media_standards::AV1, syntax = "5.9.11")]
 #[wire_scope(plane)]
 #[wire_transient(loop_filter_level)]
 #[wire_transient(loop_filter_sharpness)]
@@ -212,7 +212,7 @@ impl LoopFilter {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "cdef_params")]
+#[wire(name = "cdef_params", spec = media_standards::AV1, syntax = "5.9.19")]
 #[wire_transient(cdef_damping_minus_3)]
 #[wire_transient(cdef_bits)]
 #[wire_scope(strength)]
@@ -247,7 +247,7 @@ impl Cdef {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "lr_params")]
+#[wire(name = "lr_params", spec = media_standards::AV1, syntax = "5.9.20")]
 #[wire_scope(plane)]
 #[wire_transient(lr_type)]
 #[wire_transient(lr_unit_shift)]

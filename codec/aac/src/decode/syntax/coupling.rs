@@ -49,6 +49,7 @@ enum Side {
 }
 
 #[derive(WireSchema)]
+#[wire(id = "coupling_channel")]
 #[wire_transient(ind_sw_cce_flag)]
 #[wire_transient(num_coupled_elements)]
 #[wire_scope(target)]

@@ -68,6 +68,8 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p yams-diagnostics --no-default-features
           check_deps wire-codec 'yams-diagnostics-macros|tokio|tokio-util|stream-center|quick-xml' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features
+          check_deps media-standards 'tokio|tokio-util|stream-center|codec-[a-z0-9-]+|[a-z0-9-]+-formats|analyzer-[a-z-]+' --no-default-features
+          cargo test --target-dir "$MIN_TARGET" -p media-standards --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features --features xml
           for package in ivf-formats id3-formats; do

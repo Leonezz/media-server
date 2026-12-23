@@ -22,9 +22,9 @@ fn decode_c_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(trimmed).into_owned()
 }
 
-/// ISO/IEC 14496-12 §8.7.2 `DataEntryUrlBox` (`url ` FullBox payload).
+/// `DataEntryUrlBox` (`url ` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "url ")]
+#[wire(name = "url ", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.2")]
 pub struct DataEntryUrlBox {
     pub full_header: FullBoxHeader,
     pub location: String,
@@ -107,9 +107,9 @@ impl WireEncode for DataEntryUrlBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.2 `DataEntryUrnBox` (`urn ` FullBox payload).
+/// `DataEntryUrnBox` (`urn ` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "urn ")]
+#[wire(name = "urn ", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.2")]
 pub struct DataEntryUrnBox {
     pub full_header: FullBoxHeader,
     pub name: String,
@@ -225,9 +225,9 @@ impl DataReferenceEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.2 `DataReferenceBox` (`dref` FullBox payload).
+/// `DataReferenceBox` (`dref` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "dref")]
+#[wire(name = "dref", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.2")]
 #[wire_transient(entry_count)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -338,9 +338,9 @@ impl WireEncode for DataReferenceBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.7.1 `DataInformationBox` (`dinf`).
+/// `DataInformationBox` (`dinf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "dinf")]
+#[wire(name = "dinf", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.1")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]

@@ -8,6 +8,7 @@ use super::{
 use crate::Ac3Error;
 
 #[derive(WireSchema)]
+#[wire(id = "coupling")]
 #[wire_transient(cplstre)]
 #[wire_transient(cplinu)]
 #[wire_scope(participant)]

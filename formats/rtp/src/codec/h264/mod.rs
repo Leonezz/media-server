@@ -51,8 +51,8 @@ impl TryFrom<u8> for PayloadStructureType {
 }
 
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_nal_unit")]
-#[wire_transient(first_byte)]
+#[wire(name = "rtp_h264_nal_unit", spec = media_standards::RFC6184, syntax = "5.2")]
+#[wire_transient(first_byte, semantics = "5.3")]
 #[wire_scope(single_nalu)]
 #[wire_scope(aggregated)]
 #[wire_scope(fragmented)]

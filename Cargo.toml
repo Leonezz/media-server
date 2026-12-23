@@ -46,6 +46,7 @@ members = [
     "streamcenter",
     "stream-types",
     "media-core",
+    "media-standards",
     "debug_tools",
     "yam_server",
     "yam_client",
@@ -232,6 +233,7 @@ webrtc-signaling = { path = "servers/signaling" }
 
 utils = { path = "utils" }
 wire-codec = { path = "wire" }
+media-standards = { path = "media-standards" }
 wire-macros = { path = "wire/macros" }
 
 media-core = { path = "media-core" }

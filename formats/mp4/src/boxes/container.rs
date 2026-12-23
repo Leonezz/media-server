@@ -11,9 +11,9 @@ use crate::{
     header::{FullBoxHeader, RawBox, decode_child_boxes, encode_box, finish_exact_sub},
 };
 
-/// ISO/IEC 14496-12 §8.1.2 `FreeSpaceBox` (`free` / `skip`).
+/// `FreeSpaceBox` (`free` / `skip`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "free_space")]
+#[wire(name = "free_space", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.2")]
 pub struct FreeSpaceBox {
     #[wire(skip)]
     pub box_type: FourCC,
@@ -68,9 +68,9 @@ impl WireEncode for FreeSpaceBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.1.1 `MediaDataBox` (`mdat`).
+/// `MediaDataBox` (`mdat`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mdat")]
+#[wire(name = "mdat", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.1")]
 pub struct MediaDataBox {
     pub data: Bytes,
 }
@@ -106,7 +106,7 @@ impl WireEncode for MediaDataBox {
 
 /// Entry inside `ProgressiveDownloadInfoBox` (`pdin`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "pdin_entry")]
+#[wire(name = "pdin_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.3")]
 pub struct ProgressiveDownloadInfoEntry {
     pub rate: u32,
     pub initial_delay: u32,
@@ -125,9 +125,9 @@ impl WireInspect for ProgressiveDownloadInfoEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.1.3 `ProgressiveDownloadInfoBox` (`pdin` FullBox payload).
+/// `ProgressiveDownloadInfoBox` (`pdin` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "pdin")]
+#[wire(name = "pdin", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.3")]
 pub struct ProgressiveDownloadInfoBox {
     pub full_header: FullBoxHeader,
     pub entries: Vec<ProgressiveDownloadInfoEntry>,
@@ -192,9 +192,9 @@ impl WireEncode for ProgressiveDownloadInfoBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.10.1 `UserDataBox` (`udta`).
+/// `UserDataBox` (`udta`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "udta")]
+#[wire(name = "udta", spec = media_standards::ISO_14496_12_2022, syntax = "8.10.1")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
@@ -241,9 +241,9 @@ impl WireEncode for UserDataBox {
     }
 }
 
-/// ISO/IEC 14496-12 §8.11.1 `MetaBox` (`meta` FullBox payload).
+/// `MetaBox` (`meta` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "meta")]
+#[wire(name = "meta", spec = media_standards::ISO_14496_12_2022, syntax = "8.11.1")]
 #[wire_scope(child_box)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]

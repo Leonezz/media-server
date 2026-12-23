@@ -43,7 +43,7 @@ where
 /// a=<attribute-name>
 /// a=<attribute-name>:<attribute-value>
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "sdp_attribute")]
+#[wire(name = "sdp_attribute", spec = media_standards::RFC8866, syntax = "5.13")]
 #[wire_scope(rtpmap)]
 #[wire_scope(fmtp)]
 #[wire_transient(attr_value)]

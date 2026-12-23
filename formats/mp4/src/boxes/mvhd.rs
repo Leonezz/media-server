@@ -10,9 +10,9 @@ use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
 
 pub const IDENTITY_MATRIX: [i32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 
-/// ISO/IEC 14496-12 §8.2.2 `MovieHeaderBox` (`mvhd` FullBox payload).
+/// `MovieHeaderBox` (`mvhd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mvhd")]
+#[wire(name = "mvhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.2.2")]
 #[wire_transient(reserved_16)]
 #[wire_transient(reserved_64)]
 #[wire_transient(pre_defined)]

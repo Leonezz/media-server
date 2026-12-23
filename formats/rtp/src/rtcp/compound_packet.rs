@@ -20,7 +20,7 @@ pub enum RtcpValidationMode {
 }
 
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "rtcp_compound_packet")]
+#[wire(name = "rtcp_compound_packet", spec = media_standards::RFC3550, syntax = "6.1")]
 #[wire_scope(common_header)]
 pub struct RtcpCompoundPacket {
     #[wire(rename = "packet")]

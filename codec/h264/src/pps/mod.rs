@@ -9,11 +9,13 @@ pub mod reader;
 pub mod writer;
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 pub struct SliceGroupMapType0 {
     pub run_length_minus1: Vec<u64>, // ue(v), in [0, PicSizeInMapUnits - 1]
 }
 
 #[derive(Debug, Clone, Copy, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 pub struct SliceGroupMaptype2Item {
     pub top_left: u64,     // ue(v)
     pub bottom_right: u64, // ue(v)
@@ -27,12 +29,14 @@ pub struct SliceGroupMapType2 {
 }
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 pub struct SliceGroupMapType345 {
     pub slice_group_change_direction_flag: bool, // u(1)
     pub slice_group_change_rate_minus1: u64,     // ue(v), in [0, PicSizeInMapUnits - 1]
 }
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 pub struct SliceGroupMapType6 {
     #[allow(unused)]
     pic_size_in_map_units_minus1: u64, // ue(v), equal to PicSizeInMapUnits − 1
@@ -50,6 +54,7 @@ pub enum SliceGroupMapTypeRelated {
 }
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 pub struct NumSliceGroupsMinus1Positive {
     pub slice_group_map_type: u8, // ue(v), in [0, 6]
     #[wire(skip)]
@@ -57,6 +62,7 @@ pub struct NumSliceGroupsMinus1Positive {
 }
 
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 #[wire_transient(pic_scaling_list_present_flag)]
 pub struct MoreData {
     pub transform_8x8_flag: bool, // u(1)
@@ -67,9 +73,9 @@ pub struct MoreData {
     pub second_chroma_qp_index_offset: i64, // se(v)
 }
 
-/// @see: Recommendation  ITU-T H.264 (V15) (08/2024)   – Coding of moving video
-/// Section 7.3.2.2 Picture parameter set RBSP syntax
+/// Picture parameter set RBSP.
 #[derive(Debug, Clone, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.2.2", semantics = "7.4.2.2")]
 #[wire(name = "h264_pps")]
 #[wire_scope(rbsp)]
 pub struct Pps {

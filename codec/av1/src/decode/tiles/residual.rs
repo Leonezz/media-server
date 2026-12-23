@@ -8,6 +8,7 @@ use super::{
 };
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_scope(transform)]
 #[wire_transient(tx_depth)]
 #[wire_transient(txfm_split)]

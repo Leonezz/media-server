@@ -22,7 +22,7 @@ use super::errors::RtpH264Error;
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
 #[derive(Debug, WireSchema)]
-#[wire(name = "rtp_h264_single_nal_unit")]
+#[wire(name = "rtp_h264_single_nal_unit", spec = media_standards::RFC6184, syntax = "5.6")]
 pub struct SingleNalUnit(#[wire(name = "nal_unit")] pub NalUnit);
 
 impl SingleNalUnit {

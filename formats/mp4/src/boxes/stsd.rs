@@ -21,9 +21,9 @@ use crate::{
     },
 };
 
-/// `pasp` (`PixelAspectRatioBox`, ISO/IEC 14496-12 §12.1.4).
+/// `pasp` (`PixelAspectRatioBox`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "pasp")]
+#[wire(name = "pasp", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.4")]
 pub struct PixelAspectRatioBox {
     pub h_spacing: u32,
     pub v_spacing: u32,
@@ -61,9 +61,9 @@ impl WireEncode for PixelAspectRatioBox {
     }
 }
 
-/// `btrt` (`BitRateBox`, ISO/IEC 14496-12 §8.5.2).
+/// `btrt` (`BitRateBox`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "btrt")]
+#[wire(name = "btrt", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.2")]
 pub struct BitRateBox {
     #[wire(unit = "bytes")]
     pub buffer_size_db: u32,
@@ -107,8 +107,9 @@ impl WireEncode for BitRateBox {
     }
 }
 
-/// Common 78-byte `VisualSampleEntry` header (ISO/IEC 14496-12 §12.1.3).
+/// Common 78-byte `VisualSampleEntry` header.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_12_2022, syntax = "12.1.3")]
 #[wire(name = "visual_sample_entry_header")]
 #[wire_transient(reserved_6)]
 #[wire_transient(pre_defined_2)]
@@ -117,6 +118,8 @@ impl WireEncode for BitRateBox {
 #[wire_transient(reserved_4)]
 #[wire_transient(pre_defined_trailing)]
 pub struct VisualSampleEntryHeader {
+    /// One-based index into the data reference box for this track.
+    #[wire(semantics = "8.7.2")]
     pub data_reference_index: u16,
     #[wire(unit = "px")]
     pub width: u16,
@@ -211,22 +214,33 @@ impl WireEncode for VisualSampleEntryHeader {
     }
 }
 
-/// `AudioSampleEntry` header (ISO/IEC 14496-12 §12.2.3, plus QuickTime v1/v2 extension skip).
+/// `AudioSampleEntry` header with QuickTime v1/v2 extensions.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_12_2022, syntax = "12.2.3")]
 #[wire(name = "audio_sample_entry_header")]
 #[wire_transient(reserved_6)]
 #[wire_transient(revision)]
 #[wire_transient(vendor)]
 #[wire_transient(pre_defined)]
 #[wire_transient(reserved_2)]
-#[wire_transient(sample_rate_fixed, hex)]
+#[wire_transient(
+    sample_rate_fixed,
+    hex,
+    doc = "Sample rate represented as 16.16 fixed point."
+)]
 #[wire_transient(qt_v1_ext)]
 #[wire_transient(qt_v2_struct_size)]
 #[wire_transient(qt_v2_sample_rate)]
 #[wire_transient(qt_v2_channels)]
 #[wire_transient(qt_v2_ext)]
-#[wire_computed(computed_sample_rate_hz, unit = "Hz")]
+#[wire_computed(
+    computed_sample_rate_hz,
+    unit = "Hz",
+    doc = "Integer rate derived from the sample entry or its version 2 extension."
+)]
 pub struct AudioSampleEntryHeader {
+    /// One-based index into the data reference box for this track.
+    #[wire(semantics = "8.7.2")]
     pub data_reference_index: u16,
     pub version: u16,
     pub channel_count: u16,
@@ -368,7 +382,7 @@ impl HevcSampleEntryKind {
 
 /// Strongly-typed `stsd` Sample Entry (ISO/IEC 14496-12 / -14 / -15, AV1, VPx, Opus and AC-3).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sample_entry")]
+#[wire(name = "sample_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.2")]
 #[wire_scope(visual)]
 #[wire_scope(audio)]
 #[wire_scope(child_box)]
@@ -1010,15 +1024,20 @@ fn extract_visual_children<C: ByteCursor>(
     Ok((cfg, pasp, btrt, visual_ext))
 }
 
-/// ISO/IEC 14496-12 §8.5.2 `SampleDescriptionBox` (`stsd` FullBox payload).
+/// `SampleDescriptionBox` (`stsd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stsd")]
-#[wire_transient(entry_count)]
+#[wire(name = "stsd", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.2")]
+#[wire_transient(
+    entry_count,
+    doc = "Declared number of sample descriptions following the count.",
+    unit = "entries"
+)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
 #[wire_transient(extra_entry)]
 pub struct SampleDescriptionBox {
     pub full_header: FullBoxHeader,
+    /// Descriptions indexed from one by sample-to-chunk or fragment metadata.
     pub entries: Vec<SampleEntry>,
 }
 

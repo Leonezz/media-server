@@ -66,7 +66,7 @@ impl AuHeader {
 /// |                 |   (1)   |   (2)   |      |   (n)   |  bits |
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+- .. -+-+-+-+-+-+-+-+-+-+
 #[derive(Debug, WireSchema)]
-#[wire(name = "au_header_section")]
+#[wire(name = "au_header_section", spec = media_standards::RFC3640, syntax = "3.2.1")]
 pub struct AuHeaderSection {
     au_headers_length: u16,
     au_headers: Vec<AuHeader>,

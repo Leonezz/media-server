@@ -5,13 +5,16 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 use crate::errors::SDPError;
 
 #[derive(Clone, WireSchema)]
-#[wire(name = "rtpmap")]
+#[wire(name = "rtpmap", spec = media_standards::RFC8866, syntax = "6.6")]
 #[wire_transient(space)]
 #[wire_transient(slash)]
 #[wire_transient(extra)]
 pub struct RtpMap {
+    /// Payload type bound within this media description.
     pub payload_type: u8,
+    /// Media subtype identifying the payload format.
     pub encoding_name: String,
+    /// Frequency of the RTP timestamp clock for this binding.
     #[wire(unit = "Hz")]
     pub clock_rate: u64,
     pub encoding_params: Option<u64>,

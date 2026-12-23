@@ -1,5 +1,5 @@
 //! AV1-ISOBMFF v1.2.0 §2.3.3 `AV1CodecConfigurationRecord` (`av1C`) and
-//! §2.4 RFC 6381 / WebCodecs `av01.<profile>.<level><tier>.<bitDepth>[...]` Codec String.
+//! §5 RFC 6381 / WebCodecs `av01.<profile>.<level><tier>.<bitDepth>[...]` Codec String.
 
 use std::{borrow::Cow, fmt, str::FromStr};
 
@@ -22,21 +22,27 @@ use crate::{
 
 pub const AV1C_VERSION: u8 = 1;
 
-/// Normative AV1-ISOBMFF v1.2.0 §2.3.3 `AV1CodecConfigurationRecord` (`av1C`).
+/// AV1 codec configuration record (`av1C`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::AV1_ISOBMFF, syntax = "2.3.3", semantics = "2.3.4")]
 #[wire(name = "av1_codec_configuration_record")]
 #[wire_scope(header_version)]
 #[wire_scope(profile_and_level)]
 #[wire_scope(color_flags)]
 #[wire_scope(delay_flags)]
-#[wire_transient(marker, doc = "MUST be 1 per AV1-ISOBMFF §2.3.3")]
+#[wire_transient(
+    marker,
+    doc = "Configuration record marker.",
+    constraint = "2.3.4",
+    note = "Must be one."
+)]
 #[wire_transient(version, doc = "MUST be 1")]
 #[wire_transient(high_bitdepth)]
 #[wire_transient(twelve_bit)]
 #[wire_transient(reserved_3bits)]
 #[wire_transient(initial_presentation_delay_present)]
 #[wire_transient(reserved_4bits)]
-#[wire_computed(rfc6381_codec, doc = "AV1-ISOBMFF §2.4 RFC 6381 codec string")]
+#[wire_computed(rfc6381_codec, doc = "AV1 codec string derived from the configuration record.", semantics = "5", reference(spec = media_standards::RFC6381, role = informative))]
 pub struct Av1CodecConfigurationRecord {
     pub seq_profile: Av1Profile,
     pub seq_level_idx_0: Av1Level,
@@ -193,7 +199,7 @@ impl Av1CodecConfigurationRecord {
         Self::FIXED_HEADER_LEN + self.config_obus.len()
     }
 
-    /// Format the AV1-ISOBMFF §2.4 RFC 6381 suffix (`<profile>.<level><tier>.<bitDepth>...`, without leading `"av01."`).
+    /// Format the AV1-ISOBMFF §5 RFC 6381 suffix (`<profile>.<level><tier>.<bitDepth>...`, without leading `"av01."`).
     pub fn rfc6381_codec_suffix(&self) -> Av1CodecResult<String> {
         Ok(Av01CodecStringParams::try_from(self)?.to_string())
     }
@@ -411,8 +417,9 @@ impl WireEncode for Av1CodecConfigurationRecord {
     }
 }
 
-/// Strongly-typed AV1-ISOBMFF §2.4 RFC 6381 / WebCodecs `av01.<suffix>` parameter set.
+/// AV1 codec parameter string (`av01.<suffix>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(spec = media_standards::AV1_ISOBMFF, syntax = "5", reference(spec = media_standards::RFC6381, role = informative))]
 #[wire(name = "av01_codec_string")]
 #[wire_transient(prefix)]
 #[wire_transient(separator)]

@@ -8,7 +8,7 @@ use sdp_formats::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_rtcp_fb")]
+#[wire(name = "sdp_rtcp_fb", spec = media_standards::RFC4585, syntax = "4.2")]
 pub struct RtcpFb {
     /// Payload type string (numeric PT like `"96"` or wildcard `"*"`).
     pub payload_type: String,

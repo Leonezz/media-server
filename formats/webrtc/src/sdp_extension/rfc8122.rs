@@ -8,7 +8,7 @@ use sdp_formats::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_fingerprint")]
+#[wire(name = "sdp_fingerprint", spec = media_standards::RFC8122, syntax = "5")]
 pub struct Fingerprint {
     pub hash_func: String,
     pub value: String,

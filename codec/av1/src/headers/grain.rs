@@ -6,7 +6,7 @@ use super::{FilmGrain, HeaderContext, invalid, references::ReferenceMap};
 use crate::{errors::Av1CodecResult, frame::Av1FrameType};
 
 #[derive(WireSchema)]
-#[wire(name = "film_grain_params")]
+#[wire(name = "film_grain_params", spec = media_standards::AV1, syntax = "5.9.30")]
 #[wire_transient(apply_grain)]
 #[wire_transient(grain_seed)]
 #[wire_transient(update_grain)]

@@ -6,6 +6,7 @@ use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 use super::{Cues, Data, DecodeError, Header, Input, books};
 
 #[derive(WireSchema)]
+#[wire(id = "parametric_stereo")]
 #[wire_transient(enable_ps_header)]
 #[wire_transient(enable_iid)]
 #[wire_transient(iid_mode)]

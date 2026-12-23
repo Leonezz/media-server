@@ -6,6 +6,7 @@ use super::{DecodeError, Input, RawDataBlock};
 use crate::decode::sbr;
 
 #[derive(WireSchema)]
+#[wire(id = "extensions")]
 #[wire_transient(data_byte_align_flag)]
 #[wire_transient(count)]
 #[wire_transient(esc_count)]

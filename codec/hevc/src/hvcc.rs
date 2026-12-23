@@ -59,9 +59,13 @@ impl HevcNaluLengthSize {
 
 /// A length-prefixed HEVC sample using the length width advertised in hvcC.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hvcc_nalu_stream")]
+#[wire(name = "hvcc_nalu_stream", spec = media_standards::ISO_14496_15_2022, syntax = "8.3")]
 #[wire_scope(entry)]
-#[wire_transient(nalu_length, unit = "bytes")]
+#[wire_transient(
+    nalu_length,
+    unit = "bytes",
+    doc = "Sample NAL unit length. The HEVC configuration selects the prefix width."
+)]
 #[wire_scope(nalu)]
 pub struct HvccNaluStream {
     pub nalus: Vec<HevcNalUnit>,
@@ -330,15 +334,19 @@ impl InspectLabel for HevcTemporalLayerCount {}
 
 /// NALU array inside `HEVCDecoderConfigurationRecord` (e.g. `VPS`, `SPS`, `PPS`, or `SEI`).
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hevc_parameter_set_array")]
+#[wire(name = "hevc_parameter_set_array", spec = media_standards::ISO_14496_15_2022, syntax = "8.3.3.1.2")]
 #[wire_scope(array_header)]
 #[wire_transient(reserved_1bit)]
 #[wire_transient(num_nalus)]
-#[wire_transient(nal_unit_length, unit = "bytes")]
+#[wire_transient(
+    nal_unit_length,
+    unit = "bytes",
+    doc = "Fixed 16-bit length of an array element."
+)]
 #[wire_transient(nal_unit)]
 pub struct HevcParameterSetArray {
     pub array_completeness: bool,
-    #[wire(rename = "NAL_unit_type")]
+    #[wire(rename = "NAL_unit_type", values = HevcNaluType)]
     pub nal_unit_type: HevcNaluType,
     pub nalus: Vec<Bytes>,
 }
@@ -353,8 +361,9 @@ impl std::fmt::Debug for HevcParameterSetArray {
     }
 }
 
-/// Normative ISO/IEC 14496-15 §8.3.3.1.2 `HEVCDecoderConfigurationRecord` (`hvcC`).
+/// `HEVCDecoderConfigurationRecord` (`hvcC`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_14496_15_2022, syntax = "8.3.3.1.2", semantics = "8.3.3.1.3")]
 #[wire(name = "hevc_decoder_configuration_record")]
 #[wire_scope(general_profile_flags)]
 #[wire_scope(min_spatial_segmentation_bytes)]
@@ -365,13 +374,15 @@ impl std::fmt::Debug for HevcParameterSetArray {
 #[wire_scope(frame_rate_and_length_byte)]
 #[wire_transient(
     configuration_version,
-    doc = "MUST be 1 per ISO/IEC 14496-15 §8.3.3.1.2"
+    doc = "HEVC configuration record version.",
+    constraint = "8.3.3.1.2",
+    note = "Must be one."
 )]
 #[wire_transient(reserved_4bits)]
 #[wire_transient(reserved_6bits)]
 #[wire_transient(reserved_5bits)]
 #[wire_transient(num_of_arrays)]
-#[wire_computed(rfc6381_codec, doc = "ISO/IEC 14496-15 Annex E.3 codec string")]
+#[wire_computed(rfc6381_codec, doc = "HEVC codec string derived from profile, tier, level and compatibility flags.", spec = media_standards::ISO_14496_15_2022, semantics = "Annex E.3")]
 pub struct HevcDecoderConfigurationRecord {
     pub profile_tier_level: HevcProfileTierLevel,
     pub min_spatial_segmentation_idc: HevcSpatialSegmentationIdc,

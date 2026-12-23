@@ -14,9 +14,9 @@ use crate::{
     varint::{QuicVarInt, read_varint_u64_cursor, write_varint_u64},
 };
 
-/// Normative `AUTHORIZATION_TOKEN` alias mode (`draft-ietf-moq-transport` §9.2.1.1).
+/// Authorization token alias operations.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "auth_token")]
+#[wire(name = "auth_token", spec = media_standards::MOQT_23, syntax = "8.9", semantics = "9.1.4")]
 #[wire_transient(alias_type)]
 #[wire_transient(alias)]
 #[wire_transient(token_type)]

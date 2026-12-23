@@ -515,9 +515,9 @@ impl From<OpusFrameCountCode> for u8 {
     }
 }
 
-/// Parsed RFC 6716 §3.1 Table of Contents (TOC) byte.
+/// Table of Contents (TOC) byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "opus_toc")]
+#[wire(name = "opus_toc", spec = media_standards::RFC6716, syntax = "3.1")]
 #[wire_scope(bits)]
 pub struct OpusToc {
     pub config: OpusTocConfig,

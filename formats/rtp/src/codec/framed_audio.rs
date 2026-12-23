@@ -43,10 +43,10 @@ impl FramedAudio {
     }
 }
 
-/// Optional MPEG audio restrictions (RFC 3555 §4.1.17). Mode and bitrate
-/// restrictions cannot be verified from the negotiated decoder configuration.
+/// Optional MPEG audio mode and bitrate restrictions.
+/// These cannot be verified from the negotiated decoder configuration.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtp_mpa_fmtp")]
+#[wire(name = "rtp_mpa_fmtp", spec = media_standards::RFC3555, semantics = "4.1.17")]
 pub struct MpaFmtp {
     pub layer: Option<u8>,
     #[wire(rename = "samplerate", unit = "Hz")]
@@ -102,9 +102,9 @@ impl TextInspect for MpaFmtp {
     }
 }
 
-/// RFC 2250 §3.5. A zero offset can start either an aggregate or a fragment.
+/// MPEG audio payload header. A zero offset can begin an aggregate or a fragment.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mpa_payload")]
+#[wire(name = "mpa_payload", spec = media_standards::RFC2250, syntax = "3.5")]
 #[wire_transient(mbz)]
 pub struct MpaPayload {
     #[wire(unit = "bytes")]
@@ -182,7 +182,7 @@ impl Ac3FrameType {
 
 /// NF counts complete frames for FT=0 and all fragments of one frame otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ac3_payload")]
+#[wire(name = "ac3_payload", spec = media_standards::RFC4184, syntax = "4.1")]
 #[wire_scope(flags)]
 #[wire_transient(mbz)]
 pub struct Ac3Payload {

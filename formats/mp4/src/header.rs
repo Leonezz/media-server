@@ -14,9 +14,9 @@ use crate::{
     fourcc::FourCC,
 };
 
-/// ISO/IEC 14496-12 §4.2 standard box header (`size`, `type`, optional `largesize` & `usertype`).
+/// standard box header (`size`, `type`, optional `largesize` & `usertype`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "box_header")]
+#[wire(name = "box_header", spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
 #[wire_transient(size, unit = "bytes")]
 #[wire_transient(largesize, unit = "bytes")]
 #[wire_computed(computed_payload_size, unit = "bytes")]
@@ -209,9 +209,9 @@ impl WireEncode for BoxHeader {
     }
 }
 
-/// ISO/IEC 14496-12 §4.2 FullBox extension (`version` u8 + 24-bit `flags`).
+/// FullBox extension (`version` u8 + 24-bit `flags`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "full_box_header")]
+#[wire(name = "full_box_header", spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
 pub struct FullBoxHeader {
     pub version: u8,
     #[wire(hex)]

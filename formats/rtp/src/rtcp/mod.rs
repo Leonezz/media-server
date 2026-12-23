@@ -49,7 +49,7 @@ pub trait RtcpPacketTrait {
 }
 
 #[derive(Debug, Clone, WireSchema)]
-#[wire(name = "rtcp_packet")]
+#[wire(name = "rtcp_packet", spec = media_standards::RFC3550, syntax = "6.1")]
 #[wire_scope(common_header)]
 #[wire_scope(body)]
 #[wire_scope(unpadded)]

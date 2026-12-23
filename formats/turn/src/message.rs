@@ -22,9 +22,9 @@ use crate::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "turn_message")]
-#[wire_scope(stun)]
-#[wire_scope(channel_data)]
+#[wire(name = "turn_message", spec = media_standards::RFC8656)]
+#[wire_scope(stun, spec = media_standards::RFC8489, syntax = "5")]
+#[wire_scope(channel_data, syntax = "12.4")]
 pub enum Message {
     Stun(stun_formats::message::Message),
     ChannelData(ChannelData),

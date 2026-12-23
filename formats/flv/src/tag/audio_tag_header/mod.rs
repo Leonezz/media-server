@@ -235,8 +235,11 @@ impl From<u8> for SoundType {
 /// 1 = AAC raw
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, InspectLabel)]
+#[inspect(table = "flv.aac_packet_type", spec = media_standards::FLV_10_1, clause = "Annex E.4.2.1")]
 pub enum AACPacketType {
+    /// Decoder configuration for subsequent AAC packets.
     AACSequenceHeader = 0,
+    /// Raw AAC data following the audio tag header.
     AACRaw = 1,
 }
 
@@ -256,13 +259,14 @@ impl From<u8> for AACPacketType {
 }
 
 #[derive(Debug, Clone, Copy, Default, WireSchema)]
-#[wire(name = "legacy_audio_tag_header")]
+#[wire(name = "legacy_audio_tag_header", spec = media_standards::FLV_10_1, syntax = "Annex E.4.2.1")]
 #[wire_scope(flags)]
 pub struct LegacyAudioTagHeader {
     pub sound_format: SoundFormat,
     pub sound_rate: SoundRate,
     pub sound_size: SoundSize,
     pub sound_type: SoundType,
+    #[wire(values = AACPacketType)]
     pub aac_packet_type: Option<AACPacketType>,
 }
 

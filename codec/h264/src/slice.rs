@@ -77,6 +77,7 @@ pub enum SliceType {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "7.3.3", semantics = "7.4.3")]
 #[wire(name = "slice_header")]
 #[wire_transient(colour_plane_id)]
 #[wire_scope(poc)]

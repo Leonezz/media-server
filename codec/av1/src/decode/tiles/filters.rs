@@ -6,6 +6,7 @@ use crate::headers::{SGR_EPSILON, inverse_recenter};
 use super::{Cdef, Leaf, Restoration, Result, TileError, cdf::Model, state::Reader};
 
 #[derive(WireSchema)]
+#[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_scope(restoration_unit)]
 #[wire_scope(wiener_tap)]
 #[wire_scope(sgr_xqd)]

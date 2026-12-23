@@ -8,7 +8,7 @@ use wire_codec::{
 
 use crate::errors::{MoqFormatError, MoqFormatResult};
 
-/// RFC 9000 §16 62-bit variable-length integer (`vi64` in MOQT specifications).
+/// QUIC 62-bit variable-length integer.
 #[derive(
     Debug,
     Default,
@@ -23,7 +23,7 @@ use crate::errors::{MoqFormatError, MoqFormatResult};
     Deserialize,
     WireSchema,
 )]
-#[wire(name = "quic_varint")]
+#[wire(name = "quic_varint", spec = media_standards::RFC9000, syntax = "16")]
 pub struct QuicVarInt(#[wire(name = "value")] pub u64);
 
 impl QuicVarInt {

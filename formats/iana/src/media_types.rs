@@ -7,10 +7,9 @@
 
 use std::{fmt, str::FromStr};
 
-use crate::{
-    errors::{IanaFormatError, IanaFormatResult},
-    rfc_url,
-};
+use wire_codec::{SpecRef, ValueInfo, ValueKey, ValueStatus};
+
+use crate::errors::{IanaFormatError, IanaFormatResult};
 
 /// Top-level media types registered in the IANA Media Types registry
 /// (RFC 6838 §4.2, RFC 8081, RFC 9695).
@@ -96,7 +95,7 @@ pub struct MediaTypeInfo {
     pub rtp_clock_rate: Option<u32>,
     /// Normative RTP channel count (`<encoding-params>`) when fixed by the registration (e.g. `2` for `audio/opus`).
     pub rtp_channels: Option<u8>,
-    pub reference: &'static str,
+    pub refs: &'static [SpecRef],
 }
 
 pub trait MediaTypeStatic {
@@ -105,12 +104,12 @@ pub trait MediaTypeStatic {
     const MIME_TYPE: &'static str;
     const RTP_CLOCK_RATE: Option<u32>;
     const RTP_CHANNELS: Option<u8>;
-    const REFERENCE: &'static str;
+    const REFS: &'static [SpecRef];
     const INFO: MediaTypeInfo;
 }
 
 macro_rules! define_media_types {
-    ($(($ident:ident, $top_level:ident, $top_str:literal, $subtype:literal, $clock:expr, $channels:expr, $reference:expr)),* $(,)?) => {
+    ($(($ident:ident, $top_level:ident, $top_str:literal, $subtype:literal, $clock:expr, $channels:expr, $refs:expr)),* $(,)?) => {
         $(
             #[allow(non_camel_case_types)]
             pub struct $ident;
@@ -129,7 +128,7 @@ macro_rules! define_media_types {
                         .field("subtype", &Self::SUBTYPE)
                         .field("rtp_clock_rate", &Self::RTP_CLOCK_RATE)
                         .field("rtp_channels", &Self::RTP_CHANNELS)
-                        .field("reference", &Self::REFERENCE)
+                        .field("refs", &Self::REFS)
                         .finish()
                 }
             }
@@ -140,14 +139,14 @@ macro_rules! define_media_types {
                 const MIME_TYPE: &'static str = concat!($top_str, "/", $subtype);
                 const RTP_CLOCK_RATE: Option<u32> = $clock;
                 const RTP_CHANNELS: Option<u8> = $channels;
-                const REFERENCE: &'static str = $reference;
+                const REFS: &'static [SpecRef] = $refs;
                 const INFO: MediaTypeInfo = MediaTypeInfo {
                     top_level: Self::TOP_LEVEL,
                     subtype: Self::SUBTYPE,
                     mime_type: Self::MIME_TYPE,
                     rtp_clock_rate: Self::RTP_CLOCK_RATE,
                     rtp_channels: Self::RTP_CHANNELS,
-                    reference: Self::REFERENCE,
+                    refs: Self::REFS,
                 };
             }
         )*
@@ -169,7 +168,7 @@ define_media_types!(
         "sdp",
         None,
         None,
-        rfc_url!(rfc8866)
+        refs!(RFC8866)
     ),
     (
         APPLICATION_TRICKLE_ICE_SDPFRAG,
@@ -178,7 +177,7 @@ define_media_types!(
         "trickle-ice-sdpfrag",
         None,
         None,
-        rfc_url!(rfc8840)
+        refs!(RFC8840)
     ),
     // Video RTP Payload Format Media Types
     (
@@ -188,7 +187,7 @@ define_media_types!(
         "H264",
         Some(90_000),
         None,
-        rfc_url!(rfc6184)
+        refs!(RFC6184)
     ),
     (
         VIDEO_H265,
@@ -197,7 +196,7 @@ define_media_types!(
         "H265",
         Some(90_000),
         None,
-        rfc_url!(rfc7798)
+        refs!(RFC7798)
     ),
     (
         VIDEO_VP8,
@@ -206,7 +205,7 @@ define_media_types!(
         "VP8",
         Some(90_000),
         None,
-        rfc_url!(rfc7741)
+        refs!(RFC7741)
     ),
     (
         VIDEO_VP9,
@@ -215,7 +214,7 @@ define_media_types!(
         "VP9",
         Some(90_000),
         None,
-        rfc_url!(rfc9628)
+        refs!(RFC9628)
     ),
     (
         VIDEO_AV1,
@@ -224,26 +223,10 @@ define_media_types!(
         "AV1",
         Some(90_000),
         None,
-        "[AOMedia AV1 RTP Specification](https://aomediacodec.github.io/av1-rtp-spec/)"
+        refs!(AV1_RTP => "7.1")
     ),
-    (
-        VIDEO_RTX,
-        Video,
-        "video",
-        "rtx",
-        None,
-        None,
-        rfc_url!(rfc4588)
-    ),
-    (
-        VIDEO_RED,
-        Video,
-        "video",
-        "red",
-        None,
-        None,
-        rfc_url!(rfc2198)
-    ),
+    (VIDEO_RTX, Video, "video", "rtx", None, None, refs!(RFC4588)),
+    (VIDEO_RED, Video, "video", "red", None, None, refs!(RFC2198)),
     (
         VIDEO_ULPFEC,
         Video,
@@ -251,7 +234,7 @@ define_media_types!(
         "ulpfec",
         None,
         None,
-        rfc_url!(rfc5109)
+        refs!(RFC5109)
     ),
     // Audio RTP Payload Format Media Types
     (
@@ -261,17 +244,9 @@ define_media_types!(
         "MPA",
         Some(90_000),
         None,
-        rfc_url!(rfc2250, rfc3551)
+        refs!(RFC2250, RFC3551)
     ),
-    (
-        AUDIO_AC3,
-        Audio,
-        "audio",
-        "ac3",
-        None,
-        None,
-        rfc_url!(rfc4184)
-    ),
+    (AUDIO_AC3, Audio, "audio", "ac3", None, None, refs!(RFC4184)),
     (
         AUDIO_OPUS,
         Audio,
@@ -279,7 +254,7 @@ define_media_types!(
         "opus",
         Some(48_000),
         Some(2),
-        rfc_url!(rfc7587)
+        refs!(RFC7587)
     ),
     (
         AUDIO_MPEG4_GENERIC,
@@ -288,7 +263,7 @@ define_media_types!(
         "mpeg4-generic",
         None,
         None,
-        rfc_url!(rfc3640)
+        refs!(RFC3640)
     ),
     (
         AUDIO_PCMU,
@@ -297,7 +272,7 @@ define_media_types!(
         "PCMU",
         Some(8_000),
         Some(1),
-        rfc_url!(rfc4856)
+        refs!(RFC4856)
     ),
     (
         AUDIO_PCMA,
@@ -306,7 +281,7 @@ define_media_types!(
         "PCMA",
         Some(8_000),
         Some(1),
-        rfc_url!(rfc4856)
+        refs!(RFC4856)
     ),
     (
         AUDIO_G722,
@@ -315,26 +290,10 @@ define_media_types!(
         "G722",
         Some(8_000),
         Some(1),
-        rfc_url!(rfc4856)
+        refs!(RFC4856)
     ),
-    (
-        AUDIO_RTX,
-        Audio,
-        "audio",
-        "rtx",
-        None,
-        None,
-        rfc_url!(rfc4588)
-    ),
-    (
-        AUDIO_RED,
-        Audio,
-        "audio",
-        "red",
-        None,
-        None,
-        rfc_url!(rfc2198)
-    ),
+    (AUDIO_RTX, Audio, "audio", "rtx", None, None, refs!(RFC4588)),
+    (AUDIO_RED, Audio, "audio", "red", None, None, refs!(RFC2198)),
     (
         AUDIO_ULPFEC,
         Audio,
@@ -342,8 +301,22 @@ define_media_types!(
         "ulpfec",
         None,
         None,
-        rfc_url!(rfc5109)
+        refs!(RFC5109)
     ),
+);
+
+inspect_registry!(
+    MediaTypeInfo,
+    "iana.media_type",
+    IANA_MEDIA_TYPES,
+    REGISTERED_MEDIA_TYPES,
+    |row| ValueInfo {
+        key: ValueKey::Text(row.mime_type),
+        label: row.mime_type,
+        summary: None,
+        status: ValueStatus::Assigned,
+        refs: row.refs,
+    }
 );
 
 /// RFC 8866 §10: `application/sdp` MIME media type.

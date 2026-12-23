@@ -46,6 +46,30 @@ use wire_codec::{
 };
 
 #[test]
+fn track_dimensions_distinguish_fixed_point_storage_from_derived_pixels() {
+    let mut bytes = [0u8; 84];
+    bytes[15] = 1;
+    bytes[76..80].copy_from_slice(&[0x02, 0x80, 0x80, 0x00]);
+    let report = TrackHeaderBox::inspect_slice(&bytes);
+    assert_eq!(
+        report.parsed.unwrap(),
+        TrackHeaderBox::decode_exact(&bytes[..]).unwrap()
+    );
+    let fixed = report.tree.find_by_path("width_fixed").unwrap();
+    let computed = report.tree.find_by_path("width_px").unwrap();
+    assert_eq!(fixed.span.byte_range(), 76..80);
+    assert_eq!(fixed.value, SyntaxValue::UInt(0x0280_8000));
+    assert_eq!(computed.value, SyntaxValue::UInt(640));
+    assert_eq!(computed.role(), wire_codec::FieldRole::Computed);
+    assert_eq!(computed.span.start, computed.span.end);
+    assert_ne!(fixed.desc.key, computed.desc.key);
+    assert_eq!(
+        computed.semantics().refs().next().unwrap().citation(),
+        "ISO/IEC 14496-12 §8.3.2"
+    );
+}
+
+#[test]
 fn invalid_utf8_is_attached_to_the_consumed_mp4_field_without_copying_it_into_errors() {
     use wire_codec::{BitHit, BitPos};
     use yams_diagnostics::{Diagnostic, Value, find_source};
@@ -852,6 +876,14 @@ fn ac3_sample_entry_preserves_exact_decoder_range_and_rejects_bad_records() {
     assert_eq!(stsd.encode_to_bytes().unwrap(), bytes);
     let report = SampleDescriptionBox::inspect_bytes(bytes.clone());
     assert_eq!(report.parsed.unwrap(), stsd);
+    let count = report.tree.find_by_path("entry_count").unwrap();
+    assert_eq!(count.role(), wire_codec::FieldRole::Transient);
+    assert_eq!(count.value, SyntaxValue::UInt(1));
+    assert_eq!(count.span.byte_range(), 4..8);
+    assert_eq!(
+        count.semantics().refs().next().unwrap().citation(),
+        "ISO/IEC 14496-12 §8.5.2"
+    );
     let path = "entries[0].box_payload.child_box[0].box_payload.codec_config";
     let node = report.tree.find_by_path(path).unwrap();
     assert_eq!(node.value, SyntaxValue::BytesRange { start: 52, len: 3 });

@@ -11,9 +11,9 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::{codec::fmtp, errors::RtpError};
 
-/// Normative RTP Payload Format for AV1 §7.2.2 SDP `a=fmtp` parameters.
+/// SDP `a=fmtp` parameters for AV1.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "rtp_av1_fmtp")]
+#[wire(name = "rtp_av1_fmtp", spec = media_standards::AV1_RTP, syntax = "7.2.1", semantics = "7.1")]
 pub struct RtpAv1Fmtp {
     /// `profile` (`0..=2`).
     pub profile: Option<Av1Profile>,

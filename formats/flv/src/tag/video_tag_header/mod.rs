@@ -111,9 +111,13 @@ impl TryFrom<u8> for CodecID {
 /// 2 = AVC end of sequence (lower level NALU sequence ender is not required or supported)
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, InspectLabel)]
+#[inspect(table = "flv.avc_packet_type", spec = media_standards::FLV_10_1, clause = "Annex E.4.3.1")]
 pub enum AVCPacketType {
+    /// Decoder configuration for subsequent AVC packets.
     SequenceHeader = 0,
+    /// Length-prefixed AVC NAL units.
     NALU = 1,
+    /// End of the AVC sequence.
     EndOfSequence = 2,
 }
 
@@ -162,13 +166,15 @@ impl TryFrom<u8> for VideoCommand {
     }
 }
 #[derive(Debug, Clone, Copy, Default, WireSchema)]
-#[wire(name = "legacy_video_tag_header")]
+#[wire(name = "legacy_video_tag_header", spec = media_standards::FLV_10_1, syntax = "Annex E.4.3.1")]
 #[wire_scope(flags)]
 pub struct LegacyVideoTagHeader {
     pub frame_type: FrameTypeFLV,
     pub codec_id: CodecID,
+    #[wire(values = AVCPacketType)]
     pub avc_packet_type: Option<AVCPacketType>,
     pub video_command: Option<VideoCommand>,
+    /// Signed difference between presentation and decoding timestamps.
     #[wire(unit = "ms")]
     pub composition_time: Option<i32>,
 }

@@ -570,9 +570,9 @@ impl CandidateExtension {
     }
 }
 
-/// RFC 8839 §5.1 ICE Candidate (`a=candidate:<foundation> <component> <transport> <priority> <addr> <port> typ <type> ...`).
+/// ICE Candidate (`a=candidate:<foundation> <component> <transport> <priority> <addr> <port> typ <type> ...`).
 #[derive(Clone, PartialEq, Eq, wire_codec::WireSchema)]
-#[wire(name = "sdp_ice_candidate")]
+#[wire(name = "sdp_ice_candidate", spec = media_standards::RFC8839, syntax = "5.1")]
 pub struct Candidate {
     pub foundation: String,
     pub component: CandidateComponent,

@@ -3,7 +3,7 @@
 use wire_codec::WireSchema;
 
 #[derive(WireSchema)]
-#[wire(name = "vp8_frame")]
+#[wire(name = "vp8_frame", id = "vp8_frame_syntax")]
 #[wire_scope(macroblock)]
 #[wire_scope(transform)]
 #[wire_scope(subblock)]

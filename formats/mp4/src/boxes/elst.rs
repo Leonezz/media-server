@@ -8,7 +8,7 @@ use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
 
 /// Single entry inside `EditListBox` (`elst`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "elst_entry")]
+#[wire(name = "elst_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.6")]
 pub struct EditListEntry {
     pub segment_duration: u64,
     /// Track media start time in track timescale, or `-1` for an empty edit (pause/delay).
@@ -54,9 +54,9 @@ impl WireInspectWith<u8> for EditListEntry {
     }
 }
 
-/// ISO/IEC 14496-12 §8.6.6 `EditListBox` (`elst` FullBox payload).
+/// `EditListBox` (`elst` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "elst")]
+#[wire(name = "elst", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.6")]
 #[wire_transient(entry_count)]
 pub struct EditListBox {
     pub full_header: FullBoxHeader,
