@@ -1,0 +1,356 @@
+use analyzer_app::{AnalysisView, OverviewClock, SessionState, format_micros};
+use analyzer_core::EntityAnchor;
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Paragraph, Wrap},
+};
+
+use crate::{
+    ui::{ACCENT, DIM, SELECTED, WARNING, clean, panel, wrap_lines},
+    workspace::{Focus, Workspace},
+};
+
+const HELP: &[&str] = &[
+    "1  Overview                2  Timing",
+    "Tab / Shift-Tab    Move focus between panels",
+    "f                  Focus one panel or restore the layout",
+    "↑ ↓ PgUp PgDn      Preview rows or scroll the overview",
+    "Home End           First / last row",
+    "Enter              Commit preview or follow an issue to its record",
+    "Esc                Cancel input, preview, full panel or indexing",
+    "← →                Records / packets / transport / signaling / issues",
+    "t                  Cycle clocks in Timing (rows stay in source order)",
+    "i                  Browse issues",
+    "[ ]    ( )    { }  Step record / keyframe / issue",
+    "g                  Go to #11, 90ms, packet:2, transport:1, signal:0, issue:0",
+    ":                  Filter records (empty clears the filter)",
+    "h    n N           Filter / highlight, next / previous match",
+    "m    M             Mark this position / go to next mark",
+    "Backspace    F     Back / forward through visited anchors",
+    "o    T    x        Open a file, next tab, close current tab",
+    "/                  Find an action by name, ↑↓ choose and Enter run",
+    "?                  Toggle help",
+    "q    Ctrl-C        Quit / interrupt",
+];
+
+impl Workspace {
+    pub fn draw(&mut self, frame: &mut Frame<'_>) {
+        self.content(frame);
+        if self.monochrome {
+            for cell in &mut frame.buffer_mut().content {
+                cell.fg = Color::Reset;
+                cell.bg = Color::Reset;
+            }
+        }
+    }
+
+    fn content(&mut self, frame: &mut Frame<'_>) {
+        let screen = frame.area();
+        if screen.width < 32 || screen.height < 8 {
+            frame.render_widget(
+                Paragraph::new("Resize to 32×8 or larger · q quit").wrap(Wrap { trim: true }),
+                screen,
+            );
+            return;
+        }
+        let [heading, context, body, status, keys] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(screen);
+        let Some(tab) = self.engine.try_active_tab() else {
+            frame.render_widget(Line::styled(" YAMS PROBE", ACCENT), heading);
+            if let Some(job) = &self.opening {
+                frame.render_widget(Line::raw(job.progress()), context);
+            }
+            frame.render_widget(Line::styled(" Esc cancel    q quit", DIM), keys);
+            return;
+        };
+        let view = tab.analysis_view;
+        let tabs = if self.engine.tabs.len() > 1 {
+            let n = self
+                .engine
+                .tabs
+                .iter()
+                .position(|t| t.id == tab.id)
+                .expect("active tab");
+            format!("  {}/{} ", n + 1, self.engine.tabs.len())
+        } else {
+            "  ".into()
+        };
+        let mut header = vec![];
+        if heading.width >= 80 {
+            header.push(Span::styled(" YAMS PROBE  ", ACCENT));
+        }
+        for (i, item) in [AnalysisView::Overview, AnalysisView::Timing]
+            .into_iter()
+            .enumerate()
+        {
+            let style = if item == view {
+                SELECTED
+            } else {
+                Style::default()
+            };
+            header.push(Span::styled(
+                format!(" {} {} ", i + 1, item.label_in("en")),
+                style,
+            ));
+        }
+        header.push(Span::styled(format!("{tabs}{}", clean(&tab.title)), DIM));
+        frame.render_widget(Line::from(header), heading);
+        frame.render_widget(Line::raw(context_line(tab)), context);
+
+        if let Some(top) = &mut self.help {
+            render_help(frame, body, top);
+            frame.render_widget(Line::styled(" ↑↓ scroll    ? or Esc close", ACCENT), keys);
+            return;
+        }
+        self.browser.sync(tab);
+        let [list, main, detail] = panes(body, self.focus, self.full);
+        if !list.is_empty() {
+            self.browser
+                .render_list(frame, list, tab, self.focus == Focus::List);
+        }
+        if !main.is_empty() {
+            let focused = self.focus == Focus::Main;
+            if view == AnalysisView::Timing {
+                self.browser.render_timing(frame, main, tab, focused);
+            } else {
+                overview(frame, main, tab, focused, &mut self.overview_scroll);
+            }
+        }
+        if !detail.is_empty() {
+            self.browser
+                .render_detail(frame, detail, tab, self.focus == Focus::Detail);
+        }
+
+        let (line, style) = if let Some(notice) = &self.notice {
+            (clean(notice), WARNING)
+        } else if let Some(editor) = &self.editor {
+            (editor.hint(), DIM)
+        } else if self.browser.has_preview() {
+            (
+                "Preview  ·  Enter select    Esc cancel    Selection unchanged".into(),
+                ACCENT,
+            )
+        } else if let Some(job) = &self.opening {
+            (format!("{}  ·  Esc cancel", job.progress()), ACCENT)
+        } else if let Some(error) = &tab.filter.filter_error {
+            (
+                format!("{}  ·  : edit filter", error.public_message()),
+                WARNING,
+            )
+        } else if let Some((notice, is_error)) = &self.engine.status_message {
+            (
+                clean(notice.text("en")),
+                if *is_error { WARNING } else { ACCENT },
+            )
+        } else if tab.filter.has_active_query() {
+            (
+                format!(
+                    "{:?}  {} matches  ·  {}  ·  n/N step",
+                    tab.filter.filter_mode,
+                    tab.filter.filter_matches.len(),
+                    clean(&tab.filter.filter_input)
+                ),
+                ACCENT,
+            )
+        } else {
+            let summary = &tab.session.summary;
+            let marks = if tab.position_count() > 0 {
+                format!("    {} marks", tab.position_count())
+            } else {
+                String::new()
+            };
+            (
+                format!(
+                    "{}    {} records    {} errors    {} warnings{marks}",
+                    self.browser.label(),
+                    summary.frame_count,
+                    summary.error_count,
+                    summary.warning_count
+                ),
+                DIM,
+            )
+        };
+        frame.render_widget(Line::styled(format!(" {line}"), style), status);
+        if let Some(editor) = &self.editor {
+            editor.render(frame, keys);
+        } else {
+            let hints = match keys.width {
+                0..=58 => " ? help  Tab focus  g go  q quit",
+                59..=99 => " ? help   Tab focus   g go   i issues   / actions   q quit",
+                _ => {
+                    " ? help   Tab focus   ↑↓ preview   Enter select   g go   : filter   i issues   / actions   q quit"
+                }
+            };
+            frame.render_widget(Line::styled(hints, ACCENT), keys);
+        }
+    }
+}
+
+fn panes(area: Rect, focus: Focus, full: bool) -> [Rect; 3] {
+    let none = Rect::default();
+    if full || area.width < 80 {
+        return match focus {
+            Focus::List => [area, none, none],
+            Focus::Main => [none, area, none],
+            Focus::Detail => [none, none, area],
+        };
+    }
+    let side = (area.width / 4).clamp(26, 42);
+    if area.width >= 120 {
+        Layout::horizontal([
+            Constraint::Length(side),
+            Constraint::Fill(1),
+            Constraint::Length(side + 4),
+        ])
+        .areas(area)
+    } else if focus == Focus::List {
+        let [left, right] =
+            Layout::horizontal([Constraint::Length(side), Constraint::Fill(1)]).areas(area);
+        [left, right, none]
+    } else {
+        let [left, right] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(side + 4)]).areas(area);
+        [none, left, right]
+    }
+}
+
+fn context_line(tab: &SessionState) -> String {
+    let session = &tab.session;
+    let mut text = match tab.selection.anchor {
+        EntityAnchor::Issue(id) => format!("Issue #{}  ", id.0),
+        EntityAnchor::Packet(id) => format!("Packet #{}  ", id.0),
+        EntityAnchor::Transport(id) => format!("Transport #{}  ", id.0),
+        EntityAnchor::Signaling(id) => format!("Signaling #{}  ", id.0),
+        EntityAnchor::TrackConfig(track) => format!("T{} config  ", track.0),
+        EntityAnchor::TrackTime { track, pts_us } => {
+            format!("T{} gap  {}  ", track.0, format_micros(pts_us))
+        }
+        EntityAnchor::ContainerHeader => "Container header  ".to_owned(),
+        EntityAnchor::SourceBytes(start) => format!("Source 0x{start:X}  "),
+        EntityAnchor::SubUnit(id) => format!("Unit #{}  ", id.0),
+        EntityAnchor::Frame(_) => String::new(),
+    };
+    if let Some(record) = tab.inspected_frame().and_then(|id| session.frame(id)) {
+        text.push_str(&format!(
+            "#{}   T{} {}   ",
+            record.id.0,
+            record.track_id.0,
+            clean(record.codec.short_name())
+        ));
+        if let Some(pts) = session.presentation_time_us(record.id) {
+            text.push_str(&format!("PTS {}   ", format_micros(pts)));
+        }
+        if let Some(dts) = session.decode_time_us(record.id) {
+            text.push_str(&format!("DTS {}   ", format_micros(dts)));
+        }
+        text.push_str(&format!("{} B", session.frame_byte_len(record.id)));
+    }
+    let mark = if tab.position_marked() { "*" } else { " " };
+    format!("{mark}{text}")
+}
+
+fn overview(frame: &mut Frame<'_>, area: Rect, tab: &SessionState, focused: bool, top: &mut usize) {
+    let data = tab.overview();
+    let summary = data.summary;
+    let inner = panel(
+        frame,
+        area,
+        &format!("{} · {:?}", summary.format.short_label(), data.source),
+        focused,
+    );
+    if inner.is_empty() {
+        return;
+    }
+    let mut rows = vec![
+        Line::styled("Source", ACCENT),
+        Line::raw(format!(
+            "{} bytes   {} packets",
+            summary.total_bytes, summary.packet_count
+        )),
+        Line::raw(format!(
+            "{} records   {} keyframes",
+            summary.frame_count, summary.keyframe_count
+        )),
+        Line::raw(match data.clock {
+            OverviewClock::DecodeMillis(ms) => format!("Decode span     {ms} ms"),
+            OverviewClock::PresentationMicros(us) => {
+                format!("Presentation    {}", format_micros(us))
+            }
+            OverviewClock::MediaDuration {
+                millis,
+                presentations,
+            } => format!("Media  {millis} ms   {presentations} presentations"),
+            OverviewClock::TrackLocal => "Track-local clocks".into(),
+            OverviewClock::Unavailable => "No source clock".into(),
+        }),
+        Line::raw(""),
+        Line::styled(format!("Tracks   {}", data.tracks.len()), ACCENT),
+    ];
+    for track in &data.tracks {
+        let t = track.track;
+        let spec = if let (Some(w), Some(h)) = (t.width, t.height) {
+            format!("  {w}×{h}")
+        } else if let Some(hz) = t.sample_rate {
+            format!("  {hz} Hz")
+        } else {
+            String::new()
+        };
+        rows.push(Line::raw(format!(
+            "T{}  {:?}  {}{spec}   {} record{}",
+            t.id.0,
+            t.kind,
+            clean(t.codec.short_name()),
+            track.records,
+            if track.records == 1 { "" } else { "s" }
+        )));
+        if let Some(status) = &track.status {
+            rows.push(Line::styled(format!("    {}", clean(status)), DIM));
+        }
+        if let Some(reason) = &track.status_reason {
+            rows.push(Line::styled(format!("    {}", clean(reason)), WARNING));
+        }
+    }
+    rows.push(Line::raw(""));
+    rows.push(Line::styled(
+        format!("Issues   {}    [i] browse", data.total_issue_count),
+        ACCENT,
+    ));
+    for item in &data.issue_groups {
+        let group = &item.group;
+        rows.push(Line::styled(
+            format!(
+                "{}  {}  ×{}",
+                group.severity.label(),
+                clean(&group.code),
+                group.count
+            ),
+            if group.severity == analyzer_core::DiagnosticSeverity::Info {
+                DIM
+            } else {
+                WARNING
+            },
+        ));
+    }
+    let mut rows = wrap_lines(rows, inner.width.into());
+    *top = (*top).min(rows.len().saturating_sub(inner.height as usize));
+    frame.render_widget(Paragraph::new(rows.split_off(*top)), inner);
+}
+
+fn render_help(frame: &mut Frame<'_>, body: Rect, top: &mut usize) {
+    let inner = panel(frame, body, "Keyboard", true);
+    let mut rows = wrap_lines(
+        HELP.iter().copied().map(Line::raw).collect(),
+        inner.width.into(),
+    );
+    *top = (*top).min(rows.len().saturating_sub(inner.height as usize));
+    frame.render_widget(Paragraph::new(rows.split_off(*top)), inner);
+}

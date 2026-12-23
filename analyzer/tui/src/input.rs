@@ -1,0 +1,248 @@
+//! Modal, single-line editing. Pasted text never reaches the shortcut dispatcher.
+use analyzer_app::{AppCommand, Location, SessionState, TimeMatch};
+use analyzer_core::{DiagnosticId, EntityAnchor, FrameId, PacketId, SignalingId, TransportId};
+use crossterm::event::KeyCode;
+use ratatui::{
+    Frame,
+    layout::Rect,
+    text::{Line, Span},
+};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::ui::{ACCENT, clean};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Locate,
+    Filter,
+    Actions,
+    Open,
+}
+
+pub(super) struct Editor {
+    pub mode: Mode,
+    text: String,
+    cursor: usize,
+    choice: usize,
+}
+
+const ACTIONS: &[(&str, KeyCode)] = &[
+    ("Overview", KeyCode::Char('1')),
+    ("Timing", KeyCode::Char('2')),
+    ("Go to record or timestamp", KeyCode::Char('g')),
+    ("Issues", KeyCode::Char('i')),
+    ("Filter records", KeyCode::Char(':')),
+    ("Toggle filter / highlight", KeyCode::Char('h')),
+    ("Next filter match", KeyCode::Char('n')),
+    ("Mark current position", KeyCode::Char('m')),
+    ("Recall next mark", KeyCode::Char('M')),
+    ("Back in history", KeyCode::Backspace),
+    ("Forward in history", KeyCode::Char('F')),
+    ("Open another recording", KeyCode::Char('o')),
+    ("Toggle full panel", KeyCode::Char('f')),
+    ("Show keyboard help", KeyCode::Char('?')),
+];
+
+impl Editor {
+    pub fn new(mode: Mode, text: String) -> Self {
+        Self {
+            mode,
+            cursor: text.len(),
+            text,
+            choice: 0,
+        }
+    }
+
+    pub fn value(&self) -> &str {
+        &self.text
+    }
+
+    fn left(&self) -> usize {
+        self.text[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(start, _)| start)
+    }
+
+    fn right(&self) -> usize {
+        self.cursor
+            + self.text[self.cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len)
+    }
+
+    pub fn insert(&mut self, text: &str) -> bool {
+        if self.text.len().saturating_add(text.len()) > 4096 || clean(text) != text {
+            return false;
+        }
+        self.text.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.choice = 0;
+        true
+    }
+
+    pub fn edit(&mut self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::Char(c) => return self.insert(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Left => self.cursor = self.left(),
+            KeyCode::Right => self.cursor = self.right(),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Backspace => {
+                let start = self.left();
+                self.text.drain(start..self.cursor);
+                self.cursor = start;
+                self.choice = 0;
+            }
+            KeyCode::Delete => {
+                self.text.drain(self.cursor..self.right());
+                self.choice = 0;
+            }
+            KeyCode::Down if self.mode == Mode::Actions => {
+                self.choice = (self.choice + 1).min(self.matches().count().saturating_sub(1));
+            }
+            KeyCode::Up if self.mode == Mode::Actions => {
+                self.choice = self.choice.saturating_sub(1)
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn matches(&self) -> impl Iterator<Item = &'static (&'static str, KeyCode)> {
+        let query = self.text.to_ascii_lowercase();
+        ACTIONS
+            .iter()
+            .filter(move |(name, _)| name.to_ascii_lowercase().contains(&query))
+    }
+
+    pub fn action(&self) -> Option<KeyCode> {
+        self.matches().nth(self.choice).map(|(_, key)| *key)
+    }
+
+    pub fn hint(&self) -> String {
+        match self.mode {
+            Mode::Locate => "#11   90ms   packet:2   transport:1   signal:0   issue:0".into(),
+            Mode::Filter => r#"frame.type == "key"   ·   empty clears the query"#.into(),
+            Mode::Open => "Local path   ·   Enter open in new tab   Esc cancel".into(),
+            Mode::Actions => {
+                let total = self.matches().count();
+                self.matches().nth(self.choice).map_or_else(
+                    || "No matching action".into(),
+                    |(name, key)| {
+                        let shortcut = match key {
+                            KeyCode::Char(c) => c.to_string(),
+                            _ => "Backspace".into(),
+                        };
+                        format!(
+                            "↑↓  {}/{}   {name}   [{shortcut}]   Enter run",
+                            self.choice + 1,
+                            total
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    pub fn render(&self, frame: &mut Frame<'_>, area: Rect) {
+        let prompt = match self.mode {
+            Mode::Locate => "Go to  ",
+            Mode::Filter => "Filter  ",
+            Mode::Actions => "Action  ",
+            Mode::Open => "Open  ",
+        };
+        let mut start = self.cursor;
+        let mut x = prompt.width();
+        for (i, cluster) in self.text[..self.cursor].grapheme_indices(true).rev() {
+            if x + cluster.width() >= area.width as usize {
+                break;
+            }
+            x += cluster.width();
+            start = i;
+        }
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(prompt, ACCENT),
+                Span::raw(&self.text[start..]),
+            ]),
+            area,
+        );
+        if x < area.width as usize {
+            frame.set_cursor_position((area.x + x as u16, area.y));
+        }
+    }
+}
+
+pub(super) fn locate(tab: &SessionState, query: &str) -> Result<AppCommand, &'static str> {
+    let query = query.trim();
+    let session = &tab.session;
+    if let Some(ms) = query
+        .strip_suffix("ms")
+        .or_else(|| query.strip_prefix("pts:"))
+    {
+        let pts = ms
+            .trim()
+            .parse()
+            .map_err(|_| "Expected an integer presentation time in ms")?;
+        let target = tab
+            .time_target(pts)
+            .ok_or("No presentation clock for this track")?;
+        return match tab.resolve_time(target) {
+            TimeMatch::NoClock => Err("No presentation clock for this track"),
+            TimeMatch::Outside => Err("Outside this track's presentation time"),
+            TimeMatch::Gap => Err("In a presentation gap on this track"),
+            TimeMatch::Nearest(_) | TimeMatch::Indexing => {
+                Ok(AppCommand::Locate(Location::Time(target)))
+            }
+        };
+    }
+    let (kind, value) = query.split_once(':').unwrap_or(("record", query));
+    let id = value
+        .trim()
+        .strip_prefix('#')
+        .unwrap_or(value.trim())
+        .parse::<u32>()
+        .map_err(|_| "Expected a non-negative ID or a timestamp such as 90ms")?;
+    let anchor = match kind {
+        "record" if session.frame(FrameId(id)).is_some() => {
+            return Ok(AppCommand::Locate(Location::Record(FrameId(id))));
+        }
+        "packet" if session.packet(PacketId(id)).is_some() => EntityAnchor::Packet(PacketId(id)),
+        "transport" if session.transport_event(TransportId(id)).is_some() => {
+            EntityAnchor::Transport(TransportId(id))
+        }
+        "signal" if session.signaling_event(SignalingId(id)).is_some() => {
+            EntityAnchor::Signaling(SignalingId(id))
+        }
+        "issue"
+            if session
+                .diagnostics
+                .get(id as usize)
+                .is_some_and(|issue| issue.id == DiagnosticId(id)) =>
+        {
+            EntityAnchor::Issue(DiagnosticId(id))
+        }
+        _ => return Err("No such entity in the indexed data"),
+    };
+    Ok(AppCommand::SelectAnchor(anchor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_whole_graphemes_and_rejects_oversize_or_multiline_paste() {
+        let mut editor = Editor::new(Mode::Locate, "中a\u{301}🙂".into());
+        editor.edit(KeyCode::Left);
+        editor.edit(KeyCode::Backspace);
+        assert_eq!(editor.value(), "中🙂");
+        assert!(!editor.insert("\nq"));
+        assert!(!editor.insert(&"a".repeat(4096)));
+        editor.edit(KeyCode::Delete);
+        assert_eq!(editor.value(), "中");
+    }
+}

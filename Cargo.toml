@@ -153,6 +153,11 @@ openh264-sys2 = "0.9.10"
 symphonia-core = "0.6.1"
 opus = "0.4.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+crossterm = "0.29"
+signal-hook = { version = "0.3", default-features = false }
+unicode-width = "0.2"
+unicode-segmentation = "1"
 
 analyzer-core = { path = "analyzer/core" }
 analyzer-inputs = { path = "analyzer/inputs" }
@@ -161,6 +166,7 @@ analyzer-playback = { path = "analyzer/playback" }
 analyzer-decode = { path = "analyzer/decode" }
 analyzer-live = { path = "analyzer/live" }
 analyzer-runtime = { path = "analyzer/runtime" }
+analyzer-tui = { path = "analyzer/tui" }
 
 observability = { path = "observability" }
 yams-diagnostics = { path = "diagnostics", default-features = false }

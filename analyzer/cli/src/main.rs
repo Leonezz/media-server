@@ -9,6 +9,8 @@ mod output;
 mod plan;
 mod query;
 mod selection;
+#[cfg(feature = "tui")]
+mod tui;
 mod video;
 
 use analyzer_inputs::Movie;
@@ -47,6 +49,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the interactive Analyzer in a terminal.
+    #[cfg(feature = "tui")]
+    Tui(tui::Request),
     /// Describe the input, inventory, clocks and indexed tracks.
     Info {
         #[command(flatten)]
@@ -187,6 +192,9 @@ enum Threshold {
 #[with_context]
 #[derive(Debug, Error)]
 enum ProbeError {
+    #[cfg(feature = "tui")]
+    #[error("{0}")]
+    Terminal(#[source] analyzer_tui::Error),
     #[error("{0}")]
     Usage(&'static str),
     #[error("{0}")]
@@ -255,6 +263,8 @@ impl ProbeError {
 
     fn status(&self) -> u8 {
         match self {
+            #[cfg(feature = "tui")]
+            Self::Terminal(analyzer_tui::Error::Interrupted) => 130,
             Self::PlanJson(_)
             | Self::PlanOptions { .. }
             | Self::Usage(_)
@@ -336,7 +346,14 @@ impl ProbeError {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Err(error) = setup_logger().and_then(|()| run(cli, io::stdout())) {
+    // The interactive host owns the entire terminal, including stderr when it
+    // shares the tty. Print failures only after restoring the previous screen.
+    #[cfg(feature = "tui")]
+    let interactive = matches!(cli.command, Command::Tui(_));
+    #[cfg(not(feature = "tui"))]
+    let interactive = false;
+    let logger = if interactive { Ok(()) } else { setup_logger() };
+    if let Err(error) = logger.and_then(|()| run(cli, io::stdout())) {
         let _ = writeln!(io::stderr().lock(), "error: {}", error.public_message());
         return error.exit_code();
     }
@@ -381,6 +398,8 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
         report.write(writer, format, cli.require_complete)
     };
     match cli.command {
+        #[cfg(feature = "tui")]
+        Command::Tui(request) => request.run(cli.require_complete)?,
         Command::Info {
             input,
             track,
