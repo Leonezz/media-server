@@ -26,5 +26,6 @@ rustix = { workspace = true, features = ["event", "termios"] }
 signal-hook.workspace = true
 
 [dev-dependencies]
+analyzer-decode.workspace = true
 analyzer-inputs = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

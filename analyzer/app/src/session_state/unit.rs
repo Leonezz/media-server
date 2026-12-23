@@ -181,7 +181,8 @@ impl SessionState {
         view.unit_error(view.unit_region(&self.session, id)?.unit)
     }
 
-    pub(crate) fn cancel_unit_request(&mut self) {
+    /// Retire the token before the host joins a contextual inspector at shutdown.
+    pub fn cancel_unit_request(&mut self) {
         self.unit_request = None;
     }
 

@@ -19,6 +19,7 @@ pub(super) struct Request {
 enum View {
     Overview,
     Timing,
+    Bitstream,
 }
 
 impl Request {
@@ -44,9 +45,14 @@ impl Request {
         let view = self.view.map(|view| match view {
             View::Overview => AnalysisView::Overview,
             View::Timing => AnalysisView::Timing,
+            View::Bitstream => AnalysisView::Bitstream,
         });
         let record = self.record;
-        analyzer_tui::run(self.source()?, record, view).map_err(|error| match error {
+        #[cfg(feature = "deep-analysis")]
+        let playback = analyzer_decode::playback();
+        #[cfg(not(feature = "deep-analysis"))]
+        let playback = analyzer_playback::Playback::default();
+        analyzer_tui::run(self.source()?, record, view, playback).map_err(|error| match error {
             Error::Analyze(source) => ProbeError::Analyze(source),
             Error::Invalid(reason) => ProbeError::Usage(reason),
             other => ProbeError::Terminal(other),
