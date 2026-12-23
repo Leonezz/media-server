@@ -30,6 +30,7 @@ pub(super) struct Editor {
 const ACTIONS: &[(&str, KeyCode)] = &[
     ("Overview", KeyCode::Char('1')),
     ("Timing", KeyCode::Char('2')),
+    ("Bitstream", KeyCode::Char('3')),
     ("Go to record or timestamp", KeyCode::Char('g')),
     ("Issues", KeyCode::Char('i')),
     ("Filter records", KeyCode::Char(':')),
@@ -124,7 +125,10 @@ impl Editor {
 
     pub fn hint(&self) -> String {
         match self.mode {
-            Mode::Locate => "#11   90ms   packet:2   transport:1   signal:0   issue:0".into(),
+            Mode::Locate => {
+                "#11   90ms   0x2E7BEB.1   slice_type   packet:2   transport:1   signal:0   issue:0"
+                    .into()
+            }
             Mode::Filter => r#"frame.type == "key"   ·   empty clears the query"#.into(),
             Mode::Open => "Local path   ·   Enter open in new tab   Esc cancel".into(),
             Mode::Actions => {
@@ -176,7 +180,49 @@ impl Editor {
     }
 }
 
-pub(super) fn locate(tab: &SessionState, query: &str) -> Result<AppCommand, &'static str> {
+pub(super) struct Destination {
+    pub command: AppCommand,
+    pub bit: Option<(usize, u8)>,
+}
+
+pub(super) fn locate(tab: &SessionState, query: &str) -> Result<Destination, String> {
+    let query = query.trim();
+    if let Some(value) = query
+        .strip_prefix("0x")
+        .or_else(|| query.strip_prefix("0X"))
+    {
+        let (byte, bit) = match value.split_once('.') {
+            Some((hex, bit)) => {
+                let bit = bit
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|b| *b < 8)
+                    .ok_or("Expected bit 0 through 7")?;
+                (hex, Some(bit))
+            }
+            None => (value, None),
+        };
+        let offset = usize::from_str_radix(byte, 16).map_err(|_| "Invalid hex address")?;
+        let location = tab
+            .byte_location(offset)
+            .ok_or("Unmapped address in the displayed byte domain")?;
+        return Ok(Destination {
+            command: AppCommand::Locate(location),
+            bit: bit.map(|n| (offset, n)),
+        });
+    }
+    let command = if query.contains(':')
+        || query.starts_with(['#', '+', '-'])
+        || query.starts_with(|c: char| c.is_ascii_digit())
+    {
+        entity(tab, query).map_err(str::to_owned)?
+    } else {
+        crate::syntax::find_field(tab, query)?
+    };
+    Ok(Destination { command, bit: None })
+}
+
+fn entity(tab: &SessionState, query: &str) -> Result<AppCommand, &'static str> {
     let query = query.trim();
     let session = &tab.session;
     if let Some(ms) = query

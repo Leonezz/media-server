@@ -13,7 +13,7 @@ analyzer-inputs.workspace = true
 analyzer-live.workspace = true
 analyzer-playback.workspace = true
 analyzer-runtime.workspace = true
-crossterm.workspace = true
+crossterm = { workspace = true, features = ["use-dev-tty"] }
 ratatui.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -22,8 +22,10 @@ unicode-width.workspace = true
 wire-codec.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "termios"] }
 signal-hook.workspace = true
 
 [dev-dependencies]
+analyzer-decode.workspace = true
 analyzer-inputs = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

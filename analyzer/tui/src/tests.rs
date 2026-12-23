@@ -14,7 +14,7 @@ use crate::{
 };
 
 fn demo() -> Workspace {
-    Workspace::new(Source::Demo, None, None).unwrap()
+    Workspace::new(Source::Demo, None, None, Default::default()).unwrap()
 }
 
 fn press(app: &mut Workspace, keys: &[KeyCode]) {
@@ -170,7 +170,50 @@ fn tiny_terminal_resize_and_fullscreen_preserve_the_focused_pane() {
     assert!(!app.full && app.focus == Focus::Detail);
     assert!(screen(&mut app, 56, 20).contains("Selection"));
     assert!(matches!(
-        Workspace::new(Source::Demo, Some(u32::MAX), None),
+        Workspace::new(Source::Demo, Some(u32::MAX), None, Default::default()),
         Err(Error::Invalid(_))
     ));
+}
+
+#[test]
+fn byte_and_field_addresses_open_the_same_real_header_and_preserve_history() {
+    let mut app = demo();
+    let before = app.engine.active_tab().current_position();
+    press(&mut app, &[Char('g')]);
+    assert!(app.paste("0x0.8"));
+    press(&mut app, &[Enter]);
+    assert!(app.editor.is_some() && app.notice.is_some());
+    assert_eq!(app.engine.active_tab().current_position(), before);
+    press(&mut app, &[Esc, Char('g')]);
+    assert!(app.paste("0x0.1"));
+    press(&mut app, &[Enter]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.analysis_view, AnalysisView::Bitstream);
+    assert_eq!(tab.adjacent_display_byte(0), Some(0));
+    assert!(app.focus == Focus::Detail);
+    let picture = screen(&mut app, 145, 27);
+    assert!(picture.contains("Local 0x0:1"), "{picture}");
+    let tab = app.engine.active_tab();
+    let view = tab.inspect_view.as_ref().unwrap();
+    let field = view
+        .tree
+        .get(tab.selection.selected_node_id.unwrap())
+        .unwrap();
+    let name = view.tree.node_path(field.id);
+    let target = field.id;
+    press(&mut app, &[Backspace]);
+    assert_eq!(app.engine.active_tab().current_position(), before);
+    press(&mut app, &[Char('F'), Char('g')]);
+    app.paste(&name);
+    press(&mut app, &[Enter]);
+    assert!(app.editor.is_none(), "{:?}", app.notice);
+    assert_eq!(
+        app.engine.active_tab().selection.selected_node_id,
+        Some(target)
+    );
+    assert!(app.focus == Focus::Main);
+    for width in [36, 81, 131] {
+        let tree = screen(&mut app, width, 21);
+        assert!(tree.contains("Syntax"), "{tree}");
+    }
 }

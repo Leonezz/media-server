@@ -7,6 +7,7 @@ mod browse;
 mod input;
 mod open;
 mod screen;
+mod syntax;
 mod terminal;
 mod ui;
 mod workspace;
@@ -45,6 +46,8 @@ pub enum Error {
     Invalid(&'static str),
     #[error("Analyzer background worker stopped unexpectedly")]
     Worker,
+    #[error("could not start an Analyzer worker ({:?})", .0.kind())]
+    StartWorker(#[source] io::Error),
 }
 
 impl From<io::Error> for Error {
@@ -57,9 +60,15 @@ impl From<io::Error> for Error {
     }
 }
 
-pub fn run(source: Source, record: Option<u32>, view: Option<AnalysisView>) -> Result<(), Error> {
+/// Own the terminal and interrupt signals for the lifetime of one CLI invocation.
+pub fn run(
+    source: Source,
+    record: Option<u32>,
+    view: Option<AnalysisView>,
+    playback: analyzer_playback::Playback,
+) -> Result<(), Error> {
     let mut screen = Screen::enter()?;
-    let mut app = Workspace::new(source, record, view)?;
+    let mut app = Workspace::new(source, record, view, playback)?;
     let result = drive(&mut screen, &mut app);
     let restored = screen.restore().map_err(Error::from);
     let closed = app.close();

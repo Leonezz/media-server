@@ -10,6 +10,7 @@ use crate::{
     browse::Browser,
     input::{Editor, Mode, locate},
     open::Opening,
+    syntax::{Syntax, UnitWorker},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -33,6 +34,8 @@ impl Focus {
 pub(super) struct Workspace {
     pub engine: WorkspaceEngine,
     pub browser: Browser,
+    pub syntax: Syntax,
+    pub units: UnitWorker,
     pub focus: Focus,
     pub full: bool,
     pub help: Option<usize>,
@@ -49,6 +52,7 @@ impl Workspace {
         source: Source,
         record: Option<u32>,
         view: Option<AnalysisView>,
+        playback: analyzer_playback::Playback,
     ) -> Result<Self, Error> {
         let mut paths = vec![];
         let sessions = match source {
@@ -64,8 +68,10 @@ impl Workspace {
         };
         let (engine, effects) = WorkspaceEngine::new(sessions);
         let mut app = Self {
-            engine,
+            engine: engine.with_playback(playback),
             browser: Browser::default(),
+            syntax: Syntax::default(),
+            units: UnitWorker::default(),
             focus: Focus::List,
             full: false,
             help: None,
@@ -89,6 +95,9 @@ impl Workspace {
         let Some((record, view)) = self.initial.take() else {
             return Ok(());
         };
+        if view == Some(AnalysisView::Bitstream) {
+            self.focus = Focus::Main;
+        }
         if let Some(id) = record {
             let id = FrameId(id);
             if self.engine.active_tab().session.frame(id).is_none() {
@@ -105,10 +114,16 @@ impl Workspace {
     }
 
     pub fn busy(&self) -> bool {
-        self.opening.is_some()
+        self.opening.is_some() || self.units.busy()
     }
 
     pub fn close(&mut self) -> Result<(), Error> {
+        let files = self.close_file();
+        let syntax = self.units.close(&mut self.engine);
+        files.and(syntax)
+    }
+
+    fn close_file(&mut self) -> Result<(), Error> {
         if let Some(mut job) = self.opening.take() {
             job.close()?;
         }
@@ -116,6 +131,12 @@ impl Workspace {
     }
 
     pub fn poll(&mut self) -> Result<bool, Error> {
+        let files = self.poll_file()?;
+        let syntax = self.units.poll(&mut self.engine, &mut self.syntax)?;
+        Ok(files || syntax)
+    }
+
+    fn poll_file(&mut self) -> Result<bool, Error> {
         let Some(job) = &mut self.opening else {
             return Ok(false);
         };
@@ -135,7 +156,7 @@ impl Workspace {
         let effects = self.engine.apply_event(event);
         self.effects(effects)?;
         if complete {
-            self.close()?;
+            self.close_file()?;
             self.set_initial()?;
         }
         Ok(true)
@@ -145,12 +166,13 @@ impl Workspace {
         for effect in effects {
             match effect {
                 AppEffect::OpenFiles { task_id, paths } => {
-                    self.opening = Some(Opening::start(task_id, paths)?);
+                    self.opening =
+                        Some(Opening::start(task_id, paths).map_err(Error::StartWorker)?);
                 }
                 AppEffect::CancelOpen(id)
                     if self.opening.as_ref().is_some_and(|o| o.task_id() == id) =>
                 {
-                    self.close()?;
+                    self.close_file()?;
                 }
                 AppEffect::IndexTime { task_id, target } => {
                     if let Some(job) = self.opening.as_ref().filter(|o| o.task_id() == task_id) {
@@ -198,13 +220,38 @@ impl Workspace {
                         self.editor = None;
                         return self.key(action);
                     }
-                    Mode::Locate => match locate(self.engine.active_tab(), value) {
-                        Ok(command) => command,
-                        Err(message) => {
-                            self.notice = Some(message.into());
-                            return Ok(true);
+                    Mode::Locate => {
+                        let destination = match locate(self.engine.active_tab(), value) {
+                            Ok(target) => target,
+                            Err(message) => {
+                                self.notice = Some(message);
+                                return Ok(true);
+                            }
+                        };
+                        self.editor = None;
+                        self.browser.reset();
+                        self.dispatch(destination.command)?;
+                        let tab = self.engine.active_tab();
+                        if tab.analysis_view == AnalysisView::Bitstream {
+                            self.focus = Focus::Main;
                         }
-                    },
+                        if let Some((offset, bit)) = destination.bit {
+                            let local = tab
+                                .navigation_bytes()
+                                .to_local(offset)
+                                .and_then(|b| u32::try_from(b).ok());
+                            if let Some(byte) = local {
+                                let pos = wire_codec::BitPos::new(byte, bit);
+                                self.syntax.remember_bit(tab, pos);
+                                self.dispatch(AppCommand::SelectBit(pos))?;
+                                self.focus = Focus::Detail;
+                            } else {
+                                self.notice =
+                                    Some("Byte selected, no tree-local bit mapping".into());
+                            }
+                        }
+                        return Ok(true);
+                    }
                     Mode::Filter => {
                         if value.is_empty() {
                             AppCommand::ClearFilter
@@ -298,6 +345,11 @@ impl Workspace {
                 }
                 Some(Cmd::ClearStatus)
             }
+            Char('3') => {
+                self.browser.reset();
+                self.focus = Focus::Main;
+                Some(Cmd::SetAnalysisView(AnalysisView::Bitstream))
+            }
             Char('1' | '2') => {
                 self.browser.reset();
                 self.focus = Focus::Main;
@@ -359,6 +411,9 @@ impl Workspace {
             Char('(' | ')') => Some(Cmd::StepKeyframe {
                 forward: key == Char(')'),
             }),
+            _ if self.focus != Focus::List && view == AnalysisView::Bitstream => {
+                self.syntax.key(key, tab, self.focus == Focus::Detail)
+            }
             _ if self.focus == Focus::Main && view == AnalysisView::Overview => {
                 match key {
                     Up => self.overview_scroll = self.overview_scroll.saturating_sub(1),

@@ -14,7 +14,7 @@ use crate::{
 };
 
 const HELP: &[&str] = &[
-    "1  Overview                2  Timing",
+    "1  Overview    2  Timing    3  Bitstream",
     "Tab / Shift-Tab    Move focus between panels",
     "f                  Focus one panel or restore the layout",
     "↑ ↓ PgUp PgDn      Preview rows or scroll the overview",
@@ -26,6 +26,10 @@ const HELP: &[&str] = &[
     "i                  Browse issues",
     "[ ]    ( )    { }  Step record / keyframe / issue",
     "g                  Go to #11, 90ms, packet:2, transport:1, signal:0, issue:0",
+    "g                  Hex byte or bit (0x2E7BEB.1), field name or path",
+    "Syntax             ←→ fold / open   Enter inspect   w watch",
+    "                   , . layer   < > sibling   a attachment   u return",
+    "Bytes              Arrows move   Space bit mode   b byte domain",
     ":                  Filter records (empty clears the filter)",
     "h    n N           Filter / highlight, next / previous match",
     "m    M             Mark this position / go to next mark",
@@ -88,10 +92,17 @@ impl Workspace {
         if heading.width >= 80 {
             header.push(Span::styled(" YAMS PROBE  ", ACCENT));
         }
-        for (i, item) in [AnalysisView::Overview, AnalysisView::Timing]
-            .into_iter()
-            .enumerate()
+        for (i, item) in [
+            AnalysisView::Overview,
+            AnalysisView::Timing,
+            AnalysisView::Bitstream,
+        ]
+        .into_iter()
+        .enumerate()
         {
+            if heading.width < 56 && item != view {
+                continue;
+            }
             let style = if item == view {
                 SELECTED
             } else {
@@ -119,13 +130,18 @@ impl Workspace {
         }
         if !main.is_empty() {
             let focused = self.focus == Focus::Main;
-            if view == AnalysisView::Timing {
+            if view == AnalysisView::Bitstream {
+                self.syntax.render_tree(frame, main, tab, focused);
+            } else if view == AnalysisView::Timing {
                 self.browser.render_timing(frame, main, tab, focused);
             } else {
                 overview(frame, main, tab, focused, &mut self.overview_scroll);
             }
         }
-        if !detail.is_empty() {
+        if !detail.is_empty() && view == AnalysisView::Bitstream {
+            self.syntax
+                .render_bytes(frame, detail, tab, self.focus == Focus::Detail);
+        } else if !detail.is_empty() {
             self.browser
                 .render_detail(frame, detail, tab, self.focus == Focus::Detail);
         }
@@ -139,6 +155,8 @@ impl Workspace {
                 "Preview  ·  Enter select    Esc cancel    Selection unchanged".into(),
                 ACCENT,
             )
+        } else if self.units.busy() {
+            (self.units.status(tab), ACCENT)
         } else if let Some(job) = &self.opening {
             (format!("{}  ·  Esc cancel", job.progress()), ACCENT)
         } else if let Some(error) = &tab.filter.filter_error {
@@ -185,6 +203,12 @@ impl Workspace {
         } else {
             let hints = match keys.width {
                 0..=58 => " ? help  Tab focus  g go  q quit",
+                _ if view == AnalysisView::Bitstream && self.focus == Focus::Main => {
+                    " ? help   Tab bytes   ←→ fold   , . layer   w watch   q quit"
+                }
+                _ if view == AnalysisView::Bitstream && self.focus == Focus::Detail => {
+                    " ? help   Shift-Tab tree   Space bits   b domain   q quit"
+                }
                 59..=99 => " ? help   Tab focus   g go   i issues   / actions   q quit",
                 _ => {
                     " ? help   Tab focus   ↑↓ preview   Enter select   g go   : filter   i issues   / actions   q quit"
