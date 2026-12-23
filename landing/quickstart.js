@@ -6,7 +6,7 @@ for (const launch of document.querySelectorAll('.launch')) {
     if (!studioDialog.showModal || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     const frame = document.createElement('iframe');
-    frame.title = 'YAMS Studio';
+    frame.title = document.querySelector('#studio-title').textContent;
     frame.src = launch.href;
     // Key presses in the iframe do not bubble to the outer dialog. Let Studio
     // dismiss its own dialogs, dropdowns or fullscreen video first.
@@ -189,8 +189,8 @@ function updateQuickStart() {
       ? 'Keep local-development and loopback listeners. If port 8000 is busy, use --http-port with a free port. Verify GET /rest/v1/server-info on this process and check the version and HTTP port.'
       : '保留 local-development 和回环监听。若 8000 被占用，请用 --http-port 指定空闲端口。访问新进程的 /rest/v1/server-info 核对版本和 HTTP 端口。');
     instructions.push(en
-      ? `Keep it running. Report the actual address (default http://127.0.0.1:8000), PID and how to stop only this process. Ask me to open ${studioUrl}, enter that address, click Connect and allow local network access if prompted. No local web project is needed.`
-      : `保持服务运行，告诉我实际 HTTP 地址（默认 http://127.0.0.1:8000）、进程号和只停止该进程的方法。引导我打开 ${studioUrl} ，填写该地址，点击连接，并按浏览器提示允许访问本地网络。无需启动前端。`);
+      ? `Keep it running. Report the actual address (default http://127.0.0.1:8000), PID and how to stop only this process. Offer the optional Studio console at ${studioUrl}. On the same computer, enter that address, select Connect to server and allow local network access if prompted.`
+      : `保持服务运行，告诉我实际 HTTP 地址（默认 http://127.0.0.1:8000）、进程号和只停止该进程的方法。告诉我可选的 Studio 控制台地址 ${studioUrl}。在同一台电脑上打开，填写服务地址，点击「连接服务器」，并按浏览器提示允许访问本地网络。`);
   } else {
     if (desktop) {
       const sample = document.querySelector('#analyzer-start a[download]').href;

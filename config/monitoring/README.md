@@ -1,6 +1,6 @@
 # YAMS External Monitoring Stack (Prometheus + Grafana + Jaeger OTLP)
 
-This directory provides a turnkey local observability stack pre-wired for **YAMS (`yam_server`)** and **YAMS Studio**:
+This directory provides a turnkey local observability stack pre-wired for **YAMS Server (`yam_server`)** and its optional Studio browser console:
 
 - **Prometheus (`:9090`)**: Scrapes `host.docker.internal:8000/metrics` every `5s` with CORS enabled (`--web.cors.origin=.*`) for Studio's PromQL workbench.
 - **Jaeger All-in-One (`:16686` UI / `:4318` OTLP HTTP / `:4317` OTLP gRPC)**: Receives OpenTelemetry traces from `yam_server` (`--features otlp`) and supports `?uiEmbed=v0` iframe embedding inside Studio.

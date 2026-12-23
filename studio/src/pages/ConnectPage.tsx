@@ -85,9 +85,9 @@ export function ConnectPage({ onConnect }: { onConnect: () => void }) {
     <main lang={en ? 'en' : 'zh-CN'} className="min-h-dvh grid place-items-center px-5 py-10 bg-[radial-gradient(ellipse_at_top,#102923,transparent_70%)]">
       <form className="w-full max-w-md" onSubmit={connect} noValidate>
         <div className="flex items-center gap-2 text-emerald-300 font-medium text-sm">
-          <Radio size={19} /> YAMS Studio
+          <Radio size={19} /> {en ? 'Studio · Browser console' : 'Studio · 浏览器控制台'}
         </div>
-        <h1 className="text-3xl font-semibold tracking-tight mt-5">{en ? 'Connect to this computer' : '连接本机服务器'}</h1>
+        <h1 className="text-3xl font-semibold tracking-tight mt-5">{en ? 'Connect to YAMS Server' : '连接本机的 YAMS Server'}</h1>
         <p className="mt-3 text-sm text-zinc-400 leading-6">
           {en ? 'Start yam_server on this computer. When your browser asks, allow this site to access the local network.'
             : '先在这台电脑上运行 yam_server。点击连接后，若浏览器询问，请允许此站点访问本地网络。'}
@@ -110,7 +110,7 @@ export function ConnectPage({ onConnect }: { onConnect: () => void }) {
         <button disabled={busy} type="submit"
           className="flex items-center justify-center gap-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-zinc-950 font-semibold text-sm w-full mt-6 py-3 cursor-pointer disabled:opacity-60">
           {busy ? <><LoaderCircle size={17} className="animate-spin" />{en ? 'Connecting…' : '正在连接…'}</>
-            : <>{en ? 'Connect to Studio' : '连接并进入 Studio'}<ArrowRight size={17} /></>}
+            : <>{en ? 'Connect to server' : '连接服务器'}<ArrowRight size={17} /></>}
         </button>
         <a className="inline-block mt-5 text-sm text-emerald-300 hover:underline" href={en ? '../en/#start' : '../#start'}
           onClick={event => {

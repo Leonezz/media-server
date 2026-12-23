@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="YAMS 是开源 Rust 流媒体工具箱。用 Server 分发直播，用 Client 验证不同协议的推拉流，在 Studio 对比播放效果，再用 Analyzer 和 yams-probe 逐帧排查。" data-en="Stream over RTMP, RTSP, WebRTC, HLS and DASH with YAMS Server. Test delivery with Client, compare playback in Studio and inspect frames in Analyzer or yams-probe.">
+  <meta name="description" content="YAMS 是开源 Rust 流媒体工具箱。用 Server 分发直播并在服务端控制台对比播放，用 Client 验证推拉流，再用 Analyzer 和 yams-probe 逐帧排查。" data-en="Stream over RTMP, RTSP, WebRTC, HLS and DASH with YAMS Server. Test delivery with Client and inspect frames with Analyzer or yams-probe.">
   <title data-en="YAMS — Rust media server, stream testing and frame analysis">YAMS — 开源流媒体服务器、推拉流测试与逐帧分析</title>
   <link rel="icon" href="./yams.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./style.css">
@@ -33,7 +33,6 @@
         <a href="#cli" data-en="CLI tools">命令行</a>
         <a href="#analyzer">Analyzer</a>
         <a href="#server">Server</a>
-        <a href="#studio">Studio</a>
         <a href="#downloads" data-en="Downloads">下载</a>
       </nav>
       <div class="tools">
@@ -65,10 +64,10 @@
         <div class="pitch">
           <p class="eyebrow"><span class="beacon"></span>YAMS &nbsp; / &nbsp; Open source · Rust</p>
           <h1><span data-en="Stream live video.">多协议分发</span> <span data-en="Inspect frames.">逐帧诊断</span></h1>
-          <p class="lead" data-en="Publish a feed with Client and route it through YAMS Server. Compare playback in Studio, then open a recording in Analyzer to see what happened in a single frame.">用 Client 推流，由 YAMS Server 分发到不同播放器。在 Studio 里对比播放效果，遇到异常时用 Analyzer 打开录制片段，逐帧排查。</p>
+          <p class="lead" data-en="Publish a feed with Client and route it through YAMS Server. Compare players in the server console, then open a recording in Analyzer to inspect a single frame.">用 Client 推流，由 YAMS Server 分发到不同播放器。在服务端控制台对比播放效果，遇到异常时用 Analyzer 打开录制片段，逐帧排查。</p>
           <div class="actions">
             <a class="button primary" href="#downloads"><span data-en="Get YAMS">下载工具</span><svg aria-hidden="true"><use href="#download-icon"/></svg></a>
-            <a class="button secondary launch" href="./studio/"><span data-en="Open Studio">打开 Studio</span><svg aria-hidden="true"><use href="#external"/></svg></a>
+            <a class="button secondary" href="#server"><span data-en="Explore Server">了解服务端</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
           </div>
           <p class="examples"><span data-en="No server needed">无需启动服务端</span><a href="#client">Client</a><a href="#analyzer">Analyzer</a></p>
         </div>
@@ -268,204 +267,207 @@
       </div>
     </section>
 
-    <section id="server" class="journey">
-      <div class="waypoint" id="architecture"></div>
-      <div class="waypoint" id="buffer"></div>
-      <div class="waypoint" id="distribution"></div>
-      <div class="hero">
-        <div class="wrap hero-inner">
-          <div class="chapters">
-            <div class="intro chapter">
-              <p class="eyebrow"><span class="beacon"></span>YAMS Server</p>
-              <h2 class="headline"><span data-en="One stream.">一次推流，</span> <span data-en="Many protocols.">多协议分发</span></h2>
-              <p class="lead"><span data-en="YAMS Server accepts RTMP, RTSP, WHIP, MoQ and CMAF.">YAMS Server 接收 RTMP、RTSP、WHIP、MoQ 和 CMAF 输入。</span>
-                <span data-en="Route live media from cameras and encoders to players and browsers without re-encoding.">从摄像头到浏览器，跨协议转发，无需转码。</span></p>
-              <div class="actions">
-                <a class="button primary" href="#start"><span data-en="Get Server">下载 Server</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
-                <a class="button secondary launch" href="./studio/"><span data-en="Open Studio">打开 Studio</span><svg aria-hidden="true"><use href="#external"/></svg></a>
+    <section id="server" aria-labelledby="server-heading">
+      <h2 class="sr-only" id="server-heading">YAMS Server</h2>
+      <div class="journey">
+        <div class="waypoint" id="architecture"></div>
+        <div class="waypoint" id="buffer"></div>
+        <div class="waypoint" id="distribution"></div>
+        <div class="hero">
+          <div class="wrap hero-inner">
+            <div class="chapters">
+              <div class="intro chapter">
+                <p class="eyebrow"><span class="beacon"></span>YAMS Server</p>
+                <h3 class="headline"><span data-en="One stream.">一次推流，</span> <span data-en="Many protocols.">多协议分发</span></h3>
+                <p class="lead"><span data-en="YAMS Server accepts RTMP, RTSP, WHIP, MoQ and CMAF.">YAMS Server 接收 RTMP、RTSP、WHIP、MoQ 和 CMAF 输入。</span>
+                  <span data-en="Route live media from cameras and encoders to players and browsers without re-encoding.">从摄像头到浏览器，跨协议转发，无需转码。</span></p>
+                <div class="actions">
+                  <a class="button primary" href="#start"><span data-en="Get Server">下载 Server</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+                  <a class="button secondary" href="#studio"><span data-en="View console">查看控制台</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+                </div>
+              </div>
+              <div class="chapter" inert>
+                <p class="eyebrow">01 &nbsp;/&nbsp; Ingest</p>
+                <h3 data-en="From packets to frames">从数据包到媒体帧</h3>
+                <p class="story-copy" data-en="Choose a protocol on the left. Its adapter unwraps each packet into MediaFrame objects, preserving the source codecs.">在图左侧选择推流协议。适配器从数据包中提取音视频帧，统一表示为 MediaFrame，保留原始编码。</p>
+                <div class="route-card">
+                  <p class="route"><span class="in-protocol">RTMP</span> → <span id="in-format">FLV</span> → MediaFrame</p>
+                  <p class="route-info" id="ingest-info"></p>
+                </div>
+                <a class="text-link" id="publish-link" href="#rtmp"><span data-en="View publishing endpoint">查看推流地址</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+              </div>
+              <div class="chapter" inert>
+                <p class="eyebrow">02 &nbsp;/&nbsp; StreamCenter</p>
+                <h3 data-en="Start at a keyframe">从关键帧开始播放</h3>
+                <p class="story-copy" data-en="StreamCenter orders frames by decode time and caches groups of pictures (GOPs). A new HTTP-FLV, HTTP-fMP4 or WHEP subscriber can replay the latest group or join the live stream directly.">StreamCenter 按解码时间排序并缓存图像组（GOP）。新加入的 HTTP-FLV、HTTP-fMP4 或 WHEP 订阅者，可以从最近一组的关键帧起播，也可以只接收新帧。</p>
+                <div class="choices" id="replay">
+                  <button aria-pressed="true" data-en="Replay latest GOP">回放最近一组</button>
+                  <button aria-pressed="false" data-en="Live only">仅直播</button>
+                </div>
+                <p class="route">replayGops=<span id="gop-count">1</span> &nbsp;·&nbsp; <span id="replay-mode">CONFIG + GOP + LIVE</span></p>
+              </div>
+              <div class="chapter" inert>
+                <p class="eyebrow">03 &nbsp;/&nbsp; Egress</p>
+                <h3 data-en="One stream, multiple outputs">同一帧，送到多端</h3>
+                <p class="story-copy" data-en="Select a playback protocol on the right. Check that your player supports the codecs and container before connecting.">在右侧选择播放协议，查看同一条流的封装与音视频轨道。播放端需要支持相应的编码和容器。</p>
+                <div class="route-card">
+                  <p class="route"><span class="in-protocol">RTMP</span> → StreamCenter → <span id="out-protocol">RTSP</span></p>
+                  <p class="route-info" id="egress-info"></p>
+                </div>
+                <a class="text-link" id="trace-link" href="#rtsp"><span data-en="View playback endpoint">查看播放地址</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
               </div>
             </div>
-            <div class="chapter" inert>
-              <p class="eyebrow">01 &nbsp;/&nbsp; Ingest</p>
-              <h2 data-en="From packets to frames">从数据包到媒体帧</h2>
-              <p class="story-copy" data-en="Choose a protocol on the left. Its adapter unwraps each packet into MediaFrame objects, preserving the source codecs.">在图左侧选择推流协议。适配器从数据包中提取音视频帧，统一表示为 MediaFrame，保留原始编码。</p>
-              <div class="route-card">
-                <p class="route"><span class="in-protocol">RTMP</span> → <span id="in-format">FLV</span> → MediaFrame</p>
-                <p class="route-info" id="ingest-info"></p>
+            <div class="diagram">
+              <div class="cover">
+                <img class="server" src="./media-server.webp" width="1254" height="1254" loading="lazy" decoding="async" alt="">
+                <svg class="traces" viewBox="0 0 700 560" fill="none" aria-hidden="true">
+                  <g class="guides">
+                    <path d="M18 210l141 72M487 449l48 25M34 366l124-63M490 133l60-31M168 88l71 36M544 280l138 70M155 470l58-30M546 270l122-62"/>
+                    <path d="M350 12v51m0 362v25M162 122v37m0 49v43m0 47v52m0 52v37M538 122v37m0 49v43m0 47v52m0 52v37"/>
+                  </g>
+                  <g class="crosses">
+                    <path d="M123 72h10m-5-5v10M567 72h10m-5-5v10M123 431h10m-5-5v10M567 431h10m-5-5v10"/>
+                  </g>
+                </svg>
+                <a class="explore" href="#architecture"><span class="sr-only" data-en="Explore the architecture">探索技术架构</span></a>
               </div>
-              <a class="text-link" id="publish-link" href="#rtmp"><span data-en="View publishing endpoint">查看推流地址</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
-            </div>
-            <div class="chapter" inert>
-              <p class="eyebrow">02 &nbsp;/&nbsp; StreamCenter</p>
-              <h2 data-en="Start at a keyframe">从关键帧开始播放</h2>
-              <p class="story-copy" data-en="StreamCenter orders frames by decode time and caches groups of pictures (GOPs). A new HTTP-FLV, HTTP-fMP4 or WHEP subscriber can replay the latest group or join the live stream directly.">StreamCenter 按解码时间排序并缓存图像组（GOP）。新加入的 HTTP-FLV、HTTP-fMP4 或 WHEP 订阅者，可以从最近一组的关键帧起播，也可以只接收新帧。</p>
-              <div class="choices" id="replay">
-                <button aria-pressed="true" data-en="Replay latest GOP">回放最近一组</button>
-                <button aria-pressed="false" data-en="Live only">仅直播</button>
+              <canvas id="hardware" width="1400" height="1120" aria-hidden="true"></canvas>
+              <svg class="circuit" viewBox="0 0 700 560" aria-hidden="true"></svg>
+              <div class="ports" id="ingest" role="group" aria-labelledby="source-label">
+                <span id="source-label"><span data-en="Input">推流</span><svg aria-hidden="true"><use href="#arrow"/></svg></span>
+                <button aria-pressed="true" data-target="rtmp" data-format="FLV">RTMP</button>
+                <button aria-pressed="false" data-target="rtsp" data-format="RTP">RTSP</button>
+                <button aria-pressed="false" data-target="webrtc" data-format="SRTP → RTP">WebRTC</button>
+                <button aria-pressed="false" data-target="moq" data-format="LOC">MoQ</button>
+                <button aria-pressed="false" data-target="cmaf" data-format="fMP4">CMAF</button>
               </div>
-              <p class="route">replayGops=<span id="gop-count">1</span> &nbsp;·&nbsp; <span id="replay-mode">CONFIG + GOP + LIVE</span></p>
-            </div>
-            <div class="chapter" inert>
-              <p class="eyebrow">03 &nbsp;/&nbsp; Egress</p>
-              <h2 data-en="One stream, multiple outputs">同一帧，送到多端</h2>
-              <p class="story-copy" data-en="Select a playback protocol on the right. Check that your player supports the codecs and container before connecting.">在右侧选择播放协议，查看同一条流的封装与音视频轨道。播放端需要支持相应的编码和容器。</p>
-              <div class="route-card">
-                <p class="route"><span class="in-protocol">RTMP</span> → StreamCenter → <span id="out-protocol">RTSP</span></p>
-                <p class="route-info" id="egress-info"></p>
+              <div class="ports" id="egress" role="group" aria-labelledby="sink-label">
+                <span id="sink-label"><svg aria-hidden="true"><use href="#arrow"/></svg><span data-en="Output">拉流</span></span>
+                <button aria-pressed="false" data-target="rtmp">RTMP</button>
+                <button aria-pressed="true" data-target="rtsp">RTSP</button>
+                <button aria-pressed="false" data-target="webrtc">WebRTC</button>
+                <button aria-pressed="false" data-target="http-flv">HTTP-FLV</button>
+                <button aria-pressed="false" data-target="moq">MoQ</button>
+                <button aria-pressed="false" data-target="fmp4">fMP4</button>
+                <button aria-pressed="false" data-target="hls">HLS</button>
+                <button aria-pressed="false" data-target="dash">DASH</button>
               </div>
-              <a class="text-link" id="trace-link" href="#rtsp"><span data-en="View playback endpoint">查看播放地址</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+              <div class="codecs">
+                <div id="video" role="group" aria-labelledby="video-label">
+                  <span id="video-label" class="sr-only" data-en="Video codec">视频编码</span>
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-4v12l-6-4"/></svg>
+                  <button aria-pressed="true">H.264</button>
+                  <button aria-pressed="false">H.265</button>
+                  <button aria-pressed="false">VP8</button>
+                  <button aria-pressed="false">VP9</button>
+                  <button aria-pressed="false">AV1</button>
+                </div>
+                <div id="audio" role="group" aria-labelledby="audio-label">
+                  <span id="audio-label" class="sr-only" data-en="Audio codec">音频编码</span>
+                  <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 10v4M7 6v12M12 2v20M17 7v10M22 9v6"/></svg>
+                  <button aria-pressed="true">AAC</button>
+                  <button aria-pressed="false">Opus</button>
+                </div>
+              </div>
+              <p class="signal-caption" aria-live="polite" aria-atomic="true"></p>
             </div>
           </div>
-          <div class="diagram">
-            <div class="cover">
-              <img class="server" src="./media-server.webp" width="1254" height="1254" loading="lazy" decoding="async" alt="">
-              <svg class="traces" viewBox="0 0 700 560" fill="none" aria-hidden="true">
-                <g class="guides">
-                  <path d="M18 210l141 72M487 449l48 25M34 366l124-63M490 133l60-31M168 88l71 36M544 280l138 70M155 470l58-30M546 270l122-62"/>
-                  <path d="M350 12v51m0 362v25M162 122v37m0 49v43m0 47v52m0 52v37M538 122v37m0 49v43m0 47v52m0 52v37"/>
-                </g>
-                <g class="crosses">
-                  <path d="M123 72h10m-5-5v10M567 72h10m-5-5v10M123 431h10m-5-5v10M567 431h10m-5-5v10"/>
-                </g>
-              </svg>
-              <a class="explore" href="#architecture"><span class="sr-only" data-en="Explore the architecture">探索技术架构</span></a>
+          <div class="wrap story-controls">
+            <a class="advance" href="#architecture">
+              <svg aria-hidden="true"><use href="#arrow"/></svg>
+              <span data-en="Scroll to explore">向下滚动探索</span>
+            </a>
+            <div class="scrubber">
+              <a href="#server" aria-current="step"><small>00</small><span data-en="Overview">概览</span></a>
+              <a href="#architecture"><small>01</small><span data-en="Ingest">协议接入</span></a>
+              <a href="#buffer"><small>02</small><span data-en="Buffer">帧缓存</span></a>
+              <a href="#distribution"><small>03</small><span data-en="Egress">多端分发</span></a>
             </div>
-            <canvas id="hardware" width="1400" height="1120" aria-hidden="true"></canvas>
-            <svg class="circuit" viewBox="0 0 700 560" aria-hidden="true"></svg>
-            <div class="ports" id="ingest" role="group" aria-labelledby="source-label">
-              <span id="source-label"><span data-en="Input">推流</span><svg aria-hidden="true"><use href="#arrow"/></svg></span>
-              <button aria-pressed="true" data-target="rtmp" data-format="FLV">RTMP</button>
-              <button aria-pressed="false" data-target="rtsp" data-format="RTP">RTSP</button>
-              <button aria-pressed="false" data-target="webrtc" data-format="SRTP → RTP">WebRTC</button>
-              <button aria-pressed="false" data-target="moq" data-format="LOC">MoQ</button>
-              <button aria-pressed="false" data-target="cmaf" data-format="fMP4">CMAF</button>
-            </div>
-            <div class="ports" id="egress" role="group" aria-labelledby="sink-label">
-              <span id="sink-label"><svg aria-hidden="true"><use href="#arrow"/></svg><span data-en="Output">拉流</span></span>
-              <button aria-pressed="false" data-target="rtmp">RTMP</button>
-              <button aria-pressed="true" data-target="rtsp">RTSP</button>
-              <button aria-pressed="false" data-target="webrtc">WebRTC</button>
-              <button aria-pressed="false" data-target="http-flv">HTTP-FLV</button>
-              <button aria-pressed="false" data-target="moq">MoQ</button>
-              <button aria-pressed="false" data-target="fmp4">fMP4</button>
-              <button aria-pressed="false" data-target="hls">HLS</button>
-              <button aria-pressed="false" data-target="dash">DASH</button>
-            </div>
-            <div class="codecs">
-              <div id="video" role="group" aria-labelledby="video-label">
-                <span id="video-label" class="sr-only" data-en="Video codec">视频编码</span>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-4v12l-6-4"/></svg>
-                <button aria-pressed="true">H.264</button>
-                <button aria-pressed="false">H.265</button>
-                <button aria-pressed="false">VP8</button>
-                <button aria-pressed="false">VP9</button>
-                <button aria-pressed="false">AV1</button>
-              </div>
-              <div id="audio" role="group" aria-labelledby="audio-label">
-                <span id="audio-label" class="sr-only" data-en="Audio codec">音频编码</span>
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 10v4M7 6v12M12 2v20M17 7v10M22 9v6"/></svg>
-                <button aria-pressed="true">AAC</button>
-                <button aria-pressed="false">Opus</button>
-              </div>
-            </div>
-            <p class="signal-caption" aria-live="polite" aria-atomic="true"></p>
+            <a class="skip" href="#protocols"><span data-en="Protocols">协议地址</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
           </div>
-        </div>
-        <div class="wrap story-controls">
-          <a class="advance" href="#architecture">
-            <svg aria-hidden="true"><use href="#arrow"/></svg>
-            <span data-en="Scroll to explore">向下滚动探索</span>
-          </a>
-          <div class="scrubber">
-            <a href="#server" aria-current="step"><small>00</small><span data-en="Overview">概览</span></a>
-            <a href="#architecture"><small>01</small><span data-en="Ingest">协议接入</span></a>
-            <a href="#buffer"><small>02</small><span data-en="Buffer">帧缓存</span></a>
-            <a href="#distribution"><small>03</small><span data-en="Egress">多端分发</span></a>
-          </div>
-          <a class="skip" href="#protocols"><span data-en="Protocols">协议地址</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
         </div>
       </div>
-    </section>
 
-    <section id="protocols" class="wrap split protocols">
-      <div class="section-intro">
-        <p class="eyebrow">Protocols</p>
-        <h2 data-en="Streaming protocols">协议支持</h2>
-        <p data-en="Each example points to the same local stream, live/demo. Your player must support the chosen codecs. RTMP and FLV use enhanced formats for video beyond H.264 or for Opus audio.">以下地址指向本机的同一路流 live/demo。播放器需支持源流编码。使用 H.264 以外的视频或 Opus 音频时，请选用支持增强封装的 RTMP 或 FLV 客户端。</p>
-        <a class="text-link" href="https://github.com/Leonezz/media-server/blob/master/config/config.example.ini" target="_blank" rel="noopener"><span data-en="View sample configuration">查看示例配置</span><svg aria-hidden="true"><use href="#external"/></svg></a>
-      </div>
-      <div class="protocol-list">
-        <details id="rtmp" name="protocol" open>
-          <summary><strong>RTMP</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-          <p data-en="Publish from OBS or FFmpeg. In OBS, set the server URL to end in /live and use demo as the stream key.">用 OBS 或 FFmpeg 推流。配置 OBS 时，服务器地址填到 /live，串流密钥填 demo。</p>
-          <div class="endpoint"><code>rtmp://127.0.0.1:1935/live/demo</code></div>
-        </details>
-        <details id="rtsp" name="protocol">
-          <summary><strong>RTSP</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-          <p data-en="Publish a camera feed or open the stream in VLC or FFplay.">接入摄像头推送的音视频，或在 VLC 和 FFplay 中播放。</p>
-          <div class="endpoint"><code>rtsp://127.0.0.1:8554/live/demo</code></div>
-        </details>
-        <details id="webrtc" name="protocol">
-          <summary><strong>WebRTC</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-          <p data-en="Publish via WHIP and play via WHEP. Use Opus for audio. WHEP skips AAC tracks.">通过 WHIP 推流、WHEP 拉流。音频请使用 Opus，WHEP 会跳过 AAC 音轨。</p>
-          <div class="endpoint"><code>http://127.0.0.1:8000/webrtc/v1/whip/live/demo</code></div>
-          <div class="endpoint"><code>http://127.0.0.1:8000/webrtc/v1/whep/live/demo</code></div>
-        </details>
-        <details id="http-flv" name="protocol">
-          <summary><strong>HTTP-FLV</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
-          <p data-en="Open the stream in an FLV player. Append ?flv=standard for traditional FLV players.">使用支持 FLV 的播放器通过 HTTP 拉流。传统 FLV 播放器可在地址末尾加上 ?flv=standard。</p>
-          <div class="endpoint"><code>http://127.0.0.1:8000/live_stream/v1/live/demo.flv</code></div>
-        </details>
-        <details id="cmaf" name="protocol">
-          <summary><strong>CMAF</strong><span data-en="Publish only">仅推流</span><i></i></summary>
-          <p data-en="Send fragmented MP4 with POST or PUT. Studio can upload an fMP4 file with an initialization segment.">使用 POST 或 PUT 推送分片 MP4。Studio 可上传带初始化段的 fMP4 文件。</p>
-          <div class="endpoint"><code>http://127.0.0.1:8000/cmaf/v1/live/demo</code></div>
-        </details>
-        <details id="fmp4" name="protocol">
-          <summary><strong>HTTP-fMP4</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
-          <p data-en="Receive a continuous fragmented MP4 stream over HTTP. Studio plays it using Media Source Extensions.">通过一个持续的 HTTP 响应接收分片 MP4。Studio 使用浏览器的 MSE 播放。</p>
-          <div class="endpoint"><code>http://127.0.0.1:8000/fmp4/v1/live/demo.mp4</code></div>
-        </details>
-        <details id="hls" name="protocol">
-          <summary><strong>HLS / LL-HLS</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
-          <p data-en="Start from the master playlist. Low-latency players can request partial segments.">用主播放列表选择视频层，支持低延迟 HLS 的播放器可以逐个请求部分分片。</p>
-          <div class="endpoint"><code>http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8</code></div>
-        </details>
-        <details id="dash" name="protocol">
-          <summary><strong>MPEG-DASH</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
-          <p data-en="Open the live MPD. DASH and HLS share the same CMAF segment window.">从动态 MPD 清单开始播放。DASH 与 HLS 复用同一个 CMAF 分片窗口。</p>
-          <div class="endpoint"><code>http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd</code></div>
-        </details>
-        <details id="moq" name="protocol">
-          <summary><strong>MoQ</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-          <p data-en="Connect over native QUIC or WebTransport. Studio connects to the WebTransport endpoint below and selects the namespace [‘yams’, ‘live’, ‘demo’].">支持原生 QUIC 和 WebTransport。Studio 连接下方 WebTransport 地址后，通过命名空间 [“yams”, “live”, “demo”] 选择媒体流。</p>
-          <div class="endpoint"><code>https://127.0.0.1:4443/moq</code></div>
-        </details>
-      </div>
-    </section>
+      <section id="protocols" class="wrap split protocols">
+        <div class="section-intro">
+          <p class="eyebrow">Protocols</p>
+          <h3 data-en="Streaming protocols">协议支持</h3>
+          <p data-en="Each example points to the same local stream, live/demo. Your player must support the chosen codecs. RTMP and FLV use enhanced formats for video beyond H.264 or for Opus audio.">以下地址指向本机的同一路流 live/demo。播放器需支持源流编码。使用 H.264 以外的视频或 Opus 音频时，请选用支持增强封装的 RTMP 或 FLV 客户端。</p>
+          <a class="text-link" href="https://github.com/Leonezz/media-server/blob/master/config/config.example.ini" target="_blank" rel="noopener"><span data-en="View sample configuration">查看示例配置</span><svg aria-hidden="true"><use href="#external"/></svg></a>
+        </div>
+        <div class="protocol-list">
+          <details id="rtmp" name="protocol" open>
+            <summary><strong>RTMP</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
+            <p data-en="Publish from OBS or FFmpeg. In OBS, set the server URL to end in /live and use demo as the stream key.">用 OBS 或 FFmpeg 推流。配置 OBS 时，服务器地址填到 /live，串流密钥填 demo。</p>
+            <div class="endpoint"><code>rtmp://127.0.0.1:1935/live/demo</code></div>
+          </details>
+          <details id="rtsp" name="protocol">
+            <summary><strong>RTSP</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
+            <p data-en="Publish a camera feed or open the stream in VLC or FFplay.">接入摄像头推送的音视频，或在 VLC 和 FFplay 中播放。</p>
+            <div class="endpoint"><code>rtsp://127.0.0.1:8554/live/demo</code></div>
+          </details>
+          <details id="webrtc" name="protocol">
+            <summary><strong>WebRTC</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
+            <p data-en="Publish via WHIP and play via WHEP. Use Opus for audio. WHEP skips AAC tracks.">通过 WHIP 推流、WHEP 拉流。音频请使用 Opus，WHEP 会跳过 AAC 音轨。</p>
+            <div class="endpoint"><code>http://127.0.0.1:8000/webrtc/v1/whip/live/demo</code></div>
+            <div class="endpoint"><code>http://127.0.0.1:8000/webrtc/v1/whep/live/demo</code></div>
+          </details>
+          <details id="http-flv" name="protocol">
+            <summary><strong>HTTP-FLV</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
+            <p data-en="Open the stream in an FLV player. Append ?flv=standard for traditional FLV players.">使用支持 FLV 的播放器通过 HTTP 拉流。传统 FLV 播放器可在地址末尾加上 ?flv=standard。</p>
+            <div class="endpoint"><code>http://127.0.0.1:8000/live_stream/v1/live/demo.flv</code></div>
+          </details>
+          <details id="cmaf" name="protocol">
+            <summary><strong>CMAF</strong><span data-en="Publish only">仅推流</span><i></i></summary>
+            <p data-en="Send fragmented MP4 with POST or PUT. Studio can upload an fMP4 file with an initialization segment.">使用 POST 或 PUT 推送分片 MP4。Studio 可上传带初始化段的 fMP4 文件。</p>
+            <div class="endpoint"><code>http://127.0.0.1:8000/cmaf/v1/live/demo</code></div>
+          </details>
+          <details id="fmp4" name="protocol">
+            <summary><strong>HTTP-fMP4</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
+            <p data-en="Receive a continuous fragmented MP4 stream over HTTP. Studio plays it using Media Source Extensions.">通过一个持续的 HTTP 响应接收分片 MP4。Studio 使用浏览器的 MSE 播放。</p>
+            <div class="endpoint"><code>http://127.0.0.1:8000/fmp4/v1/live/demo.mp4</code></div>
+          </details>
+          <details id="hls" name="protocol">
+            <summary><strong>HLS / LL-HLS</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
+            <p data-en="Start from the master playlist. Low-latency players can request partial segments.">用主播放列表选择视频层，支持低延迟 HLS 的播放器可以逐个请求部分分片。</p>
+            <div class="endpoint"><code>http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8</code></div>
+          </details>
+          <details id="dash" name="protocol">
+            <summary><strong>MPEG-DASH</strong><span data-en="Playback only">仅拉流</span><i></i></summary>
+            <p data-en="Open the live MPD. DASH and HLS share the same CMAF segment window.">从动态 MPD 清单开始播放。DASH 与 HLS 复用同一个 CMAF 分片窗口。</p>
+            <div class="endpoint"><code>http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd</code></div>
+          </details>
+          <details id="moq" name="protocol">
+            <summary><strong>MoQ</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
+            <p data-en="Connect over native QUIC or WebTransport. Studio connects to the WebTransport endpoint below and selects the namespace [‘yams’, ‘live’, ‘demo’].">支持原生 QUIC 和 WebTransport。Studio 连接下方 WebTransport 地址后，通过命名空间 [“yams”, “live”, “demo”] 选择媒体流。</p>
+            <div class="endpoint"><code>https://127.0.0.1:4443/moq</code></div>
+          </details>
+        </div>
+      </section>
 
-    <section id="studio" class="studio">
-      <div class="wrap">
-        <p class="eyebrow"><span class="beacon"></span>YAMS Studio</p>
-        <h2 data-en="Trace a stream in your browser">在浏览器里查看直播链路</h2>
-        <p class="story-copy" data-en="Inspect the publisher, StreamCenter and each subscriber together. Use the timeline to compare bitrate and frame rate when playback stalls.">从推流端、StreamCenter 到每个订阅者，在一张拓扑图里追踪视频流。遇到卡顿，沿时间轴对照各节点的码率和帧率。</p>
-        <div class="studio-actions">
-          <a class="button primary launch" href="./studio/"><span data-en="Open Studio">打开在线 Studio</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
-          <a class="text-link" href="#start"><span data-en="Download the server">下载本机服务端</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
-        </div>
-        <div class="studio-shot" data-view="all">
-          <div class="shot-tools">
-            <button aria-pressed="true" data-view="all" data-en="Overview">全景</button>
-            <button aria-pressed="false" data-view="topology" data-en="Topology">流拓扑</button>
-            <button aria-pressed="false" data-view="events" data-en="Events">建联过程</button>
-            <button aria-pressed="false" data-view="timeline" data-en="Timeline">时间轴</button>
-            <a href="./studio.webp" target="_blank" rel="noopener"><span data-en="Full size">查看原图</span><svg aria-hidden="true"><use href="#external"/></svg></a>
+      <section id="studio" class="studio">
+        <div class="wrap">
+          <p class="eyebrow"><span class="beacon"></span><span data-en="YAMS Server · Studio console">YAMS Server · Studio 控制台</span></p>
+          <h3 data-en="Where did playback stall?">直播卡在了哪一段？</h3>
+          <p class="story-copy" data-en="Studio is the optional browser console for YAMS Server. Open it on the computer running the server. Compare bitrate and frame rate across the publisher, StreamCenter and each subscriber on one timeline.">Studio 是 YAMS Server 的可选浏览器控制台。在运行服务的电脑上打开控制台，选中一路直播，沿同一条时间轴对照推流端、StreamCenter 和各个订阅端的码率与帧率。</p>
+          <div class="studio-actions">
+            <a class="button primary launch" href="./studio/"><span data-en="Open console">打开控制台</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+            <a class="text-link" href="#start"><span data-en="Download the server">下载本机服务端</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
           </div>
-          <div class="shot-frame">
-            <img src="./studio.webp" width="2355" height="1314" alt="YAMS Studio · RTMP → StreamCenter → RTSP + HTTP-FLV" loading="lazy" decoding="async">
+          <div class="studio-shot" data-view="all">
+            <div class="shot-tools">
+              <button aria-pressed="true" data-view="all" data-en="Overview">全景</button>
+              <button aria-pressed="false" data-view="topology" data-en="Topology">流拓扑</button>
+              <button aria-pressed="false" data-view="events" data-en="Events">建联过程</button>
+              <button aria-pressed="false" data-view="timeline" data-en="Timeline">时间轴</button>
+              <a href="./studio.webp" target="_blank" rel="noopener"><span data-en="Full size">查看原图</span><svg aria-hidden="true"><use href="#external"/></svg></a>
+            </div>
+            <div class="shot-frame">
+              <img src="./studio.webp" width="2355" height="1314" alt="YAMS Server 的 Studio 控制台展示一路 RTMP 推流经 StreamCenter 分发给 RTSP 和 HTTP-FLV 订阅端" data-en-alt="The Studio console for YAMS Server shows an RTMP feed reaching RTSP and HTTP-FLV subscribers through StreamCenter." loading="lazy" decoding="async">
+            </div>
           </div>
         </div>
-      </div>
+      </section>
     </section>
 
     <section id="downloads" class="wrap split start">
@@ -545,11 +547,11 @@
           </p>
         </div>
         <div class="step" id="studio-start" hidden>
-          <h3><span>03</span><span data-en="Connect to your local server">填写本机地址，连接 Studio</span></h3>
+          <h3><span>03</span><span data-en="Connect the console (optional)">连接服务端控制台（可选）</span></h3>
           <div class="command"><pre><code>http://127.0.0.1:8000</code></pre></div>
-          <p class="step-help" data-en="Use a desktop browser on the same computer. Confirm the HTTP address in Studio, then allow local network access if prompted.">在运行服务的电脑上打开 Studio，确认 HTTP 地址后点击连接。若浏览器询问，请允许此站点访问本地网络。</p>
+          <p class="step-help" data-en="Open Studio on the computer running YAMS Server. Confirm the HTTP address and select Connect to server. Allow local network access if prompted.">在运行 YAMS Server 的电脑上打开 Studio，确认 HTTP 地址，点击「连接服务器」。若浏览器询问，请允许此站点访问本地网络。</p>
           <div class="studio-actions">
-            <a class="button launch" href="./studio/"><span data-en="Open Studio">打开在线 Studio</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+            <a class="button launch" href="./studio/"><span data-en="Open console">打开控制台</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
             <a class="text-link" href="./studio/" target="_blank" rel="noopener"><span data-en="New tab">独立窗口</span><svg aria-hidden="true"><use href="#external"/></svg></a>
           </div>
           <p class="step-help" data-en="Choose 推流 / 拉流 → WHIP 推流 → 测试源 → 开始推流. Switch to 浏览器拉流 and play the same stream over WHEP. No camera required.">点击「推流 / 拉流」，在「WHIP 推流」选择「测试源」并开始推流。切到「浏览器拉流」，用 WHEP 播放同一路流，无需摄像头。</p>
@@ -565,7 +567,7 @@
       <div class="protocol-list">
         <details open>
           <summary><strong data-en="Do I need to run YAMS Server?">必须先启动 YAMS Server 吗？</strong><i></i></summary>
-          <p data-en="No. Client can test an existing stream and Analyzer can inspect local files. Studio needs a running YAMS server on the same computer. You do not need to start a web project.">不需要。Client 可以直接测试已有直播源，Analyzer 可以检查本地文件。在线 Studio 需要本机运行 YAMS Server，无需另外启动前端项目。</p>
+          <p data-en="No. Client can test an existing stream and Analyzer can inspect local files. To use the hosted Studio console, run YAMS Server on the same computer as your browser.">不需要。Client 可以直接测试已有直播源，Analyzer 可以检查本地文件。如需使用在线 Studio 控制台，请在浏览器所在的电脑上运行 YAMS Server。</p>
         </details>
         <details>
           <summary><strong data-en="What can Analyzer open?">Analyzer 能打开什么？</strong><i></i></summary>
@@ -576,17 +578,17 @@
           <p data-en="YAMS Server repackages encoded frames without transcoding. The output container, protocol and player must support the source codecs.">YAMS Server 重新封装已编码的音视频帧，不做转码。能否播放取决于目标协议、封装格式和播放器是否支持源编码。</p>
         </details>
         <details>
-          <summary><strong data-en="Can I host Studio myself?">可以自己部署 Studio 吗？</strong><i></i></summary>
-          <p><span data-en="Yes. The yams-pages archive includes both language versions of this site and Studio. Serve the extracted files together, then add your exact site origin to local_browser_origins in the server configuration.">可以。yams-pages 压缩包包含中英文官网和 Studio。将解压后的文件一起部署到静态站点，再把站点来源加入服务端配置 local_browser_origins。</span>
+          <summary><strong data-en="Can I host the server console myself?">可以自己部署服务端控制台吗？</strong><i></i></summary>
+          <p><span data-en="Yes. The yams-pages archive includes both language versions of this site and the Studio console for YAMS Server. Serve the extracted files together, then add your exact site origin to local_browser_origins in the server configuration.">可以。yams-pages 压缩包包含中英文官网和服务端的 Studio 控制台。将解压后的文件一起部署到静态站点，再把站点来源加入服务端配置 local_browser_origins。</span>
             <a href="https://github.com/Leonezz/media-server/releases">GitHub Releases ↗</a></p>
         </details>
       </div>
     </section>
   </main>
   <script type="application/json" id="packages">null</script>
-  <dialog id="online-studio" aria-label="YAMS Studio">
+  <dialog id="online-studio" aria-labelledby="studio-title">
     <div class="dialog-bar">
-      <span>YAMS Studio</span>
+      <span id="studio-title" data-en="YAMS Server · Studio console">YAMS Server · Studio 控制台</span>
       <a href="./studio/" target="_blank" rel="noopener"><span data-en="New tab">独立窗口</span><svg aria-hidden="true"><use href="#external"/></svg></a>
       <button type="button" id="close-studio"><span data-en="Close">关闭</span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
     </div>

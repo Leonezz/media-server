@@ -126,7 +126,12 @@ test('both locales render complete, linked pages without JavaScript', () => {
     const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])['@graph'];
     const project = graph.find(item => item['@type'] === 'SoftwareSourceCode');
     assert.equal(project.codeRepository, repository);
-    assert.deepEqual(project.targetProduct.map(p => p.name), ['YAMS Client', 'yams-probe', 'YAMS Analyzer', 'YAMS Server', 'YAMS Studio']);
+    assert.deepEqual(project.targetProduct.map(p => p.name), ['YAMS Client', 'yams-probe', 'YAMS Analyzer', 'YAMS Server']);
+    const server = project.targetProduct.find(p => p.name === 'YAMS Server');
+    assert.equal(server.featureList, url + '#studio');
+    const screenshot = elements.find(el => el.tag === 'img' && new URL(el.src, url).href === server.screenshot);
+    assert.match(screenshot.alt, /YAMS Server/);
+    assert.equal(elements.find(el => el.property === 'og:image:alt').content, screenshot.alt);
   }
 });
 
