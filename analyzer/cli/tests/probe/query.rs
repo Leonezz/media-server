@@ -22,15 +22,64 @@ fn discovery_matches_the_installed_registries_and_source_inventory() {
             expected
         );
     }
-    let installed = analyzer_inputs::codecs::available().count();
-    assert_eq!(data["codecs"].as_array().unwrap().len(), installed);
-    assert_eq!(data["local_manifests"], json!(["m3u8", "mpd"]));
+    let installed: Vec<_> = analyzer_inputs::codecs::available().collect();
+    let entries = data["codecs"].as_array().unwrap();
+    assert_eq!(entries.len(), installed.len());
+    for (entry, (kind, codec)) in entries.iter().zip(installed) {
+        let id = codec.id().unwrap();
+        assert_eq!(entry["id"], id.0.as_str().to_ascii_lowercase());
+        assert_eq!(entry["kind"], json!(kind));
+        #[cfg(feature = "deep-analysis")]
+        {
+            // New readers do not have to implement a decoder or unit inspector.
+            let playback = analyzer_decode::playback();
+            let inspector = match kind {
+                analyzer_core::TrackKind::Video => playback
+                    .video_provider(id)
+                    .map(|p| p.inspect_unit.is_some()),
+                analyzer_core::TrackKind::Audio => playback
+                    .audio_provider(id)
+                    .map(|p| p.inspect_unit.is_some()),
+                _ => None,
+            };
+            assert_eq!(
+                entry["decode"],
+                if inspector.is_some() {
+                    "available"
+                } else {
+                    "not_implemented"
+                }
+            );
+            assert_eq!(
+                entry["deep_syntax"],
+                if inspector == Some(true) {
+                    "available"
+                } else {
+                    "not_implemented"
+                }
+            );
+        }
+        #[cfg(not(feature = "deep-analysis"))]
+        {
+            assert_eq!(entry["decode"], "not_built");
+            assert_eq!(entry["deep_syntax"], "not_built");
+        }
+    }
+    assert_eq!(
+        data["local_manifests"],
+        json!(analyzer_live::capture::recording_manifest_extensions().collect::<Vec<_>>())
+    );
     let av1 = report(&["capabilities", "--codec", "AV1"]);
     assert_eq!(av1["data"]["codecs"][0]["views"][0]["key"], "av1-pictures");
     let file = report(&["capabilities", TRAIN, "--record", "453"]);
     assert_eq!(file["data"]["tracks"].as_array().unwrap().len(), 1);
     assert_eq!(file["data"]["tracks"][0]["source_track_id"], 1);
     assert_eq!(file["data"]["record"]["track"], 0);
+    assert_eq!(file["data"]["record"]["has_candidate_lists"], true);
+    assert_eq!(
+        report(&["capabilities", VP9, "--record", "1"])["data"]["record"]["has_candidate_lists"],
+        false
+    );
     let info = report(&["info", TRAIN, "--verbose", "--track", "1"]);
     assert_eq!(info["data"]["counts"]["records"], 927);
     assert_eq!(info["data"]["tracks"][0]["sample_rate"], 48000);
@@ -244,4 +293,31 @@ fn invalid_selectors_are_rejected_before_opening_the_input() {
         args.extend(extra);
         assert!(probe(&args, 2).is_empty());
     }
+}
+
+#[test]
+fn discovery_distinguishes_an_installed_provider_from_a_decodable_record() {
+    let file = "../decode/tests/audio.mp4";
+    let config = report(&["capabilities", file, "--record", "0"]);
+    let sample = report(&["capabilities", file, "--record", "1"]);
+    let availability = if cfg!(feature = "deep-analysis") {
+        "available"
+    } else {
+        "not_built"
+    };
+    for field in ["decode", "deep_syntax"] {
+        assert_eq!(config["data"]["tracks"][0][field], availability);
+        assert_eq!(config["data"]["record"][field], "not_applicable");
+        assert_eq!(sample["data"]["record"][field], availability);
+    }
+    assert_eq!(sample["data"]["record"]["codec"], "mp3");
+    let damaged = report(&["capabilities", "../decode/src/demo.flv", "--record", "10"]);
+    assert_eq!(damaged["data"]["record"]["error_propagated"], true);
+    assert_eq!(damaged["data"]["record"]["corrupted"], false);
+    let short = probe(&["capabilities", "--codec", "vp9"], 0);
+    assert!(short.contains("VP9"));
+    assert!(!short.contains("httpflv"));
+    let source = probe(&["capabilities", file, "--record", "0"], 0);
+    assert!(source.contains("not_applicable"));
+    assert!(!source.contains("vp9"));
 }

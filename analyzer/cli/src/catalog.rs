@@ -1,9 +1,14 @@
 //! Host discovery uses the same provider lists as ingestion and capture.
-use analyzer_core::{AnalysisSession, CodecKind, MediaTrack, TrackKind};
+use analyzer_core::{AnalysisSession, CodecKind, FrameKind, MediaFrame, MediaTrack, TrackKind};
 use analyzer_inputs::{analyzers, codecs, detect};
+use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{ProbeError, output::Report, selection};
+use crate::{
+    ProbeError,
+    output::{Format, Report},
+    selection,
+};
 
 pub fn codec_name(codec: &CodecKind) -> Option<String> {
     codec.id().map(|id| id.0.as_str().to_ascii_lowercase())
@@ -21,53 +26,104 @@ pub fn presentation_available(s: &AnalysisSession, t: &MediaTrack) -> bool {
         })
 }
 
-fn provider(kind: TrackKind, codec: &CodecKind, inspect: bool) -> &'static str {
+/// Eligibility is a property of the provider and its input. Only an
+/// actual decode (doctor --decode) can verify a specific media record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    Available,
+    NotApplicable,
+    #[cfg(not(feature = "deep-analysis"))]
+    NotBuilt,
+    #[cfg(feature = "deep-analysis")]
+    NotImplemented,
+    MissingPrerequisite,
+    UnsupportedConfiguration,
+    #[cfg(feature = "deep-analysis")]
+    BudgetExceeded,
+    #[cfg(feature = "deep-analysis")]
+    UnverifiedReconstruction,
+    #[cfg(feature = "deep-analysis")]
+    Cancelled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Decode,
+    DeepSyntax,
+}
+
+fn provider(kind: TrackKind, codec: &CodecKind, operation: Operation) -> Availability {
+    use Availability::*;
     if !matches!(kind, TrackKind::Video | TrackKind::Audio) {
-        return "not_applicable";
+        return NotApplicable;
     }
     #[cfg(not(feature = "deep-analysis"))]
     {
-        let _ = (codec, inspect);
-        "not_built"
+        let _ = (codec, operation);
+        NotBuilt
     }
     #[cfg(feature = "deep-analysis")]
     {
         let Some(id) = codec.id() else {
-            return "not_implemented";
+            return NotImplemented;
         };
         let playback = analyzer_decode::playback();
-        let supported = match kind {
+        let inspector = match kind {
             TrackKind::Audio => playback
                 .audio_provider(id)
-                .is_some_and(|p| !inspect || p.inspect_unit.is_some()),
+                .map(|p| p.inspect_unit.is_some()),
             TrackKind::Video => playback
                 .video_provider(id)
-                .is_some_and(|p| !inspect || p.inspect_unit.is_some()),
-            _ => false,
+                .map(|p| p.inspect_unit.is_some()),
+            _ => None,
         };
-        if supported {
-            "available"
-        } else {
-            "not_implemented"
+        match (inspector, operation) {
+            (None, _) | (Some(false), Operation::DeepSyntax) => NotImplemented,
+            _ => Available,
         }
     }
 }
 
-pub fn decode_status(s: &AnalysisSession, t: &MediaTrack) -> &'static str {
-    let status = provider(t.kind, &t.codec, false);
-    if status != "available" {
+fn track_status(s: &AnalysisSession, t: &MediaTrack, operation: Operation) -> Availability {
+    let status = provider(t.kind, &t.codec, operation);
+    if status != Availability::Available {
         return status;
     }
     if s.indexed_samples(t.id) == 0 {
-        return "missing_prerequisite";
+        return Availability::MissingPrerequisite;
     }
     if t.container_info
         .as_ref()
-        .is_some_and(|info| !info.capabilities.preview_compatible)
+        .is_some_and(|info| match operation {
+            Operation::Decode => !info.capabilities.preview_compatible,
+            Operation::DeepSyntax => !info.capabilities.syntax_inspectable,
+        })
     {
-        return "unsupported_configuration";
+        return Availability::UnsupportedConfiguration;
     }
-    "available"
+    Availability::Available
+}
+
+fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) -> Availability {
+    if !matches!(
+        frame.kind,
+        FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+    ) {
+        return Availability::NotApplicable;
+    }
+    let Some(track) = s.track(frame.track_id) else {
+        return Availability::MissingPrerequisite;
+    };
+    let status = track_status(s, track, operation);
+    if status != Availability::Available || frame.codec == track.codec {
+        return status;
+    }
+    provider(track.kind, &frame.codec, operation)
+}
+
+pub fn decode_status(s: &AnalysisSession, frame: &MediaFrame) -> Availability {
+    record_status(s, frame, Operation::Decode)
 }
 
 pub fn track_row(s: &AnalysisSession, t: &MediaTrack, verbose: bool) -> Value {
@@ -123,13 +179,12 @@ fn matches_codec(codec: &CodecKind, filter: Option<&str>) -> bool {
     })
 }
 
-fn video_probes(codec: &CodecKind, candidates: bool) -> Value {
-    let decode = provider(TrackKind::Video, codec, false);
+fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> Value {
     let mut probes = json!({"frame":decode,"histogram":decode,
-        "candidate_lists":if candidates {"available"}else{"not_applicable"},
+        "candidate_lists":if candidates {Availability::Available}else{Availability::NotApplicable},
         "blocks":decode,"motion":decode,"verified_references":decode,"pixel":decode,"trace":decode});
     #[cfg(feature = "deep-analysis")]
-    if let Some(video) = codec
+    if let Some(video) = _codec
         .id()
         .and_then(|id| analyzer_decode::playback().video_provider(id))
     {
@@ -137,7 +192,7 @@ fn video_probes(codec: &CodecKind, candidates: bool) -> Value {
         match video.probes {
             VideoProbes::PreviewOnly => {
                 for op in ["blocks", "motion", "verified_references", "trace"] {
-                    probes[op] = "not_implemented".into();
+                    probes[op] = json!(Availability::NotImplemented);
                 }
             }
             VideoProbes::MotionGrid => {
@@ -154,58 +209,107 @@ fn video_probes(codec: &CodecKind, candidates: bool) -> Value {
     probes
 }
 
+fn installed_codecs(filter: Option<&str>) -> Vec<Value> {
+    let providers = analyzers();
+    codecs::available()
+        .filter(|(_, codec)| matches_codec(codec, filter))
+        .map(|(kind, codec)| {
+            let descriptions = codec.id().map(|id| providers.views(id)).unwrap_or_default();
+            let views: Vec<_> = descriptions
+                .iter()
+                .map(|v| json!({"key":v.key, "title":v.title}))
+                .collect();
+            let decode = provider(kind, codec, Operation::Decode);
+            let mut entry = json!({
+                "id": codec_name(codec), "label": codec.short_name(), "kind": kind,
+                "views": views, "decode": decode,
+                "deep_syntax": provider(kind, codec, Operation::DeepSyntax)
+            });
+            if kind == TrackKind::Video {
+                let lists = descriptions
+                    .iter()
+                    .any(|v| v.kind == analyzer_core::ViewKind::References);
+                entry["video"] = video_probes(codec, decode, lists);
+            } else if kind == TrackKind::Audio {
+                entry["audio"] = json!({
+                    "frame": decode, "sample": decode, "waveform": decode, "spectrum": decode,
+                    "spectrogram": decode, "wav": decode, "windows_s": [1,5,10,30],
+                    "max_wav_seconds": 30, "sample_index": "per_channel"
+                });
+            }
+            entry
+        })
+        .collect()
+}
+
+fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
+    let deep = record_status(s, f, Operation::DeepSyntax);
+    let mut record = json!({
+        "record": f.id, "kind": f.kind.filter_name(), "track": f.track_id,
+        "codec": codec_name(&f.codec), "corrupted": f.is_corrupted,
+        "error_propagated": f.is_error_propagated,
+        "decode": decode_status(s, f), "deep_syntax": deep,
+        "units": f.sub_units.len(), "packets": f.packet_ids.len(),
+        "pictures": s.presentation().actions_for_record(f.id).filter(|a|
+            matches!(a.kind, analyzer_core::presentation::ActionKind::Reconstruct(_))).count(),
+        "displays": s.presentation().displays_for_record(f.id).count()
+    });
+    #[cfg(feature = "deep-analysis")]
+    {
+        let playback = analyzer_decode::playback();
+        let candidates = f
+            .sub_units
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| playback.unit_inspector(s, *id).map(|_| index))
+            .collect::<Vec<_>>();
+        if candidates.is_empty() && deep == Availability::Available {
+            record["deep_syntax"] = json!(Availability::MissingPrerequisite);
+        }
+        record["contextual_candidates"] = json!(candidates);
+    }
+    record["has_candidate_lists"] = s.picture_references(f.id).is_some().into();
+    record
+}
+
 pub fn capabilities(
     session: Option<&AnalysisSession>,
     codec: Option<&str>,
     track: Option<u32>,
     record: Option<u32>,
+    format: Format,
 ) -> Result<Report, ProbeError> {
-    let readers: Vec<_> = detect::readers()
-        .formats()
-        .map(|f| {
-            json!({
-                "id":f.id, "label":f.short_label(), "primary_extension":f.profile.extension
+    let focused = format == Format::Text && (session.is_some() || codec.is_some());
+    let mut data = json!({});
+    if !focused {
+        let readers: Vec<_> = detect::readers()
+            .formats()
+            .map(|f| {
+                json!({
+                    "id":f.id, "label":f.short_label(), "primary_extension":f.profile.extension
+                })
             })
-        })
-        .collect();
-    let protocols: Vec<_> = analyzer_live::available_protocols().map(|p| json!({
-        "id":p.id,"label":p.label(),"schemes":p.schemes,"strip_transport":p.supports_strip(),
-        "format":p.input_format(),
-    })).collect();
-    let providers = analyzers();
-    let codecs: Vec<_> = codecs::available()
-        .filter(|(_, c)| matches_codec(c, codec))
-        .map(|(kind, c)| {
-            let views: Vec<_> = c
-                .id()
-                .into_iter()
-                .flat_map(|id| providers.views(id))
-                .map(|v| json!({"key":v.key, "title":v.title}))
-                .collect();
-            let mut entry=json!({"id":codec_name(c),"label":c.short_name(),"kind":kind,
-                   "views":views, "decode":provider(kind,c,false), "deep_syntax":provider(kind,c,true)});
-            if kind==TrackKind::Video {
-                let lists=c.id().is_some_and(|id|providers.views(id).iter().any(|v|v.kind==analyzer_core::ViewKind::References));
-                entry["video"]=video_probes(c,lists);
-            } else if kind==TrackKind::Audio {
-                let decode=provider(kind,c,false);
-                entry["audio"]=json!({"frame":decode,"sample":decode,"waveform":decode,
-                    "spectrum":decode,"spectrogram":decode,"wav":decode, "windows_s":[1,5,10,30],
-                    "max_wav_seconds":30, "sample_index":"per_channel"});
-            }
-            entry
-        })
-        .collect();
+            .collect();
+        let protocols = analyzer_live::available_protocols()
+            .map(|p| {
+                json!({
+                    "id": p.id, "label": p.label(), "schemes": p.schemes,
+                    "strip_transport": p.supports_strip(), "format": p.input_format(),
+                })
+            })
+            .collect();
+        data["readers"] = Value::Array(readers);
+        data["protocols"] = Value::Array(protocols);
+        data["local_manifests"] =
+            json!(analyzer_live::capture::recording_manifest_extensions().collect::<Vec<_>>());
+    }
+    let mut codecs = installed_codecs(codec);
     if codecs.is_empty() && codec.is_some() {
         return Err(ProbeError::Unavailable(
             "no registered analyzer for this codec",
         ));
     }
 
-    let mut data = json!({
-        "readers":readers,"local_manifests":analyzer_live::capture::RECORDING_MANIFESTS,
-        "protocols":protocols, "codecs":codecs
-    });
     if let Some(s) = session {
         data["export"] = format!("{:?}", s.export_capability()).into();
         selection::require_track(s, track)?;
@@ -220,35 +324,24 @@ pub fn capabilities(
             .filter(|t| selected.is_none_or(|id| id == t.id.0) && matches_codec(&t.codec, codec))
         {
             let mut row = track_row(s, t, true);
-            row["decode"] = decode_status(s, t).into();
-            row["deep_syntax"] = provider(t.kind, &t.codec, true).into();
+            row["decode"] = json!(track_status(s, t, Operation::Decode));
+            row["deep_syntax"] = json!(track_status(s, t, Operation::DeepSyntax));
             tracks.push(row);
         }
         if tracks.is_empty() && codec.is_some() {
             return Err(ProbeError::Unavailable("no matching track for this codec"));
         }
+        if focused {
+            codecs.retain(|c| tracks.iter().any(|t| t["codec"] == c["id"]));
+        }
         data["tracks"] = Value::Array(tracks);
         if let Some(f) = frame {
-            data["record"] = json!({"record": f.id, "kind":f.kind.filter_name(), "track":f.track_id,
-                "corrupted":f.is_corrupted, "units":f.sub_units.len(), "packets": f.packet_ids.len(),
-                "pictures":s.presentation().actions_for_record(f.id).filter(|a|
-                    matches!(a.kind, analyzer_core::presentation::ActionKind::Reconstruct(_))).count(),
-                "displays":s.presentation().displays_for_record(f.id).count()});
-            #[cfg(feature = "deep-analysis")]
-            {
-                let playback = analyzer_decode::playback();
-                let candidates = f
-                    .sub_units
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, id)| playback.unit_inspector(s, *id).map(|_| index))
-                    .collect::<Vec<_>>();
-                data["record"]["contextual_candidates"] = json!(candidates);
-            }
+            data["record"] = record_capabilities(s, f);
         }
     } else if track.is_some() || record.is_some() {
         return Err(ProbeError::Usage("--track and --record require an input"));
     }
+    data["codecs"] = Value::Array(codecs);
     Ok(Report::new(
         "capabilities",
         session,

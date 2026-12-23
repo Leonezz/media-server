@@ -258,6 +258,16 @@
 ./yams-probe query issues --demo --code DTS_ROLLBACK
 ```
 
+按编码或具体输入运行 `capabilities` 时，终端只显示相关编码。JSON 保留读取器和协议清单。能力分三个范围判断。
+
+| 范围 | 如何解释 |
+| --- | --- |
+| `data.codecs` | 当前构建安装的分析器、解码器和语法检查器。视频参考列表和参考槽对应不同的查询方式。检查 `motion_model` 和 `max_trace_depth` |
+| `data.tracks` | 当前输入的轨道是否已建立媒体索引，以及封装和配置是否允许预览或语法检查。容器可提供 `capabilities.reason` |
+| `data.record` | 本条记录是否是可解码的媒体，是否有参考列表和可深读单元，是否已损坏或受前序损坏影响。配置记录仍可查看基本语法 |
+
+`available` 表示具备尝试条件。用 `doctor --decode` 验证实际解码结果。`not_built` 表示构建未启用解码支持，`not_implemented` 表示缺少对应实现，`not_applicable` 表示该操作对当前对象不适用。`missing_prerequisite` 表示缺少已索引的样本或可供深读的单元，`unsupported_configuration` 表示当前轨道配置受限。
+
 | `query` 对象 | 可查内容 |
 | --- | --- |
 | `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定 |

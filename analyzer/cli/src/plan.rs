@@ -155,7 +155,7 @@ impl Step {
                 track,
                 record,
                 ..
-            } => catalog::capabilities(Some(s), codec.as_deref(), *track, *record)?,
+            } => catalog::capabilities(Some(s), codec.as_deref(), *track, *record, Format::Json)?,
             Command::Query(query) => query.prepare_indexed()?.execute(Some(s))?,
             Command::Inspect { request, .. } => request.inspect(s)?,
             Command::Video { request, .. } if request.output.is_none() => {
