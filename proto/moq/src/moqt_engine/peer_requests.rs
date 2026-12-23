@@ -113,6 +113,13 @@ impl MoqtSessionEngine {
             });
             if let Ok(bytes) = ok.encode_to_bytes() {
                 self.record_tx_trace(stream_id, "SUBSCRIBE_OK", &bytes);
+                // Quinn records priority when the first write enters its send queue.
+                // A cached group can exceed the peer's pre-alias buffer in this turn.
+                self.pending_actions
+                    .push(MoqtTransportAction::SetStreamPriority {
+                        stream_id,
+                        priority: super::SUBSCRIBE_REPLY_PRIORITY,
+                    });
                 self.pending_actions.push(MoqtTransportAction::WriteStream {
                     stream_id,
                     bytes,

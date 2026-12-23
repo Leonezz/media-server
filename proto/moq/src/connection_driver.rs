@@ -928,6 +928,8 @@ impl QuicMoqConnectionDriver {
                         stream_id,
                         priority,
                     } => {
+                        // A closed send half has nothing left to schedule. The
+                        // associated write handles ClosedStream and retires its buffer.
                         let _ = self.conn.send_stream(stream_id).set_priority(priority);
                     }
                     MoqtTransportAction::ResetStream { stream_id, code } => {

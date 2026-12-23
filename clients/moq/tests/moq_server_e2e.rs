@@ -1632,3 +1632,77 @@ async fn test_moq_video_only_stream_push_and_pull_without_audio() {
         .unwrap();
     env.tasks.shutdown().await;
 }
+
+#[tokio::test]
+async fn cached_keyframe_over_the_alias_budget_arrives_on_both_transports() {
+    let env = TestMoqEnv::start(None).await;
+    let stream = "cached_idr";
+    let publication = env
+        .center
+        .publish(PublishRequest::new(
+            PublishProtocol::MoQ,
+            StreamIdentifier::new("live".into(), stream.into()).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let (config, generate) = build_video_generator(VideoCodecCommon::HEVC);
+    publication
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(config),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    // One cached object exceeds the 256 KiB pre-alias limit. There is no
+    // subsequent keyframe that could hide losing the start of this group.
+    let payload = Bytes::from(vec![0x77; 320 * 1024]);
+    let mut frame = generate(0);
+    let MediaFrame::Video {
+        payload: VideoFrameUnit::Hevc { nal_units },
+        ..
+    } = &mut frame
+    else {
+        panic!("expected HEVC fixture");
+    };
+    nal_units[0].payload = payload.clone();
+    publication.send(frame).await.unwrap();
+    env.wait_stream_ready("live", stream).await;
+
+    for url in [
+        env.raw_quic_url("live", stream),
+        env.webtransport_url("live", stream),
+    ] {
+        let client = MoqClient::new(
+            MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+        );
+        let (frames, mut rx) = mpsc::channel(8);
+        let (stop, commands) = mpsc::channel(1);
+        let pull = client.pull(&url, frames, Some(commands));
+        tokio::pin!(pull);
+        timeout(Duration::from_secs(5), async {
+            let mut configured = false;
+            loop {
+                tokio::select! {
+                    result = &mut pull => panic!("ended before the cached IDR: {result:?}"),
+                    frame = rx.recv() => match frame.expect("media sink closed before cached IDR") {
+                        MediaFrame::Metadata { .. } => continue,
+                        MediaFrame::VideoConfig { .. } => configured = true,
+                        MediaFrame::Video { payload: VideoFrameUnit::Hevc { nal_units }, .. } => {
+                            assert!(configured);
+                            assert!(nal_units.iter().any(|unit| unit.payload == payload));
+                            break;
+                        }
+                        _ => panic!("unexpected media from a video-only stream"),
+                    }
+                }
+            }
+            stop.send(ClientControl::Stop).await.unwrap();
+            assert!(pull.await.unwrap().frames_delivered >= 2);
+        })
+        .await
+        .expect("timed out receiving the sole cached frame");
+    }
+    publication.close().await.unwrap();
+    env.tasks.shutdown().await;
+}

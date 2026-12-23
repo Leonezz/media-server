@@ -114,6 +114,17 @@ impl Session {
         };
         let reply = Message::decode_exact(bytes).unwrap();
         assert_eq!(reply.request_id(), request_id);
+        if matches!(reply, Message::SubscribeOk(_)) {
+            // The priority change belongs to the reply. Return only the
+            // remaining actions so callers can still assert no media was sent.
+            let before = pos
+                .checked_sub(1)
+                .expect("prioritize before writing SUBSCRIBE_OK");
+            assert!(matches!(
+                actions.remove(before),
+                Action::SetStreamPriority { stream_id, .. } if stream_id == sid
+            ));
+        }
         if matches!(reply, Message::RequestError(_)) {
             assert!(fin);
         }
