@@ -25,8 +25,19 @@ pub enum TimeMatch {
 pub enum Location {
     Record(FrameId),
     Time(TimeTarget),
-    Byte { domain: ByteDomain, offset: usize },
-    Field { target: InspectTarget, id: NodeId },
+    Byte {
+        domain: ByteDomain,
+        offset: usize,
+    },
+    Bit {
+        domain: ByteDomain,
+        offset: usize,
+        bit: u8,
+    },
+    Field {
+        target: InspectTarget,
+        id: NodeId,
+    },
 }
 
 impl SessionState {
@@ -85,6 +96,15 @@ impl SessionState {
     }
 
     pub fn byte_location(&self, offset: usize) -> Option<Location> {
+        self.address_location(offset, None)
+    }
+
+    /// Resolve one display address. The actual syntax-local byte is known
+    /// only after following a packet, transport record or framing boundary.
+    pub fn address_location(&self, offset: usize, bit: Option<u8>) -> Option<Location> {
+        if bit.is_some_and(|bit| bit >= 8) {
+            return None;
+        }
         let projection = self.navigation_bytes();
         if offset >= projection.source.len() {
             return None;
@@ -99,7 +119,14 @@ impl SessionState {
                     .wire_record_at(domain.direction()?, offset)
                     .is_some(),
             })
-        .then_some(Location::Byte { domain, offset })
+        .then_some(match bit {
+            Some(bit) => Location::Bit {
+                domain,
+                offset,
+                bit,
+            },
+            None => Location::Byte { domain, offset },
+        })
     }
 
     pub(crate) fn locate(&mut self, location: Location) -> Vec<AppEffect> {
@@ -143,8 +170,15 @@ impl SessionState {
                     self.inspector_tab = InspectorTab::SyntaxHex;
                 }
             }
-            Location::Byte { offset, .. } if self.byte_location(offset) == Some(location) => {
-                effects = self.select_display_byte_with_history(offset, false);
+            Location::Byte { offset, .. } | Location::Bit { offset, .. } => {
+                let bit = match location {
+                    Location::Bit { bit, .. } => Some(bit),
+                    _ => None,
+                };
+                if self.address_location(offset, bit) != Some(location) {
+                    return vec![];
+                }
+                effects = self.select_display_position(offset, bit, false);
                 self.analysis_view = AnalysisView::Bitstream;
                 self.inspector_tab = InspectorTab::SyntaxHex;
                 self.inspector_data_mode = InspectorDataMode::ForceHex;
@@ -197,7 +231,7 @@ mod tests {
                     offset
                 })
             );
-            tab.select_display_byte_with_history(offset, false);
+            tab.select_display_position(offset, None, false);
             let view = tab.inspect_view.as_ref().unwrap();
             let local = tab
                 .selection
@@ -278,6 +312,39 @@ mod tests {
     }
 
     #[test]
+    fn bit_location_is_relative_to_the_mounted_packet_across_http_framing() {
+        let mut engine = engine();
+        let tab = engine.active_tab_mut();
+        let bytes = demo::build_demo_flv_bytes();
+        let start = bytes
+            .windows(8)
+            .position(|p| p == [0, 0, 0, 64, 65, 154, 238, 255])
+            .unwrap();
+        let parts = tab.session.wire_media_spans(start..start + 4);
+        assert_eq!(parts.len(), 2);
+        let offset = parts[0].wire.end - 1;
+        tab.select_anchor(EntityAnchor::Transport(parts[0].record), false);
+        let bit = tab.address_location(offset, Some(7)).unwrap();
+        tab.locate(bit);
+        assert!(tab.packet_branch.is_some());
+        let selected = tab.selection.selected_bit().unwrap();
+        assert_eq!(selected.bit, 7);
+        assert_eq!(
+            tab.navigation_bytes().to_display(selected.byte as usize),
+            Some(offset)
+        );
+        let packet = tab.current_position();
+        let framing = tab.address_location(offset + 1, Some(0)).unwrap();
+        tab.locate(framing);
+        assert!(tab.packet_branch.is_none());
+        assert_eq!(tab.selection.selected_bit().unwrap().bit, 0);
+        assert_eq!(tab.adjacent_display_byte(0), Some(offset + 1));
+        tab.navigate_back();
+        assert_eq!(tab.current_position(), packet);
+        assert_eq!(tab.selection.selected_bit(), Some(selected));
+    }
+
+    #[test]
     fn audio_time_keeps_an_uncovered_cursor_and_chooses_the_containing_frame() {
         let mut engine = engine();
         let tab = engine.active_tab_mut();
@@ -322,6 +389,14 @@ mod tests {
             domain: ByteDomain::Sent,
             offset: 0,
         }));
+        assert_eq!(engine.active_tab().address_location(0, Some(8)), None);
+        for (domain, bit) in [(ByteDomain::Sent, 1), (ByteDomain::Media, 8)] {
+            engine.reduce(AppCommand::Locate(Location::Bit {
+                domain,
+                offset: 0,
+                bit,
+            }));
+        }
         assert_eq!(engine.active_tab().current_position(), original);
         assert!(!engine.active_tab().navigation.history.can_back());
     }

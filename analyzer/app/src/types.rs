@@ -380,10 +380,13 @@ pub struct FieldPosition {
     pub target: InspectTarget,
     pub path: String,
     pub byte: Option<usize>,
+    /// Explicit bit within `byte`. A field or byte selection has no bit cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit: Option<u8>,
     /// Local byte used to reveal a folded field, independent of a hex cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_byte: Option<usize>,
-    /// Bit within the requested byte while its semantic path is still unknown.
+    /// Position used to resolve a pending page, including byte-only requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_bit: Option<u8>,
     pub embedded_packet: Option<PacketId>,

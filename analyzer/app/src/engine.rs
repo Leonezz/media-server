@@ -717,8 +717,7 @@ impl WorkspaceEngine {
                 } else if self.live_bar_open {
                     self.live_bar_open = false;
                 } else {
-                    self.active_tab_mut().selection.selected_node_id = None;
-                    self.active_tab_mut().selection.selected_byte_offset = None;
+                    self.active_tab_mut().selection.clear_field();
                 }
             }
             AppCommand::SelectLineageSlot(slot_idx) => {

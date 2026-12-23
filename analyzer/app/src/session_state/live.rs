@@ -334,7 +334,7 @@ impl SessionState {
                 });
         if keep_inspector {
             updated.selected_node_id = selection.selected_node_id;
-            updated.selected_byte_offset = selection.selected_byte_offset;
+            updated.set_cursor(selection.selected_byte_offset, selection.bit_offset);
         }
         self.stage_data = project_stage_data(self.playback, current, updated.stage_anchor());
         let pin = (!keep_inspector)

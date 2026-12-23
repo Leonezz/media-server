@@ -331,7 +331,10 @@ fn byte_and_field_addresses_open_the_same_real_header_and_preserve_history() {
     let target = field.id;
     press(&mut app, &[Backspace]);
     assert_eq!(app.engine.active_tab().current_position(), before);
-    press(&mut app, &[Char('F'), Char('g')]);
+    assert_eq!(app.engine.active_tab().selection.selected_bit(), None);
+    press(&mut app, &[Char('F')]);
+    assert!(screen(&mut app, 145, 27).contains("Local 0x0:1"));
+    press(&mut app, &[Char('g')]);
     app.paste(&name);
     press(&mut app, &[Enter]);
     assert!(app.editor.is_none(), "{:?}", app.notice);
@@ -339,9 +342,74 @@ fn byte_and_field_addresses_open_the_same_real_header_and_preserve_history() {
         app.engine.active_tab().selection.selected_node_id,
         Some(target)
     );
+    assert_eq!(app.engine.active_tab().selection.selected_bit(), None);
+    assert!(!screen(&mut app, 145, 27).contains("Local 0x0:"));
     assert!(app.focus == Focus::Main);
     for width in [36, 81, 131] {
         let tree = screen(&mut app, width, 21);
         assert!(tree.contains("Syntax"), "{tree}");
     }
+}
+
+#[test]
+fn bit_history_and_marks_distinguish_positions_within_one_field_and_byte() {
+    use wire_codec::BitPos;
+
+    let mut app = demo();
+    let mut positions = Vec::new();
+    for bit in [0, 7] {
+        press(&mut app, &[Char('g')]);
+        assert!(app.paste(&format!("0x0.{bit}")));
+        press(&mut app, &[Enter, Char('m')]);
+        let tab = app.engine.active_tab();
+        assert_eq!(tab.selection.selected_bit(), Some(BitPos::new(0, bit)));
+        positions.push(tab.current_position());
+    }
+    assert_eq!(app.engine.active_tab().position_count(), 2);
+    for (key, expected) in [(Backspace, 0), (Char('F'), 1), (Char('M'), 0)] {
+        press(&mut app, &[key]);
+        assert_eq!(
+            app.engine.active_tab().current_position(),
+            positions[expected]
+        );
+    }
+    press(&mut app, &[Char('g')]);
+    assert!(app.paste("0x0"));
+    press(&mut app, &[Enter]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_byte_offset, Some(0));
+    assert_eq!(tab.selection.selected_bit(), None);
+    press(&mut app, &[Backspace]);
+    assert_eq!(app.engine.active_tab().current_position(), positions[0]);
+}
+
+#[test]
+fn bit_jumps_restore_plain_bytes_and_cross_record_edges_without_rounding() {
+    use wire_codec::BitPos;
+
+    let mut app = demo();
+    for query in ["0x9", "0x9.0", "0x9.0"] {
+        press(&mut app, &[Char('g')]);
+        assert!(app.paste(query));
+        press(&mut app, &[Enter]);
+    }
+    let pointer = app.engine.active_tab().current_position();
+    assert_eq!(pointer.anchor, EntityAnchor::SourceBytes(9));
+    // Repeating an identical address is a no-op. A byte and bit zero differ.
+    press(&mut app, &[Backspace]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_byte_offset, Some(0));
+    assert_eq!(tab.selection.selected_bit(), None);
+    assert_eq!(tab.adjacent_display_byte(0), Some(9));
+    press(&mut app, &[Char('F')]);
+    assert_eq!(app.engine.active_tab().current_position(), pointer);
+    press(&mut app, &[Left]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_bit(), Some(BitPos::new(8, 7)));
+    assert_eq!(tab.adjacent_display_byte(0), Some(8));
+    assert!(screen(&mut app, 145, 27).contains("Local 0x8:7"));
+    press(&mut app, &[Right]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_bit(), Some(BitPos::new(0, 0)));
+    assert_eq!(tab.current_position(), pointer);
 }

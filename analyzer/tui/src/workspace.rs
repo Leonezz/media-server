@@ -201,7 +201,7 @@ impl Workspace {
         let files = self.poll_file()?;
         let live = self.poll_live()?;
         let initialized = self.apply_live_view()?;
-        let syntax = self.units.poll(&mut self.engine, &mut self.syntax)?;
+        let syntax = self.units.poll(&mut self.engine)?;
         let media = self.media.poll(&mut self.engine)?;
         let replay = self.video.poll(
             self.engine
@@ -421,20 +421,18 @@ impl Workspace {
                         };
                         self.editor = None;
                         self.browser.reset();
-                        self.dispatch(destination.command)?;
+                        let bit = matches!(
+                            destination,
+                            AppCommand::Locate(analyzer_app::Location::Bit { .. })
+                        );
+                        self.dispatch(destination)?;
                         let tab = self.engine.active_tab();
                         if tab.analysis_view == AnalysisView::Bitstream {
                             self.focus = Focus::Main;
                         }
-                        if let Some((offset, bit)) = destination.bit {
-                            let local = tab
-                                .navigation_bytes()
-                                .to_local(offset)
-                                .and_then(|b| u32::try_from(b).ok());
-                            if let Some(byte) = local {
-                                let pos = wire_codec::BitPos::new(byte, bit);
+                        if bit {
+                            if let Some(pos) = tab.selection.selected_bit() {
                                 self.syntax.remember_bit(tab, pos);
-                                self.dispatch(AppCommand::SelectBit(pos))?;
                                 self.focus = Focus::Detail;
                             } else {
                                 self.notice =

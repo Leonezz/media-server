@@ -5,7 +5,6 @@ use std::time::Instant;
 
 use analyzer_app::{SessionId, SessionState, WorkspaceEngine, session_state::UnitResult};
 
-use super::Syntax;
 use crate::Error;
 
 #[derive(Default)]
@@ -40,11 +39,7 @@ impl UnitWorker {
         }
     }
 
-    pub fn poll(
-        &mut self,
-        engine: &mut WorkspaceEngine,
-        syntax: &mut Syntax,
-    ) -> Result<bool, Error> {
+    pub fn poll(&mut self, engine: &mut WorkspaceEngine) -> Result<bool, Error> {
         if engine.try_active_tab().is_some() {
             engine.active_tab_mut().reconcile_unit_request();
         }
@@ -61,15 +56,7 @@ impl UnitWorker {
             if let Some(result) = thread.join().map_err(|_| Error::Worker)?
                 && let Some(tab) = engine.tab_by_id_mut(session)
             {
-                // The new page has different node IDs and a different arena,
-                // but the picked bit still belongs to the same raw buffer.
-                let pick = syntax.bytes.picked_bit(tab);
-                if tab.finish_unit(result)
-                    && let Some(pos) = pick
-                    && tab.selection.selected_byte_offset == Some(pos.byte as usize)
-                {
-                    syntax.bytes.bind_pick(tab, pos);
-                }
+                tab.finish_unit(result);
             }
         }
         if let Some(tab) = engine.try_active_tab()
@@ -129,6 +116,7 @@ mod tests {
     use analyzer_inputs::Inputs;
 
     use super::*;
+    use crate::syntax::Syntax;
 
     fn open() -> WorkspaceEngine {
         let bytes = include_bytes!("../../../decode/tests/vp8.ivf");
@@ -152,11 +140,11 @@ mod tests {
         engine
     }
 
-    fn finish(worker: &mut UnitWorker, engine: &mut WorkspaceEngine, syntax: &mut Syntax) {
+    fn finish(worker: &mut UnitWorker, engine: &mut WorkspaceEngine) {
         let until = Instant::now() + Duration::from_secs(10);
         while worker.busy() {
             assert!(Instant::now() < until);
-            worker.poll(engine, syntax).unwrap();
+            worker.poll(engine).unwrap();
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -164,11 +152,10 @@ mod tests {
     #[test]
     fn publishes_only_to_the_requesting_tree() {
         let mut engine = open();
-        let mut syntax = Syntax::default();
         let initial = engine.active_tab().inspect_view.clone().unwrap();
         let mut worker = UnitWorker::default();
-        assert!(worker.poll(&mut engine, &mut syntax).unwrap());
-        finish(&mut worker, &mut engine, &mut syntax);
+        assert!(worker.poll(&mut engine).unwrap());
+        finish(&mut worker, &mut engine);
         let after = engine.active_tab().inspect_view.as_ref().unwrap();
         assert!(
             after.tree.nodes.len() > initial.tree.nodes.len()
@@ -177,15 +164,15 @@ mod tests {
         assert!(engine.active_tab().unit_job().is_none());
 
         let mut engine = open();
-        worker.poll(&mut engine, &mut syntax).unwrap();
+        worker.poll(&mut engine).unwrap();
         engine.reduce(AppCommand::StepFrame(1));
         let position = engine.active_tab().current_position();
-        finish(&mut worker, &mut engine, &mut syntax);
+        finish(&mut worker, &mut engine);
         assert_eq!(engine.active_tab().current_position(), position);
         assert!(engine.active_tab().unit_job().is_none());
 
         let mut engine = open();
-        worker.poll(&mut engine, &mut syntax).unwrap();
+        worker.poll(&mut engine).unwrap();
         worker.close(&mut engine).unwrap();
         assert!(!worker.busy() && engine.active_tab().unit_job().is_none());
     }
@@ -209,16 +196,23 @@ mod tests {
         let pos = wire_codec::BitPos::new(start.byte, 7);
         syntax.remember_bit(engine.active_tab(), pos);
         engine.reduce(AppCommand::SelectBit(pos));
+        assert_eq!(engine.active_tab().selection.selected_bit(), Some(pos));
         let mut worker = UnitWorker::default();
-        assert!(worker.poll(&mut engine, &mut syntax).unwrap());
-        finish(&mut worker, &mut engine, &mut syntax);
+        assert!(worker.poll(&mut engine).unwrap());
+        finish(&mut worker, &mut engine);
         let tab = engine.active_tab();
         assert!(!std::sync::Arc::ptr_eq(
             &initial,
             tab.inspect_view.as_ref().unwrap()
         ));
-        assert_eq!(syntax.bytes.picked_bit(tab), Some(pos));
+        assert_eq!(tab.selection.selected_bit(), Some(pos));
         engine.reduce(AppCommand::StepFrame(1));
-        assert!(syntax.bytes.picked_bit(engine.active_tab()).is_none());
+        assert!(engine.active_tab().selection.selected_bit().is_none());
+        engine.reduce(AppCommand::NavigateBack);
+        worker.poll(&mut engine).unwrap();
+        finish(&mut worker, &mut engine);
+        assert_eq!(engine.active_tab().selection.selected_bit(), Some(pos));
+        engine.reduce(AppCommand::NavigateForward);
+        assert!(engine.active_tab().selection.selected_bit().is_none());
     }
 }

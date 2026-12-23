@@ -234,6 +234,7 @@ impl SessionState {
             target: view.target,
             path: view.tree.node_path(id),
             byte: self.selection.selected_byte_offset,
+            bit: self.selection.bit_offset,
             context_byte: Some(view.tree.nodes[id.index()].span.start.byte as usize),
             pending_bit: None,
             embedded_packet: self.mounted_tag(id).map(|(packet, _)| packet),
@@ -286,11 +287,12 @@ impl SessionState {
         };
         self.expanded_paths
             .insert((view.target, view.tree.node_path(node)));
-        self.selection.selected_byte_offset = match &reveal {
-            Reveal::Open => None,
-            Reveal::Bit(pos) => Some(pos.byte as usize),
-            Reveal::Restore(field) => field.byte,
+        let (byte, bit) = match &reveal {
+            Reveal::Open => (None, None),
+            Reveal::Bit(pos) => (Some(pos.byte as usize), None),
+            Reveal::Restore(field) => (field.byte, field.bit),
         };
+        self.selection.set_cursor(byte, bit);
         self.unit_failure = None;
         self.unit_request = Some(UnitRequest {
             owner: Arc::new(()),
@@ -354,10 +356,8 @@ impl SessionState {
                     })
                     .flatten();
                 let selection = r.reveal.resolve(&view);
-                let byte = self.selection.selected_byte_offset;
                 self.inspect_view = Some(Arc::new(view));
-                self.select_syntax_node(selection.unwrap_or(r.region.branch));
-                self.selection.selected_byte_offset = byte;
+                self.reselect_at_cursor(selection.unwrap_or(r.region.branch));
                 self.ensure_field_visible();
                 self.refresh_watches();
                 if let Some(node) = attachment {
@@ -371,9 +371,7 @@ impl SessionState {
                 if let Some(view) = &self.inspect_view
                     && let Some(id) = r.reveal.resolve(view)
                 {
-                    let byte = self.selection.selected_byte_offset;
-                    self.select_syntax_node(id);
-                    self.selection.selected_byte_offset = byte;
+                    self.reselect_at_cursor(id);
                 } else if let Reveal::Restore(field) = r.reveal {
                     restore = Some(field);
                 }
@@ -394,6 +392,7 @@ impl SessionState {
             target: view.target,
             path: view.tree.node_path(id),
             byte: self.selection.selected_byte_offset,
+            bit: self.selection.bit_offset,
             context_byte: None,
             pending_bit: None,
             embedded_packet: self.mounted_tag(id).map(|(packet, _)| packet),

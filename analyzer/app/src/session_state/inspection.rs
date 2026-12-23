@@ -49,6 +49,7 @@ pub(super) struct AttachmentParent {
     packet: Option<PacketBranch>,
     node: NodeId,
     byte: Option<usize>,
+    bit: Option<u8>,
     domain: Option<crate::ByteDomain>,
     mode: crate::InspectorDataMode,
     scope: SyntaxScope,
@@ -68,18 +69,18 @@ impl SessionState {
         let Some(view) = parent.attachment(node, index) else {
             return false;
         };
-        let byte = self
-            .selection
-            .selected_byte_offset
-            .filter(|_| self.selection.selected_node_id == Some(node));
-        self.select_syntax_node(node);
-        self.selection.selected_byte_offset = byte;
+        if self.selection.selected_node_id == Some(node) {
+            self.reselect_at_cursor(node);
+        } else {
+            self.select_syntax_node(node);
+        }
         self.attachments.push(AttachmentParent {
             entry: self.current_position(),
             view: parent,
             packet: self.packet_branch.take(),
             node,
-            byte,
+            byte: self.selection.selected_byte_offset,
+            bit: self.selection.bit_offset,
             domain: self.byte_domain,
             mode: self.inspector_data_mode,
             scope: self.syntax_scope,
@@ -89,7 +90,7 @@ impl SessionState {
             self.expanded_paths
                 .insert((view.target, view.tree.node_path(root)));
         }
-        self.selection.selected_byte_offset = None;
+        self.selection.set_cursor(None, None);
         self.inspect_view = Some(Arc::new(view));
         self.inspector_data_mode = crate::InspectorDataMode::ForceHex;
         self.byte_domain = Some(crate::ByteDomain::Local);
@@ -105,7 +106,7 @@ impl SessionState {
         self.inspect_view = Some(parent.view);
         self.packet_branch = parent.packet;
         self.selection.selected_node_id = Some(parent.node);
-        self.selection.selected_byte_offset = parent.byte;
+        self.selection.set_cursor(parent.byte, parent.bit);
         self.byte_domain = parent.domain;
         self.syntax_scope = parent.scope;
         self.inspector_data_mode = parent.mode;
@@ -330,6 +331,10 @@ impl SessionState {
     /// A byte within chunk data selects the most specific known packet field.
     /// Keep a plain byte selection for preambles, framing and incomplete data.
     pub(crate) fn inspect_payload_byte(&mut self, local: usize) {
+        self.inspect_payload_position(local, None);
+    }
+
+    pub(crate) fn inspect_payload_position(&mut self, local: usize, bit: Option<u8>) {
         let Some(view) = &self.inspect_view else {
             return;
         };
@@ -348,11 +353,11 @@ impl SessionState {
             let offset = media - packet.byte_range.start;
             let _ = self.expand_syntax_node(node);
             if self.packet_branch.is_some() {
-                self.select_byte_offset(offset);
+                self.select_local_position(offset, bit);
                 return;
             }
         }
-        self.select_byte_offset(local);
+        self.select_local_position(local, bit);
     }
 
     pub fn is_path_collapsed(&self, target: InspectTarget, path: &str) -> bool {
@@ -455,9 +460,7 @@ impl SessionState {
 
     pub(crate) fn reveal_field(&mut self) {
         if let Some(id) = self.selection.selected_node_id {
-            let offset = self.selection.selected_byte_offset;
-            self.select_syntax_node(id);
-            self.selection.selected_byte_offset = offset;
+            self.reselect_at_cursor(id);
             self.ensure_field_visible();
         }
     }
@@ -1060,6 +1063,10 @@ mod tests {
                 .unwrap();
             assert_eq!(field.name(), "tag_type");
             assert_eq!(tab.selection.selected_byte_offset, through_bit.then_some(0));
+            assert_eq!(
+                tab.selection.selected_bit(),
+                through_bit.then_some(field.span.start)
+            );
             assert_eq!(tab.inspected_frame(), Some(FrameId(5)));
         }
     }
