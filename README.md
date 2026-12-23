@@ -109,9 +109,11 @@ Use Audio to listen to the same interval, or export a clip starting at the previ
 
 ### yams-probe
 
-For an [interactive terminal](docs/reference.md#在终端交互分析), build with
-`cargo build -p analyzer-cli --features tui`. Run `./target/debug/yams-probe tui --demo`,
-press `i` to browse issues and `?` for keys.
+Open the [terminal workspace](docs/reference.md#在终端交互分析) with `./yams-probe tui --demo`.
+Press `i` to browse issues, `Enter` to select one and `?` for help. On the sample below,
+try `./yams-probe tui train-passage.mp4 --record 453 --view video`. Press `g`, enter
+`pixel:326,325`, press `Enter`, then press `r` to inspect the pixel’s reconstruction.
+Use `y` to review a CLI command for the current selection.
 
 Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sample. Use a fresh filename for the output.
 
@@ -123,7 +125,7 @@ Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sa
 
 The original clip has 927 records and six keyframes. The report shows zero errors and warnings. The export starts at keyframe #310. To see an intentional timestamp regression, run `./yams-probe doctor --demo --format json` and look for `DTS_ROLLBACK`.
 
-For a build from this branch, check the [available analysis commands](docs/reference.md#从命令行查询索引) on a specific record. The source build below enables `deep-analysis`. Omit that feature for a smaller build with indexing, syntax inspection and diagnostics.
+Check the [available analysis commands](docs/reference.md#从命令行查询索引) on a specific record. The packaging workflow and the source build below enable both `tui` and `deep-analysis`. Check `./yams-probe --help` for features in an older binary. With `--features tui` alone you can browse records, inspect syntax and export reports without the decoders.
 
 ```sh
 ./yams-probe capabilities train-passage.mp4 --record 453 --format json
@@ -168,7 +170,7 @@ Use the repository’s [Rust nightly toolchain](rust-toolchain.toml). Build the 
 
 ```sh
 cargo build --release -p yams --bin yam_server --bin yam_client
-cargo build --release -p analyzer-cli --features deep-analysis --bin yams-probe
+cargo build --release -p analyzer-cli --features tui,deep-analysis --bin yams-probe
 ```
 
 Cargo writes the binaries to `target/release/`. The [example configuration](config/config.example.ini) is in the repository’s `config/` directory. For the desktop, install the [platform dependencies](.github/workflows/yams-desktop.yml) and run `cargo run --release -p analyzer-gpui --bin yams-analyzer`. On Linux, add `--features linux-desktop`.
