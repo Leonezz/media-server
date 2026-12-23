@@ -1,0 +1,281 @@
+use std::{ops::Range, sync::atomic::AtomicBool};
+
+use analyzer_core::{
+    AnalysisSession, FrameId, FrameKind, MediaFrame, TrackId, TrackKind,
+    export::{ExistingFile, write_export},
+};
+use analyzer_playback::{
+    AudioAnalysis, AudioContext, AudioDecoder, AudioOrigin, AudioRegion, DecodedAudioChunk,
+    frame::measured_ranges,
+};
+use analyzer_runtime::context::{analyze_audio_context, bin_samples, decode_audio_interval};
+use serde_json::{Value, json};
+
+use super::{Operation, Request, validate_interval};
+use crate::{
+    InputArgs, ProbeError,
+    output::Report,
+    selection::{self, Clock},
+};
+
+pub(super) fn run(
+    q: &Request,
+    s: &AnalysisSession,
+    input: &InputArgs,
+) -> Result<Report, ProbeError> {
+    let command = match q.operation {
+        Operation::Frame => "audio.frame",
+        Operation::Sample => "audio.sample",
+        Operation::Waveform => "audio.waveform",
+        Operation::Spectrum => "audio.spectrum",
+        Operation::Spectrogram => "audio.spectrogram",
+        Operation::Wav => return wav(s, q, input),
+    };
+    let frame = if let Some(id) = q.record {
+        selection::record(s, id, q.track)?
+    } else {
+        let track = selection::media_track(s, q.track, TrackKind::Audio)?;
+        selection::at_time(
+            s,
+            Some(track.0),
+            q.time.ok_or(ProbeError::Usage("select an audio record"))?,
+            q.clock.unwrap_or_default(),
+        )?
+    };
+    if frame.kind != FrameKind::Audio {
+        return Err(ProbeError::Unavailable("expected an audio access unit"));
+    }
+    let mut report = Report::new(
+        command,
+        Some(s),
+        json!({
+            "record":frame.id,"track":frame.track_id,"pts_us":Clock::Pts.read(s,frame),
+        }),
+        json!({}),
+    );
+    if q.window.is_some() || matches!(q.operation, Operation::Waveform | Operation::Spectrogram) {
+        window(s, q, frame, &mut report)?;
+    } else {
+        let pcm = analyzer_decode::playback()
+            .audio()
+            .decode_audio(s, frame.id)?;
+        let analysis = pcm.analysis();
+        measure(q, &analysis, &mut report)?;
+    }
+    Ok(report)
+}
+
+fn sources(origins: &[AudioOrigin]) -> Vec<Value> {
+    origins
+        .iter()
+        .map(|o| json!({"record":o.frame_id, "media_bits":o.bits}))
+        .collect()
+}
+
+fn region(index: usize, region: &AudioRegion, series: bool) -> Value {
+    let measurements = region
+        .series
+        .iter()
+        .map(|s| {
+            let mut row = json!({"label":s.label,"axis":s.axis,"first_index":s.first_index,
+            "unit":s.unit,"count":s.values.len()});
+            if series {
+                row["values"] = json!(s.values);
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    json!({"index":index,"label":region.label,"samples":region.samples,"fields":region.fields,
+        "sources":sources(&region.sources),"series":measurements})
+}
+
+fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), ProbeError> {
+    let channel = q.channel.unwrap_or(0);
+    let plane = a
+        .channels
+        .get(channel)
+        .ok_or(ProbeError::Usage("channel index out of range"))?;
+    let filter = (q.operation != Operation::Frame || q.channel.is_some()).then_some(channel);
+    report.selection["channel"] = json!(filter);
+    if !a.gaps.is_empty() {
+        report.partial(json!({"code":"missing_samples","gaps":a.gaps}));
+    }
+    if q.operation == Operation::Spectrum {
+        let spectrum = &plane.spectrum;
+        if spectrum.magnitudes.is_empty() {
+            return Err(ProbeError::Unavailable("no continuous run for a spectrum"));
+        }
+        report.data = q.page.collect(spectrum.magnitudes.iter().enumerate().map(|(bin,&amplitude)|
+            json!({"bin":bin,"frequency_hz":bin as f64*f64::from(spectrum.bin_hz),"amplitude":amplitude})));
+        report.data["spectrum"] = json!({"unit":"linear","samples":a.spectrum_samples,
+            "peak_hz":spectrum.peak_hz,"bin_hz":spectrum.bin_hz,"bins":spectrum.magnitudes.len()});
+    } else {
+        if let Some(index) = q.sample {
+            if index >= a.samples_per_channel {
+                return Err(ProbeError::Usage("sample index out of range"));
+            }
+            report.selection["sample"] = index.into();
+            report.data["value"] = json!(a.sample(channel, index));
+        }
+        if let Some(probe) = &a.probe {
+            let mut rows = q.page.collect(
+                probe
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| q.sample.is_none_or(|i| r.samples.contains(&i)))
+                    .map(|(index, r)| region(index, r, q.series)),
+            );
+            report.data["rows"] = rows["rows"].take();
+            report.data["next_cursor"] = rows["next_cursor"].clone();
+            report.data["probe"] = json!({"title":probe.title,"fields":probe.fields,
+                "sources":sources(&probe.sources),"region_count":probe.regions.len()});
+        } else {
+            report.partial(json!({"code":"not_captured","operation":"audio_regions"}));
+        }
+    }
+    report.data["sample_rate"] = a.sample_rate.into();
+    report.data["samples_per_channel"] = a.samples_per_channel.into();
+    report.data["channels"] = json!(
+        a.channels
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| filter.is_none_or(|ch| ch == *i))
+            .map(|(i, c)| json!({"channel":i,"speaker":a.layout.label(i),
+            "peak":c.peak,"rms":c.rms,"peak_hz":c.spectrum.peak_hz}))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+fn window(
+    s: &AnalysisSession,
+    q: &Request,
+    frame: &MediaFrame,
+    report: &mut Report,
+) -> Result<(), ProbeError> {
+    let seconds = q.window.unwrap_or(5);
+    let ctx = analyze_audio_context(
+        analyzer_decode::playback(),
+        s,
+        frame.id,
+        seconds,
+        &AtomicBool::new(false),
+    )?;
+    let channel = q.channel.unwrap_or(0);
+    let plot = ctx
+        .channels
+        .get(channel)
+        .ok_or(ProbeError::Usage("channel index out of range"))?;
+    report.selection["channel"] = channel.into();
+    report.selection["window_seconds"] = seconds.into();
+    let count = ctx.samples();
+    report.data = match q.operation {
+        Operation::Waveform => q
+            .page
+            .collect(plot.waveform.iter().enumerate().map(|(bin, extrema)| {
+            let samples = bin_samples(bin, plot.waveform.len(), count);
+            json!({"bin":bin,"samples":samples,"min":extrema.map(|v|v.0),"max":extrema.map(|v|v.1)})
+        })),
+        Operation::Spectrogram => q.page.collect(
+            plot.spectrogram
+                .chunks_exact(ctx.bins)
+                .enumerate()
+                .map(|(column, values)| {
+                    let samples = bin_samples(column, ctx.columns, count);
+                    let measured = measured_ranges(&ctx.pcm.gaps, samples.clone())
+                        .next()
+                        .is_some();
+                    json!({"column":column,"samples":samples,"levels":measured.then_some(values)})
+                }),
+        ),
+        Operation::Spectrum => spectrum_column(q, frame.id, &ctx, channel)?,
+        _ => unreachable!("validated window operation"),
+    };
+    if q.operation == Operation::Waveform {
+        report.data["bins"] = plot.waveform.len().into();
+    } else {
+        report.data["spectrum"] = json!({"columns":ctx.columns,"bins":ctx.bins,"bin_hz":ctx.frequency_hz(1),
+            "level_min_dbfs":-96,"level_max_dbfs":0,"max_level":255});
+    }
+    report.data["window"] = json!({"start_us":ctx.start_us,"sample_rate":ctx.pcm.sample_rate,
+        "speaker":ctx.pcm.layout.label(channel),"samples_per_channel":count,
+        "selected_samples":ctx.span(frame.id),"skipped_records":ctx.skipped,"gaps":ctx.pcm.gaps});
+    if !ctx.pcm.gaps.is_empty() || ctx.skipped != 0 || ctx.span(frame.id).is_none() {
+        report.partial(json!({"code":"missing_samples"}));
+    }
+    Ok(())
+}
+
+fn spectrum_column(
+    q: &Request,
+    id: FrameId,
+    ctx: &AudioContext,
+    channel: usize,
+) -> Result<Value, ProbeError> {
+    let sample =
+        ctx.frame_spans(id)
+            .first()
+            .map(|s| s.samples.start)
+            .ok_or(ProbeError::Unavailable(
+                "no measured audio in the selected record",
+            ))?;
+    let levels = ctx
+        .spectrum_at(sample, channel)
+        .ok_or(ProbeError::Unavailable(
+            "no spectrum for the selected record",
+        ))?;
+    let mut data =
+        q.page.collect(levels.iter().enumerate().map(
+            |(bin, level)| json!({"bin":bin,"frequency_hz":ctx.frequency_hz(bin),"level":level}),
+        ));
+    data["context_sample"] = sample.into();
+    Ok(data)
+}
+
+pub(crate) fn interval(
+    s: &AnalysisSession,
+    track: Option<u32>,
+    bounds: Range<i64>,
+) -> Result<(TrackId, DecodedAudioChunk), ProbeError> {
+    let track = selection::media_track(s, track, TrackKind::Audio)?;
+    let id = s
+        .track_frames(track)
+        .iter()
+        .filter_map(|id| s.frame(*id))
+        .filter(|f| f.kind == FrameKind::Audio)
+        .filter_map(|f| Some((Clock::Pts.read(s, f)?, f.id)))
+        .filter(|(pts, _)| *pts <= bounds.start)
+        .max_by_key(|(pts, _)| *pts)
+        .map(|(_, id)| id)
+        .ok_or(ProbeError::Unavailable(
+            "no audio covering the requested PTS start",
+        ))?;
+    let pcm = decode_audio_interval(
+        analyzer_decode::playback(),
+        s,
+        id,
+        bounds,
+        &AtomicBool::new(false),
+    )?;
+    Ok((track, pcm))
+}
+
+fn wav(s: &AnalysisSession, q: &Request, input: &InputArgs) -> Result<Report, ProbeError> {
+    let path = q
+        .output
+        .as_ref()
+        .ok_or(ProbeError::Usage("wav requires --output"))?;
+    let bounds = validate_interval(q.from, q.to)?;
+    let (track, pcm) = interval(s, q.track, bounds.clone())?;
+    let count = pcm.samples.len() / pcm.layout.len();
+    let bytes = analyzer_runtime::wave_bytes(&pcm, 0..count)?;
+    write_export(path, &bytes, &input.paths(), ExistingFile::Reject)?;
+    Ok(Report::new(
+        "audio.wav",
+        Some(s),
+        json!({"track":track,"from_us":bounds.start,"to_us":bounds.end}),
+        json!({"sample_rate":pcm.sample_rate,"samples_per_channel":count,"channels":pcm.layout.len(),
+            "format":"f32le","wav_bytes":bytes.len()}),
+    ))
+}

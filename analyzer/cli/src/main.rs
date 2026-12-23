@@ -1,3 +1,4 @@
+mod audio;
 mod catalog;
 mod inspect;
 mod output;
@@ -70,6 +71,15 @@ enum Command {
     },
     /// List indexed entities or discover filter fields with "query fields".
     Query(query::Query),
+    /// Analyze audio frames, samples, spectra and time windows, or save native PCM.
+    Audio {
+        #[command(flatten)]
+        request: audio::Request,
+        #[command(flatten)]
+        input: InputArgs,
+        #[arg(long, value_enum, default_value_t)]
+        format: output::Format,
+    },
     /// Analyze decoded video or inspect indexed reference candidates.
     Video {
         #[command(flatten)]
@@ -213,6 +223,12 @@ enum ProbeError {
     #[error("could not build the requested pixel dependency graph")]
     Graph(#[from] analyzer_playback::dependencies::DependencyError),
     #[cfg(feature = "deep-analysis")]
+    #[error("could not decode the selected audio record")]
+    Audio(#[from] analyzer_playback::DecodeError),
+    #[cfg(feature = "deep-analysis")]
+    #[error("could not decode the requested audio interval")]
+    AudioContext(#[from] analyzer_runtime::context::AudioContextError),
+    #[cfg(feature = "deep-analysis")]
     #[error("could not encode the PNG")]
     Png(#[from] image::ImageError),
     #[error("analysis is incomplete")]
@@ -245,7 +261,11 @@ impl ProbeError {
             Self::Gate => 3,
             Self::Unavailable(_) => 4,
             #[cfg(feature = "deep-analysis")]
-            Self::Frame(_) | Self::Prediction(_) | Self::Graph(_) => 4,
+            Self::Frame(_)
+            | Self::Prediction(_)
+            | Self::Graph(_)
+            | Self::Audio(_)
+            | Self::AudioContext(_) => 4,
             Self::Incomplete => 5,
             _ => 1,
         })
@@ -254,6 +274,18 @@ impl ProbeError {
     fn public_message(&self) -> String {
         match self {
             Self::Analyze(error) => error.public_message(),
+            #[cfg(feature = "deep-analysis")]
+            Self::Audio(error) => {
+                let report = DiagnosticReport::capture(error)
+                    .with_fallback(error.diagnostic_or("probe.audio"));
+                format!("{self} ({report})")
+            }
+            #[cfg(feature = "deep-analysis")]
+            Self::AudioContext(error) => {
+                let report = DiagnosticReport::capture(error)
+                    .with_fallback(error.diagnostic_or("probe.audio_context"));
+                format!("{self} ({report})")
+            }
             #[cfg(feature = "deep-analysis")]
             Self::Frame(error) => {
                 let report = DiagnosticReport::capture(error)
@@ -352,6 +384,15 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
                 format,
                 catalog::capabilities(session.as_ref(), codec.as_deref(), track, record)?,
             )?;
+        }
+        Command::Audio {
+            request,
+            input,
+            format,
+        } => {
+            request.validate()?;
+            let session = load_session(&input)?;
+            report(&mut writer, format, request.run(&session, &input)?)?;
         }
         Command::Video {
             request,

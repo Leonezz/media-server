@@ -165,9 +165,9 @@ fn wave_mask(layout: &ChannelLayout) -> u32 {
 
 /// Preserve the decoded f32 samples, including peaks above full scale. The
 /// half-open selection always counts samples per channel, never scalar values.
-/// WAV matches playback: gaps retain their duration as zeros. A selection
-/// entirely inside a gap has no measured audio to export.
-fn wave_bytes(pcm: &DecodedAudioChunk, samples: Range<usize>) -> AnalyzerResult<Vec<u8>> {
+/// Playback exports use silence for gaps. An exact interval request rejects
+/// incomplete measurements before reaching this encoder.
+pub fn wave_bytes(pcm: &DecodedAudioChunk, samples: Range<usize>) -> AnalyzerResult<Vec<u8>> {
     let invalid = || analyzer_core::AnalyzerError::InvalidRange("Invalid PCM selection".into());
     let channels = pcm.layout.len();
     if !(1..=context::MAX_CHANNELS).contains(&channels)

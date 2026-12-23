@@ -54,6 +54,10 @@ pub enum AudioContextError {
     UnsupportedCodec(FrameId),
     #[error("Audio context must be 1, 5, 10 or 30 seconds (requested {0})")]
     InvalidDuration(u32),
+    #[error("Select a nonempty audio interval of at most 30 seconds")]
+    InvalidInterval,
+    #[error("Requested interval is not covered by continuous measured PCM")]
+    IncompleteInterval { frame: FrameId },
     #[error("Audio frame #{} is missing from track #{}", .frame.0, .track.0)]
     MissingTrackEntry { frame: FrameId, track: TrackId },
     #[error("Unsupported PCM layout at frame #{} ({sample_rate} Hz, {channels} channels)", .frame.0)]
@@ -89,6 +93,10 @@ impl Diagnostic for AudioContextError {
             Self::MissingFrame(id) => reason!("audio.frame_not_found", frame_id = id.0),
             Self::NotAudio(id) => reason!("audio.context.not_audio", frame_id = id.0),
             Self::UnsupportedCodec(id) => reason!("audio.unsupported", frame_id = id.0),
+            Self::InvalidInterval => reason!("audio.context.invalid_interval"),
+            Self::IncompleteInterval { frame } => {
+                reason!("audio.context.incomplete_interval", frame_id = frame.0)
+            }
             Self::InvalidDuration(seconds) => reason!("audio.context.duration", seconds = *seconds),
             Self::MissingTrackEntry { frame, track } => {
                 reason!(
@@ -149,13 +157,18 @@ impl Stamp {
     }
 }
 
+enum Window {
+    Centered(u32),
+    Interval(Range<i64>),
+}
+
 // Frame IDs, unlike PTS, are monotonic on a track. Stay on the selected side
 // of clock resets rather than sorting unrelated epochs into the same window.
 fn window(
     playback: Playback,
     session: &AnalysisSession,
     selected: FrameId,
-    seconds: u32,
+    selection: Window,
     cancelled: &AtomicBool,
 ) -> Result<(Vec<Stamp>, Range<i64>), AudioContextError> {
     let frame = session
@@ -172,13 +185,26 @@ fn window(
     {
         return Err(AudioContextError::UnsupportedCodec(selected));
     }
-    if !matches!(seconds, 1 | 5 | 10 | 30) {
-        return Err(AudioContextError::InvalidDuration(seconds));
-    }
     let center = Stamp::new(session, frame);
     let binding = session.sample_binding(frame);
-    let width = i64::from(seconds) * 1_000_000;
-    let earliest = center.us.saturating_sub(width);
+    let (width, earliest) = match &selection {
+        Window::Centered(seconds) if matches!(seconds, 1 | 5 | 10 | 30) => {
+            let width = i64::from(*seconds) * 1_000_000;
+            (width, center.us.saturating_sub(width))
+        }
+        Window::Centered(seconds) => return Err(AudioContextError::InvalidDuration(*seconds)),
+        Window::Interval(range) => {
+            let width = range
+                .end
+                .checked_sub(range.start)
+                .filter(|n| (1..=30_000_000).contains(n))
+                .ok_or(AudioContextError::InvalidInterval)?;
+            if center.us >= range.end || center.us < range.start.saturating_sub(1_000_000) {
+                return Err(AudioContextError::IncompleteInterval { frame: selected });
+            }
+            (width, range.start)
+        }
+    };
     let ids = session.track_frames(frame.track_id);
     let at = ids.partition_point(|&id| id < selected);
     if ids.get(at) != Some(&selected) {
@@ -217,7 +243,10 @@ fn window(
     stamps.reverse();
     // Near the start or end of a recording, borrow time from the other side
     // so a 5 s request still shows 5 s when the track is long enough.
-    let mut start = center.us.saturating_sub(width / 2).max(stamps[0].us);
+    let mut start = match &selection {
+        Window::Centered(_) => center.us.saturating_sub(width / 2).max(stamps[0].us),
+        Window::Interval(range) => range.start,
+    };
     let limit = start.saturating_add(width);
     let mut reached_limit = false;
     for &id in ids.range(at + 1..).take(MAX_TRACK_ENTRIES) {
@@ -238,7 +267,7 @@ fn window(
         }
         stamps.push(stamp);
     }
-    if !reached_limit && start > stamps[0].us {
+    if !reached_limit && matches!(selection, Window::Centered(_)) && start > stamps[0].us {
         let last = stamps.last().unwrap();
         // Indexed milliseconds cannot distinguish a 2.5 ms packet or the
         // fractional end of an AAC block. Probe just the final packet. On
@@ -478,9 +507,13 @@ fn decode_window(
     })
 }
 
-// The intermediate product for a 30 s, 96 kHz window can exceed u32.
-fn interval(index: usize, count: usize, samples: usize) -> Range<usize> {
-    let edge = |i: usize| (i as u64 * samples as u64 / count as u64) as usize;
+/// Sample coordinates of a waveform bin or spectrogram column. A bin
+/// outside the plot has an empty extent after the last sample.
+pub fn bin_samples(index: usize, count: usize, samples: usize) -> Range<usize> {
+    if index >= count {
+        return samples..samples;
+    }
+    let edge = |i: usize| (i as u128 * samples as u128 / count as u128) as usize;
     edge(index)..edge(index + 1)
 }
 
@@ -495,7 +528,7 @@ fn envelope(
     let mut output = Vec::with_capacity(bins);
     for i in 0..bins {
         check_cancelled(cancelled)?;
-        let range = interval(i, bins, samples);
+        let range = bin_samples(i, bins, samples);
         let values = measured_ranges(&pcm.gaps, range)
             .flat_map(|run| pcm.samples[run.start * stride..run.end * stride].chunks_exact(stride))
             .map(|s| (s[channel], s[channel]));
@@ -544,7 +577,7 @@ fn analyze_channels(
     let mut run_index = 0;
     for x in 0..columns {
         check_cancelled(cancelled)?;
-        let column = interval(x, columns, samples);
+        let column = bin_samples(x, columns, samples);
         peaks.fill([0.; FFT_SIZE / 2 + 1]);
         while run_index < runs.len() && runs[run_index].end <= column.start {
             run_index += 1;
@@ -591,6 +624,45 @@ fn analyze_channels(
     Ok((channels, columns, bins))
 }
 
+/// Decode a fixed half-open PTS interval at the native sample rate. Select
+/// the packet at or immediately before its start, in the intended clock
+/// epoch. Use the same nearest-sample rounding as context playback. Unlike
+/// the centered display window, this never shifts the clip or pads a gap.
+pub fn decode_audio_interval(
+    playback: Playback,
+    session: &AnalysisSession,
+    selected: FrameId,
+    interval_us: Range<i64>,
+    cancelled: &AtomicBool,
+) -> Result<DecodedAudioChunk, AudioContextError> {
+    check_cancelled(cancelled)?;
+    let (stamps, bounds) = window(
+        playback,
+        session,
+        selected,
+        Window::Interval(interval_us),
+        cancelled,
+    )?;
+    let timeline = decode_window(
+        playback,
+        session,
+        selected,
+        &stamps,
+        bounds.clone(),
+        cancelled,
+    )?;
+    let pcm = timeline.pcm;
+    let expected = sample_offset(bounds.end, bounds.start, pcm.sample_rate);
+    if timeline.start_us != bounds.start
+        || expected <= 0
+        || expected as usize != pcm.samples.len() / pcm.layout.len()
+        || !pcm.gaps.is_empty()
+    {
+        return Err(AudioContextError::IncompleteInterval { frame: selected });
+    }
+    Ok(pcm)
+}
+
 /// Analyze a PTS window around the selected packet, shifting it at track edges.
 pub fn analyze_audio_context(
     playback: Playback,
@@ -600,7 +672,13 @@ pub fn analyze_audio_context(
     cancelled: &AtomicBool,
 ) -> Result<AudioContext, AudioContextError> {
     check_cancelled(cancelled)?;
-    let (stamps, bounds) = window(playback, session, selected, seconds, cancelled)?;
+    let (stamps, bounds) = window(
+        playback,
+        session,
+        selected,
+        Window::Centered(seconds),
+        cancelled,
+    )?;
     let Timeline {
         start_us,
         pcm,
@@ -638,6 +716,46 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn fixed_interval_preserves_native_samples_and_rejects_uncovered_edges() {
+        let session =
+            analyzer_inputs::Inputs::from_bytes("long.aac", DEMO_AAC_ADTS.repeat(8).into(), None)
+                .unwrap();
+        let read = |range| {
+            decode_audio_interval(
+                analyzer_decode::playback(),
+                &session,
+                FrameId(0),
+                range,
+                &AtomicBool::new(false),
+            )
+        };
+        let reference = analyze(&session, FrameId(0));
+        let part = read(10_000..70_000).unwrap();
+        let channels = part.layout.len();
+        assert_eq!(part.sample_rate, 48_000);
+        assert_eq!(
+            part.samples,
+            reference.pcm.samples[480 * channels..3360 * channels]
+        );
+        assert!(matches!(
+            read(-10_000..30_000),
+            Err(AudioContextError::IncompleteInterval { .. })
+        ));
+        assert!(matches!(
+            read(0..2_000_000),
+            Err(AudioContextError::IncompleteInterval { .. })
+        ));
+        assert!(matches!(
+            read(0..30_000_001),
+            Err(AudioContextError::InvalidInterval)
+        ));
+        assert!(matches!(
+            read(i64::MIN..i64::MAX),
+            Err(AudioContextError::InvalidInterval)
+        ));
     }
 
     #[test]
@@ -689,7 +807,7 @@ mod tests {
             assert_eq!(plane.spectrogram.len(), context.columns * context.bins);
         }
         for x in 0..context.columns {
-            let span = interval(x, context.columns, context.samples());
+            let span = bin_samples(x, context.columns, context.samples());
             for sample in [span.start, span.end - 1] {
                 let values = context.spectrum_at(sample, 1).unwrap();
                 assert_eq!(

@@ -284,7 +284,7 @@
 
 - `--layer` 支持从 0 开始的层号、`container`、`transport`、`frame`、`config`、`unit`、`signaling` 和 `all`。按名称或 `all` 可列出同层兄弟节点。`--path` 匹配完整路径或后缀并包含子树，可用 `--depth 0` 仅看匹配字段。`--expand` 可重复指定省略的 MP4 表项。结构化输出默认每页 1000 个节点，使用 `--limit` 和 `--cursor` 翻页。
 - 入口可选 `--record`、`--packet`、`--transport`、`--signaling`、`--issue`、`--picture`、`--display`、`--track`，或按 `--time` 在单条轨道上找最近的记录。`--byte` 相对单层，`--offset` 默认相对媒体源，实录收发流可指定 `--domain rx|tx`，单层局部坐标可用 `--domain local`。
-- 源码构建时使用 `cargo build --release -p analyzer-cli --features deep-analysis` 启用解码器。用 `capabilities` 查构建能力，再运行 `./target/release/yams-probe inspect landing/media/analyzer/train-passage.mp4 --record 453 --layer all --deep --format json`。深读需要从有效配置和参考图像恢复状态。按字节重新定位可载入对应的算术编码页。一次请求至多检查 128 个层内对象，执行 32 次单元读取，达到限制后保留已取得的字段和覆盖信息。
+- 仓库的命令行打包流程启用深度分析。旧版本请先检查可用命令。源码构建时使用 `cargo build --release -p analyzer-cli --features deep-analysis` 启用解码器。用 `capabilities` 查构建能力，再运行 `./target/release/yams-probe inspect landing/media/analyzer/train-passage.mp4 --record 453 --layer all --deep --format json`。深读需要从有效配置和参考图像恢复状态。按字节重新定位可载入对应的算术编码页。一次请求至多检查 128 个层内对象，执行 32 次单元读取，达到限制后保留已取得的字段和覆盖信息。
 
 #### 解码、参考关系和像素追踪
 
@@ -305,6 +305,21 @@
 - `--mode candidates` 读取 AVC / HEVC 的参考列表。用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
 - VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
 - 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。
+
+#### 音频采样、频谱和 WAV
+
+```bash
+./yams-probe audio frame train-passage.mp4 --record 452 --limit 3 --format json
+./yams-probe audio sample train-passage.mp4 --record 452 --channel 0 --sample 512 --series --format json
+./yams-probe audio waveform train-passage.mp4 --track 1 --time 6s --window 5s --format ndjson
+./yams-probe audio spectrum train-passage.mp4 --record 452 --channel 0 --limit 30
+./yams-probe audio spectrogram train-passage.mp4 --track 1 --time 6s --window 1s --channel 1 --limit 1 --format json
+./yams-probe audio wav train-passage.mp4 --track 1 --from 5s --to 8s -o clip.wav
+```
+
+- 声道和采样号均从 0 开始。采样号在单个未裁剪的音频访问单元内按声道计数。第 452 条记录声道 0 的第 512 号采样约为 0.166729。`rows` 列出覆盖该时刻的编码区域，区域可跨多个声道。`sources` 保留来源记录和物理位范围，`--series` 同时展开记录到的系数序列。
+- `waveform` 输出每个区间的有符号极值。`spectrogram` 输出从直流到奈奎斯特频率的各列，0 到 255 对应 −96 到 0 dBFS。两者支持 1、5、10、30 秒窗口，默认 5 秒。缺失区间见 `window.gaps`，整列缺失时数值为 `null`。`spectrum` 默认返回单帧连续采样的线性幅度，显式指定窗口时返回所选帧首个有效采样所在列的量化频谱。
+- WAV 保留原始声道顺序、采样率和 32 位浮点值。按 PTS 指定左闭右开的区间，最长 30 秒，边界按原始采样时钟就近取整。范围越界、解码缺口或配置切换导致覆盖不足时不写文件。样片的 5 到 8 秒应有每声道 144,000 个采样。
 
 #### 输入与诊断边界
 
