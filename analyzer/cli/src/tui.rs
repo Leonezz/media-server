@@ -20,6 +20,8 @@ enum View {
     Overview,
     Timing,
     Bitstream,
+    Video,
+    Audio,
 }
 
 impl Request {
@@ -46,6 +48,8 @@ impl Request {
             View::Overview => AnalysisView::Overview,
             View::Timing => AnalysisView::Timing,
             View::Bitstream => AnalysisView::Bitstream,
+            View::Video => AnalysisView::Video,
+            View::Audio => AnalysisView::Audio,
         });
         let record = self.record;
         #[cfg(feature = "deep-analysis")]

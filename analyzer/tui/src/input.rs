@@ -31,6 +31,8 @@ const ACTIONS: &[(&str, KeyCode)] = &[
     ("Overview", KeyCode::Char('1')),
     ("Timing", KeyCode::Char('2')),
     ("Bitstream", KeyCode::Char('3')),
+    ("Video pixels and references", KeyCode::Char('4')),
+    ("Audio samples and spectrum", KeyCode::Char('5')),
     ("Go to record or timestamp", KeyCode::Char('g')),
     ("Issues", KeyCode::Char('i')),
     ("Filter records", KeyCode::Char(':')),
@@ -126,7 +128,7 @@ impl Editor {
     pub fn hint(&self) -> String {
         match self.mode {
             Mode::Locate => {
-                "#11   90ms   0x2E7BEB.1   slice_type   packet:2   transport:1   signal:0   issue:0"
+                "#11   90ms   0x2E7BEB.1   slice_type   pixel:326,325   sample:912,0   packet:2"
                     .into()
             }
             Mode::Filter => r#"frame.type == "key"   ·   empty clears the query"#.into(),
@@ -183,6 +185,38 @@ impl Editor {
 pub(super) struct Destination {
     pub command: AppCommand,
     pub bit: Option<(usize, u8)>,
+}
+
+pub(super) enum ProbePoint {
+    Pixel(u32, u32),
+    Sample(usize, Option<usize>),
+}
+
+impl ProbePoint {
+    pub fn parse(text: &str) -> Result<Option<Self>, &'static str> {
+        if let Some(coords) = text.strip_prefix("pixel:") {
+            const USAGE: &str = "Use pixel:x,y with two non-negative coordinates";
+            let (x, y) = coords.split_once(',').ok_or(USAGE)?;
+            return Ok(Some(Self::Pixel(
+                x.trim().parse().map_err(|_| USAGE)?,
+                y.trim().parse().map_err(|_| USAGE)?,
+            )));
+        }
+        if let Some(coords) = text.strip_prefix("sample:") {
+            const USAGE: &str = "Use sample:index or sample:index,channel (zero-based)";
+            let (sample, channel) = match coords.split_once(',') {
+                Some((sample, channel)) => {
+                    (sample, Some(channel.trim().parse().map_err(|_| USAGE)?))
+                }
+                None => (coords, None),
+            };
+            return Ok(Some(Self::Sample(
+                sample.trim().parse().map_err(|_| USAGE)?,
+                channel,
+            )));
+        }
+        Ok(None)
+    }
 }
 
 pub(super) fn locate(tab: &SessionState, query: &str) -> Result<Destination, String> {

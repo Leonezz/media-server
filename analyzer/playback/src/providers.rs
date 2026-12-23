@@ -157,6 +157,11 @@ impl Playback {
         Ok(Self { videos, audios })
     }
 
+    /// Whether the host supplied any reconstruction backends at all.
+    pub fn is_empty(self) -> bool {
+        self.videos.is_empty() && self.audios.is_empty()
+    }
+
     /// A picture can only be reused with the immutable set that produced it.
     pub fn same_set(self, other: Self) -> bool {
         std::ptr::eq(self.videos, other.videos) && std::ptr::eq(self.audios, other.audios)
@@ -482,6 +487,8 @@ mod tests {
     };
     #[test]
     fn installation_checks_ownership_without_allocating_decoders() {
+        assert!(Playback::default().is_empty());
+        assert!(!Playback::try_new(&[VIDEO], &[]).unwrap().is_empty());
         assert!(Playback::default().video_provider(CODEC).is_none());
         assert!(
             Playback::try_new(&[VIDEO], &[])

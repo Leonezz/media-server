@@ -17,6 +17,134 @@ fn demo() -> Workspace {
     Workspace::new(Source::Demo, None, None, Default::default()).unwrap()
 }
 
+fn settle(app: &mut Workspace) {
+    let until = Instant::now() + Duration::from_secs(25);
+    loop {
+        assert!(Instant::now() < until, "worker did not settle");
+        app.poll().unwrap();
+        if !app.busy() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_build_without_decoders_explains_the_missing_feature_but_keeps_evidence_browsable() {
+    let mut app = Workspace::new(
+        Source::Demo,
+        Some(11),
+        Some(AnalysisView::Video),
+        Default::default(),
+    )
+    .unwrap();
+    settle(&mut app);
+    let text = screen(&mut app, 130, 23);
+    assert!(text.contains("--features tui,deep-analysis"), "{text}");
+    press(&mut app, &[Char('3')]);
+    assert_eq!(
+        app.engine.active_tab().selection.selected_frame,
+        Some(FrameId(11))
+    );
+    assert!(app.engine.active_tab().inspect_view.is_some());
+}
+
+#[test]
+fn probes_align_by_presentation_time_and_keep_failed_selections_recoverable() {
+    use analyzer_app::{AudioPlot, AudioScope};
+    let mut app = Workspace::new(
+        Source::Demo,
+        Some(11),
+        Some(AnalysisView::Video),
+        analyzer_decode::playback(),
+    )
+    .unwrap();
+    settle(&mut app);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_frame, Some(FrameId(11)));
+    let picture = app.media.picture(tab).unwrap();
+    assert!(!matches!(
+        *picture.state,
+        analyzer_playback::DecodeState::Ready(_)
+    ));
+    press(&mut app, &[Char('5')]);
+    settle(&mut app);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.analysis_view, AnalysisView::Audio);
+    assert_eq!(tab.selection.selected_frame, Some(FrameId(8)));
+    assert_eq!(tab.audio_focus.scope, AudioScope::Frame);
+    let pcm = app.media.audio(tab).unwrap().analysis.as_ref().unwrap();
+    let sample = pcm.sample(0, 912).unwrap();
+    press(&mut app, &[Char('g')]);
+    app.paste("sample:912,0");
+    press(&mut app, &[Enter]);
+    assert!(app.editor.is_none());
+    assert_eq!(app.engine.active_tab().audio_focus.sample, Some(912));
+    let text = screen(&mut app, 150, 32);
+    assert!(text.contains(&format!("PCM[912] {sample:+.7}")), "{text}");
+    press(&mut app, &[Char('w'), Right]);
+    assert_eq!(
+        app.engine.active_tab().audio_focus.plot,
+        AudioPlot::Spectrum
+    );
+    let saved = app.engine.active_tab().current_position();
+    for query in ["sample:912,2", "sample:999999", "sample:1,2,3", "pixel:0,0"] {
+        press(&mut app, &[Char('g')]);
+        app.paste(query);
+        press(&mut app, &[Enter]);
+        assert!(app.editor.is_some() && app.notice.is_some(), "{query}");
+        assert_eq!(app.engine.active_tab().current_position(), saved);
+        press(&mut app, &[Esc]);
+    }
+    press(&mut app, &[Backspace]);
+    assert_eq!(
+        app.engine.active_tab().selection.selected_frame,
+        Some(FrameId(11))
+    );
+    app.close().unwrap();
+}
+
+#[test]
+fn video_only_recording_preserves_pixel_and_anchor_on_invalid_input_or_missing_track() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("clip.ivf");
+    std::fs::write(&path, include_bytes!("../../decode/tests/vp8.ivf")).unwrap();
+    let mut app = Workspace::new(
+        Source::File { path, init: None },
+        Some(0),
+        Some(AnalysisView::Video),
+        analyzer_decode::playback(),
+    )
+    .unwrap();
+    settle(&mut app);
+    press(&mut app, &[Char('g')]);
+    app.paste("pixel:1,2");
+    press(&mut app, &[Enter, Right]);
+    assert_eq!(app.video.point(), Some((2, 2)));
+    assert_eq!(app.engine.active_tab().video_focus.probe, Some((2, 2)));
+    let saved = app.engine.active_tab().current_position();
+    press(&mut app, &[Char('5')]);
+    assert!(app.notice.is_some());
+    assert_eq!(app.engine.active_tab().current_position(), saved);
+    for query in ["pixel:999999,0", "pixel:0", "pixel:1,a", "pixel:1,2,3"] {
+        press(&mut app, &[Char('g')]);
+        app.paste(query);
+        press(&mut app, &[Enter]);
+        assert!(app.notice.is_some() && app.editor.is_some(), "{query}");
+        assert_eq!(app.engine.active_tab().current_position(), saved);
+        press(&mut app, &[Esc]);
+    }
+    press(&mut app, &[Char('s')]);
+    assert_eq!(
+        app.engine.active_tab().analysis_view,
+        AnalysisView::Bitstream
+    );
+    press(&mut app, &[Backspace]);
+    settle(&mut app);
+    assert_eq!(app.video.point(), Some((2, 2)));
+    app.close().unwrap();
+}
+
 fn press(app: &mut Workspace, keys: &[KeyCode]) {
     for key in keys {
         assert!(app.key(*key).unwrap(), "unexpected exit on {key:?}");

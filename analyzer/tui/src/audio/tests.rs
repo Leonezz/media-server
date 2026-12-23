@@ -1,0 +1,285 @@
+use crossterm::event::KeyCode::*;
+use ratatui::{Terminal, backend::TestBackend};
+
+use analyzer_app::{AnalysisView, AudioScope, WorkspaceEngine};
+use analyzer_core::{AnalysisSession, FrameId, FrameKind};
+use analyzer_inputs::{Inputs, demo};
+use analyzer_playback::{AudioDecoder, ChannelLayout, DecodedAudioChunk};
+
+use super::*;
+
+fn engine(
+    session: AnalysisSession,
+    frame_id: FrameId,
+    analysis: AudioAnalysis,
+) -> (WorkspaceEngine, AnalyzedAudio) {
+    let (engine, _) = WorkspaceEngine::new(vec![("audio".into(), None, session)]);
+    let mut engine = engine.with_playback(analyzer_decode::playback());
+    engine.reduce(AppCommand::OpenInView {
+        view: AnalysisView::Audio,
+        anchor: EntityAnchor::Frame(frame_id),
+    });
+    engine.reduce(AppCommand::SetAudioScope(AudioScope::Frame));
+    let tab = engine.active_tab();
+    let key = DecodeKey {
+        session_id: tab.id,
+        decode_gen: tab.decode_gen,
+        frame_id,
+        mode: DecodeMode::Audio,
+        action: tab.decode_action,
+    };
+    (
+        engine,
+        AnalyzedAudio {
+            key,
+            analysis: Ok(analysis),
+        },
+    )
+}
+
+fn aac() -> (WorkspaceEngine, AnalyzedAudio) {
+    let session = Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+    let frame = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::Audio)
+        .unwrap()
+        .id;
+    let decoded = analyzer_decode::playback()
+        .audio()
+        .decode_audio(&session, frame)
+        .unwrap();
+    engine(session, frame, decoded.analysis())
+}
+
+fn screen(
+    ui: &mut Audio,
+    tab: &SessionState,
+    audio: Option<&AnalyzedAudio>,
+    detail: bool,
+    w: u16,
+    h: u16,
+) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            if detail {
+                ui.render_detail(frame, area, tab, audio, true);
+            } else {
+                ui.render_main(frame, area, tab, audio, true);
+            }
+        })
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(w as usize)
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn real_aac_uses_independent_channel_sample_and_fft_axes() {
+    let (mut engine, result) = aac();
+    let mut ui = Audio::default();
+    let analysis = result.analysis.as_ref().unwrap();
+    assert_eq!(analysis.channels.len(), 2);
+    let command = ui
+        .locate(engine.active_tab(), Some(&result), 912, Some(1))
+        .unwrap();
+    engine.reduce(command);
+    assert_eq!(ui.channel(), 1);
+    let tab = engine.active_tab();
+    let text = screen(&mut ui, tab, Some(&result), false, 62, 16);
+    assert!(
+        text.contains("Waveform") && text.contains("ch 1 · FR"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "PCM[912] {}",
+            pcm_level(analysis.sample(1, 912).unwrap())
+        )),
+        "{text}"
+    );
+    assert_eq!(
+        ui.locate(tab, Some(&result), 0, Some(2)),
+        Err("Channel index out of range")
+    );
+    assert_eq!(
+        ui.locate(tab, Some(&result), analysis.samples_per_channel, Some(0)),
+        Err("Sample index out of range")
+    );
+    assert_eq!(ui.channel(), 1);
+    assert_eq!(ui.key(Up, tab, Some(&result), false), None);
+    assert_eq!(ui.channel(), 0);
+    let plot = ui.key(Char('w'), tab, Some(&result), false).unwrap();
+    engine.reduce(plot);
+    let bin = ui
+        .key(End, engine.active_tab(), Some(&result), false)
+        .unwrap();
+    engine.reduce(bin);
+    let tab = engine.active_tab();
+    let bins = analysis.channels[0].spectrum.magnitudes.len();
+    assert_eq!(tab.audio_focus.bin, Some(bins - 1));
+    assert_eq!(tab.audio_focus.sample, Some(912));
+    let text = screen(&mut ui, tab, Some(&result), false, 64, 14);
+    assert!(
+        text.contains("Spectrum") && text.contains(&format!("Bin {}", bins - 1)),
+        "{text}"
+    );
+    assert!(text.contains("24000.00 Hz"), "{text}");
+    for (w, h) in [(1, 1), (5, 3), (20, 5), (32, 9)] {
+        for detail in [true, false] {
+            screen(&mut ui, tab, Some(&result), detail, w, h);
+        }
+    }
+}
+
+#[test]
+fn gaps_have_neither_a_fake_zero_nor_an_origin() {
+    assert_eq!(pcm_level(0.), "+0.0000000");
+    assert_eq!(pcm_level(-1e-9), "-1.00000e-9");
+    let (mut engine, mut result) = aac();
+    let mut ui = Audio::default();
+    let pcm = DecodedAudioChunk {
+        sample_rate: 48_000,
+        layout: ChannelLayout::mono(),
+        probe: result.analysis.as_ref().unwrap().probe.clone(),
+        gaps: vec![1..3, 4..6],
+        samples: vec![0., 0., 0., 0.75, 0., 0.],
+    };
+    result.analysis = Ok(pcm.analysis());
+    engine.reduce(AppCommand::SetAudioSample(Some(0)));
+    let text = screen(&mut ui, engine.active_tab(), Some(&result), false, 42, 12);
+    assert!(
+        text.contains("PCM[0] +0.0000000") && text.contains('×'),
+        "{text}"
+    );
+    engine.reduce(AppCommand::SetAudioSample(Some(1)));
+    let tab = engine.active_tab();
+    let detail = screen(&mut ui, tab, Some(&result), true, 40, 24);
+    assert!(detail.contains("PCM[1] — gap"), "{detail}");
+    assert!(detail.contains("No continuous run for FFT"), "{detail}");
+    assert_eq!(ui.key(Enter, tab, Some(&result), false), None);
+}
+
+#[test]
+fn an_old_decode_or_missing_frame_cannot_supply_visible_pcm() {
+    let (engine, mut result) = aac();
+    let mut ui = Audio::default();
+    let tab = engine.active_tab();
+    result.key.decode_gen = result.key.decode_gen.next();
+    for data in [None, Some(&result)] {
+        let text = screen(&mut ui, tab, data, false, 50, 6);
+        assert!(
+            text.contains("Waiting for audio decode") && !text.contains("PCM["),
+            "{text}"
+        );
+        assert!(ui.locate(tab, data, 0, None).is_err());
+        assert_eq!(ui.key(Enter, tab, data, false), None);
+    }
+    result.key.decode_gen = tab.decode_gen;
+    result.analysis = Err(DecodeError::FrameNotFound(result.key.frame_id.0));
+    let text = screen(&mut ui, tab, Some(&result), true, 36, 6);
+    assert!(text.contains("Audio record not found"), "{text}");
+}
+
+#[test]
+fn long_pcm_is_windowed_and_a_page_can_follow_the_pinned_sample() {
+    let (mut engine, mut result) = aac();
+    let mut ui = Audio::default();
+    let count = MAX_WINDOW * 3;
+    result.analysis = Ok(DecodedAudioChunk {
+        sample_rate: 48_000,
+        layout: ChannelLayout::mono(),
+        probe: None,
+        gaps: vec![],
+        samples: vec![0.; count],
+    }
+    .analysis());
+    engine.reduce(AppCommand::SetAudioSample(Some(0)));
+    let tab = engine.active_tab();
+    let initial = screen(&mut ui, tab, Some(&result), false, 54, 9);
+    assert!(
+        initial.contains(&format!("0..{MAX_WINDOW} / {count}")),
+        "{initial}"
+    );
+    assert_eq!(ui.key(Char('+'), tab, Some(&result), false), None);
+    assert_eq!(
+        ui.key(PageDown, tab, Some(&result), false),
+        Some(AppCommand::SetAudioSample(Some(MAX_WINDOW / 2)))
+    );
+    engine.reduce(AppCommand::SetAudioSample(Some(count - 1)));
+    let last = screen(&mut ui, engine.active_tab(), Some(&result), false, 54, 9);
+    assert!(last.contains(&format!("..{count} / {count}")), "{last}");
+}
+
+#[test]
+fn mp3_reservoir_sources_reveal_the_actual_earlier_record_and_back_restores_the_sample() {
+    let bytes = include_bytes!("../../../decode/tests/audio.mp4").as_slice();
+    let session = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
+    let track = session
+        .tracks
+        .iter()
+        .find(|t| t.source_track_id == Some(1))
+        .unwrap()
+        .id;
+    let mut worker = analyzer_decode::playback().audio();
+    let (frame_id, analysis) = session
+        .track_frames(track)
+        .iter()
+        .copied()
+        .filter(|&id| session.frame(id).unwrap().kind == FrameKind::Audio)
+        .find_map(|id| {
+            let pcm = worker.decode_audio(&session, id).unwrap();
+            let probe = pcm.probe.as_ref().unwrap();
+            (probe.sources.len() > 1 && probe.sources.iter().any(|s| s.frame_id < id))
+                .then(|| (id, pcm.analysis()))
+        })
+        .unwrap();
+    let (mut engine, result) = engine(session, frame_id, analysis);
+    engine.reduce(AppCommand::SetAudioSample(Some(503)));
+    let tab = engine.active_tab();
+    let mut ui = Audio::default();
+    let Ok(view) = ui.view(tab, Some(&result)) else {
+        panic!("decoded MP3")
+    };
+    let evidence = Evidence::new(&view);
+    let (index, part) = evidence
+        .origins
+        .iter()
+        .enumerate()
+        .find(|(_, part)| part.kind == "Frame" && part.origin.frame_id < frame_id)
+        .unwrap();
+    let target = part.origin.clone();
+    for _ in 0..index {
+        assert_eq!(ui.key(Right, tab, Some(&result), true), None);
+    }
+    let detail = screen(&mut ui, tab, Some(&result), true, 44, 18);
+    assert!(
+        detail.contains(&format!("Bits {}..{}", target.bits.start, target.bits.end)),
+        "{detail}"
+    );
+    let jump = ui.key(Enter, tab, Some(&result), true).unwrap();
+    assert_eq!(jump, AppCommand::RevealAudioSource(target.clone()));
+    engine.reduce(jump);
+    let tab = engine.active_tab();
+    assert_eq!(tab.analysis_view, AnalysisView::Bitstream);
+    assert_eq!(tab.selection.selected_frame, Some(target.frame_id));
+    let byte = (target.bits.start / 8) as usize;
+    let expected = tab
+        .inspect_view
+        .as_ref()
+        .unwrap()
+        .backing
+        .local_byte(byte)
+        .unwrap();
+    assert_eq!(tab.selection.selected_byte_offset, Some(expected));
+    engine.reduce(AppCommand::NavigateBack);
+    assert_eq!(engine.active_tab().audio_focus.sample, Some(503));
+    assert_eq!(engine.active_tab().selection.selected_frame, Some(frame_id));
+}
