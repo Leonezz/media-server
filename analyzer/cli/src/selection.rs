@@ -99,21 +99,9 @@ pub enum Clock {
 impl Clock {
     pub fn read(self, s: &AnalysisSession, frame: &MediaFrame) -> Option<i64> {
         match self {
-            Self::Pts => {
-                let time = s.frame_time(frame.id)?;
-                s.format
-                    .has_pts(Some(&time))
-                    .then(|| time.checked_micros())
-                    .flatten()
-            }
+            Self::Pts => s.presentation_time_us(frame.id),
             Self::Dts => s.decode_time_us(frame.id),
-            Self::Arrival if s.has_packet_arrivals => frame
-                .packet_ids
-                .iter()
-                .filter_map(|id| s.packet(*id))
-                .map(|p| p.arrival_us)
-                .min(),
-            Self::Arrival => None,
+            Self::Arrival => s.earliest_arrival_us(frame.id),
         }
     }
 

@@ -420,6 +420,29 @@ impl AnalysisSession {
         self.queries().decode_time_us(self, id)
     }
 
+    /// A source timestamp is only a PTS when its format supplies a
+    /// presentation clock and the converted value fits in microseconds.
+    pub fn presentation_time_us(&self, id: FrameId) -> Option<i64> {
+        let time = self.frame_time(id)?;
+        if !self.format.has_pts(Some(&time)) {
+            return None;
+        }
+        time.checked_micros()
+    }
+
+    /// Packet links are in reassembly order. The first packet to arrive may
+    /// be a later fragment, and file demuxers can use synthetic packet times.
+    pub fn earliest_arrival_us(&self, id: FrameId) -> Option<i64> {
+        if !self.has_packet_arrivals {
+            return None;
+        }
+        self.frame(id)?
+            .packet_ids
+            .iter()
+            .filter_map(|&packet| self.packet(packet).map(|p| p.arrival_us))
+            .min()
+    }
+
     pub fn has_decode_clock(&self) -> bool {
         self.queries().has_decode_clock()
     }

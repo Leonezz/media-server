@@ -56,24 +56,12 @@ pub struct TimingPoint {
 impl TimingPoint {
     pub fn new(session: &AnalysisSession, id: FrameId) -> Option<Self> {
         let f = session.frame(id)?;
-        let pts = session.frame_time(id).map(|t| t.micros());
-        // The RTP media clock and IVF timestamps are not DTS. The
-        // demuxer's nominal timestamps for elementary streams aren't clocks.
-        let dts = session.decode_time_us(id);
-        let arrival = if session.has_packet_arrivals {
-            f.packet_ids
-                .first()
-                .and_then(|id| session.packet(*id))
-                .map(|p| p.arrival_us)
-        } else {
-            None
-        };
         Some(Self {
             id,
             track: f.track_id,
-            dts,
-            pts,
-            arrival,
+            dts: session.decode_time_us(id),
+            pts: session.presentation_time_us(id),
+            arrival: session.earliest_arrival_us(id),
             poc: session.picture_references(id).map(|pic| pic.poc),
             gop: f.gop_index,
             key: f.kind == FrameKind::VideoKey,
@@ -281,6 +269,45 @@ mod tests {
     use super::*;
     use crate::SessionId;
     use analyzer_inputs::{EntityAnchor, demo};
+
+    #[test]
+    fn arrival_uses_the_earliest_captured_fragment_even_at_zero() {
+        use analyzer_core::PacketId;
+
+        let mut session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let id = session.frames[0].id;
+        session.frames[0].packet_ids = vec![PacketId(1), PacketId(0)];
+        session.packets[1].arrival_us = 50;
+        session.packets[0].arrival_us = 0;
+        assert_eq!(TimingPoint::new(&session, id).unwrap().arrival, None);
+        session.has_packet_arrivals = true;
+        assert_eq!(TimingPoint::new(&session, id).unwrap().arrival, Some(0));
+        session.frames[0].packet_ids.clear();
+        assert_eq!(TimingPoint::new(&session, id).unwrap().arrival, None);
+    }
+
+    #[test]
+    fn presentation_requires_a_supported_clock_and_a_representable_timestamp() {
+        let mut session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let index = id.0 as usize;
+        let pts = session.frames[index].pts_ms;
+        assert_eq!(
+            TimingPoint::new(&session, id).unwrap().pts,
+            Some(pts * 1000)
+        );
+        session.frames[index].pts_ms = i64::MAX;
+        assert_eq!(TimingPoint::new(&session, id).unwrap().pts, None);
+        session.frames[index].pts_ms = pts;
+        session.format = analyzer_inputs::formats::AV1_OBU;
+        assert!(session.frame_time(id).is_some());
+        assert_eq!(TimingPoint::new(&session, id).unwrap().pts, None);
+    }
 
     #[test]
     fn selecting_a_visible_record_keeps_the_same_track_and_interleave_columns() {
