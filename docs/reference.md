@@ -1,8 +1,8 @@
 # YAMS 使用与技术参考
 
-[项目首页](../README.zh-CN.md) · [English](../README.md) · [下载各平台工具](https://yams.zhuwenq.cc/#downloads) · [在线 Studio](https://yams.zhuwenq.cc/studio/)
+[项目首页](../README.zh-CN.md) · [English](../README.md) · [下载各平台工具](https://yams.zhuwenq.cc/#downloads) · [Server 控制台](https://yams.zhuwenq.cc/studio/)
 
-这份参考按产品和协议列出支持范围。首次试用可直接跳到 [Client](#28-yams-client-推拉流与自动化检查)、[Analyzer](#29-yams-analyzer-文件直播与诊断报告)、[下载与校验](#下载校验与发布) 或 [Server 与在线 Studio](#用在线-studio-连接本机)。
+这份参考按产品和协议列出支持范围。首次试用可直接跳到 [Client](#28-yams-client-推拉流与自动化检查)、[Analyzer](#29-yams-analyzer-文件直播与诊断报告)、[下载与校验](#下载校验与发布) 或 [Server 的 Studio 控制台](#用在线-studio-连接本机)。
 
 ## 目录
 
@@ -14,7 +14,7 @@
   - [2.4 视音频编解码器与容器元数据规范](#24-视音频编解码器与容器元数据规范)
   - [2.5 流媒体中枢与跨协议互转矩阵](#25-流媒体中枢与跨协议互转矩阵)
   - [2.6 接入鉴权、全栈可观测性与性能剖析](#26-接入鉴权全栈可观测性与性能剖析)
-  - [2.7 YAMS Studio 实时流媒体控制台](#27-yams-studio-实时流媒体控制台)
+  - [2.7 YAMS Server 的浏览器控制台 Studio](#27-yams-server-的浏览器控制台-studio)
   - [2.8 YAMS Client 推拉流与自动化检查](#28-yams-client-推拉流与自动化检查)
   - [2.9 YAMS Analyzer 文件、直播与诊断报告](#29-yams-analyzer-文件直播与诊断报告)
 - [3. HTTP 信令、直播与可观测性端点](#3-http-信令直播与可观测性端点)
@@ -67,7 +67,7 @@
 │ │ • AAC / Opus / CICP  │       │   (RFC 8489 / RFC 5780) │       │ • Prometheus / OTLP  │ │
 │ │ • FLV / AMF0 & AMF3  │       │ • TURN Dual-Stack Relay │       │ • REST / SSE Events  │ │
 │ │ • RTP / RTCP / SDP   │       │   (RFC 8656 / RFC 8016) │       │ • SIGPROF Flamegraph │ │
-│ │ • MOQT / MSF / LOC   │       │ • ICE Lite/Full & TCP   │       │ • YAMS Studio (Web)  │ │
+│ │ • MOQT / MSF / LOC   │       │ • ICE Lite/Full & TCP   │       │ • Server UI (Studio) │ │
 │ └──────────────────────┘       └─────────────────────────┘       └──────────────────────┘ │
 └───────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -177,9 +177,11 @@
 
 ---
 
-### 2.7 YAMS Studio 实时流媒体控制台
+<a id="27-yams-studio-实时流媒体控制台"></a>
 
-[在线 Studio](https://yams.zhuwenq.cc/studio/) 和本地 `studio/` 共用 React、TypeScript 和 Vite 实现。在线版只连接显式确认的本机实例，支持推拉流、拓扑、事件、归档和 `/metrics`。需要切换远程实例、提交管理令牌或使用 Grafana、Jaeger、PromQL 和性能分析工具时，请运行本地开发版。
+### 2.7 YAMS Server 的浏览器控制台 Studio
+
+Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。[在线 Studio](https://yams.zhuwenq.cc/studio/) 和本地 `studio/` 共用 React、TypeScript 和 Vite 实现。在线版只连接显式确认的本机实例，支持推拉流、拓扑、事件、归档和 `/metrics`。需要切换远程实例、提交管理令牌或使用 Grafana、Jaeger、PromQL 和性能分析工具时，请运行本地开发版。
 
 - **Overview 全局态势与在线性能剖析**：实时展示全服上下行总吞吐、活跃流/会话分布、60s 滚动告警流、外链监控跳转（Grafana / Jaeger / Prometheus）以及可视化一键 **CPU 火焰图采样器**。
 - **Stream 实时流拓扑与协议深度检视**：
@@ -559,7 +561,7 @@ media-server/
 ├── stun_server/               # 独立 STUN 服务端应用组装层
 ├── turn_server/               # 独立 TURN 服务端应用组装层
 ├── landing/                   # 中英文官网、下载和在线 Studio 入口
-└── studio/                    # YAMS Studio 前端控制台（React 19 + TypeScript + Vite）
+└── studio/                    # YAMS Server 的 Studio 控制台（React 19 + TypeScript + Vite）
 ```
 
 ---
@@ -570,7 +572,7 @@ media-server/
 
 1. 在[官网快速开始](https://yams.zhuwenq.cc/#start)选择 macOS 或 Linux 和处理器架构，下载 `yam_server`。用 `uname -m` 查看架构，`arm64` 或 `aarch64` 对应 Apple Silicon 或 ARM64，`x86_64` 对应 Intel 或 x86_64。可以点击「复制给 Agent」，让本机 Agent 按指令校验、启动和检查端口。
 2. 在下载目录执行页面给出的校验和解压命令。在解压出的服务端目录运行 `./yam_server -c config/config.example.ini`，保持终端运行。若 HTTP 端口已占用，可在命令末尾加 `--http-port 18080`。
-3. 在同一台电脑上打开[在线 Studio](https://yams.zhuwenq.cc/studio/)，填写 `http://127.0.0.1:8000` 或更改后的 HTTP 地址，选择「连接并进入 Studio」。浏览器若询问，请允许该站点访问本地网络。[Chrome 本地网络访问说明](https://developer.chrome.com/blog/local-network-access)
+3. 在同一台电脑上打开[在线 Studio](https://yams.zhuwenq.cc/studio/)，填写 `http://127.0.0.1:8000` 或更改后的 HTTP 地址，选择「连接服务器」。浏览器若询问，请允许该站点访问本地网络。[Chrome 本地网络访问说明](https://developer.chrome.com/blog/local-network-access)
 4. 点击「推流 / 拉流」，在「WHIP 推流」选择「测试源」并点击「开始推流」。再切到「浏览器拉流」，选择 WHEP，点击「在流详情页播放」。可在流详情页尝试其他播放器，支持情况取决于浏览器与编码。
 5. 结束时在 Studio 断开连接，在服务端终端按 Ctrl+C。关闭网页不会终止本机的 `yam_server` 进程。
 
@@ -812,7 +814,7 @@ idle_timeout_ms = 30000
 otlp_enable = true
 otlp_endpoint = http://127.0.0.1:4318/v1/traces
 service_name = yam_server
-# External monitoring URLs surfaced to YAMS Studio (`GET /rest/v1/server-info`)
+# External monitoring URLs shown in the Studio console for YAMS Server (`GET /rest/v1/server-info`)
 prometheus_url = http://127.0.0.1:9090
 grafana_url = http://127.0.0.1:3000
 grafana_embed_url = http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk

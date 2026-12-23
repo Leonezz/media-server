@@ -97,7 +97,7 @@ export function AppShell({ onDisconnect }: { onDisconnect?: () => void }) {
             <span className="inline-flex items-center justify-center w-6 h-6 rounded bg-sky-500/15 border border-sky-500/40 text-sky-400 font-bold text-xs mono-num">
               Y
             </span>
-            <span className="text-sm font-semibold tracking-tight text-zinc-100">YAMS Studio</span>
+            <span className="text-sm font-semibold tracking-tight text-zinc-100">YAMS Server · Studio</span>
           </div>
 
           <span className="text-zinc-700 text-xs hidden sm:inline">/</span>

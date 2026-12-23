@@ -136,7 +136,7 @@ nav a[aria-current]::after {
   from { transform: translateY(var(--enter, 20px)); opacity: 0; }
 }
 .chapter:not(.intro) { max-width: 460px; }
-.chapter h2:not(.headline), .studio h2 {
+.chapter h3:not(.headline), .studio h3 {
   font-size: clamp(34px, 3.7vw, 55px);
   font-weight: 680;
   letter-spacing: -.04em;
@@ -521,7 +521,7 @@ article p:not(.eyebrow), .protocol-list p, .section-intro > p:not(.eyebrow) {
 /* Reference and quick start */
 .split { display: grid; grid-template-columns: 39% minmax(0, 1fr); gap: 5%; padding-block: clamp(74px, 7.5vw, 115px); }
 .section-intro { max-width: 370px; }
-.section-intro h2 { margin: 14px 0 20px; font-size: clamp(36px, 3.2vw, 48px); line-height: 1.2; letter-spacing: -.04em; }
+.section-intro :is(h2, h3) { margin: 14px 0 20px; font-size: clamp(36px, 3.2vw, 48px); line-height: 1.2; letter-spacing: -.04em; }
 .section-intro > p:not(.eyebrow) { font-size: 17px; }
 .text-link { color: var(--green); display: inline-flex; align-items: center; gap: 7px; margin-top: 24px; font-size: 15px; font-weight: 600; }
 .tool-links .text-link, #analyzer figcaption .text-link { min-height: 2.75rem; margin-top: 12px; }
@@ -635,6 +635,7 @@ html:has(#online-studio[open]) { overflow: hidden; }
   overflow: clip;
 }
 .studio .eyebrow { justify-content: center; }
+.studio h3 { font-size: clamp(30px, 3.2vw, 46px); }
 .studio .story-copy { max-width: 640px; margin-inline: auto; text-wrap: balance; }
 .studio-shot {
   display: block;
@@ -762,7 +763,7 @@ footer .wrap > span { margin-right: auto; }
   .chapters { padding-block: 24px 0; text-align: center; width: 100%; }
   .chapter { justify-self: center; }
   .chapter .eyebrow, .actions, .choices { justify-content: center; }
-  .chapter h2:not(.headline) { font-size: clamp(30px, 6vw, 37px); margin-block: 15px; }
+  .chapter h3:not(.headline) { font-size: clamp(30px, 6vw, 37px); margin-block: 15px; }
   .story-copy { font-size: 15px; line-height: 1.62; text-wrap: balance; }
   .story-controls { padding-block: 10px 26px; }
   .shot-tools { padding-inline: 3px; }
@@ -783,7 +784,7 @@ footer .wrap > span { margin-right: auto; }
   .chapter .text-link { margin-top: 10px; font-size: 14px; }
   .split { display: flex; flex-direction: column; gap: 32px; padding-block: 55px; }
   .section-intro { max-width: 100%; }
-  .section-intro h2 { margin: 10px 0 16px; }
+  .section-intro :is(h2, h3) { margin: 10px 0 16px; }
   .section-intro > p:not(.eyebrow) { font-size: 16px; }
   .text-link { margin-top: 15px; }
   .toolkit-inner { display: flex; flex-direction: column; gap: 42px; padding-block: 55px 62px; }

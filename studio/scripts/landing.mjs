@@ -17,7 +17,7 @@ export function landingPage(template, locale, catalog) {
   const prefix = locale.path ? '../' : './';
   const mediaDir = 'media/analyzer/' + (locale.lang === 'en' ? 'en/' : 'zh/');
   const image = origin + 'studio.webp';
-  let title, description, filmTitle, filmDescription, embedded;
+  let title, description, filmTitle, filmDescription, consoleAlt, embedded;
 
   function render(node) {
     if (!node.tagName) return;
@@ -50,6 +50,7 @@ export function landingPage(template, locale, catalog) {
       if (locale.lang === 'en') attrs.alt = attrs['data-en-alt'];
       delete attrs['data-en-alt'];
     }
+    if (attrs.src === './studio.webp') consoleAlt = attrs.alt;
     if (node.tagName === 'track') {
       attrs.srclang = locale.lang;
       attrs.label = locale.lang === 'en' ? 'English' : '简体中文';
@@ -68,7 +69,7 @@ export function landingPage(template, locale, catalog) {
     node.childNodes.forEach(render);
   }
   render(root);
-  if (!title || !description || !filmTitle || !filmDescription || !embedded) throw new Error('Incomplete landing page template');
+  if (!title || !description || !filmTitle || !filmDescription || !consoleAlt || !embedded) throw new Error('Incomplete landing page template');
 
   const schema = {
     '@context': 'https://schema.org',
@@ -88,8 +89,8 @@ export function landingPage(template, locale, catalog) {
             video: { '@type': 'VideoObject', name: 'YAMS Analyzer — ' + filmTitle, description: filmDescription,
               inLanguage: locale.lang, duration: 'PT36S', thumbnailUrl: origin + mediaDir + 'share.jpg',
               contentUrl: origin + mediaDir + 'promo.mp4' } },
-          { '@type': 'SoftwareApplication', name: 'YAMS Server', url: url + '#server', operatingSystem: 'macOS, Linux' },
-          { '@type': 'WebApplication', name: 'YAMS Studio', url: origin + 'studio/' },
+          { '@type': 'SoftwareApplication', name: 'YAMS Server', url: url + '#server', operatingSystem: 'macOS, Linux',
+            screenshot: image, featureList: url + '#studio' },
         ] },
     ],
   };
@@ -97,7 +98,7 @@ export function landingPage(template, locale, catalog) {
     ['og:type', 'website'], ['og:site_name', 'YAMS'], ['og:url', url],
     ['og:title', title], ['og:description', description], ['og:locale', locale.og],
     ['og:locale:alternate', locales.find(item => item.lang !== locale.lang).og],
-    ['og:image', image], ['og:image:alt', 'YAMS Studio · RTMP → StreamCenter → RTSP + HTTP-FLV'],
+    ['og:image', image], ['og:image:alt', consoleAlt],
     ['twitter:card', 'summary_large_image'], ['twitter:title', title], ['twitter:description', description],
     ['twitter:image', image],
   ];

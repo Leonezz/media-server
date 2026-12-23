@@ -1,6 +1,6 @@
 # YAMS
 
-[English](README.md) · **简体中文**　|　[项目官网](https://yams.zhuwenq.cc/) · [下载工具](https://yams.zhuwenq.cc/#downloads) · [GitHub Releases](https://github.com/Leonezz/media-server/releases) · [打开 Studio](https://yams.zhuwenq.cc/studio/)
+[English](README.md) · **简体中文**　|　[项目官网](https://yams.zhuwenq.cc/) · [下载工具](https://yams.zhuwenq.cc/#downloads) · [GitHub Releases](https://github.com/Leonezz/media-server/releases)
 
 [![CI](https://github.com/Leonezz/media-server/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Leonezz/media-server/actions/workflows/ci.yml)
 [![GitHub Pages](https://github.com/Leonezz/media-server/actions/workflows/pages.yml/badge.svg?branch=master)](https://github.com/Leonezz/media-server/actions/workflows/pages.yml)
@@ -12,13 +12,10 @@
 
 | 你想做什么？ | 从哪个工具开始？ |
 | --- | --- |
-| 接收摄像头或编码器的推流，保留原始编码，分发给浏览器和播放器 | [YAMS Server](#yams-server) · `yam_server` |
+| 接收摄像头或编码器的推流，保留原始编码，分发给浏览器和播放器 | [YAMS Server](#yams-server) · `yam_server`（可选用 [Studio 控制台](#yams-studio)） |
 | 用文件推流、录制直播，或在 CI 里验证多种推拉流组合 | [YAMS Client](#yams-client) · `yam_client` |
-| 同屏对比播放效果，查看推流端到各订阅端的链路 | [YAMS Studio](#yams-studio) · 浏览器 |
 | 对照同一时刻的时序、参考画面、码流和声音 | [YAMS Analyzer](#yams-analyzer) · 桌面应用 |
 | 抓取直播、生成 JSON 诊断报告或导出能复现问题的片段 | [yams-probe](#yams-probe) · Analyzer 命令行版 |
-
-[![Studio 展示 RTMP 推流端、StreamCenter 和使用 RTSP 与 HTTP-FLV 的两个订阅端](landing/studio.webp)](https://yams.zhuwenq.cc/#studio)
 
 ## 快速上手
 
@@ -33,6 +30,14 @@
 ```sh
 ./yam_server -c config/config.example.ini
 ```
+
+<a id="yams-studio"></a>
+
+#### 用 Studio 查看服务端的直播链路（可选）
+
+Studio 是 YAMS Server 的浏览器控制台。服务启动后，在同一台电脑上进入[服务端控制台介绍](https://yams.zhuwenq.cc/#studio)，点击「打开控制台」。确认 `http://127.0.0.1:8000`，点击「连接服务器」。浏览器若询问，请允许访问本地网络。管理远程实例时，请[在本地运行 Studio](docs/reference.md#可选的本地-studio-开发环境)。
+
+[![YAMS Server 的 Studio 控制台展示一路 RTMP 推流经 StreamCenter 分发给 RTSP 和 HTTP-FLV 订阅端](landing/studio.webp)](https://yams.zhuwenq.cc/#studio)
 
 ### YAMS Client
 
@@ -66,7 +71,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 </details>
 
-### YAMS Studio
+#### 用实拍样片推流和录制
 
 用实拍视频看看整条链路。把[列车样片](landing/media/analyzer/train-passage.mp4?raw=1)放到 `yam_client` 所在目录，循环推流。
 
@@ -74,7 +79,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 ./yam_client push rtmp://127.0.0.1:1935/live/demo --source mp4 --input train-passage.mp4 --loop
 ```
 
-在运行服务的电脑上[打开 Studio](https://yams.zhuwenq.cc/studio/)，确认 `http://127.0.0.1:8000` 并连接。浏览器若询问，请允许本地网络访问。打开 `live/demo`，查看推流端、码率和帧率。浏览器支持相应编码时，可以同屏对比 HTTP-FLV 和 HTTP-fMP4 的播放效果。在线版只连接手动确认的本机服务。管理远程服务器时，请[在本地运行 Studio](docs/reference.md#可选的本地-studio-开发环境)。
+如果已连接 [Studio 控制台](#yams-studio)，打开 `live/demo` 就能看到推流端、码率和帧率。浏览器支持相应编码时，还能同屏对比 HTTP-FLV 和 HTTP-fMP4 的播放效果。
 
 在第三个终端拉流 5 秒，保存到一个新文件。为保证能从关键帧开始解码，文件里还可能包含稍早的关键帧及其后的部分画面。
 
@@ -129,16 +134,18 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 ## 协议支持矩阵
 
-| 协议 | Server | Client | Analyzer 直播抓取 | Studio |
-| --- | --- | --- | --- | --- |
-| RTMP / Enhanced RTMP | 接收、分发 | 推流、拉流 | 支持 | 观测会话、生成命令 |
-| RTSP | 接收、分发 | 推流、拉流 | 支持 | 观测会话、生成命令 |
-| WebRTC · WHIP | 接收 | 推流 | — | 推流 |
-| WebRTC · WHEP | 分发 | 拉流 | — | 播放、选层 |
-| Media over QUIC | 接收、分发 | 推流、拉流 | 支持 | 通过 WebTransport 推流、播放 |
-| CMAF | 接收 | 推流 | — | 上传分片 MP4 |
-| HTTP-FLV / HTTP-fMP4 | 分发 | 拉流 | 支持 | 播放 |
-| HLS / MPEG-DASH | 分发 | 拉流 | 支持 | 播放 |
+| 协议 | Server | Client | Analyzer 直播抓取 |
+| --- | --- | --- | --- |
+| RTMP / Enhanced RTMP | 接收、分发 | 推流、拉流 | 支持 |
+| RTSP | 接收、分发 | 推流、拉流 | 支持 |
+| WebRTC · WHIP | 接收 | 推流 | — |
+| WebRTC · WHEP | 分发 | 拉流 | — |
+| Media over QUIC | 接收、分发 | 推流、拉流 | 支持 |
+| CMAF | 接收 | 推流 | — |
+| HTTP-FLV / HTTP-fMP4 | 分发 | 拉流 | 支持 |
+| HLS / MPEG-DASH | 分发 | 拉流 | 支持 |
+
+在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4，或经 WebTransport 推拉 MoQ 流。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
 
 **Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。
 
@@ -146,9 +153,9 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 ## 模块如何协作
 
-- [服务端](servers/)和[客户端](clients/)驱动协议会话。[适配器](adapters/)负责报文、容器样本与[媒体帧](media-core/)之间的转换。[StreamCenter](streamcenter/)负责注册、订阅、关键帧回放和 Simulcast 选层。
+- [服务端](servers/)和[客户端](clients/)驱动协议会话。[适配器](adapters/)负责报文、容器样本与[媒体帧](media-core/)之间的转换。[StreamCenter](streamcenter/)负责注册、订阅、关键帧回放和 Simulcast 选层。服务端的 [Studio 控制台](studio/) 读取实时状态、事件和指标。
 - [Wire](wire/) 提供字节和比特游标，[格式库](formats/)和[编码库](codec/)描述语法。以 [FLV 标签读取](formats/flv/src/tag/reader.rs)为例，普通解析和字段检查共用一份语法，Analyzer 因此能把字段定位到实际读取的原始字节。
-- [Studio](studio/) 从服务端读取实时状态、事件和指标。[Analyzer 与 yams-probe](analyzer/ARCHITECTURE.md) 共用文件和直播抓取的分析模型，独立于服务端运行。
+- [Analyzer 与 yams-probe](analyzer/ARCHITECTURE.md) 共用文件和直播抓取的分析模型，独立于服务端运行。
 - 调试 WebRTC 连通性时，还可以使用 [STUN 客户端](src/stun_client.rs)、[STUN 服务端](src/stun_server.rs)和[本机 TURN 中继](src/turn_server.rs)。这三个工具可从源码单独构建，执行 `cargo build -p yams --bin stun_client --bin stun_server --bin turn_server`。
 
 ## 从源码构建
@@ -162,7 +169,7 @@ cargo build --release -p analyzer-cli --features deep-analysis --bin yams-probe
 
 可执行文件输出到 `target/release/`，[示例配置](config/config.example.ini)在仓库的 `config/` 目录。桌面端需先安装[平台依赖](.github/workflows/yams-desktop.yml)，再运行 `cargo run --release -p analyzer-gpui --bin yams-analyzer`。Linux 需追加 `--features linux-desktop`。
 
-使用 Node.js 22，在 `studio/` 中依次执行 `npm ci` 和 `npm run build:pages`，即可在 `studio/dist/pages/` 得到中英文官网和 Studio。也可直接部署 [Releases](https://github.com/Leonezz/media-server/releases) 中的 `yams-pages` 压缩包。
+使用 Node.js 22，在 `studio/` 中依次执行 `npm ci` 和 `npm run build:pages`，即可在 `studio/dist/pages/` 得到中英文官网和服务端的 Studio 控制台。也可直接部署 [Releases](https://github.com/Leonezz/media-server/releases) 中的 `yams-pages` 压缩包。
 
 [设计文档](docs/design/) · [使用与技术参考](docs/reference.md) · [监控配置](config/monitoring/) · [反馈问题](https://github.com/Leonezz/media-server/issues)
 

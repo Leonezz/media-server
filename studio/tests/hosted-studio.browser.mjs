@@ -140,6 +140,17 @@ async function checkAnalyzerPage(page) {
 }
 
 async function checkToolSelection(page, requireDownloads = false) {
+  await page.goto(site + 'en/#server');
+  assert.equal(await page.locator('#navigation a[href="#studio"]').count(), 0);
+  await page.locator('#server a[href="#studio"]').click();
+  await page.waitForURL(site + 'en/#studio');
+  await page.locator('#server #studio .launch').click();
+  await page.locator('#navigation a[href="#server"][aria-current="location"]').waitFor({ state: 'attached' });
+  const consoleDialog = page.getByRole('dialog', { name: 'YAMS Server · Studio console' });
+  await consoleDialog.frameLocator('iframe').getByRole('heading', { name: 'Connect to YAMS Server' }).waitFor();
+  await consoleDialog.getByRole('button', { name: 'Close' }).click();
+  await page.locator('#online-studio iframe').waitFor({ state: 'detached' });
+
   await page.goto(site + 'en/#client');
   await checkMobileLayout(page);
   await page.locator('#client a[href="#download-client"]').click();
@@ -306,19 +317,19 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
     await page.locator('#online-studio iframe').waitFor({ state: 'detached' });
     await page.locator('#studio-start .launch').click();
     await studio.locator('#server-origin').fill('http://127.0.0.1:8000/?token=secret');
-    await studio.getByRole('button', { name: '连接并进入 Studio' }).click();
+    await studio.getByRole('button', { name: '连接服务器' }).click();
     await studio.getByRole('alert').waitFor();
     assert.deepEqual(traffic, []);
     await studio.locator('#server-origin').fill(base);
     await page.context().grantPermissions([], { origin: pagesOrigin });
-    await studio.getByRole('button', { name: '连接并进入 Studio' }).click();
+    await studio.getByRole('button', { name: '连接服务器' }).click();
     await studio.getByRole('alert').filter({ hasText: '本地网络' }).waitFor();
     assert.ok(traffic.every(url => url.endsWith('/rest/v1/server-info')));
     // Only this isolated test context grants the permission a visitor would
     // confirm in the browser. Keep origin checks and mixed-content rules on.
     await page.context().grantPermissions(['local-network-access'], { origin: pagesOrigin });
     const discovery = page.waitForResponse(base + '/rest/v1/server-info');
-    await studio.getByRole('button', { name: '连接并进入 Studio' }).click();
+    await studio.getByRole('button', { name: '连接服务器' }).click();
     const response = await discovery;
     assert.equal(response.status(), 200);
     assert.equal(await response.headerValue('access-control-allow-origin'), pagesOrigin);
@@ -372,7 +383,7 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
     await delay(600);
     assert.equal(traffic.length, previous);
     await page.locator('#server-origin').fill(base);
-    await page.getByRole('button', { name: '连接并进入 Studio' }).click();
+    await page.getByRole('button', { name: '连接服务器' }).click();
     await page.getByText('本机服务指标与会话归档').waitFor();
     assert.deepEqual(errors, []);
     console.log('Hosted Studio: WebTransport origins, explicit connect, HTTPS to loopback, WHIP/WHEP, disconnect and deep links passed');

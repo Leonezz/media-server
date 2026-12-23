@@ -1,6 +1,6 @@
 # YAMS
 
-**English** · [简体中文](README.zh-CN.md)　|　[Website](https://yams.zhuwenq.cc/en/) · [Downloads](https://yams.zhuwenq.cc/en/#downloads) · [GitHub Releases](https://github.com/Leonezz/media-server/releases) · [Open Studio](https://yams.zhuwenq.cc/studio/)
+**English** · [简体中文](README.zh-CN.md)　|　[Website](https://yams.zhuwenq.cc/en/) · [Downloads](https://yams.zhuwenq.cc/en/#downloads) · [GitHub Releases](https://github.com/Leonezz/media-server/releases)
 
 [![CI](https://github.com/Leonezz/media-server/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Leonezz/media-server/actions/workflows/ci.yml)
 [![GitHub Pages](https://github.com/Leonezz/media-server/actions/workflows/pages.yml/badge.svg?branch=master)](https://github.com/Leonezz/media-server/actions/workflows/pages.yml)
@@ -12,13 +12,10 @@
 
 | What do you want to do? | Start with |
 | --- | --- |
-| Route a camera or encoder feed to browsers and players without transcoding | [YAMS Server](#yams-server) · `yam_server` |
+| Route a camera or encoder feed to browsers and players without transcoding | [YAMS Server](#yams-server) · `yam_server` with the optional [Studio console](#yams-studio) |
 | Publish a file, record a stream or test a set of protocol pairs in CI | [YAMS Client](#yams-client) · `yam_client` |
-| Compare players and follow a stream from its publisher to each subscriber | [YAMS Studio](#yams-studio) · browser |
 | Inspect the timing, reference pictures, bitstream and audio at one instant | [YAMS Analyzer](#yams-analyzer) · desktop |
 | Capture a live stream, produce a JSON report or extract a reproducible clip | [yams-probe](#yams-probe) · Analyzer CLI |
-
-[![Studio shows an RTMP publisher, StreamCenter and two subscribers using RTSP and HTTP-FLV.](landing/studio.webp)](https://yams.zhuwenq.cc/en/#studio)
 
 ## Quick start
 
@@ -33,6 +30,14 @@ Start [YAMS Server](https://yams.zhuwenq.cc/en/#server) with the [loopback-only 
 ```sh
 ./yam_server -c config/config.example.ini
 ```
+
+<a id="yams-studio"></a>
+
+#### Monitor the server with Studio (optional)
+
+Studio is the browser console for YAMS Server. On the computer running the server, go to the [console section](https://yams.zhuwenq.cc/en/#studio) and select **Open console**. Confirm `http://127.0.0.1:8000` and select **Connect to server**. Allow local network access if prompted. For remote administration, [run Studio locally](docs/reference.md#可选的本地-studio-开发环境).
+
+[![The Studio console for YAMS Server shows an RTMP feed reaching RTSP and HTTP-FLV subscribers through StreamCenter.](landing/studio.webp)](https://yams.zhuwenq.cc/en/#studio)
 
 ### YAMS Client
 
@@ -66,7 +71,7 @@ For HTTP and HTTPS, specify the protocol explicitly. Other playback choices incl
 
 </details>
 
-### YAMS Studio
+#### Publish and record a real stream
 
 Try the same workflow with real footage. Download the [train clip](landing/media/analyzer/train-passage.mp4?raw=1) next to `yam_client`, then publish it on a loop.
 
@@ -74,7 +79,7 @@ Try the same workflow with real footage. Download the [train clip](landing/media
 ./yam_client push rtmp://127.0.0.1:1935/live/demo --source mp4 --input train-passage.mp4 --loop
 ```
 
-[Open Studio](https://yams.zhuwenq.cc/studio/) on the server computer and confirm `http://127.0.0.1:8000`. Allow local network access if prompted. Open `live/demo` to see the publisher, bitrate and frame rate. Compare playback over HTTP-FLV and HTTP-fMP4 in a compatible browser. The hosted console connects to a local server you confirm. For remote administration, [run Studio locally](docs/reference.md#可选的本地-studio-开发环境).
+If you connected the [Studio console](#yams-studio), open `live/demo` to see the publisher, bitrate and frame rate. In a compatible browser you can compare HTTP-FLV and HTTP-fMP4 playback side by side.
 
 In a third terminal, record five seconds of the stream to a new file. The recording can include an earlier keyframe and the frames that follow it.
 
@@ -129,16 +134,18 @@ The [film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-alpha.2](htt
 
 ## Protocol support
 
-| Protocol | Server | Client | Analyzer live capture | Studio |
-| --- | --- | --- | --- | --- |
-| RTMP / Enhanced RTMP | Ingest, serve | Push, pull | Yes | Inspect sessions, generate commands |
-| RTSP | Ingest, serve | Push, pull | Yes | Inspect sessions, generate commands |
-| WebRTC · WHIP | Ingest | Push | — | Publish |
-| WebRTC · WHEP | Serve | Pull | — | Play, switch layers |
-| Media over QUIC | Ingest, serve | Push, pull | Yes | Publish and play via WebTransport |
-| CMAF | Ingest | Push | — | Upload fragmented MP4 |
-| HTTP-FLV / HTTP-fMP4 | Serve | Pull | Yes | Play |
-| HLS / MPEG-DASH | Serve | Pull | Yes | Play |
+| Protocol | Server | Client | Analyzer live capture |
+| --- | --- | --- | --- |
+| RTMP / Enhanced RTMP | Ingest, serve | Push, pull | Yes |
+| RTSP | Ingest, serve | Push, pull | Yes |
+| WebRTC · WHIP | Ingest | Push | — |
+| WebRTC · WHEP | Serve | Pull | — |
+| Media over QUIC | Ingest, serve | Push, pull | Yes |
+| CMAF | Ingest | Push | — |
+| HTTP-FLV / HTTP-fMP4 | Serve | Pull | Yes |
+| HLS / MPEG-DASH | Serve | Pull | Yes |
+
+In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP sessions, generate client commands, publish over WHIP, upload fragmented MP4 for CMAF, and publish or play MoQ over WebTransport. The players support WHEP layer switching, HTTP-FLV, HTTP-fMP4, HLS and DASH.
 
 **Server repackages encoded frames without transcoding.** HLS and DASH share a CMAF segment window. A route works when the source codecs fit the destination protocol, container and player. For example, HTTP-fMP4 can carry both tracks of the H.264/AAC train clip. WHEP negotiates Opus audio, so the same source plays with video only over WHEP.
 
@@ -146,9 +153,9 @@ The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 
 
 ## How it fits together
 
-- [Servers](servers/) and [clients](clients/) drive protocol sessions. [Adapters](adapters/) map packets and container samples to [media frames](media-core/). [StreamCenter](streamcenter/) owns stream registration, subscriptions, keyframe replay and simulcast layer selection.
+- [Servers](servers/) and [clients](clients/) drive protocol sessions. [Adapters](adapters/) map packets and container samples to [media frames](media-core/). [StreamCenter](streamcenter/) owns stream registration, subscriptions, keyframe replay and simulcast layer selection. The server’s [Studio console](studio/) reads live state, events and metrics.
 - [Wire](wire/) supplies byte and bit cursors. [Formats](formats/) and [codecs](codec/) describe the syntax. For example, the [FLV tag reader](formats/flv/src/tag/reader.rs) uses one parser for ordinary decoding and field inspection, so Analyzer can map a field back to the bytes consumed.
-- [Studio](studio/) reads live state, events and metrics from the server. [Analyzer and yams-probe](analyzer/ARCHITECTURE.md) share a model for files and captures, independent of a running server.
+- [Analyzer and yams-probe](analyzer/ARCHITECTURE.md) share a model for files and captures, independent of a running server.
 - For WebRTC connectivity work, the workspace also includes a [STUN client](src/stun_client.rs), a [STUN server](src/stun_server.rs) and a [local TURN relay](src/turn_server.rs). Build these separately from source with `cargo build -p yams --bin stun_client --bin stun_server --bin turn_server`.
 
 ## Build from source
@@ -162,7 +169,7 @@ cargo build --release -p analyzer-cli --features deep-analysis --bin yams-probe
 
 Cargo writes the binaries to `target/release/`. The [example configuration](config/config.example.ini) is in the repository’s `config/` directory. For the desktop, install the [platform dependencies](.github/workflows/yams-desktop.yml) and run `cargo run --release -p analyzer-gpui --bin yams-analyzer`. On Linux, add `--features linux-desktop`.
 
-Run `npm ci` and `npm run build:pages` in `studio/` with Node.js 22 to build the bilingual website and Studio into `studio/dist/pages/`. You can also self-host the `yams-pages` archive from [Releases](https://github.com/Leonezz/media-server/releases).
+Run `npm ci` and `npm run build:pages` in `studio/` with Node.js 22 to build the bilingual website and the server’s Studio console into `studio/dist/pages/`. You can also self-host the `yams-pages` archive from [Releases](https://github.com/Leonezz/media-server/releases).
 
 [Design notes](docs/design/) · [Technical reference (中文)](docs/reference.md) · [Monitoring](config/monitoring/) · [Report an issue](https://github.com/Leonezz/media-server/issues)
 
