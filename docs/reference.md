@@ -304,7 +304,7 @@
 - `--xy` 是可见亮度平面上的零基坐标。预览和 PNG 为 8 位，`native` 保留解码器的原始分量精度。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。
 - `--mode candidates` 读取 AVC / HEVC 的参考列表。用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
 - VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
-- 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。
+- 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。损坏的图像可能仍有可用预览。`video frame --require-complete` 会报告损坏并跳过 PNG 写入，`data.written` 为 `false`，退出码为 5。
 
 #### 音频采样、频谱和 WAV
 
@@ -320,6 +320,7 @@
 - 声道和采样号均从 0 开始。采样号在单个未裁剪的音频访问单元内按声道计数。第 452 条记录声道 0 的第 512 号采样约为 0.166729。`rows` 列出覆盖该时刻的编码区域，区域可跨多个声道。`sources` 保留来源记录和物理位范围，`--series` 同时展开记录到的系数序列。
 - `waveform` 输出每个区间的有符号极值。`spectrogram` 输出从直流到奈奎斯特频率的各列，0 到 255 对应 −96 到 0 dBFS。两者支持 1、5、10、30 秒窗口，默认 5 秒。缺失区间见 `window.gaps`，整列缺失时数值为 `null`。`spectrum` 默认返回单帧连续采样的线性幅度，显式指定窗口时返回所选帧首个有效采样所在列的量化频谱。
 - WAV 保留原始声道顺序、采样率和 32 位浮点值。按 PTS 指定左闭右开的区间，最长 30 秒，边界按原始采样时钟就近取整。范围越界、解码缺口或配置切换导致覆盖不足时不写文件。样片的 5 到 8 秒应有每声道 144,000 个采样。
+- 同一轨道的 PTS 回退后可能有多个音频包覆盖 `--from`。此时先用 `query timing` 查看记录号，再给 `audio wav` 加上 `--record N` 指定包含起点的包。若未指定或记录与起点不符，命令返回 2，保留原有文件。
 
 #### 按范围诊断和验证解码
 
@@ -357,7 +358,7 @@
 - `streams` 按媒体种类和出现顺序并排显示轨道属性。多轨文件可显式指定 `--left-track` 和 `--right-track`。`--left-init` 和 `--right-init` 各自提供初始化分片。
 - `timing` 在同类媒体中按 PTS、DTS 或实际到达时间找最近记录，偏差为右侧减左侧，单位为微秒。等距时取记录号较小者。不会自动平移两份文件的时间原点。超过 `--tolerance` 的行保留偏差并标为未匹配。无时钟的输入可选 `--align record` 按相同全局记录号精确匹配。
 - `fields` 和 `frames` 可显式选两条记录，省略右侧文件表示在同一份输入内比较。也可提供两份输入，仅指定左侧记录，让右侧按时钟匹配。上例的 `slice_type` 从 6 变为 5。字段比较保留各自的位坐标，支持 `--deep` 和 `--changes-only`。每侧最多比较 10,000 个语法节点，可用 `--layer` 和 `--path` 缩小范围。隐藏的文本、原始字节范围或不完整的字段不会被判定为相等。
-- `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。画面预览相等不能证明高位深原生像素完全相同。
+- `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。画面预览相等不能证明高位深原生像素完全相同。遇到重复时间段时，`compare audio` 可用 `--left-record` 和 `--right-record` 分别指定两边的起始音频包。
 
 #### 一次索引，多项分析
 
@@ -614,6 +615,7 @@ macOS 稳定版和 Alpha 都先给 App 做 Developer ID 签名、公证并附加
 ```bash
 cargo run --release --bin yam_client -- --format json pipe -i synthetic -o stats --max-frames 60
 cargo run --release -p analyzer-cli --bin yams-probe -- doctor --demo --format json
+cargo run --release -p analyzer-cli --features deep-analysis -- video pixel landing/media/analyzer/train-passage.mp4 --record 453 --xy 326,325 --format json
 # macOS
 cargo run --release -p analyzer-gpui --bin yams-analyzer
 # Linux X11

@@ -231,7 +231,12 @@ impl Request {
         Ok(())
     }
 
-    pub fn run(&self, s: &AnalysisSession, _input: &InputArgs) -> Result<Report, ProbeError> {
+    pub fn run(
+        &self,
+        s: &AnalysisSession,
+        _input: &InputArgs,
+        _strict: bool,
+    ) -> Result<Report, ProbeError> {
         self.validate()?;
         let target = Target::resolve(
             s,
@@ -247,7 +252,7 @@ impl Request {
         }
         #[cfg(feature = "deep-analysis")]
         {
-            decode::run(s, target, self, _input)
+            decode::run(s, target, self, _input, _strict)
         }
         #[cfg(not(feature = "deep-analysis"))]
         {

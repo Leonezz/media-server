@@ -1,7 +1,7 @@
 use std::{ops::Range, sync::atomic::AtomicBool};
 
 use analyzer_core::{
-    AnalysisSession, FrameId, FrameKind, MediaFrame, TrackId, TrackKind,
+    AnalysisSession, FrameId, FrameKind, MediaFrame, TrackKind,
     export::{ExistingFile, write_export},
 };
 use analyzer_playback::{
@@ -233,32 +233,79 @@ fn spectrum_column(
     Ok(data)
 }
 
-pub(crate) fn interval(
+// Within a strictly increasing run, the last packet at or before the
+// requested start owns the boundary. After a PTS reset, more than one run
+// can own it. Never silently splice runs or choose the last one by file order.
+fn interval_start(
     s: &AnalysisSession,
     track: Option<u32>,
-    bounds: Range<i64>,
-) -> Result<(TrackId, DecodedAudioChunk), ProbeError> {
-    let track = selection::media_track(s, track, TrackKind::Audio)?;
-    let id = s
+    record: Option<u32>,
+    start: i64,
+) -> Result<&MediaFrame, ProbeError> {
+    let track = if let Some(id) = record {
+        let frame = selection::record(s, id, track)?;
+        if frame.kind != FrameKind::Audio {
+            return Err(ProbeError::Usage("expected an audio start record"));
+        }
+        frame.track_id
+    } else {
+        selection::media_track(s, track, TrackKind::Audio)?
+    };
+    let mut frames = s
         .track_frames(track)
         .iter()
         .filter_map(|id| s.frame(*id))
         .filter(|f| f.kind == FrameKind::Audio)
-        .filter_map(|f| Some((Clock::Pts.read(s, f)?, f.id)))
-        .filter(|(pts, _)| *pts <= bounds.start)
-        .max_by_key(|(pts, _)| *pts)
-        .map(|(_, id)| id)
-        .ok_or(ProbeError::Unavailable(
-            "no audio covering the requested PTS start",
-        ))?;
+        .filter_map(|f| Some((Clock::Pts.read(s, f)?, f)))
+        .peekable();
+    let mut selected = None;
+    while let Some((pts, frame)) = frames.next() {
+        if pts > start || record.is_some_and(|n| n != frame.id.0) {
+            continue;
+        }
+        if frames
+            .peek()
+            .is_some_and(|(next, _)| *next > pts && *next <= start)
+        {
+            continue;
+        }
+        // A stale packet at the end of a previous run cannot cover times
+        // outside its sample duration. The decoder still verifies every
+        // sample, including gaps and rounding at either boundary.
+        if pts < start
+            && s.audio_duration_us(frame.id)
+                .is_some_and(|us| pts.abs_diff(start) >= us)
+        {
+            continue;
+        }
+        if selected.replace(frame).is_some() {
+            return Err(ProbeError::Usage(
+                "multiple audio records cover --from, select a start record",
+            ));
+        }
+    }
+    selected.ok_or(if record.is_some() {
+        ProbeError::Usage("the selected audio record does not cover --from")
+    } else {
+        ProbeError::Unavailable("no audio covering the requested PTS start")
+    })
+}
+
+pub(crate) fn interval(
+    s: &AnalysisSession,
+    track: Option<u32>,
+    record: Option<u32>,
+    bounds: Range<i64>,
+) -> Result<(&MediaFrame, DecodedAudioChunk), ProbeError> {
+    let frame = interval_start(s, track, record, bounds.start)?;
     let pcm = decode_audio_interval(
         analyzer_decode::playback(),
         s,
-        id,
+        frame.id,
         bounds,
         &AtomicBool::new(false),
     )?;
-    Ok((track, pcm))
+    Ok((frame, pcm))
 }
 
 fn wav(s: &AnalysisSession, q: &Request, input: &InputArgs) -> Result<Report, ProbeError> {
@@ -267,14 +314,14 @@ fn wav(s: &AnalysisSession, q: &Request, input: &InputArgs) -> Result<Report, Pr
         .as_ref()
         .ok_or(ProbeError::Usage("wav requires --output"))?;
     let bounds = validate_interval(q.from, q.to)?;
-    let (track, pcm) = interval(s, q.track, bounds.clone())?;
+    let (frame, pcm) = interval(s, q.track, q.record, bounds.clone())?;
     let count = pcm.samples.len() / pcm.layout.len();
     let bytes = analyzer_runtime::wave_bytes(&pcm, 0..count)?;
     write_export(path, &bytes, &input.paths(), ExistingFile::Reject)?;
     Ok(Report::new(
         "audio.wav",
         Some(s),
-        json!({"track":track,"from_us":bounds.start,"to_us":bounds.end}),
+        json!({"track":frame.track_id,"record":frame.id,"from_us":bounds.start,"to_us":bounds.end}),
         json!({"sample_rate":pcm.sample_rate,"samples_per_channel":count,"channels":pcm.layout.len(),
             "format":"f32le","wav_bytes":bytes.len()}),
     ))

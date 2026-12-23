@@ -46,7 +46,7 @@ pub struct Request {
     pub operation: Operation,
     #[arg(long)]
     pub track: Option<u32>,
-    /// An audio access unit, using its global analyzer ID.
+    /// Global audio record ID. For wav, disambiguate the packet containing --from.
     #[arg(long, visible_alias = "frame", group = "audio_target")]
     pub record: Option<u32>,
     /// Nearest audio access unit on the selected clock.
@@ -71,7 +71,7 @@ pub struct Request {
         long,
         allow_hyphen_values = true,
         requires = "to",
-        conflicts_with = "audio_target"
+        conflicts_with = "time"
     )]
     pub from: Option<Time>,
     /// Exclusive PTS end for WAV export, up to 30 seconds after --from.

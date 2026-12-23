@@ -214,3 +214,34 @@ fn native_pixel_trace_and_cropped_partitions_are_bounded() {
     assert_eq!(direct["data"]["native"]["stages"][0]["name"], "CDEF");
     assert_eq!(direct["diagnostics"][0]["available_depth"], 0);
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn strict_video_reports_damage_before_publishing_a_png() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.png");
+    let args = [
+        "video",
+        "frame",
+        "../decode/src/demo.flv",
+        "--record",
+        "10",
+        "-o",
+        path.to_str().unwrap(),
+    ];
+    let mut strict = args.to_vec();
+    strict.push("--require-complete");
+    let result = json_status(&strict, 5);
+    assert_eq!(result["diagnostics"][0]["code"], "corrupted");
+    assert!(!path.exists());
+    assert_eq!(result["data"]["written"], false);
+    assert_eq!(result["data"]["frame"]["width"], 320);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let preview = report(&args);
+    assert_eq!(preview["status"], "partial");
+    assert_eq!(preview["data"]["written"], true);
+    assert_eq!(
+        preview["data"]["png_bytes"],
+        std::fs::metadata(path).unwrap().len()
+    );
+}

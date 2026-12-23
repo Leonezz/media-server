@@ -114,6 +114,17 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 原始样片包含 927 条记录和 6 个关键帧，诊断结果为零错误、零警告。导出片段从关键帧 #310 开始。想看看时间戳异常如何呈现，可以运行 `./yams-probe doctor --demo --format json`。内置测试样本故意让时间戳回退，报告中会出现 `DTS_ROLLBACK`。
 
+从当前分支构建后，可按记录检查[可用的分析能力](docs/reference.md#从命令行查询索引)。下方的源码构建命令启用 `deep-analysis`。省略这个特性即可构建保留索引、语法检查和诊断的轻量版。
+
+```sh
+./yams-probe capabilities train-passage.mp4 --record 453 --format json
+./yams-probe inspect train-passage.mp4 --record 453 --layer all --deep --format json
+./yams-probe video pixel train-passage.mp4 --record 453 --xy 326,325 --format json
+./yams-probe audio sample train-passage.mp4 --record 452 --channel 0 --sample 512 --format json
+```
+
+在这份样片中，坐标 (326, 325) 的原始 Y 值为 80。音频命令读取记录 #452 第一个声道中序号为 512 的采样。
+
 [短片](landing/media/analyzer/zh/promo.mp4?raw=1)录自 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2)。12.012 秒的 H.264/AAC 样片及现场声节选自 [Benoît Prieur 拍摄的列车视频](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm)，采用 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)。
 
 ## 协议支持矩阵
@@ -145,7 +156,8 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 在仓库根目录使用项目指定的 [Rust nightly 工具链](rust-toolchain.toml)构建 [Releases](https://github.com/Leonezz/media-server/releases) 提供的三个命令行工具。
 
 ```sh
-cargo build --release -p yams -p analyzer-cli --bin yam_server --bin yam_client --bin yams-probe
+cargo build --release -p yams --bin yam_server --bin yam_client
+cargo build --release -p analyzer-cli --features deep-analysis --bin yams-probe
 ```
 
 可执行文件输出到 `target/release/`，[示例配置](config/config.example.ini)在仓库的 `config/` 目录。桌面端需先安装[平台依赖](.github/workflows/yams-desktop.yml)，再运行 `cargo run --release -p analyzer-gpui --bin yams-analyzer`。Linux 需追加 `--features linux-desktop`。

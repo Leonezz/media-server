@@ -77,6 +77,12 @@ enum Comparison {
     Audio {
         #[command(flatten)]
         inputs: Inputs,
+        /// Left audio packet containing --from when presentation times repeat.
+        #[arg(long)]
+        left_record: Option<u32>,
+        /// Right audio packet containing --from when presentation times repeat.
+        #[arg(long)]
+        right_record: Option<u32>,
         #[arg(long, allow_hyphen_values = true)]
         from: Time,
         #[arg(long, allow_hyphen_values = true)]
@@ -159,7 +165,9 @@ impl Compare {
                 pair.matching.validate()?;
                 inputs
             }
-            Audio { inputs, from, to } => {
+            Audio {
+                inputs, from, to, ..
+            } => {
                 crate::audio::validate_interval(Some(*from), Some(*to))?;
                 inputs
             }
@@ -170,8 +178,15 @@ impl Compare {
                 "decoded comparisons require the deep-analysis feature",
             ));
         }
-        let two_records =
-            matches!(&self.command,Fields{pair,..}|Frames{pair,..} if pair.right_record.is_some());
+        let two_records = matches!(&self.command,Fields{pair,..}|Frames{pair,..} if pair.right_record.is_some())
+            || matches!(
+                &self.command,
+                Audio {
+                    left_record: Some(_),
+                    right_record: Some(_),
+                    ..
+                }
+            );
         if inputs.right.is_none()
             && !two_records
             && (inputs.left_track.is_none() || inputs.right_track.is_none())
@@ -233,7 +248,13 @@ impl Compare {
             #[cfg(feature = "deep-analysis")]
             Frames { pair, .. } => media::frames(&sources, sources.pair(pair)?)?,
             #[cfg(feature = "deep-analysis")]
-            Audio { from, to, .. } => media::audio(&sources, from.0..to.0)?,
+            Audio {
+                from,
+                to,
+                left_record,
+                right_record,
+                ..
+            } => media::audio(&sources, from.0..to.0, *left_record, *right_record)?,
             #[cfg(not(feature = "deep-analysis"))]
             Audio { .. } | Frames { .. } => {
                 unreachable!("decoder support checked before opening inputs")
