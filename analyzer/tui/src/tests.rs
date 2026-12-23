@@ -212,7 +212,20 @@ fn screen(app: &mut Workspace, width: u16, height: u16) -> String {
     buffer
         .content()
         .chunks(width.into())
-        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .map(|row| {
+            // Ratatui pads wide graphemes with continuation cells. A terminal
+            // displays those columns as part of the previous grapheme.
+            use unicode_width::UnicodeWidthStr;
+            let mut visible = String::new();
+            let mut cells = row.iter();
+            while let Some(cell) = cells.next() {
+                visible.push_str(cell.symbol());
+                for _ in 1..cell.symbol().width() {
+                    cells.next();
+                }
+            }
+            visible
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -324,6 +337,191 @@ fn source_switches_keep_independent_positions_and_open_errors_are_recoverable() 
     press(&mut app, &[Char('T'), Char('x')]);
     assert_eq!(app.engine.tabs.len(), 1);
     assert_eq!(app.engine.active_tab().current_position(), first);
+}
+
+#[test]
+fn comparison_releases_the_link_and_replay_uses_only_the_committed_source() {
+    let mut app = demo();
+    let first = app.engine.active_tab;
+    app.make_recipe = Some(|selection| {
+        assert!(selection.init.is_none());
+        let name = if selection.demo {
+            assert!(selection.tab.source_path.is_none());
+            "--demo"
+        } else {
+            assert!(selection.tab.source_path.is_some());
+            "second.flv"
+        };
+        Ok(crate::Recipe {
+            command: format!("yams-probe info {name}"),
+            plan: Some("{\"version\":1}".into()),
+            run: None,
+            note: None,
+        })
+    });
+    press(&mut app, &[Char('C')]);
+    assert!(screen(&mut app, 80, 16).contains("two open sources"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("second.flv");
+    std::fs::write(&path, analyzer_inputs::demo::build_demo_flv_bytes()).unwrap();
+    press(&mut app, &[Char('o')]);
+    assert!(app.paste(path.to_str().unwrap()));
+    press(&mut app, &[Enter]);
+    settle(&mut app);
+    let second = app.engine.active_tab;
+    assert_ne!(first, second);
+    press(
+        &mut app,
+        &[Char('g'), Char('#'), Char('5'), Enter, Char('C')],
+    );
+    assert_eq!(app.engine.secondary_tab, Some(first));
+    assert!(app.engine.sync_link.locked);
+    for width in [36, 80, 140] {
+        assert!(screen(&mut app, width, 20).contains("Compare"));
+    }
+    press(&mut app, &[Char('t'), Tab, Right, Char('x')]);
+    assert_eq!(app.engine.active_tab, first);
+    press(&mut app, &[Esc]);
+    assert!(app.engine.secondary_tab.is_none() && !app.engine.sync_link.locked);
+    press(&mut app, &[Char('y')]);
+    assert!(screen(&mut app, 90, 20).contains("info --demo"));
+    press(&mut app, &[Esc, Char('T')]);
+    assert!(app.print_on_exit.is_none());
+    assert_eq!(app.engine.active_tab, second);
+    screen(&mut app, 90, 20);
+    press(&mut app, &[Down, Char('y')]);
+    assert!(app.preview.is_none());
+    assert!(app.notice.as_deref().unwrap().contains("preview"));
+    press(&mut app, &[Esc, Char('y')]);
+    assert!(screen(&mut app, 90, 20).contains("info second.flv"));
+    press(&mut app, &[Tab]);
+    assert!(screen(&mut app, 40, 10).contains("Analysis plan"));
+    assert!(screen(&mut app, 24, 5).contains("Resize"));
+    assert!(app.key(Enter).unwrap());
+    assert!(app.print_on_exit.is_none());
+    assert!(screen(&mut app, 40, 10).contains("Analysis plan"));
+    assert!(!app.key(Enter).unwrap());
+    assert_eq!(app.print_on_exit.as_deref(), Some("{\"version\":1}"));
+    app.close().unwrap();
+}
+
+#[test]
+fn export_marks_are_inclusive_and_only_a_visible_confirmation_can_write() {
+    fn wait_for(app: &mut Workspace, expected: &str) -> String {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll().unwrap();
+            let output = screen(app, 145, 30);
+            if output.contains(expected) {
+                return output;
+            }
+            assert!(Instant::now() < until, "missing {expected}: {output}");
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    let mut app = demo();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("我的片段.flv");
+    press(&mut app, &[Char('e')]);
+    assert!(app.editor.is_none() && app.notice.is_some());
+    press(
+        &mut app,
+        &[
+            Char('g'),
+            Char('#'),
+            Char('5'),
+            Enter,
+            Char('I'),
+            Char('g'),
+            Char('#'),
+            Char('9'),
+            Enter,
+            Char('O'),
+        ],
+    );
+    assert_eq!(app.engine.active_tab().frame_range(), Some((5, 9)));
+    assert!(screen(&mut app, 64, 12).contains("I/O #5..#9"));
+    press(&mut app, &[Char('e')]);
+    assert!(app.paste(path.to_str().unwrap()));
+    press(&mut app, &[Enter]);
+    let display = wait_for(&mut app, "Enter save");
+    assert!(
+        display.contains("Output  #3–#9") && display.contains("我的片段.flv"),
+        "{display}"
+    );
+    screen(&mut app, 23, 5);
+    press(&mut app, &[Enter]);
+    let display = screen(&mut app, 145, 30);
+    assert!(display.contains("Confirm export") && !path.exists());
+    press(&mut app, &[Enter]);
+    wait_for(&mut app, "Export complete");
+    let tab = app.engine.active_tab();
+    let expected =
+        analyzer_inputs::export_sample_bytes(&tab.session, tab.effective_export_range().unwrap())
+            .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap().as_slice(), expected.as_ref());
+    press(&mut app, &[Esc, Char('R'), Char('D')]);
+    assert!(app.engine.active_tab().frame_range().is_none());
+    let report = dir.path().join("report.json");
+    assert!(app.paste(report.to_str().unwrap()));
+    press(&mut app, &[Enter]);
+    wait_for(&mut app, "Confirm export");
+    press(&mut app, &[Esc]);
+    app.close().unwrap();
+    assert!(!report.exists());
+}
+
+#[test]
+fn opening_a_second_source_cannot_redirect_a_prompt_or_strand_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.flv");
+    let output = dir.path().join("do-not-create.json");
+    std::fs::write(&path, analyzer_inputs::demo::build_demo_flv_bytes()).unwrap();
+
+    for action in [Char('D'), Char('C')] {
+        let mut app = demo();
+        let first = app.engine.active_tab;
+        press(&mut app, &[Char('o')]);
+        assert!(app.paste(path.to_str().unwrap()));
+        // The worker cannot commit the file until the workspace is polled.
+        press(&mut app, &[Enter, action]);
+        assert_eq!(app.engine.active_tab, first);
+        settle(&mut app);
+        assert_ne!(app.engine.active_tab, first);
+        if action == Char('D') {
+            assert!(app.paste(output.to_str().unwrap()));
+            assert!(screen(&mut app, 142, 24).contains("Source changed"));
+            press(&mut app, &[Enter]);
+            assert!(app.editor.is_none() && !app.export.active() && !app.export.busy());
+            assert!(!output.exists());
+        } else {
+            assert_eq!(app.engine.secondary_tab, Some(first));
+            assert!(app.comparison.is_some());
+            assert!(!screen(&mut app, 80, 14).contains("two open sources"));
+        }
+        app.close().unwrap();
+    }
+}
+
+#[test]
+fn path_prompts_hide_rejected_network_locations_before_submit() {
+    let mut app = demo();
+    for key in [Char('o'), Char('D')] {
+        for value in [
+            "https://PRIVATE@host/file",
+            "//PRIVATE/server/file",
+            r"\\PRIVATE\share\file",
+        ] {
+            press(&mut app, &[key]);
+            app.paste(value);
+            let display = screen(&mut app, 132, 24);
+            assert!(!display.contains("PRIVATE"), "{display}");
+            press(&mut app, &[Enter]);
+            assert!(app.editor.is_some() && !app.export.active() && app.opening.is_none());
+            press(&mut app, &[Esc]);
+        }
+    }
 }
 
 #[test]

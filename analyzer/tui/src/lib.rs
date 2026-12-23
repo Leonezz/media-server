@@ -5,10 +5,13 @@
 
 mod audio;
 mod browse;
+mod compare;
+mod export;
 mod input;
 mod live;
 mod media;
 mod open;
+mod recipe;
 mod screen;
 mod syntax;
 mod terminal;
@@ -24,6 +27,8 @@ use std::{io, path::PathBuf, time::Duration};
 pub use analyzer_app::AnalysisView;
 use analyzer_core::AnalyzerError;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+pub use export::display_local_path;
+pub use recipe::{AudioCursor, Recipe, RecipeBuilder, Replay};
 
 use terminal::Screen;
 use workspace::Workspace;
@@ -50,6 +55,8 @@ pub enum Error {
     Interrupted,
     #[error("could not open the recording")]
     Analyze(#[from] AnalyzerError),
+    #[error("could not save export")]
+    Export(#[source] AnalyzerError),
     #[error("{}", .0.public_message())]
     Capture(#[from] analyzer_live::LiveCaptureError),
     #[error("{0}")]
@@ -76,9 +83,11 @@ pub fn run(
     record: Option<u32>,
     view: Option<AnalysisView>,
     playback: analyzer_playback::Playback,
+    make_recipe: RecipeBuilder,
 ) -> Result<(), Error> {
     let mut screen = Screen::enter()?;
     let mut app = Workspace::new(source, record, view, playback)?;
+    app.make_recipe = Some(make_recipe);
     let result = drive(&mut screen, &mut app);
     let restored = screen.restore().map_err(Error::from);
     let closed = app.close();
@@ -90,7 +99,12 @@ pub fn run(
     if (result.is_err() || restored.is_err()) && closed.is_err() {
         tracing::error!("background cleanup failed during shutdown");
     }
-    result.and(restored).and(closed)
+    result.and(restored).and(closed)?;
+    if let Some(text) = app.print_on_exit {
+        use std::io::Write;
+        writeln!(io::stdout().lock(), "{text}")?;
+    }
+    Ok(())
 }
 
 fn drive(screen: &mut Screen, app: &mut Workspace) -> Result<(), Error> {

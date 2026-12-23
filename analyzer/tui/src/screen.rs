@@ -41,6 +41,10 @@ const HELP: &[&str] = &[
     "m    M             Mark this position / go to next mark",
     "Backspace    F     Back / forward through visited anchors",
     "o    T    x        Open a file, next tab, close current tab",
+    "C                  Compare A/B · Tab other source · t clock · x swap",
+    "I    O    R        Start / end inclusive record range, clear range",
+    "e    D             Export marked clip or save a diagnostic report",
+    "y                  Review a CLI command or JSON plan · Enter print and exit",
     "P    L    S        Freeze updates, follow / pin, stop capture",
     "                   Capture budgets still apply while frozen",
     "/                  Find an action by name, ↑↓ choose and Enter run",
@@ -61,11 +65,29 @@ impl Workspace {
 
     fn content(&mut self, frame: &mut Frame<'_>) {
         let screen = frame.area();
+        if self.export.active() {
+            self.export.render(frame, screen);
+            return;
+        }
+        if let Some(preview) = &mut self.preview {
+            preview.render(frame, screen);
+            return;
+        }
         if screen.width < 32 || screen.height < 8 {
             frame.render_widget(
                 Paragraph::new("Resize to 32×8 or larger · q quit").wrap(Wrap { trim: true }),
                 screen,
             );
+            return;
+        }
+        if let Some(compare) = &mut self.comparison {
+            compare.set_partial_source(
+                self.live
+                    .as_ref()
+                    .filter(|l| l.partial)
+                    .map(|l| l.session_id()),
+            );
+            compare.render(frame, screen, &self.engine);
             return;
         }
         let [heading, context, body, status, keys] = Layout::vertical([
@@ -189,6 +211,11 @@ impl Workspace {
 
         let (line, style) = if let Some(notice) = &self.notice {
             (clean(notice), WARNING)
+        } else if self.editor.as_ref().is_some_and(|e| e.stale(tab.id)) {
+            (
+                "Source changed · Enter or Esc cancels this input".into(),
+                WARNING,
+            )
         } else if let Some(editor) = &self.editor {
             (editor.hint(), DIM)
         } else if self.browser.has_preview() {
@@ -289,6 +316,9 @@ impl Workspace {
                     " ? help   ↑↓ scroll   ←→ source   Enter reveal   q quit"
                 }
                 59..=99 => " ? help   Tab focus   g go   i issues   / actions   q quit",
+                120.. => {
+                    " ? help   Tab focus   ↑↓ preview   Enter select   g go   : filter   i issues   y CLI   C compare   / actions   q quit"
+                }
                 _ => {
                     " ? help   Tab focus   ↑↓ preview   Enter select   g go   : filter   i issues   / actions   q quit"
                 }
@@ -358,7 +388,11 @@ fn context_line(tab: &SessionState) -> String {
         text.push_str(&format!("{} B", session.frame_byte_len(record.id)));
     }
     let mark = if tab.position_marked() { "*" } else { " " };
-    format!("{mark}{text}")
+    if let Some((start, end)) = tab.frame_range() {
+        format!("{mark}I/O #{start}..#{end}   {text}")
+    } else {
+        format!("{mark}{text}")
+    }
 }
 
 fn overview(frame: &mut Frame<'_>, area: Rect, tab: &SessionState, focused: bool, top: &mut usize) {
