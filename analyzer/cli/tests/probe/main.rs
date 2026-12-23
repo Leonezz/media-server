@@ -34,6 +34,7 @@ fn report(args: &[&str]) -> Value {
 }
 
 mod audio;
+mod capture;
 mod compare;
 mod diagnosis;
 mod inspect;

@@ -5,7 +5,7 @@ use std::{
 
 use super::*;
 
-fn from_stdin(args: &[&str], input: String, status: i32) -> String {
+pub(super) fn from_stdin(args: &[&str], input: String, status: i32) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_yams-probe"))
         .args(args)
         .stdin(Stdio::piped())
