@@ -173,8 +173,11 @@ jobs:
         run: cargo nextest run -p analyzer-cli --features deep-analysis --profile ci
       - name: Test interactive probe with and without decoders
         run: |
-          cargo nextest run -p analyzer-cli --features tui --profile ci
-          cargo nextest run -p analyzer-cli --features tui,deep-analysis --profile ci
+          for features in tui tui,deep-analysis; do
+            cargo nextest run -p analyzer-cli --features "$features" --profile ci
+            cargo build --locked -p analyzer-cli --features "$features" --bin yams-probe
+            python3 analyzer/tui/tests/terminal.py target/debug/yams-probe
+          done
       - name: Test Analyzer diagnostics
         run: cargo nextest run -p analyzer-gpui -p analyzer-runtime --features analyzer-gpui/diagnostics --profile ci
       - name: Run doc tests

@@ -167,10 +167,10 @@ jobs:
       - uses: ./.github/actions/yams-rust
         with:
           product: cli
-      - name: Build the server, client and headless analyzer
+      - name: Build the server, client and Analyzer CLI
         run: |
           cargo build --locked --release -p yams --bin yam_server --bin yam_client
-          cargo build --locked --release -p analyzer-cli --features deep-analysis --bin yams-probe
+          cargo build --locked --release -p analyzer-cli --features tui,deep-analysis --bin yams-probe
       - name: Package and test the extracted binaries
         timeout-minutes: 3
         run: |
@@ -193,6 +193,8 @@ jobs:
           (cd dist && shasum -a 256 *.tar.gz > "SHA256SUMS-$PLATFORM")
 
           probe="$unpack/yams-probe-v$VERSION-$PLATFORM/yams-probe"
+          "$probe" tui --help
+          python3 analyzer/tui/tests/terminal.py "$probe"
           "$probe" video pixel analyzer/decode/tests/translation.h265 --record 5 --xy 20,30 --format json |
             jq -e '.data.native.value == 179'
           "$probe" audio sample analyzer/decode/src/test_opus.flv --record 1 --sample 512 --format json |

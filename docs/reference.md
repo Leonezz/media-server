@@ -247,7 +247,7 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 
 #### 在终端交互分析
 
-源码构建时开启 `tui`。标准输入和标准输出都需要连接到支持光标移动的终端。设置 `NO_COLOR=1` 可用粗边框和反显区分焦点、选中项。
+命令行打包流程同时开启 `tui` 和 `deep-analysis`，旧版本可用 `yams-probe --help` 检查是否有 `tui`。从源码构建时可单独开启 `tui`。标准输入和标准输出都需要连接到支持光标移动的终端。设置 `NO_COLOR=1` 可用粗边框和反显区分焦点、选中项。
 
 ```bash
 cargo build -p analyzer-cli --features tui
