@@ -1,16 +1,21 @@
 use std::path::PathBuf;
 
-use analyzer_app::{AnalysisView, AppCommand, AppEffect, AppEvent, WorkspaceEngine};
+use analyzer_app::{
+    AnalysisView, AppCommand, AppEffect, AppEvent, AudioPlot, AudioScope, WorkspaceEngine,
+};
 use analyzer_core::{EntityAnchor, FrameId};
 use analyzer_inputs::{Inputs, demo};
 use crossterm::event::KeyCode;
 
 use crate::{
     Error, Source,
+    audio::Audio,
     browse::Browser,
-    input::{Editor, Mode, locate},
+    input::{Editor, Mode, ProbePoint, locate},
+    media::Media,
     open::Opening,
     syntax::{Syntax, UnitWorker},
+    video::Video,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -36,6 +41,10 @@ pub(super) struct Workspace {
     pub browser: Browser,
     pub syntax: Syntax,
     pub units: UnitWorker,
+    pub media: Media,
+    pub deep: bool,
+    pub video: Video,
+    pub audio: Audio,
     pub focus: Focus,
     pub full: bool,
     pub help: Option<usize>,
@@ -72,6 +81,10 @@ impl Workspace {
             browser: Browser::default(),
             syntax: Syntax::default(),
             units: UnitWorker::default(),
+            media: Media::new(playback),
+            deep: !playback.is_empty(),
+            video: Video::default(),
+            audio: Audio::default(),
             focus: Focus::List,
             full: false,
             help: None,
@@ -95,7 +108,15 @@ impl Workspace {
         let Some((record, view)) = self.initial.take() else {
             return Ok(());
         };
-        if view == Some(AnalysisView::Bitstream) {
+        if let Some(view) = view
+            && !self.engine.active_tab().view_available(view)
+        {
+            return Err(Error::Invalid("no timed media track for this --view"));
+        }
+        if matches!(
+            view,
+            Some(AnalysisView::Bitstream | AnalysisView::Video | AnalysisView::Audio)
+        ) {
             self.focus = Focus::Main;
         }
         if let Some(id) = record {
@@ -103,24 +124,44 @@ impl Workspace {
             if self.engine.active_tab().session.frame(id).is_none() {
                 return Err(Error::Invalid("no such --record in this input"));
             }
+            // Select the requested record first. The normal media view
+            // switch then aligns to the other track on the source clock.
             self.dispatch(AppCommand::OpenInView {
-                view: view.unwrap_or(AnalysisView::Timing),
+                view: view
+                    .filter(|v| v.track_kind().is_none())
+                    .unwrap_or(AnalysisView::Timing),
                 anchor: EntityAnchor::Frame(id),
             })?;
-        } else if let Some(view) = view {
+        }
+        if let Some(view) = view
+            && (record.is_none() || view.track_kind().is_some())
+        {
             self.dispatch(AppCommand::SetAnalysisView(view))?;
         }
         Ok(())
     }
 
     pub fn busy(&self) -> bool {
-        self.opening.is_some() || self.units.busy()
+        self.opening.is_some() || self.units.busy() || self.media.busy() || self.video.busy()
     }
 
     pub fn close(&mut self) -> Result<(), Error> {
-        let files = self.close_file();
-        let syntax = self.units.close(&mut self.engine);
-        files.and(syntax)
+        let mut first = Ok(());
+        for result in [
+            self.close_file(),
+            self.units.close(&mut self.engine),
+            self.media.close(),
+            self.video.close(),
+        ] {
+            if let Err(error) = result {
+                if first.is_ok() {
+                    first = Err(error);
+                } else {
+                    tracing::error!("additional worker cleanup failure");
+                }
+            }
+        }
+        first
     }
 
     fn close_file(&mut self) -> Result<(), Error> {
@@ -133,7 +174,13 @@ impl Workspace {
     pub fn poll(&mut self) -> Result<bool, Error> {
         let files = self.poll_file()?;
         let syntax = self.units.poll(&mut self.engine, &mut self.syntax)?;
-        Ok(files || syntax)
+        let media = self.media.poll(&mut self.engine)?;
+        let replay = self.video.poll(
+            self.engine
+                .try_active_tab()
+                .filter(|t| t.analysis_view == AnalysisView::Video),
+        )?;
+        Ok(files || syntax || media || replay)
     }
 
     fn poll_file(&mut self) -> Result<bool, Error> {
@@ -180,7 +227,7 @@ impl Workspace {
                     }
                 }
                 // The browser projects scroll positions from the committed anchor.
-                // Reading metadata alone doesn't need a picture or PCM.
+                // Media::poll coalesces decode effects against the committed view.
                 AppEffect::Scroll(_) | AppEffect::DecodeFrame { .. } => {}
                 _ => return Err(Error::Invalid("unavailable terminal action")),
             }
@@ -194,7 +241,48 @@ impl Workspace {
         if self.engine.active_tab != before {
             self.overview_scroll = 0;
         }
+        if self.engine.try_active_tab().is_some_and(|t| {
+            t.analysis_view == AnalysisView::Audio && t.audio_focus.scope != AudioScope::Frame
+        }) {
+            let more = self
+                .engine
+                .reduce(AppCommand::SetAudioScope(AudioScope::Frame));
+            self.effects(more)?;
+        }
         self.effects(effects)
+    }
+
+    fn probe(&mut self, target: ProbePoint) -> Result<(), Error> {
+        let tab = self.engine.active_tab();
+        let selected = match target {
+            ProbePoint::Pixel(x, y) if tab.analysis_view == AnalysisView::Video => self
+                .video
+                .locate(tab, self.media.picture(tab), x, y)
+                .map(|()| None),
+            ProbePoint::Sample(sample, channel) if tab.analysis_view == AnalysisView::Audio => self
+                .audio
+                .locate(tab, self.media.audio(tab), sample, channel)
+                .map(Some),
+            ProbePoint::Pixel(..) => Err("Switch to Video (4) before selecting a pixel"),
+            ProbePoint::Sample(..) => Err("Switch to Audio (5) before selecting a sample"),
+        };
+        let command = match selected {
+            Err(message) => {
+                self.notice = Some(message.into());
+                return Ok(());
+            }
+            Ok(cmd) => cmd,
+        };
+        self.browser.reset();
+        self.editor = None;
+        self.focus = Focus::Main;
+        if let Some(command) = command {
+            self.dispatch(AppCommand::SetAudioPlot(AudioPlot::Waveform))?;
+            self.dispatch(command)?;
+        } else {
+            self.engine.active_tab_mut().video_focus.probe = self.video.point();
+        }
+        Ok(())
     }
 
     pub fn paste(&mut self, text: &str) -> bool {
@@ -221,6 +309,17 @@ impl Workspace {
                         return self.key(action);
                     }
                     Mode::Locate => {
+                        match ProbePoint::parse(value) {
+                            Ok(Some(point)) => {
+                                self.probe(point)?;
+                                return Ok(true);
+                            }
+                            Err(message) => {
+                                self.notice = Some(message.into());
+                                return Ok(true);
+                            }
+                            Ok(None) => {}
+                        }
                         let destination = match locate(self.engine.active_tab(), value) {
                             Ok(target) => target,
                             Err(message) => {
@@ -345,19 +444,18 @@ impl Workspace {
                 }
                 Some(Cmd::ClearStatus)
             }
-            Char('3') => {
+            Char(c @ '1'..='5') => {
+                let target = AnalysisView::ALL[(c as u8 - b'1') as usize];
+                if !tab.view_available(target) {
+                    self.notice = Some(format!(
+                        "No timed {} track in this recording",
+                        target.label_in("en")
+                    ));
+                    return Ok(true);
+                }
                 self.browser.reset();
                 self.focus = Focus::Main;
-                Some(Cmd::SetAnalysisView(AnalysisView::Bitstream))
-            }
-            Char('1' | '2') => {
-                self.browser.reset();
-                self.focus = Focus::Main;
-                Some(Cmd::SetAnalysisView(if key == Char('1') {
-                    AnalysisView::Overview
-                } else {
-                    AnalysisView::Timing
-                }))
+                Some(Cmd::SetAnalysisView(target))
             }
             Char('i') => {
                 self.focus = Focus::List;
@@ -414,6 +512,23 @@ impl Workspace {
             _ if self.focus != Focus::List && view == AnalysisView::Bitstream => {
                 self.syntax.key(key, tab, self.focus == Focus::Detail)
             }
+            _ if self.focus != Focus::List && view == AnalysisView::Video => {
+                let command = self.video.key(
+                    key,
+                    tab,
+                    self.media.picture(tab),
+                    self.focus == Focus::Detail,
+                );
+                self.engine.active_tab_mut().video_focus.probe = self.video.point();
+                if key == Char('r') {
+                    self.focus = Focus::Detail;
+                }
+                command
+            }
+            _ if self.focus != Focus::List && view == AnalysisView::Audio => {
+                self.audio
+                    .key(key, tab, self.media.audio(tab), self.focus == Focus::Detail)
+            }
             _ if self.focus == Focus::Main && view == AnalysisView::Overview => {
                 match key {
                     Up => self.overview_scroll = self.overview_scroll.saturating_sub(1),
@@ -437,6 +552,14 @@ impl Workspace {
         };
         if let Some(command) = command {
             self.dispatch(command)?;
+            if view != AnalysisView::Bitstream
+                && self
+                    .engine
+                    .try_active_tab()
+                    .is_some_and(|t| t.analysis_view == AnalysisView::Bitstream)
+            {
+                self.focus = Focus::Main;
+            }
         }
         Ok(true)
     }

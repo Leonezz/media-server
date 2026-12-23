@@ -3,13 +3,16 @@
 //! Only the event loop mutates the engine. Workers return immutable results,
 //! and input is restored before a CLI diagnostic is printed.
 
+mod audio;
 mod browse;
 mod input;
+mod media;
 mod open;
 mod screen;
 mod syntax;
 mod terminal;
 mod ui;
+mod video;
 mod workspace;
 
 #[cfg(test)]

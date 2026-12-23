@@ -14,7 +14,7 @@ use crate::{
 };
 
 const HELP: &[&str] = &[
-    "1  Overview    2  Timing    3  Bitstream",
+    "1  Overview    2  Timing    3  Bitstream    4  Video    5  Audio",
     "Tab / Shift-Tab    Move focus between panels",
     "f                  Focus one panel or restore the layout",
     "↑ ↓ PgUp PgDn      Preview rows or scroll the overview",
@@ -30,6 +30,12 @@ const HELP: &[&str] = &[
     "Syntax             ←→ fold / open   Enter inspect   w watch",
     "                   , . layer   < > sibling   a attachment   u return",
     "Bytes              Arrows move   Space bit mode   b byte domain",
+    "Video              g pixel:326,325   arrows move   c center   p plane",
+    "                   s source syntax   r trace / close trace",
+    "References         ←→ slice   ↑↓ reference   Enter select / follow",
+    "Audio              g sample:912,0   ←→ sample / bin   ↑↓ channel",
+    "                   w waveform / FFT   +/- zoom   PgUp PgDn pan",
+    "Audio detail       ←→ source   Enter reveal   ↑↓ scroll",
     ":                  Filter records (empty clears the filter)",
     "h    n N           Filter / highlight, next / previous match",
     "m    M             Mark this position / go to next mark",
@@ -92,19 +98,14 @@ impl Workspace {
         if heading.width >= 80 {
             header.push(Span::styled(" YAMS PROBE  ", ACCENT));
         }
-        for (i, item) in [
-            AnalysisView::Overview,
-            AnalysisView::Timing,
-            AnalysisView::Bitstream,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if heading.width < 56 && item != view {
+        for (i, item) in AnalysisView::ALL.into_iter().enumerate() {
+            if heading.width < 64 && item != view {
                 continue;
             }
             let style = if item == view {
                 SELECTED
+            } else if !tab.view_available(item) {
+                DIM
             } else {
                 Style::default()
             };
@@ -130,20 +131,36 @@ impl Workspace {
         }
         if !main.is_empty() {
             let focused = self.focus == Focus::Main;
-            if view == AnalysisView::Bitstream {
-                self.syntax.render_tree(frame, main, tab, focused);
-            } else if view == AnalysisView::Timing {
-                self.browser.render_timing(frame, main, tab, focused);
-            } else {
-                overview(frame, main, tab, focused, &mut self.overview_scroll);
+            match view {
+                AnalysisView::Overview => {
+                    overview(frame, main, tab, focused, &mut self.overview_scroll)
+                }
+                AnalysisView::Timing => self.browser.render_timing(frame, main, tab, focused),
+                AnalysisView::Bitstream => self.syntax.render_tree(frame, main, tab, focused),
+                AnalysisView::Video => {
+                    self.video
+                        .render_main(frame, main, tab, self.media.picture(tab), focused)
+                }
+                AnalysisView::Audio => {
+                    self.audio
+                        .render_main(frame, main, tab, self.media.audio(tab), focused)
+                }
             }
         }
-        if !detail.is_empty() && view == AnalysisView::Bitstream {
-            self.syntax
-                .render_bytes(frame, detail, tab, self.focus == Focus::Detail);
-        } else if !detail.is_empty() {
-            self.browser
-                .render_detail(frame, detail, tab, self.focus == Focus::Detail);
+        if !detail.is_empty() {
+            let focused = self.focus == Focus::Detail;
+            match view {
+                AnalysisView::Bitstream => self.syntax.render_bytes(frame, detail, tab, focused),
+                AnalysisView::Video => {
+                    self.video
+                        .render_detail(frame, detail, tab, self.media.picture(tab), focused)
+                }
+                AnalysisView::Audio => {
+                    self.audio
+                        .render_detail(frame, detail, tab, self.media.audio(tab), focused)
+                }
+                _ => self.browser.render_detail(frame, detail, tab, focused),
+            }
         }
 
         let (line, style) = if let Some(notice) = &self.notice {
@@ -155,8 +172,20 @@ impl Workspace {
                 "Preview  ·  Enter select    Esc cancel    Selection unchanged".into(),
                 ACCENT,
             )
+        } else if view.track_kind().is_some() && !self.deep {
+            (
+                "Decoding disabled · build with --features tui,deep-analysis".into(),
+                WARNING,
+            )
         } else if self.units.busy() {
             (self.units.status(tab), ACCENT)
+        } else if self.video.busy() {
+            (
+                "Reconstructing selected sample…  ·  r cancel".into(),
+                ACCENT,
+            )
+        } else if self.media.busy() {
+            ("Decoding selection…  ·  navigate to cancel".into(), ACCENT)
         } else if let Some(job) = &self.opening {
             (format!("{}  ·  Esc cancel", job.progress()), ACCENT)
         } else if let Some(error) = &tab.filter.filter_error {
@@ -208,6 +237,18 @@ impl Workspace {
                 }
                 _ if view == AnalysisView::Bitstream && self.focus == Focus::Detail => {
                     " ? help   Shift-Tab tree   Space bits   b domain   q quit"
+                }
+                _ if view == AnalysisView::Video && self.focus == Focus::Main => {
+                    " ? help   g pixel:x,y   p plane   s syntax   r trace   q quit"
+                }
+                _ if view == AnalysisView::Video && self.focus == Focus::Detail => {
+                    " ? help   ↑↓ select   Enter follow   r trace   s syntax   q quit"
+                }
+                _ if view == AnalysisView::Audio && self.focus == Focus::Main => {
+                    " ? help   g sample:n,ch   ↑↓ channel   w FFT/PCM   +/- zoom   q quit"
+                }
+                _ if view == AnalysisView::Audio && self.focus == Focus::Detail => {
+                    " ? help   ↑↓ scroll   ←→ source   Enter reveal   q quit"
                 }
                 59..=99 => " ? help   Tab focus   g go   i issues   / actions   q quit",
                 _ => {
