@@ -6,6 +6,7 @@
 mod audio;
 mod browse;
 mod input;
+mod live;
 mod media;
 mod open;
 mod screen;
@@ -29,6 +30,10 @@ use workspace::Workspace;
 
 pub enum Source {
     Demo,
+    Live {
+        url: String,
+        options: analyzer_live::CaptureOptions,
+    },
     File {
         path: PathBuf,
         init: Option<PathBuf>,
@@ -45,6 +50,8 @@ pub enum Error {
     Interrupted,
     #[error("could not open the recording")]
     Analyze(#[from] AnalyzerError),
+    #[error("{}", .0.public_message())]
+    Capture(#[from] analyzer_live::LiveCaptureError),
     #[error("{0}")]
     Invalid(&'static str),
     #[error("Analyzer background worker stopped unexpectedly")]

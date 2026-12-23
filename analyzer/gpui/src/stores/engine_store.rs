@@ -124,6 +124,9 @@ fn start_failure(error: &LiveCaptureError) -> Notice {
         LiveCaptureError::InitialSnapshot => {
             Notice::new(|locale| t!("capture_snapshot", locale = locale))
         }
+        LiveCaptureError::HeaderTooLarge { .. } => {
+            Notice::new(|locale| t!("capture_limit", locale = locale))
+        }
         LiveCaptureError::StopTimeout => {
             Notice::new(|locale| t!("capture_stop_timeout", locale = locale))
         }

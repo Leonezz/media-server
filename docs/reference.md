@@ -292,6 +292,18 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 定位的坐标都从 0 开始。视频与音频间切换时按可用的媒体时间对齐，保留源记录编号。有解码损伤时，界面区分尽力恢复的预览和可复核的重建数据。
 
+**检查直播。** 将文件名换成 URL。HTTP(S) 需要用 `--protocol` 指明协议。协议选择、MoQ 证书、`--strip-transport` 和采集上限与 `capture` 共用。
+
+```bash
+./target/debug/yams-probe tui "$STREAM_URL" --protocol httpflv --view timing --max-records 5000
+```
+
+- `L` 在跟随最新记录（FOLLOW）与固定当前选择（PINNED）之间切换。预选其他行时自动固定位置，新记录仍会追加到列表。
+- `P` 冻结或恢复界面更新（FROZEN）。采集继续，仍受字节和记录上限约束。
+- `S` 停止采集。等到 SNAPSHOT 后可继续查看最后的数据。发生中断或达到上限时，仍能使用的前缀标有 `partial`。没有可用媒体的连接失败会报告错误。
+
+直播不接受 `--init` 和 `--record`。退出或关闭直播标签时会停止采集。仅用于自动化的定时采集请用 `capture --duration`。
+
 #### 从命令行查询索引
 
 先用 `capabilities` 查看当前构建的文件读取器、本地清单、直播协议和编码分析器。加文件名可以检查具体轨道的索引、预览限制和选中记录。`info` 的统计范围是整份输入，`--track` 只筛选轨道列表。轨道和记录编号从 0 开始，`--record`（也接受 `--frame`）使用全局记录号，`--sub-unit` 是记录内序号。`source_track_id` 仅表示容器里的编号。

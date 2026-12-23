@@ -49,8 +49,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Open the interactive Analyzer in a terminal.
+    /// Open a local recording, demo or live URL in the interactive Analyzer.
     #[cfg(feature = "tui")]
+    #[command(mut_arg("file", |arg| arg.value_name("FILE_OR_URL").help("Local recording, manifest, bitstream or live URL. HTTP(S) requires --protocol.")))]
     Tui(tui::Request),
     /// Describe the input, inventory, clocks and indexed tracks.
     Info {
@@ -272,6 +273,7 @@ impl ProbeError {
             | Self::DurationOverflow
             | Self::Capture(
                 LiveCaptureError::CertificatePinsUnsupported
+                | LiveCaptureError::HeaderTooLarge { .. }
                 | LiveCaptureError::InvalidCertificatePin { .. },
             )
             | Self::Analyze(
@@ -1100,8 +1102,11 @@ mod tests {
             assert!(matches!(
                 cli.command,
                 Command::Capture(capture::Request {
-                    protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
-                    strip_transport,
+                    connection: capture::CaptureArgs {
+                        protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
+                        strip_transport,
+                        ..
+                    },
                     ..
                 }) if strip_transport == strip
             ));
