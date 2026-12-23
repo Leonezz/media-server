@@ -312,7 +312,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - `P` 冻结或恢复界面更新（FROZEN）。采集继续，仍受字节和记录上限约束。
 - `S` 停止采集。等到 SNAPSHOT 后可继续查看最后的数据。发生中断或达到上限时，仍能使用的前缀标有 `partial`。没有可用媒体的连接失败会报告错误。
 
-直播不接受 `--init` 和 `--record`。退出或关闭直播标签时会停止采集。仅用于自动化的定时采集请用 `capture --duration`。
+直播不接受 `--init` 和 `--record`。按 `D` 保存的报告以协议命名来源，例如 `HTTP-FLV capture`，采集结束后也不会把主机和端口写入来源名。退出或关闭直播标签时会停止采集。仅用于自动化的定时采集请用 `capture --duration`。
 
 #### 从命令行查询索引
 
