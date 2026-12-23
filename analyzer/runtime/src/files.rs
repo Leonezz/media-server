@@ -1,7 +1,7 @@
 //! A file request owns cancellation and one replaceable prefix. The worker
 //! holds no UI entity, and a slow reader cannot queue unbounded snapshots.
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -68,6 +68,44 @@ impl FileRequest {
         *self.target.lock().unwrap() = target;
     }
 
+    /// Probe a pair without falling back to opening either file on its own.
+    /// On success the session path identifies the primary file, in either selection order.
+    pub fn run_pair(
+        &self,
+        reader: &dyn analyzer_core::RecordingReader,
+        first: &Path,
+        second: &Path,
+    ) -> AnalyzerResult<Option<OpenedSession>> {
+        if self.cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+        let mut observer = Reader {
+            job: self,
+            file: 0,
+            path: first,
+            single: false,
+            published: false,
+            last: FileProgress::default(),
+        };
+        match reader.pair(first, second, &mut observer)? {
+            Some((path, session)) => self.prepare(path.to_owned(), session).map(Some),
+            None if self.cancelled() => Err(AnalyzerError::Cancelled),
+            None => Ok(None),
+        }
+    }
+
+    fn prepare(&self, path: PathBuf, session: AnalysisSession) -> AnalyzerResult<OpenedSession> {
+        if self.cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+        let name = session.name.clone();
+        let prepared = PreparedSession::new(session);
+        if self.cancelled() {
+            return Err(AnalyzerError::Cancelled);
+        }
+        Ok((name, Some(path), prepared))
+    }
+
     pub fn run(
         &self,
         reader: &dyn analyzer_core::RecordingReader,
@@ -76,25 +114,11 @@ impl FileRequest {
         let mut result = FileBatch::default();
         let mut pair_error = None;
         if let [first, second] = paths.as_slice() {
-            let mut observer = Reader {
-                job: self,
-                file: 0,
-                path: first,
-                single: false,
-                published: false,
-                last: FileProgress::default(),
-            };
             // Non-pairs and individually damaged files go through ordinary
             // opening so a failure never hides a healthy second selection.
-            match reader.pair(first, second, &mut observer) {
-                Ok(Some((path, session))) => {
-                    if !self.cancelled() {
-                        result.sessions.push((
-                            session.name.clone(),
-                            Some(path.to_owned()),
-                            PreparedSession::new(session),
-                        ));
-                    }
+            match self.run_pair(reader, first, second) {
+                Ok(Some(session)) => {
+                    result.sessions.push(session);
                     return result;
                 }
                 Ok(None) => {}
@@ -115,18 +139,11 @@ impl FileRequest {
                 published: false,
                 last: FileProgress::default(),
             };
-            match reader.open(&path, &mut observer) {
-                Ok(session) => {
-                    if self.cancelled() {
-                        break;
-                    }
-                    let name = session.name.clone();
-                    let prepared = PreparedSession::new(session);
-                    if self.cancelled() {
-                        break;
-                    }
-                    result.sessions.push((name, Some(path), prepared));
-                }
+            match reader
+                .open(&path, &mut observer)
+                .and_then(|session| self.prepare(path, session))
+            {
+                Ok(session) => result.sessions.push(session),
                 Err(AnalyzerError::Cancelled) => break,
                 Err(error) => result.errors.push((OpenTarget::File(file), error)),
             }
@@ -145,7 +162,7 @@ impl FileRequest {
 struct Reader<'a> {
     job: &'a FileRequest,
     file: usize,
-    path: &'a std::path::Path,
+    path: &'a Path,
     single: bool,
     published: bool,
     last: FileProgress,
@@ -206,11 +223,7 @@ impl IndexObserver for Reader<'_> {
 
     fn publish(&mut self, session: AnalysisSession) -> AnalyzerResult<()> {
         self.checkpoint(IndexPhase::Preparing)?;
-        let ready = (
-            session.name.clone(),
-            Some(self.path.to_owned()),
-            PreparedSession::new(session),
-        );
+        let ready = self.job.prepare(self.path.to_owned(), session)?;
         let previous = {
             let mut state = self.job.state.lock().unwrap();
             if self.job.cancelled() {
@@ -229,6 +242,40 @@ mod tests {
     use super::*;
     use analyzer_app::WorkspaceEngine;
     use analyzer_core::TrackId;
+
+    #[test]
+    fn pair_probe_never_falls_back_and_preserves_cancellation_and_reader_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.flv");
+        let second = dir.path().join("second.flv");
+        let bytes = analyzer_inputs::demo::build_demo_flv_bytes();
+        std::fs::write(&first, &bytes).unwrap();
+        std::fs::write(&second, &bytes).unwrap();
+        let reader = analyzer_live::Recordings;
+        let request = FileRequest::default();
+        assert!(
+            request
+                .run_pair(&reader, &first, &second)
+                .unwrap()
+                .is_none()
+        );
+        assert!(request.poll().1.is_none());
+        let batch = FileRequest::default().run(&reader, vec![first.clone(), second.clone()]);
+        assert_eq!(batch.sessions.len(), 2);
+        assert!(batch.errors.is_empty());
+
+        let missing = dir.path().join("absent.mp4");
+        assert!(matches!(
+            FileRequest::default().run_pair(&reader, &missing, &second),
+            Err(AnalyzerError::RecordingIo(_))
+        ));
+        let cancelled = FileRequest::default();
+        cancelled.cancel();
+        assert!(matches!(
+            cancelled.run_pair(&reader, &missing, &second),
+            Err(AnalyzerError::Cancelled)
+        ));
+    }
 
     #[test]
     fn a_large_flv_publishes_a_usable_prefix_then_only_the_requested_track() {
