@@ -372,7 +372,8 @@ impl Workspace {
             self.dispatch(AppCommand::SetAudioPlot(AudioPlot::Waveform))?;
             self.dispatch(command)?;
         } else {
-            self.engine.active_tab_mut().video_focus.probe = self.video.point();
+            self.video
+                .commit(&mut self.engine.active_tab_mut().video_focus);
         }
         Ok(())
     }
@@ -621,13 +622,18 @@ impl Workspace {
                 self.syntax.key(key, tab, self.focus == Focus::Detail)
             }
             _ if self.focus != Focus::List && view == AnalysisView::Video => {
+                if key == Char('r') && !Video::can_replay(self.media.picture(tab)) {
+                    self.notice = Some("Replay requires a fully decoded picture".into());
+                    return Ok(true);
+                }
                 let command = self.video.key(
                     key,
                     tab,
                     self.media.picture(tab),
                     self.focus == Focus::Detail,
                 );
-                self.engine.active_tab_mut().video_focus.probe = self.video.point();
+                self.video
+                    .commit(&mut self.engine.active_tab_mut().video_focus);
                 if key == Char('r') {
                     self.focus = Focus::Detail;
                 }

@@ -107,6 +107,7 @@ mod tests {
         engine.active_tab_mut().video_focus = VideoFocus {
             graph: Some(ReferenceScope::Block),
             probe: Some((264, 136)),
+            component: analyzer_playback::reconstruction::Component::Cb,
             comparison: Some(VideoComparison::Reference(ReferenceSlot {
                 slice: 0,
                 list: 1,
@@ -1867,6 +1868,7 @@ mod tests {
         };
         let focus = VideoFocus {
             probe: Some((32, 32)),
+            component: analyzer_playback::reconstruction::Component::Cr,
             comparison: Some(VideoComparison::Reference(slot)),
             graph: Some(ReferenceScope::Block),
         };

@@ -55,9 +55,8 @@ fn label(text: &str) -> String {
 #[derive(Default)]
 pub(crate) struct Audio {
     owner: Option<(SourceId, DecodeKey)>,
-    channel: usize,
     zoom: u32,
-    sample: Option<usize>,
+    last_cursor: Option<(usize, Option<usize>)>,
     origin: usize,
     top: usize,
     page: usize,
@@ -163,10 +162,6 @@ impl Unavailable<'_> {
 }
 
 impl Audio {
-    pub(crate) fn channel(&self) -> usize {
-        self.channel
-    }
-
     /// Never pair a previous completion with a new record, even across a
     /// re-open with matching dense record IDs.
     fn view<'a>(
@@ -199,12 +194,6 @@ impl Audio {
         };
         let owner = (tab.session.source_id, key);
         if self.owner != Some(owner) {
-            if self
-                .owner
-                .is_none_or(|(source, old)| source != owner.0 || old.session_id != key.session_id)
-            {
-                self.channel = 0;
-            }
             self.owner = Some(owner);
             self.reset_detail();
         }
@@ -218,21 +207,24 @@ impl Audio {
         if audio.layout.len() != audio.channels.len() {
             return Err(Unavailable::Status("Channel layout unavailable"));
         }
-        if self.channel >= audio.channels.len() {
-            self.channel = 0;
-        }
-        let plane = &audio.channels[self.channel];
+        // A mark on a stereo frame can outlive a switch to a mono frame.
+        let channel = if tab.audio_focus.channel < audio.channels.len() {
+            tab.audio_focus.channel
+        } else {
+            0
+        };
+        let plane = &audio.channels[channel];
         if plane.samples.len() != audio.samples_per_channel {
             return Err(Unavailable::Status("Incomplete audio channel"));
         }
         let sample = tab.audio_focus.frame_sample(audio.samples_per_channel);
-        if self.sample != sample {
-            self.sample = sample;
+        if self.last_cursor != Some((channel, sample)) {
+            self.last_cursor = Some((channel, sample));
             self.reset_detail();
         }
         let mut view = View {
             audio,
-            channel: self.channel,
+            channel,
             sample,
             bin: tab
                 .audio_focus
@@ -265,16 +257,18 @@ impl Audio {
         channel: Option<usize>,
     ) -> Result<AppCommand, &'static str> {
         let view = self.view(tab, audio).map_err(|e| e.message())?;
-        let channel = channel.unwrap_or_else(|| self.channel());
+        let channel = channel.unwrap_or(view.channel);
         if channel >= view.audio.channels.len() {
             return Err("Channel index out of range");
         }
         if sample >= view.audio.samples_per_channel {
             return Err("Sample index out of range");
         }
-        self.channel = channel;
         self.reset_detail();
-        Ok(AppCommand::SetAudioSample(Some(sample)))
+        Ok(AppCommand::SetAudioCursor {
+            channel,
+            sample: Some(sample),
+        })
     }
 
     pub(crate) fn key(
@@ -330,9 +324,10 @@ impl Audio {
             Up | Down => {
                 let channels = view.audio.channels.len();
                 let step = if key == Down { 1 } else { channels - 1 };
-                self.channel = (self.channel + step) % channels;
-                self.reset_detail();
-                return None;
+                return Some(AppCommand::SetAudioCursor {
+                    channel: (view.channel + step) % channels,
+                    sample: tab.audio_focus.sample,
+                });
             }
             Char('+' | '=') if view.visible.len() > 1 => {
                 self.zoom += 1;

@@ -67,6 +67,11 @@ fn probes_align_by_presentation_time_and_keep_failed_selections_recoverable() {
         *picture.state,
         analyzer_playback::DecodeState::Ready(_)
     ));
+    press(&mut app, &[Char('r')]);
+    assert!(app.focus == Focus::Main);
+    assert!(app.notice.as_deref().unwrap().contains("fully decoded"));
+    let unavailable = screen(&mut app, 76, 22);
+    assert!(!unavailable.contains("r trace"), "{unavailable}");
     press(&mut app, &[Char('5')]);
     settle(&mut app);
     let tab = app.engine.active_tab();
@@ -101,6 +106,36 @@ fn probes_align_by_presentation_time_and_keep_failed_selections_recoverable() {
         app.engine.active_tab().selection.selected_frame,
         Some(FrameId(11))
     );
+    app.close().unwrap();
+}
+
+#[test]
+fn a_position_mark_keeps_its_channel_and_sample_across_source_navigation() {
+    let mut app = Workspace::new(
+        Source::Demo,
+        Some(8),
+        Some(AnalysisView::Audio),
+        analyzer_decode::playback(),
+    )
+    .unwrap();
+    settle(&mut app);
+    press(&mut app, &[Char('g')]);
+    assert!(app.paste("sample:912,1"));
+    press(&mut app, &[Enter, Char('m'), Up, Char('m')]);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.audio_focus.channel, 0);
+    assert_eq!(tab.position_count(), 2);
+    press(&mut app, &[Char('M')]);
+    settle(&mut app);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.audio_focus.channel, 1);
+    assert_eq!(tab.audio_focus.sample, Some(912));
+    assert!(screen(&mut app, 140, 25).contains("ch 1"));
+    press(&mut app, &[Enter, Backspace]);
+    settle(&mut app);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.audio_focus.channel, 1);
+    assert_eq!(tab.audio_focus.sample, Some(912));
     app.close().unwrap();
 }
 
@@ -142,6 +177,17 @@ fn video_only_recording_preserves_pixel_and_anchor_on_invalid_input_or_missing_t
     press(&mut app, &[Backspace]);
     settle(&mut app);
     assert_eq!(app.video.point(), Some((2, 2)));
+    use analyzer_playback::reconstruction::Component;
+    press(&mut app, &[Char('4'), Char('m'), Char('p'), Char('m')]);
+    assert_eq!(app.engine.active_tab().position_count(), 2);
+    assert_eq!(app.engine.active_tab().video_focus.component, Component::Cb);
+    press(&mut app, &[Char('M')]);
+    settle(&mut app);
+    assert_eq!(app.engine.active_tab().video_focus.component, Component::Y);
+    assert_eq!(app.video.component(), Component::Y);
+    press(&mut app, &[Char('M')]);
+    settle(&mut app);
+    assert_eq!(app.video.component(), Component::Cb);
     app.close().unwrap();
 }
 

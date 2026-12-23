@@ -299,6 +299,8 @@ impl VideoComparison {
 pub struct VideoFocus {
     pub graph: Option<ReferenceScope>,
     pub probe: Option<(u32, u32)>,
+    #[serde(default)]
+    pub component: analyzer_playback::reconstruction::Component,
     pub comparison: Option<VideoComparison>,
 }
 
@@ -307,6 +309,7 @@ impl Default for VideoFocus {
         Self {
             graph: Some(ReferenceScope::Picture),
             probe: None,
+            component: Default::default(),
             comparison: None,
         }
     }
@@ -330,6 +333,8 @@ pub enum AudioPlot {
 pub struct AudioFocus {
     pub scope: AudioScope,
     pub plot: AudioPlot,
+    #[serde(default)]
+    pub channel: usize,
     pub bin: Option<usize>,
     pub sample: Option<usize>,
     pub seconds: u32,
@@ -348,6 +353,7 @@ impl Default for AudioFocus {
         Self {
             scope: AudioScope::Context,
             plot: AudioPlot::Waveform,
+            channel: 0,
             bin: None,
             sample: None,
             seconds: 5,

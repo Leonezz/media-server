@@ -68,6 +68,11 @@ pub enum AppCommand {
     SetAudioWindow(u32),
     SetSpectrumBin(Option<usize>),
     SetAudioSample(Option<usize>),
+    /// Commit a channel and its sample together after checking decoded bounds.
+    SetAudioCursor {
+        channel: usize,
+        sample: Option<usize>,
+    },
     /// Follow one physical fragment of the evidence for a decoded sample.
     RevealAudioSource(analyzer_playback::AudioOrigin),
     RevealUnitSource(analyzer_playback::prediction::UnitOrigin),

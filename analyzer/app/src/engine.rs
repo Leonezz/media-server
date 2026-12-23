@@ -517,6 +517,13 @@ impl WorkspaceEngine {
                     tab.audio_focus.sample = sample;
                 }
             }
+            AppCommand::SetAudioCursor { channel, sample } => {
+                let tab = self.active_tab_mut();
+                if matches!(tab.stage_data, crate::StageDataKind::Audio { .. }) {
+                    tab.audio_focus.channel = channel;
+                    tab.audio_focus.sample = sample;
+                }
+            }
             AppCommand::SetSpectrumBin(bin) => {
                 let tab = self.active_tab_mut();
                 if matches!(tab.stage_data, crate::StageDataKind::Audio { .. }) {
