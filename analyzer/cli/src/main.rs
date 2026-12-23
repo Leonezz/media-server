@@ -273,6 +273,7 @@ impl ProbeError {
             | Self::DurationOverflow
             | Self::Capture(
                 LiveCaptureError::CertificatePinsUnsupported
+                | LiveCaptureError::HeaderTooLarge { .. }
                 | LiveCaptureError::InvalidCertificatePin { .. },
             )
             | Self::Analyze(

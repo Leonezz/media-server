@@ -73,6 +73,8 @@ pub enum LiveCaptureError {
     ControlClosed,
     #[error("initial capture snapshot unavailable")]
     InitialSnapshot,
+    #[error("capture header needs {required} bytes, exceeding the {limit} byte budget")]
+    HeaderTooLarge { required: usize, limit: usize },
     #[error("timed out waiting for capture to stop")]
     StopTimeout,
     #[error(
@@ -106,6 +108,13 @@ impl Diagnostic for LiveCaptureError {
             Self::ControlClosed(_) => reason!("capture.control_closed"),
             Self::Indexing(error) => error.diagnostic_or("capture.indexing"),
             Self::InitialSnapshot => reason!("capture.initial_snapshot"),
+            Self::HeaderTooLarge { required, limit } => {
+                reason!(
+                    "capture.header_too_large",
+                    required = *required,
+                    limit = *limit
+                )
+            }
             Self::StopTimeout => reason!("capture.stop_timeout"),
             Self::ProtocolRequired => reason!("capture.protocol_required"),
             Self::ProtocolSchemeMismatch { protocol } => {

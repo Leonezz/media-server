@@ -647,7 +647,16 @@ impl LiveCaptureHandle {
         let moq_verification = drivers::moq_verification(protocol, options.moq_cert_sha256)?;
         let display_name = redact_url(&url);
         let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
-        let feed = Arc::new(Feed::new(format, options.limits, accumulator.stats().2));
+        // Reconstructed inputs (e.g. FLV) already carry a header before
+        // connecting. Charge it before handing ownership to the pull task.
+        let initial_bytes = accumulator.stats().2;
+        if initial_bytes > options.limits.max_bytes {
+            return Err(LiveCaptureError::HeaderTooLarge {
+                required: initial_bytes,
+                limit: options.limits.max_bytes,
+            });
+        }
+        let feed = Arc::new(Feed::new(format, options.limits, initial_bytes));
         let (control_tx, control_rx) = mpsc::channel(16);
         let handle = Arc::new(Self {
             display_name,
@@ -1142,6 +1151,29 @@ mod tests {
         let session = live.snapshot().unwrap();
         assert_eq!(session.source.as_slice(), &raw);
         assert_eq!(session.frames.len() + session.sub_units.len(), 2);
+    }
+
+    #[test]
+    fn a_reconstructed_header_must_fit_before_a_connection_is_started() {
+        for limit in [1, 12] {
+            let err = LiveCaptureHandle::start_with_options(
+                "http://127.0.0.1:1/PRIVATE.flv?sig=PRIVATE",
+                CaptureOptions {
+                    protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
+                    limits: CaptureLimits {
+                        max_bytes: limit,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("the header alone exceeds the budget");
+            assert!(
+                matches!(err, LiveCaptureError::HeaderTooLarge { required: 13, limit: cap } if cap == limit)
+            );
+            assert!(!err.public_message().contains("PRIVATE"));
+        }
     }
 
     #[test]
