@@ -1,6 +1,20 @@
-/* The movie and its five worked examples share one product section. */
+/* The terminal and desktop guides share navigation and figure layouts. */
+.analyzer-guide { padding-block: clamp(3.25rem, 6vw, 6.5rem); }
+#probe-tui { border-top: 1px solid var(--line); }
+#probe-tui .text-link { flex-shrink: 0; margin: 0; min-height: 2.75rem; }
+#probe-tui .command code { text-wrap: balance; }
+#probe-tui .command span { white-space: nowrap; }
+.tui-screen { display: block; cursor: zoom-in; }
+.tui-screen img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: .75rem;
+  box-shadow: 0 1.25rem 3.75rem -1.75rem #123c3059;
+}
+.tui-screen span { display: block; text-align: right; color: var(--green); font-size: .825rem; margin-top: .65rem; }
+.tui-screen:hover span { text-decoration: underline; text-underline-offset: .2rem; }
 #analyzer {
-  padding-block: clamp(3.25rem, 6vw, 6.5rem);
   background: radial-gradient(ellipse 65% 46% at 34% 65%, #e6f9ef, transparent);
   border-bottom: 1px solid var(--line);
 }
@@ -33,7 +47,7 @@
 }
 .analyzer-tabs button:hover { color: var(--green); }
 .analyzer-tabs [aria-selected=true] { color: var(--green); border-color: var(--green); }
-#analyzer figure {
+.analyzer-guide figure {
   margin: 2rem 0 0;
   display: grid;
   grid-template-columns: minmax(0, 2.15fr) minmax(16rem, 1fr);
@@ -82,11 +96,11 @@
   font-size: .825rem;
 }
 .analyzer-zoom:hover span { background: var(--green); }
-#analyzer small { color: var(--green); font: 550 .875rem/1.5 var(--mono); }
-#analyzer h3 { font-size: clamp(1.375rem, .9rem + 1.1vw, 2rem); letter-spacing: -.025em; line-height: 1.28; margin: .85rem 0; text-wrap: balance; }
-#analyzer p:not(.eyebrow) { color: var(--text); line-height: 1.7; text-wrap: pretty; }
-#analyzer .how, #analyzer details { font-size: .925rem; }
-#analyzer .how { margin-top: 1.3rem; padding-top: 1.1rem; border-top: 1px solid var(--line); }
+.analyzer-guide small { color: var(--green); font: 550 .875rem/1.5 var(--mono); }
+.analyzer-guide h3 { font-size: clamp(1.375rem, .9rem + 1.1vw, 2rem); letter-spacing: -.025em; line-height: 1.28; margin: .85rem 0; text-wrap: balance; }
+.analyzer-guide p:not(.eyebrow) { color: var(--text); line-height: 1.7; text-wrap: pretty; }
+.analyzer-guide .how, #analyzer details { font-size: .925rem; }
+.analyzer-guide .how { margin-top: 1.3rem; padding-top: 1.1rem; border-top: 1px solid var(--line); }
 #analyzer summary { font-weight: 560; padding-block: .75rem; }
 #analyzer summary::after { content: '+'; margin-left: .7em; }
 #analyzer [open] summary::after { content: '−'; }
@@ -107,15 +121,16 @@
 .analyzer-resources .command { margin-bottom: .9rem; max-width: 44rem; }
 .analyzer-press-links { gap: .5rem 1.5rem; flex-wrap: wrap; margin-top: .75rem; }
 @media (max-width: 950px) {
-  #analyzer figure { grid-template-columns: minmax(0, 1.65fr) minmax(14rem, 1fr); gap: 3%; }
-  #analyzer .how { margin-top: .75rem; padding-top: .75rem; }
+  .analyzer-guide figure { grid-template-columns: minmax(0, 1.65fr) minmax(14rem, 1fr); gap: 3%; }
+  #probe-tui figure { grid-template-columns: minmax(0, 1fr); gap: 1.4rem; }
+  .analyzer-guide .how { margin-top: .75rem; padding-top: .75rem; }
   .analyzer-resources { column-gap: 1.2rem; }
 }
 @media (max-width: 760px) {
   .analyzer-intro { align-items: start; flex-direction: column; }
   .analyzer-install { flex-direction: row; flex-wrap: wrap; }
   .analyzer-install .button { flex: none; max-width: none; }
-  #analyzer figure { grid-template-columns: minmax(0, 1fr); gap: 1.4rem; margin-top: 1.5rem; }
+  .analyzer-guide figure { grid-template-columns: minmax(0, 1fr); gap: 1.4rem; margin-top: 1.5rem; }
   .analyzer-tabs { justify-content: space-between; gap: .45rem; margin-top: 1.5rem; }
   .analyzer-tabs button { padding-inline: 0; font-size: .875rem; }
   .analyzer-resources { align-items: stretch; flex-direction: column; gap: 0; margin-top: 1.3rem; }
@@ -128,7 +143,8 @@
 }
 @media (max-width: 520px) {
   .analyzer-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: .3rem; border: 0; }
+  #probe-tui .analyzer-tabs { grid-template-columns: 1.3fr 1fr 1fr; grid-auto-rows: minmax(2.75rem, auto); }
   .analyzer-tabs button { border: 1px solid var(--line); border-radius: .5rem; padding: .7rem 0; }
   .analyzer-tabs [aria-selected=true] { border-color: var(--green); background: #eefaf4; }
-  #analyzer figure { scroll-margin-top: 7.5rem; }
+  .analyzer-guide figure { scroll-margin-top: 7.5rem; }
 }
