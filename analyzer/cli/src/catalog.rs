@@ -295,6 +295,7 @@ pub fn capabilities(
                 json!({
                     "id": p.id, "label": p.label(), "schemes": p.schemes,
                     "strip_transport": p.supports_strip(), "format": p.input_format(),
+                    "cert_sha256": analyzer_live::capture::supports_certificate_pins(p),
                 })
             })
             .collect();

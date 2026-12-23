@@ -260,6 +260,10 @@ impl ProbeError {
             | Self::Usage(_)
             | Self::Expand(_)
             | Self::DurationOverflow
+            | Self::Capture(
+                LiveCaptureError::CertificatePinsUnsupported
+                | LiveCaptureError::InvalidCertificatePin { .. },
+            )
             | Self::Analyze(
                 AnalyzerError::InvalidRange(_)
                 | AnalyzerError::FilterSyntax { .. }

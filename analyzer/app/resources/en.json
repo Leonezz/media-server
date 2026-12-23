@@ -409,6 +409,8 @@
   "capture_indexing": "Could not index the capture. Earlier records remain available.",
   "capture_init": "Missing moov. Open an HLS or DASH manifest, or select the local initialization segment and media fragments together.",
   "capture_limit": "Capture limit reached",
+  "capture_pin_invalid": "A certificate pin must contain exactly 64 hexadecimal digits",
+  "capture_pins_unsupported": "Only MoQ capture accepts certificate pins",
   "capture_protocol_mismatch": "%{protocol} does not match this URL scheme",
   "capture_protocol_required": "Select a protocol for HTTP or HTTPS URLs (HTTP-FLV, HTTP-fMP4, HLS, DASH, or MoQ for HTTPS)",
   "capture_queue_closed": "Capture control queue closed",

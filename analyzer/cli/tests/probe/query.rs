@@ -22,6 +22,9 @@ fn discovery_matches_the_installed_registries_and_source_inventory() {
             expected
         );
     }
+    for entry in data["protocols"].as_array().unwrap() {
+        assert_eq!(entry["cert_sha256"], entry["id"] == "moq");
+    }
     let installed: Vec<_> = analyzer_inputs::codecs::available().collect();
     let entries = data["codecs"].as_array().unwrap();
     assert_eq!(entries.len(), installed.len());

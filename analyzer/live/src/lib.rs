@@ -977,6 +977,7 @@ mod tests {
                     protocol: Some(analyzer_inputs::protocols::HTTP_FLV),
                     limits: exact,
                     strip_transport: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1025,6 +1026,7 @@ mod tests {
                         ..exact
                     },
                     strip_transport: true,
+                    ..Default::default()
                 },
             )
             .unwrap();

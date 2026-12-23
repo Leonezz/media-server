@@ -26,6 +26,9 @@ pub struct Request {
     /// Required for HTTP(S). Other protocols can be derived from the scheme.
     #[arg(long, value_parser = parse_protocol)]
     pub protocol: Option<LiveProtocol>,
+    /// Pin a MoQ leaf certificate (64 hex digits). Repeat for rotation. Defaults to system roots.
+    #[arg(long = "cert-sha256", value_name = "HEX")]
+    cert_sha256: Vec<String>,
     /// Omit connection records while keeping media and manifest records.
     #[arg(long)]
     pub strip_transport: bool,
@@ -139,6 +142,7 @@ impl Request {
             CaptureOptions {
                 protocol: self.protocol,
                 strip_transport: self.strip_transport,
+                moq_cert_sha256: self.cert_sha256,
                 limits,
             },
         )?;

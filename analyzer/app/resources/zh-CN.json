@@ -409,6 +409,8 @@
   "capture_indexing": "直播索引失败，已保留此前的记录。",
   "capture_init": "缺少 moov，请打开 HLS/DASH 清单或同时选择本地初始化段与媒体分片",
   "capture_limit": "已达采集上限",
+  "capture_pin_invalid": "证书指纹必须为 64 位十六进制字符",
+  "capture_pins_unsupported": "仅 MoQ 采集支持指定证书指纹",
   "capture_protocol_mismatch": "%{protocol} 与当前地址的协议头不匹配",
   "capture_protocol_required": "HTTP 或 HTTPS 地址需要明确选择协议（HTTP-FLV、HTTP-fMP4、HLS、DASH，或 HTTPS 下的 MoQ）",
   "capture_queue_closed": "采集控制队列已关闭",
