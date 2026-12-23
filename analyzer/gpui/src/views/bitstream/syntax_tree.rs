@@ -400,7 +400,7 @@ impl BitstreamView {
                     }),
             )
             .children(self.comparison.as_ref().map(path::comparison_strip))
-            .child(self.outline_rows(view, visible_nodes, cx));
+            .child(self.outline_rows(view, visible_nodes, None, cx));
 
         let right_pane =
             self.render_right_data_pane(view, data_mode, selected_node, reveal_byte, window, cx);
@@ -541,6 +541,7 @@ impl BitstreamView {
         &self,
         view: &Arc<InspectView>,
         visible_nodes: OutlineRows,
+        keep_visible: Option<usize>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         use crate::components::slots::RowScroll;
@@ -609,6 +610,23 @@ impl BitstreamView {
             .min_h_0()
             .w_full()
             .pr(Scrollbar::width())
+            .when_some(keep_visible, |el, row| {
+                // Opening the time calculation can shrink this list. Check the
+                // previous viewport before the list measures the new one, and
+                // leave a reader who scrolled away from the selection alone.
+                let handle = self.tree_scroll.clone();
+                el.on_prepaint(move |bounds, _, _| {
+                    let base = handle.0.borrow().base_handle.clone();
+                    let height = crate::design::metrics().row;
+                    let y = base.offset().y + height * row;
+                    if y >= px(0.)
+                        && y + height <= base.bounds().size.height
+                        && y + height > bounds.size.height
+                    {
+                        handle.scroll_to_item(row, ScrollStrategy::Nearest);
+                    }
+                })
+            })
             .child(list)
             .child(RowScroll::scrollbar("syntax-vertical", &self.tree_scroll))
     }
@@ -669,7 +687,8 @@ impl BitstreamView {
         let hidden = selected.is_some() && row.is_none();
         let services = self.services.clone();
         let m = crate::design::metrics();
-        let (title, caption) = match selected.and_then(|id| view.tree.get(id)) {
+        let field = selected.and_then(|id| view.tree.get(id));
+        let (title, caption) = match field {
             Some(node) => {
                 let value = node.formatted_value();
                 let mut title = node.display_name().into_owned();
@@ -677,14 +696,27 @@ impl BitstreamView {
                     title.push_str("  ·  ");
                     title.push_str(&value);
                 }
-                let span = crate::components::outline::length(
-                    node.span.effective_bits as usize,
-                    node.span.start.bit,
-                );
-                let mut caption = format!(
-                    "@{}:{}  ·  {span}",
-                    node.span.start.byte, node.span.start.bit
-                );
+                let mut caption = if node.span.effective_bits == 0 {
+                    if node.coding == wire_codec::BitCoding::Arithmetic {
+                        t!("bitstream_arithmetic").into_owned()
+                    } else {
+                        t!("hex_derived").into_owned()
+                    }
+                } else {
+                    let projection = tab.byte_projection(view);
+                    let range = projection.describe_field(node.span.byte_range());
+                    format!(
+                        "{} bit · {} · {} · {}",
+                        node.span.effective_bits,
+                        projection.domain.label(),
+                        range,
+                        t!(
+                            "inspector_local_position",
+                            byte = node.span.start.byte,
+                            bit = node.span.start.bit
+                        )
+                    )
+                };
                 if let Some(meaning) = node.meaning.as_deref() {
                     caption.push_str("  ·  ");
                     caption.push_str(meaning);
@@ -696,44 +728,59 @@ impl BitstreamView {
                 t!("bitstream_select_details").into_owned(),
             ),
         };
-        let hint = format!("{title}\n{caption}");
+        // The ruler represents the active parse buffer. A field's physical
+        // source can be fragmented or decoded and is described separately.
+        let total = view.raw_bytes.len();
+        let local = field
+            .filter(|node| node.span.effective_bits > 0)
+            .map(|node| node.span.byte_range())
+            .filter(|r| !r.is_empty() && r.end <= total && r.len() < total);
+        let path = field.and_then(|node| node.parent).map(|id| {
+            view.tree
+                .ancestors_and_self(id)
+                .into_iter()
+                .filter_map(|n| view.tree.get(n))
+                .map(|n| n.display_name().into_owned())
+                .collect::<Vec<_>>()
+                .join(" › ")
+        });
+        let mut hint = path.as_ref().map_or_else(
+            || format!("{title}\n{caption}"),
+            |p| format!("{p}\n{title}\n{caption}"),
+        );
+        if let Some(range) = &local {
+            hint.push('\n');
+            hint.push_str(&t!(
+                "inspector_local_range",
+                start = range.start,
+                end = range.end,
+                total = total
+            ));
+        }
         shell
             .when_some(
                 attachments::controls(&self.services, tab),
                 |el, controls| el.child(toolbar("timing-attachments").child(controls)),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .h(m.toolbar)
-                    .px_2()
-                    .bg(colors::bg_surface())
-                    .border_b_1()
-                    .border_color(colors::border())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(crate::design::metrics().small)
-                    .text_color(colors::text_secondary())
-                    .child(div().min_w_0().truncate().child(view.label.clone()))
-                    .when(hidden, |bar| {
-                        bar.child(
-                            crate::components::tool("reveal-timing-field")
-                                .label(t!("bitstream_reveal"))
-                                .on_click(move |_, w, cx| {
-                                    services.dispatch(AppCommand::RevealSyntaxField, Some(w), cx)
-                                }),
-                        )
-                    }),
-            )
-            .child(self.outline_rows(view, rows, cx))
+            .when(hidden, |el| {
+                el.child(
+                    toolbar("timing-reveal").child(
+                        crate::components::tool("reveal-timing-field")
+                            .label(t!("bitstream_reveal"))
+                            .on_click(move |_, w, cx| {
+                                services.dispatch(AppCommand::RevealSyntaxField, Some(w), cx)
+                            }),
+                    ),
+                )
+            })
+            .child(self.outline_rows(view, rows, row, cx))
             .child(
                 div()
                     .id("timing-field-readout")
+                    .relative()
                     .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                     .flex_none()
-                    .h(m.row * 2.2)
+                    .h(m.row * if path.is_some() { 3. } else { 2.2 })
                     .border_t_1()
                     .border_color(colors::border())
                     .px_2()
@@ -742,6 +789,35 @@ impl BitstreamView {
                     .justify_center()
                     .gap_1()
                     .text_size(m.small)
+                    .when_some(local, |el, r| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w_full()
+                                .h(px(3.))
+                                .overflow_hidden()
+                                .bg(colors::border())
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .h_full()
+                                        .min_w(px(1.))
+                                        .bg(colors::accent())
+                                        .left(gpui::relative(r.start as f32 / total as f32))
+                                        .w(gpui::relative(r.len() as f32 / total as f32)),
+                                ),
+                        )
+                    })
+                    .when_some(path, |el, path| {
+                        el.child(
+                            div()
+                                .truncate()
+                                .text_color(colors::text_secondary())
+                                .child(path),
+                        )
+                    })
                     .child(div().truncate().text_color(colors::accent()).child(title))
                     .child(
                         div()

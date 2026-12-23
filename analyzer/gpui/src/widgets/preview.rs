@@ -43,7 +43,7 @@ pub(super) fn render(
         .filter(|_| !unmatched)
         .and_then(|id| tab.session.frame(id));
     let mut details = String::new();
-    let mut timing = String::new();
+    let mut timing = Vec::new();
     let mut warning = false;
     let mut image = None;
     let message = if let Some(frame) = frame {
@@ -53,16 +53,28 @@ pub(super) fn render(
             analyzer_app::frame_badge(&tab.session, frame),
             frame.codec.short_name()
         );
-        let point = analyzer_app::TimingPoint::new(&tab.session, frame.id);
-        let mut parts = Vec::new();
+        if timing_view {
+            details = match &tab.stage_data {
+                StageDataKind::Audio { .. } => t!("inspector_audio_preview").into_owned(),
+                StageDataKind::Video { meta, .. } => {
+                    let mut title = t!("inspector_video_preview").into_owned();
+                    if let Some((width, height)) = meta.dimensions {
+                        title.push_str(&format!(" · {width} × {height}"));
+                    }
+                    title
+                }
+                _ => t!("inspector_video_preview").into_owned(),
+            };
+        }
+        let point = (!timing_view)
+            .then(|| analyzer_app::TimingPoint::new(&tab.session, frame.id))
+            .flatten();
         if let Some(pts) = point.as_ref().and_then(|p| p.pts) {
-            parts.push(format!("PTS {}", analyzer_app::format_micros(pts)));
+            timing.push(("PTS", analyzer_app::format_micros(pts)));
         }
         if let Some(dts) = point.and_then(|p| p.dts) {
-            parts.push(format!("DTS {}", analyzer_app::format_micros(dts)));
+            timing.push(("DTS", analyzer_app::format_micros(dts)));
         }
-        parts.push(format!("{} B", tab.session.frame_byte_len(frame.id)));
-        timing = parts.join(" · ");
         warning = frame.is_corrupted || frame.is_error_propagated;
         if matches!(tab.stage_data, StageDataKind::Video { .. }) {
             match store.comparison_picture(tab) {
@@ -123,6 +135,14 @@ pub(super) fn render(
     };
 
     let more = services.clone();
+    let reading = if timing_view {
+        store.audio_for(tab).and_then(Result::ok).and_then(|a| {
+            let index = crate::views::audio::frame::channel_index(services, tab, a, cx);
+            crate::stores::viewport::ChannelReading::at(tab, a, index)
+        })
+    } else {
+        None
+    };
     let view = match tab.comparison_view() {
         AnalysisView::Timing => AnalysisView::Bitstream,
         view => view,
@@ -192,13 +212,40 @@ pub(super) fn render(
                         tool("open-preview-view")
                             .label(t!("preview_view", target = view.label()).into_owned())
                             .on_click(move |_, w, cx| {
+                                if view == AnalysisView::Audio
+                                    && let Some(reading) = reading.clone()
+                                {
+                                    crate::views::audio::frame::choose_channel(
+                                        &more, reading, false, cx,
+                                    );
+                                }
                                 more.dispatch(AppCommand::SetAnalysisView(view), Some(w), cx);
                             }),
                     )
                 }),
         )
         .child(canvas)
-        .when(!timing_view, |el| {
+        .when_some(frame, |el, frame| {
+            if timing_view {
+                let fields: Vec<_> = super::inspector::record_sizes(&tab.session, frame.id)
+                    .skip(1)
+                    .collect();
+                return el.when(!fields.is_empty(), |el| {
+                    el.child(
+                        super::inspector::group().children(
+                            fields
+                                .into_iter()
+                                .map(|(label, n)| super::inspector::value(label, n)),
+                        ),
+                    )
+                });
+            }
+            let caption = timing
+                .into_iter()
+                .map(|(key, value)| format!("{key} {value}"))
+                .chain([format!("{} B", tab.session.frame_byte_len(frame.id))])
+                .collect::<Vec<_>>()
+                .join(" · ");
             el.child(
                 div()
                     .flex_none()
@@ -206,7 +253,7 @@ pub(super) fn render(
                     .py_1()
                     .truncate()
                     .text_color(colors::text_secondary())
-                    .child(timing),
+                    .child(caption),
             )
         })
 }

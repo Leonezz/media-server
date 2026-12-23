@@ -1016,8 +1016,10 @@ mod tests {
         assert_eq!(data.context_sample(id, 1920), Some(1920));
         assert_eq!(data.context_sample(id, 2880), None);
         data.pcm.samples[..960 * 2].fill(1.);
-        assert_eq!(data.span_rms(id, 0), Some(0.5_f32.sqrt()));
-        assert_eq!(data.span_rms(id, 2), None);
+        let levels = data.span_levels(id, 0).unwrap();
+        assert_eq!(levels.rms, 0.5_f32.sqrt());
+        assert_eq!(levels.peak, 1.);
+        assert_eq!(data.span_levels(id, 2), None);
     }
 
     #[test]

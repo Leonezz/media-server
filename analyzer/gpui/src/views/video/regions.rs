@@ -11,8 +11,9 @@ use gpui::Div;
 use super::{matrix::Grid, *};
 use crate::{
     components::{heading, readout, segmented},
+    design::layout::InspectorLayout,
     stores::viewport::BlockOverlay,
-    widgets::inspector::{group, note, value},
+    widgets::inspector::{facts, group, note, value},
 };
 
 pub(super) fn controls(services: &AppServices, video: &VideoViewport) -> Div {
@@ -88,13 +89,19 @@ fn picture_link(
     )
 }
 
-fn references_panel(services: &AppServices, id: FrameId, details: &RegionDetails, cx: &App) -> Div {
+fn references_panel(
+    services: &AppServices,
+    id: FrameId,
+    details: &RegionDetails,
+    layout: InspectorLayout,
+    cx: &App,
+) -> Div {
     let store = services.engine.read(cx);
     let session = &store.active_tab().session;
-    let mut panel = group()
+    let panel = group()
         .child(heading(t!("region_slot")))
         .child(note(t!("region_slot_use")));
-    for (n, slot) in details.slots.iter().enumerate() {
+    let slots = details.slots.iter().enumerate().map(|(n, slot)| {
         let active = slot.motion.is_some();
         let mut row = div()
             .flex_none()
@@ -131,9 +138,18 @@ fn references_panel(services: &AppServices, id: FrameId, details: &RegionDetails
                     .child(vector(mv)),
             );
         }
-        panel = panel.child(row);
-    }
-    panel.child(users(services, id, details.picture, cx))
+        row
+    });
+    panel
+        .child(
+            div()
+                .w_full()
+                .grid()
+                .grid_cols(layout.columns(200., details.slots.len()))
+                .gap_1()
+                .children(slots),
+        )
+        .child(users(services, id, details.picture, cx))
 }
 
 /// Hidden pictures can be referenced, but have no preview to probe.
@@ -246,6 +262,7 @@ pub(super) fn inspect(
     id: FrameId,
     probe: &dyn RegionProbe,
     point: Point,
+    panel_layout: InspectorLayout,
     cx: &App,
 ) -> Div {
     let mut panel = div().flex_none().flex().flex_col().w_full();
@@ -253,18 +270,20 @@ pub(super) fn inspect(
     let Some(details) = probe.details(point) else {
         return panel;
     };
-    let mut block = group().child(value(t!("pixel_prediction"), details.mode));
+    let mut fields = vec![(t!("pixel_prediction"), details.mode.to_owned())];
     if let Some(layout) = probe.layout(point) {
-        block = block
-            .child(value(t!("region_predict"), bounds(layout.prediction)))
-            .child(value(t!("region_transform"), bounds(layout.transform)));
+        fields.push((t!("region_predict"), bounds(layout.prediction)));
+        fields.push((t!("region_transform"), bounds(layout.transform)));
     }
-    for (key, text) in &details.fields {
-        block = block.child(value(*key, text.clone()));
-    }
-    panel = panel.child(block);
+    fields.extend(
+        details
+            .fields
+            .iter()
+            .map(|(key, text)| ((*key).into(), text.clone())),
+    );
+    let mut block = group().child(facts(panel_layout, fields));
     if video.locked.is_none() {
-        return panel.child(group().child(note(t!("pixel_help"))));
+        return panel.child(block.child(note(t!("pixel_help"))));
     }
     if let Some(origin) = probe.origin(point)
         && origin
@@ -272,7 +291,7 @@ pub(super) fn inspect(
             .is_some()
     {
         let svc = services.clone();
-        panel = panel.child(
+        block = block.child(
             Button::new("region-source")
                 .xsmall()
                 .outline()
@@ -286,7 +305,9 @@ pub(super) fn inspect(
                 }),
         );
     }
-    panel = panel.child(references_panel(services, id, &details, cx));
+    panel = panel
+        .child(block)
+        .child(references_panel(services, id, &details, panel_layout, cx));
     let store = services.engine.read(cx);
     let Some(DecodeState::Ready(frame)) = store.active_decode_state() else {
         return panel;
@@ -351,8 +372,8 @@ pub(super) fn inspect(
                 rect.x + trace.selected as u32 % stride,
                 rect.y + trace.selected as u32 / stride,
             );
-            for (key, text) in &trace.fields {
-                sample = sample.child(value(*key, text.clone()));
+            if !trace.fields.is_empty() {
+                sample = sample.child(facts(panel_layout, trace.fields.iter().cloned()));
             }
             if trace.resampling.is_some()
                 && let Some(out) = probe
@@ -375,6 +396,7 @@ pub(super) fn inspect(
                 crop,
                 frame,
                 trace,
+                panel_layout,
             ))
         }
         Err(error) => panel.child(sample.child(note(match error {
@@ -466,6 +488,7 @@ fn samples(
     crop: BlockRect,
     frame: &DecodedVideoFrame,
     trace: SampleEvidence,
+    panel_layout: InspectorLayout,
 ) -> Div {
     let depth = frame.source_bit_depth;
     let layout = frame.layout;
@@ -533,6 +556,8 @@ fn samples(
     // A matrix may share its caption with a scalar or another prediction input.
     // Identify the rendered cells independently of translated labels.
     let mut grid_count = 0usize;
+    let columns = (panel_layout.content / 140.).floor().clamp(1., 4.) as u16;
+    let extent = panel_layout.column_width(columns, 8.).min(225.);
     let mut grid =
         |title: String, values: Vec<i32>, signed: bool, surface: Surface, marker: Option<usize>| {
             let viewport = services.viewport.clone();
@@ -562,8 +587,7 @@ fn samples(
                 .map(ToString::to_string)
                 .unwrap_or_default();
             let native = Grid {
-                width: 128.,
-                height: 104.,
+                side: extent,
                 columns: side,
                 values,
                 selected,
@@ -575,7 +599,7 @@ fn samples(
             let caption = format!("{title} · {detail}");
             div()
                 .flex_none()
-                .w(px(128.))
+                .w(px(extent))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -601,7 +625,7 @@ fn samples(
                 }))
         };
     let unsigned = |v: &[u16]| v.iter().copied().map(i32::from).collect();
-    let matrices = || div().flex_none().flex().flex_wrap().gap_2().py_1();
+    let matrices = || div().w_full().flex_none().flex().flex_wrap().gap_2().py_1();
     if let Some(error) = trace.input_error {
         panel = panel
             .child(heading(t!("region_taps")))
@@ -617,6 +641,7 @@ fn samples(
     for (index, input) in trace.inputs.iter().enumerate() {
         let mut source = div()
             .id(("region-input", index))
+            .w_full()
             .flex_none()
             .flex()
             .flex_col()

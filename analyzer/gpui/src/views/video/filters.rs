@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::matrix::{Grid, component_picker, select, sign_key};
+use super::matrix::{Grid, select, sign_key};
 use crate::{
     components::{choice, control_group, icon_button, tool},
     design::colors,
@@ -10,7 +10,7 @@ use crate::{
 };
 use analyzer_app::{FilterReport, FilterStep, ReconstructionSelection, project_filters};
 use analyzer_playback::prediction::PredictionTrace;
-use gpui::{AnyElement, Div, Hsla, IntoElement, ParentElement, Styled, assets::IconName, div, px};
+use gpui::{AnyElement, Div, Hsla, IntoElement, ParentElement, Styled, assets::IconName, div};
 use gpui_kit::component::button::Button;
 use rust_i18n::t;
 
@@ -35,18 +35,7 @@ fn controls(
     selection: ReconstructionSelection,
     report: Option<&FilterReport>,
 ) -> Div {
-    let (x, y) = trace.visible;
-    let mut controls = row()
-        .child(component_picker(
-            services,
-            selection,
-            trace.reconstruction.layout,
-        ))
-        .child(
-            div()
-                .text_color(colors::warning())
-                .child(t!("filter_view_pixel", x = x, y = y).into_owned()),
-        );
+    let mut controls = row();
     let Some(report) = report else {
         return controls;
     };
@@ -143,10 +132,7 @@ fn panel(
         value.to_string()
     };
     let svc = services.clone();
-    let width = px(grid.width + 14.);
     div()
-        .flex_1()
-        .flex_basis(width)
         .min_w_0()
         .border_1()
         .border_color(colors::border())
@@ -160,11 +146,13 @@ fn panel(
                 .w_full()
                 .flex()
                 .items_center()
+                .gap_x_1()
+                .flex_wrap()
                 .justify_between()
                 .bg(colors::bg_surface())
                 .px_2()
                 .py_1()
-                .child(label)
+                .child(div().min_w_0().child(label))
                 .child(div().text_color(color).child(display)),
         )
         .child(
@@ -182,6 +170,7 @@ pub(super) fn render(
     services: &AppServices,
     trace: &PredictionTrace,
     selection: ReconstructionSelection,
+    layout: crate::design::layout::InspectorLayout,
 ) -> AnyElement {
     let depth = trace.reconstruction.bit_depth;
     let content = div()
@@ -203,12 +192,11 @@ pub(super) fn render(
             } else {
                 colors::config()
             };
+            let columns = if layout.content >= 265. { 3 } else { 1 };
+            let extent = (layout.column_width(columns, 8.) - 12.).clamp(50., 232.);
             let panels = report.matrices.map(|matrix| {
-                // Leave room for four native digits without pushing the
-                // filter parameters below the normal workbench viewport.
                 let grid = Grid {
-                    width: if depth > 8 { 224. } else { 176. },
-                    height: 176.,
+                    side: extent,
                     columns: side,
                     values: matrix.values,
                     selected,
@@ -239,7 +227,14 @@ pub(super) fn render(
                         )
                         .child(div().text_color(colors::text_secondary()).child(sign_key())),
                 )
-                .child(row().children(panels))
+                .child(
+                    div()
+                        .w_full()
+                        .grid()
+                        .grid_cols(columns)
+                        .gap_2()
+                        .children(panels),
+                )
                 .child(
                     div()
                         .text_color(colors::text_secondary())

@@ -940,11 +940,11 @@ mod tests {
                 samples: 3..4,
             },
         ];
-        assert_eq!(data.span_rms(FrameId(1), 0), Some(0.5));
-        assert_eq!(data.span_rms(FrameId(1), 1), Some(0.25));
-        assert_eq!(data.span_rms(FrameId(1), 2), None);
-        assert_eq!(data.span_rms(FrameId(2), 0), None);
-        assert_eq!(data.span_rms(FrameId(3), 0), Some(0.));
+        assert_eq!(data.span_levels(FrameId(1), 0).map(|v| v.rms), Some(0.5));
+        assert_eq!(data.span_levels(FrameId(1), 1).map(|v| v.rms), Some(0.25));
+        assert_eq!(data.span_levels(FrameId(1), 2), None);
+        assert_eq!(data.span_levels(FrameId(2), 0), None);
+        assert_eq!(data.span_levels(FrameId(3), 0).map(|v| v.rms), Some(0.));
         assert_eq!(gap_at(&data, 0..4, 0), Some(0..1));
         assert_eq!(gap_at(&data, 0..4, 2), Some(2..3));
         assert_eq!(gap_at(&data, 0..4, 3), None);
@@ -1099,7 +1099,7 @@ mod tests {
         assert_eq!(right, spectrogram_image(&data, None));
         assert_ne!(right, spectrogram_image(&data, Some(4)));
         assert_eq!(data.frame_sample(1), Some((FrameId(42), 257)));
-        assert!(data.span_rms(FrameId(42), 5).unwrap() > 0.8);
+        assert!(data.span_levels(FrameId(42), 5).unwrap().rms > 0.8);
     }
 
     #[test]

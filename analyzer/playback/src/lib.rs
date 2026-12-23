@@ -12,7 +12,7 @@ use model::{PictureGeometry, PredictionCell, VideoBlock};
 mod audio;
 pub use audio::{AudioOrigin, AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker};
 mod context;
-pub use context::{AudioChannelPlot, AudioContext, AudioSpan};
+pub use context::{AudioChannelPlot, AudioContext, AudioSpan, SpanLevels};
 mod providers;
 pub use providers::{
     AudioCursor, AudioProvider, DecodePurpose, DuplicateProvider, MAX_ANALYSIS_RECORDS, Playback,

@@ -10,20 +10,21 @@ use gpui::{
     App, Div, InteractiveElement, IntoElement, ParentElement, RenderOnce,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
 };
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use rust_i18n::t;
 
 use super::series::SeriesChart;
 use crate::{
     components::{
-        choice,
+        action, choice,
         data::action_row,
         heading, readout,
         slots::{StageSlotContribution, stage_shell::StageSlotLocation},
     },
-    design::{colors, metrics},
+    design::{colors, layout::InspectorLayout, metrics},
     presenters::{contributor::StageContributor, registry::StageRenderContext},
     stores::AppServices,
-    widgets::inspector::{group, note, value},
+    widgets::inspector::{disclosure, facts, group, note, stack},
 };
 
 pub(crate) struct AudioEvidenceContributor;
@@ -34,6 +35,7 @@ struct Evidence {
     probe: Arc<AudioProbe>,
     sample: Option<usize>,
     ranges: Vec<Range<usize>>,
+    samples: usize,
 }
 
 impl Evidence {
@@ -74,6 +76,7 @@ impl Evidence {
             probe,
             sample,
             ranges,
+            samples: count,
         })
     }
 
@@ -216,9 +219,14 @@ impl Evidence {
                 action_row(("audio-source", index), caption.clone())
                     .py_1()
                     .px_0()
+                    .justify_start()
                     .text_size(metrics().small)
                     .text_color(colors::accent())
-                    .child(div().min_w_0().child(caption))
+                    .child(
+                        gpui_kit::component::Icon::new(gpui::assets::IconName::ArrowUpRight)
+                            .size(metrics().small),
+                    )
+                    .child(div().min_w_0().flex_1().child(caption))
                     .on_click(move |_, w, cx| {
                         if evidence.is_current(&svc, cx) {
                             svc.dispatch(AppCommand::RevealAudioSource(src.clone()), Some(w), cx);
@@ -229,11 +237,40 @@ impl Evidence {
         list
     }
 
-    fn details(self: &Arc<Self>, services: &AppServices) -> Div {
-        let mut panel = div().flex_none().flex().flex_col().w_full();
-        let mut summary = group().child(heading(self.probe.title));
-        for (key, text) in &self.probe.fields {
-            summary = summary.child(value(*key, text.clone()));
+    fn details(self: &Arc<Self>, services: &AppServices, layout: InspectorLayout) -> Div {
+        let mut panel = stack();
+        let mut summary = stack().child(heading(self.probe.title));
+        // Use a proportional strip only for disjoint ranges. Shared and
+        // overlapping channel evidence remains listed under its own name.
+        if self.ranges.len() > 1
+            && self
+                .ranges
+                .windows(2)
+                .all(|pair| pair[0].end <= pair[1].start)
+        {
+            let mut strip = div()
+                .relative()
+                .w_full()
+                .h(metrics().small)
+                .bg(colors::bg_canvas());
+            for range in &self.ranges {
+                let ink = if self.matches(range) {
+                    colors::accent()
+                } else {
+                    colors::border_bright()
+                };
+                strip = strip.child(
+                    div()
+                        .absolute()
+                        .h_full()
+                        .left(gpui::relative(range.start as f32 / self.samples as f32))
+                        .w(gpui::relative(range.len() as f32 / self.samples as f32))
+                        .border_r_1()
+                        .border_color(colors::bg_panel())
+                        .bg(ink),
+                );
+            }
+            summary = summary.child(strip);
         }
         if self.sample.is_some()
             && !self.ranges.is_empty()
@@ -241,17 +278,38 @@ impl Evidence {
         {
             summary = summary.child(note(t!("audio_no_region")));
         }
-        panel = panel.child(summary.child(self.sources(services, &self.probe.sources)));
+        panel = panel.child(summary);
         let (summaries, measured) = self.regions();
+        let has_region = !summaries.is_empty() || !measured.is_empty();
         for i in summaries {
-            panel = panel.child(self.region(services, i));
+            panel = panel.child(self.region(services, i, layout, false));
         }
         if !measured.is_empty() {
             panel = panel.child(RegionPicker {
                 evidence: self.clone(),
                 services: services.clone(),
                 measured,
+                layout,
             });
+        }
+        // The region explains the selected sample. Whole-frame metadata
+        // remains accessible without pushing the matching block off screen.
+        if !self.probe.fields.is_empty() || physical_sources(&self.probe.sources).next().is_some() {
+            let frame = stack()
+                .when(!self.probe.fields.is_empty(), |el| {
+                    el.child(facts(layout, self.probe.fields.iter().cloned()))
+                })
+                .child(self.sources(services, &self.probe.sources));
+            if has_region {
+                panel = panel.child(disclosure(
+                    "audio-frame-fields",
+                    t!("inspector_frame_fields"),
+                    format!("#{}", self.frame.0),
+                    frame,
+                ));
+            } else {
+                panel = panel.child(frame);
+            }
         }
         panel
     }
@@ -264,11 +322,20 @@ impl Evidence {
             .partition(|&i| self.probe.regions[i].series.is_empty())
     }
 
-    fn region(self: &Arc<Self>, services: &AppServices, i: usize) -> gpui::Stateful<Div> {
+    fn region(
+        self: &Arc<Self>,
+        services: &AppServices,
+        i: usize,
+        layout: InspectorLayout,
+        picker: bool,
+    ) -> gpui::Stateful<Div> {
         let region = &self.probe.regions[i];
-        let mut section = group()
+        let mut section = stack()
+            .pt_2()
+            .border_t_1()
+            .border_color(colors::border())
             .id(("audio-region", i))
-            .child(heading(region.label.clone()))
+            .when(!picker, |el| el.child(heading(region.label.clone())))
             .child(note(
                 t!(
                     "audio_region_samples",
@@ -277,8 +344,8 @@ impl Evidence {
                 )
                 .into_owned(),
             ));
-        for (key, text) in &region.fields {
-            section = section.child(value(*key, text.clone()));
+        if !region.fields.is_empty() {
+            section = section.child(facts(layout, region.fields.iter().cloned()));
         }
         section.child(self.sources(services, &region.sources))
     }
@@ -291,6 +358,7 @@ struct RegionPicker {
     evidence: Arc<Evidence>,
     services: AppServices,
     measured: Vec<usize>,
+    layout: InspectorLayout,
 }
 
 impl RenderOnce for RegionPicker {
@@ -308,29 +376,40 @@ impl RenderOnce for RegionPicker {
             first
         };
         let mut panel = div().w_full().flex_none().flex().flex_col();
-        if self.measured.len() > 1 {
-            let mut options = div().w_full().flex().flex_wrap().gap_1().px_2().pt_2();
-            for i in self.measured {
-                let title = self.evidence.probe.regions[i].label.clone();
-                let state = selected.clone();
-                options = options.child(
-                    choice(("audio-measurement", i), current == i)
-                        .accessibility_label(t!("audio_region_show", name = title).into_owned())
-                        .label(title)
-                        .on_click(move |_, _, cx| {
-                            state.update(cx, |selection, cx| {
-                                *selection = i;
-                                cx.notify();
-                            })
-                        }),
-                );
-            }
-            panel = panel.child(options);
+        let picker = self.measured.len() > 1;
+        if picker {
+            let labels = self
+                .measured
+                .into_iter()
+                .map(|i| (i, self.evidence.probe.regions[i].label.clone()))
+                .collect::<Vec<_>>();
+            let title = self.evidence.probe.regions[current].label.clone();
+            let options = action("audio-measurement")
+                .max_w_full()
+                .label(title.clone())
+                .dropdown_caret(true)
+                .accessibility_label(t!("audio_region_show", name = title).into_owned())
+                .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |mut menu, _, _| {
+                    for (i, label) in labels.iter().cloned() {
+                        let state = selected.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(current == i).on_click(
+                            move |_, _, cx| {
+                                state.update(cx, |v, cx| {
+                                    *v = i;
+                                    cx.notify()
+                                })
+                            },
+                        ));
+                    }
+                    menu
+                });
+            panel = panel.child(div().w_full().py_1().child(options));
         }
-        let charts = SeriesChart::for_region(&self.evidence.probe, current, window, cx);
+        let charts =
+            SeriesChart::for_region(&self.evidence.probe, current, self.layout, window, cx);
         panel.child(
             self.evidence
-                .region(&self.services, current)
+                .region(&self.services, current, self.layout, picker)
                 .children(charts),
         )
     }
@@ -371,12 +450,34 @@ impl StageContributor for AudioEvidenceContributor {
         )]
     }
 
-    fn inspect(&self, ctx: &StageRenderContext<'_>, cx: &App) -> Option<gpui::AnyElement> {
+    fn inspect(
+        &self,
+        ctx: &StageRenderContext<'_>,
+        layout: InspectorLayout,
+        cx: &App,
+    ) -> Option<gpui::AnyElement> {
         let StageDataKind::Audio { .. } = ctx.stage else {
             return None;
         };
         let evidence = Arc::new(Evidence::active(ctx.services, cx)?);
-        Some(evidence.details(ctx.services).into_any_element())
+        let summary = evidence
+            .ranges
+            .iter()
+            .find(|range| evidence.matches(range))
+            .map_or_else(
+                || evidence.probe.title.to_string(),
+                |r| t!("audio_region_samples", first = r.start, last = r.end - 1).into_owned(),
+            );
+        Some(
+            group()
+                .child(disclosure(
+                    "audio-coded-source",
+                    t!("inspector_encoded"),
+                    summary,
+                    evidence.details(ctx.services, layout),
+                ))
+                .into_any_element(),
+        )
     }
 }
 

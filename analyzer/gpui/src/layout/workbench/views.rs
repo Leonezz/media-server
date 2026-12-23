@@ -80,6 +80,7 @@ pub(super) struct ViewShell {
     overview_bounds: crate::components::workspace::PanelBounds,
     timing: FocusHandle,
     timing_bounds: crate::components::workspace::PanelBounds,
+    evidence_bounds: crate::components::workspace::PanelBounds,
     timing_viewport: timing::Viewport,
     axis: FocusHandle,
     guide: Option<Entity<GuideStrip>>,
@@ -126,6 +127,7 @@ impl ViewShell {
             overview_bounds: Default::default(),
             timing: cx.focus_handle(),
             timing_bounds: Default::default(),
+            evidence_bounds: Default::default(),
             timing_viewport: Default::default(),
             axis: cx.focus_handle(),
             guide: None,
@@ -611,7 +613,7 @@ impl AnalyzerWorkbench {
         }
     }
 
-    fn timing_inspector(&self, cx: &Context<Self>) -> Div {
+    fn timing_inspector(&self, window: &Window, cx: &Context<Self>) -> Div {
         let paired = self
             .services
             .engine
@@ -622,21 +624,34 @@ impl AnalyzerWorkbench {
         let owner = cx.weak_entity();
         let preview = self.preview_active(cx);
         let services = self.services.clone();
-        div()
+        let (width, height) = self.views.evidence_bounds.logical(window);
+        let tab = services.engine.read(cx).active_tab();
+        let label = tab
+            .inspect_view
+            .as_ref()
+            .filter(|_| !preview)
+            .map(|view| view.label.clone());
+        let timing = if paired {
+            None
+        } else {
+            crate::widgets::inspector::timing(&services, preview, width, height, cx)
+        };
+        let panel = div()
             .size_full()
             .flex()
             .flex_col()
             .bg(colors::bg_panel())
             .child(
                 div()
-                    .h(metrics().toolbar)
+                    .min_h(metrics().toolbar + px(4.))
                     .flex_none()
-                    .px_2()
+                    .px(metrics().padding)
                     .border_b_1()
                     .border_color(colors::border())
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
                     .when(!paired, |el| {
                         el.child(segmented(
                             "timing-evidence",
@@ -657,10 +672,31 @@ impl AnalyzerWorkbench {
                     })
                     .when(paired, |el| el.child(t!("workbench_compare")))
                     .child(
-                        icon_button(
-                            "timing-details",
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(metrics().small)
+                            .text_color(colors::text_secondary())
+                            .when_some(label, |el, label| {
+                                el.child(
+                                    crate::components::readout("timing-source", label.clone())
+                                        .truncate()
+                                        .child(label.clone())
+                                        .tooltip(move |w, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                label.clone(),
+                                            )
+                                            .build(w, cx)
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        toolbar_icon(
+                            tool("timing-details"),
                             IconName::ArrowUpRight,
                             t!("workbench_in_bitstream"),
+                            width < 389.,
                         )
                         .on_click(move |_, w, cx| {
                             let anchor = services.engine.read(cx).active_tab().selection.anchor;
@@ -675,6 +711,7 @@ impl AnalyzerWorkbench {
                         }),
                     ),
             )
+            .children(timing)
             .child(
                 div()
                     .flex_1()
@@ -683,7 +720,8 @@ impl AnalyzerWorkbench {
                     .overflow_hidden()
                     .when(preview, |el| el.child(self.stage.clone()))
                     .when(!preview, |el| el.child(self.bitstream.clone())),
-            )
+            );
+        self.views.evidence_bounds.measure(panel)
     }
 
     fn content(
@@ -735,7 +773,7 @@ impl AnalyzerWorkbench {
             region(&self.inspector_focus(view, cx), window)
                 .size_full()
                 .when(view == AnalysisView::Timing, |el| {
-                    el.child(self.timing_inspector(cx))
+                    el.child(self.timing_inspector(window, cx))
                 })
                 .when(view != AnalysisView::Timing, |el| {
                     el.child(self.inspector.clone())

@@ -1,3 +1,4 @@
+mod block_detail;
 mod blocks;
 mod coordinates;
 mod dependencies;

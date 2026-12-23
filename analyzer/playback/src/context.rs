@@ -36,6 +36,14 @@ pub struct AudioContext {
     pub skipped: usize,
 }
 
+/// Linear, relative to full scale. Both statistics cover exactly the same
+/// sample ranges, excluding any padding for missing audio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpanLevels {
+    pub peak: f32,
+    pub rms: f32,
+}
+
 impl AudioContext {
     pub fn samples(&self) -> usize {
         self.pcm
@@ -64,13 +72,14 @@ impl AudioContext {
             })
     }
 
-    /// RMS of just the retained part of a frame. The interval never
+    /// Levels of just the retained part of a frame. The interval never
     /// includes the synthetic samples used for playback across a gap.
-    pub fn span_rms(&self, id: FrameId, channel: usize) -> Option<f32> {
+    pub fn span_levels(&self, id: FrameId, channel: usize) -> Option<SpanLevels> {
         let stride = self.pcm.layout.len();
         if channel >= stride {
             return None;
         }
+        let mut peak = 0_f32;
         let mut sum = 0.;
         let mut count = 0;
         for span in self.frame_spans(id) {
@@ -79,12 +88,21 @@ impl AudioContext {
                 return None;
             }
             count += range.len();
-            sum += self.pcm.samples[range.start * stride..range.end * stride]
-                .chunks_exact(stride)
-                .map(|s| f64::from(s[channel]).powi(2))
-                .sum::<f64>();
+            for sample in
+                self.pcm.samples[range.start * stride..range.end * stride].chunks_exact(stride)
+            {
+                let value = sample[channel];
+                if !value.is_finite() {
+                    return None;
+                }
+                peak = peak.max(value.abs());
+                sum += f64::from(value).powi(2);
+            }
         }
-        (count > 0).then(|| (sum / count as f64).sqrt() as f32)
+        (count > 0).then(|| SpanLevels {
+            peak,
+            rms: (sum / count as f64).sqrt() as f32,
+        })
     }
 
     pub fn frequency_hz(&self, bin: usize) -> Option<f64> {
