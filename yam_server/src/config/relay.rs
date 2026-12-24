@@ -1,6 +1,6 @@
 //! Trusted local configuration only. Clients cannot select an outbound URL.
 use serde::Deserialize;
-use stream_relay::{MAX_JOBS, Pull, Push, RelayPlan, Transfer};
+use stream_relay::{Direction, MAX_JOBS, Pull, Push, RelayPlan, Transfer};
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, reason};
 
@@ -8,13 +8,6 @@ use super::{AppResult, RawAppConfig};
 
 const FIELD: &str = "relay.jobs";
 const MAX_INPUT: usize = 256 * 1024;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Direction {
-    Pull,
-    Push,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

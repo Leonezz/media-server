@@ -1,9 +1,9 @@
-use stream_relay::{JobPhase, JobStatus, JobWatcher, RelayPlan, RelayService, Transfer};
+use stream_relay::{JobMonitor, JobPhase, JobStatus, RelayPlan, RelayService, Transfer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 
-async fn wait(status: &mut JobWatcher, phase: JobPhase) -> JobStatus {
+async fn wait(status: &mut JobMonitor, phase: JobPhase) -> JobStatus {
     match timeout(
         LIMIT,
         status.wait_for(|s| s.phase == phase || s.phase == JobPhase::Failed),

@@ -3,6 +3,7 @@
 use std::{collections::HashMap, fmt};
 
 use stream_center::{events::PublicationId, stream_center::StreamCenterHandle};
+use stream_types::StreamIdentifier;
 use tokio::{
     sync::watch,
     task::{JoinError, JoinSet},
@@ -12,7 +13,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use yams_diagnostics::{Diagnostic, DiagnosticReport, Reason, log_failure, reason};
 
-use crate::{RelayError, RelayPlan, SessionEnd, Transfer, retry::Backoff, session::Attempt};
+use crate::{
+    Direction, Protocol, RelayError, RelayPlan, SessionEnd, Transfer, retry::Backoff,
+    session::Attempt,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JobPhase {
@@ -31,6 +35,7 @@ pub enum JobPhase {
 #[derive(Clone, Debug, Default)]
 pub struct JobStatus {
     pub phase: JobPhase,
+    /// Client attempts, including media probing before any transport dial.
     pub attempts: u64,
     pub retries: u64,
     pub session_id: Option<Uuid>,
@@ -42,14 +47,22 @@ pub struct JobStatus {
     pub retry_at: Option<Instant>,
 }
 
-/// Never lend a watch guard to observers. Holding one across an await would
-/// block synchronous updates from the media worker, including during shutdown.
+/// Read-only descriptor and latest status. Retaining a view does not keep the
+/// route, its credentials, the publisher or the worker alive.
 #[derive(Clone)]
-pub struct JobWatcher(watch::Receiver<JobStatus>);
+pub struct JobMonitor {
+    pub id: String,
+    pub local: StreamIdentifier,
+    pub direction: Direction,
+    pub protocol: Protocol,
+    status: watch::Receiver<JobStatus>,
+}
 
-impl JobWatcher {
+impl JobMonitor {
+    /// Return an owned value so observers cannot hold a watch read guard
+    /// across an await and block the worker that updates it.
     pub fn snapshot(&self) -> JobStatus {
-        self.0.borrow().clone()
+        self.status.borrow().clone()
     }
 
     pub async fn wait_for(
@@ -57,11 +70,11 @@ impl JobWatcher {
         mut ready: impl FnMut(&JobStatus) -> bool,
     ) -> Result<JobStatus, watch::error::RecvError> {
         loop {
-            let status = self.0.borrow_and_update().clone();
+            let status = self.status.borrow_and_update().clone();
             if ready(&status) {
                 return Ok(status);
             }
-            self.0.changed().await?;
+            self.status.changed().await?;
         }
     }
 }
@@ -125,11 +138,12 @@ impl RelayService {
         Self { center, jobs }
     }
 
-    pub fn watch(&self, id: &str) -> Option<JobWatcher> {
-        self.jobs
-            .iter()
-            .find(|job| job.id == id)
-            .map(|job| JobWatcher(job.status.subscribe()))
+    pub fn watch(&self, id: &str) -> Option<JobMonitor> {
+        self.jobs.iter().find(|job| job.id == id).map(Job::monitor)
+    }
+
+    pub fn monitors(&self) -> Vec<JobMonitor> {
+        self.jobs.iter().map(Job::monitor).collect()
     }
 
     /// A terminal route failure leaves other jobs and the host running. Even
@@ -185,6 +199,20 @@ fn status_code(error: &RelayError, fallback: &'static str) -> &'static str {
 }
 
 impl Job {
+    fn monitor(&self) -> JobMonitor {
+        let (direction, protocol) = match &self.transfer {
+            Transfer::Pull(pull) => (Direction::Pull, pull.protocol()),
+            Transfer::Push(push) => (Direction::Push, push.protocol()),
+        };
+        JobMonitor {
+            id: self.id.clone(),
+            local: self.transfer.local().clone(),
+            direction,
+            protocol,
+            status: self.status.subscribe(),
+        }
+    }
+
     async fn run(
         &self,
         center: &StreamCenterHandle,
@@ -286,7 +314,13 @@ mod tests {
     #[tokio::test]
     async fn observers_see_owned_values_and_the_final_state_after_close() {
         let (tx, rx) = watch::channel(JobStatus::default());
-        let mut watcher = JobWatcher(rx);
+        let mut watcher = JobMonitor {
+            id: "camera".into(),
+            local: StreamIdentifier::new("live".into(), "camera".into()).unwrap(),
+            direction: Direction::Pull,
+            protocol: Protocol::Rtmp,
+            status: rx,
+        };
         let original = watcher.snapshot();
         tx.send_modify(|s| s.phase = JobPhase::Delivering);
         drop(tx);

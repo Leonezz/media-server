@@ -92,6 +92,7 @@ jobs:
             check_deps "$package" 'stream-center|stream-relay'
           done
           check_deps stream-center 'stream-relay|client-utils|[a-z0-9-]+-client'
+          check_deps http-server 'stream-relay|rtmp-client|rtsp-client|httpflv-client'
           cargo check --target-dir "$MIN_TARGET" -p stream-relay --no-default-features
           cargo check -p stream-relay
           check_deps stun-server 'webrtc-proto|turn-client|stream-center|codec-common'
