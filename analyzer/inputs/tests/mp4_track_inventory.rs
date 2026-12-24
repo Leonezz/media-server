@@ -1462,6 +1462,128 @@ fn many_free_boxes_before_a_track_preserve_its_inspectable_byte_ranges() {
 }
 
 #[test]
+fn hevc_preview_follows_the_slice_pps_instead_of_the_first_array_entry() {
+    use analyzer_inputs::{DecoderParameters, Inputs};
+    use codec_hevc::{
+        hvcc::HevcDecoderConfigurationRecord,
+        params::{HevcPps, HevcPpsId, HevcSps, HevcSpsId, HevcVps, HevcVpsId},
+    };
+    use mp4_formats::boxes::HevcSampleEntryKind;
+
+    let movie = Inputs::from_bytes(
+        "single.mp4",
+        include_bytes!("../../decode/tests/nclx-hevc.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
+    let config = movie
+        .source
+        .slice_bytes(movie.frames[0].payload_range.clone())
+        .unwrap();
+    let payload = movie
+        .source
+        .slice(movie.frames[1].payload_range.clone())
+        .unwrap();
+    for internal in [false, true] {
+        // The IDR selects PPS 0. Put an unrelated chain with the opposite
+        // base-layer declaration in front of each array.
+        let mut cfg = HevcDecoderConfigurationRecord::decode_exact(config.clone()).unwrap();
+        if !internal {
+            let mut vps = cfg.arrays[0].nalus[0].to_vec();
+            vps[2] &= !8;
+            cfg.arrays[0].nalus[0] = vps.into();
+        }
+        let vps = HevcVps {
+            vps_id: HevcVpsId::try_new(1).unwrap(),
+            base_layer_internal_flag: !internal,
+            ..Default::default()
+        };
+        let side = NonZeroU32::new(64).unwrap();
+        let sps = HevcSps {
+            vps_id: vps.vps_id,
+            sps_id: HevcSpsId::try_new(1).unwrap(),
+            ..HevcSps::minimal_main(side, side, Default::default())
+        };
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            sps_id: sps.sps_id,
+            ..Default::default()
+        };
+        for (array, extra) in
+            cfg.arrays
+                .iter_mut()
+                .zip([vps.to_nalu(), sps.to_nalu(), pps.to_nalu()])
+        {
+            array.nalus.insert(0, extra.encode_to_bytes().unwrap());
+        }
+        let entry = SampleEntry::Hevc {
+            kind: HevcSampleEntryKind::Hvc1,
+            visual: VisualSampleEntryHeader::new(64, 64),
+            hvcc: cfg.encode_to_bytes().unwrap(),
+            pasp: None,
+            btrt: None,
+            visual_ext: Default::default(),
+        };
+        let mut moov = MovieBox {
+            mvhd: MovieHeaderBox {
+                next_track_id: 2,
+                ..Default::default()
+            },
+            tracks: vec![make_track(
+                TrackHeaderBox::default_video(1, 64, 64, 40),
+                HandlerType::Video,
+                "HEVC",
+                *b"und",
+                1000,
+                40,
+                single_stbl(entry, vec![payload.len() as u32], 40, 0),
+            )],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        let offset = build_mp4(&moov, payload).len() - payload.len();
+        moov.tracks[0].mdia.minf.stbl.stco.offsets[0] = offset as u64;
+        let session = Inputs::from_bytes("chains.mp4", build_mp4(&moov, payload), None).unwrap();
+        let track = &session.tracks[0];
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        assert_eq!(
+            session
+                .hevc_decoder_parameters(id)
+                .unwrap()
+                .base_layer
+                .present(),
+            internal
+        );
+        let caps = session.track_capabilities(track.id).unwrap();
+        assert_eq!(caps, &track.container_info.as_ref().unwrap().capabilities);
+        assert!(caps.indexed && caps.syntax_inspectable);
+        assert_eq!(caps.preview_compatible, internal, "{caps:?}");
+        assert_eq!(caps.reason.is_none(), internal);
+
+        let mut upper = payload.to_vec();
+        // Four-byte size, then the second NAL header byte carries layer id 1.
+        upper[5] |= 8;
+        let s = Inputs::from_bytes("upper.mp4", build_mp4(&moov, &upper), None).unwrap();
+        let caps = s.track_capabilities(track.id).unwrap();
+        assert!(caps.demux_supported && caps.syntax_inspectable);
+        assert!(!caps.indexed && !caps.preview_compatible);
+        assert!(
+            matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
+            if limit.kind().as_str() == "unsupported_hevc_base_layer")
+        );
+    }
+}
+
+#[test]
 fn prores_uses_frame_headers_without_synthesizing_a_configuration_or_hiding_a_damaged_picture() {
     use mp4_formats::boxes::{ColourInformationBox, ColourType, ProResSampleEntryKind};
     let sample: &[u8] = &[

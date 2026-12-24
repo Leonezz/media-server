@@ -265,24 +265,11 @@ impl State {
             TrackKind::Audio if self.codec.id().is_some() => FrameKind::Audio,
             _ => FrameKind::Unit,
         };
-        let caps = &mut records.capabilities[self.id.0 as usize];
-        caps.indexed = true;
-        if caps.reason.is_none() {
-            caps.reason = self.limit.clone();
-        }
-        if self.invalid && caps.reason.is_none() {
-            let code = if self.configuration.is_some() {
-                "invalid_codec_config"
-            } else {
-                "missing_codec_config"
-            };
-            caps.reason = Some(TrackCapabilityReason::InvalidDecoderConfig { code: code.into() });
-        }
-        caps.preview_compatible = caps.reason.is_none();
         for (index, extent) in data.block.frames.into_iter().enumerate() {
             let range = absolute(start + data.block_offset, extent);
             let id = frame_id(draft)?;
             let mut unit = self.index(draft, id, bytes.slice(range.clone()), range.clone(), kind);
+            self.note_sample(&mut records.capabilities[self.id.0 as usize], unit.kind);
             unit.damaged |= self.invalid;
             if unit.kind == FrameKind::VideoKey {
                 if unit.damaged {
@@ -331,6 +318,36 @@ impl State {
         }
         super::time::discard(records, count, data.discard_padding_ns);
         Ok(())
+    }
+
+    fn note_sample(&self, caps: &mut TrackCapabilities, kind: FrameKind) {
+        if self.codec == HEVC && kind == FrameKind::Unit {
+            crate::ingest::note_hevc_auxiliary(caps);
+            return;
+        }
+        let first = !caps.indexed;
+        caps.indexed = true;
+        // A hard restriction survives subsequent configuration changes.
+        if !caps.demux_supported || !hevc_provisional(caps.reason.as_ref()) {
+            return;
+        }
+        if self.invalid {
+            let code = if self.configuration.is_some() {
+                "invalid_codec_config"
+            } else {
+                "missing_codec_config"
+            };
+            caps.reason = Some(TrackCapabilityReason::InvalidDecoderConfig { code: code.into() });
+        } else if first
+            || caps.reason.is_none()
+            || matches!(
+                self.limit,
+                Some(TrackCapabilityReason::InvalidDecoderConfig { .. })
+            )
+        {
+            caps.reason.clone_from(&self.limit);
+        }
+        caps.preview_compatible = caps.reason.is_none();
     }
 
     fn index(

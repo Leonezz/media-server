@@ -847,6 +847,11 @@ impl Track {
             capabilities.indexed = true;
             capabilities.preview_compatible =
                 capabilities.demux_supported && capabilities.reason.is_none();
+        } else if indexed.kind == FrameKind::Unit
+            && indexed.codec == crate::codecs::HEVC
+            && let Some(info) = &mut track.container_info
+        {
+            super::note_hevc_auxiliary(&mut info.capabilities);
         }
         if indexed.kind == FrameKind::VideoKey {
             self.gop = self.gop.saturating_add(1);

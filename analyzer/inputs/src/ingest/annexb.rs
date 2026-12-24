@@ -56,6 +56,7 @@ pub(super) fn ingest_annexb_observed(
     };
 
     let mut frame_dts_ms = 0i64;
+    let mut indexed = false;
     let mut gop_index = 0u32;
     let mut avc = codec_h264::picture::PictureBoundary::default();
     let mut fields = FieldPairing::default();
@@ -178,10 +179,21 @@ pub(super) fn ingest_annexb_observed(
         draft.sub_units.push(unit);
 
         if starts_picture {
+            indexed = true;
             frame_dts_ms += 33;
         }
     }
 
+    if is_hevc {
+        draft.container_configs.annex_b = Some(Box::new(crate::TrackCapabilities {
+            discovered: true,
+            demux_supported: true,
+            indexed,
+            syntax_inspectable: true,
+            preview_compatible: indexed,
+            reason: (!indexed).then(crate::codecs::hevc_base_layer),
+        }));
+    }
     Ok(draft)
 }
 
@@ -769,6 +781,36 @@ mod tests {
             assert_eq!(frame.dts_ms, 0);
             assert_eq!(frame.kind == FrameKind::VideoKey, ty <= 21);
             assert_eq!(frame.gop_index, u32::from(ty <= 21));
+        }
+    }
+
+    #[test]
+    fn hevc_preview_reports_external_or_missing_base_pictures_without_a_sample_entry() {
+        use codec_hevc::params::HevcVps;
+        use wire_codec::WireEncode;
+
+        let upper = &[0x26, 9, 0x80][..];
+        for (internal, has_base) in [(false, true), (true, true), (true, false)] {
+            let vps = HevcVps {
+                base_layer_internal_flag: internal,
+                ..Default::default()
+            }
+            .to_nalu()
+            .encode_to_bytes()
+            .unwrap();
+            let mut units = vec![vps.as_ref(), HEVC_SPS, HEVC_PPS, upper];
+            if has_base {
+                units.push(HEVC_IDR0);
+            }
+            let s = stream(crate::formats::HEVC_ANNEX_B, &units);
+            let caps = s.track_capabilities(s.tracks[0].id).unwrap();
+            assert!(caps.discovered && caps.demux_supported && caps.syntax_inspectable);
+            assert_eq!(caps.indexed, has_base);
+            assert_eq!(caps.preview_compatible, internal && has_base);
+            assert_eq!(
+                caps.reason,
+                (!(internal && has_base)).then(crate::codecs::hevc_base_layer)
+            );
         }
     }
 

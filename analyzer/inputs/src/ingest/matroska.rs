@@ -105,6 +105,12 @@ impl Records {
     pub(crate) fn capabilities(&self, id: TrackId) -> Option<&crate::TrackCapabilities> {
         self.capabilities.get(id.0 as usize)
     }
+    pub(crate) fn capabilities_mut(
+        &mut self,
+        id: TrackId,
+    ) -> Option<&mut crate::TrackCapabilities> {
+        self.capabilities.get_mut(id.0 as usize)
+    }
     pub(crate) fn sample(&self, id: FrameId) -> Option<&MatroskaSample> {
         self.samples.get(id.0 as usize)?.as_ref()
     }

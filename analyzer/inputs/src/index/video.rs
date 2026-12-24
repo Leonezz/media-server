@@ -15,6 +15,7 @@ use imbl::HashMap;
 pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,
     lists: Lists,
+    hevc: HashMap<TrackId, Option<crate::TrackCapabilityReason>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,8 +115,68 @@ impl Lists {
 }
 
 impl NalVideo {
+    // Keep one result per resolved track. Missing entries still use the
+    // declaration, e.g. damaged pictures without a usable slice header.
+    fn observe_hevc(&mut self, record: RecordContext<'_>) {
+        let frame = record.frame;
+        if frame.codec != crate::codecs::HEVC
+            || !(record.format == crate::formats::MP4
+                || record.format == crate::formats::MATROSKA
+                || record.format == crate::formats::HEVC_ANNEX_B)
+            || matches!(self.hevc.get(&frame.track_id), Some(Some(_)))
+        {
+            return;
+        }
+        let Some(picture) = self.lists.references.picture(frame.id) else {
+            return;
+        };
+        let Some(active) = references::selected_hevc(picture, |id| {
+            let first = record.units.get(id.0 as usize)?;
+            Some(
+                self.parameters(frame.track_id)?
+                    .at_frame(first.frame_id, first.byte_range.start)
+                    .hevc(),
+            )
+        }) else {
+            return;
+        };
+        let reason = crate::codecs::hevc_limit(active.base_layer.present(), Some(active.sequence))
+            .or_else(|| {
+                (!active.supports_reconstruction).then(|| {
+                    crate::TrackCapabilityReason::InvalidDecoderConfig {
+                        code: "inconsistent_hevc_parameters".into(),
+                    }
+                })
+            });
+        if reason.is_some() || !self.hevc.contains_key(&frame.track_id) {
+            self.hevc.insert(frame.track_id, reason);
+        }
+    }
+
     pub(super) fn parameters(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {
         self.lists.parameters.get(&track)
+    }
+}
+
+impl super::SessionIndex {
+    pub(crate) fn resolve_video_preview(&self, draft: &mut crate::ingest::IngestDraft) {
+        let Some(video) = self.video(crate::codecs::HEVC_ID) else {
+            return;
+        };
+        for (&id, active) in &video.hevc {
+            let Some(caps) = crate::ingest::track_capabilities_mut(draft, id) else {
+                continue;
+            };
+            // The selected PPS supersedes the provisional hvcC format,
+            // never an invalid configuration or a container restriction.
+            if caps.indexed
+                && caps.demux_supported
+                && crate::codecs::hevc_provisional(caps.reason.as_ref())
+            {
+                caps.reason.clone_from(active);
+                caps.preview_compatible = caps.reason.is_none();
+            }
+        }
     }
 }
 impl VideoAnalyzer for NalVideo {
@@ -135,6 +196,7 @@ impl VideoAnalyzer for NalVideo {
     ) -> AnalyzerResult<Option<FrameId>> {
         self.configs.record(graph, record)?;
         let recovered = self.lists.observe(record, graph);
+        self.observe_hevc(record);
         // A container key flag remains visible on the source record. An
         // active reference to an earlier picture rules out a cold restart.
         let id = record.frame.id;
