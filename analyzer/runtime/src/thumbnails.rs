@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use analyzer_core::{AnalysisSession, FrameId, FrameKind};
-use analyzer_playback::VideoCursor;
+use analyzer_playback::{
+    VideoCursor,
+    display::{DisplayBounds, DisplayCursor},
+};
 use image::{
     Rgba, RgbaImage,
     imageops::{FilterType, resize},
@@ -23,15 +26,12 @@ impl From<FrameId> for ThumbnailRequest {
 }
 
 impl ThumbnailRequest {
-    fn size(self, width: u32, height: u32) -> (u32, u32) {
-        let (max_w, max_h) = match self {
-            Self::Timeline(_) => (96., 54.),
-            Self::Card(_) => (256., 144.),
-            Self::Poster(_) => (960., 540.),
-        };
-        let scale = (max_w / width as f32).min(max_h / height as f32).min(1.);
-        let scaled = |dim| ((dim as f32 * scale).round() as u32).max(1);
-        (scaled(width), scaled(height))
+    fn bounds(self) -> DisplayBounds {
+        match self {
+            Self::Timeline(_) => DisplayBounds::new(96, 54),
+            Self::Card(_) => DisplayBounds::new(256, 144),
+            Self::Poster(_) => DisplayBounds::new(960, 540),
+        }
     }
 }
 
@@ -47,11 +47,12 @@ pub fn build<K: Copy + Into<ThumbnailRequest>>(
 ) -> Vec<(K, Option<RgbaImage>)> {
     let stopped = || cancelled.load(Ordering::Relaxed);
     let mut decoder = playback.video();
+    let mut display = playback.display();
     ids.iter()
         .copied()
         .take_while(|_| !stopped())
         .map_while(|id| {
-            let image = thumbnail(session, &mut decoder, id.into(), stopped);
+            let image = thumbnail(session, &mut decoder, &mut display, id.into(), stopped);
             (!stopped()).then_some((id, image))
         })
         .collect()
@@ -60,6 +61,7 @@ pub fn build<K: Copy + Into<ThumbnailRequest>>(
 fn thumbnail(
     session: &AnalysisSession,
     decoder: &mut VideoCursor,
+    display: &mut DisplayCursor,
     request: ThumbnailRequest,
     stopped: impl Fn() -> bool,
 ) -> Option<RgbaImage> {
@@ -70,7 +72,10 @@ fn thumbnail(
     if record.is_corrupted || !matches!(record.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
         return None;
     }
-    if !decoder.supports_thumbnail(session, id) {
+    if let Some(image) = crate::display::render(display, session, id, request.bounds(), &stopped) {
+        return Some(image);
+    }
+    if stopped() || !decoder.supports_thumbnail(session, id) {
         return None;
     }
     let state = decoder.decode_thumbnail(session, id, &stopped);
@@ -78,7 +83,7 @@ fn thumbnail(
     if stopped() {
         return None;
     }
-    let (width, height) = request.size(frame.width, frame.height);
+    let (width, height) = request.bounds().fit(frame.width, frame.height)?;
     // Sample at twice the thumbnail resolution. This avoids allocating and
     // converting a full-size BGRA image for every 4K/8K keyframe.
     let sw = (2 * width).min(frame.width);
@@ -129,11 +134,44 @@ mod tests {
     fn preview_geometry_matches_its_surface_without_upscaling() {
         let id = FrameId(42);
         let poster = ThumbnailRequest::Poster(id);
-        assert_eq!(poster.size(3840, 2160), (960, 540));
-        assert_eq!(poster.size(640, 360), (640, 360));
-        assert_eq!(poster.size(1080, 1920), (304, 540));
-        assert_eq!(ThumbnailRequest::Card(id).size(3840, 2160), (256, 144));
-        assert_eq!(ThumbnailRequest::from(id).size(3840, 2160), (96, 54));
+        assert_eq!(poster.bounds().fit(3840, 2160), Some((960, 540)));
+        assert_eq!(poster.bounds().fit(640, 360), Some((640, 360)));
+        assert_eq!(poster.bounds().fit(1080, 1920), Some((304, 540)));
+        assert_eq!(
+            ThumbnailRequest::Card(id).bounds().fit(3840, 2160),
+            Some((256, 144))
+        );
+        assert_eq!(
+            ThumbnailRequest::from(id).bounds().fit(3840, 2160),
+            Some((96, 54))
+        );
+    }
+
+    #[test]
+    fn display_only_thumbnails_respect_the_target_and_reject_damaged_pictures() {
+        let mut session = analyzer_inputs::Inputs::from_bytes(
+            "test.flv",
+            analyzer_decode::build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
+        let playback = crate::display::tests::display(analyzer_playback::Playback::default());
+        let id = FrameId(3);
+        let requests = [
+            ThumbnailRequest::Timeline(id),
+            ThumbnailRequest::Card(id),
+            ThumbnailRequest::Poster(id),
+        ];
+        let cancel = AtomicBool::new(false);
+        let images = build(playback, &session, &requests, &cancel);
+        for (request, image) in images {
+            assert_eq!(
+                image.unwrap().dimensions(),
+                request.bounds().fit(1280, 720).unwrap()
+            );
+        }
+        session.frames[3].is_error_propagated = true;
+        assert!(build(playback, &session, &[id], &cancel)[0].1.is_none());
     }
 
     #[test]

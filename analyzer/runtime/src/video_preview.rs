@@ -11,7 +11,9 @@ use std::{
 
 use analyzer_app::VideoStep;
 use analyzer_core::{AnalysisSession, FrameId};
-use analyzer_playback::{ChannelView, DecodeState, FrameError, Playback, VideoCursor};
+use analyzer_playback::{
+    ChannelView, DecodeState, FrameError, Playback, VideoCursor, display::DisplayCursor,
+};
 use image::RgbaImage;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
@@ -42,6 +44,7 @@ impl Diagnostic for PreviewError {
 pub struct PreviewCursor {
     session: Arc<AnalysisSession>,
     decoder: VideoCursor,
+    display: DisplayCursor,
     pending: BTreeMap<FrameId, Result<RgbaImage, PreviewError>>,
 }
 
@@ -50,6 +53,7 @@ impl PreviewCursor {
         Self {
             session,
             decoder: playback.video(),
+            display: playback.display(),
             pending: BTreeMap::new(),
         }
     }
@@ -95,6 +99,18 @@ impl PreviewCursor {
         id: FrameId,
         stopped: impl Fn() -> bool,
     ) -> Result<RgbaImage, PreviewError> {
+        if let Some(image) = crate::display::render(
+            &mut self.display,
+            &self.session,
+            id,
+            crate::display::PREVIEW,
+            &stopped,
+        ) {
+            return Ok(image);
+        }
+        if stopped() {
+            return Err(PreviewError::Cancelled);
+        }
         let state = self.decoder.decode_thumbnail(&self.session, id, &stopped);
         if stopped() {
             return Err(PreviewError::Cancelled);
@@ -108,15 +124,13 @@ impl PreviewCursor {
             } => return Err(reason.into()),
         };
         let (w, h) = (frame.width, frame.height);
-        if w == 0 || h == 0 {
-            return Err(PreviewError::Surface);
-        }
-        let image = if w <= 1920 && h <= 1080 {
+        let size = crate::display::PREVIEW
+            .fit(w, h)
+            .ok_or(PreviewError::Surface)?;
+        let image = if size == (w, h) {
             RgbaImage::from_raw(w, h, frame.to_bgra(ChannelView::Rgb))
         } else {
-            let scale = (1920. / w as f64).min(1080. / h as f64);
-            let scaled = |n: u32| (n as f64 * scale).round().max(1.) as u32;
-            super::thumbnails::sample_picture(&frame, scaled(w), scaled(h), &stopped)
+            super::thumbnails::sample_picture(&frame, size.0, size.1, &stopped)
         };
         if stopped() {
             Err(PreviewError::Cancelled)
@@ -131,6 +145,33 @@ mod tests {
     use super::*;
     use analyzer_app::{SessionId, SessionState};
     use analyzer_inputs::Inputs;
+
+    #[test]
+    fn display_only_frames_survive_reordering_and_declined_frames_use_native_pixels() {
+        use crate::display::tests::display;
+        let bytes = include_bytes!("../../decode/tests/vp8.ivf");
+        let session = Arc::new(Inputs::from_bytes("v.ivf", bytes.as_slice().into(), None).unwrap());
+        let stop = AtomicBool::new(false);
+        let step = |id| VideoStep::at_record(&session, FrameId(id));
+        let mut preview = PreviewCursor::new(display(Playback::default()), session.clone());
+        let third = preview.picture(step(2), &[step(1)], &stop).unwrap();
+        let second = preview.picture(step(1), &[], &stop).unwrap();
+        assert_eq!(third.get_pixel(0, 0).0, [2, 0, 0, 255]);
+        assert_eq!(second.get_pixel(0, 0).0, [1, 0, 0, 255]);
+        let software = analyzer_decode::playback();
+        let mut mixed = PreviewCursor::new(display(software), session.clone());
+        let mut reference = PreviewCursor::new(software, session.clone());
+        assert_eq!(
+            mixed.picture(step(0), &[], &stop).unwrap(),
+            reference.picture(step(0), &[], &stop).unwrap(),
+        );
+        assert_eq!(mixed.picture(step(1), &[], &stop).unwrap(), second);
+        stop.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            mixed.picture(step(2), &[], &stop),
+            Err(PreviewError::Cancelled)
+        ));
+    }
 
     #[test]
     fn reordered_surfaces_are_reused_and_cancelled_work_cannot_publish() {
@@ -165,6 +206,12 @@ mod tests {
         let original = Inputs::from_bytes("v.ivf", bytes.clone().into(), None).unwrap();
         bytes[original.frames[1].payload_range.start] &= !0x10;
         let session = Inputs::from_bytes("v.ivf", bytes.into(), None).unwrap();
+        assert!(
+            crate::display::tests::display(Playback::default())
+                .display()
+                .render(&session, FrameId(1), crate::display::PREVIEW, || false)
+                .is_none()
+        );
         let track = session.frames[0].track_id;
         let tab = SessionState::new(SessionId(4), "v".into(), None, false, session).0;
         let steps: Vec<_> = tab.video_steps(track, None).take(2).collect();

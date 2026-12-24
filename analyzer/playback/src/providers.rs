@@ -1,5 +1,6 @@
 //! A checked, immutable selection of linked backends. Each job obtains its own
 //! cursors. A source declaration alone never makes a backend available.
+use crate::display::{DisplayBackend, DisplayCursor};
 use crate::prediction::PredictionTrace;
 use analyzer_core::{AnalysisSession, CodecId, ExpansionError, FrameId, InspectView};
 use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
@@ -138,6 +139,7 @@ pub struct DuplicateProvider(pub CodecId);
 pub struct Playback {
     videos: &'static [VideoProvider],
     audios: &'static [AudioProvider],
+    display: Option<fn() -> Box<dyn DisplayBackend>>,
 }
 
 impl Playback {
@@ -154,7 +156,22 @@ impl Playback {
                 return Err(DuplicateProvider(id));
             }
         }
-        Ok(Self { videos, audios })
+        Ok(Self {
+            videos,
+            audios,
+            display: None,
+        })
+    }
+
+    /// The host may supply an independent renderer. It cannot register a
+    /// reconstruction backend or change the evidence available to an inspector.
+    pub fn with_display(mut self, create: fn() -> Box<dyn DisplayBackend>) -> Self {
+        self.display = Some(create);
+        self
+    }
+
+    pub fn display(self) -> DisplayCursor {
+        DisplayCursor::new(self.display)
     }
 
     /// Whether the host supplied any reconstruction backends at all.
@@ -162,7 +179,8 @@ impl Playback {
         self.videos.is_empty() && self.audios.is_empty()
     }
 
-    /// A picture can only be reused with the immutable set that produced it.
+    /// Only reconstruction providers participate in native picture reuse.
+    /// Display surfaces never enter the reconstruction cache.
     pub fn same_set(self, other: Self) -> bool {
         std::ptr::eq(self.videos, other.videos) && std::ptr::eq(self.audios, other.audios)
     }
@@ -179,8 +197,9 @@ impl Playback {
             backend: None,
         }
     }
-    /// Both the input's active descriptions and this host's installed
-    /// providers constrain preview. Neither condition guarantees a good frame.
+    /// Native preview requires compatible active descriptions and an installed
+    /// reconstruction provider. An optional display renderer is checked per
+    /// record and cannot confer a track-wide capability.
     pub fn can_preview(self, track: &analyzer_core::MediaTrack) -> bool {
         if track
             .container_info

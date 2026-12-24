@@ -10,6 +10,45 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
             nearest_keyframe,
         }) => {
             let tab = store.active_tab();
+            if let Some(image) = store.active_render_image() {
+                return div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(StatusBadge::new(t!("preview_display_only")).config())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(colors::text_secondary())
+                                    .child(t!(
+                                        "preview_analysis_unavailable",
+                                        reason = missing_prereq.to_string()
+                                    )),
+                            )
+                            .when_some(tab.selection.selected_frame, |el, frame| {
+                                el.child(crate::widgets::evidence::frame_actions(
+                                    services, tab, frame,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div().w_full().flex_1().min_h_0().relative().child(
+                            gpui::img(image)
+                                .size_full()
+                                .absolute()
+                                .object_fit(gpui::ObjectFit::Contain),
+                        ),
+                    )
+                    .into_any_element();
+            }
             let capability = tab
                 .selection
                 .selected_frame

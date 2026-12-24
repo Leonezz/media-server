@@ -3,6 +3,7 @@
 
 use std::{any::Any, fmt::Debug, sync::Arc};
 pub mod dependencies;
+pub mod display;
 pub mod model;
 pub mod prediction;
 pub mod reconstruction;

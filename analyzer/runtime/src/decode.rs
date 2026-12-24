@@ -10,7 +10,7 @@ use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
 use analyzer_core::{AnalysisSession, FrameId, SourceId};
 use analyzer_playback::{
     AudioAnalysis, AudioCursor, AudioDecoder, ChannelView, DecodeResult, DecodeState, Playback,
-    PredictionError, VideoCursor, YuvHistogram,
+    PredictionError, VideoCursor, YuvHistogram, display::DisplayCursor,
 };
 use analyzer_playback::{
     prediction::PredictionTrace, reconstruction::Component, regions::SampleEvidence,
@@ -154,6 +154,11 @@ pub struct RenderedPicture {
 }
 
 impl RenderedPicture {
+    /// Display-only output never changes the native result or its dimensions.
+    pub fn display_only(&self) -> bool {
+        self.bgra.is_some() && self.picture.state.frame().is_none()
+    }
+
     pub fn summary(&self) -> DecodeSummary {
         let frame = self.picture.state.frame();
         DecodeSummary {
@@ -191,6 +196,7 @@ struct Request {
 
 struct SessionDecoders {
     video: VideoCursor,
+    display: DisplayCursor,
     audio: AudioCursor,
 }
 
@@ -330,13 +336,28 @@ impl DecodeJob {
             if cancelled() {
                 return None;
             }
-            let bgra = picture.state.frame().filter(|_| render).and_then(|frame| {
+            let bgra = if !render {
+                None
+            } else if let Some(frame) = picture.state.frame() {
                 #[cfg(feature = "diagnostics")]
                 let _convert = tracing::trace_span!(target: "analyzer::perf", "BGRA conversion",
                     width = frame.width, height = frame.height)
                 .entered();
                 RgbaImage::from_raw(frame.width, frame.height, frame.to_bgra(channel))
-            });
+            } else if !self.reference_only && key.action.is_none() && channel == ChannelView::Rgb {
+                crate::display::render(
+                    &mut self.decoders.display,
+                    &session,
+                    key.frame_id,
+                    crate::display::PREVIEW,
+                    cancelled,
+                )
+            } else {
+                None
+            };
+            if cancelled() {
+                return None;
+            }
             Some(DecodeOutput::Video(RenderedPicture { key, picture, bgra }))
         })();
         #[cfg(feature = "diagnostics")]
@@ -443,6 +464,7 @@ impl DecodeQueue {
             request,
             decoders: self.idle.remove(&id).unwrap_or_else(|| SessionDecoders {
                 video: self.playback.video(),
+                display: self.playback.display(),
                 audio: self.playback.audio(),
             }),
             cancelled,
@@ -571,6 +593,52 @@ mod tests {
             panic!("expected video output");
         };
         rendered
+    }
+
+    #[test]
+    fn display_only_pixels_never_authorize_native_analysis() {
+        use crate::display::tests::display;
+        let (session, mut key) = fixture();
+        let mut native = DecodeQueue::new(display(analyzer_decode::playback()));
+        native.enqueue(key, session.clone(), None);
+        let job = native.next_job(key.session_id).unwrap();
+        let verified = finish_video(&mut native, job.run());
+        assert!(!verified.display_only());
+        let frame = verified.picture.state.frame().unwrap();
+        assert_eq!(
+            verified.bgra.unwrap().into_raw(),
+            frame.to_bgra(ChannelView::Rgb)
+        );
+        assert!(verified.picture.histogram.is_some());
+        let mut queue = DecodeQueue::new(display(Playback::default()));
+        queue.enqueue(key, session.clone(), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let shown = finish_video(&mut queue, done);
+        assert!(shown.display_only());
+        assert!(shown.bgra.is_some());
+        assert!(matches!(
+            &*shown.picture.state,
+            DecodeState::Undecodable { .. }
+        ));
+        assert!(shown.picture.histogram.is_none());
+        assert!(shown.picture.reference_usage.is_none());
+        assert_eq!(shown.summary().width, 0);
+        assert!(shown.summary().error.is_some());
+        queue.enqueue(key, session.clone(), None);
+        let job = queue.next_job(key.session_id).unwrap();
+        assert!(finish_video(&mut queue, job.run_analysis()).bgra.is_none());
+        queue.enqueue(key, session.clone(), None);
+        let job = queue.next_reference_job().unwrap();
+        assert!(finish_video(&mut queue, job.run()).bgra.is_none());
+        key.mode = DecodeMode::Video(ChannelView::LumaY);
+        queue.enqueue(key, session.clone(), None);
+        let job = queue.next_job(key.session_id).unwrap();
+        assert!(finish_video(&mut queue, job.run()).bgra.is_none());
+        key.mode = DecodeMode::Video(ChannelView::Rgb);
+        key.action = Some(analyzer_core::presentation::DecodeActionId(0));
+        queue.enqueue(key, session, None);
+        let job = queue.next_job(key.session_id).unwrap();
+        assert!(finish_video(&mut queue, job.run()).bgra.is_none());
     }
 
     #[test]

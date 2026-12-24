@@ -977,7 +977,7 @@ mod tests {
             for (key, value) in [
                 ("Sample entry", "vp09"),
                 ("Demuxing", "Supported"),
-                ("Preview", "Unavailable"),
+                ("Native preview", "Unavailable"),
                 ("Capability", expected),
             ] {
                 assert!(rows.iter().any(|row| row.key == key && row.value == value));
@@ -1009,7 +1009,7 @@ mod tests {
         assert_track_status(&indexed, "Indexed · No preview decoder for VP9");
         let row = &indexed.overview().tracks[0];
         assert_eq!(row.indexed_samples, 1);
-        assert_eq!(row.status.as_deref(), Some("Preview unavailable"));
+        assert_eq!(row.status.as_deref(), Some("Native preview unavailable"));
         assert_eq!(
             row.status_reason.as_deref(),
             Some("No preview decoder for VP9")
