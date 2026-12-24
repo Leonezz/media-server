@@ -91,6 +91,10 @@ struct Renderer {
 }
 
 impl DisplayBackend for Renderer {
+    fn prefer_native_still(&self, session: &AnalysisSession, record: FrameId) -> bool {
+        self.active.is_none() && source::small_independent_picture(session, record)
+    }
+
     fn render(
         &mut self,
         session: &AnalysisSession,

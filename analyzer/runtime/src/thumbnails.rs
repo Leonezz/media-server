@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use analyzer_core::{AnalysisSession, FrameId, FrameKind};
 use analyzer_playback::{
-    VideoCursor,
+    DecodeState, VideoCursor,
     display::{DisplayBounds, DisplayCursor},
 };
 use image::{
@@ -52,7 +52,14 @@ pub fn build<K: Copy + Into<ThumbnailRequest>>(
         .copied()
         .take_while(|_| !stopped())
         .map_while(|id| {
-            let image = thumbnail(session, &mut decoder, &mut display, id.into(), stopped);
+            let image = thumbnail(
+                session,
+                &mut decoder,
+                &mut display,
+                id.into(),
+                ids.len() == 1,
+                stopped,
+            );
             (!stopped()).then_some((id, image))
         })
         .collect()
@@ -63,6 +70,7 @@ fn thumbnail(
     decoder: &mut VideoCursor,
     display: &mut DisplayCursor,
     request: ThumbnailRequest,
+    isolated: bool,
     stopped: impl Fn() -> bool,
 ) -> Option<RgbaImage> {
     let (ThumbnailRequest::Timeline(id)
@@ -72,17 +80,29 @@ fn thumbnail(
     if record.is_corrupted || !matches!(record.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
         return None;
     }
-    if let Some(image) = crate::display::render(display, session, id, request.bounds(), &stopped) {
-        return Some(image);
-    }
-    if stopped() || !decoder.supports_thumbnail(session, id) {
-        return None;
-    }
-    let state = decoder.decode_thumbnail(session, id, &stopped);
-    let frame = state.frame()?;
     if stopped() {
         return None;
     }
+    // Only one independent picture can take this shortcut. A batch or a
+    // seek may amortize session setup across several decoder submissions.
+    let native_first =
+        isolated && record.kind == FrameKind::VideoKey && display.prefer_native_still(session, id);
+    let mut render = || crate::display::render(display, session, id, request.bounds(), &stopped);
+    if !native_first && let Some(image) = render() {
+        return Some(image);
+    }
+    let state = (!stopped() && decoder.supports_thumbnail(session, id))
+        .then(|| decoder.decode_thumbnail(session, id, &stopped));
+    if stopped() {
+        return None;
+    }
+    if native_first
+        && !matches!(state, Some(DecodeState::Ready(_)))
+        && let Some(image) = render()
+    {
+        return Some(image);
+    }
+    let frame = state.as_ref()?.frame()?;
     let (width, height) = request.bounds().fit(frame.width(), frame.height())?;
     // Sample at twice the thumbnail resolution. This avoids allocating and
     // converting a full-size BGRA image for every 4K/8K keyframe.
@@ -211,6 +231,67 @@ mod tests {
         }
         session.frames[3].is_error_propagated = true;
         assert!(build(playback, &session, &[id], &cancel)[0].1.is_none());
+    }
+
+    #[test]
+    fn isolated_keys_can_avoid_startup_without_losing_display_only_or_batched_requests() {
+        use analyzer_playback::Playback;
+        use analyzer_playback::display::{DisplayBackend, DisplaySurface};
+
+        struct Cold;
+        impl DisplayBackend for Cold {
+            fn prefer_native_still(&self, _: &AnalysisSession, _: FrameId) -> bool {
+                true
+            }
+
+            fn render(
+                &mut self,
+                _: &AnalysisSession,
+                id: FrameId,
+                _: DisplayBounds,
+                _: &mut dyn FnMut() -> bool,
+            ) -> Option<DisplaySurface> {
+                DisplaySurface::from_bgra(id, 1, 1, vec![1, 2, 3, 255])
+            }
+        }
+        let bytes = include_bytes!("../../decode/tests/open_gop.h265");
+        let session = analyzer_inputs::Inputs::from_source(
+            ByteSource::from_bytes("sample.h265", bytes.as_slice().into()),
+            analyzer_inputs::formats::HEVC_ANNEX_B,
+        )
+        .unwrap();
+        let key = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let delta = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoDelta)
+            .unwrap()
+            .id;
+        let cancel = AtomicBool::new(false);
+        let render = |playback, ids: &[FrameId]| {
+            build(playback, &session, ids, &cancel)
+                .into_iter()
+                .map(|(_, image)| image.unwrap().dimensions())
+                .collect::<Vec<_>>()
+        };
+        let native = analyzer_decode::playback();
+        let combined = native.with_display(|| Box::new(Cold));
+        let expected = render(native, &[key]);
+        assert_ne!(expected, [(1, 1)]);
+        assert_eq!(render(combined, &[key]), expected);
+        assert_eq!(render(combined, &[key, delta]), [(1, 1), (1, 1)]);
+        assert_eq!(render(combined, &[delta]), [(1, 1)]);
+        assert_eq!(
+            render(Playback::default().with_display(|| Box::new(Cold)), &[key]),
+            [(1, 1)]
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(render(combined, &[key]).is_empty());
     }
 
     #[test]

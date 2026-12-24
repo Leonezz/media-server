@@ -62,6 +62,50 @@ fn intact(frame: &MediaFrame) -> bool {
         && matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
 }
 
+/// An isolated small key picture is typically cheaper to reconstruct than
+/// to initialize a decompression session and Metal pipeline for one image.
+/// Use the active sequence, since a track can change size during playback.
+pub(super) fn small_independent_picture(session: &AnalysisSession, id: FrameId) -> bool {
+    const MAX_STILL_PIXELS: u64 = 640 * 360;
+    fn dimensions(session: &AnalysisSession, id: FrameId) -> Option<(u64, u64)> {
+        let picture = session.picture_references(id)?;
+        match session.frame(id)?.codec.id()? {
+            codecs::AVC_ID => {
+                let first = picture.slices.first()?.sub_unit_id;
+                let nal = session
+                    .source
+                    .as_slice()
+                    .get(session.sub_unit(first)?.byte_range.clone())?;
+                let (header, sps) = session.avc_parameter_sets(first)?.parse_slice(nal).ok()?;
+                header.idr_pic_id?;
+                Some((sps.get_video_width(), sps.get_video_height()))
+            }
+            codecs::HEVC_ID => {
+                let PictureDetails::ReferenceSet {
+                    decode_start: Some(anchor),
+                    ..
+                } = picture.details
+                else {
+                    return None;
+                };
+                if anchor != id {
+                    return None;
+                }
+                let sps = session.hevc_decoder_parameters(id)?.sequence;
+                Some((sps.cropped_width().into(), sps.cropped_height().into()))
+            }
+            _ => None,
+        }
+    }
+    session
+        .frame(id)
+        .is_some_and(|frame| frame.kind == FrameKind::VideoKey)
+        && dimensions(session, id).is_some_and(|(w, h)| {
+            w.checked_mul(h)
+                .is_some_and(|area| (1..=MAX_STILL_PIXELS).contains(&area))
+        })
+}
+
 impl<'a> Request<'a> {
     pub fn color(&self) -> analyzer_playback::ColorConversion {
         use analyzer_playback::{ColorConversion, DefaultMatrix};

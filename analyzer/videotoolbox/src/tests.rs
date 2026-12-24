@@ -70,6 +70,30 @@ fn system_diagnostics_retain_the_failed_operation_and_numeric_status() {
 }
 
 #[test]
+fn an_isolated_small_key_can_skip_opening_the_hardware_session() {
+    let backend = create();
+    for (name, bytes) in [
+        (
+            "tiny.h264",
+            include_bytes!("../../decode/tests/avc_cabac.h264").as_slice(),
+        ),
+        (
+            "tiny.h265",
+            include_bytes!("../../decode/tests/open_gop.h265").as_slice(),
+        ),
+    ] {
+        let session = Inputs::from_bytes(name, bytes.into(), None).unwrap();
+        let locate = |kind| session.frames.iter().find(|f| f.kind == kind).unwrap().id;
+        assert!(backend.prefer_native_still(&session, locate(FrameKind::VideoKey)));
+        assert!(!backend.prefer_native_still(&session, locate(FrameKind::VideoDelta)));
+        assert!(!backend.prefer_native_still(&session, FrameId(u32::MAX)));
+    }
+    let bytes = include_bytes!("../../decode/tests/vp9-422.mp4");
+    let session = Inputs::from_bytes("vp9.mp4", bytes.as_slice().into(), None).unwrap();
+    assert!(!backend.prefer_native_still(&session, FrameId(1)));
+}
+
+#[test]
 fn only_intact_indexed_samples_are_eligible() {
     let bytes = include_bytes!("../../decode/tests/vp9-422.mp4");
     let mut session = Inputs::from_bytes("movie.mp4", bytes.as_slice().into(), None).unwrap();

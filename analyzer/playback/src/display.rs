@@ -54,6 +54,13 @@ impl DisplaySurface {
 }
 
 pub trait DisplayBackend: Send {
+    /// A hint for a single independent thumbnail. Default to this backend
+    /// unless its cold start could cost more than the native reconstruction.
+    /// This query must not open a device or advance the decoder.
+    fn prefer_native_still(&self, _session: &AnalysisSession, _record: FrameId) -> bool {
+        false
+    }
+
     /// Return None when unavailable, cancelled or unable to render this exact
     /// display. The backend owns platform diagnostics and recovery. The caller
     /// remains free to reconstruct the record with its native decoder.
@@ -77,6 +84,14 @@ impl DisplayCursor {
             create,
             backend: None,
         }
+    }
+
+    pub fn prefer_native_still(&mut self, session: &AnalysisSession, record: FrameId) -> bool {
+        self.create.is_some_and(|create| {
+            self.backend
+                .get_or_insert_with(create)
+                .prefer_native_still(session, record)
+        })
     }
 
     pub fn render(
