@@ -11,7 +11,8 @@ name = "yams-analyzer"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["hardware-video"]
+hardware-video = ["dep:analyzer-videotoolbox"]
 linux-desktop = ["gpui-kit/x11"]
 diagnostics = [
     "gpui-kit/profiler",
@@ -57,6 +58,7 @@ thiserror.workspace = true
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+analyzer-videotoolbox = { workspace = true, optional = true }
 objc2-metal.workspace = true
 core-foundation.workspace = true
 io-kit-sys.workspace = true

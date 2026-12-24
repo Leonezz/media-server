@@ -1,0 +1,20 @@
+[package]
+name = "analyzer-videotoolbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+analyzer-core.workspace = true
+analyzer-inputs.workspace = true
+analyzer-playback.workspace = true
+yams-diagnostics.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { workspace = true, features = ["std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMFormatDescriptionBridge", "CMSampleBuffer", "CMTime"] }
+objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-video-toolbox = { workspace = true, features = ["std", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTSession", "VTUtilities", "objc2-core-media", "objc2-core-video"] }

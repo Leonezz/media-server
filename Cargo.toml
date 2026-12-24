@@ -90,6 +90,10 @@ rustix = { version = "1.1", features = ["fs"] }
 semver = "1.0"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false }
+objc2-core-media = { version = "0.3.2", default-features = false }
+objc2-core-video = { version = "0.3.2", default-features = false }
+objc2-video-toolbox = { version = "0.3.2", default-features = false }
 core-foundation = "0.10"
 io-kit-sys = "0.5"
 imbl = { version = "6.1", features = ["serde"] }
@@ -167,6 +171,7 @@ analyzer-decode = { path = "analyzer/decode" }
 analyzer-live = { path = "analyzer/live" }
 analyzer-runtime = { path = "analyzer/runtime" }
 analyzer-tui = { path = "analyzer/tui" }
+analyzer-videotoolbox = { path = "analyzer/videotoolbox" }
 
 observability = { path = "observability" }
 yams-diagnostics = { path = "diagnostics", default-features = false }

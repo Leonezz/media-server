@@ -1,0 +1,159 @@
+//! Optional, display-only macOS decoder for indexed MP4 samples.
+#![cfg(target_os = "macos")]
+
+mod decoder;
+mod media;
+mod source;
+mod surface;
+
+#[cfg(test)]
+mod tests;
+
+use std::time::{Duration, Instant};
+
+use analyzer_core::{AnalysisSession, FrameId};
+use analyzer_playback::display::{DisplayBackend, DisplayBounds, DisplaySurface};
+use yams_diagnostics::{Diagnostic, Reason, log_failure, reason};
+
+use decoder::Decoder;
+use source::{Configuration, Position, Replay, Request};
+
+pub fn create() -> Box<dyn DisplayBackend> {
+    Box::new(Renderer::default())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error("VideoToolbox {operation} returned {status}")]
+    System {
+        operation: &'static str,
+        status: i32,
+    },
+    #[error("Missing CoreMedia object")]
+    Empty,
+    #[error("Hardware acceleration was not confirmed")]
+    Software,
+    #[error("Unsupported display dimensions or storage")]
+    Dimensions,
+    #[error("Unexpected pixel format")]
+    PixelFormat,
+    #[error("The output could not be tied to one input sample")]
+    Callback,
+    #[error("VideoToolbox dropped a picture")]
+    Dropped,
+    #[error("Replay deadline exceeded")]
+    Deadline,
+    #[error("Cancelled")]
+    Cancelled,
+}
+
+impl Diagnostic for Failure {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::System { operation, status } => {
+                reason!("video.hardware.system", api = *operation, status = *status)
+            }
+            Self::Empty => reason!("video.hardware.empty"),
+            Self::Software => reason!("video.hardware.software"),
+            Self::Dimensions => reason!("video.hardware.dimensions"),
+            Self::PixelFormat => reason!("video.hardware.pixel_format"),
+            Self::Callback => reason!("video.hardware.callback"),
+            Self::Dropped => reason!("video.hardware.dropped"),
+            Self::Deadline => reason!("video.hardware.timeout"),
+            Self::Cancelled => reason!("video.hardware.cancelled"),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Renderer {
+    active: Option<(Position, Decoder)>,
+    retry: Option<(Configuration, Instant)>,
+}
+
+impl DisplayBackend for Renderer {
+    fn render(
+        &mut self,
+        session: &AnalysisSession,
+        record: FrameId,
+        bounds: DisplayBounds,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<DisplaySurface> {
+        let request = Request::new(session, record)?;
+        let now = Instant::now();
+        if self
+            .retry
+            .is_some_and(|(key, retry)| key == request.key && now < retry)
+        {
+            return None;
+        }
+        let replay = request.plan(
+            self.active.as_ref().map(|(position, _)| *position),
+            cancelled,
+        )?;
+        let deadline = now + Duration::from_secs(2);
+        match self.replay(&request, replay, bounds, deadline, cancelled) {
+            Ok(surface) => {
+                self.retry = None;
+                Some(surface)
+            }
+            Err(Failure::Cancelled) => None,
+            Err(error) => {
+                // Allow a busy hardware decoder to recover. One cooldown per
+                // cursor also bounds retry and diagnostic volume on long clips.
+                self.retry = Some((request.key, Instant::now() + Duration::from_secs(5)));
+                log_failure!(
+                    WARN,
+                    "analyzer.display.videotoolbox",
+                    &error,
+                    error.diagnostic_or("video.hardware.unavailable"),
+                    "Hardware display unavailable",
+                    record = record.0
+                );
+                None
+            }
+        }
+    }
+}
+
+impl Renderer {
+    fn replay(
+        &mut self,
+        request: &Request<'_>,
+        replay: Replay<'_>,
+        bounds: DisplayBounds,
+        deadline: Instant,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<DisplaySurface, Failure> {
+        // Take exclusive ownership before the first submission. Only a complete
+        // result can commit a new resume point, including across cancellation.
+        let active = self.active.take();
+        let mut decoder = match active {
+            Some((_, decoder)) if replay.resume => decoder,
+            old => {
+                drop(old);
+                Decoder::open(request)?
+            }
+        };
+        let (target, preroll) = replay.samples.split_last().ok_or(Failure::Empty)?;
+        let mut check = || {
+            if cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::Deadline);
+            }
+            Ok(())
+        };
+        for sample in preroll {
+            check()?;
+            decoder.submit(sample, false)?;
+        }
+        check()?;
+        let image = decoder.submit(target, true)?.ok_or(Failure::Dropped)?;
+        check()?;
+        let result = surface::read(&image, target.id, bounds, cancelled)?;
+        self.active = Some((replay.position, decoder));
+        Ok(result)
+    }
+}
