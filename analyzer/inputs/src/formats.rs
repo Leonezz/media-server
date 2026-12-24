@@ -29,6 +29,16 @@ pub const MP4: InputFormat = InputFormat::new(
         ..FormatProfile::new("MP4 / fMP4", "MP4 / fMP4")
     },
 );
+pub const MPEG_TS: InputFormat = InputFormat::new(
+    "MpegTs",
+    &FormatProfile {
+        boundary: RecordBoundary::Fragment,
+        extension: Some("ts"),
+        decode_fields: &["dts", "pcr"],
+        presentation_fields: &["pts"],
+        ..FormatProfile::new("MPEG-TS", "MPEG-TS")
+    },
+);
 pub const AVC_ANNEX_B: InputFormat = InputFormat::new(
     "AnnexBH264",
     &FormatProfile {

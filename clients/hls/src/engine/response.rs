@@ -32,6 +32,10 @@ impl HlsPullEngine {
         self.segments_fetched += 1;
         if let Some(track) = self.track_mut(role) {
             track.commit_response_progress();
+            if !track.may_have_video() {
+                track.awaiting_independent_part = false;
+                track.awaiting_video_keyframe = false;
+            }
             track.missing_segment_attempts.remove(&msn);
             track.missing_part_attempts.retain(|&(m, _), _| m != msn);
             track.mark_segment_consumed(msn);
@@ -45,6 +49,10 @@ impl HlsPullEngine {
         let mut segment_completed = false;
         if let Some(track) = self.track_mut(role) {
             track.commit_response_progress();
+            if !track.may_have_video() {
+                track.awaiting_independent_part = false;
+                track.awaiting_video_keyframe = false;
+            }
             let prev_msn = track.last_consumed_msn;
             track.missing_part_attempts.remove(&(msn, part));
             track.mark_part_consumed(msn, part);

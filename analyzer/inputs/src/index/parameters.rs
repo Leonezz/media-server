@@ -115,10 +115,12 @@ impl ParameterTimeline {
         let frame = record.frame;
         let mut trial = self.clone();
         for unit in units {
-            if !matches!(
+            let is_avc = matches!(
                 unit.target,
                 crate::targets::H264_NALU | crate::targets::H264_SPS | crate::targets::H264_PPS
-            ) {
+            );
+            let is_hevc = unit.target == crate::targets::HEVC_NALU;
+            if !is_avc && !is_hevc {
                 continue;
             }
             let bytes = unit.backing.source_bytes(record.source).map_err(|error| {
@@ -130,26 +132,43 @@ impl ParameterTimeline {
                     error,
                 )
             })?;
-            if !matches!(
-                bytes.first().map(|&b| NALUType::from_header_byte(b)),
-                Some(NALUType::SPS | NALUType::PPS)
-            ) {
-                continue;
-            }
-            let mut sets = trial.at_frame(frame.id, unit.before).avc().clone();
-            if codec_h264::nalu::NalUnit::decode_exact(bytes)
-                .and_then(|nal| sets.try_observe(&nal))
-                .map_err(|error| {
-                    ReferenceError::at(
-                        frame,
-                        "references.avc_parameter",
-                        unit.unit,
-                        "Invalid AVC parameter set",
-                        error,
-                    )
-                })?
-            {
-                trial.record_frame(frame.id, unit.after, &VideoParameters::Avc(Arc::new(sets)));
+            if is_avc {
+                if !matches!(
+                    bytes.first().map(|&b| NALUType::from_header_byte(b)),
+                    Some(NALUType::SPS | NALUType::PPS)
+                ) {
+                    continue;
+                }
+                let mut sets = trial.at_frame(frame.id, unit.before).avc().clone();
+                if codec_h264::nalu::NalUnit::decode_exact(bytes)
+                    .and_then(|nal| sets.try_observe(&nal))
+                    .map_err(|error| {
+                        ReferenceError::at(
+                            frame,
+                            "references.avc_parameter",
+                            unit.unit,
+                            "Invalid AVC parameter set",
+                            error,
+                        )
+                    })?
+                {
+                    trial.record_frame(frame.id, unit.after, &VideoParameters::Avc(Arc::new(sets)));
+                }
+            } else {
+                if !bytes
+                    .first()
+                    .is_some_and(|&b| HevcNaluType::from_header_byte(b).is_parameter_set())
+                {
+                    continue;
+                }
+                let mut sets = trial.at_frame(frame.id, unit.before).hevc().clone();
+                if sets.observe_bytes(bytes) {
+                    trial.record_frame(
+                        frame.id,
+                        unit.after,
+                        &VideoParameters::Hevc(Arc::new(sets)),
+                    );
+                }
             }
         }
         *self = trial;

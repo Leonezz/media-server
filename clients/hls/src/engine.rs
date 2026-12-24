@@ -434,11 +434,7 @@ impl HlsTrackState {
     }
 
     fn may_have_video(&self) -> bool {
-        self.role == HlsTrackRole::Primary
-            && self
-                .demux
-                .file_info()
-                .is_none_or(|info| info.video_codec.is_some())
+        self.role == HlsTrackRole::Primary && self.demux.has_video_track().unwrap_or(true)
     }
 
     fn require_random_access(&mut self) {
@@ -675,7 +671,10 @@ impl HlsPullEngine {
             preferred_layer,
             require_complete: false,
             purpose,
-            primary: HlsTrackState::new(HlsTrackRole::Primary, purpose.demux(demux_config.clone())),
+            primary: HlsTrackState::new(
+                HlsTrackRole::Primary,
+                purpose.hls_demux(demux_config.clone()),
+            ),
             demux_config,
             sequencer: TapSequencer::new(),
             master_url: None,
@@ -860,7 +859,7 @@ impl HlsPullEngine {
                 if let Some(a_url) = audio_url {
                     let mut a_track = HlsTrackState::new(
                         HlsTrackRole::Audio,
-                        self.purpose.demux(self.demux_config.clone()),
+                        self.purpose.hls_demux(self.demux_config.clone()),
                     );
                     a_track.media_url = Some(a_url.clone());
                     self.audio = Some(a_track);

@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod errors;
 mod framed_audio;
+pub mod mp2t;
 pub mod sdp;
 
 pub use engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};

@@ -33,14 +33,22 @@ pub fn detect_output_format(
                 "stdout output '-' cannot write standard seekable MP4; use '--out-format fmp4'"
                     .to_owned(),
             )),
-            Some(FileOutputFormat::Flv) => Err(ClientError::InvalidArgument(
-                "stdout output '-' only supports streaming 'fmp4'".to_owned(),
-            )),
+            Some(FileOutputFormat::Flv) | Some(FileOutputFormat::Ts) => {
+                Err(ClientError::InvalidArgument(
+                    "stdout output '-' only supports streaming 'fmp4'".to_owned(),
+                ))
+            }
         };
     }
 
     if let Some(fmt) = explicit {
         return Ok(fmt);
+    }
+
+    if let Some(ext) = Path::new(target).extension().and_then(|e| e.to_str())
+        && ext.eq_ignore_ascii_case("ts")
+    {
+        return Ok(FileOutputFormat::Ts);
     }
 
     Ok(

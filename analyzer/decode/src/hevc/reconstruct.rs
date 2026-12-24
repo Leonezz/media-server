@@ -57,7 +57,7 @@ fn segments<'a>(
             let sets = session
                 .hevc_parameter_sets(unit.id)
                 .ok_or("Missing HEVC parameter sets at the slice")?;
-            let nal = session.source.slice_bytes(unit.byte_range.clone())?;
+            let nal = analyzer_inputs::hevc_unit_bytes(session, id, unit.id)?;
             Ok(Segment { sets, nal })
         })
         .collect()

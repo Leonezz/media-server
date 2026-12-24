@@ -24,6 +24,8 @@ codec-mp3 = { workspace = true }
 codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
 iana-formats = { workspace = true }
+mpegts-adapter = { workspace = true }
+mpegts-formats = { workspace = true }
 rtp-formats = { workspace = true, features = ["codecs"] }
 sdp-formats = { workspace = true }
 media-core = { workspace = true }

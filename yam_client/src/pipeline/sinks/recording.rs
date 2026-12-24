@@ -25,6 +25,7 @@ use crate::{
 use super::{
     flv::spawn_flv_file_sink,
     mp4::{detect_output_format, spawn_fmp4_sink, spawn_mp4_file_sink},
+    ts::spawn_ts_file_sink,
 };
 
 pub(crate) struct FileOutput {
@@ -50,6 +51,7 @@ impl FileOutput {
             FileOutputFormat::Flv => spawn_flv_file_sink(self.path, mode, cancel),
             FileOutputFormat::Mp4 => spawn_mp4_file_sink(self.path, cancel),
             FileOutputFormat::Fmp4 => spawn_fmp4_sink(self.path, cancel),
+            FileOutputFormat::Ts => spawn_ts_file_sink(self.path, cancel),
         }
     }
 }

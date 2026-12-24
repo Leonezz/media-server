@@ -13,6 +13,10 @@ pub enum HttpFmp4ClientError {
     Mp4Format(#[from] mp4_formats::errors::Mp4FormatError),
     #[error("mp4 adapter error: {0}")]
     Mp4Adapter(#[from] mp4_adapter::errors::Mp4AdapterError),
+    #[error("mpegts format error: {0}")]
+    MpegTsFormat(#[from] mpegts_formats::MpegTsFormatError),
+    #[error("mpegts adapter error: {0}")]
+    MpegTsAdapter(#[from] mpegts_adapter::MpegTsAdapterError),
     #[error("unexpected HTTP status {status}")]
     UnexpectedHttpStatus { status: u16 },
     #[error("HTTP-fMP4 stream read idle timeout after {0:?}")]
@@ -27,6 +31,8 @@ impl Diagnostic for HttpFmp4ClientError {
             Self::ClientUtils(error) => error.reason(),
             Self::Mp4Format(error) => return error.diagnostic(),
             Self::Mp4Adapter(error) => return error.diagnostic(),
+            Self::MpegTsFormat(error) => return error.diagnostic(),
+            Self::MpegTsAdapter(error) => return error.diagnostic(),
             Self::UnexpectedHttpStatus { status } => reason!("http.status", status = *status),
             Self::ReadIdleTimeout(timeout) => reason!(
                 "client.read_timeout",

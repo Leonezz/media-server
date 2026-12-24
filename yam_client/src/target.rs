@@ -38,6 +38,9 @@ pub enum ProtocolKind {
     Rtsp,
     HttpFlv,
     Httpfmp4,
+    HttpTs,
+    UdpTs,
+    RtpTs,
     Hls,
     Dash,
     Cmaf,
@@ -54,11 +57,14 @@ impl ProtocolKind {
             Self::Rtsp => matches!(scheme, "rtsp" | "rtsps"),
             Self::HttpFlv
             | Self::Httpfmp4
+            | Self::HttpTs
             | Self::Hls
             | Self::Dash
             | Self::Cmaf
             | Self::Whip
             | Self::Whep => matches!(scheme, "http" | "https"),
+            Self::UdpTs => scheme == "udp",
+            Self::RtpTs => scheme == "rtp",
             Self::MoqRawQuic => matches!(scheme, "moqt" | "moq" | "quic"),
             Self::MoqWebTransport => matches!(scheme, "https" | "wt"),
         }
@@ -70,11 +76,14 @@ impl ProtocolKind {
             Self::Rtsp => "rtsp:// or rtsps://",
             Self::HttpFlv
             | Self::Httpfmp4
+            | Self::HttpTs
             | Self::Hls
             | Self::Dash
             | Self::Cmaf
             | Self::Whip
             | Self::Whep => "http:// or https://",
+            Self::UdpTs => "udp://",
+            Self::RtpTs => "rtp://",
             Self::MoqRawQuic => "moqt://, moq://, or quic://",
             Self::MoqWebTransport => "https:// or wt://",
         }
@@ -88,6 +97,9 @@ impl From<ProtocolChoice> for ProtocolKind {
             ProtocolChoice::Rtsp => Self::Rtsp,
             ProtocolChoice::Httpflv => Self::HttpFlv,
             ProtocolChoice::Httpfmp4 => Self::Httpfmp4,
+            ProtocolChoice::Httpts => Self::HttpTs,
+            ProtocolChoice::Udpts => Self::UdpTs,
+            ProtocolChoice::Rtpts => Self::RtpTs,
             ProtocolChoice::Hls => Self::Hls,
             ProtocolChoice::Dash => Self::Dash,
             ProtocolChoice::Cmaf => Self::Cmaf,
@@ -114,6 +126,9 @@ pub fn validate_protocol_direction(
             Direction::Push,
             ProtocolKind::HttpFlv
             | ProtocolKind::Httpfmp4
+            | ProtocolKind::HttpTs
+            | ProtocolKind::UdpTs
+            | ProtocolKind::RtpTs
             | ProtocolKind::Hls
             | ProtocolKind::Dash
             | ProtocolKind::Whep,
@@ -155,6 +170,8 @@ fn resolve_kind(
     let resolved = match url.scheme() {
         "rtmp" | "rtmps" => ProtocolKind::Rtmp,
         "rtsp" | "rtsps" => ProtocolKind::Rtsp,
+        "udp" => ProtocolKind::UdpTs,
+        "rtp" => ProtocolKind::RtpTs,
         "moqt" | "moq" | "quic" => ProtocolKind::MoqRawQuic,
         "wt" => ProtocolKind::MoqWebTransport,
         "http" => {
@@ -202,6 +219,9 @@ pub(crate) enum Endpoint {
     Rtsp(RtspTargetUrl),
     HttpFlv(Url),
     Httpfmp4(Url),
+    HttpTs(Url),
+    UdpTs(Url),
+    RtpTs(Url),
     Hls(Url),
     Dash(Url),
     Cmaf(Url),
@@ -224,6 +244,9 @@ impl PreparedTarget {
             ProtocolKind::Rtsp => Endpoint::Rtsp(RtspTargetUrl::parse(raw)?),
             ProtocolKind::HttpFlv => Endpoint::HttpFlv(url),
             ProtocolKind::Httpfmp4 => Endpoint::Httpfmp4(url),
+            ProtocolKind::HttpTs => Endpoint::HttpTs(url),
+            ProtocolKind::UdpTs => Endpoint::UdpTs(url),
+            ProtocolKind::RtpTs => Endpoint::RtpTs(url),
             ProtocolKind::Hls => Endpoint::Hls(url),
             ProtocolKind::Dash => Endpoint::Dash(url),
             ProtocolKind::Cmaf => Endpoint::Cmaf(url),

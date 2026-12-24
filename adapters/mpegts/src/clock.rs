@@ -1,0 +1,201 @@
+//! 33-bit 90 kHz PTS/DTS modular unwrapping, signed B-frame CTS preservation,
+//! and 27 MHz PCR conversions.
+
+use mpegts_formats::{PCR_TICKS_27MHZ_MOD, Pcr, TIMESTAMP_33_MAX, Timestamp33};
+
+use crate::errors::{MpegTsAdapterError, MpegTsAdapterResult};
+
+pub const TS_TIMESCALE: u64 = 90_000;
+pub const PCR_TIMESCALE: u64 = 27_000_000;
+pub const MODULO_33: i128 = 1i128 << 33;
+pub const HALF_MODULO_33: i128 = 1i128 << 32;
+
+/// Signed difference `(a - b)` modulo `2^33`, mapped into `[-2^32, 2^32)`.
+#[inline]
+pub fn signed_mod33_diff(a: u64, b: u64) -> i128 {
+    let a = i128::from(a & TIMESTAMP_33_MAX);
+    let b = i128::from(b & TIMESTAMP_33_MAX);
+    let mut delta = a - b;
+    if delta >= HALF_MODULO_33 {
+        delta -= MODULO_33;
+    } else if delta < -HALF_MODULO_33 {
+        delta += MODULO_33;
+    }
+    delta
+}
+
+/// Convert nanoseconds + base 90 kHz ticks into a wrapped 33-bit `Timestamp33`.
+#[inline]
+pub fn ns_to_ts_ticks_mod33(ns: u64, base_ticks: u64) -> Timestamp33 {
+    let ticks = (u128::from(ns) * u128::from(TS_TIMESCALE)) / 1_000_000_000;
+    let total = ticks.wrapping_add(u128::from(base_ticks));
+    Timestamp33::new_masked(total as u64)
+}
+
+/// Convert nanoseconds + base 27 MHz ticks into a wrapped 42-bit `Pcr`.
+#[inline]
+pub fn ns_to_pcr(ns: u64, base_pcr_27m: u64) -> Pcr {
+    let ticks = (u128::from(ns) * u128::from(PCR_TIMESCALE)) / 1_000_000_000;
+    let total = ticks.wrapping_add(u128::from(base_pcr_27m)) % u128::from(PCR_TICKS_27MHZ_MOD);
+    Pcr::from_ticks_27mhz(total as u64)
+}
+
+/// Convert relative 90 kHz ticks to nanoseconds using checked `i128` arithmetic.
+#[inline]
+pub fn ticks_to_ns_u64(rel_ticks: i128) -> MpegTsAdapterResult<u64> {
+    if rel_ticks < 0 {
+        return Ok(0);
+    }
+    let ns = rel_ticks
+        .checked_mul(1_000_000_000)
+        .ok_or(MpegTsAdapterError::TimestampOutOfRange)?
+        / i128::from(TS_TIMESCALE);
+    u64::try_from(ns).map_err(|_| MpegTsAdapterError::TimestampOutOfRange)
+}
+
+/// Shared timeline state unwrapping 33-bit 90 kHz timestamps across video/audio PIDs
+/// and paired HLS renditions or variant switches.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TsClockUnwrapper {
+    /// Unwrapped origin anchored to the first observed media timestamp.
+    origin_ticks: Option<i128>,
+    /// Last unwrapped reference timestamp (tracks wraparound across 26.5h boundaries).
+    last_ticks: Option<i128>,
+    /// Latest observed 27 MHz PCR.
+    latest_pcr: Option<Pcr>,
+    /// Whether `origin_ticks` has already been observed by at least one emitted frame.
+    anchored: bool,
+}
+
+impl TsClockUnwrapper {
+    pub const fn new() -> Self {
+        Self {
+            origin_ticks: None,
+            last_ticks: None,
+            latest_pcr: None,
+            anchored: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.origin_ticks = None;
+        self.last_ticks = None;
+        self.anchored = false;
+    }
+
+    pub fn origin_ticks(&self) -> Option<i128> {
+        self.origin_ticks
+    }
+
+    pub fn latest_pcr(&self) -> Option<Pcr> {
+        self.latest_pcr
+    }
+
+    pub fn observe_pcr(&mut self, pcr: Pcr) {
+        self.latest_pcr = Some(pcr);
+    }
+
+    /// Share the earliest established epoch between two demuxers (e.g. HLS Primary & Audio).
+    pub fn pair_with(&mut self, other: &mut Self) {
+        match (self.origin_ticks, other.origin_ticks) {
+            (Some(a), Some(b)) => {
+                let common = a.min(b);
+                self.origin_ticks = Some(common);
+                other.origin_ticks = Some(common);
+                self.anchored = true;
+                other.anchored = true;
+            }
+            (Some(a), None) => {
+                other.origin_ticks = Some(a);
+                other.last_ticks = Some(a);
+                other.anchored = true;
+            }
+            (None, Some(b)) => {
+                self.origin_ticks = Some(b);
+                self.last_ticks = Some(b);
+                self.anchored = true;
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Adopt another demuxer's established epoch (e.g. after an ABR variant switch).
+    pub fn align_with(&mut self, other: &Self) {
+        if let Some(origin) = other.origin_ticks {
+            self.origin_ticks = Some(origin);
+            self.last_ticks = other.last_ticks.or(Some(origin));
+            self.anchored = true;
+        }
+    }
+
+    /// Unwrap a `(pts, optional dts)` pair into `(dts_ticks_abs, pts_ticks_abs, dts_ns, pts_ns)`.
+    /// Preserves both positive and negative signed composition offsets across 33-bit wraparound.
+    pub fn unwrap_pts_dts(
+        &mut self,
+        pts: Timestamp33,
+        dts: Option<Timestamp33>,
+    ) -> MpegTsAdapterResult<(i128, i128, u64, u64)> {
+        let pts_raw = pts.get();
+        let dts_raw = dts.map_or(pts_raw, Timestamp33::get);
+
+        let (dts_abs, pts_abs) = match (self.origin_ticks, self.last_ticks) {
+            (None, _) | (_, None) => {
+                let base_dts = i128::from(dts_raw);
+                let cts = signed_mod33_diff(pts_raw, dts_raw);
+                let base_pts = base_dts + cts;
+                let origin = base_dts.min(base_pts);
+                self.origin_ticks = Some(origin);
+                self.last_ticks = Some(base_dts);
+                self.anchored = true;
+                (base_dts, base_pts)
+            }
+            (Some(_origin), Some(prev)) => {
+                let prev_mod = prev.rem_euclid(MODULO_33) as u64;
+                let delta_dts = signed_mod33_diff(dts_raw, prev_mod);
+                let dts_abs = prev + delta_dts;
+                let cts = signed_mod33_diff(pts_raw, dts_raw);
+                let pts_abs = dts_abs + cts;
+                // Advance the wrap anchor even when DTS jumps backwards slightly (reordering),
+                // because `signed_mod33_diff` handles negative deltas accurately.
+                self.last_ticks = Some(dts_abs);
+                (dts_abs, pts_abs)
+            }
+        };
+
+        let origin = self.origin_ticks.expect("initialized above");
+        let dts_rel = dts_abs - origin;
+        let pts_rel = pts_abs - origin;
+        let dts_ns = ticks_to_ns_u64(dts_rel)?;
+        let pts_ns = ticks_to_ns_u64(pts_rel)?;
+        Ok((dts_abs, pts_abs, dts_ns, pts_ns))
+    }
+
+    /// Unwrap an audio sample anchored at an unwrapped PES PTS tick value plus `sample_offset`
+    /// samples at `sample_rate` Hz (eliminating cumulative rounding drift across multi-frame PES).
+    pub fn audio_sample_ns(
+        &self,
+        pes_pts_abs_ticks: i128,
+        sample_offset: u64,
+        sample_rate: u32,
+    ) -> MpegTsAdapterResult<(u64, u64)> {
+        let origin = self.origin_ticks.unwrap_or(pes_pts_abs_ticks);
+        let rate = i128::from(sample_rate.max(1));
+        let base_ns = (pes_pts_abs_ticks - origin)
+            .checked_mul(1_000_000_000)
+            .ok_or(MpegTsAdapterError::TimestampOutOfRange)?
+            / i128::from(TS_TIMESCALE);
+        let offset_ns = i128::from(sample_offset)
+            .checked_mul(1_000_000_000)
+            .ok_or(MpegTsAdapterError::TimestampOutOfRange)?
+            / rate;
+        let ns_i128 = base_ns
+            .checked_add(offset_ns)
+            .ok_or(MpegTsAdapterError::TimestampOutOfRange)?;
+        let ns =
+            u64::try_from(ns_i128.max(0)).map_err(|_| MpegTsAdapterError::TimestampOutOfRange)?;
+        let ticks_rel = (pes_pts_abs_ticks - origin)
+            .saturating_add(i128::from(sample_offset) * i128::from(TS_TIMESCALE) / rate);
+        let ticks_u64 = u64::try_from(ticks_rel.max(0)).unwrap_or(0);
+        Ok((ns, ticks_u64))
+    }
+}

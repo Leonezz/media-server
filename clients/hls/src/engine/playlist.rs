@@ -157,7 +157,8 @@ impl HlsTrackState {
                     || self
                         .last_consumed_msn
                         .is_some_and(|last| last.saturating_add(1) < first_present_msn));
-            let missing_init = self.committed_init.is_none() && !has_start_map;
+            let expects_init = self.latest_observed_map.is_some() || self.demux.requires_init_map();
+            let missing_init = expects_init && self.committed_init.is_none() && !has_start_map;
             let ambiguous_discontinuity = self.observed_discontinuity_sequence > media_disc_seq
                 || self.committed_init.as_ref().is_some_and(|init| {
                     init.discontinuity_sequence > media_disc_seq

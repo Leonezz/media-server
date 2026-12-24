@@ -61,6 +61,13 @@ pub mod targets {
     pub const SDP_SESSION: InspectTarget = InspectTarget::named("SdpSession");
     pub const ISOBMFF_BOX: InspectTarget = InspectTarget::named("IsobmffBox");
     pub const MP4_SAMPLE: InspectTarget = InspectTarget::named("Mp4Sample");
+    pub const MPEGTS_PACKET: InspectTarget = InspectTarget::named("MpegTsPacket");
+    pub const M2TS_PACKET: InspectTarget = InspectTarget::named("M2tsPacket");
+    pub const MPEGTS_PAT: InspectTarget = InspectTarget::named("MpegTsPat");
+    pub const MPEGTS_PMT: InspectTarget = InspectTarget::named("MpegTsPmt");
+    pub const MPEGTS_PES_HEADER: InspectTarget = InspectTarget::named("MpegTsPesHeader");
+    pub const MPEGTS_OPUS_HEADER: InspectTarget = InspectTarget::named("MpegTsOpusHeader");
+    pub const RTP_MP2T: InspectTarget = InspectTarget::named("RtpMp2t");
     pub const HLS_PLAYLIST: InspectTarget = InspectTarget::named("HlsPlaylist");
     pub const DASH_MPD: InspectTarget = InspectTarget::named("DashMpd");
 }
@@ -98,6 +105,8 @@ pub mod units {
     pub const TURN_CHANNEL_DATA: SubUnitKind = SubUnitKind::named("TurnChannelData");
     pub const RTSP_MESSAGE: SubUnitKind = SubUnitKind::named("RtspMessage");
     pub const SDP_SESSION: SubUnitKind = SubUnitKind::named("SdpSession");
+    pub const MPEGTS_PES_HEADER: SubUnitKind = SubUnitKind::named("MpegTsPesHeader");
+    pub const MPEGTS_OPUS_HEADER: SubUnitKind = SubUnitKind::named("MpegTsOpusHeader");
 }
 
 pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> SyntaxProfile {
@@ -114,6 +123,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | targets::HTTP_BODY
         | crate::targets::RTP_PACKET
         | crate::targets::RTP_H264_PACKET
+        | crate::targets::RTP_MP2T
         | crate::targets::RTCP_COMPOUND
         | crate::targets::RTSP_INTERLEAVED
         | crate::targets::TURN_CHANNEL_DATA
@@ -125,6 +135,11 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::MATROSKA_RECORD
         | crate::targets::MATROSKA_SAMPLE
         | crate::targets::MP4_SAMPLE
+        | crate::targets::MPEGTS_PACKET
+        | crate::targets::M2TS_PACKET
+        | crate::targets::MPEGTS_PAT
+        | crate::targets::MPEGTS_PMT
+        | crate::targets::MPEGTS_PES_HEADER
         | crate::targets::FLV_HEADER
         | crate::targets::FLV_PREVIOUS_TAG_SIZE
         | crate::targets::FLV_TAG
@@ -148,7 +163,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::DASH_MPD
         | crate::targets::STUN_MESSAGE
         | crate::targets::TURN_CHANNEL_DATA
-        | crate::targets::RTCP_COMPOUND => RecordRole::Signaling,
+        | crate::targets::RTCP_COMPOUND
+        | crate::targets::MPEGTS_PAT
+        | crate::targets::MPEGTS_PMT => RecordRole::Signaling,
         crate::targets::ANNEX_B
         | crate::targets::IVF_FRAME
         | crate::targets::MP4_SAMPLE
@@ -165,6 +182,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::ANNEX_B => crate::video::NAL_WATCHES,
         crate::targets::RTP_PACKET | crate::targets::RTP_H264_PACKET => {
             &["sequence_number", "payload_type"]
+        }
+        crate::targets::MPEGTS_PACKET | crate::targets::M2TS_PACKET => {
+            &["pid", "continuity_counter", "payload_unit_start_indicator"]
         }
         _ => &[],
     };
@@ -203,6 +223,13 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::ISOBMFF_BOX => "BMFF",
         crate::targets::MATROSKA_RECORD => "EBML",
         crate::targets::MATROSKA_SAMPLE | crate::targets::MP4_SAMPLE => "Sample",
+        crate::targets::MPEGTS_PACKET => "TS",
+        crate::targets::M2TS_PACKET => "M2TS",
+        crate::targets::MPEGTS_PAT => "PAT",
+        crate::targets::MPEGTS_PMT => "PMT",
+        crate::targets::MPEGTS_PES_HEADER => "PES",
+        crate::targets::MPEGTS_OPUS_HEADER => "OpusTS",
+        crate::targets::RTP_MP2T => "MP2T",
         crate::targets::HLS_PLAYLIST => "HLS",
         crate::targets::DASH_MPD => "DASH",
         targets::HTTP_REQUEST
@@ -260,6 +287,8 @@ pub(crate) fn unit(video: crate::video::Bindings, kind: SubUnitKind) -> UnitProf
         crate::units::TURN_CHANNEL_DATA => ("TURN", UnitRole::Configuration),
         crate::units::RTSP_MESSAGE => ("RTSP", UnitRole::Packet),
         crate::units::SDP_SESSION => ("SDP", UnitRole::Packet),
+        crate::units::MPEGTS_PES_HEADER => ("PES", UnitRole::Packet),
+        crate::units::MPEGTS_OPUS_HEADER => ("OpusTS", UnitRole::Configuration),
         SubUnitKind::RawPayload => ("RAW", UnitRole::Data),
         _ => return UnitProfile::default(),
     };

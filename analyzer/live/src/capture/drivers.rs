@@ -58,6 +58,10 @@ const DRIVERS: &[Driver] = &[
         prepare: |_, url| Ok(bind(url, http_fmp4)),
     },
     Driver {
+        protocol: protocols::HTTP_TS,
+        prepare: |_, url| Ok(bind(url, http_ts)),
+    },
+    Driver {
         protocol: protocols::HLS,
         prepare: |_, url| Ok(bind(url, hls)),
     },
@@ -135,6 +139,30 @@ async fn http_fmp4(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
         .pull(&parsed_url, &mut sink, control)
         .await,
         CaptureFailure::HttpFmp4,
+        strip,
+    )
+}
+
+async fn http_ts(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
+    let Pull {
+        strip,
+        feed,
+        mut control_rx,
+        ..
+    } = pull;
+    let mut sink = CaptureWriter(feed.clone());
+    let tap = CaptureWriter(feed);
+    let session = SessionOptions::ordered();
+    let control = Some(&mut control_rx);
+    capture_result(
+        mpegts_client::HttpTsClient::<NativeHttp1Backend>::new(mpegts_client::HttpTsClientConfig {
+            session,
+            ..Default::default()
+        })
+        .with_tap(IsobmffHttpTap::new(tap, strip))
+        .pull(&parsed_url, &mut sink, control)
+        .await,
+        CaptureFailure::HttpTs,
         strip,
     )
 }

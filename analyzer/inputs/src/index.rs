@@ -154,10 +154,23 @@ impl crate::SessionQueries for SessionIndex {
         })
     }
     fn has_decode_clock(&self) -> bool {
-        self.format == crate::formats::FLV || !self.container_configs.mp4.frames.is_empty()
+        self.format == crate::formats::FLV
+            || !self.container_configs.mp4.frames.is_empty()
+            || !self.container_configs.mpegts.frames.is_empty()
     }
     fn frame_time(&self, session: &AnalysisSession, id: FrameId) -> Option<FrameTime> {
         if let Some(record) = self.container_configs.mp4.frames.get(&id) {
+            return Some(FrameTime {
+                domain: ClockDomain::MediaPts {
+                    timescale: 1_000_000_000,
+                },
+                ticks: record.pts_ns,
+                elapsed_ticks: record.pts_ns.into(),
+                numerator: 1,
+                denominator: 1_000_000_000,
+            });
+        }
+        if let Some(record) = self.container_configs.mpegts.frames.get(&id) {
             return Some(FrameTime {
                 domain: ClockDomain::MediaPts {
                     timescale: 1_000_000_000,
@@ -181,6 +194,9 @@ impl crate::SessionQueries for SessionIndex {
         if let Some(parts) = self.container_configs.ogg.fragments(id) {
             return Some(parts);
         }
+        if let Some(ranges) = self.container_configs.mpegts.audio_fragments(id) {
+            return Some(ranges);
+        }
         match &self.container_configs.pcap.audio(id)?.backing {
             crate::ByteBacking::Reassembled { source_ranges, .. } => Some(source_ranges),
             _ => None,
@@ -196,7 +212,10 @@ impl crate::SessionQueries for SessionIndex {
         matches!(
             (origin, self.format),
             (crate::SessionOrigin::Reconstructed, crate::formats::FLV)
-                | (crate::SessionOrigin::LiveTransport, crate::formats::MP4)
+                | (
+                    crate::SessionOrigin::LiveTransport,
+                    crate::formats::MP4 | crate::formats::MPEG_TS
+                )
         )
     }
     fn is_text_event(&self, event: &crate::SignalingEvent) -> bool {

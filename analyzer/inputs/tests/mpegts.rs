@@ -1,0 +1,341 @@
+//! Integration tests for MPEG-TS (188B) and M2TS (192B) ingestion, WireInspect,
+//! multi-packet AVC/HEVC/Opus/AAC/MP3/AC-3 indexing, RTP MP2T grafting, and lineage.
+
+use std::num::NonZeroU32;
+
+use analyzer_inputs::{
+    ByteBacking, EntityAnchor, FrameKind, Inputs, LayerRole, effective_audio_config, formats,
+    inspect_lineage_node, targets,
+};
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    audio::{
+        AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
+        SampleFormat, SampleRate,
+    },
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    nalu::NalUnit,
+    pps::Pps,
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+};
+use codec_hevc::{
+    hvcc::HevcDecoderConfigurationRecord,
+    nalu::HevcNalUnit,
+    params::{HevcPps, HevcPpsId, HevcSps},
+};
+use media_core::MediaFrame;
+use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer};
+use mpegts_formats::{M2TS_PACKET_LEN, M2tsPacket, TS_PACKET_LEN, TsPacket};
+use rtp_formats::codec::mp2t::{MP2T_STATIC_PT, RtpMp2tPacketizer};
+use tokio_util::bytes::{Bytes, BytesMut};
+use wire_codec::{ByteWriter, WireDecode, WireEncode};
+
+const SPS: &[u8] = &[
+    0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00,
+    0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+];
+const PPS: &[u8] = &[0x68, 0xCB, 0x83, 0xCB, 0x20];
+
+fn make_large_idr() -> Vec<u8> {
+    // > 600 bytes so the IDR spans >= 4 TS packets.
+    let mut idr = vec![0x65, 0x88, 0x84, 0x00, 0x10];
+    idr.extend(std::iter::repeat_n(0xAA, 640));
+    idr
+}
+
+fn mux_h264_aac_ts() -> Vec<u8> {
+    let sps_nal = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
+    let pps_nal = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::try_from((
+        &Sps::try_from(&sps_nal).unwrap(),
+        &Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap(),
+    ))
+    .unwrap();
+    let asc = AudioSpecificConfig::parse(&[0x12, 0x10]).unwrap();
+    let audio_fmt = AudioFormat::try_from(&asc).unwrap();
+    let idr = make_large_idr();
+    let mut large_aac = vec![0x21, 0x1A];
+    large_aac.extend(std::iter::repeat_n(0x55, 320));
+
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+    let mut out = BytesMut::new();
+    mux.push_frame(
+        &MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(avcc)),
+            layer_id: None,
+        },
+        &mut out,
+    )
+    .unwrap();
+    mux.push_frame(
+        &MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: audio_fmt,
+            config: Box::new(AudioConfig::AAC(Box::new(asc))),
+        },
+        &mut out,
+    )
+    .unwrap();
+    mux.push_frame(
+        &MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::new(40_000_000, 0),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![NalUnit::decode_exact(Bytes::from(idr)).unwrap()],
+            },
+        },
+        &mut out,
+    )
+    .unwrap();
+    mux.push_frame(
+        &MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::AAC,
+                FrameType::CodedFrames,
+                audio_fmt.sample_rate,
+                audio_fmt.sample_format,
+                audio_fmt.channels,
+                0,
+            ),
+            payload: Bytes::from(large_aac),
+        },
+        &mut out,
+    )
+    .unwrap();
+    out.to_vec()
+}
+
+fn mux_hevc_opus_ts() -> Vec<u8> {
+    let dim = NonZeroU32::new(64).unwrap();
+    let sps = HevcSps::minimal_main(dim, dim, Default::default());
+    let pps = HevcPps {
+        pps_id: HevcPpsId::try_new(0).unwrap(),
+        ..Default::default()
+    };
+    let vps = Bytes::from_static(&[
+        0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x03, 0x00, 0x5d, 0x95, 0x98, 0x09,
+    ]);
+    let hvcc = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+        vec![vps],
+        vec![sps.to_nalu().encode_to_bytes().unwrap()],
+        vec![pps.to_nalu().encode_to_bytes().unwrap()],
+        &sps,
+    )
+    .unwrap();
+    let mut idr = vec![0x26, 0x01, 0xAF];
+    idr.extend(std::iter::repeat_n(0x33, 450));
+    let opus_fmt = AudioFormat {
+        sample_rate: SampleRate::Hz48000,
+        sample_format: SampleFormat::F32,
+        channels: ChannelLayout::Stereo,
+    };
+    let opus_cfg = AudioConfig::Opus(OpusConfig {
+        sample_rate: SampleRate::Hz48000,
+        channels: ChannelLayout::Stereo,
+        pre_skip: 312,
+        output_gain: codec_opus::head::Q7_8Db(0),
+        channel_mapping: None,
+        dtx: false,
+        inband_fec: false,
+    });
+    // TOC=0xFC (CELT FB 20ms stereo) followed by > 250 bytes so it spans 2 TS packets.
+    let mut opus_pkt = vec![0xFC];
+    opus_pkt.extend(std::iter::repeat_n(0x22, 260));
+
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+    let mut out = BytesMut::new();
+    mux.push_frame(
+        &MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Hevc(Box::new(
+                codec_common::video::HevcVideoConfig {
+                    vps: None,
+                    sps: Some(sps),
+                    pps: None,
+                    hvcc: Some(hvcc),
+                },
+            ))),
+            layer_id: None,
+        },
+        &mut out,
+    )
+    .unwrap();
+    mux.push_frame(
+        &MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: opus_fmt,
+            config: Box::new(opus_cfg),
+        },
+        &mut out,
+    )
+    .unwrap();
+    mux.push_frame(
+        &MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::HEVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::new(0, 0),
+            ),
+            payload: VideoFrameUnit::Hevc {
+                nal_units: vec![HevcNalUnit::decode_exact(Bytes::from(idr)).unwrap()],
+            },
+        },
+        &mut out,
+    )
+    .unwrap();
+    mux.push_frame(
+        &MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                opus_fmt.sample_rate,
+                opus_fmt.sample_format,
+                opus_fmt.channels,
+                0,
+            ),
+            payload: Bytes::from(opus_pkt),
+        },
+        &mut out,
+    )
+    .unwrap();
+    out.to_vec()
+}
+
+#[test]
+fn ingest_h264_aac_ts_indexes_psi_pes_multi_packet_nalu_and_audio_reassembly() {
+    let bytes = mux_h264_aac_ts();
+    let session = Inputs::from_bytes("sample.ts", Bytes::from(bytes.clone()), None).unwrap();
+    assert_eq!(session.format, formats::MPEG_TS);
+    assert_eq!(session.packets.len(), bytes.len() / TS_PACKET_LEN);
+    assert!(
+        session
+            .signaling
+            .iter()
+            .any(|s| s.inspect_target == targets::MPEGTS_PAT)
+    );
+    assert!(
+        session
+            .signaling
+            .iter()
+            .any(|s| s.inspect_target == targets::MPEGTS_PMT)
+    );
+
+    // Inspect PAT and PMT signaling events.
+    for sig in &session.signaling {
+        let stack = session.resolve_lineage(EntityAnchor::Signaling(sig.id));
+        let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert!(
+            view.error_message.is_none(),
+            "{:?}: {:?}",
+            sig.protocol,
+            view.error_message
+        );
+    }
+
+    // Multi-packet video keyframe links to >= 4 TS packets and exposes reassembled IDR lineage.
+    let key = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .expect("video keyframe");
+    assert!(key.packet_ids.len() >= 4);
+    assert_eq!(key.cts_ms, 40);
+    let stack = session.resolve_lineage(EntityAnchor::Frame(key.id));
+    let codec_slot = stack
+        .slots
+        .iter()
+        .find(|s| s.role == LayerRole::CodecUnit)
+        .expect("codec unit slot");
+    assert!(codec_slot.siblings.iter().any(|node| matches!(
+        &node.backing,
+        ByteBacking::Reassembled { source_ranges, .. } if source_ranges.len() >= 2
+    )));
+
+    // Multi-packet audio reassembles transparently via sample_bytes and exposes effective_audio_config.
+    let audio = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::Audio)
+        .expect("audio frame");
+    assert!(effective_audio_config(&session, audio.id).is_some());
+    let sample = session.sample_bytes(audio, 4096).unwrap();
+    assert_eq!(sample.len(), 322);
+    assert_eq!(&sample[..2], &[0x21, 0x1A]);
+
+    // Inspect a TS packet node directly.
+    let pkt_stack = session.resolve_lineage(EntityAnchor::Packet(key.packet_ids[0]));
+    let pkt_view = inspect_lineage_node(&session, pkt_stack.active_node().unwrap()).unwrap();
+    assert_eq!(pkt_view.target, targets::MPEGTS_PACKET);
+    assert!(pkt_view.error_message.is_none());
+}
+
+#[test]
+fn ingest_hevc_opus_ts_and_m2ts_and_rtp_mp2t_inspect() {
+    let ts_bytes = mux_hevc_opus_ts();
+    let session = Inputs::from_bytes("hevc_opus.ts", Bytes::from(ts_bytes.clone()), None).unwrap();
+    assert_eq!(session.format, formats::MPEG_TS);
+    let audio = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::Audio)
+        .expect("opus frame");
+    assert!(matches!(
+        effective_audio_config(&session, audio.id),
+        Some(AudioConfig::Opus(_))
+    ));
+    let opus_sample = session.sample_bytes(audio, 4096).unwrap();
+    assert_eq!(opus_sample.len(), 261);
+    assert_eq!(opus_sample[0], 0xFC);
+
+    // Wrap the same TS packets into 192-byte M2TS and verify stride detection + inspect.
+    let mut m2ts = BytesMut::new();
+    for (i, chunk) in ts_bytes.as_chunks::<TS_PACKET_LEN>().0.iter().enumerate() {
+        let packet = TsPacket::decode_exact(Bytes::copy_from_slice(chunk)).unwrap();
+        let m = M2tsPacket {
+            copy_permission_indicator: 0,
+            arrival_time_stamp: (i as u32) * 1000,
+            packet,
+        };
+        m.encode(&mut ByteWriter::new(&mut m2ts)).unwrap();
+    }
+    let m2ts_session = Inputs::from_bytes("stream.m2ts", m2ts.freeze(), None).unwrap();
+    assert_eq!(m2ts_session.format, formats::MPEG_TS);
+    assert_eq!(m2ts_session.packets.len(), ts_bytes.len() / TS_PACKET_LEN);
+    assert_eq!(m2ts_session.packets[0].byte_range.len(), M2TS_PACKET_LEN);
+    assert_eq!(m2ts_session.packets[0].inspect_target, targets::M2TS_PACKET);
+
+    // Verify RTP PT=33 grafts Mp2tPayload inside inspect_rtp_packet.
+    let mut packetizer = RtpMp2tPacketizer::try_new(MP2T_STATIC_PT, 0x99, 1, 2).unwrap();
+    let mut rtp_out = Vec::new();
+    packetizer
+        .push_ts_bytes(&ts_bytes[..TS_PACKET_LEN * 2], 90_000, &mut rtp_out)
+        .unwrap();
+    let wire_rtp = rtp_out[0].encode_to_bytes().unwrap();
+    let view = session
+        .queries()
+        .inspector()
+        .unwrap()
+        .inspect(
+            &session,
+            targets::RTP_PACKET,
+            "RTP",
+            ByteBacking::Decoded { bytes: wire_rtp },
+            None,
+        )
+        .unwrap();
+    assert!(view.error_message.is_none());
+    assert!(
+        view.tree.find_by_path("payload.rtp_mp2t_payload").is_some()
+            || view.tree.nodes.iter().any(|n| n.name() == "packet"),
+        "expected grafted Mp2tPayload nodes inside RTP PT=33 packet"
+    );
+}

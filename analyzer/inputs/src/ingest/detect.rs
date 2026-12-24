@@ -96,6 +96,11 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             ..FormatReader::new(MP4, mp4::ingest_observed)
         },
         FormatReader {
+            signature: looks_like_mpegts_at_start,
+            extension: |e| matches!(e, "ts" | "tsv" | "tsa" | "m2ts" | "mts"),
+            ..FormatReader::new(MPEG_TS, mpegts::ingest_observed)
+        },
+        FormatReader {
             signature: looks_like_rtsp,
             extension: |e| e == "rtsp",
             ..FormatReader::new(RTSP, signaling::ingest_rtsp_observed)
@@ -150,6 +155,11 @@ pub fn readers() -> Readers<'static, IngestDraft> {
         },
     ];
     Readers::try_new(BUILTINS).expect("distinct built-in reader IDs")
+}
+
+fn looks_like_mpegts_at_start(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(192 * 3 + 1)];
+    matches!(mpegts_formats::detect_ts_stride(head), Some((_, 0)))
 }
 
 fn looks_like_rtsp(bytes: &[u8]) -> bool {

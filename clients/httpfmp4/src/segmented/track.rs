@@ -585,6 +585,7 @@ impl TrackInput<'_> {
     ) -> HttpFmp4ClientResult<()> {
         let initial = out.len();
         let init_before = self.demux.init_boxes_received();
+        self.demux.set_mpegts_strict_cc(self.require_complete);
         let decoded = self.demux.push_bytes_with_sequencer(
             bytes,
             now,
@@ -593,12 +594,41 @@ impl TrackInput<'_> {
             tap,
             out,
         );
-        let audio_only = self
+        self.process_decoded_batch(initial, init_before, decoded, now, out)
+    }
+
+    /// Flush completed or unbounded PES packets at an HLS segment/part EOF before committing progress.
+    pub fn finish_segment<T: WireTap>(
+        &mut self,
+        now: Instant,
+        tap: &mut T,
+        out: &mut Vec<SequencedMediaFrame>,
+    ) -> HttpFmp4ClientResult<()> {
+        if !self.demux.is_mpegts() {
+            return Ok(());
+        }
+        let initial = out.len();
+        let init_before = self.demux.init_boxes_received();
+        let decoded = self
             .demux
-            .file_info()
-            .is_some_and(|info| info.video_codec.is_none());
+            .finish_segment_with_sequencer(now, self.sequencer, tap, out);
+        self.process_decoded_batch(initial, init_before, decoded, now, out)
+    }
+
+    fn process_decoded_batch(
+        &mut self,
+        initial: usize,
+        init_before: u64,
+        decoded: HttpFmp4ClientResult<()>,
+        now: Instant,
+        out: &mut Vec<SequencedMediaFrame>,
+    ) -> HttpFmp4ClientResult<()> {
+        let audio_only = self.demux.has_video_track() == Some(false);
         if self.demux.init_boxes_received() > init_before && audio_only {
             *self.awaiting_video_keyframe = false;
+        }
+        if self.demux.take_discontinuity() && !audio_only {
+            *self.awaiting_video_keyframe = true;
         }
 
         let in_mdat = self.demux.last_batch_in_mdat();

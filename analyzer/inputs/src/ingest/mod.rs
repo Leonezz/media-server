@@ -26,6 +26,7 @@ pub mod ivf;
 pub mod matroska;
 pub mod mp4;
 pub mod ogg;
+pub mod mpegts;
 pub mod pcap;
 pub(crate) mod presentation;
 pub mod signaling;
@@ -76,6 +77,7 @@ pub struct ContainerConfigs {
     pub(crate) ogg: ogg::Records,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
+    pub(crate) mpegts: mpegts::MpegTsRecords,
     pub(crate) pcap: pcap::PcapRecords,
 }
 

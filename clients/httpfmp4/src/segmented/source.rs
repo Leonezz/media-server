@@ -71,6 +71,14 @@ impl SegmentPurpose {
         }
     }
 
+    /// Demux engine that auto-detects ISO BMFF/CMAF or MPEG-TS segments (used by HLS).
+    pub fn hls_demux(self, config: Fmp4StreamDemuxConfig) -> HttpFmp4DemuxEngine {
+        match self {
+            Self::CmafPlayback => HttpFmp4DemuxEngine::new_hls_auto(config, true),
+            Self::RecordingInspection => HttpFmp4DemuxEngine::new_hls_auto(config, false),
+        }
+    }
+
     pub const fn requires_static_manifest(self) -> bool {
         matches!(self, Self::RecordingInspection)
     }

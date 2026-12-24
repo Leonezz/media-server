@@ -154,8 +154,8 @@ impl RelayError {
             }
             Self::WebRtc(error) if error.is_transport_interruption() => true,
             Self::HttpFmp4(Fmp4::Mp4Adapter(error))
-            | Self::Dash(Dash::Mp4Adapter(error))
-            | Self::Hls(Hls::Mp4Adapter(error)) => error.is_truncated_fragment(),
+            | Self::Dash(Dash::Mp4Adapter(error)) => error.is_truncated_fragment(),
+            Self::Hls(error) if error.is_truncated_segment() => true,
             Self::Rtsp(Rtsp::Datagram(error)) => interrupted_transport(error),
             Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
             Self::Rtmp(Rtmp::Io(error)) | Self::Rtsp(Rtsp::Io(error)) => {

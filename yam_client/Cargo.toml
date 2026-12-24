@@ -46,6 +46,9 @@ moq-client = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }
 mp4-adapter = { workspace = true }
+mpegts-adapter = { workspace = true }
+mpegts-client = { workspace = true }
+mpegts-formats = { workspace = true }
 rtmp-client = { workspace = true }
 rtp-formats = { workspace = true }
 rtsp-client = { workspace = true }

@@ -10,8 +10,13 @@ use crate::video::{Bindings, Framing};
 use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
+use mpegts_formats::{M2tsPacket, OpusAudioHeader, PatSection, PesHeader, PmtSection, TsPacket};
 use rtp_formats::{
-    codec::{framed_audio::MpaPayload, h264::packet::RtpH264Packet},
+    codec::{
+        framed_audio::MpaPayload,
+        h264::packet::RtpH264Packet,
+        mp2t::{MP2T_STATIC_PT, Mp2tPayload},
+    },
     packet::RtpTrivialPacket,
     payload_types::rtp_payload_type::MPA_AUDIO,
     rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
@@ -255,6 +260,21 @@ fn inspect_builtin(
             }
         }
         crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice, parameters),
+        crate::targets::MPEGTS_PACKET => {
+            from_report(&slice, TsPacket::inspect_bytes(slice.clone()))
+        }
+        crate::targets::M2TS_PACKET => {
+            from_report(&slice, M2tsPacket::inspect_bytes(slice.clone()))
+        }
+        crate::targets::MPEGTS_PAT => from_report(&slice, PatSection::inspect_bytes(slice.clone())),
+        crate::targets::MPEGTS_PMT => from_report(&slice, PmtSection::inspect_bytes(slice.clone())),
+        crate::targets::MPEGTS_PES_HEADER => {
+            from_report(&slice, PesHeader::inspect_bytes(slice.clone()))
+        }
+        crate::targets::MPEGTS_OPUS_HEADER => {
+            from_report(&slice, OpusAudioHeader::inspect_bytes(slice.clone()))
+        }
+        crate::targets::RTP_MP2T => from_report(&slice, Mp2tPayload::inspect_bytes(slice.clone())),
         crate::targets::HLS_PLAYLIST => inspect_text_bytes::<HlsPlaylist>(&slice),
         crate::targets::DASH_MPD => inspect_text_bytes::<Mpd>(&slice),
         target if let Some(kind) = crate::HttpPartKind::from_target(target) => {
@@ -303,12 +323,13 @@ fn inspect_rtp_packet(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
     let Ok(packet) = &report.parsed else {
         return from_report(slice, report);
     };
-    if packet.header.payload_type() != MPA_AUDIO {
+    let pt = packet.header.payload_type();
+    if pt != MPA_AUDIO && pt != MP2T_STATIC_PT {
         return from_report(slice, report);
     }
 
-    // This is only the physical MPA payload. The complete access unit can
-    // have multiple packet origins and has its own codec inspection layer.
+    // This is only the physical RTP payload. An access unit spanning multiple
+    // packets has its own codec inspection layer.
     let mut tree = report.tree;
     // RFC 8285 extension entries may also have a field named payload.
     let Some(payload) = tree.nodes.iter().find(|node| {
@@ -323,7 +344,11 @@ fn inspect_rtp_packet(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
     };
     let parent = payload.id;
     let byte_shift = payload.span.start.byte;
-    let (child, error) = trace(MpaPayload::inspect_bytes(packet.payload.clone()));
+    let (child, error) = if pt == MP2T_STATIC_PT {
+        trace(Mp2tPayload::inspect_bytes(packet.payload.clone()))
+    } else {
+        trace(MpaPayload::inspect_bytes(packet.payload.clone()))
+    };
     if let Err(err) = tree.try_graft(
         parent,
         wire_codec::Graft::Selected {

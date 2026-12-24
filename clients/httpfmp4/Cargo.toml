@@ -26,6 +26,9 @@ client-utils = { workspace = true, default-features = false, features = ["media-
 media-core = { workspace = true }
 mp4-adapter = { workspace = true }
 mp4-formats = { workspace = true }
+mpegts-adapter = { workspace = true }
+mpegts-formats = { workspace = true }
+wire-codec = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

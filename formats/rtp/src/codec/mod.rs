@@ -10,6 +10,7 @@ pub mod framed_audio;
 pub mod h264;
 #[cfg(feature = "codecs")]
 pub mod hevc;
+pub mod mp2t;
 #[cfg(feature = "codecs")]
 pub mod mpeg4_generic;
 #[cfg(feature = "codecs")]
