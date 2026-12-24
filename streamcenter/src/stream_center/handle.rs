@@ -138,6 +138,7 @@ impl StreamCenterEvent {
 pub(crate) enum Dispatch {
     Registry {
         tx: mpsc::Sender<CenterCommand>,
+        arrivals: super::arrivals::Arrivals,
         ordinary: Arc<Semaphore>,
         replies: Arc<Semaphore>,
         command_bytes: Arc<Semaphore>,
@@ -148,6 +149,14 @@ pub(crate) enum Dispatch {
 }
 
 impl Dispatch {
+    pub(super) fn published(&self, id: &StreamIdentifier) {
+        match self {
+            Self::Registry { arrivals, .. } => arrivals.published(id),
+            #[cfg(feature = "test-support")]
+            Self::Proxy(_) => {}
+        }
+    }
+
     fn submit(&self, event: StreamCenterEvent) -> StreamCenterResult<()> {
         if !event.bounded() {
             return Err(StreamCenterError::RequestTooLarge);
@@ -273,6 +282,37 @@ impl StreamCenterHandle {
         );
         subscription.publication_trace.link_current();
         Ok(subscription)
+    }
+
+    /// Wait without polling or retaining a command/reply permit while offline.
+    /// Only a current-name subscription can follow a future publication.
+    /// Dropping this future releases the interest synchronously.
+    pub async fn subscribe_when_published(
+        &self,
+        request: SubscribeRequest,
+    ) -> StreamCenterResult<Subscription> {
+        let crate::events::SubscribeCondition::Current(id, _) = &request.condition else {
+            return self.subscribe(request).await;
+        };
+        if !Self::accepts_identifier(id) {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
+        let (tx, arrivals) = match self.0.as_ref() {
+            Dispatch::Registry { tx, arrivals, .. } => (tx, arrivals),
+            #[cfg(feature = "test-support")]
+            Dispatch::Proxy(_) => return self.subscribe(request).await,
+        };
+        let mut interest = arrivals.listen(id)?;
+        loop {
+            match self.subscribe(request.clone()).await {
+                Err(StreamCenterError::StreamNotFound(_)) => {}
+                result => return result,
+            }
+            tokio::select! {
+                _ = tx.closed() => return Err(StreamCenterError::Closed),
+                changed = interest.wake.changed() => changed.map_err(|_| StreamCenterError::Closed)?,
+            }
+        }
     }
 
     pub async fn describe(

@@ -1256,3 +1256,96 @@ async fn slow_subscriber_eviction_and_normal_disconnect_emit_distinct_events() {
     publisher.close().await.unwrap();
     task.abort();
 }
+
+#[tokio::test]
+async fn wait_for_current_rechecks_a_publish_racing_the_missing_reply() {
+    let mut center = StreamCenter::new();
+    let tx = center.handle();
+    let id = StreamIdentifier::new("live".into(), "race".into()).unwrap();
+    let mut waiter = Box::pin(tx.subscribe_when_published(SubscribeRequest::current(
+        PlayProtocol::RTMP,
+        id.clone(),
+        Default::default(),
+    )));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    let missing = center.event_receiver.try_recv().unwrap();
+    center.process_event(missing);
+    // The first request was rejected but its caller has not polled that reply.
+    let mut publish = Box::pin(tx.publish(PublishRequest::new(PublishProtocol::RTMP, id.clone())));
+    assert!(futures::poll!(&mut publish).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    let original = publish.await.unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let run = stop.clone();
+    let server = tokio::spawn(async move { center.run_until(run.cancelled()).await });
+    let sub = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sub.publication(), original.key());
+    sub.close().await.unwrap();
+    let stale = original.key().clone();
+    original.close().await.unwrap();
+    let replacement = tx
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tx.subscribe_when_published(SubscribeRequest::same_publication(
+            PlayProtocol::RTMP,
+            stale,
+            Default::default()
+        ))
+        .await,
+        Err(StreamCenterError::PublicationChanged)
+    ));
+    replacement.close().await.unwrap();
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn waiting_for_a_name_releases_admission_and_ends_on_center_shutdown() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::with_defaults(),
+        CenterLimits {
+            center_requests: 1,
+            outstanding_replies: 1,
+            subscriptions_per_source: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tx = center.handle();
+    let id = StreamIdentifier::new("live".into(), "later".into()).unwrap();
+    let wait = || {
+        tx.subscribe_when_published(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            id.clone(),
+            Default::default(),
+        ))
+    };
+    let mut pending = Box::pin(wait());
+    assert!(futures::poll!(&mut pending).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert!(futures::poll!(&mut pending).is_pending());
+    assert!(matches!(wait().await, Err(StreamCenterError::Busy)));
+    drop(pending);
+    let mut waiting = Box::pin(wait());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let mut unrelated = Box::pin(tx.describe(&id));
+    assert!(futures::poll!(&mut unrelated).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert!(matches!(
+        unrelated.await,
+        Err(StreamCenterError::StreamNotFound(_))
+    ));
+    center.shutdown().await.unwrap();
+    assert!(matches!(waiting.await, Err(StreamCenterError::Closed)));
+}

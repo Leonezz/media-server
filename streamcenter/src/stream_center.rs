@@ -11,6 +11,7 @@ use tokio::{
 
 use yams_diagnostics::{ContextError, ResultExt, frame, log_failure, reason};
 
+mod arrivals;
 pub(crate) mod handle;
 mod requests;
 
@@ -94,6 +95,7 @@ impl StreamCenter {
             event_receiver,
             event_sender: Arc::new(Dispatch::Registry {
                 tx,
+                arrivals: arrivals::Arrivals::new(limits),
                 ordinary: Arc::new(Semaphore::new(limits.center_requests)),
                 replies: Arc::new(Semaphore::new(limits.outstanding_replies)),
                 command_bytes: Arc::new(Semaphore::new(limits.command_bytes)),
@@ -441,6 +443,7 @@ impl StreamCenter {
                 obs,
             },
         );
+        self.event_sender.published(&key.stream_id);
         let _ = result_sender.send(Ok(Publication {
             key,
             center: Arc::downgrade(&self.event_sender),
