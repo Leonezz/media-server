@@ -15,6 +15,9 @@ pub fn codec_name(codec: &CodecKind) -> Option<String> {
 }
 
 pub fn presentation_available(s: &AnalysisSession, t: &MediaTrack) -> bool {
+    // Some providers establish picture identity only for samples that
+    // require it, such as AVC sequences with picture-adaptive fields.
+    let graph = s.presentation();
     t.codec
         .id()
         .zip(s.queries().analyzers())
@@ -24,6 +27,16 @@ pub fn presentation_available(s: &AnalysisSession, t: &MediaTrack) -> bool {
                 .iter()
                 .any(|v| v.kind == analyzer_core::ViewKind::Presentation)
         })
+        || (t.kind == TrackKind::Video
+            && !graph.pictures().is_empty()
+            && s.track_frames(t.id).iter().any(|&id| {
+                graph.actions_for_record(id).any(|action| {
+                    matches!(
+                        action.kind,
+                        analyzer_core::presentation::ActionKind::Reconstruct(_)
+                    )
+                })
+            }))
 }
 
 /// Eligibility is a property of the provider and its input. Only an
@@ -111,6 +124,14 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
     ) {
         return Availability::NotApplicable;
     }
+    let frame = match s.presentation().continuation_of(frame) {
+        Some(_) if operation == Operation::Decode => return Availability::NotApplicable,
+        Some(owner) => match s.frame(owner) {
+            Some(first) => first,
+            None => return Availability::MissingPrerequisite,
+        },
+        None => frame,
+    };
     let Some(track) = s.track(frame.track_id) else {
         return Availability::MissingPrerequisite;
     };
@@ -129,6 +150,17 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
             .and_then(|provider| provider.accepts_configuration)
         && !check(s, frame)
     {
+        use analyzer_core::presentation::{ActionKind, MissingDependency};
+        if s.presentation().actions_for_record(frame.id).any(|a| {
+            matches!(
+                a.kind,
+                ActionKind::Unresolved(
+                    MissingDependency::MissingPayload | MissingDependency::UnpairedField
+                )
+            )
+        }) {
+            return Availability::MissingPrerequisite;
+        }
         return Availability::UnsupportedConfiguration;
     }
     status
@@ -302,6 +334,9 @@ fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
             record["deep_syntax"] = json!(Availability::MissingPrerequisite);
         }
         record["contextual_candidates"] = json!(candidates);
+    }
+    if let Some(owner) = s.presentation().continuation_of(f) {
+        record["continuation_of"] = json!(owner);
     }
     record["has_candidate_lists"] = s.picture_references(f.id).is_some().into();
     record

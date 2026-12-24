@@ -1035,6 +1035,14 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             hint: t!("stage_select_frame"),
         };
     };
+    // Keep the selection and byte inspector on the physical sample. A
+    // continuation shares the video stage of the picture it completes.
+    let frame = session
+        .presentation()
+        .continuation_of(frame)
+        .and_then(|owner| session.frame(owner))
+        .unwrap_or(frame);
+    let frame_id = frame.id;
     let track = session.track(frame.track_id);
 
     match frame.kind {

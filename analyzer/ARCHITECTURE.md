@@ -228,6 +228,13 @@ flowchart TD
   links samples, configurations, decode actions, pictures and display events. A display
   can reuse an earlier picture. Its trigger locates the bytes that requested display,
   and its picture leads back to the record that produced the image.
+  For [AVC field pairs](inputs/src/index/video/fields.rs) in two container
+  samples, the first record starts reconstruction and supplies the display
+  time. The second retains its own byte ranges, clock and any in-band
+  configuration action. The AVC tracker checks the SPS at each slice. Use
+  `reconstruction_record` for a slice and `continuation_of` for a record
+  that solely completes an earlier picture. Reference scans count the pair
+  once. A hidden reconstruction still has its own dependencies.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range

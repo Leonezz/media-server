@@ -163,6 +163,11 @@ impl Target {
             (id, None, picture)
         };
         let f = selection::record(s, id.0, track)?;
+        if graph.continuation_of(f).is_some() {
+            return Err(ProbeError::Unavailable(
+                "this record continues a picture, select its first record or --picture",
+            ));
+        }
         if s.track(f.track_id)
             .is_none_or(|t| t.kind != TrackKind::Video)
             || !matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)

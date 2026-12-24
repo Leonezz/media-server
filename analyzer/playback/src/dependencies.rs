@@ -343,7 +343,7 @@ impl Observation {
             .ok_or(DependencyError::MissingSlice(trace.slice))?;
         let slice = session
             .sub_unit(trace.slice)
-            .filter(|s| s.frame_id == trace.frame)
+            .filter(|s| session.presentation().reconstruction_record(s) == trace.frame)
             .ok_or(DependencyError::MissingSlice(trace.slice))?;
         let c = component as usize;
         let layout = trace.reconstruction.layout;

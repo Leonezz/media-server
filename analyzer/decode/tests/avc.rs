@@ -2508,3 +2508,196 @@ fn separate_colour_plane_probes_follow_their_own_slices_and_sample_rows() {
         }
     }
 }
+
+// MP4 uses the existing JM 19 CABAC field pairs. Matroska uses the mixed
+// 10-bit 4:2:2 CAVLC stream (three frames followed by a field pair).
+// ffmpeg -r 50 -f h264 -i INPUT -c:v copy -video_track_timescale 1000 -use_editlist 0 OUTPUT.mp4
+// ffmpeg -i MIXED.mp4 -c copy paff-samples.mkv
+fn split_fields(name: &str, data: &'static [u8], annex_b: &'static [u8], positions: &[usize]) {
+    use analyzer_core::{model::SampleRows, presentation::ActionKind};
+    use analyzer_inputs::Inputs;
+    use analyzer_playback::dependencies::{Observation, Stage};
+
+    let raw = Inputs::from_bytes("fields.h264", Bytes::from_static(annex_b), None).unwrap();
+    let s = Inputs::from_bytes(name, Bytes::from_static(data), None).unwrap();
+    let video = |session: &AnalysisSession| {
+        session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect::<Vec<_>>()
+    };
+    let ids = video(&s);
+    let expected = video(&raw);
+    assert_eq!(expected.len(), positions.len());
+    let triggers: Vec<_> = positions.iter().map(|&pos| ids[pos]).collect();
+    assert_eq!(ids.len(), positions.last().unwrap() + 2);
+    let graph = s.presentation();
+    let playback = analyzer_decode::playback();
+    let mut reference = playback.video();
+    let mut cursor = playback.video();
+    assert_eq!(graph.pictures().len(), expected.len());
+    assert_eq!(graph.displays().len(), expected.len());
+    for (i, &pos) in positions.iter().enumerate().rev() {
+        let first = ids[pos];
+        let a = s.frame(first).unwrap();
+        let next = positions.get(i + 1).copied().unwrap_or(ids.len());
+        let pair = &ids[pos..next];
+        let picture = s.picture_references(first).unwrap();
+        assert_eq!(picture.field_pair(), pair.len() == 2);
+        assert_eq!(a.pts_ms, pos as i64 * 20);
+        assert!(cursor.supports_thumbnail(&s, first), "{name}, {first:?}");
+        assert_eq!(graph.has_display(first), Some(true));
+        let display = graph.displays_for_record(first).next().unwrap();
+        assert_eq!(display.id.0 as usize, i);
+        let action = graph.action(display.trigger).unwrap();
+        assert_eq!(action.record, first);
+        assert_eq!(
+            action.kind,
+            ActionKind::Reconstruct(display.target.unwrap())
+        );
+        assert_eq!(s.action_spans(action.id).count(), pair.len());
+        let decoded = ready(cursor.decode_frame(&s, first));
+        let oracle = ready(reference.decode_frame(&raw, expected[i]));
+        assert_eq!(decoded.planes, oracle.planes);
+        assert_eq!(
+            ready(cursor.decode_thumbnail(&s, first, || false)).planes,
+            oracle.planes
+        );
+        let Some(&second) = pair.get(1) else {
+            continue;
+        };
+        let b = s.frame(second).unwrap();
+        assert_ne!(
+            graph.sample_for_record(first).unwrap().id,
+            graph.sample_for_record(second).unwrap().id
+        );
+        assert!(a.payload_range.end <= b.payload_range.start);
+        assert_eq!(b.pts_ms, a.pts_ms + 20);
+        assert!(!cursor.supports_thumbnail(&s, second));
+        assert_eq!(graph.has_display(second), Some(false));
+        assert_eq!(
+            s.presentation_at_or_before(a.track_id, b.pts_ms),
+            Some(first)
+        );
+        assert_eq!(
+            s.presentation_at_or_after(a.track_id, b.pts_ms),
+            triggers.get(i + 1).copied()
+        );
+        assert_eq!(s.nearest_restart_before(second), Some(ids[0]));
+        assert!(s.picture_references(second).is_none());
+        assert!(!matches!(
+            cursor.decode_frame(&s, second),
+            DecodeState::Ready(_)
+        ));
+        for (n, rows) in [SampleRows::TopField, SampleRows::BottomField]
+            .into_iter()
+            .enumerate()
+        {
+            let point = (21, 38 + n as u32);
+            let trace = cursor
+                .trace_prediction(&s, first, &decoded, point, || false)
+                .unwrap();
+            assert_eq!(trace.slice, picture.slices[n].sub_unit_id);
+            let unit = s.sub_unit(trace.slice).unwrap();
+            assert_eq!(unit.frame_id, pair[n]);
+            assert_eq!(graph.action_for_unit(unit.id), Some(action));
+            assert_eq!(trace.block.evidence.rows, rows);
+            let inspect = playback.unit_inspector(&s, unit.id).unwrap();
+            let view = inspect(&s, unit, None, &mut || false).unwrap();
+            assert_eq!(view.error_message, None);
+            assert_eq!(
+                view.tree
+                    .find_by_path("slice_header.bottom_field_flag")
+                    .unwrap()
+                    .value,
+                wire_codec::SyntaxValue::Bool(n == 1)
+            );
+            for &component in decoded.layout().components() {
+                let obs = Observation::from_trace(&s, &trace, component, Stage::Output, 0).unwrap();
+                assert_eq!(obs.issue, None);
+                assert_eq!(
+                    obs.value,
+                    oracle.component_at(component, point.0, point.1).unwrap()
+                );
+            }
+        }
+    }
+    for &id in &triggers {
+        assert!(matches!(cursor.decode_frame(&s, id), DecodeState::Ready(_)));
+    }
+}
+
+#[test]
+fn split_fields_preserve_mp4_samples() {
+    split_fields(
+        "fields.mp4",
+        include_bytes!("paff-samples.mp4"),
+        include_bytes!("../../../codec/h264/tests/fixtures/paff-fields-cabac.264"),
+        &[0, 2, 4, 6, 8, 10, 12],
+    );
+}
+
+#[test]
+fn split_fields_preserve_matroska_blocks() {
+    split_fields(
+        "fields.mkv",
+        include_bytes!("paff-samples.mkv"),
+        include_bytes!("../../../codec/h264/tests/fixtures/paff-mixed-cavlc.264"),
+        &[0, 1, 2, 3],
+    );
+}
+
+#[test]
+fn split_fields_keep_the_pps_update_on_its_physical_sample() {
+    use analyzer_core::presentation::{ActionKind, ConfigurationCause};
+    use analyzer_inputs::Inputs;
+
+    // First four samples of paff-fields-cabac.264, muxed as avc3. Repeat
+    // PPS 0 before the second field with weighted_bipred_idc set to 2
+    // (unused by this P slice), then restore it before the third field.
+    let changed = Inputs::from_bytes(
+        "pps.mp4",
+        Bytes::from_static(include_bytes!("paff-pps.mp4")),
+        None,
+    )
+    .unwrap();
+    let original = Inputs::from_bytes(
+        "fields.mp4",
+        Bytes::from_static(include_bytes!("paff-samples.mp4")),
+        None,
+    )
+    .unwrap();
+    let graph = changed.presentation();
+    assert_eq!(graph.pictures().len(), 2);
+    assert_eq!(graph.displays().len(), 2);
+    let second = changed.frame(FrameId(3)).unwrap();
+    assert_eq!(graph.continuation_of(second), Some(FrameId(1)));
+    let first = graph.actions_for_record(FrameId(1)).next().unwrap();
+    let update = graph.actions_for_record(second.id).next().unwrap();
+    let ActionKind::Configure(id) = update.kind else {
+        panic!("expected an in-band PPS");
+    };
+    let config = graph.configuration(id).unwrap();
+    assert_eq!(config.cause, ConfigurationCause::InBand);
+    assert_eq!(config.previous, first.configuration);
+    assert_eq!(config.units.as_slice(), &second.sub_units[..1]);
+    assert_eq!(graph.action_for_unit(second.sub_units[0]), Some(update));
+    assert_eq!(graph.action_for_unit(second.sub_units[1]), Some(first));
+
+    let playback = analyzer_decode::playback();
+    let mut reference = playback.video();
+    let mut cursor = playback.video();
+    for (a, b) in [(3, 5), (1, 1)] {
+        let expected = ready(reference.decode_frame(&original, FrameId(a)));
+        assert_eq!(
+            ready(cursor.decode_frame(&changed, FrameId(b))).planes,
+            expected.planes
+        );
+        assert_eq!(
+            ready(cursor.decode_thumbnail(&changed, FrameId(b), || false)).planes,
+            expected.planes
+        );
+    }
+}

@@ -444,3 +444,66 @@ fn independent_colour_plane_selects_the_same_unit_across_video_operations() {
         );
     }
 }
+
+#[test]
+fn split_fields_list_each_picture_once_and_identify_its_continuation() {
+    let path = "../decode/tests/paff-samples.mp4";
+    for entity in ["pictures", "displays"] {
+        let r = report(&["query", entity, path]);
+        let rows = r["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[2]["picture"], 2);
+    }
+    let caps = report(&["capabilities", path, "--record", "2"]);
+    let record = &caps["data"]["record"];
+    assert_eq!(record["continuation_of"], 1);
+    assert_eq!(record["decode"], "not_applicable");
+    #[cfg(feature = "deep-analysis")]
+    assert_eq!(record["deep_syntax"], "available");
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn split_fields_verify_each_picture_once_and_preserve_slice_usage() {
+    let mixed = "../decode/tests/paff-samples.mkv";
+    let displays = report(&["query", "displays", mixed]);
+    assert_eq!(displays["data"]["rows"].as_array().unwrap().len(), 4);
+    let path = "../decode/tests/paff-samples.mp4";
+    let r = report(&[
+        "doctor",
+        path,
+        "--decode",
+        "--require-complete",
+        "--fail-on",
+        "error",
+    ]);
+    let status = &r["coverage"]["decode"];
+    assert_eq!(status["checked"], 7);
+    assert_eq!(status["failed"], 0);
+    assert_eq!(status["unavailable"], 0);
+    let users = report(&[
+        "video",
+        "refs",
+        path,
+        "--picture",
+        "0",
+        "--mode",
+        "used",
+        "--direction",
+        "users",
+        "--require-complete",
+    ]);
+    assert_eq!(users["coverage"]["scan"]["count"], 7);
+    let rows = users["data"]["rows"].as_array().unwrap();
+    assert!(rows.iter().all(|r| r["record"] != 1 && r["reference"] == 1));
+    assert!(
+        rows.iter()
+            .any(|r| r["record"] == 5 && r["coverage"]["used"] == 3456)
+    );
+    let by_record = report(&["video", "refs", path, "--record", "5", "--mode", "used"]);
+    for (flag, id) in [("--picture", "2"), ("--display", "2")] {
+        let input = report(&["video", "refs", path, flag, id, "--mode", "used"]);
+        assert_eq!(input["data"], by_record["data"]);
+    }
+    probe(&["video", "frame", path, "--record", "2"], 4);
+}

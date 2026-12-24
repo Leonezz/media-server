@@ -461,7 +461,9 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
                 bits,
             });
         if let Some(link) = &origin
-            && link.resolve(session).is_none_or(|s| s.frame_id != frame)
+            && link
+                .resolve(session)
+                .is_none_or(|s| session.presentation().reconstruction_record(s) != frame)
         {
             return Err("Block origin is outside the selected coded unit".into());
         }

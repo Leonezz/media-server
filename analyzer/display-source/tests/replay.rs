@@ -335,3 +335,45 @@ fn a_device_failure_defers_only_the_same_replay_configuration() {
     cooldown.succeeded();
     assert!(!cooldown.blocked(first, now));
 }
+
+#[test]
+fn split_fields_require_native_weaving_and_have_no_second_display() {
+    for (name, data, expected) in [
+        (
+            "fields.mp4",
+            include_bytes!("../../decode/tests/paff-samples.mp4").as_slice(),
+            7,
+        ),
+        (
+            "fields.mkv",
+            include_bytes!("../../decode/tests/paff-samples.mkv").as_slice(),
+            1,
+        ),
+    ] {
+        let s = Inputs::from_bytes(name, data.into(), None).unwrap();
+        let mut pairs = 0;
+        let mut continuations = 0;
+        for f in s
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        {
+            if let Some(picture) = s.picture_references(f.id) {
+                if !picture.field_pair() {
+                    continue;
+                }
+                pairs += 1;
+                assert!(
+                    Request::new(&s, f.id)
+                        .and_then(|r| r.plan(None, &mut || false))
+                        .is_none()
+                );
+            } else {
+                continuations += 1;
+                assert_eq!(s.presentation().has_display(f.id), Some(false));
+                assert!(Request::new(&s, f.id).is_none());
+            }
+        }
+        assert_eq!((pairs, continuations), (expected, expected));
+    }
+}

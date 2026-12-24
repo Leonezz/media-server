@@ -156,7 +156,7 @@ impl TimelineModel {
             if session.presentation().has_display(frame.id) == Some(false) {
                 t.micros()
             } else {
-                self.presentation.push(frame, t, duration_us)
+                self.presentation.push(session, frame, t, duration_us)
             }
         });
         // In FLV only, the next media DTS on the same track can finalize an

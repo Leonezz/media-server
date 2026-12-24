@@ -48,7 +48,7 @@ fn video(cursor: &mut VideoCursor, s: &AnalysisSession, f: &MediaFrame) -> Outco
     let has_picture = graph
         .actions_for_record(f.id)
         .any(|a| matches!(a.kind, ActionKind::Reconstruct(_)));
-    if has_picture {
+    if has_picture && s.picture_references(f.id).is_none() {
         match cursor.scan_pictures(s, f.id, || false) {
             Some(Ok(uses))
                 if analyzer_runtime::reference_scan::verified_picture_uses(s, f.id, &uses) =>
@@ -123,6 +123,7 @@ pub(super) fn check(
             f.kind,
             FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
         ) && request.selection.matches(s, f)
+            && s.presentation().continuation_of(f).is_none()
     }) {
         out.selected += 1;
         if out.selected > limit {

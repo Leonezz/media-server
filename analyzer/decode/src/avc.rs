@@ -55,12 +55,55 @@ fn primary_slice(kind: NALUType) -> bool {
     matches!(kind, NALUType::NonIDRSlice | NALUType::IDRSlice)
 }
 
+/// One decoder submission can own two complete sample records. Replay
+/// visits both physical IDs for budgets and cancellation, but only the first
+/// submits coded slices. Raw streams and packet projections stay unchanged.
+fn picture_records<'a>(
+    session: &'a AnalysisSession,
+    frame: &'a MediaFrame,
+) -> Result<Option<impl Iterator<Item = &'a MediaFrame>>, VideoIssue> {
+    use analyzer_core::presentation::ActionKind;
+    let graph = session.presentation();
+    if graph.continuation_of(frame).is_some() {
+        return Ok(None);
+    }
+    let action = graph
+        .actions_for_record(frame.id)
+        .find(|a| matches!(a.kind, ActionKind::Reconstruct(_)));
+    let last = if let Some(action) = action {
+        session
+            .action_last_record(action.id)
+            .ok_or("Missing AVC reconstruction unit")?
+    } else {
+        frame.id
+    };
+    let second = if last == frame.id {
+        None
+    } else {
+        let next = session
+            .frame(last)
+            .filter(|next| {
+                next.track_id == frame.track_id
+                    && next.codec == frame.codec
+                    && !next.is_corrupted
+                    && !next.is_error_propagated
+                    && graph.continuation_of(next) == Some(frame.id)
+            })
+            .ok_or("Missing or damaged complementary AVC field")?;
+        Some(next)
+    };
+    Ok(Some(std::iter::once(frame).chain(second)))
+}
+
 /// Use the snapshot at each indexed NAL. Reassembled slices can lack a
 /// physical unit. Leave those to the decoder instead of assembling them twice.
 fn check_indexed(session: &AnalysisSession, frame: &MediaFrame) -> Result<bool, VideoIssue> {
     use decode::DecodeError;
     let mut count = 0;
-    for &id in &frame.sub_units {
+    let Some(records) = picture_records(session, frame)? else {
+        return Ok(false);
+    };
+    for &id in records.flat_map(|f| &f.sub_units) {
         let Some(unit) = session.sub_unit(id) else {
             return Err("Missing indexed AVC unit".into());
         };
@@ -116,22 +159,27 @@ impl Native {
         if frame.kind == FrameKind::Signaling {
             return Ok(slices);
         }
-        for unit in analyzer_inputs::avc_units(session, frame.id)? {
-            if cancelled() {
-                return Err(VideoIssue::Cancelled);
+        let Some(records) = picture_records(session, frame)? else {
+            return Ok(slices);
+        };
+        for record in records {
+            for unit in analyzer_inputs::avc_units(session, record.id)? {
+                if cancelled() {
+                    return Err(VideoIssue::Cancelled);
+                }
+                let unit = unit?;
+                let kind = NALUType::from_header_byte(*unit.bytes.first().ok_or("Empty AVC NAL")?);
+                if !kind.is_vcl() {
+                    continue;
+                }
+                if !primary_slice(kind) {
+                    return Err("Unsupported AVC slice partition or extension".into());
+                }
+                if slices.len() == decode::MAX_SLICES {
+                    return Err(decode::DecodeError::Limit("slice count").into());
+                }
+                slices.push(unit);
             }
-            let unit = unit?;
-            let kind = NALUType::from_header_byte(*unit.bytes.first().ok_or("Empty AVC NAL")?);
-            if !kind.is_vcl() {
-                continue;
-            }
-            if !primary_slice(kind) {
-                return Err("Unsupported AVC slice partition or extension".into());
-            }
-            if slices.len() == decode::MAX_SLICES {
-                return Err(decode::DecodeError::Limit("slice count").into());
-            }
-            slices.push(unit);
         }
         Ok(slices)
     }
@@ -223,6 +271,12 @@ impl PictureDecoder for AvcDecoder {
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
+        if session.presentation().continuation_of(target).is_some() {
+            return Err(
+                VideoIssue::Invalid("Select the first record of the AVC field pair")
+                    .at(target.id, "avc.select"),
+            );
+        }
         let damaged = target.is_corrupted || target.is_error_propagated;
         let best_effort =
             damaged && matches!(purpose, DecodePurpose::Preview(_)) && capture.is_none();
@@ -270,27 +324,39 @@ impl PictureDecoder for AvcDecoder {
     }
 }
 
+fn syntax_seek<'a>(session: &'a AnalysisSession, unit: &SubUnit) -> Result<Seek<'a>, FrameError> {
+    let fail = |s| VideoIssue::Invalid(s).at(unit.frame_id, "avc.inspect");
+    if !indexed_slice(unit) || session.sub_unit(unit.id) != Some(unit) {
+        return Err(fail("Expected an indexed AVC slice"));
+    }
+    let target = session
+        .frame(session.presentation().reconstruction_record(unit))
+        .ok_or_else(|| fail("Missing AVC picture"))?;
+    // Native::input submits the complete picture even for an arithmetic
+    // page in the first field. Charge through the second field as well.
+    let through = session
+        .presentation()
+        .action_for_unit(unit.id)
+        .and_then(|a| session.action_last_record(a.id))
+        .unwrap_or(unit.frame_id);
+    Ok(Seek {
+        session,
+        target,
+        observe_from: target.id,
+        goal: ReplayGoal::UnitSyntax { through },
+    })
+}
+
 pub(super) fn inspect_unit(
     session: &AnalysisSession,
     unit: &SubUnit,
     focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<InspectView, FrameError> {
-    let fail = |s| VideoIssue::Invalid(s).at(unit.frame_id, "avc.inspect");
-    if !indexed_slice(unit) {
-        return Err(fail("Expected an indexed AVC slice"));
-    }
-    let target = session
-        .frame(unit.frame_id)
-        .ok_or_else(|| fail("Missing AVC picture"))?;
+    let seek = syntax_seek(session, unit)?;
+    let target = seek.target;
     let mut selected = None;
-    Seek {
-        session,
-        target,
-        observe_from: target.id,
-        goal: ReplayGoal::UnitSyntax,
-    }
-    .run_from(
+    seek.run_from(
         ReplayPlan {
             configuration: Configuration::PerUnit,
             anchor: None,
@@ -343,5 +409,33 @@ pub(super) fn inspect_unit(
             Ok(false)
         },
     )?;
-    selected.ok_or_else(|| fail("Missing AVC inspection"))
+    selected.ok_or_else(|| {
+        VideoIssue::Invalid("Missing AVC inspection").at(unit.frame_id, "avc.inspect")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_fields_inspect_both_slices_with_the_same_physical_budget() {
+        let bytes = include_bytes!("../tests/paff-pps.mp4");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("pps.mp4", bytes.as_slice().into(), None).unwrap();
+        let picture = session.picture_references(FrameId(1)).unwrap();
+        assert_eq!(picture.slices.len(), 2);
+        for slice in &picture.slices {
+            let unit = session.sub_unit(slice.sub_unit_id).unwrap();
+            let seek = syntax_seek(&session, unit).unwrap();
+            assert_eq!(seek.target.id, FrameId(1));
+            // Record 2 is a configuration. The last coded input is record 3.
+            assert!(matches!(
+                seek.goal,
+                ReplayGoal::UnitSyntax {
+                    through: FrameId(3)
+                }
+            ));
+        }
+    }
 }

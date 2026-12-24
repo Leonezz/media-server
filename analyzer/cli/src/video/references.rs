@@ -67,7 +67,9 @@ fn used(
     let selected = scan
         .frame(id)
         .ok_or(ProbeError::Unavailable("no reference scan for this record"))?;
-    let data = if let Some(p) = picture {
+    // A multi-record AVC picture has a presentation ID, but its measured
+    // reference evidence lives in the same slice lists as frame-coded AVC.
+    let data = if let Some(p) = picture.filter(|_| s.picture_references(id).is_none()) {
         let edge = |user: analyzer_core::presentation::PictureId,
                     input: analyzer_core::presentation::PictureId| {
             let record = |id| {

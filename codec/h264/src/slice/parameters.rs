@@ -99,6 +99,14 @@ fn check_trailing_bits(c: &mut impl BitRead) -> H264CodecResult<()> {
 }
 
 impl AvcParameterSets {
+    /// A negative answer lets a sample reader skip field pairing entirely.
+    /// The selected SPS and slice header still decide each actual picture.
+    pub fn may_contain_fields(&self) -> bool {
+        self.sequences
+            .values()
+            .any(|(_, sps)| !sps.frame_mbs_only())
+    }
+
     /// Replay the entire active configuration in dependency order. Each map
     /// is keyed by parameter-set ID, including IDs unused by the first slice.
     pub fn annex_b(&self) -> Vec<u8> {

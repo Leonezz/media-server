@@ -73,6 +73,8 @@ pub enum MissingDependency {
     MissingHeader,
     #[error("missing coded payload")]
     MissingPayload,
+    #[error("missing complementary field")]
+    UnpairedField,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +234,37 @@ impl PresentationIndex {
         self.action((*self.owners.get(unit.0 as usize)?)?)
     }
 
+    /// The record that starts reconstruction of a coded unit. A continuation
+    /// retains its original physical record and byte range for navigation.
+    pub fn reconstruction_record(&self, unit: &crate::SubUnit) -> FrameId {
+        self.action_for_unit(unit.id)
+            .filter(|a| matches!(a.kind, ActionKind::Reconstruct(_)))
+            .map_or(unit.frame_id, |a| a.record)
+    }
+
+    /// Some records only supply more coded units for an earlier picture.
+    /// In-band configuration stays local to the sample that supplied it.
+    /// A hidden picture can still have its own actions and reference users.
+    pub fn continuation_of(&self, frame: &crate::MediaFrame) -> Option<FrameId> {
+        if self.has_display(frame.id) != Some(false)
+            || self
+                .actions_for_record(frame.id)
+                .any(|a| !matches!(a.kind, ActionKind::Configure(_)))
+        {
+            return None;
+        }
+        let mut owners = frame
+            .sub_units
+            .iter()
+            .filter_map(|&id| self.action_for_unit(id))
+            .filter(|a| !matches!(a.kind, ActionKind::Configure(_)));
+        let first = owners.next()?;
+        (first.record < frame.id
+            && matches!(first.kind, ActionKind::Reconstruct(_))
+            && owners.all(|a| a.id == first.id))
+        .then_some(first.record)
+    }
+
     /// Actions triggered by this record. A continuation unit can instead
     /// belong to an earlier action, reachable through action_for_unit.
     pub fn actions_for_record(
@@ -346,6 +379,14 @@ impl PresentationIndex {
         self.actions[action.0 as usize].units.push(unit);
     }
 
+    /// Keep the physical inputs of a pending action when the producer
+    /// learns why it cannot complete the picture.
+    pub fn reject_pending(&mut self, id: DecodeActionId, reason: MissingDependency) {
+        let action = &mut self.actions[id.0 as usize];
+        debug_assert!(matches!(action.kind, ActionKind::Unresolved(_)));
+        action.kind = ActionKind::Unresolved(reason);
+    }
+
     pub fn reconstruct(
         &mut self,
         record: FrameId,
@@ -418,6 +459,12 @@ impl AnalysisSession {
     pub fn display_time(&self, id: DisplayEventId) -> Option<FrameTime> {
         let event = self.presentation().display(id)?;
         self.frame_time(self.presentation().action(event.trigger)?.record)
+    }
+
+    /// The final physical record consumed by the action, in decoding order.
+    pub fn action_last_record(&self, id: DecodeActionId) -> Option<FrameId> {
+        let action = self.presentation().action(id)?;
+        Some(self.sub_unit(*action.units.last()?)?.frame_id)
     }
 
     /// Each origin remains in its own source coordinate system. Never

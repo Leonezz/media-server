@@ -701,7 +701,9 @@ pub(super) fn render(
         };
         let target = EntityAnchor::SubUnit(unit);
         let origin = selected.map_or(&trace.origin, |node| &node.origin).clone();
-        let valid = session.sub_unit(unit).is_some_and(|s| s.frame_id == frame);
+        let valid = session
+            .sub_unit(unit)
+            .is_some_and(|s| session.presentation().reconstruction_record(s) == frame);
         slice = valid.then_some(unit);
         let mut links = div()
             .max_w_full()

@@ -191,7 +191,7 @@ pub(super) fn inspect_unit(
             session,
             target,
             observe_from: id,
-            goal: ReplayGoal::UnitSyntax,
+            goal: ReplayGoal::UnitSyntax { through: id },
         };
         let result = required_anchor(picture, id).and_then(|anchor| {
             seek.run_from(

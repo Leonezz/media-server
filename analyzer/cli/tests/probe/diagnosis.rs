@@ -245,3 +245,28 @@ fn extract_time_bounds_and_damaged_record_policy_are_explicit() {
         2,
     );
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn split_fields_report_a_clip_ending_after_the_first_field_as_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("partial.mp4");
+    let path = output.to_str().unwrap();
+    let clip = report(&[
+        "extract",
+        "../decode/tests/paff-samples.mp4",
+        "--start",
+        "1",
+        "--end",
+        "13",
+        "--output",
+        path,
+    ]);
+    assert_eq!(clip["data"]["output"]["tracks"][0]["records"], 13);
+    let checked = json_status(&["doctor", path, "--decode", "--require-complete"], 5);
+    let decode = &checked["coverage"]["decode"];
+    assert_eq!(decode["checked"], 6);
+    assert_eq!(decode["unavailable"], 1);
+    assert_eq!(decode["exceptions"][0]["record"], 13);
+    assert_eq!(decode["exceptions"][0]["reason"], "missing_prerequisite");
+}

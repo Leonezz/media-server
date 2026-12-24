@@ -1,5 +1,7 @@
 //! Install independent timelines, including reference lists only for
 //! algorithms that actually produce them.
+mod fields;
+
 use super::{parameters, references};
 use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
 use analyzer_core::{
@@ -29,10 +31,15 @@ impl Algorithm for NalConfig {
 struct Lists {
     parameters: HashMap<TrackId, parameters::ParameterTimeline>,
     references: references::ReferenceIndex,
+    fields: fields::Fields,
     epochs: HashMap<TrackId, u64>,
 }
 impl Lists {
-    fn observe(&mut self, record: RecordContext<'_>) {
+    fn observe(
+        &mut self,
+        record: RecordContext<'_>,
+        graph: &mut PresentationIndex,
+    ) -> Option<FrameId> {
         let RecordContext {
             format,
             source,
@@ -56,12 +63,12 @@ impl Lists {
                 timeline.discontinuity(frame.id);
                 self.references
                     .reject(frame, crate::ReferenceError::Damaged { frame: frame.id });
-                return;
+                return None;
             };
             if let Err(error) = timeline.observe_projected(record, units) {
                 timeline.discontinuity(frame.id);
                 self.references.reject(frame, error);
-                return;
+                return None;
             }
             if units.iter().any(|unit| unit.unit.is_none()) {
                 // A synthetic slice header has no physical unit ID. Keep its
@@ -69,7 +76,7 @@ impl Lists {
                 if frame.kind != crate::FrameKind::Config {
                     self.references.interrupt(frame.track_id);
                 }
-                return;
+                return None;
             }
         } else {
             for unit in record.children() {
@@ -90,12 +97,18 @@ impl Lists {
                 }
             }
         }
-        self.references.observe(
-            frame,
-            record.units,
-            source,
-            self.parameters.get(&frame.track_id),
-        );
+        let parameters = self.parameters.get(&frame.track_id);
+        if frame.codec == crate::codecs::AVC
+            && (format == crate::formats::MP4 || format == crate::formats::MATROSKA)
+            && record.projected.is_none()
+        {
+            return self
+                .fields
+                .observe(record, parameters, &mut self.references, graph);
+        }
+        self.references
+            .observe(frame, None, record.units, record.source, parameters);
+        None
     }
 }
 
@@ -120,8 +133,16 @@ impl VideoAnalyzer for NalVideo {
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<Option<FrameId>> {
         self.configs.record(graph, record)?;
-        self.lists.observe(record);
-        Ok(None)
+        Ok(self.lists.observe(record, graph))
+    }
+    fn pending_start(&self, _: &PresentationIndex) -> Option<usize> {
+        self.lists.fields.pending_start()
+    }
+    fn prefix_unchanged(&self, before: &PresentationIndex, after: &PresentationIndex) -> bool {
+        self.lists.fields.prefix_unchanged(before, after)
+    }
+    fn finish(&mut self, graph: &mut PresentationIndex) {
+        self.lists.fields.finish(&mut self.lists.references, graph)
     }
     fn references(&self) -> Option<&dyn ReferenceLists> {
         Some(&self.lists.references)

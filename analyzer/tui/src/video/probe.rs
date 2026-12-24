@@ -44,7 +44,7 @@ impl Probe {
             .filter(|&id| {
                 tab.session
                     .sub_unit(id)
-                    .is_some_and(|u| u.frame_id == frame)
+                    .is_some_and(|u| tab.session.presentation().reconstruction_record(u) == frame)
             })
     }
 

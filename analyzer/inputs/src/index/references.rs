@@ -88,6 +88,7 @@ impl ReferenceIndex {
     pub(super) fn observe(
         &mut self,
         frame: &MediaFrame,
+        continuation: Option<&MediaFrame>,
         units: &SnapshotVec<SubUnit>,
         source: &ByteSource,
         parameters: Option<&ParameterTimeline>,
@@ -102,6 +103,7 @@ impl ReferenceIndex {
         for unit in frame
             .sub_units
             .iter()
+            .chain(continuation.into_iter().flat_map(|next| &next.sub_units))
             .filter_map(|id| units.get(id.0 as usize))
         {
             let vcl = match unit.kind {
@@ -587,7 +589,7 @@ mod tests {
             .parameters(frame.track_id);
         let observe = |units: &SnapshotVec<SubUnit>| {
             let mut index = ReferenceIndex::default();
-            index.observe(&frame, units, &session.source, parameters);
+            index.observe(&frame, None, units, &session.source, parameters);
             assert!(!index.tracks.contains_key(&frame.track_id));
             assert!(index.picture(frame.id).is_none());
             index

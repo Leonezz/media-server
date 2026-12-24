@@ -130,12 +130,12 @@ pub(super) enum ReplayGoal {
     /// A provider may attempt to display a marked record. It must still
     /// decode each input successfully. No state may escape this cold seek.
     BestEffortPreview,
-    /// Inspect only the selected unit. A damaged prefix is useful evidence,
-    /// but it must never become a checkpoint or a reference for playback.
-    UnitSyntax,
-    /// Replay the action on its original record, stopping at the selected
-    /// unit in a later record of the same track.
-    ContinuationSyntax(FrameId),
+    /// The last physical input the inspector must read. Some codecs can
+    /// stop at the selected unit, others consume the complete picture.
+    /// Partial syntax never becomes a playback checkpoint.
+    UnitSyntax {
+        through: FrameId,
+    },
 }
 
 pub(super) struct Seek<'a> {
@@ -226,10 +226,7 @@ impl Seek<'_> {
                     .at(target.id, "picture.seek"),
             );
         }
-        let syntax = matches!(
-            goal,
-            ReplayGoal::UnitSyntax | ReplayGoal::ContinuationSyntax(_)
-        );
+        let syntax = matches!(goal, ReplayGoal::UnitSyntax { .. });
         let best_effort = matches!(goal, ReplayGoal::BestEffortPreview);
         let fail = |msg| VideoIssue::Invalid(msg).at(target.id, "picture.seek");
         let target_sample = sample(session, target.id);
@@ -274,15 +271,14 @@ impl Seek<'_> {
                 return false;
             };
             match goal {
-                ReplayGoal::UnitSyntax => target.id >= limit,
-                ReplayGoal::ContinuationSyntax(owner) => target.id.max(owner) >= limit,
+                ReplayGoal::UnitSyntax { through } => target.id.max(through) >= limit,
                 ReplayGoal::Picture(DecodePurpose::Analysis) | ReplayGoal::BestEffortPreview => {
                     target.id >= limit
                         || track
                             .range(first..end)
                             .flat_map(|&id| session.presentation().actions_for_record(id))
-                            .filter_map(|action| session.sub_unit(*action.units.last()?))
-                            .any(|unit| unit.frame_id >= limit)
+                            .filter_map(|action| session.action_last_record(action.id))
+                            .any(|id| id >= limit)
                 }
                 ReplayGoal::Picture(_) => false,
             }
@@ -500,10 +496,8 @@ pub(super) fn inspect_unit<D: Default>(
         session,
         target,
         observe_from: target.id,
-        goal: if unit.frame_id == target.id {
-            ReplayGoal::UnitSyntax
-        } else {
-            ReplayGoal::ContinuationSyntax(unit.frame_id)
+        goal: ReplayGoal::UnitSyntax {
+            through: unit.frame_id,
         },
     };
     let mut selected = None;
@@ -843,7 +837,7 @@ mod tests {
                 session: &session,
                 target,
                 observe_from: target.id,
-                goal: ReplayGoal::UnitSyntax,
+                goal: ReplayGoal::UnitSyntax { through: target.id },
             }
             .run_from(
                 ReplayPlan {

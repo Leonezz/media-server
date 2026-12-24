@@ -127,7 +127,11 @@ fn window(session: &AnalysisSession, anchor: FrameId) -> (Vec<FrameId>, bool) {
             truncated = true;
             break;
         }
-        match session.frames[id.0 as usize].kind {
+        let frame = &session.frames[id.0 as usize];
+        if session.presentation().continuation_of(frame).is_some() {
+            continue;
+        }
+        match frame.kind {
             FrameKind::VideoKey
                 if id != anchor
                     && (next_gop
@@ -153,8 +157,11 @@ fn window(session: &AnalysisSession, anchor: FrameId) -> (Vec<FrameId>, bool) {
                 truncated = true;
                 break;
             }
-            let kind = session.frames[id.0 as usize].kind;
-            if !matches!(kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+            let frame = &session.frames[id.0 as usize];
+            let kind = frame.kind;
+            if !matches!(kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                || session.presentation().continuation_of(frame).is_some()
+            {
                 continue;
             }
             if frames.len() == MAX_PICTURES {
@@ -571,7 +578,11 @@ fn scan_with(
             }
             if edge.coverage.is_some_and(|c| c.used > 0) {
                 edge.slice = first_used_slice(picture, &usage, edge.target);
-                scan.users.entry(edge.target).or_default().push(row.id);
+                // The second field can predict from the first. Keep its
+                // measured edge without making the picture its own user.
+                if edge.target != row.id {
+                    scan.users.entry(edge.target).or_default().push(row.id);
+                }
             }
         }
     }
@@ -595,6 +606,31 @@ mod tests {
     fn stream(bytes: &'static [u8], format: InputFormat) -> AnalysisSession {
         analyzer_inputs::Inputs::from_source(ByteSource::from_bytes("sample", bytes.into()), format)
             .unwrap()
+    }
+
+    #[test]
+    fn split_fields_count_one_picture_and_keep_the_second_field_reference() {
+        let data = include_bytes!("../../decode/tests/paff-samples.mp4");
+        let s = analyzer_inputs::Inputs::from_bytes("fields.mp4", data.as_slice().into(), None)
+            .unwrap();
+        for anchor in [FrameId(1), FrameId(5)] {
+            let scan = scan_references(analyzer_decode::playback(), &s, anchor, None, || false);
+            assert!(!scan.cancelled && !scan.truncated);
+            assert_eq!(
+                scan.frames.iter().map(|row| row.id.0).collect::<Vec<_>>(),
+                [1, 3, 5, 7, 9, 11, 13]
+            );
+            assert!(scan.frames.iter().all(|row| row.status.is_verified()));
+            let first = FrameId(1);
+            let intra_pair = scan.edge(first, first).unwrap();
+            assert_eq!(intra_pair.coverage.unwrap().used, 2048);
+            assert_eq!(
+                s.sub_unit(intra_pair.slice.unwrap()).unwrap().frame_id,
+                FrameId(2)
+            );
+            assert!(!scan.users(first).contains(&first));
+            assert!(scan.users(first).contains(&FrameId(5)));
+        }
     }
 
     #[test]
