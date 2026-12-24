@@ -68,7 +68,8 @@ pub use streaming::{
 };
 pub use stsd::{
     AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, HevcSampleEntryKind,
-    PixelAspectRatioBox, SampleDescriptionBox, SampleEntry, VisualSampleEntryHeader,
+    PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeImageDescription, SampleDescriptionBox,
+    SampleEntry, VisualSampleEntryHeader,
 };
 pub use tkhd::{TrackHeaderBox, TrackHeaderFlags};
 pub use track_ref::{TrackReferenceBox, TrackReferenceTypeBox};

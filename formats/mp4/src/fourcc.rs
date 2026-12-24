@@ -105,6 +105,16 @@ impl FourCC {
     pub const MP4A: Self = Self(*b"mp4a");
     pub const AC_3: Self = Self(*b"ac-3");
     pub const DAC3: Self = Self(*b"dac3");
+    pub const EC_3: Self = Self(*b"ec-3");
+    pub const DEC3: Self = Self(*b"dec3");
+    pub const APCO: Self = Self(*b"apco");
+    pub const APCS: Self = Self(*b"apcs");
+    pub const APCN: Self = Self(*b"apcn");
+    pub const APCH: Self = Self(*b"apch");
+    pub const AP4H: Self = Self(*b"ap4h");
+    pub const AP4X: Self = Self(*b"ap4x");
+    pub const ALMO: Self = Self(*b"almo");
+    pub const GLBL: Self = Self(*b"glbl");
     pub const OPUS: Self = Self(*b"Opus");
     pub const ENCV: Self = Self(*b"encv");
     pub const ENCA: Self = Self(*b"enca");
@@ -114,6 +124,7 @@ impl FourCC {
     pub const HVCC: Self = Self(*b"hvcC");
     pub const AV1C: Self = Self(*b"av1C");
     pub const VPCC: Self = Self(*b"vpcC");
+    pub const WAVE: Self = Self(*b"wave");
     pub const ESDS: Self = Self(*b"esds");
     pub const DOPS: Self = Self(*b"dOps");
     pub const PASP: Self = Self(*b"pasp");
@@ -125,6 +136,7 @@ impl FourCC {
     pub const FIEL: Self = Self(*b"fiel");
     pub const CHNL: Self = Self(*b"chnl");
     pub const NCLX: Self = Self(*b"nclx");
+    pub const NCLC: Self = Self(*b"nclc");
     pub const RICC: Self = Self(*b"rICC");
     pub const PROF: Self = Self(*b"prof");
 
