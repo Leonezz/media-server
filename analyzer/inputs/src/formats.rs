@@ -54,6 +54,18 @@ pub const AV1_OBU: InputFormat = InputFormat::new(
         ..FormatProfile::new("AV1 OBU", "AV1")
     },
 );
+pub const MATROSKA: InputFormat = InputFormat::new(
+    "Matroska",
+    &FormatProfile {
+        layout: RecordLayout::Frames,
+        boundary: RecordBoundary::AccessUnit,
+        extension: Some("mkv"),
+        clocks: Clocks::Presentation,
+        container_fields: &["track_number", "track_type", "codec_id"],
+        presentation_fields: &["timestamp"],
+        ..FormatProfile::new("Matroska / WebM", "MKV")
+    },
+);
 pub const IVF: InputFormat = InputFormat::new(
     "Ivf",
     &FormatProfile {

@@ -1,6 +1,77 @@
 use super::*;
 
 #[test]
+fn info_exposes_matroska_track_identity_without_a_codec_provider() {
+    // A single UTF-8 subtitle in a Block carried by track number 7, UID 42.
+    let bytes = [
+        b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".as_slice(),
+        b"\x16\x54\xae\x6b\x99\xae\x97\xd7\x81\x07\x73\xc5\x81\x2a\x83\x81\x11\x86\x8bS_TEXT/UTF8",
+        b"\x1f\x43\xb6\x75\xff\xe7\x81\0\xa3\x86\x87\0\0\x80Hi",
+    ]
+    .concat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("captured");
+    std::fs::write(&path, bytes).unwrap();
+    let info = report(&["info", path.to_str().unwrap(), "--verbose"]);
+    assert_eq!(info["data"]["summary"]["format"], "Matroska");
+    let row = &info["data"]["tracks"][0];
+    assert_eq!(row["records"], 1);
+    assert_eq!(row["source_track_id"], 7);
+    assert_eq!(row["matroska"]["uid"], 42);
+    assert_eq!(row["matroska"]["codec_id"], "S_TEXT/UTF8");
+    assert_eq!(row["matroska"]["track_entry_packet"], 3);
+    assert_eq!(row["capabilities"]["indexed"], true);
+    assert_eq!(row["capabilities"]["preview_compatible"], false);
+    assert_eq!(row["capabilities"]["reason"]["kind"], "no_preview_decoder");
+}
+
+#[test]
+fn discovery_checks_the_parameter_sets_used_by_each_avc_slice() {
+    // Header prefixes from the H.264 FM2_SVA_C and SVA_Base_B streams.
+    // Both use Baseline. Only the first PPS defines slice groups.
+    let grouped = [
+        0, 0, 0, 1, 0x67, 0x42, 0xa0, 0x15, 0xa4, 0xd1, 0x0c, 0x16, 0x26, 0x20, 0, 0, 0, 1, 0x68,
+        0xc7, 0x0c, 0x85, 0x45, 0x94, 0xa3, 0x88, 0, 0, 0, 1, 0x65, 0x88, 0x83, 0x06, 0x62, 0x0e,
+        0x22,
+    ];
+    let simple = [
+        0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x15, 0x95, 0x98, 0x2c, 0x4e, 0x40, 0, 0, 0, 1, 0x68, 0xce,
+        0x38, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x80, 0x41, 0x98, 0xd2, 0x2f,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("switch.264");
+    std::fs::write(&input, [grouped.as_slice(), simple.as_slice()].concat()).unwrap();
+    let file = input.to_str().unwrap();
+    let first = report(&["capabilities", file, "--record", "2"]);
+    let second = report(&["capabilities", file, "--record", "5"]);
+    for field in ["decode", "deep_syntax"] {
+        if cfg!(feature = "deep-analysis") {
+            assert_eq!(first["data"]["tracks"][0][field], "available");
+            assert_eq!(first["data"]["record"][field], "unsupported_configuration");
+            assert_eq!(second["data"]["record"][field], "available");
+        } else {
+            assert_eq!(first["data"]["record"][field], "not_built");
+            assert_eq!(second["data"]["record"][field], "not_built");
+        }
+    }
+    #[cfg(feature = "deep-analysis")]
+    {
+        let session = analyzer_inputs::Inputs::open_file(file).unwrap();
+        let mut cursor = analyzer_decode::playback().video();
+        assert!(!cursor.supports_thumbnail(&session, analyzer_core::FrameId(2)));
+        assert!(cursor.supports_thumbnail(&session, analyzer_core::FrameId(5)));
+        let doctor = report(&["doctor", file, "--decode", "--record", "2"]);
+        let decode = &doctor["coverage"]["decode"];
+        assert_eq!(decode["unavailable"], 1);
+        assert_eq!(decode["failed"], 0);
+        assert_eq!(
+            decode["exceptions"][0]["reason"],
+            "unsupported_configuration"
+        );
+    }
+}
+
+#[test]
 fn discovery_matches_the_installed_registries_and_source_inventory() {
     let build = report(&["capabilities"]);
     let data = &build["data"];

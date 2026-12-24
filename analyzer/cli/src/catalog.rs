@@ -1,6 +1,6 @@
 //! Host discovery uses the same provider lists as ingestion and capture.
 use analyzer_core::{AnalysisSession, CodecKind, FrameKind, MediaFrame, MediaTrack, TrackKind};
-use analyzer_inputs::{analyzers, codecs, detect};
+use analyzer_inputs::{MatroskaSession, analyzers, codecs, detect};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -93,11 +93,10 @@ fn track_status(s: &AnalysisSession, t: &MediaTrack, operation: Operation) -> Av
     if s.indexed_samples(t.id) == 0 {
         return Availability::MissingPrerequisite;
     }
-    if t.container_info
-        .as_ref()
-        .is_some_and(|info| match operation {
-            Operation::Decode => !info.capabilities.preview_compatible,
-            Operation::DeepSyntax => !info.capabilities.syntax_inspectable,
+    if s.track_capabilities(t.id)
+        .is_some_and(|capabilities| match operation {
+            Operation::Decode => !capabilities.preview_compatible,
+            Operation::DeepSyntax => !capabilities.syntax_inspectable,
         })
     {
         return Availability::UnsupportedConfiguration;
@@ -116,10 +115,23 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
         return Availability::MissingPrerequisite;
     };
     let status = track_status(s, track, operation);
-    if status != Availability::Available || frame.codec == track.codec {
-        return status;
+    let status = if status == Availability::Available && frame.codec != track.codec {
+        provider(track.kind, &frame.codec, operation)
+    } else {
+        status
+    };
+    #[cfg(feature = "deep-analysis")]
+    if status == Availability::Available
+        && let Some(check) = frame
+            .codec
+            .id()
+            .and_then(|id| analyzer_decode::playback().video_provider(id))
+            .and_then(|provider| provider.accepts_configuration)
+        && !check(s, frame)
+    {
+        return Availability::UnsupportedConfiguration;
     }
-    provider(track.kind, &frame.codec, operation)
+    status
 }
 
 pub fn decode_status(s: &AnalysisSession, frame: &MediaFrame) -> Availability {
@@ -136,8 +148,19 @@ pub fn track_row(s: &AnalysisSession, t: &MediaTrack, verbose: bool) -> Value {
     if verbose {
         row["gop"] = json!(s.track_gop_stats(t.id));
         row["init_packet"] = json!(t.init_packet);
+        if let Some(c) = s.track_capabilities(t.id) {
+            row["capabilities"] = json!(c);
+        }
+        if let Some(detail) = s.matroska_track(t.id) {
+            row["matroska"] = json!({
+                "number":detail.number,"uid":detail.uid,"track_type":detail.track_type,
+                "codec_id":detail.codec_id,"language":detail.language,"name":detail.name,
+                "codec_delay_ns":detail.codec_delay_ns,"seek_pre_roll_ns":detail.seek_pre_roll_ns,
+                "content_encodings":detail.content_encodings.is_some(),
+                "track_entry_packet":s.matroska_track_packet(t.id)
+            });
+        }
         if let Some(info) = &t.container_info {
-            row["capabilities"] = json!(info.capabilities);
             row["encrypted"] = info.encrypted.into();
             row["declared_samples"] = info.declared_sample_count.into();
         }

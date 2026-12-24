@@ -22,6 +22,7 @@ pub mod av1;
 pub mod detect;
 pub mod flv;
 pub mod ivf;
+pub mod matroska;
 pub mod mp4;
 pub mod pcap;
 pub(crate) mod presentation;
@@ -50,7 +51,8 @@ pub struct ContainerConfigs {
     pub(crate) flv: flv::FlvConfigs,
     pub(crate) elementary: audio::Runs,
     pub(crate) adts: adts::Index,
-    pub(crate) negotiated: imbl::HashMap<FrameId, crate::audio::NegotiatedAudio>,
+    pub(crate) audio_configs: imbl::HashMap<FrameId, crate::audio::IndexedAudioConfig>,
+    pub(crate) matroska: matroska::Records,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
     pub(crate) pcap: pcap::PcapRecords,
@@ -61,6 +63,7 @@ pub(crate) struct RecordMetadata {
     pub binding: Option<crate::SampleBinding>,
     pub description: Option<crate::SampleDescription>,
     pub sample: bool,
+    pub suppress_output: bool,
     pub decode_us: Option<i64>,
 }
 
@@ -268,6 +271,9 @@ impl SampleFraming for crate::AnalysisSession {
             }
             // A failed payload still uses the width of its validated
             // description. Configuration records have no sample clock.
+            crate::formats::MATROSKA => {
+                crate::MatroskaSession::matroska_sample(self, id)?.length_size
+            }
             crate::formats::MP4 if self.mp4_record(id)?.clock().is_some() => {
                 self.mp4_nalu_length_size(id)
             }

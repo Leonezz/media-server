@@ -1,0 +1,310 @@
+use std::path::Path;
+
+use tokio_util::bytes::Bytes;
+
+use crate::{
+    FrameId, FrameKind, Inputs, MatroskaSession, TrackKind, codecs, detect_format, formats, targets,
+};
+
+const WEBM: &[u8] = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm";
+const SEGMENT: &[u8] = b"\x18\x53\x80\x67\xff";
+const CLUSTER: &[u8] = b"\x1f\x43\xb6\x75\xff";
+
+fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
+    assert!(body.len() < 16383);
+    let size = if body.len() < 127 {
+        vec![0x80 | body.len() as u8]
+    } else {
+        (0x4000 | body.len() as u16).to_be_bytes().to_vec()
+    };
+    [id, &size, body].concat()
+}
+
+fn entry(number: u8, kind: u8, codec: &[u8], extra: &[u8]) -> Vec<u8> {
+    let mut data = vec![
+        0xd7, 0x81, number, 0x73, 0xc5, 0x81, number, 0x83, 0x81, kind,
+    ];
+    data.extend(element(&[0x86], codec));
+    data.extend_from_slice(extra);
+    element(&[0xae], &data)
+}
+
+fn tracks(data: &[u8]) -> Vec<u8> {
+    element(b"\x16\x54\xae\x6b", data)
+}
+fn block(data: &[u8]) -> Vec<u8> {
+    element(&[0xa3], data)
+}
+
+fn open(data: &[&[u8]]) -> crate::AnalyzerResult<crate::AnalysisSession> {
+    Inputs::from_bytes(
+        "no extension",
+        Bytes::from([WEBM, SEGMENT, &data.concat()].concat()),
+        None,
+    )
+}
+
+#[test]
+fn recognises_the_document_without_stealing_explicit_raw_obu_inputs() {
+    for path in [
+        None,
+        Some(Path::new("weird.mp4")),
+        Some(Path::new("video.webm")),
+    ] {
+        assert_eq!(detect_format(WEBM, path), formats::MATROSKA);
+    }
+    assert_eq!(detect_format(b"\x12\0", None), formats::AV1_OBU);
+    assert_eq!(
+        detect_format(b"\x1a\x45\xdf\xa3\x87\x42\x82\x84abcd", None),
+        crate::InputFormat::UNKNOWN
+    );
+}
+
+#[test]
+fn an_opus_lace_keeps_delay_private_range_and_individual_units() {
+    let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0";
+    let mut extra = element(&[0x63, 0xa2], head);
+    extra.extend(element(&[0x56, 0xaa], &6_500_000u32.to_be_bytes()));
+    extra.extend(element(&[0x56, 0xbb], &80_000_000u32.to_be_bytes()));
+    let t = tracks(&entry(2, 2, b"A_OPUS", &extra));
+    let b = block(b"\x82\0\0\x84\x01\xf8\xff\xfe\xf8\xff\xfe");
+    let s = open(&[&t, CLUSTER, b"\xe7\x81\0", &b]).unwrap();
+    let track = &s.tracks[0];
+    assert_eq!(
+        (&track.codec, track.sample_rate, track.channels),
+        (&codecs::OPUS, Some(48000), Some(2))
+    );
+    assert_eq!(s.indexed_samples(track.id), 2);
+    assert_eq!(
+        s.matroska_track(track.id).unwrap().seek_pre_roll_ns,
+        80_000_000
+    );
+    assert_eq!(s.frames.len(), 3);
+    assert_eq!(s.frames[0].kind, FrameKind::Config);
+    assert_eq!(
+        s.source.slice(s.frames[0].payload_range.clone()).unwrap(),
+        head
+    );
+    for (id, ns) in [(FrameId(1), -6_500_000), (FrameId(2), 13_500_000)] {
+        let f = s.frame(id).unwrap();
+        assert_eq!(s.sample_binding(f).configuration, Some(FrameId(0)));
+        assert_eq!(s.frame_time(id).unwrap().elapsed_ticks, ns);
+        assert_eq!(
+            s.source.slice(f.payload_range.clone()).unwrap(),
+            b"\xf8\xff\xfe"
+        );
+        assert_eq!(s.sub_units_of(id)[0].inspect_target, targets::OPUS_PACKET);
+        assert!(!f.is_corrupted);
+    }
+    assert_eq!(
+        s.frames[1].payload_range.end,
+        s.frames[2].payload_range.start
+    );
+    let p = s.packets_of(FrameId(1))[0];
+    assert_eq!(
+        p.all_frame_ids().collect::<Vec<_>>(),
+        [FrameId(1), FrameId(2)]
+    );
+    assert_eq!(s.source.slice(p.byte_range.clone()).unwrap(), b);
+    assert_eq!(s.nearest_decode_time(0), None);
+}
+
+#[test]
+fn keeps_unsupported_tracks_and_rejects_ambiguous_block_ownership() {
+    let data = entry(1, 17, b"S_TEXT/UTF8", b"\x53\x6e\x84Text");
+    let metadata = tracks(&data);
+    let subtitle = block(b"\x81\0\0\x80Hello");
+    let s = open(&[&metadata, CLUSTER, b"\xe7\x80", &subtitle]).unwrap();
+    let track = &s.tracks[0];
+    assert_eq!(track.kind, TrackKind::Unknown);
+    assert!(track.codec.id().is_none());
+    let t = s.matroska_track(track.id).unwrap();
+    assert_eq!(
+        (t.number, t.codec_id.as_str(), t.name.as_deref()),
+        (1, "S_TEXT/UTF8", Some("Text"))
+    );
+    assert_eq!(
+        s.source.slice(s.frames[0].payload_range.clone()).unwrap(),
+        b"Hello"
+    );
+    let repeated = tracks(&[data.clone(), data].concat());
+    assert!(open(&[&repeated]).is_err());
+    let missing = block(b"\x82\0\0\x80?");
+    assert!(open(&[&metadata, CLUSTER, b"\xe7\x80", &missing]).is_err());
+}
+
+#[test]
+fn signed_scaled_block_time_and_lace_duration_are_not_decode_times() {
+    let audio = entry(1, 2, b"A_UNKNOWN", b"\x23\x31\x4f\x84\x3f\0\0\0");
+    let b = element(&[0xa0], b"\xa1\x87\x81\xff\xfe\x04\x01xy\x9b\x81\x0c");
+    let s = open(&[&tracks(&audio), CLUSTER, &b, b"\xe7\x81\x64"]).unwrap();
+    assert_eq!(s.frame_time(FrameId(0)).unwrap().elapsed_ticks, 99_000_000);
+    assert_eq!(s.frame_time(FrameId(1)).unwrap().elapsed_ticks, 102_000_000);
+    assert_eq!(s.frames[0].duration_ms, Some(3));
+    assert_eq!(s.frames[1].duration_ms, Some(3));
+    let no_clock = block(b"\x81\0\0\x84\x01xy");
+    let s = open(&[&tracks(&audio), CLUSTER, b"\xe7\x80", &no_clock]).unwrap();
+    assert!(s.frame_time(FrameId(0)).is_some());
+    assert!(s.frame_time(FrameId(1)).is_none());
+}
+
+fn avcc(width: u8) -> [u8; 23] {
+    [
+        1,
+        0x42,
+        0,
+        0x1e,
+        0xfc | (width - 1),
+        0xe1,
+        0,
+        8,
+        0x67,
+        0x42,
+        0,
+        0x1e,
+        0xda,
+        5,
+        7,
+        0xe4,
+        1,
+        0,
+        4,
+        0x68,
+        0xce,
+        0x3c,
+        0x80,
+    ]
+}
+
+fn open_mkv(data: &[&[u8]]) -> crate::AnalysisSession {
+    let header = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska";
+    Inputs::from_bytes(
+        "test.mkv",
+        [header.as_slice(), SEGMENT, &data.concat()].concat().into(),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn late_tracks_and_codec_state_keep_the_original_config_for_each_picture() {
+    use crate::{EntityAnchor, SampleFraming, inspect_lineage_node};
+
+    let private = element(&[0x63, 0xa2], &avcc(1));
+    let t = tracks(&entry(1, 1, b"V_MPEG4/ISO/AVC", &private));
+    let first = block(b"\x81\0\0\x80\x04\x65\xb8\x4a\x80");
+    let coded = element(&[0xa1], b"\x81\0\x28\0\0\x04\x65\xb8\x4a\x80");
+    let next = element(&[0xa0], &[coded, element(&[0xa4], &avcc(2))].concat());
+    let s = open_mkv(&[CLUSTER, b"\xe7\x80", &first, &next, &t]);
+    assert_eq!(s.frames.len(), 4);
+    let track = s.tracks[0].id;
+    let caps = s.track_capabilities(track).unwrap();
+    assert!(
+        caps.discovered
+            && caps.demux_supported
+            && caps.indexed
+            && caps.syntax_inspectable
+            && caps.preview_compatible
+    );
+    for (id, width) in [(FrameId(1), 1), (FrameId(3), 2)] {
+        let frame = s.frame(id).unwrap();
+        let config = FrameId(id.0 - 1);
+        assert_eq!(s.sample_binding(frame).configuration, Some(config));
+        assert_eq!(s.sample_nalu_length_size(id), Some(width));
+        assert_eq!(s.sample_nalu_length_size(config), None);
+        assert_eq!(
+            s.source
+                .slice(s.frame(config).unwrap().payload_range.clone())
+                .unwrap(),
+            avcc(width)
+        );
+        assert_eq!(s.frame(config).unwrap().kind, FrameKind::Config);
+        assert!(!frame.is_corrupted);
+        let unit = s.sub_units_of(id)[0];
+        assert_eq!(
+            unit.byte_range.start,
+            frame.payload_range.start + usize::from(width)
+        );
+        assert_eq!(
+            s.source.slice(unit.byte_range.clone()).unwrap(),
+            b"\x65\xb8\x4a\x80"
+        );
+    }
+    let packet = s.matroska_track_packet(track).unwrap();
+    assert_eq!(s.packets_of(FrameId(0))[0].id, packet);
+    for packet in [
+        packet,
+        s.packets_of(FrameId(1))[0].id,
+        s.packets_of(FrameId(3))[0].id,
+    ] {
+        let stack = s.resolve_lineage(EntityAnchor::Packet(packet));
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(
+            view.raw_bytes.as_ref(),
+            s.source
+                .slice(s.packet(packet).unwrap().byte_range.clone())
+                .unwrap()
+        );
+        assert!(view.error_message.is_none(), "{:?}", view.error_message);
+    }
+}
+
+#[test]
+fn preroll_and_invisible_blocks_stay_decodable_but_are_skipped_on_the_presentation_clock() {
+    let extra = element(&[0x63, 0xa2], &avcc(1));
+    let t = tracks(&entry(1, 1, b"V_MPEG4/ISO/AVC", &extra));
+    let first = block(b"\x81\xff\xff\x80\x04\x65\xb8\x4a\x80");
+    let hidden = block(b"\x81\0\0\x88\x04\x65\xb8\x4a\x80");
+    let shown = block(b"\x81\0\x28\x80\x04\x65\xb8\x4a\x80");
+    let s = open_mkv(&[&t, CLUSTER, b"\xe7\x80", &first, &hidden, &shown]);
+    let track = s.tracks[0].id;
+    assert_eq!(s.indexed_samples(track), 3);
+    assert_eq!(s.presentation_time_us(FrameId(1)), Some(-1000));
+    assert!(s.matroska_sample(FrameId(2)).unwrap().invisible);
+    for id in [FrameId(1), FrameId(2)] {
+        assert!(!s.frame(id).unwrap().is_corrupted);
+        assert_eq!(s.presentation().has_display(id), Some(false));
+    }
+    assert_eq!(s.presentation_at_or_before(track, 0), None);
+    assert_eq!(s.presentation_at_or_after(track, -10), Some(FrameId(3)));
+}
+
+#[test]
+fn unsupported_transforms_and_bad_private_bytes_do_not_hide_other_tracks() {
+    use crate::TrackCapabilityReason;
+    let compressed = element(&[0x62, 0x40], b"\x50\x34\x88\x42\x54\x81\x03\x42\x55\x81!");
+    let extra = element(&[0x6d, 0x80], &compressed);
+    let t = tracks(
+        &[
+            entry(1, 1, b"V_VP9", &extra),
+            entry(2, 2, b"A_AAC", b"\x63\xa2\x81\xff"),
+            entry(3, 1, b"V_MPEG4/ISO/AVC", &[]),
+            entry(4, 2, b"A_AAC", b"\x63\xa2\x82\x11\x90"),
+        ]
+        .concat(),
+    );
+    let s = open_mkv(&[
+        &t,
+        CLUSTER,
+        b"\xe7\x80",
+        &block(b"\x81\0\0\x80raw"),
+        &block(b"\x82\0\0\x80?"),
+        &block(b"\x83\0\0\x80?"),
+        &block(b"\x84\0\0\x80?"),
+    ]);
+    assert_eq!(s.tracks.len(), 4);
+    let caps = |i: usize| s.track_capabilities(s.tracks[i].id).unwrap();
+    assert!(caps(0).indexed && !caps(0).demux_supported && !caps(0).syntax_inspectable);
+    assert!(matches!(
+        caps(0).reason,
+        Some(TrackCapabilityReason::PreviewLimit(_))
+    ));
+    for i in [1, 2] {
+        assert!(caps(i).indexed && caps(i).syntax_inspectable && !caps(i).preview_compatible);
+        assert!(matches!(
+            caps(i).reason,
+            Some(TrackCapabilityReason::InvalidDecoderConfig { .. })
+        ));
+    }
+    assert!(caps(3).preview_compatible);
+}

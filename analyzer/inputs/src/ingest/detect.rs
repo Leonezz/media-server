@@ -21,6 +21,11 @@ fn annex_b(bytes: &[u8], hevc: bool) -> bool {
             .is_some_and(|b| HevcNaluType::is_parameter_set_header(*b) == hevc)
 }
 fn av1_obu(bytes: &[u8]) -> bool {
+    // The EBML header ID begins with a valid sized FrameHeader OBU prefix.
+    // Disambiguate only the heuristic. Explicit OBU inputs still reach the parser.
+    if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
+        return false;
+    }
     Av1ObuHeader::decode(&mut ByteReader::new(bytes)).is_ok_and(|header| {
         header.has_size_field
             && matches!(
@@ -49,6 +54,11 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             format: FLV,
             heuristic: |_| false,
             read: Read::Progressive(read_flv),
+        },
+        FormatReader {
+            signature: matroska::signature,
+            extension: |e| matches!(e, "mkv" | "mk3d" | "mka" | "mks" | "webm" | "weba"),
+            ..FormatReader::new(MATROSKA, matroska::read)
         },
         FormatReader {
             signature: |b| b.starts_with(b"DKIF"),
@@ -157,4 +167,34 @@ fn looks_like_sdp(bytes: &[u8]) -> bool {
         return false;
     };
     s.starts_with("v=0\r\n") || s.starts_with("v=0\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matroska_recording_signature_precedes_raw_av1() {
+        for doc in [
+            &b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm"[..],
+            b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska",
+        ] {
+            let kind = detect_format(doc, None);
+            assert_ne!(kind, InputFormat::UNKNOWN);
+            assert_ne!(kind, AV1_OBU);
+        }
+    }
+
+    #[test]
+    fn ebml_header_does_not_identify_a_raw_av1_frame() {
+        // The EBML header ID also starts like an AV1 frame header of size 69.
+        let header = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01";
+        assert_eq!(detect_format(header, None), InputFormat::UNKNOWN);
+        for path in [Some(Path::new("a.webm")), Some(Path::new("a.mkv"))] {
+            assert_eq!(detect_format(header, path), MATROSKA);
+        }
+        assert_eq!(detect_format(&[0x1a, 0x45, 0xdf, 0xa2], None), AV1_OBU);
+        assert_eq!(detect_format(&[0x12, 0], None), AV1_OBU);
+        assert_eq!(detect_format(header, Some(Path::new("a.obu"))), AV1_OBU);
+    }
 }

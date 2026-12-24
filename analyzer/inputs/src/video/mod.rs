@@ -8,7 +8,7 @@ mod demuxed;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 mod nal;
 pub(crate) use nal::NAL_WATCHES;
-pub use nal::{AvcUnit, avc_units, supports_avc_preview_format};
+pub use nal::{AvcUnit, avc_units};
 #[cfg(test)]
 mod tests;
 mod vp;
@@ -239,6 +239,7 @@ pub(crate) struct Outcome {
     pub damaged: bool,
     pub dimensions: Option<(u32, u32)>,
     pub length_size: Option<u8>,
+    pub preview_limit: Option<TrackCapabilityReason>,
 }
 impl Outcome {
     fn new(kind: FrameKind, damaged: bool) -> Self {
@@ -247,6 +248,7 @@ impl Outcome {
             damaged,
             dimensions: None,
             length_size: None,
+            preview_limit: None,
         }
     }
 }

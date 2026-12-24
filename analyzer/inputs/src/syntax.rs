@@ -17,6 +17,8 @@ pub mod targets {
     pub const FLV_PREVIOUS_TAG_SIZE: InspectTarget = InspectTarget::named("FlvPreviousTagSize");
     pub const FLV_TAG: InspectTarget = InspectTarget::named("FlvTag");
     pub const ANNEX_B: InspectTarget = InspectTarget::named("AnnexB");
+    pub const MATROSKA_RECORD: InspectTarget = InspectTarget::named("MatroskaRecord");
+    pub const MATROSKA_SAMPLE: InspectTarget = InspectTarget::named("MatroskaSample");
     pub const IVF_HEADER: InspectTarget = InspectTarget::named("IvfHeader");
     pub const IVF_FRAME: InspectTarget = InspectTarget::named("IvfFrame");
     pub const H264_NALU: InspectTarget = InspectTarget::named("H264Nalu");
@@ -109,6 +111,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::ID3V2
         | crate::targets::ID3V1
         | crate::targets::ISOBMFF_BOX
+        | crate::targets::MATROSKA_RECORD
+        | crate::targets::MATROSKA_SAMPLE
         | crate::targets::MP4_SAMPLE
         | crate::targets::FLV_HEADER
         | crate::targets::FLV_PREVIOUS_TAG_SIZE
@@ -134,9 +138,10 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::STUN_MESSAGE
         | crate::targets::TURN_CHANNEL_DATA
         | crate::targets::RTCP_COMPOUND => RecordRole::Signaling,
-        crate::targets::ANNEX_B | crate::targets::IVF_FRAME | crate::targets::MP4_SAMPLE => {
-            RecordRole::Video
-        }
+        crate::targets::ANNEX_B
+        | crate::targets::IVF_FRAME
+        | crate::targets::MP4_SAMPLE
+        | crate::targets::MATROSKA_SAMPLE => RecordRole::Video,
         _ => RecordRole::Data,
     };
     let watches: &'static [&'static str] = match target {
@@ -165,6 +170,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         target,
         crate::targets::FLV_TAG
             | crate::targets::MP4_SAMPLE
+            | crate::targets::MATROSKA_SAMPLE
             | crate::targets::ANNEX_B
             | crate::targets::IVF_FRAME
     );
@@ -183,7 +189,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RTSP_INTERLEAVED => "RTSP-$",
         crate::targets::SDP_SESSION => "SDP",
         crate::targets::ISOBMFF_BOX => "BMFF",
-        crate::targets::MP4_SAMPLE => "Sample",
+        crate::targets::MATROSKA_RECORD => "EBML",
+        crate::targets::MATROSKA_SAMPLE | crate::targets::MP4_SAMPLE => "Sample",
         crate::targets::HLS_PLAYLIST => "HLS",
         crate::targets::DASH_MPD => "DASH",
         targets::HTTP_REQUEST

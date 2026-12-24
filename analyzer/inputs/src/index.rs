@@ -86,9 +86,13 @@ impl SessionIndex {
                     recovered_key,
                     configuration,
                 } = index.analyzers.observe(record, presentation)?;
+                let time = draft.frame_times.get(&frame.id);
+                if metadata.suppress_output {
+                    presentation.suppress_output(frame.id);
+                }
                 let dts_us = metadata.decode_us.unwrap_or_else(|| {
                     if frame.kind == FrameKind::Audio
-                        && let Some(time) = draft.frame_times.get(&frame.id)
+                        && let Some(time) = time
                     {
                         return time.micros();
                     }
@@ -98,7 +102,7 @@ impl SessionIndex {
                     recovered_key,
                     decode_us: format.has_dts().then_some(dts_us),
                     clock_period: record.epoch,
-                    presentation: format.has_pts(draft.frame_times.get(&frame.id)),
+                    presentation: format.has_pts(time),
                     configuration,
                     fragmented: fragmented(format, frame),
                 })
@@ -201,6 +205,9 @@ impl crate::SessionQueries for SessionIndex {
 }
 
 impl crate::ContainerProjection for SessionIndex {
+    fn track_capabilities(&self, id: crate::TrackId) -> Option<&crate::TrackCapabilities> {
+        self.container_configs.matroska.capabilities(id)
+    }
     fn is_video_metadata(&self, id: FrameId) -> bool {
         self.container_configs.video_metadata.contains(&id)
     }
@@ -217,8 +224,22 @@ impl crate::ContainerProjection for SessionIndex {
         self.container_configs
             .mp4
             .audible_samples_at(id, output_rate)
+            .or_else(|| {
+                self.container_configs
+                    .matroska
+                    .sample(id)?
+                    .audible?
+                    .at(output_rate)
+            })
+    }
+    fn timestamp_resolution_ns(&self, id: FrameId) -> Option<u64> {
+        let records = &self.container_configs.matroska;
+        records.sample(id).map(|_| records.timestamp_scale)
     }
     fn duration_us(&self, id: FrameId) -> Option<u64> {
+        if let Some(sample) = self.container_configs.matroska.sample(id) {
+            return sample.duration_ns.map(|ns| ns / 1000);
+        }
         self.container_configs.mp4.frames.get(&id)?.duration_us()
     }
     fn enclosing_packet(

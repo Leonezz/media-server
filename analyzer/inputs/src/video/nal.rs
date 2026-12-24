@@ -317,6 +317,7 @@ impl AccessUnits for Avc {
                 result.dimensions = cfg
                     .primary_sps()
                     .map(|sps| (sps.get_video_width() as u32, sps.get_video_height() as u32));
+                result.preview_limit = avc_limit(&VideoConfig::from(cfg));
             }
             Err(_) => result.damaged = true,
         }
@@ -333,7 +334,15 @@ impl AccessUnits for Hevc {
         packet.append(u::HEVC_DECODER_CONFIG, t::HEVC_HVCC_CONFIG, "hvcC");
         let mut result = Outcome::new(packet.kind, false);
         match HevcDecoderConfigurationRecord::decode_exact(packet.bytes) {
-            Ok(cfg) => result.length_size = Some(cfg.length_size.byte_len()),
+            Ok(cfg) => {
+                result.length_size = Some(cfg.length_size.byte_len());
+                result.preview_limit = match VideoConfig::try_from(cfg) {
+                    Ok(config) => hevc_limit(&config),
+                    Err(_) => Some(TrackCapabilityReason::InvalidDecoderConfig {
+                        code: "invalid_hvcc".into(),
+                    }),
+                };
+            }
             Err(_) => result.damaged = true,
         }
         result

@@ -122,6 +122,9 @@ pub enum VideoProbes {
 pub struct VideoProvider {
     pub probes: VideoProbes,
     pub inspect_unit: Option<UnitInspector>,
+    /// Reject only configurations known to be unsupported from indexed
+    /// headers. Missing or damaged input still needs a real decode diagnostic.
+    pub accepts_configuration: Option<fn(&AnalysisSession, &analyzer_core::MediaFrame) -> bool>,
     pub codec: CodecId,
     pub create: fn() -> Box<dyn VideoBackend>,
 }
@@ -200,11 +203,13 @@ impl Playback {
     /// Native preview requires compatible active descriptions and an installed
     /// reconstruction provider. An optional display renderer is checked per
     /// record and cannot confer a track-wide capability.
-    pub fn can_preview(self, track: &analyzer_core::MediaTrack) -> bool {
-        if track
-            .container_info
-            .as_ref()
-            .is_some_and(|info| !info.capabilities.indexed || !info.capabilities.preview_compatible)
+    pub fn can_preview(self, session: &AnalysisSession, id: analyzer_core::TrackId) -> bool {
+        let Some(track) = session.track(id) else {
+            return false;
+        };
+        if session
+            .track_capabilities(id)
+            .is_some_and(|c| !c.indexed || !c.preview_compatible)
         {
             return false;
         }
@@ -400,8 +405,10 @@ impl VideoCursor {
     }
 
     pub fn supports_thumbnail(&mut self, s: &AnalysisSession, id: FrameId) -> bool {
-        self.select(s, id)
-            .is_some_and(|b| b.supports_thumbnail(s, id))
+        s.presentation().has_display(id) != Some(false)
+            && self
+                .select(s, id)
+                .is_some_and(|b| b.supports_thumbnail(s, id))
     }
     pub fn decode_thumbnail(
         &mut self,
@@ -496,6 +503,7 @@ mod tests {
     const VIDEO: VideoProvider = VideoProvider {
         probes: VideoProbes::PreviewOnly,
         inspect_unit: None,
+        accepts_configuration: None,
         codec: CODEC,
         create: || panic!("factory must not run at registration"),
     };
