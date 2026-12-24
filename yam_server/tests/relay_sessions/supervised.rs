@@ -678,6 +678,67 @@ async fn cmaf_restarts_when_a_new_track_requires_a_new_init_segment() {
 }
 
 #[tokio::test]
+async fn cmaf_reconfiguration_obeys_the_previous_uploads_final_status() {
+    use stream_types::TrackSelection;
+
+    for (code, phase, retries) in [(403, JobPhase::Failed, 0), (503, JobPhase::Backoff, 1)] {
+        let node = Node::new();
+        let source = node.publish("in").await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}/live/out", listener.local_addr().unwrap());
+        let push = Push::try_with_options(stream("in"), &url, cmaf_options()).unwrap();
+        let service = RelayService::new(
+            node.center.clone(),
+            RelayPlan::try_new(vec![("edge".into(), Transfer::Push(push))]).unwrap(),
+        );
+        let mut status = service.watch("edge").unwrap();
+        let stop = CancellationToken::new();
+        let check = async {
+            let config = || AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
+            let mut ts = 0;
+            let mut wire = Vec::new();
+            // First commit a video-only initialization segment.
+            let mut peer = tokio::select! {
+                _ = live::feed_tracks(&source, config(), TrackSelection::VideoOnly, &mut ts) => unreachable!(),
+                peer = async {
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    while !wire.windows(4).any(|b| b == b"moov") {
+                        assert!(wire.len() < 256 * 1024 && peer.read_buf(&mut wire).await.unwrap() > 0);
+                    }
+                    peer
+                } => peer,
+            };
+            // Adding audio ends the old upload. Reject it only after the final chunk.
+            tokio::select! {
+                _ = live::feed_tracks(&source, config(), TrackSelection::Auto, &mut ts) => unreachable!(),
+                _ = async {
+                    while !wire.ends_with(b"\r\n0\r\n\r\n") {
+                        assert!(wire.len() < 512 * 1024 && peer.read_buf(&mut wire).await.unwrap() > 0);
+                    }
+                } => {}
+            }
+            let response = format!(
+                "HTTP/1.1 {code} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            peer.write_all(response.as_bytes()).await.unwrap();
+            let state = wait(&mut status, phase).await;
+            assert_eq!(state.last_error, Some("http.status"));
+            assert_eq!((state.attempts, state.retries), (1, retries));
+            assert_eq!(node.ready("in").await.subscriber_count, 0);
+            stop.cancel();
+        };
+        let (result, ()) = timeout(LIMIT, async {
+            tokio::join!(service.run_until(stop.clone()), check)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        source.close().await.unwrap();
+        node.tasks.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn cmaf_keeps_delivering_video_after_the_source_changes_rid() {
     use stream_types::TrackSelection;
     let node = Node::new();

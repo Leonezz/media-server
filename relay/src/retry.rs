@@ -85,15 +85,18 @@ impl RelayError {
             | Self::HttpFmp4(Fmp4::ClientUtils(e))
             | Self::Hls(Hls::ClientUtils(e))
             | Self::Dash(Dash::ClientUtils(e))
-            | Self::Cmaf(Cmaf::ClientUtils(e))
             | Self::WebRtc(Rtc::ClientUtils(e)) => transport(e),
-            Self::Cmaf(Cmaf::UnexpectedHttpStatus { status: 409 }) => true,
-            Self::Cmaf(Cmaf::Mp4Adapter(error)) => error.requires_new_init(),
+            Self::Cmaf(error) => match error.upload_failure() {
+                Cmaf::ClientUtils(error) => transport(error),
+                Cmaf::UnexpectedHttpStatus { status } => *status == 409 || retry_status(*status),
+                Cmaf::Mp4Adapter(error) => error.requires_new_init(),
+                Cmaf::WriteStallTimeout(_) => true,
+                _ => false,
+            },
             Self::HttpFlv(Flv::UnexpectedHttpStatus { status })
             | Self::HttpFmp4(Fmp4::UnexpectedHttpStatus { status })
             | Self::Hls(Hls::UnexpectedHttpStatus { status })
-            | Self::Dash(Dash::UnexpectedHttpStatus { status })
-            | Self::Cmaf(Cmaf::UnexpectedHttpStatus { status }) => retry_status(*status),
+            | Self::Dash(Dash::UnexpectedHttpStatus { status }) => retry_status(*status),
             // WHIP may still be relinquishing the previous publisher. WHEP
             // returns a conflict when the source changed during negotiation.
             Self::WebRtc(Rtc::UnexpectedHttpStatus { status }) => {
@@ -129,7 +132,6 @@ impl RelayError {
                 Hls::ReadIdleTimeout(_) | Hls::MissingSegment { .. } | Hls::MissingPart { .. },
             )
             | Self::Dash(Dash::ReadIdleTimeout(_) | Dash::MissingSegment { .. })
-            | Self::Cmaf(Cmaf::WriteStallTimeout(_))
             | Self::WebRtc(
                 Rtc::Timeout(_)
                 | Rtc::WhipTracksChanged(_)

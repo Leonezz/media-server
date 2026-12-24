@@ -20,6 +20,7 @@ use media_core::MediaFrame;
 use mp4_adapter::live::Fmp4StreamMuxConfig;
 use tokio::sync::mpsc;
 use url::Url;
+use yams_diagnostics::{ContextError, Diagnostic, frame};
 
 use crate::{
     engine::CmafIngestMuxEngine,
@@ -216,7 +217,7 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
             }
         }
 
-        let (response_head, _body) = drive_upload(session, &mut control_rx, &mut stop_at, async {
+        let finish = drive_upload(session, &mut control_rx, &mut stop_at, async {
             upload
                 .write_progress()
                 .timeout(write_timeout, async {
@@ -230,22 +231,34 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
                     if let Some(early) = poll_early_response_once(&mut upload).await? {
                         return Err(early_server_response_error(early.status, bytes_sent));
                     }
-                    let (head, body) = upload.finish().await?;
-                    Ok::<_, CmafClientError>((head, body))
+                    let (head, _body) = upload.finish().await?;
+                    if !(200..300).contains(&head.status) {
+                        return Err(CmafClientError::UnexpectedHttpStatus {
+                            status: head.status,
+                        });
+                    }
+                    Ok(head)
                 })
                 .await
                 .map_err(|_| CmafClientError::WriteStallTimeout(write_timeout))?
         })
-        .await?;
-        if !(200..300).contains(&response_head.status) {
-            return Err(CmafClientError::UnexpectedHttpStatus {
-                status: response_head.status,
-            });
-        }
-
-        if let Some(error) = reconfigure {
-            return Err(CmafClientError::Mp4Adapter(error));
-        }
+        .await;
+        let response_head = match (reconfigure, finish) {
+            (None, result) => result?,
+            (Some(change), Ok(_)) => return Err(change.into()),
+            (Some(change), Err(error)) => {
+                let context = frame!(
+                    "cmaf.finish",
+                    trigger = change.diagnostic_or("mp4.configuration_changed").code(),
+                    bytes_sent
+                )
+                .with_reason(error.diagnostic());
+                return Err(CmafClientError::FinishAfterChange {
+                    change,
+                    source: ContextError::with_frame(error, context),
+                });
+            }
+        };
 
         let stats = engine.stats();
         Ok(CmafPushReport {
