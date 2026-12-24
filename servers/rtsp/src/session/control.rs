@@ -16,6 +16,7 @@ use server_utils::{
         PlayIntent, PublishIntent, RequestMeta, RtspRequestLine, authorize_rtsp,
     },
     params::{self, ParamError},
+    playback::LiveSubscription,
 };
 use stream_center::{
     errors::StreamCenterError,
@@ -107,6 +108,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             E::Authorization(AuthError::Unavailable { .. })
             | E::StreamCenterError(
                 StreamCenterError::Busy
+                | StreamCenterError::Source(_)
                 | StreamCenterError::DuplicateStream(_)
                 | StreamCenterError::PublicationChanged
                 | StreamCenterError::NegotiationStale,
@@ -242,11 +244,15 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             .await?;
         let stream_id = &description.payload().stream;
         let options = &description.payload().options;
-        let mut media_description = match self
-            .center
-            .describe_layer(stream_id, options.preferred_layer())
-            .await
-        {
+        if description.grant().is_expired() {
+            return Err(AuthError::forbidden("expired grant").into());
+        }
+        let resolved = tokio::select! {
+            biased;
+            _ = description.grant().expired() => return Err(AuthError::forbidden("expired grant").into()),
+            result = self.playback.describe(&self.center, stream_id, options) => result,
+        };
+        let (mut media_description, source) = match resolved {
             Ok(description) => description,
             Err(StreamCenterError::InvalidLayer(_)) => {
                 return Ok(rtsp_server_simple_response(RtspStatus::NotAcceptable));
@@ -291,6 +297,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             )),
             selected_layer: media_description.selected_layer,
             description,
+            source,
         };
         Ok(response)
     }
@@ -391,6 +398,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             negotiation,
             selected_layer,
             description,
+            ..
         } = &self.role
         else {
             return Ok(rtsp_server_simple_response(
@@ -451,7 +459,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         )?;
         request.endpoint = self.endpoint();
         request.attributes = grant.attributes.clone();
-        let subscription = match self.center.subscribe(request).await {
+        let result = tokio::select! {
+            biased;
+            _ = grant.expired() => return Err(AuthError::forbidden("expired grant").into()),
+            result = self.center.subscribe(request) => result,
+        };
+        let subscription = match result {
             Ok(subscription) => subscription,
             Err(err) => {
                 // Busy is retryable with the existing Session ID and SETUP transports.
@@ -467,7 +480,16 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 .await?;
             return Err(AuthError::forbidden("expired grant").into());
         }
-        self.expires_at = grant.expires_at;
+        self.expires_at = description
+            .grant()
+            .expires_at
+            .into_iter()
+            .chain(grant.expires_at)
+            .min();
+        let ActiveRtspRole::Described { source, .. } = &mut self.role else {
+            unreachable!()
+        };
+        let subscription = LiveSubscription::try_new(subscription, source.take())?;
         self.obs
             .on_stream_bound(&subscription.publication().stream_id);
         self.role = ActiveRtspRole::Playing(subscription);

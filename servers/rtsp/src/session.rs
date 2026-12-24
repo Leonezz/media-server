@@ -4,10 +4,11 @@ use std::{io, net::SocketAddr, time::Instant};
 use rtp_session::clock::ClockAnchor;
 use server_utils::auth::AdmissionService;
 use server_utils::auth::{AuthorizedRequest, DescribeIntent, PublishIntent};
+use server_utils::playback::{LiveSubscription, Playback, SourceLease};
 use stream_center::{
     control::StreamControl,
     errors::StreamCenterResult,
-    events::{NegotiationSnapshot, Publication, ResourceLifetime, Subscription},
+    events::{NegotiationSnapshot, Publication, ResourceLifetime},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
 };
@@ -46,8 +47,9 @@ enum ActiveRtspRole {
         negotiation: Box<NegotiationSnapshot>,
         selected_layer: Option<String>,
         description: AuthorizedRequest<DescribeIntent>,
+        source: Option<SourceLease>,
     },
-    Playing(Subscription),
+    Playing(LiveSubscription),
 }
 
 // A control deadline or server shutdown can interrupt TEARDOWN or rollback
@@ -82,6 +84,7 @@ impl RoleRelease {
 /// Single-loop async Tokio TCP/UDP & `StreamCenter` driver around [`RtspServerEngine`].
 pub struct RtspSession<IO = TcpStream> {
     center: StreamCenterHandle,
+    playback: Playback,
     reader: ReadHalf<IO>,
     writer: WriteHalf<IO>,
     peer_addr: SocketAddr,
@@ -112,6 +115,7 @@ where
         engine.obs_session_id = Some(obs.session_id().to_owned());
         Self {
             center,
+            playback: Playback::default(),
             reader,
             writer,
             peer_addr,
@@ -125,6 +129,11 @@ where
             control_failures: Default::default(),
             keyframe_failures: Default::default(),
         }
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn with_observability(mut self, obs: RtspSessionObs) -> Self {

@@ -362,8 +362,9 @@ impl Application {
             );
         }
         if let Some(listener) = rtsp_listener {
-            let server =
-                RtspServer::new(listener, tx, auth.clone()).with_observability(obs_hub.clone());
+            let server = RtspServer::new(listener, tx, auth.clone())
+                .with_playback(playback.clone())
+                .with_observability(obs_hub.clone());
             startup.spawn(
                 &mut app.protocols,
                 "RTSP",
@@ -381,7 +382,9 @@ impl Application {
             startup.spawn(
                 &mut app.protocols,
                 "WebRTC",
-                server.run_until(app.stop_protocols.clone()),
+                server
+                    .with_playback(playback.clone())
+                    .run_until(app.stop_protocols.clone()),
             );
         }
         if let Some(server) = http_server {

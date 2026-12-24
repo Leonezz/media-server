@@ -45,6 +45,7 @@ pub struct JobStatus {
     pub samples: u64,
     pub last_error: Option<&'static str>,
     pub retry_at: Option<Instant>,
+    pub(crate) playable_since: Option<Instant>,
     pub(crate) audio_sample: bool,
     pub(crate) video_key: bool,
 }

@@ -9,11 +9,13 @@ use std::{
 
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{PublicationKey, SubscribeRequest, Subscription},
+    events::{PublicationKey, StreamDescription, SubscribeRequest, Subscription},
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
-use stream_types::{EndpointInfo, PublicAttributes, StreamIdentifier, TrackSelection};
+use stream_types::{
+    EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier, TrackSelection,
+};
 
 use crate::auth::PlayIntent;
 
@@ -89,6 +91,27 @@ impl Playback {
             return Err(StreamCenterError::PublicationChanged);
         }
         Ok(lease)
+    }
+
+    /// Keep the reservation across SDP construction and subsequent SETUP.
+    /// A replacement between acquisition and describe must negotiate anew.
+    pub async fn describe(
+        &self,
+        center: &StreamCenterHandle,
+        stream: &StreamIdentifier,
+        options: &PlaybackOptions,
+    ) -> StreamCenterResult<(StreamDescription, Option<SourceLease>)> {
+        let lease = self.acquire(stream, options.tracks()).await?;
+        let desc = center
+            .describe_layer(stream, options.preferred_layer())
+            .await?;
+        if lease
+            .as_ref()
+            .is_some_and(|source| source.key().id != desc.snapshot.publication_id)
+        {
+            return Err(StreamCenterError::PublicationChanged);
+        }
+        Ok((desc, lease))
     }
 
     /// The caller applies the request and grant deadline to this entire

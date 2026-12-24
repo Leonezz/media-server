@@ -17,6 +17,9 @@ use super::{Job, JobPhase, JobStatus, ServiceError};
 
 const OPEN: Duration = Duration::from_secs(5);
 const WAITERS: usize = 256;
+// RTP may deliver the first audio and video packets separately. Give Auto
+// one bounded discovery window per publication before fixing an SDP.
+const DISCOVERY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DemandError {
@@ -152,12 +155,28 @@ impl Route {
                             && ((tracks.audio() && view.audio_sample)
                                 || (tracks.video() && view.video_key)) =>
                     {
-                        view.publication
+                        let until = if tracks == TrackSelection::Auto
+                            && !(view.audio_sample && view.video_key)
+                        {
+                            view.playable_since.map(|start| start + DISCOVERY)
+                        } else {
+                            None
+                        };
+                        view.publication.map(|id| (id, until))
                     }
                     _ => None,
                 }
             };
-            if let Some(id) = ready {
+            if let Some((id, until)) = ready {
+                if let Some(at) = until
+                    && Instant::now() < at
+                {
+                    tokio::select! {
+                        _ = sleep_until(at) => {}
+                        changed = status.changed() => changed.map_err(|_|DemandError::Closed)?,
+                    }
+                    continue;
+                }
                 return Ok(DemandLease {
                     key: PublicationKey {
                         stream_id: stream.clone(),
@@ -349,6 +368,54 @@ mod tests {
         assert!(matches!(last.await, Err(DemandError::Timeout(_))));
         assert_eq!(demand.usage.borrow().count, 0);
         assert_eq!(demand.waiters.available_permits(), WAITERS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_discovery_is_per_generation_and_never_delays_explicit_tracks() {
+        let (coordinator, status, _, stream) = setup();
+        let first = Instant::now();
+        status.send_modify(|s| {
+            s.phase = JobPhase::Delivering;
+            s.publication = Some(PublicationId::default());
+            s.playable_since = Some(first);
+            s.video_key = true;
+        });
+        let auto = coordinator.acquire(&stream, TrackSelection::Auto);
+        tokio::pin!(auto);
+        assert!(poll!(&mut auto).is_pending());
+        let video = coordinator
+            .acquire(&stream, TrackSelection::VideoOnly)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Instant::now(), first);
+        tokio::time::advance(DISCOVERY / 2).await;
+        assert!(poll!(&mut auto).is_pending());
+        status.send_modify(|s| s.audio_sample = true);
+        let both = auto.await.unwrap().unwrap();
+        assert_eq!(both.key(), video.key());
+        assert_eq!(Instant::now(), first + DISCOVERY / 2);
+        let (coordinator, status, _, stream) = setup();
+        status.send_modify(|s| {
+            s.phase = JobPhase::Delivering;
+            s.publication = Some(PublicationId::default());
+            s.playable_since = Some(first);
+            s.video_key = true;
+        });
+        let single = coordinator
+            .acquire(&stream, TrackSelection::Auto)
+            .await
+            .unwrap()
+            .unwrap();
+        let elapsed = first.elapsed();
+        assert!(elapsed >= DISCOVERY && elapsed < DISCOVERY + Duration::from_millis(5));
+        let later = coordinator
+            .acquire(&stream, TrackSelection::Auto)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(single.key(), later.key());
+        assert_eq!(first.elapsed(), elapsed);
     }
 
     #[tokio::test(start_paused = true)]

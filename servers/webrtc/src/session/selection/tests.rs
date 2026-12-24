@@ -111,7 +111,9 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
         },
         mpsc::channel(16).0,
         cmd_rx,
-        StreamHandle::Subscribe(Box::new(sub)),
+        StreamHandle::Subscribe(Box::new(
+            server_utils::playback::LiveSubscription::try_new(sub, None).unwrap(),
+        )),
         obs,
     )
     .unwrap();

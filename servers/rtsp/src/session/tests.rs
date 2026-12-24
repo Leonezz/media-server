@@ -1017,6 +1017,75 @@ fn request_rejections_preserve_the_source_and_hide_credential_data() {
     assert_eq!(error.reason().code(), "request.duplicate_parameter");
 }
 
+#[tokio::test(start_paused = true)]
+async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
+    use server_utils::{
+        auth::{AuthFuture, AuthRequest, Authenticator, Identity, RequireIdentity},
+        playback::{Playback, SourceLease, SourceProvider, SourceReply},
+    };
+    use std::sync::Arc;
+    use stream_types::TrackSelection;
+    use tokio::sync::Semaphore;
+
+    #[derive(Debug)]
+    struct Limit(tokio::time::Instant);
+    impl Authenticator for Limit {
+        fn authenticate<'a>(&'a self, req: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            let mut id = Identity::authenticated("tests", "viewer");
+            if req.rtsp.unwrap().method == "DESCRIBE" {
+                id.expires_at = Some(self.0);
+            }
+            Box::pin(async { Ok(id) })
+        }
+    }
+    struct Source(stream_center::events::PublicationKey, Arc<Semaphore>);
+    impl SourceProvider for Source {
+        fn acquire<'a>(
+            &'a self,
+            stream: &'a StreamIdentifier,
+            _: TrackSelection,
+        ) -> SourceReply<'a> {
+            assert_eq!(stream, &self.0.stream_id);
+            Box::pin(async move {
+                Ok(Some(SourceLease::new(
+                    self.0.clone(),
+                    self.1.clone().try_acquire_owned().unwrap(),
+                )))
+            })
+        }
+    }
+    let center = spawn_stream_center();
+    let publisher = video_source(&center).await;
+    let (io, _peer) = tokio::io::duplex(64 * 1024);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let auth = AdmissionService::new(Arc::new(Limit(deadline)), Arc::new(RequireIdentity));
+    let slot = Arc::new(Semaphore::new(1));
+    let mut session =
+        RtspSession::new(center.clone(), io, "127.0.0.1:50000".parse().unwrap(), auth)
+            .with_playback(Playback::new(Source(publisher.key().clone(), slot.clone())));
+    session
+        .respond(control(RtspMethod::Describe, "source").build().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(slot.available_permits(), 0);
+    assert_eq!(
+        center.describe(&test_id()).await.unwrap().subscriber_count,
+        0
+    );
+    session.cleanup_stream_role().await.unwrap();
+    assert_eq!(slot.available_permits(), 1);
+    start_player(&mut session, PLAY_TRANSPORT).await;
+    assert_eq!(session.expires_at, Some(deadline));
+    assert_eq!(slot.available_permits(), 0);
+    assert_eq!(
+        center.describe(&test_id()).await.unwrap().subscriber_count,
+        1
+    );
+    session.cleanup_stream_role().await.unwrap();
+    assert_eq!(slot.available_permits(), 1);
+    publisher.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn expired_describe_during_play_returns_forbidden_and_releases_setup() {
     let center = spawn_stream_center();

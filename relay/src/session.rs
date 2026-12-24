@@ -217,6 +217,7 @@ impl Attempt {
             s.session_id = None;
             s.publication = None;
             s.samples = 0;
+            s.playable_since = None;
             s.audio_sample = false;
             s.video_key = false;
             s.retry_at = None;
@@ -281,6 +282,9 @@ impl Attempt {
                 s.phase = JobPhase::Delivering;
                 s.audio_sample = self.audio_sample;
                 s.video_key = self.video_key;
+                if s.audio_sample || s.video_key {
+                    s.playable_since.get_or_insert(now);
+                }
                 s.samples = self.samples;
                 s.last_error = None;
             });

@@ -15,7 +15,7 @@ use webrtc_signaling::{
 
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rand::Rng;
-use server_utils::auth::AuthProtocol;
+use server_utils::{auth::AuthProtocol, playback::LiveSubscription};
 use stream_center::{
     events::{
         NegotiationSnapshot, PublishRequest, RevisionPolicy, StreamTrackIds, SubscribeRequest,
@@ -357,11 +357,11 @@ impl SessionFactory<'_> {
         let stream_id = intent.stream;
 
         let options = intent.options;
-        let desc = self
-            .server
-            .center
-            .describe_layer(&stream_id, options.preferred_layer())
-            .await?;
+        let (desc, source) = tokio::select! {
+            biased;
+            _ = grant.expired() => return Err(WebRtcServerError::Forbidden),
+            result = self.server.playback.describe(&self.server.center,&stream_id, &options) => result?,
+        };
 
         let session_id = Uuid::new_v4().to_string();
 
@@ -474,7 +474,12 @@ impl SessionFactory<'_> {
         if grant.is_expired() {
             return Err(WebRtcServerError::Forbidden);
         }
-        let subscription = self.server.center.subscribe(request).await?;
+        let subscription = tokio::select! {
+            biased;
+            _ = grant.expired() => return Err(WebRtcServerError::Forbidden),
+            result = self.server.center.subscribe(request) => result?,
+        };
+        let subscription = LiveSubscription::try_new(subscription, source)?;
 
         let reply = WhepPlayResponse {
             session_id: session_id.clone(),

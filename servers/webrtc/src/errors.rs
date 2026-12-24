@@ -81,7 +81,9 @@ pub(crate) fn check_whep_audio(codec: AudioCodecCommon) -> WebRtcServerResult<()
 
 pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
     match err {
-        StreamCenterError::Closed | StreamCenterError::Busy => WebRtcSignalingError::Unavailable,
+        StreamCenterError::Closed | StreamCenterError::Busy | StreamCenterError::Source(_) => {
+            WebRtcSignalingError::Unavailable
+        }
         StreamCenterError::DuplicateStream(_) => {
             WebRtcSignalingError::Conflict("stream is already publishing".into())
         }

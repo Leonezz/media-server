@@ -265,3 +265,69 @@ async fn rtmp_flv_and_fmp4_share_one_upstream_until_the_last_body_drops() {
         c.tasks.shutdown()
     );
 }
+
+#[tokio::test]
+async fn rtsp_and_whep_keep_the_same_live_source_across_negotiation() {
+    let mut origin = Node::new();
+    let mut edge = Node::new();
+    let (rtsp_view, whep_view) = (Node::new(), Node::new());
+    let url = origin.serve("rtsp", "in").await;
+    let mut monitor = edge.on_demand(&url);
+    let rtsp = Pull::try_new(&edge.serve("rtsp", "out").await, stream("out")).unwrap();
+    let whep = Pull::try_with_options(
+        &edge.serve("whep", "out").await,
+        stream("out"),
+        EndpointOptions {
+            protocol: Some(Protocol::Whep),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let publisher = origin.publish("in").await;
+    let stop = CancellationToken::new();
+    let viewers = async {
+        origin.ready("in").await;
+        let verify = async {
+            tokio::join!(
+                rtsp_view.verify_tracks(AudioCodecCommon::OPUS),
+                whep_view.verify_tracks(AudioCodecCommon::OPUS)
+            );
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(monitor.demand(), Some(2));
+            assert_eq!(origin.ready("in").await.subscriber_count, 1);
+            assert_eq!(edge.ready("out").await.subscriber_count, 2);
+            stop.cancel();
+        };
+        let (a, b, ()) = tokio::join!(
+            Box::pin(async {
+                rtsp.run(&rtsp_view.center, stop.clone())
+                    .await
+                    .expect("RTSP")
+            }),
+            Box::pin(async {
+                whep.run(&whep_view.center, stop.clone())
+                    .await
+                    .expect("WHEP")
+            }),
+            verify,
+        );
+        assert_eq!(a.end, SessionEnd::Stopped);
+        assert_eq!(b.end, SessionEnd::Stopped);
+        monitor
+            .wait_for(|s| s.phase == JobPhase::Dormant)
+            .await
+            .unwrap();
+        assert_eq!(monitor.demand(), Some(0));
+    };
+    tokio::select! {
+        _ = live::feed(&publisher, OpusConfig::default().into()) => unreachable!(),
+        result = timeout(LIMIT, viewers) => result.unwrap(),
+    }
+    publisher.close().await.unwrap();
+    tokio::join!(
+        origin.tasks.shutdown(),
+        edge.tasks.shutdown(),
+        rtsp_view.tasks.shutdown(),
+        whep_view.tasks.shutdown()
+    );
+}
