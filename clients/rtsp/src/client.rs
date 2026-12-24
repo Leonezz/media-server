@@ -150,9 +150,19 @@ impl<T: WireTap> RtspClient<T> {
         self,
         raw_url: &str,
         frames_rx: &mut mpsc::Receiver<MediaFrame>,
-        mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
+        control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtspClientResult<RtspSessionReport> {
         let target = RtspTargetUrl::parse(raw_url)?;
+        self.push_target(target, frames_rx, control_rx).await
+    }
+
+    /// Publish using an already parsed presentation URL and its scoped credentials.
+    pub async fn push_target(
+        self,
+        target: RtspTargetUrl,
+        frames_rx: &mut mpsc::Receiver<MediaFrame>,
+        mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
+    ) -> RtspClientResult<RtspSessionReport> {
         self.validate_target(&target)?;
 
         let publication = self

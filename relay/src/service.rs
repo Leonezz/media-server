@@ -108,7 +108,7 @@ impl RelayService {
             .map(|job| {
                 let (direction, protocol) = match &job.transfer {
                     Transfer::Pull(pull) => ("pull", pull.protocol()),
-                    Transfer::Push(_) => ("push", "rtmp"),
+                    Transfer::Push(push) => ("push", push.protocol()),
                 };
                 JobMonitor {
                     id: job.id.clone(),

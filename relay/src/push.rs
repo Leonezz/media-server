@@ -1,3 +1,4 @@
+use client_utils::sink::ClientControl;
 use media_core::MediaFrame;
 use rtmp_client::client::RtmpClient;
 use stream_center::{
@@ -5,15 +6,13 @@ use stream_center::{
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
-use tokio::{
-    sync::mpsc,
-    time::{timeout, timeout_at},
-};
+use tokio::{sync::mpsc, time::timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     Push, RelayError, SessionEnd, SessionReport,
-    session::{Attempt, DRAIN},
+    endpoint::Destination,
+    session::{Attempt, Direction, drive},
 };
 
 impl Push {
@@ -35,7 +34,7 @@ impl Push {
         follow: bool,
     ) -> Result<SessionReport, RelayError> {
         let mut request = SubscribeRequest::current(
-            PlayProtocol::Custom("relay-rtmp".into()),
+            PlayProtocol::Custom(format!("relay-{}", self.protocol())),
             self.local.clone(),
             self.playback.clone(),
         );
@@ -56,35 +55,38 @@ impl Push {
         };
         attempt.connecting();
         attempt.bound(subscription.publication().id);
-        let result = tokio::select! {
-            biased;
-            _ = stop.cancelled() => Ok(SessionEnd::Stopped),
-            result = self.transfer(&mut subscription, attempt) => result,
-        };
+        let (tx, rx) = mpsc::channel(1);
+        let (commands, controls) = mpsc::channel(1);
+        let result = drive(
+            Direction::Push,
+            stop,
+            commands,
+            self.send(rx, controls),
+            feed(&mut subscription, tx, attempt),
+        )
+        .await;
         attempt.release(result, subscription.close()).await
     }
 
-    async fn transfer(
+    async fn send(
         &self,
-        subscription: &mut Subscription,
-        attempt: &mut Attempt,
-    ) -> Result<SessionEnd, RelayError> {
-        let (tx, mut rx) = mpsc::channel(1);
-        let client = RtmpClient::default().push_target(self.remote.clone(), &mut rx, None);
-        tokio::pin!(client);
-        tokio::select! {
-            result = &mut client => {
-                result?;
-                Ok(SessionEnd::DestinationEnded)
+        mut rx: mpsc::Receiver<MediaFrame>,
+        mut controls: mpsc::Receiver<ClientControl>,
+    ) -> Result<(), RelayError> {
+        match &self.remote {
+            Destination::Rtmp(target) => {
+                RtmpClient::default()
+                    .push_target(target.clone(), &mut rx, Some(&mut controls))
+                    .await?;
             }
-            result = feed(subscription, tx, attempt) => {
-                result?;
-                // The sender was dropped. Let the RTMP owner write its tail
-                // and deleteStream, bounded even if the destination stalls.
-                timeout(DRAIN, client).await.map_err(|_| RelayError::DrainTimeout)??;
-                Ok(SessionEnd::SourceEnded)
+            Destination::Rtsp(target) => {
+                target
+                    .client()
+                    .push_target(target.target.clone(), &mut rx, Some(&mut controls))
+                    .await?;
             }
         }
+        Ok(())
     }
 }
 

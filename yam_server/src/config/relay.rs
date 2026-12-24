@@ -1,6 +1,8 @@
 //! Trusted local configuration only. Clients cannot select an outbound URL.
 use serde::Deserialize;
-use stream_relay::{MAX_JOBS, Pull, Push, RelayPlan, Transfer};
+use stream_relay::{
+    EndpointOptions, MAX_JOBS, Protocol, Pull, Push, RelayPlan, RtspTransportPreference, Transfer,
+};
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, reason};
 
@@ -17,6 +19,24 @@ enum Direction {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RtspTransport {
+    Tcp,
+    Udp,
+    UdpFallbackTcp,
+}
+
+impl From<RtspTransport> for RtspTransportPreference {
+    fn from(transport: RtspTransport) -> Self {
+        match transport {
+            RtspTransport::Tcp => Self::TcpInterleaved,
+            RtspTransport::Udp => Self::UdpUnicast,
+            RtspTransport::UdpFallbackTcp => Self::UdpWithTcpFallback,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobInput {
     id: String,
@@ -24,6 +44,8 @@ struct JobInput {
     app: String,
     stream: String,
     url: String,
+    protocol: Option<Protocol>,
+    rtsp_transport: Option<RtspTransport>,
 }
 
 impl RawAppConfig {
@@ -51,9 +73,17 @@ impl RawAppConfig {
                     reason!("relay.local_stream", index),
                 )
             })?;
+            let options = EndpointOptions {
+                protocol: input.protocol,
+                rtsp_transport: input.rtsp_transport.map(Into::into),
+            };
             let transfer = match input.direction {
-                Direction::Pull => Pull::try_new(&input.url, local).map(Transfer::Pull),
-                Direction::Push => Push::try_new(local, &input.url).map(Transfer::Push),
+                Direction::Pull => {
+                    Pull::try_with_options(&input.url, local, options).map(Transfer::Pull)
+                }
+                Direction::Push => {
+                    Push::try_with_options(local, &input.url, options).map(Transfer::Push)
+                }
             }
             .map_err(|error| {
                 let cause = error.diagnostic_or("relay.endpoint").field("index", index);

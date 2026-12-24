@@ -21,6 +21,8 @@ pub enum RelayError {
     LocalNameTooLong,
     #[error("protocol is not supported in this direction")]
     UnsupportedProtocol,
+    #[error("endpoint options conflict with the URL or protocol")]
+    InvalidOptions,
     #[error("relay endpoint policy rejected the URL")]
     Policy(#[from] ClientUtilsError),
     #[error("RTMP transfer failed")]
@@ -62,6 +64,7 @@ impl Diagnostic for RelayError {
             Self::InvalidEndpoint | Self::UrlSyntax(_) => reason!("relay.invalid_endpoint"),
             Self::LocalNameTooLong => reason!("relay.local_name_too_long"),
             Self::UnsupportedProtocol => reason!("relay.unsupported_protocol"),
+            Self::InvalidOptions => reason!("relay.invalid_options"),
             Self::Policy(error) => error.reason(),
             Self::Rtmp(error) => return error.diagnostic(),
             Self::Rtsp(error) => return error.diagnostic(),

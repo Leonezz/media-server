@@ -1,18 +1,21 @@
 use std::time::Duration;
 
+use client_utils::{errors::ClientUtilsError, sink::ClientControl};
 use media_core::MediaFrame;
 use stream_center::{errors::StreamCenterResult, events::PublicationId};
 use stream_types::EndpointInfo;
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     time::{Instant, timeout},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use yams_diagnostics::{ContextError, Diagnostic, frame, log_failure};
 
 use crate::{JobPhase, JobStatus, RelayError};
 
-pub(crate) const DRAIN: Duration = Duration::from_secs(3);
+const DRAIN: Duration = Duration::from_secs(3);
+const STOP: Duration = Duration::from_secs(1);
 const RELEASE: Duration = Duration::from_secs(2);
 const MEDIA_IDLE: Duration = Duration::from_secs(20);
 
@@ -21,6 +24,80 @@ pub enum SessionEnd {
     Stopped,
     SourceEnded,
     DestinationEnded,
+}
+
+pub(crate) enum Direction {
+    Pull,
+    Push,
+}
+
+/// A client owns its protocol shutdown (TEARDOWN, deleteStream, etc.).
+/// Keep polling it on local cancellation and preserve any earlier media error.
+pub(crate) async fn drive(
+    direction: Direction,
+    stop: &CancellationToken,
+    commands: mpsc::Sender<ClientControl>,
+    client: impl Future<Output = Result<(), RelayError>>,
+    media: impl Future<Output = Result<(), RelayError>>,
+) -> Result<SessionEnd, RelayError> {
+    if stop.is_cancelled() {
+        return Ok(SessionEnd::Stopped);
+    }
+    let mut client = Box::pin(client);
+    tokio::pin!(media);
+    let interrupted = tokio::select! {
+        biased;
+        _ = stop.cancelled() => Ok(SessionEnd::Stopped),
+        result = &mut client => {
+            result?;
+            return match direction {
+                Direction::Push => Ok(SessionEnd::DestinationEnded),
+                // EOF closes the sole producer. Consume its accepted tail.
+                Direction::Pull => tokio::select! {
+                    _ = stop.cancelled() => Ok(SessionEnd::Stopped),
+                    result = media => result.map(|()| SessionEnd::SourceEnded),
+                },
+            };
+        }
+        result = &mut media => match result {
+            Err(error) => Err(error),
+            Ok(()) => tokio::select! {
+                _ = stop.cancelled() => Ok(SessionEnd::Stopped),
+                result = timeout(DRAIN, &mut client) => {
+                    result.map_err(|_| RelayError::DrainTimeout)??;
+                    return Ok(SessionEnd::SourceEnded);
+                }
+            },
+        },
+    };
+    // The feedback producer leaves a slot for Stop. A closed receiver
+    // means the client has already started its own cleanup.
+    if let Err(mpsc::error::TrySendError::Full(_)) = commands.try_send(ClientControl::Stop) {
+        tracing::warn!(
+            operation = "relay.stop",
+            "relay control channel full during shutdown"
+        );
+    }
+    match timeout(STOP, client).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error))
+            if matches!(
+                yams_diagnostics::find_source::<ClientUtilsError>(&error),
+                Some(ClientUtilsError::Cancelled | ClientUtilsError::SinkClosed)
+            ) => {}
+        Ok(Err(error)) => log_failure!(
+            WARN,
+            "relay.stop",
+            &error,
+            error.diagnostic_or("relay.stop"),
+            "client failed during relay shutdown"
+        ),
+        Err(_) => tracing::warn!(
+            operation = "relay.stop",
+            "relay client shutdown deadline elapsed"
+        ),
+    }
+    interrupted
 }
 
 #[derive(Debug)]
@@ -171,6 +248,31 @@ mod tests {
     use std::error::Error;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn local_failure_notifies_transport_and_bounds_shutdown_without_losing_the_cause() {
+        let (commands, mut controls) = mpsc::channel(2);
+        commands.try_send(ClientControl::RequestKeyFrame).unwrap();
+        let mut saw_stop = false;
+        let client = async {
+            assert_eq!(controls.recv().await, Some(ClientControl::RequestKeyFrame));
+            assert_eq!(controls.recv().await, Some(ClientControl::Stop));
+            saw_stop = true;
+            std::future::pending().await
+        };
+        let start = Instant::now();
+        let result = drive(
+            Direction::Pull,
+            &CancellationToken::new(),
+            commands,
+            client,
+            async { Err(RelayError::MediaTimeout) },
+        )
+        .await;
+        assert!(saw_stop);
+        assert!(matches!(result, Err(RelayError::MediaTimeout)));
+        assert_eq!(start.elapsed(), STOP);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn release_timeout_preserves_the_transfer_failure_and_forbids_blind_retry() {

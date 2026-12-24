@@ -5,7 +5,6 @@ use client_utils::{
 use futures::{StreamExt, channel::mpsc::Receiver};
 use httpflv_client::client::HttpFlvClient;
 use rtmp_client::client::RtmpClient;
-use rtsp_client::client::RtspClient;
 use stream_center::{
     control::StreamControl,
     events::{Publication, PublishRequest},
@@ -15,7 +14,11 @@ use stream_center::{
 use tokio::{sync::mpsc, time::timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Pull, RelayError, SessionEnd, SessionReport, endpoint::Source, session::Attempt};
+use crate::{
+    Pull, RelayError, SessionEnd, SessionReport,
+    endpoint::Source,
+    session::{Attempt, Direction, drive},
+};
 
 impl Pull {
     /// Open one upstream playback session. Only a successful first delivery
@@ -36,11 +39,7 @@ impl Pull {
     ) -> Result<SessionReport, RelayError> {
         attempt.connecting();
         let mut publication = None;
-        let result = tokio::select! {
-            biased;
-            _ = stop.cancelled() => Ok(SessionEnd::Stopped),
-            result = self.transfer(center, &mut publication, attempt) => result,
-        };
+        let result = self.transfer(center, &mut publication, attempt, stop).await;
         match publication {
             Some(owner) => attempt.release(result, owner.close()).await,
             None => result.map(|end| attempt.finish(end)),
@@ -52,11 +51,13 @@ impl Pull {
         center: &StreamCenterHandle,
         owner: &mut Option<Publication>,
         attempt: &mut Attempt,
+        stop: &CancellationToken,
     ) -> Result<SessionEnd, RelayError> {
         // futures mpsc reserves one slot per sender even at buffer size zero.
         // The sole sender belongs to the client future and drops at EOF.
         let (tx, mut frames) = frame_channel(0);
-        let (feedback, controls) = mpsc::channel(1);
+        let (commands, controls) = mpsc::channel(2);
+        let feedback = commands.clone();
         let client = self.receive(tx, controls);
         let publish = async {
             let Some(first) = timeout_at(attempt.deadline, frames.next())
@@ -90,8 +91,7 @@ impl Pull {
             )
             .await
         };
-        tokio::try_join!(client, publish)?;
-        Ok(SessionEnd::SourceEnded)
+        drive(Direction::Pull, stop, commands, client, publish).await
     }
 
     async fn receive(
@@ -102,17 +102,18 @@ impl Pull {
         match &self.remote {
             Source::Rtmp(target) => {
                 RtmpClient::default()
-                    .pull_target(target.clone(), &mut sink, None)
+                    .pull_target(target.clone(), &mut sink, Some(&mut controls))
                     .await?;
             }
             Source::Rtsp(target) => {
-                RtspClient::default()
-                    .pull_target(target.clone(), &mut sink, Some(&mut controls))
+                target
+                    .client()
+                    .pull_target(target.target.clone(), &mut sink, Some(&mut controls))
                     .await?;
             }
             Source::HttpFlv(url) => {
                 HttpFlvClient::<DefaultHttpBackend>::default()
-                    .pull(url, &mut sink, None)
+                    .pull(url, &mut sink, Some(&mut controls))
                     .await?;
             }
         }
@@ -144,10 +145,12 @@ async fn forward(
                 control = publication.recv_control(), if supports_feedback => {
                     match control {
                         Some(StreamControl::RequestKeyFrame | StreamControl::RequestLayerKeyFrame { .. }) => {
-                            // One outstanding PLI covers all waiting consumers of this single layer.
-                            match feedback.try_send(ClientControl::RequestKeyFrame) {
-                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                Err(mpsc::error::TrySendError::Closed(_)) => supports_feedback = false,
+                            // Coalesce requests and leave a second slot for Stop.
+                            if feedback.capacity() > 1 {
+                                match feedback.try_send(ClientControl::RequestKeyFrame) {
+                                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => supports_feedback = false,
+                                }
                             }
                         }
                         None => supports_feedback = false,
