@@ -254,7 +254,7 @@ pub(super) const HEVC: Binding = Binding {
 };
 /// A lossless stream can use a High 4:4:4 Predictive profile with 4:2:0
 /// samples. Use the actual format for both track and picture eligibility.
-fn supports_avc_preview_format(sps: &Sps) -> bool {
+pub fn supports_avc_preview_format(sps: &Sps) -> bool {
     use codec_h264::sps::chroma_format_idc::ChromaFormatIdc;
 
     sps.frame_mbs_only()
