@@ -21,9 +21,45 @@ pub struct AppCli {
     #[arg(long, value_name = "RTMP_PORT")]
     pub rtmp_port: Option<u16>,
 
+    /// Enable or disable RTMPS server (`true` / `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub rtmps_enable: Option<bool>,
+
+    /// Override RTMPS server listen port
+    #[arg(long, value_name = "RTMPS_PORT")]
+    pub rtmps_port: Option<u16>,
+
+    /// PEM certificate chain path for RTMPS server
+    #[arg(long, value_name = "CERT_FILE")]
+    pub rtmps_cert_path: Option<PathBuf>,
+
+    /// PEM private key path for RTMPS server
+    #[arg(long, value_name = "KEY_FILE")]
+    pub rtmps_key_path: Option<PathBuf>,
+
     /// Override HTTP / Studio API / WHIP-WHEP / HTTP-FLV listen port
     #[arg(long, value_name = "HTTP_PORT")]
     pub http_port: Option<u16>,
+
+    /// Enable or disable HTTPS (HTTP/1.1 + HTTP/2) server (`true` / `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub https_enable: Option<bool>,
+
+    /// Override HTTPS server listen port
+    #[arg(long, value_name = "HTTPS_PORT")]
+    pub https_port: Option<u16>,
+
+    /// PEM certificate chain path for HTTPS / HTTP/3 server
+    #[arg(long, value_name = "CERT_FILE")]
+    pub https_cert_path: Option<PathBuf>,
+
+    /// PEM private key path for HTTPS / HTTP/3 server
+    #[arg(long, value_name = "KEY_FILE")]
+    pub https_key_path: Option<PathBuf>,
+
+    /// Enable or disable HTTP/3 (QUIC/UDP) alongside HTTPS (`true` / `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub https_http3_enable: Option<bool>,
 
     /// Additional trusted web origins for local-development, separated by commas
     #[arg(long, value_name = "ORIGINS")]
@@ -48,6 +84,22 @@ pub struct AppCli {
     /// Override RTSP server listen port
     #[arg(long, value_name = "RTSP_PORT")]
     pub rtsp_port: Option<u16>,
+
+    /// Enable or disable RTSPS server (`true` / `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub rtsps_enable: Option<bool>,
+
+    /// Override RTSPS server listen port
+    #[arg(long, value_name = "RTSPS_PORT")]
+    pub rtsps_port: Option<u16>,
+
+    /// PEM certificate chain path for RTSPS server
+    #[arg(long, value_name = "CERT_FILE")]
+    pub rtsps_cert_path: Option<PathBuf>,
+
+    /// PEM private key path for RTSPS server
+    #[arg(long, value_name = "KEY_FILE")]
+    pub rtsps_key_path: Option<PathBuf>,
 
     /// Override WebRTC listen address.
     #[arg(long)]
@@ -76,6 +128,14 @@ pub struct AppCli {
     /// Override server-side WebRTC STUN/TURN ICE server URLs (comma-separated)
     #[arg(long, value_name = "URLS")]
     pub webrtc_ice_servers: Option<String>,
+
+    /// Custom CA PEM file for Full-ICE STUNS/TURNS verification
+    #[arg(long, value_name = "PEM_FILE")]
+    pub webrtc_ice_ca_cert: Option<PathBuf>,
+
+    /// Skip TLS verification for Full-ICE STUNS/TURNS connections (local development only)
+    #[arg(long, value_name = "BOOL")]
+    pub webrtc_ice_insecure: Option<bool>,
 
     /// Enable or disable Media over QUIC (MOQT + WebTransport) server (`true` / `false`)
     #[arg(long, value_name = "BOOL")]

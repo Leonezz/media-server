@@ -31,7 +31,6 @@ use crate::{
     ice::{IceAgent, IceAgentConfig, IceRole},
     negotiate::{NegotiateParams, SessionRole, WhepMsidConfig, negotiate_sdp},
     obs::WebRtcSessionObs,
-    srtp::SrtpContextPair,
     transport::TransportId,
 };
 
@@ -178,7 +177,8 @@ a=rtpmap:96 VP8/90000\r\n"
     }
     assert!(whip_engine.is_srtp_ready());
     let (pkm, pprof) = pub_keys.unwrap();
-    let mut pub_srtp = SrtpContextPair::from_dtls_keying_material(&pkm, pprof, false).unwrap();
+    let mut pub_srtp =
+        webrtc_proto::srtp::from_dimpl_dtls_keying_material(&pkm, pprof, false).unwrap();
 
     // A rejected frame ahead of the real timeline must not leave the first
     // valid keyframe with a negative presentation time.
@@ -321,7 +321,8 @@ a=rtpmap:96 VP8/90000\r\n"
         Some(WebRtcPeerEvent::RequestKeyFrame)
     ));
     let (ekm, eprof) = play_keys.unwrap();
-    let mut play_srtp = SrtpContextPair::from_dtls_keying_material(&ekm, eprof, false).unwrap();
+    let mut play_srtp =
+        webrtc_proto::srtp::from_dimpl_dtls_keying_material(&ekm, eprof, false).unwrap();
 
     // Push frame from layer "h" at ts=100ms, then switch to layer "l" at ts=100ms (non-increasing):
     // engine must rewrite second frame's timestamp monotonically (> first)!
@@ -667,7 +668,8 @@ fn rtcp_parse_failure_is_separate_from_srtp_auth_failure_and_feedback_honors_rtc
         }
         assert!(peer.is_srtp_ready());
         let (ckm, cprof) = cli_keys.unwrap();
-        let mut cli_srtp = SrtpContextPair::from_dtls_keying_material(&ckm, cprof, false).unwrap();
+        let mut cli_srtp =
+            webrtc_proto::srtp::from_dimpl_dtls_keying_material(&ckm, cprof, false).unwrap();
 
         let standalone_rr = RtcpCompoundPacket::builder()
             .packet(RtcpPacket::ReceiverReport(

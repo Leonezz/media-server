@@ -2,17 +2,21 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use iana_formats::address_family::AddressFamily;
+use iana_formats::{
+    address_family::{AddressFamily, AddressFamilyStatic, IPv6},
+    protocol_numbers::{ProtocolNumberStatic, TCP},
+};
 use observability::ObservabilityHub;
 use server_utils::auth::{StunAction, StunAuthError, StunDecision};
 use stun_formats::{
+    attributes::rfc8489::XorMappedAddress,
     builder::{MessageBuilder, Signing},
     message::Message as StunMessage,
     methods::StunMethod,
 };
 use stun_server::{auth::StunAuthenticator, errors::StunAuthFailure};
 use tokio::sync::{mpsc, oneshot};
-use turn_formats::{message::Message, methods};
+use turn_formats::{attributes::rfc8656::XorRelayedAddress, message::Message, methods};
 use yams_diagnostics::{
     Diagnostic, FailureCount, ResultExt, frame, log_failure, log_task_exit, reason,
 };
@@ -23,12 +27,17 @@ use crate::{
     five_tuple::FiveTuple,
     obs::TurnAllocationObs,
     pending::{PendingAllocations, Relay, RelayAddresses, Reservations},
-    session_engine::{AllocateDecision, TurnAuthVerdict, TurnServerSessionEngine},
+    session_engine::{
+        AllocateDecision, AllocationTarget, TurnAuthVerdict, TurnServerSessionEngine,
+        lifetime_attribute,
+    },
+    tcp_allocation::{PendingTcpConnections, TcpAllocation},
 };
 
 pub struct Session {
     addresses: RelayAddresses,
     reservations: Reservations,
+    pending_tcp: PendingTcpConnections,
     engine: TurnServerSessionEngine,
     message_tx: mpsc::Sender<Message>,
     message_rx: mpsc::Receiver<Message>,
@@ -70,6 +79,7 @@ impl Session {
         auth: Arc<StunAuthenticator>,
         addresses: RelayAddresses,
         reservations: Reservations,
+        pending_tcp: PendingTcpConnections,
         message_tx: mpsc::Sender<Message>,
         message_rx: mpsc::Receiver<Message>,
     ) -> Self {
@@ -77,6 +87,7 @@ impl Session {
         Self {
             addresses,
             reservations,
+            pending_tcp,
             engine: TurnServerSessionEngine::new(fivetuple),
             message_tx,
             message_rx,
@@ -167,6 +178,13 @@ impl Session {
                             icmp_code,
                             mtu,
                         )?,
+                        AllocationEvent::ConnectionAttempt {
+                            connection_id,
+                            peer_addr,
+                        } => TurnServerSessionEngine::wrap_connection_attempt(
+                            connection_id,
+                            peer_addr,
+                        )?,
                     };
                     if try_datagram(&self.message_tx, response, &mut self.to_client_dropped,
                         "turn.to_client") == Delivery::Closed {
@@ -219,9 +237,10 @@ impl Session {
         }
         let action = match method {
             StunMethod::BINDING => StunAction::Bind,
-            methods::CREATE_PERMISSION | methods::CHANNEL_BIND | methods::REFRESH => {
-                StunAction::Manage
-            }
+            methods::CREATE_PERMISSION
+            | methods::CHANNEL_BIND
+            | methods::REFRESH
+            | methods::CONNECT => StunAction::Manage,
             _ => return Ok(None),
         };
         let key = match self.authenticate_turn_request(message, action).await? {
@@ -239,6 +258,7 @@ impl Session {
             }
             methods::CHANNEL_BIND => self.process_channel_binding(message, key.clone()).await,
             methods::REFRESH => self.process_refresh(message, key.clone()).await,
+            methods::CONNECT => self.process_connect(message, key.clone()).await,
             _ => unreachable!(),
         };
         match result {
@@ -362,6 +382,29 @@ impl Session {
         ))
     }
 
+    async fn process_connect(
+        &mut self,
+        message: &StunMessage,
+        signing_key: Option<Vec<u8>>,
+    ) -> TurnSessionResult<Option<StunMessage>> {
+        let (family, peer_addr) = self.engine.prepare_connect(message)?;
+        let Some(tx) = self.allocations.get(&family) else {
+            return Err(TurnSessionError::PeerAddressFamilyNotMatch(family));
+        };
+        let connection_id = allocation_call(tx, "connect", family, |result_tx| {
+            AllocationCommand::Connect {
+                peer_addr,
+                result_tx,
+            }
+        })
+        .await?;
+        Ok(Some(self.engine.build_connect_response(
+            message,
+            signing_key,
+            connection_id,
+        )?))
+    }
+
     async fn process_create_permission(
         &mut self,
         message: &StunMessage,
@@ -410,6 +453,51 @@ impl Session {
                 AllocateDecision::Prepare(plan) => plan,
                 AllocateDecision::Replay(reply) => return Ok(reply),
             };
+            if plan.transport == TCP::PROTOCOL {
+                let relay_ip = match plan.target {
+                    AllocationTarget::Single(family, _) if family == IPv6::ADDRESS_FAMILY => {
+                        std::net::IpAddr::V6(*self.addresses.ipv6.ip())
+                    }
+                    _ => std::net::IpAddr::V4(*self.addresses.ipv4.ip()),
+                };
+                let alloc = TcpAllocation::bind(
+                    self.engine.five_tuple().clone(),
+                    auth_username.clone(),
+                    relay_ip,
+                    plan.lifetime,
+                    self.pending_tcp.clone(),
+                )?;
+                let relay_addr = alloc.relayed_transport_address();
+                let relay_family = alloc.family();
+                let response = StunMessage::success_response(message)
+                    .attr(&XorRelayedAddress::new(relay_addr))?
+                    .attr(&XorMappedAddress(self.engine.five_tuple().remote_addr()))?
+                    .attr(&lifetime_attribute(plan.lifetime)?)?
+                    .finish(Signing::fingerprint().with_optional_integrity_key(key))?;
+                self.engine.commit_allocate_with_transport(
+                    auth_username,
+                    TCP::PROTOCOL,
+                    std::iter::once(relay_addr),
+                    &response,
+                );
+                let (command_tx, command_rx) = mpsc::channel(256);
+                let event_tx = self.alloc_event_tx.clone();
+                self.allocations.insert(relay_family, command_tx);
+                self.workers.spawn(async move {
+                    if let Err(err) = alloc.run(command_rx, event_tx).await {
+                        log_failure!(
+                            WARN,
+                            "turn.tcp_allocation",
+                            &err,
+                            err.diagnostic_or("turn.allocation"),
+                            "TURN TCP relay stopped unexpectedly",
+                            family = relay_family.inner()
+                        );
+                    }
+                    relay_family
+                });
+                return Ok(response);
+            }
             let pending =
                 PendingAllocations::prepare(plan, self.addresses, &self.reservations, Relay::bind)?;
             self.commit_allocate(

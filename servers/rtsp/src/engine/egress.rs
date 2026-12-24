@@ -86,6 +86,19 @@ impl RtspServerEngine {
         completion: Completion,
     ) -> RtspServerResult<()> {
         let is_rtcp = matches!(completion, Completion::Rtcp(_));
+        let payload = if let Some(ref mut srtp) = self.tracks[track_index].srtp {
+            let protected = if is_rtcp {
+                srtp.outbound.protect_rtcp(&payload)
+            } else {
+                srtp.outbound.protect_rtp(&payload)
+            }
+            .map_err(|_| {
+                RtspServerError::InvalidTransport("SRTP packet protection failed".to_owned())
+            })?;
+            Bytes::from(protected)
+        } else {
+            payload
+        };
         self.reserve_output(payload.len() + 4, is_rtcp)?;
         if self.tcp_completions.len() + self.udp_out.len()
             >= MAX_PACKETS - if is_rtcp { 0 } else { 32 }

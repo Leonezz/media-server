@@ -32,7 +32,7 @@ use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use super::{ActiveRtspRole, RtspSession, udp::UdpPair};
 use crate::{
-    engine::{RtspDirection, RtspEngineMode, build_describe_sdp},
+    engine::{RtspDirection, RtspEngineMode, build_describe_sdp_with_options},
     errors::{RtspServerError, RtspServerResult},
     rtsp_server_simple_response,
 };
@@ -309,7 +309,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         if !media_description.has_video && (layer_required || !media_description.has_audio) {
             return Ok(rtsp_server_simple_response(RtspStatus::NotAcceptable));
         }
-        let sdp = build_describe_sdp(&media_description)?;
+        let sdp =
+            build_describe_sdp_with_options(&media_description, self.engine.is_tls_control())?;
         let mut content_base = request.uri()?.clone();
         content_base.set_query(None);
         let response = RtspResponse::builder(RtspStatus::OK)

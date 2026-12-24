@@ -14,7 +14,8 @@ use std::{
 
 use tokio_util::bytes::Bytes;
 
-use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
+use client_utils::tls::ClientTlsConfig;
+use iana_formats::protocol_numbers::{Protocol, ProtocolNumberStatic, UDP};
 use stun_formats::{
     attributes::{
         StunAttributeExt,
@@ -31,8 +32,11 @@ use stun_proto::tx_pool::{
     encode_tagged_transaction_id,
 };
 use turn_formats::{
-    attributes::rfc8656::{
-        ChannelNumber, Data, Lifetime, RequestedTransport, XorPeerAddress, XorRelayedAddress,
+    attributes::{
+        rfc6062::ConnectionId,
+        rfc8656::{
+            ChannelNumber, Data, Lifetime, RequestedTransport, XorPeerAddress, XorRelayedAddress,
+        },
     },
     channel_data::{
         ChannelData, TURN_CHANNEL_DATA_FIRST_BYTE_MAX, TURN_CHANNEL_DATA_FIRST_BYTE_MIN,
@@ -49,6 +53,15 @@ use crate::errors::{TurnClientError, TurnClientResult, TurnOperation};
 const CHANNEL_RENEW_INTERVAL: Duration = Duration::from_secs(240);
 const PERMISSION_RENEW_INTERVAL: Duration = Duration::from_secs(240);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnControlTransport {
+    #[default]
+    Udp,
+    Tcp,
+    Tls,
+    Dtls,
+}
+
 #[derive(Clone)]
 pub struct TurnClientConfig {
     pub server_addr: SocketAddr,
@@ -56,6 +69,10 @@ pub struct TurnClientConfig {
     pub password: String,
     pub requested_lifetime_secs: u32,
     pub reliable_transport: bool,
+    pub control_transport: TurnControlTransport,
+    pub requested_transport: Protocol,
+    pub server_name: Option<String>,
+    pub tls: ClientTlsConfig,
     /// Optional 32-bit tag encoded into upper 4 bytes of outbound STUN `TransactionId`s.
     pub session_tag: Option<u32>,
     pub tx_config: StunTxConfig,
@@ -67,6 +84,7 @@ impl std::fmt::Debug for TurnClientConfig {
             .field("ipv6", &self.server_addr.is_ipv6())
             .field("requested_lifetime_secs", &self.requested_lifetime_secs)
             .field("reliable_transport", &self.reliable_transport)
+            .field("control_transport", &self.control_transport)
             .finish_non_exhaustive()
     }
 }
@@ -83,9 +101,21 @@ impl TurnClientConfig {
             password: password.into(),
             requested_lifetime_secs: 600,
             reliable_transport: false,
+            control_transport: TurnControlTransport::Udp,
+            requested_transport: UDP::PROTOCOL,
+            server_name: None,
+            tls: ClientTlsConfig::default(),
             session_tag: None,
             tx_config: StunTxConfig::default(),
         }
+    }
+
+    pub fn is_reliable(&self) -> bool {
+        self.reliable_transport
+            || matches!(
+                self.control_transport,
+                TurnControlTransport::Tcp | TurnControlTransport::Tls
+            )
     }
 }
 
@@ -118,6 +148,10 @@ enum TurnTxTag {
         peer_addr: SocketAddr,
         auth_retried: bool,
     },
+    Connect {
+        peer_addr: SocketAddr,
+        auth_retried: bool,
+    },
 }
 
 impl TurnTxTag {
@@ -130,6 +164,7 @@ impl TurnTxTag {
             Self::Refresh { .. } => TurnOperation::Refresh,
             Self::CreatePermission { .. } => TurnOperation::CreatePermission,
             Self::ChannelBind { .. } => TurnOperation::ChannelBind,
+            Self::Connect { .. } => TurnOperation::Connect,
         }
     }
 }
@@ -174,6 +209,15 @@ pub enum TurnClientEvent {
     PeerData {
         peer_addr: SocketAddr,
         data: Vec<u8>,
+    },
+    Connected {
+        connection_id: u32,
+        peer_addr: SocketAddr,
+        rtt: Option<Duration>,
+    },
+    ConnectionAttempt {
+        connection_id: u32,
+        peer_addr: SocketAddr,
     },
     Closed,
     Failed {
@@ -249,6 +293,14 @@ impl TurnClientEngine {
         &self.config.username
     }
 
+    pub fn config(&self) -> &TurnClientConfig {
+        &self.config
+    }
+
+    pub fn realm_nonce(&self) -> (Option<&str>, Option<&str>) {
+        (self.realm.as_deref(), self.nonce.as_deref())
+    }
+
     pub fn state(&self) -> TurnClientState {
         self.state
     }
@@ -309,9 +361,41 @@ impl TurnClientEngine {
     fn build_allocate_bytes(&self, tx_id: TransactionId) -> TurnMessageResult<Bytes> {
         self.finish_request(
             StunMessage::request(methods::ALLOCATE, tx_id)
-                .attr(&RequestedTransport::new(UDP::PROTOCOL))?
+                .attr(&RequestedTransport::new(self.config.requested_transport))?
                 .attr(&Lifetime::new(self.config.requested_lifetime_secs))?,
         )
+    }
+
+    fn build_connect_bytes(
+        &self,
+        tx_id: TransactionId,
+        peer_addr: SocketAddr,
+    ) -> TurnMessageResult<Bytes> {
+        self.finish_request(
+            StunMessage::request(methods::CONNECT, tx_id).attr(&XorPeerAddress::new(peer_addr))?,
+        )
+    }
+
+    /// Initiate an RFC 6062 `CONNECT` request on an active TCP relay allocation.
+    pub fn start_connect(
+        &mut self,
+        now: Instant,
+        peer_addr: SocketAddr,
+    ) -> TurnMessageResult<Bytes> {
+        let tx_id = self.new_tx_id();
+        let bytes = self.build_connect_bytes(tx_id, peer_addr)?;
+        let transmit = self.tx_pool.start_request(
+            now,
+            tx_id,
+            self.config.server_addr,
+            bytes,
+            true,
+            TurnTxTag::Connect {
+                peer_addr,
+                auth_retried: false,
+            },
+        );
+        Ok(transmit.bytes)
     }
 
     fn build_refresh_bytes(
@@ -555,6 +639,19 @@ impl TurnClientEngine {
             }
             return poll;
         }
+        if msg.message_class() == MessageClass::Indication
+            && msg.message_method() == methods::CONNECTION_ATTEMPT
+        {
+            let cid = msg.get_attr::<ConnectionId>().and_then(Result::ok);
+            let peer = msg.get_attr::<XorPeerAddress>().and_then(Result::ok);
+            if let (Some(c), Some(p)) = (cid, peer) {
+                poll.events.push(TurnClientEvent::ConnectionAttempt {
+                    connection_id: c.value(),
+                    peer_addr: p.address(),
+                });
+            }
+            return poll;
+        }
 
         let Some(done) = self.tx_pool.on_response(now, src, msg) else {
             return poll;
@@ -650,6 +747,19 @@ impl TurnClientEngine {
                     peer_addr,
                 });
             }
+            TurnTxTag::Connect { peer_addr, .. } => {
+                let cid = attribute::<ConnectionId>(&resp, operation)?.ok_or(
+                    TurnClientError::MissingAttribute {
+                        operation,
+                        attribute: "CONNECTION-ID",
+                    },
+                )?;
+                poll.events.push(TurnClientEvent::Connected {
+                    connection_id: cid.value(),
+                    peer_addr,
+                    rtt,
+                });
+            }
         }
         Ok(())
     }
@@ -735,6 +845,16 @@ impl TurnClientEngine {
                 self.build_channel_bind_bytes(tx_id, channel, peer_addr)?,
                 TurnTxTag::ChannelBind {
                     channel,
+                    peer_addr,
+                    auth_retried: true,
+                },
+            ),
+            TurnTxTag::Connect {
+                peer_addr,
+                auth_retried: false,
+            } => (
+                self.build_connect_bytes(tx_id, peer_addr)?,
+                TurnTxTag::Connect {
                     peer_addr,
                     auth_retried: true,
                 },

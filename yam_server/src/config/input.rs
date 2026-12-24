@@ -274,6 +274,13 @@ impl RawAppConfig {
             ("logger.dir", cli.log_dir),
             ("moq_server.cert_path", cli.moq_cert_path),
             ("moq_server.key_path", cli.moq_key_path),
+            ("rtmps_server.cert_path", cli.rtmps_cert_path),
+            ("rtmps_server.key_path", cli.rtmps_key_path),
+            ("rtsps_server.cert_path", cli.rtsps_cert_path),
+            ("rtsps_server.key_path", cli.rtsps_key_path),
+            ("https_server.cert_path", cli.https_cert_path),
+            ("https_server.key_path", cli.https_key_path),
+            ("webrtc_server.ice_ca_cert", cli.webrtc_ice_ca_cert),
         ] {
             let value = path
                 .map(|path| {
@@ -298,12 +305,34 @@ impl RawAppConfig {
         field("rtmp_server.chunk_size", None)?;
         field("rtmp_server.write_timeout_ms", None)?;
         field("rtmp_server.read_timeout_ms", None)?;
+        field(
+            "rtmps_server.enable",
+            cli.rtmps_enable.map(|v| v.to_string()),
+        )?;
+        field("rtmps_server.address", None)?;
+        field("rtmps_server.port", cli.rtmps_port.map(|v| v.to_string()))?;
         field("rtsp_server.enable", None)?;
         field("rtsp_server.address", None)?;
         field("rtsp_server.port", cli.rtsp_port.map(|v| v.to_string()))?;
+        field(
+            "rtsps_server.enable",
+            cli.rtsps_enable.map(|v| v.to_string()),
+        )?;
+        field("rtsps_server.address", None)?;
+        field("rtsps_server.port", cli.rtsps_port.map(|v| v.to_string()))?;
         field("http_server.enable", None)?;
         field("http_server.address", None)?;
         field("http_server.port", cli.http_port.map(|v| v.to_string()))?;
+        field(
+            "https_server.enable",
+            cli.https_enable.map(|v| v.to_string()),
+        )?;
+        field("https_server.address", None)?;
+        field("https_server.port", cli.https_port.map(|v| v.to_string()))?;
+        field(
+            "https_server.http3_enable",
+            cli.https_http3_enable.map(|v| v.to_string()),
+        )?;
         field("http_server.fmp4_fragment_mode", cli.fmp4_fragment_mode)?;
         field("http_server.fmp4_max_fragment_duration_ms", None)?;
         field(
@@ -333,6 +362,10 @@ impl RawAppConfig {
         field("webrtc_server.allow_tcp_fallback", None)?;
         field("webrtc_server.require_dual_stack", None)?;
         field("webrtc_server.ice_servers", cli.webrtc_ice_servers)?;
+        field(
+            "webrtc_server.ice_insecure",
+            cli.webrtc_ice_insecure.map(|v| v.to_string()),
+        )?;
         field("webrtc_server.ice_timeout_ms", None)?;
         field("moq_server.enable", cli.moq_enable.map(|v| v.to_string()))?;
         field("moq_server.address", cli.moq_address.map(|v| v.to_string()))?;

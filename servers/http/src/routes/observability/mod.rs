@@ -73,14 +73,18 @@ mod tests {
                 enabled: true,
                 port: addr.port(),
             },
+            https: Default::default(),
+            http3: Default::default(),
             rtmp: ProtocolEndpointInfo {
                 enabled: true,
                 port: 1935,
             },
+            rtmps: Default::default(),
             rtsp: ProtocolEndpointInfo {
                 enabled: true,
                 port: 8554,
             },
+            rtsps: Default::default(),
             webrtc_udp: ProtocolEndpointInfo {
                 enabled: true,
                 port: 8000,

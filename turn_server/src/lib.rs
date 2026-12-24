@@ -1,10 +1,14 @@
-use server_utils::auth::{
-    StunAuthError, StunAuthFuture, StunAuthRequest, StunCredentialProvider, StunDecision,
-    StunSecret,
+use server_utils::{
+    auth::{
+        StunAuthError, StunAuthFuture, StunAuthRequest, StunCredentialProvider, StunDecision,
+        StunSecret,
+    },
+    tls::{CertificateSource, ServerTlsConfig, ServerTlsError},
 };
 use std::{
     fmt,
     net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
+    path::PathBuf,
     sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
@@ -42,6 +46,11 @@ pub enum AppError {
     Setting,
     #[error("required TURN setting {0} is empty")]
     EmptySetting(&'static str),
+    #[error("invalid TURN setting {0}")]
+    InvalidSetting(&'static str),
+    #[context(from = ServerTlsError, diagnostic)]
+    #[error("invalid TURN TLS configuration")]
+    Tls,
     #[context]
     #[error("could not bind TURN listener")]
     Bind,
@@ -61,6 +70,8 @@ impl Diagnostic for AppError {
         Some(match self {
             Self::Setting(_) => reason!("turn.setting"),
             Self::EmptySetting(key) => reason!("turn.empty_setting", key = *key),
+            Self::InvalidSetting(key) => reason!("turn.invalid_setting", key = *key),
+            Self::Tls(err) => err.diagnostic_or("turn.tls"),
             Self::Bind(_) => reason!("turn.bind"),
             Self::LocalAddress(_) => reason!("turn.local_address"),
             Self::Serve(_) => reason!("turn.serve"),
@@ -81,6 +92,36 @@ fn required(key: &'static str) -> Result<String, AppError> {
     Ok(value)
 }
 
+fn optional_path(key: &'static str) -> Result<Option<PathBuf>, AppError> {
+    match std::env::var_os(key) {
+        None => Ok(None),
+        Some(v) if v.is_empty() => Err(AppError::EmptySetting(key)),
+        Some(v) => Ok(Some(PathBuf::from(v))),
+    }
+}
+
+fn optional_port() -> Result<u16, AppError> {
+    match std::env::var("YAM_TURN_PORT") {
+        Err(std::env::VarError::NotPresent) => Ok(5799),
+        Err(std::env::VarError::NotUnicode(_)) => Err(AppError::InvalidSetting("YAM_TURN_PORT")),
+        Ok(raw) => raw
+            .parse::<u16>()
+            .map_err(|_| AppError::InvalidSetting("YAM_TURN_PORT")),
+    }
+}
+
+fn optional_tcp() -> Result<bool, AppError> {
+    match std::env::var("YAM_TURN_TRANSPORT") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(AppError::InvalidSetting("YAM_TURN_TRANSPORT"))
+        }
+        Ok(raw) if raw.eq_ignore_ascii_case("udp") => Ok(false),
+        Ok(raw) if raw.eq_ignore_ascii_case("tcp") => Ok(true),
+        Ok(_) => Err(AppError::InvalidSetting("YAM_TURN_TRANSPORT")),
+    }
+}
+
 pub async fn app_run(shutdown: CancellationToken) -> Result<(), AppError> {
     let username = required("YAM_TURN_USERNAME")?;
     let nonce = uuid::Uuid::new_v4().to_string();
@@ -90,6 +131,15 @@ pub async fn app_run(shutdown: CancellationToken) -> Result<(), AppError> {
         nonce.clone(),
         &required("YAM_TURN_PASSWORD")?,
     );
+    let port = optional_port()?;
+    let use_tcp = optional_tcp()?;
+    let cert_source = CertificateSource::try_from((
+        optional_path("YAM_TURN_TLS_CERT")?,
+        optional_path("YAM_TURN_TLS_KEY")?,
+    ))
+    .map_err(ServerTlsError::from)?;
+    let tls_enabled = matches!(cert_source, CertificateSource::Pem(_));
+
     let account = Arc::new(LocalAccount {
         username,
         nonce,
@@ -97,14 +147,29 @@ pub async fn app_run(shutdown: CancellationToken) -> Result<(), AppError> {
     });
     let ipv4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     let ipv6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
-    let listener = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5799);
-    let server = TurnServer::new(ipv4, ipv6, account)
-        .bind_udp(listener.into())
-        .await
-        .ctx(AppError::Bind, |_| {
-            frame!("turn.bind", port = listener.port(), transport = "udp")
-        })?;
-    let address = server.local_addr().at(AppError::LocalAddress)?;
-    tracing::info!(%address, "TURN listener ready");
-    server.serve(shutdown).await.at(AppError::Serve)
+    let listener = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let mut server = TurnServer::new(ipv4, ipv6, account);
+    if tls_enabled {
+        let acceptor = ServerTlsConfig::new(cert_source)
+            .with_san_names(vec!["localhost".to_owned()])
+            .prepare()
+            .await?;
+        if use_tcp {
+            server = server.with_tls(acceptor);
+        } else {
+            server = server.with_dtls(acceptor.resolver().current_dtls_certificate()?);
+        }
+    }
+    let transport = if use_tcp { "tcp" } else { "udp" };
+    let bound = if use_tcp {
+        server.bind_tcp(listener.into()).await
+    } else {
+        server.bind_udp(listener.into()).await
+    }
+    .ctx(AppError::Bind, |_| {
+        frame!("turn.bind", port, transport, tls = tls_enabled)
+    })?;
+    let address = bound.local_addr().at(AppError::LocalAddress)?;
+    tracing::info!(%address, transport, tls = tls_enabled, "TURN listener ready");
+    bound.serve(shutdown).await.at(AppError::Serve)
 }

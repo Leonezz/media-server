@@ -26,7 +26,6 @@ use crate::{
     dtls::DtlsSession,
     ice::{IceAgentConfig, IceRole},
     negotiate::SessionRole,
-    srtp::SrtpContextPair,
 };
 
 fn make_stun_binding(
@@ -501,7 +500,8 @@ async fn test_dtls_active_role_for_passive_offer() {
     assert!(session.engine.is_srtp_ready());
     assert!(!session.engine.is_closed());
     let (km, profile) = peer_keys.expect("peer exported SRTP keys");
-    let _peer_srtp = SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
+    let _peer_srtp =
+        webrtc_proto::srtp::from_dimpl_dtls_keying_material(&km, profile, true).unwrap();
 }
 
 #[tokio::test]

@@ -34,7 +34,7 @@ use crate::{
     ice::IceAgent,
     negotiate::NegotiatedSession,
     obs::WebRtcSessionObs,
-    transport::{BoundUdpSockets, TransportId, WriteError, WriteQueue},
+    transport::{BoundUdpSockets, IceTunnelPool, TransportId, WriteError, WriteQueue},
 };
 
 mod answer;
@@ -235,6 +235,8 @@ pub struct WebRtcSession {
     /// in `IceMode::Full`, avoiding `437 Allocation Mismatch` across concurrent sessions.
     turn_udp_v4: Option<Arc<UdpSocket>>,
     turn_udp_v6: Option<Arc<UdpSocket>>,
+    ice_tls: client_utils::tls::ClientTlsConfig,
+    tunnels: IceTunnelPool,
     tcp_senders: HashMap<u64, mpsc::Sender<Bytes>>,
     notify_tx: mpsc::Sender<SessionNotify>,
     cmd_rx: mpsc::Receiver<SessionCommand>,
@@ -304,6 +306,8 @@ impl WebRtcSession {
             udp_sockets,
             turn_udp_v4,
             turn_udp_v6,
+            ice_tls: client_utils::tls::ClientTlsConfig::default(),
+            tunnels: IceTunnelPool::empty(),
             tcp_senders: HashMap::new(),
             notify_tx,
             cmd_rx,
@@ -311,6 +315,11 @@ impl WebRtcSession {
             track_change: None,
             failures: SessionFailures::default(),
         })
+    }
+
+    pub(crate) fn with_ice_tls(mut self, ice_tls: client_utils::tls::ClientTlsConfig) -> Self {
+        self.ice_tls = ice_tls;
+        self
     }
 
     pub(crate) fn follow_tracks(
@@ -350,6 +359,15 @@ impl WebRtcSession {
         let mut outbound = WriteQueue::default();
         let mut track_change = self.track_change.take();
 
+        if self.engine.ice().mode() == webrtc_proto::types::IceMode::Full
+            && !self.engine.ice().ice_servers().is_empty()
+        {
+            let pool = IceTunnelPool::connect(self.engine.ice().ice_servers(), &self.ice_tls).await;
+            if !pool.is_empty() {
+                pool.register_on(self.engine.ice_mut());
+                self.tunnels = pool;
+            }
+        }
         if let Err(err) = self.engine.start(Instant::now()) {
             log_failure!(
                 WARN,
@@ -452,6 +470,16 @@ impl WebRtcSession {
                         None => {
                             break Some("server_shutdown");
                         }
+                    }
+                }
+                Some((tid, src_addr, data)) = self.tunnels.recv() => {
+                    if let Err(err) = self.engine.handle_packet(
+                        Instant::now(),
+                        tid,
+                        src_addr,
+                        &data,
+                    ) {
+                        report_engine_error(&self.session_id, &mut self.failures.turn_packets, "tunnel", self.engine.is_closed(), err);
                     }
                 }
                 turn_recv = recv_turn(turn_v4.as_deref(), turn_v6.as_deref(), &mut turn_buf) => {
@@ -719,6 +747,9 @@ impl WebRtcSession {
                         Ok(false) => self.engine.on_tcp_media_dropped(),
                         Err(error) => self.check_write(outbound, Err(error))?,
                     }
+                }
+                TransportId::IceTunnel(slot) => {
+                    let _ = self.tunnels.send(slot, tx.bytes);
                 }
                 TransportId::UdpV4 | TransportId::UdpV6 | TransportId::TurnRelay(_) => {
                     let socket = if self.engine.is_turn_server(tx.dst) {

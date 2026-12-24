@@ -26,8 +26,12 @@ axum = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 http-body={workspace=true}
 http-body-util={workspace=true}
-hyper={workspace=true,features=["server","http1"]}
-hyper-util={workspace=true,features=["tokio"]}
+hyper = { workspace = true, features = ["server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["tokio", "http2"] }
+moq-formats = { workspace = true }
+quinn-proto = { workspace = true }
+rustls = { workspace = true }
+socket2 = { workspace = true }
 futures = { workspace = true }
 base64 = { workspace = true }
 tracing = { workspace = true }
@@ -48,7 +52,7 @@ iana-formats = { workspace = true }
 codec-common = { workspace = true }
 webrtc-signaling = { workspace = true }
 ice-formats = { workspace = true }
-server-utils = { workspace = true, features = ["tcp-server", "playback"] }
+server-utils = { workspace = true, features = ["tcp-server", "playback", "tls-server"] }
 wire-codec = { workspace = true }
 
 [dev-dependencies]

@@ -144,6 +144,21 @@ impl H3Frame {
         buf.freeze()
     }
 
+    /// Build a standard RFC 9114 HTTP/3 Control Stream init (`StreamType(0x00)` + zero-dynamic-table
+    /// `SETTINGS`) without requiring WebTransport extensions.
+    pub fn encode_http3_control_stream_init() -> Bytes {
+        let mut buf = BytesMut::with_capacity(32);
+        let mut writer = ByteWriter::new(&mut buf);
+        write_varint_u64(&mut writer, H3UniStreamType::ID_CONTROL).unwrap();
+        let settings = Self::Settings(vec![
+            (H3_SETTING_QPACK_MAX_TABLE_CAPACITY, 0),
+            (H3_SETTING_MAX_FIELD_SECTION_SIZE, 16384),
+            (H3_SETTING_QPACK_BLOCKED_STREAMS, 0),
+        ]);
+        settings.encode(&mut writer).unwrap();
+        buf.freeze()
+    }
+
     /// Backwards-compatible alias for [`Self::encode_control_stream_init`].
     #[inline]
     pub fn encode_server_control_stream_init() -> Bytes {

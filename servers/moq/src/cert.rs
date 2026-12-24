@@ -2,32 +2,23 @@
 //! `serverCertificateHashes` spec) and lock-free hot-reloading `ResolvesServerCert` manager.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 use arc_swap::ArcSwap;
 use moq_formats::primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23};
-use p256::{
-    ecdsa::{Signature, SigningKey as P256SigningKey, signature::Signer},
-    pkcs8::EncodePrivateKey,
-};
 use quinn_proto::{TransportConfig, VarInt};
-use rand::RngCore;
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, IsCa, PKCS_ECDSA_P256_SHA256, PublicKeyData,
-    SanType, SignatureAlgorithm, SigningKey,
-};
 use rustls::{
     ServerConfig as RustlsServerConfig,
     crypto::CryptoProvider,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
-use x509_cert::{Certificate, der::Decode};
+use server_utils::tls::{
+    DEFAULT_EPHEMERAL_VALIDITY_DAYS, ServerTlsError, ValidatedCertBundle, read_pem_file,
+};
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use crate::{
@@ -36,83 +27,47 @@ use crate::{
 };
 
 /// W3C WebTransport `serverCertificateHashes` mandates leaf validity `<= 14 days`.
-const EPHEMERAL_CERT_VALIDITY_DAYS: i64 = 13;
+const EPHEMERAL_CERT_VALIDITY_DAYS: i64 = DEFAULT_EPHEMERAL_VALIDITY_DAYS;
 const ROTATE_BEFORE_EXPIRY: Duration = Duration::from_secs(6 * 24 * 3600);
 const HASH_PROPAGATION: Duration = Duration::from_secs(300);
 const MAX_RECHECK: Duration = Duration::from_secs(3600);
-const MAX_PEM_BYTES: u64 = 1024 * 1024;
+
+fn map_tls_error(err: ServerTlsError, role: Option<&'static str>) -> MoqServerError {
+    match err {
+        ServerTlsError::PemOversized { role, limit } => {
+            CertificateIssue::Oversized { role, limit }.into()
+        }
+        ServerTlsError::EmptyChain => CertificateIssue::EmptyChain.into(),
+        ServerTlsError::CertificateNotYetValid => CertificateIssue::NotYetValid.into(),
+        ServerTlsError::CertificateExpired => CertificateIssue::Expired.into(),
+        ServerTlsError::PemOpen(src) => {
+            let reason = src.diagnostic_or("io.failure");
+            let frame = match role {
+                Some(role) => frame!("moq.pem.open", role).with_reason(reason),
+                None => frame!("moq.pem.open").with_reason(reason),
+            };
+            yams_diagnostics::ContextError::with_frame(src, frame).into_variant(MoqServerError::Tls)
+        }
+        ServerTlsError::PemRead(src) => {
+            let reason = src.diagnostic_or("io.failure");
+            let frame = match role {
+                Some(role) => frame!("moq.pem.read", role).with_reason(reason),
+                None => frame!("moq.pem.read").with_reason(reason),
+            };
+            yams_diagnostics::ContextError::with_frame(src, frame).into_variant(MoqServerError::Tls)
+        }
+        other => {
+            let code = other.diagnostic_or("moq.tls");
+            yams_diagnostics::ContextError::with_frame(other, frame!("moq.tls").with_reason(code))
+                .into_variant(MoqServerError::Tls)
+        }
+    }
+}
 
 async fn read_pem(path: &Path, role: &'static str) -> MoqServerResult<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path)
+    read_pem_file(path, role)
         .await
-        .ctx(MoqServerError::Tls, |e| {
-            frame!("moq.pem.open", role).with_reason(e.diagnostic())
-        })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PEM_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .ctx(MoqServerError::Tls, |e| {
-            frame!("moq.pem.read", role).with_reason(e.diagnostic())
-        })?;
-    if bytes.len() as u64 > MAX_PEM_BYTES {
-        return Err(CertificateIssue::Oversized {
-            role,
-            limit: MAX_PEM_BYTES,
-        }
-        .into());
-    }
-    Ok(bytes)
-}
-
-struct PureRustP256Key {
-    signing_key: P256SigningKey,
-    public_key_sec1: Vec<u8>,
-}
-
-impl PureRustP256Key {
-    fn generate() -> Self {
-        let mut secret_bytes = [0u8; 32];
-        loop {
-            rand::rng().fill_bytes(&mut secret_bytes);
-            if let Ok(signing_key) = P256SigningKey::from_bytes(&secret_bytes.into()) {
-                let verifying_key = signing_key.verifying_key();
-                let public_key_sec1 = verifying_key.to_sec1_point(false).as_bytes().to_vec();
-                return Self {
-                    signing_key,
-                    public_key_sec1,
-                };
-            }
-        }
-    }
-
-    fn private_key_pkcs8_der(&self) -> MoqServerResult<Vec<u8>> {
-        let doc = self
-            .signing_key
-            .to_pkcs8_der()
-            .ctx(MoqServerError::Tls, |_| {
-                frame!("moq.tls").with_reason(reason!("moq.key_encode"))
-            })?;
-        Ok(doc.as_bytes().to_vec())
-    }
-}
-
-impl PublicKeyData for PureRustP256Key {
-    fn der_bytes(&self) -> &[u8] {
-        &self.public_key_sec1
-    }
-
-    fn algorithm(&self) -> &'static SignatureAlgorithm {
-        &PKCS_ECDSA_P256_SHA256
-    }
-}
-
-impl SigningKey for PureRustP256Key {
-    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        let sig: Signature = self.signing_key.sign(msg);
-        Ok(sig.to_der().as_bytes().to_vec())
-    }
+        .map_err(|err| map_tls_error(err, Some(role)))
 }
 
 #[derive(Debug)]
@@ -151,23 +106,15 @@ impl MoqCertHashesHandle {
 }
 
 impl ActiveCertBundle {
-    fn checked(key: Arc<CertifiedKey>, der: &[u8], sha256_hex: String) -> MoqServerResult<Self> {
-        key.keys_match().ctx(MoqServerError::Tls, |_| {
-            frame!("moq.tls").with_reason(reason!("moq.key_mismatch"))
-        })?;
-        let cert = Certificate::from_der(der).ctx(MoqServerError::Tls, |_| {
-            frame!("moq.tls").with_reason(reason!("moq.invalid_x509"))
-        })?;
-        let validity = cert.tbs_certificate().validity();
-        let bundle = Self {
-            certified_key: key,
-            sha256_hex,
-            valid_from: UNIX_EPOCH + validity.not_before.to_unix_duration(),
-            expires: UNIX_EPOCH + validity.not_after.to_unix_duration(),
-        };
-        bundle.remaining(SystemTime::now())?;
-        Ok(bundle)
+    fn from_validated(bundle: ValidatedCertBundle) -> Self {
+        Self {
+            certified_key: bundle.certified_key,
+            valid_from: bundle.valid_from,
+            expires: bundle.expires,
+            sha256_hex: bundle.sha256_hex,
+        }
     }
+
     fn remaining(&self, now: SystemTime) -> MoqServerResult<Duration> {
         if now < self.valid_from {
             return Err(CertificateIssue::NotYetValid.into());
@@ -264,30 +211,9 @@ impl DynamicMoqCertResolver {
             read_pem(cert_path, "certificate"),
             read_pem(key_path, "private_key")
         )?;
-
-        let certs = CertificateDer::pem_slice_iter(&cert_pem)
-            .collect::<Result<Vec<_>, _>>()
-            .ctx(MoqServerError::Tls, |_| {
-                frame!("moq.tls").with_reason(reason!("moq.invalid_chain"))
-            })?;
-        let leaf_der = certs
-            .first()
-            .ok_or(CertificateIssue::EmptyChain)?
-            .as_ref()
-            .to_vec();
-        let key_der = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-            .ctx(MoqServerError::Tls, |_| {
-                frame!("moq.tls").with_reason(reason!("moq.invalid_key_pem"))
-            })?;
-        let signing_key = provider
-            .key_provider
-            .load_private_key(PrivateKeyDer::Pkcs8(key_der))
-            .ctx(MoqServerError::Tls, |_| {
-                frame!("moq.tls").with_reason(reason!("moq.invalid_key"))
-            })?;
-        let sha256_hex = sha256_lower_hex(&leaf_der);
-        let certified_key = Arc::new(CertifiedKey::new(certs, signing_key));
-        let bundle = ActiveCertBundle::checked(certified_key, &leaf_der, sha256_hex)?;
+        let validated = ValidatedCertBundle::from_pem_slices(&cert_pem, &key_pem, &provider)
+            .map_err(|err| map_tls_error(err, None))?;
+        let bundle = ActiveCertBundle::from_validated(validated);
         Ok(Arc::new(Self {
             active: ArcSwap::from_pointee(bundle),
             hashes: Arc::new(ArcSwap::from_pointee(Vec::new())),
@@ -320,53 +246,14 @@ impl ResolvesServerCert for DynamicMoqCertResolver {
 }
 
 fn build_ephemeral_bundle(provider: &CryptoProvider) -> MoqServerResult<ActiveCertBundle> {
-    let key = PureRustP256Key::generate();
-    let mut params = CertificateParams::new(vec!["localhost".to_owned()])
-        .ctx(MoqServerError::Tls, |_| {
-            frame!("moq.tls").with_reason(reason!("moq.certificate_params"))
-        })?;
-    params
-        .subject_alt_names
-        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    params
-        .subject_alt_names
-        .push(SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::OrganizationName, "YAMS Media over QUIC");
-    dn.push(DnType::CommonName, "localhost");
-    params.distinguished_name = dn;
-    params.is_ca = IsCa::NoCa;
-
-    let now = time::OffsetDateTime::now_utc();
-    params.not_before = now - time::Duration::minutes(10);
-    params.not_after = now + time::Duration::days(EPHEMERAL_CERT_VALIDITY_DAYS);
-
-    let mut serial = [0u8; 16];
-    rand::rng().fill_bytes(&mut serial);
-    serial[0] &= 0x7F;
-    params.serial_number = Some(serial.to_vec().into());
-
-    let cert = params.self_signed(&key).ctx(MoqServerError::Tls, |_| {
-        frame!("moq.tls").with_reason(reason!("moq.certificate_generation"))
-    })?;
-    let cert_der = cert.der().to_vec();
-    let key_der = key.private_key_pkcs8_der()?;
-    let sha256_hex = sha256_lower_hex(&cert_der);
-
-    let signing_key = provider
-        .key_provider
-        .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
-        .ctx(MoqServerError::Tls, |_| {
-            frame!("moq.tls").with_reason(reason!("moq.key_load"))
-        })?;
-
-    let certified_key = Arc::new(CertifiedKey::new(
-        vec![CertificateDer::from(cert_der.clone())],
-        signing_key,
-    ));
-
-    ActiveCertBundle::checked(certified_key, &cert_der, sha256_hex)
+    let validated = ValidatedCertBundle::generate_ephemeral(
+        provider,
+        "YAMS Media over QUIC",
+        &["localhost".to_owned()],
+        EPHEMERAL_CERT_VALIDITY_DAYS,
+    )
+    .map_err(|err| map_tls_error(err, None))?;
+    Ok(ActiveCertBundle::from_validated(validated))
 }
 
 #[allow(deprecated)]
@@ -418,16 +305,6 @@ pub async fn build_quic_server_config(
     server_cfg.transport = Arc::new(transport);
 
     Ok((server_cfg, resolver))
-}
-
-fn sha256_lower_hex(bytes: &[u8]) -> String {
-    let digest = utils::crypto::hash::sha256_hash(bytes);
-    let mut s = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }
 
 #[test]

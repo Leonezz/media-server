@@ -297,7 +297,7 @@ async fn aggregate_failure_precedes_backpressured_prefix_eof_and_write_stall() {
                 session.engine.discard_outbound();
                 peer.shutdown().await.unwrap();
                 // Wait for the FIN before filling the real publication queue.
-                assert_eq!(session.io.peek(&mut [0]).await.unwrap(), 0);
+                assert_eq!(session.reader.read(&mut [0]).await.unwrap(), 0);
                 Some("io.unexpected_eof")
             }
             Interrupt::WriteStall => {
@@ -441,8 +441,9 @@ async fn grant_expiry_and_command_deadline_are_distinct_while_waiting_on_the_cen
         RtmpServerError::OperationTimeout { stage: "publish" }
     ));
     let expiry = tokio::time::Instant::now() + Duration::from_secs(1);
-    let error = RtmpSession::drive_external(
-        &mut session.io,
+    let error = RtmpSession::<TcpStream>::drive_external(
+        &mut session.reader,
+        &mut session.writer,
         &mut session.engine,
         &mut session.obs,
         Some(expiry),

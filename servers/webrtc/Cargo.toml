@@ -22,6 +22,7 @@ tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
+client-utils = { workspace = true, default-features = false }
 codec-common = { workspace = true }
 observability = { workspace = true }
 rtp-adapter = { workspace = true }

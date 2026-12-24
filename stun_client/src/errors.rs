@@ -15,6 +15,11 @@ pub enum AppError {
     UnknownProtocol,
     #[error("STUN server must be a host and port")]
     InvalidServer,
+    #[error("--ca-cert and --insecure cannot be combined")]
+    ConflictingTlsOptions,
+    #[context]
+    #[error("invalid --ca-cert")]
+    Certificate,
     #[context]
     #[error("could not resolve the STUN server")]
     Resolve,
@@ -49,6 +54,8 @@ impl AppError {
             Self::Report(_) => reason!("stun.report"),
             Self::UnknownProtocol(_) => reason!("stun.protocol"),
             Self::InvalidServer => reason!("stun.server"),
+            Self::ConflictingTlsOptions => reason!("stun.tls_conflict"),
+            Self::Certificate(_) => reason!("stun.ca_certificate"),
             Self::Resolve(_) => reason!("stun.resolve"),
             Self::NoAddresses => reason!("stun.no_addresses"),
             Self::BuildRequest(_) => reason!("stun.build"),

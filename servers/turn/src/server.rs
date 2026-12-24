@@ -10,16 +10,21 @@ use std::{
 use futures::{SinkExt, StreamExt};
 use iana_formats::protocol_numbers::ProtocolNumberStatic;
 use observability::ObservabilityHub;
-use server_utils::auth::SharedStunProvider;
+use server_utils::{auth::SharedStunProvider, dtls::ServerDtlsSession, tls::ServerTlsAcceptor};
 use stun_server::auth::StunAuthenticator;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::task::{Id, JoinSet};
 use tokio::{
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, UdpSocket},
     sync::mpsc,
 };
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
-use turn_formats::message::{Message, MessageFramed};
+use turn_formats::{
+    attributes::rfc6062::ConnectionId,
+    message::{Message, MessageFramed},
+    methods,
+};
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, log_task_exit};
 
 use crate::{
@@ -27,13 +32,17 @@ use crate::{
     five_tuple::FiveTuple,
     pending::{RelayAddresses, Reservations},
     session::Session,
+    tcp_allocation::PendingTcpConnections,
 };
 
 pub struct TurnServer {
     relays: RelayAddresses,
     reservations: Reservations,
+    pending_tcp: PendingTcpConnections,
     auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
+    tls: Option<ServerTlsAcceptor>,
+    dtls_cert: Option<dimpl::DtlsCertificate>,
 }
 
 impl TurnServer {
@@ -41,13 +50,26 @@ impl TurnServer {
         Self {
             relays: RelayAddresses { ipv4, ipv6 },
             reservations: Reservations::default(),
+            pending_tcp: PendingTcpConnections::default(),
             auth: Arc::new(StunAuthenticator::new(auth)),
             obs_hub: ObservabilityHub::noop(),
+            tls: None,
+            dtls_cert: None,
         }
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
         self.obs_hub = obs_hub;
+        self
+    }
+
+    pub fn with_tls(mut self, tls: ServerTlsAcceptor) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    pub fn with_dtls(mut self, cert: dimpl::DtlsCertificate) -> Self {
+        self.dtls_cert = Some(cert);
         self
     }
 
@@ -74,6 +96,9 @@ impl TurnServer {
         socket: UdpSocket,
         shutdown: CancellationToken,
     ) -> TurnSessionResult<()> {
+        if let Some(cert) = self.dtls_cert.clone() {
+            return self.serve_dtls_udp(socket, cert, shutdown).await;
+        }
         let socket = Arc::new(socket);
         let local_addr = socket.local_addr()?;
         let mut sessions = HashMap::new();
@@ -126,7 +151,7 @@ impl TurnServer {
                     let tuple = FiveTuple::new(iana_formats::protocol_numbers::UDP::PROTOCOL, local_addr, peer);
                     let (in_tx, in_rx) = mpsc::channel(32);
                     let (out_tx, mut out_rx) = mpsc::channel(32);
-                    let mut session = Session::new(tuple, self.auth.clone(), self.relays, self.reservations.clone(), out_tx, in_rx)
+                    let mut session = Session::new(tuple, self.auth.clone(), self.relays, self.reservations.clone(), self.pending_tcp.clone(), out_tx, in_rx)
                         .with_observability(self.obs_hub.clone());
                     let socket = socket.clone();
                     let task = tasks.spawn(async move {
@@ -167,6 +192,200 @@ impl TurnServer {
         }
         result
     }
+    async fn serve_dtls_udp(
+        self,
+        socket: UdpSocket,
+        cert: dimpl::DtlsCertificate,
+        shutdown: CancellationToken,
+    ) -> TurnSessionResult<()> {
+        const MAX_DTLS_PEERS: usize = 256;
+        const MAX_DTLS_PER_IP: usize = 16;
+        const DTLS_IDLE: Duration = Duration::from_secs(120);
+
+        struct DtlsSlot {
+            dtls: ServerDtlsSession,
+            in_tx: Option<mpsc::Sender<Message>>,
+            generation: Option<Id>,
+            last_seen: Instant,
+        }
+
+        let socket = Arc::new(socket);
+        let local_addr = socket.local_addr()?;
+        let mut peers: HashMap<SocketAddr, DtlsSlot> = HashMap::new();
+        let mut task_to_peer: HashMap<Id, SocketAddr> = HashMap::new();
+        let mut tasks = JoinSet::new();
+        let (dtls_out_tx, mut dtls_out_rx) = mpsc::channel::<(SocketAddr, Message)>(256);
+        let mut failed_sessions = FailureCount::default();
+        let mut recv_buf = vec![0u8; 65536];
+        let mut cleanup = tokio::time::interval(Duration::from_secs(1));
+
+        let result = loop {
+            let now = Instant::now();
+            let earliest = peers.values().filter_map(|p| p.dtls.next_timeout()).min();
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break Ok(()),
+                Some(done) = tasks.join_next_with_id() => {
+                    let id = observe_udp_exit(done, &mut failed_sessions);
+                    if let Some(peer) = task_to_peer.remove(&id)
+                        && let Some(slot) = peers.get_mut(&peer)
+                        && slot.generation == Some(id)
+                    {
+                        slot.generation = None;
+                        slot.in_tx = None;
+                    }
+                }
+                Some((peer, message)) = dtls_out_rx.recv() => {
+                    if let Some(slot) = peers.get_mut(&peer)
+                        && slot.dtls.is_connected()
+                        && let Ok(raw) = message.encode()
+                        && let Ok(pkts) = slot.dtls.send_app_data(&raw)
+                    {
+                        for pkt in pkts {
+                            let _ = socket.send_to(&pkt, peer).await;
+                        }
+                    }
+                }
+                _ = async {
+                    match earliest {
+                        Some(d) => tokio::time::sleep_until(d.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let now = Instant::now();
+                    let addrs: Vec<SocketAddr> = peers.keys().copied().collect();
+                    for peer in addrs {
+                        let Some(slot) = peers.get_mut(&peer) else { continue };
+                        if slot.dtls.next_timeout().is_some_and(|d| now >= d) {
+                            match slot.dtls.handle_timeout(now) {
+                                Ok(out) => {
+                                    for pkt in out.packets_to_send {
+                                        let _ = socket.send_to(&pkt, peer).await;
+                                    }
+                                    if out.closed {
+                                        peers.remove(&peer);
+                                    }
+                                }
+                                Err(_) => {
+                                    peers.remove(&peer);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = cleanup.tick() => {
+                    let now = Instant::now();
+                    self.reservations.expire(now);
+                    self.pending_tcp.expire(now);
+                    peers.retain(|_, slot| {
+                        !slot.dtls.is_closed()
+                            && now.saturating_duration_since(slot.last_seen) < DTLS_IDLE
+                    });
+                }
+                received = socket.recv_from(&mut recv_buf) => {
+                    let (n, peer) = match received {
+                        Ok(pair) => pair,
+                        Err(err) => break Err(err.into()),
+                    };
+                    let slot = if let Some(existing) = peers.get_mut(&peer) {
+                        existing
+                    } else {
+                        if peers.len() >= MAX_DTLS_PEERS
+                            || peers.keys().filter(|p| p.ip() == peer.ip()).count() >= MAX_DTLS_PER_IP
+                        {
+                            continue;
+                        }
+                        let Ok(dtls) = ServerDtlsSession::new(cert.clone(), now) else {
+                            continue;
+                        };
+                        peers.entry(peer).or_insert(DtlsSlot {
+                            dtls,
+                            in_tx: None,
+                            generation: None,
+                            last_seen: now,
+                        })
+                    };
+                    slot.last_seen = now;
+                    let Ok(out) = slot.dtls.handle_packet(now, &recv_buf[..n]) else {
+                        peers.remove(&peer);
+                        continue;
+                    };
+                    for pkt in out.packets_to_send {
+                        let _ = socket.send_to(&pkt, peer).await;
+                    }
+                    for app_pkt in out.app_packets {
+                        let Ok(mut msg) = Message::decode(&app_pkt) else { continue };
+                        if let Some(ref tx) = slot.in_tx {
+                            match tx.try_send(msg) {
+                                Ok(()) => continue,
+                                Err(mpsc::error::TrySendError::Full(_)) => continue,
+                                Err(mpsc::error::TrySendError::Closed(returned)) => {
+                                    slot.in_tx = None;
+                                    slot.generation = None;
+                                    msg = returned;
+                                }
+                            }
+                        }
+                        let Message::Stun(request) = msg else { continue };
+                        if request.message_class() != stun_formats::header::MessageClass::Request {
+                            continue;
+                        }
+                        let persistent = match request.message_method() {
+                            stun_formats::methods::StunMethod::BINDING => false,
+                            turn_formats::methods::ALLOCATE => true,
+                            _ => continue,
+                        };
+                        let tuple = FiveTuple::new(iana_formats::protocol_numbers::UDP::PROTOCOL, local_addr, peer);
+                        let (in_tx, in_rx) = mpsc::channel(32);
+                        let (sess_out_tx, mut sess_out_rx) = mpsc::channel::<Message>(32);
+                        let mut session = Session::new(
+                            tuple,
+                            self.auth.clone(),
+                            self.relays,
+                            self.reservations.clone(),
+                            self.pending_tcp.clone(),
+                            sess_out_tx,
+                            in_rx,
+                        )
+                        .with_observability(self.obs_hub.clone());
+                        let dtls_out_tx = dtls_out_tx.clone();
+                        let task = tasks.spawn(async move {
+                            let Some(reply) = session.process_message(&request).await? else {
+                                return Ok(());
+                            };
+                            let _ = dtls_out_tx.send((peer, reply.into())).await;
+                            if !session.has_allocations() {
+                                return Ok(());
+                            }
+                            let forward = async {
+                                while let Some(m) = sess_out_rx.recv().await {
+                                    if dtls_out_tx.send((peer, m)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            };
+                            let (outcome, ()) = tokio::join!(session.run(), forward);
+                            outcome
+                        });
+                        task_to_peer.insert(task.id(), peer);
+                        if persistent {
+                            slot.generation = Some(task.id());
+                            slot.in_tx = Some(in_tx);
+                        }
+                    }
+                    if out.closed {
+                        peers.remove(&peer);
+                    }
+                }
+            }
+        };
+        tasks.abort_all();
+        while let Some(done) = tasks.join_next_with_id().await {
+            observe_udp_exit(done, &mut failed_sessions);
+        }
+        result
+    }
+
     async fn serve_tcp(
         self,
         listener: TcpListener,
@@ -175,44 +394,88 @@ impl TurnServer {
         let local_addr = listener.local_addr()?;
         let capacity = Arc::new(tokio::sync::Semaphore::new(256));
         let reservations = self.reservations.clone();
-        let sessions = server_utils::tcp::serve_tcp(
-            listener,
-            stop,
-            move |socket, peer, shutdown| {
+        let pending_tcp = self.pending_tcp.clone();
+        let tls = self.tls.clone();
+        let tls_failures = Arc::new(std::sync::Mutex::new(FailureCount::default()));
+        let sessions =
+            server_utils::tcp::serve_tcp(listener, stop, move |socket, peer, shutdown| {
                 let permit = capacity.clone().try_acquire_owned();
-                let session = handle_tcp_session(
-                    socket,
-                    FiveTuple::new(
-                        iana_formats::protocol_numbers::TCP::PROTOCOL,
-                        local_addr,
-                        peer,
-                    ),
+                let tuple = FiveTuple::new(
+                    iana_formats::protocol_numbers::TCP::PROTOCOL,
+                    local_addr,
+                    peer,
+                );
+                let (relays, reservations, pending_tcp, auth, obs_hub) = (
                     self.relays,
                     self.reservations.clone(),
+                    self.pending_tcp.clone(),
                     self.auth.clone(),
                     self.obs_hub.clone(),
                 );
+                let tls = tls.clone();
+                let tls_failures = tls_failures.clone();
                 async move {
                     let Ok(_permit) = permit else { return };
-                    tokio::select! {
-                        _ = shutdown.cancelled() => {}
-                        result = session => if let Err(error) = result {
-                            if matches!(error, TurnSessionError::Read(_)) {
-                                log_failure!(DEBUG, "turn.tcp.session", &error, error.diagnostic_or("turn.session"),
-                                    "TURN connection ended", ipv6 = peer.is_ipv6());
-                            } else {
-                                log_failure!(WARN, "turn.tcp.session", &error, error.diagnostic_or("turn.session"),
-                                    "TURN session failed", ipv6 = peer.is_ipv6());
+                    match tls {
+                        Some(acceptor) => match acceptor.accept(socket, &shutdown).await {
+                            Ok(tls_stream) => {
+                                run_tcp_or_bind(
+                                    tls_stream,
+                                    tuple,
+                                    relays,
+                                    reservations,
+                                    pending_tcp,
+                                    auth,
+                                    obs_hub,
+                                    shutdown,
+                                )
+                                .await;
                             }
+                            Err(server_utils::tls::ServerTlsError::Cancelled) => {}
+                            Err(error) => {
+                                let count = tls_failures
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record();
+                                if let Some(count) = count {
+                                    log_failure!(
+                                        DEBUG,
+                                        "turns.handshake",
+                                        &error,
+                                        error.diagnostic_or("tls.handshake"),
+                                        "TURNS handshake failed",
+                                        count = count
+                                    );
+                                }
+                            }
+                        },
+                        None => {
+                            run_tcp_or_bind(
+                                socket,
+                                tuple,
+                                relays,
+                                reservations,
+                                pending_tcp,
+                                auth,
+                                obs_hub,
+                                shutdown,
+                            )
+                            .await;
                         }
                     }
                 }
-            },
-        );
+            });
         tokio::pin!(sessions);
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
-            tokio::select! {result=&mut sessions=>return Ok(result?),_=tick.tick()=>reservations.expire(Instant::now())}
+            tokio::select! {
+                result = &mut sessions => return Ok(result?),
+                _ = tick.tick() => {
+                    let now = Instant::now();
+                    reservations.expire(now);
+                    pending_tcp.expire(now);
+                }
+            }
         }
     }
 }
@@ -288,21 +551,165 @@ impl BoundTurnServer {
     }
 }
 
-async fn handle_tcp_session(
-    stream: TcpStream,
+#[allow(clippy::too_many_arguments)]
+async fn run_tcp_or_bind<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: IO,
     tuple: FiveTuple,
     addresses: RelayAddresses,
     reservations: Reservations,
+    pending_tcp: PendingTcpConnections,
     auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
+    shutdown: CancellationToken,
+) {
+    let peer = tuple.remote_addr();
+    tokio::select! {
+        _ = shutdown.cancelled() => {}
+        result = handle_tcp_session(stream, tuple, addresses, reservations, pending_tcp, auth, obs_hub, shutdown.clone()) => {
+            if let Err(error) = result {
+                if matches!(error, TurnSessionError::Read(_)) {
+                    log_failure!(DEBUG, "turn.tcp.session", &error, error.diagnostic_or("turn.session"),
+                        "TURN connection ended", ipv6 = peer.is_ipv6());
+                } else {
+                    log_failure!(WARN, "turn.tcp.session", &error, error.diagnostic_or("turn.session"),
+                        "TURN session failed", ipv6 = peer.is_ipv6());
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: IO,
+    tuple: FiveTuple,
+    addresses: RelayAddresses,
+    reservations: Reservations,
+    pending_tcp: PendingTcpConnections,
+    auth: Arc<StunAuthenticator>,
+    obs_hub: ObservabilityHub,
+    shutdown: CancellationToken,
 ) -> TurnSessionResult<()> {
+    let mut framed = Framed::new(stream, MessageFramed);
+    const IDLE: Duration = Duration::from_secs(120);
+    let first =
+        tokio::time::timeout(IDLE, framed.next())
+            .await
+            .ctx(TurnSessionError::Read, |_| {
+                frame!("turn.tcp.read", timeout_s = IDLE.as_secs())
+                    .with_reason(yams_diagnostics::reason!("turn.idle_timeout"))
+            })?;
+    let Some(first) = first else {
+        return Ok(());
+    };
+    let first = first.ctx(TurnSessionError::Read, |e| {
+        frame!("turn.tcp.read").with_reason(e.diagnostic())
+    })?;
+
+    // RFC 6062: a fresh control connection starting with CONNECTION-BIND becomes a raw byte splice.
+    if let Message::Stun(ref req) = first
+        && req.message_class() == stun_formats::header::MessageClass::Request
+        && req.message_method() == methods::CONNECTION_BIND
+    {
+        let engine = crate::session_engine::TurnServerSessionEngine::new(tuple.clone());
+        let auth_req = match engine.build_auth_request(req, server_utils::auth::StunAction::Manage)
+        {
+            Ok(r) => r,
+            Err(_) => return Ok(()),
+        };
+        let decision = auth.lookup(&auth_req).await?.and_then(|d| match d {
+            server_utils::auth::StunDecision::Verify(secret) => Ok(secret),
+            server_utils::auth::StunDecision::OpenBinding => {
+                Err(server_utils::auth::StunAuthError::Forbidden)
+            }
+        });
+        let (signing_key, username) = match engine.verify_authenticated_request(
+            req,
+            auth_req.credential.username,
+            decision,
+        )? {
+            crate::session_engine::TurnAuthVerdict::Authorized {
+                signing_key,
+                username,
+            } => (signing_key, username),
+            crate::session_engine::TurnAuthVerdict::Reject(reply) => {
+                let _ = framed.send(reply.into()).await;
+                return Ok(());
+            }
+            crate::session_engine::TurnAuthVerdict::SilentDrop => return Ok(()),
+        };
+        let cid = match req.get_attr::<ConnectionId>().transpose()? {
+            Some(c) => c.value(),
+            None => {
+                let err = TurnSessionError::InvalidAllocate.into_error_response(
+                    req,
+                    stun_formats::builder::Signing::fingerprint()
+                        .with_optional_integrity_key(signing_key.as_deref()),
+                )?;
+                let _ = framed.send(err.into()).await;
+                return Ok(());
+            }
+        };
+        let mut entry = match pending_tcp.claim(cid, username.as_deref(), tuple.local_addr()) {
+            Ok(entry) => entry,
+            Err(err) => {
+                let reply = err.into_error_response(
+                    req,
+                    stun_formats::builder::Signing::fingerprint()
+                        .with_optional_integrity_key(signing_key.as_deref()),
+                )?;
+                let _ = framed.send(reply.into()).await;
+                return Ok(());
+            }
+        };
+        let ok_reply = engine.build_empty_response(req, signing_key)?;
+        framed
+            .send(ok_reply.into())
+            .await
+            .ctx(TurnSessionError::Framing, |e| {
+                frame!("turn.connection_bind.reply").with_reason(e.diagnostic())
+            })?;
+        framed.flush().await.ctx(TurnSessionError::Framing, |e| {
+            frame!("turn.connection_bind.flush").with_reason(e.diagnostic())
+        })?;
+        let parts = framed.into_parts();
+        let mut client_io = parts.io;
+        if !parts.read_buf.is_empty() {
+            entry
+                .peer_stream
+                .write_all(&parts.read_buf)
+                .await
+                .ctx(TurnSessionError::Io, |e| {
+                    frame!("turn.connection_bind.prefix").with_reason(e.diagnostic())
+                })?;
+        }
+        tokio::select! {
+            _ = entry.cancel.cancelled() => {}
+            _ = shutdown.cancelled() => {}
+            res = tokio::io::copy_bidirectional(&mut client_io, &mut entry.peer_stream) => {
+                let _ = res;
+            }
+        }
+        return Ok(());
+    }
+
     let (in_tx, in_rx) = mpsc::channel(32);
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
-    let session = Session::new(tuple, auth, addresses, reservations, out_tx, in_rx)
-        .with_observability(obs_hub);
-    let (mut sink, mut source) = Framed::new(stream, MessageFramed).split();
+    let session = Session::new(
+        tuple,
+        auth,
+        addresses,
+        reservations,
+        pending_tcp,
+        out_tx,
+        in_rx,
+    )
+    .with_observability(obs_hub);
+    if in_tx.send(first).await.is_err() {
+        return Ok(());
+    }
+    let (mut sink, mut source) = framed.split();
     let reader = async move {
-        const IDLE: Duration = Duration::from_secs(120);
         while let Some(message) =
             tokio::time::timeout(IDLE, source.next())
                 .await

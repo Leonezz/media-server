@@ -6,6 +6,7 @@ use rtp_adapter::{
     errors::RtpAdapterError,
     sdp::{RtpMediaParameters, RtpTrackSpec},
 };
+use rtp_session::srtp::SrtpProfile;
 use rtsp_formats::{
     consts::status::RtspStatus,
     header::{
@@ -17,11 +18,13 @@ use rtsp_formats::{
     sdp_extension::{control::RtspSDPControl, presentation_sdp},
 };
 use sdp_formats::{
-    attributes::{SDPAttribute, rtpmap::RtpMap},
+    attributes::{SDPAttribute, crypto::SdpCryptoAttribute, rtpmap::RtpMap},
+    builder::SdpMediaBuilder,
     session::{SDPAttrManager, SDPMediaDescription, SDPMediaType, Sdp},
 };
 use stream_center::events::StreamDescription;
 use url::{Position, Url};
+use utils::random::random_fill;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{Presentation, RtspDirection, RtspEngineMode, RtspServerEngine, RtspTrackState};
@@ -43,6 +46,7 @@ pub struct RtspSetupPlan<'a> {
     pub(super) rtpmap: RtpMap,
     pub(super) fmtp: Option<sdp_formats::attributes::fmtp::FormatParameters>,
     pub(super) transport: TransportHeader,
+    pub(super) srtp: Option<(SrtpProfile, Vec<u8>)>,
 }
 
 #[must_use = "dropping a staged track rolls back SETUP"]
@@ -116,6 +120,14 @@ impl RtspServerEngine {
             ));
         };
         if !profile.is_tcp() && !profile.is_udp() {
+            return Err(RtspServerError::SetupRejected(
+                RtspStatus::UnsupportedTransport,
+            ));
+        }
+        // Never allow plaintext UDP media over RTSPS, and never allow SDES keys over cleartext RTSP.
+        if (self.tls_control && profile.is_udp() && !profile.is_savp())
+            || (!self.tls_control && profile.is_savp())
+        {
             return Err(RtspServerError::SetupRejected(
                 RtspStatus::UnsupportedTransport,
             ));
@@ -202,6 +214,23 @@ impl RtspServerEngine {
             ));
         }
 
+        let media_is_savp = is_record && media_sdp.media_line.protocol.is_savp();
+        if media_is_savp && !profile.is_savp() {
+            return Err(RtspServerError::SetupRejected(
+                RtspStatus::UnsupportedTransport,
+            ));
+        }
+        let srtp = if profile.is_savp() || media_is_savp {
+            let Some(selected) = select_supported_sdes_crypto(&media_sdp) else {
+                return Err(RtspServerError::SetupRejected(
+                    RtspStatus::UnsupportedTransport,
+                ));
+            };
+            Some(selected)
+        } else {
+            None
+        };
+
         Ok(RtspSetupPlan {
             engine: self,
             is_record,
@@ -213,6 +242,7 @@ impl RtspServerEngine {
             rtpmap: rtpmap.map,
             fmtp: rtpmap.fmtp,
             transport,
+            srtp,
         })
     }
 }
@@ -314,29 +344,43 @@ impl StagedSetup<'_> {
 
 /// Build the RFC 8866 / RFC 2326 `DESCRIBE` SDP from effective track configurations.
 pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerResult<Sdp> {
+    build_describe_sdp_with_options(media_description, false)
+}
+
+/// Build `DESCRIBE` SDP, optionally attaching fresh RFC 4568 SDES `a=crypto:` offers for RTSPS.
+pub fn build_describe_sdp_with_options(
+    media_description: &StreamDescription,
+    include_sdes_crypto: bool,
+) -> RtspServerResult<Sdp> {
     let mut sdp_builder = presentation_sdp(media_description.stream_id.to_string());
 
     if media_description.has_audio
         && let Some(ref audio_config) = media_description.audio_config
     {
-        let audio = RtpMediaParameters::from_audio_config(audio_config)
+        let mut audio = RtpMediaParameters::from_audio_config(audio_config)
             .ctx(RtspServerError::BuildDescription, |e| {
                 frame!("rtsp.describe_track", media = "audio").with_reason(e.diagnostic())
             })?
             .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative("control=audio".to_owned()));
+        if include_sdes_crypto {
+            audio = attach_sdes_crypto_offers(audio);
+        }
         sdp_builder = sdp_builder.media_description(audio);
     }
 
     if media_description.has_video
         && let Some(ref video_config) = media_description.video_config
     {
-        let video = RtpMediaParameters::from_video_config(video_config)
+        let mut video = RtpMediaParameters::from_video_config(video_config)
             .ctx(RtspServerError::BuildDescription, |e| {
                 frame!("rtsp.describe_track", media = "video").with_reason(e.diagnostic())
             })?
             .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative("control=video".to_owned()));
+        if include_sdes_crypto {
+            video = attach_sdes_crypto_offers(video);
+        }
         sdp_builder = sdp_builder.media_description(video);
     }
 
@@ -350,6 +394,35 @@ pub fn build_describe_sdp(media_description: &StreamDescription) -> RtspServerRe
             )
             .with_reason(e.diagnostic())
         })
+}
+
+fn attach_sdes_crypto_offers(builder: SdpMediaBuilder) -> SdpMediaBuilder {
+    let mut gcm_key = vec![0u8; SrtpProfile::AeadAes128Gcm.master_key_salt_len()];
+    random_fill(&mut gcm_key);
+    let mut ctr_key = vec![0u8; SrtpProfile::Aes128CmSha1_80.master_key_salt_len()];
+    random_fill(&mut ctr_key);
+    builder
+        .attribute(SDPAttribute::Crypto(SdpCryptoAttribute::new(
+            1,
+            SrtpProfile::AeadAes128Gcm.sdes_suite_name(),
+            gcm_key,
+        )))
+        .attribute(SDPAttribute::Crypto(SdpCryptoAttribute::new(
+            2,
+            SrtpProfile::Aes128CmSha1_80.sdes_suite_name(),
+            ctr_key,
+        )))
+}
+
+fn select_supported_sdes_crypto(media: &SDPMediaDescription) -> Option<(SrtpProfile, Vec<u8>)> {
+    media.attributes.iter().find_map(|attr| {
+        let SDPAttribute::Crypto(crypto) = attr else {
+            return None;
+        };
+        let profile = SrtpProfile::from_sdes_suite(&crypto.suite)?;
+        (crypto.key_salt.len() == profile.master_key_salt_len())
+            .then(|| (profile, crypto.key_salt.clone()))
+    })
 }
 
 fn extract_media_control(media: &SDPMediaDescription) -> Option<RtspSDPControl> {

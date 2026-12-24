@@ -75,7 +75,7 @@ pub(super) async fn establish_ice_dtls_srtp_client(
         attributes::rfc8489::Username, builder::Signing, header::TransactionId,
         message::Message as StunMessage, methods::StunMethod,
     };
-    use webrtc_server::{dtls::DtlsSession, srtp::SrtpContextPair};
+    use webrtc_server::dtls::DtlsSession;
 
     let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = format!("127.0.0.1:{}", server_udp_port);
@@ -130,6 +130,6 @@ pub(super) async fn establish_ice_dtls_srtp_client(
     }
 
     let (km, profile) = srtp_keys.expect("client exported SRTP keys");
-    let srtp = SrtpContextPair::from_dtls_keying_material(&km, profile, false).unwrap();
+    let srtp = webrtc_server::srtp::from_dimpl_dtls_keying_material(&km, profile, false).unwrap();
     (sock, srtp)
 }

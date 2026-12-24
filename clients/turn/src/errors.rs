@@ -13,6 +13,8 @@ pub enum TurnOperation {
     Deallocate,
     CreatePermission,
     ChannelBind,
+    Connect,
+    ConnectionBind,
 }
 
 impl TurnOperation {
@@ -23,6 +25,8 @@ impl TurnOperation {
             Self::Deallocate => "deallocate",
             Self::CreatePermission => "create_permission",
             Self::ChannelBind => "channel_bind",
+            Self::Connect => "connect",
+            Self::ConnectionBind => "connection_bind",
         }
     }
 }
@@ -53,6 +57,8 @@ pub enum TurnClientError {
     Timeout { operation: TurnOperation },
     #[error("TURN timeout must be positive and within representable clock range")]
     InvalidTimeout,
+    #[error("TURN TLS error")]
+    Tls(#[from] client_utils::errors::ClientUtilsError),
     #[error("TURN session closed")]
     Closed,
 }
@@ -61,6 +67,7 @@ impl Diagnostic for TurnClientError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::Io(e) | Self::Encoding(e) => return e.diagnostic(),
+            Self::Tls(e) => e.reason(),
             Self::Attribute(_) => reason!("turn.invalid_attribute"),
             Self::MissingAttribute {
                 operation,

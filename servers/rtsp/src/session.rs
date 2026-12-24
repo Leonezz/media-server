@@ -149,6 +149,11 @@ where
         self
     }
 
+    pub fn with_tls_control(mut self) -> Self {
+        self.engine.set_tls_control(true);
+        self
+    }
+
     pub fn with_observability(mut self, obs: RtspSessionObs) -> Self {
         self.engine.obs_session_id = Some(obs.session_id().to_owned());
         self.engine.response_observer = obs.response_observer();

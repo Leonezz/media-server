@@ -346,12 +346,14 @@ impl PendingAllocations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iana_formats::protocol_numbers::ProtocolNumberStatic;
 
     #[tokio::test]
     async fn abort_before_commit_releases_both_ports_and_publishes_no_token() {
         let pool = Reservations::default();
         let pending = PendingAllocations::prepare(
             TurnAllocatePlan {
+                transport: iana_formats::protocol_numbers::UDP::PROTOCOL,
                 target: AllocationTarget::Single(IPv4::ADDRESS_FAMILY, PortPolicy::EvenAndNext),
                 lifetime: Duration::from_secs(600),
             },

@@ -523,6 +523,12 @@ pub enum SDPMediaProtocol {
     Other(String),
 }
 
+impl SDPMediaProtocol {
+    pub fn is_savp(&self) -> bool {
+        matches!(self, Self::RtpSAvp | Self::RtpSAvpF)
+    }
+}
+
 impl fmt::Display for SDPMediaProtocol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

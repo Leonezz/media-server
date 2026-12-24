@@ -27,6 +27,8 @@ pub enum StunClientError {
     MissingMappedAddress,
     #[error("unexpected STUN response message class")]
     UnexpectedResponse,
+    #[error("STUN TLS error")]
+    Tls(#[from] client_utils::errors::ClientUtilsError),
     #[error("STUN connection closed before the response")]
     Closed,
 }
@@ -35,6 +37,7 @@ impl Diagnostic for StunClientError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::Io(e) | Self::Message(e) => return e.diagnostic(),
+            Self::Tls(e) => e.reason(),
             Self::InvalidTimeout => reason!("stun.invalid_timeout"),
             Self::Timeout(_) => reason!("stun.timeout"),
             Self::Exhausted { transmissions } => {

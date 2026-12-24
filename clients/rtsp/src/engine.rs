@@ -26,7 +26,7 @@ use wire_codec::{WireEncode, WireFrame};
 
 use crate::{
     errors::{RtspClientError, RtspClientResult},
-    sdp::{RtspPresentationPlan, RtspPublishTracks, build_announce_presentation},
+    sdp::{RtspPresentationPlan, RtspPublishTracks, build_announce_presentation_with_srtp},
     url::RtspTargetUrl,
 };
 
@@ -69,10 +69,19 @@ pub enum RtspNegotiatedTransport {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtspSrtpPolicy {
+    Disabled,
+    #[default]
+    PreferOnTls,
+    Required,
+}
+
 #[derive(Debug, Clone)]
 pub struct RtspClientEngineConfig {
     pub user_agent: String,
     pub transport: RtspTransportPreference,
+    pub srtp: RtspSrtpPolicy,
     pub send_options: bool,
     pub rtp_mtu: usize,
     pub reorder_capacity: usize,
@@ -89,6 +98,7 @@ impl Default for RtspClientEngineConfig {
         Self {
             user_agent: DEFAULT_RTSP_CLIENT_USER_AGENT.to_owned(),
             transport: RtspTransportPreference::TcpInterleaved,
+            srtp: RtspSrtpPolicy::PreferOnTls,
             send_options: true,
             rtp_mtu: DEFAULT_RTP_MTU,
             reorder_capacity: DEFAULT_INGEST_REORDER_CAP,
@@ -189,6 +199,7 @@ pub struct RtspClientEngine {
     server_methods: Vec<RtspMethod>,
     presentation: Option<RtspPresentationPlan>,
     staged_udp_ports: HashMap<usize, (SocketAddr, SocketAddr)>,
+    staged_srtp_requests: HashMap<usize, bool>,
     session_id: Option<String>,
     session_timeout: Duration,
     keepalive_deadline: Option<Instant>,
@@ -240,7 +251,15 @@ impl RtspClientEngine {
         anchor: ClockAnchor,
         now: Instant,
     ) -> RtspClientResult<Self> {
-        let plan = build_announce_presentation(&target.request_uri, publish_tracks)?;
+        if config.srtp == RtspSrtpPolicy::Required && !target.is_tls {
+            return Err(RtspClientError::UnsupportedTransport {
+                method: "ANNOUNCE",
+                detail: "SRTP SDES requires rtsps:// TLS control".to_owned(),
+            });
+        }
+        let use_savpf = config.srtp == RtspSrtpPolicy::Required && target.is_tls;
+        let plan =
+            build_announce_presentation_with_srtp(&target.request_uri, publish_tracks, use_savpf)?;
         Ok(Self::new_inner(
             target,
             peer_ip,
@@ -287,6 +306,7 @@ impl RtspClientEngine {
             server_methods: Vec::new(),
             presentation,
             staged_udp_ports: HashMap::new(),
+            staged_srtp_requests: HashMap::new(),
             session_id: None,
             session_timeout: Duration::from_secs(DEFAULT_SESSION_TIMEOUT_SECS),
             keepalive_deadline: None,
@@ -341,6 +361,13 @@ impl RtspClientEngine {
     #[inline]
     pub fn is_using_udp(&self) -> bool {
         self.use_udp
+    }
+
+    pub fn negotiated_srtp_suites(&self) -> Vec<Option<&'static str>> {
+        self.tracks
+            .iter()
+            .map(|t| t.srtp_profile.map(|p| p.sdes_suite_name()))
+            .collect()
     }
 
     #[inline]
@@ -634,6 +661,7 @@ impl RtspClientEngine {
                                 .map(|c| c.to_string())
                                 .unwrap_or_else(|| "?".to_owned())
                         );
+                        let raw_bytes = dialog::redact_sdes_crypto_bytes(raw_bytes);
                         tap.on_event(
                             now,
                             TapEvent::Signaling(TapSignalingEvent::RtspControl {
@@ -651,6 +679,7 @@ impl RtspClientEngine {
                             Some(b) => b,
                             None => request.encode_to_bytes()?,
                         };
+                        let raw_bytes = dialog::redact_sdes_crypto_bytes(raw_bytes);
                         tap.on_event(
                             now,
                             TapEvent::Signaling(TapSignalingEvent::RtspControl {

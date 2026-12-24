@@ -11,7 +11,11 @@ use futures::{SinkExt, StreamExt};
 use tokio::net::{TcpSocket, UdpSocket};
 use tokio_util::{bytes::Bytes, codec::Framed};
 
-use client_utils::tap::{NoopTap, TapDir, TapEvent, TapHandshakeEvent, WireTap};
+use client_utils::{
+    dtls::ClientDtlsEndpoint,
+    tap::{NoopTap, TapDir, TapEvent, TapHandshakeEvent, WireTap},
+    tls::{ClientTlsConfig, RustlsClientStream},
+};
 use stun_formats::{
     attributes::rfc8489::{ErrorCode, MappedAddress, XorMappedAddress},
     builder::Signing,
@@ -30,6 +34,7 @@ pub struct StunClient<T: WireTap = NoopTap> {
     protocol: Protocol,
     local_addr: SocketAddr,
     tx_config: StunTxConfig,
+    tls: Option<(String, ClientTlsConfig)>,
     tap: Arc<Mutex<T>>,
 }
 
@@ -39,6 +44,7 @@ impl StunClient<NoopTap> {
             protocol,
             local_addr,
             tx_config: StunTxConfig::default(),
+            tls: None,
             tap: Arc::new(Mutex::new(NoopTap)),
         }
     }
@@ -92,11 +98,17 @@ impl<T: WireTap> StunClient<T> {
         self
     }
 
+    pub fn with_tls(mut self, server_name: impl Into<String>, tls: ClientTlsConfig) -> Self {
+        self.tls = Some((server_name.into(), tls));
+        self
+    }
+
     pub fn with_tap<U: WireTap>(self, tap: U) -> StunClient<U> {
         StunClient {
             protocol: self.protocol,
             local_addr: self.local_addr,
             tx_config: self.tx_config,
+            tls: self.tls,
             tap: Arc::new(Mutex::new(tap)),
         }
     }
@@ -106,6 +118,7 @@ impl<T: WireTap> StunClient<T> {
             protocol: self.protocol,
             local_addr: self.local_addr,
             tx_config: self.tx_config,
+            tls: self.tls,
             tap,
         }
     }
@@ -151,6 +164,11 @@ impl<T: WireTap> StunClient<T> {
         server_addr: SocketAddr,
         request: Message,
     ) -> StunClientResult<CompletedStunTx<()>> {
+        if let Some((server_name, tls_cfg)) = &self.tls {
+            return self
+                .request_dtls_udp(server_addr, request, server_name, tls_cfg)
+                .await;
+        }
         if !self.tx_config.is_representable(false) {
             return Err(StunClientError::InvalidTimeout);
         }
@@ -242,6 +260,175 @@ impl<T: WireTap> StunClient<T> {
         }
     }
 
+    async fn request_dtls_udp(
+        &self,
+        server_addr: SocketAddr,
+        request: Message,
+        server_name: &str,
+        tls_cfg: &ClientTlsConfig,
+    ) -> StunClientResult<CompletedStunTx<()>> {
+        if !self.tx_config.is_representable(false) {
+            return Err(StunClientError::InvalidTimeout);
+        }
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.tx_config.reliable_timeout)
+            .ok_or(StunClientError::InvalidTimeout)?;
+        let socket = UdpSocket::bind(self.local_addr)
+            .await
+            .ctx(StunClientError::Io, |e| {
+                frame!("stun.dtls.bind", port = self.local_addr.port()).with_reason(e.diagnostic())
+            })?;
+        socket
+            .connect(server_addr)
+            .await
+            .ctx(StunClientError::Io, |e| {
+                frame!("stun.dtls.connect").with_reason(e.diagnostic())
+            })?;
+        let mut dtls = ClientDtlsEndpoint::new(server_name, tls_cfg, Instant::now())?;
+        let mut tap = self.tap.clone();
+        let mut recv_buf = vec![0u8; 4096];
+
+        // Complete DTLS handshake under reliable_timeout before sending STUN request.
+        let init = dtls.handle_timeout(Instant::now(), &mut tap)?;
+        for pkt in init.packets_to_send {
+            socket.send(&pkt).await.ctx(StunClientError::Io, |e| {
+                frame!("stun.dtls.handshake_send").with_reason(e.diagnostic())
+            })?;
+        }
+        while !dtls.is_connected() {
+            let step_deadline = dtls
+                .next_timeout()
+                .map(|d| tokio::time::Instant::from_std(d).min(deadline))
+                .unwrap_or(deadline);
+            tokio::select! {
+                _ = tokio::time::sleep_until(step_deadline) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(StunClientError::Exhausted { transmissions: 1 });
+                    }
+                    let out = dtls.handle_timeout(Instant::now(), &mut tap)?;
+                    for pkt in out.packets_to_send {
+                        socket.send(&pkt).await.ctx(StunClientError::Io, |e| {
+                            frame!("stun.dtls.handshake_retry").with_reason(e.diagnostic())
+                        })?;
+                    }
+                    if out.closed {
+                        return Err(StunClientError::Closed);
+                    }
+                }
+                recv = socket.recv(&mut recv_buf) => {
+                    let n = recv.ctx(StunClientError::Io, |e| {
+                        frame!("stun.dtls.handshake_recv").with_reason(e.diagnostic())
+                    })?;
+                    let out = dtls.handle_packet(Instant::now(), &recv_buf[..n], &mut tap)?;
+                    for pkt in out.packets_to_send {
+                        socket.send(&pkt).await.ctx(StunClientError::Io, |e| {
+                            frame!("stun.dtls.handshake_send").with_reason(e.diagnostic())
+                        })?;
+                    }
+                    if out.closed {
+                        return Err(StunClientError::Closed);
+                    }
+                }
+            }
+        }
+
+        let tx_id = *request.transaction_id();
+        let raw = Bytes::from(request.encode()?);
+        let mut pool = StunTransactionPool::new(self.tx_config);
+        let t0 = Instant::now();
+        let initial = pool.start_request(t0, tx_id, server_addr, raw, false, ());
+        for pkt in dtls.send_app_data(t0, &initial.bytes, &mut tap)? {
+            socket.send(&pkt).await.ctx(StunClientError::Io, |e| {
+                frame!("stun.dtls.send").with_reason(e.diagnostic())
+            })?;
+        }
+        self.emit_handshake_tap(
+            t0,
+            TapHandshakeEvent::StunTransaction {
+                tx_id: *tx_id.as_bytes(),
+                direction: TapDir::Tx,
+                peer_addr: initial.dst,
+                is_retransmit: false,
+                rtt: None,
+                raw: initial.bytes,
+            },
+        );
+
+        loop {
+            let next_deadline = pool
+                .next_timeout()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
+            tokio::select! {
+                recv = socket.recv(&mut recv_buf) => {
+                    let n = recv.ctx(StunClientError::Io, |e| {
+                        frame!("stun.dtls.receive").with_reason(e.diagnostic())
+                    })?;
+                    let now = Instant::now();
+                    let out = dtls.handle_packet(now, &recv_buf[..n], &mut tap)?;
+                    for pkt in out.packets_to_send {
+                        let _ = socket.send(&pkt).await;
+                    }
+                    for app_pkt in out.app_packets {
+                        if let Ok(msg) = Message::decode(&app_pkt)
+                            && let Some(done) = pool.on_response(now, server_addr, msg)
+                        {
+                            if T::ENABLED {
+                                self.emit_handshake_tap(
+                                    now,
+                                    TapHandshakeEvent::StunTransaction {
+                                        tx_id: *done.tx_id.as_bytes(),
+                                        direction: TapDir::Rx,
+                                        peer_addr: server_addr,
+                                        is_retransmit: false,
+                                        rtt: done.rtt,
+                                        raw: Bytes::copy_from_slice(&app_pkt),
+                                    },
+                                );
+                            }
+                            for pkt in dtls.close_notify(now, &mut tap).unwrap_or_default() {
+                                let _ = socket.send(&pkt).await;
+                            }
+                            return Ok(done);
+                        }
+                    }
+                    if out.closed {
+                        return Err(StunClientError::Closed);
+                    }
+                }
+                _ = tokio::time::sleep_until(next_deadline.into()) => {
+                    let now = Instant::now();
+                    for ev in pool.handle_timeout(now) {
+                        match ev {
+                            StunTxTimeoutEvent::Retransmit(transmit) => {
+                                for pkt in dtls.send_app_data(now, &transmit.bytes, &mut tap)? {
+                                    socket.send(&pkt).await.ctx(StunClientError::Io, |e| {
+                                        frame!("stun.dtls.retransmit").with_reason(e.diagnostic())
+                                    })?;
+                                }
+                                self.emit_handshake_tap(
+                                    now,
+                                    TapHandshakeEvent::StunTransaction {
+                                        tx_id: *transmit.tx_id.as_bytes(),
+                                        direction: TapDir::Tx,
+                                        peer_addr: transmit.dst,
+                                        is_retransmit: true,
+                                        rtt: None,
+                                        raw: transmit.bytes,
+                                    },
+                                );
+                            }
+                            StunTxTimeoutEvent::TimedOut { .. } => {
+                                return Err(StunClientError::Exhausted {
+                                    transmissions: self.tx_config.max_transmissions.max(1),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     async fn request_tcp(
         &self,
         server_addr: SocketAddr,
@@ -295,8 +482,40 @@ impl<T: WireTap> StunClient<T> {
                 },
             );
         }
-        let mut framed = Framed::new(stream, MessageFramed);
+        if let Some((server_name, tls_cfg)) = &self.tls {
+            let rustls_cfg = tls_cfg.build_rustls_config()?;
+            let mut tap = self.tap.clone();
+            let tls_stream = tokio::time::timeout_at(
+                deadline,
+                RustlsClientStream::connect_with_tap(stream, server_name, rustls_cfg, &mut tap),
+            )
+            .await
+            .ctx(StunClientError::Timeout, |_| frame!("stuns.tls.connect"))??;
+            return self
+                .drive_framed_request(
+                    Framed::new(tls_stream, MessageFramed),
+                    server_addr,
+                    request,
+                    deadline,
+                )
+                .await;
+        }
+        self.drive_framed_request(
+            Framed::new(stream, MessageFramed),
+            server_addr,
+            request,
+            deadline,
+        )
+        .await
+    }
 
+    async fn drive_framed_request<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        mut framed: Framed<IO, MessageFramed>,
+        server_addr: SocketAddr,
+        request: Message,
+        deadline: tokio::time::Instant,
+    ) -> StunClientResult<CompletedStunTx<()>> {
         let tx_id = *request.transaction_id();
         let raw = Bytes::from(request.encode()?);
         let mut pool = StunTransactionPool::new(self.tx_config);

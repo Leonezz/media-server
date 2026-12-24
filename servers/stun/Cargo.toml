@@ -19,9 +19,10 @@ futures = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["v7", "fast-rng", "macro-diagnostics"] }
 
+dimpl = { workspace = true }
 stun-formats = { workspace = true }
 stun-proto = { workspace = true }
-server-utils = { workspace = true, features = ["tcp-server"] }
+server-utils = { workspace = true, features = ["tcp-server", "tls-server"] }
 utils = { workspace = true }
 observability = { workspace = true }
 

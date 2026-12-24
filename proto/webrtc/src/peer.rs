@@ -267,6 +267,10 @@ impl TransportEngine {
         &self.ice
     }
 
+    pub fn ice_mut(&mut self) -> &mut IceAgent {
+        &mut self.ice
+    }
+
     pub fn is_dtls_server(&self) -> bool {
         self.dtls.is_server()
     }
@@ -612,7 +616,7 @@ impl TransportEngine {
                     CloseReason::FingerprintUnverified,
                 ));
             };
-            self.srtp = Some(SrtpContextPair::from_dtls_keying_material(
+            self.srtp = Some(crate::srtp::from_dimpl_dtls_keying_material(
                 &material,
                 profile,
                 self.dtls.is_server(),

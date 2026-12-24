@@ -168,6 +168,7 @@ pub struct WebRtcServerConfig {
     pub require_dual_stack: bool,
     pub ice_servers: IceServers,
     pub ice_timeout_ms: u64,
+    pub ice_tls: client_utils::tls::ClientTlsConfig,
 }
 
 impl WebRtcServerConfig {
@@ -193,6 +194,7 @@ impl Default for WebRtcServerConfig {
             require_dual_stack: false,
             ice_servers: IceServers::default(),
             ice_timeout_ms: 30_000,
+            ice_tls: client_utils::tls::ClientTlsConfig::default(),
         }
     }
 }

@@ -82,7 +82,7 @@ pub(super) fn confirm_publish_grant(active: &mut Grant, next: &Grant) -> bool {
     true
 }
 
-impl RtmpSession {
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> RtmpSession<IO> {
     pub(super) async fn handle_engine_event(
         &mut self,
         event: RtmpEngineEvent,
@@ -141,7 +141,8 @@ impl RtmpSession {
                         Err(PublishError::Full(frame)) => {
                             // Keep the same send future and its frame through I/O wakeups.
                             Self::drive_external(
-                                &mut self.io,
+                                &mut self.reader,
+                                &mut self.writer,
                                 &mut self.engine,
                                 &mut self.obs,
                                 self.grant.as_ref().and_then(|grant| grant.expires_at),

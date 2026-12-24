@@ -1,31 +1,199 @@
-//! Thin single-loop Tokio TURN UDP client session driving [`TurnClientEngine`]
-//! with zero-cost [`WireTap`] telemetry.
+//! Thin single-loop Tokio TURN client session (`UDP`, `TCP`, `TLS`, `DTLS`) driving
+//! [`TurnClientEngine`] with RFC 6062 TCP relay support and zero-cost [`WireTap`] telemetry.
 
 use std::{
+    collections::VecDeque,
+    io,
     net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
-use tokio::{net::UdpSocket, sync::mpsc};
-use tokio_util::bytes::Bytes;
-
-use client_utils::tap::{
-    NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapSequencer, TapTransportKind, WireTap,
+use client_utils::{
+    dial::{Dialer, TransportStream},
+    dtls::ClientDtlsEndpoint,
+    tap::{NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapSequencer, TapTransportKind, WireTap},
+    tls::ClientTlsConfig,
 };
-
+use futures::{SinkExt, StreamExt};
+use stun_formats::{
+    attributes::rfc8489::{ErrorCode, Nonce, Realm, Username},
+    builder::Signing,
+    error_codes::{ERROR_CODE_STALE_NONCE, ERROR_CODE_UNAUTHENTICATED},
+    header::{MessageClass, TransactionId},
+    message::Message as StunMessage,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::UdpSocket,
+    sync::{mpsc, oneshot},
+};
+use tokio_util::{
+    bytes::{Buf, Bytes},
+    codec::Framed,
+};
+use turn_formats::{
+    attributes::rfc6062::ConnectionId,
+    message::{Message as TurnMessage, MessageFramed},
+    methods,
+};
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame};
 
 use crate::{
-    engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent, TurnClientPoll},
-    errors::{TurnClientError, TurnClientResult},
+    engine::{
+        TurnClientConfig, TurnClientEngine, TurnClientEvent, TurnClientPoll, TurnControlTransport,
+    },
+    errors::{TurnClientError, TurnClientResult, TurnOperation},
     obs::TurnClientObs,
 };
+
+/// A raw peer TCP stream returned by RFC 6062 `CONNECTION-BIND`, preserving any
+/// trailing peer bytes buffered immediately after the `200 ConnectionBind Success` frame.
+pub struct TurnTcpStream {
+    inner: TransportStream,
+    prefix: Bytes,
+}
+
+impl AsyncRead for TurnTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let take = self.prefix.len().min(buf.remaining());
+            buf.put_slice(&self.prefix[..take]);
+            self.prefix.advance(take);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TurnTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TcpConnectionAttempt {
+    pub connection_id: u32,
+    pub peer_addr: SocketAddr,
+}
+
+enum ControlIo {
+    Udp(UdpSocket),
+    Dtls {
+        socket: UdpSocket,
+        dtls: Box<ClientDtlsEndpoint>,
+    },
+    Stream(Framed<TransportStream, MessageFramed>),
+}
+
+impl ControlIo {
+    async fn send_bytes<T: WireTap>(
+        &mut self,
+        server_addr: SocketAddr,
+        bytes: &[u8],
+        tap: &mut T,
+    ) -> TurnClientResult<()> {
+        match self {
+            Self::Udp(socket) => {
+                socket
+                    .send_to(bytes, server_addr)
+                    .await
+                    .ctx(TurnClientError::Io, |e| {
+                        frame!("turn.control_send", bytes = bytes.len()).with_reason(e.diagnostic())
+                    })?;
+            }
+            Self::Dtls { socket, dtls } => {
+                for pkt in dtls.send_app_data(Instant::now(), bytes, tap)? {
+                    socket.send(&pkt).await.ctx(TurnClientError::Io, |e| {
+                        frame!("turn.dtls_send", bytes = pkt.len()).with_reason(e.diagnostic())
+                    })?;
+                }
+            }
+            Self::Stream(framed) => {
+                let msg = TurnMessage::decode(bytes)?;
+                framed.send(msg).await.ctx(TurnClientError::Encoding, |e| {
+                    frame!("turn.stream_send", bytes = bytes.len()).with_reason(e.diagnostic())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn recv_packet<T: WireTap>(
+        &mut self,
+        buf: &mut [u8],
+        server_addr: SocketAddr,
+        tap: &mut T,
+    ) -> TurnClientResult<(SocketAddr, Vec<u8>)> {
+        match self {
+            Self::Udp(socket) => {
+                let (n, src) = socket.recv_from(buf).await.ctx(TurnClientError::Io, |e| {
+                    frame!("turn.receive").with_reason(e.diagnostic())
+                })?;
+                Ok((src, buf[..n].to_vec()))
+            }
+            Self::Dtls { socket, dtls } => loop {
+                let n = socket.recv(buf).await.ctx(TurnClientError::Io, |e| {
+                    frame!("turn.dtls_receive").with_reason(e.diagnostic())
+                })?;
+                let out = dtls.handle_packet(Instant::now(), &buf[..n], tap)?;
+                for pkt in out.packets_to_send {
+                    let _ = socket.send(&pkt).await;
+                }
+                if let Some(pkt) = out.app_packets.into_iter().next() {
+                    return Ok((server_addr, pkt));
+                }
+                if out.closed {
+                    return Err(TurnClientError::Closed);
+                }
+            },
+            Self::Stream(framed) => {
+                let msg = framed
+                    .next()
+                    .await
+                    .ok_or(TurnClientError::Closed)?
+                    .ctx(TurnClientError::Encoding, |e| {
+                        frame!("turn.stream_receive").with_reason(e.diagnostic())
+                    })?;
+                let raw = msg.encode()?;
+                Ok((server_addr, raw.to_vec()))
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum TurnSessionCommand {
     SendToPeer {
         peer_addr: SocketAddr,
         payload: Bytes,
+    },
+    CreatePermission {
+        peer_ip: std::net::IpAddr,
+        reply: oneshot::Sender<TurnClientResult<()>>,
+    },
+    Connect {
+        peer_addr: SocketAddr,
+        reply: oneshot::Sender<TurnClientResult<u32>>,
     },
     Deallocate,
 }
@@ -37,11 +205,29 @@ pub struct RelayedPeerDatagram {
 }
 
 /// Handle to a running [`TurnClientSession`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TurnClientHandle {
     relayed_addr: SocketAddr,
     mapped_addr: Option<SocketAddr>,
+    server_addr: SocketAddr,
+    control_transport: TurnControlTransport,
+    username: String,
+    password: String,
+    server_name: Option<String>,
+    tls: ClientTlsConfig,
+    connect_timeout: Duration,
+    realm_nonce: Arc<Mutex<(Option<String>, Option<String>)>>,
     cmd_tx: mpsc::Sender<TurnSessionCommand>,
+}
+
+impl std::fmt::Debug for TurnClientHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnClientHandle")
+            .field("relayed_addr", &self.relayed_addr)
+            .field("mapped_addr", &self.mapped_addr)
+            .field("control_transport", &self.control_transport)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TurnClientHandle {
@@ -67,6 +253,131 @@ impl TurnClientHandle {
             .map_err(|_| TurnClientError::Closed)
     }
 
+    pub async fn create_permission(&self, peer_ip: std::net::IpAddr) -> TurnClientResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(TurnSessionCommand::CreatePermission { peer_ip, reply: tx })
+            .await
+            .map_err(|_| TurnClientError::Closed)?;
+        rx.await.map_err(|_| TurnClientError::Closed)?
+    }
+
+    /// Initiate RFC 6062 `CONNECT` and `CONNECTION-BIND`, returning a ready raw TCP stream to `peer_addr`.
+    pub async fn connect_peer(&self, peer_addr: SocketAddr) -> TurnClientResult<TurnTcpStream> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(TurnSessionCommand::Connect {
+                peer_addr,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| TurnClientError::Closed)?;
+        let cid = rx.await.map_err(|_| TurnClientError::Closed)??;
+        self.bind_tcp_peer(cid).await
+    }
+
+    /// Open a fresh TCP/TLS data connection and bind it to an RFC 6062 `CONNECTION-ID`.
+    pub async fn bind_tcp_peer(&self, connection_id: u32) -> TurnClientResult<TurnTcpStream> {
+        let host = self
+            .server_name
+            .clone()
+            .unwrap_or_else(|| self.server_addr.ip().to_string());
+        let tls_opt = match self.control_transport {
+            TurnControlTransport::Tls => Some(&self.tls),
+            TurnControlTransport::Tcp => None,
+            _ => return Err(TurnClientError::Closed),
+        };
+        let mut tap = NoopTap;
+        let conn = Dialer::new(self.connect_timeout, tls_opt)
+            .connect(&host, self.server_addr.port(), &mut tap)
+            .await?;
+        let mut framed = Framed::new(conn.stream, MessageFramed);
+        let (mut realm, mut nonce) = self
+            .realm_nonce
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        for attempt in 0..2 {
+            let req = (|| -> turn_formats::errors::TurnMessageResult<StunMessage> {
+                let mut builder =
+                    StunMessage::request(methods::CONNECTION_BIND, TransactionId::new_random())
+                        .attr(&ConnectionId::new(connection_id))?;
+                let mut signing = Signing::fingerprint();
+                if let (Some(r), Some(n)) = (&realm, &nonce)
+                    && !self.username.is_empty()
+                {
+                    builder = builder
+                        .attr(&Username(self.username.clone()))?
+                        .attr(&Realm(r.clone()))?
+                        .attr(&Nonce(n.clone()))?;
+                    signing = signing.with_long_term_integrity(&self.username, r, &self.password);
+                }
+                Ok(builder.finish(signing)?)
+            })()?;
+            framed
+                .send(req.into())
+                .await
+                .ctx(TurnClientError::Encoding, |e| {
+                    frame!("turn.connection_bind.send").with_reason(e.diagnostic())
+                })?;
+            let resp = tokio::time::timeout(self.connect_timeout, framed.next())
+                .await
+                .map_err(|_| TurnClientError::Timeout {
+                    operation: TurnOperation::ConnectionBind,
+                })?
+                .ok_or(TurnClientError::Closed)?
+                .ctx(TurnClientError::Encoding, |e| {
+                    frame!("turn.connection_bind.recv").with_reason(e.diagnostic())
+                })?;
+            let TurnMessage::Stun(stun) = resp else {
+                return Err(TurnClientError::Closed);
+            };
+            match stun.message_class() {
+                MessageClass::SuccessResponse => {
+                    let parts = framed.into_parts();
+                    return Ok(TurnTcpStream {
+                        inner: parts.io,
+                        prefix: parts.read_buf.freeze(),
+                    });
+                }
+                MessageClass::ErrorResponse => {
+                    let (code, challenge) = (|| -> turn_formats::errors::TurnMessageResult<_> {
+                        let code = stun
+                            .get_attr::<ErrorCode>()
+                            .transpose()?
+                            .map_or(0, |c| c.code);
+                        let challenge = if let (Some(r), Some(n)) = (
+                            stun.get_attr::<Realm>().transpose()?,
+                            stun.get_attr::<Nonce>().transpose()?,
+                        ) {
+                            Some((r.0, n.0))
+                        } else {
+                            None
+                        };
+                        Ok((code, challenge))
+                    })()?;
+                    if attempt == 0
+                        && matches!(code, ERROR_CODE_UNAUTHENTICATED | ERROR_CODE_STALE_NONCE)
+                        && let Some((r, n)) = challenge
+                    {
+                        realm = Some(r);
+                        nonce = Some(n);
+                        *self.realm_nonce.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (realm.clone(), nonce.clone());
+                        continue;
+                    }
+                    return Err(TurnClientError::Rejected {
+                        operation: TurnOperation::ConnectionBind,
+                        status: code,
+                    });
+                }
+                _ => return Err(TurnClientError::Closed),
+            }
+        }
+        Err(TurnClientError::Closed)
+    }
+
     /// Enqueue deallocation. Await the session driver to observe local write
     /// completion. A UDP write does not confirm a server-side release.
     pub async fn deallocate(&self) -> TurnClientResult<()> {
@@ -77,12 +388,16 @@ impl TurnClientHandle {
     }
 }
 
-/// Thin single-loop Tokio TURN UDP client session (zero internal spawned tasks; caller drives `run().await`).
+/// Thin single-loop Tokio TURN client session (zero internal spawned tasks; caller drives `run().await`).
 pub struct TurnClientSession<T: WireTap = NoopTap> {
-    socket: UdpSocket,
+    control: ControlIo,
     engine: TurnClientEngine,
     cmd_rx: mpsc::Receiver<TurnSessionCommand>,
     inbound_tx: mpsc::Sender<RelayedPeerDatagram>,
+    attempts_tx: Option<mpsc::Sender<TcpConnectionAttempt>>,
+    pending_connects: VecDeque<(SocketAddr, oneshot::Sender<TurnClientResult<u32>>)>,
+    pending_perms: VecDeque<(std::net::IpAddr, oneshot::Sender<TurnClientResult<()>>)>,
+    realm_nonce: Arc<Mutex<(Option<String>, Option<String>)>>,
     tap: T,
     obs: TurnClientObs,
     seq: TapSequencer,
@@ -109,27 +424,132 @@ impl<T: WireTap> TurnClientSession<T> {
         Self::allocate_with_tap_and_obs(local_bind, config, tap, TurnClientObs::noop()).await
     }
 
+    /// Like [`Self::allocate_with_tap`], also returning inbound RFC 6062 `CONNECTION-ATTEMPT` events.
+    pub async fn allocate_tcp_with_tap(
+        local_bind: SocketAddr,
+        config: TurnClientConfig,
+        tap: T,
+    ) -> TurnClientResult<(TurnClientHandle, mpsc::Receiver<TcpConnectionAttempt>, Self)> {
+        let (attempts_tx, attempts_rx) = mpsc::channel(32);
+        let (handle, _dgram_rx, mut session) =
+            Self::allocate_with_tap_and_obs(local_bind, config, tap, TurnClientObs::noop()).await?;
+        session.attempts_tx = Some(attempts_tx);
+        Ok((handle, attempts_rx, session))
+    }
+
     /// Like [`Self::allocate_with_tap`], reporting lifecycle, RTT, and byte counters to `obs`.
     pub async fn allocate_with_tap_and_obs(
         local_bind: SocketAddr,
-        config: TurnClientConfig,
+        mut config: TurnClientConfig,
         mut tap: T,
         mut obs: TurnClientObs,
     ) -> TurnClientResult<(TurnClientHandle, mpsc::Receiver<RelayedPeerDatagram>, Self)> {
-        if !config.tx_config.is_representable(config.reliable_transport) {
+        if config.control_transport == TurnControlTransport::Udp && config.reliable_transport {
+            config.control_transport = TurnControlTransport::Tcp;
+        }
+        let reliable = config.is_reliable();
+        if !config.tx_config.is_representable(reliable) {
             return Err(TurnClientError::InvalidTimeout);
         }
-        let socket = UdpSocket::bind(local_bind)
-            .await
-            .ctx(TurnClientError::Io, |e| {
-                frame!(
-                    "turn.bind",
-                    port = local_bind.port(),
-                    ipv6 = local_bind.is_ipv6()
-                )
-                .with_reason(e.diagnostic())
-            })?;
+        config.reliable_transport = reliable;
         let server_addr = config.server_addr;
+        let connect_timeout = config.tx_config.reliable_timeout;
+        let control_transport = config.control_transport;
+        let username = config.username.clone();
+        let password = config.password.clone();
+        let server_name = config.server_name.clone();
+        let tls = config.tls.clone();
+
+        let mut control = match control_transport {
+            TurnControlTransport::Udp => {
+                let socket = UdpSocket::bind(local_bind)
+                    .await
+                    .ctx(TurnClientError::Io, |e| {
+                        frame!(
+                            "turn.bind",
+                            port = local_bind.port(),
+                            ipv6 = local_bind.is_ipv6()
+                        )
+                        .with_reason(e.diagnostic())
+                    })?;
+                ControlIo::Udp(socket)
+            }
+            TurnControlTransport::Dtls => {
+                let socket = UdpSocket::bind(local_bind)
+                    .await
+                    .ctx(TurnClientError::Io, |e| {
+                        frame!(
+                            "turn.dtls.bind",
+                            port = local_bind.port(),
+                            ipv6 = local_bind.is_ipv6()
+                        )
+                        .with_reason(e.diagnostic())
+                    })?;
+                socket
+                    .connect(server_addr)
+                    .await
+                    .ctx(TurnClientError::Io, |e| {
+                        frame!("turn.dtls.connect").with_reason(e.diagnostic())
+                    })?;
+                let host = server_name
+                    .as_deref()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| server_addr.ip().to_string());
+                let mut dtls = ClientDtlsEndpoint::new(&host, &tls, Instant::now())?;
+                let deadline = tokio::time::Instant::now() + connect_timeout;
+                let init = dtls.handle_timeout(Instant::now(), &mut tap)?;
+                for pkt in init.packets_to_send {
+                    socket.send(&pkt).await.ctx(TurnClientError::Io, |e| {
+                        frame!("turn.dtls.handshake_send").with_reason(e.diagnostic())
+                    })?;
+                }
+                let mut hbuf = [0u8; 4096];
+                while !dtls.is_connected() {
+                    let step = dtls
+                        .next_timeout()
+                        .map(|d| tokio::time::Instant::from_std(d).min(deadline))
+                        .unwrap_or(deadline);
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(step) => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(TurnClientError::Timeout { operation: TurnOperation::Allocate });
+                            }
+                            for pkt in dtls.handle_timeout(Instant::now(), &mut tap)?.packets_to_send {
+                                let _ = socket.send(&pkt).await;
+                            }
+                        }
+                        recv = socket.recv(&mut hbuf) => {
+                            let n = recv.ctx(TurnClientError::Io, |e| {
+                                frame!("turn.dtls.handshake_recv").with_reason(e.diagnostic())
+                            })?;
+                            let out = dtls.handle_packet(Instant::now(), &hbuf[..n], &mut tap)?;
+                            for pkt in out.packets_to_send {
+                                let _ = socket.send(&pkt).await;
+                            }
+                            if out.closed {
+                                return Err(TurnClientError::Closed);
+                            }
+                        }
+                    }
+                }
+                ControlIo::Dtls {
+                    socket,
+                    dtls: Box::new(dtls),
+                }
+            }
+            TurnControlTransport::Tcp | TurnControlTransport::Tls => {
+                let host = server_name
+                    .as_deref()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| server_addr.ip().to_string());
+                let tls_opt = (control_transport == TurnControlTransport::Tls).then_some(&tls);
+                let conn = Dialer::new(connect_timeout, tls_opt)
+                    .connect(&host, server_addr.port(), &mut tap)
+                    .await?;
+                ControlIo::Stream(Framed::new(conn.stream, MessageFramed))
+            }
+        };
+
         let mut engine = TurnClientEngine::new(config);
         let seq = TapSequencer::new();
 
@@ -138,12 +558,9 @@ impl<T: WireTap> TurnClientSession<T> {
             .ctx(TurnClientError::Encoding, |e| {
                 frame!("turn.allocate").with_reason(e.diagnostic())
             })?;
-        socket
-            .send_to(&initial_pkt, server_addr)
-            .await
-            .ctx(TurnClientError::Io, |e| {
-                frame!("turn.allocate_send", bytes = initial_pkt.len()).with_reason(e.diagnostic())
-            })?;
+        control
+            .send_bytes(server_addr, &initial_pkt, &mut tap)
+            .await?;
         obs.on_tx_bytes(initial_pkt.len());
         if T::ENABLED {
             tap.on_event(
@@ -163,22 +580,16 @@ impl<T: WireTap> TurnClientSession<T> {
                 .next_timeout()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
             let poll = tokio::select! {
-                recv = socket.recv_from(&mut recv_buf) => {
-                    let (n, src) = recv.ctx(TurnClientError::Io, |e|
-                        frame!("turn.allocate_receive").with_reason(e.diagnostic()))?;
-                    obs.on_rx_bytes(n);
-                    engine.handle_packet(Instant::now(), src, &recv_buf[..n])
+                recv = control.recv_packet(&mut recv_buf, server_addr, &mut tap) => {
+                    let (src, bytes) = recv?;
+                    obs.on_rx_bytes(bytes.len());
+                    engine.handle_packet(Instant::now(), src, &bytes)
                 }
                 _ = tokio::time::sleep_until(next_deadline.into()) =>
                     engine.handle_timeout(Instant::now()),
             };
             for tx in &poll.transmits {
-                socket
-                    .send_to(tx, server_addr)
-                    .await
-                    .ctx(TurnClientError::Io, |e| {
-                        frame!("turn.allocate_retry", bytes = tx.len()).with_reason(e.diagnostic())
-                    })?;
+                control.send_bytes(server_addr, tx, &mut tap).await?;
                 obs.on_tx_bytes(tx.len());
             }
             let mut allocated = None;
@@ -216,18 +627,32 @@ impl<T: WireTap> TurnClientSession<T> {
             }
         };
 
+        let (r, n) = engine.realm_nonce();
+        let realm_nonce = Arc::new(Mutex::new((r.map(str::to_owned), n.map(str::to_owned))));
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (inbound_tx, inbound_rx) = mpsc::channel(128);
         let handle = TurnClientHandle {
             relayed_addr,
             mapped_addr,
+            server_addr,
+            control_transport,
+            username,
+            password,
+            server_name,
+            tls,
+            connect_timeout,
+            realm_nonce: realm_nonce.clone(),
             cmd_tx,
         };
         let session = Self {
-            socket,
+            control,
             engine,
             cmd_rx,
             inbound_tx,
+            attempts_tx: None,
+            pending_connects: VecDeque::new(),
+            pending_perms: VecDeque::new(),
+            realm_nonce,
             tap,
             obs,
             seq,
@@ -267,8 +692,7 @@ impl<T: WireTap> TurnClientSession<T> {
                                 .ctx(TurnClientError::Encoding, |e|
                                     frame!("turn.relay", bytes = payload.len(), channel_bound = ch.is_some()).with_reason(e.diagnostic()))?;
                             for pkt in &pkts {
-                                self.socket.send_to(pkt, server_addr).await.ctx(TurnClientError::Io, |e|
-                                    frame!("turn.relay_send", bytes = pkt.len()).with_reason(e.diagnostic()))?;
+                                self.control.send_bytes(server_addr, pkt, &mut self.tap).await?;
                                 self.obs.on_tx_bytes(pkt.len());
                             }
                             if T::ENABLED {
@@ -287,12 +711,40 @@ impl<T: WireTap> TurnClientSession<T> {
                                 );
                             }
                         }
+                        Some(TurnSessionCommand::CreatePermission { peer_ip, reply }) => {
+                            let now = Instant::now();
+                            match self.engine.ensure_permission(now, peer_ip) {
+                                Ok(Some(pkt)) => {
+                                    self.control.send_bytes(server_addr, &pkt, &mut self.tap).await?;
+                                    self.obs.on_tx_bytes(pkt.len());
+                                    self.pending_perms.push_back((peer_ip, reply));
+                                }
+                                Ok(None) => {
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err.into()));
+                                }
+                            }
+                        }
+                        Some(TurnSessionCommand::Connect { peer_addr, reply }) => {
+                            let now = Instant::now();
+                            match self.engine.start_connect(now, peer_addr) {
+                                Ok(pkt) => {
+                                    self.control.send_bytes(server_addr, &pkt, &mut self.tap).await?;
+                                    self.obs.on_tx_bytes(pkt.len());
+                                    self.pending_connects.push_back((peer_addr, reply));
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(err.into()));
+                                }
+                            }
+                        }
                         Some(TurnSessionCommand::Deallocate) | None => {
                             let now = Instant::now();
                             if let Some(pkt) = self.engine.start_deallocate(now)
                                 .ctx(TurnClientError::Encoding, |e| frame!("turn.deallocate").with_reason(e.diagnostic()))? {
-                                self.socket.send_to(&pkt, server_addr).await.ctx(TurnClientError::Io, |e|
-                                    frame!("turn.deallocate_send", bytes = pkt.len()).with_reason(e.diagnostic()))?;
+                                self.control.send_bytes(server_addr, &pkt, &mut self.tap).await?;
                                 self.obs.on_tx_bytes(pkt.len());
                             }
                             if T::ENABLED {
@@ -310,12 +762,11 @@ impl<T: WireTap> TurnClientSession<T> {
                         }
                     }
                 }
-                recv = self.socket.recv_from(&mut recv_buf) => {
-                    let (n, src) = recv.ctx(TurnClientError::Io, |e|
-                        frame!("turn.receive").with_reason(e.diagnostic()))?;
-                    self.obs.on_rx_bytes(n);
+                recv = self.control.recv_packet(&mut recv_buf, server_addr, &mut self.tap) => {
+                    let (src, bytes) = recv?;
+                    self.obs.on_rx_bytes(bytes.len());
                     let now = Instant::now();
-                    let poll = self.engine.handle_packet(now, src, &recv_buf[..n]);
+                    let poll = self.engine.handle_packet(now, src, &bytes);
                     if self.dispatch_poll(now, server_addr, poll).await? {
                         return Ok(());
                     }
@@ -338,17 +789,51 @@ impl<T: WireTap> TurnClientSession<T> {
         poll: TurnClientPoll,
     ) -> TurnClientResult<bool> {
         for tx in &poll.transmits {
-            self.socket
-                .send_to(tx, server_addr)
-                .await
-                .ctx(TurnClientError::Io, |e| {
-                    frame!("turn.control_send", bytes = tx.len()).with_reason(e.diagnostic())
-                })?;
+            self.control
+                .send_bytes(server_addr, tx, &mut self.tap)
+                .await?;
             self.obs.on_tx_bytes(tx.len());
+        }
+        let (r, n) = self.engine.realm_nonce();
+        if r.is_some() || n.is_some() {
+            *self.realm_nonce.lock().unwrap_or_else(|e| e.into_inner()) =
+                (r.map(str::to_owned), n.map(str::to_owned));
         }
         for ev in poll.events {
             self.obs.on_event(now, &self.engine, &ev);
             match ev {
+                TurnClientEvent::PermissionCreated { peer_ip } => {
+                    if let Some(pos) = self.pending_perms.iter().position(|(ip, _)| *ip == peer_ip)
+                        && let Some((_, reply)) = self.pending_perms.remove(pos)
+                    {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                TurnClientEvent::Connected {
+                    connection_id,
+                    peer_addr,
+                    ..
+                } => {
+                    if let Some(pos) = self
+                        .pending_connects
+                        .iter()
+                        .position(|(addr, _)| *addr == peer_addr)
+                        && let Some((_, reply)) = self.pending_connects.remove(pos)
+                    {
+                        let _ = reply.send(Ok(connection_id));
+                    }
+                }
+                TurnClientEvent::ConnectionAttempt {
+                    connection_id,
+                    peer_addr,
+                } => {
+                    if let Some(ref tx) = self.attempts_tx {
+                        let _ = tx.try_send(TcpConnectionAttempt {
+                            connection_id,
+                            peer_addr,
+                        });
+                    }
+                }
                 TurnClientEvent::PeerData { peer_addr, data } => {
                     let payload = Bytes::from(data);
                     if T::ENABLED {
@@ -407,7 +892,33 @@ impl<T: WireTap> TurnClientSession<T> {
                     }
                 }
                 TurnClientEvent::Closed => return Ok(true),
-                TurnClientEvent::Failed { error } => return Err(error),
+                TurnClientEvent::Failed { error } => {
+                    if let TurnClientError::Rejected {
+                        operation: TurnOperation::Connect,
+                        ..
+                    }
+                    | TurnClientError::Timeout {
+                        operation: TurnOperation::Connect,
+                    } = error
+                        && let Some((_, reply)) = self.pending_connects.pop_front()
+                    {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                    if let TurnClientError::Rejected {
+                        operation: TurnOperation::CreatePermission,
+                        ..
+                    }
+                    | TurnClientError::Timeout {
+                        operation: TurnOperation::CreatePermission,
+                    } = error
+                        && let Some((_, reply)) = self.pending_perms.pop_front()
+                    {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                    return Err(error);
+                }
                 _ => {}
             }
         }

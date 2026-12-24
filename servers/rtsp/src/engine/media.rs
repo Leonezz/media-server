@@ -10,7 +10,9 @@ use rtp_formats::{
     packet::RtpTrivialPacket,
     rtcp::{RtcpPacket, feedback::RtcpFeedbackPacket},
 };
-use rtp_session::{clock::ClockAnchor, mux::RtpFeedbackEvent, track_engine::RtpTrackEngine};
+use rtp_session::{
+    clock::ClockAnchor, mux::RtpFeedbackEvent, srtp::SrtpContextPair, track_engine::RtpTrackEngine,
+};
 use rtsp_formats::{header::transport::TransportHeader, interleaved::RtspInterleavedPacket};
 use sdp_formats::session::{SDPBandwidthType, SDPMediaDescription, SDPMediaType};
 use stream_center::gop::{CodedVideoTiming, MediaFrame};
@@ -95,6 +97,7 @@ pub(super) struct RtspTrackState {
     pub(super) media_type: SDPMediaType,
     pub(super) interleaved: Option<(u8, u8)>,
     pub(super) rtp_engine: RtpTrackEngine,
+    pub(super) srtp: Option<SrtpContextPair>,
     drops: rtp_session::errors::PacketDrops,
     pub(super) udp_drop_samplers: TrackUdpDropSamplers,
     pub(super) report_pending: bool,
@@ -117,6 +120,18 @@ impl RtspTrackState {
     ) -> RtspServerResult<Self> {
         let now = anchor.mono;
         let fmtp = &plan.fmtp;
+        let (srtp, mtu) = match plan.srtp {
+            Some((profile, ref key_salt)) => {
+                let pair = SrtpContextPair::from_sdes_master(profile, key_salt).map_err(|_| {
+                    RtspServerError::InvalidTransport("invalid SRTP key material".to_owned())
+                })?;
+                (
+                    Some(pair),
+                    DEFAULT_RTSP_RTP_MTU.saturating_sub(profile.rtp_tag_len()),
+                )
+            }
+            None => (None, DEFAULT_RTSP_RTP_MTU),
+        };
         let pipeline = if plan.is_record {
             TrackCodecPipeline::Record(Box::new(RtpIngestTrackEngine::from_sdp(
                 plan.media_sdp.media_line.media_type.clone(),
@@ -130,7 +145,7 @@ impl RtspTrackState {
                 local_ssrc,
                 &plan.rtpmap,
                 fmtp.as_ref(),
-                DEFAULT_RTSP_RTP_MTU,
+                mtu,
             )?)
         };
 
@@ -178,6 +193,7 @@ impl RtspTrackState {
                 None
             },
             rtp_engine,
+            srtp,
             drops: Default::default(),
             udp_drop_samplers: Default::default(),
             report_pending: false,
@@ -494,6 +510,29 @@ impl RtspServerEngine {
     ) -> RtspServerResult<()> {
         let Some(track) = self.tracks.get_mut(track_index) else {
             return Ok(());
+        };
+        let decrypted;
+        let data = if let Some(ref mut srtp) = track.srtp {
+            let res = if is_rtcp {
+                srtp.inbound.unprotect_rtcp(data)
+            } else {
+                srtp.inbound.unprotect_rtp(data)
+            };
+            match res {
+                Ok(plain) => {
+                    decrypted = plain;
+                    decrypted.as_slice()
+                }
+                Err(err) => {
+                    let err = rtp_session::errors::RtpSessionError::from(err);
+                    track
+                        .drops
+                        .malformed(track_index, is_rtcp, data.len(), &err);
+                    return Ok(());
+                }
+            }
+        } else {
+            data
         };
 
         if is_rtcp {

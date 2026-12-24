@@ -111,6 +111,10 @@ pub enum AllocationCommand {
         address_family: Option<iana_formats::address_family::AddressFamily>,
         result_tx: oneshot::Sender<TurnSessionResult<Duration>>,
     },
+    Connect {
+        peer_addr: SocketAddr,
+        result_tx: oneshot::Sender<TurnSessionResult<u32>>,
+    },
 }
 
 impl fmt::Display for AllocationCommand {
@@ -142,6 +146,7 @@ impl fmt::Display for AllocationCommand {
                 data.application_data.len()
             ),
             Self::Refresh { lifetime, .. } => write!(f, "Refresh(lifetime={:?})", lifetime),
+            Self::Connect { peer_addr, .. } => write!(f, "Connect(peer={})", peer_addr),
         }
     }
 }
@@ -160,6 +165,10 @@ pub enum AllocationEvent {
         icmp_type: u8,
         icmp_code: u8,
         mtu: Option<u32>,
+    },
+    ConnectionAttempt {
+        connection_id: u32,
+        peer_addr: SocketAddr,
     },
 }
 
@@ -304,6 +313,13 @@ impl Allocation {
                                 continue;
                             };
                             self.relay_to_peer(peer_addr, &cd.application_data, true, &mut send_failures).await;
+                        }
+                        AllocationCommand::Connect { result_tx, .. } => {
+                            reply(
+                                result_tx,
+                                Err(TurnSessionError::InvalidAllocate),
+                                "connect",
+                            );
                         }
                         AllocationCommand::Refresh {
                             lifetime,

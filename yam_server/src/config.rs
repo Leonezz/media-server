@@ -1,20 +1,27 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
+use client_utils::tls::ClientTlsConfig;
 use http_server::sessions::{
     cmaf_packager::{CmafPackagerConfig, CmafPackagerConfigError},
     httpfmp4::session::HttpFmp4SessionConfig,
 };
-use moq_server::config::{CertificateSource, MoqServerConfig};
+use moq_server::config::MoqServerConfig;
 use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
 use observability::{OtlpConfig, OtlpEndpoint};
 use rist_proto::RistProfile;
 use rist_server::{RistServerConfig, RistServerMode};
 use rtmp_server::config::{ChunkSize, RtmpSessionConfig};
-use server_utils::auth::{AdmissionService, PlayIntent};
+use rustls::RootCertStore;
+use rustls_pki_types::{CertificateDer, pem::PemObject};
+use server_utils::{
+    auth::{AdmissionService, PlayIntent},
+    tls::CertificateSource,
+};
 use srt_formats::KmKeyLen;
 use srt_proto::Passphrase;
 use srt_server::SrtServerConfig;
@@ -54,8 +61,22 @@ pub(crate) struct Service<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TcpEndpoint {
     Http,
+    Https,
     Rtmp,
+    Rtmps,
     Rtsp,
+    Rtsps,
+}
+
+pub(crate) struct TlsEndpointConfig {
+    pub addr: SocketAddr,
+    pub certificate: CertificateSource,
+}
+
+pub(crate) struct HttpsEndpointConfig {
+    pub addr: SocketAddr,
+    pub certificate: CertificateSource,
+    pub http3_enable: bool,
 }
 
 pub struct AppConfig {
@@ -65,11 +86,14 @@ pub struct AppConfig {
     relay_origin: &'static str,
     logger: LoggerSection,
     pub(crate) rtmp_server: Service<SocketAddr>,
+    pub(crate) rtmps_server: Service<TlsEndpointConfig>,
     pub(crate) rtmp_session: RtmpSessionConfig,
     pub(crate) http_server: Service<SocketAddr>,
+    pub(crate) https_server: Service<HttpsEndpointConfig>,
     pub(crate) httpfmp4_config: HttpFmp4SessionConfig,
     pub(crate) cmaf_packager: CmafPackagerConfig,
     pub(crate) rtsp_server: Service<SocketAddr>,
+    pub(crate) rtsps_server: Service<TlsEndpointConfig>,
     pub(crate) webrtc_server: Service<WebRtcServerConfig>,
     pub(crate) moq_server: Service<MoqServerConfig>,
     pub(crate) srt_server: Service<SrtServerConfig>,
@@ -85,18 +109,21 @@ impl AppConfig {
         endpoint: TcpEndpoint,
         listener: tokio::net::TcpListener,
     ) -> AppResult<Self> {
-        let expected = match endpoint {
-            TcpEndpoint::Http => &self.http_server,
-            TcpEndpoint::Rtmp => &self.rtmp_server,
-            TcpEndpoint::Rtsp => &self.rtsp_server,
+        let (enabled, expected_addr) = match endpoint {
+            TcpEndpoint::Http => (self.http_server.enable, self.http_server.config),
+            TcpEndpoint::Https => (self.https_server.enable, self.https_server.config.addr),
+            TcpEndpoint::Rtmp => (self.rtmp_server.enable, self.rtmp_server.config),
+            TcpEndpoint::Rtmps => (self.rtmps_server.enable, self.rtmps_server.config.addr),
+            TcpEndpoint::Rtsp => (self.rtsp_server.enable, self.rtsp_server.config),
+            TcpEndpoint::Rtsps => (self.rtsps_server.enable, self.rtsps_server.config.addr),
         };
         let actual = listener
             .local_addr()
             .map_err(|error| AppError::service("TCP", "adopt_listener", error))?;
         if self.listeners.contains_key(&endpoint)
-            || !expected.enable
-            || actual.ip() != expected.config.ip()
-            || (expected.config.port() != 0 && actual.port() != expected.config.port())
+            || !enabled
+            || actual.ip() != expected_addr.ip()
+            || (expected_addr.port() != 0 && actual.port() != expected_addr.port())
         {
             return Err(AppError::InvalidConfig {
                 field: format!("{endpoint:?}"),
@@ -159,8 +186,11 @@ impl AppConfig {
         };
         if ![
             self.http_server.enable,
+            self.https_server.enable,
             self.rtmp_server.enable,
+            self.rtmps_server.enable,
             self.rtsp_server.enable,
+            self.rtsps_server.enable,
             self.webrtc_server.enable,
             self.moq_server.enable,
             self.srt_server.enable,
@@ -172,10 +202,10 @@ impl AppConfig {
         {
             return Err(invalid("services", "at least one service is required"));
         }
-        if self.webrtc_server.enable && !self.http_server.enable {
+        if self.webrtc_server.enable && !self.http_server.enable && !self.https_server.enable {
             return Err(invalid(
                 "webrtc_server.enable",
-                "WebRTC requires the HTTP signaling endpoint",
+                "WebRTC requires the HTTP or HTTPS signaling endpoint",
             ));
         }
         let Some(access) = &self.access else {
@@ -186,12 +216,29 @@ impl AppConfig {
         };
         let service = access.clone();
         let tcp = [
-            ("rtmp", &self.rtmp_server),
-            ("rtsp", &self.rtsp_server),
-            ("http", &self.http_server),
+            ("rtmp", self.rtmp_server.enable, self.rtmp_server.config),
+            (
+                "rtmps",
+                self.rtmps_server.enable,
+                self.rtmps_server.config.addr,
+            ),
+            ("rtsp", self.rtsp_server.enable, self.rtsp_server.config),
+            (
+                "rtsps",
+                self.rtsps_server.enable,
+                self.rtsps_server.config.addr,
+            ),
+            ("http", self.http_server.enable, self.http_server.config),
+            (
+                "https",
+                self.https_server.enable,
+                self.https_server.config.addr,
+            ),
         ];
-        for (_, listener) in tcp.iter().filter(|(_, entry)| entry.enable) {
-            self.check_relay_listener(RelayListener::Tcp(listener.config))?;
+        for (_, enabled, addr) in tcp.iter() {
+            if *enabled {
+                self.check_relay_listener(RelayListener::Tcp(*addr))?;
+            }
         }
         if let Some(moq) = self.moq() {
             self.check_relay_listener(RelayListener::Moq(SocketAddr::new(moq.address, moq.port)))?;
@@ -216,8 +263,8 @@ impl AppConfig {
         }
         for (protocol, ip) in tcp
             .into_iter()
-            .filter(|(_, listener)| listener.enable)
-            .map(|(name, listener)| (name, listener.config.ip()))
+            .filter(|(_, enabled, _)| *enabled)
+            .map(|(name, _, addr)| (name, addr.ip()))
             .chain(self.webrtc().map(|s| ("webrtc", s.address)))
             .chain(self.moq().map(|s| ("moq", s.address)))
             .chain(self.srt().map(|s| ("srt", s.address)))
@@ -387,6 +434,17 @@ impl TryFrom<RawAppConfig> for AppConfig {
                     raw.get("rtmp_server.port", 1935)?,
                 ),
             },
+            rtmps_server: Service {
+                enable: raw.get("rtmps_server.enable", false)?,
+                config: TlsEndpointConfig {
+                    addr: SocketAddr::new(
+                        raw.get("rtmps_server.address", any)?,
+                        raw.get("rtmps_server.port", 1936)?,
+                    ),
+                    certificate: raw
+                        .certificate_source("rtmps_server.cert_path", "rtmps_server.key_path")?,
+                },
+            },
             rtmp_session: RtmpSessionConfig {
                 chunk_size,
                 write_timeout_ms: raw.get("rtmp_server.write_timeout_ms", 10_000)?,
@@ -399,6 +457,18 @@ impl TryFrom<RawAppConfig> for AppConfig {
                     raw.get("http_server.port", 8000)?,
                 ),
             },
+            https_server: Service {
+                enable: raw.get("https_server.enable", false)?,
+                config: HttpsEndpointConfig {
+                    addr: SocketAddr::new(
+                        raw.get("https_server.address", any)?,
+                        raw.get("https_server.port", 8443)?,
+                    ),
+                    certificate: raw
+                        .certificate_source("https_server.cert_path", "https_server.key_path")?,
+                    http3_enable: raw.get("https_server.http3_enable", false)?,
+                },
+            },
             httpfmp4_config: raw.httpfmp4()?,
             cmaf_packager: raw.cmaf_packager()?,
             rtsp_server: Service {
@@ -407,6 +477,17 @@ impl TryFrom<RawAppConfig> for AppConfig {
                     raw.get("rtsp_server.address", any)?,
                     raw.get("rtsp_server.port", 8554)?,
                 ),
+            },
+            rtsps_server: Service {
+                enable: raw.get("rtsps_server.enable", false)?,
+                config: TlsEndpointConfig {
+                    addr: SocketAddr::new(
+                        raw.get("rtsps_server.address", any)?,
+                        raw.get("rtsps_server.port", 322)?,
+                    ),
+                    certificate: raw
+                        .certificate_source("rtsps_server.cert_path", "rtsps_server.key_path")?,
+                },
             },
             webrtc_server: Service {
                 enable: raw.get("webrtc_server.enable", false)?,
@@ -533,6 +614,24 @@ impl RawAppConfig {
             })
     }
 
+    fn certificate_source(
+        &self,
+        cert_key: &'static str,
+        key_key: &'static str,
+    ) -> AppResult<CertificateSource> {
+        let cert = self.value(cert_key).filter(|v| !v.is_empty());
+        let key = self.value(key_key).filter(|v| !v.is_empty());
+        CertificateSource::try_from((cert.map(Into::into), key.map(Into::into))).map_err(|error| {
+            let field = if cert.is_none() { key_key } else { cert_key };
+            self.invalid_value(
+                field,
+                "specify both certificate and private key paths or neither",
+                error,
+                reason!("tls.certificate_pair"),
+            )
+        })
+    }
+
     fn webrtc(&self, address: IpAddr) -> AppResult<WebRtcServerConfig> {
         let defaults = WebRtcServerConfig::default();
         let announced_ips = self
@@ -549,6 +648,66 @@ impl RawAppConfig {
                     cause,
                 )
             })?;
+        let ice_insecure = self.get("webrtc_server.ice_insecure", false)?;
+        let ice_ca_cert = self
+            .value("webrtc_server.ice_ca_cert")
+            .filter(|v| !v.is_empty());
+        if ice_insecure && ice_ca_cert.is_some() {
+            return Err(self.error(
+                "webrtc_server.ice_ca_cert",
+                "cannot combine ice_ca_cert with ice_insecure",
+            ));
+        }
+        let ice_tls = if ice_insecure {
+            ClientTlsConfig::insecure()
+        } else if let Some(path) = ice_ca_cert {
+            use std::io::Read as _;
+            let file = std::fs::File::open(path).map_err(|error| {
+                let cause = error.diagnostic_or("io.failure");
+                self.invalid_value(
+                    "webrtc_server.ice_ca_cert",
+                    "could not read CA certificate file",
+                    error,
+                    cause,
+                )
+            })?;
+            let mut bytes = Vec::new();
+            file.take(1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| {
+                    let cause = error.diagnostic_or("io.failure");
+                    self.invalid_value(
+                        "webrtc_server.ice_ca_cert",
+                        "could not read CA certificate file",
+                        error,
+                        cause,
+                    )
+                })?;
+            if bytes.len() > 1024 * 1024 {
+                return Err(self.error(
+                    "webrtc_server.ice_ca_cert",
+                    "CA certificate file exceeds 1 MiB limit",
+                ));
+            }
+            let mut roots = RootCertStore::empty();
+            for entry in CertificateDer::pem_slice_iter(&bytes) {
+                let cert = entry.map_err(|_| {
+                    self.error("webrtc_server.ice_ca_cert", "invalid PEM certificate")
+                })?;
+                roots.add(cert).map_err(|_| {
+                    self.error("webrtc_server.ice_ca_cert", "invalid CA certificate")
+                })?;
+            }
+            if roots.is_empty() {
+                return Err(self.error(
+                    "webrtc_server.ice_ca_cert",
+                    "CA certificate file contains no certificates",
+                ));
+            }
+            ClientTlsConfig::with_roots(Arc::new(roots))
+        } else {
+            ClientTlsConfig::default()
+        };
         Ok(WebRtcServerConfig {
             address: self.get("webrtc_server.address", address)?,
             port: self.get("webrtc_server.port", defaults.port)?,
@@ -566,6 +725,7 @@ impl RawAppConfig {
             )?,
             ice_timeout_ms: self.get("webrtc_server.ice_timeout_ms", defaults.ice_timeout_ms)?,
             ice_servers: self.get("webrtc_server.ice_servers", defaults.ice_servers)?,
+            ice_tls,
         })
     }
 

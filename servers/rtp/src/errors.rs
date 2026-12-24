@@ -8,6 +8,8 @@ pub enum RtpSessionError {
     IoError(#[from] io::Error),
     #[error("RTP format error: {0}")]
     RtpFormatError(#[from] rtp_formats::errors::RtpError),
+    #[error("SRTP error: {0}")]
+    Srtp(#[from] crate::srtp::SrtpError),
 }
 
 impl Diagnostic for RtpSessionError {
@@ -15,6 +17,7 @@ impl Diagnostic for RtpSessionError {
         match self {
             Self::IoError(e) => e.diagnostic(),
             Self::RtpFormatError(e) => e.diagnostic(),
+            Self::Srtp(e) => e.diagnostic(),
         }
     }
 }

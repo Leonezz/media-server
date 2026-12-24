@@ -12,6 +12,7 @@ crate-type = ["lib"]
 [dependencies]
 media-standards = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
+base64 = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
 tokio-util = { workspace = true, features = ["full"] }

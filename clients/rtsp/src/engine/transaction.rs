@@ -346,7 +346,9 @@ impl RtspClientEngine {
             self.pending_write_since = Some(now);
         }
         if T::ENABLED {
-            let raw_bytes = Bytes::copy_from_slice(&self.out_buf[start..]);
+            let raw_bytes = super::dialog::redact_sdes_crypto_bytes(Bytes::copy_from_slice(
+                &self.out_buf[start..],
+            ));
             tap.on_event(
                 now,
                 TapEvent::Signaling(TapSignalingEvent::RtspControl {

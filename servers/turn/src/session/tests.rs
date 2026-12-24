@@ -49,6 +49,7 @@ fn session(port: u16, pool: &Reservations) -> Session {
         Arc::new(StunAuthenticator::new(Arc::new(RequireIntegrity))),
         addresses,
         pool.clone(),
+        PendingTcpConnections::default(),
         mpsc::channel(1).0,
         mpsc::channel(1).1,
     )

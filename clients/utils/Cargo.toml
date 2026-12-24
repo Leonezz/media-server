@@ -24,14 +24,17 @@ hyper-client = [
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 base64 = { workspace = true }
+dimpl = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-hyper = { workspace = true, optional = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, optional = true, features = ["tokio", "client", "http1"] }
+hyper = { workspace = true, optional = true, features = ["client", "http1", "http2"] }
+hyper-util = { workspace = true, optional = true, features = ["tokio", "client", "http1", "http2"] }
 md-5 = { workspace = true }
+p256 = { workspace = true }
 rand = { workspace = true }
+rcgen = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
@@ -49,5 +52,3 @@ media-core = { workspace = true, optional = true }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-p256 = { workspace = true }
-rcgen = { workspace = true }

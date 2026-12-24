@@ -13,7 +13,7 @@ use std::{
 
 use iana_formats::{
     address_family::{AddressFamily, AddressFamilyStatic, IPv4, IPv6},
-    protocol_numbers::{ProtocolNumberStatic, UDP},
+    protocol_numbers::{Protocol, ProtocolNumberStatic, TCP, UDP},
 };
 use server_utils::auth::{
     AuthProtocol, RequestMeta, StunAction, StunAuthError, StunAuthRequest, StunSecret,
@@ -30,9 +30,12 @@ use stun_formats::{
 use stun_server::engine::{StunServerEngine, StunValidationError};
 use tokio_util::bytes::BytesMut;
 use turn_formats::{
-    attributes::rfc8656::{
-        AdditionalAddressFamily, ChannelNumber, Data, DontFragment, EvenPort, Icmp, Lifetime,
-        RequestedAddressFamily, RequestedTransport, ReservationToken, XorPeerAddress,
+    attributes::{
+        rfc6062::ConnectionId,
+        rfc8656::{
+            AdditionalAddressFamily, ChannelNumber, Data, DontFragment, EvenPort, Icmp, Lifetime,
+            RequestedAddressFamily, RequestedTransport, ReservationToken, XorPeerAddress,
+        },
     },
     channel_data::ChannelData,
     message::Message,
@@ -55,6 +58,7 @@ pub const TURN_KNOWN_REQUIRED_ATTRS: &[u16] = &[
     RequestedTransport::ATTR_TYPE,
     DontFragment::ATTR_TYPE,
     ReservationToken::ATTR_TYPE,
+    ConnectionId::ATTR_TYPE,
 ];
 
 pub enum TurnAuthVerdict {
@@ -79,6 +83,7 @@ pub(crate) enum AllocateDecision {
 }
 
 pub(crate) struct TurnAllocatePlan {
+    pub transport: Protocol,
     pub target: AllocationTarget,
     pub lifetime: Duration,
 }
@@ -128,6 +133,7 @@ pub struct TurnSendPlan {
 pub struct TurnServerSessionEngine {
     fivetuple: FiveTuple,
     allocated_families: HashSet<AddressFamily>,
+    allocated_transport: Option<Protocol>,
     // One successful Allocate per five-tuple. Keep the signed reply, never the key.
     allocate_reply: Option<StunMessage>,
     authenticated_username: Option<String>,
@@ -138,6 +144,7 @@ impl TurnServerSessionEngine {
         Self {
             fivetuple,
             allocated_families: HashSet::new(),
+            allocated_transport: None,
             allocate_reply: None,
             authenticated_username: None,
         }
@@ -175,6 +182,7 @@ impl TurnServerSessionEngine {
         }
         if self.allocated_families.is_empty() {
             self.authenticated_username = None;
+            self.allocated_transport = None;
             return true;
         }
         false
@@ -291,14 +299,22 @@ impl TurnServerSessionEngine {
             .transpose()?
             .ok_or(TurnSessionError::InvalidAllocate)?
             .protocol();
-        if protocol != UDP::PROTOCOL {
+        if protocol != UDP::PROTOCOL && protocol != TCP::PROTOCOL {
             return Err(TurnSessionError::UnsupportedProtocol(protocol));
         }
-
         let token = message.get_attr::<ReservationToken>().transpose()?;
         let required = message.get_attr::<RequestedAddressFamily>().transpose()?;
         let additional = message.get_attr::<AdditionalAddressFamily>().transpose()?;
         let even = message.get_attr::<EvenPort>().transpose()?;
+        if protocol == TCP::PROTOCOL
+            && (self.fivetuple.protocol() != TCP::PROTOCOL
+                || message.has_attr::<DontFragment>()
+                || token.is_some()
+                || even.is_some()
+                || additional.is_some())
+        {
+            return Err(TurnSessionError::InvalidAllocate);
+        }
         let target = match (token, required, additional, even) {
             (Some(token), None, None, None) => AllocationTarget::Reserved(token),
             (None, None, Some(extra), even)
@@ -329,6 +345,7 @@ impl TurnServerSessionEngine {
             .unwrap_or(DEFAULT_ALLOCATION_LIFETIME)
             .clamp(DEFAULT_ALLOCATION_LIFETIME, MAX_ALLOCATION_LIFETIME);
         Ok(AllocateDecision::Prepare(TurnAllocatePlan {
+            transport: protocol,
             target,
             lifetime,
         }))
@@ -340,9 +357,20 @@ impl TurnServerSessionEngine {
         addresses: impl Iterator<Item = SocketAddr>,
         reply: &StunMessage,
     ) {
+        self.commit_allocate_with_transport(username, UDP::PROTOCOL, addresses, reply);
+    }
+
+    pub(crate) fn commit_allocate_with_transport(
+        &mut self,
+        username: Option<String>,
+        transport: Protocol,
+        addresses: impl Iterator<Item = SocketAddr>,
+        reply: &StunMessage,
+    ) {
         self.allocate_reply = Some(reply.clone());
         self.allocated_families
             .extend(addresses.map(|a| iana_formats::address_family::for_address(&a)));
+        self.allocated_transport = Some(transport);
         self.authenticated_username = username;
     }
 
@@ -444,6 +472,9 @@ impl TurnServerSessionEngine {
                 local: self.fivetuple.local_addr(),
             });
         }
+        if self.allocated_transport == Some(TCP::PROTOCOL) {
+            return Err(TurnSessionError::InvalidAllocate);
+        }
         let channel_number = message
             .get_attr::<ChannelNumber>()
             .transpose()?
@@ -481,6 +512,56 @@ impl TurnServerSessionEngine {
     ) -> TurnSessionResult<StunMessage> {
         Ok(StunMessage::success_response(request)
             .finish(Signing::fingerprint().with_optional_integrity_key(signing_key.as_deref()))?)
+    }
+
+    pub fn prepare_connect(
+        &self,
+        message: &StunMessage,
+    ) -> TurnSessionResult<(AddressFamily, SocketAddr)> {
+        if !matches!(message.message_class(), MessageClass::Request) {
+            return Err(TurnSessionError::ExpectRequest);
+        }
+        if self.allocated_families.is_empty() {
+            return Err(TurnSessionError::AllocationMismatch {
+                remote: self.fivetuple.remote_addr(),
+                local: self.fivetuple.local_addr(),
+            });
+        }
+        if self.allocated_transport != Some(TCP::PROTOCOL) {
+            return Err(TurnSessionError::InvalidAllocate);
+        }
+        let peer_addr = message
+            .get_attr::<XorPeerAddress>()
+            .transpose()?
+            .ok_or(TurnSessionError::InvalidAllocate)?
+            .address();
+        let family = iana_formats::address_family::for_address(&peer_addr);
+        if !self.allocated_families.contains(&family) {
+            return Err(TurnSessionError::PeerAddressFamilyNotMatch(family));
+        }
+        Ok((family, peer_addr))
+    }
+
+    pub fn build_connect_response(
+        &self,
+        request: &StunMessage,
+        signing_key: Option<Vec<u8>>,
+        connection_id: u32,
+    ) -> TurnSessionResult<StunMessage> {
+        Ok(StunMessage::success_response(request)
+            .attr(&ConnectionId::new(connection_id))?
+            .finish(Signing::fingerprint().with_optional_integrity_key(signing_key.as_deref()))?)
+    }
+
+    pub fn wrap_connection_attempt(
+        connection_id: u32,
+        peer_addr: SocketAddr,
+    ) -> TurnSessionResult<Message> {
+        let msg = StunMessage::indication(methods::CONNECTION_ATTEMPT, TransactionId::new_random())
+            .attr(&ConnectionId::new(connection_id))?
+            .attr(&XorPeerAddress::new(peer_addr))?
+            .finish(Signing::default())?;
+        Ok(Message::Stun(msg))
     }
 
     /// Validate and extract a `SEND` Indication payload for relay dispatch.

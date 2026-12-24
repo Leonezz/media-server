@@ -6,10 +6,15 @@ use rtp_adapter::{
     errors::RtpAdapterError,
     sdp::{RtpMediaParameters, RtpTrackSpec},
 };
+use rtp_session::srtp::SrtpProfile;
 use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
 use sdp_formats::{
-    attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
-    session::{SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaType, Sdp},
+    attributes::{
+        SDPAttribute, crypto::SdpCryptoAttribute, fmtp::FormatParameters, rtpmap::RtpMap,
+    },
+    session::{
+        SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaProtocol, SDPMediaType, Sdp,
+    },
 };
 use url::Url;
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
@@ -27,6 +32,7 @@ pub struct RtspTrackDescriptor {
     pub rtpmap: RtpMap,
     pub fmtp: Option<FormatParameters>,
     pub bandwidth_kbps: Option<u64>,
+    pub crypto: Option<SdpCryptoAttribute>,
 }
 
 impl std::fmt::Debug for RtspTrackDescriptor {
@@ -35,6 +41,10 @@ impl std::fmt::Debug for RtspTrackDescriptor {
             .field("rtpmap", &self.rtpmap)
             .field("fmtp", &self.fmtp)
             .field("bandwidth_kbps", &self.bandwidth_kbps)
+            .field(
+                "srtp_suite",
+                &self.crypto.as_ref().map(|c| c.suite.as_str()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -141,6 +151,7 @@ pub fn parse_describe_presentation(
         let control_raw = media_control.as_ref().map(|c| c.url_to_str().to_owned());
         let setup_url = resolve_rtsp_control_url(&aggregate_url, media_control.as_ref())?;
         let bandwidth_kbps = extract_bandwidth_kbps(media);
+        let crypto = select_supported_sdes_crypto(media);
 
         tracks.push(RtspTrackDescriptor {
             media_type: media.media_line.media_type.clone(),
@@ -149,6 +160,7 @@ pub fn parse_describe_presentation(
             rtpmap,
             fmtp,
             bandwidth_kbps,
+            crypto,
         });
     }
 
@@ -181,6 +193,16 @@ pub fn build_announce_presentation(
     base_url: &Url,
     tracks_spec: &RtspPublishTracks,
 ) -> RtspClientResult<RtspPresentationPlan> {
+    build_announce_presentation_with_srtp(base_url, tracks_spec, false)
+}
+
+/// Build an `ANNOUNCE` presentation, optionally using `RTP/SAVPF` and fresh RFC 4568 SDES
+/// `a=crypto:` keys per track for RTSPS publishing.
+pub fn build_announce_presentation_with_srtp(
+    base_url: &Url,
+    tracks_spec: &RtspPublishTracks,
+    use_savpf: bool,
+) -> RtspClientResult<RtspPresentationPlan> {
     if tracks_spec.is_empty() {
         return Err(RtspClientError::NoSupportedMediaTracks);
     }
@@ -204,16 +226,25 @@ pub fn build_announce_presentation(
             .map(RtpMediaParameters::from_video_config),
     ];
     for (idx, params) in tracks.into_iter().flatten().enumerate() {
-        let media = params
+        let mut media = params
             .ctx(RtspClientError::BuildSdp, |e| {
                 frame!("rtsp.announce_track", media_index = idx).with_reason(e.diagnostic())
             })?
             .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative(format!("streamid={idx}")));
+        if use_savpf {
+            let mut key = vec![0u8; SrtpProfile::AeadAes128Gcm.master_key_salt_len()];
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
+            media = media.attribute(SDPAttribute::Crypto(SdpCryptoAttribute::new(
+                1,
+                SrtpProfile::AeadAes128Gcm.sdes_suite_name(),
+                key,
+            )));
+        }
         sdp_builder = sdp_builder.media_description(media);
     }
 
-    let sdp = sdp_builder
+    let mut sdp = sdp_builder
         .build()
         .ctx(RtspClientError::BuildSdp, |error| {
             frame!(
@@ -223,8 +254,23 @@ pub fn build_announce_presentation(
             )
             .with_reason(error.diagnostic())
         })?;
+    if use_savpf {
+        for media in &mut sdp.media_description {
+            media.media_line.protocol = SDPMediaProtocol::RtpSAvpF;
+        }
+    }
     let sdp_text = sdp.to_string();
     parse_describe_presentation(&sdp_text, base_url)
+}
+
+fn select_supported_sdes_crypto(media: &SDPMediaDescription) -> Option<SdpCryptoAttribute> {
+    media.attributes.iter().find_map(|attr| {
+        let SDPAttribute::Crypto(crypto) = attr else {
+            return None;
+        };
+        let profile = SrtpProfile::from_sdes_suite(&crypto.suite)?;
+        (crypto.key_salt.len() == profile.master_key_salt_len()).then(|| crypto.clone())
+    })
 }
 
 fn extract_session_control(sdp: &Sdp) -> Option<RtspSDPControl> {
