@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use stream_center::{events::PublicationId, stream_center::StreamCenterHandle};
+use stream_types::StreamIdentifier;
 use tokio::{
     sync::watch,
     task::JoinSet,
@@ -40,6 +41,22 @@ pub struct JobStatus {
     pub samples: u64,
     pub last_error: Option<&'static str>,
     pub retry_at: Option<Instant>,
+}
+
+/// Read-only descriptor and latest status. Retaining a view does not keep the
+/// route, its credentials, the publisher or the worker alive.
+pub struct JobMonitor {
+    pub id: String,
+    pub local: StreamIdentifier,
+    pub direction: &'static str,
+    pub protocol: &'static str,
+    status: watch::Receiver<JobStatus>,
+}
+
+impl JobMonitor {
+    pub fn snapshot(&self) -> JobStatus {
+        self.status.borrow().clone()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +100,25 @@ impl RelayService {
             .iter()
             .find(|job| job.id == id)
             .map(|job| job.status.subscribe())
+    }
+
+    pub fn monitors(&self) -> Vec<JobMonitor> {
+        self.jobs
+            .iter()
+            .map(|job| {
+                let (direction, protocol) = match &job.transfer {
+                    Transfer::Pull(pull) => ("pull", pull.protocol()),
+                    Transfer::Push(_) => ("push", "rtmp"),
+                };
+                JobMonitor {
+                    id: job.id.clone(),
+                    local: job.transfer.local().clone(),
+                    direction,
+                    protocol,
+                    status: job.status.subscribe(),
+                }
+            })
+            .collect()
     }
 
     /// A terminal route failure leaves other jobs and the host running. Even

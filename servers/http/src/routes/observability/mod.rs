@@ -5,6 +5,7 @@
 //! - `GET /rest/v1/system/cpu`
 //! - `GET /debug/pprof/profile?seconds=5&hz=99&format=json|svg|folded`
 //! - `GET /rest/v1/streams` & `GET /rest/v1/streams/{app}/{stream}`
+//! - `GET /rest/v1/relays` (local relay jobs)
 //! - `GET /rest/v1/sessions` & `GET /rest/v1/sessions/{session_id}`
 //! - `GET /rest/v1/events` & `GET /rest/v1/events/stream` (SSE)
 
@@ -19,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-pub(crate) use entities::{get_session, get_stream, list_sessions, list_streams};
+pub(crate) use entities::{get_session, get_stream, list_relays, list_sessions, list_streams};
 pub(crate) use events::{list_events, stream_events};
 pub(crate) use signaling::{PendingSignaling, WebRtcSignalingObs};
 pub(crate) use system::{
