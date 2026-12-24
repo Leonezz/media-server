@@ -204,6 +204,71 @@ impl Node {
 }
 
 #[tokio::test]
+async fn one_hundred_cold_viewers_can_all_register_on_the_same_generation() {
+    use futures::future::join_all;
+    use server_utils::auth::PlayIntent;
+    use stream_center::stream_center::CenterLimits;
+
+    let (mut origin, mut edge) = (Node::new(), Node::new());
+    let mut monitor = edge.on_demand(&origin.serve("rtmp", "in").await);
+    let publisher = origin.publish("in").await;
+    super::supervised::feed_until(&publisher, async {
+        origin.ready("in").await;
+        // All waiters observe the same first keyframe. Their Subscribe
+        // commands must not overwhelm the per-source control queue.
+        let open = || {
+            edge.playback.subscribe(
+                &edge.center,
+                PlayProtocol::RTMP,
+                PlayIntent {
+                    stream: stream("out"),
+                    options: Default::default(),
+                },
+                Default::default(),
+                Default::default(),
+            )
+        };
+        let mut subscriptions = join_all((0..100).map(|_| open()))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("simultaneous live registrations");
+        let desc = edge.ready("out").await;
+        assert_eq!(desc.subscriber_count, 100);
+        assert!(subscriptions.iter().all(|s| s.publication() == &desc.key()));
+        assert_eq!(monitor.demand(), Some(100));
+        assert_eq!(monitor.snapshot().attempts, 1);
+        assert_eq!(origin.ready("in").await.subscriber_count, 1);
+
+        // A short queue absorbs a burst. It must not bypass the actual
+        // subscription limit, leak interest on refusal, or delay cleanup.
+        let limit = CenterLimits::default().subscriptions_per_source;
+        for result in join_all((subscriptions.len()..limit).map(|_| open())).await {
+            subscriptions.push(result.unwrap());
+        }
+        assert!(matches!(open().await, Err(StreamCenterError::Busy)));
+        assert_eq!(monitor.demand(), Some(limit));
+        subscriptions.pop().unwrap().close().await.unwrap();
+        assert_eq!(monitor.demand(), Some(limit - 1));
+        let replacement = open().await.unwrap();
+        assert_eq!(replacement.publication(), &desc.key());
+        replacement.close().await.unwrap();
+        assert_eq!(monitor.snapshot().attempts, 1);
+        for viewer in subscriptions {
+            viewer.close().await.unwrap();
+        }
+        monitor
+            .wait_for(|s| s.phase == JobPhase::Dormant)
+            .await
+            .unwrap();
+        assert_eq!(monitor.demand(), Some(0));
+    })
+    .await;
+    publisher.close().await.unwrap();
+    tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
+}
+
+#[tokio::test]
 async fn rtmp_flv_and_fmp4_share_one_upstream_until_the_last_body_drops() {
     let mut origin = Node::new();
     let mut edge = Node::new();

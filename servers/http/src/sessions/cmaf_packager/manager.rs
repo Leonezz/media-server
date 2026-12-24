@@ -35,7 +35,7 @@ const MAX_DESCRIBE_RETRIES: usize = 4;
 /// actually win a registration keep the reservation after the request ends.
 #[derive(Debug)]
 pub(crate) enum SelectedPublication {
-    Live(PublicationKey, Playback),
+    Live(PublicationKey),
     Started(Arc<SourceLease>),
     Retained(PublicationKey),
 }
@@ -43,14 +43,14 @@ pub(crate) enum SelectedPublication {
 impl SelectedPublication {
     fn key(&self) -> &PublicationKey {
         match self {
-            Self::Live(key, _) | Self::Retained(key) => key,
+            Self::Live(key) | Self::Retained(key) => key,
             Self::Started(source) => source.key(),
         }
     }
 
-    fn for_worker(&self) -> CmafPackagerResult<Option<Arc<SourceLease>>> {
+    fn for_worker(&self, playback: &Playback) -> CmafPackagerResult<Option<Arc<SourceLease>>> {
         match self {
-            Self::Live(key, playback) => Ok(playback.retain(key)?.map(Arc::new)),
+            Self::Live(key) => Ok(playback.retain(key)?.map(Arc::new)),
             Self::Started(source) => Ok(Some(source.clone())),
             Self::Retained(_) => Err(CmafPackagerError::NotFound),
         }
@@ -265,7 +265,7 @@ impl CmafPackagerManager {
         center: &StreamCenterHandle,
         obs_hub: &ObservabilityHub,
     ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
-        self.get_or_start_for_publication(request, None, center, obs_hub)
+        self.get_or_start_for_publication(request, None, center, &Playback::default(), obs_hub)
             .await
             .map(|window| window.handle)
     }
@@ -278,6 +278,7 @@ impl CmafPackagerManager {
         request: &AuthorizedRequest<PlayIntent>,
         selection: Option<&SelectedPublication>,
         center: &StreamCenterHandle,
+        playback: &Playback,
         obs_hub: &ObservabilityHub,
     ) -> CmafPackagerResult<ResolvedWindow> {
         self.check_access(request)?;
@@ -302,7 +303,7 @@ impl CmafPackagerManager {
             };
 
             let desc = match expiry
-                .run_control(center.describe_layer(&intent.stream, layer))
+                .run_control(playback.inspect(center, &intent.stream, layer))
                 .await
             {
                 crate::sessions::BoundedControl::GrantExpired => {
@@ -347,7 +348,7 @@ impl CmafPackagerManager {
             // No provider call under registry locks. A concurrent winner or
             // revision change drops this provisional reservation immediately.
             let source = match selection {
-                Some(selection) => selection.for_worker()?,
+                Some(selection) => selection.for_worker(playback)?,
                 None => None,
             };
             // No await between committing a slot and assigning its worker. Shutdown
@@ -377,6 +378,7 @@ impl CmafPackagerManager {
                     center.clone(),
                     obs_hub.clone(),
                     self.inner.registry.clone(),
+                    playback.clone(),
                     source,
                 ));
                 (entry, evicted)
@@ -623,6 +625,7 @@ mod tests {
             _center.handle(),
             ObservabilityHub::noop(),
             registry,
+            Playback::default(),
             None,
         )
         .await;

@@ -421,8 +421,8 @@ impl Admission {
         };
         request.endpoint = endpoint;
         request.attributes = grant.attributes.clone();
-        let subscription = center
-            .subscribe(request)
+        let subscription = playback
+            .register(&center, request)
             .await
             .map_err(|err| Rejection::subscription(err, "moq.subscribe"))?;
         Ok(Prepared::Subscribed(Box::new(subscription), source))

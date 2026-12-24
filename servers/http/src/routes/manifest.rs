@@ -37,12 +37,12 @@ pub(super) async fn select_publication(
         // A retained end-of-stream manifest is still a valid response.
         // Resolve it before a miss can start a new upstream connection.
         let (desc, publication) = match ctx
-            .stream_center
-            .describe_layer(&intent.stream, layer)
+            .playback
+            .inspect(&ctx.stream_center, &intent.stream, layer)
             .await
         {
             Ok(desc) => {
-                let live = SelectedPublication::Live(desc.key(), ctx.playback.clone());
+                let live = SelectedPublication::Live(desc.key());
                 (desc, live)
             }
             Err(error @ StreamCenterError::StreamNotFound(_)) => {
@@ -59,8 +59,8 @@ pub(super) async fn select_publication(
                     .await?
                     .ok_or(error)?;
                 let desc = ctx
-                    .stream_center
-                    .describe_layer(&intent.stream, layer)
+                    .playback
+                    .inspect(&ctx.stream_center, &intent.stream, layer)
                     .await?;
                 if desc.snapshot.publication_id != source.key().id {
                     return Err(StreamCenterError::PublicationChanged.into());
@@ -105,6 +105,7 @@ where
                     &authorized,
                     Some(publication),
                     &ctx.stream_center,
+                    &ctx.playback,
                     &ctx.observability,
                 )
                 .await?

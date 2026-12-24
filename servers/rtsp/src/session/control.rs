@@ -461,8 +461,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         request.attributes = grant.attributes.clone();
         let result = tokio::select! {
             biased;
+            _ = description.grant().expired() => return Err(AuthError::forbidden("expired grant").into()),
             _ = grant.expired() => return Err(AuthError::forbidden("expired grant").into()),
-            result = self.center.subscribe(request) => result,
+            result = self.playback.register(&self.center, request) => result,
         };
         let subscription = match result {
             Ok(subscription) => subscription,
