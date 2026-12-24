@@ -786,11 +786,26 @@ fn full_resolution_chroma_preserves_the_original_slice_header() {
     }
 }
 
-// SCM 8.8 (HM 16.21), 32×32 gradients. Plane hashes use the reference
+// SCM 8.8 (HM 16.21), 32×32 and 64×64 gradients. Plane hashes use the reference
 // decoder's native little-endian output. Low-delay files have no reordering.
 #[test]
 fn screen_content_uses_active_tools_instead_of_a_profile_gate() {
     for (data, count, expected) in [
+        (
+            include_bytes!("fixtures/scc-act.h265").as_slice(),
+            1,
+            [0xcee9fb4e1187ad2c, 0xe0ff98fa0dabbabb, 0x083d2c683966f36a],
+        ),
+        (
+            include_bytes!("fixtures/scc-act-offsets.h265").as_slice(),
+            5,
+            [0xbe1e7fb277d978ce, 0x762d11713b27d359, 0x5094e0d54001ba1f],
+        ),
+        (
+            include_bytes!("fixtures/scc-act-bypass.h265").as_slice(),
+            2,
+            [0x9310f03047c05b9d, 0xd62860e914a9d4b2, 0xad19b95fcdecb0cf],
+        ),
         (
             include_bytes!("fixtures/scc-intra.h265").as_slice(),
             1,
@@ -898,4 +913,68 @@ fn screen_content_keeps_valid_parameters_for_unsupported_picture_tools() {
         input.decode(&mut Decoder::default(), 0, Capture::default()),
         Err(DecodeError::Unsupported(_))
     ));
+}
+
+#[test]
+fn adaptive_colour_flags_belong_to_their_transform_units() {
+    let mut input = pictures(Bytes::from_static(include_bytes!("fixtures/scc-act.h265"))).remove(0);
+    let (decoded, tree) = inspect_first(&input, None);
+    let (nal, sets) = &input.0[0];
+    check_nal(&tree, nal, sets);
+    let direct = input
+        .decode(&mut Decoder::default(), 0, Capture::default())
+        .unwrap();
+    assert_eq!(decoded.unwrap().image, direct.image);
+    let flags: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|n| n.name() == "tu_residual_act_flag")
+        .collect();
+    assert!(flags.iter().any(|n| n.value == SyntaxValue::Bool(true)));
+    for flag in &flags {
+        assert_eq!(
+            tree.get(flag.parent.unwrap()).unwrap().name(),
+            "transform_unit"
+        );
+        if flag.span.effective_bits != 0 {
+            assert_eq!(tree.node_at_bit(flag.span.start), BitHit::Node(flag.id));
+        }
+    }
+    let boundary = flags
+        .iter()
+        .rev()
+        .find(|n| n.span.effective_bits != 0)
+        .unwrap()
+        .span
+        .start
+        .byte as usize;
+    input.0[0].0.truncate(boundary);
+    let plain = input
+        .decode(&mut Decoder::default(), 0, Capture::default())
+        .unwrap_err();
+    let (inspected, prefix) = inspect_first(&input, None);
+    for error in [plain, inspected.unwrap_err()] {
+        let DecodeError::Segment {
+            segment: 0,
+            position,
+            source,
+            ..
+        } = error
+        else {
+            panic!("{error:?}")
+        };
+        assert_eq!(position, BitPos::from_byte(boundary));
+        assert!(matches!(
+            *source,
+            DecodeError::Data(wire_codec::WireCodecError::UnexpectedEof { .. })
+        ));
+    }
+    assert_eq!(prefix.root().unwrap().status, NodeStatus::Truncated);
+    let failed = prefix
+        .nodes
+        .iter()
+        .find(|n| n.name() == "tu_residual_act_flag" && n.status == NodeStatus::Truncated)
+        .unwrap();
+    assert_eq!(prefix.diagnostics[0].span, failed.span);
+    assert_eq!(failed.span.start, BitPos::from_byte(boundary));
 }

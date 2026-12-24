@@ -118,23 +118,33 @@ pub enum TransformKind {
     Bypass,
 }
 
-pub struct Transform<'a> {
+/// Only materialized at an observed sample. Joint transforms cannot
+/// report their final residual until all three planes have been decoded.
+pub struct Transform {
     pub kind: TransformKind,
     pub qp: Option<i32>,
     pub scan: Scan,
-    pub scan_to_raster: &'a [u16],
-    pub levels: &'a [i32],
-    pub dequantized: Option<&'a [i32]>,
-    pub before_modification: Option<&'a [i32]>,
+    pub scan_to_raster: &'static [u16],
+    pub levels: Vec<i32>,
+    pub dequantized: Option<Vec<i32>>,
+    pub before_modification: Option<Vec<i32>>,
 }
 
-pub enum ResidualInput<'a> {
-    Transform(Transform<'a>),
+pub enum ResidualInput {
+    Transform(Transform),
     /// A nonzero share of the same TU's luma residual. A chroma
     /// transform contributes only if its own coded block flag was set.
     CrossComponent {
         scale: i8,
-        transform: Option<Transform<'a>>,
+        transform: Option<Transform>,
+    },
+    /// Residual in the coded colour space after RDPCM and any
+    /// cross-component prediction, before the inverse colour transform.
+    AdaptiveColour {
+        transform: Option<Transform>,
+        scale: Option<i8>,
+        before: Vec<i32>,
+        bypass: bool,
     },
 }
 
@@ -149,7 +159,7 @@ pub enum Residual<'a> {
     Applied {
         c: usize,
         rect: Rect,
-        input: ResidualInput<'a>,
+        input: ResidualInput,
         predictor: &'a [u16],
         residual: &'a [i32],
     },

@@ -47,6 +47,14 @@ pub enum ResidualSource {
         scale: i8,
         transform: Option<Box<Transform>>,
     },
+    /// The three residual arrays are combined after component prediction.
+    /// A local transform can be absent even with a nonzero final residual.
+    AdaptiveColour {
+        scale: Option<i8>,
+        transform: Option<Box<Transform>>,
+        before: Vec<i32>,
+        bypass: bool,
+    },
     /// The decoder visited a block with no nonzero residual inputs.
     Uncoded,
     Skip,

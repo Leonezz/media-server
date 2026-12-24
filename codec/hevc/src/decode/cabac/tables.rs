@@ -154,6 +154,8 @@ contexts! {
     // Tables 9-36 and 9-37. Cb and Cr maintain independent models.
     log2_res_scale_abs_plus1 : 8 => [[154; 8]; 3];
     res_scale_sign_flag : 2 => [[154; 2]; 3];
+    // Table 9-39. One context shared by all transform sizes.
+    tu_residual_act_flag : 1 => [[154]; 3];
     cu_chroma_qp_offset_flag : 1 => [
         [154],
         [154],

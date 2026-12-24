@@ -208,7 +208,7 @@ impl h::Observer for Probe<'_> {
                 predictor,
                 residual,
             } => {
-                let transform = |t: h::Transform<'_>| {
+                let transform = |t: h::Transform| {
                     Box::new(Transform {
                         kind: match t.kind {
                             h::TransformKind::Dct => TransformKind::Dct,
@@ -223,13 +223,24 @@ impl h::Observer for Probe<'_> {
                             h::Scan::Vertical => Scan::Vertical,
                         },
                         scan_to_raster: t.scan_to_raster.to_vec(),
-                        levels: t.levels.to_vec(),
-                        dequantized: t.dequantized.map(<[i32]>::to_vec),
-                        before_modification: t.before_modification.map(<[i32]>::to_vec),
+                        levels: t.levels,
+                        dequantized: t.dequantized,
+                        before_modification: t.before_modification,
                     })
                 };
                 let source = match input {
                     h::ResidualInput::Transform(t) => ResidualSource::Coded(transform(t)),
+                    h::ResidualInput::AdaptiveColour {
+                        transform: local,
+                        scale,
+                        before,
+                        bypass,
+                    } => ResidualSource::AdaptiveColour {
+                        transform: local.map(transform),
+                        scale,
+                        before,
+                        bypass,
+                    },
                     h::ResidualInput::CrossComponent {
                         scale,
                         transform: local,

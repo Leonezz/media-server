@@ -189,7 +189,23 @@ fn verify(block: &ReconstructionBlock, depth: u8, sampling: (u8, u8)) -> Result<
     {
         return Err("Prediction plus residual disagrees with pre-filter samples");
     }
+    if let ResidualSource::AdaptiveColour {
+        before,
+        transform,
+        bypass,
+        ..
+    } = &block.source
+        && (before.len() != len
+            || transform
+                .as_ref()
+                .is_some_and(|t| (t.kind == TransformKind::TransquantBypass) != *bypass))
+    {
+        return Err("Incomplete adaptive colour transform inputs");
+    }
     if let ResidualSource::Coded(t)
+    | ResidualSource::AdaptiveColour {
+        transform: Some(t), ..
+    }
     | ResidualSource::CrossComponent {
         transform: Some(t), ..
     } = &block.source

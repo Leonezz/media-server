@@ -6,7 +6,7 @@ use super::{
     Cabac, DecodeError, Frame, Mode, Origin, Rect, Result, Sao, SaoMerge, Syntax,
     intra::ChromaModes,
     trace::{Decision, Prediction, Residual},
-    transform::{ComponentBlock, CrossComponent},
+    transform::ComponentBlock,
 };
 use crate::params::HevcChromaFormatIdc::{self, Chroma420, Chroma422, Chroma444};
 use crate::slice::{SliceType, parameters::Pcm};
@@ -382,6 +382,12 @@ impl Frame<'_, '_> {
         });
         let index = (rect.y / 4) * (self.image.width / 4) + rect.x / 4;
         c.group(Syntax::F.transform_unit, index, |c| {
+            // §7.3.8.10. ACT is decided before either QP syntax. For N×N
+            // intra it requires derived chroma modes in all four partitions.
+            let act = (luma || chroma)
+                && self.pps.screen.act.is_some()
+                && tree.chroma_mode.is_none_or(|m| m.all_derived)
+                && c.tu_residual_act_flag(0)?;
             if luma || chroma {
                 self.delta_qp(c, chroma && !tree.bypass)?;
             }
@@ -391,50 +397,20 @@ impl Frame<'_, '_> {
                 mode,
                 bypass: tree.bypass,
             };
-            // In 4:4:4 an explicit mode is always different from luma
-            // (Table 8-2). Equal directions therefore mean derived mode.
-            // Both are None for an inter block.
-            if self.pps.cross_component_prediction_enabled_flag
+            // Cross-component prediction tests the current PU only.
+            let cross = self.pps.cross_component_prediction_enabled_flag
                 && luma
-                && mode == tree.chroma_mode.map(|m| m.at(rect))
-            {
-                return self.cross_components(c, block, tree.chroma_cbf);
+                && mode == tree.chroma_mode.map(|m| m.at(rect));
+            if act || cross {
+                let flags = [luma, tree.chroma_cbf[0][0], tree.chroma_cbf[1][0]];
+                return self.joint_components(c, block, flags, act, cross);
             }
-            self.component(c, block, luma, CrossComponent::Off)?;
+            self.component(c, block, luma)?;
             if self.image.has_chroma() {
                 self.chroma_transforms(c, rect, tree)?;
             }
             Ok(())
         })
-    }
-
-    fn cross_components(
-        &mut self,
-        c: &mut Cabac<'_>,
-        block: ComponentBlock,
-        flags: [[bool; 2]; 2],
-    ) -> Result<()> {
-        let mut scratch = [0; 1024];
-        let luma = &mut scratch[..block.rect.width * block.rect.height];
-        self.component(c, block, true, CrossComponent::Store(luma))?;
-        for (i, [coded, _]) in flags.into_iter().enumerate() {
-            let scale = c.cross_component_scale(i)?;
-            let cross = if scale == 0 {
-                CrossComponent::Off
-            } else {
-                CrossComponent::Predict { scale, luma }
-            };
-            self.component(
-                c,
-                ComponentBlock {
-                    plane: i + 1,
-                    ..block
-                },
-                coded,
-                cross,
-            )?;
-        }
-        Ok(())
     }
 
     fn chroma_transforms(&mut self, c: &mut Cabac<'_>, rect: Rect, tree: Tree) -> Result<()> {
@@ -459,7 +435,7 @@ impl Frame<'_, '_> {
                 bypass: tree.bypass,
             };
             if area.width == area.height {
-                self.component(c, component, flags[0], CrossComponent::Off)?;
+                self.component(c, component, flags[0])?;
             } else {
                 for (j, cbf) in flags.into_iter().enumerate() {
                     let block = Rect::square(area.x, area.y + j * area.width, area.width);
@@ -471,7 +447,6 @@ impl Frame<'_, '_> {
                                 ..component
                             },
                             cbf,
-                            CrossComponent::Off,
                         )
                     })?;
                 }

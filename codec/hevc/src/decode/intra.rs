@@ -11,6 +11,7 @@ pub(super) struct ChromaModes {
     // Nonzero only for four independent 4:4:4 prediction units in a CU.
     partition: usize,
     modes: [u8; 4],
+    pub all_derived: bool,
 }
 
 impl ChromaModes {
@@ -134,6 +135,7 @@ impl Frame<'_, '_> {
             return Ok(None);
         }
         let format = self.image.chroma_format;
+        let luma = modes;
         let partition = if split && format == Chroma444 {
             for (index, mode) in modes.iter_mut().enumerate() {
                 *mode = c.group(f.intra_chroma, index, |c| chroma_mode(c, *mode, false))?;
@@ -143,7 +145,13 @@ impl Frame<'_, '_> {
             modes[0] = chroma_mode(c, modes[0], format == Chroma422)?;
             0
         };
-        Ok(Some(ChromaModes { partition, modes }))
+        // In 4:4:4 an explicit mode cannot match the luma mode (Table
+        // 8-2). ACT eligibility depends on all the PUs of the CU.
+        Ok(Some(ChromaModes {
+            partition,
+            modes,
+            all_derived: modes == luma,
+        }))
     }
 
     pub(super) fn intra_predict(&mut self, rect: Rect, plane: usize, mode: u8, bypass: bool) {

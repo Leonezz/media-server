@@ -15,12 +15,19 @@ pub(super) struct ComponentBlock {
     pub bypass: bool,
 }
 
-/// The scratch slice belongs to one transform unit. Luma writes it after
-/// RDPCM and before clipping. Cb and Cr only ever borrow that same slice.
-pub(super) enum CrossComponent<'a> {
-    Off,
-    Store(&'a mut [i32]),
-    Predict { scale: i8, luma: &'a [i32] },
+// §8.6.8.2. Equal bit depths are guaranteed by the active SPS.
+// Transform bypass is reversible and omits the two chroma upshifts.
+fn inverse_colour(planes: &mut [[i32; 1024]; 3], count: usize, limit: i32, bypass: bool) {
+    let [y, cb, cr] = planes;
+    let clip = |v: i32| v.clamp(-limit, limit - 1);
+    for i in 0..count {
+        let u = clip(cb[i]) << u8::from(!bypass);
+        let v = clip(cr[i]) << u8::from(!bypass);
+        let tmp = clip(y[i]) - (u >> 1);
+        y[i] = tmp + u;
+        cb[i] = tmp - (v >> 1);
+        cr[i] = v + cb[i];
+    }
 }
 
 // Equations 8-316 and 8-318–321. Cosine rows are reflections of the
@@ -119,13 +126,21 @@ impl Frame<'_, '_> {
         (matrix, scale.dc)
     }
 
-    fn component_qp(&self, c: usize) -> i32 {
+    fn component_qp(&self, c: usize, act: bool) -> i32 {
         let offset = 6 * i32::from(self.image.bit_depth - 8);
         let y = i32::from(self.qp.value);
         if c == 0 {
-            return y + offset;
+            let delta = if act { self.coding.act_offsets[0] } else { 0 };
+            return (y + offset + i32::from(delta)).clamp(0, 51 + offset);
         }
-        let v = y + i32::from(self.coding.chroma_offsets[c - 1]) + i32::from(self.qp.chroma[c - 1]);
+        // Equations 8-285–288. ACT replaces the PPS and slice chroma
+        // offsets. The current CU's adjustment still applies.
+        let delta = if act {
+            self.coding.act_offsets[c]
+        } else {
+            self.coding.chroma_offsets[c - 1]
+        };
+        let v = y + i32::from(delta) + i32::from(self.qp.chroma[c - 1]);
         chroma_qp(v.clamp(-offset, 57), self.image.chroma_format) + offset
     }
 
@@ -134,40 +149,109 @@ impl Frame<'_, '_> {
         c: &mut Cabac<'_>,
         block: ComponentBlock,
         coded: bool,
-        cross: CrossComponent<'_>,
     ) -> Result<()> {
-        let ComponentBlock {
-            rect,
-            plane,
-            mode,
-            bypass,
-        } = block;
-        if let Some(m) = mode {
-            self.intra_predict(rect, plane, m, bypass);
+        if !coded {
+            self.reconstruct(block, None, None);
+            return Ok(());
         }
-        if coded {
-            c.group(Syntax::F.residual_coding, plane, |c| {
-                self.residual(c, block, cross)
-            })?;
-        } else if matches!(cross, CrossComponent::Predict { .. }) {
-            let mut values = [0; 1024];
-            self.add_residual(block, &mut values[..rect.width * rect.height], None, cross)?;
-        } else if let Some(w) = &mut self.watch
-            && rect.contains(self.image.grid(plane).point(w.point))
-        {
-            w.observer.residual(Residual::Uncoded { c: plane, rect });
+        let mut scratch = [0; 1024];
+        let values = &mut scratch[..block.rect.width * block.rect.height];
+        let transform = c.group(Syntax::F.residual_coding, block.plane, |c| {
+            self.residual(c, block, values, false, false)
+        })?;
+        self.reconstruct(block, Some(values), transform.map(ResidualInput::Transform));
+        Ok(())
+    }
+
+    // In 4:4:4, cross-component prediction and ACT share one transform
+    // grid. Keep all three residuals local to this TU. Prediction must use
+    // reconstructed neighbours, so commit before visiting the next TU.
+    pub(super) fn joint_components(
+        &mut self,
+        c: &mut Cabac<'_>,
+        block: ComponentBlock,
+        coded: [bool; 3],
+        act: bool,
+        cross: bool,
+    ) -> Result<()> {
+        let count = block.rect.width * block.rect.height;
+        let limit = if self.sps.range.extended_precision {
+            1 << (self.image.bit_depth + 6).max(15)
+        } else {
+            1 << 15
+        };
+        let mut values = [[0; 1024]; 3];
+        let mut inputs = [None, None, None];
+        let observe = self
+            .watch
+            .as_ref()
+            .is_some_and(|w| block.rect.contains(w.point));
+        for plane in 0..3 {
+            let scale = if plane != 0 && cross {
+                let scale = c.cross_component_scale(plane - 1)?;
+                (scale != 0).then_some(scale)
+            } else {
+                None
+            };
+            let transform = if coded[plane] {
+                c.group(Syntax::F.residual_coding, plane, |c| {
+                    self.residual(
+                        c,
+                        ComponentBlock { plane, ..block },
+                        &mut values[plane][..count],
+                        act,
+                        scale.is_some(),
+                    )
+                })?
+            } else {
+                None
+            };
+            if let Some(s) = scale {
+                // Equation 8-324. Always use luma before inverse ACT.
+                let (luma, chroma) = values.split_at_mut(1);
+                for (v, &y) in chroma[plane - 1][..count].iter_mut().zip(&luma[0]) {
+                    if !(-limit..limit).contains(&y) || !(-limit..limit).contains(v) {
+                        return Err(DecodeError::Invalid("cross-component residual range"));
+                    }
+                    *v += (i32::from(s) * y) >> 3;
+                }
+            }
+            if observe {
+                inputs[plane] = if act {
+                    Some(ResidualInput::AdaptiveColour {
+                        transform,
+                        scale,
+                        before: values[plane][..count].to_vec(),
+                        bypass: block.bypass,
+                    })
+                } else if let Some(scale) = scale {
+                    Some(ResidualInput::CrossComponent { scale, transform })
+                } else {
+                    transform.map(ResidualInput::Transform)
+                };
+            }
         }
-        let luma = self.image.grid(plane).luma(rect);
-        self.map.fill(luma, |cell| cell.ready |= 1 << plane);
+        if act {
+            inverse_colour(&mut values, count, limit, block.bypass);
+        }
+        for (plane, input) in inputs.into_iter().enumerate() {
+            self.reconstruct(
+                ComponentBlock { plane, ..block },
+                Some(&values[plane][..count]),
+                input,
+            );
+        }
         Ok(())
     }
 
     fn residual(
-        &mut self,
+        &self,
         c: &mut Cabac<'_>,
         block: ComponentBlock,
-        cross: CrossComponent<'_>,
-    ) -> Result<()> {
+        values: &mut [i32],
+        act: bool,
+        cross: bool,
+    ) -> Result<Option<Transform>> {
         let ComponentBlock {
             rect,
             plane,
@@ -226,9 +310,7 @@ impl Frame<'_, '_> {
         }
         let mut scaled = [0; 1024];
         let scaled = &mut scaled[..n * n];
-        let mut values = [0; 1024];
-        let values = &mut values[..n * n];
-        let qp = self.component_qp(plane);
+        let qp = self.component_qp(plane, act);
         if bypass {
             values.copy_from_slice(levels);
         } else {
@@ -263,7 +345,7 @@ impl Frame<'_, '_> {
             .watch
             .as_ref()
             .is_some_and(|w| rect.contains(grid.point(w.point)));
-        let modifies = rotate || rdpcm.is_some() || matches!(cross, CrossComponent::Predict { .. });
+        let modifies = rotate || rdpcm.is_some() || cross;
         let before = (observe && modifies).then(|| values.to_vec());
         if rotate {
             values.reverse();
@@ -277,88 +359,94 @@ impl Frame<'_, '_> {
                 }
             }
         }
-        let transform = observe.then(|| Transform {
+        Ok(observe.then(|| Transform {
             kind,
             qp: (!bypass).then_some(qp),
             scan,
             scan_to_raster: scan.to_raster(n),
-            levels,
-            dequantized: (!bypass).then_some(scaled),
-            before_modification: before.as_deref(),
-        });
-        self.add_residual(block, values, transform, cross)
+            levels: levels.to_vec(),
+            dequantized: (!bypass).then(|| scaled.to_vec()),
+            before_modification: before,
+        }))
     }
 
-    fn add_residual(
+    fn reconstruct(
         &mut self,
         block: ComponentBlock,
-        values: &mut [i32],
-        transform: Option<Transform<'_>>,
-        cross: CrossComponent<'_>,
-    ) -> Result<()> {
-        let ComponentBlock { rect, plane, .. } = block;
+        values: Option<&[i32]>,
+        input: Option<ResidualInput>,
+    ) {
+        let ComponentBlock {
+            rect,
+            plane,
+            mode,
+            bypass,
+        } = block;
         let n = rect.width;
-        let scale = match cross {
-            CrossComponent::Off => None,
-            CrossComponent::Store(luma) => {
-                luma.copy_from_slice(values);
-                None
-            }
-            CrossComponent::Predict { scale, luma } => {
-                // Equation 8-324. The SPS gate requires equal depths.
-                let range = if self.sps.range.extended_precision {
-                    (self.image.bit_depth + 6).max(15)
-                } else {
-                    15
-                };
-                let limit = 1 << range;
-                for (value, &y) in values.iter_mut().zip(luma) {
-                    if !(-limit..limit).contains(&y) || !(-limit..limit).contains(value) {
-                        return Err(DecodeError::Invalid("cross-component residual range"));
-                    }
-                    *value += (i32::from(scale) * y) >> 3;
-                }
-                Some(scale)
-            }
-        };
+        if let Some(m) = mode {
+            self.intra_predict(rect, plane, m, bypass);
+        }
         let stride = self.image.stride(plane);
         let grid = self.image.grid(plane);
         let max = self.image.max();
         let pixels = &mut self.image.planes[plane];
-        let input = match scale {
-            Some(scale) => Some(ResidualInput::CrossComponent { scale, transform }),
-            None => transform.map(ResidualInput::Transform),
-        };
         if let Some(w) = &mut self.watch
-            && let Some(input) = input
             && rect.contains(grid.point(w.point))
         {
-            let mut predictor = Vec::with_capacity(n * n);
-            for y in rect.y..rect.y + n {
-                let start = y * stride + rect.x;
-                predictor.extend_from_slice(&pixels[start..start + n]);
-            }
-            w.observer.residual(Residual::Applied {
-                c: plane,
-                rect,
-                input,
-                predictor: &predictor,
-                residual: values,
-            });
-        }
-        for (y, row) in values.chunks_exact(n).enumerate() {
-            let start = (rect.y + y) * stride + rect.x;
-            for (sample, &residual) in pixels[start..start + n].iter_mut().zip(row) {
-                *sample = (i32::from(*sample) + residual).clamp(0, max) as u16;
+            if let (Some(input), Some(residual)) = (input, values) {
+                let mut predictor = Vec::with_capacity(n * n);
+                for y in rect.y..rect.y + n {
+                    let start = y * stride + rect.x;
+                    predictor.extend_from_slice(&pixels[start..start + n]);
+                }
+                w.observer.residual(Residual::Applied {
+                    c: plane,
+                    rect,
+                    input,
+                    predictor: &predictor,
+                    residual,
+                });
+            } else {
+                w.observer.residual(Residual::Uncoded { c: plane, rect });
             }
         }
-        Ok(())
+        if let Some(values) = values {
+            for (y, row) in values.chunks_exact(n).enumerate() {
+                let start = (rect.y + y) * stride + rect.x;
+                for (sample, &residual) in pixels[start..start + n].iter_mut().zip(row) {
+                    *sample = (i32::from(*sample) + residual).clamp(0, max) as u16;
+                }
+            }
+        }
+        self.map
+            .fill(grid.luma(rect), |cell| cell.ready |= 1 << plane);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adaptive_colour_clips_before_lifting_and_preserves_odd_lossless_differences() {
+        let mut input = [[0; 1024]; 3];
+        for (plane, pair) in input
+            .iter_mut()
+            .zip([[9, 40_000], [-3, -50_000], [5, 40_000]])
+        {
+            plane[..2].copy_from_slice(&pair);
+        }
+        let mut reversible = input;
+        inverse_colour(&mut reversible, 1, 32768, true);
+        assert_eq!(reversible.each_ref().map(|p| p[0]), [8, 9, 14]);
+        assert_eq!(
+            reversible.each_ref().map(|p| p[1]),
+            [40_000, -50_000, 40_000]
+        );
+        inverse_colour(&mut input, 2, 32768, false);
+        assert_eq!(input.each_ref().map(|p| p[0]), [6, 7, 17]);
+        assert_eq!(input.each_ref().map(|p| p[1]), [-1, 32_768, 98_302]);
+    }
+
     #[test]
     fn inverse_integer_basis_and_clipping() {
         assert_eq!(DCT[1][..8], [90, 90, 88, 85, 82, 78, 73, 67]);

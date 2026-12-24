@@ -15,6 +15,7 @@ use super::FilterStep;
 pub enum MatrixStage {
     Prediction,
     Inverse,
+    BeforeColour,
     Residual,
     PreFilter,
     Levels,
@@ -28,7 +29,11 @@ impl MatrixStage {
     pub fn is_sample(self) -> bool {
         matches!(
             self,
-            Self::Prediction | Self::Inverse | Self::Residual | Self::PreFilter
+            Self::Prediction
+                | Self::Inverse
+                | Self::BeforeColour
+                | Self::Residual
+                | Self::PreFilter
         )
     }
 
@@ -40,6 +45,7 @@ impl MatrixStage {
         match self {
             Self::Prediction => t!("recon_prediction"),
             Self::Inverse => t!("recon_inverse"),
+            Self::BeforeColour => t!("recon_before_colour"),
             Self::Residual => t!("recon_residual"),
             Self::PreFilter => t!("dep_unfiltered"),
             Self::Levels => t!("recon_quantized"),
@@ -260,6 +266,30 @@ pub fn project_reconstruction(
             };
             (name, transform.as_deref(), t!("recon_cross_component_only"))
         }
+        ResidualSource::AdaptiveColour {
+            transform,
+            scale,
+            bypass,
+            ..
+        } => {
+            let mut stages = Vec::new();
+            if let Some(tx) = transform {
+                stages.push(transform_name(tx));
+            }
+            if let Some(scale) = scale {
+                stages.push(t!("recon_cross_component", scale = *scale));
+            }
+            stages.push(if *bypass {
+                t!("recon_act_bypass")
+            } else {
+                "ACT".into()
+            });
+            (
+                stages.join(" · ").into(),
+                transform.as_deref(),
+                t!("recon_act_only"),
+            )
+        }
         ResidualSource::Uncoded => (t!("recon_no_residual"), None, t!("recon_no_residual_help")),
         ResidualSource::Skip => (t!("recon_skipped"), None, t!("recon_skipped_help")),
         ResidualSource::NoTransformTree => (t!("recon_no_tree"), None, t!("recon_no_tree_help")),
@@ -304,6 +334,10 @@ fn sample_matrix(
     let x = block.rect.x as usize + i % side;
     let y = block.rect.y as usize + i / side;
     let inverse = transform.and_then(|t| t.before_modification.as_ref());
+    let before_colour = match &block.source {
+        ResidualSource::AdaptiveColour { before, .. } => Some(before),
+        _ => None,
+    };
     let mut choices = Vec::new();
     let mut fields = Vec::new();
     let pre = block.pre_filter[i];
@@ -317,6 +351,10 @@ fn sample_matrix(
         if let Some(values) = inverse {
             choices.push(Inverse);
             fields.push(MatrixField::metric(Inverse, values[i].to_string()));
+        }
+        if let Some(values) = before_colour {
+            choices.push(BeforeColour);
+            fields.push(MatrixField::metric(BeforeColour, values[i].to_string()));
         }
         choices.push(Residual);
         fields.push(MatrixField::metric(Residual, format!("{delta:+}")));
@@ -340,6 +378,7 @@ fn sample_matrix(
     let values = match stage {
         Prediction => unsigned(&block.predictor),
         Inverse => inverse.unwrap().clone(),
+        BeforeColour => before_colour.unwrap().clone(),
         Residual => block.residual.clone(),
         _ => unsigned(&block.pre_filter),
     };
@@ -664,6 +703,31 @@ mod tests {
             report.coefficients.err(),
             Some(t!("recon_cross_component_only"))
         );
+    }
+
+    #[test]
+    fn adaptive_colour_shows_pre_lift_samples_without_local_coefficients() {
+        let mut data = chroma();
+        data.layout = analyzer_playback::PlaneLayout::Yuv444;
+        let block = data.planes[1].as_mut().unwrap();
+        block.source = ResidualSource::AdaptiveColour {
+            scale: Some(-4),
+            transform: None,
+            before: vec![-7; 16],
+            bypass: false,
+        };
+        block.dc = None;
+        let selection = ReconstructionSelection::default().component(Component::Cb);
+        let report =
+            project_reconstruction(&data, (4, 0), selection.stage(MatrixStage::BeforeColour))
+                .unwrap();
+        assert!(report.summary.contains("ACT") && report.summary.contains("-4/8"));
+        assert_eq!(report.samples.values, [-7; 16]);
+        assert!(report.samples.choices.contains(&MatrixStage::Residual));
+        assert_eq!(report.coefficients.err(), Some(t!("recon_act_only")));
+        let after =
+            project_reconstruction(&data, (4, 0), selection.stage(MatrixStage::Residual)).unwrap();
+        assert_eq!(after.samples.values[0], -22);
     }
 
     #[test]

@@ -2141,3 +2141,103 @@ fn screen_content_integer_vectors_keep_their_units_during_point_replay() {
         DecodeState::Undecodable { .. }
     ));
 }
+
+#[test]
+fn adaptive_colour_preserves_the_inputs_to_each_inverse_lift() {
+    for (bytes, offsets, lossless) in [
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/scc-act.h265").as_slice(),
+            [-5, -5, -3],
+            false,
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/scc-act-offsets.h265").as_slice(),
+            [-2, -4, -6],
+            false,
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/scc-act-bypass.h265").as_slice(),
+            [-5, -5, -3],
+            true,
+        ),
+    ] {
+        let (session, ids) = stream(bytes);
+        let mut cursor = analyzer_decode::playback().video();
+        let mut local_zero = false;
+        let mut cross = false;
+        let mut coded = false;
+        for &id in ids.iter().rev() {
+            assert!(cursor.supports_thumbnail(&session, id));
+            let DecodeState::Ready(frame) = cursor.decode_frame(&session, id) else {
+                panic!("missing ACT frame")
+            };
+            let DecodeState::Ready(thumb) = cursor.decode_thumbnail(&session, id, || false) else {
+                panic!("missing ACT thumbnail")
+            };
+            assert_eq!(frame.planes, thumb.planes);
+            for (x, y) in [(0, 0), (16, 0), (24, 0), (48, 16), (56, 8)] {
+                if x >= frame.width() {
+                    continue;
+                }
+                let trace = cursor
+                    .trace_prediction(&session, id, &frame, (x, y), || false)
+                    .unwrap();
+                let blocks = trace
+                    .reconstruction
+                    .planes
+                    .each_ref()
+                    .map(|result| result.as_ref().unwrap());
+                if !matches!(blocks[0].source, ResidualSource::AdaptiveColour { .. }) {
+                    continue;
+                }
+                let mut inputs = [&[][..]; 3];
+                for component in Component::ALL {
+                    let c = component as usize;
+                    let block = blocks[c];
+                    let ResidualSource::AdaptiveColour {
+                        before,
+                        scale,
+                        transform,
+                        bypass,
+                    } = &block.source
+                    else {
+                        panic!("ACT is shared by all three planes")
+                    };
+                    assert_eq!(*bypass, lossless);
+                    assert_eq!(block.rect, blocks[0].rect);
+                    assert_eq!(before.len(), block.residual.len());
+                    inputs[c] = before;
+                    if let Some(tx) = transform {
+                        coded = true;
+                        let depth_offset = 6 * i32::from(trace.reconstruction.bit_depth - 8);
+                        let qp = i32::from(trace.block.qp_y) + depth_offset + offsets[c];
+                        assert_eq!(tx.qp, (!lossless).then_some(qp));
+                        assert_eq!(tx.kind == TransformKind::TransquantBypass, lossless);
+                    } else {
+                        local_zero |= block.residual.iter().any(|&r| r != 0);
+                    }
+                    if let Some(scale) = scale {
+                        assert_eq!((c, *scale), (1, 2));
+                        cross = true;
+                    }
+                    assert_eq!(trace.inputs.planes[c].issue, None);
+                    let filter = &trace.filters.as_ref().unwrap().planes[c];
+                    let value = filter.output()[filter.index_at((x, y)).unwrap()];
+                    assert_eq!(frame.component_at(component, x, y), Some(value));
+                }
+                // Forward lift of the observed result must recover the input
+                // to ACT, including any preceding cross-component prediction.
+                for i in 0..inputs[0].len() {
+                    let [g, b, r] = blocks.map(|block| block.residual[i]);
+                    let average = (b + r) >> 1;
+                    let shift = u8::from(!lossless);
+                    assert_eq!(inputs[0][i], (g + average) >> 1);
+                    assert_eq!(inputs[1][i] << shift, g - average);
+                    assert_eq!(inputs[2][i] << shift, r - b);
+                }
+            }
+        }
+        assert!(coded && local_zero);
+        assert_eq!(cross, offsets == [-2, -4, -6]);
+    }
+}

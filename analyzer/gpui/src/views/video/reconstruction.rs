@@ -22,6 +22,7 @@ fn stage_tip(stage: MatrixStage) -> Cow<'static, str> {
     match stage {
         MatrixStage::Prediction => t!("transform_prediction"),
         MatrixStage::Inverse => t!("transform_inverse"),
+        MatrixStage::BeforeColour => t!("transform_before_colour"),
         MatrixStage::Residual => t!("transform_residual"),
         MatrixStage::PreFilter => t!("transform_sample"),
         MatrixStage::Levels => t!("transform_coefficients"),
@@ -250,7 +251,7 @@ pub(super) fn render(
             let show_signs = report.coefficients.is_ok()
                 || matches!(
                     report.samples.stage,
-                    MatrixStage::Residual | MatrixStage::Inverse
+                    MatrixStage::Residual | MatrixStage::Inverse | MatrixStage::BeforeColour
                 );
             let columns = layout.columns(256., 1 + usize::from(report.coefficients.is_ok()));
             let width = layout.column_width(columns, 8.);
