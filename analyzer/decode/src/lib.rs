@@ -18,6 +18,7 @@ pub use analyzer_playback::{frame, spectrum, traits};
 mod hevc;
 mod opus;
 mod prediction;
+mod prores;
 mod reconstruction;
 mod replay;
 mod video;
@@ -49,7 +50,7 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
-        AAC_ID, AC3_ID, AV1_ID, AVC_ID, HEVC_ID, MP3_ID, OPUS_ID, VP8_ID, VP9_ID,
+        AAC_ID, AC3_ID, AV1_ID, AVC_ID, HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
     };
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -87,6 +88,13 @@ pub fn playback() -> analyzer_playback::Playback {
             accepts_configuration: None,
             codec: VP9_ID,
             create: || Box::<video::Decoder<vp9::Vp9Decoder>>::default(),
+        },
+        VideoProvider {
+            probes: analyzer_playback::VideoProbes::PreviewOnly,
+            inspect_unit: None,
+            accepts_configuration: None,
+            codec: PRORES_ID,
+            create: || Box::<video::Decoder<prores::ProResDecoder>>::default(),
         },
     ];
     static AUDIOS: &[AudioProvider] = &[

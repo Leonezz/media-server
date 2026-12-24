@@ -42,6 +42,10 @@ pub(super) fn probe(
     report.data["samples"] = codes(frame.source_bit_depth());
     report.data["preview"] = codes(8);
     report.data["preview"]["rgb"] = json!([pixel.r, pixel.g, pixel.b]);
+    if let Some(alpha) = pixel.alpha {
+        report.data["samples"]["alpha"] = json!({"bit_depth":alpha.bit_depth,"value":alpha.value});
+        report.data["preview"]["alpha"] = alpha.to_u8().into();
+    }
     let depth = q.depth.unwrap_or_default();
     if q.operation == Operation::Trace {
         report.selection["depth"] = depth.into();

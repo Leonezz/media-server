@@ -29,8 +29,8 @@ pub mod spectrum;
 pub mod traits;
 pub use errors::{BlockError, DecodeError, DecodeResult, FrameError, PredictionError};
 pub use frame::{
-    AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
-    PlaneError, PlaneLayout, VideoPlanes, YuvHistogram, YuvMatrix, yuv_bt709_to_rgb,
+    AlphaSample, AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame,
+    PixelSample, PlaneError, PlaneLayout, VideoPlanes, YuvHistogram, YuvMatrix, yuv_bt709_to_rgb,
 };
 pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, AudioPurpose, DecodeState, VideoDecoder};

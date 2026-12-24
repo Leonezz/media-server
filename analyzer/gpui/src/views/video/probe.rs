@@ -6,7 +6,20 @@ pub(super) fn sample_values(
     frame: &DecodedVideoFrame,
     pixel: &analyzer_playback::PixelSample,
 ) -> (&'static str, String) {
-    if frame.layout() == PlaneLayout::Monochrome {
+    if let Some(a) = pixel.alpha {
+        let values = format!(
+            "{}   {}   {}   {} ({}b)",
+            pixel.luma_y, pixel.chroma_u, pixel.chroma_v, a.value, a.bit_depth
+        );
+        match (frame.layout(), frame.matrix()) {
+            (PlaneLayout::Monochrome, _) => (
+                "Y, A",
+                format!("{}   {} ({}b)", pixel.luma_y, a.value, a.bit_depth),
+            ),
+            (_, YuvMatrix::Identity) => ("G, B, R, A", values),
+            _ => ("Y, Cb, Cr, A", values),
+        }
+    } else if frame.layout() == PlaneLayout::Monochrome {
         ("Y", pixel.luma_y.to_string())
     } else {
         (

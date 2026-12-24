@@ -137,7 +137,17 @@ fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: Inspect
                             }),
                         )
                 }),
-        );
+        )
+        .when_some(pixel.alpha, |row, a| {
+            let value = format!("{} ({}b)", a.value, a.bit_depth);
+            row.child(
+                readout("A", format!("A {value}"))
+                    .flex()
+                    .flex_col()
+                    .child(note("A"))
+                    .child(headline(value)),
+            )
+        });
     let color = readout("probe-rgb", format!("RGB ≈ #{swatch:06X}"))
         .flex()
         .items_center()

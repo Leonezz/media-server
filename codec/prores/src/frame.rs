@@ -1,7 +1,7 @@
 use bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, WireDecode, WireDecodeWith, WireFrame, WireInspect,
-    WireInspectWith, WireSchema,
+    ByteCursor, ByteReader, StructSchema, WireCodecError, WireDecode, WireDecodeWith, WireFrame,
+    WireInspect, WireInspectWith, WireSchema,
 };
 
 use crate::{
@@ -97,6 +97,31 @@ impl WireInspectWith<Framing> for ProResFrame {
 }
 
 impl ProResFrame {
+    fn extent(c: &mut impl ByteCursor, framing: Framing) -> Result<(u32, usize), ProResError> {
+        match framing {
+            Framing::Frame => Ok((Self::prefix(c)?, PREFIX)),
+            Framing::Body => {
+                bounded("frame body bytes", c.remaining(), MAX_FRAME - PREFIX)?;
+                Ok((c.remaining() as u32, 0))
+            }
+        }
+    }
+
+    /// Resolve the colour and picture layout of a bounded record without
+    /// allocating slice tables. This does not validate compressed pictures.
+    pub fn header_from_record(raw: &[u8], framing: Framing) -> Result<FrameHeader, ProResError> {
+        let mut reader = ByteReader::from_slice(raw);
+        let (frame_size, prefix) = Self::extent(&mut reader, framing)?;
+        let size = frame_size as usize;
+        if raw.len() < size {
+            return Err(WireCodecError::eof_bytes(size, raw.len()).into());
+        }
+        if raw.len() > size {
+            return Err(WireCodecError::TrailingBytes(raw.len() - size).into());
+        }
+        FrameHeader::read(&mut reader, size - prefix)
+    }
+
     /// Allow reconstruction to bound decoded area before reading the
     /// slice tables. Pure syntax inspection does not allocate these planes.
     pub(super) fn read_with(
@@ -105,13 +130,7 @@ impl ProResFrame {
         check: impl FnOnce(&FrameHeader) -> Result<(), ProResError>,
     ) -> Result<Self, ProResError> {
         let f = Self::F;
-        let (frame_size, prefix) = match framing {
-            Framing::Frame => (Self::prefix(c)?, PREFIX),
-            Framing::Body => {
-                bounded("frame body bytes", c.remaining(), MAX_FRAME - PREFIX)?;
-                (c.remaining() as u32, 0)
-            }
-        };
+        let (frame_size, prefix) = Self::extent(c, framing)?;
         let body_len = frame_size as usize - prefix;
         // Keep a short prefix inspectable without ever borrowing a byte
         // from a following frame. Every declared extent must be consumed.

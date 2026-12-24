@@ -41,6 +41,18 @@ fn inspect(bytes: Bytes, framing: ProResFraming) -> Trace {
     trace(ProResFrame::inspect_bytes_with(bytes, framing))
 }
 
+/// File bindings choose the physical representation at indexing time.
+pub fn prores_framing(unit: &crate::SubUnit) -> Option<ProResFraming> {
+    if unit.kind != u::PRORES_FRAME {
+        return None;
+    }
+    match unit.inspect_target {
+        t::PRORES_FRAME => Some(ProResFraming::Frame),
+        t::PRORES_BODY => Some(ProResFraming::Body),
+        _ => None,
+    }
+}
+
 fn shape(framing: Framing) -> ProResFraming {
     match framing {
         Framing::Unit => ProResFraming::Body,

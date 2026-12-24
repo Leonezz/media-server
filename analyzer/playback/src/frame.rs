@@ -4,7 +4,7 @@ use crate::{model::BlockRect, reconstruction::Component};
 
 mod planes;
 use planes::Storage;
-pub use planes::{PlaneError, VideoPlanes};
+pub use planes::{AlphaSample, PlaneError, VideoPlanes};
 
 /// Native component sampling. Coordinates are luma-relative until the
 /// visible crop has been mapped back to the coded picture.
@@ -135,6 +135,7 @@ pub struct PixelSample {
     pub luma_y: u16,
     pub chroma_u: u16,
     pub chroma_v: u16,
+    pub alpha: Option<AlphaSample>,
     pub r: u8,
     pub g: u8,
     pub b: u8,
@@ -357,6 +358,9 @@ impl DecodedVideoFrame {
             luma_y,
             chroma_u,
             chroma_v,
+            alpha: self
+                .planes
+                .opacity(y as usize * self.width() as usize + x as usize),
             r,
             g,
             b,
@@ -392,6 +396,9 @@ impl DecodedVideoFrame {
         let chroma = self.layout().sampling(Component::Cb);
         let (sx, sy) = chroma.unwrap_or_default();
         let uv_w = w.div_ceil(1 << sx);
+        let alpha = (channel == ChannelView::Rgb)
+            .then(|| self.planes.alpha())
+            .flatten();
         let shift = depth - 8;
         let renderer = self.color.renderer(depth);
         let identity = self.matrix() == YuvMatrix::Identity;
@@ -433,7 +440,14 @@ impl DecodedVideoFrame {
                         }
                     }
                 };
-                let pixel = if BGRA { [b, g, r, 255] } else { [r, g, b, 255] };
+                let a = alpha.map_or(255, |(bit_depth, values)| {
+                    AlphaSample {
+                        bit_depth,
+                        value: values[i],
+                    }
+                    .to_u8()
+                });
+                let pixel = if BGRA { [b, g, r, a] } else { [r, g, b, a] };
                 out[i * 4..][..4].copy_from_slice(&pixel);
             }
         }

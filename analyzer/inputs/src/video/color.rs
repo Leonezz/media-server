@@ -12,6 +12,18 @@ use media_core::MediaFrame;
 
 use crate::{Movie, codecs};
 
+pub fn prores_signal(h: &codec_prores::FrameHeader) -> VideoColor {
+    // RDD 36 reserves both 0 and 2 for unspecified values in all three
+    // fields. Matrix 0 does not establish a GBR identity transform here.
+    let known = |v: u8| (!matches!(v, 0 | 2)).then_some(u16::from(v));
+    VideoColor {
+        primaries: known(h.color_primaries),
+        transfer: known(h.transfer_characteristic),
+        matrix: known(h.matrix_coefficients),
+        full_range: None,
+    }
+}
+
 pub fn h26x_signal(signal: VideoSignal) -> VideoColor {
     let description = signal.colour;
     VideoColor {
@@ -70,6 +82,16 @@ pub fn vp9_signal(
 pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<VideoColor> {
     match session.frame(id)?.codec.id()? {
         codecs::AVC_ID | codecs::HEVC_ID => session.picture_references(id)?.color,
+        codecs::PRORES_ID => {
+            let units = session.sub_units_of(id);
+            let [unit] = units.as_slice() else {
+                return None;
+            };
+            let framing = super::prores_framing(unit)?;
+            let raw = session.source.slice_bytes(unit.byte_range.clone()).ok()?;
+            let header = codec_prores::ProResFrame::header_from_record(&raw, framing).ok()?;
+            Some(prores_signal(&header))
+        }
         codecs::AV1_ID => {
             let graph = session.presentation();
             let mut displays = graph.displays_for_record(id);

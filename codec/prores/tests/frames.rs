@@ -336,3 +336,32 @@ fn bounded_body_has_no_synthetic_prefix_and_all_offsets_start_at_its_first_byte(
     assert_eq!(range.span.byte_range(), 0..2);
     assert_eq!(range.status, NodeStatus::Invalid);
 }
+
+#[test]
+fn display_header_shares_the_bounded_record_grammar_without_reading_picture_data() {
+    use codec_prores::Framing;
+    let expected = ProResFrame::decode_exact(ONE).unwrap().header;
+    for (framing, start) in [(Framing::Body, 8), (Framing::Frame, 0)] {
+        let mut bytes = ONE[start..].to_vec();
+        assert_eq!(
+            ProResFrame::header_from_record(&bytes, framing).unwrap(),
+            expected
+        );
+        for end in 0..28 - start {
+            assert!(ProResFrame::header_from_record(&bytes[..end], framing).is_err());
+        }
+        bytes[28 - start] = 0;
+        assert_eq!(
+            ProResFrame::header_from_record(&bytes, framing).unwrap(),
+            expected
+        );
+    }
+    assert!(matches!(
+        ProResFrame::header_from_record(&ONE[..47], Framing::Frame),
+        Err(ProResError::Wire(WireCodecError::UnexpectedEof { .. }))
+    ));
+    assert!(matches!(
+        ProResFrame::header_from_record(&ONE.repeat(2), Framing::Frame),
+        Err(ProResError::Wire(WireCodecError::TrailingBytes(48)))
+    ));
+}

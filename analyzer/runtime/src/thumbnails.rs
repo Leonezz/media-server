@@ -111,7 +111,12 @@ pub(super) fn sample_picture(
         for (x, sample) in row.enumerate() {
             let x = (2 * x as u32 + 1) * frame.width() / (2 * sw);
             let pixel = frame.probe_pixel(x, y)?;
-            *sample = Rgba([pixel.b, pixel.g, pixel.r, 255]);
+            *sample = Rgba([
+                pixel.b,
+                pixel.g,
+                pixel.r,
+                pixel.alpha.map_or(255, |v| v.to_u8()),
+            ]);
         }
     }
     Some(src)
@@ -128,6 +133,40 @@ mod tests {
             .into_iter()
             .filter_map(|(id, image)| Some((id, image?)))
             .collect()
+    }
+
+    #[test]
+    fn sampled_preview_preserves_opacity_separately_from_colour() {
+        use analyzer_playback::{
+            ChannelView, ColorConversion, DecodedVideoFrame, DefaultMatrix, PlaneLayout,
+            VideoPlanes,
+        };
+        let frame = DecodedVideoFrame {
+            blocks: None,
+            block_error: None,
+            pts_ms: 0,
+            label: String::new(),
+            color: ColorConversion::new(Default::default(), DefaultMatrix::Bt709),
+            planes: VideoPlanes::try_from_wide(
+                (3, 1),
+                PlaneLayout::Monochrome,
+                10,
+                [vec![512; 3], vec![], vec![]],
+                || false,
+            )
+            .unwrap()
+            .with_alpha(16, vec![0, 32768, 65535], || false)
+            .unwrap(),
+        };
+        let image = sample_picture(&frame, 3, 1, || false).unwrap();
+        assert_eq!(image.as_raw(), &frame.to_bgra(ChannelView::Rgb));
+        assert_eq!(
+            sample_picture(&frame, 1, 1, || false)
+                .unwrap()
+                .get_pixel(0, 0)
+                .0[3],
+            128
+        );
     }
 
     #[test]
