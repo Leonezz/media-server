@@ -34,7 +34,7 @@ use crate::{
     direct_only,
     spec = media_standards::XML_10_FIFTH,
     syntax = "2.5",
-    doc = "XML comment preserved during inspection."
+    doc = "XML comment in the MPD document."
 )]
 #[wire_transient(
     unknown_attribute,

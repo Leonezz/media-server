@@ -9,9 +9,9 @@ use crate::{
     errors::{DashFormatError, DashFormatResult, NumberError},
     mpd::Mpd,
     types::{
-        AdaptationSet, AudioChannelConfiguration, ContentType, IsoDuration, Latency, MpdType,
-        Period, Representation, SegmentTemplate, SegmentTimelineEntry, ServiceDescription,
-        UtcTiming,
+        AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentType, IsoDuration,
+        Latency, MpdType, Period, Representation, SegmentTemplate, SegmentTimelineEntry,
+        ServiceDescription, UtcTiming,
     },
 };
 
@@ -907,31 +907,35 @@ fn parse_audio_sampling_rate_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     field: FieldSpec,
     attr: &Attribute<'a>,
-) -> DashFormatResult<u32> {
-    c.try_map_uint_str(field, attr.raw, |_| {
-        let mut tokens = attr.value.split_ascii_whitespace();
-        let invalid_count = || DashFormatError::number("audioSamplingRate", NumberError::RateCount);
-        let first = tokens.next().ok_or_else(invalid_count)?;
-        let second = tokens.next();
-        if tokens.next().is_some() {
-            return Err(invalid_count());
-        }
-        let mut max_rate = 0u32;
-        for token in std::iter::once(first).chain(second) {
-            let rate = token
-                .parse::<u32>()
-                .map_err(|e| DashFormatError::number("audioSamplingRate", e))?;
-            if rate == 0 {
-                return Err(DashFormatError::number(
-                    "audioSamplingRate",
-                    NumberError::Positive,
-                ));
+) -> DashFormatResult<AudioSamplingRate> {
+    let mut tokens = attr.value.split_ascii_whitespace();
+    let first = tokens.next();
+    let second = tokens.next();
+    let invalid_count = || DashFormatError::number("audioSamplingRate", NumberError::RateCount);
+    let parse_rate = |token: &str| {
+        token
+            .parse::<u32>()
+            .map_err(|e| DashFormatError::number("audioSamplingRate", e))
+    };
+    if let Some(second) = second {
+        // A pair is one XML attribute. Preserve its entire lexical span, including entities.
+        c.try_map_str(field, attr.raw, |_| {
+            if tokens.next().is_some() {
+                return Err(invalid_count());
             }
-            max_rate = max_rate.max(rate);
-        }
-        Ok((u64::from(max_rate), max_rate))
-    })
-    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
+            AudioSamplingRate::Range {
+                min: parse_rate(first.ok_or_else(invalid_count)?)?,
+                max: parse_rate(second)?,
+            }
+            .validate()
+        })
+    } else {
+        c.try_map_uint_str(field, attr.raw, |_| {
+            let rate = parse_rate(first.ok_or_else(invalid_count)?)?;
+            Ok((u64::from(rate), AudioSamplingRate::Single(rate).validate()?))
+        })
+    }
+    .map_err(|e: DashFormatError| e.at_byte(c.byte_offset_of(attr.raw)))
 }
 
 fn parse_uint_cursor<'a, C, N>(

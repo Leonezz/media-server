@@ -3,8 +3,8 @@ use dash_formats::{
     mpd::Mpd,
     parser::parse_mpd,
     types::{
-        AdaptationSet, ContentType, IsoDuration, Latency, MpdType, Period, Representation,
-        SegmentTemplate, SegmentTimelineEntry, ServiceDescription, UtcTiming,
+        AdaptationSet, AudioSamplingRate, ContentType, IsoDuration, Latency, MpdType, Period,
+        Representation, SegmentTemplate, SegmentTimelineEntry, ServiceDescription, UtcTiming,
         expand_segment_template,
     },
 };
@@ -105,6 +105,57 @@ fn adaptation_set_rates_roundtrip_with_typed_inspection_and_validation() {
 }
 
 #[test]
+fn audio_rate_interval_preserves_both_endpoints_and_source() {
+    let xml = r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet audioSamplingRate="24000&#32;48000"><Representation id="x" bandwidth="64" audioSamplingRate="32000 44100"/></AdaptationSet></Period></MPD>"#;
+    let report = Mpd::inspect_text(xml);
+    let mpd = parse_mpd(xml).unwrap();
+    assert_eq!(report.parsed.unwrap(), mpd);
+    let rendered = mpd.try_to_xml().unwrap();
+    assert!(rendered.contains(r#"audioSamplingRate="24000 48000""#));
+    assert!(rendered.contains(r#"audioSamplingRate="32000 44100""#));
+    assert_eq!(parse_mpd(&rendered).unwrap(), mpd);
+    let mut invalid_mpd = mpd;
+    invalid_mpd.periods[0].adaptation_sets[0].audio_sampling_rate =
+        Some(AudioSamplingRate::Range {
+            min: 48000,
+            max: 24000,
+        });
+    assert!(invalid_mpd.try_to_xml().is_err());
+    let path = "period[0].adaptation_sets[0].audio_sampling_rate";
+    let node = report.tree.find_by_path(path).unwrap();
+    assert_eq!(&xml[node.span.byte_range()], "24000&#32;48000");
+    for bad in ["0 48000", "44100 0", "48000 24000", "8000 24000 48000"] {
+        let invalid = xml.replace("24000&#32;48000", bad);
+        assert!(parse_mpd(&invalid).is_err());
+        let report = Mpd::inspect_text(&invalid);
+        assert!(report.parsed.is_err());
+        assert_eq!(
+            report.tree.find_by_path(path).unwrap().status,
+            NodeStatus::Invalid
+        );
+    }
+}
+
+#[test]
+fn calendar_durations_do_not_lose_months_during_serialization() {
+    let duration = IsoDuration::parse("P1Y2M3DT4H5M6.25S").unwrap();
+    let rendered = duration.to_string();
+    assert!(rendered.starts_with("P1Y2M"));
+    let report = IsoDuration::inspect_text("P1Y2M3DT4H5M6.25S");
+    assert_eq!(report.parsed.unwrap(), duration);
+    let node = report.tree.find_by_path("calendar_duration").unwrap();
+    assert_eq!(node.span.byte_range(), 0.."P1Y2M3DT4H5M6.25S".len());
+    assert!(report.tree.find_by_path("seconds").is_none());
+    assert_eq!(IsoDuration::parse("P12M").unwrap().to_string(), "P1Y");
+    assert!(IsoDuration::parse("P18446744073709551615Y").is_err());
+    assert_eq!(IsoDuration::parse(&rendered).unwrap(), duration);
+    assert_ne!(
+        IsoDuration::parse("P1M").unwrap(),
+        IsoDuration::parse("P30D").unwrap()
+    );
+}
+
+#[test]
 fn static_vod_mpd_roundtrip() {
     let mpd = Mpd {
         mpd_type: MpdType::Static,
@@ -172,7 +223,7 @@ fn static_vod_mpd_roundtrip() {
                         width: None,
                         height: None,
                         frame_rate: None,
-                        audio_sampling_rate: Some(48_000),
+                        audio_sampling_rate: Some(AudioSamplingRate::Single(48_000)),
                         audio_channel_configurations: Vec::new(),
                         base_url: None,
                         segment_template: None,
@@ -362,12 +413,18 @@ fn iso_duration_parses_standard_forms_and_rejects_invalid() {
             Err(DashFormatError::InvalidDuration(_))
         ));
     }
-    assert_eq!(IsoDuration::parse("PT0S").unwrap().as_secs_f64(), 0.0);
-    assert_eq!(IsoDuration::parse("PT2.5S").unwrap().as_secs_f64(), 2.5);
-    assert_eq!(IsoDuration::parse("PT1M30.5S").unwrap().as_secs_f64(), 90.5);
+    assert_eq!(IsoDuration::parse("PT0S").unwrap().as_secs_f64(), Some(0.0));
+    assert_eq!(
+        IsoDuration::parse("PT2.5S").unwrap().as_secs_f64(),
+        Some(2.5)
+    );
+    assert_eq!(
+        IsoDuration::parse("PT1M30.5S").unwrap().as_secs_f64(),
+        Some(90.5)
+    );
     assert_eq!(
         IsoDuration::parse("P1DT1H1M1S").unwrap().as_secs_f64(),
-        90_061.0
+        Some(90_061.0)
     );
     assert!(IsoDuration::parse("2S").is_err());
     assert!(IsoDuration::parse("PT").is_err());
@@ -521,7 +578,13 @@ fn dash_review_regressions_safe_xml_cdata_entities_templates_and_validation() {
         Some("https://cdn.example.com/live/?a=1&b=2")
     );
     let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
-    assert_eq!(rep.audio_sampling_rate, Some(48_000));
+    assert_eq!(
+        rep.audio_sampling_rate,
+        Some(AudioSamplingRate::Range {
+            min: 24_000,
+            max: 48_000
+        })
+    );
     let tpl = rep.segment_template.as_ref().unwrap();
     assert_eq!(tpl.timescale, 1);
     assert_eq!(tpl.start_number, 1);
@@ -606,11 +669,11 @@ fn dash_review_regressions_safe_xml_cdata_entities_templates_and_validation() {
             "expected duration failure for `{bad_dur}`"
         );
     }
+    let calendar = IsoDuration::parse("P1Y2M3DT4H5M6.25S").unwrap();
+    assert_eq!(calendar.as_secs_f64(), None);
     assert_eq!(
-        IsoDuration::parse("P1Y2M3DT4H5M6.25S")
-            .unwrap()
-            .as_secs_f64(),
-        365.0 * 86_400.0 + 60.0 * 86_400.0 + 3.0 * 86_400.0 + 4.0 * 3_600.0 + 300.0 + 6.25
+        calendar.components(),
+        (14, 3.0 * 86_400.0 + 4.0 * 3_600.0 + 300.0 + 6.25)
     );
 
     // 6. Mpd::validate(), try_to_xml(), and WireEncode validation
@@ -835,7 +898,7 @@ fn xml_attribute_references_decode_typed_values_and_keep_their_source_ranges() {
     let report = Mpd::inspect_text(xml);
     assert_eq!(report.parsed.unwrap(), plain);
     assert_eq!(plain.mpd_type, MpdType::Static);
-    assert_eq!(plain.min_buffer_time.as_secs_f64(), 1.0);
+    assert_eq!(plain.min_buffer_time.as_secs_f64(), Some(1.0));
     let aset = &plain.periods[0].adaptation_sets[0];
     assert_eq!(aset.id, Some(7));
     assert_eq!(aset.segment_alignment, Some(true));
@@ -938,7 +1001,7 @@ fn xml_token_errors_in_skipped_subtrees_keep_the_same_failure_offset() {
 #[test]
 fn iso_duration_normalizes_negative_zero_to_positive_zero() {
     let dur = IsoDuration::try_from_secs_f64(-0.0).unwrap();
-    assert!(dur.as_secs_f64().is_sign_positive());
+    assert!(dur.as_secs_f64().unwrap().is_sign_positive());
     assert_eq!(dur.to_string(), "PT0S");
 }
 

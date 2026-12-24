@@ -94,8 +94,8 @@ impl DashPullEngine {
         let active = refresh.active_index();
         let base_offset = refresh.offset_secs;
         let published = PeriodClock::last_published(mpd, now_unix_ms, base_offset, preferred_layer);
-        if let Some(update) = mpd.minimum_update_period {
-            reload_delay(update.as_secs_f64())?;
+        if let Some(update) = mpd.minimum_update_period.and_then(|d| d.as_secs_f64()) {
+            reload_delay(update)?;
         }
         for (period_idx, period) in mpd.periods.iter().enumerate() {
             let (primary, audio) = select_representations_for(period, preferred_layer)?;
@@ -302,7 +302,7 @@ impl DashPullEngine {
         };
         let mut reload_secs = mpd
             .minimum_update_period
-            .map(|d| d.as_secs_f64())
+            .and_then(|d| d.as_secs_f64())
             .unwrap_or(default_reload)
             .max(MIN_RELOAD_FLOOR_SECS);
         if is_live

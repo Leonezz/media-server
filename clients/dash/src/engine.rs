@@ -431,6 +431,26 @@ impl DashPullEngine {
                 ManifestError::DynamicRecording,
             ));
         }
+        // Only durations used as linear media/scheduler offsets require a fixed timebase.
+        for (attribute, duration) in [
+            (
+                "MPD@mediaPresentationDuration",
+                mpd.media_presentation_duration,
+            ),
+            ("MPD@minimumUpdatePeriod", mpd.minimum_update_period),
+            ("MPD@timeShiftBufferDepth", mpd.time_shift_buffer_depth),
+        ]
+        .into_iter()
+        .chain(mpd.periods.iter().flat_map(|period| {
+            [
+                ("Period@start", period.start),
+                ("Period@duration", period.duration),
+            ]
+        })) {
+            if duration.is_some_and(|d| d.as_secs_f64().is_none()) {
+                return Err(DashClientError::CalendarDuration { attribute });
+            }
+        }
         let prev_gen = self.period_generation;
         let prev_skipped = self.segments_skipped;
         if let switch::LayerUpdate::Retain(rejection) =

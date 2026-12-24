@@ -6,7 +6,7 @@ use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use crate::errors::{DashFormatError, DashFormatResult, DurationError, TemplateError};
+use crate::errors::{DashFormatError, DashFormatResult, DurationError, NumberError, TemplateError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 #[inspect(
@@ -87,14 +87,19 @@ impl ContentType {
     syntax = "3.2.6.1",
     reference(spec = media_standards::ISO_23009_1_2022, role = semantics)
 )]
+#[wire_transient(
+    calendar_duration,
+    doc = "Duration with year or month components. Its length in seconds depends on the calendar start date."
+)]
 pub struct IsoDuration {
-    /// Duration parsed from the XML text and expressed in seconds.
-    #[wire(
-        unit = "s",
-        note = "This parser accepts finite non-negative durations and approximates years as 365 days and months as 30 days."
-    )]
+    /// Elapsed time in seconds for a duration made up of days, hours, minutes and seconds.
+    #[wire(unit = "s")]
     seconds: f64,
+    #[wire(skip)]
+    months: u64,
 }
+
+impl InspectLabel for IsoDuration {}
 
 impl IsoDuration {
     pub fn try_from_secs_f64(seconds: f64) -> DashFormatResult<Self> {
@@ -105,17 +110,25 @@ impl IsoDuration {
         }
         Ok(Self {
             seconds: if seconds == 0.0 { 0.0 } else { seconds },
+            months: 0,
         })
     }
 
     pub fn from_millis(ms: u64) -> Self {
         Self {
             seconds: (ms as f64) / 1000.0,
+            months: 0,
         }
     }
 
-    pub fn as_secs_f64(self) -> f64 {
-        self.seconds
+    /// Fixed elapsed time, available without a start date only for day/time durations.
+    pub fn as_secs_f64(self) -> Option<f64> {
+        (self.months == 0).then_some(self.seconds)
+    }
+
+    /// Calendar months and the independent day/time component in seconds.
+    pub fn components(self) -> (u64, f64) {
+        (self.months, self.seconds)
     }
 
     pub(crate) fn decode_from_cursor<'a, C: TextCursor<'a>>(
@@ -123,18 +136,23 @@ impl IsoDuration {
         raw: &'a str,
         value: &str,
     ) -> DashFormatResult<Self> {
-        let secs = c
-            .try_map_float_str(Self::F.seconds, raw, |_| {
-                parse_iso8601_duration(value).map(|seconds| (seconds, seconds))
+        let date = value.split_once('T').map_or(value, |(date, _)| date);
+        if date.contains(['Y', 'M']) {
+            c.try_map_str(Self::F.calendar_duration, raw, |_| {
+                parse_iso8601_duration(value)
             })
-            .ctx(DashFormatError::InvalidDuration, |e| {
-                let frame = frame!("dash.duration").with_reason(e.diagnostic());
-                match c.byte_offset_of(raw) {
-                    Some(byte_offset) => frame.field("byte_offset", byte_offset),
-                    None => frame,
-                }
-            })?;
-        Ok(Self { seconds: secs })
+        } else {
+            c.try_map_float_str(Self::F.seconds, raw, |_| {
+                parse_iso8601_duration(value).map(|duration| (duration.seconds, duration))
+            })
+        }
+        .ctx(DashFormatError::InvalidDuration, |e| {
+            let frame = frame!("dash.duration").with_reason(e.diagnostic());
+            match c.byte_offset_of(raw) {
+                Some(byte_offset) => frame.field("byte_offset", byte_offset),
+                None => frame,
+            }
+        })
     }
 
     pub fn parse(raw: &str) -> DashFormatResult<Self> {
@@ -162,7 +180,17 @@ impl TextInspect for IsoDuration {
 
 impl fmt::Display for IsoDuration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "PT{}S", format_decimal(self.seconds))
+        f.write_str("P")?;
+        if self.months >= 12 {
+            write!(f, "{}Y", self.months / 12)?;
+        }
+        if !self.months.is_multiple_of(12) {
+            write!(f, "{}M", self.months % 12)?;
+        }
+        if self.seconds != 0.0 || self.months == 0 {
+            write!(f, "T{}S", format_decimal(self.seconds))?;
+        }
+        Ok(())
     }
 }
 
@@ -199,7 +227,7 @@ fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Result<f64,
     Ok(val)
 }
 
-fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
+fn parse_iso8601_duration(raw: &str) -> Result<IsoDuration, DurationError> {
     let s = raw.trim();
     let Some(rest) = s.strip_prefix('P') else {
         return Err(DurationError::Syntax);
@@ -218,6 +246,7 @@ fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
         None => (rest, None),
     };
 
+    let mut months = 0u64;
     let mut total_secs = 0.0f64;
     let mut saw_component = false;
 
@@ -228,18 +257,29 @@ fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
             if ch.is_ascii_digit() || ch == '.' {
                 continue;
             }
-            let (rank, factor) = match ch {
-                'Y' => (1u8, 365.0 * 86_400.0),
-                'M' => (2u8, 30.0 * 86_400.0),
-                'D' => (3u8, 86_400.0),
+            let rank = match ch {
+                'Y' => 1,
+                'M' => 2,
+                'D' => 3,
                 _ => return Err(DurationError::Syntax),
             };
             if rank <= last_rank {
                 return Err(DurationError::Syntax);
             }
-            let val = parse_unsigned_digits_f64(&date_part[num_start..i], false)?;
             last_rank = rank;
-            total_secs += val * factor;
+            let digits = &date_part[num_start..i];
+            if ch == 'D' {
+                total_secs = parse_unsigned_digits_f64(digits, false)? * 86_400.0;
+            } else {
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(DurationError::Component);
+                }
+                let n = digits.parse::<u64>().map_err(DurationError::Calendar)?;
+                months = n
+                    .checked_mul(if ch == 'Y' { 12 } else { 1 })
+                    .and_then(|n| months.checked_add(n))
+                    .ok_or(DurationError::OutOfRange)?;
+            }
             saw_component = true;
             num_start = i + ch.len_utf8();
         }
@@ -281,7 +321,10 @@ fn parse_iso8601_duration(raw: &str) -> Result<f64, DurationError> {
     if !saw_component {
         return Err(DurationError::Syntax);
     }
-    Ok(total_secs)
+    Ok(IsoDuration {
+        months,
+        seconds: total_secs,
+    })
 }
 
 /// Low-latency live playback target and bounds from ServiceDescription/Latency.
@@ -723,6 +766,54 @@ fn format_template_u64(out: &mut String, val: u64, spec: &str) -> Result<(), Tem
     Ok(())
 }
 
+/// Sampling frequency in Hz, or the inclusive endpoints of the frequency range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioSamplingRate {
+    Single(u32),
+    Range { min: u32, max: u32 },
+}
+
+impl AudioSamplingRate {
+    pub(crate) fn validate(self) -> DashFormatResult<Self> {
+        let (min, max) = match self {
+            Self::Single(rate) => (rate, rate),
+            Self::Range { min, max } => (min, max),
+        };
+        if min == 0 || max == 0 {
+            return Err(DashFormatError::number(
+                "audioSamplingRate",
+                NumberError::Positive,
+            ));
+        }
+        if min > max {
+            return Err(DashFormatError::number(
+                "audioSamplingRate",
+                NumberError::RateOrder,
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Upper bound in Hz, equal to the declared rate for a single frequency.
+    pub fn maximum(self) -> u32 {
+        match self {
+            Self::Single(rate) => rate,
+            Self::Range { max, .. } => max,
+        }
+    }
+}
+
+impl InspectLabel for AudioSamplingRate {}
+
+impl fmt::Display for AudioSamplingRate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Single(rate) => write!(f, "{rate}"),
+            Self::Range { min, max } => write!(f, "{min} {max}"),
+        }
+    }
+}
+
 /// Deliverable encoded alternative of a media component (<Representation>).
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(
@@ -770,9 +861,9 @@ pub struct Representation {
     #[wire(
         unit = "Hz",
         semantics = "5.3.7.2",
-        note = "Positive integer; when two space-separated values are given (e.g., SBR), the parser stores the maximum rate."
+        note = "One sampling frequency or a whitespace-separated pair specifying the minimum and maximum frequencies, in that order."
     )]
-    pub audio_sampling_rate: Option<u32>,
+    pub audio_sampling_rate: Option<AudioSamplingRate>,
     /// Audio channel layout descriptors (<AudioChannelConfiguration>).
     #[wire(
         semantics = "5.3.7.2",
@@ -826,9 +917,9 @@ pub struct AdaptationSet {
     #[wire(
         unit = "Hz",
         semantics = "5.3.7.2",
-        note = "Positive integer; when two space-separated values are given, the parser stores the maximum rate."
+        note = "One sampling frequency or a whitespace-separated pair specifying the minimum and maximum frequencies, in that order."
     )]
-    pub audio_sampling_rate: Option<u32>,
+    pub audio_sampling_rate: Option<AudioSamplingRate>,
     /// Default audio channel layout descriptors (<AudioChannelConfiguration>).
     #[wire(
         semantics = "5.3.7.2",

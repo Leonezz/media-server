@@ -94,7 +94,7 @@ impl DashPullEngine {
             .then(|| {
                 let elapsed = timeline::mpd_elapsed_since_ast_ns(mpd, now_unix_ms)?;
                 let depth =
-                    timeline::period_boundary_ns(mpd.time_shift_buffer_depth?.as_secs_f64());
+                    timeline::period_boundary_ns(mpd.time_shift_buffer_depth?.as_secs_f64()?);
                 Some(elapsed.saturating_sub(depth))
             })
             .flatten();
@@ -158,7 +158,7 @@ impl DashPullEngine {
                 .periods
                 .first()
                 .and_then(|p| p.start)
-                .map(|s| s.as_secs_f64())
+                .and_then(|s| s.as_secs_f64())
                 .or_else(|| offset_for(index));
             return PeriodRefresh {
                 index,
@@ -176,7 +176,10 @@ impl DashPullEngine {
                 ((old_idx + 1)..previous.periods.len())
                     .find(|&k| previous.periods[k].id.as_ref() == Some(id))
             } else {
-                let mpd0_start_old = first_new.start.map(|s| s.as_secs_f64() + shift);
+                let mpd0_start_old = first_new
+                    .start
+                    .and_then(|s| s.as_secs_f64())
+                    .map(|s| s + shift);
                 ((old_idx + 1)..previous.periods.len()).find(|&k| {
                     let prev_k = &previous.periods[k];
                     if prev_k.id.is_some() {
@@ -207,7 +210,7 @@ impl DashPullEngine {
             .or_else(|| {
                 if evicted_end_idx == old_idx + 1 {
                     let os = old_start?;
-                    let end = mpd.periods.first()?.start?.as_secs_f64() + shift;
+                    let end = mpd.periods.first()?.start?.as_secs_f64()? + shift;
                     (end > os).then_some(end - os)
                 } else {
                     None
@@ -241,9 +244,9 @@ impl DashPullEngine {
         let mut has_gap = skipped_segments > 0;
         if let (Some(evicted_end), Some(first_new_start)) = (
             evicted_end_in_old_clock,
-            mpd.periods.first().and_then(|p| p.start),
+            mpd.periods.first().and_then(|p| p.start?.as_secs_f64()),
         ) {
-            let mpd0_start_old_clock = first_new_start.as_secs_f64() + shift;
+            let mpd0_start_old_clock = first_new_start + shift;
             let gap_secs = mpd0_start_old_clock - evicted_end;
             if gap_secs > 1e-6 {
                 has_gap = true;
@@ -279,7 +282,7 @@ impl DashPullEngine {
             .periods
             .first()
             .and_then(|p| p.start)
-            .map(|s| s.as_secs_f64())
+            .and_then(|s| s.as_secs_f64())
             .or_else(|| {
                 matched_k.and_then(|k| {
                     timeline::try_abs_period_start_secs(previous, k, old_offset)
@@ -303,8 +306,8 @@ impl DashPullEngine {
             sum
         });
         let period_delta_secs = old_start
-            .zip(mpd.periods.first().and_then(|p| p.start))
-            .map(|(old_s, new_s)| new_s.as_secs_f64() + shift - old_s)
+            .zip(mpd.periods.first().and_then(|p| p.start?.as_secs_f64()))
+            .map(|(old_s, new_s)| new_s + shift - old_s)
             .filter(|&d| d > 0.0)
             .or(evicted_span_secs)
             .or(summed_evicted_secs);
