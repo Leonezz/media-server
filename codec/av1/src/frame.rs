@@ -126,7 +126,7 @@ pub enum Av1FrameAction {
 )]
 #[wire_transient(
     unparsed_header_bits,
-    doc = "Remaining bits in the final byte of the prefix window that belong to subsequent uncompressed header syntax not decoded here."
+    doc = "Bits of the following uncompressed header syntax in the final byte of the prefix."
 )]
 #[wire_transient(
     trailing_one_bit,
@@ -134,11 +134,11 @@ pub enum Av1FrameAction {
 )]
 #[wire_transient(
     trailing_zero_bit,
-    doc = "Zero padding after the frame header stop bit within the bit reader's input window."
+    doc = "Zero padding following the frame header stop bit."
 )]
 #[wire_transient(
     trailing_zero_bytes,
-    doc = "Whole zero bytes remaining after the bit reader completes a standalone frame header."
+    doc = "Whole bytes of zero padding after a standalone frame header."
 )]
 pub struct Av1FrameHeaderPrefix {
     #[wire(skip)]

@@ -74,7 +74,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     snr,
-    doc = "Local per-full-bandwidth-channel fine SNR offset and fast gain pair."
+    doc = "Per-full-bandwidth-channel fine SNR offset and fast gain pair."
 )]
 #[wire_transient(
     fsnroffst,
@@ -121,7 +121,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     delta_mode,
-    doc = "Local per-full-bandwidth-channel delta bit allocation mode entry."
+    doc = "Per-full-bandwidth-channel delta bit allocation mode entry."
 )]
 #[wire_transient(
     deltbae,
@@ -131,15 +131,15 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     coupling_delta,
-    doc = "Local coupling channel delta bit allocation segment list, present when cpldeltbae == 1."
+    doc = "Coupling channel delta bit allocation segment list, present when cpldeltbae == 1."
 )]
 #[wire_scope(
     delta,
-    doc = "Local per-full-bandwidth-channel delta bit allocation segment list, present when deltbae == 1."
+    doc = "Per-full-bandwidth-channel delta bit allocation segment list, present when deltbae == 1."
 )]
 #[wire_scope(
     segment,
-    doc = "Local single delta bit allocation band run (offset, length, and adjustment code)."
+    doc = "Single delta bit allocation band run (offset, length, and adjustment code)."
 )]
 #[wire_transient(
     cpldeltnseg,

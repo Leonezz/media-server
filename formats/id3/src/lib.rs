@@ -203,10 +203,10 @@ impl Id3v2Flags {
     reference(spec = media_standards::ID3V2_4, clause = "6.2", role = semantics)
 )]
 pub struct Id3v2Header {
-    /// ID3v2 major version number (supported values: 2, 3, or 4).
-    #[wire(note = "Must never be 255; this envelope parser accepts versions 2, 3, and 4.")]
+    /// ID3v2 major version number identifying the tag structure.
+    #[wire(note = "The major version byte must not be 255.")]
     pub major: u8,
-    /// ID3v2 minor revision number (0xFF is reserved and rejected).
+    /// Minor revision of the ID3v2 tag format.
     #[wire(note = "Must never be 255.")]
     pub revision: u8,
     /// Version-dependent 8-bit header or footer flags bitfield.

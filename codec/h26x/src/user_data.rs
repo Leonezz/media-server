@@ -45,7 +45,7 @@ use super::{SeiReader, byte_range, skip_bytes};
     semantics = "3.2",
     reference(spec = media_standards::SCTE_128_1_2013, clause = "8.1", role = syntax),
     doc = "Terminal provider code allocated nationally. The US caption envelope uses two bytes.",
-    note = "This reader checks for 0x0031 before looking for the ATSC identifier."
+    note = "Provider code 0x0031 identifies ATSC in the US registration space."
 )]
 #[wire_transient(
     user_identifier,
@@ -136,7 +136,6 @@ use super::{SeiReader, byte_range, skip_bytes};
 #[wire_transient(
     uuid_iso_iec_11578,
     doc = "128-bit UUID identifying the syntax and owner of an unregistered SEI user-data payload.",
-    note = "Formatted in canonical 8-4-4-4-12 hyphenated hex; known encoder UUIDs include x264 and x265.",
     spec = media_standards::H264_V15,
     syntax = "Annex D.1",
     semantics = "Annex D.2",
@@ -146,8 +145,7 @@ use super::{SeiReader, byte_range, skip_bytes};
 #[wire_transient(
     encoder_info,
     local,
-    doc = "Private UTF-8 encoder parameter string emitted by x264 or x265 after its unregistered SEI UUID.",
-    note = "Non-normative encoder metadata; preview is capped to 192 bytes while preserving the full raw span."
+    doc = "Private UTF-8 encoder parameter string emitted by x264 or x265 after its unregistered SEI UUID."
 )]
 struct UserData;
 

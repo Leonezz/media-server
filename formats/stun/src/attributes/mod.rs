@@ -69,7 +69,7 @@ pub trait StunAttributeExt: Sized {
 )]
 #[wire_transient(
     padding,
-    doc = "Up to three bytes align the next attribute to a four-byte boundary. YAMS preserves them for any subsequent integrity or fingerprint check."
+    doc = "Up to three bytes align the next attribute to a four-byte boundary."
 )]
 pub struct RawAttribute {
     /// 16-bit attribute type code (0x0000-0x7FFF comprehension-required, 0x8000-0xFFFF comprehension-optional).

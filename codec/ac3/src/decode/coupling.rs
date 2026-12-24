@@ -30,7 +30,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     participant,
-    doc = "Local per-full-bandwidth-channel coupling participation entry."
+    doc = "Per-full-bandwidth-channel coupling participation entry."
 )]
 #[wire_transient(
     chincpl,
@@ -54,7 +54,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     subband,
-    doc = "Local per-subband merge decision entry across the 12-bin coupling subbands after the first.",
+    doc = "Per-subband merge decision entry across the 12-bin coupling subbands after the first.",
     semantics = "6.4.2"
 )]
 #[wire_transient(
@@ -64,7 +64,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     coordinates,
-    doc = "Local per-participating-channel coupling coordinate update block.",
+    doc = "Per-participating-channel coupling coordinate update block.",
     semantics = "6.4.3"
 )]
 #[wire_transient(
@@ -80,7 +80,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     band,
-    doc = "Local per-merged-coupling-band exponent and mantissa pair.",
+    doc = "Per-merged-coupling-band exponent and mantissa pair.",
     semantics = "6.4.3"
 )]
 #[wire_transient(
@@ -95,7 +95,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     phase,
-    doc = "Local per-coupling-band phase flag entry, present when phsflginu is set and any channel refreshed coordinates.",
+    doc = "Per-coupling-band phase flag entry, present when phsflginu is set and any channel refreshed coordinates.",
     semantics = "6.4.2"
 )]
 #[wire_transient(

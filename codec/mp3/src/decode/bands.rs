@@ -255,7 +255,7 @@ impl Partition {
 )]
 #[wire_scope(
     scalefactor,
-    doc = "Local indexed scalefactor band entry in bitstream transmission order."
+    doc = "Indexed scalefactor band entry in bitstream transmission order."
 )]
 #[wire_transient(
     value,

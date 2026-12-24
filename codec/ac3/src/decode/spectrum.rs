@@ -19,10 +19,7 @@ use crate::Ac3Error;
     constraint = "4.4.3",
     note = "Cannot be 0 (reuse) when coupling newly activates or its bin range changes."
 )]
-#[wire_scope(
-    strategy,
-    doc = "Local per-full-bandwidth-channel exponent strategy entry."
-)]
+#[wire_scope(strategy, doc = "Per-full-bandwidth-channel exponent strategy entry.")]
 #[wire_transient(
     chexpstr,
     doc = "Two-bit full-bandwidth channel exponent strategy (0 = reuse, 1 = D15, 2 = D25, 3 = D45).",
@@ -39,7 +36,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     bandwidth,
-    doc = "Local per-uncoupled-channel bandwidth code entry, present when chexpstr is nonzero."
+    doc = "Per-uncoupled-channel bandwidth code entry, present when chexpstr is nonzero."
 )]
 #[wire_transient(
     chbwcod,
@@ -73,7 +70,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     group,
-    doc = "Local indexed 7-bit packed differential exponent triplet (three base-5 steps in -2..=+2)."
+    doc = "Indexed 7-bit packed differential exponent triplet (three base-5 steps in -2..=+2)."
 )]
 #[wire_transient(
     cplexps,
@@ -99,7 +96,7 @@ use crate::Ac3Error;
 )]
 #[wire_scope(
     bin,
-    doc = "Local transform bin index at which a mantissa or packed mantissa group word is read from the bit stream."
+    doc = "Transform bin index at which a mantissa or packed mantissa group word is read from the bit stream."
 )]
 #[wire_transient(
     group_code,

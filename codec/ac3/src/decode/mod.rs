@@ -193,7 +193,7 @@ struct Pending<'a>(&'a mut Decoder);
 #[wire_scope(
     bits,
     local,
-    doc = "MSB bit-stream reader scope over the frame body between the 6-byte header and crc2."
+    doc = "Frame body between the six-byte header and crc2, in most-significant-bit order."
 )]
 #[wire_scope(
     audblk,
@@ -216,7 +216,7 @@ struct Pending<'a>(&'a mut Decoder);
 #[wire_scope(
     word,
     local,
-    doc = "Up-to-64-bit inspection chunk grouping consecutive auxiliary or fill bits."
+    doc = "Consecutive auxiliary data or fill bits after the audio blocks."
 )]
 #[wire_transient(
     auxbits,

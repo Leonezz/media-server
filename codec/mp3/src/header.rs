@@ -147,7 +147,7 @@ pub enum Emphasis {
     layer,
     doc = "Two-bit MPEG audio layer code (3 = Layer I, 2 = Layer II, 1 = Layer III, 0 = reserved).",
     constraint = "2.4.2.3",
-    note = "This parser accepts only Layer III (code 1); code 0 is reserved and codes 2..=3 are unsupported."
+    note = "1 selects Layer III, 2 selects Layer II, 3 selects Layer I and 0 is reserved."
 )]
 #[wire_computed(
     bitrate,
@@ -181,7 +181,7 @@ pub struct Mp3Header {
     /// Two-bit MPEG audio version selector combining ISO syncword bit 11 and the 1-bit ID field.
     #[wire(
         values = MpegVersion,
-        note = "3 = MPEG-1 (ISO/IEC 11172-3), 2 = MPEG-2 LSF (ISO/IEC 13818-3), 0 = non-standard MPEG-2.5, 1 = reserved and rejected."
+        note = "3 = MPEG-1 (ISO/IEC 11172-3), 2 = MPEG-2 LSF (ISO/IEC 13818-3), 0 = non-standard MPEG-2.5, 1 = reserved."
     )]
     pub version: MpegVersion,
     /// Error protection bit (protection_bit): 1 when no CRC follows the header, 0 when a 16-bit CRC immediately follows.
@@ -194,7 +194,7 @@ pub struct Mp3Header {
     #[wire(
         constraint = "2.4.2.3",
         reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.2.3", role = semantics),
-        note = "Valid values are 1..=14; 0 (free format) is unsupported and 15 is invalid."
+        note = "Indices 1 through 14 select the bitrate for the version and layer. Index 0 signals free format and 15 is invalid."
     )]
     bitrate_index: u8,
     /// Two-bit sampling frequency index (0..=2 maps to 44.1/48/32 kHz in MPEG-1, 22.05/24/16 kHz in MPEG-2 LSF, and 11.025/12/8 kHz in MPEG-2.5).
@@ -228,7 +228,7 @@ pub struct Mp3Header {
     #[wire(
         values = Emphasis,
         constraint = "2.4.2.3",
-        note = "Value 2 is reserved and rejected."
+        note = "Value 2 is reserved."
     )]
     pub emphasis: Emphasis,
 }

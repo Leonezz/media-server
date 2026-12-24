@@ -204,6 +204,11 @@ impl Metadata {
         Ok(true)
     }
 
+    #[cfg(test)]
+    pub(super) fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
     pub fn is_local(&self) -> bool {
         self.policy.as_ref().is_some_and(|p| p == "local")
     }

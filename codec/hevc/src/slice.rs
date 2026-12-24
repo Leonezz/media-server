@@ -618,7 +618,7 @@ pub struct IndependentSlice {
 #[wire_computed(
     missing_parameter_set,
     local,
-    doc = "Type and ID of the PPS or SPS absent from the parameter sets supplied to the inspector."
+    doc = "Type and ID of the missing PPS or SPS referenced by this slice."
 )]
 struct SliceHeader;
 

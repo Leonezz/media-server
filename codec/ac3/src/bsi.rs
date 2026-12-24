@@ -70,7 +70,7 @@ impl ProgramInfo {
 )]
 #[wire_scope(
     program,
-    doc = "Local indexed grouping scope for programme metadata (index 0 for primary, index 1 for secondary in 1+1 dual mono mode)."
+    doc = "Programme metadata (index 0 for primary, index 1 for secondary in 1+1 dual mono mode)."
 )]
 #[wire_transient(
     copyrightb,

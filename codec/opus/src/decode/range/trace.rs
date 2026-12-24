@@ -26,7 +26,7 @@ use wire_codec::{ArithmeticTrace, FieldSpec, ScopeSpec, SyntaxValue, WireSchema}
 #[wire_transient(
     symbol,
     local,
-    doc = "Fallback field handle for an untagged arithmetic symbol in the range decoder trace."
+    doc = "Arithmetic symbol without a more specific syntax category."
 )]
 #[wire_transient(
     termination_and_padding,
@@ -37,8 +37,7 @@ use wire_codec::{ArithmeticTrace, FieldSpec, ScopeSpec, SyntaxValue, WireSchema}
 #[wire_transient(
     unparsed,
     local,
-    doc = "Unconsumed bits remaining in the range-coded region when decoding aborts on an error.",
-    note = "Local inspector placeholder preserving physical byte coverage after a decode failure."
+    doc = "Unconsumed bits remaining in the range-coded region when decoding aborts on an error."
 )]
 struct Entropy;
 

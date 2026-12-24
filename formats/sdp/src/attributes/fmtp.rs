@@ -13,7 +13,7 @@ use crate::errors::SDPError;
 pub struct FormatParameters {
     /// Media format or RTP payload type within the enclosing media description to which these parameters apply.
     pub fmt: u8,
-    /// Format-specific parameter text bound to the referenced media format, expanded by codec inspectors when available.
+    /// Format-specific parameter text bound to the referenced media format.
     pub params: String,
 }
 

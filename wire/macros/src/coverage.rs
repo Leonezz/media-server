@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 use quote::quote;
 use syn::{Attribute, Item, Meta, Token, punctuated::Punctuated};
 
-use super::{ItemRole, parse_schema};
+use super::{ItemRole, Metadata, parse_schema};
 
 #[derive(Default)]
 struct Inventory {
@@ -19,12 +19,15 @@ struct Inventory {
     inherited: usize,
     local: usize,
     summaries: usize,
+    stored: usize,
+    transient: usize,
+    scopes: usize,
     computed: usize,
     problems: Vec<String>,
 }
 
 impl Inventory {
-    fn record(&mut self, key: String, item: String, doc: Option<&str>) {
+    fn record(&mut self, key: String, item: String, doc: Option<&str>, metadata: &Metadata) {
         if let Some(other) = self.keys.insert(key.clone(), item.clone()) {
             self.problems
                 .push(format!("{key} shared by {other} and {item}"));
@@ -35,6 +38,31 @@ impl Inventory {
         if doc.is_some_and(|d| d.contains('§')) {
             self.problems
                 .push(format!("{item} embeds its citation in its summary"));
+        }
+        // Check summaries and notes on both direct and inherited definitions.
+        // Avoid matching normative statements about senders or receivers.
+        if !metadata.is_local() {
+            for (part, value) in [("summary", doc), ("note", metadata.note())] {
+                let Some(value) = value else { continue };
+                let lower = value.to_ascii_lowercase();
+                if [
+                    "yams",
+                    "this parser",
+                    "this reader",
+                    "this decoder",
+                    "this implementation",
+                    "parser accepts",
+                    "parser stores",
+                    "implementation grouping",
+                ]
+                .iter()
+                .any(|phrase| lower.contains(phrase))
+                {
+                    self.problems.push(format!(
+                        "{item} describes implementation behavior in its {part}"
+                    ));
+                }
+            }
         }
     }
 
@@ -62,7 +90,12 @@ impl Inventory {
             let root = format!("{}::{}", path.display(), input.ident);
             let key = schema.schema_key;
             self.roots += 1;
-            self.record(key.clone(), root.clone(), schema.root_doc.as_deref());
+            self.record(
+                key.clone(),
+                root.clone(),
+                schema.root_doc.as_deref(),
+                &schema.root_metadata,
+            );
             let inherits = schema.root_metadata.refs.inheritable();
             if schema.root_metadata.is_local() {
                 self.local_roots += 1;
@@ -76,6 +109,7 @@ impl Inventory {
                     format!("{key}.{}", field.key()),
                     name.clone(),
                     field.doc.as_deref(),
+                    &field.metadata,
                 );
                 // A value table alone does not define the field. Count a direct
                 // reference only once, even if a schema reference also applies.
@@ -88,7 +122,12 @@ impl Inventory {
                 } else {
                     self.problems.push(format!("{name} has no source"));
                 }
-                self.computed += usize::from(field.role == ItemRole::Computed);
+                match field.role {
+                    ItemRole::Stored => self.stored += 1,
+                    ItemRole::Transient => self.transient += 1,
+                    ItemRole::Scope => self.scopes += 1,
+                    ItemRole::Computed => self.computed += 1,
+                }
                 if field.doc.is_some() {
                     self.summaries += 1;
                 } else {
@@ -166,6 +205,35 @@ fn audit_distinguishes_local_metadata_from_missing_evidence() {
 }
 
 #[test]
+fn audit_keeps_implementation_notes_out_of_standard_definitions() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, syntax = "3", doc = "YAMS accepts either version.")]
+        #[wire_computed(diagnostic, local, doc = "This parser reports missing data here.")]
+        #[wire_transient(flags, doc = "This reader ignores the high bit.")]
+        struct Header {
+            /// Identifies the header layout.
+            #[wire(semantics = "3.1", note = "This parser accepts only version zero.")]
+            version: u8,
+            /// Receivers must ignore reserved bits.
+            reserved: u8,
+        }
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!(audit.problems.len(), 3);
+    for (field, part) in [
+        ("Header", "summary"),
+        ("Header.flags", "summary"),
+        ("Header.version", "note"),
+    ] {
+        assert!(audit.problems.contains(&format!(
+            "example.rs::{field} describes implementation behavior in its {part}"
+        )));
+    }
+}
+
+#[test]
 fn audit_requires_a_summary_for_each_field_even_with_a_documented_parent() {
     let file: syn::File = syn::parse_quote! {
         /// Header shared by all messages.
@@ -217,7 +285,7 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
             let mut inventory = Inventory::default();
             inventory.directory(&dir.join("src"));
             eprintln!(
-                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries, {} computed",
+                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries ({} stored, {} transient, {} scopes, {} computed)",
                 inventory.roots,
                 inventory.local_roots,
                 inventory.fields,
@@ -225,6 +293,9 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
                 inventory.inherited,
                 inventory.local,
                 inventory.summaries,
+                inventory.stored,
+                inventory.transient,
+                inventory.scopes,
                 inventory.computed,
             );
             problems.extend(inventory.problems);

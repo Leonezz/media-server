@@ -16,7 +16,7 @@ use crate::errors::SDPError;
 )]
 #[wire_transient(
     extra,
-    doc = "Unexpected trailing slash-delimited token rejected during rtpmap validation."
+    doc = "Extra slash-delimited token beyond the optional encoding parameters."
 )]
 pub struct RtpMap {
     /// Payload type bound within this media description.

@@ -45,7 +45,7 @@ pub struct Ac3Config {
     #[wire(
         semantics = "4.4.2",
         constraint = "4.4.2",
-        note = "Standard AC-3 accepts 0..=8; 6 selects Annex D alternate BSI and 16 identifies E-AC-3."
+        note = "Value 6 selects the Annex D alternate bit stream syntax. Value 8 identifies the AC-3 syntax and 16 identifies E-AC-3."
     )]
     bsid: u8,
     /// Bit stream mode identifying the audio service type (0 = complete main, 1 = music and effects, 2..=7 = associated services).

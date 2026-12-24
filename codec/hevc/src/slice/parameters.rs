@@ -291,7 +291,7 @@ pub(crate) struct SliceSps {
     pub(crate) sample_adaptive_offset_enabled_flag: bool,
     /// Enables temporal motion vector prediction for the sequence and gates slice_temporal_mvp_enabled_flag in non-IDR slices.
     pub(crate) sps_temporal_mvp_enabled_flag: bool,
-    /// Signals a screen content coding extension to the sequence parameter set. YAMS rejects slices using this extension.
+    /// Signals a screen content coding extension to the sequence parameter set.
     pub(crate) sps_scc_extension_flag: bool,
     #[wire(skip)]
     pub(super) rps: ReferenceSets,
@@ -539,19 +539,19 @@ impl SliceSps {
 )]
 #[wire_transient(
     pps_multilayer_extension_flag,
-    doc = "Signals a multilayer extension to the picture parameter set, which YAMS does not support."
+    doc = "Signals a multilayer extension to the picture parameter set."
 )]
 #[wire_transient(
     pps_3d_extension_flag,
-    doc = "Signals a 3D extension to the picture parameter set, which YAMS does not support."
+    doc = "Signals a 3D extension to the picture parameter set."
 )]
 #[wire_transient(
     pps_scc_extension_flag,
-    doc = "Signals a screen content coding extension to the picture parameter set, which YAMS does not support."
+    doc = "Signals a screen content coding extension to the picture parameter set."
 )]
 #[wire_transient(
     pps_extension_4bits,
-    doc = "Four reserved picture parameter set extension bits that YAMS requires to be zero."
+    doc = "Four bits reserved for future picture parameter set extensions, set to zero in this edition."
 )]
 #[wire_scope(
     pps_range_extension,

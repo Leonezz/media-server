@@ -173,7 +173,7 @@ pub struct AvcDecoderConfigurationRecord {
         note = "Must be one for this configuration record."
     )]
     pub configuration_version: u8,
-    /// SPS profile identifier. YAMS accepts an optional chroma and bit-depth extension for profiles 100, 110, 122, 144 and 244.
+    /// AVC profile code corresponding to the profile_idc of the sequence parameter sets.
     #[wire(rename = "AVCProfileIndication")]
     pub avc_profile_indication: u8, // u(8)
     /// Profile constraint bitmask corresponding to the byte between profile_idc and level_idc in the SPS.
@@ -207,7 +207,7 @@ pub struct AvcDecoderConfigurationRecord {
     pub num_of_picture_parameter_sets: u8, // u(8)
     /// Array of 16-bit length-prefixed PPS NAL units, indexed from 0 up to numOfPictureParameterSets - 1.
     pub picture_parameter_sets: Vec<ParameterSetInAvcDecoderConfigurationRecord<Pps>>,
-    /// Optional trailing chroma format, bit-depth, and SPS extension block present for profiles 100, 110, 122, 144, or 244 when extra bytes follow.
+    /// Profile-dependent chroma format, luma and chroma bit depths, and sequence parameter set extensions.
     pub sps_ext_related: Option<SpsExtRelated>,
 }
 

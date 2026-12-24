@@ -62,17 +62,17 @@ pub enum Window {
 )]
 #[wire_scope(
     table_select,
-    doc = "Local indexed Huffman table selector entry (3 entries for long windows, 2 entries for switched windows)."
+    doc = "Indexed Huffman table selector entry (3 entries for long windows, 2 entries for switched windows)."
 )]
 #[wire_transient(
     index,
-    doc = "Five-bit Huffman codebook table number (0..=31; 0 skips region with zeros, 4 and 14 are reserved and rejected during main-data decoding).",
+    doc = "Five-bit Huffman codebook table number (0..=31; 0 skips region with zeros, 4 and 14 are reserved).",
     semantics = "2.4.3.4.6",
     reference(spec = media_standards::ISO_11172_3_1993, clause = "Table B.7", role = table)
 )]
 #[wire_scope(
     subblock_gain,
-    doc = "Local indexed per-short-window gain offset entry (indices 0..=2), present when window_switching_flag is set."
+    doc = "Indexed per-short-window gain offset entry (indices 0..=2), present when window_switching_flag is set."
 )]
 #[wire_transient(
     gain,

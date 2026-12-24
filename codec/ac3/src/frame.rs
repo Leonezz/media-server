@@ -29,7 +29,7 @@ use crate::{
 #[wire_scope(
     codes,
     local,
-    doc = "Bit-packed two-byte reader scope holding fscod, frmsizecod, bsid, and bsmod."
+    doc = "Two bytes containing fscod, frmsizecod, bsid, and bsmod."
 )]
 pub(crate) struct Header {
     /// 16-bit CRC covering the first 5/8 of the sync frame (rounded in 16-bit words), excluding syncword.
@@ -39,7 +39,7 @@ pub(crate) struct Header {
     #[wire(
         table = "Table 4.1",
         constraint = "4.4.1",
-        note = "Valid values are 0..=2; validated after bsid so E-AC-3 frames are diagnosed by bsid first."
+        note = "Values 0 through 2 select the sampling frequency. Value 3 is reserved in AC-3."
     )]
     fscod: u8,
     /// Frame size code indexing nominal bit rate (frmsizecod / 2, 32..=640 kbit/s) and frame size in 16-bit words; low bit selects the +1 word length at 44.1 kHz.
@@ -55,7 +55,7 @@ pub(crate) struct Header {
         syntax = "4.3.2",
         semantics = "4.4.2",
         constraint = "4.4.2",
-        note = "Standard AC-3 parser accepts 0..=8; 6 selects Annex D alternate BSI and values above 8 (such as E-AC-3 bsid 16) are rejected."
+        note = "Value 6 selects the Annex D alternate bit stream syntax. Value 8 identifies the AC-3 syntax and 16 identifies E-AC-3."
     )]
     pub(crate) bsid: u8,
     /// Bit stream mode identifying the audio service type.
@@ -126,12 +126,12 @@ impl Header {
 #[wire_scope(
     body,
     local,
-    doc = "Frame body envelope spanning bytes between the 6-byte header and trailing 2-byte crc2, shared by frame-only and block-level parsers."
+    doc = "Frame body between the six-byte header and the final crc2 word."
 )]
 #[wire_scope(
     bsi_bytes,
     local,
-    doc = "Byte-aligned bit-reader scope spanning the variable-length BSI remainder and any trailing bits of its final byte."
+    doc = "Bytes containing the rest of the variable-length bit stream information and the start of the first audio block."
 )]
 #[wire_transient(
     audio_start,

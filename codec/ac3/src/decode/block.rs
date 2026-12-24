@@ -19,15 +19,12 @@ use crate::{Ac3Config, Ac3Error};
     syntax = "4.3.3",
     semantics = "4.4.3"
 )]
-#[wire_scope(
-    switch,
-    doc = "Local per-full-bandwidth-channel block switch flag entry."
-)]
+#[wire_scope(switch, doc = "Per-full-bandwidth-channel block switch flag entry.")]
 #[wire_transient(
     blksw,
     doc = "Block switch flag selecting a 256-sample short MDCT transform (1) instead of the 512-sample long transform (0)."
 )]
-#[wire_scope(noise, doc = "Local per-full-bandwidth-channel dither flag entry.")]
+#[wire_scope(noise, doc = "Per-full-bandwidth-channel dither flag entry.")]
 #[wire_transient(
     dithflag,
     doc = "Dither flag enabling pseudo-random noise substitution for zero-bit-allocated (bap == 0) mantissas.",
@@ -64,7 +61,7 @@ use crate::{Ac3Config, Ac3Error};
 )]
 #[wire_scope(
     rematrix,
-    doc = "Local per-rematrixing-band enable flag entry (up to four bands starting at bins 13, 25, 37, and 61, truncated by coupling start).",
+    doc = "Per-rematrixing-band enable flag entry (up to four bands starting at bins 13, 25, 37, and 61, truncated by coupling start).",
     table = "Table 6.25"
 )]
 #[wire_transient(
@@ -90,7 +87,7 @@ use crate::{Ac3Config, Ac3Error};
     unit = "bytes",
     doc = "Nine-bit length of the skip field in bytes (0..=511 bytes)."
 )]
-#[wire_scope(skip, doc = "Local indexed byte container for skip field octets.")]
+#[wire_scope(skip, doc = "Indexed byte container for skip field octets.")]
 #[wire_transient(
     skipfld,
     hex,

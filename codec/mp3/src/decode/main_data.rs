@@ -50,7 +50,7 @@ impl Budget<'_> {
 #[wire_scope(
     main_data,
     local,
-    doc = "MSB bit-stream reader scope over the reassembled byte-aligned logical main_data buffer."
+    doc = "Reassembled main_data in most-significant-bit order, beginning at the byte selected by main_data_begin."
 )]
 #[wire_scope(
     granule,

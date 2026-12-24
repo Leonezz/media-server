@@ -167,7 +167,7 @@ fn probe(tree: Book, budget: &Budget<'_>) -> (u8, usize) {
 #[wire_scope(
     stuffing,
     local,
-    doc = "Indexed up-to-64-bit inspection chunk of remaining bits between the last decoded symbol and the channel's part2_3_length end (including any incomplete trailing count1 prefix)."
+    doc = "Bits between the last complete Huffman symbol and the channel's part2_3_length boundary, including a possible partial count1 prefix."
 )]
 #[wire_transient(
     bits,

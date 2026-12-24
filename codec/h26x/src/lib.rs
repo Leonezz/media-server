@@ -141,14 +141,12 @@ struct Aud;
 #[wire_transient(
     payload_bytes,
     doc = "Unparsed byte-aligned remainder of an SEI payload.",
-    note = "Preserves raw wire range for unknown payload types or messages awaiting SPS context.",
     syntax = "Annex D.1",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax)
 )]
 #[wire_transient(
     payload_bits,
     doc = "Unparsed sub-byte bits remaining before byte alignment inside an SEI payload.",
-    note = "Preserves trailing bits when payload decoding stops mid-byte without full context.",
     syntax = "Annex D.1",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax)
 )]
@@ -182,7 +180,7 @@ struct Aud;
 #[wire_computed(
     timing_context,
     local,
-    doc = "Inspector note indicating that buffering_period (type 0) or pic_timing (type 1) awaits an unambiguous SPS timing layout.",
+    doc = "Missing SPS timing context for buffering_period (type 0) or pic_timing (type 1).",
     note = "Derived from payload_type and caller-supplied active SPS VUI/HRD parameters; occupies zero wire bits."
 )]
 #[wire_transient(
