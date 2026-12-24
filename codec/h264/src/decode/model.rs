@@ -458,6 +458,9 @@ pub struct SliceInfo {
     pub cabac: bool,
     /// First CurrMbAddr. The raw first_mb_in_slice counts pairs for MBAFF.
     pub first_mb: u32,
+    /// Inferred from first_mb when the PPS enables flexible ordering.
+    pub slice_group: Option<u8>,
+    /// Actual count in this slice. Addresses need not be contiguous.
     pub macroblocks: u32,
     pub initial_qp: i8,
     /// Some encoders set spare low bits at a CABAC flush before I_PCM

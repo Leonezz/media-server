@@ -5,6 +5,7 @@
 
 mod deblock;
 mod entropy;
+mod groups;
 mod inspect;
 mod inter;
 mod intra;
@@ -117,8 +118,12 @@ fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<He
             "unpaired or long-term field marking",
         ));
     }
-    if pps.num_slice_groups_minus1 != 0 {
-        return Err(DecodeError::Unsupported("slice groups"));
+    if pps.num_slice_groups_minus1 != 0
+        && (pps.entropy_coding_mode_flag || !matches!(sps.profile_idc, 66 | 88))
+    {
+        return Err(DecodeError::Unsupported(
+            "slice groups outside Baseline or Extended CAVLC",
+        ));
     }
     if syntax.redundant_pic_cnt != 0 {
         return Err(DecodeError::Unsupported("redundant slice"));
@@ -264,6 +269,7 @@ impl Decoder {
             return Err(Invalid("slice count exceeds map units"));
         }
         let limits = Limits::new(first.sps, geometry.count())?;
+        let mut groups = groups::Groups::for_picture(first, geometry)?;
         let discard = first.syntax.no_output_of_prior_pics_flag.unwrap_or(false);
         if first.syntax.idr_pic_id.is_none() && self.store.by_id(id).is_some() {
             return Err(Invalid("duplicate reference identity"));
@@ -290,6 +296,9 @@ impl Decoder {
 
         for (index, (h, mut plain)) in headers.into_iter().enumerate() {
             check_cancelled(cancel)?;
+            if Geometry::from_sps(h.sps)? != geometry {
+                return Err(Invalid("slice geometry changed within a picture"));
+            }
             if split == Some(index) {
                 deblock::picture(
                     &mut pixels,
@@ -307,13 +316,14 @@ impl Decoder {
                         .stage_field(id, &picture, first, geometry, &blocks);
                 }
                 field = picture.slices[index].field();
-            }
-            if Geometry::from_sps(h.sps)? != geometry {
-                return Err(Invalid("slice geometry changed within a picture"));
+                groups = groups::Groups::for_picture(&h, geometry)?;
+            } else {
+                groups.check(&h)?;
             }
             let mut data = SliceData {
                 nal: slices[index].nal,
                 header: &h.syntax,
+                groups: &groups,
                 pps: h.pps,
                 sps: h.sps,
                 index: index as u32,

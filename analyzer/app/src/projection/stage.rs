@@ -955,6 +955,9 @@ fn describe(block: VideoBlock) -> (String, String) {
     } else {
         origin
     };
+    if let Some(group) = evidence.slice_group {
+        tooltip = t!("block_slice_group", group = group, details = tooltip).into_owned();
+    }
     if let Some(entropy) = evidence.entropy {
         tooltip = format!("{entropy} · {tooltip}");
     }

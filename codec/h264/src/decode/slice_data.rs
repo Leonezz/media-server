@@ -63,6 +63,7 @@ fn boundary(nal: &[u8], mut bit: usize, cabac: bool, start: bool) -> u64 {
 pub(super) struct SliceData<'a> {
     pub nal: &'a [u8],
     pub header: &'a SliceHeader,
+    pub groups: &'a super::groups::Groups<'a>,
     pub pps: &'a Pps,
     pub sps: &'a Sps,
     pub index: u32,
@@ -79,6 +80,7 @@ struct State {
     qp: i8,
     /// Next CurrMbAddr in coding order, independent of pixel storage.
     address: usize,
+    decoded: u32,
     /// A skipped upper macroblock inherits its mode from the lower one.
     pending_top: bool,
     top_origin: Option<std::ops::Range<u64>>,
@@ -107,6 +109,7 @@ impl SliceData<'_> {
             nonzero_cabac_alignment: false,
             qp,
             address: first,
+            decoded: 0,
             pending_top: false,
             top_origin: None,
             field: separate,
@@ -125,7 +128,7 @@ impl SliceData<'_> {
             }
             loop {
                 if !cabac && inter {
-                    let left = count.saturating_sub(state.address);
+                    let left = self.groups.remaining(state.address, count);
                     let skip_start = c.nal_position();
                     let run = c.try_map_ue(f.mb_skip_run, |v| {
                         if v <= left as u64 {
@@ -163,7 +166,8 @@ impl SliceData<'_> {
             kind: h.slice_type,
             cabac,
             first_mb: first as u32,
-            macroblocks: (state.address - first) as u32,
+            slice_group: self.groups.group(first),
+            macroblocks: state.decoded,
             initial_qp: qp,
             nonzero_cabac_alignment,
             filter: Filter::from(h),
@@ -187,7 +191,7 @@ impl SliceData<'_> {
         if self.blocks[index].slice_index != u32::MAX {
             return Err(Invalid("overlapping slices"));
         }
-        if address.is_multiple_of(geometry.stride()) {
+        if (state.decoded as usize).is_multiple_of(geometry.stride()) {
             check_cancelled(self.cancel)?;
         }
         let [x, y] = geometry.origin(index, false);
@@ -289,7 +293,8 @@ impl SliceData<'_> {
                 probe.origin = Some(span);
             }
         }
-        state.address += 1;
+        state.address = self.groups.next(address);
+        state.decoded += 1;
         Ok(())
     }
 

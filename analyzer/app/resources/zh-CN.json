@@ -374,6 +374,7 @@
   "block_slice": "%{codec} · 切片 %{slice}/%{count} · %{details}",
   "block_start_band": "起始带 %{band} · %{offsets}",
   "block_strength": " · bS 左 %{left} 上 %{top}",
+  "block_slice_group": "切片组 %{group} · %{details}",
   "block_tile": "图块 %{tile} · %{grid} %{size}×%{size} · %{details}",
   "block_tl_br": "左上至右下",
   "block_tr_bl": "右上至左下",

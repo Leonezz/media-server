@@ -128,6 +128,7 @@ pub struct BlockEvidence {
     pub unit_label: Option<&'static str>,
     pub entropy: Option<&'static str>,
     pub tile: Option<u32>,
+    pub slice_group: Option<u8>,
     pub transform_size: Option<u8>,
     pub pattern: Option<CodedGroups>,
     pub modes: IntraModes,

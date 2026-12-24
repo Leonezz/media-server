@@ -18,6 +18,7 @@ pub struct AvcBlock {
     pub cell: BlockRect,
     pub address: u32,
     pub slice_index: usize,
+    pub slice_group: Option<u8>,
     pub qp_y: i8,
     pub slice_qp_y: i8,
     pub mode: Prediction,
@@ -186,6 +187,7 @@ impl AvcBlockMap {
             sample: sample(mb, i, self.geometry.chroma.subsampling()),
             address: mb.address,
             slice_index: prediction.slice_index,
+            slice_group: slice.slice_group,
             qp_y: mb.qp[0],
             slice_qp_y: slice.initial_qp,
             mode: prediction.mode,
@@ -233,6 +235,7 @@ impl analyzer_playback::MotionGrid for AvcBlockMap {
         };
         let evidence = BlockEvidence {
             grid_label: "MB",
+            slice_group: b.slice_group,
             rows: b.rows,
             entropy: Some(if b.cabac { "CABAC" } else { "CAVLC" }),
             transform_size: b.transform_8x8.map(|large| if large { 8 } else { 4 }),
@@ -326,6 +329,7 @@ mod tests {
             kind: SliceType::I,
             cabac,
             first_mb: 0,
+            slice_group: None,
             macroblocks: 1,
             initial_qp: 24,
             nonzero_cabac_alignment: false,

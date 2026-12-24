@@ -318,6 +318,41 @@ fn strict_video_reports_damage_before_publishing_a_png() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn fmo_capabilities_match_decode_and_explicit_group_membership() {
+    let path = "../../codec/h264/tests/fixtures/fmo-6.264";
+    let capabilities = report(&["capabilities", path, "--record", "2"]);
+    for key in ["decode", "deep_syntax"] {
+        assert_eq!(capabilities["data"]["record"][key], "available");
+    }
+    let doctor = report(&[
+        "doctor",
+        path,
+        "--record",
+        "2",
+        "--decode",
+        "--require-complete",
+    ]);
+    let decode = &doctor["coverage"]["decode"];
+    assert_eq!(decode["checked"], 1);
+    assert_eq!(decode["failed"], 0);
+    assert_eq!(decode["unavailable"], 0);
+    let expected = [0, 0, 1, 2, 0, 2, 2, 2, 2, 0, 2, 1, 0, 0, 1, 2];
+    for operation in ["blocks", "motion"] {
+        let result = report(&["video", operation, path, "--record", "2", "--limit", "1000"]);
+        let rows = result["data"]["rows"].as_array().unwrap();
+        let mut counts = [0; 16];
+        for row in rows {
+            let address = row["address"].as_u64().unwrap() as usize;
+            assert_eq!(row["slice_group"], expected[address]);
+            assert!(row["tile"].is_null());
+            counts[address] += 1;
+        }
+        assert_eq!(counts, [if operation == "blocks" { 1 } else { 16 }; 16]);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn mbaff_rows_cover_every_line_once_and_report_native_chroma_addresses() {
     let path = "../../codec/h264/tests/fixtures/mbaff-direct-temporal.264";
     for (operation, n) in [("blocks", 36), ("motion", 576)] {

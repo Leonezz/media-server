@@ -8,31 +8,35 @@ use crate::{
 pub mod reader;
 pub mod writer;
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire_scope(run)]
 pub struct SliceGroupMapType0 {
     pub run_length_minus1: Vec<u64>, // ue(v), in [0, PicSizeInMapUnits - 1]
 }
 
-#[derive(Debug, Clone, Copy, WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 pub struct SliceGroupMaptype2Item {
     pub top_left: u64,     // ue(v)
     pub bottom_right: u64, // ue(v)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire_scope(rectangle)]
 pub struct SliceGroupMapType2 {
     /// top_left[i] shall be less than or equal to bottom_right[i] and bottom_right[i] shall be less than PicSizeInMapUnits.
     /// (top_left[i] % PicWidthInMbs) shall be less than or equal to the value of (bottom_right[i] % PicWidthInMbs)
+    #[wire(skip)]
     pub items: Vec<SliceGroupMaptype2Item>,
 }
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 pub struct SliceGroupMapType345 {
     pub slice_group_change_direction_flag: bool, // u(1)
     pub slice_group_change_rate_minus1: u64,     // ue(v), in [0, PicSizeInMapUnits - 1]
 }
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire_scope(map_unit)]
 pub struct SliceGroupMapType6 {
     #[allow(unused)]
     pic_size_in_map_units_minus1: u64, // ue(v), equal to PicSizeInMapUnits − 1
@@ -41,15 +45,16 @@ pub struct SliceGroupMapType6 {
     pub slice_group_id: Vec<u64>, // u(v), v = Ceil(Log2(num_slice_groups_minus1 + 1)) bits., in [0, num_slice_groups_minus1]
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SliceGroupMapTypeRelated {
     Type0(SliceGroupMapType0),
+    Type1,
     Type2(SliceGroupMapType2),
     Type345(SliceGroupMapType345),
     Type6(SliceGroupMapType6),
 }
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 pub struct NumSliceGroupsMinus1Positive {
     pub slice_group_map_type: u8, // ue(v), in [0, 6]
     #[wire(skip)]
@@ -98,6 +103,58 @@ pub struct Pps {
 }
 
 impl Pps {
+    // The PPS itself fixes the layout and group count. The referenced
+    // SPS determines whether those entries fit the active picture.
+    pub(super) fn valid_groups(&self) -> bool {
+        use SliceGroupMapTypeRelated::*;
+        let Some(groups) = &self.num_slice_groups_minus1_positive else {
+            return self.num_slice_groups_minus1 == 0;
+        };
+        if !(1..=7).contains(&self.num_slice_groups_minus1) {
+            return false;
+        }
+        let n = self.num_slice_groups_minus1 as usize;
+        match (
+            groups.slice_group_map_type,
+            &groups.slice_group_map_type_related,
+        ) {
+            (0, Type0(runs)) => runs.run_length_minus1.len() == n + 1,
+            (1, Type1) => true,
+            (2, Type2(rects)) => {
+                rects.items.len() == n && rects.items.iter().all(|r| r.top_left <= r.bottom_right)
+            }
+            (3..=5, Type345(_)) => n == 1,
+            (6, Type6(explicit)) => {
+                (1..=1_048_576).contains(&explicit.slice_group_id.len())
+                    && explicit.bits_cnt == u64::BITS - self.num_slice_groups_minus1.leading_zeros()
+                    && explicit
+                        .slice_group_id
+                        .iter()
+                        .all(|&id| id <= self.num_slice_groups_minus1)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn groups_fit(&self, sps: &crate::sps::Sps) -> bool {
+        use SliceGroupMapTypeRelated::*;
+        let Some(groups) = &self.num_slice_groups_minus1_positive else {
+            return true;
+        };
+        let width = sps.pic_width_in_mbs_minus1 + 1;
+        let size = width * (sps.pic_height_in_map_units_minus1 + 1);
+        match &groups.slice_group_map_type_related {
+            Type0(runs) => runs.run_length_minus1.iter().all(|&x| x < size),
+            Type1 => true,
+            Type2(rects) => rects
+                .items
+                .iter()
+                .all(|r| r.bottom_right < size && r.top_left % width <= r.bottom_right % width),
+            Type345(change) => change.slice_group_change_rate_minus1 < size,
+            Type6(map) => map.slice_group_id.len() as u64 == size,
+        }
+    }
+
     pub fn try_to_nalu(&self) -> Result<NalUnit, H264CodecError> {
         let mut writer = MsbBitWriter::with_capacity(16);
         self.encode_bits(&mut writer)?;

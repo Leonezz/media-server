@@ -118,7 +118,6 @@ pub enum SliceType {
 #[wire_computed(slice_qp_y)]
 #[wire_transient(sp_for_switch_flag)]
 #[wire_transient(slice_qs_delta)]
-#[wire_transient(slice_group_change_cycle)]
 pub struct SliceHeader {
     #[wire(skip)]
     pub nal_ref_idc: u8,
@@ -151,6 +150,7 @@ pub struct SliceHeader {
     pub disable_deblocking_filter_idc: Option<u8>,
     pub slice_alpha_c0_offset_div2: Option<i64>,
     pub slice_beta_offset_div2: Option<i64>,
+    pub slice_group_change_cycle: Option<u64>,
 }
 
 fn ue(c: &mut impl BitCursor, field: FieldSpec, max: u64) -> H264CodecResult<u64> {
@@ -416,7 +416,7 @@ impl SliceHeader {
                 slice_beta_offset_div2 = Some(se(c, f.slice_beta_offset_div2, -6, 6)?);
             }
         }
-        if let Some(groups) = &p.num_slice_groups_minus1_positive
+        let slice_group_change_cycle = if let Some(groups) = &p.num_slice_groups_minus1_positive
             && let SliceGroupMapTypeRelated::Type345(changes) = &groups.slice_group_map_type_related
         {
             let size = (s.pic_width_in_mbs_minus1 + 1) * (s.pic_height_in_map_units_minus1 + 1);
@@ -424,7 +424,7 @@ impl SliceHeader {
                 return Err(invalid("invalid slice group change rate"));
             }
             let max = size.div_ceil(changes.slice_group_change_rate_minus1 + 1);
-            c.try_map_bits(
+            Some(c.try_map_bits(
                 f.slice_group_change_cycle,
                 u64::BITS - max.leading_zeros(),
                 |v| {
@@ -434,9 +434,12 @@ impl SliceHeader {
                         Err(invalid("invalid slice group change cycle"))
                     }
                 },
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         let slice = Self {
+            slice_group_change_cycle,
             nal_ref_idc: header.nal_ref_idc,
             first_mb_in_slice,
             slice_type,

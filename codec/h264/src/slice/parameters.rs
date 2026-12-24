@@ -76,7 +76,7 @@ fn valid_pps(p: &Pps, s: &Sps) -> bool {
     p.num_ref_idx_10_default_active_minus1 <= 31
         && p.num_ref_idx_11_default_active_minus1 <= 31
         && p.weighted_bipred_idc <= 2
-        && p.num_slice_groups_minus1 <= 7
+        && p.groups_fit(s)
         && (-26 - qp_offset..=25).contains(&i64::from(p.pic_init_qp_minus26))
         && (-26..=25).contains(&p.pic_init_qs_minus26)
         && (-12..=12).contains(&p.chroma_qp_index_offset)
@@ -157,8 +157,14 @@ impl AvcParameterSets {
             if bytes.as_ref() == body {
                 return false;
             }
-            if previous.get_chroma_format_idc() != sps.get_chroma_format_idc() {
-                Arc::make_mut(&mut self.pictures).retain(|_, (_, p)| p.seq_parameter_set_id != id);
+            let chroma_changed = previous.get_chroma_format_idc() != sps.get_chroma_format_idc();
+            if chroma_changed
+                || previous.pic_width_in_mbs_minus1 != sps.pic_width_in_mbs_minus1
+                || previous.pic_height_in_map_units_minus1 != sps.pic_height_in_map_units_minus1
+            {
+                Arc::make_mut(&mut self.pictures).retain(|_, (_, p)| {
+                    p.seq_parameter_set_id != id || (!chroma_changed && p.groups_fit(&sps))
+                });
             }
         }
         Arc::make_mut(&mut self.sequences)

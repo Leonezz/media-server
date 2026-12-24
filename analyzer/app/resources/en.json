@@ -374,6 +374,7 @@
   "block_slice": "%{codec} · Slice %{slice}/%{count} · %{details}",
   "block_start_band": "Start band %{band} · %{offsets}",
   "block_strength": " · bS left %{left} top %{top}",
+  "block_slice_group": "Slice group %{group} · %{details}",
   "block_tile": "Tile %{tile} · %{grid} %{size}×%{size} · %{details}",
   "block_tl_br": "top-left to bottom-right",
   "block_tr_bl": "top-right to bottom-left",

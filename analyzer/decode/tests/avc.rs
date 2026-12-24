@@ -2378,3 +2378,50 @@ fn independent_fields_keep_parity_and_slice_identity_across_seeks_and_probes() {
     }
     assert!(used && same_frame);
 }
+
+#[test]
+fn fmo_dispersed_blocks_resolve_to_the_original_slice_and_bit_range() {
+    let data = include_bytes!("../../../codec/h264/tests/fixtures/fmo-1.264");
+    let session =
+        analyzer_inputs::Inputs::from_bytes("groups.h264", Bytes::from_static(data), None).unwrap();
+    let playback = analyzer_decode::playback();
+    let mut cursor = playback.video();
+    let id = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .id;
+    assert!(cursor.supports_thumbnail(&session, id));
+    let frame = ready(cursor.decode_frame(&session, id));
+    let thumb = ready(cursor.decode_thumbnail(&session, id, || false));
+    assert_eq!(frame.planes, thumb.planes);
+    let slices = &session.picture_references(id).unwrap().slices;
+    assert_eq!(slices.len(), 3);
+    for (address, group) in [0, 1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 0, 1, 2, 0, 1]
+        .into_iter()
+        .enumerate()
+    {
+        let point = (address as u32 % 4 * 16 + 3, address as u32 / 4 * 16 + 5);
+        let trace = cursor
+            .trace_prediction(&session, id, &frame, point, || false)
+            .unwrap();
+        assert_eq!(trace.block.address, address as u32);
+        assert_eq!(trace.block.evidence.slice_group, Some(group));
+        assert_eq!(trace.slice, slices[group as usize].sub_unit_id);
+        let origin = trace.origin.unwrap();
+        let unit = origin.resolve(&session).unwrap();
+        let read = playback.unit_inspector(&session, unit.id).unwrap();
+        let focus =
+            wire_codec::InspectFocus::Byte(((origin.bits.start + origin.bits.end) / 16) as usize);
+        let view = read(&session, unit, Some(focus), &mut || false).unwrap();
+        let node = view
+            .tree
+            .find_by_path(&format!("body.symbols.macroblock[{address}]"))
+            .unwrap();
+        assert_eq!(
+            node.span.start.to_wire_bits()..node.span.end.to_wire_bits(),
+            origin.bits
+        );
+    }
+}

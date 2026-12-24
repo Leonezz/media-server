@@ -55,10 +55,11 @@ fn info_exposes_matroska_track_identity_without_a_codec_provider() {
 #[test]
 fn discovery_checks_the_parameter_sets_used_by_each_avc_slice() {
     // Header prefixes from the H.264 FM2_SVA_C and SVA_Base_B streams.
-    // Both use Baseline. Only the first PPS defines slice groups.
+    // Deliberately enable CABAC in the first PPS. FMO alone is valid,
+    // but CABAC with FMO is outside the supported profiles.
     let grouped = [
         0, 0, 0, 1, 0x67, 0x42, 0xa0, 0x15, 0xa4, 0xd1, 0x0c, 0x16, 0x26, 0x20, 0, 0, 0, 1, 0x68,
-        0xc7, 0x0c, 0x85, 0x45, 0x94, 0xa3, 0x88, 0, 0, 0, 1, 0x65, 0x88, 0x83, 0x06, 0x62, 0x0e,
+        0xe7, 0x0c, 0x85, 0x45, 0x94, 0xa3, 0x88, 0, 0, 0, 1, 0x65, 0x88, 0x83, 0x06, 0x62, 0x0e,
         0x22,
     ];
     let simple = [

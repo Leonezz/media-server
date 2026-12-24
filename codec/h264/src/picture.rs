@@ -221,6 +221,7 @@ impl PictureTracker {
         for next in slices {
             let (slice, active) = next?;
             if !first.same_picture(&slice)
+                || first.slice_group_change_cycle != slice.slice_group_change_cycle
                 || first.marking != slice.marking
                 || first.no_output_of_prior_pics_flag != slice.no_output_of_prior_pics_flag
                 || (!std::ptr::eq(sps, active) && !same_sequence(sps, active))
@@ -274,7 +275,8 @@ impl PictureTracker {
                 return Err(invalid("inconsistent AVC field sequence"));
             }
             let slice = if header.same_picture(&slice) {
-                if slice.marking != header.marking
+                if slice.slice_group_change_cycle != header.slice_group_change_cycle
+                    || slice.marking != header.marking
                     || slice.no_output_of_prior_pics_flag != header.no_output_of_prior_pics_flag
                 {
                     return Err(invalid("inconsistent AVC field marking"));

@@ -156,7 +156,7 @@ fn row(map: &BlockMap, point: (u32, u32), rect: BlockRect) -> Value {
         return json!({"rect":rect,"grid":b.grid,"address":b.address,"unit":b.unit,"sample_rows":e.rows,
             "slice":b.slice_index,"mode":format!("{:?}",b.mode),"qp_y":b.qp_y,"slice_qp_y":b.slice_qp_y,
             "l0":motion(b.motion[0]),"l1":motion(b.motion[1]),"entropy":e.entropy,
-            "tile":e.tile,"intra_mode":e.intra_mode,"transform_size":e.transform_size,
+            "tile":e.tile,"slice_group":e.slice_group,"intra_mode":e.intra_mode,"transform_size":e.transform_size,
             "luma_coded":e.luma_coded,"unit_id":map.region_at(x,y).and_then(|r|r.unit)});
     }
     let region = map.region_at(x, y);

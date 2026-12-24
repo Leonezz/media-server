@@ -1,4 +1,5 @@
 mod fields;
+mod groups;
 mod pairs;
 
 use std::{collections::BTreeMap, env, fs, path::Path};
