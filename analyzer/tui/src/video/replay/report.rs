@@ -41,7 +41,7 @@ pub(super) fn read(request: Request, cancelled: impl Fn() -> bool) -> Outcome {
     let point = target.point;
     let component = target.component;
     let (cx, cy) = frame
-        .layout
+        .layout()
         .point(component, point)
         .ok_or("Component unavailable")?;
     let map = frame
@@ -58,7 +58,7 @@ pub(super) fn read(request: Request, cancelled: impl Fn() -> bool) -> Outcome {
         ACCENT,
     );
     if let Some(region) = map.regions() {
-        if region.plane_layout() != frame.layout {
+        if region.plane_layout() != frame.layout() {
             return Err("Plane mapping unverified".into());
         }
         let sample = match region.sample(point, component) {
@@ -71,7 +71,7 @@ pub(super) fn read(request: Request, cancelled: impl Fn() -> bool) -> Outcome {
             Err(error) => return Err(PredictionError::Unavailable(probe::reason(error))),
         };
         report.origin = region.origin(point);
-        report.region(&sample, frame.source_bit_depth);
+        report.region(&sample, frame.source_bit_depth());
     } else {
         let trace = picture.trace_prediction(&session, point, cancelled)?;
         if trace.frame != target.frame || trace.visible != point || trace.source_id != target.source

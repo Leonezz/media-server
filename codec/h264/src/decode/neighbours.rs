@@ -44,12 +44,18 @@ impl<'a> Location<'a> {
         }
     }
 
-    pub fn external(self, x: isize, y: isize, size: isize) -> Option<&'a Macroblock> {
-        match (x < 0, y < 0, x >= size) {
+    pub fn external(
+        self,
+        x: isize,
+        y: isize,
+        width: isize,
+        height: isize,
+    ) -> Option<&'a Macroblock> {
+        match (x < 0, y < 0, x >= width) {
             (true, true, _) => self.corner,
             (false, true, true) => self.next,
             (false, true, false) => self.top,
-            (true, false, _) if y < size => self.left,
+            (true, false, _) if y < height => self.left,
             _ => None,
         }
     }

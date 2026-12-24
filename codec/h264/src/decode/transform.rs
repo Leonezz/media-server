@@ -2,7 +2,7 @@
 //! 7.4.2.2, 8.5.6–8.5.13). The two one-dimensional passes run in the
 //! specified order: the signed half/quarter shifts do not commute.
 
-use super::{Dc, DecodeError::Invalid, PlaneSample, Result, Transform};
+use super::{Dc, DecodeError::Invalid, PlaneSample, Precision, Result, Transform};
 use crate::{
     pps::Pps,
     scaling_list::{ScalingListRaw, SeqScalingMatrix},
@@ -39,8 +39,9 @@ const DEFAULT8: [[u8;64];2] = [
 
 pub(super) struct Scaling {
     small: [[u8; 16]; 6],
-    large: [[u8; 64]; 2],
+    large: [[u8; 64]; 6],
     pub bypass_zero: bool,
+    pub precision: Precision,
 }
 
 fn resolve<const N: usize>(raw: &ScalingListRaw<N>, default: [u8; N]) -> [u8; N] {
@@ -52,7 +53,7 @@ fn resolve<const N: usize>(raw: &ScalingListRaw<N>, default: [u8; N]) -> [u8; N]
 }
 
 impl Scaling {
-    pub fn new(sps: &Sps, pps: &Pps) -> Self {
+    pub fn new(sps: &Sps, pps: &Pps, precision: Precision) -> Self {
         let high = sps.profile_idc_related.as_ref();
         let seq = high.and_then(|x| x.seq_scaling_matrix.as_ref());
         let pic = pps
@@ -60,8 +61,9 @@ impl Scaling {
             .as_ref()
             .and_then(|x| x.pic_scaling_matrix.as_ref());
         let mut scaling = Self {
+            precision,
             small: [[16; 16]; 6],
-            large: [[16; 64]; 2],
+            large: [[16; 64]; 6],
             bypass_zero: high.is_some_and(|x| x.qpprime_y_zero_transform_bypass_flag),
         };
         // Table 7-2 rule B keeps the sequence Y lists but still propagates
@@ -89,19 +91,25 @@ impl Scaling {
                 default
             };
         }
-        for (i, default) in DEFAULT8.into_iter().enumerate() {
-            if present[6 + i] {
-                self.large[i] = resolve(&matrix.scaling_list_8x8[i], default);
-            } else if !rule_b {
-                self.large[i] = default;
-            }
+        // 8×8 lists alternate intra and inter for each component.
+        for (i, raw) in matrix.scaling_list_8x8.iter().enumerate() {
+            let default = DEFAULT8[i % 2];
+            self.large[i] = if present[6 + i] {
+                resolve(raw, default)
+            } else if i >= 2 {
+                self.large[i - 2]
+            } else if rule_b {
+                self.large[i]
+            } else {
+                default
+            };
         }
     }
 }
 
-pub(super) fn component_qp(y: u8, pps: &Pps) -> [u8; 3] {
+pub(super) fn component_qp(y: i8, pps: &Pps, precision: Precision) -> [i8; 3] {
     // Table 8-15 after clipping qPI.
-    const HIGH: [u8; 22] = [
+    const HIGH: [i8; 22] = [
         29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
     ];
     let cb = i64::from(pps.chroma_qp_index_offset);
@@ -110,11 +118,13 @@ pub(super) fn component_qp(y: u8, pps: &Pps) -> [u8; 3] {
         .as_ref()
         .map_or(cb, |x| x.second_chroma_qp_index_offset);
     let qp = |offset: i64| {
-        let index = (i64::from(y) + offset).clamp(0, 51) as u8;
+        let index = offset
+            .saturating_add(i64::from(y))
+            .clamp(-i64::from(precision.qp_offset()), 51) as i8;
         if index < 30 {
             index
         } else {
-            HIGH[usize::from(index - 30)]
+            HIGH[(index - 30) as usize]
         }
     };
     [y, qp(cb), qp(cr)]
@@ -159,7 +169,7 @@ impl Quant<'_> {
                 (0, 2) | (2, 0) => 4,
                 _ => 5,
             };
-            i32::from(self.scaling.large[inter][scan]) * N8[m][class]
+            i32::from(self.scaling.large[2 * self.component + inter][scan]) * N8[m][class]
         } else {
             let class = match ((raster / 4) & 1, raster & 1) {
                 (0, 0) => 0,
@@ -174,9 +184,8 @@ impl Quant<'_> {
         let product = i64::from(raw) * i64::from(factor);
         let bias = if round { 1 << (shift - 1) } else { 0 };
         let level = ((product << (self.qp / 6)) + bias) >> shift;
-        i16::try_from(level)
-            .map(i32::from)
-            .map_err(|_| Invalid("scaled transform coefficient"))
+        let level = i32::try_from(level).map_err(|_| Invalid("scaled transform coefficient"))?;
+        self.scaling.precision.check_level(level)
     }
 
     /// Produce one inverse-transform input per 4×4 block in raster order.
@@ -187,17 +196,32 @@ impl Quant<'_> {
         selected: usize,
     ) -> Result<[i32; 16]> {
         let mut output = [0; 16];
-        let luma = self.component == 0;
-        let scan: &[u8] = if luma { &SCAN4 } else { &[0, 1, 2, 3] };
+        let scan: &[u8] = match list.len() {
+            4 => &[0, 1, 2, 3],
+            8 => &[0, 2, 1, 4, 6, 3, 5, 7],
+            _ => &SCAN4,
+        };
         for (&value, &slot) in list.iter().zip(scan) {
             output[usize::from(slot)] = value;
         }
         let levels = capture.as_ref().map(|_| output[..scan.len()].to_vec());
         if !self.bypass {
-            if luma {
-                separable(&mut output, hadamard4);
-            } else {
-                separable(&mut output, |[x, y]| [x + y, x - y]);
+            match scan.len() {
+                4 => separable(&mut output, |[x, y]| [x + y, x - y]),
+                8 => {
+                    // Equation 8-325. Two samples per row, four per column.
+                    for row in output[..8].as_chunks_mut::<2>().0 {
+                        let [a, b] = *row;
+                        *row = [a + b, a - b];
+                    }
+                    for x in 0..2 {
+                        let column = std::array::from_fn(|y| output[2 * y + x]);
+                        for (y, v) in hadamard4(column).into_iter().enumerate() {
+                            output[2 * y + x] = v;
+                        }
+                    }
+                }
+                _ => separable(&mut output, hadamard4),
             }
         }
         let hadamard = capture
@@ -205,13 +229,21 @@ impl Quant<'_> {
             .filter(|_| !self.bypass)
             .map(|_| output[..scan.len()].to_vec());
         if !self.bypass {
-            let factor = self.factor(false, 0, 0);
+            // 4:2:2 uses QP_DC = QP + 3 for the separate DC group.
+            let dc = Quant {
+                qp: self.qp + if scan.len() == 8 { 3 } else { 0 },
+                ..*self
+            };
+            let factor = dc.factor(false, 0, 0);
+            let round = scan.len() != 4;
             for value in &mut output[..scan.len()] {
-                *value = self.scaled(*value, factor, if luma { 6 } else { 5 }, luma)?;
+                self.scaling.precision.check_level(*value)?;
+                *value = dc.scaled(*value, factor, if round { 6 } else { 5 }, round)?;
             }
         }
         if let (Some(sample), Some(levels)) = (capture, levels) {
             sample.dc = Some(Dc {
+                columns: if scan.len() == 16 { 4 } else { 2 },
                 scan_to_raster: scan.to_vec(),
                 levels,
                 hadamard: hadamard.unwrap_or_default(),
@@ -329,4 +361,48 @@ fn inverse8([a, b, c, d, e, f, g, h]: [i32; 8]) -> [i32; 8] {
             even[7 - i] - odd[7 - i]
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high444_scales_each_component_and_propagates_only_within_prediction_class() {
+        let mut scaling = Scaling {
+            small: [[16; 16]; 6],
+            large: [[16; 64]; 6],
+            bypass_zero: false,
+            precision: Precision::default(),
+        };
+        let mut matrix = SeqScalingMatrix {
+            seq_scaling_list_present_flag: [false; 12],
+            scaling_list_4x4: [ScalingListRaw::default(); 6],
+            scaling_list_8x8: [ScalingListRaw::default(); 6],
+        };
+        for (i, weight) in [11, 12, 13, 14, 15, 16].into_iter().enumerate() {
+            matrix.seq_scaling_list_present_flag[6 + i] = true;
+            matrix.scaling_list_8x8[i].scale.fill(weight);
+        }
+        scaling.apply(&matrix, false);
+        let scales = |s: &Scaling| {
+            std::array::from_fn::<_, 6, _>(|i| {
+                Quant {
+                    scaling: s,
+                    qp: 0,
+                    component: i / 2,
+                    intra: i % 2 == 0,
+                    bypass: false,
+                }
+                .factor(true, 0, 0)
+            })
+        };
+        assert_eq!(scales(&scaling), [220, 240, 260, 280, 300, 320]);
+
+        matrix.seq_scaling_list_present_flag.fill(false);
+        matrix.seq_scaling_list_present_flag[8] = true;
+        matrix.scaling_list_8x8[2].scale.fill(17);
+        scaling.apply(&matrix, true);
+        assert_eq!(scales(&scaling), [220, 240, 340, 240, 340, 240]);
+    }
 }

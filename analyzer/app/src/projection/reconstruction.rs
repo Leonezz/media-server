@@ -139,7 +139,7 @@ impl MatrixField {
 pub struct BlockMatrix {
     pub stage: MatrixStage,
     pub choices: Vec<MatrixStage>,
-    pub side: usize,
+    pub columns: usize,
     pub values: Vec<i32>,
     pub selected: usize,
     /// Previous and next raster positions in sample or logical scan order.
@@ -291,7 +291,7 @@ fn sample_matrix(
     let side = block.rect.width as usize;
     let i = selection
         .sample
-        .filter(|&i| i < side * side)
+        .filter(|&i| i < block.pre_filter.len())
         .unwrap_or(locked);
     let x = block.rect.x as usize + i % side;
     let y = block.rect.y as usize + i / side;
@@ -338,11 +338,11 @@ fn sample_matrix(
     BlockMatrix {
         stage,
         choices,
-        side,
+        columns: side,
         values,
         selected: i,
         marker: Some(locked),
-        adjacent: raster_neighbors(i, side * side),
+        adjacent: raster_neighbors(i, block.pre_filter.len()),
         separate_dc: false,
         heading: t!("recon_sample", x = x, y = y).into_owned(),
         fields,
@@ -386,8 +386,11 @@ fn coefficient_matrix(
             choices.push(Dequant);
         }
     }
-    if block.dc.is_some() {
-        choices.extend([DcLevels, Hadamard, DcOutput]);
+    if let Some(dc) = &block.dc {
+        choices.push(DcLevels);
+        if !dc.hadamard.is_empty() {
+            choices.extend([Hadamard, DcOutput]);
+        }
     }
     let default = *choices.first()?;
     let stage = selection
@@ -397,7 +400,7 @@ fn coefficient_matrix(
     // Hadamard mixes every input. Only its outputs are indexed by 4×4 block.
     if stage == DcLevels {
         let dc = block.dc.as_ref()?;
-        let side = dc.levels.len().isqrt();
+        let side = dc.columns;
         let i = selected_level(selection.dc_level, &dc.scan_to_raster, &dc.levels);
         let scan = dc
             .scan_to_raster
@@ -406,7 +409,7 @@ fn coefficient_matrix(
         return Some(BlockMatrix {
             stage,
             choices,
-            side,
+            columns: side,
             values: dc.levels.clone(),
             selected: i,
             marker: None,
@@ -417,12 +420,17 @@ fn coefficient_matrix(
                 MatrixField::context(t!("recon_scan_index"), scan.to_string()),
                 MatrixField::metric(DcLevels, dc.levels[i].to_string()),
             ],
-            note: t!("recon_dc_help").into_owned(),
+            note: if dc.hadamard.is_empty() {
+                t!("recon_bypass")
+            } else {
+                t!("recon_dc_help")
+            }
+            .into_owned(),
         });
     }
     if stage.is_dc_output() {
         let dc = block.dc.as_ref()?;
-        let side = dc.levels.len().isqrt();
+        let side = dc.columns;
         let i = selection
             .dc_output
             .filter(|&i| i < dc.levels.len())
@@ -430,7 +438,7 @@ fn coefficient_matrix(
         return Some(BlockMatrix {
             stage,
             choices,
-            side,
+            columns: side,
             values: if stage == Hadamard {
                 dc.hadamard.clone()
             } else {
@@ -459,15 +467,16 @@ fn coefficient_matrix(
     let i = selected_level(selection.coefficient, &t.scan_to_raster, &t.levels);
     let mut fields = Vec::new();
     if let Some(dc) = block.dc.as_ref().filter(|_| i == 0) {
-        let n = dc.levels.len().isqrt();
+        let n = dc.columns;
         fields.push(MatrixField::context(
             t!("recon_dc_group"),
             format!("({}, {})", dc.selected % n, dc.selected / n),
         ));
-        fields.push(MatrixField::metric(
-            Hadamard,
-            dc.hadamard[dc.selected].to_string(),
-        ));
+        let metric = match dc.hadamard.get(dc.selected) {
+            Some(v) => MatrixField::metric(Hadamard, v.to_string()),
+            None => MatrixField::metric(DcLevels, dc.levels[dc.selected].to_string()),
+        };
+        fields.push(metric);
     } else {
         let scan = t.scan_to_raster.iter().position(|&p| usize::from(p) == i)?;
         if t.scan == Scan::Interleaved {
@@ -506,7 +515,7 @@ fn coefficient_matrix(
     Some(BlockMatrix {
         stage,
         choices,
-        side,
+        columns: side,
         selected: i,
         marker: None,
         adjacent: scan_neighbors(&t.scan_to_raster, i),
@@ -551,6 +560,7 @@ mod tests {
                 before_modification: None,
             })),
             dc: Some(DcGroup {
+                columns: 2,
                 scan_to_raster: vec![0, 1, 2, 3],
                 levels: vec![-28, -16, 0, 0],
                 hadamard: vec![-44, -12, -44, -12],
@@ -622,6 +632,78 @@ mod tests {
     }
 
     #[test]
+    fn bottom_half_of_a_422_coding_unit_remains_selectable() {
+        let mut data = chroma();
+        data.layout = analyzer_playback::PlaneLayout::Yuv422;
+        let block = data.planes[1].as_mut().unwrap();
+        block.rect.height = 8;
+        block.source = ResidualSource::Skip;
+        block.dc = None;
+        block.pre_filter = (0..32).collect();
+        block.predictor = block.pre_filter.clone();
+        block.residual = vec![0; 32];
+        let selection = ReconstructionSelection::default()
+            .component(Component::Cb)
+            .cell(MatrixStage::PreFilter, 31);
+        let report = project_reconstruction(&data, (8, 0), selection).unwrap();
+        let samples = report.samples;
+        assert_eq!(samples.columns, 4);
+        assert_eq!(samples.selected, 31);
+        assert_eq!(samples.adjacent, [30, 0]);
+        assert_eq!(samples.values[31], 31);
+    }
+
+    #[test]
+    fn rectangular_dc_and_bypass_show_only_measured_stages() {
+        use MatrixStage::*;
+        let mut data = chroma();
+        data.layout = analyzer_playback::PlaneLayout::Yuv422;
+        let block = data.planes[1].as_mut().unwrap();
+        block.rect.y = 12;
+        let dc = block.dc.as_mut().unwrap();
+        dc.scan_to_raster = vec![0, 2, 1, 4, 6, 3, 5, 7];
+        dc.levels = vec![0, 0, 0, 0, 0, 0, 0, -12];
+        dc.hadamard = vec![12, -12, -12, 12, -12, 12, 12, -12];
+        dc.dequantized = dc.hadamard.iter().map(|v| v * 64).collect();
+        dc.selected = 7;
+        let at = |data: &Reconstruction, s| {
+            project_reconstruction(data, (9, 13), s)
+                .unwrap()
+                .coefficients
+                .unwrap()
+        };
+        let selection = ReconstructionSelection::default().component(Component::Cb);
+        let matrix = at(&data, selection.stage(DcOutput));
+        assert_eq!(
+            (matrix.columns, matrix.marker, matrix.selected),
+            (2, Some(7), 7)
+        );
+        assert_eq!(matrix.values[7], -768);
+        assert_eq!(at(&data, selection.cell(DcLevels, 7)).adjacent, [5, 0]);
+
+        let block = data.planes[1].as_mut().unwrap();
+        let dc = block.dc.as_mut().unwrap();
+        dc.hadamard.clear();
+        dc.dequantized.clear();
+        let ResidualSource::Coded(transform) = &mut block.source else {
+            panic!()
+        };
+        transform.kind = TransformKind::TransquantBypass;
+        transform.qp = None;
+        transform.dequantized = None;
+        let matrix = at(&data, selection.cell(Levels, 0).stage(Hadamard));
+        assert_eq!(matrix.stage, Levels);
+        assert_eq!(matrix.choices, [Levels, DcLevels]);
+        assert_eq!(
+            matrix.fields[1],
+            MatrixField::metric(DcLevels, "-12".to_owned())
+        );
+        let input = at(&data, selection.stage(DcLevels));
+        assert_eq!((input.columns, input.selected), (2, 7));
+        assert_eq!(input.values[7], -12);
+    }
+
+    #[test]
     fn chroma_subsampling_and_independent_sample_and_scan_positions() {
         let data = chroma();
         let at = |s| project_reconstruction(&data, (15, 5), s).unwrap();
@@ -661,7 +743,7 @@ mod tests {
         let dc = at(selected_input.stage(MatrixStage::DcOutput))
             .coefficients
             .unwrap();
-        assert_eq!((dc.side, dc.marker, dc.selected), (2, Some(1), 1));
+        assert_eq!((dc.columns, dc.marker, dc.selected), (2, Some(1), 1));
         assert_eq!(dc.values[dc.selected], coeff.values[0]);
         assert_eq!(dc.fields.len(), 2);
         assert_eq!(

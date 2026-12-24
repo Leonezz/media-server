@@ -92,6 +92,7 @@ fn matrix_panel(
     } else {
         t!("transform_coeffs")
     };
+    let can_zoom = matrix.columns > 4 || matrix.values.len() > 4 * matrix.columns;
     let mut stages = control_group().max_w_full().flex_wrap();
     for &stage in &matrix.choices {
         let svc = services.clone();
@@ -109,7 +110,7 @@ fn matrix_panel(
         .items_center()
         .gap_1()
         .child(div().flex_1().min_w_0().child(matrix.heading.clone()))
-        .when(matrix.side > 4, |el| {
+        .when(can_zoom, |el| {
             let mut next = selection;
             let zoom = if samples {
                 &mut next.zoom_samples
@@ -186,7 +187,7 @@ fn matrix_panel(
         );
     let grid = Grid {
         side: extent,
-        columns: matrix.side,
+        columns: matrix.columns,
         values: matrix.values,
         selected: matrix.selected,
         marker: matrix.marker,

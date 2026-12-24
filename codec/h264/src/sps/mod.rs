@@ -102,17 +102,42 @@ impl Sps {
         self.frame_mbs_only_flag
     }
 
+    /// Sample-format eligibility only. Slice tools and picture budgets
+    /// are checked using the active parameter sets by the decoder.
+    pub fn supports_reconstruction(&self) -> bool {
+        self.reconstruction_limit().is_none()
+    }
+
+    pub(crate) fn reconstruction_limit(&self) -> Option<&'static str> {
+        let depth = self.get_bit_depth_luma_minus8().unwrap_or(0);
+        let chroma_depth = self.get_bit_depth_chroma_minus8().unwrap_or(0);
+        // §7.4.2.1.1. A monochrome sequence still carries both fields,
+        // but only the luma bit depth is used to reconstruct samples.
+        let mono = self.get_chroma_format_idc() == Some(ChromaFormatIdc::Monochrome);
+        if !self.frame_mbs_only() {
+            Some("field coding or MBAFF")
+        } else if self
+            .profile_idc_related
+            .as_ref()
+            .and_then(|p| p.separate_colour_plane_flag)
+            == Some(true)
+        {
+            Some("separate colour planes")
+        } else if depth > 6 || chroma_depth > 6 || (!mono && chroma_depth != depth) {
+            Some("sample bit depth")
+        } else {
+            None
+        }
+    }
+
     // H.264 §7.4.2.1.1. A field pair doubles the vertical crop unit.
-    fn crop_units(&self) -> (u64, u64) {
-        let (x, y) = match self
+    pub(crate) fn crop_units(&self) -> (u64, u64) {
+        let (x, y) = self
             .get_chroma_format_idc()
             .unwrap_or(ChromaFormatIdc::Chroma420)
-        {
-            ChromaFormatIdc::Monochrome | ChromaFormatIdc::Chroma444 => (1, 1),
-            ChromaFormatIdc::Chroma420 => (2, 2),
-            ChromaFormatIdc::Chroma422 => (2, 1),
-        };
-        (x, y * (2 - self.frame_mbs_only_flag as u64))
+            .subsampling()
+            .unwrap_or((0, 0));
+        (1 << x, (2 - self.frame_mbs_only_flag as u64) << y)
     }
 
     pub fn get_video_height(&self) -> u64 {

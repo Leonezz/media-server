@@ -66,7 +66,7 @@ enum Comparison {
         #[command(flatten)]
         page: Page,
     },
-    /// Compare the visible 8-bit video planes without scaling or color conversion.
+    /// Compare visible preview planes and native codes for matching bit depths.
     Frames {
         #[command(flatten)]
         inputs: Inputs,

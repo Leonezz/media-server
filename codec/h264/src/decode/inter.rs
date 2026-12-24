@@ -69,7 +69,7 @@ impl Inter<'_> {
         if (0..4).contains(&x) && (0..4).contains(&y) {
             return (ready & (1 << index) != 0).then_some(mb.cells[index]);
         }
-        Some(self.at.external(x, y, 4)?.cells[index])
+        Some(self.at.external(x, y, 4, 4)?.cells[index])
     }
 
     fn adjacent(&self, mb: &Macroblock, p: Part) -> [Option<Cell>; 2] {

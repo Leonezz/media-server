@@ -305,6 +305,9 @@ impl Decoder {
         }
         let sps = &*first.sps;
         let pps = &*first.pps;
+        if let Some(tool) = crate::slice::reconstruction_limit(sps, pps) {
+            return Err(DecodeError::Unsupported(tool));
+        }
         let coding = first
             .coding
             .as_ref()

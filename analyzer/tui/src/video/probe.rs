@@ -91,7 +91,7 @@ impl Probe {
 
     fn preview(&mut self, frame: &DecodedVideoFrame, (x, y): Point) {
         let values = frame
-            .layout
+            .layout()
             .components()
             .iter()
             .map(|&component| {
@@ -102,20 +102,22 @@ impl Probe {
                 format!("{label} {value}")
             })
             .collect::<Vec<_>>();
-        self.lines
-            .push(Line::styled(format!("8b  {}", values.join("  ")), ACCENT));
+        self.lines.push(Line::styled(
+            format!("{}b  {}", frame.source_bit_depth(), values.join("  ")),
+            ACCENT,
+        ));
         if let Some(pixel) = frame.probe_pixel(x, y) {
             self.lines.push(Line::from(format!(
                 "RGB  {} {} {}",
                 pixel.r, pixel.g, pixel.b
             )));
         }
-        if let Some((cx, cy)) = frame.layout.point(self.component, (x, y)) {
+        if let Some((cx, cy)) = frame.layout().point(self.component, (x, y)) {
             self.lines.push(Line::styled(
                 format!(
                     "p  {} ({cx},{cy}) · {} bit source",
                     frame.component_name(self.component),
-                    frame.source_bit_depth
+                    frame.source_bit_depth()
                 ),
                 DIM,
             ));
@@ -166,7 +168,7 @@ impl Probe {
                 details.picture.0, details.mode
             )));
         }
-        if probe.plane_layout() != frame.layout {
+        if probe.plane_layout() != frame.layout() {
             self.lines
                 .push(Line::styled("Plane mapping unverified", WARNING));
             return;
@@ -174,7 +176,7 @@ impl Probe {
         // RegionProbe::sample only reads the retained inspection. In
         // particular, never invoke its optional replay on the UI thread.
         match probe.sample((x, y), self.component) {
-            Ok(sample) => native(&mut self.lines, &sample, frame.source_bit_depth),
+            Ok(sample) => native(&mut self.lines, &sample, frame.source_bit_depth()),
             Err(EvidenceError::NotCaptured | EvidenceError::Budget)
                 if probe.sample_replay().is_some() =>
             {

@@ -5,8 +5,8 @@ use wire_codec::BitCursor;
 
 use super::{
     DecodeError::Invalid,
-    Input, Macroblock, Method, Mode, Pixels, Plane, PlaneSample, Read, Rect, Result, Role, Source,
-    Unit,
+    Grid, Input, Macroblock, Method, Mode, Pixels, Plane, PlaneSample, Read, Rect, Result, Role,
+    Source, Unit,
     entropy::Entropy,
     neighbours::{Location, RASTER},
     probe::Probe,
@@ -23,7 +23,7 @@ pub(super) fn modes(
     at: Location<'_>,
     mb: &mut Macroblock,
     constrained: bool,
-    colour: bool,
+    chroma_pattern: bool,
     mut probe: Option<&mut Probe>,
 ) -> Result<()> {
     if let Mode::Intra16(mode) = mb.mode {
@@ -79,7 +79,7 @@ pub(super) fn modes(
             }
         }
     }
-    if colour {
+    if chroma_pattern {
         let inc = at.count(|m| m.chroma_mode.is_some_and(|v| v > 0));
         mb.chroma_mode = Some(entropy.chroma_mode(c, inc)?);
     }
@@ -91,10 +91,11 @@ pub(super) fn modes(
 pub(super) fn add(
     plane: &mut Plane,
     rect: Rect,
-    stride: usize,
+    grid: Grid,
     residual: &[i32],
     capture: Option<&mut PlaneSample>,
 ) {
+    let stride = grid.width();
     let capture = capture.filter(|p| rect.contains(p.point));
     if let Some(p) = capture.as_deref() {
         debug_assert!(rect.contains((p.rect.x, p.rect.y)));
@@ -102,29 +103,31 @@ pub(super) fn add(
     if let Some(p) = capture {
         p.prediction = plane.region(p.rect);
         let ox = p.rect.x as usize % stride;
-        let oy = p.rect.y as usize % stride;
+        let oy = p.rect.y as usize % grid.height();
         for y in oy..oy + p.rect.height as usize {
             let start = y * stride + ox;
             p.residual
                 .extend_from_slice(&residual[start..start + p.rect.width as usize]);
         }
-        add_samples(plane, rect, stride, residual);
+        add_samples(plane, rect, grid, residual);
         p.pre_filter = plane.region(p.rect);
     } else {
-        add_samples(plane, rect, stride, residual);
+        add_samples(plane, rect, grid, residual);
     }
 }
 
-fn add_samples(plane: &mut Plane, rect: Rect, stride: usize, residual: &[i32]) {
+fn add_samples(plane: &mut Plane, rect: Rect, grid: Grid, residual: &[i32]) {
+    let stride = grid.width();
     for y in rect.y as usize..(rect.y + rect.height) as usize {
         let x = rect.x as usize;
         let start = y * plane.width + x;
-        let src = y % stride * stride + x % stride;
+        let src = y % grid.height() * stride + x % stride;
         for (i, sample) in plane.samples[start..start + rect.width as usize]
             .iter_mut()
             .enumerate()
         {
-            *sample = (i32::from(*sample) + residual[src + i]).clamp(0, 255) as u8;
+            *sample =
+                (i32::from(*sample) + residual[src + i]).clamp(0, plane.precision.max()) as u16;
         }
     }
 }
@@ -138,10 +141,10 @@ pub(super) fn reconstruct(
     mut probe: Option<&mut Probe>,
 ) -> Result<()> {
     for (component, plane) in pixels.planes.iter_mut().enumerate() {
-        let chroma = component != 0;
-        let stride = if chroma { 8 } else { 16 };
+        let grid = pixels.geometry.grid(component);
+        let chroma = grid.subsampled();
         let size = if chroma {
-            8
+            grid.width()
         } else if matches!(mb.mode, Mode::Intra16(_)) {
             16
         } else if mb.transform_8x8 == Some(true) {
@@ -149,16 +152,13 @@ pub(super) fn reconstruct(
         } else {
             4
         };
-        let step = (size / 4) * (size / 4);
-        let origin_x = at.x >> usize::from(chroma);
-        let origin_y = at.y >> usize::from(chroma);
+        let height = if chroma { grid.height() } else { size };
+        // Subsampled chroma is predicted as one rectangular block.
+        let step = if chroma { 16 } else { (size / 4) * (size / 4) };
+        let origin_x = at.x >> grid.x;
+        let origin_y = at.y >> grid.y;
         let mut done = [false; 16];
-        for (n, &raster) in RASTER
-            .iter()
-            .step_by(step)
-            .take(stride * stride / (size * size))
-            .enumerate()
-        {
+        for (n, &raster) in RASTER.iter().step_by(step).enumerate() {
             let x = 4 * (raster % 4);
             let y = 4 * (raster / 4);
             let mode = if chroma {
@@ -168,7 +168,12 @@ pub(super) fn reconstruct(
             } else {
                 mb.intra_modes[raster]
             };
-            let rect = Rect::square(origin_x + x, origin_y + y, size);
+            let rect = Rect {
+                x: (origin_x + x) as u32,
+                y: (origin_y + y) as u32,
+                width: size as u32,
+                height: height as u32,
+            };
             let mut capture = probe
                 .as_mut()
                 .map(|p| &mut p.planes[component])
@@ -177,12 +182,14 @@ pub(super) fn reconstruct(
             let mut take = |dx: isize, dy: isize, role| -> Option<i32> {
                 let sx = x as isize + dx;
                 let sy = y as isize + dy;
-                if (0..stride as isize).contains(&sx) && (0..stride as isize).contains(&sy) {
+                if (0..grid.width() as isize).contains(&sx)
+                    && (0..grid.height() as isize).contains(&sy)
+                {
                     if !done[(sy as usize / 4) * 4 + (sx as usize / 4)] {
                         return None;
                     }
                 } else if !at
-                    .external(sx, sy, stride as isize)
+                    .external(sx, sy, grid.width() as isize, grid.height() as isize)
                     .is_some_and(|m| available(constrained, m))
                 {
                     return None;
@@ -200,13 +207,15 @@ pub(super) fn reconstruct(
                 }
                 Some(i32::from(sample))
             };
-            let mut boundary = Boundary::gather(size, chroma, &mut take);
+            let mut boundary =
+                Boundary::gather(size, height, chroma, plane.precision.midpoint(), &mut take);
             if size == 8 && !chroma {
                 boundary.smooth();
             }
             boundary.predict(plane, rect, mode, chroma)?;
             if let Some(p) = &mut capture {
-                let default = (!boundary.has_top && !boundary.has_left).then_some(128);
+                let default =
+                    (!boundary.has_top && !boundary.has_left).then_some(boundary.midpoint as u16);
                 p.inputs.push(Input {
                     source: Source::Intra {
                         block: rect,
@@ -216,7 +225,7 @@ pub(super) fn reconstruct(
                     reads,
                 });
             }
-            add(plane, rect, stride, &residual[component], capture);
+            add(plane, rect, grid, &residual[component], capture);
             for &cell in &RASTER[n * step..(n + 1) * step] {
                 done[cell] = true;
             }
@@ -226,6 +235,7 @@ pub(super) fn reconstruct(
 }
 
 struct Boundary {
+    midpoint: i32,
     top: [i32; 16],
     left: [i32; 16],
     corner: Option<i32>,
@@ -243,16 +253,20 @@ fn avg(a: i32, b: i32) -> i32 {
 impl Boundary {
     fn gather(
         size: usize,
+        height: usize,
         chroma: bool,
+        midpoint: i32,
         take: &mut impl FnMut(isize, isize, Role) -> Option<i32>,
     ) -> Self {
-        let mut top = [128; 16];
-        let mut left = [128; 16];
+        let mut top = [midpoint; 16];
+        let mut left = [midpoint; 16];
         let corner = take(-1, -1, Role::Corner);
         let mut has_top = false;
         let mut has_left = false;
-        for i in 0..size {
-            if let Some(sample) = take(i as isize, -1, Role::Top) {
+        for i in 0..height {
+            if i < size
+                && let Some(sample) = take(i as isize, -1, Role::Top)
+            {
                 has_top = true;
                 top[i] = sample;
             }
@@ -267,6 +281,7 @@ impl Boundary {
             }
         }
         Self {
+            midpoint,
             top,
             left,
             corner,
@@ -307,7 +322,7 @@ impl Boundary {
         let use_left = self.has_left && (x == 0 || y != 0 || !self.has_top);
         let count = (i32::from(use_top) + i32::from(use_left)) * n as i32;
         if count == 0 {
-            return 128;
+            return self.midpoint;
         }
         let mut sum = count / 2;
         if use_top {
@@ -319,27 +334,28 @@ impl Boundary {
         sum / count
     }
 
-    fn gradients(&self, n: usize) -> [i32; 3] {
-        let slope = |line: &[i32; 16]| {
+    fn gradients(&self, width: usize, height: usize) -> [i32; 3] {
+        let slope = |line: &[i32; 16], n: usize| {
             let mut total = 0;
             let centre = n / 2 - 1;
             for d in 1..=n / 2 {
                 let a = centre
                     .checked_sub(d)
-                    .map_or(self.corner.unwrap_or(128), |i| line[i]);
+                    .map_or(self.corner.unwrap_or(self.midpoint), |i| line[i]);
                 total += d as i32 * (line[centre + d] - a);
             }
             ((if n == 16 { 5 } else { 34 }) * total + 32) >> 6
         };
         [
-            16 * (self.top[n - 1] + self.left[n - 1]),
-            slope(&self.top),
-            slope(&self.left),
+            16 * (self.top[width - 1] + self.left[height - 1]),
+            slope(&self.top, width),
+            slope(&self.left, height),
         ]
     }
 
     fn predict(&self, plane: &mut Plane, rect: Rect, mode: u8, chroma: bool) -> Result<()> {
         let n = rect.width as usize;
+        let height = rect.height as usize;
         let mode = if chroma {
             [2, 1, 0, 3][usize::from(mode)]
         } else {
@@ -354,19 +370,23 @@ impl Boundary {
             return Err(Invalid("unavailable intra prediction neighbour"));
         }
         let [a, b, c] = if plane_mode {
-            self.gradients(n)
+            self.gradients(n, height)
         } else {
             [0; 3]
         };
-        let centre = n as i32 / 2 - 1;
-        let dc = if mode != 2 {
-            [0; 4]
-        } else if chroma {
-            std::array::from_fn(|i| self.dc((i % 2) * 4, (i / 2) * 4, 4))
-        } else {
-            [self.dc(0, 0, n); 4]
-        };
-        for y in 0..n {
+        let center_x = n as i32 / 2 - 1;
+        let center_y = height as i32 / 2 - 1;
+        let mut dc = [0; 8];
+        if mode == 2 {
+            if chroma {
+                for (i, v) in dc[..height / 2].iter_mut().enumerate() {
+                    *v = self.dc((i % 2) * 4, (i / 2) * 4, 4);
+                }
+            } else {
+                dc[0] = self.dc(0, 0, n);
+            }
+        }
+        for y in 0..height {
             let start = (rect.y as usize + y) * plane.width + rect.x as usize;
             for (x, out) in plane.samples[start..start + n].iter_mut().enumerate() {
                 *out = match mode {
@@ -374,8 +394,8 @@ impl Boundary {
                     1 => self.left[y],
                     2 => dc[if chroma { y / 4 * 2 + x / 4 } else { 0 }],
                     3 if plane_mode => {
-                        ((a + b * (x as i32 - centre) + c * (y as i32 - centre) + 16) >> 5)
-                            .clamp(0, 255)
+                        ((a + b * (x as i32 - center_x) + c * (y as i32 - center_y) + 16) >> 5)
+                            .clamp(0, plane.precision.max())
                     }
                     3 => {
                         let i = x + y;
@@ -398,7 +418,7 @@ impl Boundary {
                     7 => forward(&self.top[..2 * n], x, y),
                     8 => forward(&self.left[..n], y, x),
                     _ => return Err(Invalid("intra prediction mode")),
-                } as u8;
+                } as u16;
             }
         }
         Ok(())
@@ -409,7 +429,7 @@ impl Boundary {
     fn edge(&self, offset: i32, transpose: bool) -> i32 {
         let k = if transpose { -offset } else { offset };
         match k.cmp(&0) {
-            std::cmp::Ordering::Equal => self.corner.unwrap_or(128),
+            std::cmp::Ordering::Equal => self.corner.unwrap_or(self.midpoint),
             std::cmp::Ordering::Greater => self.top[k as usize - 1],
             std::cmp::Ordering::Less => self.left[(-k) as usize - 1],
         }

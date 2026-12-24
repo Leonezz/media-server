@@ -31,7 +31,7 @@ pub(super) fn detail_image(
 ) -> Option<AnyElement> {
     let image = store.active_render_image()?;
     let frame = store.active_decode_state().and_then(DecodeState::frame)?;
-    let dims = (frame.width, frame.height);
+    let dims = (frame.width(), frame.height());
     let parent = trace.block.unit;
     let part = trace.visible_partition();
     let sample = trace.visible;

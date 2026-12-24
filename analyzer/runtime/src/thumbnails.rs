@@ -83,11 +83,11 @@ fn thumbnail(
     if stopped() {
         return None;
     }
-    let (width, height) = request.bounds().fit(frame.width, frame.height)?;
+    let (width, height) = request.bounds().fit(frame.width(), frame.height())?;
     // Sample at twice the thumbnail resolution. This avoids allocating and
     // converting a full-size BGRA image for every 4K/8K keyframe.
-    let sw = (2 * width).min(frame.width);
-    let sh = (2 * height).min(frame.height);
+    let sw = (2 * width).min(frame.width());
+    let sh = (2 * height).min(frame.height());
     let src = sample_picture(frame, sw, sh, stopped)?;
     if (sw, sh) == (width, height) {
         Some(src)
@@ -107,9 +107,9 @@ pub(super) fn sample_picture(
         if y % 16 == 0 && stopped() {
             return None;
         }
-        let y = (2 * y as u32 + 1) * frame.height / (2 * sh);
+        let y = (2 * y as u32 + 1) * frame.height() / (2 * sh);
         for (x, sample) in row.enumerate() {
-            let x = (2 * x as u32 + 1) * frame.width / (2 * sw);
+            let x = (2 * x as u32 + 1) * frame.width() / (2 * sw);
             let pixel = frame.probe_pixel(x, y)?;
             *sample = Rgba([pixel.b, pixel.g, pixel.r, 255]);
         }

@@ -1061,7 +1061,7 @@ mod tests {
                 0x67, 0xf4, 0, 0x0a, 0x91, 0x9b, 0x28, 0x84, 0xd8, 8, 0x80, 0, 0, 3, 0, 0x80, 0, 0,
                 5, 7, 0x89, 0x12, 0xcb,
             ]),
-            Some(crate::codecs::avc_format())
+            None
         );
         // libx264 -crf 0 -pix_fmt yuv420p, 64x64 at 5 fps.
         assert_eq!(
@@ -1086,12 +1086,20 @@ mod tests {
         for depth in [HevcBitDepth::BIT8, HevcBitDepth::BIT10, HevcBitDepth::BIT12] {
             sps.bit_depth_luma = depth;
             sps.bit_depth_chroma = depth;
-            assert_eq!(hevc(sps), None);
+            for format in [
+                HevcChromaFormatIdc::Monochrome,
+                HevcChromaFormatIdc::Chroma420,
+                HevcChromaFormatIdc::Chroma422,
+                HevcChromaFormatIdc::Chroma444,
+            ] {
+                sps.chroma_format_idc = format;
+                assert_eq!(hevc(sps), None);
+            }
         }
         sps.bit_depth_luma = HevcBitDepth::BIT8;
         assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));
         sps.bit_depth_chroma = HevcBitDepth::BIT8;
-        sps.chroma_format_idc = HevcChromaFormatIdc::Chroma444;
+        sps.separate_colour_plane_flag = true;
         assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));
     }
 

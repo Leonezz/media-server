@@ -319,7 +319,7 @@ pub(super) fn inspect(
     let coded = probe.coded_luma((point.0 + crop.x, point.1 + crop.y));
     let viewport = services.viewport.clone();
     let layout = probe.plane_layout();
-    if layout != frame.layout {
+    if layout != frame.layout() {
         return panel.child(note(t!("region_unverified")));
     }
     if !layout.components().contains(&video.region_component) {
@@ -338,7 +338,12 @@ pub(super) fn inspect(
         .child(heading(t!("region_samples")))
         .child(value(
             t!("region_coded"),
-            format!("{}, {} · {} bit", coded.0, coded.1, frame.source_bit_depth),
+            format!(
+                "{}, {} · {} bit",
+                coded.0,
+                coded.1,
+                frame.source_bit_depth()
+            ),
         ))
         .child(segmented(
             "region-component",
@@ -490,8 +495,8 @@ fn samples(
     trace: SampleEvidence,
     panel_layout: InspectorLayout,
 ) -> Div {
-    let depth = frame.source_bit_depth;
-    let layout = frame.layout;
+    let depth = frame.source_bit_depth();
+    let layout = frame.layout();
     let block = &trace.block;
     let rect = block.rect;
     let i = trace.selected;

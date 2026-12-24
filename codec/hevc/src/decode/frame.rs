@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use super::{DecodeError, Result};
-use crate::slice::{SlicePps, SliceSps};
+use crate::{
+    params::HevcChromaFormatIdc,
+    slice::{SlicePps, SliceSps},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -26,14 +29,36 @@ impl Rect {
     pub fn contains(self, (x, y): (usize, usize)) -> bool {
         x.wrapping_sub(self.x) < self.width && y.wrapping_sub(self.y) < self.height
     }
+}
 
-    pub fn component(self, c: usize) -> Self {
-        let s = usize::from(c != 0);
-        Self {
-            x: self.x >> s,
-            y: self.y >> s,
-            width: self.width >> s,
-            height: self.height >> s,
+/// Log2 sample spacing in luma coordinates. A 4:2:2 grid has different
+/// spacing on its two axes, including for interpolation and filtering.
+#[derive(Clone, Copy)]
+pub(super) struct Grid {
+    pub x: usize,
+    pub y: usize,
+}
+
+impl Grid {
+    pub fn point(self, (x, y): (usize, usize)) -> (usize, usize) {
+        (x >> self.x, y >> self.y)
+    }
+
+    pub fn component(self, r: Rect) -> Rect {
+        Rect {
+            x: r.x >> self.x,
+            y: r.y >> self.y,
+            width: r.width >> self.x,
+            height: r.height >> self.y,
+        }
+    }
+
+    pub fn luma(self, r: Rect) -> Rect {
+        Rect {
+            x: r.x << self.x,
+            y: r.y << self.y,
+            width: r.width << self.x,
+            height: r.height << self.y,
         }
     }
 }
@@ -45,30 +70,40 @@ pub struct Image {
     pub height: usize,
     pub crop: Rect,
     pub bit_depth: u8,
-    /// CICP matrix_coeffs and range signalled by the active SPS VUI.
-    pub matrix_coeffs: Option<u8>,
-    pub full_range: bool,
+    pub chroma_format: HevcChromaFormatIdc,
+    /// Colour declaration of the SPS that reconstructed this picture.
+    pub video_signal: Option<codec_h26x::VideoSignal>,
     pub planes: [Vec<u16>; 3],
 }
 
 impl Image {
+    pub fn has_chroma(&self) -> bool {
+        self.chroma_format != HevcChromaFormatIdc::Monochrome
+    }
+
+    pub fn component_count(&self) -> usize {
+        if self.has_chroma() { 3 } else { 1 }
+    }
+
     pub fn stride(&self, c: usize) -> usize {
-        self.width >> usize::from(c != 0)
+        self.width >> self.grid(c).x
+    }
+
+    pub fn component_crop(&self, c: usize) -> Rect {
+        self.grid(c).component(self.crop)
+    }
+
+    pub(super) fn grid(&self, c: usize) -> Grid {
+        let (w, h) = self.chroma_format.sub_width_height_c(false);
+        Grid {
+            x: usize::from(c != 0 && w == 2),
+            y: usize::from(c != 0 && h == 2),
+        }
     }
 
     pub(super) fn new(sps: &SliceSps, retained: usize) -> Result<Self> {
-        use crate::params::HevcChromaFormatIdc;
         let s = &sps.sps;
-        if s.chroma_format_idc != HevcChromaFormatIdc::Chroma420 || s.separate_colour_plane_flag {
-            return Err(DecodeError::Unsupported("chroma formats other than 4:2:0"));
-        }
         let bit_depth = s.bit_depth_luma.get();
-        if s.bit_depth_chroma.get() != bit_depth || !matches!(bit_depth, 8 | 10 | 12) {
-            return Err(DecodeError::Unsupported("mixed or non-8/10/12-bit samples"));
-        }
-        if sps.sps_scc_extension_flag {
-            return Err(DecodeError::Unsupported("screen content coding"));
-        }
         let width = s.pic_width_in_luma_samples.get() as usize;
         let height = s.pic_height_in_luma_samples.get() as usize;
         let unit = 1usize << sps.min_cb_log2;
@@ -83,12 +118,27 @@ impl Image {
             .checked_mul(height)
             .filter(|&v| v <= super::MAX_LUMA_SAMPLES && width <= 16_888 && height <= 16_888)
             .ok_or(DecodeError::Limit("coded dimensions"))?;
-        if retained > 16 || pixels * retained > 6 * super::MAX_LUMA_SAMPLES {
+        let chroma_format = s.chroma_format_idc;
+        let (sub_w, sub_h) = chroma_format.sub_width_height_c(false);
+        let (x, y) = s.conformance_window.map_or((0, 0), |w| {
+            (
+                (w.left_offset * sub_w) as usize,
+                (w.top_offset * sub_h) as usize,
+            )
+        });
+        let chroma_pixels = if chroma_format == HevcChromaFormatIdc::Monochrome {
+            0
+        } else {
+            pixels / (sub_w * sub_h) as usize
+        };
+        // Keep the original six-picture 4:2:0 storage ceiling even when
+        // references now carry two full-resolution chroma planes.
+        if retained > 16
+            || pixels * retained > 6 * super::MAX_LUMA_SAMPLES
+            || (pixels + 2 * chroma_pixels) * retained > 9 * super::MAX_LUMA_SAMPLES
+        {
             return Err(DecodeError::Limit("reference sample storage"));
         }
-        let (x, y) = s.conformance_window.map_or((0, 0), |w| {
-            (w.left_offset as usize * 2, w.top_offset as usize * 2)
-        });
         let crop = Rect {
             x,
             y,
@@ -100,9 +150,13 @@ impl Image {
             height,
             crop,
             bit_depth,
-            matrix_coeffs: sps.vui.matrix_coeffs,
-            full_range: sps.vui.video_full_range_flag,
-            planes: [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]],
+            chroma_format,
+            video_signal: sps.vui.video_signal,
+            planes: [
+                vec![0; pixels],
+                vec![0; chroma_pixels],
+                vec![0; chroma_pixels],
+            ],
         })
     }
 

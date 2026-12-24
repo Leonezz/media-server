@@ -123,7 +123,7 @@ impl PreviewCursor {
                 ..
             } => return Err(reason.into()),
         };
-        let (w, h) = (frame.width, frame.height);
+        let (w, h) = (frame.width(), frame.height());
         let size = crate::display::PREVIEW
             .fit(w, h)
             .ok_or(PreviewError::Surface)?;

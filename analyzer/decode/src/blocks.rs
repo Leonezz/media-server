@@ -163,7 +163,7 @@ mod tests {
             let state = crate::playback().video().decode_frame(&session, id);
             let frame = state.frame().unwrap();
             let map = frame.blocks.as_ref().unwrap();
-            assert_eq!((frame.width, frame.height), (width, height));
+            assert_eq!((frame.width(), frame.height()), (width, height));
             assert_eq!(
                 map.picture_geometry(),
                 PictureGeometry {

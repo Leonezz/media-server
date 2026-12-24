@@ -54,7 +54,7 @@ impl Frame<'_, '_> {
         if let Some(w) = &mut self.watch {
             w.observer.stage(Stage::Deblocked, &self.image);
         }
-        for plane in 0..3 {
+        for plane in 0..self.image.component_count() {
             if self.map.ctus.iter().any(|v| v.sao[plane] != Sao::Off) {
                 self.sao(plane)?;
             }
@@ -75,6 +75,12 @@ impl Frame<'_, '_> {
         // Parallel edges have disjoint input footprints. A sample can be
         // written once by each orientation; horizontal reads vertical output.
         let order = u64::from(!vertical);
+        let grid = self.image.grid(1);
+        let (across, along) = if vertical {
+            (grid.x, grid.y)
+        } else {
+            (grid.y, grid.x)
+        };
         for edge in (8..extent).step_by(8) {
             self.check()?;
             for lane in (0..lanes).step_by(4) {
@@ -84,7 +90,11 @@ impl Frame<'_, '_> {
                 };
                 self.map.cell_mut(x, y).strength[usize::from(!vertical)] = boundary.strength;
                 self.filter_segment(0, boundary, order);
-                if boundary.strength == 2 && edge.is_multiple_of(16) && lane.is_multiple_of(8) {
+                if self.image.has_chroma()
+                    && boundary.strength == 2
+                    && edge.is_multiple_of(8 << across)
+                    && lane.is_multiple_of(4 << along)
+                {
                     self.filter_segment(1, boundary, order);
                     self.filter_segment(2, boundary, order);
                 }
@@ -145,8 +155,8 @@ impl Frame<'_, '_> {
     }
 
     fn filter_segment(&mut self, c: usize, b: Boundary, order: u64) {
-        let shift = usize::from(c != 0);
-        let (x, y) = (b.x >> shift, b.y >> shift);
+        let grid = self.image.grid(c);
+        let (x, y) = grid.point((b.x, b.y));
         let stride = self.image.stride(c);
         let step = if b.vertical { 1 } else { stride };
         let along = if b.vertical { stride } else { 1 };
@@ -161,7 +171,7 @@ impl Frame<'_, '_> {
             } else {
                 self.pps.pps_cr_qp_offset
             };
-            chroma_qp(b.qp + offset as i32)
+            chroma_qp(b.qp + offset as i32, self.image.chroma_format)
         };
         let beta = beta(qp + b.beta_offset) * scale;
         let tc = tc(qp + 2 * (i32::from(b.strength) - 1) + b.tc_offset) * scale;
@@ -192,7 +202,7 @@ impl Frame<'_, '_> {
             }
         }
         if let Some(w) = &mut self.watch {
-            let (sx, sy) = w.component(c);
+            let (sx, sy) = grid.point(w.point);
             let (i, j) = if b.vertical {
                 (sy.wrapping_sub(y), (sx + 4).wrapping_sub(x))
             } else {
@@ -230,10 +240,11 @@ impl Frame<'_, '_> {
     fn sao(&mut self, c: usize) -> Result<()> {
         let stride = self.image.stride(c);
         let max = self.image.max();
-        let shift = usize::from(c != 0);
+        let grid = self.image.grid(c);
         let depth = self.image.bit_depth;
-        let height = self.image.height >> shift;
-        let size = 1 << (usize::from(self.sps.ctb_log2) - shift);
+        let height = self.image.height >> grid.y;
+        let size = 1usize << self.sps.ctb_log2;
+        let (ctb_w, ctb_h) = grid.point((size, size));
         let mut output = self.image.planes[c].clone();
         let get = |x: usize, y: usize| Sample {
             at: (x, y),
@@ -247,14 +258,14 @@ impl Frame<'_, '_> {
             if mode == Sao::Off {
                 continue;
             }
-            let x0 = addr % self.map.cols * size;
-            let y0 = addr / self.map.cols * size;
+            let x0 = addr % self.map.cols * ctb_w;
+            let y0 = addr / self.map.cols * ctb_h;
             let neighbor = |x: isize, y: isize| {
                 if x as usize >= stride || y as usize >= height {
                     return None;
                 }
                 let (x, y) = (x as usize, y as usize);
-                let other = &self.map.ctus[self.map.address(x << shift, y << shift)];
+                let other = &self.map.ctus[self.map.address(x << grid.x, y << grid.y)];
                 if ctu.tile != other.tile && !self.pps.loop_filter_across_tiles_enabled_flag {
                     return None;
                 }
@@ -270,9 +281,9 @@ impl Frame<'_, '_> {
                 }
                 Some(get(x, y))
             };
-            for y in y0..(y0 + size).min(height) {
-                for x in x0..(x0 + size).min(stride) {
-                    if self.map.cell(x << shift, y << shift).bypass {
+            for y in y0..(y0 + ctb_h).min(height) {
+                for x in x0..(x0 + ctb_w).min(stride) {
+                    if self.map.cell(x << grid.x, y << grid.y).bypass {
                         continue;
                     }
                     let center = get(x, y);
@@ -310,7 +321,7 @@ impl Frame<'_, '_> {
                     let after = (v + i32::from(offset)).clamp(0, max) as u16;
                     output[y * stride + x] = after;
                     if let Some(w) = &mut self.watch
-                        && w.component(c) == (x, y)
+                        && grid.point(w.point) == (x, y)
                     {
                         w.observer.inputs(
                             c,

@@ -122,15 +122,16 @@ pub struct PlaneSample {
     pub rect: Rect,
     pub transform: Option<Transform>,
     pub dc: Option<Dc>,
-    pub prediction: Vec<u8>,
+    pub prediction: Vec<u16>,
     pub residual: Vec<i32>,
-    pub pre_filter: Vec<u8>,
+    pub pre_filter: Vec<u16>,
     pub inputs: Vec<Input>,
     pub filter: Window,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Transform {
+    /// Effective QP prime used by the inverse transform, including QpBdOffset.
     pub qp: u8,
     pub bypass: bool,
     pub interleaved: bool,
@@ -142,6 +143,7 @@ pub struct Transform {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dc {
+    pub columns: usize,
     pub scan_to_raster: Vec<u8>,
     pub levels: Vec<i32>,
     /// Both subsequent stages are empty when raw levels bypass the transform.
@@ -153,8 +155,8 @@ pub struct Dc {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Window {
     pub rect: Rect,
-    pub before: Vec<u8>,
-    pub after: Vec<u8>,
+    pub before: Vec<u16>,
+    pub after: Vec<u16>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -168,7 +170,7 @@ pub enum Source {
     Intra {
         block: Rect,
         mode: u8,
-        default: Option<u8>,
+        default: Option<u16>,
     },
     Inter {
         list: usize,
@@ -177,22 +179,22 @@ pub enum Source {
         motion: Motion,
         phase: [u8; 2],
         denominator: u8,
-        interpolated: u8,
+        interpolated: u16,
     },
     Deblock {
         vertical: bool,
         edge: (u32, u32),
         order: u64,
         strength: u8,
-        before: u8,
-        after: u8,
+        before: u16,
+        after: u16,
     },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Read {
     pub at: (u32, u32),
-    pub value: u8,
+    pub value: u16,
     pub extended_from: Option<(i32, i32)>,
     pub role: Role,
 }
@@ -227,9 +229,9 @@ impl Probe {
         let point = (x, y);
         let planes = (0..geometry.plane_count())
             .map(|i| {
-                let shift = usize::from(i != 0);
+                let grid = geometry.grid(i);
                 PlaneSample {
-                    point: (point.0 >> shift, point.1 >> shift),
+                    point: (point.0 >> grid.x, point.1 >> grid.y),
                     ..Default::default()
                 }
             })

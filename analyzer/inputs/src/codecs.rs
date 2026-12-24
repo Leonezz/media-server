@@ -66,13 +66,13 @@ pub(crate) fn aac_core_coder() -> TrackCapabilityReason {
 pub(crate) fn avc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_avc_format"),
-        "H.264 preview requires progressive 8-bit monochrome or 4:2:0",
+        "Native H.264 analysis requires progressive video with 8–14 bits per sample, matching depths for the coded components and no separate colour planes",
     ))
 }
 pub(crate) fn hevc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_hevc_format"),
-        "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component",
+        "Native HEVC analysis requires 8, 10 or 12 bits with a common depth and no separate colour planes",
     ))
 }
 pub(crate) fn opus_mapping(family: u8) -> TrackCapabilityReason {

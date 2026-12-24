@@ -727,7 +727,7 @@ The export retains neither the source buffer nor any decoder surfaces.
 | Lifetime | Producer and contract | Consumer |
 | --- | --- | --- |
 | Immutable snapshot | Codec crates parse syntax and track picture state. Core indexes frame IDs, slice IDs, reference slots and source spans. | Timeline, syntax tree, hex view, candidate graph and CLI. |
-| Selected picture and optional reference | Decode owns preview planes and compact backend maps. Runtime runs work off the UI thread. App projects shared values and summaries without importing decoder libraries. | Picture, Blocks, QP, probe, reference coverage and paired viewer. |
+| Selected picture and optional reference | Decode owns packed visible planes at the coded bit depth and compact backend maps. Runtime runs work off the UI thread. App projects shared values and summaries without importing decoder libraries. | Picture, Blocks, QP, probe, reference coverage and paired viewer. |
 | Requested GOPs | Runtime aggregates a bounded replay into per-picture status, sparse reference measurements and a reverse index. | Decode and display timeline, direct users, listed candidates and overlap estimates. |
 | Locked prediction unit | Decode replays the picture, copying the decision and inputs for one selected luma position. App resolves the owning slice and final references. | Prediction trace and paired viewer. |
 | Locked reconstruction | Decode copies the selected component blocks, scan positions, inverse stages and native samples during the prediction replay. App projects independent sample and coefficient cursors. | Reconstruction inspector. |
@@ -749,6 +749,13 @@ subtract the reference crop origin for display. Preserve fractional and out-of-v
 positions. Distinguish coded padding from boundary extension. Show interpolation
 support only when the decoder exposes it. Keep native-depth samples and signed
 residuals separate from 8-bit previews and overlay textures.
+
+The decoder preserves the active coded colour description. The input reader
+exposes the colour declaration for the exact sample description. Playback
+resolves missing fields and owns range expansion, gamut conversion and HDR
+mapping for the SDR preview. Probes and thumbnails use the same conversion.
+Keep conflicting declarations visible and flag unsupported transforms as
+approximate. Never feed display-mapped RGB into sample or filter analysis.
 
 **Provenance.** Distinguish parsed fields with byte or bit spans, codec-derived
 state, decoder observations and computed measurements. A derived value can link

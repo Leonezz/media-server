@@ -235,7 +235,12 @@ impl h::Observer for Probe<'_> {
     }
 
     fn stage(&mut self, stage: h::Stage, image: &Image) {
-        for (c, plane) in image.planes.iter().enumerate() {
+        for (c, plane) in image
+            .planes
+            .iter()
+            .take(image.component_count())
+            .enumerate()
+        {
             let stride = image.stride(c);
             match stage {
                 h::Stage::BeforeDeblocking => self.capture.pre_filter(c, plane, stride),
@@ -379,8 +384,8 @@ mod tests {
                 height: 12,
             },
             bit_depth: 12,
-            matrix_coeffs: None,
-            full_range: false,
+            chroma_format: codec_hevc::params::HevcChromaFormatIdc::Chroma420,
+            video_signal: None,
             planes: [vec![0; 256], vec![4079; 64], vec![0; 64]],
         };
         let area = geometry(image.width, image.height, image.crop);

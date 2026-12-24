@@ -4,7 +4,7 @@
 use wire_codec::{BitCursor, SyntaxValue};
 
 use super::{
-    Category, Invalid, Neighbours, Result, SliceType, Syntax,
+    Category, Invalid, Neighbours, Precision, Result, SliceType, Syntax,
     contexts::{INITIAL, LAST_8X8, RANGE_LPS, SIGNIFICANT_8X8, TRANS_LPS},
     value,
 };
@@ -19,16 +19,22 @@ pub(super) struct Engine {
     range: u16,
     offset: u16,
     last_inserted: bool,
-    states: [State; INITIAL.len()],
+    states: [State; 1024],
+    common_444: bool,
 }
 
 impl Engine {
-    pub fn start(c: &mut impl BitCursor, qp: u8, init: Option<u8>) -> Result<Self> {
+    pub fn start(
+        c: &mut impl BitCursor,
+        qp: u8,
+        init: Option<u8>,
+        common_444: bool,
+    ) -> Result<Self> {
         let column = init.map_or(0, |i| usize::from(i) + 1);
         if column > 3 {
             return Err(Invalid("cabac_init_idc"));
         }
-        let states = INITIAL.map(|row| {
+        let initial = INITIAL.map(|row| {
             let (m, n) = row[column];
             let pre = (((i16::from(m) * i16::from(qp)) >> 4) + i16::from(n)).clamp(1, 126) as u8;
             if pre < 64 {
@@ -43,7 +49,30 @@ impl Engine {
                 }
             }
         });
+        let mut states = [State { mps: 0, index: 0 }; 1024];
+        states[..276].copy_from_slice(&initial[..276]);
+        states[399..460].copy_from_slice(&initial[276..]);
+        if common_444 {
+            // Tables 9-25..33. Cb and Cr start with the corresponding
+            // luma (m, n) pairs and adapt independently from the first bin.
+            for (from, cb, cr) in [
+                (85..97, 460, 472),
+                (105..149, 484, 528),
+                (166..210, 572, 616),
+                (402..417, 660, 718),
+                (417..426, 690, 748),
+                (426..436, 708, 766),
+                (227..257, 952, 982),
+            ] {
+                states.copy_within(from.clone(), cb);
+                states.copy_within(from, cr);
+            }
+            for start in [1012, 1016, 1020] {
+                states.copy_within(93..97, start);
+            }
+        }
         let mut engine = Self {
+            common_444,
             range: 0,
             offset: 0,
             last_inserted: false,
@@ -79,7 +108,7 @@ impl Engine {
     }
 
     pub fn bin(&mut self, c: &mut impl BitCursor, index: usize) -> Result<u8> {
-        let state = &mut self.states[if index >= 399 { index - 123 } else { index }];
+        let state = &mut self.states[index];
         let lps =
             u16::from(RANGE_LPS[usize::from(state.index)][usize::from((self.range >> 6) & 3)]);
         self.range -= lps;
@@ -129,10 +158,10 @@ impl Engine {
     }
 
     /// Bypass-coded UEGk suffix. Bound the prefix before growing the shift.
-    fn suffix(&mut self, c: &mut impl BitCursor, mut k: u32) -> Result<i32> {
+    fn suffix(&mut self, c: &mut impl BitCursor, mut k: u32, max: u32) -> Result<i32> {
         let mut base = 0;
         while self.bypass(c)? != 0 {
-            if k >= 15 {
+            if k >= max {
                 return Err(Invalid("CABAC escape prefix"));
             }
             base += 1 << k;
@@ -256,7 +285,7 @@ impl Engine {
         }
         let mut delta = magnitude as i32;
         if magnitude == 9 {
-            delta += self.suffix(c, 3)?;
+            delta += self.suffix(c, 3, 15)?;
         }
         if self.bypass(c)? != 0 {
             delta = -delta;
@@ -302,30 +331,48 @@ impl Engine {
         cat: Category,
         n: Neighbours,
         levels: &mut [i32],
+        precision: Precision,
     ) -> Result<u8> {
         let f = Syntax::F;
-        let k = cat as usize;
-        if cat != Category::Luma8 {
+        // Tables 9-34, 9-40. coded, significant, last and magnitude.
+        const BASE: [[usize; 4]; 14] = [
+            [85, 105, 166, 227],
+            [89, 120, 181, 237],
+            [93, 134, 195, 247],
+            [97, 149, 210, 257],
+            [101, 152, 213, 266],
+            [1012, 402, 417, 426],
+            [460, 484, 572, 952],
+            [464, 499, 587, 962],
+            [468, 513, 601, 972],
+            [1016, 660, 690, 708],
+            [472, 528, 616, 982],
+            [476, 543, 631, 992],
+            [480, 557, 645, 1002],
+            [1020, 718, 748, 766],
+        ];
+        let [coded, sig, last, abs] = BASE[cat as usize];
+        if cat != Category::Luma8 || self.common_444 {
             let available = |count: Option<u8>| usize::from(count.map_or(n.intra, |v| v != 0));
-            let context = 85 + k * 4 + available(n.left) + 2 * available(n.top);
+            let context = coded + available(n.left) + 2 * available(n.top);
             if !c.scope(f.coded_block_flag, |c| self.flag(c, context))? {
                 return Ok(0);
             }
         }
 
-        let sig = [105, 120, 134, 149, 152, 402][k];
-        let last = [166, 181, 195, 210, 213, 417][k];
-        let abs = [227, 237, 247, 257, 266, 426][k];
+        // Equation 9-22 pairs successive positions of a 2×4 chroma
+        // DC group. The last two pairs share the third context.
+        let increment = |pos: usize, large: &[u8]| match cat {
+            Category::Luma8 | Category::Cb8 | Category::Cr8 => usize::from(large[pos]),
+            Category::ChromaDc => (pos / (levels.len() / 4)).min(2),
+            _ => pos,
+        };
         let mut indices = [0usize; 64];
         let mut count = 0;
         for pos in 0..levels.len() {
             let final_pos = pos + 1 == levels.len();
             if !final_pos {
-                let inc = if cat == Category::Luma8 {
-                    usize::from(SIGNIFICANT_8X8[pos])
-                } else {
-                    pos
-                };
+                let inc = increment(pos, &SIGNIFICANT_8X8);
                 if !c.scope_indexed(f.significant_coeff_flag, pos as u32, |c| {
                     self.flag(c, sig + inc)
                 })? {
@@ -337,11 +384,7 @@ impl Engine {
             if final_pos {
                 break;
             }
-            let inc = if cat == Category::Luma8 {
-                usize::from(LAST_8X8[pos])
-            } else {
-                pos
-            };
+            let inc = increment(pos, &LAST_8X8);
             if c.scope_indexed(f.last_significant_coeff_flag, pos as u32, |c| {
                 self.flag(c, last + inc)
             })? {
@@ -358,9 +401,9 @@ impl Engine {
                     let mut code =
                         i32::from(self.unary(c, [abs + first, abs + next, abs + next], 14)?);
                     if code == 14 {
-                        code += self.suffix(c, 0)?;
+                        code += self.suffix(c, 0, 15 + u32::from(precision.extra_bits))?;
                     }
-                    if code > 32767 {
+                    if code >= 1 << (15 + precision.extra_bits) {
                         return Err(Invalid("coeff_abs_level_minus1"));
                     }
                     value(c, code);
@@ -371,7 +414,7 @@ impl Engine {
                 value(c, bit);
                 Ok(bit != 0)
             })?;
-            levels[pos] = if sign { -magnitude } else { magnitude };
+            levels[pos] = precision.check_level(if sign { -magnitude } else { magnitude })?;
             if magnitude == 1 {
                 ones += 1;
             } else {

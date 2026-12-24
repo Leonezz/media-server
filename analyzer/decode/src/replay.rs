@@ -610,9 +610,7 @@ mod tests {
             let DecodeState::Ready(actual) = preview else {
                 panic!("metadata interrupted playback for {fourcc:?}: {preview:?}");
             };
-            assert_eq!(expected.y_plane, actual.y_plane);
-            assert_eq!(expected.u_plane, actual.u_plane);
-            assert_eq!(expected.v_plane, actual.v_plane);
+            assert_eq!(expected.planes, actual.planes);
             let uses = |s, id| {
                 playback()
                     .video()
@@ -683,9 +681,7 @@ mod tests {
         let DecodeState::Ready(next) = decoder.decode_frame(&s, FrameId(3)) else {
             panic!("new sequence could not restart");
         };
-        assert_eq!(first.y_plane, next.y_plane);
-        assert_eq!(first.u_plane, next.u_plane);
-        assert_eq!(first.v_plane, next.v_plane);
+        assert_eq!(first.planes, next.planes);
     }
 
     #[test]

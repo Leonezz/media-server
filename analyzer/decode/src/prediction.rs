@@ -306,16 +306,16 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
             unit: None,
             reconstruction: ReconstructionCapture::new(
                 coded,
-                expected.source_bit_depth,
-                expected.layout,
+                expected.source_bit_depth(),
+                expected.layout(),
             ),
-            filters: FilterCapture::new(coded, crop, expected.layout),
+            filters: FilterCapture::new(coded, crop, expected.layout()),
             inputs: InputCapture::new(
                 coded,
                 map.picture_geometry(),
                 &slice.lists,
-                expected.source_bit_depth,
-                expected.layout,
+                expected.source_bit_depth(),
+                expected.layout(),
             ),
             duplicate: false,
         };
@@ -530,7 +530,10 @@ mod tests {
             assert_eq!(warm, cold);
             assert!(visits < full, "{visits} vs {full}");
             let mut wrong = picture.clone();
-            wrong.y_plane[0] ^= 1;
+            crate::test_planes::flip_low_bit(
+                &mut wrong,
+                analyzer_playback::reconstruction::Component::Y,
+            );
             assert!(
                 cursor
                     .trace_prediction(&session, id, &wrong, (32, 32), || false)

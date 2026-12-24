@@ -39,9 +39,17 @@ struct Source<'a> {
 
 impl<'a> Source<'a> {
     fn new(image: &'a Image, frame: u32, motion: Motion, plane: usize) -> Self {
-        let shift = if plane == 0 { 2 } else { 3 };
-        let phase = motion.mv.map(|v| (v & ((1 << shift) - 1)) as u8);
-        let origin = motion.mv.map(|v| i32::from(v) >> shift);
+        let grid = image.grid(plane);
+        // Vectors are in quarter luma samples. Chroma interpolation uses
+        // eighth-sample phases even on axes without subsampling.
+        let [dx, dy] = motion.mv.map(i32::from);
+        let (shift, mv) = if plane == 0 {
+            (2, [dx, dy])
+        } else {
+            (3, [dx << (1 - grid.x), dy << (1 - grid.y)])
+        };
+        let phase = mv.map(|v| (v & ((1 << shift) - 1)) as u8);
+        let origin = mv.map(|v| v >> shift);
         let weights = phase.map(|p| -> &'static [i16] {
             if p == 0 {
                 &[64]
@@ -60,7 +68,7 @@ impl<'a> Source<'a> {
             weights,
             plane,
             width: image.stride(plane),
-            height: image.height >> usize::from(plane != 0),
+            height: image.height >> grid.y,
         }
     }
 
@@ -126,8 +134,9 @@ impl Frame<'_, '_> {
         let refs = [references(0)?, references(1)?];
         let max = self.image.max();
         let precision = 14 - self.image.bit_depth;
-        for plane in 0..3 {
-            let area = rect.component(plane);
+        for plane in 0..self.image.component_count() {
+            let grid = self.image.grid(plane);
+            let area = grid.component(rect);
             let sources = refs.map(|item| item.map(|(r, m)| Source::new(&r.image, r.id, m, plane)));
             let stride = self.image.stride(plane);
             let mut shift = precision;
@@ -149,7 +158,7 @@ impl Frame<'_, '_> {
                 (offsets << shift) + (1 << (shift - 1))
             };
             shift += u8::from(bi);
-            let selected = self.watch.as_ref().map(|w| w.component(plane));
+            let selected = self.watch.as_ref().map(|w| grid.point(w.point));
             let mut taps = Vec::new();
             for y in area.y..area.y + area.height {
                 for x in area.x..area.x + area.width {
@@ -199,8 +208,8 @@ mod tests {
                 height: 16,
                 crop: Rect::square(0, 0, 16),
                 bit_depth,
-                matrix_coeffs: None,
-                full_range: false,
+                chroma_format: crate::params::HevcChromaFormatIdc::Chroma420,
+                video_signal: None,
                 planes: std::array::from_fn(|c| {
                     let len = if c == 0 { 256 } else { 64 };
                     (0..len)

@@ -50,8 +50,10 @@ pub(super) fn run(
         Operation::Refs => unreachable!("handled by reference index"),
     };
     let mut report = target.report(s, command);
-    let info = json!({"width":frame.width,"height":frame.height,"source_bit_depth":frame.source_bit_depth,
-        "preview_bit_depth":8,"layout":frame.layout,"matrix":format!("{:?}",frame.matrix),
+    let info = json!({"width":frame.width(),"height":frame.height(),"source_bit_depth":frame.source_bit_depth(),
+        "preview_bit_depth":8,"layout":frame.layout(),"matrix":format!("{:?}",frame.matrix()),
+        "color":{"coded":frame.color.coded(),"container":frame.color.container(),
+            "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.color.mapping()},
         "pts_us":s.frame(target.record).and_then(|f|crate::selection::Clock::Pts.read(s,f)),
         "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});
     let allow_write = damage.is_none() || !strict;
@@ -63,7 +65,7 @@ pub(super) fn run(
             .partial(json!({"code":"corrupted","record":reason.frame_id(),"stage":reason.stage()}));
     }
     if let Some((x, y)) = q.xy {
-        if x >= frame.width || y >= frame.height {
+        if x >= frame.width() || y >= frame.height() {
             return Err(ProbeError::Usage("--xy outside the visible picture"));
         }
         report.selection["xy"] = json!([x, y]);
@@ -79,8 +81,8 @@ pub(super) fn run(
                 let mut png = Vec::new();
                 PngEncoder::new(&mut png).write_image(
                     &frame.to_rgba(ChannelView::Rgb),
-                    frame.width,
-                    frame.height,
+                    frame.width(),
+                    frame.height(),
                     ExtendedColorType::Rgba8,
                 )?;
                 analyzer_core::export::write_export(
@@ -95,9 +97,11 @@ pub(super) fn run(
         }
         Operation::Histogram => {
             let h = frame.yuv_histogram();
-            report.data = json!({"bin_width":4,"y":h.y_bins.as_slice(),
-                "cb":(!frame.u_plane.is_empty()).then_some(h.u_bins.as_slice()),
-                "cr":(!frame.v_plane.is_empty()).then_some(h.v_bins.as_slice())});
+            // The six high bits select the same bin at either precision.
+            let color = frame.layout() != analyzer_playback::PlaneLayout::Monochrome;
+            report.data = json!({"bin_width":4,"native_bin_width":h.bin_width,"y":h.y_bins.as_slice(),
+                "cb":color.then_some(h.u_bins.as_slice()),
+                "cr":color.then_some(h.v_bins.as_slice())});
         }
         Operation::Blocks | Operation::Motion => {
             let blocks = frame.blocks.as_ref().ok_or(ProbeError::Unavailable(

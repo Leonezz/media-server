@@ -137,7 +137,7 @@ fn channels(
     let svc = services.clone();
     let selected = frame.map_or(selected, |f| f.effective_channel(selected));
     let mut choices = vec![(ChannelView::Rgb, "RGB", t!("canvas_rgb"))];
-    if frame.is_some_and(|f| f.matrix == YuvMatrix::Identity) {
+    if frame.is_some_and(|f| f.matrix() == YuvMatrix::Identity) {
         choices.extend([
             (ChannelView::LumaY, "G", "G".into()),
             (ChannelView::ChromaU, "B", "B".into()),
@@ -145,7 +145,7 @@ fn channels(
         ]);
     } else {
         choices.push((ChannelView::LumaY, "Y", t!("canvas_luma")));
-        if !frame.is_some_and(|f| f.layout == PlaneLayout::Monochrome) {
+        if !frame.is_some_and(|f| f.layout() == PlaneLayout::Monochrome) {
             choices.extend([
                 (ChannelView::ChromaU, "Cb", t!("canvas_cb")),
                 (ChannelView::ChromaV, "Cr", t!("canvas_cr")),

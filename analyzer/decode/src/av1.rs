@@ -13,8 +13,7 @@ use analyzer_core::{
 };
 use analyzer_inputs::units;
 use analyzer_playback::{
-    DecodedVideoFrame, FrameError, PlaneLayout,
-    frame::YuvMatrix,
+    ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout, VideoPlanes,
     regions::{PictureUse, PictureUses},
 };
 use codec_av1::{
@@ -369,8 +368,13 @@ impl Av1Decoder {
                             m.redisplay = repeated;
                         }
                         let picture = read.display.ok_or("Missing decoded AV1 picture")?;
-                        output.frame =
-                            Some(preview(record, picture, read.color, observation.take()));
+                        output.frame = Some(preview(
+                            record,
+                            picture,
+                            read.color,
+                            observation.take(),
+                            stop,
+                        )?);
                         return Ok(actions.peek().is_none());
                     }
                 }
@@ -390,7 +394,8 @@ fn preview(
     picture: Arc<Frame>,
     color: Av1ColorConfig,
     mut map: Option<Map>,
-) -> DecodedVideoFrame {
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<DecodedVideoFrame, VideoIssue> {
     if let Some(m) = &mut map
         && m.header.grain.is_some()
         && m.inspection.samples.is_some()
@@ -398,27 +403,26 @@ fn preview(
         m.grain = Some(picture.clone());
     }
     let depth = picture.bit_depth;
-    let plane = |p: usize| {
-        let Some(src) = picture.planes.get(p) else {
-            return Vec::new();
-        };
-        src.rows()
-            .flatten()
-            .map(|&v| (v >> (depth - 8)) as u8)
-            .collect()
-    };
-    DecodedVideoFrame {
-        layout: plane_layout(color),
+    Ok(DecodedVideoFrame {
+        planes: VideoPlanes::try_from_rows(
+            (picture.width as u32, picture.height as u32),
+            plane_layout(color),
+            depth,
+            |c| picture.planes[c as usize].rows(),
+            cancelled,
+        )?,
         blocks: map.map(analyzer_playback::BlockMap::new),
         block_error: None,
-        source_bit_depth: depth,
-        matrix: YuvMatrix::from_cicp(color.matrix_coefficients.as_u8(), color.color_range),
-        width: picture.width as u32,
-        height: picture.height as u32,
-        y_plane: plane(0),
-        u_plane: plane(1),
-        v_plane: plane(2),
+        color: ColorConversion::new(
+            analyzer_core::VideoColor::new(
+                color.color_primaries.as_u8().into(),
+                color.transfer_characteristics.as_u8().into(),
+                color.matrix_coefficients.as_u8().into(),
+                color.color_range,
+            ),
+            DefaultMatrix::Bt601,
+        ),
         pts_ms: record.pts_ms,
         label: format!("{} (AV1)", record.summary),
-    }
+    })
 }

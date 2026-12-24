@@ -1,7 +1,22 @@
 use crate::{errors::VideoIssue, prediction::Capture};
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, TrackKind};
 pub(crate) use analyzer_playback::DecodePurpose;
-use analyzer_playback::{DecodeState, DecodedVideoFrame, FrameError, PredictionError};
+use analyzer_playback::{
+    ColorConversion, DecodeState, DecodedVideoFrame, DefaultMatrix, FrameError, PredictionError,
+};
+
+pub(super) fn h26x_color(signal: Option<codec_h26x::VideoSignal>) -> ColorConversion {
+    let description = signal.and_then(|s| s.colour);
+    ColorConversion::new(
+        analyzer_core::VideoColor {
+            primaries: description.map(|c| c.primaries.into()),
+            transfer: description.map(|c| c.transfer.into()),
+            matrix: description.map(|c| c.matrix.into()),
+            full_range: signal.map(|s| s.full_range),
+        },
+        DefaultMatrix::Bt709,
+    )
+}
 
 /// Shared replay contract for the built-in sample probes. Other playback
 /// providers can implement VideoBackend directly without a block map.
@@ -106,7 +121,12 @@ impl<T: PictureDecoder> Decoder<T> {
 
         let decoded = self
             .0
-            .decode(session, frame, purpose, capture, cancelled, blocked);
+            .decode(session, frame, purpose, capture, cancelled, blocked)
+            .map(|mut picture| {
+                let container = analyzer_inputs::ingest::video_color(session, frame.id);
+                picture.color = picture.color.with_container(container);
+                picture
+            });
         match decoded {
             Ok(pixels) if frame.is_corrupted || frame.is_error_propagated => {
                 let reason = crate::errors::VideoIssue::damaged(frame);

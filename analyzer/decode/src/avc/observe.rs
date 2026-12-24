@@ -147,7 +147,7 @@ fn input(source: Source) -> InputKind {
         } => InputKind::Intra {
             block: rect(block),
             mode,
-            default_value: default.map(u16::from),
+            default_value: default,
         },
         Source::Inter {
             list,
@@ -180,8 +180,8 @@ fn input(source: Source) -> InputKind {
             edge,
             order,
             strength,
-            before: u16::from(before),
-            after: u16::from(after),
+            before,
+            after,
         },
     }
 }
@@ -189,7 +189,7 @@ fn input(source: Source) -> InputKind {
 fn read(r: decode::Read) -> SampleRead {
     SampleRead {
         at: r.at,
-        value: u16::from(r.value),
+        value: r.value,
         extended_from: r.extended_from,
         role: match r.role {
             Role::Full => ReadRole::IntegerSample,
@@ -238,15 +238,16 @@ fn reconstruction(plane: decode::PlaneSample, mode: Mode) -> ReconstructionBlock
         rect: rect(plane.rect),
         source,
         dc: plane.dc.map(|d| DcGroup {
+            columns: d.columns,
             scan_to_raster: widen(d.scan_to_raster),
             levels: d.levels,
             hadamard: d.hadamard,
             dequantized: d.scaled,
             selected: d.selected,
         }),
-        predictor: widen(plane.prediction),
+        predictor: plane.prediction,
         residual: plane.residual,
-        pre_filter: widen(plane.pre_filter),
+        pre_filter: plane.pre_filter,
     }
 }
 
@@ -288,8 +289,8 @@ pub(super) fn record(
         let window = std::mem::take(&mut p.filter);
         capture.filters.regions[c] = FilterRegion {
             rect: rect(window.rect),
-            pre_filter: widen(window.before),
-            deblocked: widen(window.after),
+            pre_filter: window.before,
+            deblocked: window.after,
             after_sao: None,
         };
         capture.reconstruction.record(c, reconstruction(p, mb.mode));

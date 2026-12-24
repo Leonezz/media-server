@@ -36,7 +36,7 @@ pub enum Operation {
     Pixel,
     /// Follow verified prediction inputs at --xy.
     Trace,
-    /// Measure the 64-bin histograms of the visible preview planes.
+    /// Measure 64 bins per visible plane at the source and preview scales.
     Histogram,
 }
 

@@ -22,7 +22,7 @@ use mp4_adapter::{
     track::DecodedTrackConfig,
 };
 use mp4_formats::{
-    boxes::{HandlerType, SampleEntry, TrackExtendsBox, moov::MovieInventory as Moov},
+    boxes::{ColourType, HandlerType, SampleEntry, TrackExtendsBox, moov::MovieInventory as Moov},
     fourcc::FourCC,
     header::BoxHeader,
 };
@@ -35,7 +35,7 @@ use crate::{
     AnalysisSession, AnalyzerResult, ByteSource, CodecKind, DiagnosticId, DiagnosticIssue,
     DiagnosticSeverity, FrameId, FrameKind, IndexObserver, IndexPhase, MediaFrame, MediaTrack,
     PacketId, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackId,
-    TrackKind, ingest::IngestDraft,
+    TrackKind, VideoColor, ingest::IngestDraft,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,7 @@ pub struct Mp4Description {
     pub range: Range<usize>,
     pub record: Option<Range<usize>>,
     pub status: Mp4DescriptionStatus,
+    pub color: Option<VideoColor>,
     pub codec: CodecKind,
 }
 
@@ -277,6 +278,32 @@ fn media_track(
     }
 }
 
+fn color(entry: &SampleEntry) -> Option<VideoColor> {
+    let extensions = match entry {
+        SampleEntry::Avc { visual_ext, .. }
+        | SampleEntry::Hevc { visual_ext, .. }
+        | SampleEntry::Vp8 { visual_ext, .. }
+        | SampleEntry::Vp9 { visual_ext, .. }
+        | SampleEntry::Av1 { visual_ext, .. } => visual_ext,
+        _ => return None,
+    };
+    let ColourType::Nclx {
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range_flag,
+    } = extensions.colr.as_ref()?.colour_type
+    else {
+        return None;
+    };
+    Some(VideoColor::new(
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range_flag,
+    ))
+}
+
 fn codec_of(desc: Option<&DecodedTrackConfig>, format: FourCC, video: Bindings) -> CodecKind {
     match desc {
         Some(DecodedTrackConfig::Video { codec, .. }) => video.identify(*codec),
@@ -426,6 +453,7 @@ impl Mp4Stream {
                     range: absolute(&extent.range),
                     record,
                     status,
+                    color: entry.and_then(color),
                     codec: codec_of(decoded, extent.format, draft.container_configs.video),
                 });
             }
