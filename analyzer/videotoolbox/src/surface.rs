@@ -171,9 +171,6 @@ impl Surface {
         let (w, h) = bounds
             .fit(width as u32, height as u32)
             .ok_or(Failure::Dimensions)?;
-        if w * h > 1920 * 1080 {
-            return Err(Failure::Dimensions);
-        }
         let mapping = match color.mapping() {
             DisplayMapping::Matrix => 0,
             DisplayMapping::Bt2020Pq => 1,

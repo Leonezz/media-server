@@ -139,9 +139,14 @@ impl ColorConversion {
     }
 
     pub(crate) fn renderer(self, depth: u8) -> Renderer {
+        self.renderer_with_default_range(depth, false)
+    }
+
+    pub(crate) fn renderer_with_default_range(self, depth: u8, full: bool) -> Renderer {
+        let matrix = self.matrix_with_default_range(full);
         Renderer {
-            matrix: self.matrix(),
-            transform: transfer::Transform::new(self.mapping(), self.matrix(), depth),
+            matrix,
+            transform: transfer::Transform::new(self.mapping(), matrix, depth),
             depth,
         }
     }

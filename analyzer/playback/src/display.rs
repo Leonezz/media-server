@@ -2,6 +2,11 @@
 //! A successful display carries no decoded planes, block map or other evidence.
 use analyzer_core::{AnalysisSession, FrameId, FrameKind};
 
+mod biplanar;
+pub use biplanar::{BiPlanar420, PlaneFormat};
+
+const MAX_DISPLAY_PIXELS: u32 = 1920 * 1080;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayBounds {
     width: u32,
@@ -13,7 +18,7 @@ impl DisplayBounds {
         Self { width, height }
     }
 
-    /// Preserve the source aspect ratio without enlarging a small picture.
+    /// Preserve aspect ratio, avoid upscaling and enforce the shared display budget.
     pub fn fit(self, width: u32, height: u32) -> Option<(u32, u32)> {
         if self.width == 0 || self.height == 0 || width == 0 || height == 0 {
             return None;
@@ -22,7 +27,8 @@ impl DisplayBounds {
             .min(self.height as f64 / height as f64)
             .min(1.);
         let scaled = |n: u32| (n as f64 * scale).round().max(1.) as u32;
-        Some((scaled(width), scaled(height)))
+        let size = (scaled(width), scaled(height));
+        (size.0.checked_mul(size.1)? <= MAX_DISPLAY_PIXELS).then_some(size)
     }
 }
 
@@ -37,15 +43,15 @@ pub struct DisplaySurface {
 
 impl DisplaySurface {
     pub fn from_bgra(record: FrameId, width: u32, height: u32, bgra: Vec<u8>) -> Option<Self> {
-        let length = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
-        (length != 0 && length == bgra.len()).then_some(Self {
-            record,
-            width,
-            height,
-            bgra,
-        })
+        let pixels = width.checked_mul(height)?;
+        ((1..=MAX_DISPLAY_PIXELS).contains(&pixels) && pixels as usize * 4 == bgra.len()).then_some(
+            Self {
+                record,
+                width,
+                height,
+                bgra,
+            },
+        )
     }
 
     pub fn into_bgra(self) -> (u32, u32, Vec<u8>) {
