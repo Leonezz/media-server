@@ -2,8 +2,11 @@ use client_utils::{
     http::DefaultHttpBackend,
     sink::{ClientControl, FrameSink, SequencedMediaFrame, frame_channel},
 };
+use dash_client::client::DashClient;
 use futures::{StreamExt, channel::mpsc::Receiver};
+use hls_client::client::HlsClient;
 use httpflv_client::client::HttpFlvClient;
+use httpfmp4_client::client::HttpFmp4Client;
 use rtmp_client::client::RtmpClient;
 use stream_center::{
     control::StreamControl,
@@ -113,6 +116,21 @@ impl Pull {
             }
             Source::HttpFlv(url) => {
                 HttpFlvClient::<DefaultHttpBackend>::default()
+                    .pull(url, &mut sink, Some(&mut controls))
+                    .await?;
+            }
+            Source::HttpFmp4(url) => {
+                HttpFmp4Client::<DefaultHttpBackend>::default()
+                    .pull(url, &mut sink, Some(&mut controls))
+                    .await?;
+            }
+            Source::Hls(url) => {
+                HlsClient::<DefaultHttpBackend>::default()
+                    .pull(url, &mut sink, Some(&mut controls))
+                    .await?;
+            }
+            Source::Dash(url) => {
+                DashClient::<DefaultHttpBackend>::default()
                     .pull(url, &mut sink, Some(&mut controls))
                     .await?;
             }

@@ -22,6 +22,18 @@ pub enum Protocol {
     Rtmp,
     Rtsp,
     HttpFlv,
+    HttpFmp4,
+    Hls,
+    Dash,
+    Cmaf,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CmafMethod {
+    #[default]
+    Post,
+    Put,
 }
 
 /// The same checks apply to trusted server configuration and direct callers.
@@ -29,6 +41,7 @@ pub enum Protocol {
 pub struct EndpointOptions {
     pub protocol: Option<Protocol>,
     pub rtsp_transport: Option<RtspTransportPreference>,
+    pub cmaf_method: Option<CmafMethod>,
 }
 
 impl EndpointOptions {
@@ -36,11 +49,19 @@ impl EndpointOptions {
         let protocol = match url.scheme() {
             "rtmp" | "rtmps" => Protocol::Rtmp,
             "rtsp" | "rtsps" => Protocol::Rtsp,
-            "http" | "https" => Protocol::HttpFlv,
+            "http" | "https" => {
+                let selected = self.protocol.unwrap_or(Protocol::HttpFlv);
+                if matches!(selected, Protocol::Rtmp | Protocol::Rtsp) {
+                    return Err(RelayError::InvalidOptions);
+                }
+                HttpClient::<DefaultHttpBackend>::new(Default::default(), url)?;
+                selected
+            }
             _ => return Err(RelayError::UnsupportedProtocol),
         };
         if self.protocol.is_some_and(|selected| selected != protocol)
             || (protocol != Protocol::Rtsp && self.rtsp_transport.is_some())
+            || (protocol != Protocol::Cmaf && self.cmaf_method.is_some())
         {
             return Err(RelayError::InvalidOptions);
         }
@@ -98,6 +119,9 @@ pub(crate) enum Source {
     Rtmp(RtmpTargetUrl),
     Rtsp(RtspEndpoint),
     HttpFlv(Url),
+    HttpFmp4(Url),
+    Hls(Url),
+    Dash(Url),
 }
 
 impl Pull {
@@ -115,10 +139,11 @@ impl Pull {
         let remote = match options.resolve(&url)? {
             Protocol::Rtmp => Source::Rtmp(RtmpTargetUrl::from_url(&url)?),
             Protocol::Rtsp => Source::Rtsp(RtspEndpoint::parse(remote, &options)?),
-            Protocol::HttpFlv => {
-                HttpClient::<DefaultHttpBackend>::new(Default::default(), &url)?;
-                Source::HttpFlv(url)
-            }
+            Protocol::HttpFlv => Source::HttpFlv(url),
+            Protocol::HttpFmp4 => Source::HttpFmp4(url),
+            Protocol::Hls => Source::Hls(url),
+            Protocol::Dash => Source::Dash(url),
+            Protocol::Cmaf => return Err(RelayError::UnsupportedProtocol),
         };
         Ok(Self { remote, local })
     }
@@ -132,6 +157,9 @@ impl Pull {
             Source::Rtmp(_) => "rtmp",
             Source::Rtsp(_) => "rtsp",
             Source::HttpFlv(_) => "httpflv",
+            Source::HttpFmp4(_) => "httpfmp4",
+            Source::Hls(_) => "hls",
+            Source::Dash(_) => "dash",
         }
     }
 }
@@ -156,6 +184,7 @@ pub struct Push {
 pub(crate) enum Destination {
     Rtmp(RtmpTargetUrl),
     Rtsp(RtspEndpoint),
+    Cmaf(Url, CmafMethod),
 }
 
 impl Push {
@@ -172,7 +201,10 @@ impl Push {
         let remote = match options.resolve(&url)? {
             Protocol::Rtmp => Destination::Rtmp(RtmpTargetUrl::from_url(&url)?),
             Protocol::Rtsp => Destination::Rtsp(RtspEndpoint::parse(remote, &options)?),
-            Protocol::HttpFlv => return Err(RelayError::UnsupportedProtocol),
+            Protocol::Cmaf => Destination::Cmaf(url, options.cmaf_method.unwrap_or_default()),
+            Protocol::HttpFlv | Protocol::HttpFmp4 | Protocol::Hls | Protocol::Dash => {
+                return Err(RelayError::UnsupportedProtocol);
+            }
         };
         Ok(Self {
             local,
@@ -185,6 +217,7 @@ impl Push {
         match self.remote {
             Destination::Rtmp(_) => "rtmp",
             Destination::Rtsp(_) => "rtsp",
+            Destination::Cmaf(..) => "cmaf",
         }
     }
 

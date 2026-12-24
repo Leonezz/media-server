@@ -35,6 +35,7 @@ fn transport(error: &ClientUtilsError) -> bool {
     match error {
         ClientUtilsError::Dial { source, .. } => transport(source),
         ClientUtilsError::HttpStatus { status, .. } => retry_status(*status),
+        ClientUtilsError::HttpProtocol(error) => error.is_transport_interruption(),
         ClientUtilsError::Io(_)
         | ClientUtilsError::DialTimeout(_)
         | ClientUtilsError::DeliveryTimeout
@@ -51,12 +52,24 @@ impl RelayError {
         use RtmpClientError as Rtmp;
         use RtspClientError as Rtsp;
         use StreamCenterError as Center;
+        use cmaf_client::errors::CmafClientError as Cmaf;
+        use dash_client::errors::DashClientError as Dash;
+        use hls_client::errors::HlsClientError as Hls;
+        use httpfmp4_client::errors::HttpFmp4ClientError as Fmp4;
 
         match self {
             Self::Rtmp(Rtmp::ClientUtils(e))
             | Self::Rtsp(Rtsp::ClientUtils(e))
-            | Self::HttpFlv(Flv::ClientUtils(e)) => transport(e),
-            Self::HttpFlv(Flv::UnexpectedHttpStatus { status }) => retry_status(*status),
+            | Self::HttpFlv(Flv::ClientUtils(e))
+            | Self::HttpFmp4(Fmp4::ClientUtils(e))
+            | Self::Hls(Hls::ClientUtils(e))
+            | Self::Dash(Dash::ClientUtils(e))
+            | Self::Cmaf(Cmaf::ClientUtils(e)) => transport(e),
+            Self::HttpFlv(Flv::UnexpectedHttpStatus { status })
+            | Self::HttpFmp4(Fmp4::UnexpectedHttpStatus { status })
+            | Self::Hls(Hls::UnexpectedHttpStatus { status })
+            | Self::Dash(Dash::UnexpectedHttpStatus { status })
+            | Self::Cmaf(Cmaf::UnexpectedHttpStatus { status }) => retry_status(*status),
             Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
             Self::Rtmp(
                 Rtmp::Io(_)
@@ -75,6 +88,12 @@ impl RelayError {
                 | Rtsp::WriteStallTimeout(_),
             )
             | Self::HttpFlv(Flv::ReadIdleTimeout(_) | Flv::UnexpectedEof { .. })
+            | Self::HttpFmp4(Fmp4::ReadIdleTimeout(_))
+            | Self::Hls(
+                Hls::ReadIdleTimeout(_) | Hls::MissingSegment { .. } | Hls::MissingPart { .. },
+            )
+            | Self::Dash(Dash::ReadIdleTimeout(_) | Dash::MissingSegment { .. })
+            | Self::Cmaf(Cmaf::WriteStallTimeout(_))
             | Self::Center(
                 Center::Busy
                 | Center::StreamNotFound(_)

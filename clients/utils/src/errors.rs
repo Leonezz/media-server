@@ -46,6 +46,43 @@ pub enum HttpProtocolError {
     Body,
 }
 
+impl HttpProtocolError {
+    /// Report transient connection loss independently of the HTTP backend.
+    /// Syntax, framing policy and header validation errors are not outages.
+    pub fn is_transport_interruption(&self) -> bool {
+        if !matches!(
+            self,
+            Self::Handshake(_) | Self::Connection(_) | Self::Response(_) | Self::Body(_)
+        ) {
+            return false;
+        }
+        #[cfg(feature = "hyper-client")]
+        if let Some(error) = yams_diagnostics::find_source::<hyper::Error>(self) {
+            if error.is_parse() || error.is_user() {
+                return false;
+            }
+            if error.is_incomplete_message()
+                || error.is_timeout()
+                || error.is_closed()
+                || error.is_canceled()
+            {
+                return true;
+            }
+        }
+        yams_diagnostics::find_source::<io::Error>(self).is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::TimedOut
+            )
+        })
+    }
+}
+
 impl From<&'static str> for HttpProtocolError {
     fn from(message: &'static str) -> Self {
         Self::Violation(message)

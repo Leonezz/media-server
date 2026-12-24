@@ -14,7 +14,10 @@ use stream_center::{
     stream_center::{StreamCenter, StreamCenterHandle},
     stream_source::{PlayProtocol, PublishProtocol},
 };
-use stream_relay::{EndpointOptions, Pull, Push, RelayError, RtspTransportPreference, SessionEnd};
+use stream_relay::{
+    CmafMethod, EndpointOptions, Protocol, Pull, Push, RelayError, RtspTransportPreference,
+    SessionEnd,
+};
 use stream_types::StreamIdentifier;
 use tokio::{
     net::TcpListener,
@@ -94,10 +97,31 @@ impl Node {
                 let server = RtspServer::new(listener, center, auth);
                 self.tasks.start(|stop| server.run_until(stop));
             }
-            "http" => {
-                let server = HttpServer::try_new(listener, center, None, auth).unwrap();
+            "http" | "httpfmp4" | "hls" | "dash" | "cmaf" => {
+                let config = http_server::sessions::cmaf_packager::CmafPackagerConfig::builder()
+                    .segmenter(mp4_adapter::cmaf::CmafSegmenterConfig {
+                        min_segment_duration_ns: 300_000_000,
+                        target_segment_duration_ns: 600_000_000,
+                        part_target_duration_ns: 150_000_000,
+                        max_segment_duration_ns: 2_000_000_000,
+                        ..Default::default()
+                    })
+                    .idle_timeout(Duration::from_millis(1500))
+                    .build()
+                    .unwrap();
+                let server = HttpServer::try_new(listener, center, None, auth)
+                    .unwrap()
+                    .with_cmaf_packager_config(config);
                 self.tasks.start(|stop| server.run_until(stop));
-                return format!("http://{addr}/live_stream/v1/live/{name}.flv");
+                let path = match scheme {
+                    "http" => format!("live_stream/v1/live/{name}.flv"),
+                    "httpfmp4" => format!("fmp4/v1/live/{name}.mp4"),
+                    "hls" => format!("hls/v1/live/{name}/master.m3u8"),
+                    "dash" => format!("dash/v1/live/{name}/manifest.mpd"),
+                    "cmaf" => format!("cmaf/v1/live/{name}"),
+                    _ => unreachable!(),
+                };
+                return format!("http://{addr}/{path}");
             }
             _ => unreachable!(),
         }
@@ -246,6 +270,36 @@ async fn rtsp_interleaved_pull_then_rtmp_push() {
 #[tokio::test]
 async fn http_flv_pull_then_rtmp_push() {
     to_rtmp("http").await;
+}
+
+async fn to_cmaf(kind: &str, protocol: Protocol, method: CmafMethod) {
+    let input = EndpointOptions {
+        protocol: Some(protocol),
+        ..Default::default()
+    };
+    let output = EndpointOptions {
+        protocol: Some(Protocol::Cmaf),
+        cmaf_method: Some(method),
+        ..Default::default()
+    };
+    timeout(LIMIT, Box::pin(cascade(kind, "cmaf", input, output)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn http_fmp4_to_cmaf() {
+    to_cmaf("httpfmp4", Protocol::HttpFmp4, CmafMethod::Post).await;
+}
+
+#[tokio::test]
+async fn hls_to_cmaf() {
+    to_cmaf("hls", Protocol::Hls, CmafMethod::Put).await;
+}
+
+#[tokio::test]
+async fn dash_to_cmaf() {
+    to_cmaf("dash", Protocol::Dash, CmafMethod::Post).await;
 }
 
 #[tokio::test]

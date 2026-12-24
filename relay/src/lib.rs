@@ -12,7 +12,7 @@ mod retry;
 mod service;
 mod session;
 
-pub use endpoint::{EndpointOptions, Protocol, Pull, Push};
+pub use endpoint::{CmafMethod, EndpointOptions, Protocol, Pull, Push};
 pub use error::RelayError;
 pub use plan::{MAX_JOBS, PlanError, RelayPlan, Transfer};
 pub use rtsp_client::engine::RtspTransportPreference;

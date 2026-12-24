@@ -212,3 +212,49 @@ async fn offline_push_waits_without_retries_or_a_client_and_stops_immediately() 
     result.unwrap();
     node.tasks.shutdown().await;
 }
+
+#[tokio::test]
+async fn truncated_fmp4_download_retries_but_a_permanent_denial_stops_the_job() {
+    let node = Node::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}/resource", listener.local_addr().unwrap());
+    let options = EndpointOptions {
+        protocol: Some(Protocol::HttpFmp4),
+        ..Default::default()
+    };
+    let pull = Pull::try_with_options(&url, stream("copy"), options).unwrap();
+    let plan = RelayPlan::try_new(vec![("resource".into(), Transfer::Pull(pull))]).unwrap();
+    let service = RelayService::new(node.center.clone(), plan);
+    let mut status = service.watch("resource").unwrap();
+    let stop = CancellationToken::new();
+    let check = async {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n\x00\x00"
+                .as_slice(),
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            while !data.ends_with(b"\r\n\r\n") {
+                assert!(conn.read_buf(&mut data).await.unwrap() > 0 && data.len() <= 8192);
+            }
+            conn.write_all(response).await.unwrap();
+            conn.shutdown().await.unwrap();
+        }
+        let failed = wait(&mut status, JobPhase::Failed).await;
+        assert_eq!((failed.attempts, failed.retries), (2, 1));
+        assert_eq!(failed.last_error, Some("http.status"));
+        assert!(matches!(
+            node.center.describe(&stream("copy")).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+        stop.cancel();
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(service.run_until(stop.clone()), check)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    node.tasks.shutdown().await;
+}

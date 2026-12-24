@@ -1,7 +1,11 @@
 use std::fmt;
 
 use client_utils::errors::ClientUtilsError;
+use cmaf_client::errors::CmafClientError;
+use dash_client::errors::DashClientError;
+use hls_client::errors::HlsClientError;
 use httpflv_client::errors::HttpFlvClientError;
+use httpfmp4_client::errors::HttpFmp4ClientError;
 use rtmp_client::errors::RtmpClientError;
 use rtsp_client::errors::RtspClientError;
 use stream_center::{errors::StreamCenterError, events::PublishError};
@@ -31,6 +35,14 @@ pub enum RelayError {
     Rtsp(#[from] RtspClientError),
     #[error("HTTP-FLV transfer failed")]
     HttpFlv(#[from] HttpFlvClientError),
+    #[error("HTTP-fMP4 transfer failed")]
+    HttpFmp4(#[from] HttpFmp4ClientError),
+    #[error("HLS transfer failed")]
+    Hls(#[from] HlsClientError),
+    #[error("DASH transfer failed")]
+    Dash(#[from] DashClientError),
+    #[error("CMAF upload failed")]
+    Cmaf(#[from] CmafClientError),
     #[error("stream center operation failed")]
     Center(#[from] StreamCenterError),
     #[error("local publication rejected a frame")]
@@ -69,6 +81,10 @@ impl Diagnostic for RelayError {
             Self::Rtmp(error) => return error.diagnostic(),
             Self::Rtsp(error) => return error.diagnostic(),
             Self::HttpFlv(error) => return error.diagnostic(),
+            Self::HttpFmp4(error) => return error.diagnostic(),
+            Self::Hls(error) => return error.diagnostic(),
+            Self::Dash(error) => return error.diagnostic(),
+            Self::Cmaf(error) => return error.diagnostic(),
             Self::Center(error) | Self::Close(error) => error.reason(),
             Self::Ingress(error) => error.reason(),
             Self::EmptySource => reason!("relay.empty_source"),

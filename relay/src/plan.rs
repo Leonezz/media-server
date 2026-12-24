@@ -65,11 +65,15 @@ impl Transfer {
             Self::Pull(pull) => match &pull.remote {
                 Source::Rtmp(target) => Remote::rtmp(target),
                 Source::Rtsp(target) => Remote::rtsp(target),
-                Source::HttpFlv(url) => Remote::http(url),
+                Source::HttpFlv(url)
+                | Source::HttpFmp4(url)
+                | Source::Hls(url)
+                | Source::Dash(url) => Remote::http(url),
             },
             Self::Push(push) => match &push.remote {
                 Destination::Rtmp(target) => Remote::rtmp(target),
                 Destination::Rtsp(target) => Remote::rtsp(target),
+                Destination::Cmaf(url, _) => Remote::http(url),
             },
         }
     }

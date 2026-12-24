@@ -1,4 +1,8 @@
-use client_utils::sink::ClientControl;
+use client_utils::{
+    http::{DefaultHttpBackend, HttpMethod},
+    sink::ClientControl,
+};
+use cmaf_client::client::{CmafClient, CmafClientConfig};
 use media_core::MediaFrame;
 use rtmp_client::client::RtmpClient;
 use stream_center::{
@@ -10,7 +14,7 @@ use tokio::{sync::mpsc, time::timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Push, RelayError, SessionEnd, SessionReport,
+    CmafMethod, Push, RelayError, SessionEnd, SessionReport,
     endpoint::Destination,
     session::{Attempt, Direction, drive},
 };
@@ -74,6 +78,18 @@ impl Push {
         mut controls: mpsc::Receiver<ClientControl>,
     ) -> Result<(), RelayError> {
         match &self.remote {
+            Destination::Cmaf(url, method) => {
+                let ingest_method = match method {
+                    CmafMethod::Post => HttpMethod::Post,
+                    CmafMethod::Put => HttpMethod::Put,
+                };
+                CmafClient::<DefaultHttpBackend>::new(CmafClientConfig {
+                    ingest_method,
+                    ..Default::default()
+                })
+                .push(url, &mut rx, Some(&mut controls))
+                .await?;
+            }
             Destination::Rtmp(target) => {
                 RtmpClient::default()
                     .push_target(target.clone(), &mut rx, Some(&mut controls))
