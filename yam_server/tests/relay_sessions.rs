@@ -27,6 +27,8 @@ mod services_owner;
 use services_owner::ServiceTasks;
 #[path = "common/live.rs"]
 mod live;
+#[path = "relay_sessions/supervised.rs"]
+mod supervised;
 
 const LIMIT: Duration = Duration::from_secs(10);
 

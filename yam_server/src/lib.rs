@@ -7,6 +7,7 @@ use http_server::{
 use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
 use stream_center::stream_center::StreamCenter;
+use stream_relay::RelayService;
 use tokio::{
     net::TcpListener,
     signal,
@@ -216,6 +217,16 @@ impl Application {
         )
         .await?;
 
+        for listener in [&rtmp_listener, &rtsp_listener, &http_listener]
+            .into_iter()
+            .flatten()
+        {
+            config.check_relay_listener(
+                listener
+                    .local_addr()
+                    .map_err(|error| AppError::service("TCP", "local_address", error))?,
+            )?;
+        }
         let moq = if let Some(cfg) = config.moq() {
             let startup = CancellationToken::new();
             Some(
@@ -304,6 +315,27 @@ impl Application {
             stream_center.run_until(stop.cancelled()).await
         });
 
+        let relay_count = config.relays.len();
+        if relay_count > 0 {
+            let service = RelayService::new(tx.clone(), config.relays);
+            let stop = app.stop_protocols.clone();
+            let mut ready = app.discovery.subscribe();
+            startup.spawn(&mut app.protocols, "Relay", async move {
+                // Delay external side effects until all listeners and the center
+                // have acknowledged startup and discovery is published.
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    result = ready.changed() => {
+                        if result.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                service.run_until(stop).await
+            });
+        }
+
         if let Some(listener) = rtmp_listener {
             let server = rtmp_server::server::RtmpServer::new(
                 listener,
@@ -372,6 +404,7 @@ impl Application {
             ]
             .into_iter()
             .filter_map(|(name, port)| port.map(|port| format!("{name} {port}")))
+            .chain((relay_count > 0).then(|| format!("relay jobs {relay_count}")))
             .collect::<Vec<_>>()
             .join(", ")
         };
@@ -565,6 +598,60 @@ mod tests {
             ));
         }
     }
+    #[tokio::test]
+    async fn relay_rechecks_adopted_ports_and_releases_the_listener_on_rejection() {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jobs = format!(
+            r#"[{{"id":"self","direction":"pull","app":"live","stream":"copy","url":"rtmp://{addr}/live/in"}}]"#
+        );
+        let config = AppConfig::load_with_env(Default::default(), |key| match key {
+            "YAM_ACCESS_MODE" => Some("local-development".into()),
+            "YAM_RELAY_JOBS" => Some(jobs.clone().into()),
+            "YAM_RTMP_PORT" => Some("0".into()),
+            "YAM_HTTP_ENABLE" | "YAM_RTSP_ENABLE" => Some("false".into()),
+            _ => None,
+        })
+        .unwrap()
+        .with_tcp_listener(config::TcpEndpoint::Rtmp, listener)
+        .unwrap();
+        let result = Application::start(config, ObservabilityHub::noop()).await;
+        assert!(
+            matches!(result, Err(AppError::InvalidConfig { ref field, .. }) if field == "relay.jobs")
+        );
+        TcpListener::bind(addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_only_host_cancels_stalled_http_before_shutting_down_the_center() {
+        let upstream = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let jobs = format!(
+            r#"[{{"id":"input","direction":"pull","app":"live","stream":"copy","url":"http://{addr}/live.flv"}}]"#
+        );
+        let config = AppConfig::load_with_env(Default::default(), |key| match key {
+            "YAM_ACCESS_MODE" => Some("local-development".into()),
+            "YAM_RELAY_JOBS" => Some(jobs.clone().into()),
+            "YAM_RTMP_ENABLE" | "YAM_HTTP_ENABLE" | "YAM_RTSP_ENABLE" => Some("false".into()),
+            _ => None,
+        })
+        .unwrap();
+        let app = Application::start(config, ObservabilityHub::noop())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            let (mut connection, _) = upstream.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(connection.read_buf(&mut request).await.unwrap() > 0);
+            }
+            app.run_until(async { Ok(()) }).await.unwrap();
+            assert_eq!(connection.read(&mut [0; 1]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn dropping_application_withdraws_discovery() {
         let app = Application::start(local_config(), ObservabilityHub::noop())

@@ -206,9 +206,23 @@ impl RawAppConfig {
                     value,
                 }
             } else if let Some(value) = from_file {
+                // TOML may express the same job array as [[relay.jobs]].
+                // Normalize only the winning source, preserving strict JSON validation.
+                let value = if key == "relay.jobs"
+                    && let config::ValueKind::Array(items) = &value.kind
+                {
+                    if items.len() > stream_relay::MAX_JOBS {
+                        return Err(invalid(key, "file", "relay job limit exceeded"));
+                    }
+                    value
+                        .try_deserialize::<serde_json::Value>()
+                        .map(|jobs| jobs.to_string())
+                } else {
+                    value.into_string()
+                };
                 Input {
                     origin: "file",
-                    value: value.into_string().map_err(|error| {
+                    value: value.map_err(|error| {
                         invalid_source(
                             key,
                             "file",
@@ -227,6 +241,7 @@ impl RawAppConfig {
         field("access.mode", None)?;
         field("access.local_browser_origins", cli.local_browser_origins)?;
         field("access.streams", None)?;
+        field("relay.jobs", None)?;
         field("logger.level", cli.log_level)?;
         for (key, path) in [
             ("logger.dir", cli.log_dir),

@@ -23,25 +23,43 @@ impl Push {
         center: &StreamCenterHandle,
         stop: CancellationToken,
     ) -> Result<SessionReport, RelayError> {
-        let mut attempt = Attempt::new();
+        self.run_once(center, &stop, &mut Attempt::new(), false)
+            .await
+    }
+
+    pub(crate) async fn run_once(
+        &self,
+        center: &StreamCenterHandle,
+        stop: &CancellationToken,
+        attempt: &mut Attempt,
+        follow: bool,
+    ) -> Result<SessionReport, RelayError> {
         let mut request = SubscribeRequest::current(
             PlayProtocol::Custom("relay-rtmp".into()),
             self.local.clone(),
             self.playback.clone(),
         );
         request.endpoint = attempt.endpoint();
+        let subscribe = async {
+            if follow {
+                Ok::<_, RelayError>(center.subscribe_when_published(request).await?)
+            } else {
+                Ok(timeout_at(attempt.deadline, center.subscribe(request))
+                    .await
+                    .map_err(|_| RelayError::MediaTimeout)??)
+            }
+        };
         let mut subscription = tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(attempt.finish(SessionEnd::Stopped)),
-            result = timeout_at(attempt.deadline, center.subscribe(request)) => {
-                result.map_err(|_| RelayError::MediaTimeout)??
-            }
+            result = subscribe => result?,
         };
-        attempt.publication = Some(subscription.publication().id);
+        attempt.connecting();
+        attempt.bound(subscription.publication().id);
         let result = tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(SessionEnd::Stopped),
-            result = self.transfer(&mut subscription, &mut attempt) => result,
+            result = self.transfer(&mut subscription, attempt) => result,
         };
         attempt.release(result, subscription.close()).await
     }

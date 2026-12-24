@@ -1,0 +1,127 @@
+use std::time::Duration;
+
+use client_utils::errors::ClientUtilsError;
+use httpflv_client::errors::HttpFlvClientError;
+use media_core::delivery::DeliveryError;
+use rtmp_client::errors::RtmpClientError;
+use rtsp_client::errors::RtspClientError;
+use stream_center::{errors::StreamCenterError, events::PublishError};
+
+use crate::RelayError;
+
+const STABLE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(super) struct Backoff {
+    failures: u32,
+}
+
+impl Backoff {
+    pub(super) fn next(&mut self, media_duration: Duration) -> Duration {
+        if media_duration >= STABLE {
+            self.failures = 0;
+        }
+        let ceiling_ms = (500_u64 << self.failures.min(6)).min(30_000);
+        self.failures = self.failures.saturating_add(1);
+        Duration::from_millis(rand::random_range(ceiling_ms / 2..=ceiling_ms))
+    }
+}
+
+fn retry_status(status: u16) -> bool {
+    matches!(status, 404 | 408 | 425 | 429 | 500..=599)
+}
+
+fn transport(error: &ClientUtilsError) -> bool {
+    match error {
+        ClientUtilsError::Dial { source, .. } => transport(source),
+        ClientUtilsError::HttpStatus { status, .. } => retry_status(*status),
+        ClientUtilsError::Io(_)
+        | ClientUtilsError::DialTimeout(_)
+        | ClientUtilsError::DeliveryTimeout
+        | ClientUtilsError::Delivery(DeliveryError::Overloaded | DeliveryError::RecoveryTimeout) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+impl RelayError {
+    pub(super) fn retryable(&self) -> bool {
+        use HttpFlvClientError as Flv;
+        use RtmpClientError as Rtmp;
+        use RtspClientError as Rtsp;
+        use StreamCenterError as Center;
+
+        match self {
+            Self::Rtmp(Rtmp::ClientUtils(e))
+            | Self::Rtsp(Rtsp::ClientUtils(e))
+            | Self::HttpFlv(Flv::ClientUtils(e)) => transport(e),
+            Self::HttpFlv(Flv::UnexpectedHttpStatus { status }) => retry_status(*status),
+            Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
+            Self::Rtmp(
+                Rtmp::Io(_)
+                | Rtmp::UnexpectedEof(_)
+                | Rtmp::ReadIdleTimeout(_)
+                | Rtmp::WriteStallTimeout(_)
+                | Rtmp::CommandRejected {
+                    code: "NetStream.Play.StreamNotFound",
+                    ..
+                },
+            )
+            | Self::Rtsp(
+                Rtsp::Io(_)
+                | Rtsp::UnexpectedEof(_)
+                | Rtsp::ReadIdleTimeout(_)
+                | Rtsp::WriteStallTimeout(_),
+            )
+            | Self::HttpFlv(Flv::ReadIdleTimeout(_) | Flv::UnexpectedEof { .. })
+            | Self::Center(
+                Center::Busy
+                | Center::StreamNotFound(_)
+                | Center::DuplicateStream(_)
+                | Center::PublicationChanged
+                | Center::SourceFailed
+                | Center::Delivery(DeliveryError::Overloaded | DeliveryError::RecoveryTimeout),
+            )
+            | Self::Ingress(PublishError::Closed(_) | PublishError::Full(_))
+            | Self::EmptySource
+            | Self::MediaTimeout
+            | Self::DrainTimeout => true,
+            // New failure modes require an explicit retry decision. In particular
+            // never retry unconfirmed releases, denials or incompatible media.
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_and_reset_depend_on_media_progress() {
+        let mut delay = Backoff::default();
+        for ceiling in [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+            let ms = delay.next(Duration::ZERO).as_millis();
+            assert!((ceiling / 2..=ceiling).contains(&ms));
+        }
+        assert!(delay.next(STABLE) <= Duration::from_millis(500));
+    }
+
+    #[test]
+    fn missing_upstream_can_appear_but_denial_or_unconfirmed_release_is_terminal() {
+        for (status, retry) in [(401, false), (403, false), (404, true), (503, true)] {
+            let error = RelayError::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status });
+            assert_eq!(error.retryable(), retry);
+        }
+        let rejected = |code| {
+            RelayError::Rtmp(RtmpClientError::CommandRejected {
+                stage: "play",
+                code,
+            })
+        };
+        assert!(rejected("NetStream.Play.StreamNotFound").retryable());
+        assert!(!rejected("NetStream.Play.Rejected").retryable());
+        assert!(!RelayError::CloseTimeout.retryable());
+    }
+}

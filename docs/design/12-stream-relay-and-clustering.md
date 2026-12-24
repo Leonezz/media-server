@@ -111,6 +111,44 @@ stateDiagram-v2
 - 临时断连使用有上限的指数退避和抖动。持续稳定交付后重置退避。无流等待与传输失败分开，非法配置、无权限、明确不支持的组合不忙重试。提交结果尚未确认时，先清理和核对状态。
 - 单个任务异常不会终止其他任务或媒体服务。管理器本身意外退出由宿主监督。停服时撤回发现、停止新请求和新任务，取消等待与拨号，限时排空或取消会话，回收任务，最后关闭中心和观测。所有阶段共享剩余期限。
 
+### 4.1 运行静态级联
+
+服务端的 [RelayService](../../relay/src/service.rs) 托管 [RelayPlan](../../relay/src/plan.rs)。默认任务列表为空。以下 TOML 配置让本机 B 从 A 的 RTMP 端口 11935 拉取 `live/input`，在 B 发布为 `live/camera`，再分别转推到 C 和 D 的 `live/out`。示例使用四个回环节点，各节点的监听端口要分别分配。
+
+```toml
+[access]
+mode = "local-development"
+
+[[relay.jobs]]
+id = "origin"
+direction = "pull"
+app = "live"
+stream = "camera"
+url = "rtmp://127.0.0.1:11935/live/input"
+
+[[relay.jobs]]
+id = "edge-c"
+direction = "push"
+app = "live"
+stream = "camera"
+url = "rtmp://127.0.0.1:21935/live/out"
+
+[[relay.jobs]]
+id = "edge-d"
+direction = "push"
+app = "live"
+stream = "camera"
+url = "rtmp://127.0.0.1:31935/live/out"
+```
+
+通过 `yam_server --config <path>` 选用配置文件。[INI 示例](../../config/config.example.ini)使用 `[relay]` 下的 `jobs` JSON 数组。环境变量 `YAM_RELAY_JOBS` 接受同一组 JSON 对象，整体覆盖文件中的任务，`[]` 停用全部任务。配置变更在重启后生效。仅运行中继也可关闭所有监听入口，仍需设置准入模式。
+
+- 每个对象都需要 `id`、`direction`、`app`、`stream`、`url`。app 和 stream 始终指本地。URL 决定远端协议，Pull 支持 RTMP(S)、RTSP(S) 交错 TCP、HTTP(S)-FLV，Push 支持 RTMP(S)。静态 Push 用默认播放策略。TLS 依赖客户端的证书校验。
+- 单节点最多 64 个任务，任务配置限制为 256 KiB。ID 允许 1–64 个 ASCII 字母、数字、点、下划线或短横线，作为公开诊断标识，不放密钥。远端 URL 上限 8192 字节。拒绝重复 ID、重复本地拉流发布名、重复 RTMP 目标以及已知 RTMP 映射构成的环。目标的查询参数不区分发布名。
+- [启动装配](../../yam_server/src/lib.rs)在绑定前检查明确指向本机监听的地址，取得动态或接管端口后再次检查。检查不解析 DNS 别名，也无法判断代理和其他节点内部的路由。静态部署仍需运营方保证全局无环。
+- Push 在[本地发布出现时](../../streamcenter/src/stream_center/handle.rs)重新申请订阅。等待开播不占连接尝试或媒体超时预算。会话 20 秒内没有音视频样本进展就结束。源结束后 Push 最多排空 3 秒，本地资源释放等待 2 秒。停服还受宿主总期限约束。
+- 临时失败采用带抖动的指数退避，首次等待 250–500 毫秒，上限 30 秒。交付跨度达到 30 秒后重置。权限拒绝、明确不支持的媒体和未确认释放会停止对应任务。单个失败不会停止其他转推。进程就绪只说明任务已装配，实际媒体应通过本地流和下游解码验证。
+
 ## 5. 按需回源
 
 仅对获准播放或描述的逻辑流执行解析。常规本地流直接走中心。已存在的按需流也须为新使用者持有需求，避免空闲计时器误停。未命中时只能使用预配置的来源映射。
