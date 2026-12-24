@@ -82,13 +82,11 @@ impl<T: WireTap> MoqClientEngine<T> {
 
         let group_order = req.group_order();
         let filter = req.filter();
-        let Some(alias) = self.driver.moqt_mut().map(|moqt| {
-            moqt.accept_subscribe(
-                req.request_id,
-                &req.track,
-                track_kind.default_publisher_priority(),
-            )
-        }) else {
+        let Some(alias) = self
+            .driver
+            .moqt_mut()
+            .and_then(|moqt| moqt.accept_subscribe(req.request_id, &req.track, track_kind))
+        else {
             return;
         };
 

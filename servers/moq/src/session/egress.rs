@@ -160,11 +160,9 @@ impl Egress {
         request: SubscribeRequest,
         kind: MoqStandardTrackKind,
     ) {
-        let alias = moqt.accept_subscribe(
-            request.request_id,
-            &request.track,
-            kind.default_publisher_priority(),
-        );
+        let Some(alias) = moqt.accept_subscribe(request.request_id, &request.track, kind) else {
+            return;
+        };
         let mut track = SubscriberTrack {
             request_id: request.request_id,
             kind,

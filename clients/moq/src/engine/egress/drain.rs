@@ -143,7 +143,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             // closed. No later object will bootstrap that subscriber now.
             for i in 0..self.publisher.subscribers.len() {
                 let sub = self.publisher.subscribers[i];
-                if !self.publisher.submitted.contains_key(&sub.track_kind) {
+                if !self.publisher.submitted.contains_key(&sub.track_alias) {
                     self.bootstrap_subscription(now, sub);
                 }
             }

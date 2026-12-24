@@ -294,7 +294,9 @@ fn accepted_subscription_supports_updates_until_fin() {
         .send_server_subscribe(track(), Default::default())
         .unwrap();
     let sid = open(&mut client, &mut server, id);
-    server.accept_subscribe(id, &track(), Default::default());
+    server
+        .accept_subscribe(id, &track(), MoqStandardTrackKind::Video)
+        .unwrap();
     let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
     else {
         panic!("missing response")
@@ -869,7 +871,13 @@ fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
             .send_server_subscribe(name.clone(), Default::default())
             .unwrap();
         let sid = open(&mut client, server, id);
-        let alias = server.accept_subscribe(id, name, Default::default());
+        let alias = server
+            .accept_subscribe(
+                id,
+                name,
+                MoqStandardTrackKind::from_track_name(name.name_str().unwrap()).unwrap(),
+            )
+            .unwrap();
         server.poll();
         (sid, alias)
     };
@@ -904,12 +912,18 @@ fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
     server.handle_bi_stream_data(request, &[], true);
     server.poll();
 
-    let (retry, reused) = subscribe(&mut server, &video);
-    assert_eq!(reused, alias);
+    let (retry, fresh) = subscribe(&mut server, &video);
+    assert_ne!(fresh, alias);
+    // A new subscription can replay the stopped group on a separate stream.
+    assert!(
+        server
+            .send_subgroup_object(fresh, &obj, GroupOrder::Ascending)
+            .unwrap()
+    );
     obj.group_id = GroupId(5);
     assert!(
         server
-            .send_subgroup_object(reused, &obj, GroupOrder::Ascending)
+            .send_subgroup_object(fresh, &obj, GroupOrder::Ascending)
             .unwrap()
     );
     server.finish_track_group(&video, obj.group_id);
@@ -918,13 +932,19 @@ fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
     server.finish_track_group(&other, obj.group_id);
     assert!(
         !server
-            .send_subgroup_object(reused, &obj, GroupOrder::Ascending)
+            .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
             .unwrap()
     );
     server.handle_bi_stream_data(retry, &[], true);
     assert_eq!(server.stopped_subgroups.len(), 1);
     server.finish_track_group(&video, obj.group_id);
     assert!(server.stopped_subgroups.is_empty());
+    assert!(matches!(
+        server.poll().events.as_slice(),
+        [MoqtSessionEvent::RequestCancelled { .. }]
+    ));
+    let (_, recycled) = subscribe(&mut server, &video);
+    assert_eq!(recycled, alias);
 }
 
 #[test]
@@ -1050,7 +1070,9 @@ fn truncated_inbound_subgroup_or_fetch_fin_is_a_protocol_violation() {
             .send_server_subscribe(track(), Default::default())
             .unwrap();
         let sid = open(&mut client, &mut server, id);
-        let alias = server.accept_subscribe(id, &track(), Default::default());
+        let alias = server
+            .accept_subscribe(id, &track(), MoqStandardTrackKind::Video)
+            .unwrap();
         let sub_ok_bytes = server
             .poll()
             .actions
@@ -1134,19 +1156,21 @@ fn encode_subgroup_wire(alias: TrackAlias, payload_len: usize) -> Bytes {
 #[test]
 fn split_header_cannot_migrate_to_a_new_subscription_reusing_the_alias() {
     let (mut client, mut server) = pair();
-    let mut subscribe = |client: &mut MoqtSessionEngine| {
+    let subscribe = |client: &mut MoqtSessionEngine, server: &mut MoqtSessionEngine| {
         let id = client
             .send_server_subscribe(track(), Default::default())
             .unwrap();
-        let sid = open(client, &mut server, id);
-        let alias = server.accept_subscribe(id, &track(), Default::default());
+        let sid = open(client, server, id);
+        let alias = server
+            .accept_subscribe(id, &track(), MoqStandardTrackKind::Video)
+            .unwrap();
         let MoqtTransportAction::WriteStream { bytes, .. } = server.poll().actions.pop().unwrap()
         else {
             panic!("missing SUBSCRIBE_OK")
         };
         (id, sid, alias, bytes)
     };
-    let (first, sid, alias, ok) = subscribe(&mut client);
+    let (first, sid, alias, ok) = subscribe(&mut client, &mut server);
     // The accepted request's response FIN need not coincide with the data FIN.
     client.handle_bi_stream_data(sid, &ok, true);
     client.poll();
@@ -1154,7 +1178,12 @@ fn split_header_cannot_migrate_to_a_new_subscription_reusing_the_alias() {
     let wire = encode_subgroup_wire(alias, 4);
     client.handle_uni_stream_data(old, &wire[..1], false);
     client.cancel_request(first);
-    let (second, sid, same_alias, ok) = subscribe(&mut client);
+    // The alias becomes reusable only after the publisher observes the cancellation.
+    server.handle_bi_stream_data(sid, &[], true);
+    assert!(matches!(server.poll().events.as_slice(), [
+        MoqtSessionEvent::RequestCancelled { request_id }
+    ] if *request_id == first));
+    let (second, sid, same_alias, ok) = subscribe(&mut client, &mut server);
     assert_eq!(same_alias, alias);
     // A new stream racing ahead of the new SUBSCRIBE_OK remains deliverable.
     let new = StreamId::new(Side::Server, Dir::Uni, 1);
@@ -1274,7 +1303,9 @@ fn client_cancelled_or_absent_subscribe_evicts_unresolved_alias_subgroups_for_cl
     // Cancel `video_req` while `audio_req` is still pending, then deliver `SUBSCRIBE_OK` for `audio_req`:
     client.cancel_request(video_req);
     let _ = client.poll();
-    let audio_alias = server.accept_subscribe(audio_req, &audio_track, Default::default());
+    let audio_alias = server
+        .accept_subscribe(audio_req, &audio_track, MoqStandardTrackKind::Audio)
+        .unwrap();
     let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
     else {
         panic!("missing audio SUBSCRIBE_OK")
@@ -1298,7 +1329,9 @@ fn retired_alias_discards_late_large_subgroup_and_reset_during_layer_switch() {
         .send_server_subscribe(low_track.clone(), Default::default())
         .unwrap();
     let low_sid = open(&mut client, &mut server, low_req);
-    let low_alias = server.accept_subscribe(low_req, &low_track, Default::default());
+    let low_alias = server
+        .accept_subscribe(low_req, &low_track, MoqStandardTrackKind::Video)
+        .unwrap();
     let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
     else {
         panic!("missing low SUBSCRIBE_OK")
@@ -1362,7 +1395,9 @@ fn racing_subscribe_ok_after_cancel_retires_alias_and_evicts_subgroups() {
 
     // Buffer an early subgroup before cancel/SUBSCRIBE_OK.
     let early_uni = StreamId::new(Side::Server, Dir::Uni, 0);
-    let alias = server.accept_subscribe(low_req, &low_track, Default::default());
+    let alias = server
+        .accept_subscribe(low_req, &low_track, MoqStandardTrackKind::Video)
+        .unwrap();
     let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
     else {
         panic!("missing SUBSCRIBE_OK")
@@ -1440,7 +1475,9 @@ fn server_discards_late_subgroups_on_retired_alias_without_leaking_inbound_uni()
     server.register_opened_bi_stream(req, sid);
     client.handle_bi_stream_data(sid, &initial_bytes, false);
     assert_eq!(client.poll().events.len(), 1);
-    let alias = client.accept_subscribe(req, &media_track, Default::default());
+    let alias = client
+        .accept_subscribe(req, &media_track, MoqStandardTrackKind::Video)
+        .unwrap();
     let MoqtTransportAction::WriteStream { bytes, fin, .. } = client.poll().actions.pop().unwrap()
     else {
         panic!("missing client SUBSCRIBE_OK")

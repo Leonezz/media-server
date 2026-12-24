@@ -1,12 +1,9 @@
 use quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
 
-use moq_adapter::egress::PackagedMoqObject;
+use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
 use moq_formats::{
-    primitives::{
-        FullTrackName, Location, PublisherPriority, RequestId, SubgroupId, SubscriberPriority,
-        TrackAlias,
-    },
+    primitives::{FullTrackName, Location, RequestId, SubgroupId, SubscriberPriority, TrackAlias},
     transport::{
         data_streams::{FetchHeader, FetchObjectRecord, ObjectStatus},
         error_codes::{RequestErrorCode, SessionErrorCode},
@@ -89,45 +86,86 @@ impl MoqtSessionEngine {
         }
     }
 
-    /// Accept a peer `SUBSCRIBE` request, allocating or reusing a canonical [`TrackAlias`].
+    /// Each matching subscription needs its own object sequence, including
+    /// when it starts with a replay of a group that is still open.
     pub fn accept_subscribe(
         &mut self,
         request_id: RequestId,
         track: &FullTrackName,
-        default_priority: PublisherPriority,
-    ) -> TrackAlias {
-        let alias = *self
+        kind: MoqStandardTrackKind,
+    ) -> Option<TrackAlias> {
+        let &stream_id = self.peer_req_id_to_stream.get(&request_id)?;
+        let aliases = self
             .egress_track_aliases
-            .entry(track.clone())
-            .or_insert_with(|| {
-                let a = TrackAlias(self.next_egress_alias);
-                self.next_egress_alias += 1;
-                a
-            });
-
-        if let Some(&stream_id) = self.peer_req_id_to_stream.get(&request_id) {
-            let ok = RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
-                request_id,
-                track_alias: alias,
-                parameters: vec![MessageParameter::PublisherPriority(default_priority)],
-            });
-            if let Ok(bytes) = ok.encode_to_bytes() {
-                self.record_tx_trace(stream_id, "SUBSCRIBE_OK", &bytes);
-                // Quinn records priority when the first write enters its send queue.
-                // A cached group can exceed the peer's pre-alias buffer in this turn.
-                self.pending_actions
-                    .push(MoqtTransportAction::SetStreamPriority {
-                        stream_id,
-                        priority: super::SUBSCRIBE_REPLY_PRIORITY,
-                    });
-                self.pending_actions.push(MoqtTransportAction::WriteStream {
-                    stream_id,
-                    bytes,
-                    fin: false,
-                });
+            .get(track)
+            .map_or(&[][..], Vec::as_slice);
+        let reusable = aliases.iter().position(|&(owner, alias)| {
+            owner.is_client_initiated() == request_id.is_client_initiated()
+                && !self.peer_req_id_to_stream.contains_key(&owner)
+                && !self
+                    .outbound_subgroups
+                    .keys()
+                    .any(|key| key.track_alias == alias)
+                && !self
+                    .stopped_subgroups
+                    .iter()
+                    .any(|key| key.track_alias == alias)
+        });
+        let alias = if let Some(index) = reusable {
+            aliases[index].1
+        } else {
+            // Reserve at least one usable group per video subscription. Opening
+            // more would immediately evict a sibling's current live subgroup.
+            let limit = match kind {
+                MoqStandardTrackKind::Video => self.cfg.max_pending_video_groups.get(),
+                _ => super::MAX_PENDING_STREAMS,
+            };
+            if aliases.len() >= limit {
+                self.reject_request(
+                    request_id,
+                    RequestErrorCode::NotSupported,
+                    "subscription capacity reached",
+                );
+                return None;
             }
+            TrackAlias(self.next_egress_alias)
+        };
+        let ok = RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+            request_id,
+            track_alias: alias,
+            parameters: vec![MessageParameter::PublisherPriority(
+                kind.default_publisher_priority(),
+            )],
+        });
+        let Ok(bytes) = ok.encode_to_bytes() else {
+            self.reject_request(
+                request_id,
+                RequestErrorCode::InternalError,
+                "invalid SUBSCRIBE response",
+            );
+            return None;
+        };
+        let aliases = self.egress_track_aliases.entry(track.clone()).or_default();
+        if let Some(index) = reusable {
+            aliases[index].0 = request_id;
+        } else {
+            aliases.push((request_id, alias));
+            self.next_egress_alias += 1;
         }
-        alias
+        self.record_tx_trace(stream_id, "SUBSCRIBE_OK", &bytes);
+        // Queue the binding ahead of cached media, which can exceed the
+        // receiver's pre-alias buffer in this turn.
+        self.pending_actions
+            .push(MoqtTransportAction::SetStreamPriority {
+                stream_id,
+                priority: super::SUBSCRIBE_REPLY_PRIORITY,
+            });
+        self.pending_actions.push(MoqtTransportAction::WriteStream {
+            stream_id,
+            bytes,
+            fin: false,
+        });
+        Some(alias)
     }
 
     /// Reject any peer-initiated bidirectional request with `REQUEST_ERROR` and close the request stream.

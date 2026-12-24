@@ -319,7 +319,9 @@ pub struct MoqtSessionEngine {
 
     // Track alias registries
     next_egress_alias: u64,
-    egress_track_aliases: HashMap<FullTrackName, TrackAlias>,
+    // A track can have concurrent SUBSCRIBEs with independent replay cursors.
+    // Retain each alias until the request and its outbound streams have retired.
+    egress_track_aliases: HashMap<FullTrackName, Vec<(RequestId, TrackAlias)>>,
     inbound_alias_to_track: HashMap<TrackAlias, InboundTrack>,
 
     // Data plane streams

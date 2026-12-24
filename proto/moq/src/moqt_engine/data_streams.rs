@@ -647,8 +647,10 @@ impl MoqtSessionEngine {
     /// A SUBSCRIBE alias outlives individual requests. Finish its group even
     /// when the last subscriber cancelled after STOP_SENDING.
     pub fn finish_track_group(&mut self, track: &FullTrackName, group_id: GroupId) {
-        if let Some(&alias) = self.egress_track_aliases.get(track) {
-            self.finish_subgroup(alias, group_id);
+        if let Some(aliases) = self.egress_track_aliases.get(track).cloned() {
+            for (_, alias) in aliases {
+                self.finish_subgroup(alias, group_id);
+            }
         }
     }
 
