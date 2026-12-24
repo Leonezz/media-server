@@ -10,23 +10,6 @@ use crate::server::HttpServerContext;
 
 use super::json_response;
 
-/// `GET /rest/v1/relays` is a node-wide management action. Instance-only
-/// grants are rejected during admission. Reading never starts a relay.
-pub(crate) async fn list_relays(
-    State(ctx): State<HttpServerContext>,
-    uri: axum::http::Uri,
-) -> Response {
-    if uri.query().is_some_and(|query| !query.is_empty()) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let jobs = ctx.relay_status_getter.map_or_else(Vec::new, |get| get());
-    (
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
-        axum::Json(jobs),
-    )
-        .into_response()
-}
-
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct NodeFilterParams {
     pub kind: Option<String>,

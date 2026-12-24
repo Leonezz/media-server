@@ -1,8 +1,8 @@
 //! Trusted local configuration only. Clients cannot select an outbound URL.
 use serde::Deserialize;
 use stream_relay::{
-    CmafMethod, Direction, EndpointOptions, MAX_JOBS, MoqPublishMode, Protocol, Pull, Push,
-    RelayPlan, RtspTransportPreference, Transfer, WhepSignalingMode,
+    Activation, CmafMethod, Direction, EndpointOptions, MAX_JOBS, MoqPublishMode, Protocol, Pull,
+    Push, RelayPlan, RtspTransportPreference, Transfer, WhepSignalingMode,
 };
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, reason};
@@ -66,6 +66,8 @@ impl From<MoqMode> for MoqPublishMode {
 #[serde(deny_unknown_fields)]
 struct JobInput {
     id: String,
+    #[serde(default)]
+    activation: Activation,
     direction: Direction,
     app: String,
     stream: String,
@@ -125,9 +127,9 @@ impl RawAppConfig {
                 let cause = error.diagnostic_or("relay.endpoint").field("index", index);
                 self.invalid_value(FIELD, "invalid relay endpoint", error, cause)
             })?;
-            jobs.push((input.id, transfer));
+            jobs.push((input.id, transfer, input.activation));
         }
-        RelayPlan::try_new(jobs).map_err(|error| {
+        RelayPlan::try_with_activation(jobs).map_err(|error| {
             let cause = error.diagnostic_or("relay.plan");
             self.invalid_value(FIELD, "invalid relay plan", error, cause)
         })

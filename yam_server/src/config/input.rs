@@ -267,6 +267,7 @@ impl RawAppConfig {
         field("access.local_browser_origins", cli.local_browser_origins)?;
         field("access.streams", None)?;
         field("relay.jobs", None)?;
+        field("access.local_relay_control", None)?;
         field("logger.level", cli.log_level)?;
         for (key, path) in [
             ("logger.dir", cli.log_dir),

@@ -322,8 +322,10 @@ impl Application {
         let relay_count = config.relays.len();
         if relay_count > 0 {
             let service = RelayService::new(tx.clone(), config.relays);
-            http_server = http_server
-                .map(|server| server.with_relay_status_getter(relay::status_getter(&service)));
+            http_server = http_server.map(|server| {
+                server
+                    .with_relay_management(std::sync::Arc::new(relay::Management(service.handle())))
+            });
             let stop = app.stop_protocols.clone();
             let mut ready = app.discovery.subscribe();
             startup.spawn(&mut app.protocols, "Relay", async move {
@@ -1010,6 +1012,136 @@ mod tests {
             conn.read_to_string(&mut response).await.unwrap();
             response
         }).await.expect("request did not complete")
+    }
+
+    #[tokio::test]
+    async fn manual_relay_requires_opt_in_and_checks_the_revision_before_cleanup() {
+        async fn call(
+            port: u16,
+            method: &str,
+            path: &str,
+            body: &str,
+            revision: Option<&str>,
+            status: u16,
+        ) -> serde_json::Value {
+            let mut conn = TcpStream::connect((LOCAL, port)).await.unwrap();
+            let condition = revision
+                .map(|v| format!("If-Match: \"{v}\"\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "{method} /rest/v1/relays{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{condition}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(req.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).await.unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{response}"
+            );
+            assert!(!response.contains("sensitive") && !response.contains("127.0.0.1"));
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            if body.is_empty() {
+                return serde_json::Value::Null;
+            }
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("cache-control: no-store")
+            );
+            serde_json::from_str(body).unwrap()
+        }
+
+        let upstream = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let jobs = serde_json::json!([{"id":"camera","activation":"manual","direction":"pull","app":"live","stream":"out",
+            "url":format!("http://{}/sensitive?token=sensitive",upstream.local_addr().unwrap())}]);
+        let new = r#"{"id":"demo","template":"camera"}"#;
+        for enabled in [false, true] {
+            let cfg = AppConfig::load_with_env(Default::default(), |k| match k {
+                "YAM_ACCESS_MODE" => Some("local-development".into()),
+                "YAM_ACCESS_LOCAL_RELAY_CONTROL" if enabled => Some("true".into()),
+                "YAM_HTTP_PORT" => Some("0".into()),
+                "YAM_RTMP_ENABLE" | "YAM_RTSP_ENABLE" => Some("false".into()),
+                "YAM_RELAY_JOBS" => Some(jobs.to_string().into()),
+                _ => None,
+            })
+            .unwrap();
+            let app = Application::start(cfg, ObservabilityHub::noop())
+                .await
+                .unwrap();
+            let port = app.discovery.borrow().http.port;
+            timeout(Duration::from_secs(10), async {
+                assert_eq!(
+                    call(port, "GET", "", "", None, 200).await,
+                    serde_json::json!([])
+                );
+                if !enabled {
+                    call(port, "POST", "", new, None, 403).await;
+                    return;
+                }
+                call(
+                    port,
+                    "POST",
+                    "",
+                    r#"{"id":"bad","template":"camera","url":"http://sensitive"}"#,
+                    None,
+                    400,
+                )
+                .await;
+                call(
+                    port,
+                    "POST",
+                    "",
+                    r#"{"id":"bad","template":"absent"}"#,
+                    None,
+                    404,
+                )
+                .await;
+                call(port, "POST", "", &"x".repeat(513), None, 413).await;
+                assert!(
+                    timeout(Duration::from_millis(50), upstream.accept())
+                        .await
+                        .is_err()
+                );
+                let created = call(port, "POST", "", new, None, 200).await;
+                assert_eq!(created["managed"], true);
+                let original = created["revision"].as_str().unwrap();
+                let (mut peer, _) = upstream.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(peer.read_buf(&mut header).await.unwrap() > 0);
+                }
+                assert_eq!(
+                    call(port, "POST", "", new, None, 200).await["revision"],
+                    original
+                );
+                assert_eq!(
+                    call(port, "GET", "/demo", "", None, 200).await["revision"],
+                    original
+                );
+                call(port, "POST", "/demo/stop", "", None, 428).await;
+                call(port, "DELETE", "/demo", "", Some("not-a-revision"), 400).await;
+                let stopped = call(port, "POST", "/demo/stop", "", Some(original), 200).await;
+                assert_eq!(stopped["phase"], "stopped");
+                assert_eq!(
+                    peer.read_u8().await.unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+                let restarted = call(port, "POST", "/demo/start", "", Some(original), 200).await;
+                let current = restarted["revision"].as_str().unwrap();
+                assert_ne!(original, current);
+                call(port, "DELETE", "/demo", "", Some(original), 412).await;
+                call(port, "DELETE", "/demo", "", Some(current), 204).await;
+                call(port, "DELETE", "/demo", "", Some(current), 404).await;
+                assert_eq!(
+                    call(port, "GET", "", "", None, 200).await,
+                    serde_json::json!([])
+                );
+            })
+            .await
+            .unwrap();
+            app.run_until(async { Ok(()) }).await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -37,6 +37,9 @@ pub enum HttpServerError {
     #[error("CMAF packaging failed")]
     Packager(#[from] CmafPackagerError),
     #[context]
+    #[error("invalid relay control request")]
+    RelayBody,
+    #[context]
     #[error("WebRTC signaling request body failed")]
     SignalingBody,
     #[context]
@@ -197,7 +200,7 @@ impl HttpServerError {
             Self::Fmp4(error) => fmp4_status(error),
             Self::Ingest(error) => ingest_status(error),
             Self::Packager(error) => packager_status(error),
-            Self::SignalingBody(source) => {
+            Self::SignalingBody(source) | Self::RelayBody(source) => {
                 if find_source::<http_body_util::LengthLimitError>(source).is_some() {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else if find_source::<tokio::time::error::Elapsed>(source).is_some() {
@@ -249,6 +252,7 @@ impl HttpServerError {
                 err.diagnostic_or("cmaf.subscribe_timeout")
             }
             Self::Packager(_) => reason!("cmaf.package"),
+            Self::RelayBody(e) => e.diagnostic_or("relay.invalid_request"),
             Self::SignalingBody(_) => match self.status() {
                 StatusCode::PAYLOAD_TOO_LARGE => reason!("http.body_limit"),
                 StatusCode::REQUEST_TIMEOUT => reason!("http.body_timeout"),
