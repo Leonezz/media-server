@@ -22,8 +22,8 @@ jobs:
           key: analyzer-videotoolbox
       # The hosted VM need not expose a hardware decoder. Tests requiring
       # the media engine run separately on physical Macs.
-      - run: cargo test -p analyzer-playback -p analyzer-videotoolbox
-      - run: cargo clippy -p analyzer-videotoolbox --all-targets -- -D warnings
+      - run: cargo test -p analyzer-playback -p analyzer-display-source -p analyzer-videotoolbox
+      - run: cargo clippy -p analyzer-display-source -p analyzer-videotoolbox --all-targets -- -D warnings
 
   studio:
     name: Studio media playback
@@ -107,15 +107,16 @@ jobs:
           # A reader or decoder belongs to the binary that installs it. Test
           # normal dependencies only so fixtures may exercise real integrations.
           MAC_TARGET=aarch64-apple-darwin
-          HARDWARE_DISPLAY='analyzer-videotoolbox|objc2-video-toolbox'
+          HARDWARE_DISPLAY='analyzer-display-source|analyzer-videotoolbox|objc2-video-toolbox'
           for crate in analyzer-core analyzer-app analyzer-playback analyzer-runtime analyzer-decode analyzer-inputs yam_server; do
             check_deps "$crate" "$HARDWARE_DISPLAY" --target "$MAC_TARGET"
           done
           check_deps analyzer-cli "$HARDWARE_DISPLAY" --target "$MAC_TARGET" --features tui,deep-analysis
           check_deps analyzer-gpui "$HARDWARE_DISPLAY" --target "$MAC_TARGET" --no-default-features
           check_deps analyzer-gpui "$HARDWARE_DISPLAY" --target x86_64-unknown-linux-gnu
+          check_deps analyzer-display-source 'analyzer-(app|decode|runtime|gpui|live|tui|videotoolbox)|gpui|objc2-video-toolbox' --target "$MAC_TARGET"
           check_deps analyzer-videotoolbox 'analyzer-(app|decode|runtime|gpui|live|tui)|gpui' --target "$MAC_TARGET"
-          check_deps analyzer-videotoolbox 'objc2(-[^ ]+)?|analyzer-(core|inputs|playback)|codec-prores' --target x86_64-unknown-linux-gnu --depth 1
+          check_deps analyzer-videotoolbox 'objc2(-[^ ]+)?|analyzer-(core|inputs|playback|display-source)|codec-prores' --target x86_64-unknown-linux-gnu --depth 1
           ANALYZER_BACKENDS='analyzer-(inputs|decode|live|gpui)|codec-[a-z0-9-]+|[a-z0-9-]+-(formats|adapter|client)|media-core|stream-center|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|opus|symphonia-codec-[a-z0-9-]+'
           for crate in analyzer-core analyzer-app analyzer-playback analyzer-runtime; do
             check_deps "$crate" "$ANALYZER_BACKENDS"

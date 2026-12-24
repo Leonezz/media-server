@@ -4,7 +4,6 @@
 mod decoder;
 mod media;
 mod metal;
-mod source;
 mod surface;
 
 #[cfg(test)]
@@ -16,8 +15,8 @@ use analyzer_core::{AnalysisSession, FrameId};
 use analyzer_playback::display::{DisplayBackend, DisplayBounds, DisplaySurface};
 use yams_diagnostics::{Diagnostic, Reason, log_failure, reason};
 
+use analyzer_display_source::{Configuration, Position, Replay, Request, independent_dimensions};
 use decoder::Decoder;
-use source::{Configuration, Position, Replay, Request};
 
 pub fn create() -> Box<dyn DisplayBackend> {
     Box::new(Renderer::default())
@@ -92,7 +91,13 @@ struct Renderer {
 
 impl DisplayBackend for Renderer {
     fn prefer_native_still(&self, session: &AnalysisSession, record: FrameId) -> bool {
-        self.active.is_none() && source::small_independent_picture(session, record)
+        // The cost of a new VideoToolbox session and Metal pipeline can
+        // exceed native decoding for an isolated small key picture.
+        const MAX_STILL_PIXELS: u64 = 640 * 360;
+        self.active.is_none()
+            && independent_dimensions(session, record)
+                .and_then(|(w, h)| w.checked_mul(h))
+                .is_some_and(|area| (1..=MAX_STILL_PIXELS).contains(&area))
     }
 
     fn render(
@@ -106,7 +111,7 @@ impl DisplayBackend for Renderer {
         let now = Instant::now();
         if self
             .retry
-            .is_some_and(|(key, retry)| key == request.key && now < retry)
+            .is_some_and(|(key, retry)| key == request.key() && now < retry)
         {
             return None;
         }
@@ -124,7 +129,7 @@ impl DisplayBackend for Renderer {
             Err(error) => {
                 // Allow a busy hardware decoder to recover. One cooldown per
                 // cursor also bounds retry and diagnostic volume on long clips.
-                self.retry = Some((request.key, Instant::now() + Duration::from_secs(5)));
+                self.retry = Some((request.key(), Instant::now() + Duration::from_secs(5)));
                 log_failure!(
                     WARN,
                     "analyzer.display.videotoolbox",
@@ -175,7 +180,12 @@ impl Renderer {
         check()?;
         let image = decoder.submit(target, true)?.ok_or(Failure::Dropped)?;
         check()?;
-        let surface = surface::Surface::new(&image, request.key.output, request.color(), bounds)?;
+        let surface = surface::Surface::new(
+            &image,
+            request.required_output().into(),
+            request.color(),
+            bounds,
+        )?;
         let converter = match &mut self.converter {
             Some(c) => c,
             slot @ None => slot.insert(metal::Converter::new()?),

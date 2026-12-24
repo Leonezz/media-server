@@ -173,6 +173,7 @@ analyzer-decode = { path = "analyzer/decode" }
 analyzer-live = { path = "analyzer/live" }
 analyzer-runtime = { path = "analyzer/runtime" }
 analyzer-tui = { path = "analyzer/tui" }
+analyzer-display-source = { path = "analyzer/display-source" }
 analyzer-videotoolbox = { path = "analyzer/videotoolbox" }
 
 observability = { path = "observability" }

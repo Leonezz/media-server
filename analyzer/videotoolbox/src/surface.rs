@@ -10,7 +10,9 @@ use objc2_metal::MTLPixelFormat;
 
 use analyzer_playback::{ColorConversion, DisplayMapping, display::DisplayBounds};
 
-use super::{Failure, media::valid_size};
+use analyzer_display_source::{RequiredOutput, valid_size};
+
+use super::Failure;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Format {
@@ -58,6 +60,17 @@ const FORMATS: [Format; 12] = [
 pub(super) enum Output {
     Native,
     Exact(Format, [u16; 2]),
+}
+
+impl From<RequiredOutput> for Output {
+    fn from(output: RequiredOutput) -> Self {
+        match output {
+            RequiredOutput::Native => Self::Native,
+            RequiredOutput::Yuv422(size) => Self::Exact(Format::X422, size),
+            RequiredOutput::Yuv444(size) => Self::Exact(Format::SV44, size),
+            RequiredOutput::Yuva444(size) => Self::Exact(Format::S4AS, size),
+        }
+    }
 }
 
 impl Output {

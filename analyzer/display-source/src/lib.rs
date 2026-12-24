@@ -1,5 +1,6 @@
-//! The input reader owns all sample description, payload, and dependency
-//! decisions. Replay only the indexed records of the requested track.
+//! Select an exact display and its bounded decode-order replay from an index.
+//! Only source records and configuration facts live here. Each backend owns
+//! its device, compressed-buffer lifetime and output verification.
 use analyzer_core::{
     AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, SampleBinding, SourceId,
     TrackId, presentation::ActionKind,
@@ -7,35 +8,38 @@ use analyzer_core::{
 use analyzer_inputs::{DecoderParameters, codecs};
 use analyzer_playback::MAX_ANALYSIS_RECORDS;
 
-use super::surface::Output;
-
 mod description;
-pub(super) use description::Description;
+pub use description::{Description, RequiredOutput};
 
 const MAX_SAMPLE: usize = 16 << 20;
 const MAX_REPLAY_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Configuration {
+/// Reuse identity for one indexed source, track, configuration and output.
+pub struct Configuration {
     source: SourceId,
     revision: u64,
     track: TrackId,
     binding: SampleBinding,
     derived_at: Option<FrameId>,
-    pub format: [u8; 4],
-    pub output: Output,
+    format: [u8; 4],
+    output: RequiredOutput,
 }
 
-pub(super) struct Request<'a> {
+/// An intact display with a validated description. Plan the replay before submission.
+pub struct Request<'a> {
     session: &'a AnalysisSession,
-    pub key: Configuration,
-    pub description: Description<'a>,
-    pub anchor: FrameId,
+    key: Configuration,
+    description: Description<'a>,
+    anchor: FrameId,
     prores: Option<description::ProRes>,
     target: FrameId,
 }
 
-pub(super) struct Sample<'a> {
+/// Borrowed coded bytes, with an optional reconstructed envelope. Times are
+/// signed nanoseconds. A container without a decode clock supplies no DTS.
+#[non_exhaustive]
+pub struct Sample<'a> {
     pub id: FrameId,
     pub bytes: &'a [u8],
     pub prefix: Option<[u8; 8]>,
@@ -44,13 +48,15 @@ pub(super) struct Sample<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Position {
-    pub key: Configuration,
+/// A backend may reuse this position after it has submitted the full replay.
+pub struct Position {
+    key: Configuration,
     start: FrameId,
     last: FrameId,
 }
 
-pub(super) struct Replay<'a> {
+#[non_exhaustive]
+pub struct Replay<'a> {
     pub position: Position,
     pub resume: bool,
     pub samples: Vec<Sample<'a>>,
@@ -62,51 +68,69 @@ fn intact(frame: &MediaFrame) -> bool {
         && matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
 }
 
-/// An isolated small key picture is typically cheaper to reconstruct than
-/// to initialize a decompression session and Metal pipeline for one image.
-/// Use the active sequence, since a track can change size during playback.
-pub(super) fn small_independent_picture(session: &AnalysisSession, id: FrameId) -> bool {
-    const MAX_STILL_PIXELS: u64 = 640 * 360;
-    fn dimensions(session: &AnalysisSession, id: FrameId) -> Option<(u64, u64)> {
-        let picture = session.picture_references(id)?;
-        match session.frame(id)?.codec.id()? {
-            codecs::AVC_ID => {
-                let first = picture.slices.first()?.sub_unit_id;
-                let nal = session
-                    .source
-                    .as_slice()
-                    .get(session.sub_unit(first)?.byte_range.clone())?;
-                let (header, sps) = session.avc_parameter_sets(first)?.parse_slice(nal).ok()?;
-                header.idr_pic_id?;
-                Some((sps.get_video_width(), sps.get_video_height()))
-            }
-            codecs::HEVC_ID => {
-                let PictureDetails::ReferenceSet {
-                    decode_start: Some(anchor),
-                    ..
-                } = picture.details
-                else {
-                    return None;
-                };
-                if anchor != id {
-                    return None;
-                }
-                let sps = session.hevc_decoder_parameters(id)?.sequence;
-                Some((sps.cropped_width().into(), sps.cropped_height().into()))
-            }
-            _ => None,
-        }
+/// Bound both individual dimensions and the total output allocation.
+pub fn valid_size(width: i32, height: i32) -> bool {
+    (1..=8192).contains(&width) && (1..=8192).contains(&height) && width * height <= 8192 * 4320
+}
+
+/// Source dimensions for a key picture with an independent AVC or HEVC
+/// decode boundary. Backends decide how the cold-start cost affects routing.
+pub fn independent_dimensions(session: &AnalysisSession, id: FrameId) -> Option<(u64, u64)> {
+    let frame = session.frame(id)?;
+    if frame.kind != FrameKind::VideoKey {
+        return None;
     }
-    session
-        .frame(id)
-        .is_some_and(|frame| frame.kind == FrameKind::VideoKey)
-        && dimensions(session, id).is_some_and(|(w, h)| {
-            w.checked_mul(h)
-                .is_some_and(|area| (1..=MAX_STILL_PIXELS).contains(&area))
-        })
+    let picture = session.picture_references(id)?;
+    match frame.codec.id()? {
+        codecs::AVC_ID => {
+            let first = picture.slices.first()?.sub_unit_id;
+            let nal = session
+                .source
+                .as_slice()
+                .get(session.sub_unit(first)?.byte_range.clone())?;
+            let (header, sps) = session.avc_parameter_sets(first)?.parse_slice(nal).ok()?;
+            header.idr_pic_id?;
+            Some((sps.get_video_width(), sps.get_video_height()))
+        }
+        codecs::HEVC_ID => {
+            let PictureDetails::ReferenceSet {
+                decode_start: Some(anchor),
+                ..
+            } = picture.details
+            else {
+                return None;
+            };
+            if anchor != id {
+                return None;
+            }
+            let sps = session.hevc_decoder_parameters(id)?.sequence;
+            Some((sps.cropped_width().into(), sps.cropped_height().into()))
+        }
+        _ => None,
+    }
 }
 
 impl<'a> Request<'a> {
+    pub fn key(&self) -> Configuration {
+        self.key
+    }
+
+    pub fn format(&self) -> [u8; 4] {
+        self.key.format
+    }
+
+    pub fn required_output(&self) -> RequiredOutput {
+        self.key.output
+    }
+
+    pub fn description(&self) -> &Description<'a> {
+        &self.description
+    }
+
+    pub fn anchor(&self) -> FrameId {
+        self.anchor
+    }
+
     pub fn color(&self) -> analyzer_playback::ColorConversion {
         use analyzer_playback::{ColorConversion, DefaultMatrix};
         let default = match &self.key.format {
@@ -114,7 +138,7 @@ impl<'a> Request<'a> {
             _ if self.prores.is_some() => DefaultMatrix::Bt709,
             _ => DefaultMatrix::Bt601,
         };
-        // Core Video can substitute the container's transfer function even
+        // A device can substitute the container's transfer function even
         // when the coded SPS names a different one. Resolve by record here.
         let coded = self
             .prores
@@ -172,7 +196,7 @@ impl<'a> Request<'a> {
             track: frame.track_id,
             binding,
             format,
-            output: prores.map_or(Output::Native, |p| p.output),
+            output: prores.map_or(RequiredOutput::Native, |p| p.output),
         };
         Some(Self {
             session,
@@ -228,7 +252,7 @@ impl<'a> Request<'a> {
             let (pts, dts) = self.description.timestamps(session, id)?;
             match &self.key.format {
                 b"avc1" | b"avc3" => {
-                    // This backend submits one coded picture per timestamp.
+                    // One sample describes one coded picture at its timestamp.
                     // Independent fields need two submissions and weaving.
                     let picture = session.picture_references(id)?;
                     // Each independent plane needs its own prediction state.

@@ -12,10 +12,9 @@ use objc2_core_media::{
     kCMImageDescriptionFlavor_ISOFamily, kCMTimeInvalid,
 };
 
-use super::{
-    Failure,
-    source::{Description, Request, Sample},
-};
+use analyzer_display_source::{Description, Request, Sample, valid_size};
+
+use super::{Failure, surface::Output};
 
 pub(super) fn check(operation: &'static str, status: i32) -> Result<(), Failure> {
     match status {
@@ -36,7 +35,7 @@ pub(super) fn format(
     request: &Request<'_>,
 ) -> Result<CFRetained<CMVideoFormatDescription>, Failure> {
     let mut raw = ptr::null();
-    let status = match &request.description {
+    let status = match request.description() {
         Description::Iso(entry) => {
             // SAFETY: The nonempty stsd range lives through this call.
             // CoreMedia copies the immutable sample entry into its own description.
@@ -57,7 +56,7 @@ pub(super) fn format(
             unsafe {
                 CMVideoFormatDescriptionCreate(
                     None,
-                    u32::from_be_bytes(request.key.format),
+                    u32::from_be_bytes(request.format()),
                     *width,
                     *height,
                     None,
@@ -85,7 +84,7 @@ pub(super) fn format(
                 );
                 CMVideoFormatDescriptionCreate(
                     None,
-                    u32::from_be_bytes(request.key.format),
+                    u32::from_be_bytes(request.format()),
                     *width,
                     *height,
                     Some(extensions.as_opaque()),
@@ -100,15 +99,11 @@ pub(super) fn format(
     // SAFETY: This is an immutable video format created by the bridge above.
     let dims = unsafe { CMVideoFormatDescriptionGetDimensions(&format) };
     if !valid_size(dims.width, dims.height)
-        || !request.key.output.accepts_size(dims.width, dims.height)
+        || !Output::from(request.required_output()).accepts_size(dims.width, dims.height)
     {
         return Err(Failure::Dimensions);
     }
     Ok(format)
-}
-
-pub(super) fn valid_size(width: i32, height: i32) -> bool {
-    (1..=8192).contains(&width) && (1..=8192).contains(&height) && width * height <= 8192 * 4320
 }
 
 pub(super) fn sample(

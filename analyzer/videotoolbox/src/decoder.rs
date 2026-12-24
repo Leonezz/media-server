@@ -19,10 +19,12 @@ use objc2_video_toolbox::{
     kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 };
 
+use analyzer_display_source::{Request, Sample};
+
 use super::{
     Failure,
     media::{self, check, owned},
-    source::{Request, Sample},
+    surface,
 };
 
 pub(super) struct Decoder {
@@ -44,7 +46,7 @@ impl Drop for Decoder {
 
 impl Decoder {
     pub fn open(request: &Request<'_>) -> Result<Self, Failure> {
-        if &request.key.format == b"vp09" {
+        if &request.format() == b"vp09" {
             static REGISTER: Once = Once::new();
             // SAFETY: VP9 is a public CoreMedia codec identifier.
             REGISTER.call_once(|| unsafe {
@@ -64,7 +66,7 @@ impl Decoder {
                 &[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder],
                 &[CFBoolean::new(true)],
             );
-            let pixel = request.key.output.formats();
+            let pixel = surface::Output::from(request.required_output()).formats();
             let surface = CFDictionary::<CFString, CFType>::empty();
             let attrs = CFDictionary::<CFString, CFType>::from_slices(
                 &[

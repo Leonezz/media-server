@@ -9,7 +9,15 @@ use analyzer_inputs::{
 
 use codec_prores::{Alpha, Chroma, Framing, ProResFrame};
 
-use crate::surface::{Format, Output};
+/// A fixed plane layout also fixes the visible extent. Reject a backend
+/// that drops alpha or silently changes the expected chroma sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequiredOutput {
+    Native,
+    Yuv422([u16; 2]),
+    Yuv444([u16; 2]),
+    Yuva444([u16; 2]),
+}
 
 const MAX_ENTRY: usize = 1 << 20;
 
@@ -28,15 +36,15 @@ fn configuration<'a>(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Derived {
+pub struct Derived {
     pub(super) keyframe: FrameId,
     pub(super) color: VideoColor,
 }
 
-/// CoreMedia accepts a complete ISO sample entry or a codec-specific
+/// A display backend receives an ISO sample entry or a codec-specific
 /// initialization record and dimensions. Keep the original declaration
 /// intact in each case. Matroska has no ISO sample-entry header.
-pub(crate) enum Description<'a> {
+pub enum Description<'a> {
     Iso(&'a [u8]),
     /// Matroska V_PRORES has a FourCC, without an initialization atom.
     Bare {
@@ -57,7 +65,7 @@ pub(crate) enum Description<'a> {
 /// output contract affects reuse of the hardware session.
 #[derive(Clone, Copy)]
 pub(super) struct ProRes {
-    pub output: Output,
+    pub output: RequiredOutput,
     pub prefix: Option<[u8; 8]>,
     pub color: VideoColor,
 }
@@ -86,7 +94,7 @@ impl<'a> Description<'a> {
         let video = session.matroska_track(frame.track_id)?.video?;
         let width = i32::try_from(video.width).ok()?;
         let height = i32::try_from(video.height).ok()?;
-        if video.alpha_mode != 0 || !crate::media::valid_size(width, height) {
+        if video.alpha_mode != 0 || !super::valid_size(width, height) {
             return None;
         }
         if frame.codec == codecs::PRORES {
@@ -156,10 +164,12 @@ impl<'a> Description<'a> {
     ) -> Option<ProRes> {
         let (framing, header) = analyzer_inputs::indexed_prores_header(session, frame.id)?;
         let size = [header.horizontal_size, header.vertical_size];
-        let pixel = match (&format, header.chroma, header.alpha) {
-            (b"apco" | b"apcs" | b"apcn" | b"apch", Chroma::Yuv422, Alpha::None) => Format::X422,
-            (b"ap4h" | b"ap4x", Chroma::Yuv444, Alpha::None) => Format::SV44,
-            (b"ap4h" | b"ap4x", Chroma::Yuv444, _) => Format::S4AS,
+        let output = match (&format, header.chroma, header.alpha) {
+            (b"apco" | b"apcs" | b"apcn" | b"apch", Chroma::Yuv422, Alpha::None) => {
+                RequiredOutput::Yuv422(size)
+            }
+            (b"ap4h" | b"ap4x", Chroma::Yuv444, Alpha::None) => RequiredOutput::Yuv444(size),
+            (b"ap4h" | b"ap4x", Chroma::Yuv444, _) => RequiredOutput::Yuva444(size),
             _ => return None,
         };
         let prefix = match self {
@@ -175,7 +185,7 @@ impl<'a> Description<'a> {
             _ => return None,
         };
         Some(ProRes {
-            output: Output::Exact(pixel, size),
+            output,
             prefix,
             color: analyzer_inputs::prores_signal(&header),
         })

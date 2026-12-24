@@ -1,0 +1,239 @@
+use analyzer_core::{FrameId, FrameKind};
+use analyzer_display_source::{Description, Request, RequiredOutput};
+use analyzer_inputs::Inputs;
+
+mod support;
+use support::{element, matroska_hevc, matroska_hevc_with_tail, prores_samples};
+
+#[test]
+fn replay_is_bound_to_the_source_revision_and_validated_before_submission() {
+    let bytes = include_bytes!("../../decode/tests/vp9-422.mp4");
+    let open = || Inputs::from_bytes("movie.mp4", bytes.as_slice().into(), None).unwrap();
+    let mut s = open();
+    let plan = |s: &analyzer_core::AnalysisSession, id, current| {
+        let r = Request::new(s, FrameId(id))
+            .unwrap()
+            .plan(current, &mut || false)?;
+        Some((
+            r.position,
+            r.resume,
+            r.samples.iter().map(|x| x.id.0).collect::<Vec<_>>(),
+        ))
+    };
+    let (first, warm, ids) = plan(&s, 1, None).unwrap();
+    assert!(!warm);
+    assert_eq!(ids, [1]);
+    let (last, warm, ids) = plan(&s, 3, Some(first)).unwrap();
+    assert!(warm);
+    assert_eq!(ids, [2, 3]);
+    assert!(!plan(&s, 2, Some(last)).unwrap().1);
+    assert!(!plan(&open(), 3, Some(first)).unwrap().1);
+    s.revision += 1;
+    let (_, warm, ids) = plan(&s, 3, Some(first)).unwrap();
+    assert!(!warm);
+    assert_eq!(ids, [1, 2, 3]);
+    let mut calls = 0;
+    assert!(
+        Request::new(&s, FrameId(3))
+            .unwrap()
+            .plan(None, &mut || {
+                calls += 1;
+                calls > 1
+            })
+            .is_none()
+    );
+    assert_eq!(calls, 2);
+    s.frames[2].is_corrupted = true;
+    assert!(plan(&s, 3, None).is_none());
+    s.frames[2].is_corrupted = false;
+    s.frames[2].payload_range = 0..usize::MAX;
+    assert!(plan(&s, 3, None).is_none());
+}
+
+#[test]
+fn only_intact_indexed_samples_are_eligible() {
+    let bytes = include_bytes!("../../decode/tests/vp9-422.mp4");
+    let mut session = Inputs::from_bytes("movie.mp4", bytes.as_slice().into(), None).unwrap();
+    let key = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .id;
+    let request = Request::new(&session, key).unwrap();
+    assert_eq!(request.anchor(), key);
+    let Description::Iso(entry) = request.description() else {
+        panic!()
+    };
+    assert_eq!(&entry[4..8], b"vp09");
+    assert!(Request::new(&session, FrameId(0)).is_none());
+    session.frames[key.0 as usize].is_error_propagated = true;
+    assert!(Request::new(&session, key).is_none());
+    let ivf = include_bytes!("../../decode/tests/vp8.ivf");
+    let session = Inputs::from_bytes("movie.ivf", ivf.as_slice().into(), None).unwrap();
+    assert!(Request::new(&session, FrameId(0)).is_none());
+}
+
+// Same source codes as the native preview suite. The MP4 sample
+// description says PQ but the active SPS identifies HLG.
+#[test]
+fn display_uses_the_indexed_signal_even_when_the_container_disagrees() {
+    let session = Inputs::from_bytes(
+        "movie.mp4",
+        include_bytes!("support/contradict.mp4").as_slice().into(),
+        None,
+    )
+    .unwrap();
+    let request = Request::new(&session, FrameId(1)).unwrap();
+    let color = request.color();
+    assert_eq!(
+        color.mapping(),
+        analyzer_playback::DisplayMapping::Bt2020Hlg
+    );
+    assert_eq!(color.container().unwrap().transfer, Some(16));
+    assert!(color.conflicting());
+}
+
+#[test]
+fn a_foreign_layer_in_the_submitted_sample_requires_native_replay() {
+    use analyzer_inputs::DecoderParameters;
+
+    let session = matroska_hevc_with_tail(&[0, 0, 0, 3, 0x26, 9, 0x80]);
+    let first = FrameId(1);
+    let params = session.hevc_decoder_parameters(first).unwrap();
+    assert!(params.single_layer_configuration);
+    assert!(!session.hevc_single_layer_sample(first));
+    let request = Request::new(&session, first).unwrap();
+    assert!(request.plan(None, &mut || false).is_none());
+    let after = FrameId(3);
+    assert!(session.hevc_single_layer_sample(after));
+    assert!(
+        Request::new(&session, after)
+            .unwrap()
+            .plan(None, &mut || false)
+            .is_some()
+    );
+}
+
+#[test]
+fn matroska_keeps_container_color_and_restarts_at_a_codec_state_record() {
+    let session = matroska_hevc();
+    assert_eq!(session.decode_time_us(FrameId(1)), None);
+    assert_eq!(session.presentation_time_us(FrameId(1)), Some(5_000));
+    let color = analyzer_inputs::ingest::video_color(&session, FrameId(1)).unwrap();
+    assert_eq!(color, analyzer_core::VideoColor::new(9, 16, 9, false));
+    let request = Request::new(&session, FrameId(1)).unwrap();
+    assert!(request.color().conflicting());
+    assert_eq!(
+        request.color().mapping(),
+        analyzer_playback::DisplayMapping::Bt2020Hlg
+    );
+    let first = request.plan(None, &mut || false).unwrap();
+    assert_eq!(first.samples[0].pts, 5_000_000);
+    assert_eq!(first.samples[0].dts, None);
+    let after = Request::new(&session, FrameId(3))
+        .unwrap()
+        .plan(Some(first.position), &mut || false)
+        .unwrap();
+    assert!(!after.resume);
+    assert_eq!(after.samples.len(), 1);
+    assert_eq!(after.samples[0].pts, 45_000_000);
+}
+
+#[test]
+fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc() {
+    for (ivf, profile, depth) in [
+        (
+            include_bytes!("../../decode/tests/vp9.ivf").as_slice(),
+            0,
+            8,
+        ),
+        (
+            include_bytes!("../../decode/tests/vp9-10.ivf").as_slice(),
+            2,
+            10,
+        ),
+    ] {
+        let len = u32::from_le_bytes(ivf[32..36].try_into().unwrap()) as usize;
+        let key = &ivf[44..44 + len];
+        let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
+        entry.extend(element(&[0x86], b"V_VP9"));
+        entry.extend(element(&[0x63, 0xa2], &[1, 1, profile, 3, 1, depth]));
+        entry.extend(element(&[0xe0], b"\xb0\x81\x42\xba\x81\x32"));
+        let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
+        data.extend(element(
+            &[0x16, 0x54, 0xae, 0x6b],
+            &element(&[0xae], &entry),
+        ));
+        data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+        for time in [0, 40] {
+            data.extend(element(
+                &[0xa3],
+                &[&[0x81, 0, time, 0x80][..], key].concat(),
+            ));
+        }
+        let s = Inputs::from_bytes("clip.webm", data.into(), None).unwrap();
+        let keys: Vec<_> = s
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::VideoKey)
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(keys.len(), 2);
+        let request = Request::new(&s, keys[0]).expect("VP9 restart");
+        assert_eq!(&request.format(), b"vp09");
+        let Description::Private {
+            atom,
+            data,
+            width,
+            height,
+            ..
+        } = request.description()
+        else {
+            panic!("expected vp09 configuration");
+        };
+        assert_eq!((*atom, *width, *height), ("vpcC", 66, 50));
+        assert_eq!(data.len(), 12);
+        assert_eq!(&data[..5], &[1, 0, 0, 0, profile]);
+        assert_eq!(data[6] >> 4, depth);
+        let first = request.plan(None, &mut || false).unwrap();
+        let next = Request::new(&s, keys[1])
+            .unwrap()
+            .plan(Some(first.position), &mut || false)
+            .unwrap();
+        assert!(!next.resume);
+        assert_eq!(next.samples[0].bytes, key);
+    }
+}
+
+#[test]
+fn prores_replay_preserves_stored_bytes_and_reopens_for_alpha() {
+    let s = prores_samples(b"ap4h", 160);
+    let request = |id| Request::new(&s, FrameId(id)).unwrap();
+    assert_eq!(
+        request(0).required_output(),
+        RequiredOutput::Yuv444([160, 160])
+    );
+    assert_eq!(
+        request(2).required_output(),
+        RequiredOutput::Yuva444([160, 160])
+    );
+    let first = request(0).plan(None, &mut || false).unwrap();
+    let next = request(1)
+        .plan(Some(first.position), &mut || false)
+        .unwrap();
+    assert!(next.resume);
+    let alpha = request(2).plan(Some(next.position), &mut || false).unwrap();
+    assert!(!alpha.resume);
+    assert_eq!(alpha.samples.len(), 1);
+    let body = &first.samples[0];
+    assert_eq!(body.bytes, &next.samples[0].bytes[8..]);
+    assert_eq!(body.prefix.unwrap(), next.samples[0].bytes[..8]);
+    assert_eq!(next.samples[0].prefix, None);
+    assert_eq!(
+        body.bytes,
+        s.source.slice(s.frames[0].payload_range.clone()).unwrap()
+    );
+    assert!(Request::new(&prores_samples(b"apcn", 160), FrameId(0)).is_none());
+    assert!(Request::new(&prores_samples(b"ap4h", 161), FrameId(0)).is_none());
+}

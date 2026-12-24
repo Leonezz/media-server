@@ -1,0 +1,13 @@
+[package]
+name = "analyzer-display-source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+analyzer-core.workspace = true
+analyzer-inputs.workspace = true
+analyzer-playback.workspace = true
+codec-prores.workspace = true
