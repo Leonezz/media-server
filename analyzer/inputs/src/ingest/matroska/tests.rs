@@ -134,6 +134,25 @@ fn keeps_unsupported_tracks_and_rejects_ambiguous_block_ownership() {
 }
 
 #[test]
+fn opus_lace_uses_packet_samples_before_default_or_block_duration() {
+    let head = b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0";
+    let mut extra = element(&[0x63, 0xa2], head);
+    extra.extend(element(&[0x23, 0xe3, 0x83], &15_000_000u32.to_be_bytes()));
+    let t = tracks(&entry(1, 2, b"A_OPUS", &extra));
+    // Xiph lace. One 10 ms packet and one 20 ms packet at 48 kHz.
+    let lace = element(&[0xa1], b"\x81\0\0\x02\x01\x03\xf0\xff\xfe\xf8\xff\xfe");
+    for duration in [&[][..], &b"\x9b\x81\x1e"[..]] {
+        let group = element(&[0xa0], &[lace.as_slice(), duration].concat());
+        let s = open(&[&t, CLUSTER, b"\xe7\x80", &group]).unwrap();
+        assert_eq!(s.frame_time(FrameId(2)).unwrap().elapsed_ticks, 10_000_000);
+        for (id, ns) in [(FrameId(1), 10_000_000), (FrameId(2), 20_000_000)] {
+            assert_eq!(s.matroska_sample(id).unwrap().duration_ns, Some(ns));
+            assert_eq!(s.audio_duration_us(id), Some(ns / 1000));
+        }
+    }
+}
+
+#[test]
 fn signed_scaled_block_time_and_lace_duration_are_not_decode_times() {
     let audio = entry(1, 2, b"A_UNKNOWN", b"\x23\x31\x4f\x84\x3f\0\0\0");
     let b = element(&[0xa0], b"\xa1\x87\x81\xff\xfe\x04\x01xy\x9b\x81\x0c");

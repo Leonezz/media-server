@@ -278,7 +278,7 @@ impl State {
                     self.gop += 1;
                 }
             }
-            let stamp = clock.next(index, unit.duration_ns)?;
+            let stamp = clock.next(index, unit.audible)?;
             unit.duration_ns = stamp.duration_ns;
             if let Some(span) = unit.audible.as_mut() {
                 let skip = self
@@ -408,7 +408,6 @@ impl State {
                 unit.damaged = true;
                 unit.diagnosis = Some(error.diagnostic_or("audio.record").code());
             }
-            unit.duration_ns = audio.duration_ns();
             unit.audible = audio.clock.and_then(recorded::Audible::full);
             let track = &mut draft.tracks[self.id.0 as usize];
             track.sample_rate = audio.rate.or(track.sample_rate);
