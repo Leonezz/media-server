@@ -406,4 +406,126 @@ mod tests {
         assert_eq!(bad_ver.value, SyntaxValue::UInt(5));
         assert_eq!(bad.tree.diagnostics[0].node_id, bad_ver.id);
     }
+
+    #[test]
+    fn vp8_frame_and_vpcc_reports_expose_semantics_sources_and_locations() {
+        use wire_codec::{BitHit, BitPos, SyntaxValue, WireInspect};
+
+        let kf_hdr = Vp8FrameHeader {
+            version: Vp8Version::BicubicNormalLoop,
+            show_frame: true,
+            first_partition_size: Vp8Partition0Size::try_new(4).unwrap(),
+            kind: Vp8FrameKind::Key(Vp8KeyFrameHeader {
+                width: Vp8Dimension::try_new("width", 1280).unwrap(),
+                horizontal_scale: Vp8UpscaleFactor::None,
+                height: Vp8Dimension::try_new("height", 720).unwrap(),
+                vertical_scale: Vp8UpscaleFactor::FiveFourths,
+                color_space: Some(Vp8ColorSpace::YuvRec601),
+                clamping: Some(Vp8Clamping::ClampRequired),
+            }),
+        };
+        let kf = Vp8Frame::new(
+            kf_hdr,
+            Bytes::from_static(&[0x00, 0x00, 0x11, 0x22, 0xAA, 0xBB]),
+        )
+        .unwrap();
+        let report = Vp8Frame::inspect_bytes(kf.encode_to_bytes().unwrap());
+        assert_eq!(report.parsed.unwrap(), kf);
+
+        let version = report.tree.find_by_path("frame_tag.version").unwrap();
+        assert_eq!(version.value, SyntaxValue::UInt(0));
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(0, 1)),
+            BitHit::Node(version.id)
+        );
+        let version_sem = report.tree.semantics(version.id).unwrap();
+        assert_eq!(
+            version_sem.value.unwrap().label,
+            "v0 (Bicubic, Normal Loop)"
+        );
+        assert!(version_sem.refs().any(|r| r.citation() == "RFC 6386 §9.1"));
+
+        let color = report
+            .tree
+            .find_by_path("compressed_partitions.control_partition.symbols.color_space")
+            .unwrap();
+        assert_eq!(color.value, SyntaxValue::Bool(false));
+        let color_sem = report.tree.semantics(color.id).unwrap();
+        assert_eq!(color_sem.value.unwrap().label, "YuvRec601");
+        assert!(color_sem.refs().any(|r| r.citation() == "RFC 6386 §9.2"));
+
+        let tokens = report
+            .tree
+            .find_by_path("compressed_partitions.token_partitions")
+            .unwrap();
+        assert_eq!(tokens.span.byte_range(), 14..16);
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::from_byte(14)),
+            BitHit::Node(tokens.id)
+        );
+        assert!(
+            tokens
+                .semantics()
+                .refs()
+                .any(|r| r.citation() == "RFC 6386 §9.5")
+        );
+
+        let full_box = VpcCFullBox::from(VpCodecConfigurationRecord {
+            profile: VpProfile::Profile0,
+            level: VpLevel::Undefined,
+            bit_depth: VpBitDepth::Bit8,
+            chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
+            video_full_range_flag: true,
+            colour_primaries: CicpColorPrimaries::Bt709,
+            transfer_characteristics: CicpTransferCharacteristics::Bt709,
+            matrix_coefficients: CicpMatrixCoefficients::Bt709,
+        });
+        let vpcc_report = VpcCFullBox::inspect_bytes(full_box.encode_to_bytes().unwrap());
+        assert_eq!(vpcc_report.parsed.unwrap(), full_box);
+
+        let box_version = vpcc_report.tree.find_by_path("version").unwrap();
+        assert_eq!(box_version.value, SyntaxValue::UInt(1));
+        assert_eq!(
+            vpcc_report.tree.node_at_bit(BitPos::from_byte(0)),
+            BitHit::Node(box_version.id)
+        );
+        let box_refs: Vec<_> = box_version
+            .semantics()
+            .refs()
+            .map(|r| r.citation())
+            .collect();
+        assert!(box_refs.iter().any(|c| c == "ISO/IEC 14496-12 §4.2"));
+        assert!(box_refs.iter().any(|c| c == "VP-ISOBMFF"));
+
+        let depth = vpcc_report
+            .tree
+            .find_by_path("record.pixel_format.bitDepth")
+            .unwrap();
+        assert_eq!(depth.value, SyntaxValue::UInt(8));
+        assert_eq!(depth.unit(), Some("bits"));
+        assert_eq!(
+            vpcc_report.tree.node_at_bit(BitPos::new(6, 0)),
+            BitHit::Node(depth.id)
+        );
+        assert_eq!(depth.value_info().unwrap().label, "8-bit");
+        assert!(
+            depth
+                .semantics()
+                .refs()
+                .any(|r| r.citation() == "VP-ISOBMFF")
+        );
+
+        let primaries = vpcc_report
+            .tree
+            .find_by_path("record.colourPrimaries")
+            .unwrap();
+        assert_eq!(primaries.value, SyntaxValue::UInt(1));
+        assert_eq!(
+            vpcc_report.tree.node_at_bit(BitPos::from_byte(7)),
+            BitHit::Node(primaries.id)
+        );
+        let primaries_refs: Vec<_> = primaries.semantics().refs().map(|r| r.citation()).collect();
+        assert!(primaries_refs.iter().any(|c| c == "ITU-T H.273 §8.1"));
+        assert!(primaries_refs.iter().any(|c| c == "VP-ISOBMFF"));
+    }
 }

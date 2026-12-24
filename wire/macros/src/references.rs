@@ -16,6 +16,18 @@ fn numbered(s: &str) -> bool {
         .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
 }
 
+// Subparts of ISO documents can have their own annexes, e.g. 4.A.
+fn annex_number(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let first = parts.next().unwrap_or_default();
+    let letter = if numbered(first) {
+        parts.next().unwrap_or_default()
+    } else {
+        first
+    };
+    letter.len() == 1 && letter.as_bytes()[0].is_ascii_uppercase() && parts.all(numbered)
+}
+
 fn clause(expr: &Expr) -> syn::Result<LitStr> {
     let s = extract_str_lit(expr)?;
     let annex = s
@@ -25,13 +37,11 @@ fn clause(expr: &Expr) -> syn::Result<LitStr> {
         .strip_prefix("Table ")
         .or_else(|| s.strip_prefix("Figure "));
     if numbered(&s)
-        || annex.is_some_and(|x| {
-            let (letter, rest) = x.split_once('.').map_or((x, None), |(a, b)| (a, Some(b)));
-            letter.len() == 1
-                && letter.as_bytes()[0].is_ascii_uppercase()
-                && rest.is_none_or(numbered)
+        || annex.is_some_and(annex_number)
+        || item.is_some_and(|x| {
+            let (section, index) = x.split_once('-').map_or((x, None), |(a, b)| (a, Some(b)));
+            (numbered(section) || annex_number(section)) && index.is_none_or(numbered)
         })
-        || item.is_some_and(|x| x.split('-').all(numbered))
     {
         Ok(LitStr::new(&s, syn::spanned::Spanned::span(expr)))
     } else {
@@ -172,6 +182,7 @@ pub(super) fn option<T: quote::ToTokens>(x: Option<T>) -> TokenStream {
 #[derive(Default)]
 pub(super) struct Metadata {
     pub refs: References,
+    policy: Option<Ident>,
     note: Option<String>,
     values: Option<Path>,
 }
@@ -179,6 +190,9 @@ pub(super) struct Metadata {
 impl Metadata {
     pub fn parse(&mut self, meta: &Meta) -> syn::Result<bool> {
         match meta {
+            Meta::Path(p) if p.is_ident("local") || p.is_ident("direct_only") => {
+                set(&mut self.policy, p.require_ident()?.clone(), meta)?;
+            }
             Meta::NameValue(nv) if nv.path.is_ident("note") => {
                 set(&mut self.note, extract_str_lit(&nv.value)?, meta)?;
             }
@@ -190,7 +204,44 @@ impl Metadata {
         Ok(true)
     }
 
+    pub fn is_local(&self) -> bool {
+        self.policy.as_ref().is_some_and(|p| p == "local")
+    }
+
+    pub fn validate(&self, doc: Option<&str>, is_root: bool) -> syn::Result<()> {
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        if self.is_local() {
+            if doc.is_none_or(|s| s.trim().is_empty()) {
+                return Err(Error::new_spanned(
+                    policy,
+                    "local definitions require a summary",
+                ));
+            }
+            if !self.refs.is_empty() || self.values.is_some() {
+                return Err(Error::new_spanned(
+                    policy,
+                    "local definitions cannot cite external sources or value tables",
+                ));
+            }
+        } else if is_root || self.refs.is_empty() {
+            return Err(Error::new_spanned(
+                policy,
+                "direct_only requires a field with its own reference",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn tokens(&self, doc: Option<&str>, parent: Option<&Path>) -> syn::Result<TokenStream> {
+        let policy = if self.is_local() {
+            quote!(Local)
+        } else if self.policy.is_some() {
+            quote!(DirectOnly)
+        } else {
+            quote!(Inherit)
+        };
         let summary = option(doc);
         let note = option(self.note.as_ref());
         let refs = self.refs.tokens(parent, "Semantics")?;
@@ -201,6 +252,7 @@ impl Metadata {
         );
         Ok(quote! {
             &::wire_codec::Semantics {
+                citation_policy: ::wire_codec::CitationPolicy::#policy,
                 summary: #summary, note: #note, refs: #refs, values: #values,
             }
         })

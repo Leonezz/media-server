@@ -499,3 +499,152 @@ fn escape_bits_precede_each_sign_and_count1_never_consumes_the_next_channel() {
         assert_eq!(node.span.effective_bits, 0);
     }
 }
+
+#[test]
+fn main_data_semantics_cover_all_computed_scalefactor_and_huffman_fields() {
+    use wire_codec::FieldRole;
+
+    // 1. MPEG-1 frame with scfsi reuse in granule 1, implicit zero-width scalefactors,
+    // big_values pair, count1 quadruple, and byte-alignment following_bits.
+    let mut side = MsbBitWriter::new();
+    side.write_bits(9, 0).unwrap(); // main_data_begin = 0
+    side.write_bits(5, 0).unwrap(); // private_bits (MPEG-1 mono)
+    side.write_bits(4, 0b1111).unwrap(); // scfsi: reuse all 4 band groups in granule 1
+    // Granule 0: part2_3_length = 11 (3 bits big_values pair + 4 bits count1 quad + 4 bits stuffing),
+    // big_values = 1, global_gain = 202, scalefac_compress = 0 (implicit 0-width), long window table 1,
+    // count1table_select = 0 (table A).
+    side.write_bits(12, 11).unwrap();
+    side.write_bits(9, 1).unwrap();
+    side.write_bits(8, 202).unwrap();
+    side.write_bits(4, 0).unwrap(); // scalefac_compress = 0
+    side.write_bit(false); // window_switching_flag = 0
+    side.write_bits(5, 1).unwrap(); // table_select[0] = 1
+    side.write_bits(10, 0).unwrap(); // table_select[1..3]
+    side.write_bits(7, 0).unwrap(); // region0_count, region1_count
+    side.write_bits(3, 0).unwrap(); // preflag, scalefac_scale, count1table_select = 0 (table A)
+    // Granule 1: part2_3_length = 0, reuses granule 0 scalefactors via scfsi.
+    side.write_bits(12, 0).unwrap();
+    side.write_bits(47, 0).unwrap();
+    assert_eq!(side.bits_written(), 17 * 8);
+
+    let mut raw = vec![0xff, 0xfb, 0xa4, 0xc4]; // MPEG-1, 160 kbit/s, 48 kHz, mono, no CRC
+    raw.extend(side.into_vec());
+    // Main data (11 bits -> 2 bytes):
+    // - big_values pair (table 1): "01" -> (1, 0), sign_x "0" -> (+1, 0) [3 bits]
+    // - count1 quad (table A / book 32): "0110" -> (v=0, w=1, x=0, y=0) with sign_w "1" -> (0, -1, 0, 0) [5 bits]
+    // - remaining 3 bits stuffing "000", then 5 following_bits "00000"
+    raw.extend_from_slice(&[0b010_0110_1, 0b000_00000]);
+    raw.resize(480, 0);
+    let frame = Mp3Frame::decode_exact(raw.as_slice()).unwrap();
+    let plain = Decoder::new().decode(&frame).unwrap();
+    let traced = Decoder::new().decode_inspected(&frame).unwrap();
+    assert_eq!(plain.pcm, traced.pcm);
+    assert_eq!(plain.channels, traced.channels);
+    let tree = traced.tree.unwrap();
+    check_coverage(&tree, traced.main_data.len());
+
+    for node in &tree.nodes {
+        let summary = node.desc.semantics.summary.unwrap_or_else(|| {
+            panic!("missing summary for {}", node.desc.key);
+        });
+        assert!(
+            !summary.is_empty() && !summary.contains('§'),
+            "{}",
+            node.desc.key
+        );
+        assert_eq!(
+            node.semantics().refs().next().is_none(),
+            node.desc.semantics.citation_policy == wire_codec::CitationPolicy::Local,
+            "{}",
+            node.desc.key
+        );
+    }
+
+    for (path, expected, clause) in [
+        (
+            "granule[0].channel[0].scalefactor[0].sfb",
+            SyntaxValue::UInt(0),
+            "2.4.3.4.7",
+        ),
+        (
+            "granule[0].channel[0].scalefactor[0].implicit",
+            SyntaxValue::UInt(0),
+            "2.4.2.7",
+        ),
+        (
+            "granule[1].channel[0].scalefactor[0].reused",
+            SyntaxValue::UInt(0),
+            "2.4.2.7",
+        ),
+        (
+            "granule[0].channel[0].pair[0].table",
+            SyntaxValue::UInt(1),
+            "2.4.2.7",
+        ),
+        (
+            "granule[0].channel[0].pair[0].x",
+            SyntaxValue::Int(1),
+            "2.4.3.4.6",
+        ),
+        (
+            "granule[0].channel[0].pair[0].y",
+            SyntaxValue::Int(0),
+            "2.4.3.4.6",
+        ),
+        (
+            "granule[0].channel[0].quad[0].v",
+            SyntaxValue::Int(0),
+            "2.4.3.4.6",
+        ),
+        (
+            "granule[0].channel[0].quad[0].w",
+            SyntaxValue::Int(-1),
+            "2.4.3.4.6",
+        ),
+        (
+            "granule[0].channel[0].quad[0].x",
+            SyntaxValue::Int(0),
+            "2.4.3.4.6",
+        ),
+        (
+            "granule[0].channel[0].quad[0].y",
+            SyntaxValue::Int(0),
+            "2.4.3.4.6",
+        ),
+    ] {
+        let node = tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(node.role(), FieldRole::Computed, "{path}");
+        assert_eq!(node.span.effective_bits, 0, "{path}");
+        assert_eq!(node.value, expected, "{path}");
+        assert!(
+            node.semantics().refs().any(|r| r.clause == Some(clause)),
+            "{path} missing {clause}"
+        );
+    }
+
+    let tail = tree.find_by_path("following_bits").unwrap();
+    assert_eq!(tail.span.wire_bits(), 5);
+    assert_eq!(
+        tail.desc.semantics.citation_policy,
+        wire_codec::CitationPolicy::Local
+    );
+    assert!(tail.semantics().refs().next().is_none());
+
+    // 2. Mixed short window exercises the computed `window` subblock index and MPEG-2 LSF citation.
+    let mixed = intensity_frame(true, 172, 1, true);
+    let mixed_traced = Decoder::new().decode_inspected(&mixed).unwrap();
+    let mixed_tree = mixed_traced.tree.unwrap();
+    let win = mixed_tree
+        .find_by_path("channel[1].scalefactor[6].window")
+        .unwrap();
+    assert_eq!(win.role(), FieldRole::Computed);
+    assert_eq!(win.span.effective_bits, 0);
+    assert_eq!(win.value, SyntaxValue::UInt(0));
+    assert!(
+        win.semantics()
+            .refs()
+            .any(|r| r.spec == &media_standards::ISO_13818_3_1998 && r.clause == Some("2.4.3.2"))
+    );
+}

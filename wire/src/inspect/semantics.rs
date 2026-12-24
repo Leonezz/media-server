@@ -49,7 +49,7 @@ pub struct Spec {
     pub edition: &'static str,
     pub title: &'static str,
     pub url: Option<&'static str>,
-    pub anchors: AnchorStyle,
+    pub kind: DocumentKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +57,9 @@ pub enum Publisher {
     Ietf,
     ItuT,
     IsoIec,
+    Etsi,
+    Atsc,
+    Scte,
     Iana,
     Ieee,
     W3c,
@@ -64,15 +67,24 @@ pub enum Publisher {
     Aomedia,
     WebM,
     Adobe,
+    Apple,
+    Id3,
     Xiph,
     Veovera,
     Other(&'static str),
 }
 
+/// Form of the cited evidence, independent of how a schema uses it.
+/// A specification or RFC can be informational, obsolete or superseded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AnchorStyle {
-    Document,
-    RfcSection,
+pub enum DocumentKind {
+    Specification,
+    /// An RFC Editor HTML publication with numeric section anchors.
+    Rfc,
+    Draft,
+    Registry,
+    TechnicalNote,
+    ReferenceImplementation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,7 +132,7 @@ impl SpecRef {
     /// Never manufacture table, figure or publisher-specific deep links.
     pub fn url(&self) -> Option<Cow<'static, str>> {
         let url = self.spec.url?;
-        if self.spec.anchors == AnchorStyle::RfcSection
+        if self.spec.kind == DocumentKind::Rfc
             && let Some(section) = self.clause
             && section
                 .split('.')
@@ -293,11 +305,23 @@ pub trait InspectValues {
     const TABLE: &'static ValueTable;
 }
 
+/// Whether a definition can use the enclosing schema as evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CitationPolicy {
+    /// Include the owner's syntax and semantics after any field references.
+    Inherit,
+    /// The field has its own references and the owner's clauses do not apply.
+    DirectOnly,
+    /// A documented implementation detail with no external definition.
+    Local,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Semantics {
     pub summary: Option<&'static str>,
     /// A short condition, independent of whether a validator was run.
     pub note: Option<&'static str>,
+    pub citation_policy: CitationPolicy,
     pub refs: &'static [SpecRef],
     pub values: Option<&'static ValueTable>,
 }
@@ -306,6 +330,7 @@ impl Semantics {
     pub const NONE: Self = Self {
         summary: None,
         note: None,
+        citation_policy: CitationPolicy::Inherit,
         refs: &[],
         values: None,
     };
@@ -359,8 +384,8 @@ impl SyntaxTree {
 }
 
 impl NodeSemantics {
-    /// All associations, including duplicates from different levels. Only syntax
-    /// and semantics of the enclosing definition apply to an individual field.
+    /// All associations, including duplicates from different levels. Inheritance
+    /// is limited to syntax and semantics and can be disabled per definition.
     pub fn sources(&self) -> impl Iterator<Item = (RefOrigin, &'static SpecRef)> + Clone {
         let semantics = self.field.semantics;
         let own = if self.field.owner.is_some() {
@@ -381,6 +406,7 @@ impl NodeSemantics {
         .chain(
             self.field
                 .owner
+                .filter(|_| semantics.citation_policy == CitationPolicy::Inherit)
                 .into_iter()
                 .flat_map(|owner| owner.semantics.refs)
                 .filter(|r| matches!(r.role, RefRole::Syntax | RefRole::Semantics))
@@ -448,7 +474,7 @@ mod tests {
             edition: "1",
             title: "Codes",
             url: None,
-            anchors: AnchorStyle::Document,
+            kind: DocumentKind::Specification,
         };
         static NEXT: Spec = Spec {
             edition: "2",
@@ -457,6 +483,8 @@ mod tests {
         #[derive(WireSchema)]
         #[wire(spec = FIRST, syntax = "3", semantics = "3")]
         #[wire_transient(code, spec = NEXT, syntax = "3")]
+        #[wire_transient(extension, direct_only, spec = NEXT, syntax = "4")]
+        #[wire_computed(missing, local, doc = "Reports an unavailable decoder input.")]
         struct Versioned;
         let facts = Versioned::F.code.descriptor().resolve(None);
         let items: Vec<_> = facts.refs().map(|r| (r.spec.edition, r.role)).collect();
@@ -468,5 +496,18 @@ mod tests {
                 ("1", RefRole::Semantics),
             ]
         );
+        let extension = Versioned::F.extension.descriptor().resolve(None);
+        assert_eq!(
+            extension.sources().collect::<Vec<_>>(),
+            [(
+                RefOrigin::Field,
+                &NEXT.reference(RefRole::Syntax, Some("4"))
+            )]
+        );
+        let local = Versioned::F.missing.descriptor().resolve(None);
+        assert!(local.field.owner.is_some());
+        assert_eq!(local.field.semantics.citation_policy, CitationPolicy::Local);
+        assert!(local.refs().next().is_none());
+        assert_eq!(Semantics::NONE.citation_policy, CitationPolicy::Inherit);
     }
 }

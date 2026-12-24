@@ -116,7 +116,10 @@ pub enum SliceType {
 #[wire_transient(difference_of_pic_nums_minus1)]
 #[wire_transient(long_term_frame_idx)]
 #[wire_transient(max_long_term_frame_idx_plus1)]
-#[wire_computed(slice_qp_y)]
+#[wire_computed(
+    slice_qp_y,
+    doc = "Initial luma quantizer for this slice, equal to 26 + pic_init_qp_minus26 + slice_qp_delta."
+)]
 #[wire_transient(sp_for_switch_flag)]
 #[wire_transient(slice_qs_delta)]
 #[wire_transient(slice_group_change_cycle)]

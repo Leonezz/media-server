@@ -15,28 +15,89 @@ use crate::{
     writer,
 };
 
+/// Root MPEG-DASH Media Presentation Description (<MPD>) document.
 #[derive(Debug, Clone, PartialEq, WireSchema)]
-#[wire(name = "dash_mpd")]
-#[wire_transient(xml_decl)]
-#[wire_transient(comment)]
-#[wire_transient(unknown_attribute)]
-#[wire_transient(unknown_element)]
-#[wire_scope(service_description)]
-#[wire_scope(utc_timing)]
-#[wire_scope(period)]
+#[wire(
+    name = "dash_mpd",
+    spec = media_standards::ISO_23009_1_2022,
+    semantics = "5.3.1.2"
+)]
+#[wire_transient(
+    xml_decl,
+    direct_only,
+    spec = media_standards::XML_10_FIFTH,
+    syntax = "2.8",
+    doc = "XML declaration in the prolog, including the version and any encoding or standalone declaration."
+)]
+#[wire_transient(
+    comment,
+    direct_only,
+    spec = media_standards::XML_10_FIFTH,
+    syntax = "2.5",
+    doc = "XML comment preserved during inspection."
+)]
+#[wire_transient(
+    unknown_attribute,
+    local,
+    doc = "Unrecognized XML attribute on <MPD> preserved verbatim."
+)]
+#[wire_transient(
+    unknown_element,
+    local,
+    doc = "Unrecognized child XML element under <MPD> skipped and recorded verbatim."
+)]
+#[wire_scope(
+    service_description,
+    semantics = "Annex K.4.2.1",
+    doc = "Parsed <ServiceDescription> element scope."
+)]
+#[wire_scope(
+    utc_timing,
+    semantics = "5.8.4.11",
+    doc = "Parsed <UTCTiming> element scope."
+)]
+#[wire_scope(period, semantics = "5.3.2.2", doc = "Parsed <Period> element scope.")]
 pub struct Mpd {
+    /// Presentation delivery mode (MPD@type: static or dynamic).
+    #[wire(values = MpdType, note = "Optional; defaults to static when omitted.")]
     pub mpd_type: MpdType,
+    /// Comma-separated list of DASH profile URNs/URIs (MPD@profiles).
+    #[wire(note = "Required non-empty string.")]
     pub profiles: String,
+    /// Hypothetical minimum initial buffer duration used with Representation@bandwidth (MPD@minBufferTime).
+    #[wire(note = "Required xs:duration.")]
     pub min_buffer_time: IsoDuration,
+    /// Total duration of the Media Presentation (MPD@mediaPresentationDuration).
+    #[wire(
+        note = "Optional xs:duration; required for static MPDs unless derived from Period durations."
+    )]
     pub media_presentation_duration: Option<IsoDuration>,
+    /// Anchor wall-clock UTC dateTime (xs:dateTime) for segment availability calculation (MPD@availabilityStartTime).
+    #[wire(note = "Required for dynamic presentations; optional for static.")]
     pub availability_start_time: Option<String>,
+    /// Wall-clock UTC dateTime (xs:dateTime) when this MPD instance was published (MPD@publishTime).
+    #[wire(note = "Required for dynamic MPDs using MPD updates or chaining.")]
     pub publish_time: Option<String>,
+    /// Minimum interval between MPD reload requests for dynamic presentations (MPD@minimumUpdatePeriod).
+    #[wire(note = "Optional xs:duration; omitted means the MPD will not be updated.")]
     pub minimum_update_period: Option<IsoDuration>,
+    /// Guaranteed rolling availability window duration for dynamic presentations (MPD@timeShiftBufferDepth).
+    #[wire(note = "Optional xs:duration; omitted means infinite availability window.")]
     pub time_shift_buffer_depth: Option<IsoDuration>,
+    /// Suggested delay behind the live edge for dynamic presentations (MPD@suggestedPresentationDelay).
+    #[wire(note = "Optional xs:duration; may be superseded by ServiceDescription/Latency.")]
     pub suggested_presentation_delay: Option<IsoDuration>,
+    /// Document-level BaseURL used to resolve relative URLs (<BaseURL>).
+    #[wire(semantics = "5.6")]
     pub base_url: Option<String>,
+    /// Service description elements supplying client operational targets (<ServiceDescription>).
+    #[wire(semantics = "Annex K.4.2.1")]
     pub service_descriptions: Vec<ServiceDescription>,
+    /// Wall-clock synchronization descriptors (<UTCTiming>).
+    #[wire(semantics = "5.8.4.11")]
     pub utc_timings: Vec<UtcTiming>,
+    /// Ordered temporal intervals of the Media Presentation (<Period>).
+    #[wire(semantics = "5.3.2.2")]
     pub periods: Vec<Period>,
 }
 

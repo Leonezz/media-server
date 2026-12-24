@@ -13,18 +13,56 @@ pub(crate) const KBPS: [u16; 19] = [
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
 ];
 
-/// The three-byte AC3SpecificBox body (Annex F.4), excluding the MP4 box header.
+/// Three-byte AC3SpecificBox (dac3) payload describing AC-3 elementary stream parameters in ISO BMFF, excluding the MP4 box header.
+///
 /// The raw channel mode distinguishes e.g. dual mono (0) and stereo (2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "ac3_specific_box")]
-#[wire_scope(dac3)]
-#[wire_transient(reserved)]
+#[wire(
+    name = "ac3_specific_box",
+    spec = media_standards::ETSI_TS_102_366_V141,
+    syntax = "Annex F.4.1",
+    semantics = "Annex F.4.2"
+)]
+#[wire_scope(
+    dac3,
+    doc = "The 24-bit AC3SpecificBox payload following the box header."
+)]
+#[wire_transient(
+    reserved,
+    doc = "Reserved trailing bits in AC3SpecificBox.",
+    constraint = "Annex F.4.2",
+    note = "Must be zero."
+)]
 pub struct Ac3Config {
+    /// Sample rate code (0 = 48 kHz, 1 = 44.1 kHz, 2 = 32 kHz; 3 is reserved).
+    #[wire(
+        table = "Table 4.1",
+        constraint = "4.4.1",
+        note = "Valid values are 0..=2; value 3 is reserved."
+    )]
     fscod: u8,
+    /// Bit stream identification version code.
+    #[wire(
+        semantics = "4.4.2",
+        constraint = "4.4.2",
+        note = "Standard AC-3 accepts 0..=8; 6 selects Annex D alternate BSI and 16 identifies E-AC-3."
+    )]
     bsid: u8,
+    /// Bit stream mode identifying the audio service type (0 = complete main, 1 = music and effects, 2..=7 = associated services).
+    #[wire(semantics = "4.4.2")]
     bsmod: u8,
+    /// Audio coding mode specifying the full-bandwidth channel arrangement (0 = 1+1, 1 = 1/0, 2 = 2/0, 3 = 3/0, 4 = 2/1, 5 = 3/1, 6 = 2/2, 7 = 3/2).
+    #[wire(semantics = "4.4.2", table = "Table 4.3")]
     acmod: u8,
+    /// Low-frequency effects (LFE) channel presence flag.
+    #[wire(semantics = "4.4.2")]
     lfeon: bool,
+    /// Nominal bit rate index matching the upper five bits of frmsizecod (0..=18 maps to 32..=640 kbit/s).
+    #[wire(
+        table = "Table 4.13",
+        constraint = "Annex F.4.2",
+        note = "Valid values are 0..=18; values 19..=31 are invalid."
+    )]
     bit_rate_code: u8,
 }
 

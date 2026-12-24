@@ -385,7 +385,10 @@ pub struct IndependentSlice {
 #[wire_transient(delta_chroma_offset_l1)]
 #[wire_transient(five_minus_max_num_merge_cand)]
 #[wire_transient(slice_qp_delta)]
-#[wire_computed(slice_qp_y)]
+#[wire_computed(
+    slice_qp_y,
+    doc = "Initial luma quantizer for this slice, equal to 26 + init_qp_minus26 + slice_qp_delta."
+)]
 #[wire_transient(slice_cb_qp_offset)]
 #[wire_transient(slice_cr_qp_offset)]
 #[wire_transient(cu_chroma_qp_offset_enabled_flag)]
@@ -404,7 +407,11 @@ pub struct IndependentSlice {
 #[wire_scope(byte_alignment)]
 #[wire_transient(alignment_bit_equal_to_one)]
 #[wire_transient(alignment_bit_equal_to_zero)]
-#[wire_computed(missing_parameter_set)]
+#[wire_computed(
+    missing_parameter_set,
+    local,
+    doc = "Type and ID of the PPS or SPS absent from the parameter sets supplied to the inspector."
+)]
 struct SliceHeader;
 
 pub(crate) fn is_base_slice(header: HevcNaluHeader) -> bool {
@@ -972,13 +979,13 @@ mod tests {
                 .start,
             BitPos::new(2, 2)
         );
+        let missing = tree.find_by_path("missing_parameter_set").unwrap();
+        assert_eq!(missing.span.effective_bits, 0);
         assert_eq!(
-            tree.find_by_path("missing_parameter_set")
-                .unwrap()
-                .span
-                .effective_bits,
-            0
+            missing.desc.semantics.citation_policy,
+            wire_codec::CitationPolicy::Local
         );
+        assert!(missing.semantics().refs().next().is_none());
         assert!(tree.find_by_path("slice_type").is_none());
         let mut sets = HevcParameterSets::default();
         assert!(sets.parse_slice(&raw).is_err());

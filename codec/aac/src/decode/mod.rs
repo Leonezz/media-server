@@ -87,18 +87,42 @@ impl Diagnostic for DecodeError {
     }
 }
 
+/// 2-bit transform window sequence selector in ics_info().
 #[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
-#[inspect(rename_all = "SCREAMING_SNAKE_CASE")]
+#[inspect(
+    rename_all = "SCREAMING_SNAKE_CASE",
+    table = "aac.window_sequence",
+    spec = media_standards::ISO_14496_3_2019,
+    clause = "4.5.2"
+)]
 pub enum WindowSequence {
+    /// Single long MDCT block (1024 or 960 samples).
+    #[inspect(value = 0)]
     OnlyLong,
+    /// Long-to-short transition window.
+    #[inspect(value = 1)]
     LongStart,
+    /// Eight consecutive short MDCT blocks (128 or 120 samples each).
+    #[inspect(value = 2)]
     EightShort,
+    /// Short-to-long transition window.
+    #[inspect(value = 3)]
     LongStop,
 }
 
+/// 1-bit MDCT analysis/synthesis window shape selector in ics_info().
 #[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(
+    table = "aac.window_shape",
+    spec = media_standards::ISO_14496_3_2019,
+    clause = "4.5.2"
+)]
 pub enum WindowShape {
+    /// Sine analysis/synthesis window.
+    #[inspect(value = 0)]
     Sine,
+    /// Kaiser-Bessel derived (KBD) analysis/synthesis window.
+    #[inspect(value = 1)]
     KaiserBessel,
 }
 

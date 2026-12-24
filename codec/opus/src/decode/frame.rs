@@ -9,11 +9,46 @@ use super::{
 use crate::toc::{OpusBandwidth, OpusFrameDuration, OpusMode, OpusToc, OpusTocConfig};
 
 #[derive(WireSchema)]
-#[wire_scope(transition)]
-#[wire_scope(redundant_celt)]
-#[wire_transient(redundancy_flag)]
-#[wire_transient(redundancy_position)]
-#[wire_transient(redundancy_size_minus_2)]
+#[wire(
+    doc = "Opus SILK/Hybrid/CELT mode-transition redundancy signaling and embedded 5 ms CELT frame.",
+    spec = media_standards::RFC6716,
+    syntax = "4.5",
+    semantics = "4.5"
+)]
+#[wire_scope(
+    transition,
+    doc = "Mode-switching redundancy control symbols following the SILK layer.",
+    syntax = "4.5",
+    semantics = "4.5"
+)]
+#[wire_scope(
+    redundant_celt,
+    doc = "Independently range-coded 5 ms CELT transition frame split from the tail of the main frame.",
+    note = "Crossfaded at the beginning or end of the frame using the squared CELT MDCT window.",
+    syntax = "4.5",
+    semantics = "4.5"
+)]
+#[wire_transient(
+    redundancy_flag,
+    doc = "Flag indicating whether a redundant 5 ms CELT transition frame is embedded.",
+    note = "Coded with logp=12 in Hybrid mode when >= 37 bits remain; implicit in SILK-only mode when >= 17 bits remain.",
+    syntax = "4.5",
+    semantics = "4.5"
+)]
+#[wire_transient(
+    redundancy_position,
+    doc = "1-bit position of the 5 ms redundant CELT frame (1 = beginning of frame, 0 = end of frame).",
+    syntax = "4.5",
+    semantics = "4.5"
+)]
+#[wire_transient(
+    redundancy_size_minus_2,
+    unit = "bytes",
+    doc = "Hybrid-mode uniform uint(256) coding the redundant CELT payload length minus 2 bytes.",
+    note = "Actual redundant CELT size is redundancy_size_minus_2 + 2 (2..=257 bytes); must not overlap the decoded SILK frame.",
+    syntax = "4.5",
+    constraint = "4.5"
+)]
 struct Switch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

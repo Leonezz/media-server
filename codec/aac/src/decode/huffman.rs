@@ -5,21 +5,76 @@ use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 
 use super::{DecodeError, books::BOOKS, syntax::Input};
 
+/// Huffman-coded spectral tuple, sign bits, and codebook-11 escape sequence elements.
 #[derive(WireSchema)]
-#[wire_scope(tuple)]
-#[wire_transient(codeword, binary)]
-#[wire_transient(sign_w)]
-#[wire_transient(sign_x)]
-#[wire_transient(sign_y)]
-#[wire_transient(sign_z)]
-#[wire_scope(escape)]
-#[wire_transient(escape_prefix, binary)]
-#[wire_transient(escape_separator)]
-#[wire_transient(escape_word, binary)]
-#[wire_computed(w)]
-#[wire_computed(x)]
-#[wire_computed(y)]
-#[wire_computed(z)]
+#[wire(
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2",
+    semantics = "4.6.3"
+)]
+#[wire_scope(
+    tuple,
+    doc = "Implementation grouping for one Huffman-coded 4-tuple (codebooks 1..=4) or 2-tuple (codebooks 5..=11) of quantized spectral lines."
+)]
+#[wire_transient(
+    codeword,
+    binary,
+    doc = "Variable-length Huffman codeword indexing a 2-tuple or 4-tuple in the section's spectral codebook (1..=11)."
+)]
+#[wire_transient(
+    sign_w,
+    doc = "1-bit sign flag for line w of an unsigned 4-tuple (codebooks 3..=4), present when w != 0 (1 negates)."
+)]
+#[wire_transient(
+    sign_x,
+    doc = "1-bit sign flag for line x of an unsigned 4-tuple (codebooks 3..=4), present when x != 0 (1 negates)."
+)]
+#[wire_transient(
+    sign_y,
+    doc = "1-bit sign flag for line y of an unsigned tuple (codebooks 3..=4, 7..=11), present when y != 0 (1 negates)."
+)]
+#[wire_transient(
+    sign_z,
+    doc = "1-bit sign flag for line z of an unsigned tuple (codebooks 3..=4, 7..=11), present when z != 0 (1 negates)."
+)]
+#[wire_scope(
+    escape,
+    doc = "Implementation grouping for one codebook-11 escape sequence replacing an unsigned magnitude of 16."
+)]
+#[wire_transient(
+    escape_prefix,
+    binary,
+    constraint = "4.6.3",
+    note = "At most 8 leading one bits; 9 or more imply magnitude >= 8192.",
+    doc = "Unary prefix of N consecutive 1-bits setting escape_word width to N + 4 bits."
+)]
+#[wire_transient(
+    escape_separator,
+    constraint = "4.6.3",
+    note = "Always 0.",
+    doc = "Terminating 0-bit separating escape_prefix from escape_word."
+)]
+#[wire_transient(
+    escape_word,
+    binary,
+    doc = "(N + 4)-bit unsigned remainder combined with 2^(N + 4) to form the escaped spectral magnitude."
+)]
+#[wire_computed(
+    w,
+    doc = "First signed quantized spectral coefficient of a 4-tuple (codebooks 1..=4), unpacked from the Huffman index in base 3 with bias 1 (signed) or sign_w (unsigned)."
+)]
+#[wire_computed(
+    x,
+    doc = "Second signed quantized spectral coefficient of a 4-tuple (codebooks 1..=4), unpacked from the Huffman index in base 3 with bias 1 (signed) or sign_x (unsigned)."
+)]
+#[wire_computed(
+    y,
+    doc = "Third coefficient of a 4-tuple (codebooks 1..=4) or first of a 2-tuple (codebooks 5..=11), unpacked in codebook radix with sign_y and codebook-11 escape applied."
+)]
+#[wire_computed(
+    z,
+    doc = "Fourth coefficient of a 4-tuple (codebooks 1..=4) or second of a 2-tuple (codebooks 5..=11), unpacked in codebook radix with sign_z and codebook-11 escape applied."
+)]
 struct Symbols;
 
 fn symbol(

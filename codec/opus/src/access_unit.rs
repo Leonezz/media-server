@@ -34,9 +34,29 @@ impl OpusChannelMapping {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "opus_access_unit")]
-#[wire_scope(streams)]
-#[wire_scope(stream)]
+#[wire(
+    name = "opus_access_unit",
+    doc = "Multistream Opus access unit multiplexing N elementary streams declared by the channel mapping table.",
+    note = "Streams 0..N-1 use RFC 6716 Appendix B self-delimiting framing; the final stream uses normal framing. All streams must span the same 48 kHz sample duration.",
+    spec = media_standards::RFC7845,
+    syntax = "5.1.1",
+    semantics = "4.1",
+    reference(spec = media_standards::RFC6716, clause = "Appendix B", role = syntax)
+)]
+#[wire_scope(
+    streams,
+    doc = "Container grouping the N multiplexed elementary Opus streams in the access unit.",
+    note = "Stream count N comes from the container OpusHead or dOps channel mapping declaration.",
+    syntax = "5.1.1",
+    reference(spec = media_standards::RFC6716, clause = "Appendix B", role = syntax)
+)]
+#[wire_scope(
+    stream,
+    doc = "Single elementary Opus packet within the multistream access unit.",
+    note = "Self-delimited (Appendix B) for all streams except the last; the first M streams are coupled stereo.",
+    reference(spec = media_standards::RFC6716, clause = "3.2", role = syntax),
+    reference(spec = media_standards::RFC6716, clause = "Appendix B", role = syntax)
+)]
 pub struct OpusAccessUnit {
     #[wire(skip)]
     pub packets: Vec<OpusPacket>,

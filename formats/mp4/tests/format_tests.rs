@@ -827,6 +827,15 @@ fn inspect_box_header_and_ftyp_syntax_trees() {
         .find(|n| n.name() == "computed_payload_size")
         .unwrap();
     assert_eq!(computed_node.value, SyntaxValue::UInt(64));
+    assert_eq!(computed_node.span.effective_bits, 0);
+    assert_eq!(computed_node.desc.unit, Some("bytes"));
+    assert_eq!(
+        computed_node.semantics().sources().next(),
+        Some((
+            wire_codec::RefOrigin::Schema,
+            &media_standards::ISO_14496_12_2022.reference(wire_codec::RefRole::Syntax, Some("4.2"))
+        ))
+    );
 
     // 2. FileTypeBox inspection & FourCC DisplayHint
     let ftyp = FileTypeBox {
@@ -1015,6 +1024,25 @@ fn inspect_esds_descriptors_and_labels() {
     let rep = EsdsBox::inspect_bytes(wire);
     assert!(rep.is_ok());
     assert!(rep.tree.diagnostics.is_empty());
+    let length = rep.tree.find_by_path("descriptor_size").unwrap();
+    assert_eq!(length.span.effective_bits, 0);
+    assert_eq!(
+        length
+            .semantics()
+            .sources()
+            .map(|(origin, r)| (origin, r.spec))
+            .collect::<Vec<_>>(),
+        [
+            (
+                wire_codec::RefOrigin::Field,
+                &media_standards::ISO_14496_1_2010
+            ),
+            (
+                wire_codec::RefOrigin::Schema,
+                &media_standards::ISO_14496_14_2020
+            ),
+        ]
+    );
 
     let oti_node = rep
         .tree
@@ -3736,4 +3764,62 @@ fn review_multi_track_out_of_range_query_reports_out_of_range_not_ambiguous() {
             total: 200,
         })
     );
+}
+
+#[test]
+fn fiel_box_localizes_fields_and_cites_quicktime_extension() {
+    use wire_codec::{BitHit, BitPos, RefRole};
+
+    for (raw, expected) in [
+        (
+            [1u8, 0u8],
+            FieldHandlingBox {
+                field_count: 1,
+                field_ordering: 0,
+            },
+        ),
+        (
+            [2u8, 9u8],
+            FieldHandlingBox {
+                field_count: 2,
+                field_ordering: 9,
+            },
+        ),
+    ] {
+        let report = FieldHandlingBox::inspect_slice(&raw);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed, FieldHandlingBox::decode_exact(&raw[..]).unwrap());
+        assert_eq!(&parsed.encode_to_bytes().unwrap()[..], &raw);
+
+        let root = report.tree.root().unwrap();
+        assert_eq!(root.span.byte_range(), 0..2);
+        assert_eq!(
+            root.semantics()
+                .refs()
+                .map(|r| (r.spec, r.clause, r.role))
+                .collect::<Vec<_>>(),
+            vec![(&media_standards::QUICKTIME, None, RefRole::Syntax)]
+        );
+
+        for (path, byte, val) in [
+            ("field_count", 0usize, u64::from(raw[0])),
+            ("field_ordering", 1usize, u64::from(raw[1])),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), byte..byte + 1);
+            assert_eq!(node.value, SyntaxValue::UInt(val));
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::from_byte(byte)),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(
+                node.semantics()
+                    .refs()
+                    .map(|r| (r.spec, r.clause, r.role))
+                    .collect::<Vec<_>>(),
+                vec![(&media_standards::QUICKTIME, None, RefRole::Syntax)]
+            );
+        }
+    }
 }

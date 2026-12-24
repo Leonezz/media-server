@@ -295,11 +295,20 @@ impl WireEncode for MasteringDisplayColourVolumeBox {
     }
 }
 
-/// QuickTime / ISO extension `FieldHandlingBox` (`fiel`).
+/// Apple QuickTime File Format `fiel` (Field/Detail) video sample description extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "fiel")]
+#[wire(
+    name = "fiel",
+    reference(spec = media_standards::QUICKTIME, role = syntax)
+)]
 pub struct FieldHandlingBox {
+    /// Number of fields per video frame (`1` for progressive scan, `2` for interlaced two-field video).
+    #[wire(note = "1 for progressive scan; 2 for interlaced two-field video.")]
     pub field_count: u8,
+    /// Interlaced field storage and display ordering detail (`0` when progressive; `1`, `6`, `9`, or `14` when interlaced).
+    #[wire(
+        note = "0 for progressive; for interlaced: 1 (top displayed first, top stored first), 6 (bottom displayed first, bottom stored first), 9 (bottom displayed first, top stored first), 14 (top displayed first, bottom stored first)."
+    )]
     pub field_ordering: u8,
 }
 

@@ -100,6 +100,21 @@ fn sbr_uses_the_same_header_and_predictors_for_inspection_and_pcm() {
             assert_eq!(node.span.start, BitPos::new(7, 0));
             assert_eq!(node.span.end, BitPos::new(7, 4));
             assert_eq!(tree.node_at_bit(BitPos::new(7, 2)), BitHit::Node(node.id));
+            assert!(
+                node.semantics()
+                    .refs()
+                    .any(|r| r.citation() == "ISO/IEC 14496-3 §4.6.18.3")
+            );
+            let sf = tree
+                .find_by_path("sbr_envelope[0].envelope[0].band[0].scalefactor")
+                .unwrap();
+            assert_eq!(sf.role(), FieldRole::Computed);
+            assert!(sf.desc.semantics.summary.is_some());
+            assert!(
+                sf.semantics()
+                    .refs()
+                    .any(|r| r.citation() == "ISO/IEC 14496-3 §4.6.18")
+            );
         }
         // Independently decoded f32le reference. A peak over 1 is
         // intentional: synthesis does not clip or rescale frames.

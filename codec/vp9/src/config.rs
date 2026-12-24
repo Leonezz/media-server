@@ -110,21 +110,55 @@ pub const fn estimate_vp9_level(width: u32, height: u32) -> VpLevel {
     }
 }
 
-/// Strongly-typed RFC 6381 / W3C WebCodecs `vp09.<params>` codec string parameters
-/// (`PP.LL.DD[.CC[.cp[.tc[.mc[.FF]]]]]`).
+/// VP9 codec parameter string (`vp09.PP.LL.DD[.CC[.cp[.tc[.mc[.FF]]]]]`) defined by VP-ISOBMFF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vp09_codec_string")]
-#[wire_transient(prefix)]
-#[wire_transient(separator)]
-#[wire_transient(extra)]
+#[wire(
+    name = "vp09_codec_string",
+    spec = media_standards::VP_ISOBMFF,
+    reference(spec = media_standards::RFC6381, role = informative)
+)]
+#[wire_transient(
+    prefix,
+    doc = "Optional leading 'vp09' ISO-BMFF sample-entry four-character code."
+)]
+#[wire_transient(
+    separator,
+    doc = "Literal '.' delimiter separating decimal codec parameter components."
+)]
+#[wire_transient(
+    extra,
+    local,
+    doc = "Unexpected trailing tokens beyond the optional videoFullRangeFlag parameter."
+)]
 pub struct Vp09CodecStringParams {
+    /// Two-digit decimal VP9 coding profile (00..=03).
+    #[wire(
+        values = Vp9Profile,
+        note = "Must be consistent with bit_depth and chroma_subsampling."
+    )]
     pub profile: Vp9Profile,
+    /// Two-digit decimal VP9 level code (10..=62, 00 normalized to default level 1.0, or 255).
     pub level: VpLevel,
+    /// Two-digit decimal sample bit depth (08, 10, or 12).
+    #[wire(unit = "bits", values = VpBitDepth)]
     pub bit_depth: VpBitDepth,
+    /// Two-digit decimal chroma subsampling code (00..=03; defaults to 00 = 4:2:0 vertical when omitted).
+    #[wire(values = VpChromaSubsampling)]
     pub chroma_subsampling: VpChromaSubsampling,
+    /// Two-digit decimal CICP colour primaries code point (defaults to 01 = BT.709 when omitted).
+    #[wire(reference(spec = media_standards::H273_V4, clause = "8.1", role = value_table))]
     pub colour_primaries: CicpColorPrimaries,
+    /// Two-digit decimal CICP transfer characteristics code point (defaults to 01 = BT.709 when omitted).
+    #[wire(reference(spec = media_standards::H273_V4, clause = "8.2", role = value_table))]
     pub transfer_characteristics: CicpTransferCharacteristics,
+    /// Two-digit decimal CICP matrix coefficients code point (defaults to 01 = BT.709 when omitted).
+    #[wire(
+        reference(spec = media_standards::H273_V4, clause = "8.3", role = value_table),
+        note = "Identity matrix (00) requires 4:4:4 chroma subsampling (03)."
+    )]
     pub matrix_coefficients: CicpMatrixCoefficients,
+    /// Two-digit decimal range flag (00 = studio swing, 01 = full range; defaults to 00 when omitted).
+    #[wire(note = "Must be 00 (studio swing) or 01 (full range).")]
     pub video_full_range_flag: bool,
 }
 

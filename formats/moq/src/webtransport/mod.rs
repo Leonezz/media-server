@@ -76,13 +76,39 @@ pub const H3_SETTING_WT_ENABLED: u64 = 0x2c7c_f000;
 
 /// Strongly-typed HTTP/3 Control / Request stream frame.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "h3_frame")]
-#[wire_transient(frame_type)]
-#[wire_transient(frame_length)]
-#[wire_transient(frame_payload)]
-#[wire_transient(setting_id)]
-#[wire_transient(setting_val)]
-#[wire_transient(goaway_id)]
+#[wire(name = "h3_frame", spec = media_standards::RFC9114, syntax = "7.1")]
+#[wire_transient(
+    frame_type,
+    doc = "HTTP/3 frame type varint (DATA 0x00, HEADERS 0x01, SETTINGS 0x04, GOAWAY 0x07)."
+)]
+#[wire_transient(
+    frame_length,
+    unit = "bytes",
+    doc = "Byte length of frame_payload as a QUIC variable-length integer."
+)]
+#[wire_transient(
+    frame_payload,
+    doc = "Frame-type-specific payload (DATA bytes, QPACK HEADERS block, SETTINGS pairs, or GOAWAY ID)."
+)]
+#[wire_transient(
+    setting_id,
+    syntax = "7.2.4",
+    constraint = "7.2.4.1",
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "3.1", role = semantics),
+    doc = "HTTP/3 SETTINGS identifier varint (including WebTransport capability settings).",
+    note = "Reserved HTTP/2 setting identifiers 0x02..=0x05 are rejected."
+)]
+#[wire_transient(
+    setting_val,
+    syntax = "7.2.4",
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "3.1", role = semantics),
+    doc = "HTTP/3 SETTINGS value varint paired with setting_id."
+)]
+#[wire_transient(
+    goaway_id,
+    syntax = "7.2.6",
+    doc = "Stream ID (server-to-client) or Push ID (client-to-server) in a GOAWAY frame."
+)]
 pub enum H3Frame {
     Data(Bytes),
     Headers(Vec<HeaderField>),

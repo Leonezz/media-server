@@ -42,7 +42,10 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 #[wire_transient(used_by_curr_pic_lt_flag)]
 #[wire_transient(delta_poc_msb_present_flag)]
 #[wire_transient(delta_poc_msb_cycle_lt)]
-#[wire_computed(num_pic_total_curr)]
+#[wire_computed(
+    num_pic_total_curr,
+    doc = "Count of short-term and long-term reference pictures marked as used by the current picture."
+)]
 struct Rps;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

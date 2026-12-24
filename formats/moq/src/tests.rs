@@ -1,7 +1,10 @@
 use std::{num::NonZeroU64, str::FromStr, time::Duration};
 
 use tokio_util::bytes::{Bytes, BytesMut};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireEncodeWith};
+use wire_codec::{
+    ByteReader, ByteWriter, NodeStatus, RefRole, WireDecode, WireEncode, WireEncodeWith,
+    WireInspect, WireInspectWith,
+};
 
 use crate::{
     codec_id::WebCodecsCodec,
@@ -631,4 +634,385 @@ fn object_lengths_are_bounded_before_waiting_or_reserving() {
         assert!(!decode(&mut buf).unwrap());
         assert_eq!(buf.capacity(), capacity);
     }
+}
+
+#[test]
+fn control_framing_and_goaway_timeout_cite_different_drafts() {
+    let goaway_bytes = ControlStreamMessage::Goaway(GoawayMessage {
+        new_session_uri: "moqt://backup.example.com:4443/moq".to_owned(),
+        timeout: Some(Duration::from_millis(5000)),
+    })
+    .encode_to_bytes()
+    .unwrap();
+    let goaway_report = ControlStreamMessage::inspect_slice(&goaway_bytes);
+    assert!(goaway_report.parsed.is_ok());
+    let msg_len = goaway_report.tree.find_by_path("message_length").unwrap();
+    assert_eq!(msg_len.desc.unit, Some("bytes"));
+    assert!(msg_len.semantics().field.semantics.note.is_some());
+    let framing = media_standards::MOQT_16.reference(RefRole::Syntax, Some("9"));
+    assert!(msg_len.semantics().refs().eq([&framing]));
+    let timeout = goaway_report
+        .tree
+        .find_by_path("message_payload.timeout")
+        .unwrap();
+    assert_eq!(timeout.desc.unit, Some("ms"));
+    assert_eq!(
+        *timeout.semantics().refs().next().unwrap(),
+        media_standards::MOQT_23.reference(RefRole::Syntax, Some("9.2"))
+    );
+
+    let max_req_bytes = ControlStreamMessage::MaxRequestId(RequestId(42))
+        .encode_to_bytes()
+        .unwrap();
+    let max_req_report = ControlStreamMessage::inspect_slice(&max_req_bytes);
+    assert!(max_req_report.parsed.is_ok());
+    let req_id = max_req_report
+        .tree
+        .find_by_path("message_payload.request_id")
+        .unwrap();
+    assert!(req_id.semantics().refs().copied().eq([
+        media_standards::MOQT_16.reference(RefRole::Syntax, Some("9.5")),
+        media_standards::MOQT_16.reference(RefRole::Syntax, Some("9.6")),
+    ]));
+}
+
+#[test]
+fn subscribe_separates_framing_from_track_naming() {
+    let framing = media_standards::MOQT_16.reference(RefRole::Syntax, Some("9"));
+    let ns = TrackNamespace::from_yams_stream("live", "cam01");
+    let sub_bytes = RequestStreamMessage::Subscribe(SubscribeRequest {
+        request_id: RequestId(0),
+        track: FullTrackName::new(ns, "video"),
+        parameters: vec![],
+    })
+    .encode_to_bytes()
+    .unwrap();
+    let sub_report = RequestStreamMessage::inspect_slice(&sub_bytes);
+    assert!(sub_report.parsed.is_ok());
+    assert!(
+        sub_report
+            .tree
+            .find_by_path("message_length")
+            .unwrap()
+            .semantics()
+            .refs()
+            .eq([&framing])
+    );
+    let track_node = sub_report
+        .tree
+        .find_by_path("message_payload.track")
+        .unwrap();
+    assert_eq!(
+        track_node.semantics().refs().next().unwrap().citation(),
+        "draft-ietf-moq-transport §2.4"
+    );
+    let ns_count = sub_report
+        .tree
+        .find_by_path("message_payload.track.namespace.count")
+        .unwrap();
+    assert_eq!(
+        ns_count.semantics().refs().next().unwrap().role,
+        RefRole::Constraint
+    );
+    assert_eq!(
+        ns_count.semantics().refs().next().unwrap().citation(),
+        "draft-ietf-moq-transport §8.7"
+    );
+    let name_len = sub_report
+        .tree
+        .find_by_path("message_payload.track.name_len")
+        .unwrap();
+    assert_eq!(name_len.desc.unit, Some("bytes"));
+}
+
+#[test]
+fn publish_ok_distinguishes_inline_layout_from_filter_syntax() {
+    use crate::transport::messages::PublishOkMessage;
+
+    let pub_ok_bytes = RequestStreamMessage::PublishOk(PublishOkMessage {
+        request_id: RequestId(4),
+        forward: true,
+        subscriber_priority: SubscriberPriority(16),
+        group_order: GroupOrder::Ascending,
+        filter: SubscriptionFilter::AbsoluteRange {
+            start: Location {
+                group: GroupId(2),
+                object: ObjectId(1),
+            },
+            end_group: GroupId(5),
+        },
+        parameters: vec![],
+    })
+    .encode_to_bytes()
+    .unwrap();
+    let pub_ok_report = RequestStreamMessage::inspect_slice(&pub_ok_bytes);
+    assert!(pub_ok_report.parsed.is_ok());
+    let filter = pub_ok_report
+        .tree
+        .find_by_path("message_payload.filter")
+        .unwrap();
+    assert!(
+        filter
+            .semantics()
+            .refs()
+            .copied()
+            .eq([media_standards::MOQT_14.reference(RefRole::Syntax, Some("9.14"))])
+    );
+    let filter_start = pub_ok_report
+        .tree
+        .find_by_path("message_payload.filter.start")
+        .unwrap();
+    assert_eq!(
+        *filter_start.semantics().refs().next().unwrap(),
+        media_standards::MOQT_16.reference(RefRole::Syntax, Some("1.4.1"))
+    );
+    let filter_type = pub_ok_report
+        .tree
+        .find_by_path("message_payload.filter.filter_type")
+        .unwrap();
+    assert_eq!(
+        *filter_type.semantics().refs().next().unwrap(),
+        media_standards::MOQT_16.reference(RefRole::Syntax, Some("5.1.2"))
+    );
+}
+
+#[test]
+fn request_error_exposes_retry_units_and_reason_phrase_source() {
+    let err_bytes = RequestStreamMessage::RequestError(RequestErrorMessage {
+        request_id: RequestId(6),
+        error_code: RequestErrorCode::TrackDoesNotExist,
+        retry_interval_ms: Some(1500),
+        reason_phrase: "offline".to_owned(),
+    })
+    .encode_to_bytes()
+    .unwrap();
+    let err_report = RequestStreamMessage::inspect_slice(&err_bytes);
+    assert!(err_report.parsed.is_ok());
+    let retry = err_report
+        .tree
+        .find_by_path("message_payload.retry_interval")
+        .unwrap();
+    assert_eq!(retry.desc.unit, Some("ms"));
+    assert_eq!(
+        retry.semantics().refs().next().unwrap().citation(),
+        "draft-ietf-moq-transport §9.4.1"
+    );
+    let reason = err_report
+        .tree
+        .find_by_path("message_payload.reason")
+        .unwrap();
+    assert_eq!(
+        reason.semantics().refs().next().unwrap().citation(),
+        "draft-ietf-moq-transport §8.5"
+    );
+}
+
+#[test]
+fn unidirectional_headers_inherit_only_the_selected_layout() {
+    let sg_hdr_bytes = UniStreamHeader::Subgroup(SubgroupHeader {
+        track_alias: TrackAlias(7),
+        group_id: GroupId(42),
+        subgroup_id_mode: SubgroupIdMode::Explicit(SubgroupId(3)),
+        publisher_priority: Some(PublisherPriority(96)),
+        has_properties: true,
+        end_of_group_on_fin: true,
+    })
+    .encode_to_bytes()
+    .unwrap();
+    let sg_hdr_report = UniStreamHeader::inspect_slice(&sg_hdr_bytes);
+    assert!(sg_hdr_report.parsed.is_ok());
+    assert_eq!(
+        sg_hdr_report
+            .tree
+            .find_by_path("track_alias")
+            .unwrap()
+            .semantics()
+            .refs()
+            .map(|r| r.citation())
+            .collect::<Vec<_>>(),
+        ["draft-ietf-moq-transport §11.3.1"]
+    );
+
+    let fetch_hdr_bytes = UniStreamHeader::Fetch(FetchHeader {
+        request_id: RequestId(8),
+    })
+    .encode_to_bytes()
+    .unwrap();
+    let fetch_hdr_report = UniStreamHeader::inspect_slice(&fetch_hdr_bytes);
+    assert!(fetch_hdr_report.parsed.is_ok());
+    assert_eq!(
+        fetch_hdr_report
+            .tree
+            .find_by_path("request_id")
+            .unwrap()
+            .semantics()
+            .refs()
+            .map(|r| r.citation())
+            .collect::<Vec<_>>(),
+        ["draft-ietf-moq-transport §11.4.1"]
+    );
+}
+
+#[test]
+fn object_properties_and_status_distinguish_fetch_and_subgroup_layouts() {
+    let mut sg_obj_buf = BytesMut::new();
+    SubgroupObjectRecord {
+        object_id_delta: 0,
+        properties: vec![LocProperty::Timestamp(20_000)],
+        status: ObjectStatus::EndOfGroup,
+        payload: Bytes::new(),
+    }
+    .encode_with(&mut ByteWriter::new(&mut sg_obj_buf), true)
+    .unwrap();
+    let sg_obj_report = SubgroupObjectRecord::inspect_slice_with(&sg_obj_buf, true);
+    assert!(sg_obj_report.parsed.is_ok());
+    let sg_props = sg_obj_report.tree.find_by_path("properties").unwrap();
+    let sg_prop_cites: Vec<_> = sg_props.semantics().refs().map(|r| r.citation()).collect();
+    assert_eq!(
+        sg_prop_cites,
+        [
+            "draft-ietf-moq-transport §11.1.2",
+            "draft-ietf-moq-loc",
+            "draft-ietf-moq-transport §11.3.1",
+        ]
+    );
+    let sg_status = sg_obj_report.tree.find_by_path("status").unwrap();
+    assert_eq!(
+        *sg_status.semantics().refs().next().unwrap(),
+        media_standards::MOQT_23.reference(RefRole::Informative, Some("11.1.1"))
+    );
+    assert!(sg_status.desc.semantics.note.is_some());
+
+    let fetch_obj_bytes = FetchObjectRecord {
+        group_id: GroupId(1),
+        subgroup_id: SubgroupId(0),
+        object_id: ObjectId(2),
+        publisher_priority: PublisherPriority(64),
+        properties: vec![LocProperty::Timestamp(10_000)],
+        status: ObjectStatus::Normal,
+        payload: Bytes::from_static(b"opus"),
+    }
+    .encode_to_bytes()
+    .unwrap();
+    let fetch_obj_report = FetchObjectRecord::inspect_slice(&fetch_obj_bytes);
+    assert!(fetch_obj_report.parsed.is_ok());
+    let group = fetch_obj_report.tree.find_by_path("group_id").unwrap();
+    assert!(
+        group
+            .semantics()
+            .refs()
+            .copied()
+            .eq([media_standards::MOQT_14.reference(RefRole::Syntax, Some("10.4.4"))])
+    );
+    let props = fetch_obj_report.tree.find_by_path("properties").unwrap();
+    assert!(props.semantics().refs().copied().eq([
+        media_standards::MOQT_23.reference(RefRole::Syntax, Some("8.4")),
+        media_standards::MOQT_23.reference(RefRole::Semantics, Some("11.1.2")),
+        media_standards::LOC_05.reference(RefRole::Semantics, None),
+    ]));
+}
+
+#[test]
+fn datagram_flags_expose_their_constraint() {
+    let dgram_bytes = ObjectDatagram {
+        track_alias: TrackAlias(2),
+        group_id: GroupId(9),
+        object_id: Some(ObjectId(4)),
+        publisher_priority: Some(PublisherPriority(10)),
+        end_of_group: false,
+        properties: vec![LocProperty::Timestamp(20_000)],
+        status: ObjectStatus::Normal,
+        payload: Bytes::from_static(b"dgram"),
+    }
+    .encode_to_bytes()
+    .unwrap();
+    let dgram_report = ObjectDatagram::inspect_slice(&dgram_bytes);
+    assert!(dgram_report.parsed.is_ok());
+    let dgram_flags = dgram_report.tree.find_by_path("flags").unwrap();
+    assert_eq!(
+        dgram_flags.semantics().refs().next().unwrap().role,
+        RefRole::Constraint
+    );
+    assert_eq!(
+        dgram_flags.semantics().refs().next().unwrap().citation(),
+        "draft-ietf-moq-transport §11.2.1"
+    );
+}
+
+#[test]
+fn marking_flags_retain_both_rfc_and_loc_roles() {
+    let vfm_bytes = VideoFrameMarking {
+        start_of_frame: true,
+        end_of_frame: true,
+        independent: true,
+        discardable: false,
+        base_layer_sync: true,
+        temporal_layer_id: 2,
+        spatial_layer_id: Some(5),
+        tl0_pic_idx: Some(11),
+    }
+    .to_bytes()
+    .unwrap();
+    let vfm_report = VideoFrameMarking::inspect_slice(&vfm_bytes);
+    assert!(vfm_report.parsed.is_ok());
+    let ind = vfm_report.tree.find_by_path("flags.independent").unwrap();
+    let vfm_cites: Vec<_> = ind.semantics().refs().map(|r| r.citation()).collect();
+    assert_eq!(
+        vfm_cites,
+        [
+            "RFC 9626 §3.1",
+            "RFC 9626 §3.1",
+            "draft-ietf-moq-loc §2.3.2.2"
+        ]
+    );
+    let lid = vfm_report.tree.find_by_path("spatial_layer_id").unwrap();
+    assert!(
+        lid.semantics()
+            .field
+            .semantics
+            .note
+            .unwrap()
+            .contains("8-bit")
+    );
+}
+
+#[test]
+fn http3_settings_and_goaway_retain_webtransport_context() {
+    let control_init = H3Frame::encode_control_stream_init();
+    let settings_report = H3Frame::inspect_slice(&control_init[1..]);
+    assert!(settings_report.parsed.is_ok());
+    let setting_id = settings_report
+        .tree
+        .find_by_path("frame_payload.setting_id")
+        .unwrap();
+    let setting_cites: Vec<_> = setting_id
+        .semantics()
+        .refs()
+        .map(|r| (r.citation(), r.role))
+        .collect();
+    assert_eq!(
+        setting_cites,
+        [
+            ("RFC 9114 §7.2.4".to_owned(), RefRole::Syntax),
+            ("RFC 9114 §7.2.4.1".to_owned(), RefRole::Constraint),
+            (
+                "draft-ietf-webtrans-http3 §3.1".to_owned(),
+                RefRole::Semantics
+            ),
+            ("RFC 9114 §7.1".to_owned(), RefRole::Syntax),
+        ]
+    );
+
+    let h3_goaway_bytes = H3Frame::Goaway(4).encode_to_bytes().unwrap();
+    let h3_goaway_report = H3Frame::inspect_slice(&h3_goaway_bytes);
+    assert!(h3_goaway_report.parsed.is_ok());
+    let goaway_id = h3_goaway_report
+        .tree
+        .find_by_path("frame_payload.goaway_id")
+        .unwrap();
+    assert_eq!(goaway_id.status, NodeStatus::Ok);
+    assert_eq!(
+        goaway_id.semantics().refs().next().unwrap().citation(),
+        "RFC 9114 §7.2.6"
+    );
 }

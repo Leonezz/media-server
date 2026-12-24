@@ -12,5 +12,6 @@ crate-type = ["lib"]
 [dependencies]
 yams-diagnostics = { workspace = true }
 bytes = { workspace = true }
+media-standards = { workspace = true }
 thiserror = { workspace = true }
 wire-codec = { workspace = true }

@@ -100,23 +100,81 @@ fn probe(tree: Book, budget: &Budget<'_>) -> (u8, usize) {
     }
 }
 
+/// Layer III part-3 Huffman-coded big_values spectral pairs, count1 quadruples, and remaining channel stuffing bits.
 #[derive(WireSchema)]
-#[wire_scope(pair)]
-#[wire_scope(quad)]
-#[wire_transient(code, binary)]
-#[wire_transient(linbits_x)]
-#[wire_transient(linbits_y)]
-#[wire_transient(sign_v)]
-#[wire_transient(sign_w)]
-#[wire_transient(sign_x)]
-#[wire_transient(sign_y)]
-#[wire_computed(table)]
-#[wire_computed(v)]
-#[wire_computed(w)]
-#[wire_computed(x)]
-#[wire_computed(y)]
-#[wire_scope(stuffing)]
-#[wire_transient(bits, binary)]
+#[wire(
+    spec = media_standards::ISO_11172_3_1993,
+    syntax = "2.4.1.7",
+    semantics = "2.4.3.4.6",
+    reference(spec = media_standards::ISO_11172_3_1993, clause = "Table B.7", role = table)
+)]
+#[wire_scope(
+    pair,
+    doc = "Indexed big_values spectral pair (lines 2*i and 2*i+1) decoded using the region's selected Huffman table."
+)]
+#[wire_scope(
+    quad,
+    doc = "Indexed count1 quadruple (four consecutive spectral lines in {-1, 0, +1}) decoded using table A (book 32) or table B (book 33)."
+)]
+#[wire_transient(
+    code,
+    binary,
+    doc = "Variable-length Huffman prefix codeword (up to 19 bits) indexing either a big_values (x, y) magnitude pair or a count1 (v, w, x, y) nonzero mask."
+)]
+#[wire_transient(
+    linbits_x,
+    doc = "Unsigned linear escape bits added to x magnitude 15 when the selected table (16..=31) specifies nonzero linbits."
+)]
+#[wire_transient(
+    linbits_y,
+    doc = "Unsigned linear escape bits added to y magnitude 15 when the selected table (16..=31) specifies nonzero linbits."
+)]
+#[wire_transient(sign_v, doc = "Sign bit for nonzero count1 sample v (0 = +1, 1 = -1).")]
+#[wire_transient(sign_w, doc = "Sign bit for nonzero count1 sample w (0 = +1, 1 = -1).")]
+#[wire_transient(
+    sign_x,
+    doc = "Sign bit for nonzero big_values or count1 sample x (0 = positive, 1 = negative)."
+)]
+#[wire_transient(
+    sign_y,
+    doc = "Sign bit for nonzero big_values or count1 sample y (0 = positive, 1 = negative)."
+)]
+#[wire_computed(
+    table,
+    doc = "Active big_values Huffman codebook number (1..=31, excluding reserved 4 and 14) selected for this pair from side_info table_select and region boundaries.",
+    semantics = "2.4.2.7"
+)]
+#[wire_computed(
+    v,
+    doc = "Decoded signed count1 spectral value v (-1, 0, or +1) derived from the count1 codeword mask and sign_v.",
+    semantics = "2.4.3.4.6"
+)]
+#[wire_computed(
+    w,
+    doc = "Decoded signed count1 spectral value w (-1, 0, or +1) derived from the count1 codeword mask and sign_w.",
+    semantics = "2.4.3.4.6"
+)]
+#[wire_computed(
+    x,
+    doc = "Decoded signed spectral value x derived from the Huffman codeword magnitude, optional linbits_x escape value, and sign_x.",
+    semantics = "2.4.3.4.6"
+)]
+#[wire_computed(
+    y,
+    doc = "Decoded signed spectral value y derived from the Huffman codeword magnitude, optional linbits_y escape value, and sign_y.",
+    semantics = "2.4.3.4.6"
+)]
+#[wire_scope(
+    stuffing,
+    local,
+    doc = "Indexed up-to-64-bit inspection chunk of remaining bits between the last decoded symbol and the channel's part2_3_length end (including any incomplete trailing count1 prefix)."
+)]
+#[wire_transient(
+    bits,
+    binary,
+    doc = "Unused stuffing bits (up to 64 bits per chunk) remaining within the channel's part2_3_length bit budget.",
+    semantics = "2.4.2.7"
+)]
 struct Symbols;
 
 fn pair(

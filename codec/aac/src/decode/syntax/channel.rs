@@ -11,45 +11,213 @@ use crate::decode::{
     BandEvidence, ChannelEvidence, WindowSequence, WindowShape, bands::Bands, huffman,
 };
 
+/// Syntax elements of individual_channel_stream(), ics_info(), section_data(), scale_factor_data(), and spectral_data().
 #[derive(WireSchema)]
-#[wire(id = "individual_channel")]
-#[wire_scope(ics_info)]
-#[wire_transient(ics_reserved_bit)]
-#[wire_transient(window_sequence)]
-#[wire_transient(window_shape)]
-#[wire_transient(max_sfb)]
-#[wire_transient(scale_factor_grouping, binary)]
-#[wire_transient(predictor_data_present)]
-#[wire_transient(ms_mask_present)]
-#[wire_scope(ms_mask)]
-#[wire_transient(ms_used)]
-#[wire_transient(global_gain)]
-#[wire_scope(section_data)]
-#[wire_scope(group)]
-#[wire_scope(section)]
-#[wire_transient(sect_cb)]
-#[wire_scope(length_part)]
-#[wire_transient(sect_len_incr)]
-#[wire_computed(sect_start)]
-#[wire_computed(sect_end)]
-#[wire_scope(scale_factor_data)]
-#[wire_scope(sfb)]
-#[wire_transient(hcod_sf, binary)]
-#[wire_transient(hcod_is_position, binary)]
-#[wire_transient(dpcm_noise_nrg)]
-#[wire_transient(hcod_noise_nrg, binary)]
-#[wire_computed(scalefactor)]
-#[wire_computed(is_position)]
-#[wire_computed(noise_nrg)]
-#[wire_transient(pulse_data_present)]
-#[wire_scope(pulse_data)]
-#[wire_transient(tns_data_present)]
-#[wire_scope(tns_data)]
-#[wire_transient(gain_control_data_present)]
-#[wire_scope(spectral_data)]
-#[wire_scope(window)]
-#[wire_computed(codebook)]
-#[wire_computed(first_line)]
+#[wire(
+    id = "individual_channel",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2",
+    semantics = "4.5.2"
+)]
+#[wire_scope(
+    ics_info,
+    doc = "Window sequence, window shape, max_sfb, and grouping metadata (ics_info())."
+)]
+#[wire_transient(
+    ics_reserved_bit,
+    constraint = "4.5.2",
+    note = "Must be 0.",
+    doc = "1-bit reserved flag at the start of ics_info()."
+)]
+#[wire_transient(
+    window_sequence,
+    values = WindowSequence,
+    doc = "2-bit transform block sequence selector (ONLY_LONG, LONG_START, EIGHT_SHORT, LONG_STOP)."
+)]
+#[wire_transient(
+    window_shape,
+    values = WindowShape,
+    doc = "1-bit MDCT window shape selector (Sine or Kaiser-Bessel derived)."
+)]
+#[wire_transient(
+    max_sfb,
+    constraint = "4.5.2",
+    note = "4 bits for EIGHT_SHORT, 6 bits otherwise; must not exceed the band table count.",
+    doc = "Number of active scalefactor bands coded in each window group."
+)]
+#[wire_transient(
+    scale_factor_grouping,
+    binary,
+    clause = "4.5.2.3",
+    doc = "7-bit mask for EIGHT_SHORT grouping consecutive short windows into shared-scalefactor groups (1 merges with prior window)."
+)]
+#[wire_transient(
+    predictor_data_present,
+    constraint = "4.5.2",
+    note = "Must be 0 for AAC-LC.",
+    doc = "1-bit flag indicating frequency-domain prediction data follows in non-LC profiles."
+)]
+#[wire_transient(
+    ms_mask_present,
+    clause = "4.6.8",
+    constraint = "4.6.8",
+    note = "0=none, 1=per-band mask follows, 2=all bands use M/S, 3=reserved.",
+    doc = "2-bit Mid/Side stereo signalling mode in a common-window CPE."
+)]
+#[wire_scope(
+    ms_mask,
+    clause = "4.6.8",
+    doc = "Implementation grouping for one (group, sfb) Mid/Side enable flag when ms_mask_present is 1."
+)]
+#[wire_transient(
+    ms_used,
+    clause = "4.6.8",
+    doc = "1-bit flag enabling Mid/Side stereo decoding for this (group, sfb) band."
+)]
+#[wire_transient(
+    global_gain,
+    doc = "8-bit initial scalefactor baseline (also initializes PNS noise energy at global_gain - 90)."
+)]
+#[wire_scope(
+    section_data,
+    clause = "4.6.3",
+    doc = "Huffman codebook assignment per contiguous section of scalefactor bands (section_data())."
+)]
+#[wire_scope(
+    group,
+    doc = "Implementation grouping for one window group within section_data, scale_factor_data, or spectral_data."
+)]
+#[wire_scope(
+    section,
+    clause = "4.6.3",
+    doc = "Implementation grouping for one contiguous codebook section within a window group."
+)]
+#[wire_transient(
+    sect_cb,
+    clause = "4.6.3",
+    constraint = "4.6.3",
+    note = "0=ZERO, 1..=11=spectral books, 12=reserved, 13=NOISE (PNS), 14..=15=INTENSITY (right common-window CPE only).",
+    doc = "4-bit Huffman codebook or pseudo-codebook selector for this section."
+)]
+#[wire_scope(
+    length_part,
+    clause = "4.6.3",
+    doc = "Implementation grouping for one sect_len_incr escape chunk in a section length."
+)]
+#[wire_transient(
+    sect_len_incr,
+    clause = "4.6.3",
+    unit = "bands",
+    note = "3 bits for EIGHT_SHORT (escape 7), 5 bits otherwise (escape 31); summed until a non-escape chunk.",
+    doc = "Incremental band count added to the current section length."
+)]
+#[wire_computed(
+    sect_start,
+    clause = "4.6.3",
+    unit = "bands",
+    doc = "Starting scalefactor band index of this section, equal to the previous section's sect_end (0 for the first section in a group)."
+)]
+#[wire_computed(
+    sect_end,
+    clause = "4.6.3",
+    unit = "bands",
+    doc = "Exclusive ending scalefactor band index of this section, computed as sect_start plus the sum of its sect_len_incr values."
+)]
+#[wire_scope(
+    scale_factor_data,
+    clause = "4.6.3",
+    doc = "Differentially coded scalefactors, intensity stereo positions, and PNS noise energies (scale_factor_data())."
+)]
+#[wire_scope(
+    sfb,
+    doc = "Implementation grouping for one scalefactor band within a window group."
+)]
+#[wire_transient(
+    hcod_sf,
+    binary,
+    clause = "4.6.3",
+    doc = "Huffman codeword from codebook 0 encoding a signed scalefactor delta (symbol index minus 60)."
+)]
+#[wire_transient(
+    hcod_is_position,
+    binary,
+    clause = "4.6.8",
+    doc = "Huffman codeword from codebook 0 encoding a signed intensity stereo position delta (symbol index minus 60)."
+)]
+#[wire_transient(
+    dpcm_noise_nrg,
+    clause = "4.6.13",
+    doc = "9-bit signed initial PNS noise energy offset (raw value minus 256) added to global_gain - 90 for the first noise band."
+)]
+#[wire_transient(
+    hcod_noise_nrg,
+    binary,
+    clause = "4.6.13",
+    doc = "Huffman codeword from codebook 0 encoding a signed PNS noise energy delta (symbol index minus 60) for subsequent noise bands."
+)]
+#[wire_computed(
+    scalefactor,
+    clause = "4.6.3",
+    doc = "Reconstructed band scalefactor initialized from global_gain and accumulated by adding each hcod_sf delta (valid range 0..=256)."
+)]
+#[wire_computed(
+    is_position,
+    clause = "4.6.8",
+    doc = "Reconstructed intensity stereo position initialized to 0 and accumulated by adding each hcod_is_position delta."
+)]
+#[wire_computed(
+    noise_nrg,
+    clause = "4.6.13",
+    doc = "Reconstructed PNS noise energy initialized to global_gain - 90, offset by dpcm_noise_nrg - 256 on the first noise band, then accumulated with hcod_noise_nrg deltas."
+)]
+#[wire_transient(
+    pulse_data_present,
+    clause = "4.6.3",
+    constraint = "4.6.3",
+    note = "Forbidden for EIGHT_SHORT windows.",
+    doc = "1-bit flag indicating pulse_data() follows."
+)]
+#[wire_scope(
+    pulse_data,
+    clause = "4.6.3",
+    doc = "Pulse escape coding tool (pulse_data()) adding large-amplitude corrections to long-window spectral lines."
+)]
+#[wire_transient(
+    tns_data_present,
+    clause = "4.6.9",
+    doc = "1-bit flag indicating Temporal Noise Shaping filter parameters (tns_data()) follow."
+)]
+#[wire_scope(
+    tns_data,
+    clause = "4.6.9",
+    doc = "Temporal Noise Shaping filter parameters (tns_data())."
+)]
+#[wire_transient(
+    gain_control_data_present,
+    constraint = "4.5.2",
+    note = "Must be 0 for AAC-LC (SSR profile only).",
+    doc = "1-bit flag indicating SSR gain_control_data() follows."
+)]
+#[wire_scope(
+    spectral_data,
+    clause = "4.6.3",
+    doc = "Huffman-coded quantized MDCT spectral coefficients (spectral_data())."
+)]
+#[wire_scope(
+    window,
+    doc = "Implementation grouping for one transform window within a scalefactor band of spectral_data()."
+)]
+#[wire_computed(
+    codebook,
+    clause = "4.6.3",
+    doc = "Effective section codebook (sect_cb) looked up from section_data for this (group, sfb) band."
+)]
+#[wire_computed(
+    first_line,
+    local,
+    unit = "lines",
+    doc = "Zero-based index in the deinterleaved channel buffer, computed as window * window_lines + sfb_offset."
+)]
 struct Fields;
 
 pub(super) struct WindowInfo {

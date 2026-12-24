@@ -182,14 +182,49 @@ impl Decoder {
 // validation has checked the suffix.
 struct Pending<'a>(&'a mut Decoder);
 
+/// Decoded AC-3 sync frame body layout covering BSI, six sequential audio blocks, and auxiliary data bits.
 #[derive(WireSchema)]
-#[wire(id = "frame")]
-#[wire_scope(bits)]
-#[wire_scope(audblk)]
-#[wire_scope(fill)]
-#[wire_scope(user_data)]
-#[wire_scope(word)]
-#[wire_transient(auxbits, hex)]
+#[wire(
+    id = "frame",
+    spec = media_standards::ETSI_TS_102_366_V141,
+    syntax = "4.3",
+    semantics = "4.4"
+)]
+#[wire_scope(
+    bits,
+    local,
+    doc = "MSB bit-stream reader scope over the frame body between the 6-byte header and crc2."
+)]
+#[wire_scope(
+    audblk,
+    doc = "One of six sequential 256-sample coded audio blocks in the sync frame.",
+    syntax = "4.3.3",
+    semantics = "4.4.3"
+)]
+#[wire_scope(
+    fill,
+    doc = "Partition of unused padding bits between the end of audblk[5] and the start of user auxiliary data (or auxdatae when auxdatae is clear).",
+    syntax = "4.3.4",
+    semantics = "4.4.4"
+)]
+#[wire_scope(
+    user_data,
+    doc = "Partition of user auxiliary data bits of length auxdatal positioned immediately before auxdatal.",
+    syntax = "4.3.4",
+    semantics = "4.4.4"
+)]
+#[wire_scope(
+    word,
+    local,
+    doc = "Up-to-64-bit inspection chunk grouping consecutive auxiliary or fill bits."
+)]
+#[wire_transient(
+    auxbits,
+    hex,
+    doc = "Up to 64 bits of auxiliary fill or user data.",
+    syntax = "4.3.4",
+    semantics = "4.4.4"
+)]
 struct Syntax;
 
 impl WireDecodeWith<Pending<'_>> for DecodedFrame {

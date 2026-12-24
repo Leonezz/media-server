@@ -144,8 +144,14 @@ pub struct HeaderContext<'a> {
 #[wire_transient(delta_lf_present)]
 #[wire_transient(delta_lf_res)]
 #[wire_transient(delta_lf_multi)]
-#[wire_computed(coded_lossless)]
-#[wire_computed(all_lossless)]
+#[wire_computed(
+    coded_lossless,
+    doc = "True when every segment has quantizer index zero and all plane quantizer deltas are zero."
+)]
+#[wire_computed(
+    all_lossless,
+    doc = "True when coded_lossless holds and the coded and upscaled widths match."
+)]
 #[wire_scope(loop_filter_params)]
 #[wire_scope(cdef_params)]
 #[wire_scope(lr_params)]

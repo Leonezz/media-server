@@ -5,38 +5,174 @@ use wire_codec::{BitCursor, FieldSpec, WireSchema};
 use super::{DecodeError, Input, RawDataBlock};
 use crate::decode::sbr;
 
+/// Syntax elements of data_stream_element(), fill_element(), extension_payload(), and dynamic_range_info().
 #[derive(WireSchema)]
-#[wire(id = "extensions")]
-#[wire_transient(data_byte_align_flag)]
-#[wire_transient(count)]
-#[wire_transient(esc_count)]
-#[wire_scope(data)]
-#[wire_transient(data_stream_byte, hex)]
-#[wire_scope(extension_payload)]
-#[wire_scope(sbr_extension_data)]
-#[wire_transient(extension_type)]
-#[wire_transient(fill_nibble, hex)]
-#[wire_transient(fill_byte, hex)]
-#[wire_transient(other_bits, binary)]
-#[wire_scope(dynamic_range_info)]
-#[wire_transient(pce_tag_present)]
-#[wire_transient(pce_instance_tag)]
-#[wire_transient(drc_tag_reserved_bits)]
-#[wire_transient(excluded_chns_present)]
-#[wire_scope(excluded_channels)]
-#[wire_transient(exclude_mask, binary)]
-#[wire_transient(additional_excluded_chns)]
-#[wire_transient(drc_bands_present)]
-#[wire_transient(drc_band_incr)]
-#[wire_transient(drc_bands_reserved_bits)]
-#[wire_scope(band)]
-#[wire_transient(drc_band_top)]
-#[wire_transient(prog_ref_level_present)]
-#[wire_transient(prog_ref_level)]
-#[wire_transient(prog_ref_level_reserved_bits)]
-#[wire_scope(control)]
-#[wire_transient(dyn_rng_sgn)]
-#[wire_transient(dyn_rng_ctl)]
+#[wire(
+    id = "extensions",
+    spec = media_standards::ISO_14496_3_2019,
+    syntax = "4.4.2",
+    semantics = "4.5.2"
+)]
+#[wire_transient(
+    data_byte_align_flag,
+    doc = "1-bit DSE flag aligning the bitstream to a byte boundary before data_stream_byte."
+)]
+#[wire_transient(
+    count,
+    unit = "bytes",
+    doc = "Byte count of a DSE (8 bits, 255 escapes to +esc_count) or FIL element (4 bits, 15 escapes to 14 + esc_count)."
+)]
+#[wire_transient(
+    esc_count,
+    unit = "bytes",
+    doc = "8-bit escape count added to count when the base count reaches its escape value (255 for DSE, 15 for FIL)."
+)]
+#[wire_scope(
+    data,
+    doc = "Implementation grouping for one byte or chunk inside DSE, FIL fill bytes, or unrecognized extension payloads."
+)]
+#[wire_transient(
+    data_stream_byte,
+    hex,
+    doc = "One 8-bit ancillary user data byte inside data_stream_element()."
+)]
+#[wire_scope(
+    extension_payload,
+    syntax = "4.4.2.7",
+    doc = "Typed extension payload carried inside fill_element()."
+)]
+#[wire_scope(
+    sbr_extension_data,
+    syntax = "4.4.2.8",
+    semantics = "4.5.2.8",
+    doc = "SBR extension payload (EXT_SBR_DATA or EXT_SBR_DATA_CRC) associated with the immediately preceding SCE or CPE."
+)]
+#[wire_transient(
+    extension_type,
+    syntax = "4.4.2.7",
+    note = "1=EXT_FILL_DATA, 11=EXT_DYNAMIC_RANGE, 13=EXT_SBR_DATA, 14=EXT_SBR_DATA_CRC.",
+    doc = "4-bit extension_payload() type discriminator."
+)]
+#[wire_transient(
+    fill_nibble,
+    hex,
+    syntax = "4.4.2.7",
+    constraint = "4.4.2.7",
+    note = "Must be 0x0.",
+    doc = "4-bit alignment nibble at the start of EXT_FILL_DATA."
+)]
+#[wire_transient(
+    fill_byte,
+    hex,
+    syntax = "4.4.2.7",
+    constraint = "4.4.2.7",
+    note = "Must be 0xA5 (10100101).",
+    doc = "8-bit padding byte inside EXT_FILL_DATA."
+)]
+#[wire_transient(
+    other_bits,
+    binary,
+    syntax = "4.4.2.7",
+    doc = "Opaque bits of EXT_FILL or an unrecognized extension_payload() type skipped within the FIL budget."
+)]
+#[wire_scope(
+    dynamic_range_info,
+    syntax = "4.4.2.7",
+    semantics = "4.5.2.14",
+    doc = "Dynamic Range Control payload (EXT_DYNAMIC_RANGE) carrying band limits, reference level, and gain controls."
+)]
+#[wire_transient(
+    pce_tag_present,
+    semantics = "4.5.2.14",
+    doc = "1-bit flag indicating pce_instance_tag follows to bind this DRC payload to a specific PCE."
+)]
+#[wire_transient(
+    pce_instance_tag,
+    semantics = "4.5.2.14",
+    doc = "4-bit element_instance_tag of the PCE to which this dynamic_range_info() applies."
+)]
+#[wire_transient(
+    drc_tag_reserved_bits,
+    semantics = "4.5.2.14",
+    doc = "4-bit reserved field following pce_instance_tag in dynamic_range_info()."
+)]
+#[wire_transient(
+    excluded_chns_present,
+    semantics = "4.5.2.14",
+    doc = "1-bit flag indicating excluded_channels() bitmasks follow."
+)]
+#[wire_scope(
+    excluded_channels,
+    semantics = "4.5.2.14",
+    doc = "One 8-bit excluded_channels() chunk masking up to 7 audio channels from DRC scaling."
+)]
+#[wire_transient(
+    exclude_mask,
+    binary,
+    semantics = "4.5.2.14",
+    doc = "7-bit channel exclusion mask (bit set excludes the corresponding channel from DRC)."
+)]
+#[wire_transient(
+    additional_excluded_chns,
+    semantics = "4.5.2.14",
+    doc = "1-bit continuation flag indicating another 8-bit excluded_channels() chunk follows."
+)]
+#[wire_transient(
+    drc_bands_present,
+    semantics = "4.5.2.14",
+    doc = "1-bit flag indicating multi-band DRC band definitions follow."
+)]
+#[wire_transient(
+    drc_band_incr,
+    semantics = "4.5.2.14",
+    note = "Total DRC bands is drc_band_incr + 1.",
+    doc = "4-bit count of additional DRC frequency bands beyond the first."
+)]
+#[wire_transient(
+    drc_bands_reserved_bits,
+    semantics = "4.5.2.14",
+    doc = "4-bit reserved field following drc_band_incr."
+)]
+#[wire_scope(
+    band,
+    semantics = "4.5.2.14",
+    doc = "Implementation grouping for one DRC band upper-boundary entry."
+)]
+#[wire_transient(
+    drc_band_top,
+    semantics = "4.5.2.14",
+    doc = "8-bit upper frequency boundary of a DRC band in units of 4 spectral lines (actual top line = 4 * drc_band_top + 3)."
+)]
+#[wire_transient(
+    prog_ref_level_present,
+    semantics = "4.5.2.14",
+    doc = "1-bit flag indicating prog_ref_level follows."
+)]
+#[wire_transient(
+    prog_ref_level,
+    semantics = "4.5.2.14",
+    doc = "7-bit program reference loudness level in steps of -0.25 dB relative to full scale."
+)]
+#[wire_transient(
+    prog_ref_level_reserved_bits,
+    semantics = "4.5.2.14",
+    doc = "1-bit reserved field following prog_ref_level."
+)]
+#[wire_scope(
+    control,
+    semantics = "4.5.2.14",
+    doc = "Implementation grouping for one DRC band's sign and gain control pair."
+)]
+#[wire_transient(
+    dyn_rng_sgn,
+    semantics = "4.5.2.14",
+    doc = "1-bit DRC gain sign: 0 for boost (gain >= 1), 1 for attenuation (gain <= 1)."
+)]
+#[wire_transient(
+    dyn_rng_ctl,
+    semantics = "4.5.2.14",
+    doc = "7-bit DRC gain magnitude encoded in steps of 0.25 dB."
+)]
 struct Fields;
 
 pub(super) fn data(b: &mut impl BitCursor, input: &mut Input<'_>) -> Result<(), DecodeError> {

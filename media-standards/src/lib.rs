@@ -29,7 +29,7 @@ pub fn get(publisher: Publisher, id: &str, edition: &str) -> Option<&'static Spe
 mod tests {
     use std::collections::HashSet;
 
-    use wire_codec::RefRole;
+    use wire_codec::{DocumentKind, RefRole};
 
     use super::*;
 
@@ -52,6 +52,19 @@ mod tests {
         assert_eq!(editions(Publisher::ItuT, "ITU-T H.265").count(), 2);
         assert_eq!(get(Publisher::ItuT, "ITU-T H.265", "latest"), None);
         assert_eq!(get(Publisher::Ietf, "ITU-T H.265", H265_V10.edition), None);
+    }
+
+    #[test]
+    fn publications_retain_their_kind_and_version() {
+        assert_eq!(RFC8216.kind, DocumentKind::Rfc);
+        assert_eq!(HLS_2ND_22.kind, DocumentKind::Draft);
+        assert_eq!(LIBVPX_IVF.kind, DocumentKind::ReferenceImplementation);
+        assert_eq!(QUICKTIME.kind, DocumentKind::TechnicalNote);
+        assert_eq!(IANA_RTP_PARAMETERS.kind, DocumentKind::Registry);
+        assert_eq!(ETSI_TS_102_366_V141.kind, DocumentKind::Specification);
+        for doc in [&ID3V2_2, &ID3V2_3, &ID3V2_4] {
+            assert_eq!(get(Publisher::Id3, "ID3v2", doc.edition), Some(doc));
+        }
     }
 
     #[test]

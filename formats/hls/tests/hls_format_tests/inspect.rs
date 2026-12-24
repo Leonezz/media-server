@@ -644,3 +644,206 @@ seg_10.m4s
         }
     }
 }
+
+#[test]
+fn inspect_report_distinguishes_rfc8216_and_ll_hls_sources_units_and_spans() {
+    use wire_codec::{BitHit, InspectLabel, RefOrigin};
+
+    let master_input = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Main\",CHANNELS=\"6\"
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,FRAME-RATE=30.0,CODECS=\"avc1.64001f\",AUDIO=\"a\"
+720p/index.m3u8
+";
+    let master_report = HlsPlaylist::inspect_text(master_input);
+    assert!(master_report.is_ok(), "tree:\n{}", master_report.tree);
+
+    let media_type = master_report
+        .tree
+        .find_by_path("media_rendition[0].media_type")
+        .unwrap();
+    assert_eq!(&master_input[media_type.span.byte_range()], "AUDIO");
+    assert_eq!(
+        master_report.tree.node_at_bit(media_type.span.start),
+        BitHit::Node(media_type.id)
+    );
+    assert_eq!(media_type.value_info(), MediaType::Audio.value_info());
+    assert!(
+        media_type
+            .semantics()
+            .refs()
+            .all(|r| r.spec == &media_standards::RFC8216)
+    );
+
+    let width = master_report
+        .tree
+        .find_by_path("variant[0].resolution.width")
+        .unwrap();
+    assert_eq!(&master_input[width.span.byte_range()], "1280");
+    assert_eq!(width.desc.unit, Some("px"));
+    assert!(
+        width
+            .semantics()
+            .refs()
+            .all(|r| r.spec == &media_standards::RFC8216)
+    );
+
+    let bandwidth = master_report
+        .tree
+        .find_by_path("variant[0].bandwidth")
+        .unwrap();
+    assert_eq!(bandwidth.desc.unit, Some("bps"));
+    assert!(
+        bandwidth
+            .semantics()
+            .refs()
+            .any(|r| r.spec == &media_standards::RFC8216 && r.clause == Some("4.3.4.2"))
+    );
+
+    let media_input = "\
+#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-PLAYLIST-TYPE:EVENT
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=0.75,HOLD-BACK=6.0,CAN-SKIP-UNTIL=12.0
+#EXT-X-PART-INF:PART-TARGET=0.25
+#EXT-X-SKIP:SKIPPED-SEGMENTS=2
+#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"
+#EXT-X-PART:DURATION=0.25,URI=\"part_12_0.m4s\",INDEPENDENT=YES
+#EXT-X-GAP
+#EXT-X-BYTERANGE:4096@128
+#EXTINF:2.0,seg12
+seg_12.m4s
+#EXT-X-PART:DURATION=0.25,URI=\"part_13_0.m4s\"
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"part_13_1.m4s\",BYTERANGE-START=0,BYTERANGE-LENGTH=512
+#EXT-X-RENDITION-REPORT:URI=\"../low/index.m3u8\",LAST-MSN=13,LAST-PART=0
+";
+    let media_report = HlsPlaylist::inspect_text(media_input);
+    assert!(media_report.is_ok(), "tree:\n{}", media_report.tree);
+
+    // Regular RFC 8216 fields inside mixed MediaPlaylist / MediaSegment carry direct RFC8216 Field refs.
+    for (path, raw, expected_unit, expected_clause) in [
+        ("target_duration", "2", Some("s"), "4.3.3.1"),
+        ("media_sequence", "10", None, "4.3.3.2"),
+        ("playlist_type", "EVENT", None, "4.3.3.5"),
+        ("segment[0].duration", "2.0", Some("s"), "4.3.2.1"),
+    ] {
+        let node = media_report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing `{path}`"));
+        assert_eq!(&media_input[node.span.byte_range()], raw);
+        assert_eq!(node.desc.unit, expected_unit, "{path}");
+        assert!(
+            node.semantics().sources().any(|(origin, r)| {
+                origin == RefOrigin::Field
+                    && r.spec == &media_standards::RFC8216
+                    && r.clause == Some(expected_clause)
+            }),
+            "{path} must cite RFC 8216 §{expected_clause} directly"
+        );
+    }
+    let pt = media_report.tree.find_by_path("playlist_type").unwrap();
+    assert_eq!(pt.value_info(), PlaylistType::Event.value_info());
+
+    let br_len = media_report
+        .tree
+        .find_by_path("segment[0].byte_range.length")
+        .unwrap();
+    assert_eq!(&media_input[br_len.span.byte_range()], "4096");
+    assert_eq!(br_len.desc.unit, Some("bytes"));
+    assert!(
+        br_len
+            .semantics()
+            .refs()
+            .all(|r| r.spec == &media_standards::RFC8216)
+    );
+
+    // LL-HLS / HLS 2nd Edition-only fields must cite HLS_2ND_22 and NEVER inherit RFC8216.
+    for (path, raw, expected_unit, expected_clause) in [
+        (
+            "server_control.part_hold_back",
+            "0.75",
+            Some("s"),
+            "4.4.3.8",
+        ),
+        ("part_inf.part_target", "0.25", Some("s"), "4.4.3.7"),
+        ("skip.skipped_segments", "2", Some("segments"), "4.4.5.2"),
+        ("segment[0].gap", "#EXT-X-GAP", None, "4.4.4.7"),
+        (
+            "segment[0].partial_segment[0].duration",
+            "0.25",
+            Some("s"),
+            "4.4.4.9",
+        ),
+        ("trailing_parts[0].duration", "0.25", Some("s"), "4.4.4.9"),
+        ("preload_hint[0].hint_type", "PART", None, "4.4.5.3"),
+        (
+            "preload_hint[0].byte_range_start",
+            "0",
+            Some("bytes"),
+            "4.4.5.3",
+        ),
+        (
+            "preload_hint[0].byte_range_length",
+            "512",
+            Some("bytes"),
+            "4.4.5.3",
+        ),
+        ("rendition_report[0].last_msn", "13", None, "4.4.5.4"),
+    ] {
+        let node = media_report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing `{path}`"));
+        assert_eq!(&media_input[node.span.byte_range()], raw);
+        assert_eq!(
+            media_report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id),
+            "hit test failed for `{path}`"
+        );
+        assert_eq!(node.desc.unit, expected_unit, "{path}");
+        let sem = node.semantics();
+        assert!(
+            sem.refs().any(
+                |r| r.spec == &media_standards::HLS_2ND_22 && r.clause == Some(expected_clause)
+            ),
+            "{path} must cite HLS_2ND_22 §{expected_clause}"
+        );
+        assert!(
+            !sem.refs().any(|r| r.spec == &media_standards::RFC8216),
+            "{path} must NOT inherit or cite RFC 8216"
+        );
+    }
+
+    // Mixed-container LL-HLS field handles themselves also must not inherit RFC 8216.
+    for ll_scope_path in [
+        "server_control",
+        "part_inf",
+        "skip",
+        "segment[0].partial_segment[0]",
+        "trailing_parts[0]",
+        "preload_hint[0]",
+        "rendition_report[0]",
+    ] {
+        let node = media_report
+            .tree
+            .find_by_path(ll_scope_path)
+            .unwrap_or_else(|| panic!("missing `{ll_scope_path}`"));
+        assert!(
+            !node
+                .semantics()
+                .refs()
+                .any(|r| r.spec == &media_standards::RFC8216),
+            "{ll_scope_path} must NOT inherit RFC 8216"
+        );
+    }
+
+    let hint_type = media_report
+        .tree
+        .find_by_path("preload_hint[0].hint_type")
+        .unwrap();
+    assert_eq!(hint_type.value_info(), PreloadHintType::Part.value_info());
+}

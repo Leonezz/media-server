@@ -228,7 +228,7 @@ mod tests {
         edition: "1",
         title: "Example syntax",
         url: None,
-        anchors: crate::AnchorStyle::Document,
+        kind: crate::DocumentKind::Specification,
     };
     static OTHER: crate::Spec = crate::Spec {
         id: "Other",

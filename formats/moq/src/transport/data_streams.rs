@@ -130,13 +130,48 @@ impl WireEncode for FetchHeader {
 
 /// Opening header of any MOQT unidirectional data stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, WireSchema)]
-#[wire(name = "uni_stream_header")]
-#[wire_transient(stream_type, hex)]
-#[wire_transient(request_id)]
-#[wire_transient(track_alias)]
-#[wire_transient(group_id)]
-#[wire_transient(subgroup_id)]
-#[wire_transient(publisher_priority)]
+#[wire(
+    name = "uni_stream_header",
+    spec = media_standards::MOQT_23,
+    syntax = "11.3.1",
+    reference(spec = media_standards::MOQT_23, clause = "11.4.1", role = syntax)
+)]
+#[wire_transient(
+    stream_type,
+    hex,
+    doc = "Unidirectional stream type varint (0x05 FETCH_HEADER, or 0b0XX1XXXX SUBGROUP_HEADER flags).",
+    note = "SUBGROUP_HEADER sets bit 0x10; bits above 0x3F and SUBGROUP_ID_MODE 0b11 are rejected."
+)]
+#[wire_transient(
+    request_id,
+    direct_only,
+    syntax = "11.4.1",
+    doc = "Request ID correlating a FETCH_HEADER stream to its FETCH request."
+)]
+#[wire_transient(
+    track_alias,
+    direct_only,
+    syntax = "11.3.1",
+    doc = "Track alias identifying the subscribed track for a SUBGROUP_HEADER stream."
+)]
+#[wire_transient(
+    group_id,
+    direct_only,
+    syntax = "11.3.1",
+    doc = "Group ID for all objects delivered on this SUBGROUP_HEADER stream."
+)]
+#[wire_transient(
+    subgroup_id,
+    direct_only,
+    syntax = "11.3.1",
+    doc = "Explicit Subgroup ID present when SUBGROUP_ID_MODE bits equal 0b10."
+)]
+#[wire_transient(
+    publisher_priority,
+    direct_only,
+    syntax = "11.3.1",
+    doc = "Publisher delivery priority byte (0 highest .. 255 lowest), omitted when DEFAULT_PRIORITY (0x20) is set."
+)]
 pub enum UniStreamHeader {
     Subgroup(SubgroupHeader),
     Fetch(FetchHeader),
@@ -283,7 +318,7 @@ impl WireFrame for UniStreamHeader {
     }
 }
 
-/// Normative `Object Status` values when `Payload Length == 0`.
+/// Object status codes used by this implementation. The assignments differ from draft-23.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObjectStatus {
     #[default]
@@ -321,14 +356,35 @@ impl ObjectStatus {
 
 /// Individual object record transmitted along an open `SUBGROUP_HEADER` stream.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "subgroup_object_record")]
-#[wire_transient(prop_len)]
-#[wire_transient(payload_len)]
+#[wire(
+    name = "subgroup_object_record",
+    spec = media_standards::MOQT_23,
+    syntax = "11.3.1"
+)]
+#[wire_transient(
+    prop_len,
+    unit = "bytes",
+    syntax = "11.1.2",
+    doc = "Byte length of the object properties block (present when SUBGROUP_HEADER PROPERTIES bit is set)."
+)]
+#[wire_transient(
+    payload_len,
+    unit = "bytes",
+    doc = "Object payload byte length (0 selects an explicit status varint instead of payload bytes)."
+)]
 pub struct SubgroupObjectRecord {
     /// Delta relative to `prev_object_id + 1` (or absolute `ObjectId` for the first object on stream).
     pub object_id_delta: u64,
+    /// Delta-encoded Key-Value-Pair object properties block (such as LOC properties).
+    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, role = semantics))]
     pub properties: Vec<LocProperty>,
+    /// Object status code encoded when `payload_len` is zero.
+    #[wire(
+        informative = "11.1.1",
+        note = "Local codes 1, 3, 4 and 5 mean missing object, missing group, end of group and end of track. Draft-23 assigns 3 and 4 to end of group and end of track and omits 1 and 5."
+    )]
     pub status: ObjectStatus,
+    /// Raw object payload bytes (present when `payload_len > 0`).
     pub payload: Bytes,
 }
 
@@ -498,16 +554,50 @@ impl WireDecodeWith<bool> for SubgroupObjectRecord {
 
 /// Individual object record transmitted along an open `FETCH_HEADER` (`0x05`) stream.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "fetch_object_record")]
-#[wire_transient(prop_len)]
-#[wire_transient(payload_len)]
+#[wire(
+    name = "fetch_object_record",
+    spec = media_standards::MOQT_14,
+    syntax = "10.4.4",
+    note = "Uses the fixed draft-14 layout with properties in place of extension headers. Draft-23 uses serialization flags and omits Object Status on fetch streams."
+)]
+#[wire_transient(
+    prop_len,
+    unit = "bytes",
+    direct_only,
+    spec = media_standards::MOQT_23,
+    syntax = "8.4",
+    doc = "Byte length of the object properties block."
+)]
+#[wire_transient(
+    payload_len,
+    unit = "bytes",
+    doc = "Object payload byte length (0 selects an explicit status varint instead of payload bytes)."
+)]
 pub struct FetchObjectRecord {
+    /// Group identifier of the fetched object.
     pub group_id: GroupId,
+    /// Subgroup identifier of the fetched object.
     pub subgroup_id: SubgroupId,
+    /// Object identifier within the group.
     pub object_id: ObjectId,
+    /// Publisher delivery priority byte (0 highest .. 255 lowest).
     pub publisher_priority: PublisherPriority,
+    /// Delta-encoded Key-Value-Pair object properties block (such as LOC properties).
+    #[wire(
+        direct_only,
+        spec = media_standards::MOQT_23,
+        syntax = "8.4",
+        semantics = "11.1.2",
+        reference(spec = media_standards::LOC_05, role = semantics)
+    )]
     pub properties: Vec<LocProperty>,
+    /// Object status code encoded when `payload_len` is zero.
+    #[wire(
+        informative = "10.2.1.1",
+        note = "Local codes 3, 4 and 5 mean missing group, end of group and end of track. Draft-14 assigns 3 and 4 to end of group and end of track and omits 5."
+    )]
     pub status: ObjectStatus,
+    /// Raw object payload bytes (present when `payload_len > 0`).
     pub payload: Bytes,
 }
 
@@ -632,17 +722,39 @@ impl WireFrame for FetchObjectRecord {
 
 /// Unreliable QUIC Datagram object framing (`OBJECT_DATAGRAM`, bitfield `0b00X0XXXX`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "object_datagram")]
-#[wire_transient(flags, hex)]
+#[wire(
+    name = "object_datagram",
+    spec = media_standards::MOQT_23,
+    syntax = "11.2.1"
+)]
+#[wire_transient(
+    flags,
+    hex,
+    doc = "OBJECT_DATAGRAM Type Flags bitfield (0x01 Properties, 0x02 EndOfGroup, 0x04 ZeroObjectId, 0x08 DefaultPriority, 0x20 Status).",
+    constraint = "11.2.1",
+    note = "Bit 0x10 and bits above 0x2F are rejected; MOQT draft-23 also forbids combining Status (0x20) with EndOfGroup (0x02)."
+)]
 pub struct ObjectDatagram {
+    /// Track alias identifying the subscribed track.
     pub track_alias: TrackAlias,
+    /// Group identifier of the datagram object.
     pub group_id: GroupId,
+    /// Object identifier (omitted on wire and implicitly 0 when ZeroObjectId bit 0x04 is set).
     pub object_id: Option<ObjectId>,
+    /// Publisher delivery priority byte (0 highest .. 255 lowest), omitted when DefaultPriority bit 0x08 is set.
     pub publisher_priority: Option<PublisherPriority>,
     #[wire(skip)]
     pub end_of_group: bool,
+    /// Length-prefixed object properties block (present when Properties bit 0x01 is set).
+    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, role = semantics))]
     pub properties: Vec<LocProperty>,
+    /// Object status code (present instead of payload when Status bit 0x20 is set).
+    #[wire(
+        informative = "11.1.1",
+        note = "Local codes 1, 3, 4 and 5 mean missing object, missing group, end of group and end of track. Draft-23 assigns 3 and 4 to end of group and end of track and omits 1 and 5."
+    )]
     pub status: ObjectStatus,
+    /// Remaining datagram payload bytes (present when Status bit 0x20 is clear).
     pub payload: Bytes,
 }
 

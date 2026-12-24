@@ -1185,3 +1185,170 @@ fn numeric_diagnostics_point_at_raw_xml_before_entity_expansion() {
     assert_eq!(field.status, NodeStatus::Invalid);
     assert_eq!(field.span.byte_range(), offset..offset + token.len());
 }
+
+#[test]
+fn inspect_report_exposes_iso_23009_1_2022_clauses_units_and_spans() {
+    use wire_codec::{BitHit, InspectLabel};
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="dynamic" profiles="urn:mpeg:dash:profile:cmaf:2019" minBufferTime="PT0.5S">
+  <ServiceDescription id="ll">
+    <Latency target="750" min="250" max="2000"/>
+  </ServiceDescription>
+  <UTCTiming schemeIdUri="urn:mpeg:dash:utc:direct:2014" value="2026-12-24T00:00:00Z"/>
+  <Period id="p0" start="PT0S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4" frameRate="30000/1001" audioSamplingRate="48000">
+      <AudioChannelConfiguration schemeIdUri="urn:mpeg:mpegB:cicp:ChannelConfiguration" value="2"/>
+      <Representation id="main" bandwidth="1500000" codecs="avc1.64001f" width="1280" height="720">
+        <SegmentTemplate timescale="1000" startNumber="1" presentationTimeOffset="500" initialization="init.mp4" media="seg_$Number$.m4s" availabilityTimeOffset="1.75" availabilityTimeComplete="false">
+          <SegmentTimeline>
+            <S t="1000" d="2000" r="-1"/>
+          </SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"#;
+    let report = Mpd::inspect_text(xml);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+
+    let mpd_type = report.tree.find_by_path("mpd_type").unwrap();
+    assert_eq!(&xml[mpd_type.span.byte_range()], "dynamic");
+    assert_eq!(mpd_type.value_info(), MpdType::Dynamic.value_info());
+    assert!(
+        mpd_type
+            .semantics()
+            .refs()
+            .any(|r| r.spec == &media_standards::ISO_23009_1_2022 && r.clause == Some("5.3.1.2"))
+    );
+
+    let seconds = report.tree.find_by_path("min_buffer_time.seconds").unwrap();
+    assert!(
+        seconds.semantics().refs().any(|r| {
+            r.spec == &media_standards::XSD_DATATYPES_10 && r.clause == Some("3.2.6.1")
+        })
+    );
+    for (path, raw, expected_unit, expected_clause) in [
+        ("min_buffer_time.seconds", "PT0.5S", Some("s"), None),
+        (
+            "service_description[0].latency.target_ms",
+            "750",
+            Some("ms"),
+            Some("Annex K.4.2.2"),
+        ),
+        (
+            "utc_timing[0].scheme_id_uri",
+            "urn:mpeg:dash:utc:direct:2014",
+            None,
+            Some("5.8.5.7"),
+        ),
+        (
+            "period[0].adaptation_sets[0].frame_rate",
+            "30000/1001",
+            Some("fps"),
+            Some("5.3.7.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].audio_sampling_rate",
+            "48000",
+            Some("Hz"),
+            Some("5.3.7.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].audio_channel_configurations[0].scheme_id_uri",
+            "urn:mpeg:mpegB:cicp:ChannelConfiguration",
+            None,
+            Some("5.8.5.4"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].bandwidth",
+            "1500000",
+            Some("bps"),
+            Some("5.3.5.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].width",
+            "1280",
+            Some("px"),
+            Some("5.3.7.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].segment_template.timescale",
+            "1000",
+            Some("ticks/s"),
+            Some("5.3.9.2.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].segment_template.presentation_time_offset",
+            "500",
+            Some("ticks"),
+            Some("5.3.9.2.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].segment_template.availability_time_offset",
+            "1.75",
+            Some("s"),
+            Some("5.3.9.2.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].segment_template.availability_time_complete",
+            "false",
+            None,
+            Some("5.3.9.2.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].segment_template.media",
+            "seg_$Number$.m4s",
+            None,
+            Some("5.3.9.4.4"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].segment_template.timeline_entry[0].t",
+            "1000",
+            Some("ticks"),
+            Some("5.3.9.6.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].segment_template.timeline_entry[0].d",
+            "2000",
+            Some("ticks"),
+            Some("5.3.9.6.2"),
+        ),
+        (
+            "period[0].adaptation_sets[0].representations[0].segment_template.timeline_entry[0].r",
+            "-1",
+            None,
+            Some("5.3.9.6.2"),
+        ),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing `{path}`"));
+        assert_eq!(&xml[node.span.byte_range()], raw, "{path}");
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id),
+            "hit test failed for `{path}`"
+        );
+        assert_eq!(node.desc.unit, expected_unit, "{path}");
+        assert!(
+            node.semantics().refs().any(|r| {
+                r.spec == &media_standards::ISO_23009_1_2022 && r.clause == expected_clause
+            }),
+            "{path} must cite ISO/IEC 23009-1:2022 {expected_clause:?}"
+        );
+    }
+
+    let codecs = report
+        .tree
+        .find_by_path("period[0].adaptation_sets[0].representations[0].codecs")
+        .unwrap();
+    assert!(
+        codecs
+            .semantics()
+            .refs()
+            .any(|r| r.spec == &media_standards::RFC6381)
+    );
+}

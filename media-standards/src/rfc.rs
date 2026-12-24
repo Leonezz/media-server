@@ -2,7 +2,7 @@
 //! The number identifies a publication, including an obsolete or historic one.
 //! Updates and replacements receive their own entries.
 
-use wire_codec::{AnchorStyle, Publisher, Spec};
+use wire_codec::{DocumentKind, Publisher, Spec};
 
 macro_rules! rfcs {
     ($(($name:ident, $n:literal, $edition:literal, $title:literal)),* $(,)?) => {
@@ -13,7 +13,7 @@ macro_rules! rfcs {
                 edition: $edition,
                 title: $title,
                 url: Some(concat!("https://www.rfc-editor.org/rfc/rfc", stringify!($n), ".html")),
-                anchors: AnchorStyle::RfcSection,
+                kind: DocumentKind::Rfc,
             };
         )*
         pub const RFCS: &[&Spec] = &[$(&$name),*];

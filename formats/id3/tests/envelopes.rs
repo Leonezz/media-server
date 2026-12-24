@@ -416,3 +416,116 @@ fn id3v1_preserves_text_padding_and_only_splits_a_nonzero_v11_track() {
         NodeStatus::Invalid
     );
 }
+
+#[test]
+fn semantics_pin_each_id3_edition_and_localize_header_footer_and_v1_fields() {
+    use wire_codec::{FieldRole, RefRole};
+
+    // v2.2 compression flag belongs exclusively to ID3v2.2 §3.1.
+    let mut v22 = V22.to_vec();
+    v22[5] = 0x40;
+    let r22 = Id3v2Tag::inspect_slice(&v22);
+    assert!(r22.is_ok(), "{}", r22.tree);
+    let comp = r22.tree.find_by_path("header.flags.compression").unwrap();
+    assert_eq!(comp.span.start, BitPos::new(5, 1));
+    assert_eq!(comp.span.wire_bits(), 1);
+    let comp_refs: Vec<_> = comp
+        .semantics()
+        .refs()
+        .map(|r| (r.spec, r.clause, r.role))
+        .collect();
+    assert_eq!(
+        comp_refs,
+        vec![(&media_standards::ID3V2_2, Some("3.1"), RefRole::Syntax)]
+    );
+
+    // v2.3 extended_header and experimental flags cite ID3v2.4 and ID3v2.3, not v2.2.
+    let v23 = b"ID3\x03\x00\x60\x00\x00\x00\x01\x00";
+    let r23 = Id3v2Tag::inspect_slice(v23);
+    assert!(r23.is_ok(), "{}", r23.tree);
+    for flag in ["header.flags.extended_header", "header.flags.experimental"] {
+        let node = r23.tree.find_by_path(flag).unwrap();
+        let specs: Vec<_> = node.semantics().refs().map(|r| r.spec).collect();
+        assert!(specs.contains(&&media_standards::ID3V2_4));
+        assert!(specs.contains(&&media_standards::ID3V2_3));
+        assert!(!specs.contains(&&media_standards::ID3V2_2));
+    }
+
+    // v2.4 footer flag, footer scope, synchsafe high_bit, and derived body_size.
+    let r24 = Id3v2Tag::inspect_slice(V24);
+    assert!(r24.is_ok(), "{}", r24.tree);
+    let footer_flag = r24.tree.find_by_path("header.flags.footer").unwrap();
+    assert_eq!(footer_flag.span.start, BitPos::new(5, 3));
+    assert!(
+        footer_flag
+            .semantics()
+            .refs()
+            .all(|r| r.spec == &media_standards::ID3V2_4)
+    );
+    assert!(
+        footer_flag
+            .semantics()
+            .refs()
+            .any(|r| r.clause == Some("3.4") && r.role == RefRole::Semantics)
+    );
+    let footer_scope = r24.tree.find_by_path("footer").unwrap();
+    assert_eq!(footer_scope.span.byte_range(), 23..33);
+    assert_eq!(
+        footer_scope
+            .semantics()
+            .refs()
+            .map(|r| (r.spec, r.clause, r.role))
+            .collect::<Vec<_>>(),
+        vec![(&media_standards::ID3V2_4, Some("3.4"), RefRole::Syntax)]
+    );
+    let high_bit = r24
+        .tree
+        .find_by_path("header.synchsafe_size.octet[3].high_bit")
+        .unwrap();
+    assert_eq!(high_bit.span.start, BitPos::new(9, 0));
+    assert!(high_bit.semantics().refs().any(|r| {
+        r.spec == &media_standards::ID3V2_4
+            && r.clause == Some("6.2")
+            && r.role == RefRole::Constraint
+    }));
+    let body_size = r24.tree.find_by_path("header.body_size").unwrap();
+    assert_eq!(body_size.role(), FieldRole::Computed);
+    assert_eq!(body_size.span.wire_bits(), 0);
+    assert_eq!(body_size.desc.unit, Some("bytes"));
+    assert!(
+        body_size
+            .semantics()
+            .refs()
+            .any(|r| r.spec == &media_standards::ID3V2_4 && r.clause == Some("6.2"))
+    );
+
+    // ID3v1.1 trailer fields cite ID3V1 and localize separator/track/genre.
+    let mut v1 = [0u8; 128];
+    v1[..3].copy_from_slice(b"TAG");
+    v1[125] = 0;
+    v1[126] = 4;
+    v1[127] = 12;
+    let rv1 = Id3v1Tag::inspect_slice(&v1);
+    assert!(rv1.is_ok(), "{}", rv1.tree);
+    for (path, range) in [
+        ("signature", 0..3),
+        ("title", 3..33),
+        ("separator", 125..126),
+        ("track", 126..127),
+        ("genre", 127..128),
+    ] {
+        let node = rv1.tree.find_by_path(path).unwrap();
+        assert_eq!(node.span.byte_range(), range);
+        assert_eq!(
+            rv1.tree.node_at_bit(BitPos::from_byte(range.start)),
+            BitHit::Node(node.id)
+        );
+        assert_eq!(
+            node.semantics()
+                .refs()
+                .map(|r| (r.spec, r.clause, r.role))
+                .collect::<Vec<_>>(),
+            vec![(&media_standards::ID3V1, None, RefRole::Syntax)]
+        );
+    }
+}

@@ -31,20 +31,34 @@ use super::enhanced::ex_audio::ex_audio_header::ExAudioTagHeader;
 /// Formats 7, 8, 14, and 15 are reserved
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
+#[inspect(table = "flv.sound_format", spec = media_standards::FLV_10_1, clause = "Annex E.4.2.1")]
 pub enum SoundFormat {
+    /// Uncompressed linear PCM, platform endian.
     LinearPCM = 0,
+    /// Adaptive Differential Pulse-Code Modulation (ADPCM).
     ADPCM = 1,
+    /// MPEG-1/2 Audio Layer III (MP3).
     MP3 = 2,
+    /// Uncompressed linear PCM, little endian.
     LinearPCMLittleEndian = 3,
+    /// Nellymoser 16 kHz mono.
     NellyMoser16KHZ = 4,
+    /// Nellymoser 8 kHz mono.
     NellyMoser8KHZ = 5,
+    /// Nellymoser audio.
     NellyMoser = 6,
-    G711ALawLogarithmicPCM = 7,  // reserved
-    G711MULawLogarithmicPCM = 8, // reserved
+    /// G.711 A-law logarithmic PCM (reserved for internal Flash Player use).
+    G711ALawLogarithmicPCM = 7,
+    /// G.711 mu-law logarithmic PCM (reserved for internal Flash Player use).
+    G711MULawLogarithmicPCM = 8,
+    /// Advanced Audio Coding (AAC); requires an AACPacketType byte.
     #[default]
     AAC = 10,
+    /// Speex speech audio.
     Speex = 11,
-    MP38KHZ = 14, // reserved,
+    /// MP3 at 8 kHz (reserved for internal Flash Player use).
+    MP38KHZ = 14,
+    /// Device-specific sound (reserved for internal Flash Player use).
     DeviceSpecific = 15,
 }
 
@@ -84,10 +98,15 @@ impl TryFrom<u8> for SoundFormat {
 /// 3 = 44 kHz
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
+#[inspect(table = "flv.sound_rate", spec = media_standards::FLV_10_1, clause = "Annex E.4.2.1")]
 pub enum SoundRate {
+    /// 5.5 kHz nominal sampling rate.
     KHZ5D5 = 0,
+    /// 11 kHz nominal sampling rate.
     KHZ11 = 1,
+    /// 22 kHz nominal sampling rate.
     KHZ22 = 2,
+    /// 44 kHz nominal sampling rate (mandatory nominal value for AAC).
     #[default]
     KHZ44 = 3,
 }
@@ -141,8 +160,11 @@ impl TryFrom<u8> for SoundRate {
 /// 1 = 16-bit samples
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
+#[inspect(table = "flv.sound_size", spec = media_standards::FLV_10_1, clause = "Annex E.4.2.1")]
 pub enum SoundSize {
+    /// 8-bit uncompressed audio samples.
     Bit8 = 0,
+    /// 16-bit uncompressed audio samples.
     #[default]
     Bit16 = 1,
 }
@@ -188,8 +210,11 @@ impl From<u8> for SoundSize {
 /// 1 = Stereo sound
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, InspectLabel)]
+#[inspect(table = "flv.sound_type", spec = media_standards::FLV_10_1, clause = "Annex E.4.2.1")]
 pub enum SoundType {
+    /// Mono (single-channel) audio.
     Mono = 0,
+    /// Stereo (two-channel) audio (mandatory nominal value for AAC).
     #[default]
     Stereo = 1,
 }
@@ -258,14 +283,27 @@ impl From<u8> for AACPacketType {
     }
 }
 
+/// Legacy FLV audio tag header preceding legacy sound data.
 #[derive(Debug, Clone, Copy, Default, WireSchema)]
 #[wire(name = "legacy_audio_tag_header", spec = media_standards::FLV_10_1, syntax = "Annex E.4.2.1")]
-#[wire_scope(flags)]
+#[wire_scope(
+    flags,
+    doc = "Packed audio descriptor byte carrying SoundFormat, SoundRate, SoundSize, and SoundType."
+)]
 pub struct LegacyAudioTagHeader {
+    /// 4-bit legacy audio codec identifier; value 9 is reserved for Enhanced RTMP v2 ExAudioTagHeader.
+    #[wire(values = SoundFormat)]
     pub sound_format: SoundFormat,
+    /// 2-bit nominal sampling rate code (always 3 / 44 kHz for AAC).
+    #[wire(values = SoundRate)]
     pub sound_rate: SoundRate,
+    /// 1-bit uncompressed sample bit depth indicator (0 = 8-bit, 1 = 16-bit).
+    #[wire(values = SoundSize)]
     pub sound_size: SoundSize,
+    /// 1-bit channel count indicator (0 = mono, 1 = stereo; always 1 for AAC).
+    #[wire(values = SoundType)]
     pub sound_type: SoundType,
+    /// AAC packet subtype present only when SoundFormat is 10 (AAC).
     #[wire(values = AACPacketType)]
     pub aac_packet_type: Option<AACPacketType>,
 }
@@ -358,9 +396,20 @@ impl LegacyAudioTagHeader {
     }
 }
 
+/// FLV audio tag header dispatching between legacy SoundFormat flags and Enhanced RTMP v2 ExAudioTagHeader.
 #[derive(Debug, WireSchema)]
-#[wire(name = "audio_tag_header")]
-#[wire_transient(enhanced)]
+#[wire(
+    name = "audio_tag_header",
+    spec = media_standards::FLV_10_1,
+    syntax = "Annex E.4.2.1",
+    reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)
+)]
+#[wire_transient(
+    enhanced,
+    direct_only,
+    doc = "Enhanced RTMP v2 extended audio tag header entered when SoundFormat equals 9.",
+    reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)
+)]
 pub enum AudioTagHeader {
     Legacy(LegacyAudioTagHeader),
     Enhanced(ExAudioTagHeader),

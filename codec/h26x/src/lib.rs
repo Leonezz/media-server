@@ -61,40 +61,264 @@ pub type SeiReader<'a> = InspectBitReader<OwnedRbspBitReader<&'a [u8]>>;
 type Bits<'a> = SeiReader<'a>;
 
 #[derive(WireSchema)]
-#[wire(name = "aud_rbsp")]
-#[wire_transient(primary_pic_type)]
-#[wire_transient(pic_type)]
+#[wire(
+    name = "aud_rbsp",
+    doc = "Access unit delimiter RBSP shared carrier for AVC and HEVC.",
+    spec = media_standards::H264_V15,
+    syntax = "7.3.2.4",
+    semantics = "7.4.2.4",
+    reference(spec = media_standards::H265_V10, clause = "7.3.2.5", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "7.4.3.5", role = semantics)
+)]
+#[wire_transient(
+    primary_pic_type,
+    direct_only,
+    doc = "Slice types permitted in the primary coded picture of this AVC access unit.",
+    note = "3-bit code 0..=7 per AVC Table 7-5 (I, P, B, SI, and SP combinations).",
+    spec = media_standards::H264_V15,
+    syntax = "7.3.2.4",
+    semantics = "7.4.2.4",
+    table = "Table 7-5"
+)]
+#[wire_transient(
+    pic_type,
+    direct_only,
+    doc = "Slice types permitted in the coded pictures of this HEVC access unit.",
+    note = "3-bit code 0..=2 (I; P/I; B/P/I); values 3..=7 are reserved in HEVC Table 7-2.",
+    spec = media_standards::H265_V10,
+    syntax = "7.3.2.5",
+    semantics = "7.4.3.5",
+    table = "Table 7-2",
+    constraint = "7.4.3.5"
+)]
 struct Aud;
 
 #[derive(WireSchema)]
-#[wire(name = "sei_rbsp")]
-#[wire_scope(message)]
-#[wire_transient(payload_type)]
-#[wire_transient(payload_size, unit = "bytes")]
-#[wire_scope(payload)]
-#[wire_transient(payload_bytes)]
-#[wire_transient(payload_bits)]
-#[wire_transient(reserved_payload_extension_data)]
-#[wire_transient(payload_bit_equal_to_one)]
-#[wire_transient(payload_bit_equal_to_zero)]
-#[wire_computed(timing_context)]
-#[wire_transient(user_data_payload_byte)]
-#[wire_scope(display_primaries)]
-#[wire_transient(display_primaries_x)]
-#[wire_transient(display_primaries_y)]
-#[wire_transient(white_point_x)]
-#[wire_transient(white_point_y)]
-#[wire_transient(max_display_mastering_luminance)]
-#[wire_transient(min_display_mastering_luminance)]
-#[wire_transient(max_content_light_level)]
-#[wire_transient(max_pic_average_light_level)]
+#[wire(
+    name = "sei_rbsp",
+    doc = "Supplemental enhancement information RBSP containing one or more SEI messages.",
+    spec = media_standards::H264_V15,
+    syntax = "7.3.2.3",
+    semantics = "7.4.2.3",
+    reference(spec = media_standards::H265_V10, clause = "7.3.2.4", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "7.4.3.4", role = semantics)
+)]
+#[wire_scope(
+    message,
+    doc = "Single SEI message with extended payload type, byte size, and bounded payload.",
+    syntax = "7.3.2.3.1",
+    semantics = "7.4.2.3.1",
+    reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "7.4.6", role = semantics)
+)]
+#[wire_transient(
+    payload_type,
+    doc = "SEI payload type summed from zero or more 0xFF extension bytes plus a final byte below 0xFF.",
+    note = "Selects the syntax inside sei_payload(); common shared types are 0, 1, 4, 5, 6, 137, and 144.",
+    syntax = "7.3.2.3.1",
+    semantics = "7.4.2.3.1",
+    reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "7.4.6", role = semantics)
+)]
+#[wire_transient(
+    payload_size,
+    unit = "bytes",
+    doc = "Declared RBSP byte length of sei_payload(), excluding emulation-prevention bytes.",
+    note = "Encoded as zero or more 0xFF bytes summed with a final byte below 0xFF.",
+    syntax = "7.3.2.3.1",
+    semantics = "7.4.2.3.1",
+    reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "7.4.6", role = semantics)
+)]
+#[wire_scope(
+    payload,
+    doc = "Bounded SEI message payload dispatched by payload_type.",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    payload_bytes,
+    doc = "Unparsed byte-aligned remainder of an SEI payload.",
+    note = "Preserves raw wire range for unknown payload types or messages awaiting SPS context.",
+    syntax = "Annex D.1",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax)
+)]
+#[wire_transient(
+    payload_bits,
+    doc = "Unparsed sub-byte bits remaining before byte alignment inside an SEI payload.",
+    note = "Preserves trailing bits when payload decoding stops mid-byte without full context.",
+    syntax = "Annex D.1",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax)
+)]
+#[wire_transient(
+    reserved_payload_extension_data,
+    doc = "Forward-compatible reserved extension bits trailing a recognized SEI payload.",
+    note = "Consumes all extra payload bits before the final alignment 1-bit.",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    payload_bit_equal_to_one,
+    doc = "Mandatory 1-bit separating SEI payload or extension data from byte-alignment zero bits.",
+    note = "Must be equal to 1 (bit_equal_to_one in AVC Annex D.1; payload_bit_equal_to_one in HEVC Annex D.2).",
+    syntax = "Annex D.1",
+    constraint = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = constraint)
+)]
+#[wire_transient(
+    payload_bit_equal_to_zero,
+    doc = "Zero padding bits aligning a non-byte-aligned SEI payload to a byte boundary.",
+    note = "Each bit must be equal to 0 (bit_equal_to_zero in AVC Annex D.1; payload_bit_equal_to_zero in HEVC Annex D.2).",
+    syntax = "Annex D.1",
+    constraint = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = constraint)
+)]
+#[wire_computed(
+    timing_context,
+    local,
+    doc = "Inspector note indicating that buffering_period (type 0) or pic_timing (type 1) awaits an unambiguous SPS timing layout.",
+    note = "Derived from payload_type and caller-supplied active SPS VUI/HRD parameters; occupies zero wire bits."
+)]
+#[wire_transient(
+    user_data_payload_byte,
+    doc = "Opaque payload bytes remaining in a registered T.35 (type 4) or unregistered (type 5) user-data SEI message.",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_scope(
+    display_primaries,
+    doc = "Mastering display CIE 1931 chromaticity primary pair (index 0=green, 1=blue, 2=red for RGB displays).",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    display_primaries_x,
+    unit = "0.00002",
+    doc = "Normalized CIE 1931 x chromaticity coordinate of mastering display primary c.",
+    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    display_primaries_y,
+    unit = "0.00002",
+    doc = "Normalized CIE 1931 y chromaticity coordinate of mastering display primary c.",
+    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    white_point_x,
+    unit = "0.00002",
+    doc = "Normalized CIE 1931 x chromaticity coordinate of the mastering display white point.",
+    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    white_point_y,
+    unit = "0.00002",
+    doc = "Normalized CIE 1931 y chromaticity coordinate of the mastering display white point.",
+    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    max_display_mastering_luminance,
+    unit = "0.0001 cd/m^2",
+    doc = "Nominal maximum luminance of the mastering display.",
+    note = "32-bit unsigned value in units of 0.0001 cd/m^2; must exceed min_display_mastering_luminance.",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    min_display_mastering_luminance,
+    unit = "0.0001 cd/m^2",
+    doc = "Nominal minimum luminance of the mastering display.",
+    note = "32-bit unsigned value in units of 0.0001 cd/m^2; must be less than max_display_mastering_luminance.",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    max_content_light_level,
+    unit = "cd/m^2",
+    doc = "Upper bound for the maximum light level of any single sample in the video sequence (MaxCLL).",
+    note = "16-bit unsigned value in cd/m^2; 0 indicates that no maximum is signaled.",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
+#[wire_transient(
+    max_pic_average_light_level,
+    unit = "cd/m^2",
+    doc = "Upper bound for the maximum frame-average light level across the video sequence (MaxFALL).",
+    note = "16-bit unsigned value in cd/m^2; 0 indicates that no maximum is signaled.",
+    syntax = "Annex D.1",
+    semantics = "Annex D.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+)]
 struct Sei;
 
 #[derive(WireSchema)]
-#[wire(name = "rbsp_trailing_bits")]
-#[wire_transient(rbsp_stop_one_bit)]
-#[wire_transient(rbsp_alignment_zero_bit)]
-#[wire_transient(trailing_zero_8bits)]
+#[wire(
+    name = "rbsp_trailing_bits",
+    doc = "RBSP termination stop bit and byte-alignment zero padding.",
+    spec = media_standards::H264_V15,
+    syntax = "7.3.2.11",
+    semantics = "7.4.2.11",
+    reference(spec = media_standards::H265_V10, clause = "7.3.2.11", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "7.4.3.11", role = semantics)
+)]
+#[wire_transient(
+    rbsp_stop_one_bit,
+    doc = "Final 1-bit terminating the RBSP string of data bits.",
+    note = "Must be equal to 1.",
+    constraint = "7.4.2.11",
+    reference(spec = media_standards::H265_V10, clause = "7.4.3.11", role = constraint)
+)]
+#[wire_transient(
+    rbsp_alignment_zero_bit,
+    doc = "Zero padding bits appended after rbsp_stop_one_bit to reach the next byte boundary.",
+    note = "Each bit must be equal to 0.",
+    constraint = "7.4.2.11",
+    reference(spec = media_standards::H265_V10, clause = "7.4.3.11", role = constraint)
+)]
+#[wire_transient(
+    trailing_zero_8bits,
+    direct_only,
+    doc = "Annex B zero padding bytes following rbsp_trailing_bits() outside the RBSP syntax.",
+    note = "Each byte must be 0x00.",
+    syntax = "Annex B.1.1",
+    semantics = "Annex B.1.2",
+    constraint = "Annex B.1.2",
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.1", role = syntax),
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = semantics),
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = constraint)
+)]
 struct Trailing;
 
 struct PictureType(&'static str);
@@ -860,5 +1084,175 @@ mod tests {
         );
         assert!(!inspect_sei(&[]).diagnostics.is_empty());
         assert!(!inspect_sei(&[0x80]).diagnostics.is_empty());
+    }
+
+    #[test]
+    fn annex_b_framing_reports_both_byte_stream_definitions() {
+        use crate::annexb::AnnexB;
+        use wire_codec::WireInspectWith;
+
+        // Annex B framing cites both AVC and HEVC byte-stream clauses.
+        let annexb = AnnexB::inspect_slice_with(&[0, 0, 0, 1, 0x09, 0xf0, 0], 4..6);
+        assert!(annexb.parsed.is_ok());
+        let sc_refs: Vec<_> = node(&annexb.tree, "start_code")
+            .semantics()
+            .refs()
+            .map(|r| r.citation())
+            .collect();
+        assert!(sc_refs.iter().any(|c| c == "ITU-T H.264 Annex B.1.1"));
+        assert!(sc_refs.iter().any(|c| c == "ITU-T H.265 Annex B.2.1"));
+        assert!(
+            node(&annexb.tree, "trailing_zero_8bits")
+                .semantics()
+                .field
+                .semantics
+                .note
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn delimiters_keep_picture_types_separate_from_annex_b_padding() {
+        use wire_codec::CitationPolicy;
+
+        let avc_aud = inspect_aud(&[0xf0, 0], false);
+        let avc_pic = node(&avc_aud, "primary_pic_type").semantics();
+        assert_eq!(
+            avc_pic.field.semantics.citation_policy,
+            CitationPolicy::DirectOnly
+        );
+        let avc_refs: Vec<_> = avc_pic.refs().map(|r| r.citation()).collect();
+        assert!(avc_refs.iter().all(|c| c.starts_with("ITU-T H.264")));
+        assert!(avc_refs.iter().any(|c| c == "ITU-T H.264 Table 7-5"));
+        let tz_refs: Vec<_> = node(&avc_aud, "trailing_zero_8bits")
+            .semantics()
+            .refs()
+            .map(|r| r.citation())
+            .collect();
+        assert!(tz_refs.iter().any(|c| c == "ITU-T H.264 Annex B.1.1"));
+        assert!(tz_refs.iter().any(|c| c == "ITU-T H.265 Annex B.2.1"));
+        assert!(!tz_refs.iter().any(|c| c.contains("7.3.2.11")));
+
+        let hevc_aud = inspect_aud(&[0x50], true);
+        let hevc_pic = node(&hevc_aud, "pic_type").semantics();
+        assert_eq!(
+            hevc_pic.field.semantics.citation_policy,
+            CitationPolicy::DirectOnly
+        );
+        let hevc_refs: Vec<_> = hevc_pic.refs().map(|r| r.citation()).collect();
+        assert!(hevc_refs.iter().all(|c| c.starts_with("ITU-T H.265")));
+        assert!(hevc_refs.iter().any(|c| c == "ITU-T H.265 Table 7-2"));
+    }
+
+    #[test]
+    fn sei_timing_diagnostic_is_local_but_hdr_values_cite_annex_d() {
+        use wire_codec::CitationPolicy;
+
+        let timing_tree = inspect_sei(&[1, 1, 0x00, 0x80]);
+        let timing_sem = node(&timing_tree, "message[0].payload.timing_context").semantics();
+        assert_eq!(
+            timing_sem.field.semantics.citation_policy,
+            CitationPolicy::Local
+        );
+        assert_eq!(timing_sem.refs().count(), 0);
+
+        // HDR SEI units and Annex D citations.
+        let mut hdr_rbsp = vec![137, 24];
+        for xy in 1u16..=8 {
+            hdr_rbsp.extend(xy.to_be_bytes());
+        }
+        hdr_rbsp.extend(10_000_000u32.to_be_bytes());
+        hdr_rbsp.extend(1u32.to_be_bytes());
+        hdr_rbsp.extend([144, 4, 3, 0xe8, 1, 0x90, 0x80]);
+        let hdr_tree = inspect_sei(&rbsp_vec_to_ebsp_bytes(hdr_rbsp));
+        let px = node(&hdr_tree, "display_primaries[0].display_primaries_x");
+        assert_eq!(px.desc.unit, Some("0.00002"));
+        assert_eq!(
+            px.semantics().refs().next().unwrap().citation(),
+            "ITU-T H.264 Annex D.1"
+        );
+        assert_eq!(
+            node(&hdr_tree, "max_display_mastering_luminance").desc.unit,
+            Some("0.0001 cd/m^2")
+        );
+        assert_eq!(
+            node(&hdr_tree, "max_content_light_level").desc.unit,
+            Some("cd/m^2")
+        );
+    }
+
+    #[test]
+    fn registered_captions_cite_their_external_sources_and_encoder_text_is_local() {
+        use wire_codec::CitationPolicy;
+
+        let mut user_rbsp = vec![4, 14, 0xb5, 0, 0x31];
+        user_rbsp.extend(b"GA94");
+        user_rbsp.extend([3, 0xc1, 0xff, 0xfc, 0x94, 0x2c, 0xff]);
+        user_rbsp.extend([5, 21]);
+        user_rbsp.extend(0xdc45e9bd_e6d9_48b7_962c_d820d923eeefu128.to_be_bytes());
+        user_rbsp.extend(b"x264\0");
+        user_rbsp.push(0x80);
+        let user_tree = inspect_sei(&rbsp_vec_to_ebsp_bytes(user_rbsp));
+        for cited in ["itu_t_t35_country_code", "uuid_iso_iec_11578"] {
+            let refs: Vec<_> = node(&user_tree, cited)
+                .semantics()
+                .refs()
+                .map(|r| r.citation())
+                .collect();
+            assert!(refs.iter().any(|c| c == "ITU-T H.264 Annex D.1"), "{cited}");
+            assert!(refs.iter().any(|c| c == "ITU-T H.265 Annex D.2"), "{cited}");
+        }
+        assert_eq!(
+            node(&user_tree, "encoder_info")
+                .semantics()
+                .field
+                .semantics
+                .citation_policy,
+            CitationPolicy::Local
+        );
+        assert!(
+            node(&user_tree, "encoder_info")
+                .semantics()
+                .refs()
+                .next()
+                .is_none()
+        );
+        for (external, spec, clause) in [
+            (
+                "itu_t_t35_country_code",
+                &media_standards::T35_2000,
+                "Annex A",
+            ),
+            ("itu_t_t35_provider_code", &media_standards::T35_2000, "3.2"),
+            (
+                "itu_t_t35_provider_code",
+                &media_standards::SCTE_128_1_2013,
+                "8.1",
+            ),
+            (
+                "user_identifier",
+                &media_standards::ATSC_A53_4_2007,
+                "6.2.3",
+            ),
+            ("cc_data", &media_standards::ATSC_A53_4_2007, "Table 6.7"),
+            ("cc_count", &media_standards::ATSC_A53_4_2007, "6.2.3.1"),
+            (
+                "cc_construct[0].cc_valid",
+                &media_standards::ATSC_A53_4_2007,
+                "6.2.3.1",
+            ),
+        ] {
+            let sem = node(&user_tree, external).semantics();
+            assert!(sem.field.semantics.summary.is_some(), "{external}");
+            assert!(
+                sem.refs()
+                    .any(|r| r.spec == spec && r.clause == Some(clause)),
+                "{external}"
+            );
+            assert!(
+                !sem.sources()
+                    .any(|(origin, _)| origin == wire_codec::RefOrigin::Schema)
+            );
+        }
     }
 }

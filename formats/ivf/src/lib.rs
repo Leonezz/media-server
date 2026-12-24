@@ -44,19 +44,46 @@ pub struct IvfTimeBase {
     pub denominator: NonZeroU32,
 }
 
+/// Little-endian IVF file header (32-byte standard prefix plus optional extension bytes).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ivf_header")]
-#[wire_transient(signature)]
-#[wire_transient(header_size, unit = "bytes")]
+#[wire(
+    name = "ivf_header",
+    reference(spec = media_standards::LIBVPX_IVF, role = syntax)
+)]
+#[wire_transient(
+    signature,
+    doc = "4-byte ASCII magic signature identifying an IVF file.",
+    note = "Must be the four ASCII bytes DKIF."
+)]
+#[wire_transient(
+    header_size,
+    unit = "bytes",
+    doc = "16-bit little-endian total header byte length including any extension bytes.",
+    note = "Must be at least 32 bytes; standard libvpx headers are 32 bytes."
+)]
 pub struct IvfHeader {
+    /// 16-bit little-endian IVF format version (conventionally 0).
+    #[wire(note = "Reference encoders write 0.")]
     pub version: u16,
+    /// 4-byte ASCII codec FourCC identifying the elementary video stream (for example VP80, VP90, or AV01).
     pub fourcc: [u8; 4],
+    /// 16-bit little-endian coded video frame width.
+    #[wire(unit = "px")]
     pub width: u16,
+    /// 16-bit little-endian coded video frame height.
+    #[wire(unit = "px")]
     pub height: u16,
+    /// 32-bit little-endian timebase denominator (ticks per second / frame-rate numerator).
+    #[wire(note = "Must be nonzero to form a valid time base for timestamp conversion.")]
     pub timebase_denominator: u32,
+    /// 32-bit little-endian timebase numerator (tick duration numerator / frame-rate denominator).
+    #[wire(note = "Must be nonzero to form a valid time base for timestamp conversion.")]
     pub timebase_numerator: u32,
+    /// 32-bit little-endian declared number of frames in the file (may be 0 when unknown).
     pub frame_count: u32,
+    /// 32-bit little-endian unused header field, conventionally zero.
     pub reserved: u32,
+    /// Optional trailing header bytes beyond the 32-byte base header when header_size exceeds 32.
     pub extension: Bytes,
 }
 
@@ -160,13 +187,17 @@ impl WireEncode for IvfHeader {
     }
 }
 
-/// Decode this prefix alone to retain the declared size and timestamp when
-/// the capture ends partway through the payload.
+/// 12-byte little-endian IVF frame prefix declaring payload length and presentation timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "ivf_frame_header")]
+#[wire(
+    name = "ivf_frame_header",
+    reference(spec = media_standards::LIBVPX_IVF, role = syntax)
+)]
 pub struct IvfFrameHeader {
+    /// 32-bit little-endian byte length of the compressed frame payload following this 12-byte header.
     #[wire(unit = "bytes")]
     pub frame_size: u32,
+    /// 64-bit little-endian presentation timestamp measured in file-header timebase ticks.
     #[wire(unit = "ticks")]
     pub timestamp: u64,
 }
@@ -189,11 +220,16 @@ impl WireDecode for IvfFrameHeader {
     }
 }
 
+/// IVF frame record consisting of a 12-byte frame header followed by raw compressed video bytes.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ivf_frame")]
+#[wire(
+    name = "ivf_frame",
+    reference(spec = media_standards::LIBVPX_IVF, role = syntax)
+)]
 pub struct IvfFrame {
     #[wire(skip)]
     pub timestamp: u64,
+    /// Raw compressed video bitstream payload of length frame_size immediately following the 12-byte frame header.
     pub payload: Bytes,
 }
 
@@ -390,5 +426,60 @@ mod tests {
             IvfFrame::inspect_slice(&concatenated).parsed,
             Err(WireCodecError::TrailingBytes(15))
         ));
+    }
+
+    #[test]
+    fn semantics_cite_libvpx_reference_for_header_and_frame_fields() {
+        use wire_codec::RefRole;
+
+        let header = IvfHeader::inspect_slice(HEADER);
+        assert!(header.is_ok(), "{}", header.tree);
+        for (path, range, unit) in [
+            ("signature", 0..4, None),
+            ("header_size", 6..8, Some("bytes")),
+            ("fourcc", 8..12, None),
+            ("width", 12..14, Some("px")),
+            ("height", 14..16, Some("px")),
+            ("timebase_denominator", 16..20, None),
+            ("extension", 32..34, None),
+        ] {
+            let node = header.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.desc.unit, unit);
+            assert_eq!(
+                header.tree.node_at_bit(BitPos::from_byte(range.start)),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(
+                node.semantics()
+                    .refs()
+                    .map(|r| (r.spec, r.clause, r.role))
+                    .collect::<Vec<_>>(),
+                vec![(&media_standards::LIBVPX_IVF, None, RefRole::Syntax)]
+            );
+        }
+
+        let frame = IvfFrame::inspect_slice(FRAME);
+        assert!(frame.is_ok(), "{}", frame.tree);
+        for (path, range, unit) in [
+            ("frame_size", 0..4, Some("bytes")),
+            ("timestamp", 4..12, Some("ticks")),
+            ("payload", 12..15, None),
+        ] {
+            let node = frame.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.desc.unit, unit);
+            assert_eq!(
+                frame.tree.node_at_bit(BitPos::from_byte(range.start)),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(
+                node.semantics()
+                    .refs()
+                    .map(|r| (r.spec, r.clause, r.role))
+                    .collect::<Vec<_>>(),
+                vec![(&media_standards::LIBVPX_IVF, None, RefRole::Syntax)]
+            );
+        }
     }
 }

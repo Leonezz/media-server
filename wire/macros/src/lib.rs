@@ -348,6 +348,9 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///   - Fields and roots may declare `clause`, `constraint`, `note` or `values = MyEnum`.
 ///     Use `reference(spec = path::OTHER, clause = "4", role = semantics)`
 ///     for another document. A bare spec cites the complete document.
+///   - Use `local` with a summary for a project-defined grouping or diagnostic.
+///     Local definitions have no external references. A field with `direct_only`
+///     declares its own references and omits unrelated container clauses.
 ///   - `#[wire(variant_scopes)]` derives a snake_case scope for each enum variant.
 ///     Variant attributes can rename the wire path, document it or skip an opaque
 ///     fallback. Discriminants and shared framing stay explicit on the enum.
@@ -530,8 +533,10 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
     }
 
     items.extend(extra_items);
+    root_metadata.validate(root_doc.as_deref(), true)?;
     let mut keys = std::collections::HashSet::new();
     for item in &items {
+        item.metadata.validate(item.doc.as_deref(), false)?;
         if !valid_id(item.key()) {
             return Err(Error::new_spanned(
                 &item.rust_ident,
@@ -752,6 +757,65 @@ mod tests {
         ] {
             let err = expand_wire_schema(&input).unwrap_err();
             assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn annexes_and_table_labels_remain_structured() {
+        for (label, valid) in [
+            ("Annex 4.A", true),
+            ("Table 4.A.1", true),
+            ("Table F.4.1", true),
+            ("Figure A-1", true),
+            ("Appendix B.2", true),
+            ("Annex 4.1", false),
+            ("Table 4.A..1", false),
+            ("Table A-", false),
+            ("Table 5---3", false),
+            ("Annex a", false),
+        ] {
+            let schema = parse_quote! {
+                #[wire(spec = A, clause = #label)]
+                struct S;
+            };
+            assert_eq!(expand_wire_schema(&schema).is_ok(), valid, "{label}");
+        }
+    }
+
+    #[test]
+    fn citation_policy_requires_explicit_evidence_or_a_local_explanation() {
+        for input in [
+            parse_quote!(
+                #[wire(local)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire_computed(x, local, doc = " ")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(local, spec = A, doc = "Wrapper")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire_scope(x, local, values = V, doc = "Group")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(direct_only, spec = A)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, direct_only)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire_scope(x, direct_only, local, doc = "Group")]
+                struct S;
+            ),
+        ] {
+            assert!(expand_wire_schema(&input).is_err());
         }
     }
 

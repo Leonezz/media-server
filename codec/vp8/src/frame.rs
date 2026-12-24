@@ -23,12 +23,15 @@ pub const MAX_VP8_PARTITION0_SIZE: u32 = (1 << 19) - 1;
 /// Maximum 14-bit unsigned coded frame width or height (`2^14 - 1 = 16_383`).
 pub const MAX_VP8_DIMENSION: u16 = 0x3FFF;
 
-/// VP8 frame prediction type (`frame_type` bit 0 in RFC 6386 §9.1: `0` = keyframe, `1` = interframe).
+/// VP8 frame prediction type (`frame_type` bit 0 in RFC 6386: `0` = keyframe, `1` = interframe).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "vp8.frame_type", spec = media_standards::RFC6386, clause = "9.1")]
 pub enum Vp8FrameType {
+    /// Intra-coded keyframe carrying sync code, coded dimensions, and color metadata.
     #[inspect(label = "KeyFrame (0)")]
     KeyFrame = 0,
+    /// Inter-predicted frame referencing prior decoded buffers.
     #[inspect(label = "InterFrame (1)")]
     InterFrame = 1,
 }
@@ -49,23 +52,24 @@ impl Vp8FrameType {
     }
 }
 
-/// Normative RFC 6386 §9.1 VP8 reconstruction & loop-filter version (`0..=3`).
+/// Normative RFC 6386 reconstruction and loop-filter version (`0..=3`).
 ///
-/// Values `4..=7` are undefined in RFC 6386 §9.1 and rejected by [`Self::try_from_bits`].
+/// Values `4..=7` are undefined in RFC 6386 and rejected by [`Self::try_from_bits`].
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
+#[inspect(table = "vp8.version", spec = media_standards::RFC6386, clause = "9.1")]
 pub enum Vp8Version {
-    /// `0`: Bicubic subpixel interpolation, normal loop filter.
+    /// Bicubic subpixel interpolation, normal loop filter.
     #[default]
     #[inspect(label = "v0 (Bicubic, Normal Loop)")]
     BicubicNormalLoop = 0,
-    /// `1`: Bilinear subpixel interpolation, simple loop filter.
+    /// Bilinear subpixel interpolation, simple loop filter.
     #[inspect(label = "v1 (Bilinear, Simple Loop)")]
     BilinearSimpleLoop = 1,
-    /// `2`: Bilinear subpixel interpolation, no loop filter.
+    /// Bilinear subpixel interpolation, no loop filter.
     #[inspect(label = "v2 (Bilinear, No Loop)")]
     BilinearNoLoop = 2,
-    /// `3`: No subpixel reconstruction filters, no loop filter.
+    /// No subpixel reconstruction filters, no loop filter.
     #[inspect(label = "v3 (No Subpixel, No Loop)")]
     NoSubpixelNoLoop = 3,
 }
@@ -156,21 +160,22 @@ impl From<Vp8Partition0Size> for usize {
 
 impl InspectLabel for Vp8Partition0Size {}
 
-/// 2-bit horizontal or vertical display upscaling ratio (`0..=3`, RFC 6386 §9.1).
+/// 2-bit horizontal or vertical display upscaling ratio (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "vp8.upscale_factor", spec = media_standards::RFC6386, clause = "9.1")]
 pub enum Vp8UpscaleFactor {
-    /// `0`: `1:1` (no upscaling).
+    /// `1:1` (no display upscaling).
     #[default]
     #[inspect(label = "1:1")]
     None = 0,
-    /// `1`: `5:4` upscaling.
+    /// `5:4` display upscaling.
     #[inspect(label = "5:4")]
     FiveFourths = 1,
-    /// `2`: `5:3` upscaling.
+    /// `5:3` display upscaling.
     #[inspect(label = "5:3")]
     FiveThirds = 2,
-    /// `3`: `2:1` upscaling.
+    /// `2:1` display upscaling.
     #[inspect(label = "2:1")]
     Two = 3,
 }
@@ -251,14 +256,16 @@ impl From<Vp8Dimension> for u32 {
 
 impl InspectLabel for Vp8Dimension {}
 
-/// RFC 6386 §9.2 Partition 0 `color_space` bit (`L(1)`).
+/// Partition 0 `color_space` bit (`L(1)`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "vp8.color_space", spec = media_standards::RFC6386, clause = "9.2")]
 pub enum Vp8ColorSpace {
-    /// `0`: YUV color space similar to ITU-R BT.601 (`YCbCr`).
+    /// YUV color space compatible with ITU-R BT.601 (YCbCr).
     #[default]
     YuvRec601 = 0,
-    /// `1`: Reserved for future definition by RFC 6386 §9.2.
+    /// Reserved for future definition.
+    #[inspect(status = reserved)]
     Reserved1 = 1,
 }
 
@@ -273,14 +280,15 @@ impl Vp8ColorSpace {
     }
 }
 
-/// RFC 6386 §9.2 Partition 0 `clamping_type` bit (`L(1)`).
+/// Partition 0 `clamping_type` bit (`L(1)`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "vp8.clamping_type", spec = media_standards::RFC6386, clause = "9.2")]
 pub enum Vp8Clamping {
-    /// `0`: Decoder is required to clamp reconstructed pixel values to `[0, 255]`.
+    /// Decoder must clamp reconstructed pixel values to 0..=255.
     #[default]
     ClampRequired = 0,
-    /// `1`: Reconstructed pixels are guaranteed to stay within `[0, 255]` without clamping.
+    /// Encoder guarantees reconstructed pixels stay within 0..=255 without clamping.
     NoClampingRequired = 1,
 }
 
@@ -295,23 +303,65 @@ impl Vp8Clamping {
     }
 }
 
-/// VP8 keyframe header fields.
+/// VP8 keyframe header fields (7-byte uncompressed start code and dimensions, plus Partition 0 color flags).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "keyframe_header", spec = media_standards::RFC6386, syntax = "9.1", syntax = "9.2")]
-#[wire_scope(horizontal_size_code)]
-#[wire_scope(vertical_size_code)]
-#[wire_transient(start_code, doc = "RFC 6386 3-byte keyframe sync code 0x9D 0x01 0x2A")]
-#[wire_computed(display_dimensions, doc = "Upscaled display width x height")]
+#[wire_scope(
+    horizontal_size_code,
+    syntax = "9.1",
+    doc = "16-bit little-endian field packing 14-bit coded width and 2-bit horizontal upscale code."
+)]
+#[wire_scope(
+    vertical_size_code,
+    syntax = "9.1",
+    doc = "16-bit little-endian field packing 14-bit coded height and 2-bit vertical upscale code."
+)]
+#[wire_transient(
+    start_code,
+    syntax = "9.1",
+    constraint = "9.1",
+    doc = "RFC 6386 3-byte keyframe sync code 0x9D 0x01 0x2A",
+    note = "Must equal 0x9D 0x01 0x2A."
+)]
+#[wire_computed(
+    display_dimensions,
+    semantics = "9.1",
+    doc = "Upscaled display width x height"
+)]
 pub struct Vp8KeyFrameHeader {
-    #[wire(unit = "px")]
+    /// Coded frame width in luma samples (14-bit non-zero unsigned integer).
+    #[wire(
+        syntax = "9.1",
+        unit = "px",
+        constraint = "9.1",
+        note = "Must be in 1..=16383 px."
+    )]
     pub width: Vp8Dimension,
+    /// 2-bit horizontal display upscaling ratio code.
+    #[wire(syntax = "9.1", values = Vp8UpscaleFactor)]
     pub horizontal_scale: Vp8UpscaleFactor,
-    #[wire(unit = "px")]
+    /// Coded frame height in luma samples (14-bit non-zero unsigned integer).
+    #[wire(
+        syntax = "9.1",
+        unit = "px",
+        constraint = "9.1",
+        note = "Must be in 1..=16383 px."
+    )]
     pub height: Vp8Dimension,
+    /// 2-bit vertical display upscaling ratio code.
+    #[wire(syntax = "9.1", values = Vp8UpscaleFactor)]
     pub vertical_scale: Vp8UpscaleFactor,
-    /// Arithmetic-coded `color_space` (`L(1)`) from Partition 0 when Partition 0 is non-empty.
+    /// Arithmetic-coded color_space flag from Partition 0 when Partition 0 is non-empty.
+    #[wire(
+        syntax = "9.2",
+        semantics = "9.2",
+        values = Vp8ColorSpace,
+        constraint = "9.2",
+        note = "Only 0 (YCbCr BT.601) is defined; 1 is reserved."
+    )]
     pub color_space: Option<Vp8ColorSpace>,
-    /// Arithmetic-coded `clamping_type` (`L(1)`) from Partition 0 when Partition 0 is non-empty.
+    /// Arithmetic-coded clamping_type flag from Partition 0 when Partition 0 is non-empty.
+    #[wire(syntax = "9.2", semantics = "9.2", values = Vp8Clamping)]
     pub clamping: Option<Vp8Clamping>,
 }
 
@@ -360,16 +410,32 @@ impl Vp8FrameKind {
     }
 }
 
-/// uncompressed VP8 frame header (`3` bytes for interframes, `10` bytes for keyframes).
+/// Uncompressed VP8 frame header (`3` bytes for interframes, `10` bytes for keyframes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vp8_frame_header", spec = media_standards::RFC6386, syntax = "9.1")]
-#[wire_scope(frame_tag)]
-#[wire_scope(keyframe_header)]
-#[wire_transient(frame_type, doc = "0 = keyframe, 1 = interframe")]
+#[wire(name = "vp8_frame_header", spec = media_standards::RFC6386, syntax = "9.1", semantics = "9.1")]
+#[wire_scope(
+    frame_tag,
+    syntax = "9.1",
+    doc = "3-byte LSB-first uncompressed frame tag carrying frame_type, version, show_frame, and first_partition_size."
+)]
+#[wire_scope(
+    keyframe_header,
+    syntax = "9.1",
+    doc = "7-byte keyframe extension carrying the start code and coded dimensions when frame_type is 0."
+)]
+#[wire_transient(frame_type, syntax = "9.1", values = Vp8FrameType, doc = "1-bit frame prediction type (0 = keyframe, 1 = interframe).")]
 pub struct Vp8FrameHeader {
+    /// 3-bit reconstruction and loop-filter profile version (0..=3).
+    #[wire(values = Vp8Version, constraint = "9.1", note = "Only versions 0..=3 are defined; 4..=7 are invalid.")]
     pub version: Vp8Version,
+    /// 1-bit display flag: 1 displays the decoded frame, 0 keeps it hidden as a reference update.
     pub show_frame: bool,
-    #[wire(unit = "bytes")]
+    /// 19-bit byte length of Partition 0 (control and prediction header boolean stream).
+    #[wire(
+        unit = "bytes",
+        constraint = "9.1",
+        note = "19-bit unsigned byte count (0..=524287)."
+    )]
     pub first_partition_size: Vp8Partition0Size,
     #[wire(skip)]
     pub kind: Vp8FrameKind,
@@ -517,16 +583,26 @@ impl Vp8FrameHeader {
     }
 }
 
-/// Zero-copy parsed RFC 6386 VP8 compressed frame (`header` + compressed partition payload).
+/// Zero-copy parsed VP8 compressed frame (uncompressed header followed by arithmetic partitions).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "vp8_frame")]
-#[wire_transient(control_partition)]
-#[wire_transient(token_partitions, doc = "Token partition sizes and coefficient data")]
+#[wire(name = "vp8_frame", spec = media_standards::RFC6386, syntax = "9.1", syntax = "9.5", syntax = "19.1")]
+#[wire_transient(
+    control_partition,
+    syntax = "9.1",
+    semantics = "9.2",
+    doc = "First boolean-coded partition (Partition 0) carrying the compressed frame header and macroblock prediction records."
+)]
+#[wire_transient(
+    token_partitions,
+    syntax = "9.5",
+    semantics = "13",
+    doc = "Remaining DCT coefficient token partitions and optional 24-bit partition size table when multiple partitions are used."
+)]
 pub struct Vp8Frame {
     #[wire(skip)]
     pub header: Vp8FrameHeader,
-    /// Compressed data bytes following the 3-byte (inter) or 10-byte (keyframe) uncompressed header.
-    #[wire(rename = "compressed_partitions")]
+    /// Compressed partition bytes following the 3-byte interframe or 10-byte keyframe uncompressed header.
+    #[wire(rename = "compressed_partitions", syntax = "9.1", syntax = "9.5")]
     pub compressed_data: Bytes,
 }
 

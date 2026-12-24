@@ -331,10 +331,28 @@ impl GroupOrder {
 
 /// Strongly-typed subscription filter (`SUBSCRIPTION_FILTER` parameter `0x21` or inline filter).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, WireSchema)]
-#[wire(name = "subscription_filter")]
-#[wire_transient(filter_type)]
-#[wire_scope(start)]
-#[wire_transient(end_group)]
+#[wire(
+    name = "subscription_filter",
+    spec = media_standards::MOQT_16,
+    syntax = "5.1.2",
+    reference(spec = media_standards::MOQT_16, clause = "9.2.2.5", role = informative),
+    note = "Also used inline in draft-14 PUBLISH_OK. Draft-23 replaces SUBSCRIPTION_FILTER (0x21) with LOCATION_FILTER."
+)]
+#[wire_transient(
+    filter_type,
+    doc = "Filter mode discriminator (0x1 Next Group Start, 0x2 Largest Object, 0x3 AbsoluteStart, 0x4 AbsoluteRange).",
+    note = "The local LatestObject variant names the draft's Largest Object filter."
+)]
+#[wire_scope(
+    start,
+    syntax = "1.4.1",
+    doc = "Inclusive start object coordinate for AbsoluteStart and AbsoluteRange filters."
+)]
+#[wire_transient(
+    end_group,
+    doc = "Inclusive ending group ID for AbsoluteRange filter.",
+    note = "Must be greater than or equal to start.group."
+)]
 pub enum SubscriptionFilter {
     /// `0x1`: Start at Object 0 of the next Group produced.
     NextGroupStart,

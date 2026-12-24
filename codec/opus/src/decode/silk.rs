@@ -21,41 +21,237 @@ use synthesis::{Stereo, Synthesis};
 // Channel headers precede any redundant frames. The frame index in
 // each section is the interval times the channel count plus the channel.
 #[derive(wire_codec::WireSchema)]
-#[wire_scope(silk_channel_header)]
-#[wire_scope(silk_lbrr_flags)]
-#[wire_scope(silk_lbrr_frame)]
-#[wire_scope(silk_frame)]
-#[wire_transient(vad_flag)]
-#[wire_transient(lbrr_flag)]
-#[wire_transient(lbrr_mask)]
-#[wire_transient(stereo_weight_joint)]
-#[wire_transient(stereo_weight_index)]
-#[wire_transient(stereo_weight_offset)]
-#[wire_transient(mid_only_flag)]
-#[wire_transient(frame_type)]
-#[wire_transient(gain_msb)]
-#[wire_transient(gain_lsb)]
-#[wire_transient(delta_gain_index)]
-#[wire_transient(nlsf_stage1_index)]
-#[wire_transient(nlsf_stage2_index)]
-#[wire_transient(nlsf_index_extension)]
-#[wire_transient(nlsf_interpolation_index)]
-#[wire_transient(delta_lag_index)]
-#[wire_transient(lag_high)]
-#[wire_transient(lag_low)]
-#[wire_transient(pitch_contour)]
-#[wire_transient(periodicity_index)]
-#[wire_transient(ltp_filter_index)]
-#[wire_transient(ltp_scale_index)]
-#[wire_transient(lcg_seed)]
-#[wire_transient(rate_level)]
-#[wire_transient(pulse_count)]
-#[wire_transient(pulse_split_16)]
-#[wire_transient(pulse_split_8)]
-#[wire_transient(pulse_split_4)]
-#[wire_transient(pulse_split_2)]
-#[wire_transient(pulse_lsb)]
-#[wire_transient(pulse_sign)]
+#[wire(
+    doc = "SILK linear-prediction layer entropy-coded syntax symbols for regular and LBRR frames.",
+    spec = media_standards::RFC6716,
+    syntax = "4.2",
+    semantics = "4.2",
+    reference(spec = media_standards::RFC8251, clause = "3", role = semantics)
+)]
+#[wire_scope(
+    silk_channel_header,
+    doc = "Per-channel SILK header containing per-interval VAD flags and the LBRR presence flag.",
+    syntax = "4.2.3",
+    semantics = "4.2.3"
+)]
+#[wire_scope(
+    silk_lbrr_flags,
+    doc = "Per-channel LBRR interval presence mask for 40 ms or 60 ms SILK frames.",
+    syntax = "4.2.4",
+    semantics = "4.2.4"
+)]
+#[wire_scope(
+    silk_lbrr_frame,
+    doc = "Low-Bit-Rate Redundancy (in-band FEC) SILK frame carrying prior-packet recovery audio.",
+    syntax = "4.2.5",
+    semantics = "4.2.5"
+)]
+#[wire_scope(
+    silk_frame,
+    doc = "Regular 10 ms or 20 ms SILK LP channel frame.",
+    syntax = "4.2.7",
+    semantics = "4.2.7"
+)]
+#[wire_transient(
+    vad_flag,
+    doc = "Voice Activity Detection flag for a 10 ms or 20 ms SILK interval (1 = active speech, 0 = inactive).",
+    syntax = "4.2.3",
+    semantics = "4.2.3"
+)]
+#[wire_transient(
+    lbrr_flag,
+    doc = "Flag indicating whether any LBRR redundant frames follow for this coded channel.",
+    syntax = "4.2.3",
+    semantics = "4.2.3"
+)]
+#[wire_transient(
+    lbrr_mask,
+    doc = "Bitmask selecting which 20 ms intervals within a 40 ms or 60 ms frame carry LBRR data.",
+    note = "Must be non-empty (Table 4 assigns zero probability to an empty mask).",
+    syntax = "4.2.4",
+    semantics = "4.2.4"
+)]
+#[wire_transient(
+    stereo_weight_joint,
+    doc = "Joint coarse index (0..=24) splitting into the two stereo mid-to-side predictor coarse indices (pair / 5, pair % 5).",
+    syntax = "4.2.7.1",
+    semantics = "4.2.7.1"
+)]
+#[wire_transient(
+    stereo_weight_index,
+    doc = "Sub-index (0..=2) refining a stereo mid-to-side predictor weight within its coarse bin.",
+    syntax = "4.2.7.1",
+    semantics = "4.2.7.1"
+)]
+#[wire_transient(
+    stereo_weight_offset,
+    doc = "Fine interpolation offset (0..=4) refining a Q13 stereo mid-to-side predictor weight.",
+    syntax = "4.2.7.1",
+    semantics = "4.2.7.1"
+)]
+#[wire_transient(
+    mid_only_flag,
+    doc = "Stereo flag signaling that the side channel is omitted for this SILK interval.",
+    note = "Coded only when the side channel is inactive (VAD=0 or LBRR=0).",
+    syntax = "4.2.7.2",
+    semantics = "4.2.7.2",
+    reference(spec = media_standards::RFC8251, clause = "3", role = semantics)
+)]
+#[wire_transient(
+    frame_type,
+    doc = "Jointly coded SILK signal type (inactive, unvoiced, or voiced) and quantization offset type (low or high).",
+    syntax = "4.2.7.3",
+    semantics = "4.2.7.3"
+)]
+#[wire_transient(
+    gain_msb,
+    doc = "Coarse MSB index (0..=7) of the first subframe's independent log quantization gain.",
+    syntax = "4.2.7.4",
+    semantics = "4.2.7.4"
+)]
+#[wire_transient(
+    gain_lsb,
+    doc = "Uniform 3-bit LSB index (0..=7) combined with gain_msb as (gain_msb * 8 + gain_lsb) in 0..=63.",
+    syntax = "4.2.7.4",
+    semantics = "4.2.7.4"
+)]
+#[wire_transient(
+    delta_gain_index,
+    doc = "Differential log quantization gain index (0..=40) relative to the preceding subframe gain.",
+    syntax = "4.2.7.4",
+    semantics = "4.2.7.4"
+)]
+#[wire_transient(
+    nlsf_stage1_index,
+    doc = "Stage-1 Normalized Line Spectral Frequency (NLSF) codebook index (0..=31).",
+    syntax = "4.2.7.5.1",
+    semantics = "4.2.7.5.1"
+)]
+#[wire_transient(
+    nlsf_stage2_index,
+    doc = "Stage-2 per-order NLSF residual quantization index (centered by -4 into -4..=+4).",
+    syntax = "4.2.7.5.2",
+    semantics = "4.2.7.5.2"
+)]
+#[wire_transient(
+    nlsf_index_extension,
+    doc = "Non-negative magnitude extension read when |nlsf_stage2_index - 4| == 4.",
+    syntax = "4.2.7.5.2",
+    semantics = "4.2.7.5.2",
+    reference(spec = media_standards::RFC8251, clause = "7", role = semantics)
+)]
+#[wire_transient(
+    nlsf_interpolation_index,
+    unit = "1/4",
+    doc = "NLSF interpolation factor in quarters (0..=4) blending the prior frame's NLSF for subframes 0..1 of a 20 ms frame.",
+    note = "Omitted in 10 ms frames; 4 disables interpolation from the prior frame.",
+    syntax = "4.2.7.5.5",
+    semantics = "4.2.7.5.5"
+)]
+#[wire_transient(
+    delta_lag_index,
+    unit = "samples",
+    doc = "Relative primary pitch lag delta (0 = absolute lag follows; 1..=17 maps to prior_lag + delta - 9).",
+    syntax = "4.2.7.6.1",
+    semantics = "4.2.7.6.1"
+)]
+#[wire_transient(
+    lag_high,
+    doc = "Coarse stage index (0..=31) of an absolute primary pitch lag.",
+    syntax = "4.2.7.6.1",
+    semantics = "4.2.7.6.1"
+)]
+#[wire_transient(
+    lag_low,
+    unit = "samples",
+    doc = "Fine stage offset (0..3 for NB, 0..5 for MB, 0..7 for WB) of an absolute primary pitch lag.",
+    syntax = "4.2.7.6.1",
+    semantics = "4.2.7.6.1"
+)]
+#[wire_transient(
+    pitch_contour,
+    doc = "Codebook index selecting per-subframe pitch lag offsets around the primary pitch lag.",
+    syntax = "4.2.7.6.1",
+    semantics = "4.2.7.6.1"
+)]
+#[wire_transient(
+    periodicity_index,
+    doc = "Long-Term Prediction (LTP) periodicity class (0..=2) selecting the LTP filter codebook.",
+    syntax = "4.2.7.6.2",
+    semantics = "4.2.7.6.2"
+)]
+#[wire_transient(
+    ltp_filter_index,
+    doc = "Per-subframe 5-tap Q7 LTP filter codebook index selected from the table for periodicity_index.",
+    syntax = "4.2.7.6.2",
+    semantics = "4.2.7.6.2"
+)]
+#[wire_transient(
+    ltp_scale_index,
+    doc = "LTP state scaling index (0..=2) mapping to Q14 scale 15565, 12288, or 8192.",
+    note = "Present only in the first interval of a packet or an unconditional LBRR voiced frame.",
+    syntax = "4.2.7.6.3",
+    semantics = "4.2.7.6.3"
+)]
+#[wire_transient(
+    lcg_seed,
+    doc = "2-bit uniform Linear Congruential Generator seed (0..=3) for excitation dithering.",
+    syntax = "4.2.7.7",
+    semantics = "4.2.7.7"
+)]
+#[wire_transient(
+    rate_level,
+    doc = "Excitation rate level index (0..=8) selecting the per-shell pulse-count PDF table.",
+    syntax = "4.2.7.8.1",
+    semantics = "4.2.7.8.1"
+)]
+#[wire_transient(
+    pulse_count,
+    unit = "pulses",
+    doc = "Pulse count (0..=16) or escape symbol (17, incrementing LSB count) for a 16-sample excitation shell block.",
+    syntax = "4.2.7.8.2",
+    semantics = "4.2.7.8.2"
+)]
+#[wire_transient(
+    pulse_split_16,
+    unit = "pulses",
+    doc = "Shell-tree split count assigning pulses to the left 8-sample half of a 16-sample excitation block.",
+    syntax = "4.2.7.8.3",
+    semantics = "4.2.7.8.3"
+)]
+#[wire_transient(
+    pulse_split_8,
+    unit = "pulses",
+    doc = "Shell-tree split count assigning pulses to the left 4-sample half of an 8-sample excitation sub-block.",
+    syntax = "4.2.7.8.3",
+    semantics = "4.2.7.8.3"
+)]
+#[wire_transient(
+    pulse_split_4,
+    unit = "pulses",
+    doc = "Shell-tree split count assigning pulses to the left 2-sample half of a 4-sample excitation sub-block.",
+    syntax = "4.2.7.8.3",
+    semantics = "4.2.7.8.3"
+)]
+#[wire_transient(
+    pulse_split_2,
+    unit = "pulses",
+    doc = "Shell-tree split count assigning pulses to the first sample of a 2-sample excitation pair.",
+    syntax = "4.2.7.8.3",
+    semantics = "4.2.7.8.3"
+)]
+#[wire_transient(
+    pulse_lsb,
+    doc = "Least-significant-bit refinement appended to each sample in an escaped excitation shell block.",
+    syntax = "4.2.7.8.4",
+    semantics = "4.2.7.8.4"
+)]
+#[wire_transient(
+    pulse_sign,
+    doc = "Sign symbol (0 = negative, 1 = positive) for each non-zero quantized excitation pulse.",
+    syntax = "4.2.7.8.5",
+    semantics = "4.2.7.8.5"
+)]
 struct SilkSymbols;
 
 /// The VAD and LBRR maps are indexed by coded channel and then by

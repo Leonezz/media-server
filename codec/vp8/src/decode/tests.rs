@@ -687,3 +687,34 @@ fn edge_adjustment_never_changes_a_later_predictor_or_a_nearby_fractional_tap() 
         Some(Vector { x: -65, y: 0 })
     );
 }
+
+#[test]
+fn decoded_vp8_syntax_report_exposes_fine_grained_rfc6386_clauses_and_locations() {
+    let mut decoder = Decoder::new();
+    let report = Decoded::inspect_slice_with(KEY, request(&mut decoder, 0, &mut || false));
+    assert!(report.parsed.is_ok());
+    let t = report.tree;
+
+    let filter = t.find_by_path("loop_filter.loop_filter_level").unwrap();
+    assert_eq!(filter.value, SyntaxValue::UInt(1));
+    assert_eq!(t.node_at_bit(filter.span.start), BitHit::Node(filter.id));
+    let filter_refs: Vec<_> = filter.semantics().refs().map(|r| r.citation()).collect();
+    assert!(filter_refs.iter().any(|c| c == "RFC 6386 §19.2"));
+    assert!(filter_refs.iter().any(|c| c == "RFC 6386 §9.4"));
+    assert!(filter.doc().is_some());
+
+    let y_mode = t.find_by_path("macroblock[0].y_mode").unwrap();
+    assert_eq!(t.node_at_bit(y_mode.span.start), BitHit::Node(y_mode.id));
+    let y_mode_refs: Vec<_> = y_mode.semantics().refs().map(|r| r.citation()).collect();
+    assert!(y_mode_refs.iter().any(|c| c == "RFC 6386 §11.2"));
+    assert!(y_mode_refs.iter().any(|c| c == "RFC 6386 §19.3"));
+
+    let token = t
+        .find_by_path("macroblock[0].transform[24].more_coefficients[0]")
+        .unwrap();
+    assert_eq!(token.value, SyntaxValue::Bool(true));
+    assert_eq!(t.node_at_bit(BitPos::new(33, 1)), BitHit::Node(token.id));
+    let token_refs: Vec<_> = token.semantics().refs().map(|r| r.citation()).collect();
+    assert!(token_refs.iter().any(|c| c == "RFC 6386 §13.2"));
+    assert!(token_refs.iter().any(|c| c == "RFC 6386 §19.3"));
+}

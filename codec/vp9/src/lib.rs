@@ -651,4 +651,106 @@ mod tests {
             assert!(report.tree.diagnostics.is_empty());
         }
     }
+
+    #[test]
+    fn vp9_superframe_and_codec_string_reports_expose_semantics_sources_and_locations() {
+        use wire_codec::{BitHit, BitPos, SyntaxValue, TextInspect};
+
+        let kf = Vp9FrameHeader {
+            profile: Vp9Profile::Profile0,
+            kind: Vp9FrameHeaderKind::KeyFrame {
+                show_frame: true,
+                error_resilient_mode: false,
+                info: Vp9IntraFrameInfo {
+                    color_config: Vp9ColorConfig {
+                        bit_depth: VpBitDepth::Bit8,
+                        color_space: Vp9ColorSpace::Bt709,
+                        color_range: Vp9ColorRange::StudioSwing,
+                        subsampling_x: true,
+                        subsampling_y: true,
+                    },
+                    width: NonZeroU32::new(1280).unwrap(),
+                    height: NonZeroU32::new(720).unwrap(),
+                    render_width: NonZeroU32::new(1280).unwrap(),
+                    render_height: NonZeroU32::new(720).unwrap(),
+                },
+            },
+        };
+        let frame = Bytes::from(kf.encode_prefix_with_tail(&[0xAB, 0xCD]).unwrap());
+        let packed = pack_superframe(&[frame.clone(), frame.clone()]).unwrap();
+        let report = Vp9Superframe::inspect_sample(packed.clone());
+        assert_eq!(report.parsed.unwrap().frames.len(), 2);
+
+        let sf_hdr = report
+            .tree
+            .find_by_path("superframe_index.superframe_header")
+            .unwrap();
+        assert_eq!(
+            report.tree.node_at_bit(sf_hdr.span.start),
+            BitHit::Node(sf_hdr.id)
+        );
+        let sf_hdr_refs: Vec<_> = sf_hdr.semantics().refs().map(|r| r.citation()).collect();
+        assert!(sf_hdr_refs.iter().any(|c| c == "VP9 Annex B.2.2"));
+        assert!(sf_hdr_refs.iter().any(|c| c == "VP9 Annex B.3"));
+
+        let fs0 = report
+            .tree
+            .find_by_path("superframe_index.frame_size[0]")
+            .unwrap();
+        assert_eq!(fs0.value, SyntaxValue::UInt(frame.len() as u64));
+        assert_eq!(fs0.unit(), Some("bytes"));
+        assert_eq!(
+            report.tree.node_at_bit(fs0.span.start),
+            BitHit::Node(fs0.id)
+        );
+        assert!(
+            fs0.semantics()
+                .refs()
+                .any(|r| r.citation() == "VP9 Annex B.2.1")
+        );
+
+        let cs = report
+            .tree
+            .find_by_path(
+                "frames[0].vp9_frame.coded_frame.uncompressed_header.color_config.color_space",
+            )
+            .unwrap();
+        assert_eq!(cs.value, SyntaxValue::UInt(2));
+        assert_eq!(report.tree.node_at_bit(cs.span.start), BitHit::Node(cs.id));
+        let cs_sem = report.tree.semantics(cs.id).unwrap();
+        assert_eq!(cs_sem.value.unwrap().label, "Bt709");
+        assert!(cs_sem.refs().any(|r| r.citation() == "VP9 §6.2.2"));
+        assert!(cs_sem.refs().any(|r| r.citation() == "VP9 §7.2.2"));
+
+        let codec_str = "vp09.00.40.08.00.01.01.01.00";
+        let text_report = Vp09CodecStringParams::inspect_text(codec_str);
+        assert!(text_report.parsed.is_ok());
+
+        let depth = text_report.tree.find_by_path("bit_depth").unwrap();
+        assert_eq!(depth.value, SyntaxValue::UInt(8));
+        assert_eq!(depth.unit(), Some("bits"));
+        assert_eq!(depth.span.byte_range(), 11..13);
+        assert_eq!(
+            text_report.tree.node_at_bit(BitPos::from_byte(11)),
+            BitHit::Node(depth.id)
+        );
+        assert_eq!(depth.value_info().unwrap().label, "8-bit");
+        assert!(
+            depth
+                .semantics()
+                .refs()
+                .any(|r| r.citation() == "VP-ISOBMFF")
+        );
+
+        let primaries = text_report.tree.find_by_path("colour_primaries").unwrap();
+        assert_eq!(primaries.value, SyntaxValue::UInt(1));
+        assert_eq!(primaries.span.byte_range(), 17..19);
+        assert_eq!(
+            text_report.tree.node_at_bit(BitPos::from_byte(17)),
+            BitHit::Node(primaries.id)
+        );
+        let primaries_refs: Vec<_> = primaries.semantics().refs().map(|r| r.citation()).collect();
+        assert!(primaries_refs.iter().any(|c| c == "ITU-T H.273 §8.1"));
+        assert!(primaries_refs.iter().any(|c| c == "VP-ISOBMFF"));
+    }
 }

@@ -24,20 +24,57 @@ use crate::slice::SliceType;
 #[wire_transient(cod_i_offset)]
 #[wire_transient(renormalization_bits)]
 #[wire_transient(bypass_bit)]
-#[wire_computed(ctx_idx)]
-#[wire_computed(bin_val)]
-#[wire_computed(bypass_val)]
-#[wire_computed(termination)]
-#[wire_computed(initial_offset)]
+#[wire_computed(
+    ctx_idx,
+    semantics = "9.3.3.1",
+    doc = "CABAC probability context selected for this bin from the syntax element and decoding state."
+)]
+#[wire_computed(
+    bin_val,
+    semantics = "9.3.3.2",
+    doc = "Bin decoded by comparing the arithmetic offset with the context-dependent subinterval boundary."
+)]
+#[wire_computed(
+    bypass_val,
+    semantics = "9.3.3.2.3",
+    doc = "Bypass bin obtained by shifting in one bit and comparing the new offset with the arithmetic range."
+)]
+#[wire_computed(
+    termination,
+    semantics = "9.3.3.2.4",
+    doc = "True when the arithmetic offset falls within the final two units of the interval."
+)]
+#[wire_computed(
+    initial_offset,
+    semantics = "9.3.1.2",
+    doc = "CABAC arithmetic offset initialized from nine lookahead bits at startup or after an I_PCM block."
+)]
 #[wire_transient(cabac_bin)]
 #[wire_transient(cabac_bypass)]
 #[wire_transient(cabac_terminate)]
 #[wire_scope(macroblock)]
-#[wire_computed(mb_addr)]
-#[wire_computed(mb_origin_x)]
-#[wire_computed(mb_origin_y)]
-#[wire_computed(skipped)]
-#[wire_computed(qp_y)]
+#[wire_computed(
+    mb_addr,
+    doc = "Current macroblock address as the decoder advances from the first macroblock of the slice."
+)]
+#[wire_computed(
+    mb_origin_x,
+    unit = "px",
+    doc = "Horizontal luma origin, 16 times the remainder of dividing the macroblock address by the row width in macroblocks."
+)]
+#[wire_computed(
+    mb_origin_y,
+    unit = "px",
+    doc = "Vertical luma origin, 16 times the integer quotient of the macroblock address and row width in macroblocks."
+)]
+#[wire_computed(
+    skipped,
+    doc = "True for a macroblock covered by a skip run or marked skipped by a CABAC skip flag."
+)]
+#[wire_computed(
+    qp_y,
+    doc = "Luma quantizer after applying the macroblock delta, if present, to the previous quantizer modulo 52."
+)]
 #[wire_transient(mb_skip_run)]
 #[wire_scope(mb_skip_flag)]
 #[wire_scope(mb_type)]
@@ -68,11 +105,23 @@ use crate::slice::SliceType;
 #[wire_transient(level_suffix)]
 #[wire_scope(total_zeros)]
 #[wire_scope(run_before)]
-#[wire_computed(total_coeff)]
-#[wire_computed(trailing_ones)]
+#[wire_computed(
+    total_coeff,
+    semantics = "9.2.1",
+    doc = "Number of nonzero transform coefficients decoded from the CAVLC coefficient token."
+)]
+#[wire_computed(
+    trailing_ones,
+    semantics = "9.2.1",
+    doc = "Count of trailing coefficients of magnitude one from the CAVLC coefficient token, capped at three."
+)]
 #[wire_transient(code_num)]
 #[wire_transient(code_bit)]
-#[wire_computed(value)]
+#[wire_computed(
+    value,
+    semantics = "9",
+    doc = "Integer reconstructed by decoding the bins or codeword of the enclosing syntax element."
+)]
 #[wire_transient(pcm_alignment_zero_bit)]
 #[wire_scope(pcm_plane)]
 #[wire_transient(pcm_sample)]

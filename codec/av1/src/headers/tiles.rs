@@ -25,8 +25,14 @@ const MAX_TILES: usize = 512;
 #[wire_transient(height_in_sbs_minus_1)]
 #[wire_transient(context_update_tile_id)]
 #[wire_transient(tile_size_bytes_minus_1)]
-#[wire_computed(tile_cols)]
-#[wire_computed(tile_rows)]
+#[wire_computed(
+    tile_cols,
+    doc = "Number of column intervals between the decoded tile boundaries, including the right edge."
+)]
+#[wire_computed(
+    tile_rows,
+    doc = "Number of row intervals between the decoded tile boundaries, including the bottom edge."
+)]
 struct Layout;
 
 fn tile_log2(block: usize, target: usize) -> u8 {

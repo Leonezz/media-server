@@ -589,3 +589,91 @@ fn auxiliary_data_may_not_overlap_coded_audio() {
         NodeStatus::Ok
     );
 }
+
+#[test]
+fn decoded_block_semantics_cite_verified_etsi_clauses_and_tables() {
+    use wire_codec::CitationPolicy;
+
+    let surround = Decoder::new().inspect(Bytes::from_static(SURROUND));
+    assert_eq!(
+        surround.parsed.unwrap(),
+        Decoder::new().decode(SURROUND).unwrap()
+    );
+    for node in &surround.tree.nodes {
+        let summary = node.desc.semantics.summary.unwrap_or_else(|| {
+            panic!("missing summary for {}", node.desc.key);
+        });
+        assert!(
+            !summary.is_empty() && !summary.contains('§'),
+            "{}",
+            node.desc.key
+        );
+        let refs: Vec<_> = node.semantics().refs().collect();
+        if node.desc.semantics.citation_policy == CitationPolicy::Local {
+            assert!(
+                refs.is_empty(),
+                "local item must not cite: {}",
+                node.desc.key
+            );
+        } else {
+            assert!(!refs.is_empty(), "missing refs for {}", node.desc.key);
+            assert!(
+                refs.iter()
+                    .all(|r| r.spec == &media_standards::ETSI_TS_102_366_V141),
+                "{}",
+                node.desc.key
+            );
+        }
+    }
+    for (path, clause) in [
+        ("audblk[0].coupling.cplbegf", "6.4.2"),
+        (
+            "audblk[0].coupling.coordinates[0].band[0].cplcoexp",
+            "6.4.3",
+        ),
+        ("audblk[0].exponents.cplexpstr", "Table 6.4"),
+        ("audblk[0].bit_allocation.sdcycod", "Table 6.6"),
+        ("audblk[0].bit_allocation.floorcod", "Table 6.10"),
+        ("audblk[0].mantissas[0].bin[4].group_code", "Table 6.17"),
+    ] {
+        let node = surround
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert!(
+            node.semantics().refs().any(|r| r.clause == Some(clause)),
+            "{path} missing {clause}"
+        );
+    }
+
+    let switch = Decoder::new().inspect(Bytes::from_static(SWITCH));
+    assert_eq!(
+        switch.parsed.unwrap(),
+        Decoder::new().decode(SWITCH).unwrap()
+    );
+    assert!(
+        switch
+            .tree
+            .find_by_path("audblk[0].bit_allocation.coupling_delta.segment[0].cpldeltoffst")
+            .unwrap()
+            .semantics()
+            .refs()
+            .any(|r| r.clause == Some("4.4.3.51"))
+    );
+
+    let dm = dual_mono();
+    let dm_report = Decoder::new().inspect(Bytes::copy_from_slice(&dm));
+    assert_eq!(
+        dm_report.parsed.unwrap(),
+        Decoder::new().decode(&dm).unwrap()
+    );
+    assert!(
+        dm_report
+            .tree
+            .find_by_path("audblk[0].dynrng")
+            .unwrap()
+            .semantics()
+            .refs()
+            .any(|r| r.clause == Some("6.7.2.2"))
+    );
+}

@@ -177,9 +177,11 @@ impl Default for PublisherPriority {
     Deserialize,
     WireSchema,
 )]
-#[wire(name = "location")]
+#[wire(name = "location", spec = media_standards::MOQT_23, syntax = "8.2")]
 pub struct Location {
+    /// Group identifier within the track.
     pub group: GroupId,
+    /// Object identifier within the group.
     pub object: ObjectId,
 }
 
@@ -232,10 +234,27 @@ impl WireEncode for Location {
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, WireSchema,
 )]
-#[wire(name = "track_namespace")]
-#[wire_transient(count)]
-#[wire_transient(segment_len)]
-pub struct TrackNamespace(#[wire(name = "segment")] pub Vec<String>);
+#[wire(
+    name = "track_namespace",
+    spec = media_standards::MOQT_23,
+    syntax = "8.7",
+    semantics = "2.4",
+    note = "Implementation requires 1..=32 UTF-8 elements; MOQT draft-23 permits 0..=32 opaque byte fields."
+)]
+#[wire_transient(
+    count,
+    doc = "Number of namespace tuple elements.",
+    constraint = "8.7",
+    note = "Parser enforces 1..=32 elements; MOQT draft-23 permits 0..=32."
+)]
+#[wire_transient(
+    segment_len,
+    unit = "bytes",
+    doc = "Byte length of the following namespace element."
+)]
+pub struct TrackNamespace(
+    #[wire(name = "segment", doc = "Namespace tuple element decoded as UTF-8.")] pub Vec<String>,
+);
 
 impl TrackNamespace {
     pub const MIN_TUPLES: usize = 1;
@@ -344,10 +363,18 @@ impl fmt::Display for TrackNamespace {
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, WireSchema,
 )]
-#[wire(name = "full_track_name")]
-#[wire_transient(name_len)]
+#[wire(
+    name = "full_track_name",
+    spec = media_standards::MOQT_23,
+    semantics = "2.4",
+    note = "Track name is decoded as UTF-8; MOQT draft-23 defines it as a non-empty opaque byte sequence."
+)]
+#[wire_transient(name_len, unit = "bytes", doc = "Byte length of the track name.")]
 pub struct FullTrackName {
+    /// Hierarchical track namespace prefix.
+    #[wire(syntax = "8.7")]
     pub namespace: TrackNamespace,
+    /// Track name identifying a single track within the namespace.
     pub name: String,
 }
 

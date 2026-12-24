@@ -463,7 +463,10 @@ impl Default for Av1ColorConfig {
 #[wire_transient(enable_restoration)]
 #[wire_transient(trailing_one_bit)]
 #[wire_transient(trailing_zero_bit)]
-#[wire_computed(resolution, doc = "Maximum coded frame resolution")]
+#[wire_computed(
+    resolution,
+    doc = "Maximum coded dimensions in pixels, adding one to each of the two signaled maxima."
+)]
 pub struct Av1SequenceHeader {
     pub seq_profile: Av1Profile,
     pub still_picture: bool,

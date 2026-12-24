@@ -7,14 +7,19 @@ use std::{collections::BTreeMap, fs, path::Path};
 use quote::quote;
 use syn::{Attribute, Item, Meta, Token, punctuated::Punctuated};
 
-use super::parse_schema;
+use super::{ItemRole, parse_schema};
 
 #[derive(Default)]
 struct Inventory {
     keys: BTreeMap<String, String>,
-    gaps: (usize, usize),
     roots: usize,
+    local_roots: usize,
+    fields: usize,
     direct: usize,
+    inherited: usize,
+    local: usize,
+    summaries: usize,
+    computed: usize,
     problems: Vec<String>,
 }
 
@@ -23,6 +28,9 @@ impl Inventory {
         if let Some(other) = self.keys.insert(key.clone(), item.clone()) {
             self.problems
                 .push(format!("{key} shared by {other} and {item}"));
+        }
+        if doc.is_some_and(|d| d.trim().is_empty()) {
+            self.problems.push(format!("{item} has an empty summary"));
         }
         if doc.is_some_and(|d| d.contains('§')) {
             self.problems
@@ -49,21 +57,45 @@ impl Inventory {
                 continue;
             }
             let input = syn::parse2(quote!(#item)).unwrap();
-            let schema = parse_schema(&input).unwrap();
+            let schema = parse_schema(&input)
+                .unwrap_or_else(|e| panic!("{}::{}: {e}", path.display(), input.ident));
             let root = format!("{}::{}", path.display(), input.ident);
             let key = schema.schema_key;
             self.roots += 1;
             self.record(key.clone(), root.clone(), schema.root_doc.as_deref());
             let inherits = schema.root_metadata.refs.inheritable();
-            self.gaps.0 += usize::from(schema.root_metadata.refs.is_empty());
+            if schema.root_metadata.is_local() {
+                self.local_roots += 1;
+            } else if schema.root_metadata.refs.is_empty() {
+                self.problems.push(format!("{root} has no source"));
+            }
             for field in &schema.items {
+                self.fields += 1;
+                let name = format!("{root}.{}", field.rust_ident);
                 self.record(
                     format!("{key}.{}", field.key()),
-                    format!("{root}.{}", field.rust_ident),
+                    name.clone(),
                     field.doc.as_deref(),
                 );
-                self.direct += usize::from(!field.metadata.refs.is_empty());
-                self.gaps.1 += usize::from(!inherits && field.metadata.refs.is_empty());
+                // A value table alone does not define the field. Count a direct
+                // reference only once, even if a schema reference also applies.
+                if field.metadata.is_local() {
+                    self.local += 1;
+                } else if !field.metadata.refs.is_empty() {
+                    self.direct += 1;
+                } else if inherits {
+                    self.inherited += 1;
+                } else {
+                    self.problems.push(format!("{name} has no source"));
+                }
+                self.summaries += usize::from(field.doc.is_some());
+                if field.role == ItemRole::Computed {
+                    self.computed += 1;
+                    if field.doc.is_none() {
+                        self.problems
+                            .push(format!("{name} lacks a derivation summary"));
+                    }
+                }
             }
         }
     }
@@ -107,34 +139,60 @@ fn is_schema(attr: &Attribute) -> bool {
             })
 }
 
-// Missing schema citations and fields without either local citations or
-// inherited syntax/semantics. Lower the relevant limit when filling a gap.
-// A value table by itself does not establish the meaning of a field.
-fn gap_limit(name: &str) -> (usize, usize) {
+#[test]
+fn audit_distinguishes_local_metadata_from_missing_evidence() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, syntax = "3")]
+        #[wire_computed(diagnostic, local, doc = "Reports the missing input.")]
+        #[wire_transient(id)]
+        #[wire_transient(extra, direct_only, spec = B)]
+        struct Header;
+
+        #[derive(WireSchema)]
+        #[wire(local, doc = "Groups decoded data by the selected version.")]
+        #[wire_scope(payload, spec = A)]
+        struct Wrapper;
+
+        #[derive(WireSchema)]
+        #[wire(spec = A, constraint = "5")]
+        #[wire_transient(code, values = Codes)]
+        #[wire_computed(count, spec = B)]
+        struct Incomplete;
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!((audit.roots, audit.local_roots), (3, 1));
+    assert_eq!((audit.direct, audit.inherited, audit.local), (3, 1, 1));
+    assert_eq!(audit.problems.len(), 2);
+    assert!(audit.problems[0].contains("Incomplete.code has no source"));
+    assert!(audit.problems[1].contains("Incomplete.count lacks a derivation"));
+}
+
+// These older fields already have references, but still lack a short
+// explanation. Keep that backlog separate from the zero-tolerance source
+// audit. New crates start with no allowance.
+fn summary_gap_limit(name: &str) -> usize {
     match name {
-        "codec/aac" => (26, 337),
-        "codec/ac3" => (10, 163),
-        "codec/h26x" => (5, 47),
-        "codec/mp3" => (7, 73),
-        "codec/opus" => (7, 114),
-        "codec/vp8" => (4, 106),
-        "codec/vp9" => (5, 137),
-        "formats/amf" => (1, 0),
-        "formats/dash" => (11, 90),
-        "formats/flv" => (10, 51),
-        "formats/hls" => (15, 83),
-        "formats/id3" => (4, 27),
-        "formats/ivf" => (3, 14),
-        "formats/moq" => (12, 86),
-        "formats/mp4" => (1, 2),
-        "formats/rtp" => (1, 5),
-        "formats/rtsp" => (4, 40),
-        _ => (0, 0),
+        "codec/av1" => 425,
+        "codec/h264" => 304,
+        "codec/hevc" => 457,
+        "codec/opus" => 23,
+        "formats/amf" => 27,
+        "formats/flv" => 14,
+        "formats/moq" => 5,
+        "formats/mp4" => 527,
+        "formats/rtmp" => 79,
+        "formats/rtp" => 181,
+        "formats/sdp" => 54,
+        "formats/stun" | "formats/turn" => 6,
+        "formats/webrtc" => 34,
+        _ => 0,
     }
 }
 
 #[test]
-fn schema_ids_are_unique_and_source_gaps_do_not_grow() {
+fn schema_ids_are_unique_and_definitions_have_sources() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut problems = Vec::new();
     for lib in ["codec", "formats"] {
@@ -146,18 +204,23 @@ fn schema_ids_are_unique_and_source_gaps_do_not_grow() {
             let name = format!("{lib}/{}", dir.file_name().unwrap().to_string_lossy());
             let mut inventory = Inventory::default();
             inventory.directory(&dir.join("src"));
-            let (roots, fields) = inventory.gaps;
-            let (max_roots, max_fields) = gap_limit(&name);
-            if roots > max_roots || fields > max_fields {
+            let missing = inventory.fields - inventory.summaries;
+            let limit = summary_gap_limit(&name);
+            if missing > limit {
                 problems.push(format!(
-                    "{name}: {roots} uncited schemas (limit {max_roots}), {fields} uncited fields (limit {max_fields})"
+                    "{name}: {missing} fields without a summary (limit {limit})"
                 ));
             }
             eprintln!(
-                "{name}: {} schemas ({roots} uncited), {} fields ({} direct, {fields} uncited)",
+                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries, {} computed",
                 inventory.roots,
-                inventory.keys.len() - inventory.roots,
-                inventory.direct
+                inventory.local_roots,
+                inventory.fields,
+                inventory.direct,
+                inventory.inherited,
+                inventory.local,
+                inventory.summaries,
+                inventory.computed,
             );
             problems.extend(inventory.problems);
         }

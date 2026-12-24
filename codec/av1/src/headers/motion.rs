@@ -17,7 +17,11 @@ use crate::errors::Av1CodecResult;
 #[wire_transient(subexp_more_bits)]
 #[wire_transient(subexp_bits)]
 #[wire_transient(subexp_final_bits)]
-#[wire_computed(gm_param)]
+#[wire_computed(
+    gm_param,
+    syntax = "5.9.25",
+    doc = "Global motion parameter after recentering on the previous model and restoring precision and identity offset."
+)]
 struct Motion;
 
 fn subexp<C: BitCursor>(b: &mut C, symbols: u32) -> Av1CodecResult<u32> {

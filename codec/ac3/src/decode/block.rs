@@ -11,29 +11,106 @@ use super::{
 };
 use crate::{Ac3Config, Ac3Error};
 
+/// Single AC-3 audio block (audblk) carrying side information, exponents, bit allocation parameters, optional skip data, and quantized mantissas for 256 PCM samples per channel.
 #[derive(WireSchema)]
-#[wire(id = "audio_block")]
-#[wire_scope(switch)]
-#[wire_transient(blksw)]
-#[wire_scope(noise)]
-#[wire_transient(dithflag)]
-#[wire_transient(dynrnge)]
-#[wire_transient(dynrng)]
-#[wire_transient(dynrng2e)]
-#[wire_transient(dynrng2)]
-#[wire_scope(coupling)]
-#[wire_transient(rematstr)]
-#[wire_scope(rematrix)]
-#[wire_transient(rematflg)]
-#[wire_scope(exponents)]
-#[wire_scope(bit_allocation)]
-#[wire_transient(skiple)]
-#[wire_transient(skipl)]
-#[wire_scope(skip)]
-#[wire_transient(skipfld, hex)]
-#[wire_scope(mantissas)]
-#[wire_scope(coupling_mantissas)]
-#[wire_scope(lfe_mantissas)]
+#[wire(
+    id = "audio_block",
+    spec = media_standards::ETSI_TS_102_366_V141,
+    syntax = "4.3.3",
+    semantics = "4.4.3"
+)]
+#[wire_scope(
+    switch,
+    doc = "Local per-full-bandwidth-channel block switch flag entry."
+)]
+#[wire_transient(
+    blksw,
+    doc = "Block switch flag selecting a 256-sample short MDCT transform (1) instead of the 512-sample long transform (0)."
+)]
+#[wire_scope(noise, doc = "Local per-full-bandwidth-channel dither flag entry.")]
+#[wire_transient(
+    dithflag,
+    doc = "Dither flag enabling pseudo-random noise substitution for zero-bit-allocated (bap == 0) mantissas.",
+    semantics = "6.3.4"
+)]
+#[wire_transient(
+    dynrnge,
+    doc = "Dynamic range gain word exists flag for programme 1 (all channels except secondary dual mono)."
+)]
+#[wire_transient(
+    dynrng,
+    doc = "Eight-bit line-mode dynamic range gain word (3-bit signed exponent in 6 dB steps, 5-bit mantissa; 0 implies unity gain).",
+    semantics = "6.7.2.2"
+)]
+#[wire_transient(
+    dynrng2e,
+    doc = "Dynamic range gain word exists flag for programme 2, present only in 1+1 dual mono mode (acmod == 0)."
+)]
+#[wire_transient(
+    dynrng2,
+    doc = "Eight-bit line-mode dynamic range gain word for programme 2 in 1+1 dual mono mode.",
+    semantics = "6.7.2.2"
+)]
+#[wire_scope(
+    coupling,
+    doc = "Channel coupling strategy, band structure, coupling coordinates, and phase flags.",
+    semantics = "6.4"
+)]
+#[wire_transient(
+    rematstr,
+    doc = "Rematrixing strategy flag present in 2/0 stereo mode (acmod == 2); required in block 0.",
+    constraint = "4.4.3",
+    note = "Must be 1 in audblk[0] when acmod == 2."
+)]
+#[wire_scope(
+    rematrix,
+    doc = "Local per-rematrixing-band enable flag entry (up to four bands starting at bins 13, 25, 37, and 61, truncated by coupling start).",
+    table = "Table 6.25"
+)]
+#[wire_transient(
+    rematflg,
+    doc = "Rematrixing flag enabling mid/side sum-and-difference decoding for this frequency band."
+)]
+#[wire_scope(
+    exponents,
+    doc = "Exponent strategies, channel bandwidth codes, differential exponent groups, and gain range codes.",
+    semantics = "6.3"
+)]
+#[wire_scope(
+    bit_allocation,
+    doc = "Parametric bit allocation decay/gain/floor parameters, SNR offsets, coupling leak rates, and delta bit allocation segments.",
+    semantics = "6.2"
+)]
+#[wire_transient(
+    skiple,
+    doc = "Skip length exists flag indicating presence of a byte-aligned skip field."
+)]
+#[wire_transient(
+    skipl,
+    unit = "bytes",
+    doc = "Nine-bit length of the skip field in bytes (0..=511 bytes)."
+)]
+#[wire_scope(skip, doc = "Local indexed byte container for skip field octets.")]
+#[wire_transient(
+    skipfld,
+    hex,
+    doc = "Single ignored byte within the audio block skip field."
+)]
+#[wire_scope(
+    mantissas,
+    doc = "Quantized mantissas for a full-bandwidth channel.",
+    semantics = "6.3"
+)]
+#[wire_scope(
+    coupling_mantissas,
+    doc = "Shared quantized mantissas for the coupling channel, transmitted immediately after the first participating channel.",
+    semantics = "6.3"
+)]
+#[wire_scope(
+    lfe_mantissas,
+    doc = "Quantized mantissas for the low-frequency effects (LFE) channel (bins 0..7).",
+    semantics = "6.3"
+)]
 struct Syntax;
 
 pub(super) fn invalid(block: u8, field: FieldSpec, value: i32) -> Ac3Error {

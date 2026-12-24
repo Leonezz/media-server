@@ -19,7 +19,11 @@ use crate::{
 #[wire(name = "box_header", spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
 #[wire_transient(size, unit = "bytes")]
 #[wire_transient(largesize, unit = "bytes")]
-#[wire_computed(computed_payload_size, unit = "bytes")]
+#[wire_computed(
+    computed_payload_size,
+    unit = "bytes",
+    doc = "Declared box size minus the complete header, including any large size and UUID. Absent for open-ended boxes."
+)]
 pub struct BoxHeader {
     #[wire(fourcc)]
     pub box_type: FourCC,

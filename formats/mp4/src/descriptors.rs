@@ -224,7 +224,11 @@ fn write_tagged_descriptor(
 #[wire_scope(sub_descriptor)]
 #[wire_transient(sub_tag, hex)]
 #[wire_transient(sub_size_byte, hex)]
-#[wire_computed(sub_size, unit = "bytes")]
+#[wire_computed(
+    sub_size,
+    unit = "bytes",
+    doc = "Child descriptor body length from the low seven bits of successive size bytes, most significant group first."
+)]
 #[wire_transient(unknown_sub_descriptor)]
 pub struct DecoderConfigDescriptor {
     #[wire(hex)]
@@ -337,7 +341,11 @@ impl DecoderConfigDescriptor {
 #[wire_scope(sub_descriptor)]
 #[wire_transient(sub_tag, hex)]
 #[wire_transient(sub_size_byte, hex)]
-#[wire_computed(sub_size, unit = "bytes")]
+#[wire_computed(
+    sub_size,
+    unit = "bytes",
+    doc = "Child descriptor body length from the low seven bits of successive size bytes, most significant group first."
+)]
 #[wire_transient(unknown_sub_descriptor)]
 pub struct EsDescriptor {
     pub es_id: u16,
@@ -505,7 +513,7 @@ impl EsDescriptor {
 #[wire(name = "esds", spec = media_standards::ISO_14496_14_2020, syntax = "6.7.2")]
 #[wire_transient(descriptor_tag, hex)]
 #[wire_transient(descriptor_size_byte, hex)]
-#[wire_computed(descriptor_size, unit = "bytes")]
+#[wire_computed(descriptor_size, unit = "bytes", spec = media_standards::ISO_14496_1_2010, doc = "ES descriptor body length from the low seven bits of successive size bytes, most significant group first.")]
 pub struct EsdsBox {
     pub full_header: FullBoxHeader,
     pub es_descriptor: EsDescriptor,
