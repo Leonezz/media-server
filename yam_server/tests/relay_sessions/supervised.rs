@@ -19,7 +19,7 @@ async fn wait(status: &mut JobMonitor, phase: JobPhase) -> JobStatus {
     }
 }
 
-async fn feed_until(publisher: &Publication, done: impl Future<Output = ()>) {
+pub(super) async fn feed_until(publisher: &Publication, done: impl Future<Output = ()>) {
     let config = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
     feed_audio_until(publisher, config, done).await;
 }

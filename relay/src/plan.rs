@@ -167,32 +167,73 @@ impl<'a> Remote<'a> {
     }
 }
 
-/// Static jobs are operator-authorized exact routes. Their remote locations
-/// and signed query strings never become public stream attributes.
+/// Only the operator supplies endpoints. Runtime commands carry bounded IDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Activation {
+    #[default]
+    Always,
+    Manual,
+}
+
+pub(crate) fn validate_id(id: &str) -> Result<(), PlanError> {
+    if matches!(id, "" | "." | "..")
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(PlanError::InvalidId);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 pub struct RelayPlan {
-    pub(crate) jobs: Vec<(String, Transfer)>,
+    pub(crate) routes: Vec<(String, Transfer, Activation)>,
 }
 
 impl RelayPlan {
     pub fn try_new(jobs: Vec<(String, Transfer)>) -> Result<Self, PlanError> {
-        if jobs.len() > MAX_JOBS {
+        Self::try_with_activation(
+            jobs.into_iter()
+                .map(|(id, t)| (id, t, Activation::Always))
+                .collect(),
+        )
+    }
+
+    pub fn try_with_activation(
+        routes: Vec<(String, Transfer, Activation)>,
+    ) -> Result<Self, PlanError> {
+        if routes.len() > MAX_JOBS {
             return Err(PlanError::Capacity);
         }
         let mut ids = HashSet::new();
-        let mut sources = HashMap::new();
-        let mut targets = HashMap::new();
-        for (id, transfer) in &jobs {
-            if id.is_empty()
-                || id.len() > 64
-                || !id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-            {
-                return Err(PlanError::InvalidId);
-            }
+        for (id, _, _) in &routes {
+            validate_id(id)?;
             if !ids.insert(id) {
                 return Err(PlanError::DuplicateId);
+            }
+        }
+        // Manual routes may be mutually exclusive. Check their actual
+        // combination atomically with existing reservations on activation.
+        Self::check_routes(
+            routes
+                .iter()
+                .filter(|(_, _, a)| *a != Activation::Manual)
+                .map(|(_, t, _)| t),
+        )?;
+        Ok(Self { routes })
+    }
+
+    pub(crate) fn check_routes<'a>(
+        routes: impl Iterator<Item = &'a Transfer>,
+    ) -> Result<(), PlanError> {
+        let mut sources = HashMap::new();
+        let mut targets = HashMap::new();
+        for (index, transfer) in routes.enumerate() {
+            if index >= MAX_JOBS {
+                return Err(PlanError::Capacity);
             }
             match transfer {
                 Transfer::Pull(pull) => {
@@ -222,15 +263,15 @@ impl RelayPlan {
                 current = upstream;
             }
         }
-        Ok(Self { jobs })
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.jobs.is_empty()
+        self.routes.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.jobs.len()
+        self.routes.len()
     }
 
     /// Reject literal self-dials without performing DNS during validation.
@@ -240,7 +281,7 @@ impl RelayPlan {
             RelayListener::Tcp(addr) => (addr, false),
             RelayListener::Moq(addr) => (addr, true),
         };
-        for (index, (_, route)) in self.jobs.iter().enumerate() {
+        for (index, (_, route, _)) in self.routes.iter().enumerate() {
             let Remote {
                 host,
                 port,
