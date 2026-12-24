@@ -122,10 +122,7 @@ impl StreamSource {
             ticket: Arc::downgrade(&ticket),
         };
         let handler = SubscribeHandler {
-            owner: ResourceOwner {
-                lifetime,
-                _ticket: ticket,
-            },
+            owner: ResourceOwner::new(lifetime, ticket),
             events: self.obs.events.clone(),
             id,
             sequence: self.sequence,

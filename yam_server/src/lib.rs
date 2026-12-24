@@ -620,7 +620,7 @@ mod tests {
         .unwrap();
         let result = Application::start(config, ObservabilityHub::noop()).await;
         assert!(
-            matches!(result, Err(AppError::InvalidConfig { ref field, .. }) if field == "relay.jobs")
+            matches!(result, Err(AppError::InvalidConfig { ref field, origin: "environment", .. }) if field == "relay.jobs")
         );
         TcpListener::bind(addr).await.unwrap();
     }

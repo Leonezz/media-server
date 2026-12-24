@@ -18,6 +18,13 @@ const MAX_URL_BYTES: usize = 8192;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Pull,
+    Push,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Rtmp,
     Rtsp,
@@ -34,6 +41,20 @@ pub enum CmafMethod {
     #[default]
     Post,
     Put,
+}
+
+impl Protocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rtmp => "rtmp",
+            Self::Rtsp => "rtsp",
+            Self::HttpFlv => "httpflv",
+            Self::HttpFmp4 => "httpfmp4",
+            Self::Hls => "hls",
+            Self::Dash => "dash",
+            Self::Cmaf => "cmaf",
+        }
+    }
 }
 
 /// The same checks apply to trusted server configuration and direct callers.
@@ -152,14 +173,14 @@ impl Pull {
         &self.local
     }
 
-    pub fn protocol(&self) -> &'static str {
+    pub fn protocol(&self) -> Protocol {
         match self.remote {
-            Source::Rtmp(_) => "rtmp",
-            Source::Rtsp(_) => "rtsp",
-            Source::HttpFlv(_) => "httpflv",
-            Source::HttpFmp4(_) => "httpfmp4",
-            Source::Hls(_) => "hls",
-            Source::Dash(_) => "dash",
+            Source::Rtmp(_) => Protocol::Rtmp,
+            Source::Rtsp(_) => Protocol::Rtsp,
+            Source::HttpFlv(_) => Protocol::HttpFlv,
+            Source::HttpFmp4(_) => Protocol::HttpFmp4,
+            Source::Hls(_) => Protocol::Hls,
+            Source::Dash(_) => Protocol::Dash,
         }
     }
 }
@@ -213,11 +234,11 @@ impl Push {
         })
     }
 
-    pub fn protocol(&self) -> &'static str {
+    pub fn protocol(&self) -> Protocol {
         match self.remote {
-            Destination::Rtmp(_) => "rtmp",
-            Destination::Rtsp(_) => "rtsp",
-            Destination::Cmaf(..) => "cmaf",
+            Destination::Rtmp(_) => Protocol::Rtmp,
+            Destination::Rtsp(_) => Protocol::Rtsp,
+            Destination::Cmaf(..) => Protocol::Cmaf,
         }
     }
 
@@ -287,7 +308,7 @@ mod tests {
         let push = Push::try_new(id(), "rtmp://secret-host/app/secret-key?token=secret").unwrap();
         assert!(!format!("{push:?}").contains("secret"));
         let push = Push::try_new(id(), "rtsp://user:secret@secret-host/live/cam").unwrap();
-        assert_eq!(push.protocol(), "rtsp");
+        assert_eq!(push.protocol(), Protocol::Rtsp);
         assert!(!format!("{push:?}").contains("secret"));
         assert!(matches!(
             Pull::try_with_options(

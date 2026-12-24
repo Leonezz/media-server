@@ -1,7 +1,7 @@
 //! One protocol client and one owned stream-center resource per transfer.
 //!
-//! Each operation is scoped to its caller. No per-frame fan-out task or
-//! background connection can outlive the operation.
+//! Each transfer owns its media bridge and confirms local resource release.
+//! Protocol clients own their bounded transport cleanup.
 
 mod endpoint;
 mod error;
@@ -12,7 +12,7 @@ mod retry;
 mod service;
 mod session;
 
-pub use endpoint::{CmafMethod, EndpointOptions, Protocol, Pull, Push};
+pub use endpoint::{CmafMethod, Direction, EndpointOptions, Protocol, Pull, Push};
 pub use error::RelayError;
 pub use plan::{MAX_JOBS, PlanError, RelayPlan, Transfer};
 pub use rtsp_client::engine::RtspTransportPreference;

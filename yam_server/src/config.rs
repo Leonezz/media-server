@@ -57,6 +57,7 @@ pub struct AppConfig {
     pub(crate) listeners: std::collections::BTreeMap<TcpEndpoint, tokio::net::TcpListener>,
     access: Option<AdmissionService>,
     pub(crate) relays: RelayPlan,
+    relay_origin: &'static str,
     logger: LoggerSection,
     pub(crate) rtmp_server: Service<SocketAddr>,
     pub(crate) rtmp_session: RtmpSessionConfig,
@@ -110,6 +111,7 @@ impl AppConfig {
     /// Trusted embedded deployments may install a checked static plan.
     pub fn with_relays(mut self, plan: RelayPlan) -> Self {
         self.relays = plan;
+        self.relay_origin = "embedded";
         self
     }
 
@@ -118,7 +120,7 @@ impl AppConfig {
             let cause = error.diagnostic_or("relay.local_listener");
             input::invalid_source(
                 "relay.jobs",
-                "service composition",
+                self.relay_origin,
                 "relay points at a local listener",
                 error,
                 cause,
@@ -319,6 +321,7 @@ impl TryFrom<RawAppConfig> for AppConfig {
         Ok(Self {
             access,
             relays: raw.relay_plan()?,
+            relay_origin: raw.origin("relay.jobs"),
             listeners: Default::default(),
             logger: LoggerSection {
                 level: raw.get("logger.level", tracing::Level::INFO)?,

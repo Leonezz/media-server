@@ -54,6 +54,7 @@ moq-client = { workspace = true }
 moq-formats = { workspace = true }
 rtp-formats = { workspace = true }
 rtsp-client = { workspace = true }
+rtsp-formats = { workspace = true }
 stun-formats = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
