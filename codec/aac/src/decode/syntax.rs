@@ -208,6 +208,8 @@ pub struct RawDataBlock {
     pub(super) coupling: Vec<CouplingEvidence>,
     #[wire(skip)]
     pub(super) sbr: Vec<sbr::Packet>,
+    #[wire(skip)]
+    pub pending_sbr: Vec<sbr::PendingSbr>,
 }
 
 impl WireInspectWith<LcConfig> for RawDataBlock {
@@ -215,7 +217,12 @@ impl WireInspectWith<LcConfig> for RawDataBlock {
     const SCHEMA: &'static StructSchema = &RawDataBlockUnit::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, config: LcConfig) -> Result<Self, DecodeError> {
-        Self::parse(c, config, sbr::History::Rendered(&[]), None)
+        Self::parse(
+            c,
+            config,
+            sbr::History::Rendered(&[], sbr::SbrStartup::UseCore),
+            None,
+        )
     }
 }
 
@@ -227,7 +234,7 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
         Self::parse(
             c,
             decoder.config,
-            sbr::History::Rendered(&decoder.sbr),
+            sbr::History::Rendered(&decoder.sbr, decoder.sbr_startup),
             None,
         )
     }
@@ -292,6 +299,7 @@ impl RawDataBlock {
             channels: Vec::with_capacity(config.channels()),
             coupling: Vec::new(),
             sbr: Vec::new(),
+            pending_sbr: Vec::new(),
         };
         let mut audio_index = 0;
         let mut preceding = None;
@@ -325,7 +333,7 @@ impl RawDataBlock {
                         b.scope(f.data_stream_element, |b| extensions::data(b, &mut input))?
                     }
                     Kind::Fill => b.scope(f.fill_element, |b| {
-                        extensions::fill(b, &mut input, last, &mut block.sbr)
+                        extensions::fill(b, &mut input, last, &mut block)
                     })?,
                     Kind::Coupling => {
                         let cce = b.scope(f.coupling_channel_element, |b| {

@@ -29,7 +29,7 @@ use crate::{
 };
 pub use adts::AdtsBlock;
 use filterbank::Overlap;
-pub use sbr::{Envelope, PsEnvelope, PsEvidence, SbrEvidence};
+pub use sbr::{Envelope, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrStartup};
 pub use syntax::{CouplingEvidence, CouplingPoint, CouplingTarget, RawDataBlock};
 
 #[derive(Debug, Error)]
@@ -187,6 +187,7 @@ pub struct DecodedFrame {
     /// Auxiliary channel elements and their actual routed gain lists.
     pub coupling: Vec<CouplingEvidence>,
     pub sbr: Vec<SbrEvidence>,
+    pub pending_sbr: Vec<PendingSbr>,
     pub tree: Option<SyntaxTree>,
 }
 
@@ -195,6 +196,7 @@ pub struct Decoder {
     history: Vec<Overlap>,
     coupling_history: Vec<Overlap>,
     sbr: Vec<sbr::Channel>,
+    sbr_startup: SbrStartup,
     frame_index: u64,
     initial_window_shape: Option<WindowShape>,
 }
@@ -210,9 +212,15 @@ impl Decoder {
             history: Vec::new(),
             coupling_history: Vec::new(),
             sbr: Vec::new(),
+            sbr_startup: SbrStartup::UseCore,
             frame_index: 0,
             initial_window_shape: None,
         }
+    }
+
+    pub fn with_sbr_startup(mut self, startup: SbrStartup) -> Self {
+        self.sbr_startup = startup;
+        self
     }
 
     pub fn reset(&mut self) {
@@ -252,7 +260,7 @@ impl Decoder {
     }
 
     pub fn channels(&self) -> usize {
-        if self.sbr.first().is_some_and(sbr::Channel::has_ps) {
+        if self.sbr.first().is_some_and(sbr::Channel::stereo_output) {
             2
         } else {
             self.config.output_channels()
@@ -368,7 +376,14 @@ impl Decoder {
         let mut sbr = Vec::new();
         let mut extension_history = Vec::new();
         if self.config.has_sbr() || !self.sbr.is_empty() || !packets.is_empty() {
-            let rendered = sbr::render(&self.sbr, packets, &pcm, self.config, evidence)?;
+            let rendered = sbr::render(
+                &self.sbr,
+                packets,
+                &pcm,
+                self.config,
+                !raw.pending_sbr.is_empty(),
+                evidence,
+            )?;
             extension_history = rendered.channels;
             pcm = rendered.pcm;
             sbr = rendered.evidence;
@@ -378,6 +393,7 @@ impl Decoder {
             history: next,
             coupling_history,
             sbr: extension_history,
+            sbr_startup: self.sbr_startup,
             frame_index: self.frame_index.wrapping_add(1),
             initial_window_shape: self.initial_window_shape,
         };
@@ -397,6 +413,7 @@ impl Decoder {
                 channels,
                 coupling,
                 sbr,
+                pending_sbr: raw.pending_sbr,
                 tree,
             },
         ))
