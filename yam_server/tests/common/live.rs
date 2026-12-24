@@ -7,6 +7,7 @@ use codec_common::{
     video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
 };
 use stream_center::{events::Publication, gop::MediaFrame, metadata::StreamMetadata};
+use stream_types::TrackSelection;
 use tokio::time;
 use tokio_util::bytes::Bytes;
 
@@ -16,6 +17,20 @@ mod h264;
 pub const AUDIO_PACKET: &[u8] = &[0xfc, 0x10, 0x20, 0x30];
 
 pub async fn feed(publisher: &Publication, audio_config: AudioConfig) {
+    feed_tracks(publisher, audio_config, TrackSelection::Auto, &mut 0).await;
+}
+
+pub async fn feed_tracks(
+    publisher: &Publication,
+    audio_config: AudioConfig,
+    tracks: TrackSelection,
+    ts: &mut u64,
+) {
+    let selected = |frame: &MediaFrame| match frame {
+        MediaFrame::Metadata { .. } => tracks == TrackSelection::Auto,
+        _ if frame.is_audio() => tracks.audio(),
+        _ => tracks.video(),
+    };
     let audio = AudioCodecCommon::from(&audio_config);
     let (sps, pps, idr, _, video_config) = h264::make_test_video_config();
     let format = audio_config.audio_format().unwrap();
@@ -38,19 +53,23 @@ pub async fn feed(publisher: &Publication, audio_config: AudioConfig) {
             audio_format: format,
             config: Box::new(audio_config),
         },
-    ] {
+    ]
+    .into_iter()
+    .filter(selected)
+    {
         publisher.send(frame).await.unwrap();
     }
     let mut tick = time::interval(Duration::from_millis(20));
-    let mut ts = 0;
     loop {
         tick.tick().await;
+        let now = *ts;
+        *ts += 20;
         for frame in [
             MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
                     VideoCodecCommon::AVC,
                     FrameType::KeyFrame,
-                    MediaFrameTimestamp::with_timestamp_ms(ts),
+                    MediaFrameTimestamp::with_timestamp_ms(now),
                 ),
                 payload: VideoFrameUnit::H264 {
                     nal_units: vec![sps.clone(), pps.clone(), idr.clone()],
@@ -63,13 +82,15 @@ pub async fn feed(publisher: &Publication, audio_config: AudioConfig) {
                     format.sample_rate,
                     format.sample_format,
                     format.channels,
-                    ts * 1_000_000,
+                    now * 1_000_000,
                 ),
                 payload: Bytes::from_static(AUDIO_PACKET),
             },
-        ] {
+        ]
+        .into_iter()
+        .filter(selected)
+        {
             publisher.send(frame).await.unwrap();
         }
-        ts += 20;
     }
 }

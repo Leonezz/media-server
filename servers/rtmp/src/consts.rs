@@ -8,7 +8,6 @@ pub mod response_code {
     pub const NET_STREAM_PUBLISH_START_SUCCESS: &str = "NetStream.Publish.Start";
     pub const NET_STREAM_PLAY_START: &str = "NetStream.Play.Start";
     pub const NET_STREAM_PLAY_RESET: &str = "NetStream.Play.Reset";
-    pub const NET_STREAM_PLAY_NOT_FOUND: &str = "NetStream.Play.StreamNotFound";
     pub const NET_STREAM_PLAY_FAILED: &str = "NetStream.Play.Failed";
     pub const NET_STREAM_PAUSE_NOTIFY: &str = "NetStream.Pause.Notify";
     pub const NET_STREAM_UNPAUSE_NOTIFY: &str = "NetStream.Unpause.Notify";
