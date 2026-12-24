@@ -236,8 +236,11 @@ fn inspect_builtin(
                 && let Some(binding) = bindings.get(&f.codec)
             {
                 let width = session.sample_nalu_length_size(f.id);
-                let (tree, error) =
-                    (binding.sample)(slice.clone(), Framing::Sample(width), parameters);
+                let (tree, error) = (binding.sample)(
+                    slice.clone(),
+                    crate::ingest::matroska::video_framing(&f.codec, &slice, width),
+                    parameters,
+                );
                 (slice.clone(), tree, error)
             } else {
                 from_report(&slice, Raw::inspect_bytes(slice.clone()))
@@ -447,7 +450,7 @@ fn inspect_flv_payload(
             } else {
                 (binding.sample)(
                     body,
-                    Framing::Sample(config.nalu_length_size(binding.common)),
+                    Framing::Sample(config.nalu_length_size(binding.common?)),
                     parameters,
                 )
             }

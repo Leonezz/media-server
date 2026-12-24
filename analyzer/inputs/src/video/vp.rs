@@ -22,7 +22,7 @@ use wire_codec::WireInspect;
 
 pub(super) const VP8: Binding = Binding {
     codec: codecs::VP8,
-    common: VideoCodecCommon::VP8,
+    common: Some(VideoCodecCommon::VP8),
     install: install::<Producers<Vp8>>,
     create: || Box::new(Reader::new(VpCodec::Vp8)),
     limit: |_| None,
@@ -51,7 +51,7 @@ pub(super) const VP8: Binding = Binding {
 
 pub(super) const VP9: Binding = Binding {
     codec: codecs::VP9,
-    common: VideoCodecCommon::VP9,
+    common: Some(VideoCodecCommon::VP9),
     install: install::<Producers<Vp9>>,
     create: || Box::new(Reader::new(VpCodec::Vp9)),
     limit: |config| {

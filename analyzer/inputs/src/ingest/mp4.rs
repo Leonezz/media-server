@@ -3,11 +3,11 @@
 
 use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
+mod description;
 mod inventory;
 
-pub use inventory::{
-    MovieInventory, Mp4BoxPosition, Mp4Description, Mp4DescriptionStatus, Mp4Stream, SampleSync,
-};
+pub use description::{Mp4Description, Mp4DescriptionStatus};
+pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
 
 use std::{collections::HashMap, num::NonZeroU32, ops::Range, sync::Arc};
 
@@ -717,13 +717,60 @@ impl Mp4Indexer {
                 .configs
                 .insert(id, Arc::new(frame));
         }
+        Ok(state.index_record(
+            draft,
+            record,
+            Captured {
+                raw,
+                range,
+                packets,
+                codec,
+                kind: frame_kind,
+            },
+        ))
+    }
+}
+
+/// A local record can be inspectable without a matching protocol media
+/// frame. Both paths commit units, ownership and timestamps in one place.
+struct Captured {
+    raw: Bytes,
+    range: Range<usize>,
+    packets: Vec<PacketId>,
+    codec: CodecKind,
+    kind: FrameKind,
+}
+
+impl Track {
+    fn index_record(
+        &mut self,
+        draft: &mut IngestDraft,
+        record: Mp4Record,
+        sample: Captured,
+    ) -> FrameId {
+        let Captured {
+            raw,
+            range,
+            packets,
+            codec,
+            kind: frame_kind,
+        } = sample;
+        let index = draft.frames.len();
+        let id = FrameId(index as u32);
+        let track = &mut draft.tracks[self.id.0 as usize];
+        let Mp4Record {
+            source,
+            dts_ns,
+            pts_ns,
+            ..
+        } = record;
         let config = record
             .config
             .and_then(|id| draft.container_configs.mp4.configs.get(&id))
             .map(AsRef::as_ref);
         let mut indexed = MediaFrame {
             id,
-            track_id: state.id,
+            track_id: self.id,
             index,
             kind: frame_kind,
             codec,
@@ -733,7 +780,7 @@ impl Mp4Indexer {
             duration_ms: record.duration_us().map(|us| (us / 1000) as i64),
             byte_range: range.clone(),
             payload_range: range,
-            gop_index: state.gop,
+            gop_index: self.gop,
             sub_units: Vec::new(),
             packet_ids: packets,
             is_corrupted: false,
@@ -744,7 +791,7 @@ impl Mp4Indexer {
             &mut indexed,
             &mut draft.sub_units,
             config,
-            &mut state.video,
+            &mut self.video,
             draft.container_configs.video,
             raw,
         );
@@ -770,9 +817,9 @@ impl Mp4Indexer {
                 capabilities.demux_supported && capabilities.reason.is_none();
         }
         if indexed.kind == FrameKind::VideoKey {
-            state.gop = state.gop.saturating_add(1);
+            self.gop = self.gop.saturating_add(1);
         }
-        indexed.gop_index = state.gop;
+        indexed.gop_index = self.gop;
         let label = if matches!(source.payload, SamplePayload::InBand) {
             "In-band configuration"
         } else {
@@ -798,7 +845,7 @@ impl Mp4Indexer {
             .mp4
             .insert(id, record, track.sample_rate);
         draft.frames.push(indexed);
-        Ok(id)
+        id
     }
 }
 
@@ -859,6 +906,9 @@ fn index_units(
     raw: Bytes,
 ) {
     if raw.is_empty() {
+        if frame.kind != FrameKind::Config {
+            frame.is_corrupted = true;
+        }
         return;
     }
     let range = frame.payload_range.clone();

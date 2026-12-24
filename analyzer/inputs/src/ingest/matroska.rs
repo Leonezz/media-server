@@ -3,6 +3,7 @@
 //! and access units to the Analyzer's existing codec providers.
 mod catalog;
 mod sample;
+pub(crate) use sample::video_framing;
 #[cfg(test)]
 mod tests;
 mod time;

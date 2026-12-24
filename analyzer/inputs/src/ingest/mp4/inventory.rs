@@ -10,19 +10,16 @@ use std::{
 use yams_diagnostics::ResultExt;
 
 use crate::video::Bindings;
-use codec_common::audio::AudioCodecCommon;
-use codec_common::video::VideoCodecCommon;
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
     errors::Mp4AdapterError,
     fragment::{TrackFragmentDefaults, TrackSample, index_fragment},
-    inventory::{Mp4TrackCodec, Mp4TrackInventory, inventory_moov_tracks},
+    inventory::{Mp4TrackInventory, inventory_moov_tracks},
     timeline::{index_track_samples, ticks_to_ns},
-    track::DecodedTrackConfig,
 };
 use mp4_formats::{
-    boxes::{ColourType, HandlerType, SampleEntry, TrackExtendsBox, moov::MovieInventory as Moov},
+    boxes::{HandlerType, TrackExtendsBox, moov::MovieInventory as Moov},
     fourcc::FourCC,
     header::BoxHeader,
 };
@@ -30,33 +27,16 @@ use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
-use super::{LocatedFrame, Mp4Indexer, Mp4Record, Track, span_in};
+use super::{
+    Captured, LocatedFrame, Mp4Description, Mp4DescriptionStatus, Mp4Indexer, Mp4Record, Track,
+    description, span_in,
+};
 use crate::{
     AnalysisSession, AnalyzerResult, ByteSource, CodecKind, DiagnosticId, DiagnosticIssue,
     DiagnosticSeverity, FrameId, FrameKind, IndexObserver, IndexPhase, MediaFrame, MediaTrack,
     PacketId, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackId,
-    TrackKind, VideoColor, ingest::IngestDraft,
+    TrackKind, ingest::IngestDraft,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mp4DescriptionStatus {
-    Supported,
-    NonLocal,
-    Unsupported,
-    Encrypted,
-    Invalid,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mp4Description {
-    pub index: u32,
-    pub format: [u8; 4],
-    pub range: Range<usize>,
-    pub record: Option<Range<usize>>,
-    pub status: Mp4DescriptionStatus,
-    pub color: Option<VideoColor>,
-    pub codec: CodecKind,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mp4BoxPosition {
@@ -151,26 +131,6 @@ fn format_fourcc(bytes: [u8; 4]) -> String {
     mp4_formats::fourcc::FourCC::new(bytes).to_string()
 }
 
-fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> CodecKind {
-    match codec {
-        Mp4TrackCodec::H264 => video.identify(VideoCodecCommon::AVC),
-        Mp4TrackCodec::Hevc => video.identify(VideoCodecCommon::HEVC),
-        Mp4TrackCodec::Av1 => video.identify(VideoCodecCommon::AV1),
-        Mp4TrackCodec::Vp8 => video.identify(VideoCodecCommon::VP8),
-        Mp4TrackCodec::Vp9 => video.identify(VideoCodecCommon::VP9),
-        Mp4TrackCodec::Aac => super::audio_codec(AudioCodecCommon::AAC),
-        Mp4TrackCodec::Opus => super::audio_codec(AudioCodecCommon::OPUS),
-        Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
-        Mp4TrackCodec::Ac3 => super::audio_codec(AudioCodecCommon::AC3),
-        Mp4TrackCodec::Eac3 => CodecKind::Unknown("E-AC-3".to_owned()),
-        Mp4TrackCodec::ProRes => CodecKind::Unknown("ProRes".to_owned()),
-        Mp4TrackCodec::Encrypted { original_format } => {
-            CodecKind::Unknown(format!("Encrypted ({original_format})"))
-        }
-        Mp4TrackCodec::Unknown(name) => CodecKind::Unknown(name.clone()),
-    }
-}
-
 fn map_inventory_reason(
     reason: &mp4_adapter::inventory::Mp4TrackCapabilityReason,
 ) -> TrackCapabilityReason {
@@ -228,7 +188,7 @@ fn media_track(
         mp4_adapter::inventory::Mp4TrackKind::Audio => TrackKind::Audio,
         mp4_adapter::inventory::Mp4TrackKind::Unknown => TrackKind::Unknown,
     };
-    let codec = map_inventory_codec(&inv.codec, video);
+    let codec = description::map_inventory_codec(&inv.codec, video);
     let name = if kind == TrackKind::Unknown {
         "Unknown track"
     } else {
@@ -276,43 +236,6 @@ fn media_track(
             trak_byte_range: Some(trak_byte_range),
             stsd_byte_range,
         }),
-    }
-}
-
-fn color(entry: &SampleEntry) -> Option<VideoColor> {
-    let extensions = match entry {
-        SampleEntry::Avc { visual_ext, .. }
-        | SampleEntry::Hevc { visual_ext, .. }
-        | SampleEntry::Vp8 { visual_ext, .. }
-        | SampleEntry::Vp9 { visual_ext, .. }
-        | SampleEntry::Av1 { visual_ext, .. } => visual_ext,
-        _ => return None,
-    };
-    let ColourType::Nclx {
-        colour_primaries,
-        transfer_characteristics,
-        matrix_coefficients,
-        full_range_flag,
-    } = extensions.colr.as_ref()?.colour_type
-    else {
-        return None;
-    };
-    Some(VideoColor::new(
-        colour_primaries,
-        transfer_characteristics,
-        matrix_coefficients,
-        full_range_flag,
-    ))
-}
-
-fn codec_of(desc: Option<&DecodedTrackConfig>, format: FourCC, video: Bindings) -> CodecKind {
-    match desc {
-        Some(DecodedTrackConfig::Video { codec, .. }) => video.identify(*codec),
-        Some(DecodedTrackConfig::Audio { codec, .. }) => super::audio_codec(*codec),
-        Some(DecodedTrackConfig::MpegAudio { .. }) => {
-            map_inventory_codec(&Mp4TrackCodec::MpegAudio, video)
-        }
-        None => CodecKind::Unknown(format.to_string()),
     }
 }
 
@@ -388,35 +311,19 @@ impl Mp4Stream {
             for (slot, extent) in item.entries.into_iter().enumerate() {
                 let index = slot as u32 + 1;
                 let entry = trak.and_then(|t| t.mdia.minf.stbl.stsd.entries.get(slot));
-                let decoded = reader.as_ref().and_then(|r| r.description(index));
-                let status = match entry {
-                    _ if matches!(
-                        failures.get(slot),
-                        Some(Some(Mp4AdapterError::NonLocalData { .. }))
-                    ) =>
-                    {
-                        if let Some(id) = track_id {
-                            self.non_local.insert((id, index));
-                        }
-                        Mp4DescriptionStatus::NonLocal
-                    }
-                    _ if extent.error.is_some() => Mp4DescriptionStatus::Invalid,
-                    Some(SampleEntry::Encrypted { .. }) => Mp4DescriptionStatus::Encrypted,
-                    Some(SampleEntry::Unknown { .. }) => Mp4DescriptionStatus::Unsupported,
-                    _ if decoded.is_some() => Mp4DescriptionStatus::Supported,
-                    _ if matches!(
-                        failures.get(slot),
-                        Some(Some(
-                            Mp4AdapterError::UnsupportedCodec(_)
-                                | Mp4AdapterError::UnsupportedAudioObjectType { .. }
-                                | Mp4AdapterError::UnsupportedEsdsObjectType { .. }
-                        ))
-                    ) =>
-                    {
-                        Mp4DescriptionStatus::Unsupported
-                    }
-                    _ => Mp4DescriptionStatus::Invalid,
-                };
+                let (codec, status) = description::classify(
+                    &extent,
+                    entry,
+                    trak.map(|t| t.mdia.hdlr.handler_type),
+                    reader.as_ref().and_then(|r| r.description(index)),
+                    failures.get(slot).and_then(Option::as_ref),
+                    draft.container_configs.video,
+                );
+                if status == Mp4DescriptionStatus::NonLocal
+                    && let Some(id) = track_id
+                {
+                    self.non_local.insert((id, index));
+                }
                 let code = match status {
                     Mp4DescriptionStatus::Supported => None,
                     Mp4DescriptionStatus::NonLocal => Some("MP4_NON_LOCAL_DATA"),
@@ -454,8 +361,8 @@ impl Mp4Stream {
                     range: absolute(&extent.range),
                     record,
                     status,
-                    color: entry.and_then(color),
-                    codec: codec_of(decoded, extent.format, draft.container_configs.video),
+                    color: entry.and_then(description::color),
+                    codec,
                 });
             }
             let number = track_id.map_or_else(|| "?".into(), |i| i.to_string());
@@ -960,8 +867,9 @@ impl Mp4Stream {
             is_sync: sample.is_sync,
             explicit: item.flags_explicit,
         };
+        let local_kind = desc.and_then(Mp4Description::local_kind);
         let mut failure = None;
-        if status == Mp4DescriptionStatus::Supported {
+        if status == Mp4DescriptionStatus::Supported && local_kind.is_none() {
             match reader.interpret(raw.clone(), sample, span, shift) {
                 Ok(parsed) => {
                     if let Some((source, frame)) = parsed.configuration {
@@ -996,30 +904,7 @@ impl Mp4Stream {
                         .expect("just inserted");
                     record.sync = Some(sync);
                     record.edited_ns = Some(edit);
-                    let frame = &draft.frames[frame_id.0 as usize];
-                    if frame.is_corrupted {
-                        reader.invalidate();
-                        issue(
-                            draft,
-                            packet,
-                            Some(frame_id),
-                            "MP4_INVALID_SAMPLE",
-                            format!("Track {track_id}, sample at {}", sample.file_offset),
-                        );
-                    } else if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
-                        && sync.is_sync != (frame.kind == FrameKind::VideoKey)
-                    {
-                        issue(
-                            draft,
-                            packet,
-                            Some(frame_id),
-                            "MP4_SYNC_CONFLICT",
-                            format!(
-                                "Track {track_id}, sync declaration {} disagrees with the sample at {}",
-                                sync.is_sync, sample.file_offset
-                            ),
-                        );
-                    }
+                    check_sample(draft, reader, packet, frame_id, item);
                     return Ok(());
                 }
                 Err(e) => failure = Some(e),
@@ -1035,7 +920,9 @@ impl Mp4Stream {
             .tracks
             .get_mut(&(init, track_id))
             .expect("resolved track");
-        state.video.invalidate();
+        if local_kind.is_none() {
+            state.video.invalidate();
+        }
         let index = draft.frames.len();
         let frame_id = FrameId(index as u32);
         let config = state.config.filter(|(_, c)| {
@@ -1068,6 +955,26 @@ impl Mp4Stream {
             audible_samples: None,
             presentation: None,
         };
+        if let Some(kind) = local_kind {
+            let track = &mut draft.tracks[id.0 as usize];
+            if let Some(info) = &mut track.container_info {
+                info.capabilities.demux_supported = true;
+                info.capabilities.syntax_inspectable = true;
+            }
+            let frame_id = state.index_record(
+                draft,
+                record,
+                Captured {
+                    raw,
+                    range,
+                    packets,
+                    codec,
+                    kind,
+                },
+            );
+            check_sample(draft, reader, packet, frame_id, item);
+            return Ok(());
+        }
         let is_corrupted = failure.is_some() || status == Mp4DescriptionStatus::Invalid;
         let label = if is_corrupted {
             "Damaged"
@@ -1149,6 +1056,41 @@ impl Mp4Stream {
             );
         }
         Ok(())
+    }
+}
+
+fn check_sample(
+    draft: &mut IngestDraft,
+    reader: &mut SampleInterpreter,
+    packet: PacketId,
+    frame_id: FrameId,
+    item: TrackSample,
+) {
+    let track_id = item.track_id;
+    let file_offset = item.sample.file_offset;
+    let frame = &draft.frames[frame_id.0 as usize];
+    if frame.is_corrupted {
+        reader.invalidate();
+        issue(
+            draft,
+            packet,
+            Some(frame_id),
+            "MP4_INVALID_SAMPLE",
+            format!("Track {track_id}, sample at {}", file_offset),
+        );
+    } else if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+        && item.sample.is_sync != (frame.kind == FrameKind::VideoKey)
+    {
+        issue(
+            draft,
+            packet,
+            Some(frame_id),
+            "MP4_SYNC_CONFLICT",
+            format!(
+                "Track {track_id}, sync declaration {} disagrees with the sample at {}",
+                item.sample.is_sync, file_offset
+            ),
+        );
     }
 }
 

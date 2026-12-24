@@ -283,7 +283,7 @@ impl SampleFraming for crate::AnalysisSession {
                 self.flv_config_at(frame.byte_range.start).nalu_length_size(
                     crate::video::Bindings::from_session(self)
                         .get(&frame.codec)?
-                        .common,
+                        .common?,
                 )
             }
             // A failed payload still uses the width of its validated

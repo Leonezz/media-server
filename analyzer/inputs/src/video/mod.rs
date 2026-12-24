@@ -8,6 +8,7 @@ pub use vp::Vp9Restart;
 mod demuxed;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 mod nal;
+mod prores;
 pub(crate) use nal::NAL_WATCHES;
 pub use nal::{AvcUnit, avc_units};
 #[cfg(test)]
@@ -36,7 +37,8 @@ type Mount = fn(
     &mut SyntaxTree,
 ) -> Option<String>;
 
-/// A stand-alone NAL and a length-prefixed sample have different grammars.
+/// An elementary unit without a length prefix and an enveloped sample
+/// have different grammars, even with the same underlying codec.
 /// Missing width in a declared sample must not imply a four-byte prefix.
 #[derive(Clone, Copy)]
 pub(crate) enum Framing {
@@ -95,7 +97,8 @@ impl Syntax {
 #[derive(Debug)]
 pub(crate) struct Binding {
     pub codec: CodecKind,
-    pub common: VideoCodecCommon,
+    /// Only codecs carried by the streaming adapters have a common ID.
+    pub common: Option<VideoCodecCommon>,
     install: fn(&mut TrackAnalyzers, CodecId) -> Result<(), RegistrationError>,
     create: fn() -> Box<dyn AccessUnits>,
     limit: fn(&VideoConfig) -> Option<TrackCapabilityReason>,
@@ -127,7 +130,7 @@ impl Binding {
         let Some(Encoded::VideoConfig { config, .. }) = config else {
             return None;
         };
-        if VideoCodecCommon::from(config.as_ref()) != self.common {
+        if Some(VideoCodecCommon::from(config.as_ref())) != self.common {
             return Some(TrackCapabilityReason::InvalidDecoderConfig {
                 code: "incompatible_video_config".into(),
             });
@@ -146,7 +149,14 @@ impl Binding {
 pub(crate) struct Bindings(&'static [Binding]);
 impl Default for Bindings {
     fn default() -> Self {
-        static BUILTINS: &[Binding] = &[nal::AVC, nal::HEVC, vp::VP8, vp::VP9, av1::AV1];
+        static BUILTINS: &[Binding] = &[
+            nal::AVC,
+            nal::HEVC,
+            vp::VP8,
+            vp::VP9,
+            av1::AV1,
+            prores::PRORES,
+        ];
         Self(BUILTINS)
     }
 }
@@ -163,7 +173,7 @@ impl Bindings {
             (b.install)(&mut candidate, b.id())?;
             if let Some(prior) = self.0[..index]
                 .iter()
-                .find(|other| other.common == b.common)
+                .find(|other| b.common.is_some() && other.common == b.common)
             {
                 return Err(RegistrationError::DuplicateInput {
                     first: prior.id(),
@@ -179,10 +189,13 @@ impl Bindings {
         self.0.iter().find(|b| b.id() == id)
     }
     pub fn identify(self, common: VideoCodecCommon) -> CodecKind {
-        self.0.iter().find(|b| b.common == common).map_or_else(
-            || CodecKind::Unknown(common.get_codec_name().to_owned()),
-            |b| b.codec.clone(),
-        )
+        self.0
+            .iter()
+            .find(|b| b.common == Some(common))
+            .map_or_else(
+                || CodecKind::Unknown(common.get_codec_name().to_owned()),
+                |b| b.codec.clone(),
+            )
     }
     pub fn from_session(s: &crate::AnalysisSession) -> Self {
         s.builtin()

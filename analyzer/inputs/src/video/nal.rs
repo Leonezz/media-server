@@ -100,7 +100,7 @@ pub(crate) const NAL_WATCHES: &[&str] = &[
 ];
 pub(super) const AVC: Binding = Binding {
     codec: codecs::AVC,
-    common: VideoCodecCommon::AVC,
+    common: Some(VideoCodecCommon::AVC),
     install: install::<NalVideo>,
     create: create::<Avc>,
     limit: avc_limit,
@@ -186,7 +186,7 @@ pub(super) const AVC: Binding = Binding {
 };
 pub(super) const HEVC: Binding = Binding {
     codec: codecs::HEVC,
-    common: VideoCodecCommon::HEVC,
+    common: Some(VideoCodecCommon::HEVC),
     install: install::<NalVideo>,
     create: create::<Hevc>,
     limit: hevc_limit,

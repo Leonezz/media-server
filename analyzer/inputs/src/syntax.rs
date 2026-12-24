@@ -30,6 +30,8 @@ pub mod targets {
     pub const AV1_CONFIG: InspectTarget = InspectTarget::named("Av1Config");
     pub const AV1_OBU: InspectTarget = InspectTarget::named("Av1Obu");
     pub const AV1_SEQUENCE_HEADER: InspectTarget = InspectTarget::named("Av1SequenceHeader");
+    pub const PRORES_FRAME: InspectTarget = InspectTarget::named("ProResFrame");
+    pub const PRORES_BODY: InspectTarget = InspectTarget::named("ProResBody");
     pub const VP8_FRAME: InspectTarget = InspectTarget::named("Vp8Frame");
     pub const VP9_FRAME_HEADER: InspectTarget = InspectTarget::named("Vp9FrameHeader");
     pub const VP9_SUPERFRAME_INDEX: InspectTarget = InspectTarget::named("Vp9SuperframeIndex");
@@ -66,6 +68,7 @@ pub mod units {
     pub const HEVC_NALU: Key = Key::literal("HevcNalu");
     pub const AV1_OBU: Key = Key::literal("Av1Obu");
     pub const AV1_SEQUENCE_HEADER: SubUnitKind = SubUnitKind::named("Av1SequenceHeader");
+    pub const PRORES_FRAME: SubUnitKind = SubUnitKind::named("ProResFrame");
     pub const VP8_FRAME: SubUnitKind = SubUnitKind::named("Vp8Frame");
     pub const VP9_FRAME: SubUnitKind = SubUnitKind::named("Vp9Frame");
     pub const VP9_SUPERFRAME_INDEX: SubUnitKind = SubUnitKind::named("Vp9SuperframeIndex");

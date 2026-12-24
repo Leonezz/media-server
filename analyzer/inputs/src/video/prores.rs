@@ -1,0 +1,73 @@
+//! One independently decodable record is a presentation frame, including
+//! when the two stored pictures represent complementary fields.
+use codec_prores::{Framing as ProResFraming, ProResFrame};
+use wire_codec::{WireDecodeWith, WireInspectWith};
+
+use super::*;
+use crate::{
+    codecs,
+    ingest::presentation::{ProRes, Producers},
+    targets as t, units as u,
+};
+
+pub(super) const PRORES: Binding = Binding {
+    codec: codecs::PRORES,
+    common: None,
+    install: install::<Producers<ProRes>>,
+    create: create::<Reader>,
+    limit: |_| None,
+    configuration: None,
+    syntax: &[
+        Syntax::new(t::PRORES_FRAME, "ProRes", RecordRole::Video, |raw, _| {
+            inspect(raw, ProResFraming::Frame)
+        }),
+        Syntax::new(t::PRORES_BODY, "ProRes", RecordRole::Video, |raw, _| {
+            inspect(raw, ProResFraming::Body)
+        }),
+    ],
+    unit: |kind| {
+        (kind == u::PRORES_FRAME).then_some(UnitProfile {
+            badge: "ProRes",
+            role: UnitRole::Video,
+        })
+    },
+    roots: &["sample_data", "prores_frame"],
+    sample: |raw, framing, _| inspect(raw, shape(framing)),
+    contextual: |_, _| None,
+    mount: None,
+};
+
+fn inspect(bytes: Bytes, framing: ProResFraming) -> Trace {
+    trace(ProResFrame::inspect_bytes_with(bytes, framing))
+}
+
+fn shape(framing: Framing) -> ProResFraming {
+    match framing {
+        Framing::Unit => ProResFraming::Body,
+        Framing::Sample(_) => ProResFraming::Frame,
+    }
+}
+
+#[derive(Debug, Default)]
+struct Reader;
+
+impl AccessUnits for Reader {
+    fn read(&mut self, mut packet: Packet<'_>) -> Outcome {
+        let framing = shape(packet.framing);
+        let target = match framing {
+            ProResFraming::Frame => t::PRORES_FRAME,
+            ProResFraming::Body => t::PRORES_BODY,
+        };
+        packet.append(u::PRORES_FRAME, target, "ProRes");
+        match ProResFrame::decode_with_exact(packet.bytes, framing) {
+            Ok(frame) => Outcome {
+                dimensions: Some((
+                    frame.header.horizontal_size.into(),
+                    frame.header.vertical_size.into(),
+                )),
+                ..Outcome::new(FrameKind::VideoKey, false)
+            },
+            Err(_) => Outcome::new(FrameKind::VideoDelta, true),
+        }
+    }
+}

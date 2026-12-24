@@ -20,7 +20,7 @@ use wire_codec::{WireDecode, WireInspect, WireInspectWith};
 
 pub(super) const AV1: Binding = Binding {
     codec: codecs::AV1,
-    common: VideoCodecCommon::AV1,
+    common: Some(VideoCodecCommon::AV1),
     install: install::<Producers<Av1>>,
     create: create::<Av1Index>,
     limit: |config| {

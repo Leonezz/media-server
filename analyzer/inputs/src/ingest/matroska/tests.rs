@@ -326,3 +326,47 @@ fn unsupported_transforms_and_bad_private_bytes_do_not_hide_other_tracks() {
     }
     assert!(caps(3).preview_compatible);
 }
+
+#[test]
+fn prores_private_fourcc_controls_access_and_body_spans_use_stored_bytes() {
+    use crate::{EntityAnchor, inspect_lineage_node};
+    let body: &[u8] = &[
+        0, 20, 0, 0, b't', b'e', b's', b't', 0, 16, 0, 16, 0x80, 0x13, 1, 1, 1, 0, 0, 0, 0x40, 0,
+        0, 0, 22, 0, 1, 0x30, 0, 12, 0x30, 5, 0, 2, 0, 2, 0x82, 0x30, 0x82, 0, 0x82, 0,
+    ];
+    let frame = [&b"\0\0\0\x32icpf"[..], body].concat();
+    let private = |code: &[u8]| tracks(&entry(1, 1, b"V_PRORES", &element(&[0x63, 0xa2], code)));
+    let a = block(&[&b"\x81\0\0\x80"[..], body].concat());
+    let b = block(&[&b"\x81\0\x28\x80"[..], &frame].concat());
+    let s = open_mkv(&[&private(b"apch"), CLUSTER, b"\xe7\x80", &a, &b]);
+    assert_eq!(s.tracks[0].codec.short_name(), "ProRes");
+    assert_eq!(s.frames.len(), 2);
+    for (i, raw, offset) in [(0, body, 8), (1, &frame[..], 16)] {
+        let f = &s.frames[i];
+        assert_eq!(f.kind, FrameKind::VideoKey);
+        assert!(!f.is_corrupted);
+        let unit = s.sub_units_of(f.id)[0];
+        assert_eq!(s.source.slice(unit.byte_range.clone()).unwrap(), raw);
+        let stack = s.resolve_lineage(EntityAnchor::SubUnit(unit.id));
+        let v = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert!(v.error_message.is_none(), "{:?}", v.error_message);
+        assert_eq!(
+            v.tree
+                .find_by_path("body.header.horizontal_size")
+                .unwrap()
+                .span
+                .byte_range(),
+            offset..offset + 2
+        );
+        assert_eq!(s.presentation().displays_for_record(f.id).count(), 1);
+    }
+    for code in [&b"aprh"[..], b"aprn", b"apcx", b"apc"] {
+        let s = open_mkv(&[&private(code), CLUSTER, b"\xe7\x80", &a]);
+        assert_eq!(s.frames[0].kind, FrameKind::Unit);
+        assert!(
+            !s.track_capabilities(s.tracks[0].id)
+                .unwrap()
+                .preview_compatible
+        );
+    }
+}

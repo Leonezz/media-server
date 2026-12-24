@@ -942,11 +942,13 @@ fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
 
 #[test]
 fn external_or_invalid_data_references_never_claim_coincident_local_bytes() {
-    use mp4_formats::boxes::{DataEntryUrlBox, DataInformationBox, DataReferenceEntry};
+    use mp4_formats::boxes::{
+        DataEntryAliasBox, DataEntryUrlBox, DataInformationBox, DataReferenceEntry,
+    };
 
     // The local mdat deliberately contains bytes at both declared offsets.
     let payload = [0x21, 0x10, 0x04, 0x60];
-    for index in [0, 2, 3] {
+    for index in [0, 2, 3, 4, 5] {
         let mut entry = aac_entry(2, &[0x11, 0x90]);
         let SampleEntry::Mp4a { audio, .. } = &mut entry else {
             unreachable!()
@@ -959,6 +961,14 @@ fn external_or_invalid_data_references_never_claim_coincident_local_bytes() {
                 full_header: FullBoxHeader::new(0, 0),
                 location: "other.m4a".into(),
             }));
+        for flags in [0, 1] {
+            refs.dref
+                .entries
+                .push(DataReferenceEntry::Alias(DataEntryAliasBox {
+                    full_header: FullBoxHeader::new(0, flags),
+                    record: Bytes::from_static(b"external"),
+                }));
+        }
         let mut movie = MovieBox {
             mvhd: MovieHeaderBox::default(),
             tracks: vec![
@@ -1432,4 +1442,110 @@ fn many_free_boxes_before_a_track_preserve_its_inspectable_byte_ranges() {
         view.raw_bytes,
         encode_box(FourCC::STSD, &trak.mdia.minf.stbl.stsd).unwrap()
     );
+}
+
+#[test]
+fn prores_uses_frame_headers_without_synthesizing_a_configuration_or_hiding_a_damaged_picture() {
+    use mp4_formats::boxes::{ColourInformationBox, ColourType, ProResSampleEntryKind};
+    let sample: &[u8] = &[
+        0, 0, 0, 50, b'i', b'c', b'p', b'f', 0, 20, 0, 0, b't', b'e', b's', b't', 0, 16, 0, 16,
+        0x80, 0x13, 1, 1, 1, 0, 0, 0, 0x40, 0, 0, 0, 22, 0, 1, 0x30, 0, 12, 0x30, 5, 0, 2, 0, 2,
+        0x82, 0x30, 0x82, 0, 0x82, 0,
+    ];
+    let entry = SampleEntry::ProRes {
+        kind: ProResSampleEntryKind::Apcn,
+        visual: VisualSampleEntryHeader::new(16, 16),
+        quicktime: Default::default(),
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions {
+            colr: Some(ColourInformationBox {
+                colour_type: ColourType::Nclc {
+                    colour_primaries: 9,
+                    transfer_characteristics: 16,
+                    matrix_coefficients: 9,
+                },
+            }),
+            ..Default::default()
+        },
+    };
+    let create = |entry, handler| {
+        let payload = [sample, &sample[..20], sample].concat();
+        let mut movie = MovieBox {
+            mvhd: MovieHeaderBox {
+                next_track_id: 2,
+                ..Default::default()
+            },
+            tracks: vec![make_track(
+                TrackHeaderBox::default_video(1, 16, 16, 120),
+                handler,
+                "ProRes",
+                *b"und",
+                1000,
+                120,
+                single_stbl(entry, vec![50, 20, 50], 40, 0),
+            )],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        let start = build_mp4(&movie, &payload).len() - payload.len();
+        movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = start as u64;
+        analyzer_inputs::Inputs::from_bytes("movie.mov", build_mp4(&movie, &payload), None).unwrap()
+    };
+    let s = create(entry.clone(), HandlerType::Video);
+    let t = &s.tracks[0];
+    assert_eq!(t.codec.short_name(), "ProRes");
+    assert_eq!(s.frames.len(), 3);
+    let caps = s.track_capabilities(t.id).unwrap();
+    assert!(
+        caps.demux_supported && caps.indexed && caps.syntax_inspectable && caps.preview_compatible,
+        "{caps:?}"
+    );
+    assert!(t.decoder_config.is_none());
+    for i in [0, 2] {
+        let f = &s.frames[i];
+        assert_eq!(f.kind, FrameKind::VideoKey);
+        assert!(!f.is_corrupted);
+        assert_eq!(f.pts_ms, (i * 40) as i64);
+        assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), sample);
+        let desc = s.mp4_description(f.id).unwrap();
+        assert_eq!(desc.status, Mp4DescriptionStatus::Supported);
+        assert!(desc.record.is_none());
+        assert_eq!(desc.color.unwrap().transfer, Some(16));
+        assert_eq!(desc.color.unwrap().full_range, None);
+        assert_eq!(s.sub_units_of(f.id).len(), 1);
+        assert_eq!(s.presentation().displays_for_record(f.id).count(), 1);
+        let u = s.sub_units_of(f.id)[0];
+        let stack = s.resolve_lineage(EntityAnchor::SubUnit(u.id));
+        let v = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert!(v.error_message.is_none(), "{:?}", v.error_message);
+        assert_eq!(
+            v.tree
+                .find_by_path("body.header.horizontal_size")
+                .unwrap()
+                .span
+                .byte_range(),
+            16..18
+        );
+    }
+    assert!(s.frames[1].is_corrupted);
+    assert_eq!(
+        s.presentation().displays_for_record(s.frames[1].id).count(),
+        0
+    );
+    let wrong = create(entry.clone(), HandlerType::Audio);
+    assert!(wrong.frames.iter().all(|f| f.kind == FrameKind::Unit));
+    let mut foreign = entry;
+    let SampleEntry::ProRes { visual, .. } = &mut foreign else {
+        unreachable!()
+    };
+    visual.data_reference_index = 2;
+    let remote = create(foreign, HandlerType::Video);
+    assert_eq!(
+        remote.mp4_descriptions(TrackId(0))[0].status,
+        Mp4DescriptionStatus::NonLocal
+    );
+    assert!(remote.frames.is_empty());
 }

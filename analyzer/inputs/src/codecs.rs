@@ -24,6 +24,8 @@ pub const AV1_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Av1"
 pub const AV1: CodecKind = CodecKind::known(AV1_ID, "AV1");
 pub const VP9_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Vp9");
 pub const VP9: CodecKind = CodecKind::known(VP9_ID, "VP9");
+pub const PRORES_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("ProRes");
+pub const PRORES: CodecKind = CodecKind::known(PRORES_ID, "ProRes");
 pub const VP8_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Vp8");
 pub const VP8: CodecKind = CodecKind::known(VP8_ID, "VP8");
 pub const AAC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Aac");
@@ -143,6 +145,7 @@ mod tests {
             (AVC, "H264"),
             (HEVC, "Hevc"),
             (AV1, "Av1"),
+            (PRORES, "ProRes"),
             (VP8, "Vp8"),
             (VP9, "Vp9"),
             (AAC, "Aac"),

@@ -25,7 +25,7 @@ const TEST_SYNTAX: &[Syntax] = &[Syntax::new(TARGET, "TEST", RecordRole::Video, 
 const fn provider(common: VideoCodecCommon, create: fn() -> Box<dyn AccessUnits>) -> Binding {
     Binding {
         codec: CodecKind::known(CODEC, "Visibility"),
-        common,
+        common: Some(common),
         install: install::<Visibility>,
         create,
         limit: |_| None,
