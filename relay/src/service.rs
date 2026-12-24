@@ -166,7 +166,7 @@ impl Job {
                     );
                     return match error {
                         RelayError::Close(_)
-                        | RelayError::CloseTimeout
+                        | RelayError::CloseTimeout(_)
                         | RelayError::Unconfirmed { .. } => Err(ServiceError),
                         _ => Ok(()),
                     };

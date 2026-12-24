@@ -85,8 +85,8 @@ impl RelayError {
             )
             | Self::Ingress(PublishError::Closed(_) | PublishError::Full(_))
             | Self::EmptySource
-            | Self::MediaTimeout
-            | Self::DrainTimeout => true,
+            | Self::MediaTimeout(_)
+            | Self::DrainTimeout(_) => true,
             // New failure modes require an explicit retry decision. In particular
             // never retry unconfirmed releases, denials or incompatible media.
             _ => false,
@@ -122,6 +122,6 @@ mod tests {
         };
         assert!(rejected("NetStream.Play.StreamNotFound").retryable());
         assert!(!rejected("NetStream.Play.Rejected").retryable());
-        assert!(!RelayError::CloseTimeout.retryable());
+        assert!(!RelayError::Close(StreamCenterError::Closed).retryable());
     }
 }

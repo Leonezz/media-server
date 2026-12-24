@@ -12,6 +12,7 @@ const ACTIVE: u8 = 0;
 const CLOSING: u8 = 1;
 const RELEASED: u8 = 2;
 const FAILED: u8 = 3;
+const DISCONNECTED: u8 = 4;
 
 /// Read-only confirmation for an individual resource, independent of name reuse.
 #[derive(Clone, Debug, Default)]
@@ -27,6 +28,7 @@ impl ResourceLifetime {
         self.released.cancelled().await;
         match self.state.load(Ordering::Acquire) {
             RELEASED => Ok(()),
+            DISCONNECTED => Err(StreamCenterError::Closed),
             _ => Err(StreamCenterError::SourceFailed),
         }
     }
@@ -36,10 +38,16 @@ impl ResourceLifetime {
             .compare_exchange(ACTIVE, CLOSING, Ordering::AcqRel, Ordering::Relaxed);
     }
     pub(crate) fn finish(&self, ok: bool) {
+        self.complete(if ok { RELEASED } else { FAILED });
+    }
+    pub(crate) fn disconnected(&self) {
+        self.complete(DISCONNECTED);
+    }
+    fn complete(&self, state: u8) {
         if self
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
-                (s < RELEASED).then_some(if ok { RELEASED } else { FAILED })
+                (s < RELEASED).then_some(state)
             })
             .is_ok()
         {
@@ -50,11 +58,33 @@ impl ResourceLifetime {
 
 #[derive(Debug)]
 pub(crate) struct ResourceOwner {
-    pub lifetime: ResourceLifetime,
-    pub _ticket: Arc<CleanupTicket>,
+    // Drop the quota before notifying a waiter that may immediately resubscribe.
+    _ticket: Arc<CleanupTicket>,
+    completion: Completion,
 }
-impl Drop for ResourceOwner {
+impl ResourceOwner {
+    pub(crate) fn new(lifetime: ResourceLifetime, ticket: Arc<CleanupTicket>) -> Self {
+        Self {
+            _ticket: ticket,
+            completion: Completion {
+                lifetime,
+                failed: false,
+            },
+        }
+    }
+    pub(crate) fn fail(&mut self) {
+        self.completion.failed = true;
+    }
+}
+
+#[derive(Debug)]
+struct Completion {
+    lifetime: ResourceLifetime,
+    failed: bool,
+}
+impl Drop for Completion {
     fn drop(&mut self) {
-        self.lifetime.finish(!std::thread::panicking());
+        self.lifetime
+            .finish(!self.failed && !std::thread::panicking());
     }
 }

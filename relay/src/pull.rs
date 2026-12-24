@@ -12,10 +12,14 @@ use stream_center::{
     stream_center::StreamCenterHandle,
     stream_source::PublishProtocol,
 };
-use tokio::{sync::mpsc, time::timeout_at};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Pull, RelayError, SessionEnd, SessionReport, endpoint::Source, session::Attempt};
+use crate::{
+    Pull, RelayError, SessionEnd, SessionReport,
+    endpoint::Source,
+    session::{Attempt, Claim, media_by},
+};
 
 impl Pull {
     /// Open one upstream playback session. Only a successful first delivery
@@ -35,22 +39,21 @@ impl Pull {
         attempt: &mut Attempt,
     ) -> Result<SessionReport, RelayError> {
         attempt.connecting();
-        let mut publication = None;
+        let mut publication = Claim::Empty;
         let result = tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(SessionEnd::Stopped),
             result = self.transfer(center, &mut publication, attempt) => result,
         };
-        match publication {
-            Some(owner) => attempt.release(result, owner.close()).await,
-            None => result.map(|end| attempt.finish(end)),
-        }
+        attempt
+            .release(result, publication.close(Publication::close))
+            .await
     }
 
-    async fn transfer(
+    async fn transfer<'a>(
         &self,
-        center: &StreamCenterHandle,
-        owner: &mut Option<Publication>,
+        center: &'a StreamCenterHandle,
+        owner: &mut Claim<'a, Publication>,
         attempt: &mut Attempt,
     ) -> Result<SessionEnd, RelayError> {
         // futures mpsc reserves one slot per sender even at buffer size zero.
@@ -59,9 +62,7 @@ impl Pull {
         let (feedback, controls) = mpsc::channel(1);
         let client = self.receive(tx, controls);
         let publish = async {
-            let Some(first) = timeout_at(attempt.deadline, frames.next())
-                .await
-                .map_err(|_| RelayError::MediaTimeout)?
+            let Some(first) = media_by(attempt.deadline, "first_frame", frames.next()).await?
             else {
                 return Err(RelayError::EmptySource);
             };
@@ -70,11 +71,12 @@ impl Pull {
                 self.local.clone(),
             );
             request.endpoint = attempt.endpoint();
-            let publication = owner.insert(
-                timeout_at(attempt.deadline, center.publish(request))
-                    .await
-                    .map_err(|_| RelayError::MediaTimeout)??,
-            );
+            let publication = media_by(
+                attempt.deadline,
+                "publish",
+                owner.acquire(center.publish(request)),
+            )
+            .await??;
             attempt.bound(publication.id());
             let supports_feedback = matches!(self.remote, Source::Rtsp(_));
             if !supports_feedback {
@@ -131,30 +133,30 @@ async fn forward(
     let mut next = Some(first);
     while let Some(item) = next {
         let sample = Attempt::sample(&item.frame);
-        timeout_at(attempt.deadline, publication.send(item.frame))
-            .await
-            .map_err(|_| RelayError::MediaTimeout)??;
+        media_by(attempt.deadline, "ingress", publication.send(item.frame)).await??;
         if sample {
             attempt.accepted();
         }
-        next = loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(attempt.deadline) => return Err(RelayError::MediaTimeout),
-                item = frames.next() => break item,
-                control = publication.recv_control(), if supports_feedback => {
-                    match control {
-                        Some(StreamControl::RequestKeyFrame | StreamControl::RequestLayerKeyFrame { .. }) => {
-                            // One outstanding PLI covers all waiting consumers of this single layer.
-                            match feedback.try_send(ClientControl::RequestKeyFrame) {
-                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                Err(mpsc::error::TrySendError::Closed(_)) => supports_feedback = false,
+        let next_frame = async {
+            loop {
+                tokio::select! {
+                    item = frames.next() => break item,
+                    control = publication.recv_control(), if supports_feedback => {
+                        match control {
+                            Some(StreamControl::RequestKeyFrame | StreamControl::RequestLayerKeyFrame { .. }) => {
+                                // One outstanding PLI covers all consumers of this layer.
+                                match feedback.try_send(ClientControl::RequestKeyFrame) {
+                                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => supports_feedback = false,
+                                }
                             }
+                            None => supports_feedback = false,
                         }
-                        None => supports_feedback = false,
                     }
                 }
             }
         };
+        next = media_by(attempt.deadline, "upstream", next_frame).await?;
     }
     if attempt.samples == 0 {
         return Err(RelayError::EmptySource);

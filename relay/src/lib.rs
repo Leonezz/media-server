@@ -1,7 +1,7 @@
 //! One protocol client and one owned stream-center resource per transfer.
 //!
-//! Each operation is scoped to its caller. No per-frame fan-out task or
-//! background connection can outlive the operation.
+//! Each transfer owns its media bridge and confirms local resource release.
+//! Protocol clients own their bounded transport cleanup.
 
 mod endpoint;
 mod error;
