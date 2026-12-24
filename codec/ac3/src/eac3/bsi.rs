@@ -62,7 +62,11 @@ pub struct EnhancedBitStreamInfo {
 }
 
 impl EnhancedBitStreamInfo {
-    #[cfg(feature = "decode")]
+    /// Compare the fields that select synthesis history and speaker order.
+    /// Short sync frames of different lengths may belong to the same run.
+    pub fn same_decoder_config(&self, other: &Self) -> bool {
+        self.decoder_config() == other.decoder_config()
+    }
     pub(crate) fn decoder_config(&self) -> crate::config::DecoderConfig {
         crate::config::DecoderConfig {
             fscod: self.fscod,

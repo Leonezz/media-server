@@ -358,7 +358,7 @@ fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
     use analyzer_inputs::formats;
 
     let s = open(MOVIE);
-    for (source_id, format) in [(1, formats::MP3), (2, formats::AC3)] {
+    for (source_id, format) in [(1, formats::MP3), (2, formats::AC3), (3, formats::EAC3)] {
         let ids = track(&s, source_id);
         let raw = compressed(&s, &ids);
         let bare = Inputs::from_bytes("unknown", raw.clone().into(), None).unwrap();
@@ -367,7 +367,9 @@ fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
         assert_eq!(bare.tracks[0].sample_rate, Some(48_000));
         assert_eq!(
             bare.tracks[0].channels,
-            Some(if source_id == 1 { 2 } else { 6 })
+            s.frame(ids[0])
+                .and_then(|f| s.track(f.track_id))
+                .and_then(|t| t.channels)
         );
         let full = |s: &AnalysisSession| ExportRange {
             start_frame: 0,
@@ -382,6 +384,28 @@ fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
             video: None,
             audio: Some(s.frame(ids[0]).unwrap().track_id),
         };
+        let mut original = playback().audio();
+        let mut elementary = playback().audio();
+        for (index, &id) in ids.iter().enumerate() {
+            let raw_id = FrameId(index as u32);
+            assert_eq!(bare.audio_configuration(raw_id), Some(raw_id));
+            assert_eq!(
+                bare.frame_time(raw_id).unwrap().micros(),
+                s.frame_time(id).unwrap().micros()
+            );
+            let expected = original.decode_audio(&s, id).unwrap();
+            let got = elementary.decode_audio(&bare, raw_id).unwrap();
+            assert_eq!(got.layout, expected.layout);
+            assert!(got.samples == expected.samples);
+        }
+        // The file-local decoder has no transport sample-entry writer.
+        if format == formats::EAC3 {
+            assert!(matches!(
+                s.export_plan(full(&s).with_tracks(tracks)),
+                Err(analyzer_core::AnalyzerError::InvalidRange(_))
+            ));
+            continue;
+        }
         let exported = export_sample_bytes(&s, full(&s).with_tracks(tracks)).unwrap();
         let remux = open(exported);
         assert_eq!(remux.tracks.len(), 1);
@@ -393,28 +417,17 @@ fn waveform_and_bytes_are_independent_of_elementary_or_mp4_framing() {
             .collect();
         assert_eq!(compressed(&remux, &remux_ids), raw);
         assert_eq!(remux_ids.len(), ids.len());
-        let mut a = playback().audio();
-        let mut b = playback().audio();
-        let mut c = playback().audio();
+        let mut remuxed = playback().audio();
         for (index, &id) in ids.iter().enumerate() {
-            let raw_id = FrameId(index as u32);
-            assert_eq!(bare.audio_configuration(raw_id), Some(raw_id));
+            let output = remux_ids[index];
             assert_eq!(
-                bare.frame_time(raw_id).unwrap().micros(),
+                remux.frame_time(output).unwrap().micros(),
                 s.frame_time(id).unwrap().micros()
             );
-            assert_eq!(
-                remux.frame_time(remux_ids[index]).unwrap().micros(),
-                s.frame_time(id).unwrap().micros()
-            );
-            let expected = a.decode_audio(&s, id).unwrap();
-            for got in [
-                b.decode_audio(&bare, raw_id).unwrap(),
-                c.decode_audio(&remux, remux_ids[index]).unwrap(),
-            ] {
-                assert_eq!(got.layout, expected.layout);
-                assert!(got.samples == expected.samples);
-            }
+            let expected = original.decode_audio(&s, id).unwrap();
+            let got = remuxed.decode_audio(&remux, output).unwrap();
+            assert_eq!(got.layout, expected.layout);
+            assert!(got.samples == expected.samples);
         }
         if source_id == 1 {
             let start = ids

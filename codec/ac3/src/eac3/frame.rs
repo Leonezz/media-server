@@ -57,6 +57,10 @@ impl Header {
         2 * (usize::from(self.frmsiz) + 1)
     }
 
+    fn is_primary(self) -> bool {
+        self.stream_type() != Eac3StreamType::Dependent && self.substreamid == 0
+    }
+
     fn stream_type(self) -> Eac3StreamType {
         match self.strmtyp {
             0 => Eac3StreamType::Independent,
@@ -95,17 +99,14 @@ impl Eac3Frame {
         let mut prefix = [0; 4];
         let count = c.peek_up_to(&mut prefix);
         match Header::read(&mut ByteReader::from_slice(&prefix[..count])) {
-            Ok(h) => (
-                h.frame_size().min(c.remaining()),
-                h.stream_type() != Eac3StreamType::Dependent && h.substreamid == 0,
-            ),
+            Ok(h) => (h.frame_size().min(c.remaining()), h.is_primary()),
             Err(_) => (count, false),
         }
     }
 
     /// Independent (including converted) substream zero.
     pub fn is_primary(&self) -> bool {
-        self.stream_type() != Eac3StreamType::Dependent && self.substream_id() == 0
+        self.header.is_primary()
     }
 
     pub fn frame_size(&self) -> usize {
@@ -205,8 +206,8 @@ impl Eac3Frame {
     }
 }
 
-impl WireFrame for Eac3Frame {
-    fn peek_frame_len(input: &[u8]) -> Result<Option<usize>, Ac3Error> {
+impl Eac3Frame {
+    pub(super) fn prefix(input: &[u8]) -> Result<Option<(usize, bool)>, Ac3Error> {
         if input.len() < 6 {
             if let [hi, lo, ..] = input
                 && [*hi, *lo] != [0x0b, 0x77]
@@ -220,7 +221,13 @@ impl WireFrame for Eac3Frame {
         reader.msb_prefix::<2, _, _, Ac3Error, _>(Self::F.bits, |b| {
             EnhancedBitStreamInfo::coding(b)
         })?;
-        Ok(Some(header.frame_size()))
+        Ok(Some((header.frame_size(), header.is_primary())))
+    }
+}
+
+impl WireFrame for Eac3Frame {
+    fn peek_frame_len(input: &[u8]) -> Result<Option<usize>, Ac3Error> {
+        Ok(Self::prefix(input)?.map(|(size, _)| size))
     }
 }
 

@@ -1093,7 +1093,7 @@ mod tests {
 
         let bytes = include_bytes!("../../../decode/tests/audio.mp4").as_slice();
         let movie = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
-        for (source, format) in [(1, formats::MP3), (2, formats::AC3)] {
+        for (source, format) in [(1, formats::MP3), (2, formats::AC3), (3, formats::EAC3)] {
             let track = movie
                 .tracks
                 .iter()

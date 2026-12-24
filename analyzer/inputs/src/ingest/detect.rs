@@ -127,6 +127,13 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             })
         },
         FormatReader {
+            signature: |b| audio::recognize(b, &crate::codecs::EAC3, false),
+            extension: |e| matches!(e, "eac3" | "ec3"),
+            ..FormatReader::new(EAC3, |s, o| {
+                audio::read(s, o, EAC3, crate::codecs::EAC3, false)
+            })
+        },
+        FormatReader {
             heuristic: |b| b.len() >= AdtsHeader::LEN && AdtsHeader::has_syncword(b),
             extension: |e| matches!(e, "aac" | "adts"),
             ..FormatReader::new(ADTS, adts::ingest_aac_adts_observed)

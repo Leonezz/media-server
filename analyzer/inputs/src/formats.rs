@@ -104,6 +104,15 @@ pub const AC3: InputFormat = InputFormat::new(
         ..FormatProfile::new("AC-3", "AC-3")
     },
 );
+pub const EAC3: InputFormat = InputFormat::new(
+    "Eac3",
+    &FormatProfile {
+        layout: RecordLayout::Elementary,
+        extension: Some("eac3"),
+        clocks: Clocks::Presentation,
+        ..FormatProfile::new("Enhanced AC-3", "E-AC-3")
+    },
+);
 pub const PCAP: InputFormat = InputFormat::new(
     "Pcap",
     &FormatProfile {

@@ -9,6 +9,8 @@ use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, 
 use super::{Eac3Config, Eac3Frame, Eac3StreamType};
 use crate::Ac3Error;
 
+const MAX_GROUP_FRAMES: usize = 8 * (1 + 8);
+
 /// One to six audio blocks per substream. Frame order and per-frame
 /// integrity information are preserved even without PCM reconstruction.
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
@@ -28,7 +30,46 @@ pub struct Eac3Packet {
 impl Eac3Packet {
     /// Six one-block groups, each with at most eight independent programmes
     /// and eight dependent frames per programme. frmsiz is an 11-bit word count.
-    pub const MAX_BYTES: usize = 6 * 8 * (1 + 8) * 4096;
+    pub const MAX_BYTES: usize = 6 * MAX_GROUP_FRAMES * 4096;
+
+    /// Size of the first presentation group in the remaining bytes of a
+    /// finite elementary recording. Only a new independent substream zero
+    /// advances the clock. This is not a streaming packet delimiter.
+    ///
+    /// None means the first header is incomplete. A declared length beyond
+    /// the supplied suffix indicates a truncated final syncframe.
+    pub fn elementary_len(input: &[u8]) -> Result<Option<usize>, Ac3Error> {
+        let Some((mut end, primary)) = Eac3Frame::prefix(input)? else {
+            return Ok(None);
+        };
+        if !primary {
+            return Err(Ac3Error::Packet {
+                frame: 0,
+                field: "primary_first",
+                actual: 0,
+                expected: 1,
+            });
+        }
+        let mut frames = 1;
+        // Only join recognized siblings. An invalid or incomplete next
+        // header belongs to the next read, so a valid prefix survives it.
+        while end < input.len() {
+            let Ok(Some((len, false))) = Eac3Frame::prefix(&input[end..]) else {
+                break;
+            };
+            if frames == MAX_GROUP_FRAMES {
+                return Err(Ac3Error::Packet {
+                    frame: frames,
+                    field: "substream_count",
+                    actual: frames as u32 + 1,
+                    expected: MAX_GROUP_FRAMES as u32,
+                });
+            }
+            end += len;
+            frames += 1;
+        }
+        Ok(Some(end))
+    }
 
     pub fn frames(&self) -> &[Eac3Frame] {
         &self.frames
@@ -47,6 +88,12 @@ impl Eac3Packet {
     }
     pub fn samples_per_channel(&self) -> u32 {
         u32::from(self.blocks) * 256
+    }
+    /// Nominal payload rate across every synchronized service in this packet.
+    pub fn bit_rate(&self) -> u32 {
+        let bytes: u64 = self.frames.iter().map(|f| f.frame_size() as u64).sum();
+        // MAX_BYTES * 8 * 48000 / 256 fits in u32.
+        (bytes * 8 * u64::from(self.sample_rate()) / u64::from(self.samples_per_channel())) as u32
     }
     pub fn frame_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         self.frames.iter().scan(0, |start, frame| {

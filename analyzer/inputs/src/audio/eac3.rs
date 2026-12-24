@@ -83,18 +83,16 @@ impl AudioAnalyzer for Enhanced {
             return None;
         }
         let bytes = s.sample_bytes(frame, Eac3Packet::MAX_BYTES).ok()?;
-        let bits = bytes.len() as u64 * 8;
         let p = Eac3Packet::decode_exact(bytes).ok()?;
         let rate = p.sample_rate();
         Some(AudioProperties {
             sample_rate: Some(rate),
             channels: Some(p.primary().channels().into()),
-            bit_rate: u32::try_from(bits * u64::from(rate) / u64::from(p.samples_per_channel()))
-                .ok(),
+            bit_rate: Some(p.bit_rate()),
         })
     }
     fn configuration_in_sample(&self, format: InputFormat) -> bool {
-        format == crate::formats::MATROSKA
+        matches!(format, crate::formats::MATROSKA | crate::formats::EAC3)
     }
     fn views(&self) -> &'static [ViewDescriptor] {
         const {
