@@ -126,7 +126,7 @@ impl Frame<'_, '_> {
         let refs = [references(0)?, references(1)?];
         let max = self.image.max();
         let precision = 14 - self.image.bit_depth;
-        for plane in 0..3 {
+        for plane in 0..self.image.component_count() {
             let area = rect.component(plane);
             let sources = refs.map(|item| item.map(|(r, m)| Source::new(&r.image, r.id, m, plane)));
             let stride = self.image.stride(plane);
@@ -199,6 +199,7 @@ mod tests {
                 height: 16,
                 crop: Rect::square(0, 0, 16),
                 bit_depth,
+                chroma_format: crate::params::HevcChromaFormatIdc::Chroma420,
                 matrix_coeffs: None,
                 full_range: false,
                 planes: std::array::from_fn(|c| {

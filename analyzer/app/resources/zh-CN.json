@@ -1284,7 +1284,7 @@
   "overview_track_reason_unsupported_av1_format": "不支持该 AV1 档次、位深和色度采样组合",
   "overview_track_reason_unsupported_avc_format": "H.264 原生分析仅支持逐行扫描的 8 位单色或 4:2:0 视频",
   "overview_track_reason_unsupported_entry": "不支持的样本描述 %{fourcc}",
-  "overview_track_reason_unsupported_hevc_format": "HEVC 原生分析仅支持 8、10 或 12 位的 4:2:0 视频",
+  "overview_track_reason_unsupported_hevc_format": "HEVC 原生分析仅支持 8、10 或 12 位的单色或 4:2:0 视频",
   "overview_track_reason_unsupported_opus_mapping": "预览不支持 Opus 声道映射族 %{family}",
   "overview_track_reason_unsupported_oti": "不支持的 esds OTI %{oti}",
   "overview_track_reason_unsupported_vp9_format": "vpcC 中的 VP9 档次、位深和色度采样组合不受支持",

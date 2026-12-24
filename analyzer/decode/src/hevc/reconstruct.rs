@@ -238,7 +238,7 @@ pub(super) fn preview(
     let image = decoded.image;
     let depth = image.bit_depth;
     let mut data: [Vec<u8>; 3] = Default::default();
-    for (c, out) in data.iter_mut().enumerate() {
+    for (c, out) in data.iter_mut().take(image.component_count()).enumerate() {
         let crop = image.crop.component(c);
         out.reserve_exact(crop.width * crop.height);
         for y in crop.y..crop.y + crop.height {
@@ -259,7 +259,11 @@ pub(super) fn preview(
     Ok(DecodedVideoFrame {
         width: image.crop.width as u32,
         height: image.crop.height as u32,
-        layout: PlaneLayout::Yuv420,
+        layout: if image.has_chroma() {
+            PlaneLayout::Yuv420
+        } else {
+            PlaneLayout::Monochrome
+        },
         matrix: YuvMatrix::from_cicp(matrix, image.full_range),
         source_bit_depth: depth,
         blocks: decoded.blocks.map(HevcBlockMap::new).map(|map| {

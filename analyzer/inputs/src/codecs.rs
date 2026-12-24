@@ -72,7 +72,7 @@ pub(crate) fn avc_format() -> TrackCapabilityReason {
 pub(crate) fn hevc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_hevc_format"),
-        "HEVC preview requires 4:2:0 with 8, 10 or 12 bits per component",
+        "Native HEVC analysis requires monochrome or 4:2:0 with 8, 10 or 12 bits per component",
     ))
 }
 pub(crate) fn opus_mapping(family: u8) -> TrackCapabilityReason {

@@ -11,6 +11,7 @@ use codec_hevc::{
         trace::{Inputs, Observer, Prediction, Residual, Stage, Watch},
     },
     nalu::HevcNalUnit,
+    params::HevcChromaFormatIdc,
     slice::HevcParameterSets,
 };
 use wire_codec::{
@@ -105,7 +106,7 @@ impl Observer for Evidence {
 // reordered by ffprobe packet positions, independent of this POC tracker.
 fn update_planes(hashes: &mut [u64; 3], image: &Image) {
     let bytes = if image.bit_depth == 8 { 1 } else { 2 };
-    for (c, hash) in hashes.iter_mut().enumerate() {
+    for (c, hash) in hashes.iter_mut().take(image.component_count()).enumerate() {
         let area = image.crop.component(c);
         for y in area.y..area.y + area.height {
             let start = y * image.stride(c) + area.x;
@@ -123,9 +124,11 @@ const INIT: [u64; 3] = [0xcbf29ce484222325; 3];
 
 #[test]
 fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
-    for (bytes, depth, dims, pocs, goldens) in [
+    use HevcChromaFormatIdc::{Chroma420, Monochrome};
+    for (bytes, format, depth, dims, pocs, goldens) in [
         (
             MAIN,
+            Chroma420,
             8,
             (64, 48),
             &[0, 3, 2, 1][..],
@@ -133,6 +136,7 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
         ),
         (
             SLICES,
+            Chroma420,
             10,
             (126, 110),
             &[0, 1, 2],
@@ -140,10 +144,36 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
         ),
         (
             CROP,
+            Chroma420,
             12,
             (50, 34),
             &[0, 1, 2],
             [0xca611d479e1cabf8, 0x82519ee3a6613005, 0x6f995834600d53d8],
+        ),
+        // x265 monochrome moving gradients with an odd conformance crop.
+        (
+            include_bytes!("fixtures/mono8.h265").as_slice(),
+            Monochrome,
+            8,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0xe12cf8e6be6a122c, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/mono10.h265").as_slice(),
+            Monochrome,
+            10,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0xf253027011d157b0, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/mono12.h265").as_slice(),
+            Monochrome,
+            12,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0x82f28941f172027f, INIT[1], INIT[2]],
         ),
     ] {
         let inputs = pictures(Bytes::from_static(bytes));
@@ -160,7 +190,11 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
             assert_eq!(unobserved.picture.poc, pocs[id]);
             let image = &unobserved.image;
             assert_eq!(image.bit_depth, depth);
+            assert_eq!(image.chroma_format, format);
             assert_eq!((image.crop.width, image.crop.height), dims);
+            for plane in &image.planes[1..] {
+                assert_eq!(plane.is_empty(), format == Monochrome);
+            }
             update_planes(&mut hashes, image);
 
             let point = (dims.0 - 1, dims.1 - 1);
@@ -200,7 +234,7 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
             assert_eq!(origin.segment, segment);
             assert_eq!(ctu.segment, segment);
             assert_eq!(origin.ctu_address, map.address(point.0, point.1));
-            assert_eq!(origin.substream, usize::from(depth == 10));
+            assert_eq!(origin.substream, usize::from(bytes == SLICES));
             assert_eq!(cell.motion, evidence.predictions[0].motion);
             assert!(map.at(image.width, 0).is_none());
 

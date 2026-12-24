@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use super::{DecodeError, Result};
-use crate::slice::{SlicePps, SliceSps};
+use crate::{
+    params::HevcChromaFormatIdc,
+    slice::{SlicePps, SliceSps},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -45,6 +48,7 @@ pub struct Image {
     pub height: usize,
     pub crop: Rect,
     pub bit_depth: u8,
+    pub chroma_format: HevcChromaFormatIdc,
     /// CICP matrix_coeffs and range signalled by the active SPS VUI.
     pub matrix_coeffs: Option<u8>,
     pub full_range: bool,
@@ -52,20 +56,24 @@ pub struct Image {
 }
 
 impl Image {
+    pub fn has_chroma(&self) -> bool {
+        self.chroma_format != HevcChromaFormatIdc::Monochrome
+    }
+
+    pub fn component_count(&self) -> usize {
+        if self.has_chroma() { 3 } else { 1 }
+    }
+
     pub fn stride(&self, c: usize) -> usize {
         self.width >> usize::from(c != 0)
     }
 
     pub(super) fn new(sps: &SliceSps, retained: usize) -> Result<Self> {
-        use crate::params::HevcChromaFormatIdc;
         let s = &sps.sps;
-        if s.chroma_format_idc != HevcChromaFormatIdc::Chroma420 || s.separate_colour_plane_flag {
-            return Err(DecodeError::Unsupported("chroma formats other than 4:2:0"));
+        if !s.supports_reconstruction_format() {
+            return Err(DecodeError::Unsupported("sample format or bit depth"));
         }
         let bit_depth = s.bit_depth_luma.get();
-        if s.bit_depth_chroma.get() != bit_depth || !matches!(bit_depth, 8 | 10 | 12) {
-            return Err(DecodeError::Unsupported("mixed or non-8/10/12-bit samples"));
-        }
         if sps.sps_scc_extension_flag {
             return Err(DecodeError::Unsupported("screen content coding"));
         }
@@ -86,9 +94,19 @@ impl Image {
         if retained > 16 || pixels * retained > 6 * super::MAX_LUMA_SAMPLES {
             return Err(DecodeError::Limit("reference sample storage"));
         }
+        let chroma_format = s.chroma_format_idc;
+        let (sub_w, sub_h) = chroma_format.sub_width_height_c(false);
         let (x, y) = s.conformance_window.map_or((0, 0), |w| {
-            (w.left_offset as usize * 2, w.top_offset as usize * 2)
+            (
+                (w.left_offset * sub_w) as usize,
+                (w.top_offset * sub_h) as usize,
+            )
         });
+        let chroma_pixels = if chroma_format == HevcChromaFormatIdc::Monochrome {
+            0
+        } else {
+            pixels / (sub_w * sub_h) as usize
+        };
         let crop = Rect {
             x,
             y,
@@ -100,9 +118,14 @@ impl Image {
             height,
             crop,
             bit_depth,
+            chroma_format,
             matrix_coeffs: sps.vui.matrix_coeffs,
             full_range: sps.vui.video_full_range_flag,
-            planes: [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]],
+            planes: [
+                vec![0; pixels],
+                vec![0; chroma_pixels],
+                vec![0; chroma_pixels],
+            ],
         })
     }
 

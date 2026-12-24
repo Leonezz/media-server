@@ -1680,6 +1680,38 @@ fn sequential_cra_rasl_and_trailing_pictures_reuse_the_previous_gop() {
 }
 
 #[test]
+fn monochrome_seeks_and_point_replay_retain_only_luma() {
+    let (session, ids) =
+        stream(include_bytes!("../../../codec/hevc/tests/fixtures/mono12.h265").as_slice());
+    assert_eq!(ids.len(), 5);
+    let mut decoder = analyzer_decode::playback().video();
+    for index in [0, 4, 2, 1, 3] {
+        let id = ids[index];
+        assert!(decoder.supports_thumbnail(&session, id));
+        let DecodeState::Ready(frame) = decoder.decode_frame(&session, id) else {
+            panic!("missing monochrome frame {index}");
+        };
+        assert_eq!(
+            (frame.width, frame.height, frame.source_bit_depth),
+            (65, 49, 12)
+        );
+        assert_eq!(frame.layout, analyzer_playback::PlaneLayout::Monochrome);
+        assert_eq!(frame.y_plane.len(), 65 * 49);
+        assert!(frame.u_plane.is_empty() && frame.v_plane.is_empty());
+        let trace = decoder
+            .trace_prediction(&session, id, &frame, (64, 48), || false)
+            .unwrap();
+        assert_eq!(trace.reconstruction.bit_depth, 12);
+        assert!(trace.reconstruction.planes[0].is_ok());
+        assert_eq!(trace.inputs.planes[0].issue, None);
+        for c in 1..3 {
+            assert!(trace.reconstruction.planes[c].is_err());
+            assert!(trace.inputs.planes[c].groups.is_empty());
+        }
+    }
+}
+
+#[test]
 fn thumbnail_selection_follows_the_active_hevc_format() {
     // libx265 4:4:4, a 32×32 red IDR with no informational SEI.
     // All three sequences reuse parameter set IDs on one track.

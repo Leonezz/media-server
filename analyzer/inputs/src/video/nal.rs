@@ -277,12 +277,7 @@ fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
         return None;
     };
     let sps = hevc.sps.as_ref()?;
-    (!crate::model::supports_hevc_preview_format(
-        sps.chroma_format_idc.as_u8(),
-        sps.bit_depth_luma.get(),
-        sps.bit_depth_chroma.get(),
-    ))
-    .then(hevc_format)
+    (!sps.supports_reconstruction_format()).then(hevc_format)
 }
 fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
     let mut damaged = false;

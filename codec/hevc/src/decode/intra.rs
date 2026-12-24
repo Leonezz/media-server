@@ -28,7 +28,12 @@ fn most_probable(a: u8, b: u8) -> [u8; 3] {
 }
 
 impl Frame<'_, '_> {
-    pub(super) fn intra_modes(&mut self, c: &mut Cabac<'_>, cu: Rect, split: bool) -> Result<u8> {
+    pub(super) fn intra_modes(
+        &mut self,
+        c: &mut Cabac<'_>,
+        cu: Rect,
+        split: bool,
+    ) -> Result<Option<u8>> {
         let n = if split { cu.width / 2 } else { cu.width };
         let mut flags = [false; 4];
         let flags = &mut flags[..if split { 4 } else { 1 }];
@@ -90,12 +95,15 @@ impl Frame<'_, '_> {
                 });
             }
         }
+        if !self.image.has_chroma() {
+            return Ok(None);
+        }
         // Table 8-2 substitutes mode 34 for a duplicate explicit mode.
         if !c.intra_chroma_pred_mode(0)? {
-            return Ok(first);
+            return Ok(Some(first));
         }
         let mode = [0, 26, 10, 1][c.bins(f.intra_chroma_pred_mode_suffix, 2)? as usize];
-        Ok(if mode == first { 34 } else { mode })
+        Ok(Some(if mode == first { 34 } else { mode }))
     }
 
     pub(super) fn intra_predict(&mut self, rect: Rect, plane: usize, mode: u8, bypass: bool) {

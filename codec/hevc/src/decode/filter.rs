@@ -54,7 +54,7 @@ impl Frame<'_, '_> {
         if let Some(w) = &mut self.watch {
             w.observer.stage(Stage::Deblocked, &self.image);
         }
-        for plane in 0..3 {
+        for plane in 0..self.image.component_count() {
             if self.map.ctus.iter().any(|v| v.sao[plane] != Sao::Off) {
                 self.sao(plane)?;
             }
@@ -84,7 +84,11 @@ impl Frame<'_, '_> {
                 };
                 self.map.cell_mut(x, y).strength[usize::from(!vertical)] = boundary.strength;
                 self.filter_segment(0, boundary, order);
-                if boundary.strength == 2 && edge.is_multiple_of(16) && lane.is_multiple_of(8) {
+                if self.image.has_chroma()
+                    && boundary.strength == 2
+                    && edge.is_multiple_of(16)
+                    && lane.is_multiple_of(8)
+                {
                     self.filter_segment(1, boundary, order);
                     self.filter_segment(2, boundary, order);
                 }

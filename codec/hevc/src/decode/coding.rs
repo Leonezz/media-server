@@ -75,7 +75,7 @@ impl Frame<'_, '_> {
         let mut edge = false;
         let mut class = 0;
         let limit = (1usize << (self.image.bit_depth.min(10) - 5)) - 1;
-        for plane in 0..3 {
+        for plane in 0..self.image.component_count() {
             let chroma = usize::from(plane != 0);
             if !self.coding.sao[chroma] {
                 continue;
@@ -202,7 +202,7 @@ impl Frame<'_, '_> {
         }
         self.map.fill(rect, |cell| {
             cell.qp = self.qp.value;
-            cell.ready = 7;
+            cell.ready = (1 << self.image.component_count()) - 1;
         });
         Ok(())
     }
@@ -238,7 +238,7 @@ impl Frame<'_, '_> {
             }
             let mode = self.intra_modes(c, rect, split)?;
             (
-                Some(mode),
+                mode,
                 split,
                 self.sps.max_transform_hierarchy_depth_intra + u8::from(split),
             )
@@ -264,7 +264,7 @@ impl Frame<'_, '_> {
             rect,
             Tree {
                 chroma_mode,
-                chroma_cbf: [true; 2],
+                chroma_cbf: [self.image.has_chroma(); 2],
                 force_split,
                 max_depth,
                 depth: 0,
@@ -277,7 +277,7 @@ impl Frame<'_, '_> {
         let f = Syntax::F;
         c.zero_alignment(f.pcm_alignment_zero_bit)?;
         let mut i = 0;
-        for plane in 0..3 {
+        for plane in 0..self.image.component_count() {
             let depth = pcm.depths[usize::from(plane != 0)];
             let shift = self.image.bit_depth - depth;
             let block = rect.component(plane);
@@ -344,7 +344,11 @@ impl Frame<'_, '_> {
             return Ok(());
         }
         let chroma = tree.chroma_cbf.contains(&true);
-        let inferred = tree.chroma_mode.is_none() && depth == 0 && !chroma;
+        let mode = match self.map.cell(rect.x, rect.y).mode {
+            Mode::Intra(m) => Some(m),
+            _ => None,
+        };
+        let inferred = mode.is_none() && depth == 0 && !chroma;
         let luma = inferred || c.cbf_luma(usize::from(depth == 0))?;
         self.map.fill(rect, |cell| {
             cell.tu_log2 = log;
@@ -355,14 +359,10 @@ impl Frame<'_, '_> {
             if luma || chroma {
                 self.delta_qp(c, chroma && !tree.bypass)?;
             }
-            let mode = match self.map.cell(rect.x, rect.y).mode {
-                Mode::Intra(m) => Some(m),
-                _ => None,
-            };
             self.component(c, rect, 0, mode, luma, tree.bypass)?;
             // Four 4×4 luma transforms share one 4×4 transform per chroma
             // component. It is carried only by the bottom-right child.
-            if log > 2 || (rect.x & 4 != 0 && rect.y & 4 != 0) {
+            if self.image.has_chroma() && (log > 2 || (rect.x & 4 != 0 && rect.y & 4 != 0)) {
                 let area = Rect::square((rect.x & !7) / 2, (rect.y & !7) / 2, (n / 2).max(4));
                 for (i, cbf) in tree.chroma_cbf.into_iter().enumerate() {
                     self.component(c, area, i + 1, tree.chroma_mode, cbf, tree.bypass)?;
