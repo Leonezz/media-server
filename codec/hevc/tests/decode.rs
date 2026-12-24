@@ -10,7 +10,7 @@ use codec_hevc::{
         AccessUnit, Capture, DecodeError, DecodedPicture, Decoder, Image, Inspection, Segment,
         trace::{Inputs, Observer, Prediction, Residual, Stage, Watch},
     },
-    nalu::HevcNalUnit,
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader},
     params::HevcChromaFormatIdc,
     slice::HevcParameterSets,
 };
@@ -70,6 +70,11 @@ fn pictures(data: Bytes) -> Vec<PictureInput> {
                 sets.observe_bytes(nal);
             }
             0..=31 => {
+                let header = HevcNaluHeader::from_prefix(&nal).unwrap();
+                if header.layer_id != HevcLayerId::BASE {
+                    assert!(sets.parse_slice(&nal).is_err());
+                    continue;
+                }
                 if sets.parse_slice(&nal).unwrap().address == 0 {
                     pictures.push(PictureInput::default());
                 }
@@ -224,6 +229,24 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
             (65, 49),
             &[0, 3, 2, 1, 4],
             [0x864f0e0fb583043a, 0xf36e364dd11eeb62, 0xd93face421aa84ef],
+        ),
+        // HM 20.0 with scalable and multiview extensions. The reference
+        // decoder's layer 0 output also matches an isolated FFmpeg decode.
+        (
+            include_bytes!("fixtures/layered-spatial.h265").as_slice(),
+            Chroma420,
+            8,
+            (64, 48),
+            &[0, 1, 2],
+            [0x5ced0c2ac4ee7a1f, 0x23ba00e5b5a9042b, 0x355c20f6dee669f5],
+        ),
+        (
+            include_bytes!("fixtures/layered-views.h265").as_slice(),
+            Chroma420,
+            10,
+            (128, 96),
+            &[0, 8, 4, 2, 1, 3, 6, 5, 7],
+            [0x79142c8f3d1553ed, 0xf2f829b6bc541c28, 0xfed48f42d4dcd7ea],
         ),
         // HM 20.0 high-bit-depth build. Hash reconstructed and independently
         // decoded output in the reference decoder's logged picture order.

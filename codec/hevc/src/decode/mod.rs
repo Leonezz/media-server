@@ -364,7 +364,7 @@ impl Decoder {
                 }
             }
         }
-        if let Some(tool) = crate::slice::reconstruction_limit(sps, pps) {
+        if let Some(tool) = crate::slice::reconstruction_limit(first.base_layer, sps, pps) {
             return Err(DecodeError::Unsupported(tool));
         }
         let coding = first

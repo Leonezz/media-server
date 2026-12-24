@@ -4,7 +4,7 @@ use analyzer_core::{
     AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, SampleBinding, SourceId,
     TrackId, presentation::ActionKind,
 };
-use analyzer_inputs::codecs;
+use analyzer_inputs::{DecoderParameters, codecs};
 use analyzer_playback::MAX_ANALYSIS_RECORDS;
 
 use super::surface::Output;
@@ -196,6 +196,11 @@ impl<'a> Request<'a> {
                     }
                 }
                 b"hvc1" | b"hev1" => {
+                    // We submit the original sample intact. A layered output
+                    // cannot be associated with the base view by timestamp.
+                    if !session.hevc_single_layer_sample(id) {
+                        return None;
+                    }
                     let picture = session.picture_references(id)?;
                     let PictureDetails::ReferenceSet { decode_start, .. } = picture.details else {
                         return None;

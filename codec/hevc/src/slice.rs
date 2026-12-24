@@ -33,6 +33,8 @@ pub struct HevcParameterSets {
     vps: SetTable<HevcVps, 16>,
     sps: SetTable<SliceSps, 16>,
     pps: SetTable<SlicePps, 64>,
+    // A decoder that submits the original hvcC also sees unselected layers.
+    mixed_record: bool,
 }
 
 // Sharing individual sets keeps an in-band update from duplicating the RPS
@@ -64,9 +66,53 @@ fn update<T: Clone, const N: usize>(
     true
 }
 
+// The prefix still identifies the set when a later extension is unsupported.
+// Invalidate only that ID so subsequent pictures cannot use stale parameters.
+fn invalidate<T: Clone, const N: usize>(table: &mut SetTable<T, N>, id: u8) -> bool {
+    let Some(entries) = table else { return false };
+    let slot = usize::from(id);
+    if entries[slot].is_none() {
+        return false;
+    }
+    Arc::make_mut(entries)[slot] = None;
+    true
+}
+
+/// Availability of layer zero in the active parameter-set snapshot.
+/// Standalone SPS/PPS captures do not need an invented VPS. A multilayer
+/// declaration needs an explicit VPS that supplies the base layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseLayer {
+    SingleLayer,
+    Embedded,
+    External,
+    Unavailable,
+    MissingVps,
+}
+
+impl BaseLayer {
+    fn resolve(vps: Option<&HevcVps>, sps: &SliceSps, pps: &SlicePps) -> Self {
+        let multilayer = sps.sps_multilayer_extension_flag || pps.pps_multilayer_extension_flag;
+        match vps {
+            Some(v) if !v.base_layer_available_flag => Self::Unavailable,
+            Some(v) if !v.base_layer_internal_flag => Self::External,
+            Some(v) if v.max_layers_minus1.get() != 0 || multilayer => Self::Embedded,
+            None if multilayer => Self::MissingVps,
+            _ => Self::SingleLayer,
+        }
+    }
+
+    pub fn present(self) -> bool {
+        matches!(self, Self::SingleLayer | Self::Embedded)
+    }
+}
+
 /// Original base-layer NALs selected by one slice's PPS. Some captures
 /// contain only an SPS and PPS. Do not manufacture a missing VPS.
 pub struct DecoderParameterSets<'a> {
+    pub base_layer: BaseLayer,
+    /// Both the active parameter chain and its initialization record are single-layer.
+    pub single_layer_configuration: bool,
     pub vps: Option<&'a HevcNalUnit>,
     pub sps: &'a HevcNalUnit,
     pub pps: &'a HevcNalUnit,
@@ -77,8 +123,14 @@ pub struct DecoderParameterSets<'a> {
     pub supports_reconstruction: bool,
 }
 
-pub(crate) fn reconstruction_limit(sps: &SliceSps, pps: &SlicePps) -> Option<&'static str> {
-    if !sps.sps.supports_reconstruction_format() {
+pub(crate) fn reconstruction_limit(
+    base_layer: BaseLayer,
+    sps: &SliceSps,
+    pps: &SlicePps,
+) -> Option<&'static str> {
+    if !base_layer.present() {
+        Some("HEVC base layer not confirmed in stream")
+    } else if !sps.sps.supports_reconstruction_format() {
         Some("sample format or bit depth")
     } else if pps.screen.check(&sps.sps, &sps.screen).is_err() {
         Some("inconsistent screen content parameters")
@@ -92,21 +144,29 @@ pub(crate) fn reconstruction_limit(sps: &SliceSps, pps: &SlicePps) -> Option<&'s
 }
 
 impl HevcParameterSets {
+    fn selected_vps(&self, sps: &SliceSps) -> Option<&StoredSet<HevcVps>> {
+        self.vps.as_ref()?[usize::from(sps.sps.vps_id.get())].as_ref()
+    }
+
+    fn base_layer(&self, sps: &SliceSps, pps: &SlicePps) -> BaseLayer {
+        BaseLayer::resolve(self.selected_vps(sps).map(|v| v.parsed.as_ref()), sps, pps)
+    }
+
     pub fn decoder_parameters(&self, pps_id: u8) -> Option<DecoderParameterSets<'_>> {
         let pps = self.pps.as_ref()?.get(usize::from(pps_id))?.as_ref()?;
         let sps = self.sps.as_ref()?[usize::from(pps.parsed.pps.sps_id.get())].as_ref()?;
         let sequence = &sps.parsed.sps;
-        let vps = self
-            .vps
-            .as_ref()
-            .and_then(|table| table[usize::from(sequence.vps_id.get())].as_ref());
+        let base_layer = self.base_layer(&sps.parsed, &pps.parsed);
         Some(DecoderParameterSets {
-            vps: vps.map(|v| &v.nalu),
+            base_layer,
+            single_layer_configuration: base_layer == BaseLayer::SingleLayer && !self.mixed_record,
+            vps: self.selected_vps(&sps.parsed).map(|v| &v.nalu),
             sps: &sps.nalu,
             pps: &pps.nalu,
             sequence,
             poc_lsb_bits: sps.parsed.poc_lsb_bits,
-            supports_reconstruction: reconstruction_limit(&sps.parsed, &pps.parsed).is_none(),
+            supports_reconstruction: reconstruction_limit(base_layer, &sps.parsed, &pps.parsed)
+                .is_none(),
         })
     }
 
@@ -144,14 +204,16 @@ impl HevcParameterSets {
     /// incremental updates. Use `from_hvcc` for a complete replacement.
     pub fn update_from_hvcc(&mut self, record: &HevcDecoderConfigurationRecord) {
         for array in &record.arrays {
-            if array.nal_unit_type.is_parameter_set() {
-                for raw in &array.nalus {
-                    if raw
-                        .first()
-                        .is_some_and(|v| HevcNaluType::from_header_byte(*v) == array.nal_unit_type)
-                    {
-                        self.observe_bytes(raw.clone());
-                    }
+            for raw in &array.nalus {
+                let Ok(nalu) = HevcNalUnit::decode_exact(raw.clone()) else {
+                    continue;
+                };
+                if nalu.header.layer_id != HevcLayerId::BASE {
+                    self.mixed_record = true;
+                } else if array.nal_unit_type.is_parameter_set()
+                    && nalu.header.nal_unit_type == array.nal_unit_type
+                {
+                    self.observe(&nalu);
                 }
             }
         }
@@ -239,18 +301,14 @@ impl HevcParameterSets {
         merge(&mut record, HevcNaluType::PpsNut, &self.pps, |n| {
             HevcPps::from_nalu(n).map(|p| p.pps_id.get())
         })?;
-        let Some(pps) = record.first_nalu_of_type(HevcNaluType::PpsNut)? else {
+        let Some(pps) = record.first_base_nalu_of_type(HevcNaluType::PpsNut)? else {
             return Ok(None);
         };
         let pps = HevcPps::from_nalu(&pps)?;
-        let Some(s) = self
-            .sps
-            .as_ref()
-            .and_then(|sets| sets[usize::from(pps.sps_id.get())].as_ref())
-        else {
+        let Some(active) = self.decoder_parameters(pps.pps_id.get()) else {
             return Ok(None);
         };
-        let s = &s.parsed.sps;
+        let s = active.sequence;
         record.profile_tier_level = s.profile_tier_level;
         record.chroma_format = s.chroma_format_idc;
         record.bit_depth_luma = s.bit_depth_luma;
@@ -271,10 +329,20 @@ impl HevcParameterSets {
         match nalu.header.nal_unit_type {
             HevcNaluType::VpsNut => HevcVps::from_nalu(nalu)
                 .is_ok_and(|v| update(&mut self.vps, v.vps_id.get(), v, nalu)),
-            HevcNaluType::SpsNut => SliceSps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload))
-                .is_ok_and(|s| update(&mut self.sps, s.sps.sps_id.get(), s, nalu)),
-            HevcNaluType::PpsNut => SlicePps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload))
-                .is_ok_and(|p| update(&mut self.pps, p.pps.pps_id.get(), p, nalu)),
+            HevcNaluType::SpsNut => {
+                match SliceSps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload)) {
+                    Ok(s) => update(&mut self.sps, s.sps.sps_id.get(), s, nalu),
+                    Err(_) => HevcSps::from_nalu(nalu)
+                        .is_ok_and(|s| invalidate(&mut self.sps, s.sps_id.get())),
+                }
+            }
+            HevcNaluType::PpsNut => {
+                match SlicePps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload)) {
+                    Ok(p) => update(&mut self.pps, p.pps.pps_id.get(), p, nalu),
+                    Err(_) => HevcPps::from_nalu(nalu)
+                        .is_ok_and(|p| invalidate(&mut self.pps, p.pps_id.get())),
+                }
+            }
             _ => false,
         }
     }
@@ -289,6 +357,7 @@ pub enum SliceType {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceSegment {
+    pub base_layer: BaseLayer,
     pub nal_type: HevcNaluType,
     pub temporal_id: u8,
     pub pps_id: u8,
@@ -361,6 +430,8 @@ pub struct IndependentSlice {
 #[wire_transient(slice_segment_address)]
 #[wire_scope(extra_slice_header_bit)]
 #[wire_transient(slice_reserved_flag)]
+#[wire_transient(discardable_flag)]
+#[wire_transient(cross_layer_bla_flag)]
 #[wire_transient(slice_type)]
 #[wire_transient(pic_output_flag)]
 #[wire_transient(colour_plane_id)]
@@ -498,12 +569,14 @@ fn decode_header<C: BitCursor>(
     if let Some(sps) = sps {
         pps.screen.check(&sps.sps, &sps.screen)?;
     }
+    let base_layer = sps.map_or(BaseLayer::SingleLayer, |s| sets.base_layer(s, pps));
     let finish = |b: &mut C, sps: &Arc<SliceSps>, address, independent, coding| {
         let entry_sizes = finish_header(b, sps, pps)?;
         if temporal_id > sps.sps.max_sub_layers_minus1.get() || (ty.is_irap() && temporal_id != 0) {
             return Err(WireCodecError::InvalidData("invalid HEVC slice temporal ID").into());
         }
         Ok(Some(SliceSegment {
+            base_layer,
             nal_type: ty,
             temporal_id,
             pps_id: id.get(),
@@ -539,7 +612,27 @@ fn decode_header<C: BitCursor>(
     }
     for i in 0..u32::from(pps.pps.num_extra_slice_header_bits.get()) {
         b.scope_indexed(f.extra_slice_header_bit, i, |r| {
-            r.bit(f.slice_reserved_flag)
+            // Annex F assigns the first two extra bits in a multilayer stream.
+            match (base_layer, i) {
+                (BaseLayer::SingleLayer, _) => r.bit(f.slice_reserved_flag),
+                (_, 0) => r.try_map_bit(f.discardable_flag, |discardable| {
+                    if discardable && matches!(ty.as_u8(), 1 | 3 | 5 | 7 | 9) {
+                        return Err(WireCodecError::InvalidData(
+                            "discardable HEVC reference picture",
+                        ));
+                    }
+                    Ok(discardable)
+                }),
+                (_, 1) => r.try_map_bit(f.cross_layer_bla_flag, |bla| {
+                    if bla && !ty.is_idr() {
+                        return Err(WireCodecError::InvalidData(
+                            "cross-layer BLA outside HEVC IDR",
+                        ));
+                    }
+                    Ok(bla)
+                }),
+                _ => r.bit(f.slice_reserved_flag),
+            }
         })?;
     }
     let slice_type = b.try_map_ue(f.slice_type, |v| match v {
@@ -1642,6 +1735,143 @@ mod tests {
         let mut with_tail = raw.to_vec();
         with_tail.extend_from_slice(&[0, 0, 3, 9]);
         assert_eq!(sets.parse_slice(&with_tail).unwrap(), parsed);
+    }
+
+    #[test]
+    fn updating_a_layered_record_follows_the_first_base_pps_in_wire_order() {
+        let mut cfg = config();
+        let other = Bytes::from_static(&[0x44, 9, 0x80]);
+        let pps = cfg
+            .arrays
+            .iter_mut()
+            .find(|a| a.nal_unit_type == HevcNaluType::PpsNut)
+            .unwrap();
+        pps.nalus.insert(0, other.clone());
+        let sets = HevcParameterSets::from_hvcc(&cfg);
+        let params = sets.decoder_parameters(0).unwrap();
+        assert_eq!(params.base_layer, BaseLayer::SingleLayer);
+        assert!(!params.single_layer_configuration);
+        assert_eq!(cfg.first_raw_of_type(HevcNaluType::PpsNut), Some(&other));
+        assert_eq!(sets.decoder_record(&cfg).unwrap().as_ref(), Some(&cfg));
+    }
+
+    #[test]
+    fn a_known_id_with_unsupported_tools_cannot_reuse_the_prior_picture_parameters() {
+        let base = config();
+        let sets = HevcParameterSets::from_hvcc(&base);
+        let mut newer = sets.clone();
+        // Same PPS 0, this time carrying a POC reset extension.
+        let unsupported = Bytes::from_static(&[0x44, 1, 0xc5, 0xf5, 0x81, 0x15, 2, 0xa0]);
+        assert!(newer.observe_bytes(unsupported.clone()));
+        assert!(!newer.observe_bytes(unsupported));
+        assert!(newer.decoder_parameters(0).is_none());
+        assert!(newer.decoder_record(&base).unwrap().is_none());
+        let idr = &[0x26, 1, 0xef, 0xca, 0xba];
+        assert!(newer.parse_slice(idr).is_err());
+        assert!(sets.parse_slice(idr).is_ok());
+        assert!(
+            newer.observe_bytes(
+                base.first_raw_of_type(HevcNaluType::PpsNut)
+                    .unwrap()
+                    .clone()
+            )
+        );
+        assert_eq!(newer, sets);
+    }
+
+    #[test]
+    fn only_an_embedded_base_layer_can_supply_multilayer_pictures() {
+        let stream = Bytes::from_static(include_bytes!("../tests/fixtures/layered-spatial.h265"));
+        let mut sets = HevcParameterSets::default();
+        let mut vps = None;
+        let mut first = None;
+        for (_, range) in codec_h26x::annexb::find_annexb_nalu_ranges(&stream) {
+            let nal = stream.slice(range);
+            let header = HevcNaluHeader::from_prefix(&nal).unwrap();
+            if header.layer_id != HevcLayerId::BASE {
+                assert!(!sets.observe_bytes(nal));
+                continue;
+            }
+            match header.nal_unit_type {
+                HevcNaluType::VpsNut => vps = Some(nal),
+                ty if ty.is_vcl() => {
+                    first = Some(nal);
+                    break;
+                }
+                _ => {
+                    sets.observe_bytes(nal);
+                }
+            }
+        }
+        let first = first.unwrap();
+        let vps = vps.unwrap();
+        let check = |sets: &HevcParameterSets, expected| {
+            let params = sets.decoder_parameters(0).unwrap();
+            let segment = sets.parse_slice(&first).unwrap();
+            assert_eq!(params.base_layer, expected);
+            assert_eq!(segment.base_layer, expected);
+            assert_eq!(
+                params.supports_reconstruction,
+                expected == BaseLayer::Embedded
+            );
+        };
+        check(&sets, BaseLayer::MissingVps);
+        for (mask, expected) in [
+            (8, BaseLayer::External),
+            (4, BaseLayer::Unavailable),
+            (0, BaseLayer::Embedded),
+        ] {
+            let mut raw = vps.to_vec();
+            raw[2] &= !mask;
+            assert!(sets.observe_bytes(raw.into()));
+            check(&sets, expected);
+        }
+
+        let tree = HevcNalUnit::inspect_bytes_with(first.clone(), &sets).tree;
+        for (i, flag) in ["discardable_flag", "cross_layer_bla_flag"]
+            .into_iter()
+            .enumerate()
+        {
+            let path = format!("extra_slice_header_bit[{i}].{flag}");
+            let node = tree.find_by_path(&path).unwrap();
+            assert_eq!(node.span.start, BitPos::new(2, 3 + i as u8));
+            assert_eq!(node.value, wire_codec::SyntaxValue::Bool(false));
+            assert_eq!(
+                tree.node_at_bit(node.span.start),
+                wire_codec::BitHit::Node(node.id)
+            );
+            // TRAIL_R, first segment, PPS 0. Neither flag can be set.
+            let broken = Bytes::from(vec![2, 1, 0xc0 | (0x20 >> i)]);
+            assert!(sets.parse_slice(&broken).is_err());
+            let tree = HevcNalUnit::inspect_bytes_with(broken, &sets).tree;
+            assert_eq!(
+                tree.find_by_path(&path).unwrap().status,
+                NodeStatus::Invalid
+            );
+        }
+
+        let mut upper = sets
+            .decoder_parameters(0)
+            .unwrap()
+            .pps
+            .encode_to_bytes()
+            .unwrap()
+            .to_vec();
+        upper[1] = 9;
+        let report = HevcNalUnit::inspect_bytes_with(Bytes::from(upper), &sets);
+        let unit = report.parsed.unwrap();
+        assert!(!sets.observe(&unit));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("ebsp_payload")
+                .unwrap()
+                .span
+                .byte_range(),
+            2..8
+        );
+        assert!(report.tree.find_by_path("pps_rbsp").is_none());
+        check(&sets, BaseLayer::Embedded);
     }
 
     #[test]

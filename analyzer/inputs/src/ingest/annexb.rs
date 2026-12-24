@@ -773,16 +773,73 @@ mod tests {
     }
 
     #[test]
+    fn hevc_foreign_layers_keep_their_bytes_without_splitting_the_base_picture() {
+        let enhancement = &[0x26, 9, 0x80][..]; // layer 1 IDR
+        let upper_pps = &[0x45, 9, 0xc0][..]; // layer 33
+        let units: &[&[u8]] = &[
+            HEVC_SPS,
+            HEVC_PPS,
+            &[0x46, 1, 0x30],
+            upper_pps,
+            HEVC_IDR0,
+            enhancement,
+            HEVC_P0,
+            enhancement,
+            HEVC_P8,
+        ];
+        let session = stream(crate::formats::HEVC_ANNEX_B, units);
+        assert_eq!(session.frames.len(), 4);
+        assert_eq!(session.summary.keyframe_count, 1);
+        assert_eq!(session.sub_units.len(), units.len());
+        let key = &session.frames[2];
+        let delta = &session.frames[3];
+        assert_eq!(
+            (key.kind, key.dts_ms, key.sub_units.len()),
+            (FrameKind::VideoKey, 0, 4)
+        );
+        assert_eq!(
+            (delta.kind, delta.dts_ms, delta.gop_index),
+            (FrameKind::VideoDelta, 33, 1)
+        );
+        assert_eq!(delta.packet_ids.len(), 3);
+        let picture = session.picture_references(delta.id).unwrap();
+        assert_eq!(picture.slices.len(), 2);
+        assert_eq!(picture.slices[1].sub_unit_id, SubUnitId(8));
+        for (i, unit) in session.sub_units.iter().enumerate() {
+            assert_eq!(
+                &session.source.as_slice()[unit.byte_range.clone()],
+                units[i]
+            );
+            assert_eq!(session.packets[i].frame_id, Some(unit.frame_id));
+        }
+        assert!(session.sub_units[3].label.contains("layer 33"));
+        let exported = export_sample_bytes(
+            &session,
+            ExportRange {
+                start_frame: 3,
+                end_frame: 3,
+                snap_to_gop_idr: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(exported.as_ref(), session.source.as_slice());
+
+        let upper = stream(crate::formats::HEVC_ANNEX_B, &[upper_pps, enhancement]);
+        assert_eq!(upper.summary.keyframe_count, 0);
+        assert!(upper.frames.iter().all(|f| f.kind == FrameKind::Script
+            && f.duration_ms.is_none()
+            && f.dts_ms == 0
+            && upper.picture_references(f.id).is_none()));
+    }
+
+    #[test]
     fn hevc_missing_or_incompatible_segments_break_grouping() {
         let unknown = stream(crate::formats::HEVC_ANNEX_B, &[HEVC_P0, HEVC_P8]);
         assert_eq!(unknown.frames.len(), 2);
-        let mut enhancement = HEVC_P8.to_vec();
-        enhancement[1] = 9;
         let mut temporal = HEVC_P8.to_vec();
         temporal[1] = 2;
         for invalid in [
             &HEVC_P8[..3],
-            &enhancement,
             &temporal,
             &[
                 2, 1, 0x61, 1, 0x1f, 0xe2, 0xe, 0x49, 0x80, 0x9f, 0x84, 0x22, 0xa0,

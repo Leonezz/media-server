@@ -338,6 +338,14 @@ impl HevcNaluHeader {
         }
     }
 
+    /// Read a NAL header without consuming or copying the following EBSP.
+    pub fn from_prefix(nal: &[u8]) -> HevcCodecResult<Self> {
+        Self::from_bytes(
+            *nal.first_chunk()
+                .ok_or(HevcCodecError::TruncatedNalHeader)?,
+        )
+    }
+
     pub fn from_bytes(bytes: [u8; 2]) -> HevcCodecResult<Self> {
         let word = u16::from_be_bytes(bytes);
         if (word & 0x8000) != 0 {
@@ -485,6 +493,11 @@ impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
             // The header has already been consumed. Trace just the known RBSP
             // prefix, leaving the full EBSP (including any tail) accessible.
             let tree = match header.nal_unit_type {
+                // Higher layers can use a different parameter-set syntax and
+                // ID space. Keep the raw range without a layer-zero parse.
+                ty if ty.is_parameter_set() && header.layer_id != HevcLayerId::BASE => {
+                    return Ok(Self { header, payload });
+                }
                 HevcNaluType::VpsNut => {
                     inspect_rbsp(HevcVps::F.vps_rbsp, &payload, |b| HevcVps::decode_rbsp(b)).tree
                 }

@@ -450,6 +450,9 @@ pub trait DecoderParameters {
         &self,
         id: FrameId,
     ) -> Option<codec_hevc::slice::DecoderParameterSets<'_>>;
+    /// Whether a decoder can submit the original configuration and complete
+    /// sample without having to distinguish output layers.
+    fn hevc_single_layer_sample(&self, id: FrameId) -> bool;
 }
 
 impl DecoderParameters for AnalysisSession {
@@ -515,6 +518,22 @@ impl DecoderParameters for AnalysisSession {
         };
         self.hevc_parameter_sets(picture.slices.first()?.sub_unit_id)?
             .decoder_parameters(pps_id)
+    }
+
+    fn hevc_single_layer_sample(&self, id: FrameId) -> bool {
+        let Some(frame) = self.frame(id) else {
+            return false;
+        };
+        self.hevc_decoder_parameters(id)
+            .is_some_and(|p| p.single_layer_configuration)
+            && frame.sub_units.iter().all(|&unit| {
+                self.sub_unit(unit)
+                    .and_then(|u| self.source.as_slice().get(u.byte_range.clone()))
+                    .is_some_and(|nal| {
+                        HevcNaluHeader::from_prefix(nal)
+                            .is_ok_and(|h| h.layer_id == HevcLayerId::BASE)
+                    })
+            })
     }
 }
 #[cfg(test)]

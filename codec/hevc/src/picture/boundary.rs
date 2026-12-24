@@ -44,13 +44,19 @@ impl PictureBoundary {
         use HevcNaluType::*;
         use NalPlacement::*;
 
+        // Another layer's parameter sets and pictures are opaque here.
+        // Keep their bytes in the open unit without advancing layer zero.
+        let header = HevcNaluHeader::from_prefix(&nal);
+        if matches!(&header, Ok(h) if h.layer_id != HevcLayerId::BASE) {
+            return if self.state == UnitState::Empty {
+                Start
+            } else {
+                SamePicture
+            };
+        }
         let first = self.first.take();
         let previous = std::mem::take(&mut self.state);
-        let Some(header) = nal
-            .first_chunk()
-            .and_then(|&bytes| HevcNaluHeader::from_bytes(bytes).ok())
-            .filter(|h| h.layer_id == HevcLayerId::BASE)
-        else {
+        let Ok(header) = header else {
             return Start;
         };
         let ty = header.nal_unit_type;
@@ -113,6 +119,7 @@ impl PictureBoundary {
 pub(super) fn same_picture(first: &SliceSegment, next: &SliceSegment) -> bool {
     first.address == 0
         && next.address != 0
+        && first.base_layer == next.base_layer
         && first.nal_type == next.nal_type
         && first.temporal_id == next.temporal_id
         && first.pps_id == next.pps_id

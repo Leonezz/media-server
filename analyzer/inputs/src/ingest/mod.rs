@@ -5,7 +5,7 @@ use codec_h26x::{LengthPrefixedNalu, length_prefixed_nalus};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
 };
-use codec_hevc::nalu::HevcNaluType;
+use codec_hevc::nalu::{HevcLayerId, HevcNaluHeader, HevcNaluType};
 use tokio_util::bytes::Bytes;
 
 use crate::{
@@ -213,7 +213,13 @@ pub(crate) fn index_nalu(
     let (kind, inspect_target, label, frame_kind) = if is_hevc {
         let ty = HevcNaluType::from_header_byte(first);
         let nal_type = ty.as_u8();
-        let frame_kind = if ty.is_parameter_set() {
+        let mut label = hevc_nalu_label(ty, len);
+        let frame_kind = if let Ok(header) = HevcNaluHeader::from_prefix(bytes)
+            && header.layer_id != HevcLayerId::BASE
+        {
+            label = format!("{label} · layer {}", header.layer_id.get());
+            FrameKind::Script
+        } else if ty.is_parameter_set() {
             FrameKind::Config
         } else if ty.is_random_access() {
             FrameKind::VideoKey
@@ -228,7 +234,7 @@ pub(crate) fn index_nalu(
                 code: nal_type,
             },
             crate::targets::HEVC_NALU,
-            hevc_nalu_label(ty, len),
+            label,
             frame_kind,
         )
     } else {

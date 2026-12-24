@@ -208,6 +208,10 @@ fn element(id: &[u8], bytes: &[u8]) -> Vec<u8> {
 // Reuse the same coded sample and its real hvcC bytes so that the
 // only differences are the declaration, PTS and container provenance.
 fn matroska_hevc() -> analyzer_core::AnalysisSession {
+    matroska_hevc_with_tail(&[])
+}
+
+fn matroska_hevc_with_tail(tail: &[u8]) -> analyzer_core::AnalysisSession {
     let movie = Inputs::from_bytes(
         "color.mp4",
         include_bytes!("contradict.mp4").as_slice().into(),
@@ -239,7 +243,7 @@ fn matroska_hevc() -> analyzer_core::AnalysisSession {
     data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\x05");
     data.extend(element(
         &[0xa3],
-        &[b"\x81\0\0\x80".as_slice(), sample].concat(),
+        &[b"\x81\0\0\x80".as_slice(), sample, tail].concat(),
     ));
     let mut group = element(&[0xa4], cfg);
     group.extend(element(
@@ -248,6 +252,27 @@ fn matroska_hevc() -> analyzer_core::AnalysisSession {
     ));
     data.extend(element(&[0xa0], &group));
     Inputs::from_bytes("color.mkv", data.into(), None).unwrap()
+}
+
+#[test]
+fn a_foreign_layer_in_the_submitted_sample_requires_native_replay() {
+    use analyzer_inputs::DecoderParameters;
+
+    let session = matroska_hevc_with_tail(&[0, 0, 0, 3, 0x26, 9, 0x80]);
+    let first = FrameId(1);
+    let params = session.hevc_decoder_parameters(first).unwrap();
+    assert!(params.single_layer_configuration);
+    assert!(!session.hevc_single_layer_sample(first));
+    let request = Request::new(&session, first).unwrap();
+    assert!(request.plan(None, &mut || false).is_none());
+    let after = FrameId(3);
+    assert!(session.hevc_single_layer_sample(after));
+    assert!(
+        Request::new(&session, after)
+            .unwrap()
+            .plan(None, &mut || false)
+            .is_some()
+    );
 }
 
 #[test]

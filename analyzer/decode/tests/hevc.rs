@@ -2098,6 +2098,58 @@ fn a_cu_with_no_cabac_refill_keeps_its_slice_without_claiming_adjacent_bits() {
 }
 
 #[test]
+fn spatial_and_multiview_samples_replay_only_the_embedded_base() {
+    use codec_hevc::slice::BaseLayer;
+
+    for (bytes, order, dimensions) in [
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/layered-spatial.h265").as_slice(),
+            &[0, 1, 2][..],
+            (64, 48, 8),
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/layered-views.h265").as_slice(),
+            &[0, 8, 4, 2, 1, 3, 6, 5, 7],
+            (128, 96, 10),
+        ),
+    ] {
+        let (session, ids) = stream(bytes);
+        assert_eq!(ids.len(), order.len());
+        let mut cursor = analyzer_decode::playback().video();
+        for (index, (&id, &poc)) in ids.iter().zip(order).enumerate().rev() {
+            let params = session.hevc_decoder_parameters(id).unwrap();
+            assert_eq!(params.base_layer, BaseLayer::Embedded);
+            assert!(!session.hevc_single_layer_sample(id));
+            let picture = session.picture_references(id).unwrap();
+            assert_eq!(picture.poc, poc);
+            assert_eq!(picture.slices.len(), 1);
+            assert_eq!(session.frame(id).unwrap().dts_ms, index as i64 * 33);
+            assert!(cursor.supports_thumbnail(&session, id));
+            let DecodeState::Ready(frame) = cursor.decode_frame(&session, id) else {
+                panic!("missing base picture {index}");
+            };
+            assert_eq!(
+                (frame.width(), frame.height(), frame.source_bit_depth()),
+                dimensions
+            );
+            let DecodeState::Ready(thumb) = cursor.decode_thumbnail(&session, id, || false) else {
+                panic!("missing base thumbnail {index}");
+            };
+            assert_eq!(frame.planes, thumb.planes);
+            let (x, y) = (dimensions.0 - 1, dimensions.1 - 1);
+            let trace = cursor
+                .trace_prediction(&session, id, &frame, (x, y), || false)
+                .unwrap();
+            for &c in frame.layout().components() {
+                let probe = Observation::from_trace(&session, &trace, c, Stage::Output, 0).unwrap();
+                assert_eq!(probe.issue, None);
+                assert_eq!(probe.value, frame.component_at(c, x, y).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
 fn screen_content_integer_vectors_keep_their_units_during_point_replay() {
     let (session, ids) =
         stream(include_bytes!("../../../codec/hevc/tests/fixtures/scc-integer.h265").as_slice());
