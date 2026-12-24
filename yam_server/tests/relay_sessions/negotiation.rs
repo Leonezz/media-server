@@ -169,7 +169,15 @@ async fn cmaf_method_is_visible_in_the_ingest_request() {
                 Box::pin(push.run(&node.center, CancellationToken::new())),
                 endpoint
             );
-            assert!(matches!(result, Err(RelayError::Cmaf(_))), "{result:?}");
+            assert!(
+                matches!(
+                    result,
+                    Err(RelayError::Cmaf(
+                        cmaf_client::errors::CmafClientError::UnexpectedHttpStatus { status: 403 }
+                    ))
+                ),
+                "{result:?}"
+            );
         }
     };
     tokio::select! {

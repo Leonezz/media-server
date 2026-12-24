@@ -193,9 +193,7 @@ impl StreamSource {
                             let _=responder.send(self.describe(preferred_layer.as_deref()));
                         }
                     }
-                    Some(SourceCommand::Unsubscribe{id,_ticket: ticket})=>{
-                        // The handler must drop the last permit before waking close().
-                        drop(ticket);
+                    Some(SourceCommand::Unsubscribe{id,..})=>{
                         if let Some(handler) = self.subscribers.remove(&id) {
                             self.obs.on_subscriber_left(id, &self.subscribers);
                             drop(handler);

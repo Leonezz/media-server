@@ -11,7 +11,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use yams_diagnostics::{Diagnostic, Reason, log_failure, reason};
+use yams_diagnostics::{Diagnostic, DiagnosticReport, Reason, log_failure, reason};
 
 use crate::{
     Direction, Protocol, RelayError, RelayPlan, SessionEnd, Transfer, retry::Backoff,
@@ -193,6 +193,11 @@ impl RelayService {
     }
 }
 
+fn status_code(error: &RelayError, fallback: &'static str) -> &'static str {
+    DiagnosticReport::attached_reason(error)
+        .map_or_else(|| error.diagnostic_or(fallback).code(), Reason::code)
+}
+
 impl Job {
     fn monitor(&self) -> JobMonitor {
         let (direction, protocol) = match &self.transfer {
@@ -235,8 +240,9 @@ impl Job {
                 Ok(_) => None,
                 Err(error) if error.retryable() => Some(error),
                 Err(error) => {
+                    let code = status_code(&error, "relay.failed");
                     self.status.send_modify(|s| {
-                        s.last_error = Some(error.diagnostic_or("relay.failed").code());
+                        s.last_error = Some(code);
                         s.phase = JobPhase::Failed;
                     });
                     log_failure!(
@@ -264,12 +270,11 @@ impl Job {
             }
             let delay = backoff.next();
             let until = Instant::now() + delay;
+            let code = error.as_ref().map(|e| status_code(e, "relay.retry"));
             self.status.send_modify(|s| {
                 s.phase = JobPhase::Backoff;
                 s.retries = s.retries.saturating_add(1);
-                s.last_error = error
-                    .as_ref()
-                    .map(|e| e.diagnostic_or("relay.retry").code());
+                s.last_error = code;
                 s.retry_at = Some(until);
             });
             if let Some(error) = error

@@ -696,7 +696,7 @@ async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
         .build()
         .unwrap();
     let duplicate = send_and_recv_response(&mut client, first.clone()).await;
-    assert_eq!(duplicate.status(), RtspStatus::BadRequest);
+    assert_eq!(duplicate.status(), RtspStatus::ServiceUnavailable);
     assert!(
         duplicate
             .headers()
@@ -1068,7 +1068,7 @@ async fn stale_play_releases_udp_and_session_before_redescribe_on_same_connectio
         send_and_recv_response(&mut client, play(&first_sid))
             .await
             .status(),
-        RtspStatus::MethodNotValidInThisState
+        RtspStatus::ServiceUnavailable
     );
     assert!(
         center

@@ -2,7 +2,8 @@
 use std::time::Instant;
 
 use server_utils::auth::{
-    AuthCredential, AuthProtocol, Grant, PlayIntent, PublishIntent, RequestMeta, authorize,
+    AuthCredential, AuthError, AuthProtocol, Grant, PlayIntent, PublishIntent, RequestMeta,
+    authorize,
 };
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
@@ -16,7 +17,9 @@ use yams_diagnostics::log_failure;
 
 use super::{EGRESS_BATCH_CAP, RtmpSession};
 use crate::{
-    engine::{PublishRejection, RtmpEngineEvent, RtmpPublishReply, RtmpSessionEngine},
+    engine::{
+        PlayRejection, PublishRejection, RtmpEngineEvent, RtmpPublishReply, RtmpSessionEngine,
+    },
     errors::RtmpServerResult,
 };
 
@@ -49,9 +52,12 @@ pub(super) fn reject_subscription(
     let now = Instant::now();
     let reason = match error {
         StreamCenterError::StreamNotFound(_) => return engine.reject_play_not_found(now),
-        StreamCenterError::Busy => "stream service is busy",
-        StreamCenterError::Closed => "stream service is unavailable",
-        _ => "could not subscribe to stream",
+        StreamCenterError::Busy
+        | StreamCenterError::Closed
+        | StreamCenterError::SourceFailed
+        | StreamCenterError::PublicationChanged
+        | StreamCenterError::NegotiationStale => PlayRejection::Busy,
+        _ => PlayRejection::Rejected,
     };
     engine.reject_play(now, reason)
 }
@@ -221,8 +227,12 @@ impl RtmpSession {
         let authorized = match self.admit(intent, credential).await? {
             Ok(request) => request,
             Err(error) => {
+                let rejection = match error {
+                    AuthError::Unavailable { .. } => PublishRejection::Busy,
+                    _ => PublishRejection::Rejected,
+                };
                 self.engine
-                    .reject_publish(Instant::now(), &reply, PublishRejection::Rejected)?;
+                    .reject_publish(Instant::now(), &reply, rejection)?;
                 return Err(error.into());
             }
         };
@@ -255,7 +265,7 @@ impl RtmpSession {
             Err(err) => {
                 let reason = match err {
                     StreamCenterError::DuplicateStream(_) => PublishRejection::NameInUse,
-                    StreamCenterError::Busy => PublishRejection::Busy,
+                    StreamCenterError::Busy | StreamCenterError::Closed => PublishRejection::Busy,
                     _ => PublishRejection::Rejected,
                 };
                 self.engine.reject_publish(Instant::now(), &reply, reason)?;
@@ -279,8 +289,11 @@ impl RtmpSession {
         let authorized = match self.admit(intent, credential).await? {
             Ok(request) => request,
             Err(error) => {
-                self.engine
-                    .reject_play(Instant::now(), &error.to_string())?;
+                let rejection = match error {
+                    AuthError::Unavailable { .. } => PlayRejection::Busy,
+                    _ => PlayRejection::Rejected,
+                };
+                self.engine.reject_play(Instant::now(), rejection)?;
                 return Err(error.into());
             }
         };

@@ -20,6 +20,12 @@ pub mod s2c_command_names {
     pub const ON_STATUS: &str = "onStatus";
 }
 
+/// Temporary playback failures are distinct from authorization or codec rejections.
+pub mod play_status {
+    pub const NOT_FOUND: &str = "NetStream.Play.StreamNotFound";
+    pub const BUSY: &str = "NetStream.Play.Busy";
+}
+
 /// Status codes shared by FMLE RPC errors and NetStream publish responses.
 pub mod publish_status {
     pub const NAME_IN_USE: &str = "NetStream.Publish.BadName";

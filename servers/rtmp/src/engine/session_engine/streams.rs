@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    PublishRejection, RtmpEngineEvent, RtmpEnginePhase, RtmpPlayState, RtmpPublishReply,
-    RtmpSessionEngine,
+    PlayRejection, PublishRejection, RtmpEngineEvent, RtmpEnginePhase, RtmpPlayState,
+    RtmpPublishReply, RtmpSessionEngine,
 };
 
 impl RtmpSessionEngine {
@@ -164,11 +164,22 @@ impl RtmpSessionEngine {
         Ok(())
     }
 
-    pub fn reject_play(&mut self, now: Instant, reason: &str) -> RtmpServerResult<()> {
+    pub fn reject_play(&mut self, now: Instant, rejection: PlayRejection) -> RtmpServerResult<()> {
+        let (code, reason) = match rejection {
+            PlayRejection::Busy => (
+                rtmp_formats::commands::consts::play_status::BUSY,
+                "stream service is busy",
+            ),
+            PlayRejection::Rejected => (response_code::NET_STREAM_PLAY_FAILED, "play rejected"),
+            PlayRejection::UnsupportedAudio => (
+                response_code::NET_STREAM_PLAY_FAILED,
+                "audio codec not negotiated",
+            ),
+        };
         self.phase = RtmpEnginePhase::Connected;
         self.chunk_writer.write_on_status_response(
             response_level::ERROR,
-            response_code::NET_STREAM_PLAY_FAILED,
+            code,
             reason,
             self.connect_info.object_encoding,
             None,
@@ -190,7 +201,7 @@ impl RtmpSessionEngine {
         self.chunk_writer.write_stream_begin(message_stream_id)?;
         self.chunk_writer.write_on_status_response(
             response_level::ERROR,
-            response_code::NET_STREAM_PLAY_NOT_FOUND,
+            rtmp_formats::commands::consts::play_status::NOT_FOUND,
             "stream not found",
             self.connect_info.object_encoding,
             None,

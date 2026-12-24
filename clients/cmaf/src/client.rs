@@ -153,6 +153,7 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
         let write_timeout = self.config.write_stall_timeout;
         let mut bytes_sent = 0u64;
         let mut stop_at = None;
+        let mut reconfigure = None;
 
         loop {
             let deadline = engine.next_deadline();
@@ -181,7 +182,16 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
                 } => engine.flush(Instant::now(), &mut shared_tap)?,
                 frame = frame_rx.recv() => {
                     let Some(frame) = frame else { break };
-                    engine.push_frame(&frame, Instant::now(), &mut shared_tap)?
+                    match engine.push_frame(&frame, Instant::now(), &mut shared_tap) {
+                        // The next description was rejected before mutating
+                        // the muxer. Finish the committed prefix and await the
+                        // ingest response before asking the caller to re-open.
+                        Err(CmafClientError::Mp4Adapter(error)) if error.requires_new_init() => {
+                            reconfigure = Some(error);
+                            break;
+                        }
+                        result => result?,
+                    }
                 }
             };
 
@@ -231,6 +241,10 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
             return Err(CmafClientError::UnexpectedHttpStatus {
                 status: response_head.status,
             });
+        }
+
+        if let Some(error) = reconfigure {
+            return Err(CmafClientError::Mp4Adapter(error));
         }
 
         let stats = engine.stats();

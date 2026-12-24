@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use client_utils::errors::{ClientUtilsError, interrupted_transport};
+use client_utils::{
+    dial::DialStage,
+    errors::{ClientUtilsError, interrupted_transport},
+};
 use httpflv_client::errors::HttpFlvClientError;
 use media_core::delivery::DeliveryError;
 use rtmp_client::errors::RtmpClientError;
@@ -37,17 +40,24 @@ impl Backoff {
 }
 
 fn retry_status(status: u16) -> bool {
-    matches!(status, 404 | 408 | 425 | 429 | 500..=599)
+    matches!(status, 404 | 408 | 425 | 429 | 500 | 502..=504)
 }
 
 fn transport(error: &ClientUtilsError) -> bool {
     match error {
+        // lookup_host uses ErrorKind::Other for resolver failures on some platforms.
+        ClientUtilsError::Dial {
+            stage: DialStage::Resolve,
+            source,
+        } if matches!(source.as_ref(), ClientUtilsError::Io(e) if e.kind() == std::io::ErrorKind::Other) => {
+            true
+        }
         ClientUtilsError::Dial { source, .. } => transport(source),
         ClientUtilsError::HttpStatus { status, .. } => retry_status(*status),
         ClientUtilsError::TlsHandshake(error) => interrupted_transport(error),
         ClientUtilsError::HttpProtocol(error) => error.is_transport_interruption(),
-        ClientUtilsError::Io(_)
-        | ClientUtilsError::DialTimeout(_)
+        ClientUtilsError::Io(error) => interrupted_transport(error),
+        ClientUtilsError::DialTimeout(_)
         | ClientUtilsError::DeliveryTimeout
         | ClientUtilsError::Delivery(DeliveryError::Overloaded | DeliveryError::RecoveryTimeout) => {
             true
@@ -75,6 +85,8 @@ impl RelayError {
             | Self::Hls(Hls::ClientUtils(e))
             | Self::Dash(Dash::ClientUtils(e))
             | Self::Cmaf(Cmaf::ClientUtils(e)) => transport(e),
+            Self::Cmaf(Cmaf::UnexpectedHttpStatus { status: 409 }) => true,
+            Self::Cmaf(Cmaf::Mp4Adapter(error)) => error.requires_new_init(),
             Self::HttpFlv(Flv::UnexpectedHttpStatus { status })
             | Self::HttpFmp4(Fmp4::UnexpectedHttpStatus { status })
             | Self::Hls(Hls::UnexpectedHttpStatus { status })
@@ -85,22 +97,23 @@ impl RelayError {
             | Self::Hls(Hls::Mp4Adapter(error)) => error.is_truncated_fragment(),
             Self::Rtsp(Rtsp::Datagram(error)) => interrupted_transport(error),
             Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
+            Self::Rtmp(Rtmp::Io(error)) | Self::Rtsp(Rtsp::Io(error)) => {
+                interrupted_transport(error)
+            }
             Self::Rtmp(
-                Rtmp::Io(_)
+                Rtmp::PlayBusy { .. }
+                | Rtmp::PlayNotFound { .. }
                 | Rtmp::PublishBusy { .. }
                 | Rtmp::UnexpectedEof(_)
                 | Rtmp::ReadIdleTimeout(_)
-                | Rtmp::WriteStallTimeout(_)
-                | Rtmp::CommandRejected {
-                    code: "NetStream.Play.StreamNotFound",
-                    ..
-                },
+                | Rtmp::WriteStallTimeout(_),
             )
             | Self::Rtsp(
-                Rtsp::Io(_)
-                | Rtsp::UnexpectedEof(_)
-                | Rtsp::ReadIdleTimeout(_)
-                | Rtsp::WriteStallTimeout(_),
+                Rtsp::UnexpectedEof(_) | Rtsp::ReadIdleTimeout(_) | Rtsp::WriteStallTimeout(_)
+                // A new ANNOUNCE can use the current publication's fresh track snapshot.
+                | Rtsp::UnannouncedTrack { .. }
+                | Rtsp::MissingTrackConfig { .. }
+                | Rtsp::PublicationProbeLimit { .. },
             )
             | Self::HttpFlv(Flv::ReadIdleTimeout(_) | Flv::UnexpectedEof { .. })
             | Self::HttpFmp4(Fmp4::ReadIdleTimeout(_))
@@ -175,8 +188,58 @@ mod tests {
     }
 
     #[test]
+    fn a_publish_conflict_is_retryable_only_for_ingest() {
+        let cmaf = |status| {
+            RelayError::Cmaf(cmaf_client::errors::CmafClientError::UnexpectedHttpStatus { status })
+        };
+        assert!(cmaf(409).retryable());
+        assert!(!cmaf(403).retryable());
+        assert!(
+            !RelayError::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status: 409 })
+                .retryable()
+        );
+    }
+
+    #[test]
+    fn permanent_io_errors_do_not_loop() {
+        use std::io::ErrorKind;
+        for (kind, retry) in [
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::BrokenPipe, true),
+            (ErrorKind::InvalidData, false),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::InvalidInput, false),
+        ] {
+            assert_eq!(
+                RelayError::Rtmp(RtmpClientError::Io(kind.into())).retryable(),
+                retry
+            );
+            assert_eq!(
+                RelayError::Rtsp(RtspClientError::Io(kind.into())).retryable(),
+                retry
+            );
+            assert_eq!(transport(&ClientUtilsError::Io(kind.into())), retry);
+        }
+        let dns = |kind: ErrorKind| ClientUtilsError::Dial {
+            stage: DialStage::Resolve,
+            source: Box::new(ClientUtilsError::Io(kind.into())),
+        };
+        assert!(transport(&dns(ErrorKind::Other)));
+        assert!(!transport(&dns(ErrorKind::PermissionDenied)));
+    }
+
+    #[test]
     fn missing_upstream_can_appear_but_denial_or_unconfirmed_release_is_terminal() {
-        for (status, retry) in [(401, false), (403, false), (404, true), (503, true)] {
+        for (status, retry) in [
+            (401, false),
+            (403, false),
+            (404, true),
+            (500, true),
+            (501, false),
+            (503, true),
+            (505, false),
+            (551, false),
+        ] {
             let error = RelayError::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status });
             assert_eq!(error.retryable(), retry);
         }
@@ -186,7 +249,8 @@ mod tests {
                 code,
             })
         };
-        assert!(rejected("NetStream.Play.StreamNotFound").retryable());
+        assert!(RelayError::Rtmp(RtmpClientError::PlayNotFound { stage: "play" }).retryable());
+        assert!(RelayError::Rtmp(RtmpClientError::PlayBusy { stage: "play" }).retryable());
         assert!(!rejected("NetStream.Play.Rejected").retryable());
         assert!(!RelayError::Close(StreamCenterError::Closed).retryable());
     }
