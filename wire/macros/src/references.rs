@@ -28,6 +28,22 @@ fn annex_number(s: &str) -> bool {
     letter.len() == 1 && letter.as_bytes()[0].is_ascii_uppercase() && parts.all(numbered)
 }
 
+// Schema documents identify a named type, optionally followed by a
+// local element or attribute. Keep this separate from numbered clauses.
+fn xsd_component(s: &str) -> bool {
+    fn name(s: &str) -> bool {
+        let mut bytes = s.bytes();
+        bytes
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+            && bytes.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    }
+    match s.split_once('/') {
+        Some((ty, member)) => name(ty) && name(member.strip_prefix('@').unwrap_or(member)),
+        None => name(s),
+    }
+}
+
 fn clause(expr: &Expr) -> syn::Result<LitStr> {
     let s = extract_str_lit(expr)?;
     let annex = s
@@ -38,6 +54,7 @@ fn clause(expr: &Expr) -> syn::Result<LitStr> {
         .or_else(|| s.strip_prefix("Figure "));
     if numbered(&s)
         || annex.is_some_and(annex_number)
+        || s.strip_prefix("XSD ").is_some_and(xsd_component)
         || item.is_some_and(|x| {
             let (section, index) = x.split_once('-').map_or((x, None), |(a, b)| (a, Some(b)));
             (numbered(section) || annex_number(section)) && index.is_none_or(numbered)
@@ -47,7 +64,7 @@ fn clause(expr: &Expr) -> syn::Result<LitStr> {
     } else {
         Err(Error::new_spanned(
             expr,
-            "expected a section number, annex, appendix, table or figure",
+            "expected a section number, annex, appendix, table, figure or XSD component",
         ))
     }
 }

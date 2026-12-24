@@ -62,6 +62,10 @@ documents! {
         Some("https://www.iso.org/standard/83314.html")),
     (ISO_23009_1_2026, IsoIec, Specification, "ISO/IEC 23009-1", "2026", "Dynamic adaptive streaming over HTTP — Part 1: Media presentation description and segment formats",
         Some("https://www.iso.org/standard/23009-1")),
+    (DASH_MPD_XSD_5, IsoIec, Specification, "DASH-MPD.xsd", "5th-Ed", "MPEG-DASH Media Presentation Description XML Schema",
+        Some("https://github.com/MPEGGroup/DASHSchema/blob/169fbd39c703b647bb107f4dc9e7c4b16aeb3531/DASH-MPD.xsd")),
+    (DASH_MPD_XSD_6, IsoIec, Specification, "DASH-MPD.xsd", "6th_Edition", "MPEG-DASH Media Presentation Description XML Schema",
+        Some("https://github.com/MPEGGroup/DASHSchema/blob/cc941bd4e2e4fb3ea6c7b1c37d3d5edf2ef3fbfe/DASH-MPD.xsd")),
 
     (AV1, Aomedia, Specification, "AV1", "1.0.0 with Errata 1", "AV1 Bitstream & Decoding Process Specification",
         Some("https://aomediacodec.github.io/av1-spec/av1-spec.pdf")),
