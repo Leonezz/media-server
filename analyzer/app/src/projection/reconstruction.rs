@@ -252,6 +252,14 @@ pub fn project_reconstruction(
     let locked = (y * area.width + x) as usize;
     let (kind, transform, reason) = match &block.source {
         ResidualSource::Coded(t) => (transform_name(t), Some(t.as_ref()), "".into()),
+        ResidualSource::CrossComponent { scale, transform } => {
+            let prediction = t!("recon_cross_component", scale = *scale);
+            let name = match transform {
+                Some(tx) => format!("{} · {prediction}", transform_name(tx)).into(),
+                None => prediction,
+            };
+            (name, transform.as_deref(), t!("recon_cross_component_only"))
+        }
         ResidualSource::Uncoded => (t!("recon_no_residual"), None, t!("recon_no_residual_help")),
         ResidualSource::Skip => (t!("recon_skipped"), None, t!("recon_skipped_help")),
         ResidualSource::NoTransformTree => (t!("recon_no_tree"), None, t!("recon_no_tree_help")),
@@ -619,6 +627,32 @@ mod tests {
         }
         data.layout = Monochrome;
         assert!(project_reconstruction(&data, (15, 5), selection).is_err());
+    }
+
+    #[test]
+    fn chroma_with_only_luma_residual_has_no_coefficient_matrix() {
+        let mut data = chroma();
+        data.layout = analyzer_playback::PlaneLayout::Yuv444;
+        let block = data.planes[1].as_mut().unwrap();
+        block.source = ResidualSource::CrossComponent {
+            scale: -4,
+            transform: None,
+        };
+        block.dc = None;
+        let report = project_reconstruction(
+            &data,
+            (4, 0),
+            ReconstructionSelection::default()
+                .component(Component::Cb)
+                .stage(MatrixStage::Residual),
+        )
+        .unwrap();
+        assert!(report.summary.contains("-4/8"));
+        assert_eq!(report.samples.values[0], -22);
+        assert_eq!(
+            report.coefficients.err(),
+            Some(t!("recon_cross_component_only"))
+        );
     }
 
     #[test]

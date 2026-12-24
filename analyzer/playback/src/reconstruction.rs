@@ -41,6 +41,12 @@ pub struct ReconstructionBlock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResidualSource {
     Coded(Box<Transform>),
+    /// Chroma residual includes (scale * luma residual) >> 3. The local
+    /// transform is absent when the chroma coded block flag was zero.
+    CrossComponent {
+        scale: i8,
+        transform: Option<Box<Transform>>,
+    },
     /// The decoder visited a block with no nonzero residual inputs.
     Uncoded,
     Skip,
@@ -82,7 +88,7 @@ pub struct Transform {
     pub levels: Vec<i32>,
     /// Actual inverse transform input, including routed DC. Absent for bypass.
     pub dequantized: Option<Vec<i32>>,
-    /// Saved only when rotation or RDPCM runs after the inverse step.
+    /// Saved when rotation, RDPCM or cross-component prediction follows the inverse step.
     /// Otherwise the block residual is already the output of that step.
     pub before_modification: Option<Vec<i32>>,
 }

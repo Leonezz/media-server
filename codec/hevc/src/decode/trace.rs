@@ -123,8 +123,16 @@ pub struct Transform<'a> {
     pub levels: &'a [i32],
     pub dequantized: Option<&'a [i32]>,
     pub before_modification: Option<&'a [i32]>,
-    pub predictor: &'a [u16],
-    pub residual: &'a [i32],
+}
+
+pub enum ResidualInput<'a> {
+    Transform(Transform<'a>),
+    /// A nonzero share of the same TU's luma residual. A chroma
+    /// transform contributes only if its own coded block flag was set.
+    CrossComponent {
+        scale: i8,
+        transform: Option<Transform<'a>>,
+    },
 }
 
 pub enum Residual<'a> {
@@ -135,10 +143,12 @@ pub enum Residual<'a> {
         c: usize,
         rect: Rect,
     },
-    Coded {
+    Applied {
         c: usize,
         rect: Rect,
-        transform: Transform<'a>,
+        input: ResidualInput<'a>,
+        predictor: &'a [u16],
+        residual: &'a [i32],
     },
 }
 

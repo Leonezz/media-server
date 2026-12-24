@@ -82,8 +82,10 @@ pub(crate) fn reconstruction_limit(sps: &SliceSps, pps: &SlicePps) -> Option<&'s
         Some("sample format or bit depth")
     } else if sps.sps_scc_extension_flag {
         Some("screen content coding")
-    } else if pps.cross_component_prediction_enabled_flag {
-        Some("cross-component prediction")
+    } else if pps.cross_component_prediction_enabled_flag
+        && sps.sps.chroma_format_idc != HevcChromaFormatIdc::Chroma444
+    {
+        Some("cross-component prediction outside 4:4:4")
     } else {
         None
     }
