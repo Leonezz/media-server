@@ -305,9 +305,9 @@ enum QuickTimeExtension {
     V2 {
         base_channels: u16,
         base_rate: u32,
-        size: u32,
         rate_bits: u64,
         suffix: [u8; 20],
+        extra: Bytes,
     },
 }
 
@@ -357,7 +357,13 @@ enum QuickTimeExtension {
     qt_v2_struct_size,
     direct_only,
     reference(spec = media_standards::QT_SOUND_V2, role = syntax),
-    doc = "Declared byte size of the QuickTime Sound Sample Description v2 header structure, present only when `version` is 2."
+    doc = "Offset from the start of the QuickTime v2 sound description to its extension atoms, including the sample entry box header."
+)]
+#[wire_transient(
+    qt_v2_extra,
+    direct_only,
+    reference(spec = media_standards::QT_SOUND_V2, role = syntax),
+    doc = "Additional bytes of the v2 sound description structure before the extension atoms at sizeOfStructOnly."
 )]
 #[wire_transient(
     qt_v2_sample_rate,
@@ -464,6 +470,18 @@ impl WireInspectWith<u8> for AudioSampleEntryHeader {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, stsd_version: u8) -> Mp4FormatResult<Self> {
+        Self::decode_header(c, stsd_version, 8)
+    }
+}
+
+impl AudioSampleEntryHeader {
+    const QT_V2_PAYLOAD_SIZE: u32 = 64;
+
+    fn decode_header<C: ByteCursor>(
+        c: &mut C,
+        stsd_version: u8,
+        entry_header_size: u64,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         c.advance(f.reserved_6, 6)?;
         let data_reference_index = c.u16_be(f.data_reference_index)?;
@@ -481,7 +499,22 @@ impl WireInspectWith<u8> for AudioSampleEntryHeader {
             (_, 0) | (1, 1) => None,
             (0, 1) => Some(QuickTimeExtension::V1(c.array(f.qt_v1_ext)?)),
             (0, 2) => {
-                let size = c.u32_be(f.qt_v2_struct_size)?;
+                let fixed = u64::from(Self::QT_V2_PAYLOAD_SIZE) + entry_header_size;
+                // 28 bytes precede this field in the 64-byte v2 payload.
+                let available = c.remaining().saturating_sub(36);
+                let extra_len = c.try_map_u32_be(f.qt_v2_struct_size, |size| {
+                    u64::from(size)
+                        .checked_sub(fixed)
+                        .filter(|&extra| extra <= available as u64)
+                        .ok_or_else(|| Mp4FormatError::InvalidField {
+                            box_type: FourCC::MP4A,
+                            field: "qt_v2_struct_size",
+                            reason: format!(
+                                "extension offset {size} outside {fixed}..={}",
+                                fixed + available as u64
+                            ),
+                        })
+                })?;
                 let rate = c.f64_be(f.qt_v2_sample_rate)?;
                 if !rate.is_finite() || !(1.0..=f64::from(u32::MAX)).contains(&rate) {
                     return Err(Mp4FormatError::InvalidField {
@@ -504,9 +537,13 @@ impl WireInspectWith<u8> for AudioSampleEntryHeader {
                 Some(QuickTimeExtension::V2 {
                     base_channels,
                     base_rate: sample_rate_fixed,
-                    size,
                     rate_bits: rate.to_bits(),
                     suffix: c.array(f.qt_v2_ext)?,
+                    extra: if extra_len == 0 {
+                        Bytes::new()
+                    } else {
+                        c.bytes(f.qt_v2_extra, extra_len as usize)?
+                    },
                 })
             }
             _ => {
@@ -599,12 +636,13 @@ impl WireEncode for AudioSampleEntryHeader {
             None => {}
             Some(QuickTimeExtension::V1(words)) => writer.write_slice(words),
             Some(QuickTimeExtension::V2 {
-                size,
                 rate_bits,
                 suffix,
+                extra,
                 ..
             }) => {
-                writer.write_u32_be(*size);
+                // encode_entry_box emits a compact header.
+                writer.write_u32_be(8 + Self::QT_V2_PAYLOAD_SIZE + extra.len() as u32);
                 let raw = f64::from_bits(*rate_bits);
                 writer.write_f64_be(if raw.round() as u32 == self.sample_rate_hz {
                     raw
@@ -613,6 +651,7 @@ impl WireEncode for AudioSampleEntryHeader {
                 });
                 writer.write_u32_be(u32::from(self.channel_count));
                 writer.write_slice(suffix);
+                writer.write_slice(extra);
             }
         }
         Ok(())
@@ -821,6 +860,17 @@ impl WireInspectWith<(FourCC, u8)> for SampleEntry {
         c: &mut C,
         (format, stsd_version): (FourCC, u8),
     ) -> Result<Self, Self::Error> {
+        Self::decode_payload(c, format, stsd_version, 8)
+    }
+}
+
+impl SampleEntry {
+    fn decode_payload<C: ByteCursor>(
+        c: &mut C,
+        format: FourCC,
+        stsd_version: u8,
+        entry_header_size: u64,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         if format == FourCC::AVC1 || format == FourCC::AVC3 {
             let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
@@ -888,7 +938,7 @@ impl WireInspectWith<(FourCC, u8)> for SampleEntry {
         }
         if format == FourCC::MP4A {
             let mut audio = c.scope(f.audio, |c| {
-                AudioSampleEntryHeader::decode_wire_with(c, stsd_version)
+                AudioSampleEntryHeader::decode_header(c, stsd_version, entry_header_size)
             })?;
             let mut esds = None;
             let mut btrt = None;
@@ -926,7 +976,7 @@ impl WireInspectWith<(FourCC, u8)> for SampleEntry {
         }
         if matches!(format, FourCC::OPUS | FourCC::AC_3) {
             let mut audio = c.scope(f.audio, |c| {
-                AudioSampleEntryHeader::decode_wire_with(c, stsd_version)
+                AudioSampleEntryHeader::decode_header(c, stsd_version, entry_header_size)
             })?;
             let record_type = if format == FourCC::AC_3 {
                 FourCC::DAC3
@@ -997,7 +1047,7 @@ impl WireInspectWith<(FourCC, u8)> for SampleEntry {
                 (
                     None,
                     Some(c.scope(f.audio, |c| {
-                        AudioSampleEntryHeader::decode_wire_with(c, stsd_version)
+                        AudioSampleEntryHeader::decode_header(c, stsd_version, entry_header_size)
                     })?),
                 )
             };
@@ -1274,6 +1324,16 @@ impl SampleEntry {
                         });
                     }
                 } else if *format == FourCC::ENCA {
+                    if children
+                        .iter()
+                        .any(|child| child.header.box_type == FourCC::SRAT)
+                    {
+                        return Err(Mp4FormatError::InvalidField {
+                            box_type: FourCC::ENCA,
+                            field: "srat",
+                            reason: "the audio header owns the sampling rate box".to_owned(),
+                        });
+                    }
                     if audio.is_none() || visual.is_some() {
                         return Err(Mp4FormatError::InvalidField {
                             box_type: FourCC::ENCA,
@@ -1461,12 +1521,16 @@ impl SampleDescriptionBox {
             base + 8,
             |hdr, sub, payload| {
                 if entries.len() < entry_count {
-                    let parsed =
-                        SampleEntry::decode_wire_with(sub, (hdr.box_type, full_header.version))
-                            .and_then(|entry| {
-                                finish_exact_sub(sub)?;
-                                Ok(entry)
-                            });
+                    let parsed = SampleEntry::decode_payload(
+                        sub,
+                        hdr.box_type,
+                        full_header.version,
+                        hdr.header_size,
+                    )
+                    .and_then(|entry| {
+                        finish_exact_sub(sub)?;
+                        Ok(entry)
+                    });
                     let Some(scan) = &mut scan else {
                         entries.push(parsed?);
                         return Ok(());

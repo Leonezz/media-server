@@ -174,7 +174,7 @@ impl Mp4Box {
             FourCC::PRFT => Self::Prft(c.scope(f.prft, ProducerReferenceTimeBox::decode_wire)?),
             FourCC::EMSG => Self::Emsg(c.scope(f.emsg, EventMessageBox::decode_wire)?),
             FourCC::MFRA => Self::Mfra(c.scope(f.mfra, |c| {
-                MovieFragmentRandomAccessBox::decode_payload(c, header.header_size)
+                MovieFragmentRandomAccessBox::decode_payload(c, Some(header.header_size))
             })?),
             FourCC::PSSH => {
                 Self::Pssh(c.scope(f.pssh, ProtectionSystemSpecificHeaderBox::decode_wire)?)

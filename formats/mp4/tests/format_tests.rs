@@ -274,7 +274,7 @@ fn version_zero_header_is_checked_before_writing() {
 fn mfra_ends_with_one_offset_matching_the_complete_outer_box() {
     let compact = b"\x00\x00\x00\x18mfra\x00\x00\x00\x10mfro\x00\x00\x00\x00\x00\x00\x00\x18";
     let extended = b"\x00\x00\x00\x01mfra\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x10mfro\x00\x00\x00\x00\x00\x00\x00\x20";
-    for bytes in [compact.as_slice(), extended.as_slice()] {
+    for (bytes, header_size) in [(compact.as_slice(), 8), (extended.as_slice(), 16)] {
         let parsed = Mp4Box::decode_exact(Bytes::copy_from_slice(bytes)).unwrap();
         let report = Mp4Box::inspect_slice(bytes);
         assert_eq!(report.parsed.unwrap(), parsed);
@@ -286,11 +286,26 @@ fn mfra_ends_with_one_offset_matching_the_complete_outer_box() {
         let Mp4Box::Mfra(index) = parsed else {
             panic!("expected mfra")
         };
+        let payload = &bytes[header_size..];
+        assert_eq!(
+            MovieFragmentRandomAccessBox::decode_exact(payload).unwrap(),
+            index
+        );
+        assert_eq!(
+            MovieFragmentRandomAccessBox::inspect_slice(payload)
+                .parsed
+                .unwrap(),
+            index
+        );
         assert_eq!(encode_box(FourCC::MFRA, &index).unwrap().as_ref(), compact);
     }
 
     let mut wrong = *compact;
     wrong[23] = 16;
+    assert!(MovieFragmentRandomAccessBox::decode_exact(&wrong[8..]).is_err());
+    let mut wrong_header = *compact;
+    wrong_header[23] = 32;
+    assert!(Mp4Box::decode_exact(&wrong_header[..]).is_err());
     let duplicate = [
         b"\0\0\0\x28mfra".as_slice(),
         &compact[8..23],
@@ -668,6 +683,40 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
             .map(|r| r.spec)
             .eq([&media_standards::QT_SOUND_V2])
     );
+    for size in [71u32, 80] {
+        let mut invalid = qt_v2.clone();
+        invalid[28..32].copy_from_slice(&size.to_be_bytes());
+        assert!(AudioSampleEntryHeader::decode_exact(&invalid[..]).is_err());
+        let report = AudioSampleEntryHeader::inspect_slice(&invalid);
+        assert!(report.parsed.is_err());
+        let field = report.tree.find_by_path("qt_v2_struct_size").unwrap();
+        assert_eq!(field.span.byte_range(), 28..32);
+        assert_eq!(field.status, NodeStatus::Invalid);
+    }
+    // A large-size sample entry includes its 16-byte header in the offset.
+    // The four extra structure bytes precede (and are not part of) esds.
+    let mut extended = b"\0\0\0\0\0\0\0\x01\0\0\0\x01mp4a\0\0\0\0\0\0\0\0".to_vec();
+    extended.extend_from_slice(&qt_v2);
+    extended[52..56].copy_from_slice(&84u32.to_be_bytes());
+    extended.extend_from_slice(b"more");
+    let esds =
+        EsdsBox::from_aac_audio_specific_config(0, Bytes::from_static(&[0x12, 0x10]), 128_000);
+    extended.extend_from_slice(&encode_box(FourCC::ESDS, &esds).unwrap());
+    let total = extended.len() as u64 - 8;
+    extended[16..24].copy_from_slice(&total.to_be_bytes());
+    let stsd = SampleDescriptionBox::decode_exact(&extended[..]).unwrap();
+    let report = SampleDescriptionBox::inspect_slice(&extended);
+    assert_eq!(report.parsed.unwrap(), stsd);
+    let extra = report
+        .tree
+        .find_by_path("entries[0].box_payload.audio.qt_v2_extra")
+        .unwrap();
+    assert_eq!(extra.span.byte_range(), 88..92);
+    let compact = stsd.encode_to_bytes().unwrap();
+    assert_eq!(&compact[44..48], &76u32.to_be_bytes());
+    assert_eq!(&compact[80..84], b"more");
+    assert_eq!(SampleDescriptionBox::decode_exact(compact).unwrap(), stsd);
+
     let mut invalid = qt_v2.clone();
     invalid[40..44].copy_from_slice(&65_536u32.to_be_bytes());
     let report = AudioSampleEntryHeader::inspect_slice(&invalid);
@@ -2259,6 +2308,22 @@ fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
         sinf,
         children: Vec::new(),
     };
+    let mut duplicate = enca.clone();
+    if let SampleEntry::Encrypted {
+        audio, children, ..
+    } = &mut duplicate
+    {
+        *audio = Some(AudioSampleEntryHeader::new(2, 96_000));
+        *children =
+            parse_child_boxes(Bytes::from_static(b"\0\0\0\x10srat\0\0\0\0\0\x01\x77\0")).unwrap();
+    }
+    let invalid = SampleDescriptionBox {
+        full_header: FullBoxHeader::default(),
+        entries: vec![duplicate],
+    };
+    let mut prefix = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(invalid.encode(&mut ByteWriter::new(&mut prefix)).is_err());
+    assert_eq!(&prefix[..], b"prefix");
     let stsd = SampleDescriptionBox {
         full_header: FullBoxHeader::new(0, 0),
         entries: vec![avc_with_ext, opus_with_chnl, encv, enca],

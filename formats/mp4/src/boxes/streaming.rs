@@ -878,21 +878,13 @@ pub struct MovieFragmentRandomAccessOffsetBox {
 }
 
 impl MovieFragmentRandomAccessOffsetBox {
-    fn decode_offset<C: ByteCursor>(c: &mut C, expected: Option<u32>) -> Mp4FormatResult<Self> {
+    fn decode_offset<C: ByteCursor>(
+        c: &mut C,
+        check_size: impl FnOnce(u32) -> Mp4FormatResult<()>,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::MFRO))?;
-        let size = c.try_map_u32_be(f.size, |size| {
-            if let Some(total) = expected
-                && total != size
-            {
-                return Err(Mp4FormatError::InvalidField {
-                    box_type: FourCC::MFRO,
-                    field: "size",
-                    reason: format!("expected enclosing mfra size {total}, got {size}"),
-                });
-            }
-            Ok(size)
-        })?;
+        let size = c.try_map_u32_be(f.size, |size| check_size(size).map(|()| size))?;
         Ok(Self { full_header, size })
     }
 }
@@ -902,7 +894,7 @@ impl WireInspect for MovieFragmentRandomAccessOffsetBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        Self::decode_offset(c, None)
+        Self::decode_offset(c, |_| Ok(()))
     }
 }
 
@@ -954,12 +946,9 @@ pub struct MovieFragmentRandomAccessBox {
 impl MovieFragmentRandomAccessBox {
     pub(crate) fn decode_payload<C: ByteCursor>(
         c: &mut C,
-        header_size: u64,
+        header_size: Option<u64>,
     ) -> Mp4FormatResult<Self> {
-        let total = header_size
-            .checked_add(c.remaining() as u64)
-            .and_then(|size| u32::try_from(size).ok())
-            .ok_or(Mp4FormatError::SizeOverflow("mfra total size"))?;
+        let payload_size = c.remaining() as u64;
         let f = &Self::F;
         let mut tfras = Vec::new();
         let mut mfro = None;
@@ -980,7 +969,24 @@ impl MovieFragmentRandomAccessBox {
                 tfras.push(parsed);
             } else if t == FourCC::MFRO {
                 let parsed = sub.scope(f.mfro, |c| {
-                    MovieFragmentRandomAccessOffsetBox::decode_offset(c, Some(total))
+                    MovieFragmentRandomAccessOffsetBox::decode_offset(c, |size| {
+                        // A bare payload can have either a compact or a large-size header.
+                        let actual = u64::from(size).checked_sub(payload_size);
+                        let valid = match header_size {
+                            Some(expected) => actual == Some(expected),
+                            None => matches!(actual, Some(8 | 16)),
+                        };
+                        if !valid {
+                            return Err(Mp4FormatError::InvalidField {
+                                box_type: FourCC::MFRO,
+                                field: "size",
+                                reason: format!(
+                                    "mfra size {size} is inconsistent with {payload_size} payload bytes and header {header_size:?}"
+                                ),
+                            });
+                        }
+                        Ok(())
+                    })
                 })?;
                 finish_exact_sub(sub)?;
                 mfro = Some(parsed);
@@ -1002,8 +1008,7 @@ impl WireInspect for MovieFragmentRandomAccessBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        // Standalone payloads use the same compact header as encode_box.
-        Self::decode_payload(c, 8)
+        Self::decode_payload(c, None)
     }
 }
 
