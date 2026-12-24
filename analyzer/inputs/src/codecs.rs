@@ -37,6 +37,8 @@ pub const MP3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Mp3"
 pub const MP3: CodecKind = CodecKind::known(MP3_ID, "MP3");
 pub const AC3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Ac3");
 pub const AC3: CodecKind = CodecKind::known(AC3_ID, "AC-3");
+pub const EAC3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Eac3");
+pub const EAC3: CodecKind = CodecKind::known(EAC3_ID, "E-AC-3");
 
 pub(crate) fn aac_profile() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(

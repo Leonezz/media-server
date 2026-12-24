@@ -279,6 +279,7 @@ pub(super) fn inspect_unit(
         session,
         unit,
         MP3_ID,
+        audio::MAX_PACKET_BYTES,
         focus,
         cancelled,
         |access, bytes, stop| {

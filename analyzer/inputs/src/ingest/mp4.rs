@@ -4,6 +4,7 @@
 use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
 mod description;
+mod enhanced;
 mod inventory;
 
 pub use description::{Mp4Description, Mp4DescriptionStatus};
@@ -123,6 +124,21 @@ impl Mp4Record {
     }
 }
 
+#[derive(Debug, Clone)]
+enum Configuration {
+    Transport(Arc<Encoded>),
+    Eac3(Arc<codec_ac3::Eac3Config>),
+}
+
+impl Configuration {
+    fn transport(&self) -> Option<&Encoded> {
+        match self {
+            Self::Transport(c) => Some(c),
+            Self::Eac3(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
@@ -130,7 +146,7 @@ pub(crate) struct Mp4Records {
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     pub(crate) issues: crate::SnapshotVec<crate::DiagnosticIssue>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
-    configs: imbl::HashMap<FrameId, Arc<Encoded>>,
+    configs: imbl::HashMap<FrameId, Configuration>,
     // Track IDs are local to an initialization segment. Edits remain in
     // source ticks across changes of sample description and PCM clock.
     edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
@@ -147,7 +163,7 @@ impl Mp4Records {
             audio_format,
             config,
             ..
-        } = self.configs.get(&sample.config?)?.as_ref()
+        } = self.configs.get(&sample.config?)?.transport()?
         else {
             return None;
         };
@@ -157,6 +173,13 @@ impl Mp4Records {
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
         let indexed = sample.audible_samples.as_ref()?;
+        if let Some(Configuration::Eac3(config)) =
+            sample.config.and_then(|id| self.configs.get(&id))
+        {
+            let rate = NonZeroU32::new(config.streams()[0].sample_rate())?;
+            let scale = |n: usize| usize::try_from(scale_ticks(n as u128, rate, output_rate)).ok();
+            return Some(scale(indexed.start)?..scale(indexed.end)?);
+        }
         let Some((codec, rate)) = self.audio_clock(sample) else {
             return Some(indexed.clone());
         };
@@ -267,7 +290,7 @@ impl Movie for AnalysisSession {
             .mp4
             .configs
             .get(&cfg)
-            .map(AsRef::as_ref)
+            .and_then(Configuration::transport)
     }
 
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget {
@@ -589,7 +612,11 @@ impl Mp4Delivery {
         mp4.presentation_spans.clear();
         let records = mp4.frames.clone();
         for (id, record) in &records {
-            let rate = mp4.audio_clock(record).map(|(_, rate)| rate).or_else(|| {
+            let rate = match record.config.and_then(|c| mp4.configs.get(&c)) {
+                Some(Configuration::Eac3(config)) => Some(config.streams()[0].sample_rate()),
+                _ => mp4.audio_clock(record).map(|(_, rate)| rate),
+            }
+            .or_else(|| {
                 let track = draft.frames[id.0 as usize].track_id;
                 draft.tracks[track.0 as usize].sample_rate
             });
@@ -715,7 +742,7 @@ impl Mp4Indexer {
                 .container_configs
                 .mp4
                 .configs
-                .insert(id, Arc::new(frame));
+                .insert(id, Configuration::Transport(Arc::new(frame)));
         }
         Ok(state.index_record(
             draft,
@@ -726,6 +753,7 @@ impl Mp4Indexer {
                 packets,
                 codec,
                 kind: frame_kind,
+                damaged: false,
             },
         ))
     }
@@ -739,6 +767,7 @@ struct Captured {
     packets: Vec<PacketId>,
     codec: CodecKind,
     kind: FrameKind,
+    damaged: bool,
 }
 
 impl Track {
@@ -754,6 +783,7 @@ impl Track {
             packets,
             codec,
             kind: frame_kind,
+            damaged,
         } = sample;
         let index = draft.frames.len();
         let id = FrameId(index as u32);
@@ -766,8 +796,7 @@ impl Track {
         } = record;
         let config = record
             .config
-            .and_then(|id| draft.container_configs.mp4.configs.get(&id))
-            .map(AsRef::as_ref);
+            .and_then(|id| draft.container_configs.mp4.configs.get(&id));
         let mut indexed = MediaFrame {
             id,
             track_id: self.id,
@@ -783,14 +812,14 @@ impl Track {
             gop_index: self.gop,
             sub_units: Vec::new(),
             packet_ids: packets,
-            is_corrupted: false,
+            is_corrupted: damaged,
             is_error_propagated: false,
             summary: String::new(),
         };
         index_units(
             &mut indexed,
             &mut draft.sub_units,
-            config,
+            config.and_then(Configuration::transport),
             &mut self.video,
             draft.container_configs.video,
             raw,
@@ -806,11 +835,14 @@ impl Track {
             let capabilities = &mut info.capabilities;
             if !capabilities.indexed || capabilities.reason.is_none() {
                 // Only configurations actually used by media constrain preview.
-                capabilities.reason = crate::codecs::preview_limit(
-                    draft.container_configs.video,
-                    &indexed.codec,
-                    config,
-                );
+                capabilities.reason = match config {
+                    Some(Configuration::Eac3(_)) if indexed.codec == crate::codecs::EAC3 => None,
+                    _ => crate::codecs::preview_limit(
+                        draft.container_configs.video,
+                        &indexed.codec,
+                        config.and_then(Configuration::transport),
+                    ),
+                };
             }
             capabilities.indexed = true;
             capabilities.preview_compatible =
@@ -889,6 +921,10 @@ fn clip_samples(clock: SampleClock, rate: u32, window: Range<u128>) -> Option<Ra
     } else {
         u128::MAX
     };
+    intersect_samples(start, end, window)
+}
+
+fn intersect_samples(start: u128, end: u128, window: Range<u128>) -> Option<Range<usize>> {
     let first = window.start.max(start);
     let last = window.end.min(end);
     if first >= last {

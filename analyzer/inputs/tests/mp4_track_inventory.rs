@@ -107,6 +107,16 @@ fn private_audio_entry() -> SampleEntry {
     }
 }
 
+fn opaque_entry() -> SampleEntry {
+    let mut payload = vec![0; 28];
+    payload[7] = 1;
+    SampleEntry::Unknown {
+        format: FourCC::new(*b"xaud"),
+        data_reference_index: 1,
+        payload: Bytes::from(payload),
+    }
+}
+
 fn eac3_entry() -> SampleEntry {
     let mut payload = vec![0u8; 6];
     payload.extend_from_slice(&1u16.to_be_bytes());
@@ -254,8 +264,8 @@ fn build_mp4(moov: &MovieBox, mdat_payload: &[u8]) -> Bytes {
 fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     let v0 = len_prefixed_idr();
     let private_audio = [0x12u8, 0x34, 0x56, 0x78];
-    let eac3 = [0x0Bu8, 0x77, 0x00, 0x00];
-    let payload = [v0.as_slice(), &private_audio, &eac3].concat();
+    let opaque = [0x0Bu8, 0x77, 0x00, 0x00];
+    let payload = [v0.as_slice(), &private_audio, &opaque].concat();
 
     let moov_at = |v_off: u64, m_off: u64, a_off: u64| MovieBox {
         mvhd: MovieHeaderBox {
@@ -291,11 +301,11 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
             make_track(
                 TrackHeaderBox::default_audio(3, 1000),
                 HandlerType::Audio,
-                "E-AC-3",
+                "xaud",
                 *b"fra",
                 48_000,
                 1536,
-                single_stbl(eac3_entry(), vec![eac3.len() as u32], 1536, a_off),
+                single_stbl(opaque_entry(), vec![opaque.len() as u32], 1536, a_off),
             ),
         ],
         mvex: None,
@@ -352,15 +362,15 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
         })
     );
 
-    // Track 3: E-AC-3 unknown sample entry
+    // Track 3: xaud unknown sample entry
     let t2 = &session.tracks[2];
     assert_eq!(t2.source_track_id, Some(3));
     assert_eq!(t2.kind, TrackKind::Audio);
-    assert_eq!(t2.codec, CodecKind::Unknown("E-AC-3".to_owned()));
+    assert_eq!(t2.codec, CodecKind::Unknown("xaud".to_owned()));
     assert_eq!(t2.channels, None);
     let i2 = t2.container_info.as_ref().unwrap();
     assert_eq!(i2.handler_fourcc, "soun");
-    assert_eq!(i2.sample_entry_fourcc.as_deref(), Some("ec-3"));
+    assert_eq!(i2.sample_entry_fourcc.as_deref(), Some("xaud"));
     assert_eq!(i2.esds_object_type_indication, None);
     assert_eq!(i2.language.as_deref(), Some("fra"));
     assert_eq!(i2.declared_sample_count, Some(1));
@@ -370,7 +380,7 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     assert_eq!(
         i2.capabilities.reason,
         Some(TrackCapabilityReason::UnsupportedSampleEntry {
-            fourcc: "ec-3".to_owned()
+            fourcc: "xaud".to_owned()
         })
     );
 
@@ -393,14 +403,14 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
         .expect("object_type_indication in stsd syntax tree");
     assert_eq!(oti_node.value, SyntaxValue::UInt(0xC0));
 
-    let stack_eac3 = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(2)));
-    let node_eac3 = stack_eac3.active_node().unwrap();
-    assert_eq!(node_eac3.frame_id, None);
-    assert_eq!(node_eac3.badge, "STSD");
-    let view_eac3 = inspect_lineage_node(&session, node_eac3).unwrap();
-    assert_eq!(view_eac3.error_message, None);
-    assert!(view_eac3.tree.nodes.iter().any(|n| n.name() == "box_type"
-        && n.value == SyntaxValue::UInt(u64::from(u32::from_be_bytes(*b"ec-3")))));
+    let stack_opaque = session.resolve_lineage(EntityAnchor::TrackConfig(TrackId(2)));
+    let node_opaque = stack_opaque.active_node().unwrap();
+    assert_eq!(node_opaque.frame_id, None);
+    assert_eq!(node_opaque.badge, "STSD");
+    let view_opaque = inspect_lineage_node(&session, node_opaque).unwrap();
+    assert_eq!(view_opaque.error_message, None);
+    assert!(view_opaque.tree.nodes.iter().any(|n| n.name() == "box_type"
+        && n.value == SyntaxValue::UInt(u64::from(u32::from_be_bytes(*b"xaud")))));
 
     // JSON & Markdown exports keep the complete track inventory.
     let json = export_doctor_json(&session).unwrap();
@@ -414,14 +424,14 @@ fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
         0xC0
     );
     assert_eq!(jtracks[2]["source_track_id"], 3);
-    assert_eq!(jtracks[2]["container_info"]["sample_entry_fourcc"], "ec-3");
+    assert_eq!(jtracks[2]["container_info"]["sample_entry_fourcc"], "xaud");
     let md = export_doctor_markdown(&session);
     assert!(
         md.contains("`--track 1` mp4a (OTI 0xC0) · Track 2 · moov #1"),
         "{md}"
     );
     assert!(md.contains("oti=0xC0"), "{md}");
-    assert!(md.contains("entry=ec-3"), "{md}");
+    assert!(md.contains("entry=xaud"), "{md}");
 }
 
 #[test]
@@ -860,7 +870,7 @@ fn orphan_moof_does_not_borrow_a_later_initialization() {
 #[test]
 fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
     let aac = audio_fragment(aac_entry(2, &[0x11, 0x90]));
-    let eac3 = audio_fragment(eac3_entry());
+    let opaque = audio_fragment(opaque_entry());
     for order in [
         &[true, false][..],
         &[false, true],
@@ -869,7 +879,7 @@ fn unsupported_initializations_do_not_discard_earlier_or_later_samples() {
     ] {
         let bytes = order
             .iter()
-            .flat_map(|&supported| if supported { &aac } else { &eac3 })
+            .flat_map(|&supported| if supported { &aac } else { &opaque })
             .copied()
             .collect::<Vec<_>>();
         let session =
@@ -1238,9 +1248,16 @@ fn unknown_handler_audio_only_unsupported_and_fragmented_init_preserve_tracks() 
     assert!(!init_a.capabilities.indexed);
     assert_eq!(
         init_a.capabilities.reason,
-        Some(TrackCapabilityReason::UnsupportedSampleEntry {
-            fourcc: "ec-3".to_owned()
-        })
+        Some(TrackCapabilityReason::NoMediaFragmentsYet)
+    );
+    assert!(init_a.capabilities.demux_supported);
+    assert_eq!(init_session.tracks[1].codec, analyzer_inputs::codecs::EAC3);
+    assert_eq!(
+        (
+            init_session.tracks[1].sample_rate,
+            init_session.tracks[1].channels
+        ),
+        (Some(48000), Some(6))
     );
 }
 
@@ -1548,4 +1565,58 @@ fn prores_uses_frame_headers_without_synthesizing_a_configuration_or_hiding_a_da
         Mp4DescriptionStatus::NonLocal
     );
     assert!(remote.frames.is_empty());
+}
+
+#[test]
+fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
+    use analyzer_inputs::Inputs;
+    const FILE: &[u8] = include_bytes!("../../decode/tests/audio.mp4");
+    let open = |bytes| Inputs::from_bytes("audio.mp4", bytes, None).unwrap();
+    let s = open(Bytes::from_static(FILE));
+    let id = TrackId(2);
+    let t = s.track(id).unwrap();
+    let desc = &s.mp4_descriptions(id)[0];
+    assert_eq!(desc.status, Mp4DescriptionStatus::Supported);
+    assert_eq!((t.sample_rate, t.channels), (Some(48000), Some(1)));
+    assert!(s.track_capabilities(id).unwrap().preview_compatible);
+    let items: Vec<_> = s
+        .track_frames(id)
+        .iter()
+        .map(|&id| s.frame(id).unwrap())
+        .collect();
+    assert_eq!(items.len(), 14);
+    let config = items[0];
+    assert_eq!(config.kind, FrameKind::Config);
+    let record = desc.record.clone().unwrap();
+    assert_eq!(config.byte_range, record);
+    assert_eq!(&FILE[record.start - 4..record.start], b"dec3");
+    for f in &items[1..] {
+        assert_eq!(f.kind, FrameKind::Audio);
+        assert!(!f.is_corrupted);
+        let r = s.mp4_record(f.id).unwrap();
+        assert_eq!(r.config, Some(config.id));
+        assert_eq!(r.audible_samples, Some(0..1536));
+        assert_eq!(s.sub_units_of(f.id)[0].byte_range, f.byte_range);
+        let stack = s.resolve_lineage(EntityAnchor::Frame(f.id));
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.error_message, None);
+        assert!(view.tree.nodes.iter().any(|n| n.name() == "bsid"));
+    }
+    let mut corrupt = FILE.to_vec();
+    corrupt[items[1].byte_range.end - 1] ^= 1;
+    let broken = open(corrupt.into());
+    assert!(broken.frame(items[1].id).unwrap().is_corrupted);
+    assert!(!broken.frame(items[2].id).unwrap().is_corrupted);
+    // Change the declared centre-only programme to stereo while retaining
+    // valid sync frames. No other audio track may inherit that description.
+    let mut mismatch = FILE.to_vec();
+    mismatch[record.start + 3] ^= 6;
+    let wrong = open(mismatch.into());
+    assert!(wrong.frame(items[1].id).unwrap().is_corrupted);
+    assert!(
+        wrong
+            .track_frames(TrackId(1))
+            .iter()
+            .all(|&id| !wrong.frame(id).unwrap().is_corrupted)
+    );
 }

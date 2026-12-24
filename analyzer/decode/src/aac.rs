@@ -377,6 +377,7 @@ pub(super) fn inspect_unit(
         session,
         unit,
         AAC_ID,
+        audio::MAX_PACKET_BYTES,
         focus,
         cancelled,
         |access, bytes, stop| {

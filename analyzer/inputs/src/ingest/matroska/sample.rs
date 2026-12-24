@@ -55,6 +55,7 @@ fn codec(track: &Track, private: Option<&[u8]>) -> CodecKind {
         (2, "A_OPUS") => OPUS,
         (2, "A_MPEG/L3") => MP3,
         (2, "A_AC3") => AC3,
+        (2, "A_EAC3") => EAC3,
         _ => opaque(),
     }
 }

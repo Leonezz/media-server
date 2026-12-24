@@ -311,7 +311,7 @@ pub(crate) enum AudioIssue {
     #[error("{}", layer3_failure(.0))]
     Layer3,
     #[context(from = codec_ac3::Ac3Error, diagnostic)]
-    #[error("Invalid AC-3 syncframe or audio block")]
+    #[error("{}", ac3_failure(.0))]
     Ac3,
     #[error("{0}")]
     Unsupported(&'static str),
@@ -364,6 +364,21 @@ fn layer3_failure(source: &ContextError) -> &'static str {
     }
 }
 
+fn ac3_failure(source: &ContextError) -> &'static str {
+    use codec_ac3::{Ac3Error, Eac3Feature::*};
+    match find_source::<Ac3Error>(source) {
+        Some(Ac3Error::UnsupportedEac3(feature)) => match feature {
+            DependentSubstream => "E-AC-3 dependent substream rendering unavailable",
+            AdditionalService => "E-AC-3 additional programme rendering unavailable",
+            TransientProcessing => "E-AC-3 transient processing unavailable",
+            AdaptiveHybridTransform => "E-AC-3 adaptive hybrid transform unavailable",
+            SpectralExtension => "E-AC-3 spectral extension unavailable",
+            EnhancedCoupling => "E-AC-3 enhanced coupling unavailable",
+        },
+        _ => "Invalid AC-3 or E-AC-3 sync frame or audio block",
+    }
+}
+
 impl AudioIssue {
     #[track_caller]
     pub(crate) fn inspection(self, id: FrameId) -> FrameError {
@@ -391,7 +406,15 @@ impl AudioIssue {
             bytes = frame.payload_range.len()
         )
         .with_reason(self.diagnostic());
-        let wrap = match self {
+        let wrap = match &self {
+            Self::Ac3(source)
+                if matches!(
+                    find_source::<codec_ac3::Ac3Error>(source),
+                    Some(codec_ac3::Ac3Error::UnsupportedEac3(_))
+                ) =>
+            {
+                DecodeError::UnsupportedTrack
+            }
             Self::Unsupported(_) | Self::ObjectType(_) | Self::AacInit(_) => {
                 DecodeError::UnsupportedTrack
             }

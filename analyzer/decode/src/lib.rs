@@ -50,7 +50,8 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
-        AAC_ID, AC3_ID, AV1_ID, AVC_ID, HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
+        AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID,
+        VP9_ID,
     };
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -107,6 +108,11 @@ pub fn playback() -> analyzer_playback::Playback {
             codec: AC3_ID,
             inspect_unit: Some(ac3::inspect_unit),
             create: || Box::<Ac3Decoder>::default(),
+        },
+        AudioProvider {
+            codec: EAC3_ID,
+            inspect_unit: Some(ac3::inspect_enhanced),
+            create: || Box::new(Ac3Decoder::enhanced()),
         },
         AudioProvider {
             inspect_unit: Some(aac::inspect_unit),

@@ -105,6 +105,7 @@ pub(super) fn issue(
                 | "MP4_SYNC_CONFLICT"
                 | "MP4_UNSUPPORTED_TRACKS"
                 | "MP4_MISSING_INIT"
+                | "MP4_EAC3_PARTIAL_SAMPLE"
         ) {
             DiagnosticSeverity::Warning
         } else {
@@ -121,7 +122,7 @@ pub(super) fn issue(
     });
 }
 
-fn reason(error: &(impl Diagnostic + std::error::Error + 'static)) -> String {
+pub(super) fn reason(error: &(impl Diagnostic + std::error::Error + 'static)) -> String {
     DiagnosticReport::capture(error)
         .with_fallback(error.diagnostic_or("mp4.inventory"))
         .to_string()
@@ -311,7 +312,7 @@ impl Mp4Stream {
             for (slot, extent) in item.entries.into_iter().enumerate() {
                 let index = slot as u32 + 1;
                 let entry = trak.and_then(|t| t.mdia.minf.stbl.stsd.entries.get(slot));
-                let (codec, status) = description::classify(
+                let (codec, status, local) = description::classify(
                     &extent,
                     entry,
                     trak.map(|t| t.mdia.hdlr.handler_type),
@@ -362,13 +363,14 @@ impl Mp4Stream {
                     record,
                     status,
                     color: entry.and_then(description::color),
+                    local,
                     codec,
                 });
             }
             let number = track_id.map_or_else(|| "?".into(), |i| i.to_string());
             // A malformed trak occupies its own UI row. Only successfully
             // parsed tracks have an index into the compact MovieBox.
-            let track = if let Some(i) = item.movie_index {
+            let mut track = if let Some(i) = item.movie_index {
                 media_track(
                     draft.container_configs.video,
                     id,
@@ -437,6 +439,27 @@ impl Mp4Stream {
                     }),
                 }
             };
+            // An init-only recording has no sample from which to derive
+            // these facts. Retain transport policy separately from local
+            // analysis and keep preview unavailable until media arrives.
+            if let [desc] = descriptions.as_slice()
+                && desc.local.is_some()
+                && item.error.is_none()
+                && let Some(info) = track.container_info.as_mut()
+            {
+                info.capabilities.demux_supported = true;
+                info.capabilities.reason = (info.declared_sample_count == Some(0)).then(|| {
+                    if movie.has_mvex() {
+                        TrackCapabilityReason::NoMediaFragmentsYet
+                    } else {
+                        TrackCapabilityReason::EmptyTrack
+                    }
+                });
+                if let Some(cfg) = desc.eac3_config() {
+                    track.sample_rate = Some(cfg.streams()[0].sample_rate());
+                    track.channels = Some(cfg.streams()[0].channels().into());
+                }
+            }
             draft.tracks.push(track);
             draft
                 .container_configs
@@ -867,9 +890,9 @@ impl Mp4Stream {
             is_sync: sample.is_sync,
             explicit: item.flags_explicit,
         };
-        let local_kind = desc.and_then(Mp4Description::local_kind);
+        let local = desc.and_then(|d| d.local.clone());
         let mut failure = None;
-        if status == Mp4DescriptionStatus::Supported && local_kind.is_none() {
+        if status == Mp4DescriptionStatus::Supported && local.is_none() {
             match reader.interpret(raw.clone(), sample, span, shift) {
                 Ok(parsed) => {
                     if let Some((source, frame)) = parsed.configuration {
@@ -920,7 +943,7 @@ impl Mp4Stream {
             .tracks
             .get_mut(&(init, track_id))
             .expect("resolved track");
-        if local_kind.is_none() {
+        if local.is_none() {
             state.video.invalidate();
         }
         let index = draft.frames.len();
@@ -955,24 +978,52 @@ impl Mp4Stream {
             audible_samples: None,
             presentation: None,
         };
-        if let Some(kind) = local_kind {
+        if let Some(local) = local {
             let track = &mut draft.tracks[id.0 as usize];
             if let Some(info) = &mut track.container_info {
                 info.capabilities.demux_supported = true;
                 info.capabilities.syntax_inspectable = true;
             }
-            let frame_id = state.index_record(
-                draft,
-                record,
-                Captured {
-                    raw,
-                    range,
-                    packets,
-                    codec,
-                    kind,
-                },
-            );
-            check_sample(draft, reader, packet, frame_id, item);
+            match local {
+                description::Local::ProRes => {
+                    let frame_id = state.index_record(
+                        draft,
+                        record,
+                        Captured {
+                            raw,
+                            range,
+                            packets,
+                            codec,
+                            kind: FrameKind::VideoKey,
+                            damaged: false,
+                        },
+                    );
+                    check_sample(draft, reader, packet, frame_id, item);
+                }
+                description::Local::Eac3(config) => {
+                    let location = reader.record(sample.sample_description_index).ok_or(
+                        crate::AnalyzerError::InvalidSampleSource {
+                            track_id,
+                            init: init.0,
+                        },
+                    )?;
+                    state.index_eac3(
+                        draft,
+                        bytes,
+                        record,
+                        Captured {
+                            raw,
+                            range,
+                            packets,
+                            codec,
+                            kind: FrameKind::Audio,
+                            damaged: false,
+                        },
+                        location,
+                        config,
+                    )?;
+                }
+            }
             return Ok(());
         }
         let is_corrupted = failure.is_some() || status == Mp4DescriptionStatus::Invalid;
@@ -1012,7 +1063,7 @@ impl Mp4Stream {
             super::index_units(
                 &mut frame,
                 &mut draft.sub_units,
-                active.map(AsRef::as_ref),
+                active.and_then(super::Configuration::transport),
                 &mut crate::video::Track::default(),
                 draft.container_configs.video,
                 raw,

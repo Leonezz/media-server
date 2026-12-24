@@ -652,7 +652,7 @@ mod tests {
                 .preview_compatible
         );
         assert!(
-            !tab.session.tracks[2]
+            tab.session.tracks[2]
                 .container_info
                 .as_ref()
                 .unwrap()

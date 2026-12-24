@@ -22,6 +22,7 @@ use tokio_util::bytes::Bytes;
 use wire_codec::{SyntaxTree, WireDecode, WireFrame, WireInspect, WireInspectWith};
 
 mod demuxed;
+pub(crate) mod eac3;
 pub(crate) mod recorded;
 pub use demuxed::{DemuxedAudio, DemuxedRecord};
 
@@ -257,7 +258,7 @@ pub(crate) enum FrameError {
     Opus(#[from] codec_opus::errors::OpusCodecError),
     #[error("Invalid Layer III frame")]
     Mp3(#[from] codec_mp3::Mp3Error),
-    #[error("Invalid AC-3 syncframe")]
+    #[error("Invalid AC-3 or E-AC-3 access unit")]
     Ac3(#[from] codec_ac3::Ac3Error),
 }
 
@@ -413,7 +414,7 @@ pub(crate) struct Binding {
     pub framing: Option<Framing>,
     /// Whether the first selected sample can be decoded without earlier bytes.
     pub independent: Option<fn(Bytes) -> Result<bool, FrameError>>,
-    demuxed: demuxed::Project,
+    demuxed: Option<demuxed::Project>,
     pub install: fn(&mut TrackAnalyzers, &Binding),
     limit: fn(&AudioConfig) -> Option<TrackCapabilityReason>,
 }
@@ -476,10 +477,11 @@ fn fixed(providers: &mut TrackAnalyzers, binding: &Binding) {
 }
 
 pub(crate) static BUILTINS: &[Binding] = &[
+    eac3::BINDING,
     Binding {
         codec: AAC,
         independent: None,
-        demuxed: demuxed::aac,
+        demuxed: Some(demuxed::aac),
         common: &[AudioCodecCommon::AAC],
         sample: Some(&RAW_DATA_BLOCK),
         packet_layout: |c| {
@@ -519,7 +521,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
     Binding {
         codec: OPUS,
         independent: None,
-        demuxed: demuxed::opus,
+        demuxed: Some(demuxed::opus),
         common: &[AudioCodecCommon::OPUS],
         packet_layout: opus_layout,
         sample: Some(&OPUS_PACKET),
@@ -562,7 +564,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         mp4_config: None,
         flv: None,
         install: fixed,
-        demuxed: demuxed::fixed,
+        demuxed: Some(demuxed::fixed),
         limit: |_| None,
         framing: Some(Framing {
             length: |bytes| Ok(Mp3Frame::peek_frame_len(bytes)?),
@@ -596,7 +598,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         mp4_config: Some(&DAC3),
         flv: None,
         install: fixed,
-        demuxed: demuxed::fixed,
+        demuxed: Some(demuxed::fixed),
         limit: |_| None,
         framing: Some(Framing {
             length: |bytes| Ok(Ac3Frame::peek_frame_len(bytes)?),
