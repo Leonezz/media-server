@@ -18,16 +18,16 @@ pub const DEFAULT_MOQ_WEBTRANSPORT_PORT: u16 = 443;
 #[derive(Clone, PartialEq, Eq)]
 pub struct MoqTargetUrl {
     /// Clean host or IP literal without IPv6 brackets (suitable for DNS lookup and TLS 1.3 SNI).
-    pub host: String,
-    pub port: u16,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     /// HTTP/3 `:authority` / MOQT `SETUP` `Authority` (`host:port` or `[ipv6]:port`).
-    pub authority: String,
+    pub(crate) authority: String,
     /// HTTP/3 or raw QUIC route, without the media target or credentials.
-    pub transport_path: String,
+    pub(crate) transport_path: String,
     /// Canonical [`TrackNamespace`] derived from the URL path (`["yams", app, stream]`).
-    pub namespace: TrackNamespace,
+    pub(crate) namespace: TrackNamespace,
     /// Default underlay implied by the URL scheme (`https`/`wt` -> `WebTransport`, `moqt`/`moq`/`quic` -> `RawQuic`).
-    pub default_underlay: MoqUnderlayKind,
+    pub(crate) default_underlay: MoqUnderlayKind,
 }
 
 impl std::fmt::Debug for MoqTargetUrl {
@@ -69,6 +69,9 @@ impl MoqTargetUrl {
         };
 
         let port = parsed.port().unwrap_or(default_port);
+        if port == 0 {
+            return Err(MoqClientError::InvalidUrl("expected a non-zero MoQ port"));
+        }
         let (host, authority) = match parsed.host() {
             Some(Host::Domain(d)) if !d.is_empty() => (d.to_owned(), format!("{d}:{port}")),
             Some(Host::Ipv4(ip4)) => (ip4.to_string(), format!("{ip4}:{port}")),
@@ -122,6 +125,14 @@ impl MoqTargetUrl {
             namespace,
             default_underlay,
         })
+    }
+
+    pub fn namespace(&self) -> &TrackNamespace {
+        &self.namespace
+    }
+
+    pub fn default_underlay(&self) -> MoqUnderlayKind {
+        self.default_underlay
     }
 
     pub fn socket_lookup_target(&self) -> (&str, u16) {
@@ -202,6 +213,8 @@ mod tests {
             "https://example.test/moq/live/a/b",
             "https://example.test/moq/live/%2F",
             "https://example.test/moq/live/%",
+            "moqt://example.test:0/moq/live/name",
+            "https://example.test:0/moq/live/name",
             "https://example.test/moq/../live/a",
             "https://example.test/moq/live/a?token=PRIVATE",
             "https://PRIVATE@example.test/moq/live/a",

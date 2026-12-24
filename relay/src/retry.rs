@@ -1,10 +1,13 @@
 use std::time::Duration;
 
-use client_utils::errors::ClientUtilsError;
+use client_utils::{
+    dial::DialStage,
+    errors::{ClientUtilsError, interrupted_transport},
+};
 use httpflv_client::errors::HttpFlvClientError;
 use media_core::delivery::DeliveryError;
 use moq_client::errors::{MoqClientError, PublishFailure};
-use moq_formats::transport::error_codes::RequestErrorCode;
+use moq_formats::transport::error_codes::{RequestErrorCode, StreamResetErrorCode};
 use moq_proto::{connection_driver::ConnectionClose, errors::MoqProtoError};
 use rtmp_client::errors::RtmpClientError;
 use rtsp_client::errors::RtspClientError;
@@ -16,14 +19,23 @@ const STABLE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Backoff {
-    failures: u32,
+    failures: u64,
 }
 
 impl Backoff {
-    pub(super) fn next(&mut self, media_duration: Duration) -> Duration {
+    // Clean local EOF also ends an attempt, without scheduling a retry.
+    pub(super) fn record_progress(&mut self, media_duration: Duration) {
         if media_duration >= STABLE {
             self.failures = 0;
         }
+    }
+
+    // Report the first retry and powers of two in each unstable period.
+    pub(super) fn log_count(&self) -> Option<u64> {
+        self.failures.is_power_of_two().then_some(self.failures)
+    }
+
+    pub(super) fn next(&mut self) -> Duration {
         let ceiling_ms = (500_u64 << self.failures.min(6)).min(30_000);
         self.failures = self.failures.saturating_add(1);
         Duration::from_millis(rand::random_range(ceiling_ms / 2..=ceiling_ms))
@@ -31,16 +43,28 @@ impl Backoff {
 }
 
 fn retry_status(status: u16) -> bool {
-    matches!(status, 404 | 408 | 425 | 429 | 500..=599)
+    matches!(status, 404 | 408 | 425 | 429 | 500 | 502..=504)
+}
+
+fn retry_resolve(error: &(dyn std::error::Error + 'static)) -> bool {
+    // lookup_host uses ErrorKind::Other for resolver failures on some platforms.
+    interrupted_transport(error)
+        || yams_diagnostics::find_source::<std::io::Error>(error)
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::Other)
 }
 
 fn transport(error: &ClientUtilsError) -> bool {
     match error {
+        ClientUtilsError::Dial {
+            stage: DialStage::Resolve,
+            source,
+        } => retry_resolve(source.as_ref()),
         ClientUtilsError::Dial { source, .. } => transport(source),
         ClientUtilsError::HttpStatus { status, .. } => retry_status(*status),
+        ClientUtilsError::TlsHandshake(error) => interrupted_transport(error),
         ClientUtilsError::HttpProtocol(error) => error.is_transport_interruption(),
-        ClientUtilsError::Io(_)
-        | ClientUtilsError::DialTimeout(_)
+        ClientUtilsError::Io(error) => interrupted_transport(error),
+        ClientUtilsError::DialTimeout(_)
         | ClientUtilsError::DeliveryTimeout
         | ClientUtilsError::Delivery(DeliveryError::Overloaded | DeliveryError::RecoveryTimeout) => {
             true
@@ -78,11 +102,15 @@ fn retry_moq(error: &MoqClientError) -> bool {
                 | Close::SetupTimeout
                 | Close::SendBudget
         ),
-        Moq::DnsResolution(_)
-        | Moq::NoAddresses
-        | Moq::Socket(_)
-        | Moq::Timeout(_)
-        | Moq::PublishFailed(PublishFailure::QueueFull) => true,
+        Moq::DnsResolution(error) => retry_resolve(error),
+        Moq::Socket(error) => interrupted_transport(error),
+        // A stopped subgroup is not an acknowledged FIN. Open a fresh
+        // publication only for explicit delivery or lag signals.
+        Moq::PublishFailed(PublishFailure::StreamStopped { code, .. }) => matches!(
+            code,
+            StreamResetErrorCode::DeliveryTimeout | StreamResetErrorCode::TooFarBehind
+        ),
+        Moq::NoAddresses | Moq::Timeout(_) | Moq::PublishFailed(PublishFailure::QueueFull) => true,
         _ => false,
     }
 }
@@ -109,28 +137,41 @@ impl RelayError {
             | Self::Dash(Dash::ClientUtils(e))
             | Self::Cmaf(Cmaf::ClientUtils(e))
             | Self::WebRtc(Rtc::ClientUtils(e)) => transport(e),
+            Self::Cmaf(Cmaf::UnexpectedHttpStatus { status: 409 }) => true,
+            Self::Cmaf(Cmaf::Mp4Adapter(error)) => error.requires_new_init(),
             Self::HttpFlv(Flv::UnexpectedHttpStatus { status })
             | Self::HttpFmp4(Fmp4::UnexpectedHttpStatus { status })
             | Self::Hls(Hls::UnexpectedHttpStatus { status })
             | Self::Dash(Dash::UnexpectedHttpStatus { status })
-            | Self::Cmaf(Cmaf::UnexpectedHttpStatus { status })
-            | Self::WebRtc(Rtc::UnexpectedHttpStatus { status }) => retry_status(*status),
+            | Self::Cmaf(Cmaf::UnexpectedHttpStatus { status }) => retry_status(*status),
+            // WHIP may still be relinquishing the previous publisher. WHEP
+            // returns a conflict when the source changed during negotiation.
+            Self::WebRtc(Rtc::UnexpectedHttpStatus { status }) => {
+                *status == 409 || retry_status(*status)
+            }
+            Self::WebRtc(error) if error.is_transport_interruption() => true,
+            Self::HttpFmp4(Fmp4::Mp4Adapter(error))
+            | Self::Dash(Dash::Mp4Adapter(error))
+            | Self::Hls(Hls::Mp4Adapter(error)) => error.is_truncated_fragment(),
+            Self::Rtsp(Rtsp::Datagram(error)) => interrupted_transport(error),
             Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
+            Self::Rtmp(Rtmp::Io(error)) | Self::Rtsp(Rtsp::Io(error)) => {
+                interrupted_transport(error)
+            }
             Self::Rtmp(
-                Rtmp::Io(_)
+                Rtmp::PlayBusy { .. }
+                | Rtmp::PlayNotFound { .. }
+                | Rtmp::PublishBusy { .. }
                 | Rtmp::UnexpectedEof(_)
                 | Rtmp::ReadIdleTimeout(_)
-                | Rtmp::WriteStallTimeout(_)
-                | Rtmp::CommandRejected {
-                    code: "NetStream.Play.StreamNotFound",
-                    ..
-                },
+                | Rtmp::WriteStallTimeout(_),
             )
             | Self::Rtsp(
-                Rtsp::Io(_)
-                | Rtsp::UnexpectedEof(_)
-                | Rtsp::ReadIdleTimeout(_)
-                | Rtsp::WriteStallTimeout(_),
+                Rtsp::UnexpectedEof(_) | Rtsp::ReadIdleTimeout(_) | Rtsp::WriteStallTimeout(_)
+                // A new ANNOUNCE can use the current publication's fresh track snapshot.
+                | Rtsp::UnannouncedTrack { .. }
+                | Rtsp::MissingTrackConfig { .. }
+                | Rtsp::PublicationProbeLimit { .. },
             )
             | Self::HttpFlv(Flv::ReadIdleTimeout(_) | Flv::UnexpectedEof { .. })
             | Self::HttpFmp4(Fmp4::ReadIdleTimeout(_))
@@ -140,11 +181,8 @@ impl RelayError {
             | Self::Dash(Dash::ReadIdleTimeout(_) | Dash::MissingSegment { .. })
             | Self::Cmaf(Cmaf::WriteStallTimeout(_))
             | Self::WebRtc(
-                Rtc::Io(_)
-                | Rtc::Write(_)
-                | Rtc::Dial(_)
-                | Rtc::Socket(_)
-                | Rtc::Timeout(_)
+                Rtc::Timeout(_)
+                | Rtc::WhipTracksChanged(_)
                 | Rtc::PeerClosed,
             )
             | Self::Center(
@@ -157,8 +195,8 @@ impl RelayError {
             )
             | Self::Ingress(PublishError::Closed(_) | PublishError::Full(_))
             | Self::EmptySource
-            | Self::MediaTimeout
-            | Self::DrainTimeout => true,
+            | Self::MediaTimeout(_)
+            | Self::DrainTimeout(_) => true,
             // New failure modes require an explicit retry decision. In particular
             // never retry unconfirmed releases, denials or incompatible media.
             _ => false,
@@ -171,18 +209,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn udp_and_tls_interruption_retain_the_io_cause_and_permanent_errors_stop() {
+        use std::io::{Error, ErrorKind};
+        use yams_diagnostics::{ResultExt, find_source};
+        for (kind, retry) in [
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::NetworkUnreachable, true),
+            (ErrorKind::InvalidData, false),
+            (ErrorKind::PermissionDenied, false),
+        ] {
+            let tls = Err::<(), _>(Error::from(kind))
+                .at(ClientUtilsError::TlsHandshake)
+                .unwrap_err();
+            assert_eq!(transport(&tls), retry);
+            let source = Err::<(), _>(Error::from(kind))
+                .at(RtspClientError::Datagram)
+                .unwrap_err();
+            let error = RelayError::Rtsp(source);
+            assert_eq!(find_source::<Error>(&error).unwrap().kind(), kind);
+            assert_eq!(error.retryable(), retry);
+        }
+    }
+
+    #[test]
     fn cap_and_reset_depend_on_media_progress() {
         let mut delay = Backoff::default();
         for ceiling in [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
-            let ms = delay.next(Duration::ZERO).as_millis();
+            delay.record_progress(Duration::ZERO);
+            let ms = delay.next().as_millis();
             assert!((ceiling / 2..=ceiling).contains(&ms));
+            assert_eq!(
+                delay.log_count().is_some(),
+                matches!(delay.failures, 1 | 2 | 4 | 8)
+            );
         }
-        assert!(delay.next(STABLE) <= Duration::from_millis(500));
+        // A stable generation ends normally, then its replacement fails immediately.
+        delay.record_progress(STABLE);
+        delay.record_progress(Duration::ZERO);
+        assert!(delay.next() <= Duration::from_millis(500));
+        assert_eq!(delay.log_count(), Some(1));
+    }
+
+    #[test]
+    fn a_publish_conflict_is_retryable_only_for_ingest() {
+        let cmaf = |status| {
+            RelayError::Cmaf(cmaf_client::errors::CmafClientError::UnexpectedHttpStatus { status })
+        };
+        assert!(cmaf(409).retryable());
+        assert!(!cmaf(403).retryable());
+        assert!(
+            !RelayError::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status: 409 })
+                .retryable()
+        );
+    }
+
+    #[test]
+    fn permanent_io_errors_do_not_loop() {
+        use std::io::ErrorKind;
+        for (kind, retry) in [
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::BrokenPipe, true),
+            (ErrorKind::InvalidData, false),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::InvalidInput, false),
+        ] {
+            assert_eq!(
+                RelayError::Rtmp(RtmpClientError::Io(kind.into())).retryable(),
+                retry
+            );
+            assert_eq!(
+                RelayError::Rtsp(RtspClientError::Io(kind.into())).retryable(),
+                retry
+            );
+            assert_eq!(transport(&ClientUtilsError::Io(kind.into())), retry);
+        }
+        let dns = |kind: ErrorKind| ClientUtilsError::Dial {
+            stage: DialStage::Resolve,
+            source: Box::new(ClientUtilsError::Io(kind.into())),
+        };
+        assert!(transport(&dns(ErrorKind::Other)));
+        assert!(!transport(&dns(ErrorKind::PermissionDenied)));
     }
 
     #[test]
     fn missing_upstream_can_appear_but_denial_or_unconfirmed_release_is_terminal() {
-        for (status, retry) in [(401, false), (403, false), (404, true), (503, true)] {
+        for (status, retry) in [
+            (401, false),
+            (403, false),
+            (404, true),
+            (500, true),
+            (501, false),
+            (503, true),
+            (505, false),
+            (551, false),
+        ] {
             let error = RelayError::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status });
             assert_eq!(error.retryable(), retry);
         }
@@ -192,9 +312,51 @@ mod tests {
                 code,
             })
         };
-        assert!(rejected("NetStream.Play.StreamNotFound").retryable());
+        assert!(RelayError::Rtmp(RtmpClientError::PlayNotFound { stage: "play" }).retryable());
+        assert!(RelayError::Rtmp(RtmpClientError::PlayBusy { stage: "play" }).retryable());
         assert!(!rejected("NetStream.Play.Rejected").retryable());
-        assert!(!RelayError::CloseTimeout.retryable());
+        assert!(!RelayError::Close(StreamCenterError::Closed).retryable());
+    }
+
+    #[test]
+    fn moq_stream_stops_and_socket_errors_preserve_retry_semantics() {
+        use moq_formats::{
+            primitives::{GroupId, SubgroupId, TrackAlias},
+            transport::error_codes::StreamResetErrorCode as Reset,
+        };
+        use moq_proto::moqt_engine::OutboundSubgroupKey;
+        use yams_diagnostics::ContextError;
+        let key = OutboundSubgroupKey {
+            track_alias: TrackAlias(1),
+            group_id: GroupId(2),
+            subgroup_id: SubgroupId(0),
+        };
+        for (code, retry) in [
+            (Reset::DeliveryTimeout, true),
+            (Reset::TooFarBehind, true),
+            (Reset::Cancelled, false),
+            (Reset::Extension(91), false),
+        ] {
+            let failure = PublishFailure::StreamStopped { code, key };
+            assert_eq!(
+                RelayError::from(MoqClientError::PublishFailed(failure)).retryable(),
+                retry
+            );
+        }
+        for (kind, retry) in [
+            (std::io::ErrorKind::HostUnreachable, true),
+            (std::io::ErrorKind::PermissionDenied, false),
+        ] {
+            let cause = || ContextError::new(std::io::Error::from(kind));
+            assert_eq!(
+                RelayError::from(MoqClientError::Socket(cause())).retryable(),
+                retry
+            );
+            assert_eq!(
+                RelayError::from(MoqClientError::DnsResolution(cause())).retryable(),
+                retry
+            );
+        }
     }
 
     #[test]
@@ -221,9 +383,17 @@ mod tests {
         use webrtc_client::errors::WebRtcClientError as Rtc;
 
         assert!(RelayError::from(Rtc::PeerClosed).retryable());
-        assert!(RelayError::from(Rtc::Timeout("ICE consent expired")).retryable());
+        assert!(
+            RelayError::from(Rtc::Timeout(
+                webrtc_client::errors::WebRtcTimeout::IceConsent
+            ))
+            .retryable()
+        );
         assert!(RelayError::from(Rtc::UnexpectedHttpStatus { status: 404 }).retryable());
+        assert!(RelayError::from(Rtc::UnexpectedHttpStatus { status: 409 }).retryable());
         assert!(!RelayError::from(Rtc::UnexpectedHttpStatus { status: 403 }).retryable());
         assert!(!RelayError::from(Rtc::NoSupportedMediaTracks).retryable());
+        assert!(RelayError::from(Rtc::Io(std::io::ErrorKind::ConnectionReset.into())).retryable());
+        assert!(!RelayError::from(Rtc::Io(std::io::ErrorKind::InvalidData.into())).retryable());
     }
 }

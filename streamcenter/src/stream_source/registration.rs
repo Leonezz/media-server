@@ -5,8 +5,8 @@ use crate::{
     delivery::{self, ReplayCursor},
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        Registration, ResourceLifetime, ResourceOwner, StreamDescription, SubscribeCondition,
-        SubscribeRequest, Subscription, SubscriptionId, TrackState,
+        Registration, ResourceOwner, StreamDescription, SubscribeCondition, SubscribeRequest,
+        Subscription, SubscriptionId, TrackState,
     },
     stream_center::{CleanupTicket, Dispatch},
 };
@@ -112,20 +112,16 @@ impl StreamSource {
             now,
         )?;
         let id = SubscriptionId::new();
-        let lifetime = ResourceLifetime::default();
         let registration = Registration {
             key,
             id,
             center: center.clone(),
             cleanup_center: center,
-            lifetime: lifetime.clone(),
+            lifetime: ticket.lifetime.clone(),
             ticket: Arc::downgrade(&ticket),
         };
         let handler = SubscribeHandler {
-            owner: ResourceOwner {
-                lifetime,
-                _ticket: ticket,
-            },
+            owner: ResourceOwner::new(ticket),
             events: self.obs.events.clone(),
             id,
             sequence: self.sequence,
@@ -165,6 +161,7 @@ impl StreamSource {
             registration,
             frames,
             control: self.subscriber_control_sender.clone(),
+            codecs: self.timeline.codecs.subscribe(),
             snapshot,
             selected_layer: rid,
             available_layers: if self.request.track_ids.simulcast_rids.is_empty() {

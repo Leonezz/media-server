@@ -57,12 +57,15 @@ pub enum RelayError {
     Ingress(#[from] PublishError),
     #[error("relay did not receive a media sample before EOF")]
     EmptySource,
+    #[context]
     #[error("relay media progress deadline elapsed")]
     MediaTimeout,
+    #[context]
     #[error("relay output did not drain in time")]
     DrainTimeout,
     #[error("release of the local resource was not confirmed")]
     Close(#[source] StreamCenterError),
+    #[context]
     #[error("release of the local resource timed out")]
     CloseTimeout,
     #[error("transfer failed and local release is unconfirmed")]
@@ -99,9 +102,9 @@ impl Diagnostic for RelayError {
             Self::Center(error) | Self::Close(error) => error.reason(),
             Self::Ingress(error) => error.reason(),
             Self::EmptySource => reason!("relay.empty_source"),
-            Self::MediaTimeout => reason!("relay.media_timeout"),
-            Self::DrainTimeout => reason!("relay.drain_timeout"),
-            Self::CloseTimeout => reason!("relay.close_timeout"),
+            Self::MediaTimeout(_) => reason!("relay.media_timeout"),
+            Self::DrainTimeout(_) => reason!("relay.drain_timeout"),
+            Self::CloseTimeout(_) => reason!("relay.close_timeout"),
             Self::Unconfirmed { source, .. } => source.diagnostic_or("relay.unconfirmed"),
         })
     }

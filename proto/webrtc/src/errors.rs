@@ -49,6 +49,11 @@ pub enum WebRtcProtoError {
     #[error("SRTP error: {0}")]
     Srtp(#[from] crate::srtp::SrtpError),
 
+    /// Supported, active media sections in a WHEP offer for which the
+    /// source has no usable track. The server decides whether to retry.
+    #[error("no compatible source tracks for the WHEP offer")]
+    NoCompatibleWhepTracks { video: bool, audio: bool },
+
     #[error("sdp negotiation error: {0}")]
     Negotiation(String),
 
@@ -84,6 +89,11 @@ impl Diagnostic for WebRtcProtoError {
             Self::DtlsActive => reason!("webrtc.dtls_active"),
             Self::DtlsClosed(reason) => Reason::new(reason.as_str()),
             Self::Srtp(error) => error.diagnostic_or("webrtc.srtp"),
+            Self::NoCompatibleWhepTracks { video, audio } => reason!(
+                "webrtc.no_compatible_tracks",
+                video = *video,
+                audio = *audio
+            ),
             Self::Negotiation(_) => reason!("webrtc.negotiation"),
             Self::UnsupportedWhipAudio(codec) => {
                 reason!(

@@ -14,8 +14,8 @@ use super::{StreamCenterEvent, handle::Dispatch};
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        IngressSender, LayerSelectionResult, PublicationId, PublicationKey, StreamDescription,
-        SubscribeRequest, Subscription, SubscriptionId,
+        IngressSender, LayerSelectionResult, PublicationId, PublicationKey, ResourceLifetime,
+        StreamDescription, SubscribeRequest, Subscription, SubscriptionId,
     },
 };
 
@@ -92,11 +92,29 @@ impl CenterLimits {
 
 #[derive(Debug)]
 pub(crate) struct CleanupTicket {
-    pub(super) _global: OwnedSemaphorePermit,
-    pub(super) _local: Option<OwnedSemaphorePermit>,
+    _global: OwnedSemaphorePermit,
+    _local: Option<OwnedSemaphorePermit>,
     pub(super) abort: AbortHandle,
+    pub(crate) lifetime: ResourceLifetime,
+    // Fields drop in declaration order. Wake close() only after both permits.
+    _released: tokio_util::sync::DropGuard,
 }
 impl CleanupTicket {
+    pub(super) fn new(
+        global: OwnedSemaphorePermit,
+        local: Option<OwnedSemaphorePermit>,
+        abort: AbortHandle,
+    ) -> Self {
+        let (lifetime, released) = ResourceLifetime::pending();
+        Self {
+            _global: global,
+            _local: local,
+            abort,
+            lifetime,
+            _released: released,
+        }
+    }
+
     pub(super) fn invariant_failed(
         &self,
         queue: &'static str,
@@ -212,7 +230,7 @@ impl super::StreamSourceHandles {
             return;
         }
         self.closing = true;
-        self.lifetime.begin_close();
+        self.ticket.lifetime.begin_close();
         self.cleanup(SourceCommand::Stop {
             writer,
             _ticket: self.ticket.clone(),

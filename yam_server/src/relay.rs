@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use http_server::config::{RelayJobInfo, RelayStatusGetter};
-use stream_relay::{JobPhase, RelayService};
+use stream_relay::{Direction, JobPhase, RelayService};
 use tokio::time::Instant;
 
 pub(crate) fn status_getter(service: &RelayService) -> RelayStatusGetter {
@@ -25,8 +25,11 @@ pub(crate) fn status_getter(service: &RelayService) -> RelayStatusGetter {
                 };
                 RelayJobInfo {
                     id: job.id.clone(),
-                    direction: job.direction,
-                    protocol: job.protocol,
+                    direction: match job.direction {
+                        Direction::Pull => "pull",
+                        Direction::Push => "push",
+                    },
+                    protocol: job.protocol.as_str(),
                     app: job.local.app().to_owned(),
                     stream: job.local.stream_name().to_owned(),
                     phase,

@@ -22,6 +22,7 @@ use client_utils::{
     sink::{ClientControl, FrameSink, TokioMpscMediaSink},
     tap::{NoopTap, WireTap},
 };
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use media_core::MediaFrame;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use tokio::sync::mpsc;
@@ -108,6 +109,15 @@ impl From<ClientControl> for WebRtcControl {
     }
 }
 
+/// Optional facts from the current source generation. These seed automatic
+/// discovery when a replay contains only one of the already observed tracks.
+#[derive(Default)]
+pub struct WhipProbe {
+    pub video: Option<VideoCodecCommon>,
+    pub audio: Option<AudioCodecCommon>,
+    pub keyframe_request_tx: Option<mpsc::Sender<Option<String>>>,
+}
+
 /// Explicit track & Simulcast configuration for [`WebRtcClient::push_with_spec`].
 #[derive(Default)]
 pub struct WhipPublishSpec {
@@ -131,6 +141,9 @@ pub struct WebRtcClientConfig {
     pub preflight_options: bool,
     pub transport_policy: IceTransportPolicy,
     pub whep_mode: WhepSignalingMode,
+    /// Ask a YAMS WHEP origin to end a single-track session when a
+    /// complementary track becomes available. The owner must reconnect.
+    pub follow_whep_tracks: bool,
     pub preferred_video_codec: Option<RtpVideoCodec>,
     pub want_video: bool,
     pub want_audio: bool,
@@ -164,6 +177,7 @@ impl Default for WebRtcClientConfig {
             preflight_options: false,
             transport_policy: IceTransportPolicy::UdpAndTcp,
             whep_mode: WhepSignalingMode::ClientOffer,
+            follow_whep_tracks: false,
             preferred_video_codec: None,
             want_video: true,
             want_audio: true,
@@ -280,31 +294,34 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         frame_rx: mpsc::Receiver<MediaFrame>,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
     ) -> WebRtcClientResult<WebRtcSessionReport> {
-        self.push_with_keyframe_notify(url, frame_rx, control_rx, None)
+        self.push_with_probe(url, frame_rx, control_rx, WhipProbe::default())
             .await
     }
 
     /// Probe tracks as in [`Self::push`] and forward PLI/FIR without blocking media.
     /// A full channel suppresses new requests until the consumer catches up.
-    pub async fn push_with_keyframe_notify(
+    pub async fn push_with_probe(
         &self,
         url: &str,
         mut frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
-        keyframe_request_tx: Option<mpsc::Sender<Option<String>>>,
+        probe: WhipProbe,
     ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.prepare_signaling(url)?;
-        let Some((mut spec, buffered)) = self
+        let Some((spec, buffered)) = self
             .config
             .session
-            .until_cancelled(publication::probe(&mut frame_rx, &mut control_rx))
+            .until_cancelled(publication::probe(&mut frame_rx, &mut control_rx, probe))
             .await?
         else {
             return Ok(WebRtcSessionReport::default());
         };
-        spec.keyframe_request_tx = keyframe_request_tx;
-        self.run_session(url, Publication::new(spec, buffered, frame_rx), control_rx)
-            .await
+        self.run_session(
+            url,
+            Publication::probed(spec, buffered, frame_rx),
+            control_rx,
+        )
+        .await
     }
 
     /// Push live `MediaFrame`s to a WHIP endpoint using an explicit [`WhipPublishSpec`] (e.g. 3-layer
@@ -316,11 +333,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         frame_rx: mpsc::Receiver<MediaFrame>,
         control_rx: Option<mpsc::Receiver<WebRtcControl>>,
     ) -> WebRtcClientResult<WebRtcSessionReport> {
-        self.run_session(
-            url,
-            Publication::new(spec, Vec::new(), frame_rx),
-            control_rx,
-        )
-        .await
+        self.run_session(url, Publication::explicit(spec, frame_rx), control_rx)
+            .await
     }
 }

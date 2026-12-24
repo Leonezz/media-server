@@ -29,6 +29,8 @@ pub enum WebRtcServerError {
     #[context]
     #[error("invalid RTP format parameters")]
     MediaParameters,
+    #[error("the requested source tracks have not been announced yet")]
+    TracksPending,
     #[error("sdp negotiation error: {0}")]
     Negotiation(String),
     #[error("WHEP cannot deliver the requested {0:?} audio track")]
@@ -52,6 +54,7 @@ impl Diagnostic for WebRtcServerError {
             Self::RtpFormat(error) => error.diagnostic_or("webrtc.rtp_format"),
             Self::RtpSession(error) => error.diagnostic_or("webrtc.rtp_session"),
             Self::MediaParameters(_) => reason!("webrtc.rtp_parameters"),
+            Self::TracksPending => reason!("webrtc.tracks_pending"),
             Self::Negotiation(_) => reason!("webrtc.negotiation"),
             Self::UnsupportedWhepAudio(codec) => reason!(
                 "webrtc.unsupported_whep_audio",

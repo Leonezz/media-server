@@ -1,17 +1,19 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
 };
 
 use moq_client::url::MoqTargetUrl;
 use moq_formats::primitives::TrackNamespace;
+use percent_encoding::percent_decode_str;
 use rtmp_client::url::RtmpTargetUrl;
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::{
     Pull, Push,
-    endpoint::{Destination, RtspEndpoint, Source},
+    endpoint::{Destination, RtspEndpoint, Source, TargetHost},
 };
 
 pub const MAX_JOBS: usize = 64;
@@ -38,7 +40,7 @@ pub enum PlanError {
     #[error("relay route contains a cycle")]
     Cycle,
     #[error("relay points at a listener on this node")]
-    LocalListener,
+    LocalListener { index: usize },
 }
 
 impl Diagnostic for PlanError {
@@ -50,7 +52,7 @@ impl Diagnostic for PlanError {
             Self::DuplicateSource => reason!("relay.duplicate_source"),
             Self::DuplicateTarget => reason!("relay.duplicate_target"),
             Self::Cycle => reason!("relay.cycle"),
-            Self::LocalListener => reason!("relay.local_listener"),
+            Self::LocalListener { index } => reason!("relay.local_listener", index = *index),
         })
     }
 }
@@ -94,23 +96,31 @@ impl Transfer {
 // A query string, credential or RTP transport does not create a new writer.
 #[derive(PartialEq, Eq, Hash)]
 enum Resource<'a> {
-    Rtmp(&'a str, &'a str),
-    Rtsp(&'a str),
-    Http(&'a str),
+    Rtmp(Cow<'a, [u8]>, Cow<'a, [u8]>),
+    Rtsp(Vec<Cow<'a, [u8]>>),
+    Http(Vec<Cow<'a, [u8]>>),
     Moq(&'a TrackNamespace),
 }
 
 #[derive(PartialEq, Eq, Hash)]
 struct Remote<'a> {
-    host: String,
+    host: TargetHost,
     port: u16,
     resource: Resource<'a>,
+}
+
+// Match the receiver's segment decoding without treating an escaped slash
+// as a separator. Never rewrite the URL sent to the remote.
+fn path_identity(path: &str) -> Vec<Cow<'_, [u8]>> {
+    path.split('/')
+        .map(|segment| percent_decode_str(segment).into())
+        .collect()
 }
 
 impl<'a> Remote<'a> {
     fn new(host: &str, port: u16, resource: Resource<'a>) -> Self {
         Self {
-            host: host.trim_end_matches('.').to_ascii_lowercase(),
+            host: TargetHost::from(host),
             port,
             resource,
         }
@@ -125,29 +135,34 @@ impl<'a> Remote<'a> {
         Self::new(
             &target.host,
             target.port,
-            Resource::Rtmp(&target.app, stream),
+            Resource::Rtmp(
+                percent_decode_str(&target.app).into(),
+                percent_decode_str(stream).into(),
+            ),
         )
     }
 
     fn rtsp(endpoint: &'a RtspEndpoint) -> Self {
         let target = &endpoint.target;
+        let path = target.request_uri().path();
         Self::new(
-            &target.host,
-            target.port,
-            Resource::Rtsp(target.request_uri.path()),
+            target.host(),
+            target.port(),
+            Resource::Rtsp(path_identity(path.strip_suffix('/').unwrap_or(path))),
         )
     }
 
     fn moq(target: &'a MoqTargetUrl) -> Self {
         // Both underlays publish to the same decoded namespace.
-        Self::new(&target.host, target.port, Resource::Moq(&target.namespace))
+        let (host, port) = target.socket_lookup_target();
+        Self::new(host, port, Resource::Moq(target.namespace()))
     }
 
     fn http(url: &'a url::Url) -> Self {
         Self::new(
             url.host_str().expect("checked HTTP origin"),
             url.port_or_known_default().expect("HTTP or HTTPS"),
-            Resource::Http(url.path()),
+            Resource::Http(path_identity(url.path())),
         )
     }
 }
@@ -225,7 +240,7 @@ impl RelayPlan {
             RelayListener::Tcp(addr) => (addr, false),
             RelayListener::Moq(addr) => (addr, true),
         };
-        for (_, route) in &self.jobs {
+        for (index, (_, route)) in self.jobs.iter().enumerate() {
             let Remote {
                 host,
                 port,
@@ -234,18 +249,16 @@ impl RelayPlan {
             if port != addr.port() || matches!(resource, Resource::Moq(_)) != moq {
                 continue;
             }
-            let ip = host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .ok()
-                .map(|ip| ip.to_canonical());
             let listener = addr.ip().to_canonical();
-            let localhost = host.trim_end_matches('.').eq_ignore_ascii_case("localhost");
-            if ip == Some(listener)
-                || (localhost && (listener.is_unspecified() || listener.is_loopback()))
-                || (listener.is_unspecified() && ip.is_some_and(|ip| ip.is_loopback()))
-            {
-                return Err(PlanError::LocalListener);
+            let local = match host {
+                TargetHost::Localhost => listener.is_unspecified() || listener.is_loopback(),
+                TargetHost::Ip(ip) => {
+                    ip == listener || (listener.is_unspecified() && ip.is_loopback())
+                }
+                TargetHost::Domain(_) => false,
+            };
+            if local {
+                return Err(PlanError::LocalListener { index });
             }
         }
         Ok(())
@@ -270,7 +283,7 @@ mod tests {
         let a = transfer(true, "a", "rtmp://example.org/live/x?key=secret");
         let b = transfer(true, "b", "rtmp://example.org/live/y");
         let to_x = transfer(false, "b", "rtmp://EXAMPLE.org:1935/live/x?key=other");
-        let to_y = transfer(false, "a", "rtmp://example.org/live/y");
+        let to_y = transfer(false, "a", "rtmp://example.org/live/%79");
         let plan = |routes: Vec<Transfer>| {
             RelayPlan::try_new(
                 routes
@@ -287,7 +300,7 @@ mod tests {
         assert!(matches!(
             plan(vec![
                 to_x.clone(),
-                transfer(false, "c", "rtmp://example.org/live/x")
+                transfer(false, "c", "rtmp://example.org/l%69ve/%78")
             ]),
             Err(PlanError::DuplicateTarget)
         ));
@@ -308,7 +321,7 @@ mod tests {
         plan.check_listener(RelayListener::Tcp(addr)).unwrap();
         assert_eq!(
             plan.check_listener(RelayListener::Moq(addr)),
-            Err(PlanError::LocalListener)
+            Err(PlanError::LocalListener { index: 0 })
         );
         for (pull, expected) in [
             (true, PlanError::Cycle),
@@ -330,12 +343,18 @@ mod tests {
 
     #[test]
     fn reject_self_dials_but_allow_other_nodes_on_the_same_host() {
-        for host in ["localhost", "127.0.0.1", "[::1]"] {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "127.0.0.1",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+        ] {
             let route = transfer(true, "a", &format!("rtsp://{host}:8554/live/camera"));
             let plan = RelayPlan::try_new(vec![("camera".into(), route)]).unwrap();
             assert!(matches!(
                 plan.check_listener(RelayListener::Tcp("0.0.0.0:8554".parse().unwrap())),
-                Err(PlanError::LocalListener)
+                Err(PlanError::LocalListener { index: 0 })
             ));
             plan.check_listener(RelayListener::Tcp("127.0.0.1:8555".parse().unwrap()))
                 .unwrap();
@@ -343,9 +362,38 @@ mod tests {
     }
 
     #[test]
+    fn http_writers_compare_decoded_segments_but_preserve_escaped_separators() {
+        let push = |key: &str, url: &str| {
+            Transfer::Push(
+                Push::try_with_options(
+                    StreamIdentifier::new("live".into(), key.into()).unwrap(),
+                    url,
+                    crate::EndpointOptions {
+                        protocol: Some(crate::Protocol::Cmaf),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let plan = |other| {
+            RelayPlan::try_new(vec![
+                ("one".into(), push("one", "https://host/live/camera?sig=a")),
+                ("two".into(), push("two", other)),
+            ])
+        };
+        assert!(matches!(
+            plan("https://HOST:443/live/%63amera?sig=b"),
+            Err(PlanError::DuplicateTarget)
+        ));
+        assert!(plan("https://host/live%2Fcamera").is_ok());
+        assert!(plan("https://host/live/%2563amera").is_ok());
+    }
+
+    #[test]
     fn rtsp_credentials_and_queries_do_not_hide_a_cycle_or_duplicate_writer() {
         let writer = transfer(false, "a", "rtsp://user:key@HOST/live/out?token=foo");
-        let same = "rtsp://host:554/live/out?token=bar";
+        let same = "rtsp://host:554/l%69ve/%6Fut/?token=bar";
         for (pull, expected) in [
             (true, PlanError::Cycle),
             (false, PlanError::DuplicateTarget),

@@ -26,6 +26,7 @@ use webrtc_proto::{
         WhipClientOfferParams, apply_client_offer_answer, build_whep_client_offer,
         build_whip_client_offer, negotiate_whep_server_offer_as_client,
     },
+    peer::CloseReason,
     transport::WriteError,
 };
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
@@ -34,11 +35,11 @@ use super::{
     WebRtcClient, WebRtcControl, WebRtcSessionReport, WhepSignalingMode, WhipPublishSpec,
     control::{ControlQueue, Inbox, Request},
     signaling::{Created, MAX_SIGNALING_BODY_BYTES, Resource, decode_sdp},
-    transport::{Transport, selected_route},
+    transport::Transport,
 };
 use crate::{
     engine::{WebRtcClientEngine, WebRtcClientEvent},
-    errors::{WebRtcClientError, WebRtcClientResult},
+    errors::{WebRtcClientError, WebRtcClientResult, WebRtcTimeout},
 };
 
 pub(super) enum MediaAction {
@@ -79,7 +80,7 @@ pub(super) trait Media: Send {
 
 enum DriveEnd {
     Complete,
-    EngineClosed(Option<&'static str>),
+    EngineClosed(Option<CloseReason>),
 }
 
 struct Session<T: WireTap, M, C> {
@@ -329,15 +330,17 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
             Ok(DriveEnd::Complete) => {
                 return settle_delivery("whep.settle", Ok(()), self.media.settle_delivery());
             }
-            Ok(DriveEnd::EngineClosed(Some("dtls_close_notify"))) if playback => Ok(()),
+            Ok(DriveEnd::EngineClosed(Some(CloseReason::CloseNotify))) if playback => Ok(()),
             Ok(DriveEnd::EngineClosed(reason)) => Err(match reason {
-                Some("dtls_close_notify") => WebRtcClientError::PeerClosed,
-                Some("ice_establish_timeout") => WebRtcClientError::Timeout("ICE establishment"),
-                Some("ice_consent_expired") => WebRtcClientError::Timeout("ICE consent expired"),
-                other => WebRtcClientError::Protocol(format!(
-                    "WebRTC transport closed ({})",
-                    other.unwrap_or("closed")
-                )),
+                Some(CloseReason::CloseNotify) => WebRtcClientError::PeerClosed,
+                Some(CloseReason::IceTimeout) => {
+                    WebRtcClientError::Timeout(WebRtcTimeout::IceEstablish)
+                }
+                Some(CloseReason::ConsentExpired) => {
+                    WebRtcClientError::Timeout(WebRtcTimeout::IceConsent)
+                }
+                Some(reason) => webrtc_proto::errors::WebRtcProtoError::DtlsClosed(reason).into(),
+                None => WebRtcClientError::PeerClosed,
             }),
             Err(error) => Err(error),
         };
@@ -364,7 +367,7 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
         let mut media_ready = self.engine.can_send_media();
         let setup_deadline = time::Instant::now()
             .checked_add(client.config.ice_timeout)
-            .ok_or(WebRtcClientError::Timeout("DTLS handshake"))?
+            .ok_or(WebRtcClientError::Timeout(WebRtcTimeout::DtlsHandshake))?
             .into_std();
         let mut queue = ControlQueue::default();
         loop {
@@ -420,9 +423,9 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                             return Ok(DriveEnd::EngineClosed(self.engine.close_reason()));
                         } else {
                             let stage = if self.engine.ice().selected_pair().is_none() {
-                                "ICE establishment"
+                                WebRtcTimeout::IceEstablish
                             } else {
-                                "DTLS handshake"
+                                WebRtcTimeout::DtlsHandshake
                             };
                             return Err(WebRtcClientError::Timeout(stage));
                         }
@@ -492,7 +495,7 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         }
                         MediaAction::End if playback => return Ok(DriveEnd::Complete),
                         MediaAction::End => {
-                            let drain = self.transport.finish(selected_route(&self.engine));
+                            let drain = self.transport.finish(self.engine.ice().selected_route());
                             client.config.session.until_cancelled(drain_until_stop(&mut self.controls, drain)).await?;
                             return Ok(DriveEnd::Complete);
                         }
@@ -800,7 +803,10 @@ mod tests {
         engine
             .handle_packet(now, TransportId::Tcp(7), peer, &request)
             .unwrap();
-        assert_eq!(selected_route(engine), Some((TransportId::Tcp(7), peer)));
+        assert_eq!(
+            engine.ice().selected_route(),
+            Some((TransportId::Tcp(7), peer))
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1006,7 +1012,7 @@ mod tests {
             .await
             .expect_err("unestablished ICE must not succeed");
         assert!(
-            matches!(err, WebRtcClientError::Timeout("ICE establishment")),
+            matches!(err, WebRtcClientError::Timeout(WebRtcTimeout::IceEstablish)),
             "expected ICE establishment timeout, got {err:?}"
         );
     }
@@ -1049,7 +1055,7 @@ mod tests {
             true,
             &peer_cert,
             (remote_ice.local_ufrag(), remote_ice.local_pwd()),
-            Publication::new(spec, Vec::new(), rx),
+            Publication::explicit(spec, rx),
         );
         remote_ice.set_remote_credentials(
             session.engine.ice().local_ufrag().to_owned(),
@@ -1083,7 +1089,10 @@ mod tests {
             .await
             .expect_err("passive DTLS stall must time out");
         assert!(
-            matches!(err, WebRtcClientError::Timeout("DTLS handshake")),
+            matches!(
+                err,
+                WebRtcClientError::Timeout(WebRtcTimeout::DtlsHandshake)
+            ),
             "expected DTLS handshake timeout, got {err:?}"
         );
         created.resource.close().await;
@@ -1175,13 +1184,13 @@ mod tests {
                     true,
                     &peer_cert,
                     ("peerufrag", "peerPassword12345678901234"),
-                    Publication::new(spec, Vec::new(), rx),
+                    Publication::explicit(spec, rx),
                 );
                 complete_dtls_and_close(&mut session.engine);
                 let err = session
                     .finish(
                         &client,
-                        Ok(DriveEnd::EngineClosed(Some("dtls_close_notify"))),
+                        Ok(DriveEnd::EngineClosed(Some(CloseReason::CloseNotify))),
                     )
                     .await
                     .expect_err("WHIP must reject early server dtls_close_notify");
@@ -1215,7 +1224,7 @@ mod tests {
                 session
                     .finish(
                         &client,
-                        Ok(DriveEnd::EngineClosed(Some("dtls_close_notify"))),
+                        Ok(DriveEnd::EngineClosed(Some(CloseReason::CloseNotify))),
                     )
                     .await
                     .expect("WHEP must treat peer dtls_close_notify as clean stream end");

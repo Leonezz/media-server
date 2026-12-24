@@ -286,13 +286,18 @@ impl StreamCenterHandle {
 
     /// Wait without polling or retaining a command/reply permit while offline.
     /// Only a current-name subscription can follow a future publication.
-    /// Dropping this future releases the interest synchronously.
+    /// Cancellation interrupts idle waiting, never an already submitted claim.
+    /// Return a committed subscription even if the caller must close it immediately.
     pub async fn subscribe_when_published(
         &self,
         request: SubscribeRequest,
-    ) -> StreamCenterResult<Subscription> {
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> StreamCenterResult<Option<Subscription>> {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
         let crate::events::SubscribeCondition::Current(id, _) = &request.condition else {
-            return self.subscribe(request).await;
+            return self.subscribe(request).await.map(Some);
         };
         if !Self::accepts_identifier(id) {
             return Err(StreamCenterError::RequestTooLarge);
@@ -300,15 +305,20 @@ impl StreamCenterHandle {
         let (tx, arrivals) = match self.0.as_ref() {
             Dispatch::Registry { tx, arrivals, .. } => (tx, arrivals),
             #[cfg(feature = "test-support")]
-            Dispatch::Proxy(_) => return self.subscribe(request).await,
+            Dispatch::Proxy(_) => return self.subscribe(request).await.map(Some),
         };
         let mut interest = arrivals.listen(id)?;
         loop {
             match self.subscribe(request.clone()).await {
                 Err(StreamCenterError::StreamNotFound(_)) => {}
-                result => return result,
+                // A terminating source may drop a queued Subscribe. Its reply
+                // channel closed, but the registry can still publish a successor.
+                Err(StreamCenterError::Closed) if !tx.is_closed() => {}
+                result => return result.map(Some),
             }
             tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(None),
                 _ = tx.closed() => return Err(StreamCenterError::Closed),
                 changed = interest.wake.changed() => changed.map_err(|_| StreamCenterError::Closed)?,
             }

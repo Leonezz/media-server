@@ -489,6 +489,14 @@ fn a_late_answer_starts_dtls_on_the_selected_path_and_ice_restart_keeps_it() {
     next[3] += 1;
     engine.send_rtp(now, &next, 1200).unwrap().unwrap();
     assert_eq!(engine.pop_transmit().unwrap().dst, new_peer);
+    assert!(engine.send_close_notify(now).unwrap());
+    assert!(!engine.send_close_notify(now).unwrap());
+    let alert = engine.pop_transmit().unwrap();
+    assert!(!alert.is_media);
+    assert_eq!(alert.dst, new_peer);
+    assert!(remote.handle_packet(now, &alert.bytes).unwrap().closed);
+    assert!(engine.pop_transmit().is_none());
+    assert!(engine.is_closed());
 }
 
 #[test]

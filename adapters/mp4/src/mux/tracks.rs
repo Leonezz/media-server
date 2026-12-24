@@ -180,10 +180,7 @@ impl FragmentMux {
                     return Ok(Input::Ignored);
                 }
                 if self.initialized() || !self.video.samples.is_empty() {
-                    return Err(Mp4AdapterError::UnsupportedCodec(
-                        "incompatible VideoConfig after buffering video or initializing fMP4"
-                            .into(),
-                    ));
+                    return Err(Mp4AdapterError::VideoConfigurationChanged);
                 }
                 self.video_cfg = Some(MuxVideoConfig {
                     codec: VideoCodecCommon::from(config.as_ref()),
@@ -204,10 +201,7 @@ impl FragmentMux {
                     return Ok(Input::Ignored);
                 }
                 if self.initialized() || !self.audio.samples.is_empty() {
-                    return Err(Mp4AdapterError::UnsupportedCodec(
-                        "incompatible AudioConfig after buffering audio or initializing fMP4"
-                            .into(),
-                    ));
+                    return Err(Mp4AdapterError::AudioConfigurationChanged);
                 }
                 self.audio_cfg = Some(next);
                 Ok(Input::Configured)

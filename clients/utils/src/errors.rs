@@ -12,6 +12,12 @@ use crate::dial::DialStage;
 pub enum HttpProtocolError {
     #[error("{0}")]
     Violation(&'static str),
+    #[error("HTTP response ended before the complete header block")]
+    TruncatedHeaders,
+    #[error("HTTP response ended with {remaining} body bytes still expected")]
+    TruncatedBody { remaining: u64 },
+    #[error("HTTP response ended before chunked framing was complete")]
+    TruncatedChunk,
     #[error("ambiguous Location")]
     AmbiguousLocation,
     #[error("HTTP body exceeds {limit} bytes")]
@@ -50,6 +56,12 @@ impl HttpProtocolError {
     /// Report transient connection loss independently of the HTTP backend.
     /// Syntax, framing policy and header validation errors are not outages.
     pub fn is_transport_interruption(&self) -> bool {
+        if matches!(
+            self,
+            Self::TruncatedHeaders | Self::TruncatedBody { .. } | Self::TruncatedChunk
+        ) {
+            return true;
+        }
         if !matches!(
             self,
             Self::Handshake(_) | Self::Connection(_) | Self::Response(_) | Self::Body(_)
@@ -69,18 +81,31 @@ impl HttpProtocolError {
                 return true;
             }
         }
-        yams_diagnostics::find_source::<io::Error>(self).is_some_and(|error| {
-            matches!(
-                error.kind(),
-                io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::NotConnected
-                    | io::ErrorKind::TimedOut
-            )
-        })
+        interrupted_transport(self)
     }
+}
+
+/// Classify transient I/O interruptions inside a scoped transport operation.
+/// Do not apply this to an arbitrary protocol error with a nested I/O cause.
+pub fn interrupted_transport(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::{Error, ErrorKind};
+    yams_diagnostics::find_source::<Error>(error).is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::WriteZero
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NotConnected
+                | ErrorKind::NetworkDown
+                | ErrorKind::Interrupted
+                | ErrorKind::TimedOut
+                | ErrorKind::UnexpectedEof
+        )
+    })
 }
 
 impl From<&'static str> for HttpProtocolError {
@@ -210,6 +235,11 @@ impl ClientUtilsError {
                     end = *end
                 ),
                 HttpProtocolError::Violation(_) => reason!("http.protocol"),
+                HttpProtocolError::TruncatedHeaders => reason!("http.truncated_headers"),
+                HttpProtocolError::TruncatedBody { remaining } => {
+                    reason!("http.truncated_body", remaining = *remaining)
+                }
+                HttpProtocolError::TruncatedChunk => reason!("http.truncated_chunk"),
                 HttpProtocolError::Handshake(_) => reason!("http.handshake"),
                 HttpProtocolError::Connection(_) => reason!("http.connection"),
                 HttpProtocolError::Request(_) => reason!("http.request"),
