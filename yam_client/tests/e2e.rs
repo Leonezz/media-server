@@ -180,6 +180,71 @@ impl TestServer {
 }
 
 #[tokio::test]
+async fn synthetic_rtsp_push_answers_a_player_pli_before_the_next_gop() {
+    use clap::Parser;
+    use client_utils::sink::{ClientControl, TokioMpscMediaSink};
+    use rtsp_client::client::RtspClient;
+    use tokio::sync::mpsc;
+    use yam_client::cli::{ClientCli, Command};
+
+    let srv = TestServer::start().await;
+    let url = format!("rtsp://127.0.0.1:{}/live/pli", srv.rtsp_port);
+    // The natural keyframe interval (30 seconds) exceeds the entire publication.
+    let cli = ClientCli::try_parse_from([
+        "yam_client",
+        "push",
+        &url,
+        "--gop",
+        "900",
+        "--size",
+        "160x96",
+        "--duration",
+        "4s",
+    ])
+    .unwrap();
+    let Command::Push(args) = cli.command else {
+        unreachable!()
+    };
+    let watch = async {
+        srv.wait_stream_active("pli").await;
+        let (tx, mut frames) = mpsc::channel(64);
+        let mut sink = TokioMpscMediaSink::new(tx);
+        let (control, mut rx) = mpsc::channel(2);
+        let request = async {
+            // Wait beyond any startup PLI and the server's RTCP rate limit.
+            let mut inter_frames = 0;
+            while inter_frames < 24 {
+                let frame = frames.recv().await.unwrap();
+                if frame.is_video_key_frame() {
+                    inter_frames = 0;
+                } else if matches!(frame, media_core::MediaFrame::Video { .. }) {
+                    inter_frames += 1;
+                }
+            }
+            control.send(ClientControl::RequestKeyFrame).await.unwrap();
+            timeout(Duration::from_secs(2), async {
+                while !frames.recv().await.unwrap().is_video_key_frame() {}
+            })
+            .await
+            .expect("the synthetic encoder did not answer the player's PLI");
+            control.send(ClientControl::Stop).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            RtspClient::default().pull(&url, &mut sink, Some(&mut rx)),
+            request,
+        );
+        result.unwrap();
+    };
+    let (push, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(commands::push::execute(cli.global, args), watch)
+    })
+    .await
+    .unwrap();
+    push.unwrap();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn push_and_pull_with_assertions_and_flv_capture() {
     let srv = TestServer::start().await;
     let dir = tempfile::tempdir().unwrap();
