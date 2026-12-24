@@ -23,7 +23,7 @@ use server_utils::auth::AdmissionService;
 use stream_center::stream_center::StreamCenterHandle;
 
 use crate::{
-    config::{DynamicCertHashesGetter, ServerProtocolsInfo},
+    config::{DynamicCertHashesGetter, RelayStatusGetter, ServerProtocolsInfo},
     errors::{HttpServerError, HttpServerResult},
     routes,
     sessions::{
@@ -36,6 +36,7 @@ use crate::{
 pub struct HttpServerContext {
     pub protocols_info: watch::Receiver<ServerProtocolsInfo>,
     pub moq_cert_hashes_getter: Option<DynamicCertHashesGetter>,
+    pub relay_status_getter: Option<RelayStatusGetter>,
     pub stream_center: StreamCenterHandle,
     pub signaling: Option<webrtc_signaling::WebRtcSignaling>,
     pub observability: ObservabilityHub,
@@ -236,6 +237,7 @@ impl HttpServer {
             context: HttpServerContext {
                 protocols_info: watch::channel(protocols_info).1,
                 moq_cert_hashes_getter: None,
+                relay_status_getter: None,
                 stream_center,
                 signaling,
                 observability: ObservabilityHub::noop(),
@@ -292,6 +294,11 @@ impl HttpServer {
         self
     }
 
+    pub fn with_relay_status_getter(mut self, getter: RelayStatusGetter) -> Self {
+        self.context.relay_status_getter = Some(getter);
+        self
+    }
+
     pub fn build_router(context: HttpServerContext) -> axum::Router {
         Self::router_with_capacity(context, Capacity::new(16, 512))
     }
@@ -319,6 +326,7 @@ impl HttpServer {
                 "/debug/pprof/profile",
                 get(routes::observability::serve_cpu_profile),
             )
+            .route("/rest/v1/relays", get(routes::observability::list_relays))
             .route("/rest/v1/streams", get(routes::observability::list_streams))
             .route(
                 "/rest/v1/streams/{app}/{stream}",
@@ -680,6 +688,7 @@ mod tests {
             ("POST", "/webrtc/v1/whep/live/x", 404),
             ("OPTIONS", "/webrtc/v1/whip/live/x", 404),
             ("GET", "/rest/v1/events", 403),
+            ("GET", "/rest/v1/relays", 403),
             ("GET", "/rest/v1/events/stream", 403),
             ("GET", "/metrics", 403),
             ("GET", "/debug/pprof/profile", 403),
@@ -1057,6 +1066,7 @@ mod tests {
         let ctx = HttpServerContext {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
+            relay_status_getter: None,
             stream_center: handle.clone(),
             signaling: None,
             observability: ObservabilityHub::noop(),

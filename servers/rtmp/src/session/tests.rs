@@ -92,18 +92,23 @@ fn only_a_missing_stream_returns_play_stream_not_found() {
         ),
         (
             StreamCenterError::Busy,
-            RtmpStatusCode::PlayFailed,
+            RtmpStatusCode::PlayBusy,
             "stream service is busy",
         ),
         (
             StreamCenterError::Closed,
-            RtmpStatusCode::PlayFailed,
-            "stream service is unavailable",
+            RtmpStatusCode::PlayBusy,
+            "stream service is busy",
         ),
         (
             StreamCenterError::SourceFailed,
+            RtmpStatusCode::PlayBusy,
+            "stream service is busy",
+        ),
+        (
+            StreamCenterError::InvalidLayer("private".into()),
             RtmpStatusCode::PlayFailed,
-            "could not subscribe to stream",
+            "play rejected",
         ),
     ] {
         let now = Instant::now();

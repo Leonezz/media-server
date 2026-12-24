@@ -13,7 +13,10 @@ use rtmp_formats::{
 
 use crate::errors::RtmpServerResult;
 
-use super::{RtmpEngineEvent, RtmpEnginePhase, RtmpPlayState, RtmpPublishReply, RtmpSessionEngine};
+use super::{
+    PlayRejection, PublishRejection, RtmpEngineEvent, RtmpEnginePhase, RtmpPlayState,
+    RtmpPublishReply, RtmpSessionEngine,
+};
 
 impl RtmpSessionEngine {
     // FMLE clients may send releaseStream, FCPublish and publish for one
@@ -78,19 +81,25 @@ impl RtmpSessionEngine {
         &mut self,
         now: Instant,
         reply: &RtmpPublishReply,
-        reason: &str,
+        rejection: PublishRejection,
     ) -> RtmpServerResult<()> {
+        let (code, reason) = match rejection {
+            PublishRejection::NameInUse => {
+                (RtmpStatusCode::PublishBadName, "stream already published")
+            }
+            PublishRejection::Busy => (RtmpStatusCode::PublishBusy, "stream service is busy"),
+            PublishRejection::Rejected => (RtmpStatusCode::PublishRejected, "publish rejected"),
+        };
         self.phase = RtmpEnginePhase::Connected;
         self.publish_scope = None;
         match reply {
             RtmpPublishReply::Call { transaction_id } => {
-                self.chunk_writer
-                    .write_call_response(false, *transaction_id, None, None)?;
+                self.chunk_writer.write_call_error(*transaction_id, code)?;
             }
             RtmpPublishReply::PublishCommand => {
                 self.chunk_writer.write_on_status_response(
                     RtmpStatusLevel::Error,
-                    RtmpStatusCode::PublishRejected,
+                    code,
                     reason,
                     self.connect_info.object_encoding,
                     None,
@@ -142,11 +151,18 @@ impl RtmpSessionEngine {
         Ok(())
     }
 
-    pub fn reject_play(&mut self, now: Instant, reason: &str) -> RtmpServerResult<()> {
+    pub fn reject_play(&mut self, now: Instant, rejection: PlayRejection) -> RtmpServerResult<()> {
+        let (code, reason) = match rejection {
+            PlayRejection::Busy => (RtmpStatusCode::PlayBusy, "stream service is busy"),
+            PlayRejection::Rejected => (RtmpStatusCode::PlayFailed, "play rejected"),
+            PlayRejection::UnsupportedAudio => {
+                (RtmpStatusCode::PlayFailed, "audio codec not negotiated")
+            }
+        };
         self.phase = RtmpEnginePhase::Connected;
         self.chunk_writer.write_on_status_response(
             RtmpStatusLevel::Error,
-            RtmpStatusCode::PlayFailed,
+            code,
             reason,
             self.connect_info.object_encoding,
             None,

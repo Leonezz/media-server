@@ -35,6 +35,12 @@ pub enum AppError {
 }
 
 impl AppError {
+    /// A supervised relay logs worker and release failures as they happen.
+    /// Its first failure still determines the process outcome at shutdown.
+    pub fn already_reported(&self) -> bool {
+        matches!(self, Self::Service { source, .. } if find_source::<stream_relay::ServiceError>(source).is_some())
+    }
+
     #[track_caller]
     pub(crate) fn service(
         name: &'static str,

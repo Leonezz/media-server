@@ -8,6 +8,9 @@ authors.workspace = true
 
 [dependencies]
 futures = { workspace = true }
+percent-encoding = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tokio-util = { workspace = true }
@@ -17,9 +20,17 @@ uuid = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 
 client-utils = { workspace = true, features = ["media-sink"] }
+cmaf-client = { workspace = true }
+dash-client = { workspace = true }
+hls-client = { workspace = true }
 httpflv-client = { workspace = true }
+httpfmp4-client = { workspace = true }
 media-core = { workspace = true }
+moq-client = { workspace = true }
+moq-formats = { workspace = true }
+moq-proto = { workspace = true }
 rtmp-client = { workspace = true }
 rtsp-client = { workspace = true }
 stream-center = { workspace = true }
 stream-types = { workspace = true }
+webrtc-client = { workspace = true }

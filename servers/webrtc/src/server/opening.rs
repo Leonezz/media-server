@@ -19,13 +19,15 @@ use server_utils::auth::AuthProtocol;
 use stream_center::{
     events::{
         NegotiationSnapshot, PublishRequest, RevisionPolicy, StreamTrackIds, SubscribeRequest,
+        TrackState,
     },
     stream_source::{PlayProtocol, PublishProtocol},
 };
-use stream_types::{EndpointInfo, StreamIdentifier};
+use stream_types::{EndpointInfo, StreamIdentifier, TrackSelection};
 use tokio::{sync::mpsc, time};
 use uuid::Uuid;
 use webrtc_formats::sdp_extension::rfc8830::Msid;
+use webrtc_proto::errors::WebRtcProtoError;
 use yams_diagnostics::{ContextError, Diagnostic, frame};
 
 use super::{WebRtcServer, routes::SessionRoutes};
@@ -380,7 +382,14 @@ impl SessionFactory<'_> {
         }
         let has_audio = options.tracks().audio()
             && audio.codec() == Some(codec_common::audio::AudioCodecCommon::OPUS);
-        if !has_video && (!has_audio || options.preferred_layer().is_some()) {
+        let unknown_video = options.tracks().video() && video == TrackState::Unknown;
+        let unknown_audio = options.tracks().audio() && audio == TrackState::Unknown;
+        let needs_video = options.preferred_layer().is_some();
+        let has_audio = has_audio && (!needs_video || has_video);
+        if !has_video && !has_audio && req.offer_sdp.is_none() {
+            if unknown_video || (unknown_audio && !needs_video) {
+                return Err(WebRtcServerError::TracksPending);
+            }
             return Err(WebRtcServerError::Negotiation(
                 "no compatible source tracks available".into(),
             ));
@@ -407,7 +416,7 @@ impl SessionFactory<'_> {
         };
 
         let negotiated = match req.offer_sdp.as_deref() {
-            Some(offer_sdp) => negotiate_sdp(NegotiateParams {
+            Some(offer_sdp) => match negotiate_sdp(NegotiateParams {
                 role: SessionRole::WhepPlay,
                 offer_sdp,
                 local_ufrag: ice.local_ufrag(),
@@ -420,7 +429,14 @@ impl SessionFactory<'_> {
                 has_video,
                 has_audio,
                 whep_msid,
-            })?,
+            }) {
+                Err(WebRtcProtoError::NoCompatibleWhepTracks { video, audio })
+                    if (unknown_video && video) || (unknown_audio && audio && !needs_video) =>
+                {
+                    return Err(WebRtcServerError::TracksPending);
+                }
+                result => result?,
+            },
             None => generate_whep_offer(WhepOfferParams {
                 local_ufrag: ice.local_ufrag(),
                 local_pwd: ice.local_pwd(),
@@ -443,6 +459,9 @@ impl SessionFactory<'_> {
                 "requested layer needs a video track".into(),
             ));
         }
+        let follow = req.follow_tracks
+            && options.tracks() == TrackSelection::Auto
+            && (unknown_audio || unknown_video);
         let mut request = SubscribeRequest::negotiated(
             PlayProtocol::WebRTC,
             plan,
@@ -464,7 +483,16 @@ impl SessionFactory<'_> {
             has_simulcast: negotiated.video.is_some()
                 && !subscription.available_layers().is_empty(),
         };
-        let ready = self.build(
+        let change = follow.then(|| {
+            subscription.wait_for_codecs(move |codecs| {
+                (unknown_audio && codecs.audio == Some(codec_common::audio::AudioCodecCommon::OPUS))
+                    || (unknown_video
+                        && codecs.video.is_some_and(|codec| {
+                            rtp_formats::payload_types::RtpVideoCodec::try_from(codec).is_ok()
+                        }))
+            })
+        });
+        let mut ready = self.build(
             session_id,
             stream_id,
             grant,
@@ -472,6 +500,9 @@ impl SessionFactory<'_> {
             negotiated,
             StreamHandle::Subscribe(Box::new(subscription)),
         )?;
+        if let Some(change) = change {
+            ready.session.follow_tracks(change);
+        }
         Ok((ready, reply))
     }
 }
@@ -483,11 +514,13 @@ fn sdp_contains_ice_lite(sdp: &str) -> bool {
 fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError {
     match err {
         WebRtcServerError::Forbidden => WebRtcSignalingError::Forbidden,
+        WebRtcServerError::TracksPending => WebRtcSignalingError::Unavailable,
         WebRtcServerError::StreamCenter(err) => signaling_error(err),
         WebRtcServerError::SessionNotFound(id) => {
             WebRtcSignalingError::NotFound(format!("session not found: {id}"))
         }
-        WebRtcServerError::Negotiation(_) => {
+        WebRtcServerError::Negotiation(_)
+        | WebRtcServerError::Proto(WebRtcProtoError::NoCompatibleWhepTracks { .. }) => {
             WebRtcSignalingError::BadRequest("invalid or incompatible SDP".into())
         }
         WebRtcServerError::UnsupportedWhepAudio(_)

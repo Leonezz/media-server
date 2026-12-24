@@ -256,13 +256,21 @@ impl RtmpClientEngine {
             }
             RtmpS2CCommands::Call(resp) => {
                 let tx_u64 = resp.transaction_id.round() as u64;
-                self.pending_txs.remove(&tx_u64);
+                let pending = self.pending_txs.remove(&tx_u64);
                 if resp.command_name == s2c_command_names::ERROR {
                     self.phase = RtmpClientPhase::Closed;
-                    return Err(RtmpClientError::CommandRejected {
-                        stage: RtmpCommandStage::RpcCall,
-                        code: RtmpStatusCode::PublishRejected,
-                    });
+                    // Only a reply to one of our publish RPCs can report occupancy.
+                    let code = if pending == Some(RtmpS2CCommandsType::Call)
+                        && matches!(self.mode, RtmpClientMode::Publish { .. })
+                    {
+                        resp.status_code()
+                    } else {
+                        None
+                    };
+                    return Err(status_error(
+                        RtmpCommandStage::RpcCall,
+                        code.unwrap_or(RtmpStatusCode::PublishRejected),
+                    ));
                 }
             }
             RtmpS2CCommands::OnStatus(status) => {
@@ -289,7 +297,8 @@ impl RtmpClientEngine {
         let failed_playback = matches!(
             code,
             Some(
-                RtmpStatusCode::PlayStreamNotFound
+                RtmpStatusCode::PlayBusy
+                    | RtmpStatusCode::PlayStreamNotFound
                     | RtmpStatusCode::PlayFailed
                     | RtmpStatusCode::PlayRejected
             )
@@ -314,10 +323,10 @@ impl RtmpClientEngine {
         if let Some(stage) = rejection_stage {
             self.phase = RtmpClientPhase::Closed;
             // Unknown codes and descriptions may echo the request URL.
-            return Err(RtmpClientError::CommandRejected {
+            return Err(status_error(
                 stage,
-                code: code.unwrap_or(RtmpStatusCode::StreamFailed),
-            });
+                code.unwrap_or(RtmpStatusCode::StreamFailed),
+            ));
         }
 
         let Some(code) = code else {
@@ -347,5 +356,22 @@ impl RtmpClientEngine {
             _ => {}
         }
         Ok(())
+    }
+}
+
+fn status_error(stage: RtmpCommandStage, code: RtmpStatusCode) -> RtmpClientError {
+    use RtmpCommandStage as Stage;
+    use RtmpStatusCode as Code;
+
+    match (stage, code) {
+        (Stage::Play | Stage::Playing, Code::PlayBusy) => RtmpClientError::PlayBusy { stage },
+        (Stage::Play | Stage::Playing, Code::PlayStreamNotFound) => {
+            RtmpClientError::PlayNotFound { stage }
+        }
+        (
+            Stage::Publish | Stage::Publishing | Stage::RpcCall,
+            Code::PublishBusy | Code::PublishBadName,
+        ) => RtmpClientError::PublishBusy { stage, code },
+        _ => RtmpClientError::CommandRejected { stage, code },
     }
 }

@@ -30,7 +30,7 @@ pub(super) async fn layer_switch_and_udp_restart() {
 
     let make_h264_frame = simulcast_generator();
 
-    let (kf_req_tx, mut kf_req_rx) = mpsc::unbounded_channel::<Option<String>>();
+    let (kf_req_tx, mut kf_req_rx) = mpsc::channel::<Option<String>>(8);
     let spec = WhipPublishSpec {
         stream_id: Some("sim-cam".to_owned()),
         video_codec: Some(RtpVideoCodec::H264),

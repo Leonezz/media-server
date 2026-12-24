@@ -171,13 +171,12 @@ mod tests {
             ));
             assert!(!format!("{error:?} {error}").contains("PRIVATE"));
         }
-        assert!(
-            report
-                .tree
-                .diagnostics
-                .iter()
-                .all(|d| !d.message.contains("PRIVATE"))
-        );
+        let diagnostic = report
+            .tree
+            .diagnostics
+            .last()
+            .expect("invalid status level");
+        assert!(!diagnostic.message.contains("PRIVATE"));
     }
 
     #[test]

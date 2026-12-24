@@ -15,7 +15,7 @@ use yams_diagnostics::{FailureCount, ResultExt, frame, log_failure, reason};
 
 use crate::{
     config::RtmpSessionConfig,
-    engine::{RtmpSessionEngine, RtmpTimeoutKind},
+    engine::{PlayRejection, RtmpSessionEngine, RtmpTimeoutKind},
     errors::{RtmpServerError, RtmpServerResult},
     obs::RtmpSessionObs,
 };
@@ -407,7 +407,10 @@ impl RtmpSession {
     // Codec discovery can follow Play.Start, including after a track change.
     // Send Play.Failed before closing so a viewer cannot mistake EOF for success.
     async fn reject_playback_audio(&mut self, now: Instant) {
-        match self.engine.reject_play(now, "audio codec not negotiated") {
+        match self
+            .engine
+            .reject_play(now, PlayRejection::UnsupportedAudio)
+        {
             Ok(()) => self.flush_after_exit().await,
             Err(error) => log_failure!(
                 WARN,

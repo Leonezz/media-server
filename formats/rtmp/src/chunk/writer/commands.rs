@@ -108,6 +108,21 @@ impl Writer {
         )
     }
 
+    /// Send a code-only RPC error, as used by releaseStream and FCPublish.
+    pub fn write_call_error(
+        &mut self,
+        transaction_id: f64,
+        code: RtmpStatusCode,
+    ) -> ChunkMessageResult<()> {
+        let value = amf_formats::string(code.as_str(), amf_formats::Version::Amf0);
+        self.write_call_response(
+            false,
+            transaction_id,
+            None,
+            Some([("code".into(), value)].into()),
+        )
+    }
+
     pub fn write_create_stream_request(
         &mut self,
         message: CreateStreamCommandRequest,

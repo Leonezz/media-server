@@ -86,6 +86,9 @@ pub struct WhipPublishResponse {
 #[derive(Clone)]
 pub struct WhepPlayRequest {
     pub authorization: AuthorizedRequest<PlayIntent>,
+    /// End a partial session when an unannounced, requested track appears.
+    /// A fresh offer still requires full authorization and negotiation.
+    pub follow_tracks: bool,
     /// `Some(offer)` for standard client-offer WHEP; `None` for empty-POST server-offer WHEP.
     pub offer_sdp: Option<String>,
 }

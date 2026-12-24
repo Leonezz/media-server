@@ -427,9 +427,8 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
             .unwrap_err();
         assert!(matches!(
             err,
-            RtmpClientError::CommandRejected {
-                stage: RtmpCommandStage::Play,
-                code: RtmpStatusCode::PlayStreamNotFound,
+            RtmpClientError::PlayNotFound {
+                stage: RtmpCommandStage::Play
             }
         ));
     }

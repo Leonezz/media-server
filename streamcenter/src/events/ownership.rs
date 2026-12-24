@@ -10,7 +10,7 @@ use crate::{
     stream_center::{Cleanup, CleanupTicket, Dispatch},
 };
 use media_core::delivery::DeliveryPolicy;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
     control::StreamControl,
@@ -21,8 +21,8 @@ use crate::{
 };
 
 use super::{
-    LayerSelectionResult, PublicationId, PublicationKey, StreamTrackIds, SubscribeCondition,
-    SubscriptionId, TrackSnapshot, TrackState,
+    LayerSelectionResult, PrimaryCodecs, PublicationId, PublicationKey, StreamTrackIds,
+    SubscribeCondition, SubscriptionId, TrackSnapshot, TrackState,
 };
 
 type Center = Weak<Dispatch>;
@@ -48,7 +48,7 @@ impl PublishRequest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SubscribeRequest {
     pub(crate) protocol: PlayProtocol,
     pub endpoint: EndpointInfo,
@@ -230,6 +230,7 @@ pub struct Subscription {
     pub(crate) registration: Registration,
     pub(crate) frames: MediaReceiver,
     pub(crate) control: mpsc::Sender<StreamControl>,
+    pub(crate) codecs: watch::Receiver<PrimaryCodecs>,
     pub(crate) snapshot: TrackSnapshot,
     pub(crate) selected_layer: Option<String>,
     pub(crate) available_layers: Vec<String>,
@@ -244,6 +245,29 @@ impl Subscription {
     }
     pub fn snapshot(&self) -> &TrackSnapshot {
         &self.snapshot
+    }
+    /// Observe this publication even for tracks excluded by negotiation.
+    /// Check the current value first to cover changes since describe. The
+    /// predicate never holds the watch lock, and the source owns the sender.
+    pub fn wait_for_codecs<F>(
+        &self,
+        mut accept: F,
+    ) -> impl Future<Output = Option<PrimaryCodecs>> + Send + use<F>
+    where
+        F: FnMut(PrimaryCodecs) -> bool + Send,
+    {
+        let mut codecs = self.codecs.clone();
+        async move {
+            loop {
+                let current = *codecs.borrow_and_update();
+                if accept(current) {
+                    return Some(current);
+                }
+                if codecs.changed().await.is_err() {
+                    return None;
+                }
+            }
+        }
     }
     pub fn has_audio(&self) -> bool {
         self.snapshot.audio != TrackState::Absent

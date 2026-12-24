@@ -105,19 +105,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             E::Authorization(AuthError::Unauthorized { .. }) => RtspStatus::Unauthorized,
             E::Authorization(AuthError::Forbidden { .. }) => RtspStatus::Forbidden,
             E::Authorization(AuthError::Unavailable { .. })
-            | E::StreamCenterError(StreamCenterError::Busy) => RtspStatus::ServiceUnavailable,
+            | E::StreamCenterError(
+                StreamCenterError::Busy
+                | StreamCenterError::DuplicateStream(_)
+                | StreamCenterError::PublicationChanged
+                | StreamCenterError::NegotiationStale,
+            ) => RtspStatus::ServiceUnavailable,
             E::SetupRejected(status) => *status,
             E::SelectTrack(_) => RtspStatus::UnsupportedMediaType,
-            E::ConflictingPayloads(_)
-            | E::Parameters(_)
-            | E::InvalidAnnouncement(_)
-            | E::StreamCenterError(StreamCenterError::DuplicateStream(_)) => RtspStatus::BadRequest,
+            E::ConflictingPayloads(_) | E::Parameters(_) | E::InvalidAnnouncement(_) => {
+                RtspStatus::BadRequest
+            }
             E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => RtspStatus::NotFound,
             E::StreamCenterError(
-                StreamCenterError::PublicationChanged
-                | StreamCenterError::NegotiationStale
-                | StreamCenterError::TrackUnavailable
-                | StreamCenterError::InvalidLayer(_),
+                StreamCenterError::TrackUnavailable | StreamCenterError::InvalidLayer(_),
             ) => RtspStatus::MethodNotValidInThisState,
             E::RtpAdapter(_) if request.method() == RtspMethod::Setup => {
                 RtspStatus::UnsupportedMediaType

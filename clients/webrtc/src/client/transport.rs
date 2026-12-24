@@ -221,17 +221,6 @@ fn selected_path<T: WireTap>(engine: &WebRtcClientEngine<T>) -> Option<Transport
     engine.ice().selected_pair().map(|pair| pair.transport_id)
 }
 
-pub(super) fn selected_route<T: WireTap>(
-    engine: &WebRtcClientEngine<T>,
-) -> Option<(TransportId, SocketAddr)> {
-    let pair = engine.ice().selected_pair()?;
-    match pair.transport_id {
-        // Queued datagrams have already been wrapped for the TURN server.
-        TransportId::TurnRelay(index) => engine.ice().turn_relay_endpoint(index),
-        id => Some((id, pair.peer_addr)),
-    }
-}
-
 struct Udp {
     sockets: BoundUdpSockets,
     v4: Vec<u8>,

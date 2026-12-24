@@ -1,9 +1,6 @@
 //! One publication owns the depackager and the set of announced or requested tracks.
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::Instant,
-};
+use std::{collections::HashMap, time::Instant};
 
 use moq_adapter::{
     egress::MoqStandardTrackKind,
@@ -16,7 +13,7 @@ use moq_formats::{
     primitives::{
         FullTrackName, GroupId, ObjectId, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
-    transport::messages::PublishRequest,
+    transport::{messages::PublishRequest, params::MessageParameter},
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 use server_utils::auth::Grant;
@@ -79,7 +76,10 @@ pub(super) struct Ingest {
     pub(super) publication: Publication,
     depackager: IngestDepackager,
     published_tracks: HashMap<RequestId, String>,
-    subscribed_track_names: HashSet<String>,
+    // Only a server-initiated SUBSCRIBE can carry REQUEST_UPDATE.
+    // Peer-initiated PUBLISH tracks reserve their name without a local ID.
+    subscriptions: HashMap<String, Option<RequestId>>,
+    failed_keyframes: FailureCount,
     failed_subscriptions: FailureCount,
     expired_objects: FailureCount,
     discarded_tracks: FailureCount,
@@ -98,7 +98,8 @@ impl Ingest {
                 publication_id,
             },
             published_tracks: HashMap::new(),
-            subscribed_track_names: HashSet::new(),
+            subscriptions: HashMap::new(),
+            failed_keyframes: FailureCount::default(),
             failed_subscriptions: FailureCount::default(),
             expired_objects: FailureCount::default(),
             discarded_tracks: FailureCount::default(),
@@ -119,8 +120,9 @@ impl Ingest {
         }
         self.published_tracks
             .insert(request.request_id, request.track.name.clone());
-        self.subscribed_track_names
-            .insert(request.track.name.clone());
+        self.subscriptions
+            .entry(request.track.name.clone())
+            .or_insert(None);
         moqt.accept_publish(request.request_id, request.track, request.track_alias);
         true
     }
@@ -141,7 +143,7 @@ impl Ingest {
         // SUBSCRIBE. An undeclared one leaves no per-name state behind, so
         // repeated PUBLISH/cancel cycles cannot grow these tables.
         if !self.depackager.is_declared(&track_name) {
-            self.subscribed_track_names.remove(&track_name);
+            self.subscriptions.remove(&track_name);
             self.track_stats.remove(&track_name);
         }
         if dropped > 0
@@ -193,21 +195,51 @@ impl Ingest {
         );
     }
 
+    pub(super) fn request_keyframe(&mut self, moqt: &mut MoqtSessionEngine) {
+        let Some(catalog) = self.depackager.catalog() else {
+            return;
+        };
+        for track in &catalog.tracks {
+            if !track.codec.as_ref().is_some_and(WebCodecsCodec::is_video) {
+                continue;
+            }
+            let Some(&Some(id)) = self.subscriptions.get(&track.name) else {
+                continue;
+            };
+            // The engine checks that the original request stream is still active.
+            if let Err(error) =
+                moqt.send_request_update(id, vec![MessageParameter::NewGroupRequest(1)])
+                && let Some(count) = self.failed_keyframes.record()
+            {
+                log_failure!(
+                    WARN,
+                    "moq.ingest.keyframe",
+                    &error,
+                    error.diagnostic_or("moq.keyframe"),
+                    "MoQ keyframe request could not be queued",
+                    publication_id = tracing::field::display(self.publication.id()),
+                    request_id = id.0,
+                    count = count
+                );
+            }
+        }
+    }
+
     fn subscribe(
         &mut self,
         moqt: &mut MoqtSessionEngine,
         name: String,
         priority: SubscriberPriority,
     ) {
-        if self.subscribed_track_names.contains(&name) {
+        if self.subscriptions.contains_key(&name) {
             return;
         }
         match moqt.send_server_subscribe(
             FullTrackName::new(self.namespace.clone(), name.clone()),
             priority,
         ) {
-            Ok(_) => {
-                self.subscribed_track_names.insert(name);
+            Ok(id) => {
+                self.subscriptions.insert(name, Some(id));
             }
             Err(error) => {
                 if let Some(count) = self.failed_subscriptions.record() {

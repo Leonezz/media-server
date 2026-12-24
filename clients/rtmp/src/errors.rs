@@ -83,6 +83,15 @@ pub enum RtmpClientError {
     WireCodec(#[from] wire_codec::WireCodecError),
     #[error("invalid RTMP URL: {0}")]
     InvalidUrl(&'static str),
+    #[error("RTMP playback temporarily unavailable ({stage})")]
+    PlayBusy { stage: RtmpCommandStage },
+    #[error("RTMP stream not found ({stage})")]
+    PlayNotFound { stage: RtmpCommandStage },
+    #[error("RTMP publication temporarily unavailable ({stage})")]
+    PublishBusy {
+        stage: RtmpCommandStage,
+        code: RtmpStatusCode,
+    },
     #[error("RTMP server rejected command ({stage}): code={code}")]
     CommandRejected {
         stage: RtmpCommandStage,
@@ -112,6 +121,15 @@ impl Diagnostic for RtmpClientError {
             Self::Amf(e) => e.diagnostic_or("rtmp.amf"),
             Self::WireCodec(e) => return e.diagnostic(),
             Self::InvalidUrl(_) => reason!("rtmp.url"),
+            Self::PlayBusy { stage } => reason!("rtmp.play_busy", stage = stage.as_str()),
+            Self::PlayNotFound { stage } => reason!("rtmp.play_not_found", stage = stage.as_str()),
+            Self::PublishBusy { stage, code } => {
+                reason!(
+                    "rtmp.publish_busy",
+                    stage = stage.as_str(),
+                    status = code.as_str()
+                )
+            }
             Self::CommandRejected { stage, code } => {
                 reason!(
                     "rtmp.command_rejected",

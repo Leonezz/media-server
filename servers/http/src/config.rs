@@ -4,6 +4,27 @@ use serde::{Deserialize, Serialize};
 
 pub type DynamicCertHashesGetter = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+/// A bounded, local snapshot. Remote targets, credentials and transport
+/// errors must never enter the HTTP server's read model.
+pub type RelayStatusGetter = Arc<dyn Fn() -> Vec<RelayJobInfo> + Send + Sync>;
+
+#[derive(Serialize)]
+pub struct RelayJobInfo {
+    pub id: String,
+    pub direction: &'static str,
+    pub protocol: &'static str,
+    pub app: String,
+    pub stream: String,
+    pub phase: &'static str,
+    pub attempts: u64,
+    pub retries: u64,
+    pub session_id: Option<String>,
+    pub publication_id: Option<String>,
+    pub samples: u64,
+    pub last_error: Option<&'static str>,
+    pub retry_in_ms: Option<u64>,
+}
+
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct ProtocolEndpointInfo {
     pub enabled: bool,
