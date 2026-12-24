@@ -135,6 +135,9 @@ impl RegionProbe for Observation {
             (x, y / 2)
         }
     }
+    fn interleaved_fields(&self) -> bool {
+        self.frame.header.order != FieldOrder::Progressive
+    }
     fn layout(&self, (x, y): Point) -> Option<RegionLayout> {
         let at = self.frame.slice_at(x, y)?;
         Some(RegionLayout {

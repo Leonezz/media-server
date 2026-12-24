@@ -1446,6 +1446,7 @@
   "preview_analysis_unavailable": "原生分析不可用 · %{reason}",
   "preview_damaged": "受损 · %{reason}",
   "preview_display_only": "仅显示画面",
+  "guide_display_only_help": "此帧由系统解码器提供画面，暂时无法取样、查看编码块或分析参考关系。仍可检查原始码流。",
   "preview_empty": "当前来源没有可导出的媒体记录。",
   "preview_invalid": "%{field}须为非负整数，可带 # 前缀。",
   "preview_missing": "请输入%{field}。",

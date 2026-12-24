@@ -968,6 +968,10 @@ mod tests {
         };
         store.caches.entry(key.session_id).or_default().frame = Some(DisplayFrame::new(rendered));
         assert!(store.active_display_only());
+        store.engine.active_tab_mut().analysis_view = analyzer_app::AnalysisView::Video;
+        let hint = crate::widgets::guide::GuideStrip::guide(&store, BlockOverlay::Off).unwrap();
+        assert_eq!(hint.title, rust_i18n::t!("preview_display_only"));
+        assert_eq!(hint.body, rust_i18n::t!("guide_display_only_help"));
         assert!(store.active_render_image().is_some());
         assert!(matches!(
             store.active_decode_state(),

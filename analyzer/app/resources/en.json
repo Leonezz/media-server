@@ -1446,6 +1446,7 @@
   "preview_analysis_unavailable": "Native analysis unavailable · %{reason}",
   "preview_damaged": "Damaged · %{reason}",
   "preview_display_only": "Display only",
+  "guide_display_only_help": "The system decoder supplied this picture. Native samples, block details and reference analysis are unavailable for this frame. You can still inspect its source bytes.",
   "preview_empty": "There are no media records to export from this source.",
   "preview_invalid": "%{field} must be a nonnegative integer. A leading # is optional.",
   "preview_missing": "Enter a value for %{field}.",

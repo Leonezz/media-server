@@ -121,6 +121,12 @@ pub enum VideoProbes {
     Regions,
 }
 
+impl VideoProbes {
+    pub fn supports_references(self) -> bool {
+        matches!(self, Self::MotionGrid | Self::Regions)
+    }
+}
+
 pub struct VideoProvider {
     pub probes: VideoProbes,
     pub inspect_unit: Option<UnitInspector>,
@@ -131,6 +137,9 @@ pub struct VideoProvider {
     pub create: fn() -> Box<dyn VideoBackend>,
 }
 pub struct AudioProvider {
+    /// Set when this decoder renders just one independent programme. Other
+    /// indexed substreams remain available to the bitstream inspector.
+    pub independent_substream: Option<u8>,
     pub inspect_unit: Option<UnitInspector>,
     pub codec: CodecId,
     pub create: fn() -> Box<dyn AudioDecoder + Send>,
@@ -227,6 +236,13 @@ impl Playback {
     pub fn video_provider(self, codec: CodecId) -> Option<&'static VideoProvider> {
         self.videos.iter().find(|p| p.codec == codec)
     }
+    /// Probe families describe a decoder, even when the selected picture
+    /// happens to contain no inter prediction.
+    pub fn video_probes(self, session: &AnalysisSession, id: FrameId) -> Option<VideoProbes> {
+        let codec = session.frame(id)?.codec.id()?;
+        Some(self.video_provider(codec)?.probes)
+    }
+
     pub fn unit_inspector(
         self,
         s: &AnalysisSession,
@@ -510,6 +526,7 @@ mod tests {
         create: || panic!("factory must not run at registration"),
     };
     const AUDIO: AudioProvider = AudioProvider {
+        independent_substream: None,
         inspect_unit: None,
         codec: CODEC,
         create: || panic!("factory must not run at registration"),

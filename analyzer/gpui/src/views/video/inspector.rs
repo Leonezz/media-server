@@ -352,7 +352,7 @@ impl StageContributor for BlockEvidenceContributor {
         _: &mut Window,
         cx: &mut App,
     ) -> Vec<StageSlotContribution> {
-        let StageDataKind::Video { .. } = ctx.stage else {
+        let StageDataKind::Video { frame_id, .. } = ctx.stage else {
             return Vec::new();
         };
         let services = ctx.services;
@@ -373,7 +373,8 @@ impl StageContributor for BlockEvidenceContributor {
             )
             .into_any_element()
         } else if frame.blocks.as_ref().is_some_and(|m| m.regions().is_some()) {
-            regions::controls(services, &vp.video).into_any_element()
+            regions::controls(services, &vp.video, &store.active_tab().session, *frame_id)
+                .into_any_element()
         } else if let Some(reason) = frame.block_error.as_ref() {
             let reason = reason.to_string();
             readout("video-blocks-unavailable", reason.clone())

@@ -611,6 +611,7 @@ mod tests {
         use analyzer_playback::{AudioProvider, Playback};
 
         static MP3_ONLY: &[AudioProvider] = &[AudioProvider {
+            independent_substream: None,
             codec: codecs::MP3_ID,
             inspect_unit: None,
             create: || panic!("projecting a track must not construct a decoder"),

@@ -247,6 +247,15 @@ impl Request {
             self.time,
             self.clock.unwrap_or_default(),
         )?;
+        #[cfg(feature = "deep-analysis")]
+        if matches!(self.operation, Operation::Motion | Operation::Refs)
+            && analyzer_decode::playback().video_probes(s, target.record)
+                == Some(analyzer_playback::VideoProbes::Intra)
+        {
+            return Err(ProbeError::Unavailable(
+                "independently coded pictures have no motion or reference pictures",
+            ));
+        }
         if self.operation == Operation::Refs {
             return references::run(s, target, self);
         }

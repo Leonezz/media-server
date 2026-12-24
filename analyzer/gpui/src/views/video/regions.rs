@@ -18,21 +18,35 @@ use crate::{
     widgets::inspector::{facts, group, note, value},
 };
 
-pub(super) fn controls(services: &AppServices, video: &VideoViewport) -> Div {
+fn has_references(session: &AnalysisSession, id: FrameId) -> bool {
+    crate::playback()
+        .video_probes(session, id)
+        .is_some_and(analyzer_playback::VideoProbes::supports_references)
+}
+
+pub(super) fn controls(
+    services: &AppServices,
+    video: &VideoViewport,
+    session: &AnalysisSession,
+    id: FrameId,
+) -> Div {
     let viewport = services.viewport.clone();
-    let selected = match video.blocks {
-        BlockOverlay::Grid | BlockOverlay::Motion => video.blocks,
-        _ => BlockOverlay::Off,
-    };
+    let mut choices = vec![
+        (t!("video_picture"), BlockOverlay::Off),
+        (t!("video_blocks"), BlockOverlay::Grid),
+    ];
+    if has_references(session, id) {
+        choices.push((t!("video_motion"), BlockOverlay::Motion));
+    }
+    let selected = choices
+        .iter()
+        .find(|(_, v)| *v == video.blocks)
+        .map_or(BlockOverlay::Off, |(_, v)| *v);
     segmented(
         "region-overlays",
         t!("video_layers"),
         selected,
-        &[
-            (t!("video_picture"), BlockOverlay::Off),
-            (t!("video_blocks"), BlockOverlay::Grid),
-            (t!("video_motion"), BlockOverlay::Motion),
-        ],
+        &choices,
         move |mode, _, cx| update_video(&viewport, cx, |v| v.blocks = mode),
     )
 }
@@ -161,8 +175,7 @@ pub(super) fn hidden(services: &AppServices, id: FrameId, cx: &App) -> Option<Di
     let tab = store.active_tab();
     let session = &tab.session;
     let record = session.frame(id)?;
-    crate::playback().video_provider(record.codec.id()?)?;
-    if record.is_corrupted || record.is_error_propagated {
+    if !has_references(session, id) || record.is_corrupted || record.is_error_propagated {
         return None;
     }
     let graph = session.presentation();
@@ -307,10 +320,11 @@ pub(super) fn inspect(
                 }),
         );
     }
-    panel = panel
-        .child(block)
-        .child(references_panel(services, id, &details, panel_layout, cx));
+    panel = panel.child(block);
     let store = services.engine.read(cx);
+    if has_references(&store.active_tab().session, id) {
+        panel = panel.child(references_panel(services, id, &details, panel_layout, cx));
+    }
     let Some(DecodeState::Ready(frame)) = store.active_decode_state() else {
         return panel;
     };

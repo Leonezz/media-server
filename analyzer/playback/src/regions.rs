@@ -170,6 +170,11 @@ pub trait RegionProbe: Send + Sync {
     fn coded_luma(&self, point: Point) -> Point {
         point
     }
+    /// With interleaved fields a contiguous region is only one displayed
+    /// row high. Neighbouring rows can belong to different partitions.
+    fn interleaved_fields(&self) -> bool {
+        false
+    }
     fn layout(&self, point: Point) -> Option<RegionLayout>;
     /// Allocation-free traversal for a sampled motion field.
     fn visit_motion(&self, point: Point, emit: &mut dyn FnMut(Displacement));

@@ -51,6 +51,7 @@ fn independent_records_keep_exact_native_samples_and_signal() {
         assert_eq!(p.yuv_at(15, 15), Some([512; 3]));
         let blocks = p.blocks.as_ref().unwrap();
         let region = blocks.regions().unwrap();
+        assert!(!region.interleaved_fields());
         let origin = region.origin((15, 15)).unwrap();
         let start = if index == 0 { 30 } else { 38 };
         assert_eq!(origin.bits, start * 8..(start + 12) * 8);
@@ -140,6 +141,7 @@ fn field_pairs_produce_one_picture_and_preserve_odd_bottom_edge() {
         let f = state.frame().unwrap();
         let blocks = f.blocks.as_ref().unwrap();
         let probe = blocks.regions().unwrap();
+        assert!(probe.interleaved_fields());
         for y in 0..17 {
             let at = (15, y);
             let r = blocks.region_at(at.0, at.1).unwrap();

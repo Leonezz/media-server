@@ -401,6 +401,31 @@ fn region_step(area: BlockRect, scale: f32) -> u32 {
     visual.max(budget).max(4).next_power_of_two()
 }
 
+/// Field partitions are one visible row high. At a scale where a row
+/// can carry an outline, visit both parities and spend the remaining
+/// sampling budget horizontally. Never outline the intervening field.
+fn grid_steps(area: BlockRect, scale: f32, fields: bool) -> Option<(u32, u32)> {
+    if !fields {
+        let step = region_step(area, scale);
+        return Some((step, step));
+    }
+    if scale < 3. || area.height == 0 {
+        return None;
+    }
+    // region_samples includes the clipped right edge even when it
+    // misses the sampling lattice. Reserve one visit per row for it.
+    let columns = (256u32 * 256 / area.height).checked_sub(1)?;
+    if columns == 0 {
+        return None;
+    }
+    let step = area
+        .width
+        .div_ceil(columns)
+        .max(4)
+        .checked_next_power_of_two()?;
+    Some((step, 1))
+}
+
 /// Visit both clipped edges of the viewport. The previous sample lets a
 /// variable-size region draw only once, even with an unaligned crop.
 fn region_samples(start: u32, length: u32, step: u32) -> impl Iterator<Item = (u32, u32)> {
@@ -451,14 +476,16 @@ fn paint_regions(
                 }
             }
         }
-        if video.blocks == BlockOverlay::Grid {
-            let step = region_step(area, image.scale);
-            for (top, y) in region_samples(area.y, area.height, step) {
-                for (left, x) in region_samples(area.x, area.width, step) {
+        if video.blocks == BlockOverlay::Grid
+            && let Some((sx, sy)) = grid_steps(area, image.scale, probe.interleaved_fields())
+        {
+            for (top, y) in region_samples(area.y, area.height, sy) {
+                for (left, x) in region_samples(area.x, area.width, sx) {
                     let draw = |window: &mut Window, rect: BlockRect, color: Hsla| {
                         if rect.x.max(area.x) >= left
                             && rect.y.max(area.y) >= top
-                            && rect.width.min(rect.height) >= step
+                            && rect.width >= sx
+                            && rect.height >= sy
                         {
                             window.paint_quad(outline(
                                 image.block_bounds(rect),
@@ -1069,6 +1096,31 @@ mod tests {
             distribution_summary(BlockOverlay::Motion, stats),
             t!("video_all_static", count = 7)
         );
+    }
+
+    #[test]
+    fn field_grid_preserves_both_parities_and_clipped_rows_without_a_full_image_scan() {
+        let area = BlockRect {
+            x: 17,
+            y: 9,
+            width: 603,
+            height: 359,
+        };
+        let (sx, sy) = grid_steps(area, 4., true).unwrap();
+        assert_eq!((sx, sy), (4, 1));
+        let rows = region_samples(area.y, area.height, sy);
+        assert!(rows.eq((9..368).map(|y| (y, y))));
+        assert_eq!(grid_steps(area, 1., true), None);
+        assert_eq!(grid_steps(area, 4., false), Some((4, 4)));
+        let large = BlockRect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let (sx, sy) = grid_steps(large, 3., true).unwrap();
+        assert_eq!(sy, 1);
+        assert!(region_samples(0, large.width, sx).count() * large.height as usize <= 65_536);
     }
 
     #[test]

@@ -100,26 +100,31 @@ pub fn playback() -> analyzer_playback::Playback {
     ];
     static AUDIOS: &[AudioProvider] = &[
         AudioProvider {
+            independent_substream: None,
             codec: MP3_ID,
             inspect_unit: Some(mp3::inspect_unit),
             create: || Box::<Mp3Decoder>::default(),
         },
         AudioProvider {
+            independent_substream: None,
             codec: AC3_ID,
             inspect_unit: Some(ac3::inspect_unit),
             create: || Box::<Ac3Decoder>::default(),
         },
         AudioProvider {
+            independent_substream: Some(0),
             codec: EAC3_ID,
             inspect_unit: Some(ac3::inspect_enhanced),
             create: || Box::new(Ac3Decoder::enhanced()),
         },
         AudioProvider {
+            independent_substream: None,
             inspect_unit: Some(aac::inspect_unit),
             codec: AAC_ID,
             create: || Box::<AacDecoder>::default(),
         },
         AudioProvider {
+            independent_substream: None,
             inspect_unit: Some(opus::inspect_unit),
             codec: OPUS_ID,
             create: || Box::<OpusDecoder>::default(),

@@ -40,6 +40,40 @@ fn offsets(values: impl Iterator<Item = f64>) -> Result<Value, ProbeError> {
     )
 }
 
+fn alpha_row(
+    a: &analyzer_playback::DecodedVideoFrame,
+    b: &analyzer_playback::DecodedVideoFrame,
+) -> Result<Option<Value>, ProbeError> {
+    let left = a.planes.alpha();
+    let right = b.planes.alpha();
+    let mut row = json!({
+        "plane":"A", "width":a.width(), "height":a.height(),
+        "left_bit_depth":left.map(|p| p.0), "right_bit_depth":right.map(|p| p.0),
+        "difference":null, "native_difference":null,
+    });
+    let status = match (left, right) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => "left_only",
+        (None, Some(_)) => "right_only",
+        (Some((da, x)), Some((db, y))) => {
+            let preview = |value, bit_depth| {
+                f64::from(analyzer_playback::AlphaSample { value, bit_depth }.to_u8())
+            };
+            let pairs = || x.iter().copied().zip(y.iter().copied());
+            row["difference"] = offsets(pairs().map(|(x, y)| preview(y, db) - preview(x, da)))?;
+            if da == db {
+                row["native_difference"] =
+                    offsets(pairs().map(|(x, y)| f64::from(y) - f64::from(x)))?;
+                "paired"
+            } else {
+                "bit_depth_mismatch"
+            }
+        }
+    };
+    row["status"] = status.into();
+    Ok(Some(row))
+}
+
 pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError> {
     let frame = |source: &AnalysisSession, id: FrameId| {
         let target = Target::resolve(
@@ -89,6 +123,9 @@ pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError
             json!({"plane":a.component_name(component),"width":w,"height":h,"difference":preview,"native_difference":native}),
         );
     }
+    if let Some(row) = alpha_row(&a, &b)? {
+        rows.push(row);
+    }
     Ok(Report::new(
         "compare.frames",
         Some(s.left),
@@ -128,11 +165,14 @@ pub(super) fn audio(
         )?;
         rows.push(json!({"channel":channel,"speaker":a.layout.label(channel),"difference":stats}));
     }
-    Ok(Report::new(
+    let mut report = Report::new(
         "compare.audio",
         Some(s.left),
         json!({"from_us":range.start,"to_us":range.end,
         "left_track":left.track_id,"right_track":right.track_id, "left_record":left.id,"right_record":right.id}),
         json!({"measurement":"native_f32","sample_rate":a.sample_rate,"rows":rows}),
-    ))
+    );
+    audio::decode::describe_pcm(&mut report.data, "left_pcm_scope", left);
+    audio::decode::describe_pcm(&mut report.data, "right_pcm_scope", right);
+    Ok(report)
 }
