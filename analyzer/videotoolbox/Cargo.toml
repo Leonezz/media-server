@@ -10,6 +10,7 @@ repository.workspace = true
 analyzer-core.workspace = true
 analyzer-inputs.workspace = true
 analyzer-playback.workspace = true
+codec-prores.workspace = true
 yams-diagnostics.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

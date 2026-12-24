@@ -57,6 +57,26 @@ pub fn prores_framing(unit: &crate::SubUnit) -> Option<ProResFraming> {
     }
 }
 
+/// Read the bounded header using the representation chosen by the file reader.
+/// A sample split into multiple units cannot be submitted as one picture.
+pub fn indexed_prores_header(
+    session: &crate::AnalysisSession,
+    id: FrameId,
+) -> Option<(ProResFraming, codec_prores::FrameHeader)> {
+    let frame = session.frame(id)?;
+    let units = session.sub_units_of(id);
+    let [unit] = units.as_slice() else {
+        return None;
+    };
+    if frame.codec != codecs::PRORES || unit.byte_range != frame.payload_range {
+        return None;
+    }
+    let framing = prores_framing(unit)?;
+    let raw = session.source.slice_bytes(unit.byte_range.clone()).ok()?;
+    let header = ProResFrame::header_from_record(&raw, framing).ok()?;
+    Some((framing, header))
+}
+
 fn shape(framing: Framing) -> ProResFraming {
     match framing {
         Framing::Unit => ProResFraming::Body,

@@ -80,7 +80,15 @@ pub struct MatroskaSample {
     pub duration_ns: Option<u64>,
     pub discard_padding_ns: i64,
     pub length_size: Option<u8>,
+    prores: Option<mp4_formats::boxes::ProResSampleEntryKind>,
     pub(crate) audible: Option<crate::audio::recorded::Audible>,
+}
+
+impl MatroskaSample {
+    /// The track's validated FourCC at this block, including CodecState.
+    pub fn prores_format(&self) -> Option<[u8; 4]> {
+        Some(self.prores?.fourcc().0)
+    }
 }
 
 #[derive(Debug, Clone, Default)]

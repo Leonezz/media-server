@@ -4,7 +4,7 @@
 mod av1;
 mod color;
 pub use color::{av1_signal, h26x_signal, indexed_video_color, prores_signal, vp9_signal};
-pub use prores::prores_framing;
+pub use prores::{indexed_prores_header, prores_framing};
 pub use vp::Vp9Restart;
 mod demuxed;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};

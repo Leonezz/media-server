@@ -365,3 +365,24 @@ fn display_header_shares_the_bounded_record_grammar_without_reading_picture_data
         Err(ProResError::Wire(WireCodecError::TrailingBytes(48)))
     ));
 }
+
+#[test]
+fn a_body_for_a_frame_consumer_keeps_its_original_byte_coordinates() {
+    let body = &ONE[8..];
+    let prefix = ProResFrame::prefix_for_body(body.len()).unwrap();
+    assert_eq!(prefix, ONE[..8]);
+    let raw = [prefix.as_slice(), body].concat();
+    let report = ProResFrame::inspect_bytes(Bytes::from(raw));
+    assert_eq!(report.parsed.unwrap().frame_size as usize, ONE.len());
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("frame_identifier")
+            .unwrap()
+            .span
+            .byte_range(),
+        4..8
+    );
+    assert!(ProResFrame::prefix_for_body(19).is_err());
+    assert!(ProResFrame::prefix_for_body(usize::MAX).is_err());
+}

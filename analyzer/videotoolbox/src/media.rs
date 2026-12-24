@@ -51,6 +51,20 @@ pub(super) fn format(
                 )
             }
         }
+        Description::Bare { width, height } => {
+            // SAFETY: The validated FourCC and dimensions fully describe
+            // this intraframe stream. No pointers into the track escape.
+            unsafe {
+                CMVideoFormatDescriptionCreate(
+                    None,
+                    u32::from_be_bytes(request.key.format),
+                    *width,
+                    *height,
+                    None,
+                    NonNull::from(&mut raw),
+                )
+            }
+        }
         Description::Private {
             atom,
             data,
@@ -85,7 +99,9 @@ pub(super) fn format(
     let format = unsafe { owned(raw.cast_mut())? };
     // SAFETY: This is an immutable video format created by the bridge above.
     let dims = unsafe { CMVideoFormatDescriptionGetDimensions(&format) };
-    if !valid_size(dims.width, dims.height) {
+    if !valid_size(dims.width, dims.height)
+        || !request.key.output.accepts_size(dims.width, dims.height)
+    {
         return Err(Failure::Dimensions);
     }
     Ok(format)
@@ -99,7 +115,8 @@ pub(super) fn sample(
     format: &CMVideoFormatDescription,
     data: &Sample<'_>,
 ) -> Result<(CFRetained<CMSampleBuffer>, CMTime), Failure> {
-    let len = data.bytes.len();
+    let prefix = data.prefix.as_ref().map_or(&[][..], |p| p.as_slice());
+    let len = prefix.len() + data.bytes.len();
     let mut block = ptr::null_mut();
     // SAFETY: Null storage selects a CoreMedia allocation of exactly len bytes.
     let status = unsafe {
@@ -118,12 +135,23 @@ pub(super) fn sample(
     check("allocate", status)?;
     // SAFETY: The block comes from the successful Create call above.
     let block = unsafe { owned(block)? };
-    // SAFETY: Both ranges have len bytes and do not overlap. CoreMedia
-    // copies from a const source pointer.
-    let status = unsafe {
-        CMBlockBuffer::replace_data_bytes(NonNull::from(&data.bytes[0]).cast(), &block, 0, len)
-    };
-    check("copy", status)?;
+    // Complete a body-only sample directly in CoreMedia storage. The
+    // stored payload and all of its physical ranges remain untouched.
+    for (offset, bytes) in [(0, prefix), (prefix.len(), data.bytes)] {
+        if let Some(first) = bytes.first() {
+            // SAFETY: Each source lives through its synchronous copy. The
+            // disjoint destination ranges exactly cover the allocation.
+            let status = unsafe {
+                CMBlockBuffer::replace_data_bytes(
+                    NonNull::from(first).cast(),
+                    &block,
+                    offset,
+                    bytes.len(),
+                )
+            };
+            check("copy", status)?;
+        }
+    }
     let mut raw = ptr::null_mut();
     // SAFETY: PTS and any known DTS are finite nanoseconds. There is one
     // indexed sample and the timing and size arrays each have one element.

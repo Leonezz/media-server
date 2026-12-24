@@ -83,13 +83,7 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
     match session.frame(id)?.codec.id()? {
         codecs::AVC_ID | codecs::HEVC_ID => session.picture_references(id)?.color,
         codecs::PRORES_ID => {
-            let units = session.sub_units_of(id);
-            let [unit] = units.as_slice() else {
-                return None;
-            };
-            let framing = super::prores_framing(unit)?;
-            let raw = session.source.slice_bytes(unit.byte_range.clone()).ok()?;
-            let header = codec_prores::ProResFrame::header_from_record(&raw, framing).ok()?;
+            let (_, header) = super::indexed_prores_header(session, id)?;
             Some(prores_signal(&header))
         }
         codecs::AV1_ID => {

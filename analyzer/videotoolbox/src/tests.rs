@@ -367,3 +367,122 @@ fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc(
         assert_eq!(next.samples[0].bytes, key);
     }
 }
+
+fn prores_samples(tag: &[u8; 4], width: u8) -> analyzer_core::AnalysisSession {
+    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
+    entry.extend(element(&[0x86], b"V_PRORES"));
+    entry.extend(element(&[0x63, 0xa2], tag));
+    entry.extend(element(&[0xe0], &[0xb0, 0x81, width, 0xba, 0x81, 160]));
+    let mut data = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
+    data.extend(element(
+        &[0x16, 0x54, 0xae, 0x6b],
+        &element(&[0xae], &entry),
+    ));
+    data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x80");
+    // A 160x160 grey frame with one macroblock per slice. The first two
+    // samples differ only in framing. The last adds a lossless alpha run
+    // of 0x3fff over each macroblock, independently of the colour depth.
+    let opaque = &[0x30, 5, 0, 2, 0, 2, 0x82, 0x30, 0x82, 0x30, 0x82, 0x30][..];
+    let alpha = &[
+        0x40, 5, 0, 2, 0, 2, 0, 2, 0x82, 0x30, 0x82, 0x30, 0x82, 0x30, 0xa0, 0, 0, 0x7f, 0x80,
+    ][..];
+    for (i, slice) in [opaque, opaque, alpha].into_iter().enumerate() {
+        let mut body = vec![
+            0,
+            20,
+            0,
+            1,
+            b't',
+            b'e',
+            b's',
+            b't',
+            0,
+            160,
+            0,
+            160,
+            0xc0,
+            0x13,
+            1,
+            1,
+            1,
+            if i == 2 { 2 } else { 0 },
+            0,
+            0,
+            0x40,
+        ];
+        let len = 8 + 100 * (2 + slice.len() as u32);
+        body.extend(len.to_be_bytes());
+        body.extend([0, 100, 0]);
+        body.extend([0, slice.len() as u8].repeat(100));
+        body.extend(slice.repeat(100));
+        let mut block = vec![0x81, 0, i as u8, 0x80];
+        if i == 1 {
+            block.extend((body.len() as u32 + 8).to_be_bytes());
+            block.extend(b"icpf");
+        }
+        block.extend(body);
+        data.extend(element(&[0xa3], &block));
+    }
+    Inputs::from_bytes("frame.mkv", data.into(), None).unwrap()
+}
+
+#[test]
+fn prores_replay_preserves_stored_bytes_and_reopens_for_alpha() {
+    let s = prores_samples(b"ap4h", 160);
+    let request = |id| Request::new(&s, FrameId(id)).unwrap();
+    let first = request(0).plan(None, &mut || false).unwrap();
+    let next = request(1)
+        .plan(Some(first.position), &mut || false)
+        .unwrap();
+    assert!(next.resume);
+    let alpha = request(2).plan(Some(next.position), &mut || false).unwrap();
+    assert!(!alpha.resume);
+    assert_eq!(alpha.samples.len(), 1);
+    let body = &first.samples[0];
+    assert_eq!(body.bytes, &next.samples[0].bytes[8..]);
+    assert_eq!(body.prefix.unwrap(), next.samples[0].bytes[..8]);
+    assert_eq!(next.samples[0].prefix, None);
+    assert_eq!(
+        body.bytes,
+        s.source.slice(s.frames[0].payload_range.clone()).unwrap()
+    );
+    assert!(Request::new(&prores_samples(b"apcn", 160), FrameId(0)).is_none());
+    assert!(Request::new(&prores_samples(b"ap4h", 161), FrameId(0)).is_none());
+}
+
+#[test]
+#[ignore = "requires Metal and hardware ProRes 4444"]
+fn hardware_prores_keeps_independent_alpha_on_seek_and_resize() {
+    let s = prores_samples(b"ap4h", 160);
+    let mut renderer = super::Renderer::default();
+    for (id, side, a) in [
+        (0, 16, 255),
+        (1, 16, 255),
+        (2, 16, 64),
+        (0, 7, 255),
+        (2, 7, 64),
+    ] {
+        let request = Request::new(&s, FrameId(id)).unwrap();
+        let replay = request
+            .plan(renderer.active.as_ref().map(|(p, _)| *p), &mut || false)
+            .unwrap();
+        let (w, h, image) = renderer
+            .replay(
+                &request,
+                replay,
+                DisplayBounds::new(side, side),
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                &mut || false,
+            )
+            .unwrap_or_else(|e| panic!("record {id}: {e:?}"))
+            .into_bgra();
+        assert_eq!((w, h), (side, side));
+        for pixel in image.as_chunks::<4>().0 {
+            assert_eq!(pixel[3], a);
+            assert!(
+                pixel[..3].iter().all(|v| (129..=131).contains(v)),
+                "{pixel:?}"
+            );
+        }
+    }
+}

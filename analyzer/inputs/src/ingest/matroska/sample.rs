@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use matroska_formats::{Frames, Lacing};
+use mp4_formats::{boxes::ProResSampleEntryKind, fourcc::FourCC};
 
 use crate::{
     CodecKind, FrameKind, MediaFrame, MediaTrack, SubUnitId, TrackCapabilities,
@@ -30,6 +31,7 @@ pub(super) struct State {
     codec: CodecKind,
     configuration: Option<FrameId>,
     length_size: Option<u8>,
+    prores: Option<ProResSampleEntryKind>,
     invalid: bool,
     limit: Option<TrackCapabilityReason>,
     gop: u32,
@@ -39,7 +41,7 @@ pub(super) struct State {
 
 // A transformed track is inspectable, but the stored bytes cannot be
 // passed verbatim to this codec. Keep the original CodecID on Track.
-fn codec(track: &Track, private: Option<&[u8]>) -> CodecKind {
+fn codec(track: &Track, prores: Option<ProResSampleEntryKind>) -> CodecKind {
     let opaque = || CodecKind::Unknown(track.codec_id.clone());
     if track.content_encodings.is_some() {
         return opaque();
@@ -48,7 +50,7 @@ fn codec(track: &Track, private: Option<&[u8]>) -> CodecKind {
         (1, "V_MPEG4/ISO/AVC") => AVC,
         (1, "V_MPEGH/ISO/HEVC") => HEVC,
         (1, "V_AV1") => AV1,
-        (1, "V_PRORES") if private.is_some_and(prores_tag) => PRORES,
+        (1, "V_PRORES") if prores.is_some() => PRORES,
         (1, "V_VP8") => VP8,
         (1, "V_VP9") => VP9,
         (2, "A_AAC") => AAC,
@@ -60,12 +62,8 @@ fn codec(track: &Track, private: Option<&[u8]>) -> CodecKind {
     }
 }
 
-fn prores_tag(raw: &[u8]) -> bool {
-    use mp4_formats::{boxes::ProResSampleEntryKind, fourcc::FourCC};
-    raw.try_into()
-        .ok()
-        .and_then(|tag| ProResSampleEntryKind::from_fourcc(FourCC::new(tag)))
-        .is_some()
+fn prores_tag(raw: &[u8]) -> Option<ProResSampleEntryKind> {
+    ProResSampleEntryKind::from_fourcc(FourCC::new(raw.try_into().ok()?))
 }
 
 /// V_PRORES may omit the complete sample envelope. Leave the bytes and
@@ -127,7 +125,10 @@ pub(super) fn prepare(
             .codec_private
             .as_ref()
             .and_then(|r| bytes.get(absolute(decl.start, r.clone())));
-        let codec = codec(track, private);
+        let prores = private
+            .filter(|_| track.codec_id == "V_PRORES")
+            .and_then(prores_tag);
+        let codec = codec(track, prores);
         draft.tracks.push(describe(id, codec.clone(), track));
         let known = codec.id().is_some();
         let reason = if track.content_encodings.is_some() {
@@ -158,6 +159,7 @@ pub(super) fn prepare(
             codec,
             configuration: None,
             length_size: None,
+            prores,
             invalid: required,
             limit: None,
             gop: 0,
@@ -245,7 +247,8 @@ impl State {
             if has_config(&self.codec) {
                 self.configure(draft, records, bytes, packet, range)?;
             } else if self.codec.id() == Some(PRORES_ID) {
-                self.invalid = !bytes.get(range).is_some_and(prores_tag);
+                self.prores = bytes.get(range).and_then(prores_tag);
+                self.invalid = self.prores.is_none();
             }
         }
         let count = data.block.frames.len();
@@ -318,6 +321,7 @@ impl State {
                 duration_ns: stamp.duration_ns,
                 discard_padding_ns: data.discard_padding_ns,
                 length_size: self.length_size,
+                prores: self.prores,
             };
             if let Some(time) = stamp.time {
                 draft.frame_times.insert(id, time);

@@ -12,8 +12,8 @@ use analyzer_playback::{ColorConversion, DisplayMapping, display::DisplayBounds}
 
 use super::{Failure, media::valid_size};
 
-#[derive(Clone, Copy)]
-struct Format {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Format {
     code: u32,
     depth: u32,
     full: bool,
@@ -21,6 +21,10 @@ struct Format {
 }
 
 impl Format {
+    pub const X422: Self = Self::new(b"x422", 10, false, [1, 0]);
+    pub const SV44: Self = Self::new(b"sv44", 16, false, [0, 0]);
+    pub const S4AS: Self = Self::new(b"s4as", 16, false, [0, 0]);
+
     const fn new(code: &[u8; 4], depth: u32, full: bool, shift: [u32; 2]) -> Self {
         Self {
             code: u32::from_be_bytes(*code),
@@ -38,7 +42,7 @@ const FORMATS: [Format; 12] = [
     Format::new(b"420f", 8, true, [1, 1]),
     Format::new(b"x420", 10, false, [1, 1]),
     Format::new(b"xf20", 10, true, [1, 1]),
-    Format::new(b"x422", 10, false, [1, 0]),
+    Format::X422,
     Format::new(b"xf22", 10, true, [1, 0]),
     Format::new(b"422v", 8, false, [1, 0]),
     Format::new(b"422f", 8, true, [1, 0]),
@@ -48,8 +52,37 @@ const FORMATS: [Format; 12] = [
     Format::new(b"444f", 8, true, [0, 0]),
 ];
 
-pub(super) fn formats() -> CFRetained<CFArray<CFNumber>> {
-    CFArray::from_retained_objects(&FORMATS.map(|format| CFNumber::new_i32(format.code as i32)))
+/// Some codecs require a particular depth or a separate alpha plane.
+/// Negotiate and verify the same contract for every output image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Output {
+    Native,
+    Exact(Format, [u16; 2]),
+}
+
+impl Output {
+    pub fn formats(self) -> CFRetained<CFArray<CFNumber>> {
+        let number = |format: Format| CFNumber::new_i32(format.code as i32);
+        match self {
+            Self::Native => CFArray::from_retained_objects(&FORMATS.map(number)),
+            Self::Exact(format, _) => CFArray::from_retained_objects(&[number(format)]),
+        }
+    }
+
+    pub fn accepts_size(self, width: i32, height: i32) -> bool {
+        match self {
+            Self::Native => true,
+            Self::Exact(_, size) => size.map(i32::from) == [width, height],
+        }
+    }
+
+    fn resolve(self, code: u32) -> Result<Format, Failure> {
+        match self {
+            Self::Native => FORMATS.into_iter().find(|f| f.code == code),
+            Self::Exact(format, _) => (format.code == code).then_some(format),
+        }
+        .ok_or(Failure::PixelFormat)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -71,47 +104,55 @@ const _: () = assert!(size_of::<Program>() == 64);
 
 pub(super) struct Surface {
     pub planes: [Plane; 2],
+    pub alpha: Option<Plane>,
     pub program: Program,
 }
 
 impl Surface {
     pub fn new(
         buffer: &CVPixelBuffer,
+        output: Output,
         color: ColorConversion,
         bounds: DisplayBounds,
     ) -> Result<Self, Failure> {
         let code = CVPixelBufferGetPixelFormatType(buffer);
         let width = CVPixelBufferGetWidth(buffer);
         let height = CVPixelBufferGetHeight(buffer);
-        if CVPixelBufferGetPlaneCount(buffer) != 2 {
-            return Err(Failure::PixelFormat);
-        }
-        let planes = [0, 1].map(|i| {
-            (
+        let count = CVPixelBufferGetPlaneCount(buffer);
+        let mut planes = [(0, 0); 3];
+        let planes = planes.get_mut(..count).ok_or(Failure::PixelFormat)?;
+        for (i, plane) in planes.iter_mut().enumerate() {
+            *plane = (
                 CVPixelBufferGetWidthOfPlane(buffer, i),
                 CVPixelBufferGetHeightOfPlane(buffer, i),
-            )
-        });
-        Self::checked(code, (width, height), planes, color, bounds)
+            );
+        }
+        Self::checked(output, code, (width, height), planes, color, bounds)
     }
 
     fn checked(
+        output: Output,
         code: u32,
         (width, height): (usize, usize),
-        planes: [(usize, usize); 2],
+        planes: &[(usize, usize)],
         color: ColorConversion,
         bounds: DisplayBounds,
     ) -> Result<Self, Failure> {
-        let f = FORMATS
-            .iter()
-            .find(|f| f.code == code)
-            .ok_or(Failure::PixelFormat)?;
-        if width > 8192 || height > 8192 || !valid_size(width as i32, height as i32) {
+        let f = output.resolve(code)?;
+        let alpha = f == Format::S4AS;
+        if planes.len() != 2 + usize::from(alpha) {
+            return Err(Failure::PixelFormat);
+        }
+        if width > 8192
+            || height > 8192
+            || !valid_size(width as i32, height as i32)
+            || !output.accepts_size(width as i32, height as i32)
+        {
             return Err(Failure::Dimensions);
         }
         let [sx, sy] = f.shift;
         let chroma = (width.div_ceil(1 << sx), height.div_ceil(1 << sy));
-        if planes != [(width, height), chroma] {
+        if planes[..2] != [(width, height), chroma] || (alpha && planes[2] != (width, height)) {
             return Err(Failure::Dimensions);
         }
         let (w, h) = bounds
@@ -158,9 +199,14 @@ impl Surface {
                     format: uv,
                 },
             ],
+            alpha: alpha.then_some(Plane {
+                width,
+                height,
+                format: MTLPixelFormat::R16Unorm,
+            }),
             program: Program {
                 output: [w, h, f.depth, mapping],
-                input: [sx, sy, u32::from(f.full), 0],
+                input: [sx, sy, u32::from(f.full), u32::from(alpha)],
                 chroma: chroma_coefficients,
                 luma: [kr, kb, 0., 0.],
             },
@@ -176,9 +222,10 @@ mod tests {
 
     fn program(code: &[u8; 4], uv: (usize, usize), color: VideoColor) -> Result<Program, Failure> {
         Surface::checked(
+            Output::Native,
             u32::from_be_bytes(*code),
             (65, 49),
-            [(65, 49), uv],
+            &[(65, 49), uv],
             ColorConversion::new(color, DefaultMatrix::Bt709),
             DisplayBounds::new(24, 24),
         )
@@ -205,6 +252,43 @@ mod tests {
     }
 
     #[test]
+    fn exact_output_requires_the_promised_depth_geometry_and_opacity() {
+        let check = |required, actual: Format, planes: &[(usize, usize)]| {
+            Surface::checked(
+                Output::Exact(required, [65, 49]),
+                actual.code,
+                (65, 49),
+                planes,
+                ColorConversion::new(VideoColor::default(), DefaultMatrix::Bt709),
+                DisplayBounds::new(24, 24),
+            )
+        };
+        let planes = [(65, 49); 3];
+        let alpha = check(Format::S4AS, Format::S4AS, &planes).unwrap();
+        assert_eq!(alpha.program.input, [0, 0, 0, 1]);
+        assert_eq!(alpha.program.output[2], 16);
+        assert_eq!(alpha.alpha.unwrap().format, MTLPixelFormat::R16Unorm);
+        let opaque = check(Format::SV44, Format::SV44, &planes[..2]).unwrap();
+        assert!(opaque.alpha.is_none());
+        assert!(matches!(
+            check(Format::S4AS, Format::SV44, &planes[..2]),
+            Err(Failure::PixelFormat)
+        ));
+        assert!(matches!(
+            check(Format::S4AS, Format::S4AS, &planes[..2]),
+            Err(Failure::PixelFormat)
+        ));
+        assert!(matches!(
+            check(Format::S4AS, Format::S4AS, &[(65, 49), (65, 49), (64, 49)]),
+            Err(Failure::Dimensions)
+        ));
+        assert!(matches!(
+            Output::Native.resolve(Format::S4AS.code),
+            Err(Failure::PixelFormat)
+        ));
+    }
+
+    #[test]
     fn decline_ambiguous_layouts_ranges_and_unsupported_transforms() {
         let yuv = VideoColor::new(9, 18, 9, false);
         assert!(matches!(
@@ -224,9 +308,10 @@ mod tests {
         for dimensions in [(0, 0), (8192, 8192), (usize::MAX, 1)] {
             assert!(matches!(
                 Surface::checked(
+                    Output::Native,
                     u32::from_be_bytes(*b"420v"),
                     dimensions,
-                    [dimensions; 2],
+                    &[dimensions; 2],
                     ColorConversion::new(yuv, DefaultMatrix::Bt709),
                     DisplayBounds::new(64, 64)
                 ),

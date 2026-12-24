@@ -10,6 +10,7 @@ use crate::{
 };
 
 const PREFIX: usize = 8;
+const IDENTIFIER: [u8; 4] = *b"icpf";
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 
 /// The enclosing format decides whether the length and identifier are
@@ -35,17 +36,30 @@ pub struct ProResFrame {
 }
 
 impl ProResFrame {
+    /// Prefix for a bounded body when a consumer requires a complete frame.
+    /// This describes the envelope only. It never changes the stored body.
+    pub fn prefix_for_body(len: usize) -> Result<[u8; PREFIX], ProResError> {
+        bounded("frame body bytes", len, MAX_FRAME - PREFIX)?;
+        let size = Self::checked_size((len + PREFIX) as u32)?;
+        let mut prefix = [0; PREFIX];
+        prefix[..4].copy_from_slice(&size.to_be_bytes());
+        prefix[4..].copy_from_slice(&IDENTIFIER);
+        Ok(prefix)
+    }
+
+    fn checked_size(n: u32) -> Result<u32, ProResError> {
+        bounded("frame bytes", n as usize, MAX_FRAME)?;
+        if n < 28 {
+            return Err(invalid("frame_size", n));
+        }
+        Ok(n)
+    }
+
     fn prefix(c: &mut impl ByteCursor) -> Result<u32, ProResError> {
         let f = Self::F;
-        let size = c.try_map_u32_be(f.frame_size, |n| {
-            bounded("frame bytes", n as usize, MAX_FRAME)?;
-            if n < 28 {
-                return Err(invalid("frame_size", n));
-            }
-            Ok(n)
-        })?;
+        let size = c.try_map_u32_be(f.frame_size, Self::checked_size)?;
         c.try_map_u32_be(f.frame_identifier, |v| {
-            if v != u32::from_be_bytes(*b"icpf") {
+            if v != u32::from_be_bytes(IDENTIFIER) {
                 return Err(invalid("frame_identifier", v));
             }
             Ok(v)

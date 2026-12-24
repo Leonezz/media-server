@@ -6,7 +6,7 @@ using namespace metal;
 
 struct Program {
     uint4 output; // width, height, depth, mapping
-    uint4 input;  // horizontal and vertical chroma shift, full range, reserved
+    uint4 input;  // horizontal and vertical chroma shift, full range, has alpha
     int4 chroma;  // fixed-point Rv, Gu, Gv, Bu from YuvMatrix
     float4 luma;  // Kr, Kb, reserved, reserved
 };
@@ -93,6 +93,7 @@ static float3 to_srgb(float3 v, uint mapping) {
 
 kernel void preview(texture2d<float, access::read> y [[texture(0)]],
                     texture2d<float, access::read> cbcr [[texture(1)]],
+                    texture2d<float, access::read> alpha [[texture(2)]],
                     device uchar4 *bgra [[buffer(0)]],
                     constant Program &p [[buffer(1)]],
                     uint2 dest [[thread_position_in_grid]]) {
@@ -101,8 +102,10 @@ kernel void preview(texture2d<float, access::read> y [[texture(0)]],
     uint2 src = ((2 * dest + 1) * size) / (2 * p.output.xy);
     float3 sample = float3(y.read(src).r, cbcr.read(src >> p.input.xy).rg);
     // P010 stores the ten significant bits in the upper part of each word.
-    float3 code = round(sample * (p.output.z == 10 ? 65535.f / 64.f : 255.f));
+    float scale = p.output.z == 8 ? 255.f : (p.output.z == 10 ? 65535.f / 64.f : 65535.f);
+    float3 code = round(sample * scale);
     float3 rgb = p.output.w == 0 ? matrix_rgb(int3(code), p) :
                  to_srgb(nonlinear_rgb(code, p), p.output.w);
-    bgra[dest.y * p.output.x + dest.x] = uchar4(uchar3(clamp(rgb.bgr, 0.f, 255.f)), 255);
+    uchar a = p.input.w ? uchar(round(alpha.read(src).r * 255.f)) : 255;
+    bgra[dest.y * p.output.x + dest.x] = uchar4(uchar3(clamp(rgb.bgr, 0.f, 255.f)), a);
 }

@@ -783,9 +783,11 @@ even when the platform reports different colour tags. Use the active ISO
 sample entry or Matroska codec record. A VP9 keyframe can initialize
 its own WebM replay without turning a derived vpcC into a source record.
 Matroska uses the signed presentation timestamp and has no implied DTS.
-The macOS backend requests 8- or
-10-bit bi-planar images and holds both Core Video texture views until Metal
-completes the conversion. The GPU writes a size-bounded BGRA image. Only a
+The macOS backend accepts 8- or 10-bit bi-planar images for AVC, HEVC,
+AV1 and VP9. For ProRes, match the FourCC and picture header. Request
+10-bit 4:2:2 or 16-bit 4:4:4 surfaces and require a separate full-range
+alpha plane when signalled. Complete body-only records in CoreMedia's
+buffer. Hold all Core Video texture views until Metal completes the conversion. The GPU writes a size-bounded BGRA image. Only a
 copy of that image crosses the worker boundary. Any failure discards the
 resume point and leaves the native path available. The backend never
 publishes a decoded sample or an analysis result.

@@ -171,7 +171,7 @@ impl Renderer {
         check()?;
         let image = decoder.submit(target, true)?.ok_or(Failure::Dropped)?;
         check()?;
-        let surface = surface::Surface::new(&image, request.color(), bounds)?;
+        let surface = surface::Surface::new(&image, request.key.output, request.color(), bounds)?;
         let converter = match &mut self.converter {
             Some(c) => c,
             slot @ None => slot.insert(metal::Converter::new()?),

@@ -7,6 +7,8 @@ use analyzer_core::{
 use analyzer_inputs::{DecoderParameters, codecs};
 use analyzer_playback::MAX_ANALYSIS_RECORDS;
 
+use super::surface::Output;
+
 mod description;
 pub(super) use description::Description;
 
@@ -21,6 +23,7 @@ pub(super) struct Configuration {
     binding: SampleBinding,
     derived_at: Option<FrameId>,
     pub format: [u8; 4],
+    pub output: Output,
 }
 
 pub(super) struct Request<'a> {
@@ -28,12 +31,14 @@ pub(super) struct Request<'a> {
     pub key: Configuration,
     pub description: Description<'a>,
     pub anchor: FrameId,
+    prores: Option<description::ProRes>,
     target: FrameId,
 }
 
 pub(super) struct Sample<'a> {
     pub id: FrameId,
     pub bytes: &'a [u8],
+    pub prefix: Option<[u8; 8]>,
     pub pts: i64,
     pub dts: Option<i64>,
 }
@@ -62,14 +67,15 @@ impl<'a> Request<'a> {
         use analyzer_playback::{ColorConversion, DefaultMatrix};
         let default = match &self.key.format {
             b"avc1" | b"avc3" | b"hvc1" | b"hev1" => DefaultMatrix::Bt709,
+            _ if self.prores.is_some() => DefaultMatrix::Bt709,
             _ => DefaultMatrix::Bt601,
         };
         // Core Video can substitute the container's transfer function even
         // when the coded SPS names a different one. Resolve by record here.
         let coded = self
-            .description
-            .derived()
-            .map(|init| init.color)
+            .prores
+            .map(|p| p.color)
+            .or_else(|| self.description.derived().map(|init| init.color))
             .or_else(|| analyzer_inputs::indexed_video_color(self.session, self.target))
             .unwrap_or_default();
         ColorConversion::new(coded, default).with_container(analyzer_inputs::ingest::video_color(
@@ -94,18 +100,27 @@ impl<'a> Request<'a> {
                 };
                 decode_start?
             }
-            codecs::AV1_ID | codecs::VP9_ID => {
+            codecs::AV1_ID | codecs::VP9_ID | codecs::PRORES_ID => {
                 // Multiple internal actions are fine, multiple outputs are not.
                 let index = session.presentation();
                 let mut displays = index.displays_for_record(target);
                 if displays.next()?.target.is_err() || displays.next().is_some() {
                     return None;
                 }
-                session.nearest_restart_before(target)?
+                if frame.codec == codecs::PRORES {
+                    (frame.kind == FrameKind::VideoKey).then_some(target)?
+                } else {
+                    session.nearest_restart_before(target)?
+                }
             }
             _ => return None,
         };
         let (format, description) = Description::resolve(session, frame, binding, anchor)?;
+        let prores = if frame.codec == codecs::PRORES {
+            Some(description.prores(session, frame, format)?)
+        } else {
+            None
+        };
         let key = Configuration {
             derived_at: description.derived().map(|init| init.keyframe),
             source: session.source_id,
@@ -113,12 +128,14 @@ impl<'a> Request<'a> {
             track: frame.track_id,
             binding,
             format,
+            output: prores.map_or(Output::Native, |p| p.output),
         };
         Some(Self {
             session,
             key,
             description,
             anchor,
+            prores,
             target,
         })
     }
@@ -149,6 +166,7 @@ impl<'a> Request<'a> {
         };
         let count = end.checked_sub(first)?;
         if !(1..=MAX_ANALYSIS_RECORDS).contains(&count)
+            || (self.prores.is_some() && count != 1)
             || (resume.is_none() && ids.get(first) != Some(&self.anchor))
         {
             return None;
@@ -200,13 +218,19 @@ impl<'a> Request<'a> {
                     }
                 }
             }
-            if !intact(frame) || !(1..=MAX_SAMPLE).contains(&frame.payload_range.len()) {
+            let prefix = self.prores.and_then(|p| p.prefix);
+            let len = frame
+                .payload_range
+                .len()
+                .checked_add(prefix.as_ref().map_or(0, |p| p.len()))?;
+            if !intact(frame) || frame.payload_range.is_empty() || len > MAX_SAMPLE {
                 return None;
             }
-            remaining = remaining.checked_sub(frame.payload_range.len())?;
+            remaining = remaining.checked_sub(len)?;
             samples.push(Sample {
                 id,
                 bytes: session.source.as_slice().get(frame.payload_range.clone())?,
+                prefix,
                 pts,
                 dts,
             });

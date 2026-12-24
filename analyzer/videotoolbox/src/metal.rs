@@ -134,6 +134,10 @@ impl Converter {
             let output = self.output.as_ref().ok_or(Failure::Gpu("output"))?;
             let y = self.bind(image, surface.planes[0], 0)?;
             let uv = self.bind(image, surface.planes[1], 1)?;
+            let alpha = surface
+                .alpha
+                .map(|plane| self.bind(image, plane, 2))
+                .transpose()?;
             if cancelled() {
                 return Err(Failure::Cancelled);
             }
@@ -143,11 +147,14 @@ impl Converter {
                 .ok_or(Failure::Gpu("encoder"))?;
             encoder.setComputePipelineState(&self.pipeline);
             // SAFETY: Indices and layouts agree with preview.metal. The
-            // parameter vectors are copied inline. Both texture views and
+            // parameter vectors are copied inline. All texture views and
             // the exclusive output buffer live through completion.
             unsafe {
                 encoder.setTexture_atIndex(Some(&y.texture), 0);
                 encoder.setTexture_atIndex(Some(&uv.texture), 1);
+                // A valid read-only binding is required even on opaque images.
+                let a = alpha.as_ref().unwrap_or(&y);
+                encoder.setTexture_atIndex(Some(&a.texture), 2);
                 encoder.setBuffer_offset_atIndex(Some(output), 0, 0);
                 encoder.setBytes_length_atIndex(
                     NonNull::from(&surface.program).cast(),

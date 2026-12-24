@@ -64,7 +64,7 @@ impl Decoder {
                 &[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder],
                 &[CFBoolean::new(true)],
             );
-            let pixel = super::surface::formats();
+            let pixel = request.key.output.formats();
             let surface = CFDictionary::<CFString, CFType>::empty();
             let attrs = CFDictionary::<CFString, CFType>::from_slices(
                 &[

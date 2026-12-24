@@ -360,6 +360,33 @@ fn prores_private_fourcc_controls_access_and_body_spans_use_stored_bytes() {
         );
         assert_eq!(s.presentation().displays_for_record(f.id).count(), 1);
     }
+    let updated = element(
+        &[0xa0],
+        &[
+            element(&[0xa1], &[&b"\x81\0\x50\0"[..], body].concat()),
+            element(&[0xa4], b"apcn"),
+        ]
+        .concat(),
+    );
+    let next = block(&[&b"\x81\0\x78\x80"[..], body].concat());
+    let s = open_mkv(&[
+        &private(b"apch"),
+        CLUSTER,
+        b"\xe7\x80",
+        &a,
+        &b,
+        &updated,
+        &next,
+    ]);
+    assert_eq!(s.frames.len(), 4);
+    for (i, code) in [b"apch", b"apch", b"apcn", b"apcn"].iter().enumerate() {
+        let id = s.frames[i].id;
+        assert_eq!(s.matroska_sample(id).unwrap().prores_format(), Some(**code));
+        let (framing, header) = crate::indexed_prores_header(&s, id).unwrap();
+        assert_eq!(framing == codec_prores::Framing::Frame, i == 1);
+        assert_eq!(header.horizontal_size, 16);
+    }
+
     for code in [&b"aprh"[..], b"aprn", b"apcx", b"apc"] {
         let s = open_mkv(&[&private(code), CLUSTER, b"\xe7\x80", &a]);
         assert_eq!(s.frames[0].kind, FrameKind::Unit);

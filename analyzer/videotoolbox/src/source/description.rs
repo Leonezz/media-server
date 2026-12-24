@@ -7,6 +7,10 @@ use analyzer_inputs::{
     MatroskaSession, Movie, MovieInventory, codecs, ingest::mp4::Mp4DescriptionStatus,
 };
 
+use codec_prores::{Alpha, Chroma, Framing, ProResFrame};
+
+use crate::surface::{Format, Output};
+
 const MAX_ENTRY: usize = 1 << 20;
 
 fn configuration<'a>(
@@ -34,6 +38,11 @@ pub(crate) struct Derived {
 /// intact in each case. Matroska has no ISO sample-entry header.
 pub(crate) enum Description<'a> {
     Iso(&'a [u8]),
+    /// Matroska V_PRORES has a FourCC, without an initialization atom.
+    Bare {
+        width: i32,
+        height: i32,
+    },
     Private {
         atom: &'static str,
         data: Cow<'a, [u8]>,
@@ -41,6 +50,16 @@ pub(crate) enum Description<'a> {
         width: i32,
         height: i32,
     },
+}
+
+/// The coded picture can change opacity without changing its FourCC.
+/// Keep its colour and input envelope local to this record. Only the
+/// output contract affects reuse of the hardware session.
+#[derive(Clone, Copy)]
+pub(super) struct ProRes {
+    pub output: Output,
+    pub prefix: Option<[u8; 8]>,
+    pub color: VideoColor,
 }
 
 impl<'a> Description<'a> {
@@ -51,11 +70,12 @@ impl<'a> Description<'a> {
         anchor: FrameId,
     ) -> Option<([u8; 4], Self)> {
         if let Some(description) = session.mp4_description(frame.id) {
-            let config = configuration(session, frame, binding)?;
             if description.status != Mp4DescriptionStatus::Supported
                 || description.codec != frame.codec
                 || !(1..=MAX_ENTRY).contains(&description.range.len())
-                || description.record.as_ref()? != &config.payload_range
+                || (frame.codec != codecs::PRORES
+                    && description.record.as_ref()?
+                        != &configuration(session, frame, binding)?.payload_range)
             {
                 return None;
             }
@@ -68,6 +88,9 @@ impl<'a> Description<'a> {
         let height = i32::try_from(video.height).ok()?;
         if video.alpha_mode != 0 || !crate::media::valid_size(width, height) {
             return None;
+        }
+        if frame.codec == codecs::PRORES {
+            return Some((sample.prores_format()?, Self::Bare { width, height }));
         }
         // A WebM VP9 feature list is not a vpcC box. Read only the
         // proven keyframe and keep this configuration local to its GOP.
@@ -125,10 +148,43 @@ impl<'a> Description<'a> {
         ))
     }
 
+    pub(super) fn prores(
+        &self,
+        session: &AnalysisSession,
+        frame: &MediaFrame,
+        format: [u8; 4],
+    ) -> Option<ProRes> {
+        let (framing, header) = analyzer_inputs::indexed_prores_header(session, frame.id)?;
+        let size = [header.horizontal_size, header.vertical_size];
+        let pixel = match (&format, header.chroma, header.alpha) {
+            (b"apco" | b"apcs" | b"apcn" | b"apch", Chroma::Yuv422, Alpha::None) => Format::X422,
+            (b"ap4h" | b"ap4x", Chroma::Yuv444, Alpha::None) => Format::SV44,
+            (b"ap4h" | b"ap4x", Chroma::Yuv444, _) => Format::S4AS,
+            _ => return None,
+        };
+        let prefix = match self {
+            Self::Iso(_) if framing == Framing::Frame => None,
+            Self::Bare { width, height } if [*width, *height] == size.map(i32::from) => {
+                match framing {
+                    Framing::Frame => None,
+                    Framing::Body => {
+                        Some(ProResFrame::prefix_for_body(frame.payload_range.len()).ok()?)
+                    }
+                }
+            }
+            _ => return None,
+        };
+        Some(ProRes {
+            output: Output::Exact(pixel, size),
+            prefix,
+            color: analyzer_inputs::prores_signal(&header),
+        })
+    }
+
     pub(super) fn derived(&self) -> Option<Derived> {
         match self {
             Self::Private { derived, .. } => *derived,
-            Self::Iso(_) => None,
+            Self::Iso(_) | Self::Bare { .. } => None,
         }
     }
 
@@ -148,7 +204,7 @@ impl<'a> Description<'a> {
                     Some(i64::try_from(record.dts_ns).ok()?),
                 ))
             }
-            Self::Private { .. } => {
+            Self::Private { .. } | Self::Bare { .. } => {
                 session.matroska_sample(id)?;
                 let time = session.frame_time(id)?;
                 if time.numerator != 1 || time.denominator != 1_000_000_000 {
