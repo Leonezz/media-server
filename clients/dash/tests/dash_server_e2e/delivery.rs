@@ -2,7 +2,7 @@ use super::*;
 
 async fn pull_segment(
     sink: &mut impl client_utils::sink::FrameSink,
-    malformed_tail: bool,
+    edit: impl FnOnce(&mut Vec<u8>),
 ) -> Result<(), dash_client::errors::DashClientError> {
     let (init, segments) = build_video_only_dash_segments(&[(6, 6)]);
     let manifest = br#"<MPD type="static" minBufferTime="PT1S" profiles="live" mediaPresentationDuration="PT1S">
@@ -10,9 +10,7 @@ async fn pull_segment(
         <SegmentTemplate timescale="1" duration="1" startNumber="1" initialization="init.mp4"
           media="seg-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
     let mut body = segments[0].to_vec();
-    if malformed_tail {
-        body.extend_from_slice(b"\0\0\0\x04moof");
-    }
+    edit(&mut body);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!(
         "http://{}/manifest.mpd",
@@ -42,7 +40,7 @@ async fn pull_segment(
 #[tokio::test]
 async fn ordered_dash_returns_the_first_flush_error_without_polling_the_sink_again() {
     let mut sink = client_utils::sink::FailVideoFlush::default();
-    let result = pull_segment(&mut sink, false).await;
+    let result = pull_segment(&mut sink, |_| {}).await;
     assert!(
         matches!(result, Err(dash_client::errors::DashClientError::ClientUtils(
         client_utils::errors::ClientUtilsError::Io(ref error)
@@ -54,7 +52,7 @@ async fn ordered_dash_returns_the_first_flush_error_without_polling_the_sink_aga
 #[tokio::test]
 async fn ordered_dash_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
     let (mut sink, mut rx) = frame_channel(16);
-    let result = pull_segment(&mut sink, true).await;
+    let result = pull_segment(&mut sink, |body| body.extend_from_slice(b"\0\0\0\x04moof")).await;
     assert!(
         matches!(
             result,
@@ -73,6 +71,27 @@ async fn ordered_dash_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
     }
     assert_eq!(times.len(), 6);
     assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[tokio::test]
+async fn dash_response_ending_after_moof_retains_the_missing_mdat_error() {
+    let (mut sink, _rx) = frame_channel(16);
+    let result = pull_segment(&mut sink, |body| {
+        assert_eq!(&body[4..8], b"moof");
+        let size = u32::from_be_bytes(body[..4].try_into().unwrap()) as usize;
+        assert_eq!(&body[size + 4..size + 8], b"mdat");
+        body.truncate(size);
+    })
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(dash_client::errors::DashClientError::Mp4Adapter(
+                mp4_adapter::errors::Mp4AdapterError::TruncatedFragment { offset }
+            )) if offset > 0
+        ),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -219,7 +238,7 @@ async fn e2e_dash_multi_adaptation_set_query_token_and_truncation_detection() {
     assert!(pulled.iter().any(|f| matches!(f, MediaFrame::Video { .. })));
     assert!(pulled.iter().any(|f| matches!(f, MediaFrame::Audio { .. })));
 
-    // 2. Truncated segment box boundary returns explicit error!
+    // The HTTP body is complete, but the last media box is not.
     let trunc_url = Url::parse(&format!(
         "http://{addr}/trunc_manifest.mpd?token=dash_secret"
     ))
@@ -229,8 +248,13 @@ async fn e2e_dash_multi_adaptation_set_query_token_and_truncation_detection() {
         .pull_into_sink(&trunc_url, &mut sink2)
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        dash_client::errors::DashClientError::Mp4Adapter(_)
-    ));
+    assert!(
+        matches!(
+            err,
+            dash_client::errors::DashClientError::Mp4Adapter(
+                mp4_adapter::errors::Mp4AdapterError::TruncatedBox { offset, buffered }
+            ) if offset + buffered as u64 == (v_init.len() + v_seg.len() - 3) as u64 && buffered > 0
+        ),
+        "{err:?}"
+    );
 }

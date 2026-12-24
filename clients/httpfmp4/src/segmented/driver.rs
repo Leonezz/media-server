@@ -475,13 +475,10 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             }
         }
 
+        // A complete HTTP response can still end inside a box or between
+        // moof and mdat. Empty segments have their own semantics below.
         if !input.demux.is_at_box_boundary() {
-            return Err(
-                HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::InvalidFragment(
-                    "truncated ISO BMFF box at end of segment response".into(),
-                ))
-                .into(),
-            );
+            input.demux.finish_eof()?;
         }
 
         match kind {
