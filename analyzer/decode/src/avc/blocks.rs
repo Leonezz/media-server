@@ -4,15 +4,16 @@
 use std::sync::Arc;
 
 use analyzer_playback::model::{
-    BlockRect, ChromaSample, CoefficientSample, ComponentResidual, MotionVector, PictureGeometry,
-    Prediction, PredictionCell,
+    BlockRect, ChromaSample, CoefficientSample, ComponentResidual, FieldReference, MotionVector,
+    PictureGeometry, Prediction, PredictionCell, SampleRows,
 };
-use codec_h264::decode::{Geometry, Macroblock, Mode, Motion, Rect, SliceInfo};
+use codec_h264::decode::{Geometry, Macroblock, Mode, Motion, Rect, Rows, SliceInfo};
 
-use crate::blocks::{motion_vector, visible_square};
+use crate::blocks::visible_square;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AvcBlock {
+    pub rows: SampleRows,
     pub rect: BlockRect,
     pub cell: BlockRect,
     pub address: u32,
@@ -29,8 +30,8 @@ pub struct AvcBlock {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvcBlockMap {
-    geometry: PictureGeometry,
-    chroma: Option<(u8, u8)>,
+    geometry: Geometry,
+    fields: bool,
     mbs: Arc<[Macroblock]>,
     slices: Arc<[SliceInfo]>,
 }
@@ -52,8 +53,25 @@ pub(super) fn geometry(g: Geometry) -> PictureGeometry {
     }
 }
 
-pub(super) fn vector(m: Motion) -> MotionVector {
-    motion_vector(m.index, m.vector)
+pub(super) fn sampling(rows: Rows) -> SampleRows {
+    match rows {
+        Rows::Frame => SampleRows::Frame,
+        Rows::Top => SampleRows::TopField,
+        Rows::Bottom => SampleRows::BottomField,
+    }
+}
+
+pub(super) fn vector(rows: Rows, m: Motion) -> MotionVector {
+    MotionVector {
+        ref_idx: m.index,
+        dx: m.vector[0],
+        dy: m.vector[1],
+        field: rows.field().then(|| FieldReference {
+            slot: rows.slot(m.index),
+            source: sampling(rows),
+            target: sampling(rows.reference(m.index)),
+        }),
+    }
 }
 
 fn sample(mb: &Macroblock, i: usize, chroma: Option<(u8, u8)>) -> Option<CoefficientSample> {
@@ -103,26 +121,27 @@ fn sample(mb: &Macroblock, i: usize, chroma: Option<(u8, u8)>) -> Option<Coeffic
 impl AvcBlockMap {
     pub(super) fn new(g: Geometry, mbs: Vec<Macroblock>, slices: Vec<SliceInfo>) -> Self {
         Self {
-            geometry: geometry(g),
-            chroma: g.chroma.subsampling(),
+            geometry: g,
+            fields: g.mbaff && mbs.iter().any(|mb| mb.field_coded),
             mbs: mbs.into(),
             slices: slices.into(),
         }
     }
 
     pub(crate) fn picture_geometry(&self) -> PictureGeometry {
-        self.geometry
+        geometry(self.geometry)
     }
 
-    fn lookup(&self, x: u32, y: u32) -> Option<(PredictionCell, usize, usize)> {
-        let crop = self.geometry.crop;
+    fn lookup(&self, x: u32, y: u32) -> Option<(PredictionCell, &Macroblock, usize)> {
+        let crop = self.picture_geometry().crop;
         if x >= crop.width || y >= crop.height {
             return None;
         }
         let (x, y) = (x + crop.x, y + crop.y);
-        let address = (y / 16 * (self.geometry.coded_width / 16) + x / 16) as usize;
+        let mb = self.geometry.macroblock_at(&self.mbs, (x, y))?;
+        let rows = sampling(mb.rows());
+        let y = rows.grid_row(y);
         let i = ((y / 4 % 4) * 4 + x / 4 % 4) as usize;
-        let mb = &self.mbs[address];
         let mode = match mb.mode {
             Mode::IntraNxN | Mode::Intra16(_) => Prediction::Intra,
             Mode::Inter if mb.cells[i].direct => Prediction::Direct,
@@ -132,12 +151,13 @@ impl AvcBlockMap {
             Mode::Pcm => Prediction::Pcm,
         };
         let prediction = PredictionCell {
-            cell: visible_square(crop, x, y, 4),
+            rows,
+            cell: rows.display_rect(visible_square(rows.grid_window(crop), x, y, 4))?,
             slice_index: mb.slice_index as usize,
             mode,
-            motion: mb.cells[i].motion.map(|m| m.map(vector)),
+            motion: mb.cells[i].motion.map(|m| m.map(|v| vector(mb.rows(), v))),
         };
-        Some((prediction, address, i))
+        Some((prediction, mb, i))
     }
 
     pub(crate) fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
@@ -145,9 +165,9 @@ impl AvcBlockMap {
     }
 
     pub fn at(&self, x: u32, y: u32) -> Option<AvcBlock> {
-        let (prediction, address, i) = self.lookup(x, y)?;
-        let crop = self.geometry.crop;
-        let mb = &self.mbs[address];
+        let (prediction, mb, i) = self.lookup(x, y)?;
+        let rows = prediction.rows;
+        let crop = self.picture_geometry().crop;
         let slice = &self.slices[prediction.slice_index];
         // This is the effective transform size. Presence of the coded flag
         // itself is retained independently in the codec and Wire Inspect.
@@ -155,9 +175,15 @@ impl AvcBlockMap {
             || (!mb.mode.intra() && mb.pattern & 15 != 0))
             .then_some(mb.transform_8x8.unwrap_or(false));
         Some(AvcBlock {
-            rect: visible_square(crop, x + crop.x, y + crop.y, 16),
+            rows,
+            rect: rows.display_rect(visible_square(
+                rows.grid_window(crop),
+                x + crop.x,
+                rows.grid_row(y + crop.y),
+                16,
+            ))?,
             cell: prediction.cell,
-            sample: sample(mb, i, self.chroma),
+            sample: sample(mb, i, self.geometry.chroma.subsampling()),
             address: mb.address,
             slice_index: prediction.slice_index,
             qp_y: mb.qp[0],
@@ -172,6 +198,10 @@ impl AvcBlockMap {
 }
 
 impl analyzer_playback::MotionGrid for AvcBlockMap {
+    fn interleaved_fields(&self) -> bool {
+        self.fields
+    }
+
     fn sampling(&self) -> analyzer_playback::GridSampling {
         analyzer_playback::GridSampling {
             unit_step: const { std::num::NonZeroU32::new(16).unwrap() },
@@ -203,12 +233,18 @@ impl analyzer_playback::MotionGrid for AvcBlockMap {
         };
         let evidence = BlockEvidence {
             grid_label: "MB",
+            rows: b.rows,
             entropy: Some(if b.cabac { "CABAC" } else { "CAVLC" }),
             transform_size: b.transform_8x8.map(|large| if large { 8 } else { 4 }),
             pattern: b.cbp.map(|raw| analyzer_playback::model::CodedGroups {
                 raw,
                 luma: raw & 15,
-                chroma: self.chroma.filter(|&s| s != (0, 0)).map(|_| raw >> 4),
+                chroma: self
+                    .geometry
+                    .chroma
+                    .subsampling()
+                    .filter(|&s| s != (0, 0))
+                    .map(|_| raw >> 4),
             }),
             intra_mode: b.sample.and_then(|sample| sample.intra_mode),
             modes,

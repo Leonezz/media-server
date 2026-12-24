@@ -204,16 +204,17 @@ impl Region {
         cell: PredictionCell,
     ) -> u64 {
         let rect = cell.cell;
-        if !(1..=4).contains(&rect.width) || !(1..=4).contains(&rect.height) {
+        let step = cell.rows.step();
+        let Some(height) = cell.sample_height() else {
             return 0;
-        }
+        };
         let mut mask = 0_u16;
         for (list, motion) in cell.motion.into_iter().enumerate() {
             let Some(mv) = motion else { continue };
             let slot = ReferenceSlot {
                 slice: cell.slice_index,
                 list,
-                index: usize::from(mv.ref_idx),
+                index: mv.slot(),
             };
             if slot.target(picture) != Some(self.anchor) {
                 continue;
@@ -234,8 +235,8 @@ impl Region {
             }
             // The same 4×4 source cell may select this picture in both lists,
             // possibly at different displacements. Union by source position.
-            for y in 0..rect.height {
-                if self.y.contains(&(p.y_quarters + 4 * i64::from(y))) {
+            for y in 0..height {
+                if self.y.contains(&(p.y_quarters + 4 * i64::from(y * step))) {
                     for x in 0..rect.width {
                         if self.x.contains(&(p.x_quarters + 4 * i64::from(x))) {
                             mask |= 1 << (y * 4 + x);
@@ -755,11 +756,13 @@ mod tests {
             8,
             |x, y| {
                 let mv = MotionVector {
+                    field: None,
                     dx: 0,
                     dy: 0,
                     ref_idx: 0,
                 };
                 Some(PredictionCell {
+                    rows: Default::default(),
                     cell: BlockRect {
                         x,
                         y,
@@ -839,12 +842,14 @@ mod tests {
         let region = Region::new(FrameId(3), rect, target).unwrap();
         let mv = |dx| {
             Some(MotionVector {
+                field: None,
                 dx,
                 dy: 0,
                 ref_idx: 0,
             })
         };
         let mut cell = PredictionCell {
+            rows: Default::default(),
             cell: BlockRect { x: 0, y: 0, ..rect },
             slice_index: 0,
             mode: Prediction::Inter,

@@ -1,6 +1,7 @@
 //! Optional block probes are observations returned by a decoder.
 pub use analyzer_core::model::{
-    BlockRect, MotionVector, PictureGeometry, Prediction, PredictionCell,
+    BlockRect, FieldReference, MotionVector, PictureGeometry, Prediction, PredictionCell,
+    SampleRows,
 };
 
 /// One component at the granularity retained by the entropy decoder.
@@ -122,6 +123,7 @@ pub struct CodedGroups {
 /// None is distinct from a known zero, disabled filter or uncoded residual.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockEvidence {
+    pub rows: SampleRows,
     pub grid_label: &'static str,
     pub unit_label: Option<&'static str>,
     pub entropy: Option<&'static str>,

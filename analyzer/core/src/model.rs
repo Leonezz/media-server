@@ -33,23 +33,122 @@ pub enum Prediction {
     Pcm,
 }
 
+/// Vertical sampling grid of the reconstruction matrix. Field rows
+/// alternate in the visible frame, regardless of their coding order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleRows {
+    #[default]
+    Frame,
+    TopField,
+    BottomField,
+}
+
+impl SampleRows {
+    pub fn step(self) -> u32 {
+        if self == Self::Frame { 1 } else { 2 }
+    }
+
+    pub fn grid_row(self, y: u32) -> u32 {
+        y / self.step()
+    }
+
+    /// A field picture window must contain complete row pairs.
+    pub fn grid_window(self, window: BlockRect) -> BlockRect {
+        BlockRect {
+            y: self.grid_row(window.y),
+            height: self.grid_row(window.height),
+            ..window
+        }
+    }
+
+    /// Bound a contiguous coding rectangle in display coordinates.
+    /// Only every step-th line starting from the first belongs to the grid.
+    pub fn display_rect(self, rect: BlockRect) -> Option<BlockRect> {
+        let y = self.display_row(rect.y)?;
+        let last = self.display_row(rect.y.checked_add(rect.height.checked_sub(1)?)?)?;
+        Some(BlockRect {
+            y,
+            height: last.checked_sub(y)?.checked_add(1)?,
+            ..rect
+        })
+    }
+
+    pub fn display_row(self, row: u32) -> Option<u32> {
+        match self {
+            Self::Frame => Some(row),
+            Self::TopField => row.checked_mul(2),
+            Self::BottomField => row.checked_mul(2)?.checked_add(1),
+        }
+    }
+}
+
+/// A codec can index fields separately in the bitstream, while the
+/// analysis session retains one slot per referenced picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldReference {
+    pub slot: u8,
+    pub source: SampleRows,
+    pub target: SampleRows,
+}
+
 /// Final predicted displacement in quarter-luma samples and its active list index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MotionVector {
     pub dx: i16,
     pub dy: i16,
+    /// Original syntax index, including the selected field.
     pub ref_idx: u8,
+    pub field: Option<FieldReference>,
+}
+
+impl MotionVector {
+    /// Entry in the owning slice's picture reference list.
+    pub fn slot(self) -> usize {
+        usize::from(self.field.map_or(self.ref_idx, |f| f.slot))
+    }
+
+    pub fn display_pixels(self) -> [f32; 2] {
+        self.display_delta().map(|v| v as f32 / 4.)
+    }
+
+    /// Quarter-luma displacement on the physical picture, after applying
+    /// the vertical sample spacing and change of field parity.
+    pub fn display_delta(self) -> [i32; 2] {
+        let mut dy = i32::from(self.dy);
+        if let Some(f) = self.field {
+            let parity = |r| i32::from(r == SampleRows::BottomField);
+            dy = dy * 2 + 4 * (parity(f.target) - parity(f.source));
+        }
+        [i32::from(self.dx), dy]
+    }
 }
 
 /// Prediction at one location on the coded 4×4 luma grid. The rectangle
 /// covers only visible samples, including partial cells along cropped edges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PredictionCell {
+    pub rows: SampleRows,
+    /// Visible bounds. Only rows belonging to this grid are sampled.
     pub cell: BlockRect,
     pub slice_index: usize,
     pub mode: Prediction,
     /// An unused list has no vector. A zero displacement still uses a reference.
     pub motion: [Option<MotionVector>; 2],
+}
+
+impl PredictionCell {
+    /// Number of active scanlines in a clipped 4×4 cell. A field's
+    /// bounding rectangle also contains lines of the opposite field.
+    pub fn sample_height(self) -> Option<u32> {
+        let span = self.cell.height.checked_sub(1)?;
+        let n = span / self.rows.step() + 1;
+        ((1..=4).contains(&self.cell.width)
+            && n <= 4
+            && span.is_multiple_of(self.rows.step())
+            && self.rows.display_row(self.rows.grid_row(self.cell.y)) == Some(self.cell.y))
+        .then_some(n)
+    }
 }
 
 #[derive(

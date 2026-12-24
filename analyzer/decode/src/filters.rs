@@ -77,6 +77,7 @@ impl FilterCapture {
         map: &analyzer_playback::BlockMap,
         frame: &DecodedVideoFrame,
         reconstruction: &Reconstruction,
+        rows: analyzer_core::model::SampleRows,
     ) -> Result<Box<FilterTrace>, &'static str> {
         let settings = self.settings.ok_or("Missing loop filter settings")?;
         let crop = map.picture_geometry().crop;
@@ -118,6 +119,10 @@ impl FilterCapture {
         for &component in frame.layout().components() {
             let c = component as usize;
             let region = &self.regions[c];
+            let window = frame
+                .layout()
+                .window(component, crop)
+                .ok_or("Missing visible component")?;
             let area = region.rect;
             let n = area.width as usize;
             let valid = |v: &[u16]| v.len() == n * n && v.iter().all(|&v| v < 1 << depth);
@@ -147,11 +152,21 @@ impl FilterCapture {
                         return Err("Filter input disagrees with the reconstructed block");
                     }
                 }
-                let (u, v) = frame
-                    .layout()
-                    .visible_luma(component, crop, (x, y))
+                // A field window can cross into a frame-coded neighbour.
+                // Compare the exact plane rows, independently of the
+                // neighbouring block's chroma upsampling policy.
+                let line = rows
+                    .display_row(y)
+                    .ok_or("Filter line outside the picture")?;
+                let pos = x
+                    .checked_sub(window.x)
+                    .zip(line.checked_sub(window.y))
                     .ok_or("Filter position outside the preview")?;
                 let (bypass, sao_off) = if adaptive {
+                    let (u, v) = frame
+                        .layout()
+                        .visible_luma(component, crop, (x, line))
+                        .ok_or("Missing filter position")?;
                     let site = map
                         .at(u, v)
                         .and_then(|b| b.evidence.filters)
@@ -166,7 +181,7 @@ impl FilterCapture {
                     return Err("A disabled or bypassed filter changed a sample");
                 }
                 let shown = frame
-                    .component_at(component, u, v)
+                    .component_sample(component, pos)
                     .ok_or("Filter output outside the preview")?;
                 if output != shown {
                     return Err("Filtered sample disagrees with the displayed picture");
@@ -225,7 +240,7 @@ mod tests {
             capture.settings = Some(valid.settings);
             capture.regions = valid.planes.clone();
             change(&mut capture.regions[1]);
-            capture.finish(map, frame, &trace.reconstruction)
+            capture.finish(map, frame, &trace.reconstruction, trace.block.evidence.rows)
         };
         assert_eq!(check(|_| {}).unwrap(), valid);
         assert!(check(|r| r.after_sao = None).is_err());

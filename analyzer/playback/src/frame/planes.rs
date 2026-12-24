@@ -10,7 +10,31 @@ pub struct VideoPlanes {
     pub(super) height: u32,
     pub(super) layout: PlaneLayout,
     pub(super) storage: Storage,
-    alpha: Option<Box<AlphaPlane>>,
+    auxiliary: Option<Box<Auxiliary>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Auxiliary {
+    alpha: Option<AlphaPlane>,
+    fields: Option<ChromaRows>,
+}
+
+/// Chroma may be subsampled in the frame or separately in each field.
+/// Retain the sampling choice per coding region, without a motion map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChromaRows {
+    origin: (usize, usize),
+    tile: (usize, usize),
+    stride: usize,
+    mask: Vec<bool>,
+}
+
+impl ChromaRows {
+    fn field(&self, x: usize, y: usize) -> bool {
+        let col = (x + self.origin.0) / self.tile.0;
+        let row = (y + self.origin.1) / self.tile.1;
+        self.mask[row * self.stride + col]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +95,8 @@ pub enum PlaneError {
     Range { component: Component, depth: u8 },
     #[error("Invalid alpha plane for {0}-bit opacity")]
     Alpha(u8),
+    #[error("Chroma sampling grid does not match the visible planes")]
+    ChromaRows,
     #[error("Video plane copy cancelled")]
     Cancelled,
 }
@@ -87,6 +113,7 @@ impl Diagnostic for PlaneError {
                 depth = *depth
             ),
             Self::Alpha(depth) => reason!("video.alpha_plane", depth = *depth),
+            Self::ChromaRows => reason!("video.chroma_rows"),
             Self::Cancelled => reason!("video.cancelled"),
         })
     }
@@ -134,7 +161,7 @@ impl VideoPlanes {
             height,
             layout,
             storage: Storage::Wide { depth, data },
-            alpha: None,
+            auxiliary: None,
         })
     }
 
@@ -150,18 +177,20 @@ impl VideoPlanes {
             return Err(PlaneError::Alpha(depth));
         }
         check_values(&values, depth, PlaneError::Alpha(depth), &mut cancelled)?;
-        self.alpha = Some(Box::new(AlphaPlane { depth, values }));
+        self.auxiliary.get_or_insert_default().alpha = Some(AlphaPlane { depth, values });
         Ok(self)
     }
 
     pub fn alpha(&self) -> Option<(u8, &[u16])> {
-        self.alpha
+        self.auxiliary
+            .as_ref()?
+            .alpha
             .as_ref()
             .map(|plane| (plane.depth, plane.values.as_slice()))
     }
 
     pub(super) fn opacity(&self, i: usize) -> Option<AlphaSample> {
-        let a = self.alpha.as_ref()?;
+        let a = self.auxiliary.as_ref()?.alpha.as_ref()?;
         Some(AlphaSample {
             bit_depth: a.depth,
             value: a.values[i],
@@ -231,8 +260,71 @@ impl VideoPlanes {
             height,
             layout,
             storage,
-            alpha: None,
+            auxiliary: None,
         })
+    }
+
+    /// Associate alternate 4:2:0 rows with the corresponding field.
+    /// The mask covers whole coding regions, including cropped padding.
+    pub fn with_field_chroma(
+        mut self,
+        geometry: crate::model::PictureGeometry,
+        tile: (u32, u32),
+        mask: Vec<bool>,
+    ) -> Result<Self, PlaneError> {
+        let crop = geometry.crop;
+        let (w, h) = (geometry.coded_width, geometry.coded_height);
+        let (tw, th) = tile;
+        if self.layout != PlaneLayout::Yuv420
+            || (crop.width, crop.height) != (self.width, self.height)
+            || tw == 0
+            || th == 0
+            || !tw.is_multiple_of(2)
+            || !th.is_multiple_of(4)
+            || !w.is_multiple_of(tw)
+            || !h.is_multiple_of(th)
+            || !crop.x.is_multiple_of(2)
+            || !crop.y.is_multiple_of(4)
+            || !crop.height.is_multiple_of(4)
+            || crop.x.checked_add(crop.width).is_none_or(|x| x > w)
+            || crop.y.checked_add(crop.height).is_none_or(|y| y > h)
+            || u64::from(w / tw) * u64::from(h / th) != mask.len() as u64
+        {
+            return Err(PlaneError::ChromaRows);
+        }
+        self.auxiliary.get_or_insert_default().fields = Some(ChromaRows {
+            origin: (crop.x as usize, crop.y as usize),
+            tile: (tw as usize, th as usize),
+            stride: (w / tw) as usize,
+            mask,
+        });
+        Ok(self)
+    }
+
+    #[inline]
+    fn field_at(&self, x: usize, y: usize) -> bool {
+        self.auxiliary
+            .as_ref()
+            .and_then(|a| a.fields.as_ref())
+            .is_some_and(|m| m.field(x, y))
+    }
+
+    #[inline]
+    pub(super) fn chroma_row(&self, x: usize, y: usize, regular: usize) -> usize {
+        if self.field_at(x, y) {
+            (regular & !1) + (y & 1)
+        } else {
+            regular
+        }
+    }
+
+    pub(super) fn luma_row(&self, x: u32, regular: u32) -> u32 {
+        if self.field_at(x as usize, regular as usize) {
+            // For chroma plane row 2k+p, choose luma row 4k+p.
+            (regular & !3) + ((regular >> 1) & 1)
+        } else {
+            regular
+        }
     }
 
     pub fn bit_depth(&self) -> u8 {
@@ -293,6 +385,56 @@ mod tests {
             || false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cropped_field_chroma_tracks_physical_rows_and_rejects_bad_maps() {
+        use crate::model::{BlockRect, PictureGeometry};
+        let g = PictureGeometry {
+            coded_width: 32,
+            coded_height: 64,
+            crop: BlockRect {
+                x: 14,
+                y: 28,
+                width: 4,
+                height: 8,
+            },
+        };
+        let planes = VideoPlanes::try_from_wide(
+            (4, 8),
+            PlaneLayout::Yuv420,
+            10,
+            [vec![0; 32], vec![1; 8], vec![2; 8]],
+            || false,
+        )
+        .unwrap();
+        let mask = vec![false, true, true, false];
+        for (tile, flags) in [
+            ((0, 32), mask.clone()),
+            ((16, 0), mask.clone()),
+            ((16, 32), vec![true; 3]),
+        ] {
+            assert!(matches!(
+                planes.clone().with_field_chroma(g, tile, flags),
+                Err(PlaneError::ChromaRows)
+            ));
+        }
+        let mut odd = g;
+        odd.crop.y = 30;
+        assert!(
+            planes
+                .clone()
+                .with_field_chroma(odd, (16, 32), mask.clone())
+                .is_err()
+        );
+        let planes = planes.with_field_chroma(g, (16, 32), mask).unwrap();
+        for (x, expected) in [(0, [0, 0, 1, 1, 2, 3, 2, 3]), (2, [0, 1, 0, 1, 2, 2, 3, 3])] {
+            for (y, row) in expected.into_iter().enumerate() {
+                assert_eq!(planes.chroma_row(x, y, y / 2), row);
+                let luma = planes.luma_row(x as u32, (row * 2) as u32) as usize;
+                assert_eq!(planes.chroma_row(x, luma, luma / 2), row);
+            }
+        }
     }
 
     #[test]

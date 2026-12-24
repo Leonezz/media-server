@@ -361,6 +361,8 @@
   "block_no_y": " · No Y coeffs",
   "block_nonzero": " · Y nonzero %{count}",
   "block_offsets": "\nDeblocking strength · Left %{left} · Top %{top}\nβ offset ÷ 2 %{beta} · tC offset ÷ 2 %{tc}",
+  "block_top_field": "Top field",
+  "block_bottom_field": "Bottom field",
   "block_open": "Open actual L%{list} reference · MV (%{dx}, %{dy}) in quarter pixels",
   "block_origin": "Origin (%{x}, %{y}) · Slice QP %{qp}\n4×4 sample at (%{sample_x}, %{sample_y})",
   "block_pattern": "\nCoded block pattern · Luma %{luma} · Chroma %{chroma}",

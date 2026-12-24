@@ -15,7 +15,7 @@ use analyzer_playback::{
 };
 use codec_h264::decode::{self, DecodedPicture, Method, Mode, Role, Rule, Source, Unit};
 
-use super::blocks::{geometry, rect, vector};
+use super::blocks::{geometry, rect, sampling, vector};
 use crate::{errors::VideoIssue, prediction::Capture};
 
 fn partition(unit: &Unit, mode: Mode) -> &'static str {
@@ -46,7 +46,7 @@ fn partition(unit: &Unit, mode: Mode) -> &'static str {
     }
 }
 
-fn prediction(unit: &Unit, mode: Mode) -> Result<PredictionUnit, VideoIssue> {
+fn prediction(unit: &Unit, mode: Mode, rows: decode::Rows) -> Result<PredictionUnit, VideoIssue> {
     let avc = |kind| Decision::NeighborPrediction {
         kind,
         lists: std::array::from_fn(|list| {
@@ -54,7 +54,7 @@ fn prediction(unit: &Unit, mode: Mode) -> Result<PredictionUnit, VideoIssue> {
                 neighbors: p.neighbours.map(|n| {
                     n.map(|n| Neighbor {
                         position: n.position,
-                        motion: n.motion.map(vector),
+                        motion: n.motion.map(|m| vector(rows, m)),
                     })
                 }),
                 rule: match p.rule {
@@ -112,7 +112,7 @@ fn prediction(unit: &Unit, mode: Mode) -> Result<PredictionUnit, VideoIssue> {
             list: 1,
             index: 0,
             position: col.position,
-            motion: col.motion.map(|(list, m)| (list, vector(m))),
+            motion: col.motion.map(|(list, m)| (list, vector(col.rows, m))),
             reference_poc: col
                 .reference_poc
                 .map(i32::try_from)
@@ -132,20 +132,22 @@ fn prediction(unit: &Unit, mode: Mode) -> Result<PredictionUnit, VideoIssue> {
         index: usize::from(unit.index),
         sub_index: unit.sub_index.map(usize::from),
         decision,
-        motion: unit.motion.map(|m| m.map(vector)),
+        motion: unit.motion.map(|m| m.map(|v| vector(rows, v))),
         weighting,
         collocated,
     })
 }
 
-fn input(source: Source) -> InputKind {
-    match source {
+fn input(source: Source, rows: decode::Rows) -> Result<InputKind, VideoIssue> {
+    Ok(match source {
         Source::Intra {
             block,
             mode,
             default,
         } => InputKind::Intra {
-            block: rect(block),
+            block: sampling(rows)
+                .display_rect(rect(block))
+                .ok_or("AVC prediction bounds outside the picture")?,
             mode,
             default_value: default,
         },
@@ -159,7 +161,7 @@ fn input(source: Source) -> InputKind {
             interpolated,
         } => InputKind::Inter {
             list,
-            slot: usize::from(motion.index),
+            slot: usize::from(rows.slot(motion.index)),
             frame: FrameId(picture),
             geometry: geometry(g),
             motion_qpel: motion.vector,
@@ -183,7 +185,7 @@ fn input(source: Source) -> InputKind {
             before,
             after,
         },
-    }
+    })
 }
 
 fn read(r: decode::Read) -> SampleRead {
@@ -211,7 +213,11 @@ fn widen(v: Vec<u8>) -> Vec<u16> {
     v.into_iter().map(u16::from).collect()
 }
 
-fn reconstruction(plane: decode::PlaneSample, mode: Mode) -> ReconstructionBlock {
+fn reconstruction(
+    plane: decode::PlaneSample,
+    mode: Mode,
+    rows: decode::Rows,
+) -> ReconstructionBlock {
     let source = match plane.transform {
         Some(t) => ResidualSource::Coded(Box::new(Transform {
             kind: if t.bypass {
@@ -220,7 +226,13 @@ fn reconstruction(plane: decode::PlaneSample, mode: Mode) -> ReconstructionBlock
                 TransformKind::Integer("AVC")
             },
             qp: (!t.bypass).then_some(i32::from(t.qp)),
-            scan: if t.interleaved {
+            scan: if rows.field() {
+                Scan::Named(if t.interleaved {
+                    "AVC field · CAVLC 8×8"
+                } else {
+                    "AVC field"
+                })
+            } else if t.interleaved {
                 Scan::Interleaved
             } else {
                 Scan::Zigzag
@@ -259,15 +271,16 @@ pub(super) fn record(
         .sample
         .take()
         .ok_or("Missing AVC point observation")?;
-    let (x, y) = sample.point;
-    let stride = picture.pixels.geometry.width / 16;
-    let address = (y / 16 * stride + x / 16) as usize;
     let mb = picture
         .blocks
         .as_ref()
-        .and_then(|b| b.get(address))
+        .and_then(|b| picture.pixels.geometry.macroblock_at(b, sample.point))
         .ok_or("Missing selected AVC macroblock")?;
-    if sample.point != capture.point || mb.slice_index as usize != capture.slice {
+    if sample.point != capture.display
+        || sampling(sample.rows) != capture.rows
+        || mb.address != sample.address
+        || mb.slice_index as usize != capture.slice
+    {
         return Err("AVC point observation belongs to a different slice".into());
     }
     capture.origin = sample.origin;
@@ -277,12 +290,12 @@ pub(super) fn record(
         alpha_c0: filter.alpha_c0,
         beta: filter.beta,
     });
-    capture.record(prediction(&sample.unit, mb.mode)?);
+    capture.record(prediction(&sample.unit, mb.mode, sample.rows)?);
     for (c, mut p) in sample.planes.into_iter().enumerate() {
         for group in p.inputs.drain(..) {
             capture.inputs.record(
                 c,
-                input(group.source),
+                input(group.source, sample.rows)?,
                 group.reads.into_iter().map(read).collect(),
             );
         }
@@ -293,7 +306,9 @@ pub(super) fn record(
             deblocked: window.after,
             after_sao: None,
         };
-        capture.reconstruction.record(c, reconstruction(p, mb.mode));
+        capture
+            .reconstruction
+            .record(c, reconstruction(p, mb.mode, sample.rows));
     }
     Ok(())
 }

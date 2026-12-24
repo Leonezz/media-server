@@ -138,6 +138,7 @@ pub(super) fn render(
                 let sample = current.probe_pixel(x, y).ok_or(t!("pair_outside_current"))?;
                 Ok((
                     ReferencePoint {
+ rows: Default::default(),
                         x_quarters: i64::from(x) * 4,
                         y_quarters: i64::from(y) * 4,
                         region: ReferenceRegion::Visible,
@@ -177,8 +178,8 @@ pub(super) fn render(
                 Ok((p, mv)) => {
                     source.push_str(&format!(
                         " · MV ({:+}, {:+}) px",
-                        f32::from(mv.dx) / 4.,
-                        f32::from(mv.dy) / 4.
+                        mv.display_pixels()[0],
+                        mv.display_pixels()[1]
                     ));
                     let text = match p.region {
                         ReferenceRegion::Visible => format!("→ {p}"),

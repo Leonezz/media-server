@@ -95,6 +95,7 @@ fn check_picture(
             // skip. Zero displacement still selects both lists, even on RASLs.
             if matches!(poc, 1..=3 | 5..=7) {
                 let still = MotionVector {
+                    field: None,
                     dx: 0,
                     dy: 0,
                     ref_idx: 0,
@@ -977,6 +978,7 @@ fn trace_temporal_merge_records_selected_and_unused_scaled_candidates() {
                 Some((
                     0,
                     MotionVector {
+                        field: None,
                         dx: -32,
                         dy: -16,
                         ref_idx: 0
@@ -1457,6 +1459,7 @@ fn decoded_cu_quantizers_and_motion_match_x265_analysis() {
             assert_eq!(
                 mv,
                 MotionVector {
+                    field: None,
                     dx: -16,
                     dy: -8,
                     ref_idx: 0

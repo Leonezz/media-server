@@ -312,6 +312,7 @@ fn trace_temporal_direct_uses_collocated_motion_and_implicit_bi_weights() {
         Some((
             0,
             MotionVector {
+                field: None,
                 dx: -32,
                 dy: -16,
                 ref_idx: 0
@@ -1097,6 +1098,7 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
                     // FFmpeg +export_mvs reports both a past and a future vector
                     // for each of these MBs, even though neither moves.
                     let still = MotionVector {
+                        field: None,
                         dx: 0,
                         dy: 0,
                         ref_idx: 0,
@@ -1177,6 +1179,7 @@ fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
                 }
             );
             let mv = MotionVector {
+                field: None,
                 dx: -16,
                 dy: -8,
                 ref_idx: 0,
@@ -2230,6 +2233,58 @@ fn mbaff_point_uses_coded_pair_address_in_its_own_slice() {
             assert_eq!(
                 node.span.start.to_wire_bits()..node.span.end.to_wire_bits(),
                 origin.bits
+            );
+        }
+    }
+}
+
+#[test]
+fn mbaff_field_probes_follow_alternating_display_lines() {
+    let data = include_bytes!("../../../codec/h264/tests/fixtures/mbaff-direct-temporal.264");
+    let session =
+        analyzer_inputs::Inputs::from_bytes("fields.h264", Bytes::from_static(data), None).unwrap();
+    let id = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .id;
+    let playback = analyzer_decode::playback();
+    let mut cursor = playback.video();
+    let frame = ready(cursor.decode_frame(&session, id));
+    let map = frame.blocks.as_ref().unwrap();
+    for (y, address) in [(0, 4), (1, 5), (6, 4), (7, 5), (30, 4), (31, 5)] {
+        let point = (34, y);
+        let block = map.at(point.0, point.1).unwrap();
+        assert_eq!(block.address, address, "display line {y}");
+        assert_eq!(
+            block.grid,
+            BlockRect {
+                x: 32,
+                y: y % 2,
+                width: 16,
+                height: 31
+            }
+        );
+        let trace = cursor
+            .trace_prediction(&session, id, &frame, point, || false)
+            .unwrap();
+        assert_eq!(trace.block, block);
+        assert_eq!(trace.visible, point);
+        assert_eq!(trace.coded, (34, y / 2));
+        assert_eq!(trace.block.cell.y, (y / 8) * 8 + y % 2);
+        let partition = trace.visible_partition();
+        assert_eq!(partition.y % 2, y % 2);
+        assert!((partition.y..partition.y + partition.height).contains(&y));
+        assert!(trace.inputs.planes.iter().all(|p| p.issue.is_none()));
+        let filters = trace.filters.unwrap();
+        for &component in frame.layout().components() {
+            let sample = frame.layout().point(component, trace.coded).unwrap();
+            let region = &filters.planes[component as usize];
+            let i = region.index_at(sample).unwrap();
+            assert_eq!(
+                frame.component_at(component, point.0, y),
+                Some(region.deblocked[i])
             );
         }
     }

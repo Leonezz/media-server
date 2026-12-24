@@ -317,7 +317,7 @@ fn source_node(
                     .expect("observed slots have a vector");
                 (
                     Evidence::Used,
-                    t!("ref_motion", dx = f32::from(mv.dx) / 4. : {:+}, dy = f32::from(mv.dy) / 4. : {:+}).into_owned(),
+                    t!("ref_motion", dx = mv.display_pixels()[0] : {:+}, dy = mv.display_pixels()[1] : {:+}).into_owned(),
                 )
             }
             Some(false) => (Evidence::Unused, t!("ref_block_unused").into_owned()),

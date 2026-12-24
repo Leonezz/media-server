@@ -24,13 +24,12 @@ pub(super) fn probe(
         Plane::Cb => Component::Cb,
         Plane::Cr => Component::Cr,
     };
-    let component_xy = frame
-        .layout()
-        .point(component, point)
-        .ok_or(ProbeError::Unavailable("picture has no such component"))?;
     let pixel = frame
         .probe_pixel(point.0, point.1)
         .ok_or(ProbeError::Usage("point is outside picture"))?;
+    let component_xy = frame
+        .component_point(component, point)
+        .ok_or(ProbeError::Unavailable("picture has no such component"))?;
     report.selection["component"] = json!(plane);
     let color = frame.layout() != analyzer_playback::PlaneLayout::Monochrome;
     let codes = |depth: u8| {

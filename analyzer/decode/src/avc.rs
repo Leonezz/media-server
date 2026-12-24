@@ -182,6 +182,10 @@ fn present(
         |c| picture.pixels.planes[c as usize].visible_rows(),
         cancelled,
     )?;
+    let planes = match picture.field_chroma {
+        Some(mask) => planes.with_field_chroma(blocks::geometry(geometry), (16, 32), mask)?,
+        None => planes,
+    };
     Ok(DecodedVideoFrame {
         blocks,
         block_error: None,
@@ -240,7 +244,7 @@ impl PictureDecoder for AvcDecoder {
                 let chosen = frame.id == target.id;
                 let request = decode::Capture {
                     blocks: chosen && !damaged && purpose != DecodePurpose::Thumbnail,
-                    point: capture.as_deref().filter(|_| chosen).map(|c| c.point),
+                    point: capture.as_deref().filter(|_| chosen).map(|c| c.display),
                 };
                 let decoded = cursor.push(session, frame, request, stop)?;
                 if chosen {

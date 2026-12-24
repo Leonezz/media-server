@@ -208,7 +208,7 @@ pub(crate) fn color_details(
         ),
     ];
     if frame.matrix() != YuvMatrix::Identity
-        && let Some((u, v)) = frame.layout().point(Component::Cb, (x, y))
+        && let Some((u, v)) = frame.component_point(Component::Cb, (x, y))
     {
         fields.push((t!("inspector_chroma_pos"), format!("({u}, {v})")));
     }

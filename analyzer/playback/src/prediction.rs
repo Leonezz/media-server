@@ -43,6 +43,7 @@ pub struct PredictionTrace {
     pub slice: SubUnitId,
     pub origin: Option<UnitOrigin>,
     pub visible: (u32, u32),
+    /// Coded luma location on the selected block’s sample grid.
     pub coded: (u32, u32),
     pub block: VideoBlock,
     pub unit: PredictionUnit,
@@ -54,9 +55,27 @@ pub struct PredictionTrace {
 }
 
 impl PredictionTrace {
+    /// Physical position in a coded component plane. Subsampling takes
+    /// place on the coding grid before the two fields are interleaved.
+    pub fn component_sample(
+        &self,
+        component: crate::reconstruction::Component,
+    ) -> Option<(u32, u32)> {
+        let (x, y) = self.reconstruction.layout.point(component, self.coded)?;
+        Some((x, self.block.evidence.rows.display_row(y)?))
+    }
+
     /// Clip the coded partition to its visible parent before drawing it.
     pub fn visible_partition(&self) -> BlockRect {
-        let area = self.unit.rect;
+        let rows = self.block.evidence.rows;
+        let Some(area) = rows.display_rect(self.unit.rect) else {
+            return BlockRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            };
+        };
         let parent = self.block.unit;
         let axis = |start: u32, length: u32, crop: u32, min: u32, size: u32| {
             let a = start.saturating_sub(crop).max(min);
@@ -73,7 +92,7 @@ impl PredictionTrace {
         let (y, height) = axis(
             area.y,
             area.height,
-            self.coded.1 - self.visible.1,
+            (self.coded.1 - rows.grid_row(self.visible.1)) * rows.step(),
             parent.y,
             parent.height,
         );

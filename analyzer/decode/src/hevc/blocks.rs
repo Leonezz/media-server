@@ -51,6 +51,7 @@ pub(super) fn vector(m: Motion) -> MotionVector {
 
 fn prediction(crop: BlockRect, x: u32, y: u32, ctu: &Ctu, cell: &Cell) -> PredictionCell {
     PredictionCell {
+        rows: Default::default(),
         cell: visible_square(crop, x, y, 4),
         slice_index: ctu.segment,
         mode: match cell.mode {

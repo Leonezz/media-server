@@ -240,8 +240,7 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
     ) -> Result<Observation, Link> {
         let component = self.graph.component;
         let id = address.frame;
-        let point = self
-            .graph
+        self.graph
             .layout
             .visible_luma(component, geometry.crop, address.at)
             .ok_or(Link::OutsideCrop)?;
@@ -281,6 +280,9 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
         {
             return Err(Link::InputMismatch);
         }
+        let point = preview
+            .visible_luma(component, geometry.crop, address.at)
+            .ok_or(Link::OutsideCrop)?;
         let trace = self
             .decoder
             .trace_prediction(self.session, id, preview, point, &self.cancelled)
@@ -327,6 +329,53 @@ mod tests {
             .trace_prediction(&session, id, state.frame().unwrap(), point, || false)
             .unwrap();
         (session, trace)
+    }
+
+    #[test]
+    fn field_chroma_roots_replay_physical_samples_in_both_grids() {
+        let bytes = include_bytes!("../../../codec/h264/tests/fixtures/mbaff-direct-temporal.264");
+        let input = ByteSource::from_bytes("fields.264", bytes.as_slice().into());
+        let session =
+            analyzer_inputs::Inputs::from_source(input, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == analyzer_core::FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let playback = analyzer_decode::playback();
+        let mut cursor = playback.video();
+        let state = cursor.decode_frame(&session, id);
+        let frame = state.frame().unwrap();
+        for y in [6, 7] {
+            let trace = cursor
+                .trace_prediction(&session, id, frame, (32, y), || false)
+                .unwrap();
+            let component = Component::Cb;
+            let graph = trace_dependencies(
+                playback,
+                &session,
+                &trace,
+                component,
+                Limits {
+                    side: 4,
+                    ..Limits::default()
+                },
+                || false,
+            )
+            .unwrap();
+            assert_eq!(graph.nodes[0].address.at, (16, 2 + y % 2));
+            assert_eq!(graph.roots.len(), 16);
+            for root in &graph.roots {
+                let Link::Node(i) = root.link else {
+                    panic!("unverified root {root:?}")
+                };
+                let node = &graph.nodes[i];
+                assert_eq!(node.address.at, root.at);
+                assert_eq!(Some(node.value), frame.component_sample(component, root.at));
+            }
+        }
     }
 
     #[test]

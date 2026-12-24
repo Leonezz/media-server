@@ -361,6 +361,8 @@
   "block_no_y": " · 无 Y 系数",
   "block_nonzero": " · Y 非零 %{count}",
   "block_offsets": "\n去块滤波强度 · 左 %{left} · 上 %{top}\nβ 偏移 ÷ 2 %{beta} · tC 偏移 ÷ 2 %{tc}",
+  "block_top_field": "上场",
+  "block_bottom_field": "下场",
   "block_open": "打开实际使用的 L%{list} 参考帧 · MV (%{dx}, %{dy})，单位为四分之一像素",
   "block_origin": "原点 (%{x}, %{y}) · 切片 QP %{qp}\n4×4 采样位置 (%{sample_x}, %{sample_y})",
   "block_pattern": "\n编码块模式 · 亮度 %{luma} · 色度 %{chroma}",

@@ -320,17 +320,58 @@ impl DecodedVideoFrame {
         }
     }
 
-    /// A missing component is distinct from a neutral sample.
-    pub fn component_at(&self, component: Component, x: u32, y: u32) -> Option<u16> {
+    /// Native plane address for a visible luma position.
+    pub fn component_point(&self, component: Component, (x, y): (u32, u32)) -> Option<(u32, u32)> {
         if x >= self.width() || y >= self.height() {
             return None;
         }
         let (cx, cy) = self.layout().point(component, (x, y))?;
-        let (stride, _) = self
+        let row = if component == Component::Y {
+            cy
+        } else {
+            self.planes.chroma_row(x as usize, y as usize, cy as usize) as u32
+        };
+        Some((cx, row))
+    }
+
+    /// Return a visible luma position that selects this physical sample.
+    pub fn visible_luma(
+        &self,
+        component: Component,
+        crop: BlockRect,
+        at: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        if (crop.width, crop.height) != (self.width(), self.height()) {
+            return None;
+        }
+        let (x, y) = self.layout().visible_luma(component, crop, at)?;
+        Some((
+            x,
+            if component == Component::Y {
+                y
+            } else {
+                self.planes.luma_row(x, y)
+            },
+        ))
+    }
+
+    /// A position on the tightly packed component plane, after cropping.
+    pub fn component_sample(&self, component: Component, (x, y): (u32, u32)) -> Option<u16> {
+        let (w, h) = self
             .layout()
             .dimensions(component, (self.width(), self.height()))?;
-        let index = cy as usize * stride as usize + cx as usize;
-        Some(self.planes.sample(component, index))
+        if x >= w || y >= h {
+            return None;
+        }
+        Some(
+            self.planes
+                .sample(component, y as usize * w as usize + x as usize),
+        )
+    }
+
+    /// A missing component is distinct from a neutral sample.
+    pub fn component_at(&self, component: Component, x: u32, y: u32) -> Option<u16> {
+        self.component_sample(component, self.component_point(component, (x, y))?)
     }
 
     pub fn yuv_at(&self, x: u32, y: u32) -> Option<[u16; 3]> {
@@ -405,12 +446,12 @@ impl DecodedVideoFrame {
         let mut out = vec![0; w * h * 4];
         for py in 0..h {
             let y_row = py * w;
-            let uv_row = (py >> sy) * uv_w;
+            let uv_row = py >> sy;
             for px in 0..w {
                 let i = y_row + px;
                 let luma = y[i].into();
                 let (cb, cr) = if chroma.is_some() {
-                    let j = uv_row + (px >> sx);
+                    let j = self.planes.chroma_row(px, py, uv_row) * uv_w + (px >> sx);
                     (u[j].into(), v[j].into())
                 } else {
                     (128 << shift, 128 << shift)

@@ -727,16 +727,22 @@ pub fn project_video_block(
     let (summary, tooltip) = describe(block);
     let motion = std::array::from_fn(|list| {
         let mv = block.motion[list]?;
-        let frame = (*slice.lists[list].get(usize::from(mv.ref_idx))?)?;
+        let frame = (*slice.lists[list].get(mv.slot())?)?;
         Some(MotionTarget {
             frame,
             label: format!(
                 "L{list}[{}] ({:+}, {:+}) px",
-                mv.ref_idx,
-                f32::from(mv.dx) / 4.,
-                f32::from(mv.dy) / 4.
+                mv.slot(),
+                mv.display_pixels()[0],
+                mv.display_pixels()[1]
             ),
-            tooltip: t!("block_open", list = list, dx = mv.dx, dy = mv.dy).into_owned(),
+            tooltip: t!(
+                "block_open",
+                list = list,
+                dx = mv.display_delta()[0],
+                dy = mv.display_delta()[1]
+            )
+            .into_owned(),
         })
     });
     Some(VideoBlockProbe {
@@ -902,7 +908,13 @@ pub(super) fn describe_sao(sao: SampleAdaptiveOffset) -> String {
 }
 
 pub fn block_title(block: &VideoBlock) -> String {
-    format!("{} #{}", block.evidence.grid_label, block.address)
+    use analyzer_core::model::SampleRows;
+    let name = format!("{} #{}", block.evidence.grid_label, block.address);
+    match block.evidence.rows {
+        SampleRows::Frame => name,
+        SampleRows::TopField => format!("{name} · {}", t!("block_top_field")),
+        SampleRows::BottomField => format!("{name} · {}", t!("block_bottom_field")),
+    }
 }
 
 fn describe(block: VideoBlock) -> (String, String) {
@@ -1647,6 +1659,7 @@ mod block_tests {
             ..Default::default()
         });
         let mv = MotionVector {
+            field: None,
             dx: 3,
             dy: -4,
             ref_idx: 1,

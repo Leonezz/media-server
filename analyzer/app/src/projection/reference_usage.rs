@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use analyzer_core::{
     FrameId, PictureReferences,
-    model::{MotionVector, PictureGeometry, Prediction, PredictionCell},
+    model::{MotionVector, PictureGeometry, Prediction, PredictionCell, SampleRows},
 };
 
 /// A slot belongs to one slice. Several slots can resolve to the same frame.
@@ -53,7 +53,7 @@ impl ReferenceSlot {
             return None;
         }
         let mv = (*cell.motion.get(self.list)?)?;
-        (usize::from(mv.ref_idx) == self.index).then_some(mv)
+        (mv.slot() == self.index).then_some(mv)
     }
 
     /// Prefer an actual L0 selection, then a resolved L1 selection.
@@ -65,7 +65,7 @@ impl ReferenceSlot {
             let slot = Self {
                 slice: cell.slice_index,
                 list,
-                index: usize::from(mv?.ref_idx),
+                index: mv?.slot(),
             };
             slot.motion(cell)?;
             slot.target(picture)?;
@@ -112,6 +112,7 @@ pub enum ReferenceRegion {
 /// Signed quarter-luma coordinates relative to the reference display origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReferencePoint {
+    pub rows: SampleRows,
     pub x_quarters: i64,
     pub y_quarters: i64,
     pub region: ReferenceRegion,
@@ -126,11 +127,22 @@ impl ReferencePoint {
         }
         let nearest = |quarter: i64, limit: u32| {
             let rounded = quarter.checked_add(2)?.div_euclid(4);
-            Some(u32::try_from(rounded).ok()?.min(limit - 1))
+            Some(u32::try_from(rounded).ok()?.min(limit.checked_sub(1)?))
         };
         Some((
             nearest(self.x_quarters, width)?,
-            nearest(self.y_quarters, height)?,
+            match self.rows {
+                SampleRows::Frame => nearest(self.y_quarters, height)?,
+                rows => {
+                    let first = rows.display_row(0)?;
+                    let count = height.checked_sub(first)?.div_ceil(2);
+                    let grid = self
+                        .y_quarters
+                        .checked_sub(i64::from(first) * 4)?
+                        .div_euclid(2);
+                    rows.display_row(nearest(grid, count)?)?
+                }
+            },
         ))
     }
 }
@@ -177,21 +189,29 @@ pub fn project_reference_point(
         return None;
     }
 
-    let x = i64::from(current.crop.x + pixel.0) * 4 + i64::from(mv.dx);
-    let y = i64::from(current.crop.y + pixel.1) * 4 + i64::from(mv.dy);
+    let [dx, dy] = mv.display_delta();
+    let rows = mv.field.map_or(SampleRows::Frame, |field| field.target);
+    let x = i64::from(current.crop.x + pixel.0) * 4 + i64::from(dx);
+    let y = i64::from(current.crop.y + pixel.1) * 4 + i64::from(dy);
     let x_quarters = x - i64::from(reference.crop.x) * 4;
     let y_quarters = y - i64::from(reference.crop.y) * 4;
     let inside = |q: i64, size: u32| (0..=i64::from(size - 1) * 4).contains(&q);
-    let region = if !inside(x, reference.coded_width) || !inside(y, reference.coded_height) {
+    let vertical = |q: i64, height: u32| {
+        let first = i64::from(rows.display_row(0)?);
+        let last = i64::from(rows.display_row(rows.grid_row(height).checked_sub(1)?)?);
+        Some((first * 4..=last * 4).contains(&q))
+    };
+    let region = if !inside(x, reference.coded_width) || !vertical(y, reference.coded_height)? {
         ReferenceRegion::Extended
     } else if !inside(x_quarters, reference.crop.width)
-        || !inside(y_quarters, reference.crop.height)
+        || !vertical(y_quarters, reference.crop.height)?
     {
         ReferenceRegion::Cropped
     } else {
         ReferenceRegion::Visible
     };
     Some(ReferencePoint {
+        rows,
         x_quarters,
         y_quarters,
         region,
@@ -281,7 +301,7 @@ impl PredictionStats {
         if motion
             .into_iter()
             .flatten()
-            .any(|mv| mv.dx != 0 || mv.dy != 0)
+            .any(|mv| mv.display_delta() != [0; 2])
         {
             self.displaced += 1;
         }
@@ -359,38 +379,53 @@ impl ReferenceUsage {
         });
         let mut stats = PredictionStats::default();
 
-        // Step by the clipped extent. A conformance window may start in the
-        // middle of a 4×4 cell, so a fixed step from (0, 0) misses the far edge.
-        let mut y = 0;
-        while y < height {
-            if cancelled() {
-                return None;
-            }
-            let mut x = 0;
-            let mut row_height = 0;
-            while x < width {
+        // Walk clipped columns. Adjacent columns can switch between frame
+        // and field coding on the same scanline. Visit both interleaved
+        // cells exactly once before advancing past their shared extent.
+        let mut x = 0;
+        while x < width {
+            let mut y = 0;
+            let mut column = 0;
+            let mut pending = None;
+            while y < height {
+                if cancelled() {
+                    return None;
+                }
+                let site = probe(x, y)?;
+                let n = site.sample_height()?;
                 let PredictionCell {
+                    rows,
                     cell,
                     slice_index,
                     mode,
                     motion,
-                } = probe(x, y)?;
-                if x == 0 {
-                    row_height = cell.height;
+                } = site;
+                if y == 0 {
+                    column = cell.width;
                 }
                 if cell.x != x
                     || cell.y != y
-                    || cell.height != row_height
-                    || !(1..=4).contains(&cell.width)
-                    || !(1..=4).contains(&cell.height)
-                    || cell.width > width - x
+                    || cell.width != column
+                    || column > width - x
                     || cell.height > height - y
                     || matches!(mode, Prediction::Intra | Prediction::Pcm)
                         != motion.iter().all(Option::is_none)
                 {
                     return None;
                 }
-                let area = u64::from(cell.width) * u64::from(cell.height);
+                match (rows, pending) {
+                    (SampleRows::Frame, None) => y += cell.height,
+                    (SampleRows::TopField, None) => {
+                        pending = Some(cell.height);
+                        y += 1;
+                    }
+                    (SampleRows::BottomField, Some(span)) if span == cell.height => {
+                        pending = None;
+                        y += cell.height;
+                    }
+                    _ => return None,
+                }
+                let area = u64::from(n) * u64::from(column);
                 stats.observe(mode, motion);
                 if let Some(refs) = &mut usage
                     && refs.observe(slice_index, motion, area).is_none()
@@ -398,9 +433,11 @@ impl ReferenceUsage {
                     // Keep complete grid counts but publish no partial slots.
                     usage = None;
                 }
-                x += cell.width;
             }
-            y += row_height;
+            if pending.is_some() {
+                return None;
+            }
+            x += column;
         }
         (!cancelled()).then_some((stats, usage))
     }
@@ -417,9 +454,7 @@ impl ReferenceUsage {
         let mut previous = None;
         for (list, mv) in motion.into_iter().enumerate() {
             let Some(mv) = mv else { continue };
-            let slot = slice.slots[list]
-                .get_mut(usize::from(mv.ref_idx))?
-                .as_mut()?;
+            let slot = slice.slots[list].get_mut(mv.slot())?.as_mut()?;
             slot.used.add_cell(area);
             if previous != Some(slot.frame) {
                 self.targets.get_mut(&slot.frame)?.add_cell(area);
@@ -473,12 +508,14 @@ mod tests {
         // Coded origin (2, 2). Visible columns are 2, 4, 1 samples wide.
         let mv = |ref_idx| {
             Some(MotionVector {
+                field: None,
                 dx: 0,
                 dy: 0,
                 ref_idx,
             })
         };
         Some(PredictionCell {
+            rows: Default::default(),
             cell: BlockRect {
                 x,
                 y,
@@ -580,8 +617,85 @@ mod tests {
     };
 
     #[test]
+    fn mixed_rows_count_each_sample_once_and_follow_the_selected_field() {
+        use SampleRows::*;
+        use analyzer_core::model::FieldReference;
+        let cell = |x, y| {
+            let rows = match x {
+                0 => Frame,
+                4 if y == 0 => TopField,
+                4 if y == 1 => BottomField,
+                _ => return None,
+            };
+            let field = (rows != Frame).then_some(FieldReference {
+                slot: 1,
+                source: rows,
+                target: if rows == TopField {
+                    BottomField
+                } else {
+                    TopField
+                },
+            });
+            Some(PredictionCell {
+                rows,
+                cell: BlockRect {
+                    x,
+                    y,
+                    width: 4,
+                    height: if rows == Frame { 4 } else { 7 },
+                },
+                slice_index: 0,
+                mode: Prediction::Inter,
+                motion: [
+                    Some(MotionVector {
+                        ref_idx: if field.is_some() { 3 } else { 2 },
+                        dx: 0,
+                        dy: 0,
+                        field,
+                    }),
+                    None,
+                ],
+            })
+        };
+        let (stats, usage) =
+            ReferenceUsage::measure(Some(&picture()), 8, 8, cell, || false).unwrap();
+        let usage = usage.unwrap();
+        assert_eq!((stats.cells, stats.displaced), (4, 2));
+        assert_eq!(usage.slot(0, 0, 1).unwrap().used, 32);
+        assert_eq!(usage.target(FrameId(2)).unwrap().used, 64);
+        assert_eq!(usage.target(FrameId(2)).unwrap().total, 64);
+        assert!(
+            ReferenceUsage::measure(
+                None,
+                8,
+                8,
+                |x, y| { if x == 4 && y == 1 { None } else { cell(x, y) } },
+                || false
+            )
+            .is_none()
+        );
+        let p = cell(4, 0).unwrap();
+        let slot = ReferenceSlot::preferred(&picture(), p).unwrap();
+        assert_eq!(slot.index, 1);
+        let mut mv = slot.motion(p).unwrap();
+        // Half a field row from the first bottom-field sample.
+        mv.dy = 2;
+        let projected = project_reference_point((4, 0), mv, FULL, FULL).unwrap();
+        assert_eq!(projected.y_quarters, 8);
+        assert_eq!(projected.nearest_sample(64, 64), Some((4, 3)));
+        mv.dy = -1;
+        assert_eq!(
+            project_reference_point((4, 0), mv, FULL, FULL)
+                .unwrap()
+                .region,
+            ReferenceRegion::Extended
+        );
+    }
+
+    #[test]
     fn projection_uses_both_crop_origins_and_preserves_quarter_samples() {
         let motion = MotionVector {
+            field: None,
             dx: -16,
             dy: -8,
             ref_idx: 0,
@@ -609,6 +723,7 @@ mod tests {
             ..FULL
         };
         let motion = MotionVector {
+            field: None,
             dx: -1,
             dy: -2,
             ref_idx: 0,
@@ -625,6 +740,7 @@ mod tests {
     #[test]
     fn projection_distinguishes_extended_samples_from_invalid_inputs() {
         let mv = MotionVector {
+            field: None,
             dx: 0,
             dy: 0,
             ref_idx: 0,
@@ -748,6 +864,7 @@ mod tests {
                 let mut value = probe(x, y)?;
                 value.motion = [
                     invalid.map(|ref_idx| MotionVector {
+                        field: None,
                         dx: 0,
                         dy: 0,
                         ref_idx,
@@ -775,6 +892,7 @@ mod tests {
     #[test]
     fn projection_preserves_quarters_until_follow_and_rejects_extension() {
         let p = ReferencePoint {
+            rows: SampleRows::Frame,
             x_quarters: 1085,
             y_quarters: 555,
             region: ReferenceRegion::Visible,
@@ -798,6 +916,7 @@ mod tests {
         cell.mode = Prediction::Inter;
         cell.motion = [
             Some(MotionVector {
+                field: None,
                 dx: 0,
                 dy: 0,
                 ref_idx: 1,

@@ -19,6 +19,8 @@ use crate::{
 
 pub(crate) struct Capture {
     pub point: (u32, u32),
+    pub display: (u32, u32),
+    pub rows: analyzer_core::model::SampleRows,
     pub slice: usize,
     /// Physical bits in the owning coded unit, when the decoder can attribute them.
     pub origin: Option<std::ops::Range<u64>>,
@@ -120,18 +122,22 @@ fn matches_partition(
     if !valid(area.x, area.width) || !valid(area.y, area.height) {
         return false;
     }
-    let crop = map.picture_geometry().crop;
+    let rows = block.evidence.rows;
+    let crop = rows.grid_window(map.picture_geometry().crop);
     let cells = |start: u32, length: u32, offset: u32, extent: u32| {
         (start.max(offset) / 4..(start + length).min(offset + extent).div_ceil(4))
             .map(move |i| (4 * i).saturating_sub(offset))
     };
     cells(area.y, area.height, crop.y, crop.height).all(|y| {
         cells(area.x, area.width, crop.x, crop.width).all(|x| {
-            map.at(x, y).is_some_and(|other| {
-                other.slice_index == block.slice_index
-                    && other.unit == block.unit
-                    && matches_cell(unit, other)
-            })
+            rows.display_row(y)
+                .and_then(|display| map.at(x, display))
+                .is_some_and(|other| {
+                    other.evidence.rows == rows
+                        && other.slice_index == block.slice_index
+                        && other.unit == block.unit
+                        && matches_cell(unit, other)
+                })
         })
     })
 }
@@ -310,8 +316,15 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
             .get(block.slice_index)
             .ok_or("Missing prediction slice")?;
         let crop = map.picture_geometry().crop;
-        let coded = (visible.0 + crop.x, visible.1 + crop.y);
+        let rows = block.evidence.rows;
+        let display = (visible.0 + crop.x, visible.1 + crop.y);
+        let coded = (display.0, rows.grid_row(display.1));
+        if rows.display_row(coded.1) != Some(display.1) {
+            return Err("Selected line disagrees with the decoded grid".into());
+        }
         let mut capture = Capture {
+            display,
+            rows,
             point: coded,
             slice: block.slice_index,
             origin: None,
@@ -321,7 +334,7 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
                 expected.source_bit_depth(),
                 expected.layout(),
             ),
-            filters: FilterCapture::new(coded, crop, expected.layout()),
+            filters: FilterCapture::new(coded, rows.grid_window(crop), expected.layout()),
             inputs: InputCapture::new(
                 coded,
                 map.picture_geometry(),
@@ -382,13 +395,13 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         }
         for (list, mv) in unit.motion.iter().enumerate() {
             if let Some(mv) = mv
-                && !matches!(slice.lists[list].get(mv.ref_idx as usize), Some(Some(_)))
+                && !matches!(slice.lists[list].get(mv.slot()), Some(Some(_)))
             {
                 return Err("Missing selected reference slot".into());
             }
         }
         let reconstruction = capture.reconstruction.finish();
-        let filters = capture.filters.finish(map, expected, &reconstruction);
+        let filters = capture.filters.finish(map, expected, &reconstruction, rows);
         let inputs = capture
             .inputs
             .finish(&unit, &reconstruction, filters.as_deref().ok());
@@ -433,6 +446,7 @@ mod tests {
     fn inferred_avc_vectors_require_the_matching_slots_rules_and_weights() {
         use analyzer_playback::prediction::{NeighborPredictor, Weight};
         let zero = Some(MotionVector {
+            field: None,
             dx: 0,
             dy: 0,
             ref_idx: 0,

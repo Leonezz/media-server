@@ -340,8 +340,11 @@ impl Observation {
             .ok_or(DependencyError::MissingSlice(trace.slice))?;
         let c = component as usize;
         let layout = trace.reconstruction.layout;
-        let at = layout
+        let local = layout
             .point(component, trace.coded)
+            .ok_or(DependencyError::OutsidePicture(trace.coded))?;
+        let at = trace
+            .component_sample(component)
             .ok_or(DependencyError::OutsidePicture(trace.coded))?;
         let reconstruction = |detail| DependencyError::Reconstruction {
             frame: trace.frame,
@@ -351,8 +354,8 @@ impl Observation {
             .as_ref()
             .map_err(|&e| reconstruction(e))?;
         let (dx, dy) = (
-            at.0.wrapping_sub(block.rect.x),
-            at.1.wrapping_sub(block.rect.y),
+            local.0.wrapping_sub(block.rect.x),
+            local.1.wrapping_sub(block.rect.y),
         );
         if dx >= block.rect.width || dy >= block.rect.height {
             return Err(reconstruction(
@@ -428,7 +431,7 @@ impl Observation {
             };
             let region = &trace.filters.as_ref().map_err(|&e| filters(e))?.planes[c];
             let i = region
-                .index_at(at)
+                .index_at(local)
                 .ok_or_else(|| filters("Missing verified native sample"))?;
             value = if stage == Stage::Output {
                 region.output()[i]

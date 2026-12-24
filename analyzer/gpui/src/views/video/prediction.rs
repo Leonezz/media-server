@@ -34,6 +34,7 @@ pub(super) fn detail_image(
     let dims = (frame.width(), frame.height());
     let parent = trace.block.unit;
     let part = trace.visible_partition();
+    let rows = trace.block.evidence.rows;
     let sample = trace.visible;
     Some(
         div()
@@ -60,11 +61,14 @@ pub(super) fn detail_image(
                             if area.width == 0 || area.height == 0 {
                                 continue;
                             }
-                            window.paint_quad(outline(
-                                geometry.block_bounds(area),
+                            super::blocks::outline_grid(
+                                window,
+                                &geometry,
+                                area,
+                                rows,
                                 color,
                                 BorderStyle::Solid,
-                            ));
+                            );
                         }
                         if let Some(center) = geometry.pixel_center(sample) {
                             let ring = Bounds::centered_at(center, size(px(9.), px(9.)));
@@ -271,7 +275,7 @@ fn source_flow(
             return flow.child(note(t!("inspector_raw")));
         }
         flow = flow.child(note(t!("inspector_intra")));
-        if let Some(at) = trace.reconstruction.layout.point(component, trace.coded) {
+        if let Some(at) = trace.component_sample(component) {
             for group in &trace.inputs.planes[component as usize].groups {
                 if let InputKind::Intra { block, .. } = group.kind {
                     flow = flow
@@ -294,7 +298,7 @@ fn source_flow(
         .motion
         .iter()
         .flatten()
-        .all(|mv| mv.dx == 0 && mv.dy == 0);
+        .all(|mv| mv.display_delta() == [0; 2]);
     flow = flow.child(note(match (count, stationary) {
         (2, true) => t!("inspector_bi_still"),
         (2, _) => t!("inspector_bi"),

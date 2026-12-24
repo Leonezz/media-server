@@ -57,6 +57,10 @@ pub struct GridSampling {
 /// lists and quarter-sample motion cells used by the prediction workspace.
 pub trait MotionGrid: Send + Sync {
     fn sampling(&self) -> GridSampling;
+    /// The coding grid can include both fields in the same visible bounds.
+    fn interleaved_fields(&self) -> bool {
+        false
+    }
     fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell>;
     fn at(&self, x: u32, y: u32) -> Option<VideoBlock>;
 }

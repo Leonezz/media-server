@@ -9,7 +9,12 @@ use crate::{BlockRect, MotionVector};
 
 /// Map one active reference. Each decoder owns its absent-list encoding.
 pub(crate) fn motion_vector(ref_idx: u8, [dx, dy]: [i16; 2]) -> MotionVector {
-    MotionVector { dx, dy, ref_idx }
+    MotionVector {
+        dx,
+        dy,
+        ref_idx,
+        field: None,
+    }
 }
 
 /// Clip the square containing a coded pixel to the displayed viewport. The
@@ -97,6 +102,7 @@ pub(crate) fn assert_prediction_grid(map: &dyn MotionGrid, width: u32, height: u
             assert_eq!(
                 map.prediction_at(x, y),
                 Some(PredictionCell {
+                    rows: block.evidence.rows,
                     cell: block.cell,
                     slice_index: block.slice_index,
                     mode: block.mode,

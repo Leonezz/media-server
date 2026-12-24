@@ -409,6 +409,15 @@ Motion providers [clip the coded grid](decode/src/blocks.rs) to the visible pict
 When zoomed in, a dashed box marks the queried 4×4 luma cell. Prediction and transform
 blocks can span several cells.
 
+For AVC frame and field pairs, the decoder owns the mapping from a physical
+sample to its macroblock. A field cell spans alternate lines inside its visible
+bounds. The prediction and transform matrices retain contiguous rows in that
+field. Source reads, dependency addresses and displayed coordinates use the
+interleaved picture. Chroma subsampling happens on the coding grid before
+interleaving. The display keeps this mapping even when no analysis is captured.
+Motion evidence retains each coded field index and vector alongside the picture
+slot and field parity needed for projection and reference counts.
+
 The [motion grid](playback/src/lib.rs) exposes slice ownership, prediction
 and filter evidence when available. Other [region probes](playback/src/regions.rs)
 can describe partitions, segment updates, prediction inputs or post-processing.

@@ -315,3 +315,55 @@ fn strict_video_reports_damage_before_publishing_a_png() {
         std::fs::metadata(path).unwrap().len()
     );
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn mbaff_rows_cover_every_line_once_and_report_native_chroma_addresses() {
+    let path = "../../codec/h264/tests/fixtures/mbaff-direct-temporal.264";
+    for (operation, n) in [("blocks", 36), ("motion", 576)] {
+        let result = report(&[
+            "video", operation, path, "--record", "4", "--limit", "10000",
+        ]);
+        let rows = result["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), n);
+        let mut covered = vec![0; 96 * 96];
+        for row in rows {
+            let rect = &row["rect"];
+            let axis = |key: &str| rect[key].as_u64().unwrap() as usize;
+            let step = match row["sample_rows"].as_str().unwrap() {
+                "frame" => 1,
+                "top_field" => {
+                    assert_eq!(axis("y") % 2, 0);
+                    2
+                }
+                "bottom_field" => {
+                    assert_eq!(axis("y") % 2, 1);
+                    2
+                }
+                _ => panic!("unknown sampling grid"),
+            };
+            for y in (axis("y")..axis("y") + axis("height")).step_by(step) {
+                for x in axis("x")..axis("x") + axis("width") {
+                    covered[y * 96 + x] += 1;
+                }
+            }
+        }
+        assert!(covered.into_iter().all(|c| c == 1));
+    }
+    for (point, plane_row) in [("34,6", 2), ("34,7", 3)] {
+        let data = &report(&[
+            "video",
+            "pixel",
+            path,
+            "--record",
+            "4",
+            "--xy",
+            point,
+            "--component",
+            "cb",
+        ])["data"];
+        assert_eq!(data["samples"]["component_xy"], json!([17, plane_row]));
+        assert_eq!(data["native"]["address"]["at"], json!([17, plane_row]));
+        assert_eq!(data["samples"]["value"], data["native"]["value"]);
+    }
+}

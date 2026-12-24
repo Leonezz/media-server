@@ -180,7 +180,7 @@ fn selected_motion(picture: &PictureReferences, trace: &PredictionTrace) -> Opti
         let slot = ReferenceSlot {
             slice: trace.block.slice_index,
             list,
-            index: usize::from(mv.ref_idx),
+            index: mv.slot(),
         };
         let target = slot.target(picture)?;
         result
@@ -189,8 +189,8 @@ fn selected_motion(picture: &PictureReferences, trace: &PredictionTrace) -> Opti
                 format!(
                     "{} → ({:+}, {:+}) px",
                     vector([mv.dx, mv.dy]),
-                    f32::from(mv.dx) / 4.,
-                    f32::from(mv.dy) / 4.
+                    mv.display_pixels()[0],
+                    mv.display_pixels()[1]
                 ),
             )
             .link = Some(DecisionLink::Pair(slot, target));
