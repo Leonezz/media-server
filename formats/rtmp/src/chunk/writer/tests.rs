@@ -5,6 +5,53 @@ use crate::chunk::{errors::ChunkMessageError, reader::Reader};
 use crate::protocol_control::ProtocolControlMessage;
 
 #[test]
+fn on_status_extensions_cannot_replace_the_response_fields() {
+    use crate::commands::{RtmpS2CCommands, RtmpStatusCode, RtmpStatusLevel};
+    use amf_formats::Version::Amf0;
+
+    let mut writer = Writer::new();
+    let fields = [
+        ("level", "error"),
+        ("code", "other"),
+        ("description", "other"),
+        ("tcUrl", "rtmp://new/live"),
+    ]
+    .map(|(key, value)| (key.into(), amf_formats::string(value, Amf0)));
+    writer
+        .write_on_status_response(
+            RtmpStatusLevel::Status,
+            RtmpStatusCode::ConnectReconnectRequest,
+            "reconnect",
+            Amf0,
+            Some(fields.into()),
+        )
+        .unwrap();
+    let mut wire = writer.take_bytes();
+    let mut reader = Reader::new();
+    let message = loop {
+        let step = reader.read_chunk(&mut wire, false).unwrap().unwrap();
+        if let Some((message, _)) = step.completed {
+            break message;
+        }
+    };
+    assert!(wire.is_empty());
+    let RtmpChunkMessageBody::RtmpUserMessage(body) = message.chunk_message_body else {
+        panic!("expected a user message");
+    };
+    let RtmpUserMessageBody::S2Command(RtmpS2CCommands::OnStatus(status)) = *body else {
+        panic!("expected onStatus");
+    };
+    for (key, value) in [
+        ("level", "status"),
+        ("code", "NetConnection.Connect.ReconnectRequest"),
+        ("description", "reconnect"),
+        ("tcUrl", "rtmp://new/live"),
+    ] {
+        assert_eq!(status.info_object[key].try_as_str(), Some(value), "{key}");
+    }
+}
+
+#[test]
 fn rejected_length_leaves_the_wire_and_compression_state_unchanged() {
     let mut writer = Writer::new();
     writer.write_video(Bytes::from_static(b"first"), 0).unwrap();

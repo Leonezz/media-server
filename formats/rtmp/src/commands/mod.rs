@@ -9,7 +9,10 @@ use crate::chunk::errors::ChunkMessageError;
 pub mod consts;
 pub mod errors;
 pub mod reader;
+mod status;
 pub mod writer;
+
+pub use status::{RtmpStatusCode, RtmpStatusLevel};
 
 /// The [audio|video]FourCcInfoMap properties are designed to enable setting capability flags
 /// for each supported codec in the context of E-RTMP streaming.
@@ -352,7 +355,7 @@ pub struct CallCommandRequest {
     pub optional_arguments: Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
 }
 
-#[derive(Debug, WireSchema)]
+#[derive(WireSchema)]
 pub struct CallCommandResponse {
     pub command_name: String,
     pub transaction_id: f64,
@@ -386,7 +389,7 @@ pub struct CreateStreamCommandResponse {
     pub stream_id: f64,
 }
 
-#[derive(Debug, WireSchema)]
+#[derive(WireSchema)]
 pub struct OnStatusCommand {
     pub command_name: String, // "onStatus"
     pub transaction_id: u8,   // 0

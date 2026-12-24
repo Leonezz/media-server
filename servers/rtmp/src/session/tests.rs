@@ -9,7 +9,7 @@ use rtmp_formats::{
     chunk::{RtmpChunkMessageBody, reader::Reader, writer::Writer},
     commands::{
         ConnectCommandRequest, ConnectCommandRequestObject, CreateStreamCommandRequest,
-        OnStatusCommand, PlayCommand, PublishCommand, RtmpS2CCommands,
+        OnStatusCommand, PlayCommand, PublishCommand, RtmpS2CCommands, RtmpStatusCode,
     },
     handshake::{C0S0Packet, C1S1Packet, Version, consts::RTMP_HANDSHAKE_SIZE},
     message::RtmpUserMessageBody,
@@ -30,7 +30,6 @@ use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::*;
-use crate::consts::response_code;
 
 fn read_status(reader: &mut Reader, bytes: &mut BytesMut) -> Option<OnStatusCommand> {
     loop {
@@ -65,11 +64,11 @@ async fn expect_status(
     socket: &mut TcpStream,
     reader: &mut Reader,
     bytes: &mut BytesMut,
-    code: &str,
+    code: RtmpStatusCode,
 ) {
     loop {
         if let Some(status) = read_status(reader, bytes) {
-            assert_eq!(status.info_object["code"].try_as_str(), Some(code));
+            assert_eq!(status.code(), Some(code));
             return;
         }
         assert!(
@@ -81,7 +80,6 @@ async fn expect_status(
 
 #[test]
 fn only_a_missing_stream_returns_play_stream_not_found() {
-    use response_code::{NET_STREAM_PLAY_FAILED, NET_STREAM_PLAY_NOT_FOUND};
     use stream_center::errors::StreamCenterError;
 
     for (error, code, description) in [
@@ -89,22 +87,22 @@ fn only_a_missing_stream_returns_play_stream_not_found() {
             StreamCenterError::StreamNotFound(
                 StreamIdentifier::new("live".into(), "missing".into()).unwrap(),
             ),
-            NET_STREAM_PLAY_NOT_FOUND,
+            RtmpStatusCode::PlayStreamNotFound,
             "stream not found",
         ),
         (
             StreamCenterError::Busy,
-            NET_STREAM_PLAY_FAILED,
+            RtmpStatusCode::PlayFailed,
             "stream service is busy",
         ),
         (
             StreamCenterError::Closed,
-            NET_STREAM_PLAY_FAILED,
+            RtmpStatusCode::PlayFailed,
             "stream service is unavailable",
         ),
         (
             StreamCenterError::SourceFailed,
-            NET_STREAM_PLAY_FAILED,
+            RtmpStatusCode::PlayFailed,
             "could not subscribe to stream",
         ),
     ] {
@@ -120,7 +118,7 @@ fn only_a_missing_stream_returns_play_stream_not_found() {
         binding::reject_subscription(&mut engine, error).unwrap();
         let status = read_status(&mut Reader::new(), &mut engine.take_outbound(now))
             .expect("missing onStatus");
-        assert_eq!(status.info_object["code"].try_as_str(), Some(code));
+        assert_eq!(status.code(), Some(code));
         assert_eq!(
             status.info_object["description"].try_as_str(),
             Some(description)
@@ -544,7 +542,7 @@ async fn tcp_loopback_inner() {
         &mut pub_sock,
         &mut pub_reader,
         &mut pub_rx,
-        response_code::NET_STREAM_PUBLISH_START_SUCCESS,
+        RtmpStatusCode::PublishStart,
     )
     .await;
 
@@ -581,7 +579,7 @@ async fn tcp_loopback_inner() {
         &mut play_sock,
         &mut play_reader,
         &mut play_rx,
-        response_code::NET_STREAM_PLAY_START,
+        RtmpStatusCode::PlayStart,
     )
     .await;
 

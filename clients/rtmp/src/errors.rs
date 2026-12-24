@@ -1,9 +1,62 @@
 //! Error types and result alias for `rtmp-client`.
 
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
+pub use rtmp_formats::commands::RtmpStatusCode;
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
+
+/// Local command context, independent of any status reported by the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtmpCommandStage {
+    Connect,
+    CreateStream,
+    RpcCall,
+    Play,
+    Playing,
+    Publish,
+    Publishing,
+}
+
+impl RtmpCommandStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::CreateStream => "createStream",
+            Self::RpcCall => "rpc_call",
+            Self::Play => "play",
+            Self::Playing => "playing",
+            Self::Publish => "publish",
+            Self::Publishing => "publishing",
+        }
+    }
+}
+
+impl fmt::Display for RtmpCommandStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where input stopped before the client could finish the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtmpEofStage {
+    PlayNegotiation,
+    PublishNegotiation,
+    Publishing,
+    PartialMessage,
+}
+
+impl RtmpEofStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlayNegotiation => "play_negotiation",
+            Self::PublishNegotiation => "publish_negotiation",
+            Self::Publishing => "publishing",
+            Self::PartialMessage => "partial_message",
+        }
+    }
+}
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -32,8 +85,8 @@ pub enum RtmpClientError {
     InvalidUrl(&'static str),
     #[error("RTMP server rejected command ({stage}): code={code}")]
     CommandRejected {
-        stage: &'static str,
-        code: &'static str,
+        stage: RtmpCommandStage,
+        code: RtmpStatusCode,
     },
     #[error("RTMP protocol violation: {0}")]
     Protocol(String),
@@ -41,8 +94,8 @@ pub enum RtmpClientError {
     ReadIdleTimeout(Duration),
     #[error("RTMP write stall timeout after {0:?}")]
     WriteStallTimeout(Duration),
-    #[error("unexpected EOF during RTMP {0}")]
-    UnexpectedEof(&'static str),
+    #[error("unexpected EOF during RTMP {}", .0.as_str())]
+    UnexpectedEof(RtmpEofStage),
 }
 
 pub type RtmpClientResult<T> = Result<T, RtmpClientError>;
@@ -60,7 +113,11 @@ impl Diagnostic for RtmpClientError {
             Self::WireCodec(e) => return e.diagnostic(),
             Self::InvalidUrl(_) => reason!("rtmp.url"),
             Self::CommandRejected { stage, code } => {
-                reason!("rtmp.command_rejected", stage = *stage, status = *code)
+                reason!(
+                    "rtmp.command_rejected",
+                    stage = stage.as_str(),
+                    status = code.as_str()
+                )
             }
             Self::Protocol(_) => reason!("rtmp.protocol"),
             Self::ReadIdleTimeout(timeout) => {
@@ -69,7 +126,7 @@ impl Diagnostic for RtmpClientError {
             Self::WriteStallTimeout(timeout) => {
                 reason!("rtmp.write_stall", timeout_ms = millis(*timeout))
             }
-            Self::UnexpectedEof(stage) => reason!("rtmp.unexpected_eof", stage = *stage),
+            Self::UnexpectedEof(stage) => reason!("rtmp.unexpected_eof", stage = stage.as_str()),
         })
     }
 }

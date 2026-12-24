@@ -4,6 +4,7 @@ use rtmp_formats::message::RtmpUserMessageBody;
 use tokio_util::bytes::Bytes;
 
 use super::*;
+use crate::errors::RtmpCommandStage;
 
 #[test]
 fn malformed_server_command_keeps_the_chunk_and_amf_causes_after_handshake() {
@@ -86,44 +87,71 @@ fn malformed_video_retains_the_adapter_error_and_safe_rtmp_position() {
     assert!(!output.contains("PRIVATE_"));
 }
 
-#[test]
-fn peer_command_errors_never_echo_request_fields() {
-    use crate::errors::RtmpClientError;
+fn peer_status(level: &str, code: &str) -> rtmp_formats::commands::RtmpS2CCommands {
     use rtmp_formats::commands::{OnStatusCommand, RtmpS2CCommands};
 
-    let now = Instant::now();
-    let mut engine = RtmpClientEngine::new(
-        RtmpTargetUrl::parse("rtmp://localhost/live/cam?token=PRIVATE").unwrap(),
-        RtmpClientMode::play(),
-        Default::default(),
-        now,
-    );
-    engine.phase = RtmpClientPhase::WaitingPlayStart { stream_id: 1 };
-    let status = OnStatusCommand {
+    RtmpS2CCommands::OnStatus(OnStatusCommand {
         command_name: "onStatus".into(),
         transaction_id: 0,
         info_object: [
-            ("level", "error"),
-            ("code", "NetStream.Play.Failed?token=PRIVATE"),
+            ("level", level),
+            ("code", code),
             ("description", "rtmp://host/live/cam?token=PRIVATE"),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), amf_formats::string(v, amf_formats::Version::Amf0)))
         .collect(),
-    };
-    let error = engine
-        .handle_s2c_command(now, RtmpS2CCommands::OnStatus(status), &mut NoopTap)
-        .unwrap_err();
-    assert!(!format!("{error:?} {error}").contains("PRIVATE"));
-    assert!(
-        matches!(error, RtmpClientError::CommandRejected { code, .. } if code == "NetStream.Failed")
-    );
+    })
+}
+
+#[test]
+fn peer_command_errors_never_echo_request_fields() {
+    use yams_diagnostics::{Diagnostic, DiagnosticReport};
+
+    let now = Instant::now();
+    for (mode, phase, level, code, expected_stage) in [
+        (
+            RtmpClientMode::play(),
+            RtmpClientPhase::WaitingPlayStart { stream_id: 1 },
+            "error",
+            "NetStream.Play.Failed?token=PRIVATE",
+            RtmpCommandStage::Play,
+        ),
+        (
+            RtmpClientMode::publish_live(),
+            RtmpClientPhase::WaitingPublishStart { stream_id: 1 },
+            "warning",
+            "NetStream.Publish.Start?token=PRIVATE",
+            RtmpCommandStage::Publish,
+        ),
+    ] {
+        let mut engine = RtmpClientEngine::new(
+            RtmpTargetUrl::parse("rtmp://localhost/live/cam?token=PRIVATE").unwrap(),
+            mode,
+            Default::default(),
+            now,
+        );
+        engine.phase = phase;
+        let error = engine
+            .handle_s2c_command(now, peer_status(level, code), &mut NoopTap)
+            .unwrap_err();
+        assert_eq!(engine.phase(), RtmpClientPhase::Closed);
+        assert!(engine.events.is_empty());
+        assert!(matches!(
+            error,
+            RtmpClientError::CommandRejected { stage, code: RtmpStatusCode::StreamFailed }
+                if stage == expected_stage
+        ));
+        let report =
+            DiagnosticReport::capture(&error).with_fallback(error.diagnostic_or("rtmp.command"));
+        let text = format!("{error:?} {error} {report}");
+        assert!(text.contains("status=NetStream.Failed"), "{text}");
+        assert!(!text.contains("PRIVATE"));
+    }
 }
 
 #[test]
 fn error_level_cannot_complete_playback_or_echo_the_peer_description() {
-    use crate::errors::RtmpClientError;
-    use rtmp_formats::commands::{OnStatusCommand, RtmpS2CCommands};
     use yams_diagnostics::Diagnostic;
 
     let now = Instant::now();
@@ -140,22 +168,13 @@ fn error_level_cannot_complete_playback_or_echo_the_peer_description() {
                 now,
             );
             engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
-            let command = OnStatusCommand {
-                command_name: "onStatus".into(),
-                transaction_id: 0,
-                info_object: [("level", level), ("code", code), ("description", "PRIVATE")]
-                    .into_iter()
-                    .map(|(k, v)| (k.into(), amf_formats::string(v, amf_formats::Version::Amf0)))
-                    .collect(),
-            };
-            let result =
-                engine.handle_s2c_command(now, RtmpS2CCommands::OnStatus(command), &mut NoopTap);
+            let result = engine.handle_s2c_command(now, peer_status(level, code), &mut NoopTap);
             if level == "error" {
                 let error = result.unwrap_err();
                 assert_eq!(engine.phase(), RtmpClientPhase::Closed);
                 assert!(engine.events.is_empty());
                 assert!(
-                    matches!(&error, RtmpClientError::CommandRejected { stage: "playing", code: c } if *c == code)
+                    matches!(&error, RtmpClientError::CommandRejected { stage: RtmpCommandStage::Playing, code: c } if c.as_str() == code)
                 );
                 let report = yams_diagnostics::DiagnosticReport::capture(&error)
                     .with_fallback(error.diagnostic_or("rtmp.command"));
@@ -166,7 +185,7 @@ fn error_level_cannot_complete_playback_or_echo_the_peer_description() {
             } else {
                 result.unwrap();
                 assert!(
-                    matches!(engine.events.pop_front(), Some(RtmpClientEvent::StreamEnded { reason }) if reason == code)
+                    matches!(engine.events.pop_front(), Some(RtmpClientEvent::StreamEnded { reason: RtmpStreamEnd::Status(c) }) if c.as_str() == code)
                 );
             }
         }
@@ -273,6 +292,37 @@ fn aggregate_frames_retain_their_shared_chunk_lineage_and_relative_time() {
 }
 
 #[test]
+fn stream_eof_identifies_the_playing_stream_without_a_status_code() {
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/test").unwrap(),
+        RtmpClientMode::play(),
+        Default::default(),
+        now,
+    );
+    engine.phase = RtmpClientPhase::Playing { stream_id: 7 };
+    let mut writer = chunk::writer::Writer::new();
+    writer.write_stream_eof(6).unwrap();
+    writer.write_stream_eof(7).unwrap();
+    let mut wire = writer.take_bytes();
+    while let Some(step) = engine
+        .chunk_reader
+        .read_s2c_step(&mut wire, &engine.pending_txs, false)
+        .unwrap()
+    {
+        engine.process_chunk(now, step, &mut NoopTap).unwrap();
+    }
+    assert!(wire.is_empty());
+    assert!(matches!(
+        engine.events.pop_front(),
+        Some(RtmpClientEvent::StreamEnded {
+            reason: RtmpStreamEnd::StreamEof { stream_id: 7 }
+        })
+    ));
+    assert!(engine.events.is_empty());
+}
+
+#[test]
 fn tcp_eof_is_not_a_clean_end_in_a_partial_rtmp_message() {
     let now = Instant::now();
     let mut engine = RtmpClientEngine::new(
@@ -281,12 +331,18 @@ fn tcp_eof_is_not_a_clean_end_in_a_partial_rtmp_message() {
         Default::default(),
         now,
     );
+    assert!(matches!(
+        engine.finish_play_input(),
+        Err(RtmpClientError::UnexpectedEof(
+            RtmpEofStage::PlayNegotiation
+        ))
+    ));
     engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
     engine.finish_play_input().unwrap();
     engine.feed_inbound(now, &[3, 0]);
     assert!(matches!(
         engine.finish_play_input(),
-        Err(RtmpClientError::UnexpectedEof(_))
+        Err(RtmpClientError::UnexpectedEof(RtmpEofStage::PartialMessage))
     ));
     // Complete first chunk of a message whose last chunk has not arrived.
     engine.in_buf.clear();
@@ -299,7 +355,7 @@ fn tcp_eof_is_not_a_clean_end_in_a_partial_rtmp_message() {
     assert!(engine.in_buf.is_empty());
     assert!(matches!(
         engine.finish_play_input(),
-        Err(RtmpClientError::UnexpectedEof(_))
+        Err(RtmpClientError::UnexpectedEof(RtmpEofStage::PartialMessage))
     ));
 }
 
