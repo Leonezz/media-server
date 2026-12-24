@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use client_utils::{errors::ClientUtilsError, sink::ClientControl};
 use futures::future::BoxFuture;
 use media_core::MediaFrame;
 use stream_center::{
@@ -8,15 +9,17 @@ use stream_center::{
 };
 use stream_types::EndpointInfo;
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     time::{Instant, timeout, timeout_at},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame, log_failure};
 
-use crate::{JobPhase, JobStatus, RelayError};
+use crate::{Direction, JobPhase, JobStatus, RelayError};
 
-pub(crate) const DRAIN: Duration = Duration::from_secs(3);
+const DRAIN: Duration = Duration::from_secs(3);
+const STOP: Duration = Duration::from_secs(1);
 const RELEASE: Duration = Duration::from_secs(2);
 const MEDIA_IDLE: Duration = Duration::from_secs(20);
 
@@ -93,6 +96,82 @@ pub enum SessionEnd {
     Stopped,
     SourceEnded,
     DestinationEnded,
+}
+
+/// A client owns its protocol shutdown (TEARDOWN, deleteStream, etc.).
+/// Keep polling it on local cancellation and preserve any earlier media error.
+pub(crate) async fn drive(
+    direction: Direction,
+    session_id: Uuid,
+    stop: &CancellationToken,
+    commands: mpsc::Sender<ClientControl>,
+    client: impl Future<Output = Result<(), RelayError>>,
+    media: impl Future<Output = Result<(), RelayError>>,
+) -> Result<SessionEnd, RelayError> {
+    if stop.is_cancelled() {
+        return Ok(SessionEnd::Stopped);
+    }
+    let mut client = Box::pin(client);
+    tokio::pin!(media);
+    let interrupted = tokio::select! {
+        biased;
+        _ = stop.cancelled() => Ok(SessionEnd::Stopped),
+        result = &mut client => {
+            result?;
+            return match direction {
+                Direction::Push => Ok(SessionEnd::DestinationEnded),
+                // EOF closes the sole producer. Consume its accepted tail.
+                Direction::Pull => tokio::select! {
+                    _ = stop.cancelled() => Ok(SessionEnd::Stopped),
+                    result = media => result.map(|()| SessionEnd::SourceEnded),
+                },
+            };
+        }
+        result = &mut media => match result {
+            Err(error) => Err(error),
+            Ok(()) => tokio::select! {
+                _ = stop.cancelled() => Ok(SessionEnd::Stopped),
+                result = timeout(DRAIN, &mut client) => {
+                    result.ctx(RelayError::DrainTimeout, |_| frame!("relay.drain",timeout_ms = DRAIN.as_millis() as u64))??;
+                    return Ok(SessionEnd::SourceEnded);
+                }
+            },
+        },
+    };
+    // The feedback producer leaves a slot for Stop. A closed receiver
+    // means the client has already started its own cleanup.
+    if let Err(mpsc::error::TrySendError::Full(_)) = commands.try_send(ClientControl::Stop) {
+        tracing::warn!(
+            operation = "relay.stop", code = "relay.control_full", %session_id,
+            capacity = commands.max_capacity(), timeout_ms = STOP.as_millis() as u64,
+            "relay control channel full during shutdown"
+        );
+    }
+    match timeout(STOP, client).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error))
+            if matches!(
+                yams_diagnostics::find_source::<ClientUtilsError>(&error),
+                Some(ClientUtilsError::Cancelled | ClientUtilsError::SinkClosed)
+            ) => {}
+        Ok(Err(error)) => log_failure!(
+            WARN,
+            "relay.stop",
+            &error,
+            error.diagnostic_or("relay.stop"),
+            "client failed during relay shutdown",
+            session_id = tracing::field::display(session_id)
+        ),
+        Err(error) => log_failure!(
+            WARN,
+            "relay.stop",
+            &error,
+            yams_diagnostics::reason!("relay.stop_timeout", timeout_ms = STOP.as_millis() as u64),
+            "relay client shutdown deadline elapsed",
+            session_id = tracing::field::display(session_id)
+        ),
+    }
+    interrupted
 }
 
 #[derive(Debug)]
@@ -292,6 +371,54 @@ mod tests {
                 && report.contains("20000"),
             "{report}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_timeout_keeps_the_source_and_budget() {
+        let (commands, _controls) = mpsc::channel(1);
+        let error = drive(
+            Direction::Push,
+            Uuid::now_v7(),
+            &CancellationToken::new(),
+            commands,
+            std::future::pending(),
+            async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, RelayError::DrainTimeout(_)));
+        assert!(yams_diagnostics::find_source::<tokio::time::error::Elapsed>(&error).is_some());
+        let report = yams_diagnostics::DiagnosticReport::capture(&error).to_string();
+        assert!(
+            report.contains("relay.drain") && report.contains("timeout_ms=3000"),
+            "{report}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_failure_notifies_transport_and_bounds_shutdown_without_losing_the_cause() {
+        let (commands, mut controls) = mpsc::channel(2);
+        commands.try_send(ClientControl::RequestKeyFrame).unwrap();
+        let mut saw_stop = false;
+        let client = async {
+            assert_eq!(controls.recv().await, Some(ClientControl::RequestKeyFrame));
+            assert_eq!(controls.recv().await, Some(ClientControl::Stop));
+            saw_stop = true;
+            std::future::pending().await
+        };
+        let start = Instant::now();
+        let result = drive(
+            Direction::Pull,
+            Uuid::now_v7(),
+            &CancellationToken::new(),
+            commands,
+            client,
+            async { Err(RelayError::EmptySource) },
+        )
+        .await;
+        assert!(saw_stop);
+        assert!(matches!(result, Err(RelayError::EmptySource)));
+        assert_eq!(start.elapsed(), STOP);
     }
 
     #[tokio::test(start_paused = true)]

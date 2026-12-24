@@ -2,7 +2,11 @@ use std::fmt;
 
 use client_utils::http::{DefaultHttpBackend, HttpClient};
 use rtmp_client::url::RtmpTargetUrl;
-use rtsp_client::url::RtspTargetUrl;
+use rtsp_client::{
+    client::{RtspClient, RtspClientConfig},
+    engine::RtspTransportPreference,
+    url::RtspTargetUrl,
+};
 use serde::Deserialize;
 use stream_center::stream_center::StreamCenterHandle;
 use stream_types::{PlaybackOptions, StreamIdentifier};
@@ -37,6 +41,51 @@ impl Protocol {
     }
 }
 
+/// The same checks apply to trusted server configuration and direct callers.
+#[derive(Default, Clone)]
+pub struct EndpointOptions {
+    pub protocol: Option<Protocol>,
+    pub rtsp_transport: Option<RtspTransportPreference>,
+}
+
+impl EndpointOptions {
+    fn resolve(&self, url: &Url) -> Result<Protocol, RelayError> {
+        let protocol = match url.scheme() {
+            "rtmp" | "rtmps" => Protocol::Rtmp,
+            "rtsp" | "rtsps" => Protocol::Rtsp,
+            "http" | "https" => Protocol::HttpFlv,
+            _ => return Err(RelayError::UnsupportedProtocol),
+        };
+        if self.protocol.is_some_and(|selected| selected != protocol)
+            || (protocol != Protocol::Rtsp && self.rtsp_transport.is_some())
+        {
+            return Err(RelayError::InvalidOptions);
+        }
+        Ok(protocol)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RtspEndpoint {
+    pub target: RtspTargetUrl,
+    transport: RtspTransportPreference,
+}
+
+impl RtspEndpoint {
+    fn parse(raw: &str, options: &EndpointOptions) -> Result<Self, RelayError> {
+        Ok(Self {
+            target: RtspTargetUrl::parse(raw)?,
+            transport: options.rtsp_transport.unwrap_or_default(),
+        })
+    }
+
+    pub fn client(&self) -> RtspClient {
+        let mut config = RtspClientConfig::default();
+        config.engine.transport = self.transport;
+        RtspClient::new(config)
+    }
+}
+
 fn validate(local: &StreamIdentifier, raw: &str) -> Result<Url, RelayError> {
     if !StreamCenterHandle::accepts_identifier(local) {
         return Err(RelayError::LocalNameTooLong);
@@ -64,22 +113,29 @@ pub struct Pull {
 #[derive(Clone)]
 pub(crate) enum Source {
     Rtmp(RtmpTargetUrl),
-    Rtsp(RtspTargetUrl),
+    Rtsp(RtspEndpoint),
     HttpFlv(Url),
 }
 
 impl Pull {
     /// HTTP(S) denotes a streaming FLV response. No extension is required.
     pub fn try_new(remote: &str, local: StreamIdentifier) -> Result<Self, RelayError> {
+        Self::try_with_options(remote, local, EndpointOptions::default())
+    }
+
+    pub fn try_with_options(
+        remote: &str,
+        local: StreamIdentifier,
+        options: EndpointOptions,
+    ) -> Result<Self, RelayError> {
         let url = validate(&local, remote)?;
-        let remote = match url.scheme() {
-            "rtmp" | "rtmps" => Source::Rtmp(RtmpTargetUrl::from_url(&url)?),
-            "rtsp" | "rtsps" => Source::Rtsp(RtspTargetUrl::parse(remote)?),
-            "http" | "https" => {
+        let remote = match options.resolve(&url)? {
+            Protocol::Rtmp => Source::Rtmp(RtmpTargetUrl::from_url(&url)?),
+            Protocol::Rtsp => Source::Rtsp(RtspEndpoint::parse(remote, &options)?),
+            Protocol::HttpFlv => {
                 HttpClient::<DefaultHttpBackend>::new(Default::default(), &url)?;
                 Source::HttpFlv(url)
             }
-            _ => return Err(RelayError::UnsupportedProtocol),
         };
         Ok(Self { remote, local })
     }
@@ -110,28 +166,47 @@ impl fmt::Debug for Pull {
 pub struct Push {
     pub(crate) local: StreamIdentifier,
     pub(crate) playback: PlaybackOptions,
-    pub(crate) remote: RtmpTargetUrl,
+    pub(crate) remote: Destination,
+}
+
+#[derive(Clone)]
+pub(crate) enum Destination {
+    Rtmp(RtmpTargetUrl),
+    Rtsp(RtspEndpoint),
 }
 
 impl Push {
     pub fn try_new(local: StreamIdentifier, remote: &str) -> Result<Self, RelayError> {
+        Self::try_with_options(local, remote, EndpointOptions::default())
+    }
+
+    pub fn try_with_options(
+        local: StreamIdentifier,
+        remote: &str,
+        options: EndpointOptions,
+    ) -> Result<Self, RelayError> {
         let url = validate(&local, remote)?;
-        if !matches!(url.scheme(), "rtmp" | "rtmps") {
-            return Err(RelayError::UnsupportedProtocol);
-        }
+        let remote = match options.resolve(&url)? {
+            Protocol::Rtmp => Destination::Rtmp(RtmpTargetUrl::from_url(&url)?),
+            Protocol::Rtsp => Destination::Rtsp(RtspEndpoint::parse(remote, &options)?),
+            Protocol::HttpFlv => return Err(RelayError::UnsupportedProtocol),
+        };
         Ok(Self {
             local,
             playback: PlaybackOptions::default(),
-            remote: RtmpTargetUrl::from_url(&url)?,
+            remote,
         })
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        match self.remote {
+            Destination::Rtmp(_) => Protocol::Rtmp,
+            Destination::Rtsp(_) => Protocol::Rtsp,
+        }
     }
 
     pub fn local(&self) -> &StreamIdentifier {
         &self.local
-    }
-
-    pub fn protocol(&self) -> Protocol {
-        Protocol::Rtmp
     }
 
     pub fn with_playback(mut self, playback: PlaybackOptions) -> Self {
@@ -170,7 +245,7 @@ mod tests {
         ] {
             assert!(Pull::try_new(raw, id()).is_err());
         }
-        for raw in ["rtsp://host/a/b", "https://host/live.flv"] {
+        for raw in ["file://host/a/b", "https://host/live.flv"] {
             assert!(matches!(
                 Push::try_new(id(), raw),
                 Err(RelayError::UnsupportedProtocol)
@@ -195,5 +270,19 @@ mod tests {
         }
         let push = Push::try_new(id(), "rtmp://secret-host/app/secret-key?token=secret").unwrap();
         assert!(!format!("{push:?}").contains("secret"));
+        let push = Push::try_new(id(), "rtsp://user:secret@secret-host/live/cam").unwrap();
+        assert_eq!(push.protocol(), Protocol::Rtsp);
+        assert!(!format!("{push:?}").contains("secret"));
+        assert!(matches!(
+            Pull::try_with_options(
+                "rtmp://host/app/stream",
+                id(),
+                EndpointOptions {
+                    rtsp_transport: Some(RtspTransportPreference::UdpUnicast),
+                    ..Default::default()
+                }
+            ),
+            Err(RelayError::InvalidOptions)
+        ));
     }
 }

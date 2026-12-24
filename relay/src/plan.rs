@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
 };
@@ -8,11 +9,14 @@ use rtmp_client::url::RtmpTargetUrl;
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-use crate::{Pull, Push, endpoint::Source};
+use crate::{
+    Pull, Push,
+    endpoint::{Destination, RtspEndpoint, Source},
+};
 
 pub const MAX_JOBS: usize = 64;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
     #[error("too many relay jobs")]
     Capacity,
@@ -58,18 +62,85 @@ impl Transfer {
         }
     }
 
-    fn address(&self) -> (&str, u16) {
+    fn remote(&self) -> Remote<'_> {
         match self {
             Self::Pull(pull) => match &pull.remote {
-                Source::Rtmp(target) => (&target.host, target.port),
-                Source::Rtsp(target) => (&target.host, target.port),
-                Source::HttpFlv(url) => (
-                    url.host_str().expect("checked HTTP origin"),
-                    url.port_or_known_default().expect("HTTP or HTTPS"),
-                ),
+                Source::Rtmp(target) => Remote::rtmp(target),
+                Source::Rtsp(target) => Remote::rtsp(target),
+                Source::HttpFlv(url) => Remote::http(url),
             },
-            Self::Push(push) => (&push.remote.host, push.remote.port),
+            Self::Push(push) => match &push.remote {
+                Destination::Rtmp(target) => Remote::rtmp(target),
+                Destination::Rtsp(target) => Remote::rtsp(target),
+            },
         }
+    }
+}
+
+// A query string, credential or RTP transport does not create a new writer.
+#[derive(PartialEq, Eq, Hash)]
+enum Resource<'a> {
+    Rtmp(Cow<'a, [u8]>, Cow<'a, [u8]>),
+    Rtsp(Vec<Cow<'a, [u8]>>),
+    Http(Vec<Cow<'a, [u8]>>),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Remote<'a> {
+    host: String,
+    port: u16,
+    resource: Resource<'a>,
+}
+
+// Match the receiver's segment decoding without treating an escaped slash
+// as a separator. Never rewrite the URL sent to the remote.
+fn path_identity(path: &str) -> Vec<Cow<'_, [u8]>> {
+    path.split('/')
+        .map(|segment| percent_decode_str(segment).into())
+        .collect()
+}
+
+impl<'a> Remote<'a> {
+    fn new(host: &str, port: u16, resource: Resource<'a>) -> Self {
+        Self {
+            host: host.trim_end_matches('.').to_ascii_lowercase(),
+            port,
+            resource,
+        }
+    }
+
+    fn rtmp(target: &'a RtmpTargetUrl) -> Self {
+        let stream = target
+            .stream_target
+            .split('?')
+            .next()
+            .expect("split returns a prefix");
+        Self::new(
+            &target.host,
+            target.port,
+            Resource::Rtmp(
+                percent_decode_str(&target.app).into(),
+                percent_decode_str(stream).into(),
+            ),
+        )
+    }
+
+    fn rtsp(endpoint: &'a RtspEndpoint) -> Self {
+        let target = &endpoint.target;
+        let path = target.request_uri().path();
+        Self::new(
+            target.host(),
+            target.port(),
+            Resource::Rtsp(path_identity(path.strip_suffix('/').unwrap_or(path))),
+        )
+    }
+
+    fn http(url: &'a url::Url) -> Self {
+        Self::new(
+            url.host_str().expect("checked HTTP origin"),
+            url.port_or_known_default().expect("HTTP or HTTPS"),
+            Resource::Http(path_identity(url.path())),
+        )
     }
 }
 
@@ -102,30 +173,27 @@ impl RelayPlan {
             }
             match transfer {
                 Transfer::Pull(pull) => {
-                    if sources.insert(pull.local(), &pull.remote).is_some() {
+                    if sources.insert(pull.local(), transfer.remote()).is_some() {
                         return Err(PlanError::DuplicateSource);
                     }
                 }
                 Transfer::Push(push) => {
-                    if targets
-                        .insert(destination(&push.remote), push.local())
-                        .is_some()
-                    {
+                    if targets.insert(transfer.remote(), push.local()).is_some() {
                         return Err(PlanError::DuplicateTarget);
                     }
                 }
             }
         }
-        // Walk known RTMP edges backwards. Each local stream has at most
+        // Walk known edges backwards. Each local stream has at most
         // one configured producer. Other nodes' hidden routes are unknowable.
         for &start in sources.keys() {
             let mut visited = HashSet::new();
             let mut current = start;
-            while let Some(Source::Rtmp(remote)) = sources.get(current) {
+            while let Some(remote) = sources.get(current) {
                 if !visited.insert(current) {
                     return Err(PlanError::Cycle);
                 }
-                let Some(&upstream) = targets.get(&destination(remote)) else {
+                let Some(&upstream) = targets.get(remote) else {
                     break;
                 };
                 current = upstream;
@@ -146,7 +214,7 @@ impl RelayPlan {
     /// Recheck ephemeral and adopted ports once the host has bound them.
     pub fn check_listener(&self, addr: SocketAddr) -> Result<(), PlanError> {
         for (index, (_, route)) in self.jobs.iter().enumerate() {
-            let (host, port) = route.address();
+            let Remote { host, port, .. } = route.remote();
             if port != addr.port() {
                 continue;
             }
@@ -166,21 +234,6 @@ impl RelayPlan {
         }
         Ok(())
     }
-}
-
-// Credentials and playback arguments don't give a second writer a new name.
-fn destination(target: &RtmpTargetUrl) -> (String, u16, Vec<u8>, Vec<u8>) {
-    let stream = target
-        .stream_target
-        .split('?')
-        .next()
-        .expect("split returns a prefix");
-    (
-        target.host.trim_end_matches('.').to_ascii_lowercase(),
-        target.port,
-        percent_decode_str(&target.app).collect(),
-        percent_decode_str(stream).collect(),
-    )
 }
 
 #[cfg(test)]
@@ -240,6 +293,22 @@ mod tests {
             ));
             plan.check_listener("127.0.0.1:8555".parse().unwrap())
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn rtsp_credentials_and_queries_do_not_hide_a_cycle_or_duplicate_writer() {
+        let writer = transfer(false, "a", "rtsp://user:key@HOST/live/out?token=foo");
+        let same = "rtsp://host:554/l%69ve/%6Fut/?token=bar";
+        for (pull, expected) in [
+            (true, PlanError::Cycle),
+            (false, PlanError::DuplicateTarget),
+        ] {
+            let plan = RelayPlan::try_new(vec![
+                ("first".into(), writer.clone()),
+                ("other".into(), transfer(pull, "a", same)),
+            ]);
+            assert_eq!(plan.unwrap_err(), expected);
         }
     }
 }

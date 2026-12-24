@@ -76,6 +76,7 @@ impl RelayError {
             | Self::Rtsp(Rtsp::ClientUtils(e))
             | Self::HttpFlv(Flv::ClientUtils(e)) => transport(e),
             Self::HttpFlv(Flv::UnexpectedHttpStatus { status }) => retry_status(*status),
+            Self::Rtsp(Rtsp::Datagram(error)) => interrupted_transport(error),
             Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
             Self::Rtmp(Rtmp::Io(error)) | Self::Rtsp(Rtsp::Io(error)) => {
                 interrupted_transport(error)
@@ -89,7 +90,11 @@ impl RelayError {
                 | Rtmp::WriteStallTimeout(_),
             )
             | Self::Rtsp(
-                Rtsp::UnexpectedEof(_) | Rtsp::ReadIdleTimeout(_) | Rtsp::WriteStallTimeout(_),
+                Rtsp::UnexpectedEof(_) | Rtsp::ReadIdleTimeout(_) | Rtsp::WriteStallTimeout(_)
+                // A new ANNOUNCE can use the current publication's fresh track snapshot.
+                | Rtsp::UnannouncedTrack { .. }
+                | Rtsp::MissingTrackConfig { .. }
+                | Rtsp::PublicationProbeLimit { .. },
             )
             | Self::HttpFlv(Flv::ReadIdleTimeout(_) | Flv::UnexpectedEof { .. })
             | Self::Center(
@@ -114,6 +119,25 @@ impl RelayError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_interruption_retains_its_io_cause_and_permanent_errors_stop() {
+        use std::io::{Error, ErrorKind};
+        use yams_diagnostics::{ResultExt, find_source};
+        for (kind, retry) in [
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::NetworkUnreachable, true),
+            (ErrorKind::InvalidData, false),
+            (ErrorKind::PermissionDenied, false),
+        ] {
+            let source = Err::<(), _>(Error::from(kind))
+                .at(RtspClientError::Datagram)
+                .unwrap_err();
+            let error = RelayError::Rtsp(source);
+            assert_eq!(find_source::<Error>(&error).unwrap().kind(), kind);
+            assert_eq!(error.retryable(), retry);
+        }
+    }
 
     #[test]
     fn cap_and_reset_depend_on_media_progress() {

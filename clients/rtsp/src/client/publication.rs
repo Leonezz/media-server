@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub(super) struct Publication<'a> {
+    pub(super) keyframe_requests: Option<mpsc::Sender<Option<String>>>,
     tracks: RtspPublishTracks,
     staged: VecDeque<MediaFrame>,
     input: &'a mut mpsc::Receiver<MediaFrame>,
@@ -27,6 +28,15 @@ pub(super) struct Publication<'a> {
 impl Media for Publication<'_> {
     fn tracks(&self) -> Option<&RtspPublishTracks> {
         Some(&self.tracks)
+    }
+
+    fn request_keyframe(&mut self) {
+        if let Some(tx) = &self.keyframe_requests {
+            match tx.try_send(None) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {} // An outstanding PLI is sufficient.
+                Err(mpsc::error::TrySendError::Closed(_)) => self.keyframe_requests = None,
+            }
+        }
     }
 
     async fn progress(&mut self) -> RtspClientResult<MediaProgress> {
@@ -47,6 +57,7 @@ impl<'a> Publication<'a> {
     ) -> Self {
         Self {
             tracks,
+            keyframe_requests: None,
             staged: VecDeque::new(),
             input,
         }
@@ -166,6 +177,7 @@ impl<'a> Publication<'a> {
         Ok(Self {
             tracks,
             staged,
+            keyframe_requests: None,
             input: frames_rx,
         })
     }

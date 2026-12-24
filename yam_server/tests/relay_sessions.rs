@@ -14,7 +14,7 @@ use stream_center::{
     stream_center::{StreamCenter, StreamCenterHandle},
     stream_source::{PlayProtocol, PublishProtocol},
 };
-use stream_relay::{Pull, Push, RelayError, SessionEnd};
+use stream_relay::{EndpointOptions, Pull, Push, RelayError, RtspTransportPreference, SessionEnd};
 use stream_types::StreamIdentifier;
 use tokio::{
     net::TcpListener,
@@ -27,6 +27,8 @@ mod services_owner;
 use services_owner::ServiceTasks;
 #[path = "common/live.rs"]
 mod live;
+#[path = "relay_sessions/negotiation.rs"]
+mod negotiation;
 #[path = "relay_sessions/supervised.rs"]
 mod supervised;
 
@@ -153,23 +155,51 @@ impl Node {
     }
 }
 
-async fn cascade(scheme: &str) {
+async fn verify_feedback(edge: &Node, origin: &mut Publication) {
+    let viewer = edge
+        .center
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            stream("out"),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    // Discard startup requests and allow the RTCP PLI rate limiter to settle.
+    while let Ok(request) = timeout(Duration::from_millis(550), origin.recv_control()).await {
+        request.expect("publisher control closed early");
+    }
+    viewer.request_keyframe().unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), origin.recv_control())
+            .await
+            .unwrap(),
+        Some(stream_center::control::StreamControl::RequestKeyFrame)
+    );
+    viewer.close().await.unwrap();
+}
+
+async fn cascade(
+    input_kind: &str,
+    output_kind: &str,
+    input_options: EndpointOptions,
+    output_options: EndpointOptions,
+) {
     let mut origin = Node::new();
     let middle = Node::new();
     let mut edge = Node::new();
-    let input = origin.serve(scheme, "in").await;
-    let output = edge.serve("rtmp", "out").await;
-    let publisher = origin.publish("in").await;
-    let feed = live::feed(
-        &publisher,
-        AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into(),
-    );
-    let pull = Pull::try_new(&input, stream("copy")).unwrap();
-    let push = Push::try_new(stream("copy"), &output).unwrap();
+    let input = origin.serve(input_kind, "in").await;
+    let output = edge.serve(output_kind, "out").await;
+    let mut publisher = origin.publish("in").await;
+    let audio = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
+    let pull = Pull::try_with_options(&input, stream("copy"), input_options).unwrap();
+    let push = Push::try_with_options(stream("copy"), &output, output_options).unwrap();
     let stop = CancellationToken::new();
     let transfer = async {
-        origin.ready("in").await;
-        let ingest = async { pull.run(&middle.center, stop.clone()).await.unwrap() };
+        let ingest = async {
+            origin.ready("in").await;
+            pull.run(&middle.center, stop.clone()).await.unwrap()
+        };
         let publish = async {
             middle.ready("copy").await;
             push.run(&middle.center, CancellationToken::new())
@@ -177,7 +207,13 @@ async fn cascade(scheme: &str) {
                 .unwrap()
         };
         let verify = async {
-            edge.verify_media().await;
+            tokio::select! {
+                _ = live::feed(&publisher, audio) => unreachable!(),
+                _ = edge.verify_media() => {}
+            }
+            if input_kind == "rtsp" && output_kind == "rtsp" {
+                verify_feedback(&edge, &mut publisher).await;
+            }
             assert_eq!(middle.ready("copy").await.subscriber_count, 1);
             stop.cancel();
         };
@@ -190,11 +226,19 @@ async fn cascade(scheme: &str) {
         let next = middle.publish("copy").await;
         assert_ne!(first.publication, Some(next.id()));
         next.close().await.unwrap();
+        // Remote teardown may race our local release on separate event loops.
+        loop {
+            if matches!(
+                edge.center.describe(&stream("out")).await,
+                Err(StreamCenterError::StreamNotFound(_))
+            ) && origin.ready("in").await.subscriber_count == 0
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
     };
-    tokio::select! {
-        _ = feed => unreachable!(),
-        _ = Box::pin(transfer) => {}
-    }
+    Box::pin(transfer).await;
     publisher.close().await.unwrap();
     tokio::join!(
         origin.tasks.shutdown(),
@@ -203,19 +247,53 @@ async fn cascade(scheme: &str) {
     );
 }
 
+async fn to_rtmp(source: &str) {
+    timeout(
+        LIMIT,
+        Box::pin(cascade(
+            source,
+            "rtmp",
+            Default::default(),
+            Default::default(),
+        )),
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn rtmp_pull_then_rtmp_push() {
-    timeout(LIMIT, Box::pin(cascade("rtmp"))).await.unwrap();
+    to_rtmp("rtmp").await;
 }
 
 #[tokio::test]
 async fn rtsp_interleaved_pull_then_rtmp_push() {
-    timeout(LIMIT, Box::pin(cascade("rtsp"))).await.unwrap();
+    to_rtmp("rtsp").await;
 }
 
 #[tokio::test]
 async fn http_flv_pull_then_rtmp_push() {
-    timeout(LIMIT, Box::pin(cascade("http"))).await.unwrap();
+    to_rtmp("http").await;
+}
+
+#[tokio::test]
+async fn rtsp_ingest_and_egress_use_the_selected_transport_and_release_both_peers() {
+    for transport in [
+        RtspTransportPreference::TcpInterleaved,
+        RtspTransportPreference::UdpUnicast,
+        RtspTransportPreference::UdpWithTcpFallback,
+    ] {
+        let options = EndpointOptions {
+            rtsp_transport: Some(transport),
+            ..Default::default()
+        };
+        timeout(
+            LIMIT,
+            Box::pin(cascade("rtsp", "rtsp", options.clone(), options)),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]

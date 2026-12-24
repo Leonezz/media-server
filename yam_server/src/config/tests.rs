@@ -873,13 +873,16 @@ fn native_toml_relay_jobs_are_checked_only_if_selected() {
 id = "pull"
 direction = "pull"
 url = "rtsp://127.0.0.1:18554/live/input"
+protocol = "rtsp"
+rtsp_transport = "udp-fallback-tcp"
 app = "live"
 stream = "cam"
 
 [[relay.jobs]]
 id = "push"
 direction = "push"
-url = "rtmp://127.0.0.1:21935/live/output"
+url = "rtsp://127.0.0.1:21935/live/output"
+rtsp_transport = "udp"
 app = "live"
 stream = "cam"
 "#,
@@ -897,6 +900,26 @@ stream = "cam"
             .contains("relay.syntax")
     );
     assert!(overridden.unwrap().relays.is_empty());
+}
+
+#[test]
+fn relay_protocol_selection_rejects_conflicts_before_startup() {
+    let cfg = |proto: &str, transport: &str| {
+        let raw = format!(
+            r#"[{{"id":"out","direction":"push","protocol":"{proto}","rtsp_transport":"{transport}","app":"live","stream":"cam","url":"rtsp://host/live/out"}}]"#
+        );
+        load(&[], &[("YAM_RELAY_JOBS", &raw)])
+    };
+    for transport in ["tcp", "udp", "udp-fallback-tcp"] {
+        assert_eq!(cfg("rtsp", transport).unwrap().relays.len(), 1);
+    }
+    for (proto, transport) in [("rtmp", "tcp"), ("invalid", "tcp"), ("rtsp", "unknown")] {
+        assert!(
+            rejected(cfg(proto, transport))
+                .public_message()
+                .contains("relay.jobs")
+        );
+    }
 }
 
 #[test]
