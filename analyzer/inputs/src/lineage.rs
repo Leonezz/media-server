@@ -1,4 +1,4 @@
-use crate::{MatroskaSession, Movie, index::BuiltinSession};
+use crate::{MatroskaSession, Movie, OggSession, index::BuiltinSession};
 use std::ops::Range;
 
 use tokio_util::bytes::Bytes;
@@ -301,6 +301,7 @@ impl Resolver<'_> {
 
         if let Some(packet) = self
             .matroska_track_packet(tid)
+            .or_else(|| self.ogg_stream(tid).map(|t| t.beginning))
             .and_then(|id| self.packet(id))
         {
             if !stack
@@ -532,7 +533,7 @@ impl Resolver<'_> {
                         })
                         .collect();
                     slots.push(LineageSlot {
-                        role: LayerRole::Transport,
+                        role: siblings[0].role,
                         active_idx: 0,
                         siblings,
                     });
@@ -769,7 +770,9 @@ fn make_packet_node(
     LineageNode {
         label: if matches!(
             pkt.inspect_target,
-            crate::targets::ISOBMFF_BOX | crate::targets::MATROSKA_RECORD
+            crate::targets::ISOBMFF_BOX
+                | crate::targets::MATROSKA_RECORD
+                | crate::targets::OGG_PAGE
         ) {
             pkt.summary.clone()
         } else {
@@ -778,7 +781,9 @@ fn make_packet_node(
         badge: pkt.protocol.clone(),
         role: if matches!(
             pkt.inspect_target,
-            crate::targets::ISOBMFF_BOX | crate::targets::MATROSKA_RECORD
+            crate::targets::ISOBMFF_BOX
+                | crate::targets::MATROSKA_RECORD
+                | crate::targets::OGG_PAGE
         ) {
             LayerRole::Container
         } else {

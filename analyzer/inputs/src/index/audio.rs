@@ -43,6 +43,9 @@ impl SessionIndex {
         if frame.kind != FrameKind::Audio {
             return None;
         }
+        if let Some(span) = containers.ogg.audible.get(&frame.id) {
+            return samples(u64::from(span.count()), span.rate());
+        }
         if let Some(sample) = containers.matroska.sample(frame.id) {
             if let Some(span) = sample.audible {
                 return samples(u64::from(span.count()), span.rate());

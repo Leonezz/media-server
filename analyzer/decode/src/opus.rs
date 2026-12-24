@@ -307,6 +307,7 @@ impl AudioDecoder for OpusDecoder {
             analyzer_inputs::formats::FLV
                 | analyzer_inputs::formats::MP4
                 | analyzer_inputs::formats::MATROSKA
+                | analyzer_inputs::formats::OGG
         ) && session.origin != SessionOrigin::LiveTransport
         {
             return Err(AudioIssue::Unsupported(

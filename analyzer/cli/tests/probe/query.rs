@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn info_exposes_opaque_ogg_packets_and_their_logical_stream() {
+    // One logical stream, one page (BOS and EOS), one Vorbis signature.
+    let raw = [
+        b"OggS\0\x06".as_slice(),
+        &[0; 8],
+        &37u32.to_le_bytes(),
+        &[0; 4],
+        b"\xc4\xf7\x78\x8c\x01\x07\x01vorbis",
+    ]
+    .concat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capture");
+    std::fs::write(&path, raw).unwrap();
+    let info = report(&["info", path.to_str().unwrap(), "--verbose"]);
+    assert_eq!(info["data"]["summary"]["format"], "Ogg");
+    let row = &info["data"]["tracks"][0];
+    assert_eq!(row["records"], 1);
+    assert_eq!(row["ogg"]["serial"], 37);
+    assert_eq!(row["ogg"]["link"], 0);
+    assert_eq!(row["ogg"]["codec"], "Vorbis");
+    assert_eq!(row["ogg"]["bos_page"], 0);
+    assert_eq!(row["ogg"]["eos_page"], 0);
+    assert_eq!(row["capabilities"]["indexed"], true);
+    assert_eq!(row["capabilities"]["preview_compatible"], false);
+}
+
+#[test]
 fn info_exposes_matroska_track_identity_without_a_codec_provider() {
     // A single UTF-8 subtitle in a Block carried by track number 7, UID 42.
     let bytes = [

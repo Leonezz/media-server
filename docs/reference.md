@@ -490,7 +490,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 | 输入 | 范围 |
 | --- | --- |
-| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、Matroska / WebM、AAC ADTS、MP3、AC-3、PCAP / PCAPNG、RTSP、SDP |
+| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、fMP4、CMAF、FLV、H.264 / HEVC Annex B、AV1 OBU、IVF、Matroska / WebM、Ogg Opus、AAC ADTS、MP3、AC-3、PCAP / PCAPNG、RTSP、SDP |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
 | [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |
 | [命令行](../analyzer/cli/src/main.rs) | `info` 查看输入，`capabilities` 检查可用能力，`query` 查询索引，`inspect` 追踪语法，`video` 和 `audio` 查看解码数据，`compare` 比较两侧数据，`run` 批量分析，`doctor` 诊断，`capture` 抓取，`extract` 检查并写出片段。使用 `--help` 查看参数 |
@@ -498,6 +498,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
 
 [Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、AAC、Opus、MP3 和 AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
+
+[Ogg](../analyzer/inputs/src/ingest/ogg.rs) 可以查看页、跨页包、逻辑流和 Opus 头，按 48 kHz 的采样位置裁掉预跳过和尾部填充。链式文件的每一段都建立独立轨道。Vorbis、FLAC 等其他映射只提供包和轨道信息。记录必须从逻辑流起始页开始。校验失败、缺页、续包不完整或包超过 16 MiB 时会报错。缺少结束标记但包完整时可打开，`info --verbose --format json` 中的 `eos_page` 为空。
 
 各编码的预览与下钻范围如下。
 

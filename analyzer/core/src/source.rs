@@ -389,6 +389,29 @@ impl ByteSource {
         }
     }
 
+    /// Join only the indicated parts, in decode order. Check the total
+    /// before allocating, and keep the contiguous case zero-copy.
+    pub fn gather_bytes(&self, ranges: &[Range<usize>], limit: usize) -> AnalyzerResult<Bytes> {
+        let invalid =
+            || AnalyzerError::InvalidRange("Invalid or oversized sample fragments".into());
+        let size = ranges.iter().try_fold(0_usize, |sum, range| {
+            if range.end > self.len() || range.start > range.end {
+                return Err(invalid());
+            }
+            sum.checked_add(range.len())
+                .filter(|&total| total <= limit)
+                .ok_or_else(invalid)
+        })?;
+        if let [range] = ranges {
+            return self.slice_bytes(range.clone());
+        }
+        let mut bytes = Vec::with_capacity(size);
+        for range in ranges {
+            bytes.extend_from_slice(self.slice(range.clone())?);
+        }
+        Ok(bytes.into())
+    }
+
     /// Most inspection requests share a mapping or one immutable capture chunk.
     /// A cross-chunk request copies just the requested bytes.
     pub fn slice_bytes(&self, range: Range<usize>) -> AnalyzerResult<Bytes> {

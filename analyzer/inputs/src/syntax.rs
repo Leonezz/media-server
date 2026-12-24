@@ -17,6 +17,7 @@ pub mod targets {
     pub const FLV_PREVIOUS_TAG_SIZE: InspectTarget = InspectTarget::named("FlvPreviousTagSize");
     pub const FLV_TAG: InspectTarget = InspectTarget::named("FlvTag");
     pub const ANNEX_B: InspectTarget = InspectTarget::named("AnnexB");
+    pub const OGG_PAGE: InspectTarget = InspectTarget::named("OggPage");
     pub const MATROSKA_RECORD: InspectTarget = InspectTarget::named("MatroskaRecord");
     pub const MATROSKA_SAMPLE: InspectTarget = InspectTarget::named("MatroskaSample");
     pub const IVF_HEADER: InspectTarget = InspectTarget::named("IvfHeader");
@@ -44,6 +45,7 @@ pub mod targets {
     pub const AC3_FRAME: InspectTarget = InspectTarget::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ac3SpecificBox");
     pub const AAC_ADTS_FRAME: InspectTarget = InspectTarget::named("AacAdtsFrame");
+    pub const OPUS_TAGS: InspectTarget = InspectTarget::named("OpusTags");
     pub const OPUS_HEAD: InspectTarget = InspectTarget::named("OpusHead");
     pub const OPUS_SPECIFIC_BOX: InspectTarget = InspectTarget::named("OpusSpecificBox");
     pub const VP_CODEC_CONFIG: InspectTarget = InspectTarget::named("VpCodecConfig");
@@ -81,6 +83,7 @@ pub mod units {
     pub const AC3_FRAME: SubUnitKind = SubUnitKind::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ac3SpecificBox");
     pub const AAC_ADTS_FRAME: SubUnitKind = SubUnitKind::named("AacAdtsFrame");
+    pub const OPUS_TAGS: SubUnitKind = SubUnitKind::named("OpusTags");
     pub const OPUS_HEAD: SubUnitKind = SubUnitKind::named("OpusHead");
     pub const OPUS_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("OpusSpecificBox");
     pub const VP_CODEC_CONFIG: SubUnitKind = SubUnitKind::named("VpCodecConfig");
@@ -118,6 +121,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::ID3V2
         | crate::targets::ID3V1
         | crate::targets::ISOBMFF_BOX
+        | crate::targets::OGG_PAGE
         | crate::targets::MATROSKA_RECORD
         | crate::targets::MATROSKA_SAMPLE
         | crate::targets::MP4_SAMPLE
@@ -188,6 +192,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::ANNEX_B => "Annex B",
         crate::targets::IVF_HEADER => "IVF-HDR",
         crate::targets::IVF_FRAME => "IVF",
+        crate::targets::OGG_PAGE => "Ogg",
         crate::targets::RTP_PACKET | crate::targets::RTP_H264_PACKET => "RTP",
         crate::targets::RTCP_COMPOUND => "RTCP",
         crate::targets::STUN_MESSAGE => "STUN",

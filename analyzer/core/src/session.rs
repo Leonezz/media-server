@@ -81,6 +81,11 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     fn sample_fragments(&self, _id: FrameId) -> Option<&[Range<usize>]> {
         None
     }
+    /// Shared container pages can carry fragments of different records.
+    /// When present, these extents are more specific than the owning packets.
+    fn frame_fragments(&self, _id: FrameId) -> Option<&[Range<usize>]> {
+        None
+    }
     fn fragmented(&self, _frame: &MediaFrame) -> bool {
         false
     }
@@ -301,25 +306,7 @@ impl AnalysisSession {
         frame: &MediaFrame,
         limit: usize,
     ) -> AnalyzerResult<tokio_util::bytes::Bytes> {
-        let ranges = self.sample_ranges(frame);
-        let invalid =
-            || AnalyzerError::InvalidRange("Invalid or oversized sample fragments".into());
-        let size = ranges.iter().try_fold(0_usize, |sum, range| {
-            if range.end > self.source.len() || range.start > range.end {
-                return Err(invalid());
-            }
-            sum.checked_add(range.len())
-                .filter(|&total| total <= limit)
-                .ok_or_else(invalid)
-        })?;
-        if let [range] = ranges {
-            return self.source.slice_bytes(range.clone());
-        }
-        let mut bytes = Vec::with_capacity(size);
-        for range in ranges {
-            bytes.extend_from_slice(self.source.slice(range.clone())?);
-        }
-        Ok(bytes.into())
+        self.source.gather_bytes(self.sample_ranges(frame), limit)
     }
 
     pub fn sample_binding(&self, frame: &MediaFrame) -> SampleBinding {

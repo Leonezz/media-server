@@ -193,6 +193,11 @@ flowchart TD
    configuration. A block's signed PTS may precede zero and supplies no DTS.
    Visibility flags affect presentation only. Opus priming and end padding
    constrain playback windows while the decoder retains its packet history.
+   The [Ogg reader](inputs/src/ingest/ogg.rs) checks each physical page
+   before routing fragments by serial number. One stream owns the unfinished
+   packet, header phase and granule clock. A chain starts a new track.
+   Inspection and playback gather only that packet's original byte ranges,
+   even when other streams occupy intervening pages.
 2. **Publish.** [`SessionBuilder`](inputs/src/builder.rs) consumes a recording with `finish` or
    publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](inputs/src/doctor.rs)
    checks frames and packets. The builder links issues to the related entities and builds or

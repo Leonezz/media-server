@@ -83,8 +83,10 @@ impl Inspector for crate::index::SessionIndex {
     }
     fn packet_role(&self, session: &AnalysisSession, p: &crate::PacketRecord) -> RecordRole {
         use crate::Movie;
-        if p.inspect_target == crate::targets::MATROSKA_RECORD
-            && let Some(frame) = p.frame_id.and_then(|id| session.frame(id))
+        if matches!(
+            p.inspect_target,
+            crate::targets::MATROSKA_RECORD | crate::targets::OGG_PAGE
+        ) && let Some(frame) = p.frame_id.and_then(|id| session.frame(id))
         {
             return match frame.kind {
                 FrameKind::Config => RecordRole::Configuration,
@@ -219,6 +221,9 @@ fn inspect_builtin(
         crate::targets::RTSP_RESPONSE => inspect_text_bytes::<RtspResponse>(&slice),
         crate::targets::SDP_SESSION => inspect_text_bytes::<Sdp>(&slice),
         crate::targets::ISOBMFF_BOX => mp4::inspect_box(session, &backing, &slice),
+        crate::targets::OGG_PAGE => {
+            from_report(&slice, ogg_formats::Page::inspect_bytes(slice.clone()))
+        }
         crate::targets::MATROSKA_RECORD => {
             let limit = if matches!(&backing, ByteBacking::StreamSlice{layer_range,..} if layer_range.start==0)
             {

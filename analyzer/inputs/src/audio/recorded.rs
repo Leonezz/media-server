@@ -93,6 +93,14 @@ impl Recorded {
     }
 }
 
+pub(crate) fn opus_tags(bytes: Bytes) -> Recorded {
+    let mut record = Recorded::new(Some(&OPUS_TAGS));
+    if let Err(error) = codec_opus::tags::OpusTagsPacket::decode_exact(bytes) {
+        record.error = Some(FrameError::Opus(error));
+    }
+    record
+}
+
 pub(crate) fn configuration(
     draft: &mut IngestDraft,
     id: FrameId,

@@ -1,6 +1,6 @@
 //! Host discovery uses the same provider lists as ingestion and capture.
 use analyzer_core::{AnalysisSession, CodecKind, FrameKind, MediaFrame, MediaTrack, TrackKind};
-use analyzer_inputs::{MatroskaSession, analyzers, codecs, detect};
+use analyzer_inputs::{MatroskaSession, OggSession, analyzers, codecs, detect};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -150,6 +150,12 @@ pub fn track_row(s: &AnalysisSession, t: &MediaTrack, verbose: bool) -> Value {
         row["init_packet"] = json!(t.init_packet);
         if let Some(c) = s.track_capabilities(t.id) {
             row["capabilities"] = json!(c);
+        }
+        if let Some(stream) = s.ogg_stream(t.id) {
+            row["ogg"] = json!({
+                "serial":stream.serial, "link":stream.link, "codec":stream.codec,
+                "bos_page":stream.beginning, "eos_page":stream.end
+            });
         }
         if let Some(detail) = s.matroska_track(t.id) {
             row["matroska"] = json!({
