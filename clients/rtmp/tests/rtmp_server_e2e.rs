@@ -53,7 +53,7 @@ use codec_vp9::header::{
 use futures::{StreamExt, channel::mpsc::Receiver};
 use rtmp_client::{
     client::{RtmpClient, RtmpClientConfig},
-    errors::RtmpClientError,
+    errors::{RtmpClientError, RtmpCommandStage, RtmpStatusCode},
     handshake::RtmpNegotiatedHandshakeMode,
 };
 use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
@@ -427,7 +427,9 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
             .unwrap_err();
         assert!(matches!(
             err,
-            RtmpClientError::PlayNotFound { stage: "play" }
+            RtmpClientError::PlayNotFound {
+                stage: RtmpCommandStage::Play
+            }
         ));
     }
 
@@ -892,8 +894,8 @@ async fn inband_audio_push_play_emits_only_coded_messages_and_preserves_first_sa
                     matches!(
                         rejected,
                         Err(RtmpClientError::CommandRejected {
-                            stage: "play" | "playing",
-                            code: "NetStream.Play.Failed",
+                            stage: RtmpCommandStage::Play | RtmpCommandStage::Playing,
+                            code: RtmpStatusCode::PlayFailed,
                         })
                     ),
                     "legacy RTMP playback must receive a protocol rejection: {rejected:?}"

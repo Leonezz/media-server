@@ -238,7 +238,7 @@ fn decode_on_status_tail<C: ByteCursor>(
     let level = level
         .try_as_str()
         .ok_or_else(|| unexpected("expect level field to be a string"))?;
-    if !matches!(level, "warning" | "status" | "error") {
+    if RtmpStatusLevel::from_wire(level).is_none() {
         return Err(unexpected("expect level to be warning, status or error"));
     }
     if !info_object.contains_key("code") {

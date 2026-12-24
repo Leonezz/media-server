@@ -208,6 +208,8 @@ impl RelayError {
 
 #[cfg(test)]
 mod tests {
+    use rtmp_client::errors::{RtmpCommandStage, RtmpStatusCode};
+
     use super::*;
 
     #[test]
@@ -308,15 +310,16 @@ mod tests {
             let error = RelayError::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status });
             assert_eq!(error.retryable(), retry);
         }
-        let rejected = |code| {
-            RelayError::Rtmp(RtmpClientError::CommandRejected {
-                stage: "play",
-                code,
+        let stage = RtmpCommandStage::Play;
+        assert!(RelayError::Rtmp(RtmpClientError::PlayNotFound { stage }).retryable());
+        assert!(RelayError::Rtmp(RtmpClientError::PlayBusy { stage }).retryable());
+        assert!(
+            !RelayError::Rtmp(RtmpClientError::CommandRejected {
+                stage,
+                code: RtmpStatusCode::PlayRejected,
             })
-        };
-        assert!(RelayError::Rtmp(RtmpClientError::PlayNotFound { stage: "play" }).retryable());
-        assert!(RelayError::Rtmp(RtmpClientError::PlayBusy { stage: "play" }).retryable());
-        assert!(!rejected("NetStream.Play.Rejected").retryable());
+            .retryable()
+        );
         assert!(!RelayError::Close(StreamCenterError::Closed).retryable());
     }
 
