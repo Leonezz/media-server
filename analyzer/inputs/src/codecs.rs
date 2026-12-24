@@ -73,15 +73,38 @@ pub(crate) fn avc_format() -> TrackCapabilityReason {
         "Native H.264 analysis requires 8–14 bits per sample with matching depths for jointly coded components",
     ))
 }
+const HEVC_BASE_LAYER: Key = Key::literal("unsupported_hevc_base_layer");
+const HEVC_FORMAT: Key = Key::literal("unsupported_hevc_format");
+
+pub(crate) fn hevc_provisional(reason: Option<&TrackCapabilityReason>) -> bool {
+    match reason {
+        None => true,
+        Some(TrackCapabilityReason::PreviewLimit(limit)) => {
+            matches!(limit.kind(), HEVC_BASE_LAYER | HEVC_FORMAT)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn hevc_limit(
+    base: bool,
+    sps: Option<&codec_hevc::params::HevcSps>,
+) -> Option<TrackCapabilityReason> {
+    if !base {
+        return Some(hevc_base_layer());
+    }
+    (!sps?.supports_reconstruction_format()).then(hevc_format)
+}
+
 pub(crate) fn hevc_base_layer() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
-        Key::literal("unsupported_hevc_base_layer"),
+        HEVC_BASE_LAYER,
         "HEVC preview requires a base layer in this stream",
     ))
 }
 pub(crate) fn hevc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
-        Key::literal("unsupported_hevc_format"),
+        HEVC_FORMAT,
         "Native HEVC analysis requires 8–16 bits with a common depth and no separate colour planes",
     ))
 }

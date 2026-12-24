@@ -1,7 +1,7 @@
 //! AVC and HEVC share length-delimited access units but retain distinct
 //! parameter-set contexts and independent decoder requirements.
 use super::*;
-use crate::codecs::{avc_format, hevc_format};
+use crate::codecs::avc_format;
 use crate::{
     codecs,
     index::video::NalVideo,
@@ -268,15 +268,11 @@ fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     let VideoConfig::Hevc(hevc) = c else {
         return None;
     };
-    if hevc
+    let base = hevc
         .vps
         .as_ref()
-        .is_some_and(|v| !codec_hevc::slice::BaseLayer::from_vps(v).present())
-    {
-        return Some(codecs::hevc_base_layer());
-    }
-    let sps = hevc.sps.as_ref()?;
-    (!sps.supports_reconstruction_format()).then(hevc_format)
+        .is_none_or(|v| codec_hevc::slice::BaseLayer::from_vps(v).present());
+    codecs::hevc_limit(base, hevc.sps.as_ref())
 }
 fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
     match packet.framing {

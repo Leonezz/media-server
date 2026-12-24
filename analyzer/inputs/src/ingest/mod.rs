@@ -65,6 +65,7 @@ pub struct ContainerConfigs {
     /// packets must be assembled, validated or mapped to their original bytes.
     pub(crate) packet_units: Option<fn(&ContainerConfigs, UnitInput<'_>) -> Projection>,
     pub(crate) video: crate::video::Bindings,
+    pub(crate) annex_b: Option<Box<crate::TrackCapabilities>>,
     pub(crate) video_metadata: imbl::HashSet<FrameId>,
     pub(crate) flv: flv::FlvConfigs,
     pub(crate) elementary: audio::Runs,
@@ -107,6 +108,30 @@ impl ContainerConfigs {
 }
 
 pub type IngestDraft = analyzer_core::Records<ContainerConfigs>;
+
+// Enhancement-only samples stay navigable and do not consume a
+// description on the base-layer presentation timeline.
+pub(crate) fn note_hevc_auxiliary(caps: &mut crate::TrackCapabilities) {
+    if !caps.indexed && caps.demux_supported && caps.reason.is_none() {
+        caps.preview_compatible = false;
+        caps.reason = Some(crate::codecs::hevc_base_layer());
+    }
+}
+
+pub(crate) fn track_capabilities_mut(
+    draft: &mut IngestDraft,
+    id: crate::TrackId,
+) -> Option<&mut crate::TrackCapabilities> {
+    let track = draft.tracks.get_mut(id.0 as usize)?;
+    if let Some(info) = &mut track.container_info {
+        return Some(&mut info.capabilities);
+    }
+    let records = &mut draft.container_configs;
+    records
+        .matroska
+        .capabilities_mut(id)
+        .or_else(|| records.annex_b.as_deref_mut().filter(|_| id.0 == 0))
+}
 
 /// Project one record at a time. Indexing and published queries supply the
 /// same facts. A reader can decline a record, or report that it is damaged.

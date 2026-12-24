@@ -216,6 +216,12 @@ impl crate::ContainerProjection for SessionIndex {
             .matroska
             .capabilities(id)
             .or_else(|| self.container_configs.ogg.capabilities(id))
+            .or_else(|| {
+                self.container_configs
+                    .annex_b
+                    .as_deref()
+                    .filter(|_| id.0 == 0)
+            })
     }
     fn is_video_metadata(&self, id: FrameId) -> bool {
         self.container_configs.video_metadata.contains(&id)

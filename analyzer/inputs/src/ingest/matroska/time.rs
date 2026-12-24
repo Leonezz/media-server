@@ -87,12 +87,37 @@ fn scale(ticks: i128, segment: u64, track: f64) -> Result<i128> {
     Ok(scaled as i128)
 }
 
+/// RFC 9559 §10.3.5 requires contiguous decoded samples within a lace.
+/// Carry the fractional nanoseconds across packet boundaries, rounding
+/// the cumulative sample count only once at each timestamp.
+#[derive(Default)]
+struct SampleClock {
+    rate: u32,
+    remainder: u64,
+}
+
+impl SampleClock {
+    fn advance(&mut self, span: Audible) -> u64 {
+        if self.rate != span.rate() {
+            self.rate = span.rate();
+            self.remainder = u64::from(self.rate / 2);
+        }
+        // Audible has a nonzero rate. Even u32::MAX samples scaled by
+        // 10^9, plus a fraction smaller than the rate, fit in u64.
+        let rate = u64::from(self.rate);
+        let scaled = u64::from(span.count()) * u64::from(NS) + self.remainder;
+        self.remainder = scaled % rate;
+        scaled / rate
+    }
+}
+
 pub(super) struct BlockClock {
     first: i128,
     declared: Option<u64>,
     default_ns: Option<u64>,
     count: u64,
     elapsed: Option<u64>,
+    samples: SampleClock,
 }
 
 #[derive(Clone, Copy)]
@@ -128,20 +153,34 @@ impl BlockClock {
             default_ns: track.default_duration_ns,
             count: data.block.frames.len() as u64,
             elapsed: Some(0),
+            samples: SampleClock::default(),
         })
     }
 
-    /// An absent duration makes the start of following frames unknown.
-    /// Never repeat the block PTS for all frames. For an explicit duration
-    /// divide cumulative boundaries, not successively rounded durations.
-    pub fn next(&mut self, index: usize, packet_ns: Option<u64>) -> Result<Stamp> {
-        let duration_ns = if let Some(total) = self.declared {
+    fn duration(&mut self, index: usize, packet: Option<Audible>) -> Option<u64> {
+        // The container specifies the end of the entire block. It cannot
+        // place an intermediate packet with a known sample clock.
+        if index + 1 == self.count as usize
+            && let (Some(total), Some(elapsed)) = (self.declared, self.elapsed)
+            && let Some(remaining) = total.checked_sub(elapsed)
+        {
+            return Some(remaining);
+        }
+        if let Some(span) = packet {
+            return Some(self.samples.advance(span));
+        }
+        self.samples = SampleClock::default();
+        if let Some(total) = self.declared {
             let bound = |i: usize| (u128::from(total) * i as u128 / u128::from(self.count)) as u64;
-            Some(bound(index + 1) - bound(index))
-        } else {
-            // Packet duration can vary from packet to packet, even inside a lace.
-            packet_ns.or(self.default_ns)
-        };
+            return Some(bound(index + 1) - bound(index));
+        }
+        self.default_ns
+    }
+
+    /// An absent duration makes the start of following frames unknown.
+    /// Never repeat the block PTS for all frames.
+    pub fn next(&mut self, index: usize, packet: Option<Audible>) -> Result<Stamp> {
+        let duration_ns = self.duration(index, packet);
         let time = self
             .elapsed
             .map(|offset| {

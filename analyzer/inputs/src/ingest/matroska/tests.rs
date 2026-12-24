@@ -134,6 +134,25 @@ fn keeps_unsupported_tracks_and_rejects_ambiguous_block_ownership() {
 }
 
 #[test]
+fn opus_lace_uses_packet_samples_before_default_or_block_duration() {
+    let head = b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0";
+    let mut extra = element(&[0x63, 0xa2], head);
+    extra.extend(element(&[0x23, 0xe3, 0x83], &15_000_000u32.to_be_bytes()));
+    let t = tracks(&entry(1, 2, b"A_OPUS", &extra));
+    // Xiph lace. One 10 ms packet and one 20 ms packet at 48 kHz.
+    let lace = element(&[0xa1], b"\x81\0\0\x02\x01\x03\xf0\xff\xfe\xf8\xff\xfe");
+    for duration in [&[][..], &b"\x9b\x81\x1e"[..]] {
+        let group = element(&[0xa0], &[lace.as_slice(), duration].concat());
+        let s = open(&[&t, CLUSTER, b"\xe7\x80", &group]).unwrap();
+        assert_eq!(s.frame_time(FrameId(2)).unwrap().elapsed_ticks, 10_000_000);
+        for (id, ns) in [(FrameId(1), 10_000_000), (FrameId(2), 20_000_000)] {
+            assert_eq!(s.matroska_sample(id).unwrap().duration_ns, Some(ns));
+            assert_eq!(s.audio_duration_us(id), Some(ns / 1000));
+        }
+    }
+}
+
+#[test]
 fn signed_scaled_block_time_and_lace_duration_are_not_decode_times() {
     let audio = entry(1, 2, b"A_UNKNOWN", b"\x23\x31\x4f\x84\x3f\0\0\0");
     let b = element(&[0xa0], b"\xa1\x87\x81\xff\xfe\x04\x01xy\x9b\x81\x0c");
@@ -184,6 +203,94 @@ fn open_mkv(data: &[&[u8]]) -> crate::AnalysisSession {
         None,
     )
     .unwrap()
+}
+
+#[test]
+fn hevc_preview_ignores_the_description_of_an_enhancement_only_block() {
+    use crate::DecoderParameters;
+    use codec_hevc::hvcc::HevcDecoderConfigurationRecord;
+    use wire_codec::{WireDecode, WireEncode};
+
+    let source = Inputs::from_bytes(
+        "base.mp4",
+        include_bytes!("../../../../decode/tests/nclx-hevc.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
+    let private = source
+        .source
+        .slice_bytes(source.frames[0].payload_range.clone())
+        .unwrap();
+    let data = source
+        .source
+        .slice(source.frames[1].payload_range.clone())
+        .unwrap();
+    let mut cfg = HevcDecoderConfigurationRecord::decode_exact(private.clone()).unwrap();
+    let mut vps = cfg.arrays[0].nalus[0].to_vec();
+    vps[2] &= !8;
+    cfg.arrays[0].nalus[0] = vps.into();
+    let external = cfg.encode_to_bytes().unwrap();
+    let tracks_for = |cfg: &[u8]| {
+        tracks(&entry(
+            1,
+            1,
+            b"V_MPEGH/ISO/HEVC",
+            &element(&[0x63, 0xa2], cfg),
+        ))
+    };
+    let upper = block(b"\x81\0\0\x80\0\0\0\x03\x26\x09\x80");
+    let only = open_mkv(&[&tracks_for(&private), CLUSTER, b"\xe7\x80", &upper]);
+    let caps = only.track_capabilities(only.tracks[0].id).unwrap();
+    assert!(!caps.preview_compatible);
+    assert_eq!(caps.reason, Some(codecs::hevc_base_layer()));
+    assert_eq!(only.frame(FrameId(1)).unwrap().kind, FrameKind::Unit);
+
+    // A later invalid configuration must remain visible after resolving
+    // the first picture, even when the initial configuration is usable.
+    let first = block(&[b"\x81\0\0\x80".as_slice(), data].concat());
+    let broken = element(&[0xa0], b"\xa4\x81?\xa1\x85\x81\0\x28\0?");
+    let bad = open_mkv(&[&tracks_for(&private), CLUSTER, b"\xe7\x80", &first, &broken]);
+    let caps = bad.track_capabilities(bad.tracks[0].id).unwrap();
+    assert!(!caps.preview_compatible);
+    assert!(matches!(
+        caps.reason,
+        Some(crate::TrackCapabilityReason::InvalidDecoderConfig { .. })
+    ));
+
+    for (before, after, expected) in [(&external, &private, true), (&private, &external, false)] {
+        let sample = element(&[0xa1], &[b"\x81\0\x28\0".as_slice(), data].concat());
+        let group = element(&[0xa0], &[element(&[0xa4], after), sample].concat());
+        let s = open_mkv(&[&tracks_for(before), CLUSTER, b"\xe7\x80", &upper, &group]);
+        assert_eq!(
+            s.hevc_decoder_parameters(FrameId(3))
+                .unwrap()
+                .base_layer
+                .present(),
+            expected
+        );
+        let caps = s.track_capabilities(s.tracks[0].id).unwrap();
+        assert!(caps.indexed && caps.syntax_inspectable);
+        assert_eq!(caps.preview_compatible, expected, "{caps:?}");
+        assert_eq!(caps.reason.is_none(), expected);
+
+        // Both descriptions now carry a real base picture. The later
+        // configuration must not erase an earlier external dependency.
+        let used = open_mkv(&[&tracks_for(before), CLUSTER, b"\xe7\x80", &first, &group]);
+        let caps = used.track_capabilities(used.tracks[0].id).unwrap();
+        assert!(!caps.preview_compatible);
+        assert_eq!(caps.reason, Some(codecs::hevc_base_layer()));
+        for (id, available) in [(FrameId(1), !expected), (FrameId(3), expected)] {
+            assert_eq!(
+                used.hevc_decoder_parameters(id)
+                    .unwrap()
+                    .base_layer
+                    .present(),
+                available
+            );
+        }
+    }
 }
 
 #[test]

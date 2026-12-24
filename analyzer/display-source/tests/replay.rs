@@ -275,6 +275,106 @@ fn the_portable_420_description_uses_the_bound_parameter_bytes() {
 }
 
 #[test]
+fn an_avc_sample_marked_as_a_key_still_needs_its_earlier_references() {
+    use analyzer_core::presentation::Restart;
+    use analyzer_inputs::MatroskaSession;
+
+    // Store the IDR, P and B pictures in decode order. Intentionally mark
+    // the P picture as a second random access point in its SimpleBlock.
+    let raw = include_bytes!("../../decode/tests/avc_cabac.h264");
+    let avcc = [
+        &[1, 0x4d, 0x40, 10, 0xff, 0xe1, 0, 21][..],
+        &raw[4..25],
+        &[1, 0, 5],
+        &raw[29..34],
+    ]
+    .concat();
+    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
+    entry.extend(element(&[0x86], b"V_MPEG4/ISO/AVC"));
+    entry.extend(element(&[0x63, 0xa2], &avcc));
+    entry.extend(element(&[0xe0], b"\xb0\x81\x3e\xba\x81\x2e"));
+    let mut bytes = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
+    bytes.extend(element(
+        &[0x16, 0x54, 0xae, 0x6b],
+        &element(&[0xae], &entry),
+    ));
+    bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x80");
+    for (pts, flags, nal) in [
+        (0, 0x80, &raw[37..62]),
+        (80, 0x80, &raw[66..88]),
+        (40, 0, &raw[92..]),
+    ] {
+        let mut block = vec![0x81, 0, pts, flags];
+        block.extend((nal.len() as u32).to_be_bytes());
+        block.extend_from_slice(nal);
+        bytes.extend(element(&[0xa3], &block));
+    }
+    let session = Inputs::from_bytes("flags.mkv", bytes.into(), None).unwrap();
+    let [idr, p, b] = [1, 2, 3].map(FrameId);
+    let picture = session.picture_references(p).unwrap();
+    assert_eq!(picture.missing_slot_count(), 0);
+    assert!(picture.slots().any(|r| *r == Some(idr)));
+    assert!(session.matroska_sample(p).unwrap().keyframe);
+    assert_eq!(session.frame(p).unwrap().kind, FrameKind::VideoKey);
+    let request = Request::new(&session, p).unwrap();
+    let cold = request.plan(None, &mut || false).unwrap();
+    assert_eq!(
+        cold.samples.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [idr, p]
+    );
+    assert_eq!(session.presentation().restart(p), Restart::Dependent);
+    assert_eq!(session.nearest_restart_before(b), Some(idr));
+    let warm = Request::new(&session, b)
+        .unwrap()
+        .plan(Some(cold.position), &mut || false)
+        .unwrap();
+    assert!(warm.resume);
+    assert_eq!(warm.samples.len(), 1);
+    assert_eq!(warm.samples[0].id, b);
+}
+
+#[test]
+fn cold_hevc_prefetch_counts_skipped_leading_pictures_against_the_record_limit() {
+    use analyzer_playback::MAX_ANALYSIS_RECORDS;
+
+    // 1,032 grey 64x64 frames at 25 fps. x265 ultrafast, keyint=516,
+    // open-gop=1, scenecut=0, bframes=3, b-adapt=0, ctu=32, info=0.
+    let raw = include_bytes!("support/open-gop.mkv");
+    let s = Inputs::from_bytes("open.mkv", raw.as_slice().into(), None).unwrap();
+    let cra = s
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .nth(1)
+        .unwrap()
+        .id;
+    let last = FrameId(cra.0 + MAX_ANALYSIS_RECORDS as u32 - 1);
+    let next = FrameId(last.0 + 1);
+    let target = Request::new(&s, last).unwrap();
+    assert_eq!(target.anchor(), cra);
+    let cold = target.plan(None, &mut || false).unwrap();
+    assert_eq!(cold.samples.len(), MAX_ANALYSIS_RECORDS - 3);
+    assert_eq!(cold.samples[0].id, cra);
+    assert_eq!(cold.samples[1].id, FrameId(cra.0 + 4));
+    let later = Request::new(&s, next).unwrap();
+    assert!(later.plan(None, &mut || false).is_none());
+    assert!(
+        later
+            .plan(Some(cold.position), &mut || false)
+            .unwrap()
+            .resume
+    );
+    for end in [last, FrameId(last.0 - 1)] {
+        let batch = Request::new(&s, end)
+            .unwrap()
+            .batch(11, &mut || false)
+            .unwrap();
+        assert_eq!(batch.last().unwrap().id, last);
+        assert_eq!(batch.len(), MAX_ANALYSIS_RECORDS - 3);
+    }
+}
+
+#[test]
 fn prefetch_keeps_the_replay_prefix_and_stops_before_an_ineligible_sample() {
     let mut session = Inputs::from_bytes(
         "movie.mp4",

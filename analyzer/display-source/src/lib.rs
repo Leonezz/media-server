@@ -2,8 +2,8 @@
 //! Shared limits apply to attempts with the same configuration. Each backend owns
 //! its device, compressed-buffer lifetime and output verification.
 use analyzer_core::{
-    AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, SampleBinding, SourceId,
-    TrackId, presentation::ActionKind,
+    AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
+    SampleBinding, SourceId, TrackId, presentation::ActionKind,
 };
 use analyzer_inputs::{DecoderParameters, codecs};
 use analyzer_playback::MAX_ANALYSIS_RECORDS;
@@ -70,6 +70,17 @@ pub struct Replay<'a> {
     pub position: Position,
     pub resume: bool,
     pub samples: Vec<Sample<'a>>,
+    remaining_records: usize,
+    remaining_bytes: usize,
+}
+
+// The reference index covers the entire track. A decoder started later
+// only has pictures in this replay. It cannot use the current picture
+// either (HEVC screen content block copy needs native pre-filter pixels).
+fn references_available(picture: &PictureReferences, start: FrameId, id: FrameId) -> bool {
+    picture
+        .slots()
+        .all(|slot| slot.is_some_and(|r| (start..id).contains(&r)))
 }
 
 fn intact(frame: &MediaFrame) -> bool {
@@ -192,14 +203,14 @@ impl<'a> Request<'a> {
         let Replay {
             mut samples,
             mut position,
+            remaining_records,
+            mut remaining_bytes,
             ..
         } = self.plan(None, cancelled)?;
-        let mut remaining = samples
-            .iter()
-            .try_fold(MAX_REPLAY_BYTES, |bytes, s| bytes.checked_sub(s.len()))?;
         let ids = self.session.track_frames(self.key.track);
         let next = ids.partition_point(|&id| id <= self.target);
-        let count = following.min(MAX_ANALYSIS_RECORDS.saturating_sub(samples.len()));
+        // A skipped leading picture consumed a record but no input bytes.
+        let count = following.min(remaining_records);
         let end = next.saturating_add(count).min(ids.len());
         for &id in ids.range(next..end) {
             if cancelled() {
@@ -217,10 +228,10 @@ impl<'a> Request<'a> {
             if !replay.resume || replay.samples.len() != 1 {
                 break;
             }
-            let Some(bytes) = remaining.checked_sub(replay.samples[0].len()) else {
+            let Some(bytes) = remaining_bytes.checked_sub(replay.samples[0].len()) else {
                 break;
             };
-            remaining = bytes;
+            remaining_bytes = bytes;
             position = replay.position;
             samples.extend(replay.samples);
         }
@@ -276,7 +287,7 @@ impl<'a> Request<'a> {
                     let picture = session.picture_references(id)?;
                     // Each independent plane needs its own prediction state.
                     if picture.field_pair()
-                        || picture.missing_slot_count() != 0
+                        || !references_available(picture, start, id)
                         || picture.slices.iter().any(|s| s.colour_plane_id.is_some())
                     {
                         return None;
@@ -300,9 +311,7 @@ impl<'a> Request<'a> {
                     }
                     if picture.skipped_rasl()
                         || decode_start.is_none()
-                        || picture.missing_slot_count() != 0
-                        // The native decoder retains pre-filter pixels for SCC block copy.
-                        || picture.slots().any(|slot| *slot == Some(id))
+                        || !references_available(picture, start, id)
                     {
                         return None;
                     }
@@ -345,6 +354,8 @@ impl<'a> Request<'a> {
             },
             resume: resume.is_some(),
             samples,
+            remaining_records: MAX_ANALYSIS_RECORDS - count,
+            remaining_bytes: remaining,
         })
     }
 }

@@ -441,6 +441,16 @@ fn frame_lists(lists: [Vec<Option<u32>>; 2]) -> [Vec<Option<FrameId>>; 2] {
     lists.map(|list| list.into_iter().map(|id| id.map(FrameId)).collect())
 }
 
+pub(super) fn selected_hevc<'a>(
+    picture: &PictureReferences,
+    sets: impl FnOnce(SubUnitId) -> Option<&'a codec_hevc::slice::HevcParameterSets>,
+) -> Option<codec_hevc::slice::DecoderParameterSets<'a>> {
+    let PictureDetails::ReferenceSet { pps_id, .. } = picture.details else {
+        return None;
+    };
+    sets(picture.slices.first()?.sub_unit_id)?.decoder_parameters(pps_id)
+}
+
 pub trait DecoderParameters {
     /// Resolve at the start of this NAL. An in-band update only affects
     /// subsequent units, even when several updates occupy the same record.
@@ -514,12 +524,9 @@ impl DecoderParameters for AnalysisSession {
         &self,
         id: FrameId,
     ) -> Option<codec_hevc::slice::DecoderParameterSets<'_>> {
-        let picture = self.picture_references(id)?;
-        let PictureDetails::ReferenceSet { pps_id, .. } = picture.details else {
-            return None;
-        };
-        self.hevc_parameter_sets(picture.slices.first()?.sub_unit_id)?
-            .decoder_parameters(pps_id)
+        selected_hevc(self.picture_references(id)?, |unit| {
+            self.hevc_parameter_sets(unit)
+        })
     }
 
     fn hevc_single_layer_sample(&self, id: FrameId) -> bool {

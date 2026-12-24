@@ -442,6 +442,7 @@ impl SessionBuilder {
                 &draft.packets,
             ));
 
+        index.resolve_video_preview(&mut draft);
         let summary = index.navigation.summary(
             self.format,
             source.len(),

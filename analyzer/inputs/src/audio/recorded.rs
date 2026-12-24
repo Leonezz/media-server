@@ -78,11 +78,6 @@ impl Recorded {
         }
     }
 
-    pub(crate) fn duration_ns(&self) -> Option<u64> {
-        let (samples, rate) = self.clock?;
-        (u64::from(samples) * 1_000_000_000 + u64::from(rate / 2)).checked_div(u64::from(rate))
-    }
-
     pub(crate) fn index(
         &self,
         draft: &mut IngestDraft,

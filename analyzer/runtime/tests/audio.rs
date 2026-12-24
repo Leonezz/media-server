@@ -1030,6 +1030,81 @@ fn original_movie_matches_a_separate_decoder_on_both_complete_tracks() {
     }
 }
 
+fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
+    assert!(body.len() < 16383);
+    let size = (0x4000 | body.len() as u16).to_be_bytes();
+    [id, &size, body].concat()
+}
+
+#[test]
+fn matroska_eac3_lace_recovers_packet_clocks_and_overlap_on_seek() {
+    use analyzer_inputs::MatroskaSession;
+
+    // 48 kHz mono, one and two blocks. The same 64-byte zero-allocation
+    // syncframes as codec-ac3's silent_frame(0, code, 0), including CRC.
+    let mut one = [0_u8; 64];
+    one[..19].copy_from_slice(&[
+        0x0b, 0x77, 0, 0x1f, 2, 0x87, 0xc4, 0x3f, 0x60, 0, 0, 0xc7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf8,
+        0xcb, 0x7b,
+    ]);
+    one[62..].copy_from_slice(&[0x1a, 0xd3]);
+    let mut two = [0_u8; 64];
+    two[..21].copy_from_slice(&[
+        0x0b, 0x77, 0, 0x1f, 0x12, 0x87, 0xc4, 0x3f, 0x60, 0, 0, 0x18, 0xf9, 0xf3, 0xe7, 0xcf,
+        0x9f, 0x19, 0x6f, 0x60, 0x16,
+    ]);
+    two[62..].copy_from_slice(&[9, 0xa5]);
+
+    // Start with real, nonzero overlap. Equal byte sizes in the following
+    // fixed laces do not imply equal sample counts.
+    let movie = open(Bytes::from_static(MOVIE));
+    let start = compressed(&movie, &track(&movie, 3)[..1]);
+    let track = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x02\x86\x86A_EAC3";
+    let mut bytes = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
+    bytes.extend(element(&[0x16, 0x54, 0xae, 0x6b], &element(&[0xae], track)));
+    bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+    bytes.extend(element(&[0xa3], &[&b"\x81\0\0\x80"[..], &start].concat()));
+    for (ms, packets) in [(32, &[one, two][..]), (48, &[one, one, one][..])] {
+        let mut body = vec![0x81, 0, ms, 4, packets.len() as u8 - 1];
+        for packet in packets {
+            body.extend(packet);
+        }
+        let mut group = element(&[0xa1], &body);
+        group.extend(element(&[0x9b], &[16]));
+        bytes.extend(element(&[0xa0], &group));
+    }
+    let s = Inputs::from_bytes("lace.mka", bytes.into(), None).unwrap();
+    let raw = [&start[..], &one, &two, &one, &one, &one].concat();
+    let bare = Inputs::from_bytes("same.ec3", raw.into(), None).unwrap();
+    let ids = [0, 1, 2, 3, 4, 5].map(FrameId);
+    let ns = [
+        0, 32_000_000, 37_333_333, 48_000_000, 53_333_333, 58_666_667, 64_000_000,
+    ];
+    let mut forward = playback().audio();
+    let mut reference = playback().audio();
+    let mut expected = Vec::new();
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(s.frame_time(id).unwrap().elapsed_ticks, i128::from(ns[i]));
+        assert_eq!(
+            s.matroska_sample(id).unwrap().duration_ns,
+            Some(ns[i + 1] - ns[i])
+        );
+        let want = reference.decode_audio(&bare, id).unwrap();
+        assert!(
+            forward
+                .decode_request(&s, id, AudioPurpose::Pcm, &mut || false)
+                .unwrap()
+                .samples
+                == want.samples
+        );
+        expected.push(want.samples);
+    }
+    assert!(expected[1].iter().any(|v| v.abs() > 0.001));
+    for (id, pcm) in ids.into_iter().zip(expected).rev() {
+        assert!(playback().audio().decode_audio(&s, id).unwrap().samples == pcm);
+    }
+}
+
 #[test]
 fn enhanced_ac3_config_changes_and_edits_follow_the_primary_pcm_clock() {
     let src = open(MOVIE);

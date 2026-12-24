@@ -10,7 +10,7 @@ use analyzer_playback::{AudioDecoder, AudioPurpose, ChannelLayout, DecodeError, 
 use analyzer_runtime::context::analyze_audio_context;
 use wire_codec::{BitHit, BitPos, SyntaxValue};
 
-use super::{single_audio_chunk, track};
+use super::{element, single_audio_chunk, track};
 
 // Three consecutive 5 ms packets from a local libopus 1.6.1 multistream
 // encode at 48 kHz and 112 kb/s in restricted low delay mode. The input
@@ -57,12 +57,6 @@ fn movie(dops: &[u8], packets: [&[u8]; 3]) -> AnalysisSession {
 fn view(s: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
     let stack = s.resolve_lineage(anchor);
     inspect_lineage_node(s, stack.active_node().unwrap()).unwrap()
-}
-
-fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
-    assert!(body.len() < 16383);
-    let size = (0x4000 | body.len() as u16).to_be_bytes();
-    [id, &size, body].concat()
 }
 
 fn webm_header() -> Vec<u8> {
