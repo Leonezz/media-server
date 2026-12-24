@@ -1,0 +1,78 @@
+use std::fmt;
+
+use client_utils::errors::ClientUtilsError;
+use httpflv_client::errors::HttpFlvClientError;
+use rtmp_client::errors::RtmpClientError;
+use rtsp_client::errors::RtspClientError;
+use stream_center::{errors::StreamCenterError, events::PublishError};
+use yams_diagnostics::{ContextError, Diagnostic, Reason, reason, with_context};
+
+/// Keep original failures available for retry decisions without formatting
+/// transport errors, URLs, userinfo or rejected frame contents.
+#[with_context]
+#[derive(thiserror::Error)]
+pub enum RelayError {
+    #[error("invalid relay endpoint")]
+    InvalidEndpoint,
+    #[context(from = url::ParseError)]
+    #[error("invalid relay URL syntax")]
+    UrlSyntax,
+    #[error("local stream name exceeds the center limit")]
+    LocalNameTooLong,
+    #[error("protocol is not supported in this direction")]
+    UnsupportedProtocol,
+    #[error("relay endpoint policy rejected the URL")]
+    Policy(#[from] ClientUtilsError),
+    #[error("RTMP transfer failed")]
+    Rtmp(#[from] RtmpClientError),
+    #[error("RTSP transfer failed")]
+    Rtsp(#[from] RtspClientError),
+    #[error("HTTP-FLV transfer failed")]
+    HttpFlv(#[from] HttpFlvClientError),
+    #[error("stream center operation failed")]
+    Center(#[from] StreamCenterError),
+    #[error("local publication rejected a frame")]
+    Ingress(#[from] PublishError),
+    #[error("relay did not receive a media sample before EOF")]
+    EmptySource,
+    #[error("relay media progress deadline elapsed")]
+    MediaTimeout,
+    #[error("relay output did not drain in time")]
+    DrainTimeout,
+    #[error("release of the local resource was not confirmed")]
+    Close(#[source] StreamCenterError),
+    #[error("release of the local resource timed out")]
+    CloseTimeout,
+    #[error("transfer failed and local release is unconfirmed")]
+    Unconfirmed {
+        source: ContextError,
+        cleanup: Box<Self>,
+    },
+}
+
+impl fmt::Debug for RelayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl Diagnostic for RelayError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::InvalidEndpoint | Self::UrlSyntax(_) => reason!("relay.invalid_endpoint"),
+            Self::LocalNameTooLong => reason!("relay.local_name_too_long"),
+            Self::UnsupportedProtocol => reason!("relay.unsupported_protocol"),
+            Self::Policy(error) => error.reason(),
+            Self::Rtmp(error) => return error.diagnostic(),
+            Self::Rtsp(error) => return error.diagnostic(),
+            Self::HttpFlv(error) => return error.diagnostic(),
+            Self::Center(error) | Self::Close(error) => error.reason(),
+            Self::Ingress(error) => error.reason(),
+            Self::EmptySource => reason!("relay.empty_source"),
+            Self::MediaTimeout => reason!("relay.media_timeout"),
+            Self::DrainTimeout => reason!("relay.drain_timeout"),
+            Self::CloseTimeout => reason!("relay.close_timeout"),
+            Self::Unconfirmed { source, .. } => source.diagnostic_or("relay.unconfirmed"),
+        })
+    }
+}

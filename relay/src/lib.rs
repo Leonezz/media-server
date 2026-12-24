@@ -1,0 +1,14 @@
+//! One protocol client and one owned stream-center resource per transfer.
+//!
+//! Each operation is scoped to its caller. No per-frame fan-out task or
+//! background connection can outlive the operation.
+
+mod endpoint;
+mod error;
+mod pull;
+mod push;
+mod session;
+
+pub use endpoint::{Pull, Push};
+pub use error::RelayError;
+pub use session::{SessionEnd, SessionReport};

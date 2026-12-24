@@ -1,0 +1,342 @@
+//! Real loopback protocol servers. Each node has a separate stream center.
+use std::{net::Ipv4Addr, time::Duration};
+
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use http_server::server::HttpServer;
+use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
+use rtsp_server::server::RtspServer;
+use server_utils::auth::AdmissionService;
+use stream_center::{
+    errors::StreamCenterError,
+    events::{Publication, PublishRequest, StreamDescription, SubscribeRequest},
+    gop::MediaFrame,
+    stream_center::{StreamCenter, StreamCenterHandle},
+    stream_source::{PlayProtocol, PublishProtocol},
+};
+use stream_relay::{Pull, Push, RelayError, SessionEnd};
+use stream_types::StreamIdentifier;
+use tokio::{
+    net::TcpListener,
+    time::{sleep, timeout},
+};
+use tokio_util::sync::CancellationToken;
+
+#[path = "../../servers/utils/tests/support/services.rs"]
+mod services_owner;
+use services_owner::ServiceTasks;
+#[path = "common/live.rs"]
+mod live;
+
+const LIMIT: Duration = Duration::from_secs(10);
+
+fn stream(key: &str) -> StreamIdentifier {
+    StreamIdentifier::new("live".into(), key.into()).unwrap()
+}
+
+struct Node {
+    center: StreamCenterHandle,
+    tasks: ServiceTasks,
+}
+
+impl Node {
+    fn new() -> Self {
+        let center = StreamCenter::new();
+        Self {
+            center: center.handle(),
+            tasks: ServiceTasks::new(center),
+        }
+    }
+
+    async fn publish(&self, name: &str) -> Publication {
+        self.center
+            .publish(PublishRequest::new(PublishProtocol::RTMP, stream(name)))
+            .await
+            .unwrap()
+    }
+
+    async fn ready(&self, name: &str) -> StreamDescription {
+        loop {
+            match self.center.describe(&stream(name)).await {
+                Ok(desc) if desc.video_config.is_some() && desc.audio_config.is_some() => {
+                    return desc;
+                }
+                Ok(_) | Err(StreamCenterError::StreamNotFound(_)) => {
+                    sleep(Duration::from_millis(5)).await
+                }
+                Err(error) => panic!("unexpected describe failure: {error:?}"),
+            }
+        }
+    }
+
+    async fn serve(&mut self, scheme: &str, name: &str) -> String {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let auth = AdmissionService::local_development();
+        let center = self.center.clone();
+        match scheme {
+            "rtmp" => {
+                let server = RtmpServer::new(
+                    listener,
+                    RtmpSessionConfig {
+                        chunk_size: 4096,
+                        write_timeout_ms: 5000,
+                        read_timeout_ms: 5000,
+                    },
+                    center,
+                    auth,
+                );
+                self.tasks.start(|stop| server.run_until(stop));
+            }
+            "rtsp" => {
+                let server = RtspServer::new(listener, center, auth);
+                self.tasks.start(|stop| server.run_until(stop));
+            }
+            "http" => {
+                let server = HttpServer::try_new(listener, center, None, auth).unwrap();
+                self.tasks.start(|stop| server.run_until(stop));
+                return format!("http://{addr}/live_stream/v1/live/{name}.flv");
+            }
+            _ => unreachable!(),
+        }
+        format!("{scheme}://{addr}/live/{name}")
+    }
+
+    async fn verify_media(&self) {
+        let desc = self.ready("out").await;
+        let mut viewer = self
+            .center
+            .subscribe(SubscribeRequest::same_publication(
+                PlayProtocol::RTMP,
+                desc.key(),
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+        let (mut video, mut audio) = (false, false);
+        let mut timestamps = Vec::new();
+        let mut samples = 0;
+        while timestamps.len() < 3 || samples < 2 {
+            let frame = viewer.recv().await.unwrap().expect("edge closed early");
+            let ts = frame.get_decode_timestamp_ms();
+            match frame {
+                MediaFrame::VideoConfig { config, .. } => {
+                    assert_eq!(
+                        VideoCodecCommon::from(config.as_ref()),
+                        VideoCodecCommon::AVC
+                    );
+                    video = true;
+                }
+                MediaFrame::AudioConfig { config, .. } => {
+                    assert_eq!(
+                        AudioCodecCommon::from(config.as_ref()),
+                        AudioCodecCommon::AAC
+                    );
+                    audio = true;
+                }
+                MediaFrame::Audio { payload, .. } => {
+                    assert!(audio);
+                    assert_eq!(payload.as_ref(), live::AUDIO_PACKET);
+                    samples += 1;
+                }
+                MediaFrame::Video { .. } => {
+                    assert!(video && frame.is_video_key_frame());
+                    timestamps.push(ts);
+                }
+                MediaFrame::Metadata { .. } => {}
+            }
+        }
+        assert!(timestamps.windows(2).all(|p| p[1] > p[0]), "{timestamps:?}");
+        viewer.close().await.unwrap();
+    }
+}
+
+async fn cascade(scheme: &str) {
+    let mut origin = Node::new();
+    let middle = Node::new();
+    let mut edge = Node::new();
+    let input = origin.serve(scheme, "in").await;
+    let output = edge.serve("rtmp", "out").await;
+    let publisher = origin.publish("in").await;
+    let feed = live::feed(
+        &publisher,
+        AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into(),
+    );
+    let pull = Pull::try_new(&input, stream("copy")).unwrap();
+    let push = Push::try_new(stream("copy"), &output).unwrap();
+    let stop = CancellationToken::new();
+    let transfer = async {
+        origin.ready("in").await;
+        let ingest = async { pull.run(&middle.center, stop.clone()).await.unwrap() };
+        let publish = async {
+            middle.ready("copy").await;
+            push.run(&middle.center, CancellationToken::new())
+                .await
+                .unwrap()
+        };
+        let verify = async {
+            edge.verify_media().await;
+            assert_eq!(middle.ready("copy").await.subscriber_count, 1);
+            stop.cancel();
+        };
+        let (first, second, ()) = tokio::join!(Box::pin(ingest), Box::pin(publish), verify);
+        assert_eq!(first.end, SessionEnd::Stopped);
+        assert_eq!(second.end, SessionEnd::SourceEnded);
+        assert_eq!(first.publication, second.publication);
+        assert!(first.publication.is_some() && first.samples >= 5 && second.samples >= 5);
+        assert_ne!(first.session_id, second.session_id);
+        let next = middle.publish("copy").await;
+        assert_ne!(first.publication, Some(next.id()));
+        next.close().await.unwrap();
+    };
+    tokio::select! {
+        _ = feed => unreachable!(),
+        _ = Box::pin(transfer) => {}
+    }
+    publisher.close().await.unwrap();
+    tokio::join!(
+        origin.tasks.shutdown(),
+        middle.tasks.shutdown(),
+        edge.tasks.shutdown()
+    );
+}
+
+#[tokio::test]
+async fn rtmp_pull_then_rtmp_push() {
+    timeout(LIMIT, Box::pin(cascade("rtmp"))).await.unwrap();
+}
+
+#[tokio::test]
+async fn rtsp_interleaved_pull_then_rtmp_push() {
+    timeout(LIMIT, Box::pin(cascade("rtsp"))).await.unwrap();
+}
+
+#[tokio::test]
+async fn http_flv_pull_then_rtmp_push() {
+    timeout(LIMIT, Box::pin(cascade("http"))).await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_source_does_not_dial_and_cancel_releases_a_stalled_target() {
+    let node = Node::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("rtmp://{}/live/out", listener.local_addr().unwrap());
+    let push = Push::try_new(stream("in"), &url).unwrap();
+    let result = push.run(&node.center, CancellationToken::new()).await;
+    assert!(matches!(
+        result,
+        Err(RelayError::Center(StreamCenterError::StreamNotFound(_)))
+    ));
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    let publisher = node.publish("in").await;
+    let stop = CancellationToken::new();
+    let stall = async {
+        let (_connection, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            node.center
+                .describe(&stream("in"))
+                .await
+                .unwrap()
+                .subscriber_count,
+            1
+        );
+        stop.cancel();
+    };
+    let (report, ()) = timeout(LIMIT, async {
+        tokio::join!(push.run(&node.center, stop.clone()), stall)
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.unwrap().end, SessionEnd::Stopped);
+    assert_eq!(
+        node.center
+            .describe(&stream("in"))
+            .await
+            .unwrap()
+            .subscriber_count,
+        0
+    );
+    publisher.close().await.unwrap();
+    node.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_upstream_and_local_conflict_never_replace_a_publisher() {
+    let mut origin = Node::new();
+    let local = Node::new();
+    let url = origin.serve("rtmp", "in").await;
+    let pull = Pull::try_new(&url, stream("copy")).unwrap();
+    let result = timeout(
+        LIMIT,
+        Box::pin(pull.run(&local.center, CancellationToken::new())),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(RelayError::Rtmp(_))), "{result:?}");
+    let existing = local.publish("copy").await;
+    let publisher = origin.publish("in").await;
+    let feed = live::feed(
+        &publisher,
+        AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into(),
+    );
+    let conflict = async {
+        origin.ready("in").await;
+        let result = pull.run(&local.center, CancellationToken::new()).await;
+        assert!(
+            matches!(
+                result,
+                Err(RelayError::Center(StreamCenterError::DuplicateStream(_)))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            local.center.describe(&stream("copy")).await.unwrap().key(),
+            *existing.key()
+        );
+    };
+    tokio::select! {
+        _ = feed => unreachable!(),
+        result = timeout(LIMIT, Box::pin(conflict)) => result.unwrap(),
+    }
+    publisher.close().await.unwrap();
+    existing.close().await.unwrap();
+    tokio::join!(origin.tasks.shutdown(), local.tasks.shutdown());
+}
+
+#[tokio::test]
+async fn stalled_http_headers_timeout_before_claiming_a_name() {
+    use tokio::io::AsyncReadExt;
+
+    let node = Node::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}/live.flv", listener.local_addr().unwrap());
+    let pull = Pull::try_new(&url, stream("in")).unwrap();
+    let stall = async {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut buffer = [0; 1024];
+        let size = connection.read(&mut buffer).await.unwrap();
+        assert!(buffer[..size].starts_with(b"GET "));
+        assert!(matches!(
+            node.center.describe(&stream("in")).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        connection
+    };
+    let (result, _connection) = tokio::join!(
+        Box::pin(pull.run(&node.center, CancellationToken::new())),
+        stall
+    );
+    tokio::time::resume();
+    assert!(
+        matches!(result, Err(RelayError::MediaTimeout)),
+        "{result:?}"
+    );
+    node.publish("in").await.close().await.unwrap();
+    node.tasks.shutdown().await;
+}

@@ -1,0 +1,169 @@
+use std::fmt;
+
+use client_utils::http::{DefaultHttpBackend, HttpClient};
+use rtmp_client::url::RtmpTargetUrl;
+use rtsp_client::url::RtspTargetUrl;
+use stream_center::stream_center::StreamCenterHandle;
+use stream_types::{PlaybackOptions, StreamIdentifier};
+use url::Url;
+
+use crate::RelayError;
+
+const MAX_URL_BYTES: usize = 8192;
+
+fn validate(local: &StreamIdentifier, raw: &str) -> Result<Url, RelayError> {
+    if !StreamCenterHandle::accepts_identifier(local) {
+        return Err(RelayError::LocalNameTooLong);
+    }
+    if raw.len() > MAX_URL_BYTES
+        || raw.contains(char::is_whitespace)
+        || raw.contains(char::is_control)
+    {
+        return Err(RelayError::InvalidEndpoint);
+    }
+    let url = Url::parse(raw)?;
+    if url.host().is_none() || url.port() == Some(0) || url.fragment().is_some() {
+        return Err(RelayError::InvalidEndpoint);
+    }
+    Ok(url)
+}
+
+/// Only playback protocols supported by the ingress bridge can be constructed.
+#[derive(Clone)]
+pub struct Pull {
+    pub(crate) remote: Source,
+    pub(crate) local: StreamIdentifier,
+}
+
+#[derive(Clone)]
+pub(crate) enum Source {
+    Rtmp(RtmpTargetUrl),
+    Rtsp(RtspTargetUrl),
+    HttpFlv(Url),
+}
+
+impl Pull {
+    /// HTTP(S) denotes a streaming FLV response. No extension is required.
+    pub fn try_new(remote: &str, local: StreamIdentifier) -> Result<Self, RelayError> {
+        let url = validate(&local, remote)?;
+        let remote = match url.scheme() {
+            "rtmp" | "rtmps" => Source::Rtmp(RtmpTargetUrl::from_url(&url)?),
+            "rtsp" | "rtsps" => Source::Rtsp(RtspTargetUrl::parse(remote)?),
+            "http" | "https" => {
+                HttpClient::<DefaultHttpBackend>::new(Default::default(), &url)?;
+                Source::HttpFlv(url)
+            }
+            _ => return Err(RelayError::UnsupportedProtocol),
+        };
+        Ok(Self { remote, local })
+    }
+
+    pub fn local(&self) -> &StreamIdentifier {
+        &self.local
+    }
+
+    pub fn protocol(&self) -> &'static str {
+        match self.remote {
+            Source::Rtmp(_) => "rtmp",
+            Source::Rtsp(_) => "rtsp",
+            Source::HttpFlv(_) => "httpflv",
+        }
+    }
+}
+
+impl fmt::Debug for Pull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pull")
+            .field("protocol", &self.protocol())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A single destination with its own subscription and transport lifetime.
+#[derive(Clone)]
+pub struct Push {
+    pub(crate) local: StreamIdentifier,
+    pub(crate) playback: PlaybackOptions,
+    pub(crate) remote: RtmpTargetUrl,
+}
+
+impl Push {
+    pub fn try_new(local: StreamIdentifier, remote: &str) -> Result<Self, RelayError> {
+        let url = validate(&local, remote)?;
+        if !matches!(url.scheme(), "rtmp" | "rtmps") {
+            return Err(RelayError::UnsupportedProtocol);
+        }
+        Ok(Self {
+            local,
+            playback: PlaybackOptions::default(),
+            remote: RtmpTargetUrl::from_url(&url)?,
+        })
+    }
+
+    pub fn local(&self) -> &StreamIdentifier {
+        &self.local
+    }
+
+    pub fn with_playback(mut self, playback: PlaybackOptions) -> Self {
+        self.playback = playback;
+        self
+    }
+}
+
+impl fmt::Debug for Push {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Push")
+            .field("protocol", &"rtmp")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id() -> StreamIdentifier {
+        StreamIdentifier::new("live".into(), "secret-name".into()).unwrap()
+    }
+
+    #[test]
+    fn reject_unsupported_directions_and_unsafe_targets_before_dialing() {
+        for raw in [
+            "rtmp://host/live",
+            "rtmp://host:0/app/key",
+            "http://host/live#fragment",
+            "http://user:pass@host/stream",
+            "rtsp://host/live\n",
+            "rtsp://host/live#other",
+            "file:///tmp/live",
+            &format!("http://host/{}", "q".repeat(MAX_URL_BYTES)),
+        ] {
+            assert!(Pull::try_new(raw, id()).is_err());
+        }
+        for raw in ["rtsp://host/a/b", "https://host/live.flv"] {
+            assert!(matches!(
+                Push::try_new(id(), raw),
+                Err(RelayError::UnsupportedProtocol)
+            ));
+        }
+        let long = StreamIdentifier::new("app".into(), "x".repeat(1025)).unwrap();
+        assert!(matches!(
+            Push::try_new(long, "rtmp://host/live/k"),
+            Err(RelayError::LocalNameTooLong)
+        ));
+    }
+
+    #[test]
+    fn endpoint_debug_does_not_contain_location_or_credentials() {
+        for raw in [
+            "rtmps://secret-host/live/secret-key?token=secret",
+            "rtsps://user:secret@secret-host/input",
+            "https://secret-host/live?sig=secret",
+        ] {
+            let pull = Pull::try_new(raw, id()).unwrap();
+            assert!(!format!("{pull:?}").contains("secret"));
+        }
+        let push = Push::try_new(id(), "rtmp://secret-host/app/secret-key?token=secret").unwrap();
+        assert!(!format!("{push:?}").contains("secret"));
+    }
+}
