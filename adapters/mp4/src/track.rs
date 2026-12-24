@@ -568,7 +568,6 @@ pub(crate) fn encode_audio_entry_with_layout(
     let fmt = config.audio_format()?;
     let channels = u16::from(fmt.channels.count());
     let sample_rate_hz = fmt.sample_rate.as_hz();
-    let audio = AudioSampleEntryHeader::new(channels, sample_rate_hz);
 
     match config {
         AudioConfig::AAC(asc) => {
@@ -581,11 +580,18 @@ pub(crate) fn encode_audio_entry_with_layout(
                 Mp4AdapterError::UnsupportedCodec("AAC sample rate must be non-zero".into())
             })?;
             let asc_bytes = asc.to_bytes()?;
+            // ISO/IEC 14496-14 §6.7.2 uses stsd version 0. Keep mp4a's advisory
+            // 16.16 field in range (e.g. 96 -> 48 kHz). The ASC and the media
+            // timescale retain the exact output rate, including explicit rates.
+            let mut header_rate = sample_rate_hz;
+            while header_rate > u32::from(u16::MAX) {
+                header_rate /= 2;
+            }
             // ISO/IEC 14496-14 §3.1.2 mandates `ES_ID = 0` inside `esds` stored in MP4 sample entries.
             let esds = EsdsBox::from_aac_audio_specific_config(0, asc_bytes, 0);
             Ok((
                 SampleEntry::Mp4a {
-                    audio,
+                    audio: AudioSampleEntryHeader::new(channels, header_rate),
                     esds,
                     btrt: None,
                     chnl: None,
@@ -622,7 +628,7 @@ pub(crate) fn encode_audio_entry_with_layout(
             };
             Ok((
                 SampleEntry::Mp4a {
-                    audio,
+                    audio: AudioSampleEntryHeader::new(channels, sample_rate_hz),
                     esds: EsdsBox::from_mpeg_audio(oti, 0)?,
                     btrt: None,
                     chnl: None,

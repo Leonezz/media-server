@@ -126,8 +126,16 @@ impl AudioSpecificConfig {
     /// Implicit extensions keep the core clock until the payload is decoded.
     /// Explicit SBR can double the sample count without changing wall time.
     pub fn output_samples_per_frame(&self) -> Option<u32> {
-        let SpecificConfig::Ga(ga) = &self.specific_config else {
-            return None;
+        let low_delay = |short| if short { 480 } else { 512 };
+        let ga = match (&self.specific_config, self.audio_object_type) {
+            (SpecificConfig::Ga(ga), AudioObjectType::ERAACLD) => {
+                return Some(low_delay(ga.frame_length_flag));
+            }
+            (SpecificConfig::ELD(eld), AudioObjectType::ERAACELD) => {
+                return Some(low_delay(eld.frame_length_flag) * eld.sampling_rate_factor());
+            }
+            (SpecificConfig::Ga(ga), _) => ga,
+            _ => return None,
         };
         if !matches!(
             self.audio_object_type,

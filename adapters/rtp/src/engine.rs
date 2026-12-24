@@ -1806,6 +1806,14 @@ mod tests {
             (&[0x11, 0x94], 960),
             (&[0x31, 0x94, 0], 960), // Scalable, layer 0
             (&[0xa1, 0x94, 0], 960), // ER AAC Scalable, layer 0
+            (&[0xb9, 0x91, 0], 512), // ER AAC LD
+            (&[0xb9, 0x95, 0], 480),
+            (&[0xf8, 0xe6, 0x40, 0], 512), // ER AAC ELD
+            (&[0xf8, 0xe6, 0x50, 0], 480),
+            (&[0xf8, 0xe6, 0x41, 0x2a, 0xc0, 0], 512), // single-rate LD-SBR
+            (&[0xf8, 0xe6, 0x51, 0x2a, 0xc0, 0], 480),
+            (&[0xf8, 0xec, 0x41, 0xaa, 0xc0, 0], 1_024), // dual-rate, 24 kHz core
+            (&[0xf8, 0xec, 0x51, 0xaa, 0xc0, 0], 960),
             (&[0x11, 0x90], 1_024),
         ] {
             let config = AudioConfig::from(AudioSpecificConfig::parse(raw).unwrap());

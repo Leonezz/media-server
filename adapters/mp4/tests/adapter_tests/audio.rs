@@ -70,8 +70,14 @@ fn explicit_aac_extensions_use_the_output_clock_for_file_and_fragment_tails() {
         (&[0x2b, 0x11, 0x8a, 0], 1_920),     // 960 core samples
         (&[0x11, 0x90], 1_024),              // AAC-LC
         (&[0x11, 0x94], 960),
-        (&[0x31, 0x94, 0], 960), // AAC Scalable, layer 0
-        (&[0xa1, 0x94, 0], 960), // ER AAC Scalable, layer 0
+        (&[0xb9, 0x91, 0], 512), // AAC-LD
+        (&[0xb9, 0x95, 0], 480),
+        (&[0xf8, 0xe6, 0x40, 0], 512), // AAC-ELD
+        (&[0xf8, 0xe6, 0x50, 0], 480),
+        (&[0xf8, 0xe6, 0x41, 0x2a, 0xc0, 0], 512), // single-rate LD-SBR
+        (&[0xf8, 0xec, 0x51, 0xaa, 0xc0, 0], 960), // dual-rate LD-SBR
+        (&[0x31, 0x94, 0], 960),                   // AAC Scalable, layer 0
+        (&[0xa1, 0x94, 0], 960),                   // ER AAC Scalable, layer 0
     ] {
         let asc = AudioSpecificConfig::parse(raw).unwrap();
         let config = MediaFrame::audio_config(0, AudioConfig::from(asc)).unwrap();
@@ -99,6 +105,46 @@ fn explicit_aac_extensions_use_the_output_clock_for_file_and_fragment_tails() {
                 "ASC={raw:x?}, fragmented={fragmented}"
             );
             assert!(reader.next_frame().unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn high_rate_aac_keeps_mp4a_version_zero_and_exact_output_clock() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+
+    for (raw, rate) in [([0x10, 0x10], 96_000u32), ([0x10, 0x90], 88_200)] {
+        let asc = AudioSpecificConfig::parse(&raw).unwrap();
+        let config = MediaFrame::audio_config(0, AudioConfig::from(asc)).unwrap();
+        let mut frame = aac_frame(0, ChannelLayout::Stereo);
+        let MediaFrame::Audio { frame_info, .. } = &mut frame else {
+            unreachable!()
+        };
+        frame_info.format.sample_rate = SampleRate::from_hz(rate);
+        let frames = [config, frame];
+        for fragmented in [false, true] {
+            let data = mux(&frames, fragmented);
+            let stsd = data.windows(4).position(|tag| tag == b"stsd").unwrap();
+            assert_eq!(data[stsd + 4], 0);
+            let mp4a = &data[stsd + 16..];
+            assert_eq!(&mp4a[..4], b"mp4a");
+            assert_eq!(&mp4a[12..14], &[0, 0]);
+            assert_eq!(&mp4a[28..32], &((rate / 2) << 16).to_be_bytes());
+            let mut reader = Mp4Demuxer::open(Cursor::new(data), Default::default()).unwrap();
+            assert!(matches!(
+                reader.next_frame().unwrap(),
+                Some(MediaFrame::Metadata { .. })
+            ));
+            let Some(MediaFrame::AudioConfig { audio_format, .. }) = reader.next_frame().unwrap()
+            else {
+                panic!("missing ASC");
+            };
+            assert_eq!(audio_format.sample_rate.as_hz(), rate);
+            let sample = reader.next_frame_with_source().unwrap().unwrap();
+            let SamplePayload::Data { clock, .. } = sample.source.unwrap().payload else {
+                panic!("missing audio sample");
+            };
+            assert_eq!((clock.timescale.get(), clock.duration), (rate, 1_024));
         }
     }
 }

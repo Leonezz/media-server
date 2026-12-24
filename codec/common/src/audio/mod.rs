@@ -1,5 +1,6 @@
 use std::num::NonZeroU64;
 
+use codec_aac::mpeg4_configuration::audio_specific_config::SpecificConfig;
 pub use codec_ac3::Ac3Config;
 pub use codec_mp3::{Mp3Config, MpegVersion};
 
@@ -300,6 +301,15 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
                 SampleRate::from_hz(hz)
             }
             idx => idx.try_into()?,
+        };
+        let sample_rate = if let SpecificConfig::ELD(eld) = &value.specific_config {
+            let hz = sample_rate
+                .as_hz()
+                .checked_mul(eld.sampling_rate_factor())
+                .ok_or(CodecCommonError::InvalidSamplingFrequencyIndex(0xF))?;
+            SampleRate::from_hz(hz)
+        } else {
+            sample_rate
         };
         let count = value
             .core_channels()
