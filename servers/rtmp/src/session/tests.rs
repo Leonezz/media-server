@@ -81,7 +81,8 @@ async fn expect_status(
 
 #[test]
 fn only_a_missing_stream_returns_play_stream_not_found() {
-    use response_code::{NET_STREAM_PLAY_FAILED, NET_STREAM_PLAY_NOT_FOUND};
+    use response_code::NET_STREAM_PLAY_FAILED;
+    use rtmp_formats::commands::consts::play_status;
     use stream_center::errors::StreamCenterError;
 
     for (error, code, description) in [
@@ -89,23 +90,28 @@ fn only_a_missing_stream_returns_play_stream_not_found() {
             StreamCenterError::StreamNotFound(
                 StreamIdentifier::new("live".into(), "missing".into()).unwrap(),
             ),
-            NET_STREAM_PLAY_NOT_FOUND,
+            play_status::NOT_FOUND,
             "stream not found",
         ),
         (
             StreamCenterError::Busy,
-            NET_STREAM_PLAY_FAILED,
+            play_status::BUSY,
             "stream service is busy",
         ),
         (
             StreamCenterError::Closed,
-            NET_STREAM_PLAY_FAILED,
-            "stream service is unavailable",
+            play_status::BUSY,
+            "stream service is busy",
         ),
         (
             StreamCenterError::SourceFailed,
+            play_status::BUSY,
+            "stream service is busy",
+        ),
+        (
+            StreamCenterError::InvalidLayer("private".into()),
             NET_STREAM_PLAY_FAILED,
-            "could not subscribe to stream",
+            "play rejected",
         ),
     ] {
         let now = Instant::now();

@@ -1397,3 +1397,45 @@ async fn a_dropped_subscribe_reply_only_ends_its_own_generation() {
     drop(new);
     center.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_late_cleanup_command_holds_the_last_quota_until_close_is_confirmed() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            subscriptions: 1,
+            subscriptions_per_source: 1,
+            publications: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = source_id("retiring");
+    let publisher = local_publish(&mut center, &id);
+    let sub = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+    let mut unsubscribe = Box::pin(sub.close());
+    let mut stop = Box::pin(publisher.close());
+    assert!(futures::poll!(&mut unsubscribe).is_pending());
+    assert!(futures::poll!(&mut stop).is_pending());
+    let late_unsubscribe = center.event_receiver.try_recv().unwrap();
+    let late_stop = center.event_receiver.try_recv().unwrap();
+
+    // The source retires before either queued cleanup reaches it.
+    center.streams.get_mut(&id).unwrap().stop(None);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false).unwrap();
+    assert_eq!(center.publications.available_permits(), 0);
+    assert_eq!(center.subscriptions.available_permits(), 0);
+    assert!(futures::poll!(&mut stop).is_pending());
+    assert!(futures::poll!(&mut unsubscribe).is_pending());
+
+    center.process_event(late_stop);
+    stop.await.unwrap();
+    let replacement = local_publish(&mut center, &id);
+    assert!(futures::poll!(&mut unsubscribe).is_pending());
+    center.process_event(late_unsubscribe);
+    unsubscribe.await.unwrap();
+    let viewer = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+    assert_eq!(viewer.publication(), replacement.key());
+    center.shutdown().await.unwrap();
+}

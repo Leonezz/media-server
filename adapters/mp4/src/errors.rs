@@ -95,6 +95,12 @@ pub enum Mp4AdapterError {
     #[error("requested track_id {0} was not found in MP4 moov")]
     TrackNotFound(u32),
 
+    #[error("video sample entry changed after the track was committed")]
+    VideoConfigurationChanged,
+
+    #[error("audio sample entry changed after the track was committed")]
+    AudioConfigurationChanged,
+
     #[error("unsupported MP4 codec or track configuration: {0}")]
     UnsupportedCodec(String),
 
@@ -125,6 +131,14 @@ pub enum Mp4AdapterError {
 pub type Mp4AdapterResult<T> = Result<T, Mp4AdapterError>;
 
 impl Mp4AdapterError {
+    /// The sample entry itself is valid but cannot apply to the committed track.
+    pub fn requires_new_init(&self) -> bool {
+        matches!(
+            self,
+            Self::VideoConfigurationChanged | Self::AudioConfigurationChanged
+        )
+    }
+
     /// The input ended in a partial top-level box or between moof and mdat.
     pub fn is_truncated_fragment(&self) -> bool {
         matches!(
@@ -186,6 +200,8 @@ impl Diagnostic for Mp4AdapterError {
                 reason!("mp4.unsupported_audio_object_type", aot)
             }
             Self::UnsupportedCodec(_) => reason!("mp4.unsupported_codec"),
+            Self::VideoConfigurationChanged => reason!("mp4.video_configuration_changed"),
+            Self::AudioConfigurationChanged => reason!("mp4.audio_configuration_changed"),
             Self::NonLocalData { track_id, index } => {
                 reason!("mp4.non_local_data", track_id, index)
             }

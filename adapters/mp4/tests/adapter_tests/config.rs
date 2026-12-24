@@ -298,7 +298,10 @@ fn midstream_codec_reconfig_and_rfc6381_regressions() {
     live_mux.push_frame(&vcfg_1b).unwrap();
     live_mux.push_frame(&mk_video(0)).unwrap();
     live_mux.push_frame(&vcfg_4b_equiv).unwrap();
-    assert!(live_mux.push_frame(&vcfg_incompat).is_err());
+    assert!(matches!(
+        live_mux.push_frame(&vcfg_incompat),
+        Err(mp4_adapter::errors::Mp4AdapterError::VideoConfigurationChanged)
+    ));
 
     let mut cmaf = CmafSegmenter::new(CmafSegmenterConfig {
         expect_video: true,
@@ -488,7 +491,10 @@ fn fmp4_track_plan_late_audio_late_video_and_pre_init_config_update() {
     mux_uninit.write_frame(&vcfg).unwrap();
     mux_uninit.write_frame(&mk_video_idr(0)).unwrap();
     mux_uninit.write_frame(&mk_video_idr(33_333_333)).unwrap(); // writes video-only init
-    assert!(mux_uninit.write_frame(&acfg).is_err());
+    assert!(matches!(
+        mux_uninit.write_frame(&acfg),
+        Err(mp4_adapter::errors::Mp4AdapterError::AudioConfigurationChanged)
+    ));
     assert!(mux_uninit.write_frame(&mk_opus_audio(40_000_000)).is_err());
 
     // 4. Pre-init VideoConfig update before init / samples are committed succeeds across Fmp4Muxer,

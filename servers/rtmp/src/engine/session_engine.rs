@@ -29,6 +29,13 @@ mod streams;
 mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayRejection {
+    Busy,
+    Rejected,
+    UnsupportedAudio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishRejection {
     NameInUse,
     Busy,

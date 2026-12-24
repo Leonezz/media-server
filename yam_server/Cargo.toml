@@ -44,6 +44,7 @@ yams-diagnostics = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 stream-center = { workspace = true, features = ["test-support"] }
 client-utils = { workspace = true, features = ["test-support"] }
+cmaf-client = { workspace = true }
 codec-aac = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }

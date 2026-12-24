@@ -12,6 +12,12 @@ use crate::dial::DialStage;
 pub enum HttpProtocolError {
     #[error("{0}")]
     Violation(&'static str),
+    #[error("HTTP response ended before the complete header block")]
+    TruncatedHeaders,
+    #[error("HTTP response ended with {remaining} body bytes still expected")]
+    TruncatedBody { remaining: u64 },
+    #[error("HTTP response ended before chunked framing was complete")]
+    TruncatedChunk,
     #[error("ambiguous Location")]
     AmbiguousLocation,
     #[error("HTTP body exceeds {limit} bytes")]
@@ -50,6 +56,12 @@ impl HttpProtocolError {
     /// Report transient connection loss independently of the HTTP backend.
     /// Syntax, framing policy and header validation errors are not outages.
     pub fn is_transport_interruption(&self) -> bool {
+        if matches!(
+            self,
+            Self::TruncatedHeaders | Self::TruncatedBody { .. } | Self::TruncatedChunk
+        ) {
+            return true;
+        }
         if !matches!(
             self,
             Self::Handshake(_) | Self::Connection(_) | Self::Response(_) | Self::Body(_)
@@ -84,6 +96,7 @@ pub fn interrupted_transport(error: &(dyn std::error::Error + 'static)) -> bool 
                 | ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted
                 | ErrorKind::BrokenPipe
+                | ErrorKind::WriteZero
                 | ErrorKind::NetworkUnreachable
                 | ErrorKind::HostUnreachable
                 | ErrorKind::NotConnected
@@ -222,6 +235,11 @@ impl ClientUtilsError {
                     end = *end
                 ),
                 HttpProtocolError::Violation(_) => reason!("http.protocol"),
+                HttpProtocolError::TruncatedHeaders => reason!("http.truncated_headers"),
+                HttpProtocolError::TruncatedBody { remaining } => {
+                    reason!("http.truncated_body", remaining = *remaining)
+                }
+                HttpProtocolError::TruncatedChunk => reason!("http.truncated_chunk"),
                 HttpProtocolError::Handshake(_) => reason!("http.handshake"),
                 HttpProtocolError::Connection(_) => reason!("http.connection"),
                 HttpProtocolError::Request(_) => reason!("http.request"),
