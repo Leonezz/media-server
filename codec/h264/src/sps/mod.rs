@@ -110,6 +110,10 @@ impl Sps {
 
     pub(crate) fn reconstruction_limit(&self) -> Option<&'static str> {
         let depth = self.get_bit_depth_luma_minus8().unwrap_or(0);
+        let chroma_depth = self.get_bit_depth_chroma_minus8().unwrap_or(0);
+        // §7.4.2.1.1. A monochrome sequence still carries both fields,
+        // but only the luma bit depth is used to reconstruct samples.
+        let mono = self.get_chroma_format_idc() == Some(ChromaFormatIdc::Monochrome);
         if !self.frame_mbs_only() {
             Some("field coding or MBAFF")
         } else if self
@@ -119,7 +123,7 @@ impl Sps {
             == Some(true)
         {
             Some("separate colour planes")
-        } else if depth > 2 || self.get_bit_depth_chroma_minus8().unwrap_or(0) != depth {
+        } else if depth > 6 || chroma_depth > 6 || (!mono && chroma_depth != depth) {
             Some("sample bit depth")
         } else {
             None

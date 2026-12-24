@@ -81,7 +81,7 @@ impl FilterCapture {
         let settings = self.settings.ok_or("Missing loop filter settings")?;
         let crop = map.picture_geometry().crop;
         let depth = reconstruction.bit_depth;
-        if !(8..=12).contains(&depth)
+        if !(8..=14).contains(&depth)
             || frame.source_bit_depth != depth
             || reconstruction.layout != frame.layout
         {

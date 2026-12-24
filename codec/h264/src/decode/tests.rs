@@ -722,6 +722,100 @@ fn reference_samples_share_the_existing_420_storage_ceiling() {
     ));
 }
 
+// JM 19.0, four 32×32 pictures with moving ramps and hard edges.
+// Independent FNV-1a hashes cover the encoder's reconstructed little-endian
+// planes, including odd bit depths and a mono SPS with bit_depth_chroma_minus8=0.
+#[test]
+fn reference_encoder_high_depth_pictures_match_after_reordering() {
+    for (bytes, depth, planes, expected) in [
+        (
+            include_bytes!("../../tests/fixtures/jm-mono10.264").as_slice(),
+            10,
+            1,
+            [0xa10d9880fb827c0c, INIT, INIT],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/jm-420-11.264").as_slice(),
+            11,
+            3,
+            [0x66e95d79f1f8208a, 0x5149d413d41ea1cd, 0x926a39c5531f0f5f],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/jm-422-12.264").as_slice(),
+            12,
+            3,
+            [0xea556b609a89335, 0x69d2676937e22cc9, 0xb5fe55f4c461c875],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/jm-444-13.264").as_slice(),
+            13,
+            3,
+            [0xae27fc22ddc0828f, 0xe66541c594744787, 0x667d84b36d03dc24],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/jm-444-14.264").as_slice(),
+            14,
+            3,
+            [0x41afa7dd1e5be95e, 0x5faed9b2c792fde6, 0x74397f4c3d80a5b5],
+        ),
+    ] {
+        let units = stream(Bytes::from_static(bytes));
+        assert_eq!(units.len(), 4);
+        let mut decoder = Decoder::default();
+        let mut pictures = BTreeMap::new();
+        let mut order = Vec::new();
+        for (id, unit) in units.iter().enumerate() {
+            let slices = unit.slices();
+            let (_, sps) = slices[0].parameters.parse_slice(slices[0].nal).unwrap();
+            if planes == 1 {
+                assert_eq!(sps.get_bit_depth_chroma_minus8(), Some(0));
+            }
+            assert!(sps.supports_reconstruction());
+            let capture = Capture {
+                blocks: true,
+                point: Some((0, 0)),
+            };
+            let frame = decoder
+                .decode(id as u32, &slices, capture, || false)
+                .unwrap();
+            assert_eq!(
+                (frame.pixels.geometry.bit_depth, frame.pixels.planes.len()),
+                (depth, planes)
+            );
+            if id == 0 {
+                let result = Decoder::default()
+                    .inspect(0, &slices, 0, capture, || false)
+                    .parsed
+                    .unwrap();
+                assert_eq!(result.pixels, frame.pixels);
+                assert_eq!(result.sample, frame.sample);
+            }
+            pictures.insert(frame.id, frame.pixels);
+            order.extend(frame.ready);
+        }
+        order.extend(decoder.drain());
+        assert_eq!(visible_hashes(order, pictures), expected);
+    }
+}
+
+#[test]
+fn qp_updates_wrap_for_every_legal_delta_and_depth() {
+    for extra_bits in 0..=6 {
+        let precision = Precision { extra_bits };
+        let offset = i16::from(precision.qp_offset());
+        let range = 52 + offset;
+        for qp in -offset..=51 {
+            for delta in -(range / 2)..range / 2 {
+                let expected = (qp + delta + range + offset) % range - offset;
+                assert_eq!(
+                    i16::from(precision.update_qp(qp as i8, delta as i8)),
+                    expected
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn unsupported_sample_formats_stay_out_of_both_eligibility_and_reconstruction() {
     let units = stream(Bytes::from_static(include_bytes!(
@@ -730,7 +824,7 @@ fn unsupported_sample_formats_stay_out_of_both_eligibility_and_reconstruction() 
     let slice = units[0].slices()[0];
     let (_, source) = slice.parameters.parse_slice(slice.nal).unwrap();
     assert!(source.supports_reconstruction());
-    for (luma, chroma) in [(2, 0), (0, 2), (4, 4)] {
+    for (luma, chroma) in [(2, 0), (0, 2), (6, 4), (7, 7)] {
         let mut sps = source.clone();
         let fields = sps.profile_idc_related.as_mut().unwrap();
         fields.bit_depth_luma_minus8 = luma;

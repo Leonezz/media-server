@@ -1468,6 +1468,82 @@ fn high422_chroma_traces_reach_the_last_row_after_seeks() {
 }
 
 #[test]
+fn high_depth_analysis_preserves_precision_through_prediction_and_filtering() {
+    use analyzer_playback::PlaneLayout;
+    for (bytes, depth, layout) in [
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/jm-mono10.264").as_slice(),
+            10,
+            PlaneLayout::Monochrome,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/jm-420-11.264").as_slice(),
+            11,
+            PlaneLayout::Yuv420,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/jm-422-12.264").as_slice(),
+            12,
+            PlaneLayout::Yuv422,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/jm-444-13.264").as_slice(),
+            13,
+            PlaneLayout::Yuv444,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/jm-444-14.264").as_slice(),
+            14,
+            PlaneLayout::Yuv444,
+        ),
+    ] {
+        let source = ByteSource::from_bytes("jm.h264", Bytes::from_static(bytes));
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids.len(), 4);
+        let mut decoder = analyzer_decode::playback().video();
+        for index in [3, 1, 0, 2] {
+            let id = ids[index];
+            assert!(decoder.supports_thumbnail(&session, id));
+            let frame = ready(decoder.decode_frame(&session, id));
+            assert_eq!((frame.source_bit_depth, frame.layout), (depth, layout));
+            let point = if index == 0 { (0, 0) } else { (31, 31) };
+            let trace = decoder
+                .trace_prediction(&session, id, &frame, point, || false)
+                .unwrap();
+            assert_eq!(trace.reconstruction.bit_depth, depth);
+            let filters = trace.filters.unwrap();
+            for component in Component::ALL {
+                let Some((sx, sy)) = layout.sampling(component) else {
+                    assert_eq!(frame.component_at(component, point.0, point.1), None);
+                    assert!(trace.reconstruction.planes[component as usize].is_err());
+                    continue;
+                };
+                let c = component as usize;
+                assert_eq!(trace.inputs.planes[c].issue, None);
+                let block = trace.reconstruction.planes[c].as_ref().unwrap();
+                let area = &filters.planes[c];
+                let value = area.output()[area.index_at((point.0 >> sx, point.1 >> sy)).unwrap()];
+                assert_eq!(
+                    frame.component_at(component, point.0, point.1),
+                    Some((value >> (depth - 8)) as u8)
+                );
+                if index == 0 {
+                    assert_eq!(block.predictor[0], 1 << (depth - 1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn high444_replay_uses_all_three_full_resolution_grids() {
     for (bytes, depth) in [
         (

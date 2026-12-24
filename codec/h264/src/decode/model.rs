@@ -224,9 +224,11 @@ impl Precision {
     }
 
     pub fn update_qp(self, previous: i8, delta: i8) -> i8 {
-        // Equation 7-39. Shift into the nonnegative range before wrapping.
-        let offset = self.qp_offset();
-        (previous + delta + offset).rem_euclid(52 + offset) - offset
+        // Equation 7-39. At 14 bits the pre-wrap sum can reach 130,
+        // although the resulting signed QP is always in -36..=51.
+        let offset = i16::from(self.qp_offset());
+        let shifted = i16::from(previous) + i16::from(delta) + offset;
+        (shifted.rem_euclid(52 + offset) - offset) as i8
     }
 
     pub fn check_level(self, level: i32) -> Result<i32> {

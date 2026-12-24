@@ -1284,7 +1284,7 @@
   "overview_track_reason_unsupported_aac_profile": "预览支持 AAC-LC、HE-AAC 和 HE-AACv2",
   "overview_track_reason_unsupported_aac_sample_rate": "此采样率没有对应的 AAC 比例因子频带表",
   "overview_track_reason_unsupported_av1_format": "不支持该 AV1 档次、位深和色度采样组合",
-  "overview_track_reason_unsupported_avc_format": "H.264 原生分析要求逐行视频，各分量位深一致且为 8 至 10 位，不支持独立颜色平面编码",
+  "overview_track_reason_unsupported_avc_format": "H.264 原生分析要求逐行视频，已编码分量位深一致且为 8 至 14 位，不支持独立颜色平面编码",
   "overview_track_reason_unsupported_entry": "不支持的样本描述 %{fourcc}",
   "overview_track_reason_unsupported_hevc_format": "HEVC 原生分析要求各分量统一使用 8、10 或 12 位，不支持独立颜色平面编码",
   "overview_track_reason_unsupported_opus_mapping": "预览不支持 Opus 声道映射族 %{family}",
