@@ -8,7 +8,7 @@ use crate::{errors::Mp4FormatError, fourcc::FourCC};
 
 /// `FileTypeBox` (`ftyp` payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ftyp", spec = media_standards::ISO_14496_12_2022, syntax = "4.3")]
+#[wire(name = "ftyp", spec = media_standards::ISO_14496_12_2026, syntax = "5.2.2")]
 pub struct FileTypeBox {
     /// Primary 4-character brand identifier describing the best-use file specification.
     #[wire(fourcc)]

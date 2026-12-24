@@ -14,9 +14,9 @@ use crate::{
 
 /// `VideoMediaHeaderBox` (`vmhd` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "vmhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.2")]
+#[wire(name = "vmhd", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.2.2")]
 pub struct VideoMediaHeaderBox {
-    /// FullBox header (version 0, flags conventionally set to 1).
+    /// FullBox header with version 0 and flags set to 1.
     pub full_header: FullBoxHeader,
     /// Composition transfer mode for this video track (0 indicates direct copy).
     pub graphics_mode: u16,
@@ -77,7 +77,7 @@ impl WireEncode for VideoMediaHeaderBox {
 
 /// `SoundMediaHeaderBox` (`smhd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "smhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.2")]
+#[wire(name = "smhd", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.2.2")]
 #[wire_transient(reserved, doc = "2-byte reserved zero padding following balance.")]
 pub struct SoundMediaHeaderBox {
     /// Version and flags for the sound media header containing the stereo balance. The version is 0.
@@ -124,7 +124,7 @@ impl WireEncode for SoundMediaHeaderBox {
 
 /// `NullMediaHeaderBox` (`nmhd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "nmhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.5.2")]
+#[wire(name = "nmhd", spec = media_standards::ISO_14496_12_2026, syntax = "8.4.5.2.2")]
 pub struct NullMediaHeaderBox {
     /// FullBox header (must be version 0) for tracks without a specialized media header.
     pub full_header: FullBoxHeader,
@@ -160,7 +160,7 @@ impl WireEncode for NullMediaHeaderBox {
 
 /// `SubtitleMediaHeaderBox` (`sthd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sthd", spec = media_standards::ISO_14496_12_2022, syntax = "12.6.2")]
+#[wire(name = "sthd", spec = media_standards::ISO_14496_12_2026, syntax = "12.6.2.2")]
 pub struct SubtitleMediaHeaderBox {
     /// FullBox header (must be version 0) for subtitle tracks.
     pub full_header: FullBoxHeader,
@@ -196,7 +196,7 @@ impl WireEncode for SubtitleMediaHeaderBox {
 
 /// `HintMediaHeaderBox` (`hmhd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "hmhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.4.3")]
+#[wire(name = "hmhd", spec = media_standards::ISO_14496_12_2026, syntax = "12.4.3.1.2")]
 #[wire_transient(reserved, doc = "4-byte reserved zero padding following avg_bitrate.")]
 pub struct HintMediaHeaderBox {
     /// Version and flags for the hint track's packet size and bitrate statistics. The version is 0.

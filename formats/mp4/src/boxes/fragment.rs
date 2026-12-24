@@ -20,7 +20,7 @@ use crate::{
 
 /// 32-bit `SampleFlags` bitfield.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, WireSchema)]
-#[wire(name = "sample_flags", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.3")]
+#[wire(name = "sample_flags", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.3.1")]
 #[wire_scope(
     bits,
     doc = "32-bit big-endian packed bitfield encoding sample dependency, padding, sync, and degradation priority flags."
@@ -153,7 +153,7 @@ impl WireEncode for SampleFlags {
 
 /// `MovieExtendsHeaderBox` (`mehd` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mehd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.2")]
+#[wire(name = "mehd", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.2.2", semantics = "8.8.2.3", constraint = "8.8.2.1")]
 pub struct MovieExtendsHeaderBox {
     /// FullBox version and flags. Version 0 stores fragment_duration as 32-bit and version 1 as 64-bit.
     pub full_header: FullBoxHeader,
@@ -168,16 +168,13 @@ impl WireInspect for MovieExtendsHeaderBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        let fragment_duration = match full_header.version {
-            0 => u64::from(c.u32_be(f.fragment_duration)?),
-            1 => c.u64_be(f.fragment_duration)?,
-            v => {
-                return Err(Mp4FormatError::UnsupportedVersion {
-                    box_type: FourCC::MEHD,
-                    version: v,
-                });
-            }
+        let full_header = c.scope(f.full_header, |c| {
+            FullBoxHeader::decode_v0_v1(c, FourCC::MEHD)
+        })?;
+        let fragment_duration = if full_header.version == 0 {
+            u64::from(c.u32_be(f.fragment_duration)?)
+        } else {
+            c.u64_be(f.fragment_duration)?
         };
         Ok(Self {
             full_header,
@@ -199,16 +196,15 @@ impl WireEncode for MovieExtendsHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
-        match self.full_header.version {
-            0 => writer.write_u32_be(self.fragment_duration as u32),
-            1 => writer.write_u64_be(self.fragment_duration),
-            v => {
-                return Err(Mp4FormatError::UnsupportedVersion {
-                    box_type: FourCC::MEHD,
-                    version: v,
-                });
-            }
+        FullBoxHeader::require_v0_v1(FourCC::MEHD, self.full_header.version)?;
+        if self.full_header.version == 0 {
+            let value = u32::try_from(self.fragment_duration)
+                .map_err(|_| Mp4FormatError::SizeOverflow("mehd v0 fragment_duration"))?;
+            self.full_header.encode(writer)?;
+            writer.write_u32_be(value);
+        } else {
+            self.full_header.encode(writer)?;
+            writer.write_u64_be(self.fragment_duration);
         }
         Ok(())
     }
@@ -216,9 +212,9 @@ impl WireEncode for MovieExtendsHeaderBox {
 
 /// `TrackExtendsBox` (`trex` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "trex", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.3")]
+#[wire(name = "trex", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.3.2", semantics = "8.8.3.3", constraint = "8.8.3.1")]
 pub struct TrackExtendsBox {
-    /// FullBox version and flags for this track extends defaults box.
+    /// Version 0. Flag bit 0 indicates that timescale divided by default_sample_duration also estimates the sample rate.
     pub full_header: FullBoxHeader,
     /// Track identifier matching tkhd.track_id for which these fragment defaults apply.
     pub track_id: u32,
@@ -234,16 +230,32 @@ pub struct TrackExtendsBox {
     pub default_sample_flags: SampleFlags,
 }
 
+impl TrackExtendsBox {
+    fn check_duration(flags: u32, duration: u32) -> Mp4FormatResult<u32> {
+        const IS_FRAMERATE_ESTIMATE: u32 = 1;
+        if flags & IS_FRAMERATE_ESTIMATE != 0 && duration == 0 {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::TREX,
+                field: "default_sample_duration",
+                reason: "a frame rate estimate requires a nonzero duration".into(),
+            });
+        }
+        Ok(duration)
+    }
+}
+
 impl WireInspect for TrackExtendsBox {
     type Error = Mp4FormatError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::TREX))?;
         let track_id = c.u32_be(f.track_id)?;
         let default_sample_description_index = c.u32_be(f.default_sample_description_index)?;
-        let default_sample_duration = c.u32_be(f.default_sample_duration)?;
+        let default_sample_duration = c.try_map_u32_be(f.default_sample_duration, |duration| {
+            Self::check_duration(full_header.flags, duration)
+        })?;
         let default_sample_size = c.u32_be(f.default_sample_size)?;
         let default_sample_flags = c.scope(f.default_sample_flags, SampleFlags::decode_wire)?;
         Ok(Self {
@@ -270,7 +282,8 @@ impl WireEncode for TrackExtendsBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        Self::check_duration(self.full_header.flags, self.default_sample_duration)?;
+        self.full_header.encode_v0(writer, FourCC::TREX)?;
         writer.write_u32_be(self.track_id);
         writer.write_u32_be(self.default_sample_description_index);
         writer.write_u32_be(self.default_sample_duration);
@@ -282,7 +295,7 @@ impl WireEncode for TrackExtendsBox {
 
 /// `MovieExtendsBox` (`mvex`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, WireSchema)]
-#[wire(name = "mvex", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.1")]
+#[wire(name = "mvex", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.1.2", constraint = "8.8.1.1")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry parsed sequentially inside mvex."
@@ -374,25 +387,27 @@ impl WireEncode for MovieExtendsBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if let Some(mehd) = &self.mehd {
-            writer.write_slice(&encode_box(FourCC::MEHD, mehd)?);
-        }
-        for trex in &self.trexs {
-            writer.write_slice(&encode_box(FourCC::TREX, trex)?);
-        }
-        if let Some(leva) = &self.leva {
-            writer.write_slice(&encode_box(FourCC::LEVA, leva)?);
-        }
-        for trep in &self.treps {
-            writer.write_slice(&encode_box(FourCC::TREP, trep)?);
-        }
-        Ok(())
+        writer.transaction(|writer| {
+            if let Some(mehd) = &self.mehd {
+                writer.write_slice(&encode_box(FourCC::MEHD, mehd)?);
+            }
+            for trex in &self.trexs {
+                writer.write_slice(&encode_box(FourCC::TREX, trex)?);
+            }
+            if let Some(leva) = &self.leva {
+                writer.write_slice(&encode_box(FourCC::LEVA, leva)?);
+            }
+            for trep in &self.treps {
+                writer.write_slice(&encode_box(FourCC::TREP, trep)?);
+            }
+            Ok(())
+        })
     }
 }
 
 /// `MovieFragmentHeaderBox` (`mfhd` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mfhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.5")]
+#[wire(name = "mfhd", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.5.2", semantics = "8.8.5.3")]
 pub struct MovieFragmentHeaderBox {
     /// FullBox version and flags for this movie fragment header.
     pub full_header: FullBoxHeader,
@@ -406,7 +421,7 @@ impl WireInspect for MovieFragmentHeaderBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::MFHD))?;
         let sequence_number = c.u32_be(f.sequence_number)?;
         Ok(Self {
             full_header,
@@ -428,7 +443,7 @@ impl WireEncode for MovieFragmentHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::MFHD)?;
         writer.write_u32_be(self.sequence_number);
         Ok(())
     }
@@ -449,9 +464,10 @@ impl TfhdFlags {
 
 /// `TrackFragmentHeaderBox` (`tfhd` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.7")]
+#[wire(name = "tfhd", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.7.2", semantics = "8.8.7.3", constraint = "8.8.7.1")]
 pub struct TrackFragmentHeaderBox {
-    /// Flags select optional tfhd fields, an empty duration and a moof-relative base. The version is 0.
+    /// Version 0 flags select optional fields, an empty duration and a moof-relative base.
+    /// An explicit base offset takes precedence over default-base-is-moof, which requires iso5 or later.
     pub full_header: FullBoxHeader,
     /// Track identifier matching tkhd.track_id for the samples in this track fragment.
     pub track_id: u32,
@@ -583,11 +599,12 @@ impl WireEncode for TrackFragmentHeaderBox {
 
 /// `TrackFragmentBaseMediaDecodeTimeBox` (`tfdt` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfdt", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.12")]
+#[wire(name = "tfdt", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.12.2", semantics = "8.8.12.3", constraint = "8.8.12.1", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "3.1.10"))]
 pub struct TrackFragmentDecodeTimeBox {
     /// FullBox version and flags. Version 0 stores base_media_decode_time as 32-bit and version 1 as 64-bit.
     pub full_header: FullBoxHeader,
-    /// Cumulative decode time of all prior samples before this track fragment in track mdhd timescale ticks (32-bit in v0, 64-bit in v1).
+    /// Decode time of the first sample in this fragment before applying edits, in track timescale ticks.
+    /// It equals the sum of earlier decode durations, extending the preceding sample if necessary.
     #[wire(unit = "ticks")]
     pub base_media_decode_time: u64,
 }
@@ -598,16 +615,13 @@ impl WireInspect for TrackFragmentDecodeTimeBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        let base_media_decode_time = match full_header.version {
-            0 => u64::from(c.u32_be(f.base_media_decode_time)?),
-            1 => c.u64_be(f.base_media_decode_time)?,
-            v => {
-                return Err(Mp4FormatError::UnsupportedVersion {
-                    box_type: FourCC::TFDT,
-                    version: v,
-                });
-            }
+        let full_header = c.scope(f.full_header, |c| {
+            FullBoxHeader::decode_v0_v1(c, FourCC::TFDT)
+        })?;
+        let base_media_decode_time = if full_header.version == 0 {
+            u64::from(c.u32_be(f.base_media_decode_time)?)
+        } else {
+            c.u64_be(f.base_media_decode_time)?
         };
         Ok(Self {
             full_header,
@@ -629,16 +643,15 @@ impl WireEncode for TrackFragmentDecodeTimeBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
-        match self.full_header.version {
-            0 => writer.write_u32_be(self.base_media_decode_time as u32),
-            1 => writer.write_u64_be(self.base_media_decode_time),
-            v => {
-                return Err(Mp4FormatError::UnsupportedVersion {
-                    box_type: FourCC::TFDT,
-                    version: v,
-                });
-            }
+        FullBoxHeader::require_v0_v1(FourCC::TFDT, self.full_header.version)?;
+        if self.full_header.version == 0 {
+            let value = u32::try_from(self.base_media_decode_time)
+                .map_err(|_| Mp4FormatError::SizeOverflow("tfdt v0 base_media_decode_time"))?;
+            self.full_header.encode(writer)?;
+            writer.write_u32_be(value);
+        } else {
+            self.full_header.encode(writer)?;
+            writer.write_u64_be(self.base_media_decode_time);
         }
         Ok(())
     }
@@ -654,15 +667,32 @@ impl TrunFlags {
     pub const SAMPLE_SIZE_PRESENT: u32 = 0x00_0200;
     pub const SAMPLE_FLAGS_PRESENT: u32 = 0x00_0400;
     pub const SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT: u32 = 0x00_0800;
+    const PER_RUN: u32 = Self::DATA_OFFSET_PRESENT | Self::FIRST_SAMPLE_FLAGS_PRESENT;
     const PER_SAMPLE: u32 = Self::SAMPLE_DURATION_PRESENT
         | Self::SAMPLE_SIZE_PRESENT
         | Self::SAMPLE_FLAGS_PRESENT
         | Self::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT;
+
+    fn check_sample_flags(flags: u32) -> Mp4FormatResult<()> {
+        if flags & Self::FIRST_SAMPLE_FLAGS_PRESENT != 0 && flags & Self::SAMPLE_FLAGS_PRESENT != 0
+        {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::TRUN,
+                field: "flags",
+                reason: "first_sample_flags and per-sample flags are mutually exclusive".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Single sample entry inside `TrackRunBox` (`trun`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, WireSchema)]
-#[wire(name = "trun_sample", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.8")]
+#[wire(name = "trun_sample", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.8.2", semantics = "8.8.8.3", constraint = "8.8.8.1")]
+#[wire_transient(
+    extra_sample_word,
+    doc = "Additional 32-bit sample columns signaled in the second byte of tr_flags."
+)]
 pub struct TrunSample {
     /// Optional sample duration in track mdhd timescale ticks, present when trun flags bit 0x000100 is set.
     #[wire(unit = "ticks")]
@@ -733,6 +763,9 @@ impl WireInspectWith<(u8, u32)> for TrunSample {
             } else {
                 None
             };
+        for idx in 0..(flags & 0xff00 & !TrunFlags::PER_SAMPLE).count_ones() {
+            c.u32_be_indexed(f.extra_sample_word, idx)?;
+        }
         Ok(Self {
             duration,
             size,
@@ -744,7 +777,11 @@ impl WireInspectWith<(u8, u32)> for TrunSample {
 
 /// `TrackRunBox` (`trun` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "trun", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.8")]
+#[wire(name = "trun", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.8.2", semantics = "8.8.8.3", constraint = "8.8.8.1")]
+#[wire_transient(
+    extra_run_word,
+    doc = "Additional 32-bit run fields signaled in the low byte of tr_flags."
+)]
 pub struct TrackRunBox {
     /// FullBox version (0 = unsigned, 1 = signed composition offsets) and trun flags selecting data_offset (0x000001), first_sample_flags (0x000004), and per-sample columns (0x000100..0x000800).
     pub full_header: FullBoxHeader,
@@ -752,7 +789,7 @@ pub struct TrackRunBox {
     pub sample_count: u32,
     /// Optional signed 32-bit byte offset added to the tfhd base data offset to locate the first sample of this run, present when flags bit 0x000001 is set.
     pub data_offset: Option<i32>,
-    /// Optional 32-bit SampleFlags applied only to the first sample of this run, present when flags bit 0x000004 is set.
+    /// Optional first-sample override (0x000004). It excludes the per-sample flags column (0x000400).
     pub first_sample_flags: Option<SampleFlags>,
     /// Per-sample entries indexed by sample order (0..sample_count) containing the columns enabled by trun flags 0x000100..0x000800.
     pub samples: Vec<TrunSample>,
@@ -761,13 +798,11 @@ pub struct TrackRunBox {
 impl TrackRunBox {
     pub(crate) fn read_prefix<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<(FullBoxHeader, u32)> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version > 1 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::TRUN,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| {
+            let header = FullBoxHeader::decode_v0_v1(c, FourCC::TRUN)?;
+            TrunFlags::check_sample_flags(header.flags)?;
+            Ok::<_, Mp4FormatError>(header)
+        })?;
         let sample_count = c.u32_be(f.sample_count)?;
         Ok((full_header, sample_count))
     }
@@ -792,7 +827,13 @@ impl WireInspect for TrackRunBox {
             None
         };
 
-        let per_sample_bytes = (flags & TrunFlags::PER_SAMPLE).count_ones() as usize * 4;
+        // §8.8.8.1 sizes both parts by the set bits, including columns
+        // added by later specifications. Unknown words still have a wire span.
+        let extra = flags & 0xff & !TrunFlags::PER_RUN;
+        for idx in 0..extra.count_ones() {
+            c.u32_be_indexed(f.extra_run_word, idx)?;
+        }
+        let per_sample_bytes = (flags & 0xff00).count_ones() as usize * 4;
 
         let count = sample_count as usize;
         if per_sample_bytes == 0 {
@@ -848,10 +889,13 @@ impl WireEncode for TrackRunBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if self.full_header.version > 1 {
-            return Err(Mp4FormatError::UnsupportedVersion {
+        FullBoxHeader::require_v0_v1(FourCC::TRUN, self.full_header.version)?;
+        TrunFlags::check_sample_flags(self.full_header.flags)?;
+        if self.full_header.flags & !(TrunFlags::PER_RUN | TrunFlags::PER_SAMPLE) != 0 {
+            return Err(Mp4FormatError::InvalidField {
                 box_type: FourCC::TRUN,
-                version: self.full_header.version,
+                field: "flags",
+                reason: "cannot write unrecognized trun extensions without their data".into(),
             });
         }
         let mut effective_flags = 0u32;
@@ -865,6 +909,7 @@ impl WireEncode for TrackRunBox {
         // lose a value or acquire a fabricated zero from another row.
         let columns = self.full_header.flags & TrunFlags::PER_SAMPLE
             | self.samples.first().map_or(0, TrunSample::column_flags);
+        TrunFlags::check_sample_flags(effective_flags | columns)?;
         let count = if self.samples.is_empty() {
             if self.sample_count != 0 && columns != 0 {
                 return Err(Mp4FormatError::InvalidField {
@@ -937,7 +982,7 @@ impl WireEncode for TrackRunBox {
 
 /// `TrackFragmentBox` (`traf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "traf", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.6")]
+#[wire(name = "traf", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.6.2", constraint = "8.8.6.1")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry parsed sequentially inside traf."
@@ -957,9 +1002,11 @@ impl WireEncode for TrackRunBox {
 pub struct TrackFragmentBox {
     /// Required TrackFragmentHeaderBox (tfhd) identifying the track and fragment-level defaults.
     pub tfhd: TrackFragmentHeaderBox,
-    /// Optional TrackFragmentDecodeTimeBox (tfdt) giving the base media decode time of this fragment.
+    /// Optional base decode time following tfhd and preceding the first trun.
+    #[wire(constraint = "8.8.12.1")]
     pub tfdt: Option<TrackFragmentDecodeTimeBox>,
-    /// TrackRunBox (trun) runs describing contiguous sample sequences in this fragment, indexed in encounter order.
+    /// Contiguous sample sequences in encounter order. No runs occur in an empty-duration fragment.
+    #[wire(constraint = "8.8.8.1")]
     pub truns: Vec<TrackRunBox>,
     /// Optional SampleDependencyTypeBox (sdtp) supplying per-sample dependency flags for this fragment.
     pub sdtp: Option<SampleDependencyTypeBox>,
@@ -973,6 +1020,26 @@ pub struct TrackFragmentBox {
     pub saio: Vec<SampleAuxiliaryInformationOffsetsBox>,
     /// Optional SampleEncryptionBox (senc) carrying per-sample IVs and subsample encryption maps for this fragment.
     pub senc: Option<SampleEncryptionBox>,
+}
+
+impl TrackFragmentBox {
+    fn check_contents(&self) -> Mp4FormatResult<()> {
+        if self.tfhd.duration_is_empty() && !self.truns.is_empty() {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::TRAF,
+                field: "truns",
+                reason: "an empty-duration fragment cannot contain a run".into(),
+            });
+        }
+        if self.sgpd.iter().any(|group| group.full_header.flags != 0) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SGPD,
+                field: "flags",
+                reason: "sample group description flags must be zero in a track fragment".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl WireInspect for TrackFragmentBox {
@@ -992,11 +1059,25 @@ impl WireInspect for TrackFragmentBox {
         let mut senc = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
-            if t == FourCC::TFHD && tfhd.is_none() {
+            if t == FourCC::TFHD {
+                if tfhd.is_some() {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::TRAF,
+                        field: "tfhd",
+                        reason: "duplicate track fragment header".into(),
+                    });
+                }
                 let parsed = sub.scope(f.tfhd, TrackFragmentHeaderBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 tfhd = Some(parsed);
-            } else if t == FourCC::TFDT && tfdt.is_none() {
+            } else if t == FourCC::TFDT {
+                if tfdt.is_some() || tfhd.is_none() || !truns.is_empty() {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::TRAF,
+                        field: "tfdt",
+                        reason: "tfdt may occur once, after tfhd and before any trun".into(),
+                    });
+                }
                 let parsed = sub.scope(f.tfdt, TrackFragmentDecodeTimeBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 tfdt = Some(parsed);
@@ -1051,7 +1132,7 @@ impl WireInspect for TrackFragmentBox {
             parent: FourCC::TRAF,
             child: FourCC::TFHD,
         })?;
-        Ok(Self {
+        let fragment = Self {
             tfhd,
             tfdt,
             truns,
@@ -1061,7 +1142,9 @@ impl WireInspect for TrackFragmentBox {
             saiz,
             saio,
             senc,
-        })
+        };
+        fragment.check_contents()?;
+        Ok(fragment)
     }
 }
 
@@ -1078,38 +1161,41 @@ impl WireEncode for TrackFragmentBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_slice(&encode_box(FourCC::TFHD, &self.tfhd)?);
-        if let Some(tfdt) = &self.tfdt {
-            writer.write_slice(&encode_box(FourCC::TFDT, tfdt)?);
-        }
-        for trun in &self.truns {
-            writer.write_slice(&encode_box(FourCC::TRUN, trun)?);
-        }
-        if let Some(sdtp) = &self.sdtp {
-            writer.write_slice(&encode_box(FourCC::SDTP, sdtp)?);
-        }
-        for sbgp in &self.sbgp {
-            writer.write_slice(&encode_box(FourCC::SBGP, sbgp)?);
-        }
-        for sgpd in &self.sgpd {
-            writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);
-        }
-        for saiz in &self.saiz {
-            writer.write_slice(&encode_box(FourCC::SAIZ, saiz)?);
-        }
-        for saio in &self.saio {
-            writer.write_slice(&encode_box(FourCC::SAIO, saio)?);
-        }
-        if let Some(senc) = &self.senc {
-            writer.write_slice(&encode_box(FourCC::SENC, senc)?);
-        }
-        Ok(())
+        writer.transaction(|writer| {
+            self.check_contents()?;
+            writer.write_slice(&encode_box(FourCC::TFHD, &self.tfhd)?);
+            if let Some(tfdt) = &self.tfdt {
+                writer.write_slice(&encode_box(FourCC::TFDT, tfdt)?);
+            }
+            for trun in &self.truns {
+                writer.write_slice(&encode_box(FourCC::TRUN, trun)?);
+            }
+            if let Some(sdtp) = &self.sdtp {
+                writer.write_slice(&encode_box(FourCC::SDTP, sdtp)?);
+            }
+            for sbgp in &self.sbgp {
+                writer.write_slice(&encode_box(FourCC::SBGP, sbgp)?);
+            }
+            for sgpd in &self.sgpd {
+                writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);
+            }
+            for saiz in &self.saiz {
+                writer.write_slice(&encode_box(FourCC::SAIZ, saiz)?);
+            }
+            for saio in &self.saio {
+                writer.write_slice(&encode_box(FourCC::SAIO, saio)?);
+            }
+            if let Some(senc) = &self.senc {
+                writer.write_slice(&encode_box(FourCC::SENC, senc)?);
+            }
+            Ok(())
+        })
     }
 }
 
 /// `MovieFragmentBox` (`moof`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "moof", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.4")]
+#[wire(name = "moof", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.4.2", constraint = "8.8.4.1")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry parsed sequentially inside moof."
@@ -1124,7 +1210,7 @@ impl WireEncode for TrackFragmentBox {
 )]
 #[wire_transient(
     unknown_box,
-    doc = "Unrecognized or duplicate child box payload skipped inside moof."
+    doc = "Payload bytes of an unrecognized child box inside moof."
 )]
 pub struct MovieFragmentBox {
     /// Required MovieFragmentHeaderBox (mfhd) carrying the movie fragment sequence number.
@@ -1146,7 +1232,14 @@ impl WireInspect for MovieFragmentBox {
         let mut trafs = Vec::new();
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
-            if t == FourCC::MFHD && mfhd.is_none() {
+            if t == FourCC::MFHD {
+                if mfhd.is_some() {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::MOOF,
+                        field: "mfhd",
+                        reason: "duplicate movie fragment header".into(),
+                    });
+                }
                 let parsed = sub.scope(f.mfhd, MovieFragmentHeaderBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 mfhd = Some(parsed);
@@ -1187,13 +1280,165 @@ impl WireEncode for MovieFragmentBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_slice(&encode_box(FourCC::MFHD, &self.mfhd)?);
-        for box_pssh in &self.pssh {
-            writer.write_slice(&encode_box(FourCC::PSSH, box_pssh)?);
+        writer.transaction(|writer| {
+            writer.write_slice(&encode_box(FourCC::MFHD, &self.mfhd)?);
+            for box_pssh in &self.pssh {
+                writer.write_slice(&encode_box(FourCC::PSSH, box_pssh)?);
+            }
+            for traf in &self.trafs {
+                writer.write_slice(&encode_box(FourCC::TRAF, traf)?);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{NodeStatus, SyntaxValue};
+
+    #[test]
+    fn trun_preserves_column_alignment_in_the_presence_of_new_fields() {
+        // One extra run field and one extra per-sample field, in addition to duration.
+        let raw = [
+            0, 0, 0x11, 8, 0, 0, 0, 2, 0, 0, 0, 42, 0, 0, 0, 7, 0, 0, 0, 22, 0, 0, 0, 8, 0, 0, 0,
+            33,
+        ];
+        let report = TrackRunBox::inspect_slice(&raw);
+        let run = report.parsed.unwrap();
+        assert_eq!(run, TrackRunBox::decode_exact(&raw[..]).unwrap());
+        assert_eq!(run.samples[1].duration, Some(8));
+        for (path, range, value) in [
+            ("extra_run_word[0]", 8..12, 42),
+            ("samples[0].extra_sample_word[0]", 16..20, 22),
+            ("samples[1].duration", 20..24, 8),
+            ("samples[1].extra_sample_word[0]", 24..28, 33),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.value, SyntaxValue::UInt(value));
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                wire_codec::BitHit::Node(node.id)
+            );
         }
-        for traf in &self.trafs {
-            writer.write_slice(&encode_box(FourCC::TRAF, traf)?);
+        assert!(matches!(
+            run.encode_to_bytes(),
+            Err(Mp4FormatError::InvalidField { field: "flags", .. })
+        ));
+        assert!(matches!(
+            TrackRunBox::decode_exact(&raw[..24]),
+            Err(Mp4FormatError::BoxTruncated {
+                expected: 16,
+                actual: 12,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn trun_first_and_per_sample_flags_are_mutually_exclusive() {
+        let raw = [0, 0, 4, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let report = TrackRunBox::inspect_slice(&raw);
+        for result in [report.parsed, TrackRunBox::decode_exact(&raw[..])] {
+            assert!(matches!(
+                result,
+                Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::TRUN,
+                    field: "flags",
+                    ..
+                })
+            ));
         }
-        Ok(())
+        assert_eq!(
+            report.tree.find_by_path("full_header.flags").unwrap().value,
+            SyntaxValue::UInt(0x404)
+        );
+        let run = TrackRunBox {
+            full_header: FullBoxHeader::new(0, 0),
+            sample_count: 1,
+            data_offset: None,
+            first_sample_flags: Some(SampleFlags::keyframe()),
+            samples: vec![TrunSample {
+                flags: Some(SampleFlags::keyframe()),
+                ..Default::default()
+            }],
+        };
+        assert!(matches!(
+            run.encode_to_bytes(),
+            Err(Mp4FormatError::InvalidField { field: "flags", .. })
+        ));
+    }
+
+    #[test]
+    fn frame_rate_estimate_requires_a_duration_and_tfdt_v0_never_wraps() {
+        let mut raw = [0_u8; 24];
+        raw[3] = 1;
+        raw[7] = 1;
+        raw[11] = 1;
+        let report = TrackExtendsBox::inspect_slice(&raw);
+        assert!(matches!(
+            report.parsed,
+            Err(Mp4FormatError::InvalidField {
+                field: "default_sample_duration",
+                ..
+            })
+        ));
+        let node = report.tree.find_by_path("default_sample_duration").unwrap();
+        assert_eq!(node.span.byte_range(), 12..16);
+        assert_eq!(node.status, NodeStatus::Invalid);
+        raw[3] = 0;
+        let mut trex = TrackExtendsBox::decode_exact(&raw[..]).unwrap();
+        trex.full_header.flags = 1;
+        assert!(matches!(
+            trex.encode_to_bytes(),
+            Err(Mp4FormatError::InvalidField {
+                field: "default_sample_duration",
+                ..
+            })
+        ));
+        let tfdt = TrackFragmentDecodeTimeBox {
+            full_header: FullBoxHeader::new(0, 0),
+            base_media_decode_time: u64::from(u32::MAX) + 1,
+        };
+        assert!(matches!(
+            tfdt.encode_to_bytes(),
+            Err(Mp4FormatError::SizeOverflow(_))
+        ));
+    }
+
+    #[test]
+    fn track_fragment_decode_time_follows_header_and_precedes_runs() {
+        let tfdt = b"\0\0\0\x10tfdt\0\0\0\0\0\0\0\0";
+        let tfhd = b"\0\0\0\x10tfhd\0\0\0\0\0\0\0\x01";
+        let trun = b"\0\0\0\x10trun\0\0\0\0\0\0\0\x01";
+        let valid = [tfhd.as_slice(), tfdt, trun].concat();
+        let report = TrackFragmentBox::inspect_slice(&valid);
+        assert_eq!(
+            report.parsed.unwrap(),
+            TrackFragmentBox::decode_exact(&valid[..]).unwrap()
+        );
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("child_box[1].box_payload.tfdt.base_media_decode_time")
+                .unwrap()
+                .span
+                .byte_range(),
+            28..32
+        );
+        for children in [[tfdt, tfhd, trun], [tfhd, trun, tfdt], [tfhd, tfdt, tfdt]] {
+            let raw = children.map(|v| v.as_slice()).concat();
+            for result in [
+                TrackFragmentBox::decode_exact(&raw[..]),
+                TrackFragmentBox::inspect_slice(&raw).parsed,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Mp4FormatError::InvalidField { field: "tfdt", .. })
+                ));
+            }
+        }
     }
 }

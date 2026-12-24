@@ -459,6 +459,18 @@ impl ByteCursor for InspectByteReader {
         })
     }
 
+    fn try_map_i32_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(i32) -> Result<T, E>,
+    {
+        self.read_mapped(field, BitCoding::SignedBits(32), |bytes, _| {
+            let raw = i32::from_be_bytes(bytes);
+            (SyntaxValue::Int(i64::from(raw)), f(raw))
+        })
+    }
+
     fn try_map_i16_le<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
     where
         T: InspectLabel,
@@ -595,23 +607,28 @@ impl ByteCursor for InspectByteReader {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
     }
 
-    fn packed_u4_table(
+    fn packed_u4_table<E, F>(
         &mut self,
         field: FieldSpec,
         padding: FieldSpec,
         count: u32,
-    ) -> WireCodecResult<Vec<u16>> {
+        check_padding: F,
+    ) -> Result<Vec<u16>, E>
+    where
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u8) -> Result<(), E>,
+    {
         let len = count as usize;
         let start = self.slice_raw(field.descriptor(), None, BitCoding::Blob, len.div_ceil(2))?;
         self.logical_bits = self
             .logical_bits
             .saturating_add(count.div_ceil(2).saturating_mul(8));
         let bytes = &self.root[start..self.pos];
-        let values = super::super::unpack_u4(bytes, len);
+        let (values, pad) = super::super::unpack_u4(bytes, len);
+        let checked = pad.map_or(Ok(()), check_padding);
         if self.silent || len == 0 {
-            return Ok(values);
+            return checked.map(|()| values);
         }
-        let pad = bytes.last().copied().unwrap_or_default() & 0xf;
         let window = Self::select_window(&self.options, start, self.pos, len, |byte| {
             Some((byte - start) * 2)
         })
@@ -648,16 +665,14 @@ impl ByteCursor for InspectByteReader {
         if hi < len {
             self.push_omitted_range(field.descriptor(), hi, len, count, span(hi, len));
         }
-        if len % 2 == 1 {
-            self.builder.push_node(
-                padding.descriptor(),
-                None,
+        if let Some(pad) = pad {
+            self.builder.push_mapped(
+                padding,
                 span(len, len + 1),
                 BitCoding::Bits(4),
                 SyntaxValue::UInt(pad.into()),
-                None,
-                NodeStatus::Ok,
-            );
+                checked,
+            )?;
         }
         Ok(values)
     }

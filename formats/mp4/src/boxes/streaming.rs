@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
@@ -12,7 +12,7 @@ use crate::{
     header::{FullBoxHeader, RawBox, decode_child_boxes, encode_box, finish_exact_sub},
 };
 
-fn read_nul_utf8<C: ByteCursor>(
+pub(super) fn read_nul_utf8<C: ByteCursor>(
     c: &mut C,
     field: wire_codec::FieldSpec,
     box_type: FourCC,
@@ -57,24 +57,45 @@ fn read_nul_utf8<C: ByteCursor>(
     Ok(s)
 }
 
+fn check_reserved_zero(box_type: FourCC, value: u64) -> Mp4FormatResult<()> {
+    if value != 0 {
+        return Err(Mp4FormatError::InvalidField {
+            box_type,
+            field: "reserved",
+            reason: format!("expected zero, got {value}"),
+        });
+    }
+    Ok(())
+}
+
+fn check_tfra_index(field: &'static str, value: u32) -> Mp4FormatResult<u32> {
+    if value == 0 {
+        return Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::TFRA,
+            field,
+            reason: "indexes are one-based".to_owned(),
+        });
+    }
+    Ok(value)
+}
+
 fn read_be_uint<C: ByteCursor>(
     c: &mut C,
     field: wire_codec::FieldSpec,
     byte_len: usize,
 ) -> Mp4FormatResult<u32> {
-    Ok(match byte_len {
-        1 => u32::from(c.u8(field)?),
-        2 => u32::from(c.u16_be(field)?),
-        3 => c.u24_be(field)?,
-        4 => c.u32_be(field)?,
-        _ => {
-            return Err(Mp4FormatError::InvalidField {
-                box_type: FourCC::TFRA,
-                field: "length_size",
-                reason: format!("invalid integer byte length {byte_len}"),
-            });
-        }
-    })
+    let check = |v| check_tfra_index(field.descriptor().name, v);
+    match byte_len {
+        1 => c.try_map_u8(field, |v| check(u32::from(v))),
+        2 => c.try_map_u16_be(field, |v| check(u32::from(v))),
+        3 => check(c.u24_be(field)?),
+        4 => c.try_map_u32_be(field, check),
+        _ => Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::TFRA,
+            field: "length_size",
+            reason: format!("invalid integer byte length {byte_len}"),
+        }),
+    }
 }
 
 fn write_be_uint(
@@ -83,6 +104,7 @@ fn write_be_uint(
     byte_len: usize,
     field_name: &'static str,
 ) -> Mp4FormatResult<()> {
+    check_tfra_index(field_name, val)?;
     let max_val = (1u64 << (byte_len * 8)) - 1;
     if u64::from(val) > max_val {
         return Err(Mp4FormatError::InvalidField {
@@ -98,7 +120,7 @@ fn write_be_uint(
 
 /// Entry inside `SegmentIndexBox` (`sidx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "sidx_reference", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.3")]
+#[wire(name = "sidx_reference", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.3.2", semantics = "8.14.3.3")]
 #[wire_scope(
     word0,
     doc = "First 32-bit big-endian word packing 1-bit reference_type and 31-bit referenced_size."
@@ -110,7 +132,7 @@ fn write_be_uint(
 pub struct SegmentIndexReference {
     /// Selects a media subsegment (0) or another segment index box (1) as the target of this reference.
     pub reference_type: bool,
-    /// 31-bit byte distance from the start of this referenced item to the next referenced item.
+    /// Byte distance to the next referenced item, or to the end of the material for the last entry.
     pub referenced_size: u32,
     /// 32-bit presentation duration covered by this reference in enclosing sidx timescale ticks.
     pub subsegment_duration: u32,
@@ -120,6 +142,19 @@ pub struct SegmentIndexReference {
     pub sap_type: u8,
     /// 28-bit time delta from the earliest presentation time of this subsegment to the first SAP in enclosing sidx timescale ticks.
     pub sap_delta_time: u32,
+}
+
+impl SegmentIndexReference {
+    fn check_sap_type(value: u8) -> Mp4FormatResult<u8> {
+        if value > 6 {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SIDX,
+                field: "sap_type",
+                reason: format!("reserved or out-of-range SAP type {value}"),
+            });
+        }
+        Ok(value)
+    }
 }
 
 impl WireInspect for SegmentIndexReference {
@@ -138,7 +173,7 @@ impl WireInspect for SegmentIndexReference {
         let (starts_with_sap, sap_type, sap_delta_time) = c
             .msb_fields::<4, _, _, Mp4FormatError, _>(f.word2, |b| {
                 let starts_with_sap = b.bit(f.starts_with_sap)?;
-                let sap_type = b.u8_bits(f.sap_type, 3)?;
+                let sap_type = b.try_map_bits(f.sap_type, 3, |v| Self::check_sap_type(v as u8))?;
                 let sap_delta_time = b.u32_bits(f.sap_delta_time, 28)?;
                 Ok((starts_with_sap, sap_type, sap_delta_time))
             })?;
@@ -155,28 +190,42 @@ impl WireInspect for SegmentIndexReference {
 
 /// `SegmentIndexBox` (`sidx` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sidx", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.3")]
+#[wire(name = "sidx", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.3.2", semantics = "8.14.3.3", constraint = "8.14.3.1")]
 #[wire_transient(
     reserved,
     doc = "16-bit reserved field before reference_count (written as 0)."
 )]
 #[wire_transient(
     reference_count,
-    doc = "16-bit count of 12-byte reference entries in references."
+    doc = "Number of 12-byte references indexing one or more subsegments."
 )]
 pub struct SegmentIndexBox {
     /// FullBox version and flags. Version 0 uses 32-bit earliest_presentation_time and first_offset, while version 1 uses 64-bit.
     pub full_header: FullBoxHeader,
-    /// Track identifier of the reference stream whose timeline defines the indexed subsegments.
+    /// Identifier of the reference stream, shared by parent and child segment indexes.
     pub reference_id: u32,
     /// Timebase in ticks per second used by earliest_presentation_time, subsegment_duration, and sap_delta_time.
     pub timescale: u32,
     /// Earliest presentation time of the reference stream in the first indexed subsegment in sidx timescale ticks (32-bit in v0, 64-bit in v1).
     pub earliest_presentation_time: u64,
-    /// Byte distance from the first byte immediately after this sidx box to the start of the first referenced item (32-bit in v0, 64-bit in v1).
+    /// Byte offset of the first indexed media from the end of this sidx in an integrated file,
+    /// or from the start of the top-level segment in a separate media file.
     pub first_offset: u64,
     /// Contiguous subsegment or nested sidx index entries, indexed in segment order (0..reference_count).
     pub references: Vec<SegmentIndexReference>,
+}
+
+impl SegmentIndexBox {
+    fn check_reference_count(count: u16) -> Mp4FormatResult<u16> {
+        if count == 0 {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SIDX,
+                field: "reference_count",
+                reason: "a segment index must reference at least one subsegment".to_owned(),
+            });
+        }
+        Ok(count)
+    }
 }
 
 impl WireInspect for SegmentIndexBox {
@@ -185,27 +234,26 @@ impl WireInspect for SegmentIndexBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let full_header = c.scope(f.full_header, |c| {
+            FullBoxHeader::decode_v0_v1(c, FourCC::SIDX)
+        })?;
         let reference_id = c.u32_be(f.reference_id)?;
         let timescale = c.u32_be(f.timescale)?;
-        let (earliest_presentation_time, first_offset) = match full_header.version {
-            0 => (
+        let (earliest_presentation_time, first_offset) = if full_header.version == 0 {
+            (
                 u64::from(c.u32_be(f.earliest_presentation_time)?),
                 u64::from(c.u32_be(f.first_offset)?),
-            ),
-            1 => (
+            )
+        } else {
+            (
                 c.u64_be(f.earliest_presentation_time)?,
                 c.u64_be(f.first_offset)?,
-            ),
-            v => {
-                return Err(Mp4FormatError::UnsupportedVersion {
-                    box_type: FourCC::SIDX,
-                    version: v,
-                });
-            }
+            )
         };
-        c.advance(f.reserved, 2)?;
-        let count = usize::from(c.u16_be(f.reference_count)?);
+        c.try_map_u16_be(f.reserved, |v| {
+            check_reserved_zero(FourCC::SIDX, u64::from(v))
+        })?;
+        let count = usize::from(c.try_map_u16_be(f.reference_count, Self::check_reference_count)?);
         let expected = count
             .checked_mul(12)
             .ok_or(Mp4FormatError::SizeOverflow("sidx references"))?;
@@ -243,65 +291,63 @@ impl WireEncode for SegmentIndexBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let count = u16::try_from(self.references.len())
-            .map_err(|_| Mp4FormatError::SizeOverflow("sidx reference count"))?;
-        let use_v1 = self.full_header.version >= 1
-            || self.earliest_presentation_time > u64::from(u32::MAX)
-            || self.first_offset > u64::from(u32::MAX);
-        let version = u8::from(use_v1);
-        FullBoxHeader::new(version, self.full_header.flags).encode(writer)?;
-        writer.write_u32_be(self.reference_id);
-        writer.write_u32_be(self.timescale);
-        if version == 0 {
-            writer.write_u32_be(self.earliest_presentation_time as u32);
-            writer.write_u32_be(self.first_offset as u32);
-        } else {
-            writer.write_u64_be(self.earliest_presentation_time);
-            writer.write_u64_be(self.first_offset);
-        }
-        writer.write_u16_be(0);
-        writer.write_u16_be(count);
-        for r in &self.references {
-            if r.referenced_size > 0x7FFF_FFFF {
-                return Err(Mp4FormatError::InvalidField {
-                    box_type: FourCC::SIDX,
-                    field: "referenced_size",
-                    reason: "exceeds 31-bit field".to_owned(),
-                });
+        writer.transaction(|writer| {
+            let count = u16::try_from(self.references.len())
+                .map_err(|_| Mp4FormatError::SizeOverflow("sidx reference count"))?;
+            FullBoxHeader::require_v0_v1(FourCC::SIDX, self.full_header.version)?;
+            Self::check_reference_count(count)?;
+            let use_v1 = self.full_header.version == 1
+                || self.earliest_presentation_time > u64::from(u32::MAX)
+                || self.first_offset > u64::from(u32::MAX);
+            let version = u8::from(use_v1);
+            FullBoxHeader::new(version, self.full_header.flags).encode(writer)?;
+            writer.write_u32_be(self.reference_id);
+            writer.write_u32_be(self.timescale);
+            if version == 0 {
+                writer.write_u32_be(self.earliest_presentation_time as u32);
+                writer.write_u32_be(self.first_offset as u32);
+            } else {
+                writer.write_u64_be(self.earliest_presentation_time);
+                writer.write_u64_be(self.first_offset);
             }
-            if r.sap_type > 7 {
-                return Err(Mp4FormatError::InvalidField {
-                    box_type: FourCC::SIDX,
-                    field: "sap_type",
-                    reason: "exceeds 3-bit field".to_owned(),
-                });
+            writer.write_u16_be(0);
+            writer.write_u16_be(count);
+            for r in &self.references {
+                if r.referenced_size > 0x7FFF_FFFF {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::SIDX,
+                        field: "referenced_size",
+                        reason: "exceeds 31-bit field".to_owned(),
+                    });
+                }
+                SegmentIndexReference::check_sap_type(r.sap_type)?;
+                if r.sap_delta_time > 0x0FFF_FFFF {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::SIDX,
+                        field: "sap_delta_time",
+                        reason: "exceeds 28-bit field".to_owned(),
+                    });
+                }
+                let w0 = (u32::from(r.reference_type) << 31) | (r.referenced_size & 0x7FFF_FFFF);
+                let w2 = (u32::from(r.starts_with_sap) << 31)
+                    | (u32::from(r.sap_type & 0x07) << 28)
+                    | (r.sap_delta_time & 0x0FFF_FFFF);
+                writer.write_u32_be(w0);
+                writer.write_u32_be(r.subsegment_duration);
+                writer.write_u32_be(w2);
             }
-            if r.sap_delta_time > 0x0FFF_FFFF {
-                return Err(Mp4FormatError::InvalidField {
-                    box_type: FourCC::SIDX,
-                    field: "sap_delta_time",
-                    reason: "exceeds 28-bit field".to_owned(),
-                });
-            }
-            let w0 = (u32::from(r.reference_type) << 31) | (r.referenced_size & 0x7FFF_FFFF);
-            let w2 = (u32::from(r.starts_with_sap) << 31)
-                | (u32::from(r.sap_type & 0x07) << 28)
-                | (r.sap_delta_time & 0x0FFF_FFFF);
-            writer.write_u32_be(w0);
-            writer.write_u32_be(r.subsegment_duration);
-            writer.write_u32_be(w2);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
 /// Level-assigned byte range inside a `Subsegment`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "ssix_range", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.4")]
+#[wire(name = "ssix_range", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.4.2", semantics = "8.14.4.3")]
 pub struct SubsegmentRange {
     /// 8-bit level identifier assigned to this byte range (referencing the levels declared in leva).
     pub level: u8,
-    /// 24-bit byte length of this contiguous level-assigned range within the subsegment.
+    /// 24-bit byte length. Zero in the last entry denotes the remaining bytes of the segment.
     pub range_size: u32,
 }
 
@@ -320,14 +366,25 @@ impl WireInspect for SubsegmentRange {
 
 /// Single subsegment inside `SubsegmentIndexBox` (`ssix`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ssix_subsegment", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.4")]
+#[wire(name = "ssix_subsegment", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.4.2", semantics = "8.14.4.3")]
 #[wire_transient(
     range_count,
-    doc = "32-bit count of 4-byte level range entries in ranges for this subsegment."
+    doc = "Number of four-byte level ranges for this subsegment, at least two."
 )]
 pub struct Subsegment {
     /// Contiguous level-assigned byte ranges partitioning this subsegment, indexed in byte order (0..range_count).
     pub ranges: Vec<SubsegmentRange>,
+}
+
+fn check_ssix_count(field: &'static str, count: u32, minimum: u32) -> Mp4FormatResult<u32> {
+    if count < minimum {
+        return Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::SSIX,
+            field,
+            reason: format!("expected at least {minimum}, got {count}"),
+        });
+    }
+    Ok(count)
 }
 
 impl WireInspect for Subsegment {
@@ -336,7 +393,8 @@ impl WireInspect for Subsegment {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let range_count = c.u32_be(f.range_count)? as usize;
+        let range_count =
+            c.try_map_u32_be(f.range_count, |n| check_ssix_count("range_count", n, 2))? as usize;
         let expected = range_count
             .checked_mul(4)
             .ok_or(Mp4FormatError::SizeOverflow("ssix ranges"))?;
@@ -356,11 +414,11 @@ impl WireInspect for Subsegment {
 }
 
 /// `SubsegmentIndexBox` (`ssix` FullBox payload).
-#[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "ssix", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.4")]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "ssix", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.4.2", semantics = "8.14.4.3")]
 #[wire_transient(
     subsegment_count,
-    doc = "32-bit count of subsegment entries in subsegments (matching the referenced sidx subsegments)."
+    doc = "Positive subsegment count, equal to reference_count in the immediately preceding sidx."
 )]
 pub struct SubsegmentIndexBox {
     /// FullBox version (must be 0) and flags for this subsegment index box.
@@ -375,14 +433,10 @@ impl WireInspect for SubsegmentIndexBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::SSIX,
-                version: full_header.version,
-            });
-        }
-        let subsegment_count = c.u32_be(f.subsegment_count)? as usize;
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::SSIX))?;
+        let subsegment_count = c.try_map_u32_be(f.subsegment_count, |n| {
+            check_ssix_count("subsegment_count", n, 1)
+        })? as usize;
         let min_bytes = subsegment_count
             .checked_mul(4)
             .ok_or(Mp4FormatError::SizeOverflow("ssix subsegments"))?;
@@ -421,28 +475,33 @@ impl WireEncode for SubsegmentIndexBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let count = u32::try_from(self.subsegments.len())
-            .map_err(|_| Mp4FormatError::SizeOverflow("ssix subsegment count"))?;
-        self.full_header.encode(writer)?;
-        writer.write_u32_be(count);
-        for sub in &self.subsegments {
-            let range_count = u32::try_from(sub.ranges.len())
-                .map_err(|_| Mp4FormatError::SizeOverflow("ssix range count"))?;
-            writer.write_u32_be(range_count);
-            for r in &sub.ranges {
-                writer.write_u8(r.level);
-                writer.write_u24_be(r.range_size)?;
+        writer.transaction(|writer| {
+            let count = u32::try_from(self.subsegments.len())
+                .map_err(|_| Mp4FormatError::SizeOverflow("ssix subsegment count"))?;
+            check_ssix_count("subsegment_count", count, 1)?;
+            self.full_header.encode_v0(writer, FourCC::SSIX)?;
+            writer.write_u32_be(count);
+            for sub in &self.subsegments {
+                let range_count = u32::try_from(sub.ranges.len())
+                    .map_err(|_| Mp4FormatError::SizeOverflow("ssix range count"))?;
+                writer.write_u32_be(check_ssix_count("range_count", range_count, 2)?);
+                for r in &sub.ranges {
+                    writer.write_u8(r.level);
+                    writer.write_u24_be(r.range_size)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
 /// `ProducerReferenceTimeBox` (`prft` FullBox payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "prft", spec = media_standards::ISO_14496_12_2022, syntax = "8.16.5")]
+#[wire(name = "prft", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.5.2", semantics = "8.14.5.3")]
 pub struct ProducerReferenceTimeBox {
-    /// FullBox version and flags. Version 0 stores media_time as 32-bit and version 1 as 64-bit, while flags indicate the producer time reference point.
+    /// Version 0 carries a 32-bit media time and version 1 a 64-bit value. Flags select encoder input (0),
+    /// encoder output (1), fragment finalization (2), file write (4), a consistent arbitrary association (8)
+    /// or a live wall-clock association (24).
     pub full_header: FullBoxHeader,
     /// Track identifier of the reference track whose media timeline media_time is expressed on.
     pub reference_track_id: u32,
@@ -458,18 +517,15 @@ impl WireInspect for ProducerReferenceTimeBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let full_header = c.scope(f.full_header, |c| {
+            FullBoxHeader::decode_v0_v1(c, FourCC::PRFT)
+        })?;
         let reference_track_id = c.u32_be(f.reference_track_id)?;
         let ntp_timestamp = c.u64_be(f.ntp_timestamp)?;
-        let media_time = match full_header.version {
-            0 => u64::from(c.u32_be(f.media_time)?),
-            1 => c.u64_be(f.media_time)?,
-            v => {
-                return Err(Mp4FormatError::UnsupportedVersion {
-                    box_type: FourCC::PRFT,
-                    version: v,
-                });
-            }
+        let media_time = if full_header.version == 0 {
+            u64::from(c.u32_be(f.media_time)?)
+        } else {
+            c.u64_be(f.media_time)?
         };
         Ok(Self {
             full_header,
@@ -493,8 +549,9 @@ impl WireEncode for ProducerReferenceTimeBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        FullBoxHeader::require_v0_v1(FourCC::PRFT, self.full_header.version)?;
         let version =
-            u8::from(self.full_header.version >= 1 || self.media_time > u64::from(u32::MAX));
+            u8::from(self.full_header.version == 1 || self.media_time > u64::from(u32::MAX));
         FullBoxHeader::new(version, self.full_header.flags).encode(writer)?;
         writer.write_u32_be(self.reference_track_id);
         writer.write_u64_be(self.ntp_timestamp);
@@ -509,9 +566,9 @@ impl WireEncode for ProducerReferenceTimeBox {
 
 /// `EventMessageBox` (`emsg` FullBox v0/v1 payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "emsg", spec = media_standards::ISO_23009_1_2022, syntax = "5.10.3.3")]
+#[wire(name = "emsg", spec = media_standards::ISO_23009_1_2026, syntax = "5.10.3.3.3", semantics = "5.10.3.3.4")]
 pub struct EventMessageBox {
-    /// FullBox version and flags. Version 0 encodes strings first with a 32-bit relative presentation_time_delta, while version 1 encodes timing first with a 64-bit absolute presentation_time.
+    /// Version 0 starts with the strings, version 1 starts with timing. Flag 0x1 updates an event and 0x2 repeats it, within the same scheme, value and id.
     pub full_header: FullBoxHeader,
     /// NUL-terminated UTF-8 URI identifying the event message scheme (encoded before timing fields in v0 and after id in v1).
     pub scheme_id_uri: String,
@@ -535,7 +592,9 @@ impl WireInspect for EventMessageBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let full_header = c.scope(f.full_header, |c| {
+            FullBoxHeader::decode_v0_v1(c, FourCC::EMSG)
+        })?;
         match full_header.version {
             0 => {
                 let scheme_id_uri =
@@ -577,10 +636,7 @@ impl WireInspect for EventMessageBox {
                     message_data,
                 })
             }
-            v => Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::EMSG,
-                version: v,
-            }),
+            _ => unreachable!("version checked by decode_v0_v1"),
         }
     }
 }
@@ -660,7 +716,7 @@ impl WireEncode for EventMessageBox {
 
 /// Entry inside `TrackFragmentRandomAccessBox` (`tfra`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfra_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.10")]
+#[wire(name = "tfra_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.10.2", semantics = "8.8.10.3")]
 pub struct TrackFragmentRandomAccessEntry {
     /// Presentation time of the random access sample in track mdhd timescale ticks (32-bit in tfra v0, 64-bit in v1).
     pub time: u64,
@@ -670,7 +726,7 @@ pub struct TrackFragmentRandomAccessEntry {
     pub traf_number: u32,
     /// 1-based index of the target trun within the referenced traf, encoded in length_size_of_trun_num + 1 bytes.
     pub trun_number: u32,
-    /// 1-based index of the random access sample within the referenced trun, encoded in length_size_of_sample_num + 1 bytes.
+    /// The sample_delta field, encoded as one plus the sample number relative to the first sample of this trun.
     pub sample_number: u32,
 }
 
@@ -716,7 +772,7 @@ impl WireInspectWith<TfraDecodeCtx> for TrackFragmentRandomAccessEntry {
 
 /// `TrackFragmentRandomAccessBox` (`tfra` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "tfra", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.10")]
+#[wire(name = "tfra", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.10.2", semantics = "8.8.10.3", constraint = "8.8.10.1")]
 #[wire_scope(
     length_sizes,
     doc = "32-bit big-endian bitfield packing 26 reserved bits and the three 2-bit entry index width codes."
@@ -727,7 +783,7 @@ impl WireInspectWith<TfraDecodeCtx> for TrackFragmentRandomAccessEntry {
 )]
 #[wire_transient(
     number_of_entry,
-    doc = "Number of time-to-fragment mappings that follow for this track."
+    doc = "Number of mappings. Zero signals that every sample of this track is a sync sample."
 )]
 pub struct TrackFragmentRandomAccessBox {
     /// FullBox version and flags. Version 0 uses 32-bit time and moof_offset per entry, while version 1 uses 64-bit.
@@ -750,17 +806,13 @@ impl WireInspect for TrackFragmentRandomAccessBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version > 1 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::TFRA,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| {
+            FullBoxHeader::decode_v0_v1(c, FourCC::TFRA)
+        })?;
         let track_id = c.u32_be(f.track_id)?;
         let (length_size_of_traf_num, length_size_of_trun_num, length_size_of_sample_num) =
             c.msb_fields::<4, _, _, Mp4FormatError, _>(f.length_sizes, |b| {
-                let _ = b.u32_bits(f.reserved, 26)?;
+                b.try_map_bits(f.reserved, 26, |v| check_reserved_zero(FourCC::TFRA, v))?;
                 let traf = b.u8_bits(f.length_size_of_traf_num, 2)?;
                 let trun = b.u8_bits(f.length_size_of_trun_num, 2)?;
                 let sample = b.u8_bits(f.length_size_of_sample_num, 2)?;
@@ -817,63 +869,60 @@ impl WireEncode for TrackFragmentRandomAccessBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if self.full_header.version > 1 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::TFRA,
-                version: self.full_header.version,
-            });
-        }
-        if self.length_size_of_traf_num > 3
-            || self.length_size_of_trun_num > 3
-            || self.length_size_of_sample_num > 3
-        {
-            return Err(Mp4FormatError::InvalidField {
-                box_type: FourCC::TFRA,
-                field: "length_size",
-                reason: "length_size_of_* must be in 0..=3".to_owned(),
-            });
-        }
-        let count = u32::try_from(self.entries.len())
-            .map_err(|_| Mp4FormatError::SizeOverflow("tfra entry count"))?;
-        let use_v1 = self.full_header.version >= 1
-            || self
-                .entries
-                .iter()
-                .any(|e| e.time > u64::from(u32::MAX) || e.moof_offset > u64::from(u32::MAX));
-        let version = u8::from(use_v1);
-        FullBoxHeader::new(version, self.full_header.flags).encode(writer)?;
-        writer.write_u32_be(self.track_id);
-        let packed = (u32::from(self.length_size_of_traf_num & 0x03) << 4)
-            | (u32::from(self.length_size_of_trun_num & 0x03) << 2)
-            | u32::from(self.length_size_of_sample_num & 0x03);
-        writer.write_u32_be(packed);
-        writer.write_u32_be(count);
-        let traf_len = usize::from(self.length_size_of_traf_num) + 1;
-        let trun_len = usize::from(self.length_size_of_trun_num) + 1;
-        let sample_len = usize::from(self.length_size_of_sample_num) + 1;
-        for e in &self.entries {
-            if version == 0 {
-                writer.write_u32_be(e.time as u32);
-                writer.write_u32_be(e.moof_offset as u32);
-            } else {
-                writer.write_u64_be(e.time);
-                writer.write_u64_be(e.moof_offset);
+        writer.transaction(|writer| {
+            FullBoxHeader::require_v0_v1(FourCC::TFRA, self.full_header.version)?;
+            if self.length_size_of_traf_num > 3
+                || self.length_size_of_trun_num > 3
+                || self.length_size_of_sample_num > 3
+            {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::TFRA,
+                    field: "length_size",
+                    reason: "length_size_of_* must be in 0..=3".to_owned(),
+                });
             }
-            write_be_uint(writer, e.traf_number, traf_len, "traf_number")?;
-            write_be_uint(writer, e.trun_number, trun_len, "trun_number")?;
-            write_be_uint(writer, e.sample_number, sample_len, "sample_number")?;
-        }
-        Ok(())
+            let count = u32::try_from(self.entries.len())
+                .map_err(|_| Mp4FormatError::SizeOverflow("tfra entry count"))?;
+            let use_v1 = self.full_header.version >= 1
+                || self
+                    .entries
+                    .iter()
+                    .any(|e| e.time > u64::from(u32::MAX) || e.moof_offset > u64::from(u32::MAX));
+            let version = u8::from(use_v1);
+            FullBoxHeader::new(version, self.full_header.flags).encode(writer)?;
+            writer.write_u32_be(self.track_id);
+            let packed = (u32::from(self.length_size_of_traf_num & 0x03) << 4)
+                | (u32::from(self.length_size_of_trun_num & 0x03) << 2)
+                | u32::from(self.length_size_of_sample_num & 0x03);
+            writer.write_u32_be(packed);
+            writer.write_u32_be(count);
+            let traf_len = usize::from(self.length_size_of_traf_num) + 1;
+            let trun_len = usize::from(self.length_size_of_trun_num) + 1;
+            let sample_len = usize::from(self.length_size_of_sample_num) + 1;
+            for e in &self.entries {
+                if version == 0 {
+                    writer.write_u32_be(e.time as u32);
+                    writer.write_u32_be(e.moof_offset as u32);
+                } else {
+                    writer.write_u64_be(e.time);
+                    writer.write_u64_be(e.moof_offset);
+                }
+                write_be_uint(writer, e.traf_number, traf_len, "traf_number")?;
+                write_be_uint(writer, e.trun_number, trun_len, "trun_number")?;
+                write_be_uint(writer, e.sample_number, sample_len, "sample_number")?;
+            }
+            Ok(())
+        })
     }
 }
 
 /// `MovieFragmentRandomAccessOffsetBox` (`mfro` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "mfro", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.11")]
+#[wire(name = "mfro", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.11.2", semantics = "8.8.11.3", constraint = "8.8.11.1")]
 pub struct MovieFragmentRandomAccessOffsetBox {
-    /// FullBox version (must be 0) and flags for this movie fragment random access offset box.
+    /// FullBox version and flags for this movie fragment random access offset box.
     pub full_header: FullBoxHeader,
-    /// 32-bit total byte length of the enclosing mfra box, used to seek backward from end of file to mfra.
+    /// The parent_size field counts all bytes of the enclosing mfra, including its header and this mfro.
     pub size: u32,
 }
 
@@ -919,7 +968,7 @@ impl WireEncode for MovieFragmentRandomAccessOffsetBox {
 
 /// `MovieFragmentRandomAccessBox` (`mfra`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mfra", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.9")]
+#[wire(name = "mfra", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.9.2", constraint = "8.8.9.1")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry parsed sequentially inside mfra."
@@ -937,13 +986,24 @@ impl WireEncode for MovieFragmentRandomAccessOffsetBox {
     doc = "Payload of an extension box preceding the final mfro."
 )]
 pub struct MovieFragmentRandomAccessBox {
-    /// Per-track TrackFragmentRandomAccessBox (tfra) index tables, indexed in encounter order.
+    /// At most one tfra per track. An absent table does not imply that every sample is a sync sample.
     pub tfras: Vec<TrackFragmentRandomAccessBox>,
     /// Required final child recording the total byte size of the enclosing mfra for backward lookup.
     pub mfro: MovieFragmentRandomAccessOffsetBox,
 }
 
 impl MovieFragmentRandomAccessBox {
+    fn record_track(seen: &mut HashSet<u32>, track_id: u32) -> Mp4FormatResult<()> {
+        if !seen.insert(track_id) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::MFRA,
+                field: "tfras",
+                reason: format!("multiple tfra boxes for track {track_id}"),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn decode_payload<C: ByteCursor>(
         c: &mut C,
         header_size: Option<u64>,
@@ -951,6 +1011,7 @@ impl MovieFragmentRandomAccessBox {
         let payload_size = c.remaining() as u64;
         let f = &Self::F;
         let mut tfras = Vec::new();
+        let mut seen = HashSet::new();
         let mut mfro = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             if mfro.is_some() {
@@ -966,6 +1027,7 @@ impl MovieFragmentRandomAccessBox {
                 let parsed =
                     sub.scope_indexed(f.tfras, idx, TrackFragmentRandomAccessBox::decode_wire)?;
                 finish_exact_sub(sub)?;
+                Self::record_track(&mut seen, parsed.track_id)?;
                 tfras.push(parsed);
             } else if t == FourCC::MFRO {
                 let parsed = sub.scope(f.mfro, |c| {
@@ -1027,7 +1089,9 @@ impl WireEncode for MovieFragmentRandomAccessBox {
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.transaction(|writer| {
             let start = writer.len();
+            let mut seen = HashSet::new();
             for tfra in &self.tfras {
+                Self::record_track(&mut seen, tfra.track_id)?;
                 writer.write_slice(&encode_box(FourCC::TFRA, tfra)?);
             }
             // mfro.size includes the compact mfra header and the final 16-byte mfro.
@@ -1075,7 +1139,7 @@ impl LevelAssignmentKind {
 
 /// Entry inside `LevelAssignmentBox` (`leva`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "leva_level", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.13")]
+#[wire(name = "leva_level", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.13.2", semantics = "8.8.13.3")]
 #[wire_scope(
     flags_byte,
     doc = "1-byte bitfield packing 1-bit padding_flag (bit 7) and 7-bit assignment_type (bits 6..0)."
@@ -1160,17 +1224,46 @@ impl WireInspect for LevelAssignment {
 }
 
 /// `LevelAssignmentBox` (`leva` FullBox payload).
-#[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "leva", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.13")]
-#[wire_transient(
-    level_count,
-    doc = "8-bit count of level assignment entries in levels."
-)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "leva", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.13.2", semantics = "8.8.13.3")]
+#[wire_transient(level_count, doc = "Number of level assignments, at least two.")]
 pub struct LevelAssignmentBox {
     /// FullBox version (must be 0) and flags for this level assignment box.
     pub full_header: FullBoxHeader,
-    /// Ordered level assignment entries indexed in declaration order (0..level_count) for subsegment indexing.
+    /// An optional prefix of types 2 and 3 may be followed by levels of a single assignment type.
     pub levels: Vec<LevelAssignment>,
+}
+
+impl LevelAssignmentBox {
+    fn check_level_count(count: u8) -> Mp4FormatResult<u8> {
+        if count < 2 {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::LEVA,
+                field: "level_count",
+                reason: format!("expected at least two levels, got {count}"),
+            });
+        }
+        Ok(count)
+    }
+
+    fn check_assignments(levels: &[LevelAssignment]) -> Mp4FormatResult<()> {
+        // After the optional prefix of track fractions and independent tracks,
+        // every remaining level must use the same assignment mechanism.
+        let mut suffix = levels
+            .iter()
+            .map(|level| level.kind.assignment_type())
+            .skip_while(|kind| matches!(kind, 2 | 3));
+        if let Some(first) = suffix.next()
+            && suffix.any(|kind| kind != first)
+        {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::LEVA,
+                field: "assignment_type",
+                reason: "mixed assignment mechanisms after the track prefix".to_owned(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl WireInspect for LevelAssignmentBox {
@@ -1179,18 +1272,13 @@ impl WireInspect for LevelAssignmentBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::LEVA,
-                version: full_header.version,
-            });
-        }
-        let level_count = usize::from(c.u8(f.level_count)?);
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::LEVA))?;
+        let level_count = usize::from(c.try_map_u8(f.level_count, Self::check_level_count)?);
         let mut levels = Vec::with_capacity(level_count);
         for idx in 0..level_count {
             levels.push(c.scope_indexed(f.levels, idx as u32, LevelAssignment::decode_wire)?);
         }
+        Self::check_assignments(&levels)?;
         Ok(Self {
             full_header,
             levels,
@@ -1211,12 +1299,6 @@ impl WireEncode for LevelAssignmentBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if self.full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::LEVA,
-                version: self.full_header.version,
-            });
-        }
         for level in &self.levels {
             let at = level.kind.assignment_type();
             if matches!(level.kind, LevelAssignmentKind::Other(_)) || at > 4 {
@@ -1229,7 +1311,9 @@ impl WireEncode for LevelAssignmentBox {
         }
         let count = u8::try_from(self.levels.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("leva level count"))?;
-        self.full_header.encode(writer)?;
+        Self::check_level_count(count)?;
+        Self::check_assignments(&self.levels)?;
+        self.full_header.encode_v0(writer, FourCC::LEVA)?;
         writer.write_u8(count);
         for level in &self.levels {
             writer.write_u32_be(level.track_id);
@@ -1265,7 +1349,7 @@ impl WireEncode for LevelAssignmentBox {
 
 /// `TrackExtensionPropertiesBox` (`trep` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "trep", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.15")]
+#[wire(name = "trep", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.15.2", semantics = "8.8.15.3")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry parsed sequentially inside trep."
@@ -1293,13 +1377,7 @@ impl WireInspect for TrackExtensionPropertiesBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::TREP,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::TREP))?;
         let track_id = c.u32_be(f.track_id)?;
         let mut children = Vec::new();
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
@@ -1331,11 +1409,178 @@ impl WireEncode for TrackExtensionPropertiesBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
-        writer.write_u32_be(self.track_id);
-        for raw in &self.children {
-            writer.write_slice(&raw.encode_to_bytes()?);
+        writer.transaction(|writer| {
+            self.full_header.encode_v0(writer, FourCC::TREP)?;
+            writer.write_u32_be(self.track_id);
+            for raw in &self.children {
+                writer.write_slice(&raw.encode_to_bytes()?);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::BytesMut;
+    use wire_codec::NodeStatus;
+
+    #[test]
+    fn sidx_rejects_reserved_fields_and_rolls_back_bad_references() {
+        let mut raw = [
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 3, 232, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16,
+            0, 0, 3, 232, 0x90, 0, 0, 0,
+        ];
+        let mut index = SegmentIndexBox::decode_exact(&raw[..]).unwrap();
+        for (offset, value, path, field) in [
+            (20, 1, "reserved", "reserved"),
+            (23, 0, "reference_count", "reference_count"),
+            (32, 0xf0, "references[0].word2.sap_type", "sap_type"),
+        ] {
+            let old = raw[offset];
+            raw[offset] = value;
+            let report = SegmentIndexBox::inspect_slice(&raw);
+            for result in [report.parsed, SegmentIndexBox::decode_exact(&raw[..])] {
+                assert!(
+                    matches!(result,Err(Mp4FormatError::InvalidField {box_type:FourCC::SIDX,field:f,..}) if f==field)
+                );
+            }
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert!(node.span.byte_range().contains(&offset));
+            raw[offset] = old;
         }
-        Ok(())
+        index.references[0].sap_type = 7;
+        let mut output = BytesMut::from(&b"prefix"[..]);
+        assert!(matches!(
+            index.encode(&mut ByteWriter::new(&mut output)),
+            Err(Mp4FormatError::InvalidField {
+                field: "sap_type",
+                ..
+            })
+        ));
+        assert_eq!(&output[..], b"prefix");
+    }
+
+    #[test]
+    fn ssix_uses_at_least_two_ranges_and_can_end_at_the_segment_boundary() {
+        let mut raw = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 1, 0, 0, 16, 2, 0, 0, 0];
+        let report = SubsegmentIndexBox::inspect_slice(&raw);
+        let mut index = report.parsed.unwrap();
+        assert_eq!(index, SubsegmentIndexBox::decode_exact(&raw[..]).unwrap());
+        let last = report
+            .tree
+            .find_by_path("subsegments[0].ranges[1].range_size")
+            .unwrap();
+        assert_eq!(last.span.byte_range(), 17..20);
+        assert_eq!(last.value, SyntaxValue::UInt(0));
+        raw[11] = 1;
+        let report = SubsegmentIndexBox::inspect_slice(&raw[..16]);
+        assert!(matches!(
+            report.parsed,
+            Err(Mp4FormatError::InvalidField {
+                field: "range_count",
+                ..
+            })
+        ));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("subsegments[0].range_count")
+                .unwrap()
+                .status,
+            NodeStatus::Invalid
+        );
+        index.subsegments[0].ranges.truncate(1);
+        assert!(matches!(
+            index.encode_to_bytes(),
+            Err(Mp4FormatError::InvalidField {
+                field: "range_count",
+                ..
+            })
+        ));
+        raw[7] = 0;
+        assert!(matches!(
+            SubsegmentIndexBox::decode_exact(&raw[..8]),
+            Err(Mp4FormatError::InvalidField {
+                field: "subsegment_count",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn tfra_indexes_are_one_based_and_each_track_has_at_most_one_table() {
+        let mut raw = [
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 32, 1, 1, 1,
+        ];
+        let mut tfra = TrackFragmentRandomAccessBox::decode_exact(&raw[..]).unwrap();
+        raw[26] = 0;
+        let report = TrackFragmentRandomAccessBox::inspect_slice(&raw);
+        assert!(matches!(
+            report.parsed,
+            Err(Mp4FormatError::InvalidField {
+                field: "sample_number",
+                ..
+            })
+        ));
+        let node = report
+            .tree
+            .find_by_path("entries[0].sample_number")
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.byte_range(), 26..27);
+        tfra.entries[0].sample_number = 0;
+        assert!(matches!(
+            tfra.encode_to_bytes(),
+            Err(Mp4FormatError::InvalidField {
+                field: "sample_number",
+                ..
+            })
+        ));
+        tfra.entries.clear();
+        let entry = encode_box(FourCC::TFRA, &tfra).unwrap();
+        let mfro = b"\0\0\0\x10mfro\0\0\0\0\0\0\0\x48";
+        let bytes = [entry.as_ref(), entry.as_ref(), mfro].concat();
+        assert!(matches!(
+            MovieFragmentRandomAccessBox::decode_exact(&bytes[..]),
+            Err(Mp4FormatError::InvalidField { field: "tfras", .. })
+        ));
+        let index = MovieFragmentRandomAccessBox {
+            tfras: vec![tfra.clone(), tfra],
+            mfro: MovieFragmentRandomAccessOffsetBox::default(),
+        };
+        assert!(matches!(
+            index.encode_to_bytes(),
+            Err(Mp4FormatError::InvalidField { field: "tfras", .. })
+        ));
+    }
+
+    #[test]
+    fn leva_track_prefix_cannot_follow_a_group_assignment() {
+        let mut raw = [
+            0, 0, 0, 0, 2, 0, 0, 0, 1, 0, b'r', b'o', b'l', b'l', 0, 0, 0, 2, 2,
+        ];
+        for result in [
+            LevelAssignmentBox::decode_exact(&raw[..]),
+            LevelAssignmentBox::inspect_slice(&raw).parsed,
+        ] {
+            assert!(matches!(
+                result,
+                Err(Mp4FormatError::InvalidField {
+                    field: "assignment_type",
+                    ..
+                })
+            ));
+        }
+        raw[4] = 1;
+        assert!(matches!(
+            LevelAssignmentBox::decode_exact(&raw[..14]),
+            Err(Mp4FormatError::InvalidField {
+                field: "level_count",
+                ..
+            })
+        ));
     }
 }

@@ -25,7 +25,7 @@ use crate::{
 
 /// `EditBox` (`edts`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "edts", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.5")]
+#[wire(name = "edts", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.5.2")]
 #[wire_scope(child_box, doc = "Indexed child box entry within the edit container.")]
 #[wire_scope(box_header, doc = "Header of the current child box within edts.")]
 #[wire_scope(
@@ -88,7 +88,7 @@ impl WireEncode for EditBox {
 
 /// `SampleTableBox` (`stbl`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stbl", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.1")]
+#[wire(name = "stbl", spec = media_standards::ISO_14496_12_2026, syntax = "8.5.1.2")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry within the sample table container."
@@ -319,7 +319,7 @@ impl WireEncode for SampleTableBox {
 
 /// `MediaInformationBox` (`minf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "minf", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.4")]
+#[wire(name = "minf", spec = media_standards::ISO_14496_12_2026, syntax = "8.4.4.2")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry within the media information container."
@@ -459,7 +459,7 @@ impl MediaInformationBox {
 
 /// `MediaBox` (`mdia`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mdia", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.1")]
+#[wire(name = "mdia", spec = media_standards::ISO_14496_12_2026, syntax = "8.4.1.2")]
 #[wire_scope(child_box, doc = "Indexed child box entry within the media container.")]
 #[wire_scope(box_header, doc = "Header of the current child box within mdia.")]
 #[wire_scope(
@@ -571,7 +571,7 @@ impl WireEncode for MediaBox {
 
 /// `TrackBox` (`trak`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "trak", spec = media_standards::ISO_14496_12_2022, syntax = "8.3.1")]
+#[wire(name = "trak", spec = media_standards::ISO_14496_12_2026, syntax = "8.3.1.2")]
 #[wire_scope(child_box, doc = "Indexed child box entry within the track container.")]
 #[wire_scope(box_header, doc = "Header of the current child box within trak.")]
 #[wire_scope(
@@ -714,7 +714,7 @@ impl WireEncode for TrackBox {
 
 /// `MovieBox` (`moov`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "moov", spec = media_standards::ISO_14496_12_2022, syntax = "8.2.1")]
+#[wire(name = "moov", spec = media_standards::ISO_14496_12_2026, syntax = "8.2.1.2", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "3.1.9"))]
 #[wire_scope(child_box, doc = "Indexed child box entry within the movie container.")]
 #[wire_scope(box_header, doc = "Header of the current child box within moov.")]
 #[wire_scope(

@@ -619,11 +619,11 @@ impl InspectLabel for VpcCFlags {}
 #[wire(
     name = "vpcc_full_box",
     spec = media_standards::VP_ISOBMFF_1_1,
-    reference(spec = media_standards::ISO_14496_12_2022, clause = "4.2", role = syntax)
+    reference(spec = media_standards::ISO_14496_12_2026, clause = "4.2.2", role = syntax)
 )]
 #[wire_transient(
     version,
-    reference(spec = media_standards::ISO_14496_12_2022, clause = "4.2", role = syntax),
+    reference(spec = media_standards::ISO_14496_12_2026, clause = "4.2.2", role = syntax),
     doc = "ISO-BMFF FullBox version byte.",
     note = "Must be 1 for VPCodecConfigurationBox version 1."
 )]
@@ -631,7 +631,7 @@ pub struct VpcCFullBox {
     /// 24-bit ISO-BMFF FullBox flags field.
     #[wire(
         hex,
-        reference(spec = media_standards::ISO_14496_12_2022, clause = "4.2", role = syntax),
+        reference(spec = media_standards::ISO_14496_12_2026, clause = "4.2.2", role = syntax),
         note = "Must be 0 for vpcC version 1."
     )]
     pub flags: VpcCFlags,

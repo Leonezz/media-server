@@ -269,6 +269,16 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline(always)]
+    fn try_map_i32_be<T, E, F>(&mut self, _field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(i32) -> Result<T, E>,
+    {
+        f(self.read_i32_be()?)
+    }
+
+    #[inline(always)]
     fn try_map_i16_le<T, E, F>(&mut self, _field: FieldSpec, f: F) -> Result<T, E>
     where
         T: InspectLabel,

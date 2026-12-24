@@ -13,7 +13,7 @@ use crate::{
 
 /// `FreeSpaceBox` (`free` / `skip`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "free_space", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.2")]
+#[wire(name = "free_space", spec = media_standards::ISO_14496_12_2026, syntax = "8.1.2.2")]
 pub struct FreeSpaceBox {
     #[wire(skip)]
     pub box_type: FourCC,
@@ -71,7 +71,7 @@ impl WireEncode for FreeSpaceBox {
 
 /// `MediaDataBox` (`mdat`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mdat", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.1")]
+#[wire(name = "mdat", spec = media_standards::ISO_14496_12_2026, syntax = "8.1.1.2")]
 pub struct MediaDataBox {
     /// Opaque media sample bytes spanning the remainder of the box, addressed by chunk and run offsets.
     pub data: Bytes,
@@ -108,7 +108,7 @@ impl WireEncode for MediaDataBox {
 
 /// Entry inside `ProgressiveDownloadInfoBox` (`pdin`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "pdin_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.3")]
+#[wire(name = "pdin_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.1.3.2")]
 pub struct ProgressiveDownloadInfoEntry {
     /// Download rate in bytes per second to which initial_delay applies.
     pub rate: u32,
@@ -131,7 +131,7 @@ impl WireInspect for ProgressiveDownloadInfoEntry {
 
 /// `ProgressiveDownloadInfoBox` (`pdin` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "pdin", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.3")]
+#[wire(name = "pdin", spec = media_standards::ISO_14496_12_2026, syntax = "8.1.3.2")]
 pub struct ProgressiveDownloadInfoBox {
     /// Version and flags before the download rate and initial delay pairs. The version is 0.
     pub full_header: FullBoxHeader,
@@ -194,7 +194,7 @@ impl WireEncode for ProgressiveDownloadInfoBox {
 
 /// `UserDataBox` (`udta`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "udta", spec = media_standards::ISO_14496_12_2022, syntax = "8.10.1")]
+#[wire(name = "udta", spec = media_standards::ISO_14496_12_2026, syntax = "8.10.1.2")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry within the user data container."
@@ -250,7 +250,7 @@ impl WireEncode for UserDataBox {
 
 /// `MetaBox` (`meta` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "meta", spec = media_standards::ISO_14496_12_2022, syntax = "8.11.1")]
+#[wire(name = "meta", spec = media_standards::ISO_14496_12_2026, syntax = "8.11.1.2")]
 #[wire_scope(
     child_box,
     doc = "Indexed child box entry within the metadata container."

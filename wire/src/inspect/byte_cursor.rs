@@ -16,15 +16,16 @@ use crate::{
 
 pub use traced::InspectByteReader;
 
-fn unpack_u4(bytes: &[u8], count: usize) -> Vec<u16> {
+fn unpack_u4(bytes: &[u8], count: usize) -> (Vec<u16>, Option<u8>) {
     let mut values = Vec::with_capacity(count);
     for &byte in bytes {
         values.push(u16::from(byte >> 4));
-        if values.len() < count {
-            values.push(u16::from(byte & 0xf));
+        if values.len() == count {
+            return (values, Some(byte & 0xf));
         }
+        values.push(u16::from(byte & 0xf));
     }
-    values
+    (values, None)
 }
 
 /// Zero-overhead byte-level cursor contract accepting ONLY compile-time [`FieldSpec`],
@@ -152,6 +153,12 @@ pub trait ByteCursor {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(i16) -> Result<T, E>;
 
+    fn try_map_i32_be<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(i32) -> Result<T, E>;
+
     fn try_map_i16_le<T, E, F>(&mut self, field: FieldSpec, f: F) -> Result<T, E>
     where
         T: InspectLabel,
@@ -212,15 +219,25 @@ pub trait ByteCursor {
 
     /// Read high-nibble-first packed values, with a trailing padding nibble for odd counts.
     /// Table windows, spans and indices refer to individual four-bit values.
-    fn packed_u4_table(
+    /// The format checks the low nibble only when it is padding, regardless of the table window.
+    fn packed_u4_table<E, F>(
         &mut self,
         field: FieldSpec,
         _padding: FieldSpec,
         count: u32,
-    ) -> WireCodecResult<Vec<u16>> {
+        check_padding: F,
+    ) -> Result<Vec<u16>, E>
+    where
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u8) -> Result<(), E>,
+    {
         let count = count as usize;
         let bytes = self.bytes(field, count.div_ceil(2))?;
-        Ok(unpack_u4(&bytes, count))
+        let (values, pad) = unpack_u4(&bytes, count);
+        if let Some(pad) = pad {
+            check_padding(pad)?;
+        }
+        Ok(values)
     }
 
     /// Decode `count` repeated table entries while allowing traced cursors to materialize only

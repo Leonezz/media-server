@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue, WireDecode,
-    WireEncode, WireInspect, WireInspectWith, WireSchema,
+    WireDecodeWith, WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
 use crate::{
@@ -23,12 +23,27 @@ use crate::{
 
 /// `pasp` (`PixelAspectRatioBox`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "pasp", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.4")]
+#[wire(name = "pasp", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.4.2", semantics = "12.1.4.3", constraint = "12.1.4.1")]
 pub struct PixelAspectRatioBox {
     /// Horizontal spacing of adjacent pixels. Dividing by the vertical spacing gives the pixel aspect ratio.
+    #[wire(constraint = "12.1.4.1")]
     pub h_spacing: u32,
     /// Vertical spacing of adjacent pixels, used as the denominator of the pixel aspect ratio.
+    #[wire(constraint = "12.1.4.1")]
     pub v_spacing: u32,
+}
+
+impl PixelAspectRatioBox {
+    fn check_spacing(field: &'static str, value: u32) -> Mp4FormatResult<u32> {
+        if value == 0 {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::PASP,
+                field,
+                reason: "pixel spacing must be strictly positive".to_owned(),
+            });
+        }
+        Ok(value)
+    }
 }
 
 impl WireInspect for PixelAspectRatioBox {
@@ -38,8 +53,8 @@ impl WireInspect for PixelAspectRatioBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         Ok(Self {
-            h_spacing: c.u32_be(f.h_spacing)?,
-            v_spacing: c.u32_be(f.v_spacing)?,
+            h_spacing: c.try_map_u32_be(f.h_spacing, |n| Self::check_spacing("h_spacing", n))?,
+            v_spacing: c.try_map_u32_be(f.v_spacing, |n| Self::check_spacing("v_spacing", n))?,
         })
     }
 }
@@ -57,6 +72,8 @@ impl WireEncode for PixelAspectRatioBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        Self::check_spacing("h_spacing", self.h_spacing)?;
+        Self::check_spacing("v_spacing", self.v_spacing)?;
         writer.write_u32_be(self.h_spacing);
         writer.write_u32_be(self.v_spacing);
         Ok(())
@@ -65,7 +82,7 @@ impl WireEncode for PixelAspectRatioBox {
 
 /// `btrt` (`BitRateBox`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "btrt", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.2")]
+#[wire(name = "btrt", spec = media_standards::ISO_14496_12_2026, syntax = "8.5.2.2", semantics = "8.5.2.3")]
 pub struct BitRateBox {
     /// Size of the decoding buffer for the elementary stream.
     #[wire(unit = "bytes")]
@@ -73,7 +90,7 @@ pub struct BitRateBox {
     /// Maximum bitrate over any one-second window.
     #[wire(unit = "bps")]
     pub max_bitrate: u32,
-    /// Average bitrate of the elementary stream, or 0 if unspecified.
+    /// Average bit rate over the presentation or the configured target average for a stream.
     #[wire(unit = "bps")]
     pub avg_bitrate: u32,
 }
@@ -114,10 +131,12 @@ impl WireEncode for BitRateBox {
 
 /// Common 78-byte `VisualSampleEntry` header.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_14496_12_2022, syntax = "12.1.3")]
+#[wire(spec = media_standards::ISO_14496_12_2026, syntax = "12.1.3.2", semantics = "12.1.3.3")]
 #[wire(name = "visual_sample_entry_header")]
 #[wire_transient(
     reserved_6,
+    direct_only,
+    syntax = "8.5.2.2",
     doc = "Six reserved bytes of the base `SampleEntry` header, normally zero."
 )]
 #[wire_transient(
@@ -142,7 +161,7 @@ impl WireEncode for BitRateBox {
 )]
 pub struct VisualSampleEntryHeader {
     /// One-based index into the data reference box for this track.
-    #[wire(semantics = "8.7.2")]
+    #[wire(direct_only, syntax = "8.5.2.2", semantics = "8.5.2.3", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "8.7.2"))]
     pub data_reference_index: u16,
     /// Maximum visual width of the stream described by this sample entry.
     #[wire(unit = "px")]
@@ -156,9 +175,10 @@ pub struct VisualSampleEntryHeader {
     /// Vertical display resolution as a 16.16 fixed-point value in pixels per inch (typically `0x00480000` for 72 dpi).
     #[wire(hex)]
     pub vert_resolution: u32,
-    /// Number of compressed video frames stored in each sample (typically 1).
+    /// Compressed frame count per sample. One unless the media format specifies otherwise.
+    #[wire(constraint = "12.1.3.1")]
     pub frame_count: u16,
-    /// Fixed 32-byte Pascal string (leading length byte plus name text padded with zeros) identifying the compressor for display.
+    /// Length-prefixed UTF-8 compressor name and padding, occupying 32 bytes in total.
     pub compressor_name: [u8; 32],
     /// Pixel colour depth code (`0x0018` indicates colour images with no alpha channel).
     pub depth: u16,
@@ -244,34 +264,45 @@ impl WireEncode for VisualSampleEntryHeader {
     }
 }
 
-/// Actual sampling frequency for an ISO version 1 audio sample entry.
+/// Actual sampling frequency for an ISO audio sample entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "srat", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.3.2")]
+#[wire(name = "srat", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.3.2")]
 struct SamplingRateBox {
     /// Version 0 and flags of the sampling rate box.
     full_header: FullBoxHeader,
-    /// Sampling frequency overriding the 16.16 rate in the entry header.
+    /// Actual sampling frequency, separate from the 16.16 compatibility field.
     #[wire(unit = "Hz", semantics = "12.2.3.3")]
     sampling_rate: u32,
 }
 
-impl WireInspect for SamplingRateBox {
+impl SamplingRateBox {
+    fn check_rate(base_fixed: u32, rate: u32) -> Mp4FormatResult<u32> {
+        let actual = u64::from(rate) << 16;
+        let base = u64::from(base_fixed);
+        if actual == 0 || base == 0 || !(actual.is_multiple_of(base) || base.is_multiple_of(actual))
+        {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SRAT,
+                field: "sampling_rate",
+                reason: format!(
+                    "expected a positive integer ratio between {rate} Hz and 16.16 rate {base_fixed:#010x}"
+                ),
+            });
+        }
+        Ok(rate)
+    }
+}
+
+impl WireInspectWith<u32> for SamplingRateBox {
     type Error = Mp4FormatError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<Self> {
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, base_fixed: u32) -> Mp4FormatResult<Self> {
         let full_header = c.scope(Self::F.full_header, |c| {
             FullBoxHeader::decode_v0(c, FourCC::SRAT)
         })?;
         let sampling_rate = c.try_map_u32_be(Self::F.sampling_rate, |rate| {
-            if rate == 0 {
-                return Err(Mp4FormatError::InvalidField {
-                    box_type: FourCC::SRAT,
-                    field: "sampling_rate",
-                    reason: "expected a positive sampling rate".to_owned(),
-                });
-            }
-            Ok(rate)
+            Self::check_rate(base_fixed, rate)
         })?;
         Ok(Self {
             full_header,
@@ -304,7 +335,6 @@ enum QuickTimeExtension {
     V1([u8; 16]),
     V2 {
         base_channels: u16,
-        base_rate: u32,
         rate_bits: u64,
         suffix: [u8; 20],
         extra: Bytes,
@@ -313,13 +343,15 @@ enum QuickTimeExtension {
 
 /// `AudioSampleEntry` header with QuickTime v1/v2 extensions.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_14496_12_2022, syntax = "12.2.3")]
+#[wire(spec = media_standards::ISO_14496_12_2026, syntax = "12.2.3.2", semantics = "12.2.3.3", constraint = "12.2.3.1")]
 #[wire(name = "audio_sample_entry_header",
     reference(spec = media_standards::QT_SOUND_V1, role = informative),
     reference(spec = media_standards::QT_SOUND_V2, role = informative)
 )]
 #[wire_transient(
     reserved_6,
+    direct_only,
+    syntax = "8.5.2.2",
     doc = "Six reserved bytes of the base `SampleEntry` header, normally zero."
 )]
 #[wire_transient(
@@ -341,11 +373,6 @@ enum QuickTimeExtension {
     reserved_2,
     reference(spec = media_standards::QT_SOUND_V1, role = syntax),
     doc = "Two reserved bytes preceding `sample_rate_fixed` (QuickTime packet size, normally zero)."
-)]
-#[wire_transient(
-    sample_rate_fixed,
-    hex,
-    doc = "Sample rate represented as 16.16 fixed point."
 )]
 #[wire_transient(
     qt_v1_ext,
@@ -386,17 +413,18 @@ enum QuickTimeExtension {
 #[wire_computed(
     computed_sample_rate_hz,
     unit = "Hz",
-    doc = "Rate in the audio header before any SamplingRateBox override."
+    local,
+    doc = "Integer Hz derived from the audio header before any SamplingRateBox override."
 )]
 pub struct AudioSampleEntryHeader {
     /// One-based index into the data reference box for this track.
-    #[wire(semantics = "8.7.2")]
+    #[wire(direct_only, syntax = "8.5.2.2", semantics = "8.5.2.3", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "8.7.2"))]
     pub data_reference_index: u16,
-    /// Audio entry version. ISO version 1 requires a version 1 sample description box.
+    /// ISO AudioSampleEntry reserves this word as zero. AudioSampleEntryV1 sets it to one within stsd version one.
     #[wire(reference(spec = media_standards::QT_SOUND_V1, role = syntax),
            reference(spec = media_standards::QT_SOUND_V2, role = syntax))]
     pub version: u16,
-    /// Number of audio channels in the entry header (may be overridden by `qt_v2_channels` in version 2).
+    /// Output channel count. Zero means unknown or inapplicable, one means mono and two means stereo.
     pub channel_count: u16,
     /// Sample bit depth declared in the audio sample entry header (typically 16).
     #[wire(unit = "bits")]
@@ -404,8 +432,11 @@ pub struct AudioSampleEntryHeader {
     /// Effective integer sample rate in Hz, including any SamplingRateBox override.
     #[wire(skip)]
     pub sample_rate_hz: u32,
+    /// Unsigned 16.16 sample rate. With srat it represents an integer multiple or division of the actual frequency.
+    #[wire(hex, constraint = "12.2.3.1")]
+    sample_rate_fixed: u32,
     #[wire(skip)]
-    srat_base: Option<u32>,
+    has_srat: bool,
     #[wire(skip)]
     quicktime: Option<Box<QuickTimeSound>>,
 }
@@ -419,9 +450,40 @@ impl AudioSampleEntryHeader {
             channel_count,
             sample_size: 16,
             sample_rate_hz,
-            srat_base: high_rate.then_some(1 << 16),
+            sample_rate_fixed: if high_rate {
+                1 << 16
+            } else {
+                sample_rate_hz << 16
+            },
+            has_srat: high_rate,
             quicktime: None,
         }
+    }
+
+    /// Construct an ISO version-zero entry with the exact rate also carried by
+    /// the codec configuration. The compatible 16.16 field uses the smallest
+    /// power-of-two divisor that fits, including fractional Hz when needed.
+    pub fn with_sampling_rate_box(
+        channel_count: u16,
+        sampling_rate_hz: u32,
+    ) -> Mp4FormatResult<Self> {
+        let mut fixed = u64::from(sampling_rate_hz) << 16;
+        while fixed > u64::from(u32::MAX) {
+            fixed >>= 1;
+        }
+        let sample_rate_fixed = fixed as u32;
+        SamplingRateBox::check_rate(sample_rate_fixed, sampling_rate_hz)?;
+        Ok(Self {
+            version: 0,
+            sample_rate_fixed,
+            has_srat: true,
+            ..Self::new(channel_count, sampling_rate_hz)
+        })
+    }
+
+    /// Raw unsigned 16.16 header value, before an srat or QuickTime v2 override.
+    pub fn sample_rate_fixed(&self) -> u32 {
+        self.sample_rate_fixed
     }
 
     pub fn is_iso_v1(&self) -> bool {
@@ -429,28 +491,52 @@ impl AudioSampleEntryHeader {
     }
 
     fn read_srat<C: ByteCursor>(&mut self, c: &mut C) -> Mp4FormatResult<()> {
-        if !self.is_iso_v1() || self.srat_base.is_some() {
+        if self.quicktime.is_some() || self.has_srat {
             return Err(Mp4FormatError::InvalidField {
                 box_type: FourCC::SRAT,
                 field: "sampling_rate",
-                reason: "srat may occur once in an ISO version 1 audio sample entry".to_owned(),
+                reason: "srat may occur once in an ISO audio sample entry".to_owned(),
             });
         }
-        let srat = c.scope(SampleEntry::F.srat, SamplingRateBox::decode_wire)?;
+        let srat = c.scope(SampleEntry::F.srat, |c| {
+            SamplingRateBox::decode_wire_with(c, self.sample_rate_fixed)
+        })?;
         finish_exact_sub(c)?;
-        self.srat_base = Some(self.sample_rate_hz << 16);
+        self.has_srat = true;
         self.sample_rate_hz = srat.sampling_rate;
         Ok(())
     }
 
-    fn encode_with_rate(&self, writer: &mut ByteWriter<'_>) -> Mp4FormatResult<()> {
-        self.encode(writer)?;
-        if self.srat_base.is_some() {
+    fn encode_srat(&self, writer: &mut ByteWriter<'_>) -> Mp4FormatResult<()> {
+        if self.has_srat {
             let srat = SamplingRateBox {
                 full_header: FullBoxHeader::default(),
                 sampling_rate: self.sample_rate_hz,
             };
             writer.write_slice(&encode_box(FourCC::SRAT, &srat)?);
+        }
+        Ok(())
+    }
+
+    // Codec-specific boxes precede these extensions for legacy decoders.
+    fn encode_extensions(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        btrt: &Option<BitRateBox>,
+        chnl: &Option<ChannelLayoutBox>,
+    ) -> Mp4FormatResult<()> {
+        if let Some(b) = btrt {
+            writer.write_slice(&encode_box(FourCC::BTRT, b)?);
+        }
+        if self.is_iso_v1() {
+            self.encode_srat(writer)?;
+        }
+        if let Some(ch) = chnl {
+            ch.validate_channel_count(self.channel_count)?;
+            writer.write_slice(&encode_box(FourCC::CHNL, ch)?);
+        }
+        if !self.is_iso_v1() {
+            self.encode_srat(writer)?;
         }
         Ok(())
     }
@@ -485,7 +571,14 @@ impl AudioSampleEntryHeader {
         let f = &Self::F;
         c.advance(f.reserved_6, 6)?;
         let data_reference_index = c.u16_be(f.data_reference_index)?;
-        let version = c.u16_be(f.version)?;
+        let version = c.try_map_u16_be(f.version, |version| match (stsd_version, version) {
+            (0, 0..=2) | (1, 0..=1) => Ok(version),
+            _ => Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::STSD,
+                field: "audio_sample_entry.version",
+                reason: format!("audio entry version {version} within stsd version {stsd_version}"),
+            }),
+        })?;
         let revision = c.u16_be(f.revision)?;
         let vendor = c.u32_be(f.vendor)?;
         let mut channel_count = c.u16_be(f.channel_count)?;
@@ -536,7 +629,6 @@ impl AudioSampleEntryHeader {
                 sample_rate_hz = rate.round() as u32;
                 Some(QuickTimeExtension::V2 {
                     base_channels,
-                    base_rate: sample_rate_fixed,
                     rate_bits: rate.to_bits(),
                     suffix: c.array(f.qt_v2_ext)?,
                     extra: if extra_len == 0 {
@@ -546,15 +638,7 @@ impl AudioSampleEntryHeader {
                     },
                 })
             }
-            _ => {
-                return Err(Mp4FormatError::InvalidField {
-                    box_type: FourCC::MP4A,
-                    field: "audio_sample_entry.version",
-                    reason: format!(
-                        "audio entry version {version} within stsd version {stsd_version}"
-                    ),
-                });
-            }
+            _ => unreachable!("audio description version checked at the field"),
         };
         c.computed(f.computed_sample_rate_hz, || {
             (SyntaxValue::UInt(u64::from(sample_rate_hz)), None)
@@ -574,7 +658,8 @@ impl AudioSampleEntryHeader {
             channel_count,
             sample_size,
             sample_rate_hz,
-            srat_base: None,
+            sample_rate_fixed,
+            has_srat: false,
             quicktime,
         })
     }
@@ -589,31 +674,46 @@ impl WireDecode for AudioSampleEntryHeader {
     }
 }
 
+impl WireDecodeWith<u8> for AudioSampleEntryHeader {
+    type Error = Mp4FormatError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        stsd_version: u8,
+    ) -> Mp4FormatResult<Self> {
+        Self::decode_wire_with(reader, stsd_version)
+    }
+}
+
 impl WireEncode for AudioSampleEntryHeader {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Mp4FormatResult<()> {
         let qt = self.quicktime.as_deref();
         let extension = qt.map(|q| &q.extension);
-        let (channels, rate) = match (self.version, extension, self.srat_base) {
-            (0 | 1, None, None) | (1, Some(QuickTimeExtension::V1(_)), None)
+        let (channels, rate) = match (self.version, extension, self.has_srat) {
+            (0 | 1, None, false) | (1, Some(QuickTimeExtension::V1(_)), false)
                 if self.sample_rate_hz <= u32::from(u16::MAX) =>
             {
-                (self.channel_count, self.sample_rate_hz << 16)
+                let fixed = if self.sample_rate_hz == self.sample_rate_fixed >> 16 {
+                    self.sample_rate_fixed
+                } else {
+                    self.sample_rate_hz << 16
+                };
+                (self.channel_count, fixed)
             }
-            (1, None, Some(base)) if self.sample_rate_hz > 0 => (self.channel_count, base),
-            (
-                2,
-                Some(QuickTimeExtension::V2 {
-                    base_channels,
-                    base_rate,
-                    ..
-                }),
-                None,
-            ) if self.sample_rate_hz > 0 && self.channel_count > 0 => (*base_channels, *base_rate),
+            (0 | 1, None, true) => {
+                SamplingRateBox::check_rate(self.sample_rate_fixed, self.sample_rate_hz)?;
+                (self.channel_count, self.sample_rate_fixed)
+            }
+            (2, Some(QuickTimeExtension::V2 { base_channels, .. }), false)
+                if self.sample_rate_hz > 0 && self.channel_count > 0 =>
+            {
+                (*base_channels, self.sample_rate_fixed)
+            }
             _ => {
                 return Err(Mp4FormatError::InvalidField {
-                    box_type: FourCC::MP4A,
+                    box_type: FourCC::STSD,
                     field: "audio_sample_entry.version",
                     reason: format!(
                         "inconsistent audio entry version {} and rate {} Hz",
@@ -690,38 +790,55 @@ impl HevcSampleEntryKind {
 
 /// Strongly-typed `stsd` Sample Entry (ISO/IEC 14496-12 / -14 / -15, AV1, VPx, Opus and AC-3).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "sample_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.2")]
+#[wire(name = "sample_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.5.2.2", semantics = "8.5.2.3")]
 #[wire_scope(
     visual,
+    direct_only,
+    syntax = "12.1.3.2",
     doc = "Common 78-byte visual sample entry header for video and `encv` entries."
 )]
 #[wire_scope(
     audio,
+    direct_only,
+    syntax = "12.2.3.2",
     doc = "Audio sample entry header (including any QuickTime v1/v2 extension) for audio and `enca` entries."
 )]
 #[wire_scope(
     child_box,
+    direct_only,
+    semantics = "8.5.2.1",
     doc = "Child box container inside the sample entry, indexed from zero in wire order."
 )]
 #[wire_scope(
     srat,
-    syntax = "12.2.3",
-    doc = "SamplingRateBox specifying the actual rate in an ISO version 1 audio sample entry."
+    direct_only,
+    syntax = "12.2.3.2",
+    semantics = "12.2.3.3",
+    constraint = "12.2.3.1",
+    doc = "SamplingRateBox carries the actual sampling frequency in an ISO audio sample entry."
 )]
 #[wire_scope(
     box_header,
+    direct_only,
+    syntax = "4.2.2",
     doc = "Header of an individual child box inside the sample entry."
 )]
 #[wire_scope(
     box_payload,
+    direct_only,
+    syntax = "4.2.2",
     doc = "Payload of an individual child box bounded by its declared size."
 )]
 #[wire_transient(
     codec_config,
+    direct_only,
+    semantics = "8.5.2.1",
     doc = "Raw codec-specific configuration box payload (`avcC`, `hvcC`, `av1C`, `vpcC`, `dOps`, or 3-byte `dac3`)."
 )]
 #[wire_scope(
     pasp,
+    direct_only,
+    syntax = "12.1.4.2",
     doc = "Optional `PixelAspectRatioBox` (`pasp`) child inside a visual sample entry."
 )]
 #[wire_scope(
@@ -730,46 +847,69 @@ impl HevcSampleEntryKind {
 )]
 #[wire_scope(
     esds,
+    direct_only,
+    spec = media_standards::ISO_14496_14_2020,
+    syntax = "6.7.2",
     doc = "Required `EsdsBox` (`esds`) child carrying MPEG-4 descriptors inside an `mp4a` entry."
 )]
 #[wire_scope(
     colr,
+    direct_only,
+    syntax = "12.1.5.2",
     doc = "Optional `ColourInformationBox` (`colr`) child inside a visual sample entry."
 )]
 #[wire_scope(
     clap,
+    direct_only,
+    syntax = "12.1.4.2",
     doc = "Optional `CleanApertureBox` (`clap`) child inside a visual sample entry."
 )]
 #[wire_scope(
     clli,
+    direct_only,
+    syntax = "12.1.6.2",
     doc = "Optional `ContentLightLevelBox` (`clli`) child inside a visual sample entry."
 )]
 #[wire_scope(
     mdcv,
+    direct_only,
+    syntax = "12.1.7.2",
     doc = "Optional `MasteringDisplayColourVolumeBox` (`mdcv`) child inside a visual sample entry."
 )]
 #[wire_scope(
     fiel,
+    direct_only,
+    reference(spec = media_standards::QUICKTIME, role = syntax),
     doc = "Optional `FieldHandlingBox` (`fiel`) child inside a visual sample entry."
 )]
 #[wire_scope(
     chnl,
+    direct_only,
+    syntax = "12.2.4.2",
     doc = "Optional `ChannelLayoutBox` (`chnl`) child inside an audio sample entry."
 )]
 #[wire_scope(
     sinf,
+    direct_only,
+    syntax = "13.4.2.2",
+    constraint = "13.4.2.1",
     doc = "Required `ProtectionSchemeInfoBox` (`sinf`) child inside an encrypted (`encv` or `enca`) sample entry."
 )]
 #[wire_transient(
     enc_child,
+    direct_only,
+    syntax = "13.4.1",
     doc = "Raw payload of an additional child box preserved verbatim inside an encrypted (`encv` or `enca`) sample entry."
 )]
 #[wire_transient(
     unknown_box,
+    local,
     doc = "Skipped payload of an unrecognized or duplicate child box inside a sample entry."
 )]
 #[wire_transient(
     reserved_6,
+    direct_only,
+    syntax = "8.5.2.2",
     doc = "Six reserved bytes of the base `SampleEntry` header in an opaque unrecognized entry when at least 8 bytes are available."
 )]
 #[wire_transient(
@@ -778,6 +918,8 @@ impl HevcSampleEntryKind {
 )]
 #[wire_transient(
     unknown_payload,
+    direct_only,
+    semantics = "8.5.2.1",
     doc = "Remaining unparsed bytes of an unrecognized sample entry after its base header, or full payload if shorter than 8 bytes."
 )]
 pub enum SampleEntry {
@@ -955,7 +1097,9 @@ impl SampleEntry {
                 } else if hdr.box_type == FourCC::SRAT {
                     audio.read_srat(sub)?;
                 } else if hdr.box_type == FourCC::CHNL && chnl.is_none() {
-                    let parsed = sub.scope(f.chnl, ChannelLayoutBox::decode_wire)?;
+                    let parsed = sub.scope(f.chnl, |c| {
+                        ChannelLayoutBox::decode_wire_with(c, audio.channel_count)
+                    })?;
                     finish_exact_sub(sub)?;
                     chnl = Some(parsed);
                 } else {
@@ -1009,7 +1153,9 @@ impl SampleEntry {
                 } else if hdr.box_type == FourCC::SRAT {
                     audio.read_srat(sub)?;
                 } else if hdr.box_type == FourCC::CHNL && chnl.is_none() {
-                    let parsed = sub.scope(f.chnl, ChannelLayoutBox::decode_wire)?;
+                    let parsed = sub.scope(f.chnl, |c| {
+                        ChannelLayoutBox::decode_wire_with(c, audio.channel_count)
+                    })?;
                     finish_exact_sub(sub)?;
                     chnl = Some(parsed);
                 } else {
@@ -1186,6 +1332,15 @@ impl SampleEntry {
     }
 
     fn encode_entry_box(&self) -> Mp4FormatResult<Bytes> {
+        if self
+            .audio_header()
+            .is_some_and(|audio| audio.is_iso_v1() && !audio.has_srat)
+        {
+            return Err(Mp4FormatError::MissingRequiredBox {
+                parent: self.format(),
+                child: FourCC::SRAT,
+            });
+        }
         let mut body = BytesMut::with_capacity(128);
         match self {
             Self::Avc {
@@ -1264,15 +1419,10 @@ impl SampleEntry {
                 chnl,
             } => {
                 let mut w = ByteWriter::new(&mut body);
-                audio.encode_with_rate(&mut w)?;
+                audio.encode(&mut w)?;
                 let esds_box = encode_box(FourCC::ESDS, esds)?;
                 w.write_slice(&esds_box);
-                if let Some(b) = btrt {
-                    w.write_slice(&encode_box(FourCC::BTRT, b)?);
-                }
-                if let Some(ch) = chnl {
-                    w.write_slice(&encode_box(FourCC::CHNL, ch)?);
-                }
+                audio.encode_extensions(&mut w, btrt, chnl)?;
             }
             Self::Opus {
                 audio,
@@ -1299,14 +1449,9 @@ impl SampleEntry {
                     FourCC::DOPS
                 };
                 let mut w = ByteWriter::new(&mut body);
-                audio.encode_with_rate(&mut w)?;
+                audio.encode(&mut w)?;
                 w.write_slice(&encode_raw_box(record_type, record)?);
-                if let Some(b) = btrt {
-                    w.write_slice(&encode_box(FourCC::BTRT, b)?);
-                }
-                if let Some(ch) = chnl {
-                    w.write_slice(&encode_box(FourCC::CHNL, ch)?);
-                }
+                audio.encode_extensions(&mut w, btrt, chnl)?;
             }
             Self::Encrypted {
                 format,
@@ -1352,11 +1497,14 @@ impl SampleEntry {
                 if let Some(v) = visual {
                     v.encode(&mut w)?;
                 } else if let Some(a) = audio {
-                    a.encode_with_rate(&mut w)?;
+                    a.encode(&mut w)?;
                 }
                 w.write_slice(&encode_box(FourCC::SINF, sinf)?);
                 for raw in children {
                     w.write_slice(&raw.encode_to_bytes()?);
+                }
+                if let Some(a) = audio {
+                    a.encode_srat(&mut w)?;
                 }
             }
             Self::Unknown { payload, .. } => {
@@ -1450,7 +1598,7 @@ fn extract_visual_children<C: ByteCursor>(
 
 /// `SampleDescriptionBox` (`stsd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "stsd", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.2")]
+#[wire(name = "stsd", spec = media_standards::ISO_14496_12_2026, syntax = "8.5.2.2", semantics = "8.5.2.3")]
 #[wire_transient(
     entry_count,
     doc = "Declared number of sample descriptions following the count.",
@@ -1458,18 +1606,24 @@ fn extract_visual_children<C: ByteCursor>(
 )]
 #[wire_scope(
     box_header,
+    direct_only,
+    syntax = "4.2.2",
     doc = "Box header of each child sample entry inside `stsd`, whose `box_type` selects the entry format."
 )]
 #[wire_scope(
     box_payload,
+    direct_only,
+    syntax = "4.2.2",
     doc = "Bounded payload of each child sample entry box inside `stsd`."
 )]
 #[wire_transient(
     extra_entry,
+    local,
     doc = "Skipped bytes of a child box beyond `entry_count`, or the remainder of a malformed entry kept as an opaque placeholder during movie scanning."
 )]
 pub struct SampleDescriptionBox {
-    /// Version and flags introducing the track's indexed list of sample entry formats.
+    /// Version zero or one uses the same description table. ISO AudioSampleEntryV1 requires version one.
+    #[wire(constraint = "12.2.3.2")]
     pub full_header: FullBoxHeader,
     /// Descriptions indexed from one by sample-to-chunk or fragment metadata.
     pub entries: Vec<SampleEntry>,
@@ -1491,13 +1645,9 @@ impl SampleDescriptionBox {
         mut scan: Option<&mut super::moov::MovieScan>,
     ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version > 1 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::STSD,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| {
+            FullBoxHeader::decode_v0_v1(c, FourCC::STSD)
+        })?;
         let entry_count = c.u32_be(f.entry_count)? as usize;
         let min_bytes = entry_count
             .checked_mul(if scan.is_some() { 8 } else { 16 })
@@ -1586,25 +1736,19 @@ impl WireEncode for SampleDescriptionBox {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.transaction(|writer| {
-            let mut header = self.full_header;
-            if header.version > 1 {
-                return Err(Mp4FormatError::UnsupportedVersion {
-                    box_type: FourCC::STSD,
-                    version: header.version,
-                });
-            }
+            FullBoxHeader::require_v0_v1(FourCC::STSD, self.full_header.version)?;
+            // Both versions have the same table syntax. Only an ISO V1 audio
+            // entry requires the alternate version tag to distinguish it from QT.
             let mut audio = self.entries.iter().filter_map(SampleEntry::audio_header);
-            if audio.clone().any(AudioSampleEntryHeader::is_iso_v1) {
-                header.version = 1;
-            }
-            if header.version == 1 && audio.any(|entry| entry.quicktime.is_some()) {
+            let needs_v1 = audio.clone().any(AudioSampleEntryHeader::is_iso_v1);
+            if needs_v1 && audio.any(|entry| entry.quicktime.is_some()) {
                 return Err(Mp4FormatError::InvalidField {
                     box_type: FourCC::STSD,
                     field: "version",
                     reason: "QuickTime sound descriptions require stsd version 0".to_owned(),
                 });
             }
-            header.encode(writer)?;
+            FullBoxHeader::new(u8::from(needs_v1), 0).encode(writer)?;
             let count = u32::try_from(self.entries.len())
                 .map_err(|_| Mp4FormatError::SizeOverflow("stsd entry count"))?;
             writer.write_u32_be(count);
@@ -1613,5 +1757,213 @@ impl WireEncode for SampleDescriptionBox {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{BitHit, BitPos, NodeStatus};
+
+    #[test]
+    fn v0_sampling_rate_box_keeps_the_exact_fixed_point_ratio() {
+        let audio = AudioSampleEntryHeader::with_sampling_rate_box(2, 96_001).unwrap();
+        assert_eq!(audio.sample_rate_fixed(), 0xbb80_8000); // 48,000.5 Hz
+        let mut stsd = SampleDescriptionBox {
+            full_header: FullBoxHeader::default(),
+            entries: vec![SampleEntry::Mp4a {
+                audio,
+                esds: EsdsBox::from_aac_audio_specific_config(
+                    0,
+                    Bytes::from_static(&[0x17, 0x80, 0xbb, 0x80, 0x90]),
+                    0,
+                ),
+                btrt: None,
+                chnl: None,
+            }],
+        };
+        let bytes = stsd.encode_to_bytes().unwrap();
+        assert_eq!(bytes[0], 0);
+        assert_eq!(&bytes[24..26], &[0, 0]);
+        assert_eq!(&bytes[40..44], &[0xbb, 0x80, 0x80, 0]);
+        assert_eq!(&bytes[48..52], b"esds");
+        assert_eq!(
+            &bytes[bytes.len() - 16..],
+            b"\0\0\0\x10srat\0\0\0\0\0\x01\x77\x01"
+        );
+        assert_eq!(
+            SampleDescriptionBox::decode_exact(bytes.clone()).unwrap(),
+            stsd
+        );
+        let report = SampleDescriptionBox::inspect_bytes(bytes.clone());
+        assert_eq!(report.parsed.unwrap(), stsd);
+        let path = "entries[0].box_payload.child_box[1].box_payload.srat.sampling_rate";
+        let rate = report.tree.find_by_path(path).unwrap();
+        assert_eq!(rate.value, SyntaxValue::UInt(96_001));
+        assert_eq!(rate.span.byte_range(), bytes.len() - 4..bytes.len());
+        assert_eq!(
+            report
+                .tree
+                .node_at_bit(BitPos::new((bytes.len() - 1) as u32, 7)),
+            BitHit::Node(rate.id)
+        );
+        let fixed = report
+            .tree
+            .find_by_path("entries[0].box_payload.audio.sample_rate_fixed")
+            .unwrap();
+        assert_eq!(fixed.span.byte_range(), 40..44);
+        assert_eq!(fixed.value, SyntaxValue::UInt(0xbb80_8000));
+        for node in [fixed, rate] {
+            let refs = node.semantics();
+            for clause in ["12.2.3.2", "12.2.3.3"] {
+                assert!(
+                    refs.refs()
+                        .any(|r| r.spec == &media_standards::ISO_14496_12_2026
+                            && r.clause == Some(clause))
+                );
+            }
+        }
+        for invalid in [0u32, 96_000] {
+            let mut broken = bytes.to_vec();
+            broken[bytes.len() - 4..].copy_from_slice(&invalid.to_be_bytes());
+            let report = SampleDescriptionBox::inspect_slice(&broken);
+            for err in [
+                report.parsed.unwrap_err(),
+                SampleDescriptionBox::decode_exact(&broken[..]).unwrap_err(),
+            ] {
+                assert!(matches!(
+                    err,
+                    Mp4FormatError::InvalidField {
+                        box_type: FourCC::SRAT,
+                        field: "sampling_rate",
+                        ..
+                    }
+                ));
+            }
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.span.byte_range(), bytes.len() - 4..bytes.len());
+            let SampleEntry::Mp4a { audio, .. } = &mut stsd.entries[0] else {
+                unreachable!()
+            };
+            audio.sample_rate_hz = invalid;
+            let mut buf = BytesMut::from(&b"prefix"[..]);
+            assert!(matches!(
+                stsd.encode(&mut ByteWriter::new(&mut buf)),
+                Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SRAT,
+                    field: "sampling_rate",
+                    ..
+                })
+            ));
+            assert_eq!(&buf[..], b"prefix");
+        }
+    }
+
+    #[test]
+    fn sample_description_version_is_checked_at_the_declared_field() {
+        let raw = [2, 0, 0, 0, 0, 0, 0, 0];
+        let report = SampleDescriptionBox::inspect_slice(&raw);
+        for err in [
+            report.parsed.unwrap_err(),
+            SampleDescriptionBox::decode_exact(&raw[..]).unwrap_err(),
+        ] {
+            assert!(matches!(
+                err,
+                Mp4FormatError::UnsupportedVersion {
+                    box_type: FourCC::STSD,
+                    version: 2
+                }
+            ));
+        }
+        let field = report.tree.find_by_path("full_header.version").unwrap();
+        assert_eq!(field.span.byte_range(), 0..1);
+        assert_eq!(field.status, NodeStatus::Invalid);
+        let mut header = [0; 28];
+        header[7] = 1;
+        header[9] = 2;
+        let report = AudioSampleEntryHeader::inspect_slice_with(&header, 1);
+        for error in [
+            report.parsed.unwrap_err(),
+            AudioSampleEntryHeader::decode_with_exact(&header[..], 1).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                Mp4FormatError::InvalidField {
+                    field: "audio_sample_entry.version",
+                    ..
+                }
+            ));
+        }
+        let field = report.tree.find_by_path("version").unwrap();
+        assert_eq!(field.span.byte_range(), 8..10);
+        assert_eq!(field.status, NodeStatus::Invalid);
+    }
+
+    #[test]
+    fn version_one_uses_the_same_table_and_does_not_force_version_one_on_write() {
+        // No entries, as permitted for a track with no data. The reader
+        // accepts unknown flags on a recognized FullBox version.
+        let raw = [1, 0x80, 0, 0, 0, 0, 0, 0];
+        let stsd = SampleDescriptionBox::decode_exact(&raw[..]).unwrap();
+        assert_eq!(stsd.full_header, FullBoxHeader::new(1, 0x80_0000));
+        let report = SampleDescriptionBox::inspect_slice(&raw);
+        assert_eq!(report.parsed.unwrap(), stsd);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("full_header.version")
+                .unwrap()
+                .value,
+            SyntaxValue::UInt(1)
+        );
+        assert_eq!(stsd.encode_to_bytes().unwrap().as_ref(), &[0; 8]);
+    }
+
+    #[test]
+    fn pixel_spacing_must_be_positive_in_both_directions() {
+        for (h_spacing, v_spacing, field, range) in
+            [(0u32, 1u32, "h_spacing", 0..4), (1, 0, "v_spacing", 4..8)]
+        {
+            let raw = [h_spacing.to_be_bytes(), v_spacing.to_be_bytes()].concat();
+            let report = PixelAspectRatioBox::inspect_slice(&raw);
+            let pasp = PixelAspectRatioBox {
+                h_spacing,
+                v_spacing,
+            };
+            for err in [
+                report.parsed.unwrap_err(),
+                PixelAspectRatioBox::decode_exact(&raw[..]).unwrap_err(),
+                pasp.encode_to_bytes().unwrap_err(),
+            ] {
+                assert!(
+                    matches!(err, Mp4FormatError::InvalidField { box_type: FourCC::PASP, field: actual, .. } if actual == field)
+                );
+            }
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.span.byte_range(), range);
+        }
+    }
+
+    #[test]
+    fn fractional_header_rate_survives_without_an_override() {
+        let raw = b"\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\x02\0\x10\0\0\0\0\xac\x44\x40\0";
+        let audio = AudioSampleEntryHeader::decode_exact(&raw[..]).unwrap();
+        assert_eq!(audio.sample_rate_fixed(), 0xac44_4000);
+        assert_eq!(audio.encode_to_bytes().unwrap().as_ref(), raw);
+        assert_eq!(
+            AudioSampleEntryHeader::inspect_slice(raw).parsed.unwrap(),
+            audio
+        );
+        let max = AudioSampleEntryHeader::with_sampling_rate_box(2, u32::MAX).unwrap();
+        assert_eq!(max.sample_rate_fixed(), u32::MAX);
+        assert!(matches!(
+            AudioSampleEntryHeader::with_sampling_rate_box(2, 0),
+            Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SRAT,
+                ..
+            })
+        ));
     }
 }
