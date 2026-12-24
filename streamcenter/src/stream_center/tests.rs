@@ -770,6 +770,17 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
 }
 
 #[tokio::test]
+async fn registry_drop_does_not_confirm_publication_release() {
+    let mut center = StreamCenter::new();
+    let publisher = local_publish(&mut center, &source_id("disconnected"));
+    drop(center);
+    assert!(matches!(
+        publisher.close().await,
+        Err(StreamCenterError::Closed)
+    ));
+}
+
+#[tokio::test]
 async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name() {
     let id = source_id("aborted");
     let mut center = StreamCenter::new();
@@ -813,7 +824,10 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
         publisher.close().await,
         Err(StreamCenterError::SourceFailed)
     ));
-    drop(sub);
+    assert!(matches!(
+        sub.close().await,
+        Err(StreamCenterError::SourceFailed)
+    ));
     assert!(center.event_receiver.is_empty());
     assert_eq!(center.streams[&id].publication_id, b.id());
     center.shutdown().await.unwrap();
@@ -1255,4 +1269,46 @@ async fn slow_subscriber_eviction_and_normal_disconnect_emit_distinct_events() {
 
     publisher.close().await.unwrap();
     task.abort();
+}
+
+#[tokio::test]
+async fn a_late_cleanup_command_holds_the_last_quota_until_close_is_confirmed() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            subscriptions: 1,
+            subscriptions_per_source: 1,
+            publications: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = source_id("retiring");
+    let publisher = local_publish(&mut center, &id);
+    let sub = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+    let mut unsubscribe = Box::pin(sub.close());
+    let mut stop = Box::pin(publisher.close());
+    assert!(futures::poll!(&mut unsubscribe).is_pending());
+    assert!(futures::poll!(&mut stop).is_pending());
+    let late_unsubscribe = center.event_receiver.try_recv().unwrap();
+    let late_stop = center.event_receiver.try_recv().unwrap();
+
+    // The source retires before either queued cleanup reaches it.
+    center.streams.get_mut(&id).unwrap().stop(None);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false).unwrap();
+    assert_eq!(center.publications.available_permits(), 0);
+    assert_eq!(center.subscriptions.available_permits(), 0);
+    assert!(futures::poll!(&mut stop).is_pending());
+    assert!(futures::poll!(&mut unsubscribe).is_pending());
+
+    center.process_event(late_stop);
+    stop.await.unwrap();
+    let replacement = local_publish(&mut center, &id);
+    assert!(futures::poll!(&mut unsubscribe).is_pending());
+    center.process_event(late_unsubscribe);
+    unsubscribe.await.unwrap();
+    let viewer = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+    assert_eq!(viewer.publication(), replacement.key());
+    center.shutdown().await.unwrap();
 }

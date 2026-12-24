@@ -92,8 +92,7 @@ impl StreamCenterEvent {
     }
 
     fn bounded(&self) -> bool {
-        let valid_id =
-            |id: &StreamIdentifier| id.app().len() <= 1024 && id.stream_name().len() <= 1024;
+        let valid_id = StreamCenterHandle::accepts_identifier;
         let valid_text = |id: &Option<String>| id.as_ref().is_none_or(|s| s.len() <= 256);
         match self {
             Self::Publish { request, .. } => {
@@ -230,6 +229,11 @@ pub(crate) fn request<T: Send + 'static, F: FnOnce(Reply<T>) -> StreamCenterEven
 pub struct StreamCenterHandle(pub(super) Arc<Dispatch>);
 
 impl StreamCenterHandle {
+    /// Validate the local command's identity budget before opening upstream I/O.
+    pub fn accepts_identifier(id: &StreamIdentifier) -> bool {
+        id.app().len() <= 1024 && id.stream_name().len() <= 1024
+    }
+
     #[tracing::instrument(
         target = "yams.span",
         name = "stream.publish",

@@ -9,9 +9,8 @@ use client_utils::{
 };
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
-    FrameType, MediaFrameTimestamp,
-    audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo, OpusConfig},
-    video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+    audio::{AudioCodecCommon, AudioConfig, OpusConfig},
+    video::VideoCodecCommon,
 };
 use futures::{StreamExt, future::join_all};
 use http_server::server::HttpServer;
@@ -24,13 +23,11 @@ use rtsp_server::server::RtspServer;
 use stream_center::{
     events::PublishRequest,
     gop::MediaFrame,
-    metadata::StreamMetadata,
     stream_center::{StreamCenter, StreamCenterHandle},
     stream_source::PublishProtocol,
 };
 use stream_types::StreamIdentifier;
 use tokio::{net::TcpListener, sync::mpsc, time};
-use tokio_util::bytes::Bytes;
 use webrtc_client::client::WebRtcClient;
 use webrtc_server::{config::WebRtcServerConfig, server::WebRtcServer};
 
@@ -38,10 +35,9 @@ use webrtc_server::{config::WebRtcServerConfig, server::WebRtcServer};
 mod services_owner;
 use services_owner::ServiceTasks;
 
-#[path = "common/h264.rs"]
-mod h264;
-
-const AUDIO_PACKET: &[u8] = &[0xfc, 0x10, 0x20, 0x30];
+#[path = "common/live.rs"]
+mod live;
+use live::AUDIO_PACKET;
 
 struct Services {
     http: u16,
@@ -344,63 +340,7 @@ async fn verify_publication(audio_config: AudioConfig) {
         .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
         .await
         .unwrap();
-    let (sps, pps, idr, _, video_config) = h264::make_test_video_config();
-    let format = audio_config.audio_format().unwrap();
-    for frame in [
-        MediaFrame::Metadata {
-            timestamp_nano: 0,
-            metadata: Box::new(StreamMetadata {
-                video_codec: Some(VideoCodecCommon::AVC),
-                audio_codec: Some(audio),
-                ..Default::default()
-            }),
-        },
-        MediaFrame::VideoConfig {
-            timestamp_nano: 0,
-            config: Box::new(video_config),
-            layer_id: None,
-        },
-        MediaFrame::AudioConfig {
-            timestamp_nano: 0,
-            audio_format: format,
-            config: Box::new(audio_config),
-        },
-    ] {
-        publisher.send(frame).await.unwrap();
-    }
-    let feed = async {
-        let mut tick = time::interval(Duration::from_millis(20));
-        let mut ts = 0;
-        loop {
-            tick.tick().await;
-            for frame in [
-                MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        VideoCodecCommon::AVC,
-                        FrameType::KeyFrame,
-                        MediaFrameTimestamp::with_timestamp_ms(ts),
-                    ),
-                    payload: VideoFrameUnit::H264 {
-                        nal_units: vec![sps.clone(), pps.clone(), idr.clone()],
-                    },
-                },
-                MediaFrame::Audio {
-                    frame_info: AudioFrameInfo::new(
-                        audio,
-                        FrameType::CodedFrames,
-                        format.sample_rate,
-                        format.sample_format,
-                        format.channels,
-                        ts * 1_000_000,
-                    ),
-                    payload: Bytes::from_static(AUDIO_PACKET),
-                },
-            ] {
-                publisher.send(frame).await.unwrap();
-            }
-            ts += 20;
-        }
-    };
+    let feed = live::feed(&publisher, audio_config);
     let verify = async {
         loop {
             let desc = tx.describe(&id).await.unwrap();
