@@ -2,11 +2,19 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 
 use client_utils::{
     auth::ClientAuth,
-    http::{DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod},
+    http::{
+        DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod,
+        redact_url_for_debug,
+    },
     tap::NoopTap,
     tls::ClientTlsConfig,
 };
-use moq_client::client::{MoqCertVerification, MoqUnderlayPreference};
+use moq_client::{
+    client::{MoqCertVerification, MoqUnderlayPreference},
+    url::MoqTargetUrl,
+};
+use moq_proto::underlay_engine::MoqUnderlayKind;
+use rtsp_client::url::RtspTargetUrl;
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::Deserialize;
@@ -126,9 +134,16 @@ pub fn resolve_protocol(
     explicit: Option<ProtocolChoice>,
     direction: Direction,
 ) -> ClientResult<ProtocolKind> {
-    let url = Url::parse(raw_url)?;
+    resolve_kind(&Url::parse(raw_url)?, explicit.map(Into::into), direction)
+}
+
+fn resolve_kind(
+    url: &Url,
+    explicit: Option<ProtocolKind>,
+    direction: Direction,
+) -> ClientResult<ProtocolKind> {
     if let Some(choice) = explicit {
-        let kind = validate_protocol_direction(choice.into(), direction)?;
+        let kind = validate_protocol_direction(choice, direction)?;
         if !kind.accepts_scheme(url.scheme()) {
             return Err(ClientError::InvalidArgument(format!(
                 "protocol {kind:?} requires a {} URL",
@@ -169,6 +184,57 @@ pub fn resolve_protocol(
         }
     };
     validate_protocol_direction(resolved, direction)
+}
+
+/// A checked endpoint ready to move into the corresponding protocol driver.
+/// The original wire spelling matters to MoQ, including before URL normalization.
+#[derive(Clone)]
+pub struct PreparedTarget {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) display: String,
+}
+
+crate::cli::debug_options!(PreparedTarget, display);
+
+#[derive(Clone)]
+pub(crate) enum Endpoint {
+    Rtmp(String),
+    Rtsp(RtspTargetUrl),
+    HttpFlv(Url),
+    Httpfmp4(Url),
+    Hls(Url),
+    Dash(Url),
+    Cmaf(Url),
+    Whip(String),
+    Whep(String),
+    Moq(MoqTargetUrl),
+}
+
+impl PreparedTarget {
+    pub fn parse(
+        raw: &str,
+        explicit: Option<ProtocolKind>,
+        direction: Direction,
+    ) -> ClientResult<Self> {
+        let url = Url::parse(raw)?;
+        let protocol = resolve_kind(&url, explicit, direction)?;
+        let display = redact_url_for_debug(&url);
+        let endpoint = match protocol {
+            ProtocolKind::Rtmp => Endpoint::Rtmp(raw.to_owned()),
+            ProtocolKind::Rtsp => Endpoint::Rtsp(RtspTargetUrl::parse(raw)?),
+            ProtocolKind::HttpFlv => Endpoint::HttpFlv(url),
+            ProtocolKind::Httpfmp4 => Endpoint::Httpfmp4(url),
+            ProtocolKind::Hls => Endpoint::Hls(url),
+            ProtocolKind::Dash => Endpoint::Dash(url),
+            ProtocolKind::Cmaf => Endpoint::Cmaf(url),
+            ProtocolKind::Whip => Endpoint::Whip(raw.to_owned()),
+            ProtocolKind::Whep => Endpoint::Whep(raw.to_owned()),
+            ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
+                Endpoint::Moq(MoqTargetUrl::parse(raw)?)
+            }
+        };
+        Ok(Self { endpoint, display })
+    }
 }
 
 pub fn build_client_auth(global: &GlobalOpts) -> ClientResult<Option<ClientAuth>> {
@@ -328,19 +394,23 @@ pub fn map_rtsp_transport(
     }
 }
 
-pub fn map_moq_underlay(
+pub(crate) fn moq_underlay_and_report_kind(
     choice: MoqUnderlayChoice,
-    protocol: ProtocolKind,
-) -> MoqUnderlayPreference {
-    match choice {
+    target: &MoqTargetUrl,
+    direction: Direction,
+) -> (MoqUnderlayPreference, &'static str) {
+    let preference = match choice {
         MoqUnderlayChoice::Quic => MoqUnderlayPreference::RawQuic,
         MoqUnderlayChoice::Webtransport => MoqUnderlayPreference::WebTransport,
-        MoqUnderlayChoice::Auto => match protocol {
-            ProtocolKind::MoqRawQuic => MoqUnderlayPreference::RawQuic,
-            ProtocolKind::MoqWebTransport => MoqUnderlayPreference::WebTransport,
-            _ => MoqUnderlayPreference::AutoUrl,
-        },
-    }
+        MoqUnderlayChoice::Auto => MoqUnderlayPreference::AutoUrl,
+    };
+    let kind = match (direction, preference.resolve(target.default_underlay())) {
+        (Direction::Push, MoqUnderlayKind::RawQuic) => "moq-quic-push",
+        (Direction::Push, MoqUnderlayKind::WebTransport) => "moq-wt-push",
+        (Direction::Pull, MoqUnderlayKind::RawQuic) => "moq-quic",
+        (Direction::Pull, MoqUnderlayKind::WebTransport) => "moq-wt",
+    };
+    (preference, kind)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -484,6 +554,178 @@ pub async fn discover_moq_hashes(global: &GlobalOpts) -> ClientResult<Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_targets_keep_driver_semantics_and_redact_their_debug_output() {
+        for scheme in ["rtsp", "rtsps"] {
+            let url = format!("{scheme}://viewer:PRIVATE@127.0.0.1/live/PRIVATE?sig=PRIVATE");
+            let prepared = PreparedTarget::parse(&url, None, Direction::Pull).unwrap();
+            assert!(!format!("{prepared:?}").contains("PRIVATE"));
+            let Endpoint::Rtsp(target) = prepared.endpoint else {
+                panic!("expected an RTSP endpoint");
+            };
+            assert_eq!(target, RtspTargetUrl::parse(&url).unwrap());
+        }
+        for (scheme, choice, transport, push, pull) in [
+            (
+                "moqt",
+                MoqUnderlayChoice::Auto,
+                MoqUnderlayKind::RawQuic,
+                "moq-quic-push",
+                "moq-quic",
+            ),
+            (
+                "https",
+                MoqUnderlayChoice::Auto,
+                MoqUnderlayKind::WebTransport,
+                "moq-wt-push",
+                "moq-wt",
+            ),
+            (
+                "wt",
+                MoqUnderlayChoice::Quic,
+                MoqUnderlayKind::RawQuic,
+                "moq-quic-push",
+                "moq-quic",
+            ),
+            (
+                "quic",
+                MoqUnderlayChoice::Webtransport,
+                MoqUnderlayKind::WebTransport,
+                "moq-wt-push",
+                "moq-wt",
+            ),
+        ] {
+            let url = format!("{scheme}://127.0.0.1/moq/live/PRIVATE");
+            let explicit = (scheme == "https").then_some(ProtocolKind::MoqWebTransport);
+            for (direction, expected) in [(Direction::Push, push), (Direction::Pull, pull)] {
+                let prepared = PreparedTarget::parse(&url, explicit, direction).unwrap();
+                assert!(!format!("{prepared:?}").contains("PRIVATE"));
+                let Endpoint::Moq(target) = prepared.endpoint else {
+                    panic!("expected a MoQ endpoint");
+                };
+                let (preference, kind) = moq_underlay_and_report_kind(choice, &target, direction);
+                assert_eq!(preference.resolve(target.default_underlay()), transport);
+                assert_eq!(kind, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_endpoints_fail_before_discovery_files_and_sibling_outputs() {
+        use std::net::TcpListener;
+
+        use clap::Parser;
+        use futures::FutureExt;
+        use moq_client::errors::MoqClientError;
+        use rtsp_client::errors::RtspClientError;
+
+        use crate::cli::ClientCli;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let discovery = format!("http://{address}/?sig=PRIVATE");
+        let sibling = format!("rtsp://{address}/live/sibling");
+        let dir = tempfile::tempdir().unwrap();
+        let tap = dir.path().join("capture.tap");
+        let missing = dir.path().join("missing").join("capture.tap");
+        let file = dir.path().join("recording.flv");
+        std::fs::write(&file, b"previous recording").unwrap();
+        let path = file.to_str().unwrap();
+        let moq = "moqt://127.0.0.1:0/moq/live/PRIVATE";
+        let rtsp = "rtsps://viewer:PRIVATE@127.0.0.1/live/demo#PRIVATE";
+        let cases: &[(&[&str], ProtocolKind)] = &[
+            (&["push", moq], ProtocolKind::MoqRawQuic),
+            (&["pull", moq, "--output", path], ProtocolKind::MoqRawQuic),
+            (
+                &["pull", moq, "--moq-fetch", "standalone"],
+                ProtocolKind::MoqRawQuic,
+            ),
+            (
+                &[
+                    "pull",
+                    "wt://127.0.0.1/moq/PRIVATE",
+                    "--request-keyframe-after",
+                    "1s",
+                ],
+                ProtocolKind::MoqWebTransport,
+            ),
+            (
+                &[
+                    "push",
+                    "https://127.0.0.1/moq/live/PRIVATE/../demo",
+                    "--protocol",
+                    "moq-wt",
+                ],
+                ProtocolKind::MoqWebTransport,
+            ),
+            (&["push", rtsp], ProtocolKind::Rtsp),
+            (
+                &["pull", "rtsp://viewer:PRIVATE@127.0.0.1:0/live/demo"],
+                ProtocolKind::Rtsp,
+            ),
+            (
+                &[
+                    "pipe",
+                    "-i",
+                    "synthetic",
+                    "-o",
+                    &sibling,
+                    "-o",
+                    path,
+                    "-o",
+                    moq,
+                ],
+                ProtocolKind::MoqRawQuic,
+            ),
+            (
+                &["pipe", "-i", rtsp, "-o", path, "-o", &sibling],
+                ProtocolKind::Rtsp,
+            ),
+        ];
+        for (args, kind) in cases {
+            // A missing tap directory would fail if output preparation ran first.
+            for (endpoint, output) in [(None, &missing), (Some(discovery.clone()), &tap)] {
+                let mut cli = ClientCli::try_parse_from(
+                    std::iter::once("yam_client").chain(args.iter().copied()),
+                )
+                .unwrap();
+                cli.global.moq_server_info = endpoint;
+                cli.global.tap_out = Some(output.clone());
+                let error = crate::run(cli)
+                    .now_or_never()
+                    .expect("static target errors must return synchronously")
+                    .unwrap_err();
+                match kind {
+                    ProtocolKind::Rtsp => {
+                        assert!(matches!(
+                            error,
+                            ClientError::Rtsp(RtspClientError::InvalidUrl(_))
+                        ));
+                        assert_eq!(error.reason().code(), "rtsp.url");
+                    }
+                    _ => {
+                        assert!(matches!(
+                            error,
+                            ClientError::Moq(MoqClientError::InvalidUrl(_))
+                        ));
+                        assert_eq!(error.reason().code(), "moq.invalid_url");
+                    }
+                }
+                let diagnostic = format!("{error:?} {error} {}", error.public_message());
+                assert!(!diagnostic.contains("PRIVATE"));
+                assert!(!diagnostic.contains("://"));
+                assert!(!output.exists());
+                assert_eq!(std::fs::read(&file).unwrap(), b"previous recording");
+            }
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[tokio::test]
     async fn discovery_appends_the_path_once_without_changing_the_signed_query() {

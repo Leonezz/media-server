@@ -346,7 +346,18 @@ impl<T: WireTap> MoqClient<T> {
         start: Location,
         end: Location,
     ) -> MoqClientResult<MoqFetchBatch> {
-        let target = MoqTargetUrl::parse(url)?;
+        self.fetch_target(MoqTargetUrl::parse(url)?, track_name, start, end)
+            .await
+    }
+
+    /// Execute a standalone [`Self::fetch`] against an already parsed endpoint.
+    pub async fn fetch_target(
+        &self,
+        target: MoqTargetUrl,
+        track_name: &str,
+        start: Location,
+        end: Location,
+    ) -> MoqClientResult<MoqFetchBatch> {
         let setup_deadline = self.setup_deadline()?;
         let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::PullFetch {

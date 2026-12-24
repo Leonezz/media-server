@@ -19,11 +19,12 @@ use crate::{
         },
         validate_timeout,
     },
-    target::{Direction, resolve_protocol},
+    target::{Direction, PreparedTarget},
 };
 
 pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<PipelineReport> {
-    let protocol = resolve_protocol(&args.target, args.protocol, Direction::Push)?;
+    let target =
+        PreparedTarget::parse(&args.target, args.protocol.map(Into::into), Direction::Push)?;
     validate_timeout("connect_timeout", global.connect_timeout)?;
     validate_timeout("idle_timeout", global.idle_timeout)?;
     if let Some(d) = args.duration {
@@ -68,8 +69,7 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
     };
 
     let push_cfg = ProtocolPushConfig {
-        url: args.target.clone(),
-        protocol,
+        target,
         global: global.clone(),
         rtsp_transport: args.rtsp_transport,
         ice_policy: args.ice_policy,
