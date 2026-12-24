@@ -88,7 +88,7 @@ impl Geometry {
             .unwrap_or(ChromaFormatIdc::Chroma420);
         const MAX_FS: u64 = 139_264;
         let mb_width = sps.pic_width_in_mbs_minus1.saturating_add(1);
-        let mb_height = sps.pic_height_in_map_units_minus1.saturating_add(1);
+        let mb_height = sps.frame_height_in_mbs();
         // Annex A level 6.2 MaxFS. Bound each dimension too, before allocating
         // even a row of pixels or narrowing to the public coordinate type.
         if mb_width > 1055 || mb_height > 1055 || mb_width * mb_height > MAX_FS {

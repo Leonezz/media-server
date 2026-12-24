@@ -1,3 +1,5 @@
+mod fields;
+
 use std::{collections::BTreeMap, env, fs, path::Path};
 
 use codec_h26x::annexb::find_annexb_nalu_ranges;

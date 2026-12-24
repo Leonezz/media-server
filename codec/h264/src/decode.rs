@@ -1,4 +1,4 @@
-//! Progressive AVC picture decoding (ITU-T H.264, clauses 7–9).
+//! AVC frame picture decoding (ITU-T H.264, clauses 7–9).
 //!
 //! The decoder consumes complete, explicitly identified access units, each
 //! with its own parameter-set snapshot. It does not own a demuxer or clock.
@@ -112,6 +112,11 @@ fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<He
         .parameters
         .picture(syntax.pic_parameter_set_id)
         .ok_or(DecodeError::Invalid("missing PPS"))?;
+    // The SPS permits both picture structures. This decoder currently
+    // constructs frame reference lists, including for frame pictures in PAFF.
+    if !sps.frame_mbs_only() && syntax.field_pic_flag != Some(false) {
+        return Err(DecodeError::Unsupported("field picture"));
+    }
     if pps.num_slice_groups_minus1 != 0 {
         return Err(DecodeError::Unsupported("slice groups"));
     }

@@ -2128,3 +2128,67 @@ fn monochrome_and_lossless_intra_keep_only_the_actual_samples_and_transform_step
         }
     }
 }
+
+#[test]
+fn avc_frame_pictures_keep_their_bottom_rows_in_thumbnail_and_analysis() {
+    for (data, depth) in [
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/paff-frame-cabac.264").as_slice(),
+            8,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/paff-frame-cavlc.264").as_slice(),
+            10,
+        ),
+    ] {
+        let session =
+            analyzer_inputs::Inputs::from_bytes("frame.h264", Bytes::from_static(data), None)
+                .unwrap();
+        let mut cursor = analyzer_decode::playback().video();
+        let mut count = 0;
+        for frame in session
+            .frames
+            .iter()
+            .rev()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        {
+            let id = frame.id;
+            assert!(cursor.supports_thumbnail(&session, id));
+            let decoded = ready(cursor.decode_frame(&session, id));
+            let thumbnail = ready(cursor.decode_thumbnail(&session, id, || false));
+            assert_eq!(decoded.source_bit_depth(), depth);
+            assert_eq!((decoded.width(), decoded.height()), (50, 36));
+            assert_eq!(decoded.planes, thumbnail.planes);
+            assert!(decoded.blocks.as_ref().unwrap().at(49, 35).is_some());
+            let trace = cursor
+                .trace_prediction(&session, id, &decoded, (49, 35), || false)
+                .unwrap();
+            let filtered = trace.filters.unwrap();
+            let plane = &filtered.planes[0];
+            assert_eq!(
+                decoded.component_at(Component::Y, 49, 35),
+                Some(plane.output()[plane.index_at((49, 35)).unwrap()])
+            );
+            count += 1;
+        }
+        assert_eq!(count, 6);
+    }
+}
+
+#[test]
+fn avc_field_picture_header_cannot_select_the_native_thumbnail_decoder() {
+    // JM 19.0 PicInterlace=1, SPS/PPS and the first top field's slice header.
+    const TOP: &[u8] = &[
+        0, 0, 0, 1, 0x67, 0xf4, 0x00, 0x28, 0xac, 0xec, 0x44, 0x48, 0, 0, 0, 1, 0x68, 0xd9, 0x08,
+        0x32, 0x08, 0xb0, 0, 0, 1, 0x65, 0x88, 0x85, 0x00, 0xbf, 0x6e, 0x0e, 0x02,
+    ];
+    let session =
+        analyzer_inputs::Inputs::from_bytes("top.h264", Bytes::from_static(TOP), None).unwrap();
+    let key = session
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap();
+    let mut cursor = analyzer_decode::playback().video();
+    assert!(!cursor.supports_thumbnail(&session, key.id));
+}

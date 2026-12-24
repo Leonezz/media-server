@@ -66,6 +66,7 @@ fn same_sequence(a: &Sps, b: &Sps) -> bool {
         && a.pic_width_in_mbs_minus1 == b.pic_width_in_mbs_minus1
         && a.pic_height_in_map_units_minus1 == b.pic_height_in_map_units_minus1
         && a.frame_mbs_only() == b.frame_mbs_only()
+        && a.mb_adaptive_frame_field_flag == b.mb_adaptive_frame_field_flag
         && a.frame_cropping == b.frame_cropping
         && a.get_chroma_format_idc() == b.get_chroma_format_idc()
         && a.get_bit_depth_luma_minus8() == b.get_bit_depth_luma_minus8()

@@ -130,8 +130,8 @@ impl Sps {
         // §7.4.2.1.1. A monochrome sequence still carries both fields,
         // but only the luma bit depth is used to reconstruct samples.
         let mono = self.get_chroma_format_idc() == Some(ChromaFormatIdc::Monochrome);
-        if !self.frame_mbs_only() {
-            Some("field coding or MBAFF")
+        if !self.frame_mbs_only() && self.mb_adaptive_frame_field_flag != Some(false) {
+            Some("MBAFF")
         } else if self
             .profile_idc_related
             .as_ref()
@@ -156,13 +156,16 @@ impl Sps {
         (1 << x, (2 - self.frame_mbs_only_flag as u64) << y)
     }
 
-    pub fn get_video_height(&self) -> u64 {
-        let field_factor = 2u64.saturating_sub(self.frame_mbs_only_flag as u64);
-        let raw_h = self
-            .pic_height_in_map_units_minus1
+    /// H.264 (7-18). Map units in a field-capable sequence are two
+    /// macroblocks high even when the selected picture is a frame.
+    pub(crate) fn frame_height_in_mbs(&self) -> u64 {
+        self.pic_height_in_map_units_minus1
             .saturating_add(1)
-            .saturating_mul(16)
-            .saturating_mul(field_factor);
+            .saturating_mul(2 - u64::from(self.frame_mbs_only_flag))
+    }
+
+    pub fn get_video_height(&self) -> u64 {
+        let raw_h = self.frame_height_in_mbs().saturating_mul(16);
         let cropped = self.frame_cropping.as_ref().map_or(0, |v| {
             v.frame_crop_top_offset
                 .saturating_add(v.frame_crop_bottom_offset)
