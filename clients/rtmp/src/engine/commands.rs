@@ -8,6 +8,7 @@ use rtmp_formats::commands::{
     PublishCommand, RtmpC2SCommands, RtmpS2CCommands, RtmpS2CCommandsType, RtmpStatusCode,
     RtmpStatusLevel,
     consts::{audio_codecs, c2s_command_names, four_cc, s2c_command_names, video_codecs},
+    transaction_key,
 };
 use tokio_util::either::Either;
 
@@ -161,6 +162,19 @@ impl RtmpClientEngine {
         Ok(())
     }
 
+    // An uncorrelated _error remains a rejection. Only a matching reply
+    // can complete a request or supply a retryable publish status.
+    fn take_pending(&mut self, id: f64, kind: RtmpS2CCommandsType) -> bool {
+        let Some(key) = transaction_key(id) else {
+            return false;
+        };
+        if self.pending_txs.get(&key) != Some(&kind) {
+            return false;
+        }
+        self.pending_txs.remove(&key);
+        true
+    }
+
     pub(super) fn handle_s2c_command<T: WireTap>(
         &mut self,
         now: Instant,
@@ -169,13 +183,17 @@ impl RtmpClientEngine {
     ) -> RtmpClientResult<()> {
         match cmd {
             RtmpS2CCommands::Connect(resp) => {
-                self.pending_txs.remove(&1);
+                let pending =
+                    self.take_pending(f64::from(resp.transaction_id), RtmpS2CCommandsType::Connect);
                 if !resp.success {
                     self.phase = RtmpClientPhase::Closed;
                     return Err(RtmpClientError::CommandRejected {
                         stage: RtmpCommandStage::Connect,
                         code: RtmpStatusCode::ConnectRejected,
                     });
+                }
+                if !pending {
+                    return Ok(());
                 }
 
                 self.events.push_back(RtmpClientEvent::Connected);
@@ -209,14 +227,17 @@ impl RtmpClientEngine {
                 };
             }
             RtmpS2CCommands::CreateStream(resp) => {
-                let tx_u64 = resp.transaction_id.round() as u64;
-                self.pending_txs.remove(&tx_u64);
+                let pending =
+                    self.take_pending(resp.transaction_id, RtmpS2CCommandsType::CreateStream);
                 if !resp.success {
                     self.phase = RtmpClientPhase::Closed;
                     return Err(RtmpClientError::CommandRejected {
                         stage: RtmpCommandStage::CreateStream,
                         code: RtmpStatusCode::CreateFailed,
                     });
+                }
+                if !pending {
+                    return Ok(());
                 }
 
                 let stream_id = (resp.stream_id.round() as u32).max(1);
@@ -255,14 +276,17 @@ impl RtmpClientEngine {
                 }
             }
             RtmpS2CCommands::Call(resp) => {
-                let tx_u64 = resp.transaction_id.round() as u64;
-                let pending = self.pending_txs.remove(&tx_u64);
+                if !matches!(
+                    resp.command_name.as_str(),
+                    s2c_command_names::RESULT | s2c_command_names::ERROR
+                ) {
+                    return Ok(());
+                }
+                let pending = self.take_pending(resp.transaction_id, RtmpS2CCommandsType::Call);
                 if resp.command_name == s2c_command_names::ERROR {
                     self.phase = RtmpClientPhase::Closed;
                     // Only a reply to one of our publish RPCs can report occupancy.
-                    let code = if pending == Some(RtmpS2CCommandsType::Call)
-                        && matches!(self.mode, RtmpClientMode::Publish { .. })
-                    {
+                    let code = if pending && matches!(self.mode, RtmpClientMode::Publish { .. }) {
                         resp.status_code()
                     } else {
                         None

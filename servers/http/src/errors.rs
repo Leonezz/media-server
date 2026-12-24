@@ -85,6 +85,19 @@ fn flv_status(value: &HttpFlvSessionError) -> StatusCode {
     }
 }
 
+fn mp4_playback_status(error: &Mp4AdapterError) -> StatusCode {
+    if error.requires_new_init()
+        || matches!(
+            error,
+            Mp4AdapterError::UnsupportedCodec(_) | Mp4AdapterError::NoSupportedTracks
+        )
+    {
+        StatusCode::NOT_ACCEPTABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 fn fmp4_status(value: &HttpFmp4SessionError) -> StatusCode {
     use HttpFmp4SessionError as E;
     match value {
@@ -97,15 +110,12 @@ fn fmp4_status(value: &HttpFmp4SessionError) -> StatusCode {
         | E::LookaheadOverflow(_)
         | E::InitTimeout => StatusCode::SERVICE_UNAVAILABLE,
         E::StreamCenterError(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
-        E::NoCompatibleTracks
-        | E::StreamCenterError(StreamCenterError::TrackUnavailable)
-        | E::Mp4AdapterError(
-            Mp4AdapterError::UnsupportedCodec(_) | Mp4AdapterError::NoSupportedTracks,
-        ) => StatusCode::NOT_ACCEPTABLE,
-        E::StreamCenterError(StreamCenterError::RequestTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
-        E::Mux(_) | E::Mp4AdapterError(_) | E::Io(_) | E::StreamCenterError(_) => {
-            StatusCode::INTERNAL_SERVER_ERROR
+        E::NoCompatibleTracks | E::StreamCenterError(StreamCenterError::TrackUnavailable) => {
+            StatusCode::NOT_ACCEPTABLE
         }
+        E::Mp4AdapterError(error) => mp4_playback_status(error),
+        E::StreamCenterError(StreamCenterError::RequestTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
+        E::Mux(_) | E::Io(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -147,14 +157,11 @@ fn packager_status(value: &CmafPackagerError) -> StatusCode {
         | E::BlockTimeout => StatusCode::SERVICE_UNAVAILABLE,
         E::BadRequest(_) => StatusCode::BAD_REQUEST,
         E::NoCompatibleTracks
-        | E::StreamCenterError(StreamCenterError::TrackUnavailable)
-        | E::Mp4AdapterError(
-            Mp4AdapterError::UnsupportedCodec(_) | Mp4AdapterError::NoSupportedTracks,
-        ) => StatusCode::NOT_ACCEPTABLE,
+        | E::ConfigurationChanged(_)
+        | E::StreamCenterError(StreamCenterError::TrackUnavailable) => StatusCode::NOT_ACCEPTABLE,
+        E::Mp4AdapterError(error) => mp4_playback_status(error),
         E::StreamCenterError(StreamCenterError::RequestTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
-        E::Worker(_) | E::Mp4AdapterError(_) | E::StreamCenterError(_) => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+        E::Worker(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -304,6 +311,7 @@ impl IntoResponse for HttpServerError {
             // The worker already reported this instance. All its waiting readers wake together.
             Self::Packager(
                 CmafPackagerError::Worker(_)
+                | CmafPackagerError::ConfigurationChanged(_)
                 | CmafPackagerError::LookaheadOverflow(_)
                 | CmafPackagerError::SubscribeTimeout(_),
             ) => status.into_response(),
@@ -451,6 +459,16 @@ mod tests {
 
     #[test]
     fn pull_and_push_status_mappings_distinguish_codec_budget_and_internal_errors() {
+        for error in [
+            HttpServerError::from(HttpFmp4SessionError::Mp4AdapterError(
+                Mp4AdapterError::VideoConfigurationChanged,
+            )),
+            HttpServerError::from(CmafPackagerError::Mp4AdapterError(
+                Mp4AdapterError::AudioConfigurationChanged,
+            )),
+        ] {
+            assert_eq!(error.status(), StatusCode::NOT_ACCEPTABLE);
+        }
         assert_eq!(
             HttpServerError::from(HttpFmp4SessionError::Mp4AdapterError(
                 Mp4AdapterError::UnsupportedCodec("pcm".into())

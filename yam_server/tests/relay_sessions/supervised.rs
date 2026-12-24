@@ -628,11 +628,37 @@ async fn rtsp_reannounces_when_the_companion_track_arrives_after_record() {
 
 #[tokio::test]
 async fn truncated_fmp4_download_retries_but_a_permanent_denial_stops_the_job() {
+    truncated_download(Protocol::HttpFmp4, None).await;
+}
+
+#[tokio::test]
+async fn truncated_initialization_restarts_the_hls_and_dash_jobs() {
+    let hls = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\nseg-1.m4s\n#EXT-X-ENDLIST\n";
+    let dash = br#"<MPD type="static" minBufferTime="PT1S" profiles="live" mediaPresentationDuration="PT1S">
+        <Period><AdaptationSet contentType="video"><Representation id="video" bandwidth="100">
+        <SegmentTemplate timescale="1" duration="1" startNumber="1" initialization="init.mp4"
+          media="seg-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
+    truncated_download(Protocol::Hls, Some(hls)).await;
+    truncated_download(Protocol::Dash, Some(dash)).await;
+}
+
+async fn truncated_download(protocol: Protocol, manifest: Option<&[u8]>) {
+    async fn respond(listener: &TcpListener, path: &str, response: &[u8]) {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut data = Vec::new();
+        while !data.ends_with(b"\r\n\r\n") {
+            assert!(conn.read_buf(&mut data).await.unwrap() > 0 && data.len() <= 8192);
+        }
+        assert!(data.starts_with(format!("GET {path} ").as_bytes()));
+        conn.write_all(response).await.unwrap();
+        conn.shutdown().await.unwrap();
+    }
+
     let node = Node::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!("http://{}/resource", listener.local_addr().unwrap());
     let options = EndpointOptions {
-        protocol: Some(Protocol::HttpFmp4),
+        protocol: Some(protocol),
         ..Default::default()
     };
     let pull = Pull::try_with_options(&url, stream("copy"), options).unwrap();
@@ -641,20 +667,37 @@ async fn truncated_fmp4_download_retries_but_a_permanent_denial_stops_the_job() 
     let mut status = service.watch("resource").unwrap();
     let stop = CancellationToken::new();
     let check = async {
+        // A short HTTP body, then a complete body containing a truncated box.
+        let partial_box = if manifest.is_some() {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n\x00\x00".as_slice()
+        } else {
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\x00\x00"
+        };
         for response in [
             b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n\x00\x00"
                 .as_slice(),
-            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\x00\x00",
-            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            partial_box,
         ] {
-            let (mut conn, _) = listener.accept().await.unwrap();
-            let mut data = Vec::new();
-            while !data.ends_with(b"\r\n\r\n") {
-                assert!(conn.read_buf(&mut data).await.unwrap() > 0 && data.len() <= 8192);
-            }
-            conn.write_all(response).await.unwrap();
-            conn.shutdown().await.unwrap();
+            let path = if let Some(body) = manifest {
+                let mut reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                reply.extend_from_slice(body);
+                respond(&listener, "/resource", &reply).await;
+                "/init.mp4"
+            } else {
+                "/resource"
+            };
+            respond(&listener, path, response).await;
         }
+        respond(
+            &listener,
+            "/resource",
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
         let failed = wait(&mut status, JobPhase::Failed).await;
         assert_eq!((failed.attempts, failed.retries), (3, 2));
         assert_eq!(failed.last_error, Some("http.status"));

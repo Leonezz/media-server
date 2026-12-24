@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use amf_formats::AmfComplexObject;
+use num::ToPrimitive;
 use tokio_util::either::Either;
 use wire_codec::WireSchema;
 
@@ -13,6 +14,12 @@ mod status;
 pub mod writer;
 
 pub use status::{RtmpStatusCode, RtmpStatusLevel};
+
+/// Only exact, in-range AMF numbers identify a pending integer transaction.
+/// The original number remains available on the decoded RPC.
+pub fn transaction_key(id: f64) -> Option<u64> {
+    id.to_u64().filter(|&key| key as f64 == id)
+}
 
 /// The [audio|video]FourCcInfoMap properties are designed to enable setting capability flags
 /// for each supported codec in the context of E-RTMP streaming.

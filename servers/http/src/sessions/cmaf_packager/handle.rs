@@ -46,6 +46,7 @@ pub(super) enum TerminalReason {
     Closed,
     LookaheadOverflow(Arc<ContextError>),
     UnsupportedCodec(String),
+    ConfigurationChanged(Arc<ContextError>),
     SubscribeTimeout(Arc<ContextError>),
     Worker(Arc<ContextError>),
 }
@@ -106,8 +107,13 @@ impl TerminalReason {
             Mp4AdapterError::UnsupportedCodec(msg) => Self::UnsupportedCodec(msg),
             Mp4AdapterError::NoSupportedTracks => Self::NoCompatibleTracks,
             other => {
+                let wrap = if other.requires_new_init() {
+                    Self::ConfigurationChanged
+                } else {
+                    Self::Worker
+                };
                 let cause = other.diagnostic();
-                Self::Worker(Arc::new(ContextError::with_frame(
+                wrap(Arc::new(ContextError::with_frame(
                     other,
                     frame!("cmaf.package", stage).with_reason(cause),
                 )))
@@ -130,6 +136,9 @@ impl TerminalReason {
             }
             Self::UnsupportedCodec(msg) => {
                 CmafPackagerError::Mp4AdapterError(Mp4AdapterError::UnsupportedCodec(msg.clone()))
+            }
+            Self::ConfigurationChanged(source) => {
+                CmafPackagerError::ConfigurationChanged(Arc::clone(source))
             }
             Self::SubscribeTimeout(source) => {
                 CmafPackagerError::SubscribeTimeout(Arc::clone(source))
@@ -267,6 +276,14 @@ impl CmafPackagerHandle {
                 source.as_ref(),
                 reason!("cmaf.worker"),
                 "CMAF packaging stopped unexpectedly",
+                instance_id = self.instance_id()
+            ),
+            TerminalReason::ConfigurationChanged(source) => log_failure!(
+                WARN,
+                "cmaf.worker",
+                source.as_ref(),
+                source.diagnostic_or("cmaf.configuration_changed"),
+                "CMAF track configuration changed after initialization",
                 instance_id = self.instance_id()
             ),
             TerminalReason::SubscribeTimeout(source) => log_failure!(
@@ -600,6 +617,42 @@ mod tests {
             assert_eq!(report.code(), code);
             assert!(report.to_string().contains("stage=subscribe"));
             assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    #[test]
+    fn changed_track_configuration_is_not_an_internal_error_for_waiting_readers() {
+        for cause in [
+            Mp4AdapterError::VideoConfigurationChanged,
+            Mp4AdapterError::AudioConfigurationChanged,
+        ] {
+            let logs = yams_diagnostics::testing::LogBuffer::default();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(logs.writer())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let code = cause.diagnostic().unwrap().code();
+            let handle = CmafPackagerHandle::new(CmafPackagerConfig::default());
+            handle.set_failed(TerminalReason::from_mp4_adapter(cause, "live"));
+            for error in [handle.terminal_or_default(), handle.terminal_or_closed()] {
+                let error = crate::errors::HttpServerError::from(error);
+                assert!(
+                    find_source::<Mp4AdapterError>(&error)
+                        .unwrap()
+                        .requires_new_init()
+                );
+                assert_eq!(error.reason().code(), code);
+                let report = DiagnosticReport::capture(&error);
+                assert!(report.to_string().contains("stage=live"));
+                assert_eq!(error.into_response().status(), StatusCode::NOT_ACCEPTABLE);
+            }
+            let output = logs.contents();
+            assert_eq!(output.lines().count(), 1, "{output}");
+            assert!(output.contains("WARN") && output.contains(code), "{output}");
+            assert!(output.contains(handle.instance_id()), "{output}");
         }
     }
 

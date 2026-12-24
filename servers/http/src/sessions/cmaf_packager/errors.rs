@@ -9,6 +9,8 @@ pub enum CmafPackagerError {
     /// A single worker failure can wake several waiting playlist and segment readers.
     #[error("CMAF packaging failed")]
     Worker(#[source] std::sync::Arc<yams_diagnostics::ContextError>),
+    #[error("CMAF track configuration changed after initialization")]
+    ConfigurationChanged(#[source] std::sync::Arc<yams_diagnostics::ContextError>),
     #[context]
     #[error("timed out waiting for stream center response")]
     ControlTimeout,

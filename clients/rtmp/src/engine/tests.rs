@@ -380,6 +380,67 @@ fn unrepresentable_timeouts_do_not_panic_poll_or_handle_timeout() {
 }
 
 #[test]
+fn unrelated_server_commands_cannot_consume_or_complete_pending_requests() {
+    use rtmp_formats::commands::{
+        CallCommandResponse, ConnectCommandResponse, CreateStreamCommandResponse, RtmpS2CCommands,
+    };
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/cam").unwrap(),
+        RtmpClientMode::publish_live(),
+        Default::default(),
+        now,
+    );
+    let waiting = RtmpClientPhase::WaitingCreateStream { create_tx_id: 4 };
+    engine.phase = waiting;
+    engine.pending_txs.insert(2, RtmpS2CCommandsType::Call);
+    engine
+        .pending_txs
+        .insert(4, RtmpS2CCommandsType::CreateStream);
+    let original = engine.pending_txs.clone();
+    let stream_response = |transaction_id| {
+        RtmpS2CCommands::CreateStream(CreateStreamCommandResponse {
+            success: true,
+            transaction_id,
+            command_object: None,
+            stream_id: 7.0,
+        })
+    };
+    for command in [
+        RtmpS2CCommands::Connect(ConnectCommandResponse {
+            success: true,
+            transaction_id: 1,
+            properties: None,
+            information: None,
+        }),
+        RtmpS2CCommands::Call(CallCommandResponse {
+            command_name: "onFCPublish".into(),
+            transaction_id: 2.0,
+            command_object: None,
+            response: None,
+        }),
+        stream_response(2.0),
+        stream_response(4.25),
+    ] {
+        engine
+            .handle_s2c_command(now, command, &mut NoopTap)
+            .unwrap();
+        assert_eq!(engine.phase(), waiting);
+        assert_eq!(engine.pending_txs, original);
+        assert!(engine.events.is_empty());
+    }
+    engine
+        .handle_s2c_command(now, stream_response(4.0), &mut NoopTap)
+        .unwrap();
+    assert_eq!(
+        engine.phase(),
+        RtmpClientPhase::WaitingPublishStart { stream_id: 7 }
+    );
+    assert!(!engine.pending_txs.contains_key(&4));
+    assert!(engine.pending_txs.contains_key(&2));
+}
+
+#[test]
 fn only_publish_status_or_correlated_publish_calls_can_signal_temporary_occupancy() {
     use rtmp_formats::commands::{CallCommandResponse, RtmpS2CCommands};
     use yams_diagnostics::{Diagnostic, DiagnosticReport};
@@ -393,7 +454,12 @@ fn only_publish_status_or_correlated_publish_calls_can_signal_temporary_occupanc
         ("NetStream.Play.StreamNotFound", false),
         ("NetStream.Publish.BadName?token=PRIVATE", false),
     ] {
-        for (rpc, pending) in [(true, true), (true, false), (false, false)] {
+        for (rpc, pending, transaction_id) in [
+            (true, true, 2.0),
+            (true, true, 2.25),
+            (true, false, 2.0),
+            (false, false, 0.0),
+        ] {
             let mut engine = RtmpClientEngine::new(
                 RtmpTargetUrl::parse("rtmp://localhost/live/cam").unwrap(),
                 RtmpClientMode::publish_live(),
@@ -407,7 +473,7 @@ fn only_publish_status_or_correlated_publish_calls_can_signal_temporary_occupanc
             let command = if rpc {
                 RtmpS2CCommands::Call(CallCommandResponse {
                     command_name: "_error".into(),
-                    transaction_id: 2.0,
+                    transaction_id,
                     command_object: None,
                     response: Some(
                         [(
@@ -429,7 +495,9 @@ fn only_publish_status_or_correlated_publish_calls_can_signal_temporary_occupanc
             } else {
                 RtmpCommandStage::Publish
             };
-            if temporary && (!rpc || pending) {
+            let correlated = pending && transaction_id == 2.0;
+            assert_eq!(engine.pending_txs.contains_key(&2), pending && !correlated);
+            if temporary && (!rpc || correlated) {
                 assert!(matches!(
                     &error, RtmpClientError::PublishBusy { stage, code: c }
                     if *stage == expected_stage && c.as_str() == code

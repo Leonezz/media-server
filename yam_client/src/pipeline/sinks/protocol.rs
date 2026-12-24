@@ -12,7 +12,10 @@ use moq_client::{
 };
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
-use rtsp_client::client::{RtspClient, RtspClientConfig};
+use rtsp_client::{
+    client::{RtspClient, RtspClientConfig},
+    url::RtspTargetUrl,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -115,6 +118,7 @@ pub fn spawn_protocol_push_sink(
                 })
             }
             ProtocolKind::Rtsp => {
+                let target = RtspTargetUrl::parse(&cfg.url)?;
                 let mut client_cfg = RtspClientConfig {
                     session,
                     connect_timeout: cfg.global.connect_timeout,
@@ -130,7 +134,7 @@ pub fn spawn_protocol_push_sink(
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = RtspClient::new(client_cfg)
                     .with_tap(tap)
-                    .push(&cfg.url, &mut frame_rx, Some(&mut ctrl_rx))
+                    .push_target(target, &mut frame_rx, Some(&mut ctrl_rx), cfg.keyframe_tx)
                     .await?;
                 Ok(SinkReport {
                     kind: "rtsp-push".into(),
