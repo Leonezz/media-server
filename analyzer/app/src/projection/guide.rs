@@ -132,10 +132,8 @@ impl SessionState {
                     );
                 guide(t!("guide_cts"), body)
             }
-            (
-                "timestamp_low24" | "timestamp_extended" | "effective_timestamp_ms",
-                SyntaxValue::UInt(_),
-            ) => {
+            ("timestamp_low24" | "timestamp_extended", SyntaxValue::UInt(_))
+            | ("effective_timestamp_ms", SyntaxValue::Int(_)) => {
                 let value = self
                     .inspected_frame()
                     .and_then(|id| self.session.frame(id))

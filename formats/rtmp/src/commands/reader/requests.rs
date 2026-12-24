@@ -106,29 +106,34 @@ impl WireInspectWith<Version> for PlayCommand {
         Value::read_null(reader, header)?;
         let stream_name =
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
-        let start = number(reader, header)?
-            .to_i64()
-            .ok_or_else(|| unexpected("overflow i64"))?;
+        let start = if reader.has_remaining() {
+            number(reader, header)?
+                .to_i64()
+                .ok_or_else(|| unexpected("start out of range"))?
+        } else {
+            -2
+        };
         let duration = if reader.has_remaining() {
-            Value::read_number(reader, header)?
+            number(reader, header)?
+                .to_i64()
+                .ok_or_else(|| unexpected("duration out of range"))?
         } else {
-            None
+            -1
         };
-        let reset = if reader.has_remaining() {
-            Value::read_bool(reader, header)?
-        } else {
-            None
-        };
+        let reset = optional_value(reader, header)?
+            .map(|v| {
+                v.try_as_bool()
+                    .or_else(|| v.try_as_f64().filter(|n| n.is_finite()).map(|n| n != 0.0))
+                    .ok_or_else(|| unexpected("expect boolean or numeric reset"))
+            })
+            .transpose()?;
         Ok(PlayCommand {
             _command_name: c2s_command_names::PLAY.to_string(),
             _transaction_id: transaction_id,
             stream_name,
             start,
-            duration: duration
-                .unwrap_or(-1.0)
-                .to_i64()
-                .ok_or_else(|| unexpected("duration out of range"))?,
-            reset: reset.unwrap_or(false),
+            duration,
+            reset,
         })
     }
 }

@@ -16,8 +16,25 @@ pub mod writer;
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtmp_set_chunk_size", spec = media_standards::ADOBE_RTMP, syntax = "5.4.1")]
 pub struct SetChunkSize {
-    /// Nonzero maximum chunk payload in bytes with the high bit reserved as zero. YAMS caps the decoded size at 0xFFFFFF.
-    pub chunk_size: u32, // 31 bits, in [1, 0xFFFFFF]
+    /// Maximum chunk payload in bytes, from 1 to 0x7FFFFFFF. The high bit is reserved as zero.
+    #[wire(
+        unit = "bytes",
+        note = "Values above 0xFFFFFF are equivalent because a chunk cannot exceed the message length."
+    )]
+    pub chunk_size: u32,
+}
+
+impl SetChunkSize {
+    pub(crate) fn validate(value: u32) -> Result<u32, ChunkMessageError> {
+        if !(1..=0x7fff_ffff).contains(&value) {
+            return Err(ChunkMessageError::InvalidChunkSize(value));
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn effective(&self) -> Result<u32, ChunkMessageError> {
+        Ok(Self::validate(self.chunk_size)?.min(consts::MAX_CHUNK_SIZE))
+    }
 }
 
 // @see: 5.4.2. Abort Message (2)

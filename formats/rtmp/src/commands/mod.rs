@@ -441,8 +441,8 @@ pub struct PlayCommand {
     pub start: i64, // default to -2
     /// Requested playback duration in seconds. An omitted duration defaults to -1 for playback through the end of the stream.
     pub duration: i64, // default to -1
-    /// If true, clear the previous playlist before playback. YAMS uses false when the argument is absent.
-    pub reset: bool,
+    /// Optional Boolean or numeric flag. A true value clears the previous playlist before playback.
+    pub reset: Option<bool>,
 }
 
 impl PlayCommand {
@@ -453,7 +453,7 @@ impl PlayCommand {
             stream_name: stream_name.into(),
             start,
             duration,
-            reset,
+            reset: Some(reset),
         }
     }
 }

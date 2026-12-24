@@ -58,7 +58,10 @@ impl TryFrom<u8> for FLVTagType {
     constraint = "Annex E.4.1",
     doc = "Big-endian 24-bit stream identifier, always zero in standard FLV files."
 )]
-#[wire_computed(effective_timestamp_ms, doc = "Combined 31-bit FLV timestamp in ms")]
+#[wire_computed(
+    effective_timestamp_ms,
+    doc = "Signed 32-bit tag time in milliseconds formed by TimestampExtended and Timestamp."
+)]
 pub struct FLVTagHeader {
     /// Selects the payload grammar following the tag header.
     #[wire(values = FLVTagType)]
@@ -66,7 +69,7 @@ pub struct FLVTagHeader {
     /// Bytes in the tag body, excluding the tag header and PreviousTagSize.
     #[wire(unit = "bytes")]
     pub data_size: u32,
-    /// Tag time in milliseconds. YAMS combines the low 24 bits and the extension byte, then clears the high bit.
+    /// Raw 32-bit pattern of the signed timestamp in milliseconds relative to the first tag.
     #[wire(unit = "ms")]
     pub timestamp: u32,
     /// 1-bit Filter flag indicating whether an encryption filter header precedes the tag payload.

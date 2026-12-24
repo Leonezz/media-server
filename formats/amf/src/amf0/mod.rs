@@ -88,7 +88,7 @@ mod amf0_marker {
 )]
 #[wire_transient(
     time_zone,
-    doc = "Reserved signed 16-bit time-zone field following an AMF 0 date. YAMS requires zero."
+    doc = "Reserved signed 16-bit offset. It should be zero and does not modify the UTC date."
 )]
 #[wire_transient(
     class_name,
@@ -124,7 +124,9 @@ pub enum Value {
     /// @see: 2.8 undefined Type
     Undefined,
     /// @see: 2.9 Reference Type
-    Reference { index: u16 },
+    Reference {
+        index: u16,
+    },
     /// @see: 2.10 ECMA Array Type
     ECMAArray(Vec<(String, Value)>),
     /// @see: 2.11 Object End Type
@@ -133,8 +135,6 @@ pub enum Value {
     StrictArray(Vec<Value>),
     // @see: 2.13 Date Type
     Date {
-        ///NOTE - this is reserved, should always be 0x0000, otherwise it will be unexpected
-        time_zone: i16,
         millis_timestamp: time::Duration,
     },
     /// @see: 2.17 XML Document Type

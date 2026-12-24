@@ -149,6 +149,42 @@ mod tests {
     }
 
     #[test]
+    fn play_distinguishes_an_omitted_reset_from_a_numeric_or_boolean_flag() {
+        let mut raw = BytesMut::new();
+        let version = Version::Amf0;
+        let mut writer = ByteWriter::new(&mut raw);
+        Value::write_number(0, &mut writer, version).unwrap();
+        Value::write_null(&mut writer, version).unwrap();
+        Value::write_str("stream", &mut writer, version).unwrap();
+        let command = PlayCommand::decode_with_exact(&raw[..], version).unwrap();
+        assert_eq!(
+            (command.start, command.duration, command.reset),
+            (-2, -1, None)
+        );
+        let mut writer = ByteWriter::new(&mut raw);
+        Value::write_number(-1, &mut writer, version).unwrap();
+        Value::write_number(-1, &mut writer, version).unwrap();
+        for flag in [false, true] {
+            for numeric in [false, true] {
+                let mut bytes = raw.clone();
+                let mut w = ByteWriter::new(&mut bytes);
+                if numeric {
+                    Value::write_number(u8::from(flag), &mut w, version).unwrap();
+                } else {
+                    Value::write_bool(flag, &mut w, version).unwrap();
+                }
+                assert_eq!(
+                    PlayCommand::inspect_slice_with(&bytes, version)
+                        .parsed
+                        .unwrap()
+                        .reset,
+                    Some(flag)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn missing_optional_arguments_are_allowed_but_truncated_amf_keeps_the_cause() {
         use amf_formats::errors::AmfError;
         use wire_codec::WireCodecError;

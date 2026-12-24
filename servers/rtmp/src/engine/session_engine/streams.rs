@@ -187,7 +187,7 @@ impl RtmpSessionEngine {
         let (intent, credential) = self.play_target(&request.stream_name)?;
         self.publish_scope = None;
         let message_stream_id = header.message_stream_id;
-        let reset = request.reset;
+        let reset = request.reset.unwrap_or(false);
 
         self.phase = RtmpEnginePhase::PendingPlay {
             message_stream_id,

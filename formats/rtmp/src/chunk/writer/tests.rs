@@ -141,6 +141,50 @@ fn continuations_use_the_timestamp_field_of_their_message_header() {
 }
 
 #[test]
+fn chunk_size_preserves_all_31_bits_and_only_caps_the_effective_size() {
+    use crate::{flow_control::RtmpFlowControl, protocol_control::SetChunkSize};
+    use wire_codec::{WireDecode, WireEncode, WireInspect};
+
+    for value in [1u32, 0xff_ffff, 0x100_0000, 0x7fff_ffff] {
+        let raw = value.to_be_bytes();
+        let size = SetChunkSize::decode_exact(&raw[..]).unwrap();
+        assert_eq!(size.chunk_size, value);
+        assert_eq!(size.encode_to_vec().unwrap(), raw);
+        let mut writer = Writer::new();
+        writer.write_set_chunk_size(value).unwrap();
+        assert!(writer.buffer().ends_with(&raw));
+        let effective = value.min(0xff_ffff);
+        assert_eq!(writer.chunk_size, effective as usize);
+        let mut flow = RtmpFlowControl::new(128);
+        flow.handle_protocol_control(
+            ProtocolControlMessage::SetChunkSize(size),
+            &mut Reader::new(),
+            &mut writer,
+        )
+        .unwrap();
+        assert_eq!(flow.in_chunk_size, effective);
+    }
+    for value in [0u32, 0x8000_0000, 0x8000_0001, u32::MAX] {
+        let report = SetChunkSize::inspect_slice(&value.to_be_bytes());
+        assert!(matches!(report.parsed, Err(ChunkMessageError::InvalidChunkSize(n)) if n == value));
+        assert_eq!(
+            report.tree.find_by_path("chunk_size").unwrap().status,
+            wire_codec::NodeStatus::Invalid
+        );
+        assert!(
+            SetChunkSize { chunk_size: value }
+                .encode_to_bytes()
+                .is_err()
+        );
+        let mut writer = Writer::new();
+        let initial = writer.chunk_size;
+        assert!(writer.write_set_chunk_size(value).is_err());
+        assert!(writer.buffer().is_empty());
+        assert_eq!(writer.chunk_size, initial);
+    }
+}
+
+#[test]
 fn chunk_size_changes_take_effect_after_the_control_message() {
     let mut writer = Writer::new();
     let mut reader = Reader::new();

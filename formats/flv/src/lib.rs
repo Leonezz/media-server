@@ -24,6 +24,33 @@ mod tests {
     };
 
     #[test]
+    fn tag_header_preserves_all_timestamp_bits_and_exposes_signed_time() {
+        use wire_codec::SyntaxValue;
+        let raw = [9, 0, 0, 0, 0xff, 0xff, 0xfe, 0xff, 0, 0, 0];
+        let decoded = FLVTagHeader::decode_exact(&raw[..]).unwrap();
+        assert_eq!(decoded.timestamp, 0xffff_fffe);
+        assert_eq!(decoded.encode_to_vec().unwrap(), raw);
+        let report = FLVTagHeader::inspect_slice(&raw);
+        assert_eq!(report.parsed.unwrap().timestamp, decoded.timestamp);
+        for (path, value, span) in [
+            ("timestamp_low24", SyntaxValue::UInt(0xff_fffe), 4..7),
+            ("timestamp_extended", SyntaxValue::UInt(0xff), 7..8),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), span);
+            assert_eq!(node.value, value);
+        }
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("effective_timestamp_ms")
+                .unwrap()
+                .value,
+            SyntaxValue::Int(-2)
+        );
+    }
+
+    #[test]
     fn declared_tag_and_packet_codes_agree_with_typed_decoding() {
         use wire_codec::{InspectLabel, InspectValues};
 
@@ -389,7 +416,7 @@ mod tests {
                 .find_by_path("effective_timestamp_ms")
                 .unwrap()
                 .value,
-            wire_codec::SyntaxValue::UInt(1234)
+            wire_codec::SyntaxValue::Int(1234)
         );
         let decoded_script = FLVTag::decode_exact(encoded_script.clone()).unwrap();
         assert_eq!(decoded_script.tag_header.tag_type, FLVTagType::Script);
