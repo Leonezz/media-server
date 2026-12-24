@@ -11,6 +11,8 @@ pub enum AACCodecError {
     Wire(#[from] wire_codec::WireCodecError),
     #[error("unknown aac object type id: {0}")]
     UnknownAACObjectTypeId(u8),
+    #[error("unsupported MPEG-4 Audio configuration for object type {0}")]
+    UnsupportedAudioObjectType(u8),
     #[error("unknown aac sampling frequency index: {0}")]
     UnknownAACSamplingFrequencyIndex(u8),
     #[error("unknown HVXCrateMode: {0}")]
@@ -31,6 +33,9 @@ impl Diagnostic for AACCodecError {
             Self::Io(ref error) => return error.diagnostic(),
             Self::Wire(ref error) => return error.diagnostic(),
             Self::UnknownAACObjectTypeId(object_type) => reason!("aac.object_type", object_type),
+            Self::UnsupportedAudioObjectType(object_type) => {
+                reason!("aac.unsupported_object_type", object_type)
+            }
             Self::UnknownAACSamplingFrequencyIndex(index) => reason!("aac.frequency_index", index),
             Self::UnknownHVXCrateMode(mode) => reason!("aac.hvxc_rate_mode", mode),
             Self::UnknownObjectType(value) => reason!("aac.object_type_bits", value),

@@ -39,7 +39,7 @@ pub mod writer;
 #[wire_scope(
     bits,
     local,
-    doc = "Implementation bit-cursor scope covering the AudioSpecificConfig() payload."
+    doc = "Bit-level AudioSpecificConfig() syntax carrying the object type and decoder configuration."
 )]
 #[wire_transient(
     audio_object_type_ext,
@@ -279,17 +279,42 @@ pub struct EpConfig {
         note = "Codes 0 and 1 group or separate the frame's error sensitivity instances. Codes 2 and 3 carry ErrorProtectionSpecificConfig()."
     )]
     pub ep_config: u8, // 2 bits
-    // if ep_config == 2 || ep_config == 3 {
-    #[wire(skip)]
+    /// Protection classes, interleaving and frame concatenation for epConfig 2 and 3.
+    #[wire(syntax = "1.8.2.1", semantics = "1.8.3.1")]
     pub error_protection_specific_config: Option<ErrorProtectionSpecificConfig>,
-    // }
     /// 1-bit directMapping flag present when ep_config equals 3.
     #[wire(
         values = DirectMapping,
         semantics = "1.6.3.7",
-        note = "The current reader rejects 1 even though the specification defines it as direct mapping and reserves 0."
+        note = "One maps each protection class to one error sensitivity category instance. Zero is reserved."
     )]
     pub direct_mapping: Option<bool>, // 1 bit
+}
+
+impl EpConfig {
+    fn check_mapping(value: bool) -> Result<bool, AACCodecError> {
+        value.then_some(true).ok_or(AACCodecError::InvalidSyntax(
+            "reserved directMapping value 0",
+        ))
+    }
+
+    fn validate(&self) -> Result<(), AACCodecError> {
+        match (
+            self.ep_config,
+            &self.error_protection_specific_config,
+            self.direct_mapping,
+        ) {
+            (0 | 1, None, None) => Ok(()),
+            (2, Some(config), None) => config.validate(),
+            (3, Some(config), Some(mapping)) => {
+                Self::check_mapping(mapping)?;
+                config.validate()
+            }
+            _ => Err(AACCodecError::InvalidSyntax(
+                "inconsistent error protection configuration",
+            )),
+        }
+    }
 }
 
 /// Explicit backward-compatible SBR and optional PS sync extension (extensionAudioObjectType == 5).

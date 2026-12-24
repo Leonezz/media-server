@@ -1,12 +1,14 @@
+use codec_h264::{nalu::NalUnit, nalu_header::NaluHeader};
 use mtap::{Mtap16Format, Mtap24Format};
 use stap::{StapAFormat, StapBFormat};
 use tokio_util::bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecodeWith, WireEncode, WireInspect,
-    WireInspectWith, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, FieldSpec, ScopeSpec, StructSchema, WireCodecError,
+    WireDecodeWith, WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
-use super::errors::RtpH264Error;
+use super::errors::{RtpH264Error, RtpH264Result};
+use crate::errors::RtpError;
 
 pub mod mtap;
 pub mod stap;
@@ -57,7 +59,9 @@ impl TryFrom<u8> for AggregatedHeader {
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         let forbidden_zero_bit = ((value >> 7) & 0b1) == 0b1;
-        assert!(!forbidden_zero_bit);
+        if forbidden_zero_bit {
+            return Err(codec_h264::errors::H264CodecError::ForbiddenZeroBitSet(value).into());
+        }
         let nal_ref_idc = (value >> 5) & 0b11;
         let agg_type = value & 0b1_1111;
         Ok(Self {
@@ -70,8 +74,9 @@ impl TryFrom<u8> for AggregatedHeader {
 
 impl From<AggregatedHeader> for u8 {
     fn from(value: AggregatedHeader) -> Self {
-        assert!(!value.forbidden_zero_bit);
-        (value.nal_ref_idc << 5) | u8::from(value.aggregate_type)
+        (u8::from(value.forbidden_zero_bit) << 7)
+            | (value.nal_ref_idc << 5)
+            | u8::from(value.aggregate_type)
     }
 }
 
@@ -163,17 +168,90 @@ impl WireEncode for AggregationNalUnits {
     type Error = RtpH264Error;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_u8(self.header.into());
-        match &self.payload {
-            AggregatedPayload::StapA(packet) => packet.encode(writer),
-            AggregatedPayload::StapB(packet) => packet.encode(writer),
-            AggregatedPayload::Mtap16(packet) => packet.encode(writer),
-            AggregatedPayload::Mtap24(packet) => packet.encode(writer),
-        }
+        writer.transaction(|writer| {
+            writer.write_u8(self.header.into());
+            match &self.payload {
+                AggregatedPayload::StapA(packet) => packet.encode(writer),
+                AggregatedPayload::StapB(packet) => packet.encode(writer),
+                AggregatedPayload::Mtap16(packet) => packet.encode(writer),
+                AggregatedPayload::Mtap24(packet) => packet.encode(writer),
+            }
+        })
     }
 
     #[inline]
     fn encoded_size_hint(&self) -> usize {
         self.encoded_len()
     }
+}
+
+// RFC 6184 §5.7. Each packet contains at least one aggregation unit. The
+// length counts the NAL header and EBSP, never the MTAP timing fields.
+fn read_units<C: ByteCursor, T>(
+    cursor: &mut C,
+    entry: ScopeSpec,
+    size: FieldSpec,
+    read: impl Fn(&mut C, usize) -> RtpH264Result<T>,
+) -> RtpH264Result<Vec<T>> {
+    let mut units = Vec::new();
+    loop {
+        let unit = cursor.scope_indexed(entry, units.len() as u32, |c| {
+            let body_len = c.try_map_u16_be(size, |n| {
+                usize::from(n)
+                    .checked_sub(NalUnit::HEADER_LEN)
+                    .ok_or_else(|| {
+                        RtpError::payload_field(
+                            "h264.nal_size",
+                            n,
+                            NalUnit::HEADER_LEN,
+                            usize::from(u16::MAX),
+                        )
+                    })
+            })?;
+            read(c, body_len)
+        })?;
+        units.push(unit);
+        if !cursor.has_remaining() {
+            return Ok(units);
+        }
+    }
+}
+
+fn read_nal(
+    c: &mut impl ByteCursor,
+    header: FieldSpec,
+    body: FieldSpec,
+    body_len: usize,
+) -> RtpH264Result<NalUnit> {
+    let header = NaluHeader::try_from(c.u8(header)?)?;
+    Ok(NalUnit::new(header, c.bytes(body, body_len)?))
+}
+
+fn write_units<T>(
+    writer: &mut ByteWriter<'_>,
+    don: Option<u16>,
+    units: &[T],
+    nal: impl Fn(&T) -> &NalUnit,
+    write_timing: impl Fn(&mut ByteWriter<'_>, &T) -> RtpH264Result<()>,
+) -> RtpH264Result<()> {
+    if units.is_empty() {
+        return Err(RtpError::EmptyPayload.into());
+    }
+    writer.transaction(|w| {
+        if let Some(don) = don {
+            w.write_u16_be(don);
+        }
+        for unit in units {
+            let nal = nal(unit);
+            let len = nal.encoded_len();
+            let size = u16::try_from(len).map_err(|_| WireCodecError::LengthOverflow {
+                value: len,
+                max: usize::from(u16::MAX),
+            })?;
+            w.write_u16_be(size);
+            write_timing(w, unit)?;
+            nal.encode(w)?;
+        }
+        Ok(())
+    })
 }

@@ -406,12 +406,12 @@ pub enum Vp9FrameHeaderKind {
 #[wire_scope(
     header_bits,
     local,
-    doc = "Byte-aligned prefix read by the inspector to identify the start of a frame."
+    doc = "Byte-aligned prefix containing the frame marker and leading header flags."
 )]
 #[wire_transient(
     unparsed_header_bits,
     local,
-    doc = "Remaining bits up to the next byte boundary not consumed by a stateless header probe."
+    doc = "Bits of subsequent syntax sharing the last byte of the header prefix."
 )]
 #[wire_transient(
     zero_bit,

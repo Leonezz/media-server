@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn assigned_extended_audio_object_keeps_its_codec_identity_without_a_decoder() {
+    use mp4_adapter::{
+        errors::Mp4AdapterError,
+        track::{decode_sample_entry, rfc6381_codec_string},
+    };
+    use mp4_formats::{boxes::AudioSampleEntryHeader, descriptors::EsdsBox};
+
+    let entry = SampleEntry::Mp4a {
+        audio: AudioSampleEntryHeader::new(2, 48_000),
+        esds: EsdsBox::from_aac_audio_specific_config(
+            1,
+            Bytes::from_static(&[0xf9, 0x46, 0x40]),
+            0,
+        ),
+        btrt: None,
+        chnl: None,
+    };
+    assert_eq!(rfc6381_codec_string(&entry).as_deref(), Some("mp4a.40.42"));
+    assert!(matches!(
+        decode_sample_entry(&entry),
+        Err(Mp4AdapterError::UnsupportedAudioObjectType { aot: 42 })
+    ));
+}
+
+#[test]
 fn audio_clip_priming_has_one_owner_and_invalid_edits_leave_the_header_intact() {
     use codec_common::audio::AudioPresentation;
     use mp4_adapter::{

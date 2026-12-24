@@ -2,6 +2,7 @@ use crate::codec::mpeg4_generic::{
     errors::{RtpMpeg4Error, RtpMpeg4Result},
     parameters::mode::Mode,
 };
+use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use sdp_formats::attributes::extension::SdpAttributeExtension;
 use tokio_util::bytes::Bytes;
 use wire_codec::WireSchema;
@@ -23,7 +24,7 @@ pub struct RtpMpeg4Fmtp {
     pub object_type: Option<u8>,
     /// Fixed size in bytes of every access unit, mutually exclusive with sizeLength and required in CELP-cbr mode.
     pub constant_size: Option<u64>, // The sizeLength and the constantSize parameters MUST NOT be simultaneously present.
-    /// Duration per access unit in RTP clock ticks. YAMS falls back to 1024 ticks in AAC-lbr and AAC-hbr modes.
+    /// Constant duration of each access unit in RTP clock ticks. Required for interleaved AAC-lbr and AAC-hbr streams.
     pub constant_duration: Option<u64>,
     /// Maximum allowed RTP timestamp displacement in clock ticks when interleaving access units.
     pub max_displacement: Option<u64>,
@@ -84,12 +85,22 @@ impl Default for RtpMpeg4Fmtp {
 }
 
 impl RtpMpeg4Fmtp {
-    pub(crate) fn au_duration(&self) -> Option<u64> {
-        self.constant_duration.or(match self.mode {
-            Mode::AAClbr | Mode::AAChbr => Some(1024),
-            _ => None,
-        })
+    pub(crate) fn au_duration(&self) -> RtpMpeg4Result<u32> {
+        let ticks = match self.constant_duration {
+            Some(explicit) => u32::try_from(explicit).ok(),
+            None if matches!(self.mode, Mode::AAClbr | Mode::AAChbr) && !self.config.is_empty() => {
+                AudioSpecificConfig::try_from(self)?.output_samples_per_frame()
+            }
+            None => None,
+        };
+        ticks
+            .filter(|&n| n != 0)
+            .ok_or(RtpMpeg4Error::IncompatibleFmtp {
+                mode: self.mode,
+                reason: "missing or invalid access unit duration",
+            })
     }
+
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode
     }
@@ -192,6 +203,16 @@ impl RtpMpeg4Fmtp {
 
     pub fn validate(&self) -> RtpMpeg4Result<()> {
         self.auxiliary_width()?;
+        if self.constant_duration.is_some() {
+            self.au_duration()?;
+        } else if matches!(self.mode, Mode::AAClbr | Mode::AAChbr)
+            && self.max_displacement.is_some_and(|n| n > 0)
+        {
+            return Err(RtpMpeg4Error::IncompatibleFmtp {
+                mode: self.mode,
+                reason: "interleaved AAC requires constantDuration",
+            });
+        }
         // The constantSize and the sizeLength parameters MUST NOT be simultaneously present.
         if self.constant_size.is_some() && self.size_length.is_some() {
             return Err(RtpMpeg4Error::SyntaxError(
@@ -243,26 +264,16 @@ impl RtpMpeg4Fmtp {
     }
 }
 
-impl TryFrom<&RtpMpeg4Fmtp>
-    for codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig
-{
+impl TryFrom<&RtpMpeg4Fmtp> for AudioSpecificConfig {
     type Error = RtpMpeg4Error;
     fn try_from(value: &RtpMpeg4Fmtp) -> Result<Self, Self::Error> {
-        Ok(
-            codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig::parse(
-                &value.config,
-            )?,
-        )
+        Ok(AudioSpecificConfig::parse(&value.config)?)
     }
 }
 
-impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig>
-    for RtpMpeg4Fmtp
-{
+impl TryFrom<&AudioSpecificConfig> for RtpMpeg4Fmtp {
     type Error = RtpMpeg4Error;
-    fn try_from(
-        value: &codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-    ) -> Result<Self, Self::Error> {
+    fn try_from(value: &AudioSpecificConfig) -> Result<Self, Self::Error> {
         let mut result = Self::default();
         let config = value.to_bytes()?;
         result.config = config;

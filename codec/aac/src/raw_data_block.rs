@@ -246,7 +246,7 @@ impl WireDecode for RawDataBlockUnit {
     }
 }
 
-/// Leading syntactic preview of an externally delimited AAC raw_data_block() without entropy decoding.
+/// Leading syntax of an externally delimited AAC raw_data_block().
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(
     name = "aac_raw_data_block",
@@ -259,7 +259,7 @@ impl WireDecode for RawDataBlockUnit {
 #[wire_scope(
     first_element,
     local,
-    doc = "First byte used to preview the leading syntactic element of a raw data block."
+    doc = "First byte of the leading syntactic element in a raw data block."
 )]
 #[wire_transient(
     common_window,
@@ -282,7 +282,7 @@ impl WireDecode for RawDataBlockUnit {
 #[wire_transient(
     element_data_prefix,
     local,
-    doc = "Last bit of the preview byte when the leading element body is not decoded."
+    doc = "First element payload bit at the end of the leading byte."
 )]
 #[wire_transient(
     byte_alignment,
@@ -291,7 +291,7 @@ impl WireDecode for RawDataBlockUnit {
 #[wire_transient(
     coded_data,
     local,
-    doc = "Remaining coded bytes of raw_data_block() after the 1-byte preview, requiring entropy decoding."
+    doc = "Remaining coded bytes of raw_data_block() following its first byte."
 )]
 #[wire_transient(
     trailing_data,

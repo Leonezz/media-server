@@ -98,18 +98,20 @@ impl From<Vp9PictureId> for u16 {
     }
 }
 
-/// Validated non-zero 7-bit RFC 9628 `P_DIFF` reference picture ID delta (`1..=127`).
+/// Nonzero P_DIFF. Picture groups use a full octet, while flexible
+/// references share the octet with a continuation flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Vp9PDiff(NonZeroU8);
+
+impl wire_codec::InspectLabel for Vp9PDiff {}
 
 impl Vp9PDiff {
     pub const ONE: Self = Self(NonZeroU8::new(1).unwrap());
 
     pub fn try_new(val: u8) -> Result<Self, RtpError> {
-        if val == 0 || val > 0x7F {
-            return Err(RtpError::payload_field("vp9.p_diff", val, 1, 127));
-        }
-        Ok(Self(NonZeroU8::new(val).unwrap()))
+        NonZeroU8::new(val)
+            .map(Self)
+            .ok_or_else(|| RtpError::payload_field("vp9.p_diff", val, 1, 255))
     }
 
     #[inline]
@@ -432,7 +434,7 @@ impl Vp9PictureGroupEntry {
 )]
 #[wire_transient(
     ss_p_diff,
-    doc = "One-byte backward PictureID distance for this picture-group reference. YAMS accepts values from 1 to 127."
+    doc = "Nonzero, eight-bit backward PictureID distance for this picture-group reference."
 )]
 pub struct Vp9ScalabilityStructure {
     /// `N_S` (`0..=7`), signaling `N_S + 1` spatial layers.
@@ -540,7 +542,7 @@ impl Vp9ScalabilityStructure {
                 let r = ((b >> 2) & 0x03) as usize;
                 let mut p_diffs = Vp9PDiffList::EMPTY;
                 for _ in 0..r {
-                    p_diffs.push(Vp9PDiff::try_new(cursor.u8(f.ss_p_diff)?)?)?;
+                    p_diffs.push(cursor.try_map_u8(f.ss_p_diff, Vp9PDiff::try_new)?)?;
                 }
                 pg.push(Vp9PictureGroupEntry {
                     tid,
@@ -648,6 +650,11 @@ pub struct Vp9PayloadDescriptor {
 
 impl Vp9PayloadDescriptor {
     pub fn validate(&self) -> Result<(), RtpError> {
+        if let Vp9ReferenceMode::Flexible { p_diffs, .. } = &self.reference_mode
+            && let Some(pd) = p_diffs.as_slice().iter().find(|pd| pd.get() > 0x7f)
+        {
+            return Err(RtpError::payload_field("vp9.p_diff", pd.get(), 1, 127));
+        }
         if let Some(ss) = &self.scalability_structure {
             ss.validate()?;
         }

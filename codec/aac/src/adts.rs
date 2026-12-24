@@ -269,11 +269,11 @@ impl AdtsHeader {
 )]
 #[wire_scope(
     position,
-    doc = "Implementation grouping for one 16-bit raw_data_block_position entry in adts_header_error_check."
+    doc = "One 16-bit raw_data_block_position entry in adts_header_error_check."
 )]
 #[wire_scope(
     block,
-    doc = "Implementation grouping pairing one raw_data_block with its trailing 16-bit CRC in a protected multi-block ADTS frame."
+    doc = "One raw_data_block and its trailing 16-bit CRC in a protected multi-block ADTS frame."
 )]
 #[wire_scope(
     raw_data_block,

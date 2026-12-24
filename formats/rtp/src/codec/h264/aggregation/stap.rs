@@ -5,7 +5,7 @@ use wire_codec::{
     WireSchema,
 };
 
-use crate::codec::h264::{errors::RtpH264Error, util};
+use crate::codec::h264::errors::RtpH264Error;
 
 // @see: RFC 6184 5.7.1. Single-Time Aggregation Packet (STAP) Figure 7
 /// ```text
@@ -29,8 +29,13 @@ use crate::codec::h264::{errors::RtpH264Error, util};
 /// ```
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtp_h264_stap_a", spec = media_standards::RFC6184, syntax = "5.7.1")]
+#[wire_scope(
+    entry,
+    doc = "One length-prefixed NAL unit sharing the RTP timestamp of the aggregation packet."
+)]
 #[wire_transient(
     nal_size,
+    unit = "bytes",
     doc = "Nonzero byte length of this NAL unit including its header, encoded as a 16-bit integer."
 )]
 #[wire_transient(
@@ -58,8 +63,9 @@ impl WireInspect for StapAFormat {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let nal_units =
-            util::read_aggregated_trivial_nal_units(cursor, f.nal_size, f.nal_header, f.nal_unit)?;
+        let nal_units = super::read_units(cursor, f.entry, f.nal_size, |c, body_len| {
+            super::read_nal(c, f.nal_header, f.nal_unit, body_len)
+        })?;
         Ok(Self { nal_units })
     }
 }
@@ -76,10 +82,7 @@ impl WireEncode for StapAFormat {
     type Error = RtpH264Error;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        for nalu in &self.nal_units {
-            util::write_aggregated_stap_nal_unit(writer, nalu)?;
-        }
-        Ok(())
+        super::write_units(writer, None, &self.nal_units, |unit| unit, |_, _| Ok(()))
     }
 
     #[inline]
@@ -111,8 +114,13 @@ impl WireEncode for StapAFormat {
 /// ```
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtp_h264_stap_b", spec = media_standards::RFC6184, syntax = "5.7.1")]
+#[wire_scope(
+    entry,
+    doc = "One length-prefixed NAL unit sharing the RTP timestamp of the aggregation packet."
+)]
 #[wire_transient(
     nal_size,
+    unit = "bytes",
     doc = "Nonzero byte length of this NAL unit including its header, encoded as a 16-bit integer."
 )]
 #[wire_transient(
@@ -147,8 +155,9 @@ impl WireInspect for StapBFormat {
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let decode_order_number = cursor.u16_be(f.decode_order_number)?;
-        let nal_units =
-            util::read_aggregated_trivial_nal_units(cursor, f.nal_size, f.nal_header, f.nal_unit)?;
+        let nal_units = super::read_units(cursor, f.entry, f.nal_size, |c, body_len| {
+            super::read_nal(c, f.nal_header, f.nal_unit, body_len)
+        })?;
         Ok(Self {
             decode_order_number,
             nal_units,
@@ -168,15 +177,50 @@ impl WireEncode for StapBFormat {
     type Error = RtpH264Error;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_u16_be(self.decode_order_number);
-        for nalu in &self.nal_units {
-            util::write_aggregated_stap_nal_unit(writer, nalu)?;
-        }
-        Ok(())
+        super::write_units(
+            writer,
+            Some(self.decode_order_number),
+            &self.nal_units,
+            |unit| unit,
+            |_, _| Ok(()),
+        )
     }
 
     #[inline]
     fn encoded_size_hint(&self) -> usize {
         self.encoded_len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::h264::RtpH264NalUnit;
+
+    #[test]
+    fn stap_packets_share_nal_sizes_including_header_only_units() {
+        for (kind, raw, prefix) in [
+            ("stap_a", &[0x18, 0, 1, 0x0a, 0, 2, 9, 0xf0][..], 1),
+            (
+                "stap_b",
+                &[0x19, 0xff, 0xff, 0, 1, 0x0a, 0, 2, 9, 0xf0][..],
+                3,
+            ),
+        ] {
+            let report = RtpH264NalUnit::inspect_slice(raw);
+            assert_eq!(report.parsed.unwrap().encode_to_vec().unwrap(), raw);
+            let size = report
+                .tree
+                .find_by_path(&format!("aggregated.{kind}.entry[1].nal_size"))
+                .unwrap();
+            assert_eq!(size.span.byte_range(), prefix + 3..prefix + 5);
+            for end in [prefix, prefix + 1, raw.len() - 1] {
+                assert!(RtpH264NalUnit::decode_exact(&raw[..end]).is_err());
+                assert!(RtpH264NalUnit::inspect_slice(&raw[..end]).parsed.is_err());
+            }
+            let mut invalid = raw.to_vec();
+            invalid[prefix + 1] = 0;
+            assert!(RtpH264NalUnit::decode_exact(&invalid[..]).is_err());
+        }
     }
 }

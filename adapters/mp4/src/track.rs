@@ -236,7 +236,12 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                     "mp4a esds missing DecoderSpecificInfo (AudioSpecificConfig)".to_owned(),
                 )
             })?;
-            let asc = AudioSpecificConfig::decode_exact(dsi)?;
+            let asc = match AudioSpecificConfig::decode_exact(dsi) {
+                Err(codec_aac::errors::AACCodecError::UnsupportedAudioObjectType(aot)) => {
+                    return Err(Mp4AdapterError::UnsupportedAudioObjectType { aot });
+                }
+                result => result?,
+            };
             if !asc.audio_object_type.is_aac_core() {
                 return Err(Mp4AdapterError::UnsupportedAudioObjectType {
                     aot: asc.audio_object_type.into(),

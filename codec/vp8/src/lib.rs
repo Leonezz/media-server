@@ -248,6 +248,7 @@ mod tests {
 
     #[test]
     fn test_vpcc_bare_and_fullbox_flexible_roundtrip() {
+        use wire_codec::WireInspect;
         let rec = VpCodecConfigurationRecord {
             profile: VpProfile::Profile0,
             level: VpLevel::Undefined,
@@ -280,6 +281,14 @@ mod tests {
         assert!(VpProfile::try_from(4u8).is_err());
         assert_eq!(u8::from(VpLevel::try_from(31u8).unwrap()), 31);
         assert!(VpLevel::try_from(12u8).is_err());
+        let mut invalid = bare.to_vec();
+        invalid[1] = 255;
+        assert!(VpCodecConfigurationRecord::decode_exact(&invalid[..]).is_err());
+        let report = VpCodecConfigurationRecord::inspect_slice(&invalid);
+        assert!(report.parsed.is_err());
+        let level = report.tree.find_by_path("level").unwrap();
+        assert_eq!(level.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(level.span.byte_range(), 1..2);
         assert_eq!(u8::from(VpBitDepth::try_from(10u8).unwrap()), 10);
         assert!(VpBitDepth::try_from(9u8).is_err());
         assert_eq!(u8::from(VpChromaSubsampling::try_from(3u8).unwrap()), 3);

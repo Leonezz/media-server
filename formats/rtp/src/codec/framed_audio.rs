@@ -48,7 +48,7 @@ impl FramedAudio {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtp_mpa_fmtp", spec = media_standards::RFC3555, semantics = "4.1.17")]
 pub struct MpaFmtp {
-    /// MPEG audio layer signaled for the stream. YAMS accepts only Layer III.
+    /// MPEG audio layer signaled for the stream.
     pub layer: Option<u8>,
     /// Audio sampling rate in Hz. RTP timestamps still use the fixed 90 kHz clock.
     #[wire(rename = "samplerate", unit = "Hz")]

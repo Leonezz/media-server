@@ -14,7 +14,7 @@ use super::{DecodeError, books::BOOKS, syntax::Input};
 )]
 #[wire_scope(
     tuple,
-    doc = "Implementation grouping for one Huffman-coded 4-tuple (codebooks 1..=4) or 2-tuple (codebooks 5..=11) of quantized spectral lines."
+    doc = "One Huffman-coded 4-tuple (codebooks 1..=4) or 2-tuple (codebooks 5..=11) of quantized spectral lines."
 )]
 #[wire_transient(
     codeword,
@@ -39,7 +39,7 @@ use super::{DecodeError, books::BOOKS, syntax::Input};
 )]
 #[wire_scope(
     escape,
-    doc = "Implementation grouping for one codebook-11 escape sequence replacing an unsigned magnitude of 16."
+    doc = "One codebook-11 escape sequence replacing an unsigned magnitude of 16."
 )]
 #[wire_transient(
     escape_prefix,

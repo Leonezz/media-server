@@ -28,11 +28,7 @@ use crate::decode::TnsFilter;
     note = "Must be strictly less than max_sfb.",
     doc = "6-bit starting scalefactor band index from whose first spectral line pulse offsets accumulate."
 )]
-#[wire_scope(
-    pulse,
-    clause = "4.6.3",
-    doc = "Implementation grouping for one pulse offset and amplitude pair."
-)]
+#[wire_scope(pulse, clause = "4.6.3", doc = "One pulse offset and amplitude pair.")]
 #[wire_transient(
     pulse_offset,
     clause = "4.6.3",
@@ -53,7 +49,7 @@ use crate::decode::TnsFilter;
 #[wire_scope(
     window,
     clause = "4.6.9",
-    doc = "Implementation grouping for one transform window's TNS filter list (1 for long, 8 for EIGHT_SHORT)."
+    doc = "One transform window's TNS filter list (1 for long, 8 for EIGHT_SHORT)."
 )]
 #[wire_transient(
     n_filt,
@@ -67,11 +63,7 @@ use crate::decode::TnsFilter;
     note = "0 selects 3-bit resolution, 1 selects 4-bit resolution.",
     doc = "1-bit TNS reflection-coefficient quantization resolution selector."
 )]
-#[wire_scope(
-    filter,
-    clause = "4.6.9",
-    doc = "Implementation grouping for one TNS filter specification."
-)]
+#[wire_scope(filter, clause = "4.6.9", doc = "One TNS filter specification.")]
 #[wire_transient(
     length,
     clause = "4.6.9",
@@ -99,7 +91,7 @@ use crate::decode::TnsFilter;
 #[wire_scope(
     coefficient,
     clause = "4.6.9",
-    doc = "Implementation grouping for one quantized TNS reflection coefficient."
+    doc = "One quantized TNS reflection coefficient."
 )]
 #[wire_transient(
     coef,

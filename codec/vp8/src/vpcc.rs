@@ -83,11 +83,11 @@ impl From<VpProfile> for u8 {
 /// Normative WebM / W3C WebCodecs `VPCodecConfigurationRecord` level table.
 ///
 /// Per the VP Codec ISO Media File Format Binding specification, values outside
-/// `{0, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62, 255}` are undefined and forbidden.
+/// `{0, 10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62}` are undefined and forbidden.
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VpLevel {
-    /// `0`: Undefined (mandatory for VP8; allowed for VP9 when level is unspecified).
+    /// `0`: Undefined level.
     #[default]
     Undefined = 0,
     L1_0 = 10,
@@ -104,8 +104,6 @@ pub enum VpLevel {
     L6_0 = 60,
     L6_1 = 61,
     L6_2 = 62,
-    /// `255`: Maximum parameters level.
-    MaxParams = 255,
 }
 
 impl VpLevel {
@@ -126,7 +124,6 @@ impl VpLevel {
             60 => Ok(Self::L6_0),
             61 => Ok(Self::L6_1),
             62 => Ok(Self::L6_2),
-            255 => Ok(Self::MaxParams),
             other => Err(Vp8CodecError::InvalidVpccLevel(other)),
         }
     }
@@ -153,7 +150,6 @@ impl VpLevel {
             Self::L6_0 => Some("6.0"),
             Self::L6_1 => Some("6.1"),
             Self::L6_2 => Some("6.2"),
-            Self::MaxParams => Some("Max"),
         }
     }
 }
@@ -302,8 +298,7 @@ pub struct VpCodecConfigurationRecord {
         note = "Must be 0 for VP8; 0..=3 for VP9 matching bitDepth and chromaSubsampling."
     )]
     pub profile: VpProfile,
-    /// VP codec level code (10*major + minor, 0 for undefined, 255 for maximum parameters).
-    #[wire(note = "Must be 0 (undefined) for VP8; defined VP9 level code or 0/255.")]
+    /// Level code in the VP codec level table. Zero denotes an undefined level.
     pub level: VpLevel,
     /// Bit depth per luma and chroma sample.
     #[wire(

@@ -11,7 +11,8 @@ pub use codec_vp8::vpcc::{
 };
 use wire_codec::cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
 use wire_codec::{
-    DelimitedFields, StructSchema, TextCursor, TextFieldError, TextInspect, WireDecode, WireSchema,
+    DelimitedFields, FieldSpec, InspectLabel, StructSchema, TextCursor, TextFieldError,
+    TextInspect, WireDecode, WireSchema,
 };
 
 use crate::{
@@ -20,8 +21,8 @@ use crate::{
     superframe::split_superframe,
 };
 
-/// Default VP9 level (`L1_0` = `10`) when level is not explicitly signaled out-of-band.
-pub const DEFAULT_VP9_LEVEL: VpLevel = VpLevel::L1_0;
+/// Level used in the absence of a level declaration or coded dimensions.
+pub const DEFAULT_VP9_LEVEL: VpLevel = VpLevel::Undefined;
 
 /// Build a [`VpCodecConfigurationRecord`] from a VP9 [`Vp9Profile`] and [`Vp9IntraFrameInfo`].
 pub fn vpcc_from_vp9_intra_info(
@@ -110,7 +111,7 @@ pub const fn estimate_vp9_level(width: u32, height: u32) -> VpLevel {
     }
 }
 
-/// VP9 codec parameter string (`vp09.PP.LL.DD[.CC[.cp[.tc[.mc[.FF]]]]]`) defined by VP-ISOBMFF.
+/// VP9 codec parameter string (`vp09.PP.LL.DD[.CC.cp.tc.mc.FF]`) defined by VP-ISOBMFF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(
     name = "vp09_codec_string",
@@ -119,7 +120,7 @@ pub const fn estimate_vp9_level(width: u32, height: u32) -> VpLevel {
 )]
 #[wire_transient(
     prefix,
-    doc = "Optional leading 'vp09' ISO-BMFF sample-entry four-character code."
+    doc = "Leading VP9 sample-entry code in a complete codec string."
 )]
 #[wire_transient(
     separator,
@@ -137,7 +138,7 @@ pub struct Vp09CodecStringParams {
         note = "Must be consistent with bit_depth and chroma_subsampling."
     )]
     pub profile: Vp9Profile,
-    /// Two-digit decimal VP9 level code (10..=62, 00 normalized to default level 1.0, or 255).
+    /// Two-digit decimal VP9 level code. 00 indicates an undefined level.
     pub level: VpLevel,
     /// Two-digit decimal sample bit depth (08, 10, or 12).
     #[wire(unit = "bits", values = VpBitDepth)]
@@ -181,11 +182,7 @@ impl From<VpCodecConfigurationRecord> for Vp09CodecStringParams {
     fn from(rec: VpCodecConfigurationRecord) -> Self {
         Self {
             profile: Vp9Profile::from(rec.profile),
-            level: if rec.level == VpLevel::Undefined {
-                DEFAULT_VP9_LEVEL
-            } else {
-                rec.level
-            },
+            level: rec.level,
             bit_depth: rec.bit_depth,
             chroma_subsampling: rec.chroma_subsampling,
             colour_primaries: rec.colour_primaries,
@@ -250,6 +247,24 @@ impl FromStr for Vp09CodecStringParams {
     }
 }
 
+fn decimal_pair<'a, T>(
+    c: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    token: &'a str,
+) -> Vp9CodecResult<T>
+where
+    T: TryFrom<u8> + InspectLabel,
+    Vp9CodecError: From<T::Error>,
+{
+    let root = c.root_str();
+    c.map_decimal_byte(field, token, |v| {
+        if token.len() != 2 {
+            return Err(TextFieldError::invalid(field, root, token).into());
+        }
+        T::try_from(v).map_err(Vp9CodecError::from)
+    })
+}
+
 impl TextInspect for Vp09CodecStringParams {
     type Error = Vp9CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -264,17 +279,11 @@ impl TextInspect for Vp09CodecStringParams {
             c.record_str(f.prefix, prefix);
         }
         let profile = parts.required(c);
-        let profile = c.map_decimal_byte(f.profile, profile, Vp9Profile::try_from_u8)?;
+        let profile = decimal_pair(c, f.profile, profile)?;
         let level = parts.required(c);
-        let level = c.map_decimal_byte(f.level, level, |v| {
-            if v == 0 {
-                Ok(DEFAULT_VP9_LEVEL)
-            } else {
-                VpLevel::try_from_u8(v).map_err(Vp9CodecError::from)
-            }
-        })?;
+        let level = decimal_pair(c, f.level, level)?;
         let depth = parts.required(c);
-        let bit_depth = c.decimal_byte::<_, Self::Error>(f.bit_depth, depth)?;
+        let bit_depth = decimal_pair(c, f.bit_depth, depth)?;
         let mut out = Self {
             profile,
             level,
@@ -282,27 +291,21 @@ impl TextInspect for Vp09CodecStringParams {
             ..Self::default()
         };
         if let Some(token) = parts.next(c) {
-            out.chroma_subsampling =
-                c.decimal_byte::<_, Self::Error>(f.chroma_subsampling, token)?;
-        }
-        if let Some(token) = parts.next(c) {
-            out.colour_primaries = c.decimal_byte::<_, Self::Error>(f.colour_primaries, token)?;
-        }
-        if let Some(token) = parts.next(c) {
-            out.transfer_characteristics =
-                c.decimal_byte::<_, Self::Error>(f.transfer_characteristics, token)?;
-        }
-        if let Some(token) = parts.next(c) {
-            out.matrix_coefficients =
-                c.decimal_byte::<_, Self::Error>(f.matrix_coefficients, token)?;
-        }
-        if let Some(token) = parts.next(c) {
+            out.chroma_subsampling = decimal_pair(c, f.chroma_subsampling, token)?;
+            let token = parts.required(c);
+            out.colour_primaries = decimal_pair(c, f.colour_primaries, token)?;
+            let token = parts.required(c);
+            out.transfer_characteristics = decimal_pair(c, f.transfer_characteristics, token)?;
+            let token = parts.required(c);
+            out.matrix_coefficients = decimal_pair(c, f.matrix_coefficients, token)?;
+            let token = parts.required(c);
             let field = f.video_full_range_flag;
-            out.video_full_range_flag = c.map_decimal_byte(field, token, |v| match v {
-                0 => Ok(false),
-                1 => Ok(true),
-                _ => Err(TextFieldError::invalid(field, root, token)),
-            })?;
+            out.video_full_range_flag =
+                c.map_decimal_byte(field, token, |v| match (token.len(), v) {
+                    (2, 0) => Ok(false),
+                    (2, 1) => Ok(true),
+                    _ => Err(TextFieldError::invalid(field, root, token)),
+                })?;
         }
         parts.finish(c, f.extra)?;
         VpCodecConfigurationRecord::from(out).validate_for(VpCodec::Vp9)?;

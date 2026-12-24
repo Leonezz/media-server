@@ -50,10 +50,7 @@ use super::{Cues, Data, DecodeError, Header, Input, books};
     note = "Fixed class maps 0..=3 to 0, 1, 2, or 4 envelopes; variable class maps 0..=3 to 1..=4 envelopes.",
     doc = "2-bit PS envelope count selector."
 )]
-#[wire_scope(
-    border,
-    doc = "Implementation grouping for one variable PS envelope stop-border entry."
-)]
+#[wire_scope(border, doc = "One variable PS envelope stop-border entry.")]
 #[wire_transient(
     border_position,
     unit = "slots",
@@ -95,7 +92,7 @@ use super::{Cues, Data, DecodeError, Header, Input, books};
 )]
 #[wire_scope(
     parameter,
-    doc = "Implementation grouping for one parameter band's Huffman codeword and reconstructed index."
+    doc = "One parameter band's Huffman codeword and reconstructed index."
 )]
 #[wire_transient(
     bs_codeword,

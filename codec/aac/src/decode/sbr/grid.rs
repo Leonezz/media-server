@@ -42,10 +42,7 @@ use super::{DecodeError, Input};
     note = "Total envelopes (1 + bs_num_rel_0 + bs_num_rel_1) must not exceed 5.",
     doc = "2-bit count of relative envelope borders anchored to the trailing border (FIXVAR and VARVAR frames)."
 )]
-#[wire_scope(
-    relative,
-    doc = "Implementation grouping for one relative envelope border step."
-)]
+#[wire_scope(relative, doc = "One relative envelope border step.")]
 #[wire_transient(
     bs_rel_bord_0,
     unit = "slots",
@@ -63,7 +60,7 @@ use super::{DecodeError, Input};
 )]
 #[wire_scope(
     resolution,
-    doc = "Implementation grouping for one envelope's frequency resolution flag in non-FIXFIX frames."
+    doc = "One envelope's frequency resolution flag in non-FIXFIX frames."
 )]
 #[wire_transient(
     bs_freq_res,

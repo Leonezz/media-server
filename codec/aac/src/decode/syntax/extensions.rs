@@ -29,7 +29,7 @@ use crate::decode::sbr;
 )]
 #[wire_scope(
     data,
-    doc = "Implementation grouping for one byte or chunk inside DSE, FIL fill bytes, or unrecognized extension payloads."
+    doc = "One byte or chunk inside DSE, FIL fill bytes, or unrecognized extension payloads."
 )]
 #[wire_transient(
     data_stream_byte,
@@ -136,7 +136,7 @@ use crate::decode::sbr;
 #[wire_scope(
     band,
     semantics = "4.5.2.14",
-    doc = "Implementation grouping for one DRC band upper-boundary entry."
+    doc = "One DRC band upper-boundary entry."
 )]
 #[wire_transient(
     drc_band_top,
@@ -161,7 +161,7 @@ use crate::decode::sbr;
 #[wire_scope(
     control,
     semantics = "4.5.2.14",
-    doc = "Implementation grouping for one DRC band's sign and gain control pair."
+    doc = "One DRC band's sign and gain control pair."
 )]
 #[wire_transient(
     dyn_rng_sgn,

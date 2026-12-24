@@ -32,10 +32,8 @@ pub enum AudioObjectType {
     /// Harmonic Vector eXcitation Coding speech coding.
     HVXC = 9,
     /// Reserved audio object type code.
-    // The decoder also groups unimplemented assignments 42..=46 here.
-    // Only the six-bit escape field carries those codes on the wire.
     #[inspect(range = 10..=11, value = 18, range = 47..=95, status = reserved)]
-    Reserved(u8), // 10, 11, 18, 42~95
+    Reserved(u8),
     /// Text-To-Speech Interface.
     TTSI = 12,
     /// Structured Audio Main Synthetic.
@@ -94,10 +92,22 @@ pub enum AudioObjectType {
     SMRSimple = 40,
     /// Symbolic Music Representation Main.
     SMRMain = 41,
+    /// Unified Speech and Audio Coding.
+    USAC = 42,
+    /// Spatial Audio Object Coding.
+    SAOC = 43,
+    /// Low-delay MPEG Surround.
+    #[inspect(label = "LD MPEG Surround")]
+    LdMpegSurround = 44,
+    /// Spatial Audio Object Coding Dialogue Enhancement.
+    #[inspect(label = "SAOC-DE")]
+    SaocDe = 45,
+    /// Audio synchronization.
+    #[inspect(label = "Audio Sync")]
+    AudioSync = 46,
 }
 
-/// Six-bit offset following escape code 31. The offset has a different code
-/// space from the five-bit prefix, including assignments unknown to the decoder.
+/// Six-bit offset following escape code 31. The object type is 32 plus this value.
 pub(super) struct AudioObjectTypeExt;
 
 impl InspectValues for AudioObjectTypeExt {
@@ -146,6 +156,32 @@ const fn extended(aot: u64, label: &'static str, summary: &'static str) -> Value
 }
 
 impl AudioObjectType {
+    pub(super) fn check_specific_config(self) -> Result<(), AACCodecError> {
+        match self {
+            Self::USAC | Self::SAOC | Self::LdMpegSurround | Self::SaocDe | Self::AudioSync => {
+                Err(AACCodecError::UnsupportedAudioObjectType(self.into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) const fn has_ep_config(self) -> bool {
+        matches!(
+            self,
+            Self::ERAACLC
+                | Self::ERAACLTP
+                | Self::ERAACScalable
+                | Self::ERTwinVQ
+                | Self::ERBSAC
+                | Self::ERAACLD
+                | Self::ERCELP
+                | Self::ERHVXC
+                | Self::ERHILN
+                | Self::ERParametric
+                | Self::ERAACELD
+        )
+    }
+
     /// Whether the core object in a parsed ASC is AAC. Explicit SBR and PS
     /// signal extensions and are resolved to their underlying object by ASC.
     pub const fn is_aac_core(self) -> bool {
@@ -208,6 +244,11 @@ impl From<AudioObjectType> for u8 {
             AudioObjectType::ERAACELD => 39,
             AudioObjectType::SMRSimple => 40,
             AudioObjectType::SMRMain => 41,
+            AudioObjectType::USAC => 42,
+            AudioObjectType::SAOC => 43,
+            AudioObjectType::LdMpegSurround => 44,
+            AudioObjectType::SaocDe => 45,
+            AudioObjectType::AudioSync => 46,
         }
     }
 }
@@ -255,7 +296,12 @@ impl TryFrom<u8> for AudioObjectType {
             39 => Ok(AudioObjectType::ERAACELD),
             40 => Ok(AudioObjectType::SMRSimple),
             41 => Ok(AudioObjectType::SMRMain),
-            10..=11 | 18 | 42..=95 => Ok(AudioObjectType::Reserved(value)),
+            42 => Ok(AudioObjectType::USAC),
+            43 => Ok(AudioObjectType::SAOC),
+            44 => Ok(AudioObjectType::LdMpegSurround),
+            45 => Ok(AudioObjectType::SaocDe),
+            46 => Ok(AudioObjectType::AudioSync),
+            10..=11 | 18 | 47..=95 => Ok(AudioObjectType::Reserved(value)),
             _ => Err(AACCodecError::UnknownAACObjectTypeId(value)),
         }
     }

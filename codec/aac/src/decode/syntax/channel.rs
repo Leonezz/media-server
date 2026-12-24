@@ -67,7 +67,7 @@ use crate::decode::{
 #[wire_scope(
     ms_mask,
     clause = "4.6.8",
-    doc = "Implementation grouping for one (group, sfb) Mid/Side enable flag when ms_mask_present is 1."
+    doc = "One (group, sfb) Mid/Side enable flag when ms_mask_present is 1."
 )]
 #[wire_transient(
     ms_used,
@@ -85,12 +85,12 @@ use crate::decode::{
 )]
 #[wire_scope(
     group,
-    doc = "Implementation grouping for one window group within section_data, scale_factor_data, or spectral_data."
+    doc = "One window group within section_data, scale_factor_data, or spectral_data."
 )]
 #[wire_scope(
     section,
     clause = "4.6.3",
-    doc = "Implementation grouping for one contiguous codebook section within a window group."
+    doc = "One contiguous codebook section within a window group."
 )]
 #[wire_transient(
     sect_cb,
@@ -102,7 +102,7 @@ use crate::decode::{
 #[wire_scope(
     length_part,
     clause = "4.6.3",
-    doc = "Implementation grouping for one sect_len_incr escape chunk in a section length."
+    doc = "One sect_len_incr escape chunk in a section length."
 )]
 #[wire_transient(
     sect_len_incr,
@@ -128,10 +128,7 @@ use crate::decode::{
     clause = "4.6.3",
     doc = "Differentially coded scalefactors, intensity stereo positions, and PNS noise energies (scale_factor_data())."
 )]
-#[wire_scope(
-    sfb,
-    doc = "Implementation grouping for one scalefactor band within a window group."
-)]
+#[wire_scope(sfb, doc = "One scalefactor band within a window group.")]
 #[wire_transient(
     hcod_sf,
     binary,
@@ -205,7 +202,7 @@ use crate::decode::{
 )]
 #[wire_scope(
     window,
-    doc = "Implementation grouping for one transform window within a scalefactor band of spectral_data()."
+    doc = "One transform window within a scalefactor band of spectral_data()."
 )]
 #[wire_computed(
     codebook,

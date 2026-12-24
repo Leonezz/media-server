@@ -33,7 +33,7 @@ use super::{Bands, DecodeError, Grid, Input, Packet, SbrHeader, tables::DELTAS};
 )]
 #[wire_scope(
     extra,
-    doc = "Implementation grouping for one channel's 4-bit bs_reserved field when bs_data_extra is 1."
+    doc = "One channel's 4-bit bs_reserved field when bs_data_extra is 1."
 )]
 #[wire_transient(
     bs_reserved,
@@ -53,11 +53,11 @@ use super::{Bands, DecodeError, Grid, Input, Packet, SbrHeader, tables::DELTAS};
 )]
 #[wire_scope(
     envelope,
-    doc = "Implementation grouping for one SBR time envelope within sbr_dtdf or sbr_envelope."
+    doc = "One SBR time envelope within sbr_dtdf or sbr_envelope."
 )]
 #[wire_scope(
     noise,
-    doc = "Implementation grouping for one SBR noise-floor time segment within sbr_dtdf or sbr_noise."
+    doc = "One SBR noise-floor time segment within sbr_dtdf or sbr_noise."
 )]
 #[wire_transient(
     bs_df_env,
@@ -74,7 +74,7 @@ use super::{Bands, DecodeError, Grid, Input, Packet, SbrHeader, tables::DELTAS};
 )]
 #[wire_scope(
     band,
-    doc = "Implementation grouping for one frequency band inside sbr_invf, sbr_envelope, sbr_noise, or sbr_sinusoidal_coding."
+    doc = "One frequency band inside sbr_invf, sbr_envelope, sbr_noise, or sbr_sinusoidal_coding."
 )]
 #[wire_transient(
     bs_invf_mode,

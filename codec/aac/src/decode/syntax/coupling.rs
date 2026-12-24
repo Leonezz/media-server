@@ -67,7 +67,7 @@ enum Side {
 )]
 #[wire_scope(
     target,
-    doc = "Implementation grouping for one coupled target element reference in coupling_channel_element()."
+    doc = "One coupled target element reference in coupling_channel_element()."
 )]
 #[wire_transient(
     cc_target_is_cpe,
@@ -100,7 +100,7 @@ enum Side {
 )]
 #[wire_scope(
     gain_list,
-    doc = "Implementation grouping for one target channel's coupling gain list (target 0 uses an implicit unity list)."
+    doc = "One target channel's coupling gain list (target 0 uses an implicit unity list)."
 )]
 #[wire_transient(
     common_gain_element_present,
@@ -111,13 +111,10 @@ enum Side {
     binary,
     doc = "Huffman codeword from codebook 0 encoding a single signed coupling gain index (symbol index minus 60)."
 )]
-#[wire_scope(
-    group,
-    doc = "Implementation grouping for one window group in a per-band coupling gain list."
-)]
+#[wire_scope(group, doc = "One window group in a per-band coupling gain list.")]
 #[wire_scope(
     sfb,
-    doc = "Implementation grouping for one active scalefactor band in a per-band coupling gain list."
+    doc = "One active scalefactor band in a per-band coupling gain list."
 )]
 #[wire_transient(
     dpcm_gain_element,

@@ -206,7 +206,7 @@ struct Element {
 )]
 #[wire_scope(
     element,
-    doc = "Implementation grouping for one syntactic element (id_syn_ele and its body) in raw_data_block()."
+    doc = "One syntactic element (id_syn_ele and its body) in raw_data_block()."
 )]
 #[wire_scope(
     single_channel_element,
