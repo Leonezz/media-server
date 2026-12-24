@@ -4,8 +4,24 @@ use super::{
     Cabac, DecodeError, Frame, Rect, Result, Syntax,
     coding::chroma_qp,
     residual::{Coding, coordinate},
-    trace::{Residual, Scan, Transform, TransformKind},
+    trace::{Residual, ResidualInput, Scan, Transform, TransformKind},
 };
+
+#[derive(Clone, Copy)]
+pub(super) struct ComponentBlock {
+    pub rect: Rect,
+    pub plane: usize,
+    pub mode: Option<u8>,
+    pub bypass: bool,
+}
+
+/// The scratch slice belongs to one transform unit. Luma writes it after
+/// RDPCM and before clipping. Cb and Cr only ever borrow that same slice.
+pub(super) enum CrossComponent<'a> {
+    Off,
+    Store(&'a mut [i32]),
+    Predict { scale: i8, luma: &'a [i32] },
+}
 
 // Equations 8-316 and 8-318–321. Cosine rows are reflections of the
 // first column across the quarter-period, with a separate DC gain.
@@ -116,19 +132,26 @@ impl Frame<'_, '_> {
     pub(super) fn component(
         &mut self,
         c: &mut Cabac<'_>,
-        rect: Rect,
-        plane: usize,
-        mode: Option<u8>,
+        block: ComponentBlock,
         coded: bool,
-        bypass: bool,
+        cross: CrossComponent<'_>,
     ) -> Result<()> {
+        let ComponentBlock {
+            rect,
+            plane,
+            mode,
+            bypass,
+        } = block;
         if let Some(m) = mode {
             self.intra_predict(rect, plane, m, bypass);
         }
         if coded {
             c.group(Syntax::F.residual_coding, plane, |c| {
-                self.residual(c, rect, plane, mode, bypass)
+                self.residual(c, block, cross)
             })?;
+        } else if matches!(cross, CrossComponent::Predict { .. }) {
+            let mut values = [0; 1024];
+            self.add_residual(block, &mut values[..rect.width * rect.height], None, cross)?;
         } else if let Some(w) = &mut self.watch
             && rect.contains(self.image.grid(plane).point(w.point))
         {
@@ -142,11 +165,15 @@ impl Frame<'_, '_> {
     fn residual(
         &mut self,
         c: &mut Cabac<'_>,
-        rect: Rect,
-        plane: usize,
-        mode: Option<u8>,
-        bypass: bool,
+        block: ComponentBlock,
+        cross: CrossComponent<'_>,
     ) -> Result<()> {
+        let ComponentBlock {
+            rect,
+            plane,
+            mode,
+            bypass,
+        } = block;
         let n = rect.width;
         let log = n.ilog2();
         let chroma = usize::from(plane != 0);
@@ -236,7 +263,8 @@ impl Frame<'_, '_> {
             .watch
             .as_ref()
             .is_some_and(|w| rect.contains(grid.point(w.point)));
-        let before = (observe && (rotate || rdpcm.is_some())).then(|| values.to_vec());
+        let modifies = rotate || rdpcm.is_some() || matches!(cross, CrossComponent::Predict { .. });
+        let before = (observe && modifies).then(|| values.to_vec());
         if rotate {
             values.reverse();
         }
@@ -249,31 +277,73 @@ impl Frame<'_, '_> {
                 }
             }
         }
+        let transform = observe.then(|| Transform {
+            kind,
+            qp: (!bypass).then_some(qp),
+            scan,
+            scan_to_raster: scan.to_raster(n),
+            levels,
+            dequantized: (!bypass).then_some(scaled),
+            before_modification: before.as_deref(),
+        });
+        self.add_residual(block, values, transform, cross)
+    }
+
+    fn add_residual(
+        &mut self,
+        block: ComponentBlock,
+        values: &mut [i32],
+        transform: Option<Transform<'_>>,
+        cross: CrossComponent<'_>,
+    ) -> Result<()> {
+        let ComponentBlock { rect, plane, .. } = block;
+        let n = rect.width;
+        let scale = match cross {
+            CrossComponent::Off => None,
+            CrossComponent::Store(luma) => {
+                luma.copy_from_slice(values);
+                None
+            }
+            CrossComponent::Predict { scale, luma } => {
+                // Equation 8-324. The SPS gate requires equal depths.
+                let range = if self.sps.range.extended_precision {
+                    (self.image.bit_depth + 6).max(15)
+                } else {
+                    15
+                };
+                let limit = 1 << range;
+                for (value, &y) in values.iter_mut().zip(luma) {
+                    if !(-limit..limit).contains(&y) || !(-limit..limit).contains(value) {
+                        return Err(DecodeError::Invalid("cross-component residual range"));
+                    }
+                    *value += (i32::from(scale) * y) >> 3;
+                }
+                Some(scale)
+            }
+        };
         let stride = self.image.stride(plane);
+        let grid = self.image.grid(plane);
         let max = self.image.max();
         let pixels = &mut self.image.planes[plane];
+        let input = match scale {
+            Some(scale) => Some(ResidualInput::CrossComponent { scale, transform }),
+            None => transform.map(ResidualInput::Transform),
+        };
         if let Some(w) = &mut self.watch
-            && observe
+            && let Some(input) = input
+            && rect.contains(grid.point(w.point))
         {
             let mut predictor = Vec::with_capacity(n * n);
             for y in rect.y..rect.y + n {
                 let start = y * stride + rect.x;
                 predictor.extend_from_slice(&pixels[start..start + n]);
             }
-            w.observer.residual(Residual::Coded {
+            w.observer.residual(Residual::Applied {
                 c: plane,
                 rect,
-                transform: Transform {
-                    kind,
-                    qp: (!bypass).then_some(qp),
-                    scan,
-                    scan_to_raster: scan.to_raster(n),
-                    levels,
-                    dequantized: (!bypass).then_some(scaled),
-                    before_modification: before.as_deref(),
-                    predictor: &predictor,
-                    residual: values,
-                },
+                input,
+                predictor: &predictor,
+                residual: values,
             });
         }
         for (y, row) in values.chunks_exact(n).enumerate() {

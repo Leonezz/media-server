@@ -1719,6 +1719,45 @@ fn monochrome_seeks_and_point_replay_retain_only_luma() {
 }
 
 #[test]
+fn cross_component_prediction_keeps_luma_contributions_without_fabricating_levels() {
+    let (session, ids) =
+        stream(include_bytes!("../../../codec/hevc/tests/fixtures/cross-inter.h265").as_slice());
+    let mut decoder = analyzer_decode::playback().video();
+    for (index, point, c, expected_scale, local, expected_first) in [
+        (0, (0, 0), 1, 8, false, -1571),
+        (0, (0, 0), 2, -8, false, 1571),
+        (1, (12, 0), 2, -8, true, -233),
+        (1, (12, 8), 1, 2, false, -12),
+        (0, (36, 0), 1, 8, true, 359),
+    ] {
+        let id = ids[index];
+        assert!(decoder.supports_thumbnail(&session, id));
+        let DecodeState::Ready(frame) = decoder.decode_frame(&session, id) else {
+            panic!("missing picture {index}");
+        };
+        let trace = decoder
+            .trace_prediction(&session, id, &frame, point, || false)
+            .unwrap();
+        let y = trace.reconstruction.planes[0].as_ref().unwrap();
+        let chroma = trace.reconstruction.planes[c].as_ref().unwrap();
+        let ResidualSource::CrossComponent { scale, transform } = &chroma.source else {
+            panic!("missing cross-component evidence at {point:?}");
+        };
+        assert_eq!(chroma.rect, y.rect);
+        assert_eq!(*scale, expected_scale);
+        assert_eq!(transform.is_some(), local);
+        assert_eq!(chroma.residual[0], expected_first);
+        let inverse = transform
+            .as_ref()
+            .map(|tx| tx.before_modification.as_ref().unwrap());
+        for (i, &value) in chroma.residual.iter().enumerate() {
+            let from_y = (i32::from(*scale) * y.residual[i]) >> 3;
+            assert_eq!(value, inverse.map_or(0, |v| v[i]) + from_y);
+        }
+    }
+}
+
+#[test]
 fn range_extension_seeks_trace_each_component_at_its_own_coordinates() {
     use analyzer_playback::PlaneLayout::{Yuv422, Yuv444};
     for (data, layout, width, chroma_width) in [

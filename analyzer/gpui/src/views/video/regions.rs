@@ -791,8 +791,15 @@ fn samples(
                 )),
         );
     }
+    if let ResidualSource::CrossComponent { scale, .. } = &block.source {
+        panel = panel.child(note(t!("recon_cross_component", scale = *scale)));
+    }
     match &block.source {
-        ResidualSource::Coded(tx) => {
+        ResidualSource::Coded(tx)
+        | ResidualSource::CrossComponent {
+            transform: Some(tx),
+            ..
+        } => {
             let mut tx_grid = matrices().child(grid(
                 t!("region_coefficients").into_owned(),
                 tx.levels.clone(),

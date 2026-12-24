@@ -198,35 +198,45 @@ impl h::Observer for Probe<'_> {
                 out.coding_unit(r.x, r.y, r.width, ResidualSource::NoTransformTree)
             }
             h::Residual::Uncoded { c, rect: r } => out.uncoded(c, r.x, r.y, r.width, None),
-            h::Residual::Coded {
+            h::Residual::Applied {
                 c,
                 rect,
-                transform: t,
-            } => out.coded(
-                c,
-                area(rect),
-                Transform {
-                    kind: match t.kind {
-                        h::TransformKind::Dct => TransformKind::Dct,
-                        h::TransformKind::Dst => TransformKind::Dst,
-                        h::TransformKind::Skip => TransformKind::TransformSkip,
-                        h::TransformKind::Bypass => TransformKind::TransquantBypass,
+                input,
+                predictor,
+                residual,
+            } => {
+                let transform = |t: h::Transform<'_>| {
+                    Box::new(Transform {
+                        kind: match t.kind {
+                            h::TransformKind::Dct => TransformKind::Dct,
+                            h::TransformKind::Dst => TransformKind::Dst,
+                            h::TransformKind::Skip => TransformKind::TransformSkip,
+                            h::TransformKind::Bypass => TransformKind::TransquantBypass,
+                        },
+                        qp: t.qp,
+                        scan: match t.scan {
+                            h::Scan::Diagonal => Scan::Diagonal,
+                            h::Scan::Horizontal => Scan::Horizontal,
+                            h::Scan::Vertical => Scan::Vertical,
+                        },
+                        scan_to_raster: t.scan_to_raster.to_vec(),
+                        levels: t.levels.to_vec(),
+                        dequantized: t.dequantized.map(<[i32]>::to_vec),
+                        before_modification: t.before_modification.map(<[i32]>::to_vec),
+                    })
+                };
+                let source = match input {
+                    h::ResidualInput::Transform(t) => ResidualSource::Coded(transform(t)),
+                    h::ResidualInput::CrossComponent {
+                        scale,
+                        transform: local,
+                    } => ResidualSource::CrossComponent {
+                        scale,
+                        transform: local.map(transform),
                     },
-                    qp: t.qp,
-                    scan: match t.scan {
-                        h::Scan::Diagonal => Scan::Diagonal,
-                        h::Scan::Horizontal => Scan::Horizontal,
-                        h::Scan::Vertical => Scan::Vertical,
-                    },
-                    scan_to_raster: t.scan_to_raster.to_vec(),
-                    levels: t.levels.to_vec(),
-                    dequantized: t.dequantized.map(<[i32]>::to_vec),
-                    before_modification: t.before_modification.map(<[i32]>::to_vec),
-                },
-                None,
-                t.predictor.to_vec(),
-                t.residual.to_vec(),
-            ),
+                };
+                out.applied(c, area(rect), source, predictor.to_vec(), residual.to_vec());
+            }
         }
     }
 

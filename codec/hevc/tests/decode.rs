@@ -225,6 +225,24 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
             &[0, 3, 2, 1, 4],
             [0x864f0e0fb583043a, 0xf36e364dd11eeb62, 0xd93face421aa84ef],
         ),
+        // HM 20.0 main-RExt with cross-component prediction enabled.
+        // The reconstructed YUV written by HM also matches FFmpeg exactly.
+        (
+            include_bytes!("fixtures/cross-intra.h265").as_slice(),
+            Chroma444,
+            10,
+            (32, 32),
+            &[0, 1, 2],
+            [0xcd705c87d9e71434, 0xdbb0317ea3e98fda, 0x96e6fbdc03c2d3fc],
+        ),
+        (
+            include_bytes!("fixtures/cross-inter.h265").as_slice(),
+            Chroma444,
+            12,
+            (64, 64),
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+            [0x9fbc5d41b0ed9113, 0x609ee2b7a0384e51, 0x12bbe8272c963110],
+        ),
     ] {
         let inputs = pictures(Bytes::from_static(bytes));
         assert_eq!(inputs.len(), pocs.len());
@@ -528,6 +546,21 @@ fn hevc_range_extension_native_planes() {
             17,
             [0x96a30f05735ffc82, 0xb1abcc5d7875ac5e, 0x9fb83451588c6d7a],
         ),
+        (
+            "PERSIST_RPARAM_A_RExt_Sony_3.bit",
+            2,
+            [0x910380a5f4dfa7fd, 0xebac115e2ba2c2ee, 0x4b739be7d456dca7],
+        ),
+        (
+            "QMATRIX_A_RExt_Sony_1.bit",
+            20,
+            [0xae7c09cb37f87351, 0x2add93548127ed22, 0xda4758d825fb4ab1],
+        ),
+        (
+            "SAO_A_RExt_MediaTek_1.bit",
+            8,
+            [0x3d1fef5cb3865c56, 0x8ef6688b636ba259, 0xaeee76c01a24d195],
+        ),
     ] {
         conformance_planes(root.join(name), count, expected);
     }
@@ -566,6 +599,41 @@ fn inspect_first(
         },
     );
     (result, observed.unwrap())
+}
+
+#[test]
+fn cross_component_cabac_bins_remain_attached_to_their_plane() {
+    let input = pictures(Bytes::from_static(include_bytes!(
+        "fixtures/cross-intra.h265"
+    )))
+    .remove(0);
+    let (decoded, tree) = inspect_first(&input, None);
+    decoded.unwrap();
+    let (nal, sets) = &input.0[0];
+    check_nal(&tree, nal, sets);
+    // In the first TU the encoder chose +8 for Cb and -8 for Cr. Both
+    // truncated unary values occupy four bins with no terminating zero.
+    for c in 0..2 {
+        let scope = tree.find_by_path(&format!("cross_comp_pred[{c}]")).unwrap();
+        let bins: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.parent == Some(scope.id))
+            .collect();
+        assert_eq!(bins.len(), 5);
+        for bin in &bins[..4] {
+            assert_eq!(bin.name(), "log2_res_scale_abs_plus1");
+            assert_eq!(bin.value, SyntaxValue::Bool(true));
+        }
+        assert_eq!(bins[4].name(), "res_scale_sign_flag");
+        assert_eq!(bins[4].value, SyntaxValue::Bool(c == 1));
+        let read = bins
+            .iter()
+            .find(|node| node.span.effective_bits > 0)
+            .unwrap();
+        assert_eq!(tree.node_at_bit(read.span.start), BitHit::Node(read.id));
+        assert!(read.span.byte_range().end <= nal.len());
+    }
 }
 
 #[test]

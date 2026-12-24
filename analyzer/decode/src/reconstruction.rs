@@ -3,8 +3,7 @@
 
 use analyzer_core::model::BlockRect;
 use analyzer_playback::reconstruction::{
-    Component, DcGroup, Reconstruction, ReconstructionBlock, ResidualSource, Transform,
-    TransformKind,
+    Component, DcGroup, Reconstruction, ReconstructionBlock, ResidualSource, TransformKind,
 };
 
 use crate::prediction::rect;
@@ -66,12 +65,11 @@ impl ReconstructionCapture {
         });
     }
 
-    pub fn coded(
+    pub fn applied(
         &mut self,
         c: usize,
         rect: BlockRect,
-        transform: Transform,
-        dc: Option<DcGroup>,
+        source: ResidualSource,
         predictor: Vec<u16>,
         residual: Vec<i32>,
     ) {
@@ -79,8 +77,8 @@ impl ReconstructionCapture {
             c,
             ReconstructionBlock {
                 rect,
-                source: ResidualSource::Coded(Box::new(transform)),
-                dc,
+                source,
+                dc: None,
                 predictor,
                 residual,
                 pre_filter: Vec::new(),
@@ -191,7 +189,11 @@ fn verify(block: &ReconstructionBlock, depth: u8, sampling: (u8, u8)) -> Result<
     {
         return Err("Prediction plus residual disagrees with pre-filter samples");
     }
-    if let ResidualSource::Coded(t) = &block.source {
+    if let ResidualSource::Coded(t)
+    | ResidualSource::CrossComponent {
+        transform: Some(t), ..
+    } = &block.source
+    {
         let bypass = t.kind == TransformKind::TransquantBypass;
         if t.levels.len() != len
             || t.dequantized.as_ref().is_some_and(|v| v.len() != len)
@@ -259,7 +261,7 @@ fn valid_scan(scan: &[u16], len: usize, separate_dc: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_playback::reconstruction::Scan;
+    use analyzer_playback::reconstruction::{Scan, Transform};
 
     fn transform() -> Transform {
         Transform {
@@ -313,11 +315,10 @@ mod tests {
         let mut residual = vec![24; 16];
         residual[15] = 32;
         for c in 0..3 {
-            capture.coded(
+            capture.applied(
                 c,
                 rect(0, 0, 4, 4),
-                transform(),
-                None,
+                ResidualSource::Coded(Box::new(transform())),
                 vec![998; 16],
                 residual.clone(),
             );
@@ -345,7 +346,13 @@ mod tests {
                 1 => t.scan_to_raster[4] = 16,
                 _ => t.dequantized = None,
             }
-            capture.coded(c, rect(0, 0, 4, 4), t, None, vec![128; 16], vec![1; 16]);
+            capture.applied(
+                c,
+                rect(0, 0, 4, 4),
+                ResidualSource::Coded(Box::new(t)),
+                vec![128; 16],
+                vec![1; 16],
+            );
             capture.pre_filter(c, &[129u8; 16], 4);
         }
         assert!(capture.finish().planes.iter().all(Result::is_err));

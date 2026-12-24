@@ -1475,6 +1475,8 @@
   "prompt_url": "Enter a live stream URL first",
   "recon_block": "%{depth}-bit · %{width}×%{height} %{component} · Coded origin (%{x}, %{y})%{extra}",
   "recon_block_dc": "Block DC (%{x}, %{y}) = %{value}",
+  "recon_cross_component": "Luma residual × %{scale}/8",
+  "recon_cross_component_only": "The chroma residual comes entirely from the scaled luma residual. This block has no local coefficients.",
   "recon_bypass": "Transform and quantization bypass",
   "recon_clip": "Sum %{sum}, clipped to %{clipped}",
   "recon_coefficient": "Coefficient (%{x}, %{y})",

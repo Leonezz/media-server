@@ -158,6 +158,7 @@ use tables::{LPS_RANGE, NEXT_LPS};
 #[wire_scope(intra_chroma)]
 #[wire_scope(chroma_block)]
 #[wire_scope(chroma_cbf)]
+#[wire_scope(cross_comp_pred)]
 #[wire_scope(transform_unit)]
 #[wire_scope(residual_coding)]
 #[wire_scope(pcm_sample)]
@@ -343,6 +344,26 @@ impl<'a> Cabac<'a> {
     pub fn cbf_cr(&mut self, inc: usize) -> Result<bool> {
         self.arithmetic
             .decision(self.reader, &mut self.models.cbf_cb[inc], Syntax::F.cbf_cr)
+    }
+
+    /// §7.3.8.12, equations 7-79 and 7-80. The scale precedes the
+    /// corresponding chroma residual even when its coded block flag is zero.
+    pub fn cross_component_scale(&mut self, chroma: usize) -> Result<i8> {
+        self.group(Syntax::F.cross_comp_pred, chroma, |c| {
+            let mut magnitude = 0;
+            while magnitude < 4 && c.log2_res_scale_abs_plus1(4 * chroma + magnitude)? {
+                magnitude += 1;
+            }
+            if magnitude == 0 {
+                return Ok(0);
+            }
+            let scale = 1 << (magnitude - 1);
+            Ok(if c.res_scale_sign_flag(chroma)? {
+                -scale
+            } else {
+                scale
+            })
+        })
     }
 
     /// Bypass bins are the quotient in a fixed-range division (§9.3.4.3.4).
