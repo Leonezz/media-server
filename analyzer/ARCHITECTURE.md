@@ -198,6 +198,10 @@ flowchart TD
    packet, header phase and granule clock. A chain starts a new track.
    Inspection and playback gather only that packet's original byte ranges,
    even when other streams occupy intervening pages.
+   MP4 and Matroska preserve ProRes and E-AC-3 as file track descriptions.
+   The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
+   each selected entry before writing a clip. These local descriptions do not
+   extend the server transport registry.
 2. **Publish.** [`SessionBuilder`](inputs/src/builder.rs) consumes a recording with `finish` or
    publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](inputs/src/doctor.rs)
    checks frames and packets. The builder links issues to the related entities and builds or
@@ -760,6 +764,13 @@ positions. Distinguish coded padding from boundary extension. Show interpolation
 support only when the decoder exposes it. Keep native-depth samples and signed
 residuals separate from 8-bit previews and overlay textures.
 
+[ProRes](decode/src/prores.rs) pictures carry their own headers. MOV stores
+a complete frame while Matroska stores the body following the size and
+signature. Resolve slice offsets against the stored representation. For a
+field picture, map each source row to its display parity before matching a
+pixel or checking a reconstructed block. Keep the alpha plane at its own
+depth. Only the display conversion scales it to eight bits.
+
 The decoder preserves the active coded colour description. The input reader
 exposes the colour declaration for the exact sample description. Playback
 resolves missing fields and owns range expansion, gamut conversion and HDR
@@ -1064,6 +1075,13 @@ Decode in source order within the same track, source generation, configuration
 and continuous run. Reset history on a boundary, cancellation or failure.
 Warm-up output is private to the decoder. An unsatisfied dependency is reported
 at the affected record. Never insert synthetic samples into measured data.
+
+[E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes
+together. Count blocks in the primary independent service once. Additional
+services and dependent substreams are addressable for inspection but do not
+extend the clock or add channels to the primary PCM. The MP4 reader checks
+the signalled configuration and flags partial six-block samples. The raw
+reader can change block count without resetting decoder overlap.
 
 A field that needs decoder history expands in place. The worker restores
 prerequisites on a private cursor and returns a page for the requested unit.
