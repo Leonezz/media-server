@@ -379,6 +379,62 @@ mod tests {
     }
 
     #[test]
+    fn current_picture_chroma_reaches_each_unfiltered_tap_without_a_frame_cycle() {
+        let bytes = include_bytes!("../../../codec/hevc/tests/fixtures/scc-ibc-delay.h265");
+        let input = ByteSource::from_bytes("copy.h265", bytes.as_slice().into());
+        let session =
+            analyzer_inputs::Inputs::from_source(input, analyzer_inputs::formats::HEVC_ANNEX_B)
+                .unwrap();
+        let id = session
+            .frames
+            .iter()
+            .find(|f| session.picture_references(f.id).is_some())
+            .unwrap()
+            .id;
+        assert!(
+            !session
+                .reference_dependents(id)
+                .iter()
+                .any(|&other| other == id)
+        );
+        let mut cursor = analyzer_decode::playback().video();
+        let state = cursor.decode_frame(&session, id);
+        let trace = cursor
+            .trace_prediction(&session, id, state.frame().unwrap(), (0, 24), || false)
+            .unwrap();
+        let graph = trace_dependencies(
+            analyzer_decode::playback(),
+            &session,
+            &trace,
+            Component::Cb,
+            Limits {
+                depth: 1,
+                probes: 8,
+                ..Limits::default()
+            },
+            || false,
+        )
+        .unwrap();
+        let copy = &graph.nodes[0].operations[0];
+        assert_eq!(copy.edges.len(), 4);
+        for edge in &copy.edges {
+            let Link::Node(index) = edge.link else {
+                panic!("unresolved copy tap {edge:?}")
+            };
+            let tap = &graph.nodes[index];
+            assert_eq!(
+                tap.address,
+                Address {
+                    frame: id,
+                    at: edge.read.at,
+                    stage: Stage::PreFilter
+                }
+            );
+            assert_eq!(tap.value, edge.read.value);
+        }
+    }
+
+    #[test]
     fn traversal_follows_active_slots_and_stops_at_pre_filter_for_intra() {
         let (session, trace) = fixture(5, (32, 32));
         let limits = Limits {

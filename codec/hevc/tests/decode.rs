@@ -792,6 +792,31 @@ fn full_resolution_chroma_preserves_the_original_slice_header() {
 fn screen_content_uses_active_tools_instead_of_a_profile_gate() {
     for (data, count, expected) in [
         (
+            include_bytes!("fixtures/scc-tools.h265").as_slice(),
+            1,
+            [0x317f63d255ee3f5d, 0x36a17559ebf3a37d, 0x4fe2ba1f9820020d],
+        ),
+        (
+            include_bytes!("fixtures/scc-ibc-delay.h265").as_slice(),
+            5,
+            [0x7d2e7830fdb918cb, 0xd59350447e7bd639, 0xb62145eb5edfcb8d],
+        ),
+        (
+            include_bytes!("fixtures/scc-ibc-palette.h265").as_slice(),
+            1,
+            [0x19447d47e356854f, 0x9028fccf5f06c9ad, 0x56c825faa4f2e200],
+        ),
+        (
+            include_bytes!("fixtures/scc-ibc-422.h265").as_slice(),
+            1,
+            [0x51a9633a4fdd676e, 0xa4721f2eec3e6a8a, 0x20e9527789f618de],
+        ),
+        (
+            include_bytes!("fixtures/scc-ibc-wpp.h265").as_slice(),
+            1,
+            [0x5ce1c2d866591295, 0xbd8d2d27fc567eaf, 0x71699e9044ced7e2],
+        ),
+        (
             include_bytes!("fixtures/scc-palette-mono.h265").as_slice(),
             2,
             [0xb517b9dce50cf4a5, 0xcbf29ce484222325, 0xcbf29ce484222325],
@@ -917,27 +942,6 @@ fn screen_content_signals_motion_precision_only_in_adaptive_inter_slices() {
             }
         }
     }
-}
-
-#[test]
-fn screen_content_keeps_valid_parameters_for_unsupported_picture_tools() {
-    let inputs = pictures(Bytes::from_static(include_bytes!(
-        "fixtures/scc-tools.h265"
-    )));
-    let input = &inputs[0];
-    let (nal, sets) = &input.0[0];
-    let (parsed, offset) = sets.slice_and_data(nal).unwrap();
-    assert!(offset > 2 && offset < nal.len());
-    assert!(
-        !sets
-            .decoder_parameters(parsed.pps_id)
-            .unwrap()
-            .supports_reconstruction
-    );
-    assert!(matches!(
-        input.decode(&mut Decoder::default(), 0, Capture::default()),
-        Err(DecodeError::Unsupported(_))
-    ));
 }
 
 #[test]

@@ -116,6 +116,7 @@ pub(super) fn same_picture(first: &SliceSegment, next: &SliceSegment) -> bool {
         && first.nal_type == next.nal_type
         && first.temporal_id == next.temporal_id
         && first.pps_id == next.pps_id
+        && first.pps == next.pps
         && first.sps == next.sps
         && first.independent.as_ref().is_some_and(|reference| {
             next.independent.as_ref().is_none_or(|slice| {

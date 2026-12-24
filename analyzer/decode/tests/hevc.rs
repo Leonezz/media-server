@@ -885,7 +885,7 @@ fn small_merge_suppresses_l1_but_bipredicted_amvp_infers_its_zero_difference() {
                 selected,
                 candidates,
                 suppressed_l1,
-                integer_mv: false,
+                integer_mv: [false, false],
             } = unit.decision
             else {
                 panic!("expected merge")
@@ -900,7 +900,11 @@ fn small_merge_suppresses_l1_but_bipredicted_amvp_infers_its_zero_difference() {
             assert_eq!(unit.motion, [candidates[selected].motion[0], None]);
             assert_eq!(reads.groups.len(), 1);
         } else {
-            let Decision::Amvp([Some(a), Some(b)]) = unit.decision else {
+            let Decision::Amvp {
+                lists: [Some(a), Some(b)],
+                suppressed_l1: false,
+            } = unit.decision
+            else {
                 panic!("expected AMVP")
             };
             assert!(!a.inferred_zero && b.inferred_zero);
@@ -929,7 +933,11 @@ fn trace_asymmetric_prediction_distinguishes_the_two_units_in_one_cu() {
     assert_eq!((first.unit.index, second.unit.index), (0, 1));
     assert_eq!((first.unit.rect.height, second.unit.rect.height), (12, 4));
     assert_eq!(second.unit.rect.y, 12);
-    let Decision::Amvp([Some(p), None]) = second.unit.decision else {
+    let Decision::Amvp {
+        lists: [Some(p), None],
+        suppressed_l1: false,
+    } = second.unit.decision
+    else {
         panic!("AMVP")
     };
     assert_eq!(
@@ -1077,7 +1085,14 @@ fn trace_translation_preserves_amvp_merge_slots_and_intra_mode_after_seeks() {
                         .intra_mode
                 );
             }
-            (1, (0, 0), Decision::Amvp([Some(mvp), None])) => {
+            (
+                1,
+                (0, 0),
+                Decision::Amvp {
+                    lists: [Some(mvp), None],
+                    suppressed_l1: false,
+                },
+            ) => {
                 assert_eq!(mvp.candidates[mvp.selected].1, [0, 0]);
                 assert_eq!(mvp.difference, [-16, -8]);
             }
@@ -2117,14 +2132,14 @@ fn screen_content_integer_vectors_keep_their_units_during_point_replay() {
                 assert_eq!((mv.dx & 3, mv.dy & 3), (0, 0));
             }
             match unit.decision {
-                Decision::Amvp(lists) => {
+                Decision::Amvp { lists, .. } => {
                     for item in lists.into_iter().flatten() {
                         assert!(item.integer_mv);
                         saw_mvd |= item.difference != [0, 0];
                     }
                 }
                 Decision::Merge { integer_mv, .. } => {
-                    assert!(integer_mv);
+                    assert_eq!(integer_mv, [true, true]);
                     saw_merge = true;
                 }
                 _ => {}
@@ -2132,14 +2147,96 @@ fn screen_content_integer_vectors_keep_their_units_during_point_replay() {
         }
     }
     assert!(saw_mvd && saw_merge, "AMVP {saw_mvd}, merge {saw_merge}");
+}
+
+#[test]
+fn current_picture_slots_and_chroma_taps_survive_seek_and_replay() {
+    use analyzer_playback::dependencies::Stage;
     let (session, ids) =
-        stream(include_bytes!("../../../codec/hevc/tests/fixtures/scc-tools.h265").as_slice());
-    assert_eq!(ids.len(), 1);
-    assert!(!cursor.supports_thumbnail(&session, ids[0]));
-    assert!(matches!(
-        cursor.decode_frame(&session, ids[0]),
-        DecodeState::Undecodable { .. }
-    ));
+        stream(include_bytes!("../../../codec/hevc/tests/fixtures/scc-ibc-delay.h265").as_slice());
+    assert_eq!(ids.len(), 5);
+    let playback = analyzer_decode::playback();
+    let mut cursor = playback.video();
+    for (index, &id) in ids.iter().enumerate().rev() {
+        assert!(cursor.supports_thumbnail(&session, id));
+        let DecodeState::Ready(frame) = cursor.decode_frame(&session, id) else {
+            panic!("missing IBC frame")
+        };
+        let DecodeState::Ready(thumb) = cursor.decode_thumbnail(&session, id, || false) else {
+            panic!("missing IBC thumbnail")
+        };
+        assert_eq!(frame.planes, thumb.planes);
+        let picture = session.picture_references(id).unwrap();
+        assert_eq!(picture.missing_slot_count(), 0);
+        assert_eq!(picture.slices[0].lists[0].last(), Some(&Some(id)));
+        let at = if index == 2 { (48, 0) } else { (32, 0) };
+        let trace = cursor
+            .trace_prediction(&session, id, &frame, at, || false)
+            .unwrap();
+        let mv = trace.unit.motion[0].unwrap();
+        assert_eq!((mv.slot(), mv.dx, mv.dy), (index, -128, 0));
+        let obs =
+            Observation::from_trace(&session, &trace, Component::Y, Stage::Output, 0).unwrap();
+        assert_eq!(obs.issue, None);
+        let input = &obs.operations[0];
+        assert!(
+            matches!(input.kind,InputKind::Inter{list:0,slot,frame,before_filter:true,..} if slot==index && frame==id)
+        );
+        assert_eq!(input.input_stage, Stage::PreFilter);
+        assert_eq!(input.edges.len(), 1);
+        let (source, _) = obs.source(input, input.edges[0].read);
+        assert_eq!(
+            (source.frame, source.at, source.stage),
+            (id, (at.0 - 32, 0), Stage::PreFilter)
+        );
+    }
+    for (bytes, at, offset, phase) in [
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/scc-ibc-delay.h265").as_slice(),
+            (0, 24),
+            [0, -44],
+            [0, 4],
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/scc-ibc-422.h265").as_slice(),
+            (0, 8),
+            [20, -16],
+            [4, 0],
+        ),
+    ] {
+        let (session, ids) = stream(bytes);
+        let id = ids[0];
+        let DecodeState::Ready(frame) = cursor.decode_frame(&session, id) else {
+            panic!("missing chroma frame")
+        };
+        let trace = cursor
+            .trace_prediction(&session, id, &frame, at, || false)
+            .unwrap();
+        for component in [Component::Cb, Component::Cr] {
+            let obs =
+                Observation::from_trace(&session, &trace, component, Stage::Output, 0).unwrap();
+            assert_eq!(obs.issue, None);
+            let input = &obs.operations[0];
+            assert!(
+                matches!(input.kind,InputKind::Inter{motion_qpel,phase:p,denominator:8,before_filter:true,..} if p==phase && motion_qpel==offset)
+            );
+            assert_eq!(input.edges.len(), 4);
+            for edge in &input.edges {
+                let (address, _) = obs.source(input, edge.read);
+                assert_eq!(address.stage, Stage::PreFilter);
+                let source = frame
+                    .visible_luma(component, obs.geometry.crop, address.at)
+                    .unwrap();
+                let origin = cursor
+                    .trace_prediction(&session, id, &frame, source, || false)
+                    .unwrap();
+                let read =
+                    Observation::from_trace(&session, &origin, component, Stage::PreFilter, 1)
+                        .unwrap();
+                assert_eq!((read.address, read.value), (address, edge.read.value));
+            }
+        }
+    }
 }
 
 #[test]

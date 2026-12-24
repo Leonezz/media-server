@@ -94,7 +94,7 @@ fn matches_cell(unit: &PredictionUnit, block: VideoBlock) -> bool {
             kind: MotionMethod::Inter,
             ..
         }
-        | Decision::Amvp(_) => block.mode == Prediction::Inter,
+        | Decision::Amvp { .. } => block.mode == Prediction::Inter,
         Decision::NeighborPrediction {
             kind: MotionMethod::Skip { .. },
             ..
@@ -169,6 +169,12 @@ fn consistent(unit: &PredictionUnit) -> bool {
     {
         return false;
     }
+    // The nominal 8×8 restriction includes the asymmetric partitions
+    // of a 16×16 CU. Their actual prediction rectangles are not square.
+    let nominal_8 = matches!(
+        (unit.rect.width, unit.rect.height),
+        (8, 8) | (4 | 12, 16) | (16, 4 | 12)
+    );
     match &unit.decision {
         Decision::Intra {
             selected,
@@ -197,14 +203,16 @@ fn consistent(unit: &PredictionUnit) -> bool {
                 return false;
             };
             let mut mv = chosen.motion;
-            if *integer_mv {
-                for m in mv.iter_mut().flatten() {
+            for (motion, integer) in mv.iter_mut().zip(integer_mv) {
+                if let Some(m) = motion
+                    && *integer
+                {
                     m.dx &= !3;
                     m.dy &= !3;
                 }
             }
             if *suppressed_l1 {
-                if !matches!((unit.rect.width, unit.rect.height), (4, 8) | (8, 4))
+                if (!nominal_8 && !matches!((unit.rect.width, unit.rect.height), (4, 8) | (8, 4)))
                     || mv.contains(&None)
                 {
                     return false;
@@ -213,19 +221,28 @@ fn consistent(unit: &PredictionUnit) -> bool {
             }
             mv == unit.motion
         }
-        Decision::Amvp(lists) => (0..2).all(|i| match (lists[i], vectors[i]) {
-            (None, None) => true,
-            (Some(p), Some(mv)) => p.candidates.get(p.selected).is_some_and(|&(_, v)| {
-                let expected = if p.integer_mv {
-                    add(v.map(|c| c & !3), p.difference.map(|d| d.wrapping_mul(4)))
-                } else {
-                    add(v, p.difference)
-                };
-                expected == mv
-                    && (!p.inferred_zero || (i == 1 && active[0] && p.difference == [0, 0]))
-            }),
-            _ => false,
-        }),
+        Decision::Amvp {
+            lists,
+            suppressed_l1,
+        } => {
+            (!*suppressed_l1 || (nominal_8 && active == [true, false] && lists[1].is_some()))
+                && (0..2).all(|i| match (lists[i], vectors[i]) {
+                    (Some(p), None) if *suppressed_l1 && i == 1 => {
+                        p.selected < 2 && (!p.inferred_zero || p.difference == [0, 0])
+                    }
+                    (None, None) => true,
+                    (Some(p), Some(mv)) => p.candidates.get(p.selected).is_some_and(|&(_, v)| {
+                        let expected = if p.integer_mv {
+                            add(v.map(|c| c & !3), p.difference.map(|d| d.wrapping_mul(4)))
+                        } else {
+                            add(v, p.difference)
+                        };
+                        expected == mv
+                            && (!p.inferred_zero || (i == 1 && active[0] && p.difference == [0, 0]))
+                    }),
+                    _ => false,
+                })
+        }
         Decision::NeighborPrediction { kind, lists } => {
             let slots = unit.motion.map(|m| m.map(|v| v.ref_idx));
             match kind {

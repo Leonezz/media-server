@@ -93,9 +93,12 @@ pub enum Decision {
         selected: usize,
         candidates: Vec<Candidate>,
         suppressed_l1: bool,
-        integer_mv: bool,
+        integer_mv: [bool; 2],
     },
-    Amvp([Option<Predictor>; 2]),
+    Amvp {
+        lists: [Option<Predictor>; 2],
+        suppressed_l1: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -209,6 +212,7 @@ pub enum Inputs<'a> {
         list: usize,
         motion: Motion,
         frame: u32,
+        before_filter: bool,
         image: &'a Image,
         phase: [u8; 2],
         interpolated: i32,

@@ -143,15 +143,21 @@ impl h::Observer for Probe<'_> {
                     })
                     .collect(),
             },
-            h::Decision::Amvp(lists) => Decision::Amvp(lists.map(|item| {
-                item.map(|p| Amvp {
-                    candidates: p.candidates.map(|(src, v)| (origin(src), v)),
-                    selected: p.selected,
-                    difference: p.mvd,
-                    integer_mv: p.integer_mv,
-                    inferred_zero: p.inferred_zero,
-                })
-            })),
+            h::Decision::Amvp {
+                lists,
+                suppressed_l1,
+            } => Decision::Amvp {
+                suppressed_l1,
+                lists: lists.map(|item| {
+                    item.map(|p| Amvp {
+                        candidates: p.candidates.map(|(src, v)| (origin(src), v)),
+                        selected: p.selected,
+                        difference: p.mvd,
+                        integer_mv: p.integer_mv,
+                        inferred_zero: p.inferred_zero,
+                    })
+                }),
+            },
         };
         if matches!(
             decision,
@@ -339,6 +345,7 @@ fn record_inputs(inputs: &mut crate::dependencies::InputCapture, c: usize, reads
             list,
             motion,
             frame,
+            before_filter,
             image,
             phase,
             interpolated,
@@ -361,6 +368,7 @@ fn record_inputs(inputs: &mut crate::dependencies::InputCapture, c: usize, reads
                     list,
                     slot: usize::from(motion.index),
                     frame: FrameId(frame),
+                    before_filter,
                     geometry: geometry(image.width, image.height, image.crop),
                     motion_qpel: motion.mv,
                     phase,
@@ -476,6 +484,7 @@ mod tests {
                     mv: [-4, -8],
                 },
                 frame: 11,
+                before_filter: false,
                 image: &image,
                 phase: [4, 0],
                 interpolated: -71,

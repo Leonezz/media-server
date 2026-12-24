@@ -169,6 +169,7 @@ fn input(source: Source, rows: decode::Rows) -> Result<InputKind, VideoIssue> {
             denominator,
             interpolated: i32::from(interpolated),
             fractional_bits: 0,
+            before_filter: false,
         },
         Source::Deblock {
             vertical,

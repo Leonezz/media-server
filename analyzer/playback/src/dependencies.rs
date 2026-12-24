@@ -138,6 +138,8 @@ pub enum InputKind {
         list: usize,
         slot: usize,
         frame: FrameId,
+        /// A same-picture block copy reads reconstructed samples before filtering.
+        before_filter: bool,
         geometry: PictureGeometry,
         motion_qpel: [i16; 2],
         phase: [u8; 2],
@@ -374,6 +376,10 @@ impl Observation {
         let mut operations = Vec::new();
         for group in &plane.groups {
             let input_stage = match group.kind {
+                InputKind::Inter {
+                    before_filter: true,
+                    ..
+                } => Stage::PreFilter,
                 InputKind::Inter { .. } => Stage::Output,
                 InputKind::Intra { .. } => Stage::PreFilter,
                 InputKind::Deblock { order, after, .. } => {

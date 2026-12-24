@@ -141,12 +141,15 @@ pub enum Decision {
     Merge {
         selected: usize,
         candidates: Vec<MergeCandidate>,
-        /// Bi-prediction is restricted for 4×8 and 8×4 luma units.
+        /// Small luma units can suppress L1 after candidate selection.
         suppressed_l1: bool,
-        /// Only the selected candidate is converted to integer precision.
-        integer_mv: bool,
+        /// Applied independently to the selected candidate in each list.
+        integer_mv: [bool; 2],
     },
-    Amvp([Option<Amvp>; 2]),
+    Amvp {
+        lists: [Option<Amvp>; 2],
+        suppressed_l1: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

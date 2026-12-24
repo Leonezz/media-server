@@ -484,6 +484,7 @@
   "dep_horizontal": "Horizontal %{taps}",
   "dep_implicit": " · Implicit weight %{weight} / 64",
   "dep_input": "Filter input",
+  "dep_block_copy": "Intra block copy · Before filtering",
   "dep_integer": "Integer pixel",
   "dep_interpolation": "%{stage} · Taps: %{taps} · MV (%{dx}, %{dy})/4 · Interpolated %{value}%{weight}",
   "dep_intra": "Intra %{width}×%{height} · Mode %{mode}",

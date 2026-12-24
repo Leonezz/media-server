@@ -25,8 +25,7 @@ const CHROMA: [[i16; 4]; 8] = [
     [-2, 10, 58, -2],
 ];
 
-struct Source<'a> {
-    image: &'a Image,
+struct Source {
     frame: u32,
     motion: Motion,
     phase: [u8; 2],
@@ -37,8 +36,8 @@ struct Source<'a> {
     height: usize,
 }
 
-impl<'a> Source<'a> {
-    fn new(image: &'a Image, frame: u32, motion: Motion, plane: usize) -> Self {
+impl Source {
+    fn new(image: &Image, frame: u32, motion: Motion, plane: usize) -> Self {
         let grid = image.grid(plane);
         // Vectors are in quarter luma samples. Chroma interpolation uses
         // eighth-sample phases even on axes without subsampling.
@@ -60,7 +59,6 @@ impl<'a> Source<'a> {
             }
         });
         Self {
-            image,
             frame,
             motion,
             phase,
@@ -72,14 +70,14 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn sample(&self, x: usize, y: usize, mut taps: Option<&mut Vec<Tap>>) -> i32 {
-        let source = &self.image.planes[self.plane];
+    fn sample(&self, image: &Image, x: usize, y: usize, mut taps: Option<&mut Vec<Tap>>) -> i32 {
+        let source = &image.planes[self.plane];
         let ax = x as i32 + self.origin[0];
         let ay = y as i32 + self.origin[1];
         if self.phase == [0; 2] && taps.is_none() {
             let xx = ax.clamp(0, self.width as i32 - 1) as usize;
             let yy = ay.clamp(0, self.height as i32 - 1) as usize;
-            return i32::from(source[yy * self.width + xx]) << (14 - self.image.bit_depth);
+            return i32::from(source[yy * self.width + xx]) << (14 - image.bit_depth);
         }
         let [horizontal, vertical] = self.weights;
         let left = ax - (horizontal.len() as i32 - 1) / 2;
@@ -111,7 +109,7 @@ impl<'a> Source<'a> {
                     });
                 }
             }
-            sum += (row >> (self.image.bit_depth - 8)) * i32::from(v);
+            sum += (row >> (image.bit_depth - 8)) * i32::from(v);
         }
         sum >> 6
     }
@@ -128,7 +126,7 @@ impl Frame<'_, '_> {
             let Some(m) = motion[list] else {
                 return Ok(None);
             };
-            let (reference, _) = self.reference(self.segment, list, usize::from(m.index))?;
+            let reference = self.reference(self.segment, list, usize::from(m.index))?;
             Ok(Some((reference, m)))
         };
         let refs = [references(0)?, references(1)?];
@@ -137,7 +135,9 @@ impl Frame<'_, '_> {
         for plane in 0..self.image.component_count() {
             let grid = self.image.grid(plane);
             let area = grid.component(rect);
-            let sources = refs.map(|item| item.map(|(r, m)| Source::new(&r.image, r.id, m, plane)));
+            let sources = refs.map(|item| {
+                item.map(|(r, m)| (r, Source::new(r.image(&self.image), r.id(), m, plane)))
+            });
             let stride = self.image.stride(plane);
             let mut shift = precision;
             let mut factors = [1; 2];
@@ -165,10 +165,13 @@ impl Frame<'_, '_> {
                     let observe = selected == Some((x, y));
                     let mut value = bias;
                     for (list, src) in sources.iter().enumerate() {
-                        let Some(src) = src else {
+                        let Some((reference, src)) = src else {
                             continue;
                         };
-                        let interpolated = src.sample(x, y, observe.then_some(&mut taps));
+                        // A current-picture reference borrows only for this read.
+                        // Availability and non-overlap were checked per partition.
+                        let image = reference.image(&self.image);
+                        let interpolated = src.sample(image, x, y, observe.then_some(&mut taps));
                         value += factors[list] * interpolated;
                         if observe && let Some(w) = &mut self.watch {
                             w.observer.inputs(
@@ -177,7 +180,11 @@ impl Frame<'_, '_> {
                                     list,
                                     motion: src.motion,
                                     frame: src.frame,
-                                    image: src.image,
+                                    before_filter: matches!(
+                                        reference,
+                                        super::PredictionRef::Current { .. }
+                                    ),
+                                    image,
                                     phase: src.phase,
                                     interpolated,
                                     fractional_bits: precision,
@@ -231,8 +238,8 @@ mod tests {
                         assert_eq!(src.phase, [fx as u8, fy as u8]);
                         for coordinate in [0, stride / 2, stride - 1] {
                             let mut taps = Vec::new();
-                            let value = src.sample(coordinate, coordinate, Some(&mut taps));
-                            assert_eq!(src.sample(coordinate, coordinate, None), value);
+                            let value = src.sample(&image, coordinate, coordinate, Some(&mut taps));
+                            assert_eq!(src.sample(&image, coordinate, coordinate, None), value);
                             // Independently reconstruct the two rounding stages from
                             // the reported input coordinates and signed coefficients.
                             let mut acc = 0i64;
@@ -276,7 +283,7 @@ mod tests {
                 mv: [2, 0],
             };
             let src = Source::new(&image, 1, motion, 0);
-            assert_eq!(src.sample(4, 4, None), -704);
+            assert_eq!(src.sample(&image, 4, 4, None), -704);
         }
     }
 }

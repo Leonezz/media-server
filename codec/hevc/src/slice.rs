@@ -82,8 +82,6 @@ pub(crate) fn reconstruction_limit(sps: &SliceSps, pps: &SlicePps) -> Option<&'s
         Some("sample format or bit depth")
     } else if pps.screen.check(&sps.sps, &sps.screen).is_err() {
         Some("inconsistent screen content parameters")
-    } else if pps.screen.current {
-        Some("intra block copy")
     } else if pps.cross_component_prediction_enabled_flag
         && sps.sps.chroma_format_idc != HevcChromaFormatIdc::Chroma444
     {

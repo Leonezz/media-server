@@ -484,6 +484,7 @@
   "dep_horizontal": "水平 %{taps}",
   "dep_implicit": " · 隐式权重 %{weight} / 64",
   "dep_input": "滤波输入",
+  "dep_block_copy": "帧内块复制 · 滤波前",
   "dep_integer": "整像素",
   "dep_interpolation": "%{stage} · %{taps} 个抽头 · MV (%{dx}, %{dy})/4 · 插值 %{value}%{weight}",
   "dep_intra": "帧内 %{width}×%{height} · 模式 %{mode}",

@@ -110,6 +110,7 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
             list,
             slot,
             frame,
+            before_filter,
             phase: [fx, fy],
             denominator,
             interpolated,
@@ -139,7 +140,11 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
             let weight = weight(current.weighting, list, graph.component);
 
             (
-                format!("L{list}[{slot}] → #{}", frame.0),
+                if before_filter {
+                    format!("L{list}[{slot}] · {}", t!("dep_block_copy"))
+                } else {
+                    format!("L{list}[{slot}] → #{}", frame.0)
+                },
                 t!(
                     "dep_interpolation",
                     stage = phase,

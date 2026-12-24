@@ -496,6 +496,15 @@ pub(crate) struct SlicePps {
 }
 
 impl SlicePps {
+    /// (7-40) Current-picture prediction uses unfiltered samples. When
+    /// loop filters can change them, the standard counts both versions.
+    pub(crate) fn two_versions(&self, sps: &SliceSps) -> bool {
+        self.screen.current
+            && (sps.sample_adaptive_offset_enabled_flag
+                || !self.pps_deblocking_filter_disabled_flag
+                || self.deblocking_filter_override_enabled_flag)
+    }
+
     /// H.265 §7.3.2.3.1. The PPS can arrive before its SPS, so use the
     /// widest supported bounds for values depending on bit depth or CTB size.
     pub(crate) fn decode_rbsp<C: BitCursor>(b: &mut C) -> HevcCodecResult<Self> {

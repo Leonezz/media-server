@@ -168,7 +168,7 @@ fn method(trace: &PredictionTrace) -> Cow<'static, str> {
             MotionMethod::TemporalDirect if skip => t!("mv_skip_time"),
             MotionMethod::TemporalDirect => t!("mv_direct_time"),
         },
-        Decision::Amvp(_) => "AMVP".into(),
+        Decision::Amvp { .. } => "AMVP".into(),
         Decision::Merge { .. } if skip => t!("mv_skip_merge"),
         Decision::Merge { .. } => t!("mv_merge"),
     }
@@ -269,15 +269,23 @@ fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
                 g.row(format!("[{i}] {}", origin(c.origin)), vectors.join(" · "))
                     .selected = *selected == i;
             }
-            if *integer_mv {
-                g.row(t!("mv_constraint"), t!("mv_integer_merge"));
+            for (list, &integer) in integer_mv.iter().enumerate() {
+                if integer && trace.unit.motion[list].is_some() {
+                    g.row(
+                        format!("L{list} · {}", t!("mv_constraint")),
+                        t!("mv_integer_merge"),
+                    );
+                }
             }
             if *suppressed_l1 {
                 g.row(t!("mv_constraint"), t!("mv_no_l1"));
             }
             groups.push(g);
         }
-        Decision::Amvp(lists) => {
+        Decision::Amvp {
+            lists,
+            suppressed_l1,
+        } => {
             for (list, p) in lists.iter().enumerate() {
                 let Some(p) = p else { continue };
                 let mut g = DecisionGroup::new(t!("mv_predictors", list = list).into_owned());
@@ -296,6 +304,9 @@ fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
                     "MVD".into()
                 };
                 g.row(label, format!("({x}, {y}){suffix}"));
+                if list == 1 && *suppressed_l1 {
+                    g.row(t!("mv_constraint"), t!("mv_no_l1"));
+                }
                 groups.push(g);
             }
         }

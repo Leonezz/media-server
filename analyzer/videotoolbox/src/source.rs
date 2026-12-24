@@ -205,6 +205,8 @@ impl<'a> Request<'a> {
                     if picture.skipped_rasl()
                         || decode_start.is_none()
                         || picture.missing_slot_count() != 0
+                        // The native decoder retains pre-filter pixels for SCC block copy.
+                        || picture.slots().any(|slot| *slot == Some(id))
                     {
                         return None;
                     }
