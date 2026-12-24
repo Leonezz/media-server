@@ -76,6 +76,7 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
             in_band: matches!(m.source.payload, SamplePayload::InBand),
         }),
         sample: m.clock().is_some(),
+        suppress_output: false,
         decode_us: Some((m.dts_ns / 1000) as i64),
     })
 }

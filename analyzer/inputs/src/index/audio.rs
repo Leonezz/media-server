@@ -43,6 +43,12 @@ impl SessionIndex {
         if frame.kind != FrameKind::Audio {
             return None;
         }
+        if let Some(sample) = containers.matroska.sample(frame.id) {
+            if let Some(span) = sample.audible {
+                return samples(u64::from(span.count()), span.rate());
+            }
+            return sample.duration_ns.map(|ns| ns / 1000);
+        }
         if let Some((rate, count)) = containers.elementary.clock(frame.id) {
             return samples(count.into(), rate);
         }
@@ -75,7 +81,7 @@ impl SessionIndex {
                 Some(configs[i])
             });
         let configured_duration_us =
-            configuration.and_then(|id| containers.negotiated.get(&id)?.duration_us);
+            configuration.and_then(|id| containers.audio_configs.get(&id)?.duration_us);
         analyzer.duration_us(crate::AudioTiming {
             source,
             format,

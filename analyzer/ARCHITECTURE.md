@@ -188,6 +188,11 @@ flowchart TD
    re-encoding. The wire cursor traces a signed 24-bit field. The frame index adds
    the signed millisecond offset to DTS so the tree, presentation lanes and time
    lookup agree even when PTS precedes DTS.
+   The [Matroska reader](inputs/src/ingest/matroska.rs) inventories elements and
+   tracks before indexing blocks. Each lace has its own source range and
+   configuration. A block's signed PTS may precede zero and supplies no DTS.
+   Visibility flags affect presentation only. Opus priming and end padding
+   constrain playback windows while the decoder retains its packet history.
 2. **Publish.** [`SessionBuilder`](inputs/src/builder.rs) consumes a recording with `finish` or
    publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](inputs/src/doctor.rs)
    checks frames and packets. The builder links issues to the related entities and builds or

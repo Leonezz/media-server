@@ -201,7 +201,8 @@ impl PresentationIndex {
             .map_or(Restart::Unknown, |r| r.restart)
     }
 
-    /// Some(false) means that syntax establishes no output at this record.
+    /// Some(false) means that the bitstream or the enclosing container
+    /// explicitly suppresses output at this record.
     /// Unknown formats still have navigable container timestamps. A display
     /// with a missing picture remains an occurrence at its own time.
     pub fn has_display(&self, record: FrameId) -> Option<bool> {
@@ -211,6 +212,13 @@ impl PresentationIndex {
     pub fn displays_for_record(&self, record: FrameId) -> impl Iterator<Item = &DisplayEvent> {
         self.actions_for_record(record)
             .filter_map(|a| self.display(a.display?))
+    }
+
+    /// Apply a container constraint after observing every codec action in
+    /// the sample. Preserve the coded display events for inspection and
+    /// keep reconstructions in the reference graph for future pictures.
+    pub fn suppress_output(&mut self, record: FrameId) {
+        self.records[record.0 as usize].has_display = Some(false);
     }
 
     pub fn no_display(&mut self, record: FrameId) {

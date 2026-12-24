@@ -141,6 +141,29 @@ impl AnalysisSession {
         })
     }
 
+    /// Tracks from other containers need not fabricate an ISO BMFF
+    /// handler, sample entry or initialization box to describe availability.
+    pub fn track_capabilities(&self, id: TrackId) -> Option<&TrackCapabilities> {
+        self.queries()
+            .container()
+            .and_then(|c| c.track_capabilities(id))
+            .or_else(|| Some(&self.track(id)?.container_info.as_ref()?.capabilities))
+    }
+
+    /// Two adjacent timestamps can each be rounded by half a source
+    /// tick. Normalizing their units must not discard that information.
+    pub fn timestamp_resolution_us(&self, id: FrameId) -> Option<u64> {
+        if let Some(ns) = self
+            .queries()
+            .container()
+            .and_then(|c| c.timestamp_resolution_ns(id))
+        {
+            return Some(ns.div_ceil(1_000));
+        }
+        let t = self.frame_time(id)?;
+        Some((1_000_000 * u64::from(t.numerator)).div_ceil(u64::from(t.denominator.max(1))))
+    }
+
     pub fn audio_duration_us(&self, id: FrameId) -> Option<u64> {
         self.queries().audio_duration_us(self, id)
     }
@@ -211,6 +234,9 @@ pub struct SampleBinding {
 /// Optional per-sample facts. Presence means a reader has evidence for
 /// the value. An unknown duration stays unknown even for a known codec.
 pub trait ContainerProjection {
+    fn track_capabilities(&self, _id: TrackId) -> Option<&TrackCapabilities> {
+        None
+    }
     /// True only for a container record that carries side information without
     /// changing video decoder state, configuration or continuity. Commands
     /// and end-of-sequence markers do not qualify.
@@ -229,6 +255,11 @@ pub trait ContainerProjection {
     /// The audible part of an untrimmed packet in the decoder's output
     /// clock. A container can declare a different rate before reconstruction.
     fn audible_samples(&self, _id: FrameId, _output_rate: u32) -> Option<std::ops::Range<usize>> {
+        None
+    }
+    /// Precision of the original timestamp if the reader rescaled it
+    /// into a finer clock to retain fractional offsets.
+    fn timestamp_resolution_ns(&self, _id: FrameId) -> Option<u64> {
         None
     }
     fn duration_us(&self, _id: FrameId) -> Option<u64> {

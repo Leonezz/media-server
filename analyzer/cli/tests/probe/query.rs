@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn info_exposes_matroska_track_identity_without_a_codec_provider() {
+    // A single UTF-8 subtitle in a Block carried by track number 7, UID 42.
+    let bytes = [
+        b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".as_slice(),
+        b"\x16\x54\xae\x6b\x99\xae\x97\xd7\x81\x07\x73\xc5\x81\x2a\x83\x81\x11\x86\x8bS_TEXT/UTF8",
+        b"\x1f\x43\xb6\x75\xff\xe7\x81\0\xa3\x86\x87\0\0\x80Hi",
+    ]
+    .concat();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("captured");
+    std::fs::write(&path, bytes).unwrap();
+    let info = report(&["info", path.to_str().unwrap(), "--verbose"]);
+    assert_eq!(info["data"]["summary"]["format"], "Matroska");
+    let row = &info["data"]["tracks"][0];
+    assert_eq!(row["records"], 1);
+    assert_eq!(row["source_track_id"], 7);
+    assert_eq!(row["matroska"]["uid"], 42);
+    assert_eq!(row["matroska"]["codec_id"], "S_TEXT/UTF8");
+    assert_eq!(row["matroska"]["track_entry_packet"], 3);
+    assert_eq!(row["capabilities"]["indexed"], true);
+    assert_eq!(row["capabilities"]["preview_compatible"], false);
+    assert_eq!(row["capabilities"]["reason"]["kind"], "no_preview_decoder");
+}
+
+#[test]
 fn discovery_checks_the_parameter_sets_used_by_each_avc_slice() {
     // Header prefixes from the H.264 FM2_SVA_C and SVA_Base_B streams.
     // Both use Baseline. Only the first PPS defines slice groups.

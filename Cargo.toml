@@ -192,6 +192,7 @@ iana-formats = { path = "formats/iana" }
 ice-formats = { path = "formats/ice" }
 id3-formats = { path = "formats/id3" }
 ivf-formats = { path = "formats/ivf" }
+matroska-formats = { path = "formats/matroska" }
 moq-formats = { path = "formats/moq" }
 mp4-formats = { path = "formats/mp4" }
 rtmp-formats = { path = "formats/rtmp" }

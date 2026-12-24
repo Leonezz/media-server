@@ -184,11 +184,13 @@ impl Playback {
     }
     /// Both the input's active descriptions and this host's installed
     /// providers constrain preview. Neither condition guarantees a good frame.
-    pub fn can_preview(self, track: &analyzer_core::MediaTrack) -> bool {
-        if track
-            .container_info
-            .as_ref()
-            .is_some_and(|info| !info.capabilities.indexed || !info.capabilities.preview_compatible)
+    pub fn can_preview(self, session: &AnalysisSession, id: analyzer_core::TrackId) -> bool {
+        let Some(track) = session.track(id) else {
+            return false;
+        };
+        if session
+            .track_capabilities(id)
+            .is_some_and(|c| !c.indexed || !c.preview_compatible)
         {
             return false;
         }
@@ -384,8 +386,10 @@ impl VideoCursor {
     }
 
     pub fn supports_thumbnail(&mut self, s: &AnalysisSession, id: FrameId) -> bool {
-        self.select(s, id)
-            .is_some_and(|b| b.supports_thumbnail(s, id))
+        s.presentation().has_display(id) != Some(false)
+            && self
+                .select(s, id)
+                .is_some_and(|b| b.supports_thumbnail(s, id))
     }
     pub fn decode_thumbnail(
         &mut self,

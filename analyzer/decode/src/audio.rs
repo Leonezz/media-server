@@ -190,8 +190,7 @@ fn continuous(
         session
             .frame_time(frame.id)
             .map_or((frame.pts_ms.saturating_mul(1000), 1000), |t| {
-                let tick =
-                    (1_000_000 * u64::from(t.numerator)).div_ceil(u64::from(t.denominator.max(1)));
+                let tick = session.timestamp_resolution_us(frame.id).unwrap_or(1);
                 (t.micros(), tick)
             })
     };

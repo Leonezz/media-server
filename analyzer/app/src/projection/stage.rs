@@ -441,7 +441,7 @@ fn project_track_config_stage(
             hint: t!("stage_missing_track"),
         };
     };
-    if track.container_info.is_none()
+    if session.track_capabilities(track.id).is_none()
         && let Some(&cfg) = session.track_configs(track_id).first()
     {
         return project_frame_stage(session, cfg);
@@ -495,14 +495,16 @@ fn project_track_config_stage(
                 value: count.to_string(),
             });
         }
-        let mut capability = if info.capabilities.indexed {
+    }
+    if let Some(caps) = session.track_capabilities(track.id) {
+        let mut capability = if caps.indexed {
             t!("overview_track_indexed").into_owned()
-        } else if info.capabilities.syntax_inspectable {
+        } else if caps.syntax_inspectable {
             t!("overview_track_syntax_only").into_owned()
         } else {
             t!("overview_track_not_indexed").into_owned()
         };
-        if let Some(reason) = &info.capabilities.reason {
+        if let Some(reason) = &caps.reason {
             capability.push_str(" · ");
             capability.push_str(&super::overview::format_track_capability_reason(reason));
         }
@@ -511,8 +513,11 @@ fn project_track_config_stage(
             value: capability,
         });
         for (label, supported) in [
-            (t!("stage_track_demux"), info.capabilities.demux_supported),
-            (t!("stage_track_preview"), playback.can_preview(track)),
+            (t!("stage_track_demux"), caps.demux_supported),
+            (
+                t!("stage_track_preview"),
+                playback.can_preview(session, track.id),
+            ),
         ] {
             rows.push(SummaryRow {
                 key: label.into_owned(),
