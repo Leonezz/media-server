@@ -21,7 +21,17 @@ impl Push {
         center: &StreamCenterHandle,
         stop: CancellationToken,
     ) -> Result<SessionReport, RelayError> {
-        let mut attempt = Attempt::new();
+        self.run_once(center, &stop, &mut Attempt::new(), false)
+            .await
+    }
+
+    pub(crate) async fn run_once(
+        &self,
+        center: &StreamCenterHandle,
+        stop: &CancellationToken,
+        attempt: &mut Attempt,
+        follow: bool,
+    ) -> Result<SessionReport, RelayError> {
         let mut request = SubscribeRequest::current(
             PlayProtocol::Custom("relay-rtmp".into()),
             self.local.clone(),
@@ -30,14 +40,24 @@ impl Push {
         request.endpoint = attempt.endpoint();
         let mut claim = Claim::Empty;
         let transfer = async {
-            let subscription = media_by(
-                attempt.deadline,
-                "subscribe",
-                claim.acquire(center.subscribe(request)),
-            )
-            .await??;
-            attempt.publication = Some(subscription.publication().id);
-            self.transfer(subscription, &mut attempt).await
+            let subscription = if follow {
+                claim
+                    .acquire(center.subscribe_when_published(request, stop))
+                    .await?
+            } else {
+                media_by(
+                    attempt.deadline,
+                    "subscribe",
+                    claim.acquire(async { center.subscribe(request).await.map(Some) }),
+                )
+                .await??
+            };
+            let Some(subscription) = subscription else {
+                return Ok(SessionEnd::Stopped);
+            };
+            attempt.connecting();
+            attempt.bound(subscription.publication().id);
+            self.transfer(subscription, attempt).await
         };
         let result = tokio::select! {
             biased;
@@ -45,7 +65,15 @@ impl Push {
             result = transfer => result,
         };
         attempt
-            .release(result, claim.close(Subscription::close))
+            .release(
+                result,
+                claim.close(|subscription| async move {
+                    match subscription {
+                        Some(owner) => owner.close().await,
+                        None => Ok(()), // cancelled while waiting for the source
+                    }
+                }),
+            )
             .await
     }
 

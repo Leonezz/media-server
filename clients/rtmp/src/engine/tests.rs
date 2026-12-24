@@ -322,3 +322,61 @@ fn unrepresentable_timeouts_do_not_panic_poll_or_handle_timeout() {
     assert_eq!(engine.poll_timeout(), None);
     assert_eq!(engine.handle_timeout(now), None);
 }
+
+#[test]
+fn only_publish_status_or_correlated_publish_calls_can_signal_temporary_occupancy() {
+    use rtmp_formats::commands::{
+        CallCommandResponse, OnStatusCommand, RtmpS2CCommands, consts::publish_status,
+    };
+    let now = Instant::now();
+    for (code, temporary) in [
+        (publish_status::NAME_IN_USE, true),
+        (publish_status::BUSY, true),
+        (publish_status::REJECTED, false),
+        ("NetStream.Publish.BadName?token=PRIVATE", false),
+    ] {
+        for (rpc, pending) in [(true, true), (true, false), (false, false)] {
+            let mut engine = RtmpClientEngine::new(
+                RtmpTargetUrl::parse("rtmp://localhost/live/cam").unwrap(),
+                RtmpClientMode::publish_live(),
+                Default::default(),
+                now,
+            );
+            engine.phase = RtmpClientPhase::WaitingPublishStart { stream_id: 1 };
+            if pending {
+                engine.pending_txs.insert(2, RtmpS2CCommandsType::Call);
+            }
+            let fields = [
+                ("code", code),
+                ("level", "error"),
+                ("description", "PRIVATE"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), amf_formats::string(v, amf_formats::Version::Amf0)))
+            .collect();
+            let command = if rpc {
+                RtmpS2CCommands::Call(CallCommandResponse {
+                    command_name: "_error".into(),
+                    transaction_id: 2.0,
+                    command_object: None,
+                    response: Some(fields),
+                })
+            } else {
+                RtmpS2CCommands::OnStatus(OnStatusCommand {
+                    command_name: "onStatus".into(),
+                    transaction_id: 0,
+                    info_object: fields,
+                })
+            };
+            let error = engine
+                .handle_s2c_command(now, command, &mut NoopTap)
+                .unwrap_err();
+            assert_eq!(engine.phase(), RtmpClientPhase::Closed);
+            assert_eq!(
+                matches!(&error, RtmpClientError::PublishBusy { .. }),
+                temporary && (!rpc || pending)
+            );
+            assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        }
+    }
+}

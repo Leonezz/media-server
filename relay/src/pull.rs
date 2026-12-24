@@ -29,12 +29,21 @@ impl Pull {
         center: &StreamCenterHandle,
         stop: CancellationToken,
     ) -> Result<SessionReport, RelayError> {
-        let mut attempt = Attempt::new();
+        self.run_once(center, &stop, &mut Attempt::new()).await
+    }
+
+    pub(crate) async fn run_once(
+        &self,
+        center: &StreamCenterHandle,
+        stop: &CancellationToken,
+        attempt: &mut Attempt,
+    ) -> Result<SessionReport, RelayError> {
+        attempt.connecting();
         let mut publication = Claim::Empty;
         let result = tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(SessionEnd::Stopped),
-            result = self.transfer(center, &mut publication, &mut attempt) => result,
+            result = self.transfer(center, &mut publication, attempt) => result,
         };
         attempt
             .release(result, publication.close(Publication::close))
@@ -68,7 +77,7 @@ impl Pull {
                 owner.acquire(center.publish(request)),
             )
             .await??;
-            attempt.publication = Some(publication.id());
+            attempt.bound(publication.id());
             let supports_feedback = matches!(self.remote, Source::Rtsp(_));
             if !supports_feedback {
                 publication.ignore_control();

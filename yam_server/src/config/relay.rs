@@ -1,0 +1,69 @@
+//! Trusted local configuration only. Clients cannot select an outbound URL.
+use serde::Deserialize;
+use stream_relay::{MAX_JOBS, Pull, Push, RelayPlan, Transfer};
+use stream_types::StreamIdentifier;
+use yams_diagnostics::{Diagnostic, reason};
+
+use super::{AppResult, RawAppConfig};
+
+const FIELD: &str = "relay.jobs";
+const MAX_INPUT: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    Pull,
+    Push,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobInput {
+    id: String,
+    direction: Direction,
+    app: String,
+    stream: String,
+    url: String,
+}
+
+impl RawAppConfig {
+    pub(super) fn relay_plan(&self) -> AppResult<RelayPlan> {
+        let Some(raw) = self.value(FIELD) else {
+            return Ok(RelayPlan::default());
+        };
+        if raw.len() > MAX_INPUT {
+            return Err(self.error(FIELD, "relay configuration exceeds 256 KiB"));
+        }
+        let inputs: Vec<JobInput> = serde_json::from_str(raw).map_err(|error| {
+            let cause = reason!("relay.syntax", line = error.line(), column = error.column());
+            self.invalid_value(FIELD, "expected an array of relay jobs", error, cause)
+        })?;
+        if inputs.len() > MAX_JOBS {
+            return Err(self.error(FIELD, "relay job limit exceeded"));
+        }
+        let mut jobs = Vec::with_capacity(inputs.len());
+        for (index, input) in inputs.into_iter().enumerate() {
+            let local = StreamIdentifier::new(input.app, input.stream).map_err(|error| {
+                self.invalid_value(
+                    FIELD,
+                    "invalid local relay stream",
+                    error,
+                    reason!("relay.local_stream", index),
+                )
+            })?;
+            let transfer = match input.direction {
+                Direction::Pull => Pull::try_new(&input.url, local).map(Transfer::Pull),
+                Direction::Push => Push::try_new(local, &input.url).map(Transfer::Push),
+            }
+            .map_err(|error| {
+                let cause = error.diagnostic_or("relay.endpoint").field("index", index);
+                self.invalid_value(FIELD, "invalid relay endpoint", error, cause)
+            })?;
+            jobs.push((input.id, transfer));
+        }
+        RelayPlan::try_new(jobs).map_err(|error| {
+            let cause = error.diagnostic_or("relay.plan");
+            self.invalid_value(FIELD, "invalid relay plan", error, cause)
+        })
+    }
+}

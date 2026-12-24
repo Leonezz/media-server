@@ -5,10 +5,15 @@
 
 mod endpoint;
 mod error;
+mod plan;
 mod pull;
 mod push;
+mod retry;
+mod service;
 mod session;
 
 pub use endpoint::{Pull, Push};
 pub use error::RelayError;
+pub use plan::{MAX_JOBS, PlanError, RelayPlan, Transfer};
+pub use service::{JobPhase, JobStatus, JobWatcher, RelayService, ServiceError};
 pub use session::{SessionEnd, SessionReport};

@@ -28,6 +28,20 @@ mod streams;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayRejection {
+    Busy,
+    Rejected,
+    UnsupportedAudio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishRejection {
+    NameInUse,
+    Busy,
+    Rejected,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RtmpPublishReply {
     /// Triggered by `releaseStream` or `FCPublish` RPC call; reply is `_result` / `_error`.

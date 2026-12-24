@@ -802,3 +802,152 @@ fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
     assert_eq!(embedded.cmaf_packager, valid_cmaf);
     assert_eq!(embedded.httpfmp4_config, valid_fmp4);
 }
+
+#[test]
+fn relay_job_input_rejects_unsafe_combinations_and_never_displays_the_remote() {
+    const SAMPLE: &str = r#"{"id":"source","direction":"pull","app":"live","stream":"stage","url":"rtmp://host/live/secret-key?token=secret"}"#;
+    let accepted = format!("[{SAMPLE}]");
+    assert_eq!(
+        load(&[], &[("YAM_RELAY_JOBS", &accepted)])
+            .unwrap()
+            .relays
+            .len(),
+        1
+    );
+    for raw in [
+        "not-json-secret".to_owned(),
+        accepted.replace("live/secret-key", "secret-key"),
+        accepted.replace("pull", "unexpected-secret"),
+        accepted.replace("rtmp://", "file://"),
+        accepted.replace("stage", "../secret"),
+        accepted.replace("source", "invalid id"),
+        accepted.replace("\"id\"", "\"secret\""),
+        format!("[{SAMPLE},{SAMPLE}]"),
+        format!("[{SAMPLE},{}]", SAMPLE.replace("source", "second")),
+        format!("[{}]", vec![SAMPLE; stream_relay::MAX_JOBS + 1].join(",")),
+        format!("[\"{}\"]", "secret".repeat(50_000)),
+    ] {
+        let error = rejected(load(&[], &[("YAM_RELAY_JOBS", &raw)]));
+        let public = error.public_message();
+        assert!(
+            public.contains("relay.jobs") && public.contains("environment"),
+            "{public}"
+        );
+        assert!(!public.contains("secret") && !format!("{error:?}").contains("secret"));
+    }
+}
+
+#[test]
+fn relay_file_is_overridden_as_one_plan_and_self_dials_fail_before_bind() {
+    let path = std::env::temp_dir().join(format!("yam-relays-{}.ini", std::process::id()));
+    let raw = r#"[{"id":"source","direction":"pull","app":"live","stream":"copy","url":"rtmp://127.0.0.1:1935/live/secret"}]"#;
+    std::fs::write(
+        &path,
+        format!("[access]\nmode = local-development\n[relay]\njobs = {raw}\n"),
+    )
+    .unwrap();
+    let args = ["--config", path.to_str().unwrap()];
+    let file = load(&args, &[]);
+    let overridden = load(&args, &[("YAM_RELAY_JOBS", "[]")]);
+    std::fs::remove_file(&path).unwrap();
+    let file = file.unwrap();
+    assert_eq!(file.relays.len(), 1);
+    let error = file.validate().unwrap_err();
+    let message = error.public_message();
+    for expected in ["relay.jobs (file)", "relay.local_listener", "index=0"] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(!error.public_message().contains("secret"));
+    let overridden = overridden.unwrap();
+    assert!(overridden.relays.is_empty());
+    overridden.validate().unwrap();
+}
+
+#[test]
+fn native_toml_relay_jobs_are_checked_only_if_selected() {
+    let path = std::env::temp_dir().join(format!("yam-relays-{}.toml", std::process::id()));
+    let args = ["--config", path.to_str().unwrap()];
+    std::fs::write(
+        &path,
+        r#"[[relay.jobs]]
+id = "pull"
+direction = "pull"
+url = "rtsp://127.0.0.1:18554/live/input"
+app = "live"
+stream = "cam"
+
+[[relay.jobs]]
+id = "push"
+direction = "push"
+url = "rtmp://127.0.0.1:21935/live/output"
+app = "live"
+stream = "cam"
+"#,
+    )
+    .unwrap();
+    let file = load(&args, &[]);
+    std::fs::write(&path, "[[relay.jobs]]\nunknown = 'not-a-valid-job'\n").unwrap();
+    let rejected_file = load(&args, &[]);
+    let overridden = load(&args, &[("YAM_RELAY_JOBS", "[]")]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(file.unwrap().relays.len(), 2);
+    assert!(
+        rejected(rejected_file)
+            .public_message()
+            .contains("relay.syntax")
+    );
+    assert!(overridden.unwrap().relays.is_empty());
+}
+
+#[test]
+fn ini_toml_and_environment_preserve_the_same_nested_json() {
+    const RAW: &str = r#"[{"id":"cam","direction":"pull","app":"live","stream":"\u76f4\u64ad","url":"rtmp://host/live/camera?sig=a\u0026b=2"}]"#;
+    let parse = |file: Option<&std::path::Path>| {
+        let mut args = vec!["yam_server"];
+        if let Some(path) = file {
+            args.extend(["--config", path.to_str().unwrap()]);
+        }
+        let cli = AppCli::try_parse_from(args).unwrap();
+        let raw = input::RawAppConfig::load(cli, |name| {
+            (file.is_none() && name == "YAM_RELAY_JOBS").then(|| RAW.into())
+        })
+        .unwrap();
+        raw.relay_plan().unwrap();
+        serde_json::from_str::<serde_json::Value>(raw.value("relay.jobs").unwrap()).unwrap()
+    };
+    let expected = parse(None);
+    assert_eq!(expected[0]["stream"], "直播");
+    assert_eq!(expected[0]["url"], "rtmp://host/live/camera?sig=a&b=2");
+    for (ext, jobs) in [("ini", RAW.to_owned()), ("toml", format!("'{RAW}'"))] {
+        let path = std::env::temp_dir().join(format!("yam-escapes-{}.{ext}", std::process::id()));
+        std::fs::write(&path, format!("[relay]\njobs = {jobs}\n")).unwrap();
+        let actual = parse(Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn relay_self_dial_identifies_task_and_winning_source_without_disclosing_url() {
+    let raw = r#"[{"id":"a","direction":"pull","app":"live","stream":"one","url":"rtmp://host/live/ok"},{"id":"b","direction":"pull","app":"live","stream":"two","url":"rtmp://127.0.0.1:1935/live/private"}]"#;
+    let config = load(&[], &[("YAM_RELAY_JOBS", raw)]).unwrap();
+    let check = |cfg: &AppConfig, origin: &str| {
+        let message = cfg
+            .check_relay_listener("127.0.0.1:1935".parse().unwrap())
+            .unwrap_err()
+            .public_message();
+        assert!(
+            message.contains(origin) && message.contains("index=1"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("private") && !message.contains("127.0.0.1"),
+            "{message}"
+        );
+    };
+    check(&config, "environment");
+    check(
+        &load(&[], &[]).unwrap().with_relays(config.relays),
+        "embedded",
+    );
+}

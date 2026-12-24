@@ -48,7 +48,7 @@ impl PublishRequest {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SubscribeRequest {
     pub(crate) protocol: PlayProtocol,
     pub endpoint: EndpointInfo,

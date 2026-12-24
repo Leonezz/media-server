@@ -23,6 +23,8 @@ tracing = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 config = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 observability = { workspace = true }
 rtmp-server = { workspace = true }
@@ -34,10 +36,10 @@ webrtc-server = { workspace = true }
 ice-formats = { workspace = true }
 server-utils = { workspace = true }
 stream-center = { workspace = true }
+stream-relay = { workspace = true }
 
 stream-types = { workspace = true }
 [dev-dependencies]
-stream-relay = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 stream-center = { workspace = true, features = ["test-support"] }
@@ -52,7 +54,6 @@ moq-client = { workspace = true }
 moq-formats = { workspace = true }
 rtp-formats = { workspace = true }
 rtsp-client = { workspace = true }
-serde_json = { workspace = true }
 stun-formats = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }

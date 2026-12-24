@@ -7,7 +7,10 @@ use rtmp_formats::commands::{
     CallCommandRequest, CapsExInfo, ConnectCommandRequest, ConnectCommandRequestObject,
     CreateStreamCommandRequest, DeleteStreamCommand, FourCCInfo, OnStatusCommand, PlayCommand,
     PublishCommand, RtmpC2SCommands, RtmpS2CCommands, RtmpS2CCommandsType,
-    consts::{audio_codecs, c2s_command_names, four_cc, s2c_command_names, video_codecs},
+    consts::{
+        audio_codecs, c2s_command_names, four_cc, play_status, publish_status, s2c_command_names,
+        video_codecs,
+    },
 };
 use tokio_util::either::Either;
 
@@ -256,12 +259,23 @@ impl RtmpClientEngine {
             }
             RtmpS2CCommands::Call(resp) => {
                 let tx_u64 = resp.transaction_id.round() as u64;
-                self.pending_txs.remove(&tx_u64);
+                let pending = self.pending_txs.remove(&tx_u64);
                 if resp.command_name == s2c_command_names::ERROR {
                     self.phase = RtmpClientPhase::Closed;
+                    if pending == Some(RtmpS2CCommandsType::Call)
+                        && matches!(self.mode, RtmpClientMode::Publish { .. })
+                        && let Some(code) = resp
+                            .response
+                            .as_ref()
+                            .and_then(|fields| fields.get("code"))
+                            .and_then(|value| value.try_as_str())
+                        && let Some(error) = temporary_publish_error("rpc_call", code)
+                    {
+                        return Err(error);
+                    }
                     return Err(RtmpClientError::CommandRejected {
                         stage: "rpc_call",
-                        code: "NetStream.Publish.Rejected",
+                        code: publish_status::REJECTED,
                     });
                 }
             }
@@ -293,7 +307,10 @@ impl RtmpClientEngine {
 
         let failed_playback = matches!(
             code.as_str(),
-            "NetStream.Play.StreamNotFound" | "NetStream.Play.Failed" | "NetStream.Play.Rejected"
+            play_status::BUSY
+                | play_status::NOT_FOUND
+                | "NetStream.Play.Failed"
+                | "NetStream.Play.Rejected"
         );
         let rejection_stage = match self.phase {
             RtmpClientPhase::WaitingPlayStart { .. } if level == "error" || failed_playback => {
@@ -313,7 +330,21 @@ impl RtmpClientEngine {
             _ => None,
         };
         if let Some(stage) = rejection_stage {
+            let publishing = matches!(
+                self.phase,
+                RtmpClientPhase::WaitingPublishStart { .. } | RtmpClientPhase::Publishing { .. }
+            );
             self.phase = RtmpClientPhase::Closed;
+            if publishing && let Some(error) = temporary_publish_error(stage, &code) {
+                return Err(error);
+            }
+            if !publishing {
+                match code.as_str() {
+                    play_status::BUSY => return Err(RtmpClientError::PlayBusy { stage }),
+                    play_status::NOT_FOUND => return Err(RtmpClientError::PlayNotFound { stage }),
+                    _ => {}
+                }
+            }
             return Err(RtmpClientError::CommandRejected {
                 stage,
                 code: public_status_code(&code),
@@ -355,7 +386,6 @@ fn public_status_code(code: &str) -> &'static str {
         "NetStream.Play.Stop" => "NetStream.Play.Stop",
         "NetStream.Play.Complete" => "NetStream.Play.Complete",
         "NetStream.Play.UnpublishNotify" => "NetStream.Play.UnpublishNotify",
-        "NetStream.Play.StreamNotFound" => "NetStream.Play.StreamNotFound",
         "NetStream.Play.Failed" => "NetStream.Play.Failed",
         "NetStream.Play.Rejected" => "NetStream.Play.Rejected",
         "NetStream.Publish.BadName" => "NetStream.Publish.BadName",
@@ -363,4 +393,14 @@ fn public_status_code(code: &str) -> &'static str {
         "NetStream.Publish.Failed" => "NetStream.Publish.Failed",
         _ => "NetStream.Failed",
     }
+}
+
+// Only whitelisted protocol status fields, never a free-form peer description.
+fn temporary_publish_error(stage: &'static str, code: &str) -> Option<RtmpClientError> {
+    let code = match code {
+        publish_status::NAME_IN_USE => publish_status::NAME_IN_USE,
+        publish_status::BUSY => publish_status::BUSY,
+        _ => return None,
+    };
+    Some(RtmpClientError::PublishBusy { stage, code })
 }
