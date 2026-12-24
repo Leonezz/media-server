@@ -1,10 +1,14 @@
 use std::{
+    borrow::Cow,
     fmt::Write as _,
     num::{NonZeroU8, NonZeroU32},
 };
 
 use bytes::Bytes;
-use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_aac::mpeg4_configuration::audio_specific_config::{
+    AudioSpecificConfig, audio_object_type::AudioObjectType,
+    sampling_frequency_index::SamplingFrequencyIndex,
+};
 use codec_ac3::Ac3Config;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_common::{
@@ -551,13 +555,32 @@ pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> u32 {
     }
 }
 
+/// Some decoders reject an explicit AAC-LC core rate even when it has an
+/// exact index in ISO/IEC 14496-3 Table 1.18. Leave other rates and the
+/// independent extension clock untouched. Never change the source ASC.
+pub(crate) fn mp4_audio_config(config: &AudioConfig) -> Cow<'_, AudioConfig> {
+    if let AudioConfig::AAC(asc) = config
+        && asc.audio_object_type == AudioObjectType::AACLC
+        && asc.sampling_frequency_index == SamplingFrequencyIndex::Escape
+        && let Some(index) = asc
+            .sampling_frequency
+            .and_then(SamplingFrequencyIndex::get_sampling_frequency_index)
+    {
+        let mut indexed = asc.clone();
+        indexed.sampling_frequency_index = index;
+        indexed.sampling_frequency = None;
+        return Cow::Owned(AudioConfig::AAC(indexed));
+    }
+    Cow::Borrowed(config)
+}
+
 /// Encode an `AudioConfig` into a strongly-typed MP4 `stsd` [`SampleEntry`] plus its sample rate
 /// in Hz (which serves as the audio track timescale).
 pub fn encode_audio_sample_entry(
     _track_id: u32,
     config: &AudioConfig,
 ) -> Mp4AdapterResult<(SampleEntry, NonZeroU32)> {
-    let (entry, timescale, _) = encode_audio_entry_with_layout(config)?;
+    let (entry, timescale, _) = encode_audio_entry_with_layout(&mp4_audio_config(config))?;
     Ok((entry, timescale))
 }
 
@@ -580,18 +603,18 @@ pub(crate) fn encode_audio_entry_with_layout(
                 Mp4AdapterError::UnsupportedCodec("AAC sample rate must be non-zero".into())
             })?;
             let asc_bytes = asc.to_bytes()?;
-            // ISO/IEC 14496-14 §6.7.2 uses stsd version 0. Keep mp4a's advisory
-            // 16.16 field in range (e.g. 96 -> 48 kHz). The ASC and the media
-            // timescale retain the exact output rate, including explicit rates.
-            let mut header_rate = sample_rate_hz;
-            while header_rate > u32::from(u16::MAX) {
-                header_rate /= 2;
-            }
+            // Part 14 §6.7.2 uses stsd v0. ISO/IEC 14496-12:2026 §12.2.3
+            // permits v0 + srat when the codec also signals the exact clock.
+            let audio = if sample_rate_hz > u32::from(u16::MAX) {
+                AudioSampleEntryHeader::with_sampling_rate_box(channels, sample_rate_hz)?
+            } else {
+                AudioSampleEntryHeader::new(channels, sample_rate_hz)
+            };
             // ISO/IEC 14496-14 §3.1.2 mandates `ES_ID = 0` inside `esds` stored in MP4 sample entries.
             let esds = EsdsBox::from_aac_audio_specific_config(0, asc_bytes, 0);
             Ok((
                 SampleEntry::Mp4a {
-                    audio: AudioSampleEntryHeader::new(channels, header_rate),
+                    audio,
                     esds,
                     btrt: None,
                     chnl: None,
