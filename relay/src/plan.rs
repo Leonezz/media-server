@@ -1,8 +1,10 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
 };
 
+use percent_encoding::percent_decode_str;
 use rtmp_client::url::RtmpTargetUrl;
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, Reason, reason};
@@ -29,7 +31,7 @@ pub enum PlanError {
     #[error("relay route contains a cycle")]
     Cycle,
     #[error("relay points at a listener on this node")]
-    LocalListener,
+    LocalListener { index: usize },
 }
 
 impl Diagnostic for PlanError {
@@ -41,7 +43,7 @@ impl Diagnostic for PlanError {
             Self::DuplicateSource => reason!("relay.duplicate_source"),
             Self::DuplicateTarget => reason!("relay.duplicate_target"),
             Self::Cycle => reason!("relay.cycle"),
-            Self::LocalListener => reason!("relay.local_listener"),
+            Self::LocalListener { index } => reason!("relay.local_listener", index = *index),
         })
     }
 }
@@ -78,9 +80,9 @@ impl Transfer {
 // A query string, credential or RTP transport does not create a new writer.
 #[derive(PartialEq, Eq, Hash)]
 enum Resource<'a> {
-    Rtmp(&'a str, &'a str),
-    Rtsp(&'a str),
-    Http(&'a str),
+    Rtmp(Cow<'a, [u8]>, Cow<'a, [u8]>),
+    Rtsp(Vec<Cow<'a, [u8]>>),
+    Http(Vec<Cow<'a, [u8]>>),
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -88,6 +90,14 @@ struct Remote<'a> {
     host: String,
     port: u16,
     resource: Resource<'a>,
+}
+
+// Match the receiver's segment decoding without treating an escaped slash
+// as a separator. Never rewrite the URL sent to the remote.
+fn path_identity(path: &str) -> Vec<Cow<'_, [u8]>> {
+    path.split('/')
+        .map(|segment| percent_decode_str(segment).into())
+        .collect()
 }
 
 impl<'a> Remote<'a> {
@@ -108,16 +118,20 @@ impl<'a> Remote<'a> {
         Self::new(
             &target.host,
             target.port,
-            Resource::Rtmp(&target.app, stream),
+            Resource::Rtmp(
+                percent_decode_str(&target.app).into(),
+                percent_decode_str(stream).into(),
+            ),
         )
     }
 
     fn rtsp(endpoint: &'a RtspEndpoint) -> Self {
         let target = &endpoint.target;
+        let path = target.request_uri().path();
         Self::new(
-            &target.host,
-            target.port,
-            Resource::Rtsp(target.request_uri.path()),
+            target.host(),
+            target.port(),
+            Resource::Rtsp(path_identity(path.strip_suffix('/').unwrap_or(path))),
         )
     }
 
@@ -125,7 +139,7 @@ impl<'a> Remote<'a> {
         Self::new(
             url.host_str().expect("checked HTTP origin"),
             url.port_or_known_default().expect("HTTP or HTTPS"),
-            Resource::Http(url.path()),
+            Resource::Http(path_identity(url.path())),
         )
     }
 }
@@ -199,7 +213,7 @@ impl RelayPlan {
     /// Reject literal self-dials without performing DNS during validation.
     /// Recheck ephemeral and adopted ports once the host has bound them.
     pub fn check_listener(&self, addr: SocketAddr) -> Result<(), PlanError> {
-        for (_, route) in &self.jobs {
+        for (index, (_, route)) in self.jobs.iter().enumerate() {
             let Remote { host, port, .. } = route.remote();
             if port != addr.port() {
                 continue;
@@ -215,7 +229,7 @@ impl RelayPlan {
                 || (localhost && (listener.is_unspecified() || listener.is_loopback()))
                 || (listener.is_unspecified() && ip.is_some_and(|ip| ip.is_loopback()))
             {
-                return Err(PlanError::LocalListener);
+                return Err(PlanError::LocalListener { index });
             }
         }
         Ok(())
@@ -240,7 +254,7 @@ mod tests {
         let a = transfer(true, "a", "rtmp://example.org/live/x?key=secret");
         let b = transfer(true, "b", "rtmp://example.org/live/y");
         let to_x = transfer(false, "b", "rtmp://EXAMPLE.org:1935/live/x?key=other");
-        let to_y = transfer(false, "a", "rtmp://example.org/live/y");
+        let to_y = transfer(false, "a", "rtmp://example.org/live/%79");
         let plan = |routes: Vec<Transfer>| {
             RelayPlan::try_new(
                 routes
@@ -257,7 +271,7 @@ mod tests {
         assert!(matches!(
             plan(vec![
                 to_x.clone(),
-                transfer(false, "c", "rtmp://example.org/live/x")
+                transfer(false, "c", "rtmp://example.org/l%69ve/%78")
             ]),
             Err(PlanError::DuplicateTarget)
         ));
@@ -275,7 +289,7 @@ mod tests {
             let plan = RelayPlan::try_new(vec![("camera".into(), route)]).unwrap();
             assert!(matches!(
                 plan.check_listener("0.0.0.0:8554".parse().unwrap()),
-                Err(PlanError::LocalListener)
+                Err(PlanError::LocalListener { index: 0 })
             ));
             plan.check_listener("127.0.0.1:8555".parse().unwrap())
                 .unwrap();
@@ -285,7 +299,7 @@ mod tests {
     #[test]
     fn rtsp_credentials_and_queries_do_not_hide_a_cycle_or_duplicate_writer() {
         let writer = transfer(false, "a", "rtsp://user:key@HOST/live/out?token=foo");
-        let same = "rtsp://host:554/live/out?token=bar";
+        let same = "rtsp://host:554/l%69ve/%6Fut/?token=bar";
         for (pull, expected) in [
             (true, PlanError::Cycle),
             (false, PlanError::DuplicateTarget),

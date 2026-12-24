@@ -13,14 +13,23 @@ const STABLE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Backoff {
-    failures: u32,
+    failures: u64,
 }
 
 impl Backoff {
-    pub(super) fn next(&mut self, media_duration: Duration) -> Duration {
+    // Clean local EOF also ends an attempt, without scheduling a retry.
+    pub(super) fn record_progress(&mut self, media_duration: Duration) {
         if media_duration >= STABLE {
             self.failures = 0;
         }
+    }
+
+    // Report the first retry and powers of two in each unstable period.
+    pub(super) fn log_count(&self) -> Option<u64> {
+        self.failures.is_power_of_two().then_some(self.failures)
+    }
+
+    pub(super) fn next(&mut self) -> Duration {
         let ceiling_ms = (500_u64 << self.failures.min(6)).min(30_000);
         self.failures = self.failures.saturating_add(1);
         Duration::from_millis(rand::random_range(ceiling_ms / 2..=ceiling_ms))
@@ -29,6 +38,25 @@ impl Backoff {
 
 fn retry_status(status: u16) -> bool {
     matches!(status, 404 | 408 | 425 | 429 | 500..=599)
+}
+
+fn interrupted_transport(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::{Error, ErrorKind};
+    yams_diagnostics::find_source::<Error>(error).is_some_and(|e| {
+        matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::Interrupted
+                | ErrorKind::TimedOut
+                | ErrorKind::UnexpectedEof
+        )
+    })
 }
 
 fn transport(error: &ClientUtilsError) -> bool {
@@ -57,9 +85,11 @@ impl RelayError {
             | Self::Rtsp(Rtsp::ClientUtils(e))
             | Self::HttpFlv(Flv::ClientUtils(e)) => transport(e),
             Self::HttpFlv(Flv::UnexpectedHttpStatus { status }) => retry_status(*status),
+            Self::Rtsp(Rtsp::Datagram(error)) => interrupted_transport(error),
             Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
             Self::Rtmp(
                 Rtmp::Io(_)
+                | Rtmp::PublishBusy { .. }
                 | Rtmp::UnexpectedEof(_)
                 | Rtmp::ReadIdleTimeout(_)
                 | Rtmp::WriteStallTimeout(_)
@@ -85,8 +115,8 @@ impl RelayError {
             )
             | Self::Ingress(PublishError::Closed(_) | PublishError::Full(_))
             | Self::EmptySource
-            | Self::MediaTimeout
-            | Self::DrainTimeout => true,
+            | Self::MediaTimeout(_)
+            | Self::DrainTimeout(_) => true,
             // New failure modes require an explicit retry decision. In particular
             // never retry unconfirmed releases, denials or incompatible media.
             _ => false,
@@ -99,13 +129,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn udp_interruption_retains_its_io_cause_and_permanent_errors_stop() {
+        use std::io::{Error, ErrorKind};
+        use yams_diagnostics::{ResultExt, find_source};
+        for (kind, retry) in [
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::NetworkUnreachable, true),
+            (ErrorKind::InvalidData, false),
+            (ErrorKind::PermissionDenied, false),
+        ] {
+            let source = Err::<(), _>(Error::from(kind))
+                .at(RtspClientError::Datagram)
+                .unwrap_err();
+            let error = RelayError::Rtsp(source);
+            assert_eq!(find_source::<Error>(&error).unwrap().kind(), kind);
+            assert_eq!(error.retryable(), retry);
+        }
+    }
+
+    #[test]
     fn cap_and_reset_depend_on_media_progress() {
         let mut delay = Backoff::default();
         for ceiling in [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
-            let ms = delay.next(Duration::ZERO).as_millis();
+            delay.record_progress(Duration::ZERO);
+            let ms = delay.next().as_millis();
             assert!((ceiling / 2..=ceiling).contains(&ms));
+            assert_eq!(
+                delay.log_count().is_some(),
+                matches!(delay.failures, 1 | 2 | 4 | 8)
+            );
         }
-        assert!(delay.next(STABLE) <= Duration::from_millis(500));
+        // A stable generation ends normally, then its replacement fails immediately.
+        delay.record_progress(STABLE);
+        delay.record_progress(Duration::ZERO);
+        assert!(delay.next() <= Duration::from_millis(500));
+        assert_eq!(delay.log_count(), Some(1));
     }
 
     #[test]
@@ -122,6 +180,6 @@ mod tests {
         };
         assert!(rejected("NetStream.Play.StreamNotFound").retryable());
         assert!(!rejected("NetStream.Play.Rejected").retryable());
-        assert!(!RelayError::CloseTimeout.retryable());
+        assert!(!RelayError::Close(StreamCenterError::Closed).retryable());
     }
 }

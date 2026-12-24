@@ -2,17 +2,19 @@ use client_utils::sink::ClientControl;
 use media_core::MediaFrame;
 use rtmp_client::client::RtmpClient;
 use stream_center::{
+    control::StreamControl,
     events::{SubscribeRequest, Subscription},
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
-use tokio::{sync::mpsc, time::timeout_at};
+use stream_types::TrackSelection;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Push, RelayError, SessionEnd, SessionReport,
+    Direction, Push, RelayError, SessionEnd, SessionReport,
     endpoint::Destination,
-    session::{Attempt, Direction, drive},
+    session::{Attempt, Claim, drive, media_by},
 };
 
 impl Push {
@@ -34,44 +36,94 @@ impl Push {
         follow: bool,
     ) -> Result<SessionReport, RelayError> {
         let mut request = SubscribeRequest::current(
-            PlayProtocol::Custom(format!("relay-{}", self.protocol())),
+            PlayProtocol::Custom(format!("relay-{}", self.protocol().as_str())),
             self.local.clone(),
             self.playback.clone(),
         );
         request.endpoint = attempt.endpoint();
-        let subscribe = async {
-            if follow {
-                Ok::<_, RelayError>(center.subscribe_when_published(request).await?)
+        let mut claim = Claim::Empty;
+        let transfer = async {
+            // The claim remains live after cancellation. Once bound, the client
+            // driver handles stop itself so it can finish protocol teardown.
+            let bind = async {
+                if follow {
+                    Ok::<_, RelayError>(
+                        claim
+                            .acquire(center.subscribe_when_published(request, stop))
+                            .await?,
+                    )
+                } else {
+                    Ok(media_by(
+                        attempt.deadline,
+                        "subscribe",
+                        claim.acquire(async { center.subscribe(request).await.map(Some) }),
+                    )
+                    .await??)
+                }
+            };
+            let subscription = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(SessionEnd::Stopped),
+                result = bind => result?,
+            };
+            let Some(subscription) = subscription else {
+                return Ok(SessionEnd::Stopped);
+            };
+            attempt.connecting();
+            attempt.bound(subscription.publication().id);
+            // Probe-driven clients must not interpret an empty generation as
+            // incompatible media. RTMP needs only the stream name to start.
+            let initial = if matches!(self.remote, Destination::Rtsp(_)) {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(SessionEnd::Stopped),
+                    ready = media_by(attempt.deadline, "source_start", first_media(subscription)) => {
+                        let Some(input) = ready?? else { return Ok(SessionEnd::SourceEnded) };
+                        Some(input)
+                    }
+                }
             } else {
-                Ok(timeout_at(attempt.deadline, center.subscribe(request))
-                    .await
-                    .map_err(|_| RelayError::MediaTimeout)??)
-            }
+                None
+            };
+            let (tx, rx) = mpsc::channel(1);
+            let (commands, controls) = mpsc::channel(1);
+            let (feedback, requests) = mpsc::channel(1);
+            drive(
+                Direction::Push,
+                attempt.id,
+                stop,
+                commands,
+                self.send(rx, controls, feedback),
+                feed(
+                    subscription,
+                    initial,
+                    self.playback.tracks(),
+                    tx,
+                    requests,
+                    attempt,
+                ),
+            )
+            .await
         };
-        let mut subscription = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return Ok(attempt.finish(SessionEnd::Stopped)),
-            result = subscribe => result?,
-        };
-        attempt.connecting();
-        attempt.bound(subscription.publication().id);
-        let (tx, rx) = mpsc::channel(1);
-        let (commands, controls) = mpsc::channel(1);
-        let result = drive(
-            Direction::Push,
-            stop,
-            commands,
-            self.send(rx, controls),
-            feed(&mut subscription, tx, attempt),
-        )
-        .await;
-        attempt.release(result, subscription.close()).await
+        let result = transfer.await;
+        attempt
+            .release(
+                result,
+                claim.close(|subscription| async move {
+                    match subscription {
+                        Some(owner) => owner.close().await,
+                        None => Ok(()), // cancelled while waiting for the source
+                    }
+                }),
+            )
+            .await
     }
 
     async fn send(
         &self,
         mut rx: mpsc::Receiver<MediaFrame>,
         mut controls: mpsc::Receiver<ClientControl>,
+        feedback: mpsc::Sender<Option<String>>,
     ) -> Result<(), RelayError> {
         match &self.remote {
             Destination::Rtmp(target) => {
@@ -82,7 +134,12 @@ impl Push {
             Destination::Rtsp(target) => {
                 target
                     .client()
-                    .push_target(target.target.clone(), &mut rx, Some(&mut controls))
+                    .push_target(
+                        target.target.clone(),
+                        &mut rx,
+                        Some(&mut controls),
+                        Some(feedback),
+                    )
                     .await?;
             }
         }
@@ -90,28 +147,102 @@ impl Push {
     }
 }
 
+// Keep at most the latest metadata snapshot and the first config or sample.
+// The client consumes both through the same bounded queue as later frames.
+struct InitialMedia {
+    metadata: Option<MediaFrame>,
+    first: MediaFrame,
+}
+
+async fn first_media(subscription: &mut Subscription) -> Result<Option<InitialMedia>, RelayError> {
+    let mut metadata = None;
+    while let Some(frame) = subscription.recv().await? {
+        if !frame.is_metadata() {
+            return Ok(Some(InitialMedia {
+                metadata,
+                first: frame,
+            }));
+        }
+        metadata = Some(frame);
+    }
+    Ok(None)
+}
+
+// Center metadata describes the entire publication, including unselected
+// tracks. Advertising one here would make an automatic probe wait for it.
+fn select_metadata(frame: &mut MediaFrame, tracks: TrackSelection) {
+    if let MediaFrame::Metadata { metadata, .. } = frame {
+        if !tracks.audio() {
+            metadata.audio_codec = None;
+            metadata.audio_sample_rate = None;
+            metadata.audio_channels = None;
+            metadata.audio_sample_size = None;
+            metadata.audio_data_rate = None;
+        }
+        if !tracks.video() {
+            metadata.video_codec = None;
+            metadata.width = None;
+            metadata.height = None;
+            metadata.frame_rate = None;
+            metadata.video_data_rate = None;
+        }
+    }
+}
+
 async fn feed(
     subscription: &mut Subscription,
+    initial: Option<InitialMedia>,
+    tracks: TrackSelection,
     tx: mpsc::Sender<MediaFrame>,
+    mut requests: mpsc::Receiver<Option<String>>,
     attempt: &mut Attempt,
 ) -> Result<(), RelayError> {
+    let mut initial = initial
+        .into_iter()
+        .flat_map(|start| start.metadata.into_iter().chain([start.first]));
+    let mut warned = false;
     loop {
-        let permit = timeout_at(attempt.deadline, tx.reserve())
-            .await
-            .map_err(|_| RelayError::MediaTimeout)?;
-        let Ok(permit) = permit else {
-            // The transport future owns the error. Its completion is joined by transfer().
-            return Ok(());
+        // A feedback request never renews the deadline or consumes a frame.
+        // Reserve capacity first, even when the publisher is idle.
+        let next = async {
+            let mut permit = None;
+            loop {
+                tokio::select! {
+                    Some(rid) = requests.recv() => {
+                        let control = match rid {
+                            None => StreamControl::RequestKeyFrame,
+                            Some(layer_id) => StreamControl::RequestLayerKeyFrame { layer_id },
+                        };
+                        if let Err(error) = subscription.try_control(control) && !warned {
+                            yams_diagnostics::log_failure!(
+                                DEBUG, "relay.keyframe", &error, error.reason(),
+                                "source did not accept keyframe feedback",
+                                session_id = tracing::field::display(attempt.id)
+                            );
+                            warned = true;
+                        }
+                    }
+                    reserved = tx.reserve(), if permit.is_none() => {
+                        // The transport future owns any client failure.
+                        let Ok(slot) = reserved else { return Ok(None) };
+                        if let Some(frame) = initial.next() {
+                            return Ok(Some((slot,frame)));
+                        }
+                        permit = Some(slot);
+                    }
+                    frame = subscription.recv(), if permit.is_some() => {
+                        return Ok::<_,RelayError>(frame?.map(|f| (permit.expect("reserved before reading"),f)));
+                    }
+                }
+            }
         };
-        let Some(frame) = timeout_at(attempt.deadline, subscription.recv())
-            .await
-            .map_err(|_| RelayError::MediaTimeout)??
-        else {
+        let Some((permit, mut frame)) = media_by(attempt.deadline, "source", next).await?? else {
             return Ok(());
         };
         if Attempt::sample(&frame) {
             attempt.accepted();
         }
+        select_metadata(&mut frame, tracks);
         permit.send(frame);
     }
 }

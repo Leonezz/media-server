@@ -193,7 +193,9 @@ impl StreamSource {
                             let _=responder.send(self.describe(preferred_layer.as_deref()));
                         }
                     }
-                    Some(SourceCommand::Unsubscribe{id,_ticket})=>{
+                    Some(SourceCommand::Unsubscribe{id,_ticket: ticket})=>{
+                        // The handler must drop the last permit before waking close().
+                        drop(ticket);
                         if let Some(handler) = self.subscribers.remove(&id) {
                             self.obs.on_subscriber_left(id, &self.subscribers);
                             drop(handler);
@@ -401,9 +403,9 @@ impl StreamSource {
 impl Drop for StreamSource {
     fn drop(&mut self) {
         if !self.clean_exit {
-            for handler in self.subscribers.values() {
+            for handler in self.subscribers.values_mut() {
                 handler.data_sender.failed();
-                handler.owner.lifetime.finish(false);
+                handler.owner.fail();
             }
         }
     }

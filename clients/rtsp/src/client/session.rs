@@ -55,6 +55,7 @@ pub(super) trait Media: Send {
         Ok(())
     }
     fn set_video_track(&mut self, _active: bool) {}
+    fn request_keyframe(&mut self) {}
     fn finish(&mut self) -> impl Future<Output = ClientUtilsResult<()>> + Send {
         ready(Ok(()))
     }
@@ -525,7 +526,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     }
                     media.deliver(item)?;
                 }
-                RtspClientEvent::KeyFrameRequested | RtspClientEvent::TeardownCompleted => {}
+                RtspClientEvent::KeyFrameRequested => media.request_keyframe(),
+                RtspClientEvent::TeardownCompleted => {}
             }
         }
         Ok(())
