@@ -853,7 +853,10 @@ fn relay_file_is_overridden_as_one_plan_and_self_dials_fail_before_bind() {
     let file = file.unwrap();
     assert_eq!(file.relays.len(), 1);
     let error = file.validate().unwrap_err();
-    assert!(error.public_message().contains("relay.local_listener"));
+    let message = error.public_message();
+    for expected in ["relay.jobs (file)", "relay.local_listener", "index=0"] {
+        assert!(message.contains(expected), "{message}");
+    }
     assert!(!error.public_message().contains("secret"));
     let overridden = overridden.unwrap();
     assert!(overridden.relays.is_empty());
@@ -894,4 +897,57 @@ stream = "cam"
             .contains("relay.syntax")
     );
     assert!(overridden.unwrap().relays.is_empty());
+}
+
+#[test]
+fn ini_toml_and_environment_preserve_the_same_nested_json() {
+    const RAW: &str = r#"[{"id":"cam","direction":"pull","app":"live","stream":"\u76f4\u64ad","url":"rtmp://host/live/camera?sig=a\u0026b=2"}]"#;
+    let parse = |file: Option<&std::path::Path>| {
+        let mut args = vec!["yam_server"];
+        if let Some(path) = file {
+            args.extend(["--config", path.to_str().unwrap()]);
+        }
+        let cli = AppCli::try_parse_from(args).unwrap();
+        let raw = input::RawAppConfig::load(cli, |name| {
+            (file.is_none() && name == "YAM_RELAY_JOBS").then(|| RAW.into())
+        })
+        .unwrap();
+        raw.relay_plan().unwrap();
+        serde_json::from_str::<serde_json::Value>(raw.value("relay.jobs").unwrap()).unwrap()
+    };
+    let expected = parse(None);
+    assert_eq!(expected[0]["stream"], "直播");
+    assert_eq!(expected[0]["url"], "rtmp://host/live/camera?sig=a&b=2");
+    for (ext, jobs) in [("ini", RAW.to_owned()), ("toml", format!("'{RAW}'"))] {
+        let path = std::env::temp_dir().join(format!("yam-escapes-{}.{ext}", std::process::id()));
+        std::fs::write(&path, format!("[relay]\njobs = {jobs}\n")).unwrap();
+        let actual = parse(Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn relay_self_dial_identifies_task_and_winning_source_without_disclosing_url() {
+    let raw = r#"[{"id":"a","direction":"pull","app":"live","stream":"one","url":"rtmp://host/live/ok"},{"id":"b","direction":"pull","app":"live","stream":"two","url":"rtmp://127.0.0.1:1935/live/private"}]"#;
+    let config = load(&[], &[("YAM_RELAY_JOBS", raw)]).unwrap();
+    let check = |cfg: &AppConfig, origin: &str| {
+        let message = cfg
+            .check_relay_listener("127.0.0.1:1935".parse().unwrap())
+            .unwrap_err()
+            .public_message();
+        assert!(
+            message.contains(origin) && message.contains("index=1"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("private") && !message.contains("127.0.0.1"),
+            "{message}"
+        );
+    };
+    check(&config, "environment");
+    check(
+        &load(&[], &[]).unwrap().with_relays(config.relays),
+        "embedded",
+    );
 }

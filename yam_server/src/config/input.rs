@@ -59,6 +59,26 @@ pub(super) fn invalid_source(
 
 type Sections = BTreeMap<String, config::Map<String, config::Value>>;
 
+// INI interprets backslashes before the nested JSON parser sees them. Protect
+// only a literal jobs array. Other scalars retain the normal INI escape rules.
+fn preserve_ini_jobs(contents: String) -> String {
+    if !contents.contains('\\') {
+        return contents;
+    }
+    let mut protected = String::with_capacity(contents.len());
+    for line in contents.split_inclusive('\n') {
+        if let Some((key, value)) = line.split_once(['=', ':'])
+            && key.trim() == "jobs"
+            && (value.trim_start().starts_with('[') || value.trim_start().starts_with("'["))
+        {
+            protected.push_str(&line.replace('\\', "\\\\"));
+        } else {
+            protected.push_str(line);
+        }
+    }
+    protected
+}
+
 fn read_file(path: &Path, origin: &'static str) -> AppResult<Sections> {
     let contents = std::fs::read_to_string(path).ctx(AppError::ReadConfig, |error| {
         frame!("server.read_config", origin).with_reason(error.diagnostic())
@@ -67,6 +87,11 @@ fn read_file(path: &Path, origin: &'static str) -> AppResult<Sections> {
         Some("ini") => FileFormat::Ini,
         Some("toml") => FileFormat::Toml,
         _ => return Err(invalid("config", origin, "expected an INI or TOML file")),
+    };
+    let contents = if format == FileFormat::Ini {
+        preserve_ini_jobs(contents)
+    } else {
+        contents
     };
     // Parser errors can include whole lines containing TURN credentials.
     let sections = File::from_str(&contents, format)
@@ -347,7 +372,7 @@ impl RawAppConfig {
         Ok(Self { fields, otlp_base })
     }
 
-    fn origin(&self, key: &str) -> &'static str {
+    pub(super) fn origin(&self, key: &str) -> &'static str {
         self.fields.get(key).map_or("default", |v| v.origin)
     }
 

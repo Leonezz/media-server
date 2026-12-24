@@ -168,7 +168,7 @@ url = "rtmp://127.0.0.1:31935/live/out"
 | --- | --- |
 | `id`、`direction`、`protocol`、`app`、`stream` | 任务 ID、方向、协议族和本地流名。响应不包含远端 URL、查询参数、凭据或原始错误 |
 | `phase` | `pending` 等待启动、`waiting` 等待本地发布、`connecting` 正在连接、`delivering` 本地已有样本交付、`releasing` 释放中、`backoff` 等待重试、`failed` 终止失败、`stopped` 已停止 |
-| `attempts`、`retries`、`retry_in_ms` | 实际发起的连接尝试次数、安排退避的次数、距下次重试的剩余毫秒数。没有重试计划时剩余时间为 `null` |
+| `attempts`、`retries`、`retry_in_ms` | 进入客户端的尝试次数（含拨号前的媒体探测，等待本地开播期间不计数）、安排退避的次数、距下次重试的剩余毫秒数。没有重试计划时剩余时间为 `null` |
 | `session_id`、`publication_id` | 当次尝试的会话 ID 与绑定的本地发布代次。退避或失败期间保留最近一次尝试的信息，尚未获取时为 `null` |
 | `samples`、`last_error` | 当次尝试交付的音视频样本数和最近的安全错误码。样本计数首次交付时更新，持续传送时最多每秒刷新一次，释放时再次更新 |
 

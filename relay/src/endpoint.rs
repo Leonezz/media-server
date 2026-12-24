@@ -3,6 +3,7 @@ use std::fmt;
 use client_utils::http::{DefaultHttpBackend, HttpClient};
 use rtmp_client::url::RtmpTargetUrl;
 use rtsp_client::url::RtspTargetUrl;
+use serde::Deserialize;
 use stream_center::stream_center::StreamCenterHandle;
 use stream_types::{PlaybackOptions, StreamIdentifier};
 use url::Url;
@@ -10,6 +11,31 @@ use url::Url;
 use crate::RelayError;
 
 const MAX_URL_BYTES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Pull,
+    Push,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Rtmp,
+    Rtsp,
+    HttpFlv,
+}
+
+impl Protocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rtmp => "rtmp",
+            Self::Rtsp => "rtsp",
+            Self::HttpFlv => "httpflv",
+        }
+    }
+}
 
 fn validate(local: &StreamIdentifier, raw: &str) -> Result<Url, RelayError> {
     if !StreamCenterHandle::accepts_identifier(local) {
@@ -62,11 +88,11 @@ impl Pull {
         &self.local
     }
 
-    pub fn protocol(&self) -> &'static str {
+    pub fn protocol(&self) -> Protocol {
         match self.remote {
-            Source::Rtmp(_) => "rtmp",
-            Source::Rtsp(_) => "rtsp",
-            Source::HttpFlv(_) => "httpflv",
+            Source::Rtmp(_) => Protocol::Rtmp,
+            Source::Rtsp(_) => Protocol::Rtsp,
+            Source::HttpFlv(_) => Protocol::HttpFlv,
         }
     }
 }
@@ -104,6 +130,10 @@ impl Push {
         &self.local
     }
 
+    pub fn protocol(&self) -> Protocol {
+        Protocol::Rtmp
+    }
+
     pub fn with_playback(mut self, playback: PlaybackOptions) -> Self {
         self.playback = playback;
         self
@@ -113,7 +143,7 @@ impl Push {
 impl fmt::Debug for Push {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Push")
-            .field("protocol", &"rtmp")
+            .field("protocol", &self.protocol())
             .finish_non_exhaustive()
     }
 }

@@ -3,6 +3,7 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+use percent_encoding::percent_decode_str;
 use rtmp_client::url::RtmpTargetUrl;
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, Reason, reason};
@@ -26,7 +27,7 @@ pub enum PlanError {
     #[error("relay route contains a cycle")]
     Cycle,
     #[error("relay points at a listener on this node")]
-    LocalListener,
+    LocalListener { index: usize },
 }
 
 impl Diagnostic for PlanError {
@@ -38,7 +39,7 @@ impl Diagnostic for PlanError {
             Self::DuplicateSource => reason!("relay.duplicate_source"),
             Self::DuplicateTarget => reason!("relay.duplicate_target"),
             Self::Cycle => reason!("relay.cycle"),
-            Self::LocalListener => reason!("relay.local_listener"),
+            Self::LocalListener { index } => reason!("relay.local_listener", index = *index),
         })
     }
 }
@@ -144,7 +145,7 @@ impl RelayPlan {
     /// Reject literal self-dials without performing DNS during validation.
     /// Recheck ephemeral and adopted ports once the host has bound them.
     pub fn check_listener(&self, addr: SocketAddr) -> Result<(), PlanError> {
-        for (_, route) in &self.jobs {
+        for (index, (_, route)) in self.jobs.iter().enumerate() {
             let (host, port) = route.address();
             if port != addr.port() {
                 continue;
@@ -160,7 +161,7 @@ impl RelayPlan {
                 || (localhost && (listener.is_unspecified() || listener.is_loopback()))
                 || (listener.is_unspecified() && ip.is_some_and(|ip| ip.is_loopback()))
             {
-                return Err(PlanError::LocalListener);
+                return Err(PlanError::LocalListener { index });
             }
         }
         Ok(())
@@ -168,7 +169,7 @@ impl RelayPlan {
 }
 
 // Credentials and playback arguments don't give a second writer a new name.
-fn destination(target: &RtmpTargetUrl) -> (String, u16, &str, &str) {
+fn destination(target: &RtmpTargetUrl) -> (String, u16, Vec<u8>, Vec<u8>) {
     let stream = target
         .stream_target
         .split('?')
@@ -177,8 +178,8 @@ fn destination(target: &RtmpTargetUrl) -> (String, u16, &str, &str) {
     (
         target.host.trim_end_matches('.').to_ascii_lowercase(),
         target.port,
-        &target.app,
-        stream,
+        percent_decode_str(&target.app).collect(),
+        percent_decode_str(stream).collect(),
     )
 }
 
@@ -200,7 +201,7 @@ mod tests {
         let a = transfer(true, "a", "rtmp://example.org/live/x?key=secret");
         let b = transfer(true, "b", "rtmp://example.org/live/y");
         let to_x = transfer(false, "b", "rtmp://EXAMPLE.org:1935/live/x?key=other");
-        let to_y = transfer(false, "a", "rtmp://example.org/live/y");
+        let to_y = transfer(false, "a", "rtmp://example.org/live/%79");
         let plan = |routes: Vec<Transfer>| {
             RelayPlan::try_new(
                 routes
@@ -217,7 +218,7 @@ mod tests {
         assert!(matches!(
             plan(vec![
                 to_x.clone(),
-                transfer(false, "c", "rtmp://example.org/live/x")
+                transfer(false, "c", "rtmp://example.org/l%69ve/%78")
             ]),
             Err(PlanError::DuplicateTarget)
         ));
@@ -235,7 +236,7 @@ mod tests {
             let plan = RelayPlan::try_new(vec![("camera".into(), route)]).unwrap();
             assert!(matches!(
                 plan.check_listener("0.0.0.0:8554".parse().unwrap()),
-                Err(PlanError::LocalListener)
+                Err(PlanError::LocalListener { index: 0 })
             ));
             plan.check_listener("127.0.0.1:8555".parse().unwrap())
                 .unwrap();
