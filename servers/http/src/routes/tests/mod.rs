@@ -97,6 +97,7 @@ fn cmaf_router(
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
+        relay_status_getter: None,
         stream_center: handle.clone(),
         signaling: None,
         observability,
@@ -116,6 +117,7 @@ pub(super) fn router(
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
+        relay_status_getter: None,
         stream_center: center.handle(),
         signaling: Some(bus),
         observability: ObservabilityHub::noop(),
@@ -363,6 +365,17 @@ async fn paths_and_parameters_have_one_unambiguous_representation() {
             .unwrap();
         assert_eq!(resp.status().as_u16(), status, "{path}");
     }
+    for values in [vec!["true"], vec!["1", "1"], vec!["1,1"]] {
+        let mut req = request(Method::POST, "/webrtc/v1/whep/live/x", Body::empty());
+        for value in values {
+            req.headers_mut()
+                .append("yams-follow-tracks", value.parse().unwrap());
+        }
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     for credentials in [
         vec!["Bearer"],
         vec!["Bearer x", "Bearer y"],
@@ -404,6 +417,7 @@ async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offe
     let app = HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
+        relay_status_getter: None,
         stream_center: StreamCenter::new().handle(),
         signaling: Some(bus),
         observability: ObservabilityHub::noop(),
@@ -1156,6 +1170,64 @@ async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_
 }
 
 #[tokio::test]
+async fn relay_list_requires_node_wide_management_and_never_accepts_a_target() {
+    use server_utils::auth::ManagementAction;
+
+    #[derive(Debug)]
+    struct RelayOnly {
+        restricted: bool,
+    }
+    impl AccessPolicy for RelayOnly {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            if !matches!(
+                input.action,
+                Action::Management(ManagementAction::ListRelays)
+            ) {
+                return Ok(Decision::Deny);
+            }
+            Ok(Decision::Allow(Approval {
+                instance_id: self.restricted.then(|| "one-stream".into()),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let center = StreamCenter::new();
+    for restricted in [true, false] {
+        let auth = AdmissionService::new(
+            Arc::new(Policy::default()),
+            Arc::new(RelayOnly { restricted }),
+        );
+        let app = cmaf_router(
+            &center.handle(),
+            Default::default(),
+            auth,
+            ObservabilityHub::noop(),
+        );
+        let fetch = |method, path| {
+            let mut req = request(method, path, Body::empty());
+            req.headers_mut()
+                .insert(header::AUTHORIZATION, "Bearer approved".parse().unwrap());
+            app.clone().oneshot(req)
+        };
+        let response = fetch(Method::GET, "/rest/v1/relays").await.unwrap();
+        if restricted {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            continue;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(to_bytes(response.into_body(), 16).await.unwrap(), "[]");
+        let bad = fetch(Method::GET, "/rest/v1/relays?url=ignored")
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let write = fetch(Method::POST, "/rest/v1/relays").await.unwrap();
+        assert_eq!(write.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+}
+
+#[tokio::test]
 async fn public_discovery_exposes_only_the_active_moq_endpoint() {
     let auth = AdmissionService::public_playback(vec![PlayIntent {
         stream: StreamIdentifier::new("live".into(), "x".into()).unwrap(),
@@ -1173,6 +1245,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
     let app = HttpServer::build_router(HttpServerContext {
         protocols_info,
         moq_cert_hashes_getter: Some(Arc::new(|| vec!["ab".repeat(32)])),
+        relay_status_getter: None,
         stream_center: StreamCenter::new().handle(),
         signaling: None,
         observability: ObservabilityHub::noop(),
@@ -1189,6 +1262,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
     for path in [
         "/rest/v1/server-info",
         "/rest/v1/overview",
+        "/rest/v1/relays",
         "/rest/v1/streams",
     ] {
         assert_eq!(fetch(path).await.unwrap().status(), StatusCode::FORBIDDEN);

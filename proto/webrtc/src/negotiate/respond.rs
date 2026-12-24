@@ -161,6 +161,7 @@ impl Answerer<'_> {
         let mut video = None;
         let mut audio = None;
         let mut accepted_count = 0usize;
+        let (mut missing_video, mut missing_audio) = (false, false);
         let mut all_rtcp_rsize = true;
         let direction = match self {
             Self::WhepServer(_) => MediaDirection::SendOnly,
@@ -180,6 +181,22 @@ impl Answerer<'_> {
                 && (media.media_line.port.port != 0
                     || media.attributes.iter().any(|a| a.name() == "bundle-only"));
             let matched = match media.media_line.media_type {
+                // A valid single-kind offer can arrive before the matching
+                // source track. Inspect that section using the same PT rules
+                // without constructing a provisional, unplayable answer.
+                SDPMediaType::Video
+                    if active && !has_video && matches!(self, Self::WhepServer(_)) =>
+                {
+                    missing_video |=
+                        match_first_video_in_media(&rtp_payloads(media, idx)?).is_some();
+                    None
+                }
+                SDPMediaType::Audio
+                    if active && !has_audio && matches!(self, Self::WhepServer(_)) =>
+                {
+                    missing_audio |= match_opus(&rtp_payloads(media, idx)?).is_some();
+                    None
+                }
                 SDPMediaType::Video if active && has_video && video.is_none() => {
                     let payloads = rtp_payloads(media, idx)?;
                     self.video(media, &payloads, &mid, &local.cname)
@@ -247,6 +264,12 @@ impl Answerer<'_> {
         }
         super::validate_bundle(video.as_ref(), audio.as_ref())?;
         if video.is_none() && audio.is_none() {
+            if missing_video || missing_audio {
+                return Err(WebRtcProtoError::NoCompatibleWhepTracks {
+                    video: missing_video,
+                    audio: missing_audio,
+                });
+            }
             return Err(WebRtcProtoError::Negotiation(
                 "no compatible video (H.264/H.265/AV1/VP9/VP8) or audio (Opus) codec found in offer".into(),
             ));

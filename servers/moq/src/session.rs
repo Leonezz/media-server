@@ -147,7 +147,7 @@ impl MoqSessionTask {
                 }
             };
 
-            let (ingest, egress) = self.bindings.receivers();
+            let (mut ingest, egress) = self.bindings.receivers();
             tokio::select! {
                 _ = async { time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
                     break "grant_expired";
@@ -204,9 +204,13 @@ impl MoqSessionTask {
                         }
                     }
                 }
-                maybe_ctrl = recv_ingest_control(ingest) => {
+                maybe_ctrl = recv_ingest_control(ingest.as_deref_mut()) => {
                     match maybe_ctrl {
-                        Some(StreamControl::RequestKeyFrame) => tracing::debug!(session = %self.bindings.session_id, "MoQ publisher received a keyframe request"),
+                        Some(StreamControl::RequestKeyFrame) => {
+                            if let (Some(ingest), Some(moqt)) = (ingest, self.driver.moqt_mut()) {
+                                ingest.request_keyframe(moqt);
+                            }
+                        }
                         Some(_) => {}
                         None => {
                             break "publication_ended";

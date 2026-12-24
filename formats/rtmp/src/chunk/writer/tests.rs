@@ -2,7 +2,80 @@ use tokio_util::bytes::Bytes;
 
 use super::*;
 use crate::chunk::{errors::ChunkMessageError, reader::Reader};
+use crate::commands::{RtmpS2CCommands, RtmpStatusCode, RtmpStatusLevel};
 use crate::protocol_control::ProtocolControlMessage;
+
+fn read_server_command(mut wire: BytesMut) -> RtmpS2CCommands {
+    let mut reader = Reader::new();
+    let message = loop {
+        let step = reader.read_chunk(&mut wire, false).unwrap().unwrap();
+        if let Some((message, _)) = step.completed {
+            break message;
+        }
+    };
+    assert!(wire.is_empty());
+    let RtmpChunkMessageBody::RtmpUserMessage(body) = message.chunk_message_body else {
+        panic!("expected a user message");
+    };
+    let RtmpUserMessageBody::S2Command(command) = *body else {
+        panic!("expected a server command");
+    };
+    command
+}
+
+#[test]
+fn call_error_preserves_the_transaction_and_sends_only_the_status_code() {
+    let mut writer = Writer::new();
+    writer
+        .write_call_error(7.0, RtmpStatusCode::PublishBadName)
+        .unwrap();
+    let RtmpS2CCommands::Call(reply) = read_server_command(writer.take_bytes()) else {
+        panic!("expected an RPC reply");
+    };
+    assert_eq!(reply.command_name, "_error");
+    assert_eq!(reply.transaction_id, 7.0);
+    assert!(reply.command_object.is_none());
+    let response = reply.response.unwrap();
+    assert_eq!(response.len(), 1);
+    assert_eq!(
+        response["code"].try_as_str(),
+        Some("NetStream.Publish.BadName")
+    );
+}
+
+#[test]
+fn on_status_extensions_cannot_replace_the_response_fields() {
+    use amf_formats::Version::Amf0;
+
+    let mut writer = Writer::new();
+    let fields = [
+        ("level", "error"),
+        ("code", "other"),
+        ("description", "other"),
+        ("tcUrl", "rtmp://new/live"),
+    ]
+    .map(|(key, value)| (key.into(), amf_formats::string(value, Amf0)));
+    writer
+        .write_on_status_response(
+            RtmpStatusLevel::Status,
+            RtmpStatusCode::ConnectReconnectRequest,
+            "reconnect",
+            Amf0,
+            Some(fields.into()),
+        )
+        .unwrap();
+    let RtmpS2CCommands::OnStatus(status) = read_server_command(writer.take_bytes()) else {
+        panic!("expected onStatus");
+    };
+    for (key, value) in [
+        ("level", "status"),
+        ("code", "NetConnection.Connect.ReconnectRequest"),
+        ("description", "reconnect"),
+        ("tcUrl", "rtmp://new/live"),
+    ] {
+        assert_eq!(status.info_object[key].try_as_str(), Some(value), "{key}");
+    }
+}
 
 #[test]
 fn rejected_length_leaves_the_wire_and_compression_state_unchanged() {

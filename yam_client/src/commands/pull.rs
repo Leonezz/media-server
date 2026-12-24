@@ -13,11 +13,12 @@ use crate::{
         sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
         validate_timeout,
     },
-    target::{Direction, resolve_protocol},
+    target::{Direction, PreparedTarget},
 };
 
 pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<PipelineReport> {
-    let protocol = resolve_protocol(&args.source, args.protocol, Direction::Pull)?;
+    let target =
+        PreparedTarget::parse(&args.source, args.protocol.map(Into::into), Direction::Pull)?;
     validate_timeout("connect_timeout", global.connect_timeout)?;
     validate_timeout("idle_timeout", global.idle_timeout)?;
     if let Some(d) = args.duration {
@@ -52,8 +53,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
     let setup_guard = cancel.clone().drop_guard();
 
     let pull_cfg = ProtocolPullConfig {
-        url: args.source.clone(),
-        protocol,
+        target,
         global: global.clone(),
         rtsp_transport: args.rtsp_transport,
         whep_mode: args.whep_mode,

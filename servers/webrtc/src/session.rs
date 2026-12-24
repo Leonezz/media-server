@@ -12,12 +12,13 @@ use webrtc_signaling::{
 };
 
 use dimpl::DtlsCertificate;
+use futures::future::BoxFuture;
 use rtp_session::clock::ClockAnchor;
 use server_utils::auth::{AuthError, AuthorizedRequest, ResourceIntent};
 use stream_center::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
-    events::{Publication, PublishError, Subscription},
+    events::{PrimaryCodecs, Publication, PublishError, Subscription},
     gop::MediaFrame,
 };
 use tokio::{net::UdpSocket, sync::mpsc, time};
@@ -138,6 +139,8 @@ impl std::fmt::Debug for SessionNotify {
 #[error("WebRTC session failed ({})", self.close_reason())]
 enum SessionFailure {
     Write(#[from] WriteError),
+    CloseNotify(#[source] WebRtcServerError),
+    CloseRouteLost,
     Publish(#[from] PublishError),
     #[context]
     Routing,
@@ -150,6 +153,8 @@ impl SessionFailure {
     fn close_reason(&self) -> &'static str {
         match self {
             Self::Write(error) => error.reason(),
+            Self::CloseNotify(_) => "dtls_close_failed",
+            Self::CloseRouteLost => "dtls_close_route_lost",
             Self::Publish(PublishError::Full(_)) => "publication_config_full",
             Self::Publish(PublishError::FrameTooLarge(_)) => "publication_frame_too_large",
             Self::Publish(PublishError::Closed(_)) => "publication_closed",
@@ -233,6 +238,7 @@ pub struct WebRtcSession {
     notify_tx: mpsc::Sender<SessionNotify>,
     cmd_rx: mpsc::Receiver<SessionCommand>,
     stream_handle: StreamHandle,
+    track_change: Option<BoxFuture<'static, Option<PrimaryCodecs>>>,
     failures: SessionFailures,
 }
 
@@ -301,8 +307,16 @@ impl WebRtcSession {
             notify_tx,
             cmd_rx,
             stream_handle,
+            track_change: None,
             failures: SessionFailures::default(),
         })
+    }
+
+    pub(crate) fn follow_tracks(
+        &mut self,
+        change: impl Future<Output = Option<PrimaryCodecs>> + Send + 'static,
+    ) {
+        self.track_change = Some(Box::pin(change));
     }
 
     pub(crate) fn lifetime(&self) -> stream_center::events::ResourceLifetime {
@@ -333,6 +347,7 @@ impl WebRtcSession {
         let mut selections = LayerSelections::default();
         let mut answer = None;
         let mut outbound = WriteQueue::default();
+        let mut track_change = self.track_change.take();
 
         if let Err(err) = self.engine.start(Instant::now()) {
             log_failure!(
@@ -379,6 +394,15 @@ impl WebRtcSession {
                 _=self.cancel.cancelled()=>break Some("client_delete"),
                 _=shutdown.cancelled()=>break Some("server_shutdown"),
                 _=&mut expired=>break Some("grant_expired"),
+                change = async { track_change.as_mut().expect("armed track monitor").await },
+                    if track_change.is_some() && self.engine.active_route().is_some() => {
+                    track_change = None;
+                    // Sender shutdown is handled by the ordinary media EOF.
+                    if change.is_some() {
+                        self.notify_whep_end(&mut outbound).await;
+                        break Some("source_tracks_changed");
+                    }
+                }
                 reply = selections.next() => {
                     if let Err(error) = selections.complete(&mut self, reply) {
                         break Some(error.report(&self.session_id));
@@ -489,6 +513,7 @@ impl WebRtcSession {
                             break Some("stream_error");
                         }
                         StreamLoopEvent::SubscribeFrame(Ok(None)) => {
+                            self.notify_whep_end(&mut outbound).await;
                             tracing::info!(session_id = %self.session_id, "stream source closed, ending WHEP session");
                             break Some("stream_closed");
                         }
@@ -504,6 +529,42 @@ impl WebRtcSession {
             answer.complete(&mut self, Err(closed()));
         }
         self.cleanup(close_override).await
+    }
+
+    // Both a clean EOF and a track change end the current SDP session. A source
+    // can also close before the handshake, when no authenticated route exists.
+    async fn notify_whep_end(&mut self, outbound: &mut WriteQueue) {
+        if let Some(route) = self.engine.active_route()
+            && let Err(error) = self.send_whep_close(outbound, route).await
+        {
+            error.report(&self.session_id);
+        }
+    }
+
+    async fn send_whep_close(
+        &mut self,
+        outbound: &mut WriteQueue,
+        route: (TransportId, SocketAddr),
+    ) -> Result<(), SessionFailure> {
+        if !self
+            .engine
+            .send_close_notify(Instant::now())
+            .map_err(SessionFailure::CloseNotify)?
+        {
+            return Err(SessionFailure::CloseRouteLost);
+        }
+        self.drain_engine(outbound)?;
+        const TIMEOUT_MS: u64 = 500;
+        time::timeout(
+            std::time::Duration::from_millis(TIMEOUT_MS),
+            outbound.finish(Some(route)),
+        )
+        .await
+        .ctx(WriteError::Timeout, |_| {
+            frame!("whep.close_notify", timeout_ms = TIMEOUT_MS)
+                .with_reason(reason!("webrtc.notify_timeout"))
+        })??;
+        Ok(())
     }
 
     fn reject_commands(&mut self) {

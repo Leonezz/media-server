@@ -335,7 +335,7 @@ pub fn spawn_synthetic_source(
     };
 
     let (tx, rx) = mpsc::channel(64);
-    let (keyframe_tx, mut keyframe_rx) = mpsc::unbounded_channel::<Option<String>>();
+    let (keyframe_tx, mut keyframe_rx) = mpsc::channel::<Option<String>>(16);
 
     let stop = cancel.child_token();
     let cancel = stop.clone();
@@ -389,7 +389,7 @@ pub fn spawn_synthetic_source(
                 }
             }
 
-            if has_video && next_video_ns <= next_audio_ns {
+            if has_video && next_video_ns == target_ns {
                 for enc in &mut video_encoders {
                     let frames = enc.encode_frame(video_idx, next_video_ns)?;
                     for f in frames {
@@ -487,6 +487,38 @@ pub fn spawn_synthetic_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn video_only_source_advances_without_an_audio_clock() {
+        let mut source = spawn_synthetic_source(
+            SyntheticArgs {
+                audio: SyntheticAudioChoice::None,
+                size: (160, 96),
+                fps: 25,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let mut timestamps = Vec::new();
+        let progress = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(frame) = source.rx.recv().await {
+                if matches!(frame, MediaFrame::Video { .. }) {
+                    timestamps.push(frame.get_decode_timestamp_ns());
+                    if timestamps.len() == 3 {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        source.stop.cancel();
+        source.rx.close();
+        let report = source.task.await.unwrap().unwrap();
+        progress.expect("video-only source stopped making progress");
+        assert_eq!(timestamps, [0, 40_000_000, 80_000_000]);
+        assert!(report.frames_emitted >= 3);
+    }
 
     #[tokio::test]
     async fn synthetic_source_emits_configs_and_media_frames_for_single_and_simulcast() {

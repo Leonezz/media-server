@@ -503,6 +503,42 @@ mod tests {
     }
 
     #[test]
+    fn prepared_targets_are_admitted_before_asynchronous_network_results() {
+        for scheme in ["rtsp", "rtsps"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = listener.local_addr().unwrap();
+            let handle = LiveCaptureHandle::start(format!(
+                "{scheme}://viewer:PRIVATE@{peer}/live/PRIVATE?sig=PRIVATE"
+            ))
+            .unwrap();
+            assert_eq!(handle.display_name(), format!("{scheme}://{peer}"));
+            drop(listener);
+            wait_for_eof(&handle);
+            assert!(matches!(
+                handle.failure().as_deref(),
+                Some(CaptureFailure::Rtsp(_))
+            ));
+            let error = handle.stop_and_wait(Duration::ZERO).unwrap_err();
+            assert!(!error.public_message().contains("PRIVATE"));
+        }
+
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = peer.local_addr().unwrap();
+        for scheme in ["moqt", "wt", "https"] {
+            let handle = LiveCaptureHandle::start_with_options(
+                format!("{scheme}://{address}/moq/live/PRIVATE"),
+                CaptureOptions {
+                    protocol: Some(analyzer_inputs::protocols::MOQ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(handle.display_name(), format!("{scheme}://{address}"));
+            handle.stop_and_wait(Duration::from_secs(3)).unwrap();
+        }
+    }
+
+    #[test]
     fn rtsp_interleaved_video_tracks_keep_their_own_parameter_sets_and_gops() {
         use std::io::{BufRead, BufReader, Write};
 

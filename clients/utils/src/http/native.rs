@@ -325,9 +325,11 @@ impl Http1ClientCodec {
                 self.state = BodyFraming::Idle;
                 Ok(true)
             }
-            _ => Err(ClientUtilsError::HttpProtocol(
-                "unexpected EOF before HTTP/1.1 message completed".into(),
-            )),
+            BodyFraming::WaitingHeaders { .. } => Err(HttpProtocolError::TruncatedHeaders.into()),
+            BodyFraming::FixedLength { remaining } => {
+                Err(HttpProtocolError::TruncatedBody { remaining }.into())
+            }
+            BodyFraming::Chunked(_) => Err(HttpProtocolError::TruncatedChunk.into()),
         }
     }
 
@@ -746,7 +748,7 @@ impl<T: WireTap> NativeHttp1Upload<T> {
                             if fail_on_eof {
                                 tap_failed_response_head(&mut self.conn.tap, &self.conn.in_buf);
                                 return Poll::Ready(Err(ClientUtilsError::HttpProtocol(
-                                    "EOF while waiting for HTTP/1.1 upload response headers".into(),
+                                    HttpProtocolError::TruncatedHeaders,
                                 )));
                             }
                             return Poll::Ready(Ok(None));
@@ -909,7 +911,7 @@ impl<T: WireTap> NativeHttp1Upload<T> {
                     if n == 0 {
                         tap_failed_response_head(&mut self.conn.tap, &self.conn.in_buf);
                         return Err(ClientUtilsError::HttpProtocol(
-                            "EOF while waiting for HTTP/1.1 upload response headers".into(),
+                            HttpProtocolError::TruncatedHeaders,
                         ));
                     }
                 }
@@ -1107,7 +1109,7 @@ impl<T: WireTap> HttpClientConnection for NativeHttp1Connection<T> {
                     if n == 0 {
                         tap_failed_response_head(&mut self.tap, &self.in_buf);
                         return Err(ClientUtilsError::HttpProtocol(
-                            "EOF while waiting for HTTP/1.1 response headers".into(),
+                            HttpProtocolError::TruncatedHeaders,
                         ));
                     }
                 }
@@ -1346,7 +1348,12 @@ mod tests {
             let mut rx = BytesMut::from(wire);
             if let Ok(step) = codec.decode_step_tapped(&mut rx, &mut tap) {
                 assert!(matches!(step, Http1DecodeOutput::NeedMoreData));
-                assert!(codec.on_eof().is_err());
+                let error = codec.on_eof().unwrap_err();
+                assert!(matches!(
+                    error,
+                    ClientUtilsError::HttpProtocol(HttpProtocolError::TruncatedChunk)
+                ));
+                assert_eq!(error.reason().code(), "http.truncated_chunk");
             }
             assert!(tap.parts.is_empty());
             codec.tap_incomplete_chunk(&mut rx, &mut tap);
@@ -1385,6 +1392,46 @@ mod tests {
             codec.decode_step_tapped(&mut rx, &mut tap).unwrap(),
             Http1DecodeOutput::MessageComplete
         ));
+    }
+
+    #[test]
+    fn incomplete_http_responses_are_retryable_but_malformed_framing_is_not() {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Le".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi",
+        ] {
+            let mut codec = Http1ClientCodec {
+                state: BodyFraming::WaitingHeaders {
+                    req_method: HttpMethod::Get,
+                },
+            };
+            let mut bytes = BytesMut::from(response);
+            if response.ends_with(b"hi") {
+                codec.decode_step(&mut bytes).unwrap();
+                assert!(matches!(
+                    codec.decode_step(&mut bytes).unwrap(),
+                    Http1DecodeOutput::BodyChunk(_)
+                ));
+            }
+            assert!(matches!(
+                codec.decode_step(&mut bytes).unwrap(),
+                Http1DecodeOutput::NeedMoreData
+            ));
+            let error = codec.on_eof().unwrap_err();
+            let ClientUtilsError::HttpProtocol(cause) = error else {
+                panic!("missing HTTP cause")
+            };
+            assert!(cause.is_transport_interruption());
+            if response.ends_with(b"hi") {
+                assert!(matches!(
+                    cause,
+                    HttpProtocolError::TruncatedBody { remaining: 3 }
+                ));
+            } else {
+                assert!(matches!(cause, HttpProtocolError::TruncatedHeaders));
+            }
+        }
+        assert!(!HttpProtocolError::Violation("invalid framing").is_transport_interruption());
     }
 
     #[test]

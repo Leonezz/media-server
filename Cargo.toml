@@ -43,6 +43,7 @@ members = [
     "wire",
     "wire/macros",
     "observability",
+    "relay",
     "streamcenter",
     "stream-types",
     "media-core",
@@ -251,6 +252,7 @@ wire-macros = { path = "wire/macros" }
 
 media-core = { path = "media-core" }
 stream-center = { path = "streamcenter" }
+stream-relay = { path = "relay" }
 stream-types = { path = "stream-types" }
 flv-adapter = { path = "adapters/flv" }
 moq-adapter = { path = "adapters/moq" }

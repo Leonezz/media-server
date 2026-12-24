@@ -199,7 +199,22 @@ pub struct TrackSnapshot {
     pub layers: HashMap<String, TrackState<VideoCodecCommon>>,
 }
 
+/// Codecs on the current primary tracks of one publication. A codec change
+/// is not authorization to expand an existing subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrimaryCodecs {
+    pub audio: Option<AudioCodecCommon>,
+    pub video: Option<VideoCodecCommon>,
+}
+
 impl TrackSnapshot {
+    pub fn primary_codecs(&self) -> PrimaryCodecs {
+        PrimaryCodecs {
+            audio: self.audio.codec(),
+            video: self.video.codec(),
+        }
+    }
+
     pub fn for_layer(&self, rid: Option<&str>) -> TrackState<VideoCodecCommon> {
         match rid {
             Some(rid) => self.layers.get(rid).copied().unwrap_or(TrackState::Unknown),
