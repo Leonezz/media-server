@@ -1,0 +1,198 @@
+//! An Ogg page (RFC 3533 §§5–6). The page owns its lacing table and
+//! the byte ranges it can prove locally. Packet assembly and the meaning
+//! of the granule position depend on the logical stream.
+use std::ops::Range;
+
+use bytes::{Buf, Bytes};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, StructSchema, SyntaxValue, WireCodecError, WireDecode,
+    WireInspect, WireSchema,
+};
+use yams_diagnostics::{Diagnostic, Reason, reason};
+
+mod crc;
+#[cfg(test)]
+mod tests;
+
+pub const HEADER_BYTES: usize = 27;
+pub const CAPTURE_PATTERN: &[u8; 4] = b"OggS";
+
+#[derive(Debug, thiserror::Error)]
+pub enum PageError {
+    #[error("missing Ogg capture pattern")]
+    Signature,
+    #[error("unsupported Ogg version {0}")]
+    Version(u8),
+    #[error("nonzero reserved Ogg header bits {0}")]
+    Reserved(u8),
+    #[error("Ogg checksum mismatch: stored {stored:#010x}, calculated {calculated:#010x}")]
+    Checksum { stored: u32, calculated: u32 },
+    #[error("could not read Ogg page fields")]
+    Wire(#[from] WireCodecError),
+}
+
+impl Diagnostic for PageError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Signature => reason!("ogg.signature", byte_offset = 0usize),
+            Self::Version(v) => reason!("ogg.version", byte_offset = 4usize, actual = *v),
+            Self::Reserved(v) => reason!("ogg.reserved_bits", byte_offset = 5usize, actual = *v),
+            Self::Checksum { stored, calculated } => reason!(
+                "ogg.checksum",
+                byte_offset = 22usize,
+                stored = *stored,
+                calculated = *calculated
+            ),
+            Self::Wire(e) => return e.diagnostic(),
+        })
+    }
+}
+
+/// A contiguous part of exactly one packet within this page. A zero
+/// length can terminate a packet whose length is a multiple of 255.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fragment {
+    pub range: Range<usize>,
+    pub continued: bool,
+    pub continues: bool,
+    pub bytes: Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "ogg_page")]
+#[wire_transient(capture_pattern)]
+#[wire_transient(version)]
+#[wire_scope(header_type)]
+#[wire_transient(reserved)]
+#[wire_transient(page_segments)]
+#[wire_transient(lacing_value, unit = "bytes")]
+#[wire_transient(packet_fragment)]
+#[wire_computed(checksum_valid)]
+pub struct Page {
+    pub continued: bool,
+    pub beginning: bool,
+    pub end: bool,
+    /// The all-ones value denotes a page without a completed packet.
+    pub granule_position: u64,
+    pub serial_number: u32,
+    pub sequence_number: u32,
+    pub checksum: u32,
+    #[wire(skip)]
+    calculated_checksum: u32,
+    #[wire(skip)]
+    pub lacing: Vec<u8>,
+    #[wire(skip)]
+    pub fragments: Vec<Fragment>,
+}
+
+impl Page {
+    /// Syntax remains inspectable when a page fails its integrity check.
+    /// Readers must check the original page before admitting its packets.
+    pub fn verify_checksum(&self) -> Result<(), PageError> {
+        if self.checksum == self.calculated_checksum {
+            Ok(())
+        } else {
+            Err(PageError::Checksum {
+                stored: self.checksum,
+                calculated: self.calculated_checksum,
+            })
+        }
+    }
+}
+
+impl WireInspect for Page {
+    type Error = PageError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, PageError> {
+        let f = Self::F;
+        let mut crc = crc::Crc::default();
+        let signature = c.try_map_array(f.capture_pattern, |v| {
+            if &v == CAPTURE_PATTERN {
+                Ok(v)
+            } else {
+                Err(PageError::Signature)
+            }
+        })?;
+        crc.update(&signature);
+        let version = c.try_map_u8(f.version, |v| {
+            if v == 0 {
+                Ok(v)
+            } else {
+                Err(PageError::Version(v))
+            }
+        })?;
+        let (end, beginning, continued) =
+            c.msb_fields::<1, _, _, PageError, _>(f.header_type, |b| {
+                b.try_map_bits(f.reserved, 5, |reserved| {
+                    if reserved == 0 {
+                        Ok(0u8)
+                    } else {
+                        Err(PageError::Reserved(reserved as u8))
+                    }
+                })?;
+                Ok((b.bit(f.end)?, b.bit(f.beginning)?, b.bit(f.continued)?))
+            })?;
+        let flags = u8::from(continued) | (u8::from(beginning) << 1) | (u8::from(end) << 2);
+        crc.update(&[version, flags]);
+        let granule_position = c.u64_le(f.granule_position)?;
+        let serial_number = c.u32_le(f.serial_number)?;
+        let sequence_number = c.u32_le(f.sequence_number)?;
+        let checksum = c.u32_le(f.checksum)?;
+        crc.update(&granule_position.to_le_bytes());
+        crc.update(&serial_number.to_le_bytes());
+        crc.update(&sequence_number.to_le_bytes());
+        // The checksum field contributes four zero bytes.
+        let count = c.u8(f.page_segments)?;
+        crc.update(&[0, 0, 0, 0, count]);
+        let mut lacing = Vec::with_capacity(usize::from(count));
+        for i in 0..count {
+            lacing.push(c.u8_indexed(f.lacing_value, u32::from(i))?);
+        }
+        crc.update(&lacing);
+
+        // At most 255 lacing values, each accounting for up to 255 bytes.
+        let mut start = HEADER_BYTES + lacing.len();
+        let mut fragments = Vec::new();
+        let mut size = 0usize;
+        for (i, &value) in lacing.iter().enumerate() {
+            size += usize::from(value);
+            if value == 255 && i + 1 < lacing.len() {
+                continue;
+            }
+            let bytes = c.bytes_indexed(f.packet_fragment, fragments.len() as u32, size)?;
+            crc.update(&bytes);
+            fragments.push(Fragment {
+                range: start..start + size,
+                continued: continued && fragments.is_empty(),
+                continues: value == 255,
+                bytes,
+            });
+            start += size;
+            size = 0;
+        }
+        let calculated_checksum = crc.finish();
+        c.computed(f.checksum_valid, || {
+            (SyntaxValue::Bool(calculated_checksum == checksum), None)
+        });
+        Ok(Self {
+            continued,
+            beginning,
+            end,
+            granule_position,
+            serial_number,
+            sequence_number,
+            checksum,
+            calculated_checksum,
+            lacing,
+            fragments,
+        })
+    }
+}
+
+impl WireDecode for Page {
+    type Error = PageError;
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, PageError> {
+        Self::decode_wire(reader)
+    }
+}

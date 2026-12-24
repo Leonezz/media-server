@@ -70,7 +70,7 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features --features xml
-          for package in ivf-formats id3-formats matroska-formats; do
+          for package in ivf-formats id3-formats matroska-formats ogg-formats; do
             check_deps "$package" 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
@@ -115,7 +115,7 @@ jobs:
             cargo test -p "$crate" --no-default-features
             cargo test -p "$crate" --features decode
           done
-          for crate in yam_server ivf-formats id3-formats matroska-formats mp4-formats analyzer-cli analyzer-inputs analyzer-live codec-h264 codec-hevc codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
+          for crate in yam_server ivf-formats id3-formats matroska-formats ogg-formats mp4-formats analyzer-cli analyzer-inputs analyzer-live codec-h264 codec-hevc codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
             check_deps "$crate" "$NATIVE_BACKENDS"
             graph=$(cargo tree -p "$crate" -e normal --prefix none --format '{p} {f}')
             while IFS= read -r line; do
