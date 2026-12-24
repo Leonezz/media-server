@@ -6,6 +6,18 @@ use super::{
 };
 use crate::slice::SliceType;
 
+// §8.5.3.2. Round the chosen predictor down before adding a whole-sample
+// difference. Candidate ordering and duplicate removal use full precision.
+// Motion fields always retain quarter-sample units and wrap to 16 bits.
+fn derive_mv(predictor: [i16; 2], difference: [i32; 2], integer: bool) -> [i16; 2] {
+    let shift = if integer { 2 } else { 0 };
+    std::array::from_fn(|i| {
+        (predictor[i] >> shift)
+            .wrapping_add(difference[i] as i16)
+            .wrapping_shl(shift)
+    })
+}
+
 type Pair = [Option<Motion>; 2];
 type SpatialPrediction = (CandidateSource, [i16; 2]);
 type Neighbors = [Option<Pair>; 5];
@@ -342,6 +354,11 @@ impl Frame<'_, '_> {
             item.motion = [Some(zero), bi.then_some(zero)];
         }
         let mut motion = items[selected].motion;
+        if self.coding.integer_mv {
+            for m in motion.iter_mut().flatten() {
+                m.mv = derive_mv(m.mv, [0; 2], true);
+            }
+        }
         let suppressed_l1 =
             original.width + original.height == 12 && motion.iter().all(Option::is_some);
         if suppressed_l1 {
@@ -358,6 +375,7 @@ impl Frame<'_, '_> {
                 selected,
                 candidates,
                 suppressed_l1,
+                integer_mv: self.coding.integer_mv,
             },
         ))
     }
@@ -416,8 +434,7 @@ impl Frame<'_, '_> {
             {
                 candidates[count] = (CandidateSource::Temporal, mv);
             }
-            let mv =
-                std::array::from_fn(|i| (i32::from(candidates[selected].1[i]) + mvd[i]) as i16);
+            let mv = derive_mv(candidates[selected].1, mvd, self.coding.integer_mv);
             pair[list] = Some(Motion {
                 index: idx as u8,
                 mv,
@@ -426,6 +443,7 @@ impl Frame<'_, '_> {
                 candidates,
                 selected,
                 mvd,
+                integer_mv: self.coding.integer_mv,
                 inferred_zero,
             });
         }
@@ -536,5 +554,18 @@ impl Frame<'_, '_> {
             return Ok(Some(predictor));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive_mv;
+
+    #[test]
+    fn integer_motion_rounds_after_selection_and_wraps_in_quarter_samples() {
+        assert_eq!(derive_mv([-1, 7], [0, 0], true), [-4, 4]);
+        assert_eq!(derive_mv([-1, 7], [1, -2], true), [0, -4]);
+        assert_eq!(derive_mv([-1, 7], [1, -2], false), [0, 5]);
+        assert_eq!(derive_mv([32767, -32768], [1, -1], true), [-32768, 32764]);
     }
 }

@@ -56,7 +56,9 @@ pub struct Candidate {
 pub struct Predictor {
     pub candidates: [(CandidateSource, [i16; 2]); 2],
     pub selected: usize,
+    /// Raw difference is in whole samples if integer_mv, otherwise quarter samples.
     pub mvd: [i32; 2],
+    pub integer_mv: bool,
     pub inferred_zero: bool,
 }
 
@@ -85,6 +87,7 @@ pub enum Decision {
         selected: usize,
         candidates: Vec<Candidate>,
         suppressed_l1: bool,
+        integer_mv: bool,
     },
     Amvp([Option<Predictor>; 2]),
 }

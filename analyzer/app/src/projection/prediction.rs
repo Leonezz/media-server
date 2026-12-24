@@ -235,6 +235,7 @@ fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
             selected,
             candidates,
             suppressed_l1,
+            integer_mv,
         } => {
             let mut g = DecisionGroup::new(t!("mv_candidates"));
             for (i, c) in candidates.iter().enumerate() {
@@ -246,6 +247,9 @@ fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
                     .collect::<Vec<_>>();
                 g.row(format!("[{i}] {}", origin(c.origin)), vectors.join(" · "))
                     .selected = *selected == i;
+            }
+            if *integer_mv {
+                g.row(t!("mv_constraint"), t!("mv_integer_merge"));
             }
             if *suppressed_l1 {
                 g.row(t!("mv_constraint"), t!("mv_no_l1"));
@@ -265,7 +269,12 @@ fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
                 } else {
                     "".into()
                 };
-                g.row("MVD", format!("({x}, {y}){suffix}"));
+                let label = if p.integer_mv {
+                    t!("mv_integer_mvd")
+                } else {
+                    "MVD".into()
+                };
+                g.row(label, format!("({x}, {y}){suffix}"));
                 groups.push(g);
             }
         }

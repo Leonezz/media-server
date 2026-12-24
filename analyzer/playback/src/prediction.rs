@@ -118,6 +118,8 @@ pub enum Decision {
         candidates: Vec<MergeCandidate>,
         /// Bi-prediction is restricted for 4×8 and 8×4 luma units.
         suppressed_l1: bool,
+        /// Only the selected candidate is converted to integer precision.
+        integer_mv: bool,
     },
     Amvp([Option<Amvp>; 2]),
 }
@@ -177,7 +179,10 @@ pub enum CandidateOrigin {
 pub struct Amvp {
     pub candidates: [(CandidateOrigin, [i16; 2]); 2],
     pub selected: usize,
+    /// Raw MVD is in whole samples when integer_mv is set. Candidate
+    /// and final vectors remain in quarter-sample units.
     pub difference: [i32; 2],
+    pub integer_mv: bool,
     pub inferred_zero: bool,
 }
 

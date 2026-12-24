@@ -117,9 +117,11 @@ impl h::Observer for Probe<'_> {
                 selected,
                 candidates,
                 suppressed_l1,
+                integer_mv,
             } => Decision::Merge {
                 selected,
                 suppressed_l1,
+                integer_mv,
                 candidates: candidates
                     .into_iter()
                     .map(|candidate| MergeCandidate {
@@ -133,6 +135,7 @@ impl h::Observer for Probe<'_> {
                     candidates: p.candidates.map(|(src, v)| (origin(src), v)),
                     selected: p.selected,
                     difference: p.mvd,
+                    integer_mv: p.integer_mv,
                     inferred_zero: p.inferred_zero,
                 })
             })),

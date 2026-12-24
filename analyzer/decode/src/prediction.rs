@@ -170,11 +170,18 @@ fn consistent(unit: &PredictionUnit) -> bool {
             candidates,
             selected,
             suppressed_l1,
+            integer_mv,
         } => {
             let Some(chosen) = candidates.get(*selected) else {
                 return false;
             };
             let mut mv = chosen.motion;
+            if *integer_mv {
+                for m in mv.iter_mut().flatten() {
+                    m.dx &= !3;
+                    m.dy &= !3;
+                }
+            }
             if *suppressed_l1 {
                 if !matches!((unit.rect.width, unit.rect.height), (4, 8) | (8, 4))
                     || mv.contains(&None)
@@ -188,7 +195,12 @@ fn consistent(unit: &PredictionUnit) -> bool {
         Decision::Amvp(lists) => (0..2).all(|i| match (lists[i], vectors[i]) {
             (None, None) => true,
             (Some(p), Some(mv)) => p.candidates.get(p.selected).is_some_and(|&(_, v)| {
-                add(v, p.difference) == mv
+                let expected = if p.integer_mv {
+                    add(v.map(|c| c & !3), p.difference.map(|d| d.wrapping_mul(4)))
+                } else {
+                    add(v, p.difference)
+                };
+                expected == mv
                     && (!p.inferred_zero || (i == 1 && active[0] && p.difference == [0, 0]))
             }),
             _ => false,

@@ -281,6 +281,12 @@ impl Decoder {
         if parsed.iter().skip(1).any(|(s, _)| s.pps != first.pps) {
             return Err(DecodeError::Invalid("PPS changed within a picture"));
         }
+        let sps = &*first.sps;
+        let pps = &*first.pps;
+        // Current-picture lists cannot be built by the DPB tracker.
+        if pps.screen.current {
+            return Err(DecodeError::Unsupported("intra block copy"));
+        }
         let mut history = self.history.clone();
         let picture = history.push(unit.id, parsed.iter().map(|(s, _)| Ok(s.clone())))?;
         if picture.skipped_rasl {
@@ -303,8 +309,6 @@ impl Decoder {
                 }
             }
         }
-        let sps = &*first.sps;
-        let pps = &*first.pps;
         if let Some(tool) = crate::slice::reconstruction_limit(sps, pps) {
             return Err(DecodeError::Unsupported(tool));
         }

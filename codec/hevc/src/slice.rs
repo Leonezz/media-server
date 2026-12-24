@@ -3,6 +3,7 @@
 
 pub(crate) mod parameters;
 mod references;
+mod screen;
 
 pub(crate) use parameters::{SlicePps, SliceSps};
 pub use references::{LongTermPic, ShortTermPic, SliceRps};
@@ -22,7 +23,6 @@ use crate::{
     hvcc::{HevcDecoderConfigurationRecord, HevcParameterSetArray, HevcTemporalLayerCount},
     nalu::{HevcLayerId, HevcNalUnit, HevcNaluHeader, HevcNaluType},
     params::{HevcChromaFormatIdc, HevcPps, HevcPpsId, HevcSps, HevcVps},
-    ptl::HevcProfileIdc,
 };
 
 /// Copy-on-write snapshot of the base-layer parameter sets at a NAL boundary.
@@ -80,8 +80,14 @@ pub struct DecoderParameterSets<'a> {
 pub(crate) fn reconstruction_limit(sps: &SliceSps, pps: &SlicePps) -> Option<&'static str> {
     if !sps.sps.supports_reconstruction_format() {
         Some("sample format or bit depth")
-    } else if sps.sps_scc_extension_flag {
-        Some("screen content coding")
+    } else if pps.screen.check(&sps.sps, &sps.screen).is_err() {
+        Some("inconsistent screen content parameters")
+    } else if pps.screen.current {
+        Some("intra block copy")
+    } else if sps.screen.palette.is_some() {
+        Some("palette mode")
+    } else if pps.screen.act.is_some() {
+        Some("adaptive colour transform")
     } else if pps.cross_component_prediction_enabled_flag
         && sps.sps.chroma_format_idc != HevcChromaFormatIdc::Chroma444
     {
@@ -337,6 +343,8 @@ pub(crate) struct SliceCoding {
     pub collocated: Option<(usize, usize)>,
     pub weights: Option<Weights>,
     pub max_merge: u8,
+    pub integer_mv: bool,
+    pub act_offsets: [i8; 3],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,6 +409,10 @@ pub struct IndependentSlice {
 #[wire_transient(delta_chroma_offset_l0)]
 #[wire_transient(delta_chroma_offset_l1)]
 #[wire_transient(five_minus_max_num_merge_cand)]
+#[wire_transient(use_integer_mv_flag)]
+#[wire_transient(slice_act_y_qp_offset)]
+#[wire_transient(slice_act_cb_qp_offset)]
+#[wire_transient(slice_act_cr_qp_offset)]
 #[wire_transient(slice_qp_delta)]
 #[wire_computed(slice_qp_y)]
 #[wire_transient(slice_cb_qp_offset)]
@@ -489,6 +501,9 @@ fn decode_header<C: BitCursor>(
             None,
         )
     };
+    if let Some(sps) = sps {
+        pps.screen.check(&sps.sps, &sps.screen)?;
+    }
     let finish = |b: &mut C, sps: &Arc<SliceSps>, address, independent, coding| {
         let entry_sizes = finish_header(b, sps, pps)?;
         if temporal_id > sps.sps.max_sub_layers_minus1.get() || (ty.is_irap() && temporal_id != 0) {
@@ -534,8 +549,8 @@ fn decode_header<C: BitCursor>(
         })?;
     }
     let slice_type = b.try_map_ue(f.slice_type, |v| match v {
-        0 if !ty.is_irap() => Ok(SliceType::B),
-        1 if !ty.is_irap() => Ok(SliceType::P),
+        0 if !ty.is_irap() || pps.screen.current => Ok(SliceType::B),
+        1 if !ty.is_irap() || pps.screen.current => Ok(SliceType::P),
         2 => Ok(SliceType::I),
         0 | 1 => Err(WireCodecError::InvalidData(
             "HEVC IRAP requires intra slices",
@@ -558,19 +573,6 @@ fn decode_header<C: BitCursor>(
     } else {
         b.u16_bits(f.slice_pic_order_cnt_lsb, sps.poc_lsb_bits)?
     };
-    // Screen-content streams may signal more fields via SPS extensions. Do not
-    // let unparsed extensions shift the quantizer and CABAC boundary.
-    if sps.sps_scc_extension_flag
-        || matches!(
-            sps.sps.profile_tier_level.general_profile_idc,
-            HevcProfileIdc::ScreenContentCoding | HevcProfileIdc::HighThroughputScreenContentCoding
-        )
-    {
-        return Err(WireCodecError::InvalidData(
-            "HEVC screen content slice extensions are unsupported",
-        )
-        .into());
-    }
     let (rps, temporal_mvp) = if ty.is_idr() {
         (SliceRps::default(), false)
     } else {
@@ -644,7 +646,7 @@ fn prediction(
 ) -> HevcCodecResult<()> {
     let f = SliceHeader::F;
     let bi = slice.slice_type == SliceType::B;
-    let total_curr = slice.rps.num_pic_total_curr();
+    let total_curr = slice.rps.num_pic_total_curr() + u32::from(pps.screen.current);
     if total_curr == 0 {
         return Err(
             WireCodecError::InvalidData("HEVC inter slice has no current references").into(),
@@ -715,6 +717,11 @@ fn prediction(
         coding.weights = Some(b.scope(f.pred_weight_table, |c| weights(c, sps, lists))?);
     }
     coding.max_merge = 5 - ue(b, f.five_minus_max_num_merge_cand, 4)? as u8;
+    coding.integer_mv = match sps.screen.motion {
+        screen::MotionResolution::Quarter => false,
+        screen::MotionResolution::Integer => true,
+        screen::MotionResolution::Slice => b.bit(f.use_integer_mv_flag)?,
+    };
     Ok(())
 }
 
@@ -834,6 +841,24 @@ fn quantization_and_filters(
         };
         *value = (offset + delta) as i8;
     }
+    if let Some(act) = &pps.screen.act {
+        for (i, field) in [
+            f.slice_act_y_qp_offset,
+            f.slice_act_cb_qp_offset,
+            f.slice_act_cr_qp_offset,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = i64::from(act.offsets[i]);
+            let delta = if act.slice_offsets {
+                se(b, field, (-12 - base).max(-12), (12 - base).min(12))?
+            } else {
+                0
+            };
+            coding.act_offsets[i] = (base + delta) as i8;
+        }
+    }
     coding.chroma_qp_enabled =
         pps.chroma_qp_offset_list_enabled_flag && b.bit(f.cu_chroma_qp_offset_enabled_flag)?;
     let mut limits = [pps.pps_beta_offset_div2, pps.pps_tc_offset_div2];
@@ -929,7 +954,7 @@ mod tests {
     use crate::{
         hvcc::HvccNaluStream,
         params::{HevcExtraSliceHeaderBits, HevcPps, HevcSps, HevcSpsId},
-        ptl::{HevcProfileTierLevel, HevcSubLayerCountMinus1},
+        ptl::{HevcProfileIdc, HevcProfileTierLevel, HevcSubLayerCountMinus1},
     };
 
     fn config() -> HevcDecoderConfigurationRecord {
@@ -1353,11 +1378,14 @@ mod tests {
     }
 
     #[test]
-    fn scc_extension_is_detected_even_with_unspecified_profile() {
+    fn disabled_screen_tools_do_not_shift_slice_data_or_override_the_sample_format() {
         let nal = &[2, 2, 0x35, 0x56, 0xa2, 0xee];
-        assert!(separate_colour_planes(false).parse_slice(nal).is_ok());
-        let err = separate_colour_planes(true).parse_slice(nal).unwrap_err();
-        assert!(err.to_string().contains("screen content"));
+        let original = separate_colour_planes(false).slice_and_data(nal).unwrap();
+        let sets = separate_colour_planes(true);
+        let scc = sets.slice_and_data(nal).unwrap();
+        assert_eq!(original.1, scc.1);
+        assert_eq!(original.0.independent, scc.0.independent);
+        assert!(!sets.decoder_parameters(2).unwrap().supports_reconstruction);
     }
 
     #[test]

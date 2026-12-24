@@ -145,6 +145,13 @@ impl PictureTracker {
             .as_ref()
             .filter(|_| first.address == 0)
             .ok_or_else(|| invalid("missing first HEVC slice segment"))?;
+        // A reference to the picture under construction cannot be
+        // resolved from the completed-picture buffer.
+        if first.pps.screen.current {
+            return Err(invalid(
+                "HEVC current picture reference lists are unsupported",
+            ));
+        }
         let ty = first.nal_type;
         let tid = first.temporal_id;
         let sps = &first.sps;

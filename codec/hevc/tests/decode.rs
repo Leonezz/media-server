@@ -785,3 +785,117 @@ fn full_resolution_chroma_preserves_the_original_slice_header() {
         assert_eq!(plane, &vec![expected; 32 * 32]);
     }
 }
+
+// SCM 8.8 (HM 16.21), 32×32 gradients. Plane hashes use the reference
+// decoder's native little-endian output. Low-delay files have no reordering.
+#[test]
+fn screen_content_uses_active_tools_instead_of_a_profile_gate() {
+    for (data, count, expected) in [
+        (
+            include_bytes!("fixtures/scc-intra.h265").as_slice(),
+            1,
+            [0xce730d73926e74ce, 0x4c66e66b121ba5e4, 0xacf6567e09e2c8d6],
+        ),
+        (
+            include_bytes!("fixtures/scc-integer.h265").as_slice(),
+            5,
+            [0x3f61e314fc5e310c, 0x6d24af1f83ce2810, 0x080109cec989e916],
+        ),
+        (
+            include_bytes!("fixtures/scc-adaptive.h265").as_slice(),
+            5,
+            [0x3ba0d18d44a157b2, 0xb8f627aa15887888, 0x0dc5816d1ce1a50e],
+        ),
+    ] {
+        let inputs = pictures(Bytes::from_static(data));
+        assert_eq!(inputs.len(), count);
+        let mut hashes = INIT;
+        let mut decoder = Decoder::default();
+        for (id, input) in inputs.iter().enumerate() {
+            let (nal, sets) = &input.0[0];
+            let parsed = sets.parse_slice(nal).unwrap();
+            assert!(
+                sets.decoder_parameters(parsed.pps_id)
+                    .unwrap()
+                    .supports_reconstruction
+            );
+            let frame = input
+                .decode(&mut decoder, id as u32, Capture::default())
+                .unwrap();
+            update_planes(&mut hashes, &frame.image);
+        }
+        assert_eq!(hashes, expected);
+    }
+}
+
+#[test]
+fn screen_content_signals_motion_precision_only_in_adaptive_inter_slices() {
+    for (data, adaptive) in [
+        (
+            include_bytes!("fixtures/scc-adaptive.h265").as_slice(),
+            true,
+        ),
+        (
+            include_bytes!("fixtures/scc-integer.h265").as_slice(),
+            false,
+        ),
+    ] {
+        let inputs = pictures(Bytes::from_static(data));
+        assert_eq!(inputs.len(), 5);
+        for (input, expected) in inputs.iter().zip([
+            None,
+            Some((42, true)),
+            Some((47, true)),
+            Some((47, false)),
+            Some((41, false)),
+        ]) {
+            let (nal, sets) = &input.0[0];
+            let (_, start) = sets.slice_and_data(nal).unwrap();
+            let report = HevcNalUnit::inspect_bytes_with(nal.clone(), sets);
+            assert_eq!(report.parsed.unwrap().payload, nal.slice(2..));
+            assert!(report.tree.diagnostics.is_empty());
+            let flag = report
+                .tree
+                .find_by_path("slice_segment_header.use_integer_mv_flag");
+            if let Some((bit, integer)) = expected.filter(|_| adaptive) {
+                let node = flag.unwrap();
+                assert_eq!(node.value, SyntaxValue::Bool(integer));
+                assert_eq!(node.span.start.to_wire_bits(), bit);
+                assert_eq!(node.span.end.to_wire_bits(), bit + 1);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+                let i = bit as usize;
+                assert!(i < start * 8);
+                assert_eq!(nal[i / 8] & (128 >> (i % 8)) != 0, integer);
+                let mut changed = nal.to_vec();
+                changed[i / 8] ^= 128 >> (i % 8);
+                assert_eq!(sets.slice_and_data(&changed).unwrap().1, start);
+            } else {
+                assert!(flag.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn screen_content_keeps_valid_parameters_for_unsupported_picture_tools() {
+    let inputs = pictures(Bytes::from_static(include_bytes!(
+        "fixtures/scc-tools.h265"
+    )));
+    let input = &inputs[0];
+    let (nal, sets) = &input.0[0];
+    let (parsed, offset) = sets.slice_and_data(nal).unwrap();
+    assert!(offset > 2 && offset < nal.len());
+    assert!(
+        !sets
+            .decoder_parameters(parsed.pps_id)
+            .unwrap()
+            .supports_reconstruction
+    );
+    assert!(matches!(
+        input.decode(&mut Decoder::default(), 0, Capture::default()),
+        Err(DecodeError::Unsupported(_))
+    ));
+}

@@ -884,6 +884,7 @@ fn small_merge_suppresses_l1_but_bipredicted_amvp_infers_its_zero_difference() {
                 selected,
                 candidates,
                 suppressed_l1,
+                integer_mv: false,
             } = unit.decision
             else {
                 panic!("expected merge")
@@ -2076,4 +2077,64 @@ fn a_cu_with_no_cabac_refill_keeps_its_slice_without_claiming_adjacent_bits() {
         }
     }
     assert!(saw_empty && saw_nonempty);
+}
+
+#[test]
+fn screen_content_integer_vectors_keep_their_units_during_point_replay() {
+    let (session, ids) =
+        stream(include_bytes!("../../../codec/hevc/tests/fixtures/scc-integer.h265").as_slice());
+    assert_eq!(ids.len(), 5);
+    let mut cursor = analyzer_decode::playback().video();
+    let mut saw_mvd = false;
+    let mut saw_merge = false;
+    for &id in ids.iter().skip(1).rev() {
+        assert!(cursor.supports_thumbnail(&session, id));
+        let DecodeState::Ready(frame) = cursor.decode_frame(&session, id) else {
+            panic!("missing SCC frame")
+        };
+        let DecodeState::Ready(thumb) = cursor.decode_thumbnail(&session, id, || false) else {
+            panic!("missing SCC thumbnail")
+        };
+        assert_eq!(frame.planes, thumb.planes);
+        for (x, y) in [
+            (0, 0),
+            (8, 0),
+            (0, 12),
+            (7, 24),
+            (16, 10),
+            (16, 16),
+            (24, 24),
+            (31, 31),
+        ] {
+            let trace = cursor
+                .trace_prediction(&session, id, &frame, (x, y), || false)
+                .unwrap();
+            let unit = trace.unit;
+            for mv in unit.motion.iter().flatten() {
+                assert_eq!((mv.dx & 3, mv.dy & 3), (0, 0));
+            }
+            match unit.decision {
+                Decision::Amvp(lists) => {
+                    for item in lists.into_iter().flatten() {
+                        assert!(item.integer_mv);
+                        saw_mvd |= item.difference != [0, 0];
+                    }
+                }
+                Decision::Merge { integer_mv, .. } => {
+                    assert!(integer_mv);
+                    saw_merge = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_mvd && saw_merge, "AMVP {saw_mvd}, merge {saw_merge}");
+    let (session, ids) =
+        stream(include_bytes!("../../../codec/hevc/tests/fixtures/scc-tools.h265").as_slice());
+    assert_eq!(ids.len(), 1);
+    assert!(!cursor.supports_thumbnail(&session, ids[0]));
+    assert!(matches!(
+        cursor.decode_frame(&session, ids[0]),
+        DecodeState::Undecodable { .. }
+    ));
 }

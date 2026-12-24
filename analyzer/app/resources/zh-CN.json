@@ -1108,6 +1108,8 @@
   "mv_choice": "选择",
   "mv_collocated_zero": "同位块为零 · 槽位 0 使用零位移",
   "mv_constraint": "约束",
+  "mv_integer_merge": "选中的向量向下取整到整像素",
+  "mv_integer_mvd": "MVD（整像素）",
   "mv_d": "D（C 不可用）",
   "mv_direct_space": "空间直接",
   "mv_direct_time": "时间直接",

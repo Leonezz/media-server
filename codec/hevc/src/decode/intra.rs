@@ -201,7 +201,7 @@ impl Frame<'_, '_> {
         }
         let max = self.image.max();
         let pixels = &mut self.image.planes[plane][rect.y * stride + rect.x..];
-        let boundary = luma && n < 32;
+        let boundary = luma && n < 32 && !self.sps.screen.disable_boundary_filter;
         match mode {
             0 => refs.planar(pixels, stride, n),
             1 => refs.dc(pixels, stride, n, boundary),

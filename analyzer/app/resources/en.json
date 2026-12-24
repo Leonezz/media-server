@@ -1108,6 +1108,8 @@
   "mv_choice": "Selection",
   "mv_collocated_zero": "Collocated zero · zero motion for slot 0",
   "mv_constraint": "Restriction",
+  "mv_integer_merge": "Selected vector rounded down to whole samples",
+  "mv_integer_mvd": "MVD (whole samples)",
   "mv_d": "D (C unavailable)",
   "mv_direct_space": "Spatial Direct",
   "mv_direct_time": "Temporal Direct",
