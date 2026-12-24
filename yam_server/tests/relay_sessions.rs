@@ -334,9 +334,101 @@ async fn stalled_http_headers_timeout_before_claiming_a_name() {
     );
     tokio::time::resume();
     assert!(
-        matches!(result, Err(RelayError::MediaTimeout)),
+        matches!(result, Err(RelayError::MediaTimeout(_))),
         "{result:?}"
     );
     node.publish("in").await.close().await.unwrap();
     node.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_push_waits_for_an_in_flight_subscription_and_releases_its_only_slot() {
+    use stream_center::{stream_center::CenterLimits, test_support};
+    let center = StreamCenter::with_limits(
+        observability::ObservabilityHub::noop(),
+        CenterLimits {
+            subscriptions_per_source: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = center.handle();
+    let tasks = ServiceTasks::new(center);
+    let source = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, stream("in")))
+        .await
+        .unwrap();
+    let (proxy, mut requests) = test_support::channel();
+    let push = Push::try_new(stream("in"), "rtmp://127.0.0.1:1/live/out").unwrap();
+    let stop = CancellationToken::new();
+    let mut run = Box::pin(push.run(&proxy, stop.clone()));
+    assert!(futures::poll!(&mut run).is_pending());
+    let request = requests.recv().await.unwrap();
+    stop.cancel();
+    // No reply yet. The center may already have committed the registration.
+    assert!(futures::poll!(&mut run).is_pending());
+    test_support::forward(&handle, request).unwrap();
+    assert_eq!(
+        handle
+            .describe(&stream("in"))
+            .await
+            .unwrap()
+            .subscriber_count,
+        1
+    );
+    assert_eq!(
+        timeout(LIMIT, run).await.unwrap().unwrap().end,
+        SessionEnd::Stopped
+    );
+    let next = handle
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            stream("in"),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    next.close().await.unwrap();
+    source.close().await.unwrap();
+    tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_pull_releases_a_publication_waiting_in_its_unread_reply() {
+    use stream_center::test_support;
+    let mut origin = Node::new();
+    let local = Node::new();
+    let url = origin.serve("rtmp", "in").await;
+    let source = origin.publish("in").await;
+    let (proxy, mut requests) = test_support::channel();
+    let stop = CancellationToken::new();
+    let pull = Pull::try_new(&url, stream("copy")).unwrap();
+    let mut run = Box::pin(pull.run(&proxy, stop.clone()));
+    let exercise = async {
+        origin.ready("in").await;
+        let command = tokio::select! {
+            result=&mut run=>panic!("ended before registration: {result:?}"),
+            command=requests.recv()=>command.unwrap(),
+        };
+        test_support::forward(&local.center, command).unwrap();
+        let id = local
+            .center
+            .describe(&stream("copy"))
+            .await
+            .unwrap()
+            .key()
+            .id;
+        stop.cancel();
+        assert!(futures::poll!(&mut run).is_pending());
+        assert_eq!(run.await.unwrap().end, SessionEnd::Stopped);
+        let replacement = local.publish("copy").await;
+        assert_ne!(replacement.id(), id);
+        replacement.close().await.unwrap();
+    };
+    tokio::select! {
+        _=live::feed(&source,AudioSpecificConfig::parse(&[0x11,0x90]).unwrap().into())=>unreachable!(),
+        r=timeout(LIMIT,Box::pin(exercise))=>r.unwrap(),
+    }
+    source.close().await.unwrap();
+    tokio::join!(origin.tasks.shutdown(), local.tasks.shutdown());
 }

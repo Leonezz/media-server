@@ -770,6 +770,17 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
 }
 
 #[tokio::test]
+async fn registry_drop_does_not_confirm_publication_release() {
+    let mut center = StreamCenter::new();
+    let publisher = local_publish(&mut center, &source_id("disconnected"));
+    drop(center);
+    assert!(matches!(
+        publisher.close().await,
+        Err(StreamCenterError::Closed)
+    ));
+}
+
+#[tokio::test]
 async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name() {
     let id = source_id("aborted");
     let mut center = StreamCenter::new();
@@ -813,7 +824,10 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
         publisher.close().await,
         Err(StreamCenterError::SourceFailed)
     ));
-    drop(sub);
+    assert!(matches!(
+        sub.close().await,
+        Err(StreamCenterError::SourceFailed)
+    ));
     assert!(center.event_receiver.is_empty());
     assert_eq!(center.streams[&id].publication_id, b.id());
     center.shutdown().await.unwrap();

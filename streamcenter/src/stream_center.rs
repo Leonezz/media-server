@@ -459,7 +459,7 @@ impl Default for StreamCenter {
 impl Drop for StreamCenter {
     fn drop(&mut self) {
         for stream in self.streams.values() {
-            stream.lifetime.finish(false);
+            stream.lifetime.disconnected();
         }
     }
 }

@@ -5,15 +5,13 @@ use stream_center::{
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
-use tokio::{
-    sync::mpsc,
-    time::{timeout, timeout_at},
-};
+use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
+use yams_diagnostics::{ResultExt, frame};
 
 use crate::{
     Push, RelayError, SessionEnd, SessionReport,
-    session::{Attempt, DRAIN},
+    session::{Attempt, Claim, DRAIN, media_by},
 };
 
 impl Push {
@@ -30,20 +28,25 @@ impl Push {
             self.playback.clone(),
         );
         request.endpoint = attempt.endpoint();
-        let mut subscription = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return Ok(attempt.finish(SessionEnd::Stopped)),
-            result = timeout_at(attempt.deadline, center.subscribe(request)) => {
-                result.map_err(|_| RelayError::MediaTimeout)??
-            }
+        let mut claim = Claim::Empty;
+        let transfer = async {
+            let subscription = media_by(
+                attempt.deadline,
+                "subscribe",
+                claim.acquire(center.subscribe(request)),
+            )
+            .await??;
+            attempt.publication = Some(subscription.publication().id);
+            self.transfer(subscription, &mut attempt).await
         };
-        attempt.publication = Some(subscription.publication().id);
         let result = tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(SessionEnd::Stopped),
-            result = self.transfer(&mut subscription, &mut attempt) => result,
+            result = transfer => result,
         };
-        attempt.release(result, subscription.close()).await
+        attempt
+            .release(result, claim.close(Subscription::close))
+            .await
     }
 
     async fn transfer(
@@ -63,7 +66,7 @@ impl Push {
                 result?;
                 // The sender was dropped. Let the RTMP owner write its tail
                 // and deleteStream, bounded even if the destination stalls.
-                timeout(DRAIN, client).await.map_err(|_| RelayError::DrainTimeout)??;
+                timeout(DRAIN, client).await.ctx(RelayError::DrainTimeout, |_| frame!("relay.drain",timeout_ms = DRAIN.as_millis() as u64))??;
                 Ok(SessionEnd::SourceEnded)
             }
         }
@@ -76,17 +79,12 @@ async fn feed(
     attempt: &mut Attempt,
 ) -> Result<(), RelayError> {
     loop {
-        let permit = timeout_at(attempt.deadline, tx.reserve())
-            .await
-            .map_err(|_| RelayError::MediaTimeout)?;
+        let permit = media_by(attempt.deadline, "client_queue", tx.reserve()).await?;
         let Ok(permit) = permit else {
             // The transport future owns the error. Its completion is joined by transfer().
             return Ok(());
         };
-        let Some(frame) = timeout_at(attempt.deadline, subscription.recv())
-            .await
-            .map_err(|_| RelayError::MediaTimeout)??
-        else {
+        let Some(frame) = media_by(attempt.deadline, "source", subscription.recv()).await?? else {
             return Ok(());
         };
         if Attempt::sample(&frame) {
