@@ -46,6 +46,7 @@ pub struct RelayJobInfo {
     pub id: String,
     pub revision: uuid::Uuid,
     pub managed: bool,
+    pub demand: Option<usize>,
     pub direction: &'static str,
     pub protocol: &'static str,
     pub app: String,

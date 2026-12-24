@@ -14,6 +14,7 @@ fn project(job: JobMonitor) -> RelayJobInfo {
     let status = job.snapshot();
     let phase = match status.phase {
         JobPhase::Pending => "pending",
+        JobPhase::Dormant => "dormant",
         JobPhase::Waiting => "waiting",
         JobPhase::Connecting => "connecting",
         JobPhase::Delivering => "delivering",
@@ -23,6 +24,7 @@ fn project(job: JobMonitor) -> RelayJobInfo {
         JobPhase::Stopped => "stopped",
     };
     RelayJobInfo {
+        demand: job.demand(),
         id: job.id,
         revision: job.revision,
         managed: job.managed,

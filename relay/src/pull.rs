@@ -160,9 +160,11 @@ async fn forward(
     let mut next = Some(first);
     while let Some(item) = next {
         let sample = Attempt::sample(&item.frame);
+        let audio = item.frame.is_audio();
+        let key = item.frame.is_video_key_frame();
         media_by(attempt.deadline, "ingress", publication.send(item.frame)).await??;
         if sample {
-            attempt.accepted();
+            attempt.accepted_pull_sample(audio, key);
         }
         let next_frame = async {
             loop {

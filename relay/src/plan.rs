@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    time::Duration,
 };
 
 use moq_client::url::MoqTargetUrl;
@@ -29,6 +30,10 @@ pub enum RelayListener {
 pub enum PlanError {
     #[error("too many relay jobs")]
     Capacity,
+    #[error("on-demand activation requires a Pull route")]
+    DemandDirection,
+    #[error("relay idle timeout must be between 1 millisecond and 1 hour")]
+    IdleTimeout,
     #[error("invalid relay job ID")]
     InvalidId,
     #[error("duplicate relay job ID")]
@@ -47,6 +52,8 @@ impl Diagnostic for PlanError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::Capacity => reason!("relay.capacity", limit = MAX_JOBS),
+            Self::DemandDirection => reason!("relay.demand_direction"),
+            Self::IdleTimeout => reason!("relay.idle_timeout"),
             Self::InvalidId => reason!("relay.invalid_id"),
             Self::DuplicateId => reason!("relay.duplicate_id"),
             Self::DuplicateSource => reason!("relay.duplicate_source"),
@@ -174,6 +181,7 @@ pub enum Activation {
     #[default]
     Always,
     Manual,
+    OnDemand,
 }
 
 pub(crate) fn validate_id(id: &str) -> Result<(), PlanError> {
@@ -188,12 +196,32 @@ pub(crate) fn validate_id(id: &str) -> Result<(), PlanError> {
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RelayPlan {
+    pub(crate) idle: Duration,
     pub(crate) routes: Vec<(String, Transfer, Activation)>,
 }
 
+impl Default for RelayPlan {
+    fn default() -> Self {
+        Self {
+            routes: Vec::new(),
+            idle: Duration::from_millis(Self::DEFAULT_IDLE_TIMEOUT_MS),
+        }
+    }
+}
+
 impl RelayPlan {
+    pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 15_000;
+
+    pub fn try_with_idle_timeout(mut self, idle: Duration) -> Result<Self, PlanError> {
+        if !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&idle) {
+            return Err(PlanError::IdleTimeout);
+        }
+        self.idle = idle;
+        Ok(self)
+    }
+
     pub fn try_new(jobs: Vec<(String, Transfer)>) -> Result<Self, PlanError> {
         Self::try_with_activation(
             jobs.into_iter()
@@ -209,8 +237,11 @@ impl RelayPlan {
             return Err(PlanError::Capacity);
         }
         let mut ids = HashSet::new();
-        for (id, _, _) in &routes {
+        for (id, transfer, activation) in &routes {
             validate_id(id)?;
+            if *activation == Activation::OnDemand && !matches!(transfer, Transfer::Pull(_)) {
+                return Err(PlanError::DemandDirection);
+            }
             if !ids.insert(id) {
                 return Err(PlanError::DuplicateId);
             }
@@ -223,7 +254,10 @@ impl RelayPlan {
                 .filter(|(_, _, a)| *a != Activation::Manual)
                 .map(|(_, t, _)| t),
         )?;
-        Ok(Self { routes })
+        Ok(Self {
+            routes,
+            ..Self::default()
+        })
     }
 
     pub(crate) fn check_routes<'a>(

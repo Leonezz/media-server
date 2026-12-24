@@ -21,6 +21,7 @@ use crate::{
 pub enum JobPhase {
     #[default]
     Pending,
+    Dormant,
     Waiting,
     Connecting,
     Delivering,
@@ -44,12 +45,16 @@ pub struct JobStatus {
     pub samples: u64,
     pub last_error: Option<&'static str>,
     pub retry_at: Option<Instant>,
+    pub(crate) audio_sample: bool,
+    pub(crate) video_key: bool,
 }
 
 mod control;
+mod demand;
 mod registry;
 
 pub use control::{ControlError, RelayHandle};
+pub use demand::{DemandCoordinator, DemandError, DemandLease};
 pub use registry::RelayService;
 
 #[derive(Clone, Debug)]
@@ -63,9 +68,15 @@ pub struct JobMonitor {
     pub direction: Direction,
     pub protocol: Protocol,
     status: watch::Receiver<JobStatus>,
+    usage: Option<watch::Receiver<demand::Usage>>,
 }
 
 impl JobMonitor {
+    /// Includes requests waiting for their first playable generation.
+    pub fn demand(&self) -> Option<usize> {
+        self.usage.as_ref().map(|usage| usage.borrow().count)
+    }
+
     /// Return an owned value so observers cannot hold a watch read guard
     /// across an await and block the worker that updates it.
     pub fn snapshot(&self) -> JobStatus {
@@ -123,6 +134,7 @@ struct Job {
     id: String,
     revision: Uuid,
     template: Option<String>,
+    demand: Option<Arc<demand::Demand>>,
     transfer: Arc<Transfer>,
     status: watch::Sender<JobStatus>,
 }
@@ -146,10 +158,22 @@ impl Job {
             direction,
             protocol,
             status: self.status.subscribe(),
+            usage: self.demand.as_ref().map(|d| d.subscribe()),
         }
     }
 
     async fn run(
+        &self,
+        center: &StreamCenterHandle,
+        stop: &CancellationToken,
+    ) -> Result<(), ServiceError> {
+        if let Some(demand) = &self.demand {
+            return demand.run(self, center, stop).await;
+        }
+        self.run_active(center, stop).await
+    }
+
+    async fn run_active(
         &self,
         center: &StreamCenterHandle,
         stop: &CancellationToken,
@@ -260,6 +284,7 @@ mod tests {
             direction: Direction::Pull,
             protocol: Protocol::Rtmp,
             status: rx,
+            usage: None,
         };
         let original = watcher.snapshot();
         tx.send_modify(|s| s.phase = JobPhase::Delivering);
