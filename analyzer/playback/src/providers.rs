@@ -53,7 +53,7 @@ pub trait VideoBackend: Send {
         _s: &AnalysisSession,
         _id: FrameId,
         _expected: &DecodedVideoFrame,
-        _point: (u32, u32),
+        _point: crate::prediction::TracePoint,
         _cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         Err("This decoder does not expose prediction probes".into())
@@ -441,12 +441,12 @@ impl VideoCursor {
         s: &AnalysisSession,
         id: FrameId,
         expected: &DecodedVideoFrame,
-        point: (u32, u32),
+        point: impl Into<crate::prediction::TracePoint>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         self.select(s, id)
             .ok_or("No decoder for this prediction")?
-            .trace_prediction(s, id, expected, point, &mut cancelled)
+            .trace_prediction(s, id, expected, point.into(), &mut cancelled)
     }
 }
 impl VideoDecoder for VideoCursor {

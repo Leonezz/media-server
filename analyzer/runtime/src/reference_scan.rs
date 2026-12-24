@@ -534,10 +534,10 @@ fn scan_with(
             continue;
         };
         let geometry = map.picture_geometry();
-        let Some(map) = map.motion_grid() else {
+        if map.motion_grid().is_none() {
             row.status = unavailable;
             continue;
-        };
+        }
         let region = area
             .as_ref()
             .filter(|_| row.edges.iter().any(|e| e.target == anchor));
@@ -546,8 +546,8 @@ fn scan_with(
             picture,
             preview.width(),
             preview.height(),
-            |x, y| {
-                let cell = map.prediction_at(x, y)?;
+            |component, x, y| {
+                let cell = map.for_component(component).prediction_at(x, y)?;
                 if let Some(area) = region {
                     hits += area.hits(picture, geometry, cell);
                 }
@@ -754,7 +754,7 @@ mod tests {
             picture,
             4,
             8,
-            |x, y| {
+            |_, x, y| {
                 let mv = MotionVector {
                     field: None,
                     dx: 0,

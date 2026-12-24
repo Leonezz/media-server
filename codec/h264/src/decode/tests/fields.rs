@@ -46,7 +46,7 @@ fn frame_slices_keep_full_height_crop_and_reordering_in_both_entropy_modes() {
             let report = traced.inspect(i as u32, &slices, 1, capture, || false);
             let other = report.parsed.unwrap();
             assert_eq!(other.pixels, frame.pixels);
-            assert_eq!(other.sample, frame.sample);
+            assert_eq!(other.observations[0].sample, frame.observations[0].sample);
             assert_eq!(other.ready, frame.ready);
             let bit = report
                 .tree
@@ -61,7 +61,7 @@ fn frame_slices_keep_full_height_crop_and_reordering_in_both_entropy_modes() {
             );
             assert_eq!(frame.slices[1].first_mb, 8);
             assert_eq!(frame.slices[1].cabac, cabac);
-            let blocks = frame.blocks.unwrap();
+            let blocks = frame.observations[0].blocks.as_ref().unwrap();
             assert_eq!(blocks.len(), 16);
             assert!(
                 blocks
@@ -218,8 +218,8 @@ fn complementary_fields_are_a_single_atomic_display_output() {
             let report = traced.inspect(id, &slices, count - 1, capture, || false);
             let other = report.parsed.unwrap();
             assert_eq!(image.pixels, other.pixels);
-            assert_eq!(image.sample, other.sample);
-            let blocks = image.blocks.as_ref().unwrap();
+            assert_eq!(image.observations[0].sample, other.observations[0].sample);
+            let blocks = image.observations[0].blocks.as_ref().unwrap();
             assert_eq!(blocks.len(), 16);
             if count == 2 {
                 let flag = report

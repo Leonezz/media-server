@@ -133,6 +133,7 @@ impl Probe {
             self.lines.push(Line::styled(reason, WARNING));
             return;
         };
+        let map = map.for_component(self.component);
         let region = map.region_at(x, y);
         self.unit = region.and_then(|r| r.unit);
         self.cell = map.prediction_at(x, y);

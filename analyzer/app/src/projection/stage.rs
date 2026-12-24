@@ -955,6 +955,9 @@ fn describe(block: VideoBlock) -> (String, String) {
     } else {
         origin
     };
+    if let Some(plane) = evidence.colour_plane {
+        tooltip = format!("colour_plane_id {} · {tooltip}", plane as usize);
+    }
     if let Some(group) = evidence.slice_group {
         tooltip = t!("block_slice_group", group = group, details = tooltip).into_owned();
     }
@@ -1682,6 +1685,7 @@ mod block_tests {
                 field: None,
                 sub_unit_id: SubUnitId(20),
                 slice_type: SliceKind::B,
+                colour_plane_id: None,
                 dependent: false,
                 lists: [vec![None, Some(FrameId(7))], vec![Some(FrameId(5))]],
             }],

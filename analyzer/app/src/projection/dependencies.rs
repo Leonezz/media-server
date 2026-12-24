@@ -87,11 +87,10 @@ fn role(role: ReadRole) -> String {
 
 fn weight(weighting: Option<Weighting>, list: usize, component: Component) -> String {
     match weighting {
-        Some(Weighting::Explicit(lists)) => {
-            let Some(weights) = lists[list] else {
+        Some(mode @ (Weighting::Explicit(_) | Weighting::ExplicitPlane { .. })) => {
+            let Some(w) = mode.explicit_weight(list, component) else {
                 return String::new();
             };
-            let w = weights[component as usize];
             t!("dep_weight", weight = w.weight, denominator = w.log2_denom, offset = w.offset : {:+}).into_owned()
         }
         Some(Weighting::Implicit(weights)) => {

@@ -13,6 +13,7 @@ mod model;
 mod neighbours;
 mod order;
 mod probe;
+mod reconstruction;
 mod reference;
 mod residual;
 mod slice_data;
@@ -23,8 +24,6 @@ mod transform;
 pub use model::*;
 pub use probe::*;
 
-use std::sync::Arc;
-
 use thiserror::Error;
 use wire_codec::{BitCursor, WireCodecError, inspect::OwnedRbspBitReader};
 
@@ -32,7 +31,7 @@ use self::{
     entropy::Syntax,
     inspect::Selection,
     order::{Limits, Output},
-    probe::Probe,
+    reconstruction::Reconstruction,
     reference::Store,
     slice_data::SliceData,
 };
@@ -85,7 +84,7 @@ type Result<T> = std::result::Result<T, DecodeError>;
 #[derive(Clone, Default)]
 pub struct Decoder {
     tracker: PictureTracker,
-    store: Store,
+    stores: [Store; 3],
     output: Output,
 }
 
@@ -265,13 +264,17 @@ impl Decoder {
         }
         let geometry = Geometry::from_sps(first.sps)?;
         let video_signal = first.sps.video_signal();
-        if slices.len() > geometry.count() >> usize::from(geometry.mbaff && split.is_none()) {
+        let separate = first.sps.separate_colour_planes();
+        let units = geometry.count() >> usize::from(geometry.mbaff && split.is_none());
+        if slices.len() > units * if separate { 3 } else { 1 } {
             return Err(Invalid("slice count exceeds map units"));
         }
         let limits = Limits::new(first.sps, geometry.count())?;
         let mut groups = groups::Groups::for_picture(first, geometry)?;
         let discard = first.syntax.no_output_of_prior_pics_flag.unwrap_or(false);
-        if first.syntax.idr_pic_id.is_none() && self.store.by_id(id).is_some() {
+        if first.syntax.idr_pic_id.is_some() {
+            self.stores = Default::default();
+        } else if self.stores[0].by_id(id).is_some() {
             return Err(Invalid("duplicate reference identity"));
         }
         let mut ready = Vec::new();
@@ -280,19 +283,9 @@ impl Decoder {
             headers.iter().map(|(h, _)| Ok((h.syntax.clone(), h.sps))),
             |tracker| self.output.bump(tracker, &limits, &mut ready),
         )?;
-        let mut probe = capture.point.map(|p| Probe::new(geometry, p)).transpose()?;
-        check_cancelled(cancel)?;
-        let mut pixels = Pixels::new(geometry);
-        let mut blocks = vec![Macroblock::new(u32::MAX, u32::MAX); geometry.count()];
         let mut infos = Vec::with_capacity(slices.len());
         let mut field = picture.slices[0].field();
-        if field.is_some() {
-            // Both parities use separate planes of the interleaved map,
-            // even before the first macroblock in either has been read.
-            for mb in &mut blocks {
-                mb.field_coded = true
-            }
-        }
+        let mut image = Reconstruction::new(geometry, separate, field.is_some(), capture, cancel)?;
 
         for (index, (h, mut plain)) in headers.into_iter().enumerate() {
             check_cancelled(cancel)?;
@@ -300,26 +293,21 @@ impl Decoder {
                 return Err(Invalid("slice geometry changed within a picture"));
             }
             if split == Some(index) {
-                deblock::picture(
-                    &mut pixels,
-                    &blocks,
+                image.complete_first_field(
+                    &mut self.stores,
+                    id,
                     &picture,
                     &infos,
-                    field,
-                    probe.as_mut(),
+                    field.ok_or(Invalid("missing first field parity"))?,
                     cancel,
                 )?;
-                if picture.is_reference
-                    && let Some(first) = field
-                {
-                    self.store
-                        .stage_field(id, &picture, first, geometry, &blocks);
-                }
                 field = picture.slices[index].field();
                 groups = groups::Groups::for_picture(&h, geometry)?;
             } else {
                 groups.check(&h)?;
             }
+            let plane = usize::from(h.syntax.colour_plane_id.unwrap_or(0));
+            let process = &mut image.processes[plane];
             let mut data = SliceData {
                 nal: slices[index].nal,
                 header: &h.syntax,
@@ -328,10 +316,10 @@ impl Decoder {
                 sps: h.sps,
                 index: index as u32,
                 picture: &picture,
-                store: &self.store,
-                pixels: &mut pixels,
-                blocks: &mut blocks,
-                probe: probe.as_mut(),
+                store: &self.stores[plane],
+                pixels: &mut process.pixels,
+                blocks: &mut process.blocks,
+                probe: process.probe.as_mut(),
                 cancel,
             };
             let info = if let Some(selected) = inspect.as_mut().filter(|s| s.index == index) {
@@ -347,19 +335,10 @@ impl Decoder {
             }
             infos.push(info);
         }
-        deblock::picture(
-            &mut pixels,
-            &blocks,
-            &picture,
-            &infos,
-            field,
-            probe.as_mut(),
-            cancel,
-        )?;
-        let sample = probe.map(|p| p.finish(&pixels)).transpose()?;
-        let pixels = Arc::new(pixels);
-        self.store
-            .update(&self.tracker, id, &picture, &pixels, &blocks);
+        for process in &mut image.processes {
+            process.filter(&picture, &infos, field, cancel)?;
+        }
+        let image = image.finish(&mut self.stores, &self.tracker, id, &picture, capture)?;
         let (ready, discarded) =
             self.output
                 .push(id, &picture, &self.tracker, limits, discard, ready)?;
@@ -369,12 +348,11 @@ impl Decoder {
             picture,
             ready,
             discarded,
-            pixels,
+            pixels: image.pixels,
             video_signal,
             slices: infos,
-            field_chroma: geometry.field_chroma(&blocks),
-            blocks: capture.blocks.then_some(blocks),
-            sample,
+            field_chroma: image.field_chroma,
+            observations: image.observations,
         })
     }
 }

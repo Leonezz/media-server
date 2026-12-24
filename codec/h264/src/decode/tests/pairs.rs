@@ -43,8 +43,8 @@ fn frame_pairs_preserve_coding_order_in_inspect_and_raster_order_in_pixels() {
             let report = traced.inspect(i as u32, &slices, 0, capture, || false);
             let frame = report.parsed.unwrap();
             assert_eq!(frame.pixels, plain.pixels);
-            assert_eq!(frame.blocks, plain.blocks);
-            assert_eq!(frame.sample, plain.sample);
+            assert_eq!(frame.observations[0].blocks, plain.observations[0].blocks);
+            assert_eq!(frame.observations[0].sample, plain.observations[0].sample);
             assert_eq!(frame.slices[0].macroblocks, 16);
             let tree = &report.tree;
             if i == 0 {
@@ -72,7 +72,13 @@ fn frame_pairs_preserve_coding_order_in_inspect_and_raster_order_in_pixels() {
                         wire_codec::SyntaxValue::Bool(false)
                     );
                 }
-                let origin = frame.sample.unwrap().origin.unwrap();
+                let origin = frame.observations[0]
+                    .sample
+                    .as_ref()
+                    .unwrap()
+                    .origin
+                    .clone()
+                    .unwrap();
                 let first_bottom = tree.find_by_path("body.symbols.macroblock[1]").unwrap();
                 assert_eq!(
                     origin,
@@ -146,7 +152,7 @@ fn bottom_signals_pair_mode_after_a_skipped_top_and_skip_runs_stop_at_pair_bound
             );
             check_nal_coverage(&report.tree, slices[0].nal);
             check_nal_coverage(&tail.tree, slices[1].nal);
-            let blocks = frame.blocks.unwrap();
+            let blocks = frame.observations[0].blocks.as_ref().unwrap();
             for (raster, addr) in [0, 2, 4, 1, 3, 5, 6, 8, 10, 7, 9, 11]
                 .into_iter()
                 .enumerate()
@@ -319,14 +325,14 @@ fn field_pairs_reconstruct_in_their_own_sample_grid() {
         let report = Decoder::default().inspect(0, &slices, 0, capture, || false);
         let frame = report.parsed.unwrap();
         assert_eq!(frame.pixels, plain.pixels);
-        assert_eq!(frame.blocks, plain.blocks);
+        assert_eq!(frame.observations[0].blocks, plain.observations[0].blocks);
         assert_eq!(frame.slices[0].filter.disable_idc, 1);
         let tree = &report.tree;
         assert!(tree.diagnostics.is_empty());
         assert!(tree.omitted_ranges().is_empty());
         let nal = slices[0].nal;
         assert_eq!(tree.root().unwrap().span.byte_range(), 0..nal.len());
-        let blocks = frame.blocks.unwrap();
+        let blocks = frame.observations[0].blocks.as_ref().unwrap();
         assert!(blocks.iter().any(|m| m.field_coded));
         for pair in 0..8 {
             let top = frame.pixels.geometry.raster_index(pair * 2);
@@ -421,7 +427,7 @@ fn field_motion_and_filter_probes_read_the_selected_parity() {
                 .unwrap();
             let g = frame.pixels.geometry;
             // Probe one pair per picture. Exercise alternate fields and direct modes.
-            let blocks = frame.blocks.as_ref().unwrap();
+            let blocks = frame.observations[0].blocks.as_ref().unwrap();
             let site = blocks
                 .iter()
                 .filter(|b| b.field_coded)
@@ -451,7 +457,7 @@ fn field_motion_and_filter_probes_read_the_selected_parity() {
                         )
                         .unwrap();
                     assert_eq!(captured.pixels, frame.pixels);
-                    let probe = captured.sample.unwrap();
+                    let probe = captured.observations[0].sample.as_ref().unwrap();
                     assert_eq!(probe.point, point);
                     assert_eq!(probe.address, first + n as u32);
                     assert_eq!(probe.rows, rows);

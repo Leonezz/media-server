@@ -285,7 +285,16 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
             .ok_or(Link::OutsideCrop)?;
         let trace = self
             .decoder
-            .trace_prediction(self.session, id, preview, point, &self.cancelled)
+            .trace_prediction(
+                self.session,
+                id,
+                preview,
+                analyzer_playback::prediction::TracePoint {
+                    visible: point,
+                    component,
+                },
+                &self.cancelled,
+            )
             .map_err(|_| Link::PredictionFailed)?;
         if trace.reconstruction.planes[component as usize].is_err() {
             return Err(Link::NoReconstruction);

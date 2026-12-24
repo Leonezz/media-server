@@ -20,10 +20,15 @@ use crate::{design::colors, stores::AppServices};
 
 pub(super) fn locked_cell(services: &AppServices, cx: &App) -> Option<PredictionCell> {
     let (x, y) = services.viewport.read(cx).video.locked?;
-    let DecodeState::Ready(frame) = services.engine.read(cx).active_decode_state()? else {
+    let store = services.engine.read(cx);
+    let DecodeState::Ready(frame) = store.active_decode_state()? else {
         return None;
     };
-    frame.blocks.as_ref()?.prediction_at(x, y)
+    frame
+        .blocks
+        .as_ref()?
+        .for_component(store.prediction_component((x, y)))
+        .prediction_at(x, y)
 }
 
 pub(super) fn initial_slot(
@@ -78,9 +83,17 @@ fn projection(
     let (x, y) = pixel.ok_or(t!("pair_select"))?;
     let map = current.blocks.as_ref().ok_or(t!("pair_no_motion"))?;
     let cell = map.prediction_at(x, y).ok_or(t!("pair_no_motion"))?;
-    if slot.slice != cell.slice_index {
-        return Err(t!("pair_slice"));
+    // The explicit slot can be pinned while the inspector is displaying
+    // a different component. Only the owning slice can supply its vector.
+    let cell = if let Some(planes) = map.independent_planes() {
+        planes
+            .iter()
+            .filter_map(|m| m.prediction_at(x, y))
+            .find(|c| c.slice_index == slot.slice)
+    } else {
+        (slot.slice == cell.slice_index).then_some(cell)
     }
+    .ok_or(t!("pair_slice"))?;
     if cell.motion.iter().all(Option::is_none) && !cell.mode.is_intra() {
         return Err(t!("pair_no_motion"));
     }

@@ -18,7 +18,7 @@ pub(super) fn run(s: &AnalysisSession, target: Target, q: &Request) -> Result<Re
             Direction::Inputs=>q.page.collect(refs.slices.iter().enumerate().flat_map(|(slice_index,slice)| {
                 slice.lists.iter().enumerate().flat_map(move |(list,slots)| {
                     slots.iter().enumerate().map(move |(slot,reference)|
-                        json!({"record":id,"slice":slice_index,"unit_id":slice.sub_unit_id,
+                        json!({"record":id,"slice":slice_index,"unit_id":slice.sub_unit_id,"colour_plane_id":slice.colour_plane_id,
                             "list":list,"slot":slot,"reference":reference,"missing":reference.is_none()}))
                 })
             })),

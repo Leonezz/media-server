@@ -88,12 +88,8 @@ impl FilterCapture {
         {
             return Err("Unexpected filter sample format");
         }
-        let adaptive = map
-            .at(0, 0)
-            .ok_or("Missing filter grid")?
-            .evidence
-            .filters
-            .is_some();
+        let evidence = map.at(0, 0).ok_or("Missing filter grid")?.evidence;
+        let adaptive = evidence.filters.is_some();
         let (deblock, sao) = match (adaptive, settings) {
             (false, FilterSettings::SliceOffsets { disable_idc, .. }) => (disable_idc != 1, false),
             (
@@ -108,7 +104,8 @@ impl FilterCapture {
         };
         for component in Component::ALL {
             let region = &self.regions[component as usize];
-            if frame.layout().sampling(component).is_none()
+            if (frame.layout().sampling(component).is_none()
+                || evidence.colour_plane.is_some_and(|c| c != component))
                 && (!region.pre_filter.is_empty()
                     || !region.deblocked.is_empty()
                     || region.after_sao.is_some())
@@ -117,6 +114,9 @@ impl FilterCapture {
             }
         }
         for &component in frame.layout().components() {
+            if evidence.colour_plane.is_some_and(|c| c != component) {
+                continue;
+            }
             let c = component as usize;
             let region = &self.regions[c];
             let window = frame

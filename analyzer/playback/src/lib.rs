@@ -74,6 +74,11 @@ pub trait BlockProbe: Any + Debug + Send + Sync {
     fn regions(&self) -> Option<&dyn regions::RegionProbe> {
         None
     }
+    /// Independent component maps in Y, Cb, Cr order. A joint grid
+    /// uses its ordinary motion and region lookups for all components.
+    fn independent_planes(&self) -> Option<&[BlockMap; 3]> {
+        None
+    }
     fn same_map(&self, other: &dyn BlockProbe) -> bool;
 }
 
@@ -83,6 +88,10 @@ pub struct BlockMap(Arc<dyn BlockProbe>);
 impl BlockMap {
     pub fn new(probe: impl BlockProbe) -> Self {
         Self(Arc::new(probe))
+    }
+    pub fn for_component(&self, component: reconstruction::Component) -> &Self {
+        self.independent_planes()
+            .map_or(self, |maps| &maps[component as usize])
     }
     /// A provider may report an edge unit padded outside the visible picture.
     /// Clip to the visible window and never attribute another unit to the point.

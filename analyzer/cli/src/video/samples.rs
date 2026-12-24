@@ -7,7 +7,7 @@ use analyzer_playback::{
 };
 use serde_json::{Value, json};
 
-use super::{Operation, Plane, Request, Target, decode::vector};
+use super::{Operation, Request, Target, decode::vector};
 use crate::{ProbeError, output::Report};
 
 pub(super) fn probe(
@@ -19,11 +19,7 @@ pub(super) fn probe(
 ) -> Result<(), ProbeError> {
     let point = q.xy.ok_or(ProbeError::Usage("expected --xy"))?;
     let plane = q.component.unwrap_or_default();
-    let component = match plane {
-        Plane::Y => Component::Y,
-        Plane::Cb => Component::Cb,
-        Plane::Cr => Component::Cr,
-    };
+    let component = Component::from(plane);
     let pixel = frame
         .probe_pixel(point.0, point.1)
         .ok_or(ProbeError::Usage("point is outside picture"))?;
@@ -87,9 +83,20 @@ pub(super) fn probe(
         return Ok(());
     }
     let playback = analyzer_decode::playback();
-    let trace = playback
-        .video()
-        .trace_prediction(s, target.record, frame, point, || false)?;
+    let trace = playback.video().trace_prediction(
+        s,
+        target.record,
+        frame,
+        analyzer_playback::prediction::TracePoint {
+            visible: point,
+            component,
+        },
+        || false,
+    )?;
+    if let Some(c) = trace.block.evidence.colour_plane {
+        report.data["colour_plane_id"] = (c as u8).into();
+        report.data["unit_id"] = json!(trace.slice);
+    }
     if q.operation == Operation::Trace {
         let graph = analyzer_runtime::dependencies::trace_dependencies(
             playback,

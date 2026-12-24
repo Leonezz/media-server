@@ -89,7 +89,14 @@ pub trait CodecBlocks {
 }
 impl CodecBlocks for crate::DecodedVideoFrame {
     fn motion_blocks<M: MotionGrid + Debug + Eq + 'static>(&self) -> Option<&M> {
-        Some(&self.blocks.as_ref()?.native::<IndexedGrid<M>>()?.map)
+        Some(
+            &self
+                .blocks
+                .as_ref()?
+                .for_component(analyzer_playback::reconstruction::Component::Y)
+                .native::<IndexedGrid<M>>()?
+                .map,
+        )
     }
 }
 

@@ -8,6 +8,24 @@ use crate::{
 };
 use analyzer_core::{FrameId, SourceId, SubUnitId};
 
+/// A visible luma-grid position and the native component being inspected.
+/// Most codecs have one prediction decision for the point. An independent
+/// colour plane can select a different slice, motion field and filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TracePoint {
+    pub visible: (u32, u32),
+    pub component: crate::reconstruction::Component,
+}
+
+impl From<(u32, u32)> for TracePoint {
+    fn from(visible: (u32, u32)) -> Self {
+        Self {
+            visible,
+            component: crate::reconstruction::Component::Y,
+        }
+    }
+}
+
 /// Half-open physical bit range relative to the complete coded unit.
 /// A range may cover a group of decisions sharing an entropy code.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -61,6 +79,14 @@ impl PredictionTrace {
         &self,
         component: crate::reconstruction::Component,
     ) -> Option<(u32, u32)> {
+        if self
+            .block
+            .evidence
+            .colour_plane
+            .is_some_and(|c| c != component)
+        {
+            return None;
+        }
         let (x, y) = self.reconstruction.layout.point(component, self.coded)?;
         Some((x, self.block.evidence.rows.display_row(y)?))
     }
@@ -243,9 +269,31 @@ pub enum Weighting {
     Default,
     /// Effective Y, Cb and Cr values per active list, including inferred defaults.
     Explicit([Option<[Weight; 3]>; 2]),
+    /// Only the selected independent component used these list weights.
+    ExplicitPlane {
+        component: crate::reconstruction::Component,
+        lists: [Option<Weight>; 2],
+    },
     /// AVC implicit bi-prediction uses log2_weight_denom 5, with one
     /// additional shift bit for the sum of the two predictors.
     Implicit([i32; 2]),
+}
+
+impl Weighting {
+    pub fn explicit_weight(
+        self,
+        list: usize,
+        component: crate::reconstruction::Component,
+    ) -> Option<Weight> {
+        match self {
+            Self::Explicit(lists) => Some(lists.get(list)?.as_ref()?[component as usize]),
+            Self::ExplicitPlane {
+                component: owner,
+                lists,
+            } if owner == component => *lists.get(list)?,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]

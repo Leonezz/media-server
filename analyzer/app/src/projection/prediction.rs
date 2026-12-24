@@ -356,13 +356,15 @@ fn collocated_group(picture: &PictureReferences, trace: &PredictionTrace) -> Opt
 fn weights(weighting: Weighting) -> Option<DecisionGroup> {
     match weighting {
         Weighting::Default => None,
-        Weighting::Explicit(lists) => {
+        Weighting::Explicit(_) | Weighting::ExplicitPlane { .. } => {
             let mut g = DecisionGroup::new(t!("mv_explicit"));
-            for (list, planes) in lists.into_iter().enumerate() {
-                let Some(planes) = planes else { continue };
-                for (plane, w) in ["Y", "Cb", "Cr"].into_iter().zip(planes) {
+            for list in 0..2 {
+                for plane in analyzer_playback::reconstruction::Component::ALL {
+                    let Some(w) = weighting.explicit_weight(list, plane) else {
+                        continue;
+                    };
                     g.row(
-                        format!("L{list} · {plane}"),
+                        format!("L{list} · {plane:?}"),
                         t!("mv_weight", weight = w.weight, denominator = w.log2_denom, offset = w.offset : {:+}).into_owned(),
                     );
                 }
@@ -423,4 +425,31 @@ pub fn project_prediction(
         motion: (!motion.rows.is_empty()).then_some(motion),
         groups,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::weights;
+    use analyzer_playback::{
+        prediction::{Weight, Weighting},
+        reconstruction::Component,
+    };
+    #[test]
+    fn independent_weight_appears_only_on_the_plane_and_list_actually_used() {
+        let w = Weight {
+            weight: 5,
+            offset: -2,
+            log2_denom: 2,
+        };
+        let weighting = Weighting::ExplicitPlane {
+            component: Component::Cr,
+            lists: [None, Some(w)],
+        };
+        let group = weights(weighting).unwrap();
+        assert_eq!(group.rows.len(), 1);
+        assert_eq!(group.rows[0].label, "L1 · Cr");
+        assert_eq!(weighting.explicit_weight(1, Component::Cr), Some(w));
+        assert_eq!(weighting.explicit_weight(0, Component::Cr), None);
+        assert_eq!(weighting.explicit_weight(1, Component::Y), None);
+    }
 }

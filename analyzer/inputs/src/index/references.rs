@@ -300,6 +300,7 @@ impl Tracker {
                         SliceReferences {
                             sub_unit_id,
                             slice_type,
+                            colour_plane_id: s.colour_plane_id,
                             dependent: false,
                             field: field_references(&s, picture.prediction_fields),
                             lists: frame_lists(s.lists),
@@ -352,6 +353,7 @@ impl Tracker {
                         SliceReferences {
                             sub_unit_id,
                             slice_type,
+                            colour_plane_id: None,
                             dependent: s.dependent,
                             field: None,
                             lists: frame_lists(s.lists),

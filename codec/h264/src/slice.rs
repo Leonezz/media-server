@@ -78,7 +78,6 @@ pub enum SliceType {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "slice_header")]
-#[wire_transient(colour_plane_id)]
 #[wire_scope(poc)]
 #[wire_transient(num_ref_idx_active_override_flag)]
 #[wire_transient(num_ref_idx_l0_active_minus1)]
@@ -124,6 +123,8 @@ pub struct SliceHeader {
     pub first_mb_in_slice: u64,
     pub slice_type: SliceType,
     pub pic_parameter_set_id: u8,
+    /// Present only for separately coded 4:4:4 components.
+    pub colour_plane_id: Option<u8>,
     pub frame_num: u16,
     pub field_pic_flag: Option<bool>,
     pub bottom_field_flag: Option<bool>,
@@ -271,20 +272,18 @@ impl SliceHeader {
         if idr && (header.nal_ref_idc == 0 || !matches!(slice_type, I | SI)) {
             return Err(invalid("invalid IDR reference or slice type"));
         }
-        let separate_planes = s
-            .profile_idc_related
-            .as_ref()
-            .and_then(|p| p.separate_colour_plane_flag)
-            .unwrap_or(false);
-        if separate_planes {
-            c.try_map_bits(f.colour_plane_id, 2, |v| {
+        let separate_planes = s.separate_colour_planes();
+        let colour_plane_id = if separate_planes {
+            Some(c.try_map_bits(f.colour_plane_id, 2, |v| {
                 if v <= 2 {
-                    Ok(v)
+                    Ok(v as u8)
                 } else {
                     Err(invalid("reserved colour_plane_id"))
                 }
-            })?;
-        }
+            })?)
+        } else {
+            None
+        };
         let frame_num = c.u16_bits(f.frame_num, s.log2_max_frame_num_minus4 as u32 + 4)?;
         let field_pic_flag = (!s.frame_mbs_only())
             .then(|| c.bit(f.field_pic_flag))
@@ -444,6 +443,7 @@ impl SliceHeader {
             first_mb_in_slice,
             slice_type,
             pic_parameter_set_id,
+            colour_plane_id,
             frame_num,
             field_pic_flag,
             bottom_field_flag,

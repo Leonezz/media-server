@@ -78,7 +78,7 @@ fn loop_filter_windows_span_both_sides_of_avc_edges() {
         0x4b, 0x20, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0xd2, 0x11, 0x83, 0xa0, 0x00, 0x20, 0x57,
         0x82, 0x20, 0x03, 0x42, 0x40, 0x00, 0x40, 0x09, 0x40,
     ];
-    let inspect = |data: Bytes, point| {
+    let inspect = |data: Bytes, point: (u32, u32)| {
         let source = ByteSource::from_bytes("edge.h264", data);
         let session =
             analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
@@ -2423,5 +2423,88 @@ fn fmo_dispersed_blocks_resolve_to_the_original_slice_and_bit_range() {
             node.span.start.to_wire_bits()..node.span.end.to_wire_bits(),
             origin.bits
         );
+    }
+}
+
+#[test]
+fn separate_colour_plane_probes_follow_their_own_slices_and_sample_rows() {
+    use analyzer_playback::prediction::TracePoint;
+    for (data, points) in [
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/separate-rows.264").as_slice(),
+            [(24, 37), (45, 15)],
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/separate-mbaff.264").as_slice(),
+            [(0, 1), (17, 30)],
+        ),
+    ] {
+        let session =
+            analyzer_inputs::Inputs::from_bytes("three.h264", Bytes::from_static(data), None)
+                .unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter_map(|f| session.picture_references(f.id).map(|_| f.id))
+            .collect();
+        assert_eq!(ids.len(), 4);
+        let playback = analyzer_decode::playback();
+        let mut cursor = playback.video();
+        let mut changed_rows = false;
+        for id in ids.into_iter().rev() {
+            assert!(cursor.supports_thumbnail(&session, id));
+            let frame = ready(cursor.decode_frame(&session, id));
+            let maps = frame.blocks.as_ref().unwrap();
+            assert!(maps.independent_planes().is_some());
+            let slices = &session.picture_references(id).unwrap().slices;
+            for visible in points {
+                let mut units = Vec::new();
+                let y = maps.at(visible.0, visible.1).unwrap();
+                for component in Component::ALL {
+                    let map = maps.for_component(component);
+                    let b = map.at(visible.0, visible.1).unwrap();
+                    assert_eq!(b.evidence.colour_plane, Some(component));
+                    changed_rows |= y.evidence.rows != b.evidence.rows;
+                    let trace = cursor
+                        .trace_prediction(
+                            &session,
+                            id,
+                            &frame,
+                            TracePoint { visible, component },
+                            || false,
+                        )
+                        .unwrap();
+                    assert_eq!(trace.block, b);
+                    assert_eq!(trace.slice, slices[b.slice_index].sub_unit_id);
+                    assert_eq!(
+                        map.region_at(visible.0, visible.1).unwrap().unit,
+                        Some(trace.slice)
+                    );
+                    assert!(!units.contains(&trace.slice));
+                    units.push(trace.slice);
+                    let at = trace.component_sample(component).unwrap();
+                    assert_eq!(at, visible);
+                    let c = component as usize;
+                    assert!(
+                        trace
+                            .component_sample(Component::ALL[(c + 1) % 3])
+                            .is_none()
+                    );
+                    assert_eq!(trace.inputs.planes[c].issue, None);
+                    assert!(trace.reconstruction.planes[c].is_ok());
+                    let filter = trace.filters.unwrap();
+                    let region = &filter.planes[c];
+                    let ix = (trace.coded.1 - region.rect.y) * region.rect.width + trace.coded.0
+                        - region.rect.x;
+                    assert_eq!(
+                        Some(region.output()[ix as usize]),
+                        frame.component_sample(component, at)
+                    );
+                }
+            }
+        }
+        if data == include_bytes!("../../../codec/h264/tests/fixtures/separate-mbaff.264") {
+            assert!(changed_rows);
+        }
     }
 }

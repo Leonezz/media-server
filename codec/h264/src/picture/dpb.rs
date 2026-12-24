@@ -297,6 +297,7 @@ impl Dpb {
             }
         }
         Ok(SliceReferences {
+            colour_plane_id: h.colour_plane_id,
             slice_type: h.slice_type,
             lists,
             field: Some(FieldLists { current, targets }),

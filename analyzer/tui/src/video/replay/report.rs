@@ -73,7 +73,14 @@ pub(super) fn read(request: Request, cancelled: impl Fn() -> bool) -> Outcome {
         report.origin = region.origin(point);
         report.region(&sample, frame.source_bit_depth());
     } else {
-        let trace = picture.trace_prediction(&session, point, cancelled)?;
+        let trace = picture.trace_prediction(
+            &session,
+            analyzer_playback::prediction::TracePoint {
+                visible: point,
+                component,
+            },
+            cancelled,
+        )?;
         if trace.frame != target.frame || trace.visible != point || trace.source_id != target.source
         {
             return Err("Replay returned a different picture or position".into());

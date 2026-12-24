@@ -53,7 +53,7 @@ fn fmo_full_planes_and_slice_addresses_survive_arbitrary_slice_order() {
             let frame = decoder
                 .decode(i as u32, &slices, capture, || false)
                 .unwrap();
-            let blocks = frame.blocks.as_ref().unwrap();
+            let blocks = frame.observations[0].blocks.as_ref().unwrap();
             assert_eq!(blocks.len(), 16);
             for (j, info) in frame.slices.iter().enumerate() {
                 let mut addresses = blocks

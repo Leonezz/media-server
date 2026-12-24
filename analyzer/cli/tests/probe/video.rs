@@ -402,3 +402,45 @@ fn mbaff_rows_cover_every_line_once_and_report_native_chroma_addresses() {
         assert_eq!(data["samples"]["value"], data["native"]["value"]);
     }
 }
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn independent_colour_plane_selects_the_same_unit_across_video_operations() {
+    let path = "../../codec/h264/tests/fixtures/separate-rows.264";
+    let mut units = Vec::new();
+    for (id, component) in ["y", "cb", "cr"].into_iter().enumerate() {
+        let query = |operation| {
+            report(&[
+                "video",
+                operation,
+                path,
+                "--record",
+                "4",
+                "--xy",
+                "24,37",
+                "--component",
+                component,
+            ])
+        };
+        let pixel = query("pixel");
+        let data = &pixel["data"];
+        assert_eq!(data["samples"]["value"], data["native"]["value"]);
+        assert_eq!(data["colour_plane_id"], id);
+        let unit = data["unit_id"].as_u64().unwrap();
+        assert!(!units.contains(&unit));
+        units.push(unit);
+        for operation in ["blocks", "motion"] {
+            let result = query(operation);
+            assert_eq!(result["selection"]["component"], component);
+            let row = &result["data"]["rows"][0];
+            assert_eq!(row["unit_id"], unit);
+            assert_eq!(row["colour_plane_id"], id);
+        }
+        let trace = query("trace");
+        assert_eq!(trace["data"]["unit_id"], unit);
+        assert_eq!(
+            trace["data"]["graph"]["nodes"][0]["value"],
+            data["samples"]["value"]
+        );
+    }
+}

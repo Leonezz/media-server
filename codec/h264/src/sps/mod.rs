@@ -118,6 +118,15 @@ impl Sps {
         self.frame_mbs_only_flag
     }
 
+    /// §7.4.2.1.1. With ChromaArrayType 0 each independent plane
+    /// uses the luma depth, prediction and quantization rules.
+    pub fn separate_colour_planes(&self) -> bool {
+        self.profile_idc_related
+            .as_ref()
+            .and_then(|p| p.separate_colour_plane_flag)
+            == Some(true)
+    }
+
     /// Sample-format eligibility only. Slice tools and picture budgets
     /// are checked using the active parameter sets by the decoder.
     pub fn supports_reconstruction(&self) -> bool {
@@ -130,14 +139,11 @@ impl Sps {
         // §7.4.2.1.1. A monochrome sequence still carries both fields,
         // but only the luma bit depth is used to reconstruct samples.
         let mono = self.get_chroma_format_idc() == Some(ChromaFormatIdc::Monochrome);
-        if self
-            .profile_idc_related
-            .as_ref()
-            .and_then(|p| p.separate_colour_plane_flag)
-            == Some(true)
+        let independent = self.separate_colour_planes();
+        if independent && self.get_chroma_format_idc() != Some(ChromaFormatIdc::Chroma444) {
+            Some("invalid independent colour format")
+        } else if depth > 6 || chroma_depth > 6 || (!mono && !independent && chroma_depth != depth)
         {
-            Some("separate colour planes")
-        } else if depth > 6 || chroma_depth > 6 || (!mono && chroma_depth != depth) {
             Some("sample bit depth")
         } else {
             None

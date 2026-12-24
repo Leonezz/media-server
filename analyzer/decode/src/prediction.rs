@@ -156,6 +156,9 @@ fn consistent(unit: &PredictionUnit) -> bool {
     let weights_match = match unit.weighting {
         Weighting::Default => true,
         Weighting::Implicit(_) => active == [true, true],
+        Weighting::ExplicitPlane { lists, .. } => {
+            lists.map(|w| w.is_some()) == active && active.contains(&true)
+        }
         Weighting::Explicit(weights) => {
             weights.map(|w| w.is_some()) == active && active.contains(&true)
         }
@@ -306,10 +309,10 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         session: &AnalysisSession,
         frame: FrameId,
         expected: &DecodedVideoFrame,
-        visible: (u32, u32),
+        point: impl Into<analyzer_playback::prediction::TracePoint>,
         cancelled: impl FnMut() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
-        let result = self.trace_sample(session, frame, expected, visible, cancelled);
+        let result = self.trace_sample(session, frame, expected, point.into(), cancelled);
         if result.is_err() {
             // No partially verified or cancelled cursor may serve the next probe.
             *self = Self::default();
@@ -322,7 +325,7 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         session: &AnalysisSession,
         frame: FrameId,
         expected: &DecodedVideoFrame,
-        visible: (u32, u32),
+        point: analyzer_playback::prediction::TracePoint,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         let indexed = session.frame(frame).ok_or("Missing selected picture")?;
@@ -332,14 +335,23 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
         if let Some(error) = &expected.block_error {
             return Err(error.clone().into());
         }
+        let visible = point.visible;
         let map = expected
             .blocks
             .as_ref()
+            .map(|m| m.for_component(point.component))
             .filter(|m| m.motion_grid().is_some())
             .ok_or("No verified block map")?;
         let block = map
             .at(visible.0, visible.1)
             .ok_or("Sample outside the visible picture")?;
+        if block
+            .evidence
+            .colour_plane
+            .is_some_and(|c| c != point.component)
+        {
+            return Err("Prediction grid belongs to another component".into());
+        }
         let picture = session
             .picture_references(frame)
             .ok_or("Missing reference index")?;
@@ -347,6 +359,9 @@ impl<T: crate::video::PictureDecoder> crate::video::Decoder<T> {
             .slices
             .get(block.slice_index)
             .ok_or("Missing prediction slice")?;
+        if slice.colour_plane_id != block.evidence.colour_plane.map(|c| c as u8) {
+            return Err("Prediction component disagrees with the indexed slice".into());
+        }
         let crop = map.picture_geometry().crop;
         let rows = block.evidence.rows;
         let display = (visible.0 + crop.x, visible.1 + crop.y);

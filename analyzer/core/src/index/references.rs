@@ -73,6 +73,8 @@ pub struct FieldReferences {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceReferences {
+    /// AVC colour_plane_id for an independently coded 4:4:4 slice.
+    pub colour_plane_id: Option<u8>,
     pub field: Option<Box<FieldReferences>>,
     pub sub_unit_id: SubUnitId,
     pub slice_type: SliceKind,
@@ -181,6 +183,9 @@ fn field_name(rows: crate::model::SampleRows) -> &'static str {
 impl fmt::Display for SliceReferences {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.slice_type)?;
+        if let Some(id) = self.colour_plane_id {
+            write!(f, " · colour_plane_id {id}")?;
+        }
         if let Some(field) = &self.field {
             write!(f, " · {} · POC {}", field_name(field.rows), field.poc)?;
         }

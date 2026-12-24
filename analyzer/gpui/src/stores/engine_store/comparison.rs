@@ -85,7 +85,10 @@ impl EngineStore {
         if let Some((x, y)) = tab.video_focus.probe
             && tab.video_focus.graph == Some(ReferenceScope::Block)
             && let Some(DecodeState::Ready(frame)) = self.active_decode_state()
-            && let Some(cell) = frame.blocks.as_ref().and_then(|b| b.prediction_at(x, y))
+            && let Some(cell) = frame.blocks.as_ref().and_then(|b| {
+                b.for_component(self.prediction_component((x, y)))
+                    .prediction_at(x, y)
+            })
             && cell.slice_index < graph.picture.slices.len()
         {
             graph.slice_index = Some(cell.slice_index);

@@ -7,6 +7,9 @@ use analyzer_playback::model::{
     BlockRect, ChromaSample, CoefficientSample, ComponentResidual, FieldReference, MotionVector,
     PictureGeometry, Prediction, PredictionCell, SampleRows,
 };
+use analyzer_playback::{
+    BlockMap, BlockProbe, CodingRegion, MotionGrid, reconstruction::Component,
+};
 use codec_h264::decode::{Geometry, Macroblock, Mode, Motion, Rect, Rows, SliceInfo};
 
 use crate::blocks::visible_square;
@@ -19,6 +22,7 @@ pub struct AvcBlock {
     pub address: u32,
     pub slice_index: usize,
     pub slice_group: Option<u8>,
+    pub colour_plane: Option<Component>,
     pub qp_y: i8,
     pub slice_qp_y: i8,
     pub mode: Prediction,
@@ -119,13 +123,77 @@ fn sample(mb: &Macroblock, i: usize, chroma: Option<(u8, u8)>) -> Option<Coeffic
     })
 }
 
+/// Display overlays retain the first component as their default. A
+/// component-specific query must go back to that component's own grid.
+#[derive(Debug, PartialEq, Eq)]
+struct Independent([BlockMap; 3]);
+
+impl BlockProbe for Independent {
+    fn picture_geometry(&self) -> PictureGeometry {
+        self.0[0].picture_geometry()
+    }
+
+    fn region_at(&self, x: u32, y: u32) -> Option<CodingRegion> {
+        self.0[0].region_at(x, y)
+    }
+
+    fn motion_grid(&self) -> Option<&dyn MotionGrid> {
+        self.0[0].motion_grid()
+    }
+
+    fn independent_planes(&self) -> Option<&[BlockMap; 3]> {
+        Some(&self.0)
+    }
+
+    fn same_map(&self, other: &dyn BlockProbe) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<Self>() == Some(self)
+    }
+}
+
+pub(super) fn indexed(
+    session: &analyzer_core::AnalysisSession,
+    frame: analyzer_core::FrameId,
+    geometry: Geometry,
+    observations: Vec<codec_h264::decode::Observation>,
+    slices: Vec<SliceInfo>,
+) -> Result<Option<BlockMap>, crate::errors::VideoIssue> {
+    if observations.is_empty() {
+        return Ok(None);
+    }
+    let slices: Arc<[SliceInfo]> = slices.into();
+    let grid = |mbs| {
+        let map = AvcBlockMap::new(geometry, mbs, Arc::clone(&slices));
+        let bounds = map.picture_geometry();
+        crate::blocks::indexed(map, bounds, session, frame)
+    };
+    let independent = observations.len() == 3;
+    let mut observations = observations.into_iter();
+    if independent {
+        let mut next = |id| {
+            observations
+                .next()
+                .filter(|o| o.colour_plane_id == Some(id))
+                .and_then(|o| o.blocks)
+                .map(grid)
+                .ok_or("Missing independent AVC block map")
+        };
+        Ok(Some(BlockMap::new(Independent([
+            next(0)?,
+            next(1)?,
+            next(2)?,
+        ]))))
+    } else {
+        Ok(observations.next().and_then(|o| o.blocks).map(grid))
+    }
+}
+
 impl AvcBlockMap {
-    pub(super) fn new(g: Geometry, mbs: Vec<Macroblock>, slices: Vec<SliceInfo>) -> Self {
+    pub(super) fn new(g: Geometry, mbs: Vec<Macroblock>, slices: Arc<[SliceInfo]>) -> Self {
         Self {
             geometry: g,
             fields: mbs.iter().any(|mb| mb.field_coded),
             mbs: mbs.into(),
-            slices: slices.into(),
+            slices,
         }
     }
 
@@ -184,10 +252,21 @@ impl AvcBlockMap {
                 16,
             ))?,
             cell: prediction.cell,
-            sample: sample(mb, i, self.geometry.chroma.subsampling()),
+            sample: sample(
+                mb,
+                i,
+                if slice.colour_plane_id.is_some() {
+                    None
+                } else {
+                    self.geometry.chroma.subsampling()
+                },
+            ),
             address: mb.address,
             slice_index: prediction.slice_index,
             slice_group: slice.slice_group,
+            colour_plane: slice
+                .colour_plane_id
+                .map(|id| Component::ALL[usize::from(id)]),
             qp_y: mb.qp[0],
             slice_qp_y: slice.initial_qp,
             mode: prediction.mode,
@@ -236,6 +315,7 @@ impl analyzer_playback::MotionGrid for AvcBlockMap {
         let evidence = BlockEvidence {
             grid_label: "MB",
             slice_group: b.slice_group,
+            colour_plane: b.colour_plane,
             rows: b.rows,
             entropy: Some(if b.cabac { "CABAC" } else { "CAVLC" }),
             transform_size: b.transform_8x8.map(|large| if large { 8 } else { 4 }),
@@ -326,6 +406,7 @@ mod tests {
             },
         };
         let slice = SliceInfo {
+            colour_plane_id: None,
             kind: SliceType::I,
             cabac,
             first_mb: 0,
@@ -339,7 +420,7 @@ mod tests {
                 beta: 0,
             },
         };
-        AvcBlockMap::new(picture, vec![mb], vec![slice])
+        AvcBlockMap::new(picture, vec![mb], Arc::from([slice]))
     }
 
     #[test]

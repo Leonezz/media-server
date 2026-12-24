@@ -173,7 +173,7 @@ impl<T: PictureDecoder> analyzer_playback::VideoBackend for Decoder<T> {
         s: &AnalysisSession,
         id: FrameId,
         expected: &crate::DecodedVideoFrame,
-        point: (u32, u32),
+        point: analyzer_playback::prediction::TracePoint,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<analyzer_playback::prediction::PredictionTrace, crate::PredictionError> {
         self.trace_prediction(s, id, expected, point, cancelled)

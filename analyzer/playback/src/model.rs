@@ -129,6 +129,8 @@ pub struct BlockEvidence {
     pub entropy: Option<&'static str>,
     pub tile: Option<u32>,
     pub slice_group: Option<u8>,
+    /// Present only when the component owns its own block and motion grid.
+    pub colour_plane: Option<crate::reconstruction::Component>,
     pub transform_size: Option<u8>,
     pub pattern: Option<CodedGroups>,
     pub modes: IntraModes,

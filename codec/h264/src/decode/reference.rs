@@ -29,8 +29,9 @@ struct Input {
     target: Option<crate::picture::Parity>,
 }
 
+#[derive(Default)]
 struct InputLists {
-    separate: bool,
+    field_picture: bool,
     lists: [Vec<Option<Input>>; 2],
 }
 
@@ -45,7 +46,10 @@ struct Grid {
 /// surface that survives advancing the decoder.
 #[derive(Clone)]
 enum Surface {
-    Complete(Arc<Pixels>),
+    Complete {
+        pixels: Arc<Pixels>,
+        plane: Option<usize>,
+    },
     FirstField(Parity),
 }
 
@@ -72,7 +76,7 @@ pub(super) struct CoLocated {
 impl Reference {
     pub fn available(&self, source: Rows, target: Rows) -> bool {
         match self.surface {
-            Surface::Complete(_) => true,
+            Surface::Complete { .. } => true,
             Surface::FirstField(first) => {
                 source == Rows::from(first.other()) && target == Rows::from(first)
             }
@@ -81,7 +85,7 @@ impl Reference {
 
     pub fn plane<'a>(&'a self, component: usize, destination: &'a Plane) -> &'a Plane {
         match &self.surface {
-            Surface::Complete(pixels) => &pixels.planes[component],
+            Surface::Complete { pixels, plane } => &pixels.planes[plane.unwrap_or(component)],
             Surface::FirstField(_) => destination,
         }
     }
@@ -139,7 +143,7 @@ impl Reference {
         }
         let list = usize::from(field.list);
         let inputs = self.grid.inputs.get(mb.slice as usize)?;
-        let slot = if inputs.separate {
+        let slot = if inputs.field_picture {
             field.index
         } else {
             rows.slot(field.index)
@@ -189,25 +193,32 @@ impl Store {
             .ok_or(MissingReference { list, index })
     }
 
-    fn grid(&self, picture: &Picture, blocks: &[Macroblock]) -> Arc<Grid> {
+    fn grid(&self, picture: &Picture, blocks: &[Macroblock], plane: Option<usize>) -> Arc<Grid> {
         let inputs = picture
             .slices
             .iter()
-            .map(|s| InputLists {
-                separate: s.field().is_some(),
-                lists: std::array::from_fn(|list| {
-                    s.lists[list]
-                        .iter()
-                        .enumerate()
-                        .map(|(slot, key)| {
-                            key.and_then(|v| self.by_id(v)).map(|r| Input {
-                                id: r.id,
-                                fields: r.fields,
-                                target: s.target_field(list, slot),
+            .map(|s| {
+                // Preserve access-unit slice indices. A co-located block can
+                // only name a list from this plane's decoding process.
+                if s.colour_plane_id.map(usize::from) != plane {
+                    return InputLists::default();
+                }
+                InputLists {
+                    field_picture: s.field().is_some(),
+                    lists: std::array::from_fn(|list| {
+                        s.lists[list]
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, key)| {
+                                key.and_then(|v| self.by_id(v)).map(|r| Input {
+                                    id: r.id,
+                                    fields: r.fields,
+                                    target: s.target_field(list, slot),
+                                })
                             })
-                        })
-                        .collect()
-                }),
+                            .collect()
+                    }),
+                }
             })
             .collect();
         let blocks = blocks
@@ -242,18 +253,18 @@ impl Store {
         first: Parity,
         geometry: Geometry,
         blocks: &[Macroblock],
+        plane: Option<usize>,
     ) {
         // Direct mode consults only L1[0]. A second P or I field
         // never needs a separate co-located grid for this first field.
-        let collocated = picture
-            .slices
-            .iter()
-            .any(|s| s.lists[1].first() == Some(&Some(id)));
+        let collocated = picture.slices.iter().any(|s| {
+            s.colour_plane_id.map(usize::from) == plane && s.lists[1].first() == Some(&Some(id))
+        });
         // An IDR may reuse an output identity. Never let the next field
         // resolve it to a surface from the preceding coded video sequence.
         self.0.retain(|r| r.id != id);
         let grid = if collocated {
-            self.grid(picture, blocks)
+            self.grid(picture, blocks, plane)
         } else {
             Arc::default()
         };
@@ -275,6 +286,7 @@ impl Store {
         picture: &Picture,
         pixels: &Arc<Pixels>,
         blocks: &[Macroblock],
+        plane: Option<usize>,
     ) {
         let mut retained = Vec::new();
         for (key, slot) in tracker.retained_references() {
@@ -287,9 +299,12 @@ impl Store {
                         .prediction_fields
                         .map(|v| v - picture.prediction_poc + picture.poc),
                     long_term,
-                    surface: Surface::Complete(Arc::clone(pixels)),
-                    geometry: pixels.geometry,
-                    grid: self.grid(picture, blocks),
+                    surface: Surface::Complete {
+                        pixels: Arc::clone(pixels),
+                        plane,
+                    },
+                    geometry: pixels.geometry.coding(plane.is_some()),
+                    grid: self.grid(picture, blocks, plane),
                 });
             } else if let Some(old) = self.by_id(key) {
                 retained.push(Reference {

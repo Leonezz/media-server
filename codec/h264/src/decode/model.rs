@@ -41,12 +41,20 @@ pub struct DecodedPicture {
     /// VUI values from the active sequence, not from a different sample description.
     pub video_signal: Option<codec_h26x::VideoSignal>,
     pub slices: Vec<SliceInfo>,
-    /// Raster order, including the coded padding outside the visible window.
-    pub blocks: Option<Vec<Macroblock>>,
+    /// Empty without capture. One joint observation for ordinary coding,
+    /// or one per colour_plane_id in component order for separate 4:4:4.
+    pub observations: Vec<Observation>,
     /// One flag per 16×32 luma pair in raster order for mixed-grid 4:2:0.
     /// Kept even without the optional analysis map. A field pair uses
     /// alternate chroma rows, a frame pair uses adjacent rows.
     pub field_chroma: Option<Vec<bool>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Observation {
+    pub colour_plane_id: Option<u8>,
+    /// Raster order, including the coded padding outside the visible window.
+    pub blocks: Option<Vec<Macroblock>>,
     pub sample: Option<Sample>,
 }
 
@@ -85,6 +93,13 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    pub(super) fn coding(mut self, separate: bool) -> Self {
+        if separate {
+            self.chroma = ChromaFormatIdc::Monochrome;
+        }
+        self
+    }
+
     pub(super) fn from_sps(sps: &Sps) -> Result<Self> {
         if let Some(limit) = sps.reconstruction_limit() {
             return Err(Unsupported(limit));
@@ -455,6 +470,7 @@ impl Pixels {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SliceInfo {
     pub kind: SliceType,
+    pub colour_plane_id: Option<u8>,
     pub cabac: bool,
     /// First CurrMbAddr. The raw first_mb_in_slice counts pairs for MBAFF.
     pub first_mb: u32,

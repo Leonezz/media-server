@@ -9,6 +9,7 @@ use analyzer_core::{
     FrameId, PictureReferences,
     model::{MotionVector, PictureGeometry, Prediction, PredictionCell, SampleRows},
 };
+use analyzer_playback::reconstruction::Component;
 
 /// A slot belongs to one slice. Several slots can resolve to the same frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,10 +217,21 @@ pub fn project_reference_point(
     })
 }
 
-/// Coverage in the predicting picture. Percentages use visible luma samples.
+/// The denominator is measured on the prediction grid. Joint coding
+/// contributes once per visible luma location. Independent coding has one
+/// grid per plane, even when their coordinates and references coincide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceSamples {
+    Luma,
+    ColourPlane(u8),
+    AllColourPlanes,
+}
+
+/// Coverage in the predicting picture.
 /// Count a cropped 4×4 cell once, even when only part of it is visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReferenceCoverage {
+    pub samples: ReferenceSamples,
     pub used: u64,
     pub total: u64,
     pub used_cells: u64,
@@ -238,8 +250,9 @@ impl VisibleArea {
         self.cells += 1;
     }
 
-    fn coverage(self, total: Self) -> ReferenceCoverage {
+    fn coverage(self, total: Self, samples: ReferenceSamples) -> ReferenceCoverage {
         ReferenceCoverage {
+            samples,
             used: self.samples,
             total: total.samples,
             used_cells: self.cells,
@@ -256,11 +269,12 @@ struct SlotUsage {
 
 #[derive(Debug)]
 struct SliceUsage {
+    colour_plane_id: Option<u8>,
     total: VisibleArea,
     slots: [Vec<Option<SlotUsage>>; 2],
 }
 
-/// Whole-picture counts on the visible luma grid. A cell with two lists
+/// Whole-picture counts across the prediction grids. A cell with two lists
 /// counts once. Displacement and reference use are independent facts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PredictionStats {
@@ -315,6 +329,65 @@ pub struct ReferenceUsage {
     total: VisibleArea,
 }
 
+fn visit_prediction_plane(
+    width: u32,
+    height: u32,
+    mut probe: impl FnMut(u32, u32) -> Option<PredictionCell>,
+    mut visit: impl FnMut(PredictionCell, u64),
+) -> Option<()> {
+    // Walk clipped columns. Adjacent columns can switch between frame
+    // and field coding on the same scanline. Visit both interleaved
+    // cells exactly once before advancing past their shared extent.
+    let mut x = 0;
+    while x < width {
+        let mut y = 0;
+        let mut column = 0;
+        let mut pending = None;
+        while y < height {
+            let site = probe(x, y)?;
+            let n = site.sample_height()?;
+            let PredictionCell {
+                rows,
+                cell,
+                mode,
+                motion,
+                ..
+            } = site;
+            if y == 0 {
+                column = cell.width;
+            }
+            if cell.x != x
+                || cell.y != y
+                || cell.width != column
+                || column > width - x
+                || cell.height > height - y
+                || mode.is_intra() != motion.iter().all(Option::is_none)
+            {
+                return None;
+            }
+            match (rows, pending) {
+                (SampleRows::Frame, None) => y += cell.height,
+                (SampleRows::TopField, None) => {
+                    pending = Some(cell.height);
+                    y += 1;
+                }
+                (SampleRows::BottomField, Some(span)) if span == cell.height => {
+                    pending = None;
+                    y += cell.height;
+                }
+                _ => return None,
+            }
+            let area = u64::from(n) * u64::from(column);
+            visit(site, area);
+        }
+        if pending.is_some() {
+            return None;
+        }
+        x += column;
+    }
+    Some(())
+}
+
 impl ReferenceUsage {
     /// Run once on the decode worker. Only publish complete measurements.
     /// A hole in a list keeps its slot and is harmless unless actually selected.
@@ -322,7 +395,7 @@ impl ReferenceUsage {
         picture: &PictureReferences,
         width: u32,
         height: u32,
-        probe: impl FnMut(u32, u32) -> Option<PredictionCell>,
+        probe: impl FnMut(Component, u32, u32) -> Option<PredictionCell>,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
         if !picture
@@ -341,7 +414,7 @@ impl ReferenceUsage {
         picture: Option<&PictureReferences>,
         width: u32,
         height: u32,
-        mut probe: impl FnMut(u32, u32) -> Option<PredictionCell>,
+        mut probe: impl FnMut(Component, u32, u32) -> Option<PredictionCell>,
         cancelled: impl Fn() -> bool,
     ) -> Option<(PredictionStats, Option<Self>)> {
         if width == 0
@@ -356,6 +429,7 @@ impl ReferenceUsage {
             .into_iter()
             .flat_map(|p| p.slices.iter())
             .map(|slice| SliceUsage {
+                colour_plane_id: slice.colour_plane_id,
                 total: VisibleArea::default(),
                 slots: slice.lists.each_ref().map(|list| {
                     list.iter()
@@ -379,64 +453,43 @@ impl ReferenceUsage {
         });
         let mut stats = PredictionStats::default();
 
-        // Walk clipped columns. Adjacent columns can switch between frame
-        // and field coding on the same scanline. Visit both interleaved
-        // cells exactly once before advancing past their shared extent.
-        let mut x = 0;
-        while x < width {
-            let mut y = 0;
-            let mut column = 0;
-            let mut pending = None;
-            while y < height {
-                if cancelled() {
-                    return None;
-                }
-                let site = probe(x, y)?;
-                let n = site.sample_height()?;
-                let PredictionCell {
-                    rows,
-                    cell,
-                    slice_index,
-                    mode,
-                    motion,
-                } = site;
-                if y == 0 {
-                    column = cell.width;
-                }
-                if cell.x != x
-                    || cell.y != y
-                    || cell.width != column
-                    || column > width - x
-                    || cell.height > height - y
-                    || mode.is_intra() != motion.iter().all(Option::is_none)
-                {
-                    return None;
-                }
-                match (rows, pending) {
-                    (SampleRows::Frame, None) => y += cell.height,
-                    (SampleRows::TopField, None) => {
-                        pending = Some(cell.height);
-                        y += 1;
+        // A joint grid contributes each visible cell once. With independent
+        // colour planes each component has its own slices, field parities
+        // and reference decisions, including at identical coordinates.
+        let separate =
+            picture.is_some_and(|p| p.slices.iter().any(|s| s.colour_plane_id.is_some()));
+        let components: &[Component] = if separate {
+            &Component::ALL
+        } else {
+            &[Component::Y]
+        };
+        for &component in components {
+            visit_prediction_plane(
+                width,
+                height,
+                |x, y| {
+                    if cancelled() {
+                        return None;
                     }
-                    (SampleRows::BottomField, Some(span)) if span == cell.height => {
-                        pending = None;
-                        y += cell.height;
+                    let site = probe(component, x, y)?;
+                    if separate
+                        && picture?.slices.get(site.slice_index)?.colour_plane_id
+                            != Some(component as u8)
+                    {
+                        return None;
                     }
-                    _ => return None,
-                }
-                let area = u64::from(n) * u64::from(column);
-                stats.observe(mode, motion);
-                if let Some(refs) = &mut usage
-                    && refs.observe(slice_index, motion, area).is_none()
-                {
-                    // Keep complete grid counts but publish no partial slots.
-                    usage = None;
-                }
-            }
-            if pending.is_some() {
-                return None;
-            }
-            x += column;
+                    Some(site)
+                },
+                |site, area| {
+                    stats.observe(site.mode, site.motion);
+                    if let Some(refs) = &mut usage
+                        && refs.observe(site.slice_index, site.motion, area).is_none()
+                    {
+                        // Keep complete grid counts but publish no partial slots.
+                        usage = None;
+                    }
+                },
+            )?;
         }
         (!cancelled()).then_some((stats, usage))
     }
@@ -467,12 +520,20 @@ impl ReferenceUsage {
     pub fn slot(&self, slice: usize, list: usize, index: usize) -> Option<ReferenceCoverage> {
         let slice = self.slices.get(slice)?;
         let used = slice.slots.get(list)?.get(index)?.as_ref()?.used;
-        (slice.total.samples > 0).then(|| used.coverage(slice.total))
+        let samples = slice
+            .colour_plane_id
+            .map_or(ReferenceSamples::Luma, ReferenceSamples::ColourPlane);
+        (slice.total.samples > 0).then(|| used.coverage(slice.total, samples))
     }
 
     /// Union over all slices and both lists, relative to the whole picture.
     pub fn target(&self, id: FrameId) -> Option<ReferenceCoverage> {
-        Some(self.targets.get(&id)?.coverage(self.total))
+        let samples = if self.slices.first()?.colour_plane_id.is_some() {
+            ReferenceSamples::AllColourPlanes
+        } else {
+            ReferenceSamples::Luma
+        };
+        Some(self.targets.get(&id)?.coverage(self.total, samples))
     }
 }
 
@@ -495,6 +556,7 @@ mod tests {
                 field: None,
                 sub_unit_id: SubUnitId(1),
                 slice_type: SliceKind::B,
+                colour_plane_id: None,
                 dependent: false,
                 lists: [
                     vec![None, Some(FrameId(2)), Some(FrameId(2))],
@@ -658,7 +720,8 @@ mod tests {
             })
         };
         let (stats, usage) =
-            ReferenceUsage::measure(Some(&picture()), 8, 8, cell, || false).unwrap();
+            ReferenceUsage::measure(Some(&picture()), 8, 8, |_, x, y| cell(x, y), || false)
+                .unwrap();
         let usage = usage.unwrap();
         assert_eq!((stats.cells, stats.displaced), (4, 2));
         assert_eq!(usage.slot(0, 0, 1).unwrap().used, 32);
@@ -669,7 +732,7 @@ mod tests {
                 None,
                 8,
                 8,
-                |x, y| { if x == 4 && y == 1 { None } else { cell(x, y) } },
+                |_, x, y| { if x == 4 && y == 1 { None } else { cell(x, y) } },
                 || false
             )
             .is_none()
@@ -774,7 +837,8 @@ mod tests {
     #[test]
     fn no_list_zero_displacement_and_moving_biprediction_are_distinct() {
         let (still, usage) =
-            ReferenceUsage::measure(Some(&picture()), 7, 6, probe, || false).unwrap();
+            ReferenceUsage::measure(Some(&picture()), 7, 6, |_, x, y| probe(x, y), || false)
+                .unwrap();
         assert!(usage.is_some());
         assert_eq!(
             (still.cells, still.intra, still.skip, still.both),
@@ -785,7 +849,7 @@ mod tests {
             None,
             7,
             6,
-            |x, y| {
+            |_, x, y| {
                 let mut cell = probe(x, y)?;
                 for mv in cell.motion.iter_mut().flatten() {
                     mv.dx = -1;
@@ -797,14 +861,16 @@ mod tests {
         .unwrap();
         assert!(usage.is_none());
         assert_eq!(moving.displaced, 4);
-        assert!(ReferenceUsage::measure(None, 7, 6, |_, _| None, || false).is_none());
+        assert!(ReferenceUsage::measure(None, 7, 6, |_, _, _| None, || false).is_none());
     }
 
     #[test]
     fn cropped_cells_count_each_slot_but_deduplicate_targets_per_sample() {
-        let usage = ReferenceUsage::analyze(&picture(), 7, 6, probe, || false).unwrap();
+        let usage =
+            ReferenceUsage::analyze(&picture(), 7, 6, |_, x, y| probe(x, y), || false).unwrap();
         let coverage = |used, used_cells| {
             Some(ReferenceCoverage {
+                samples: ReferenceSamples::Luma,
                 used,
                 total: 42,
                 used_cells,
@@ -836,9 +902,11 @@ mod tests {
             }
             Some(cell)
         };
-        let usage = ReferenceUsage::analyze(&picture, 7, 6, split, || false).unwrap();
+        let usage =
+            ReferenceUsage::analyze(&picture, 7, 6, |_, x, y| split(x, y), || false).unwrap();
         let area = |used, total, total_cells| {
             Some(ReferenceCoverage {
+                samples: ReferenceSamples::Luma,
                 used,
                 total,
                 used_cells: 2,
@@ -849,18 +917,19 @@ mod tests {
         assert_eq!(usage.slot(1, 0, 1), area(6, 6, 2));
         assert_eq!(usage.target(FrameId(2)), area(12, 42, 6));
         assert_eq!(usage.target(FrameId(4)), area(6, 42, 6));
-        let clipped = ReferenceUsage::analyze(&picture, 6, 6, split, || false).unwrap();
+        let clipped =
+            ReferenceUsage::analyze(&picture, 6, 6, |_, x, y| split(x, y), || false).unwrap();
         assert_eq!(clipped.slot(1, 0, 1), None);
     }
 
     #[test]
     fn incomplete_or_cancelled_measurements_never_report_zero_use() {
         for (x, y) in [(6, 2), (0, 0)] {
-            let missing = |a, b| if (a, b) == (x, y) { None } else { probe(a, b) };
+            let missing = |_, a, b| if (a, b) == (x, y) { None } else { probe(a, b) };
             assert!(ReferenceUsage::analyze(&picture(), 7, 6, missing, || false).is_none());
         }
         for invalid in [None, Some(0), Some(3)] {
-            let unresolved = |x, y| {
+            let unresolved = |_, x, y| {
                 let mut value = probe(x, y)?;
                 value.motion = [
                     invalid.map(|ref_idx| MotionVector {
@@ -880,7 +949,7 @@ mod tests {
             &picture(),
             7,
             6,
-            |x, y| {
+            |_, x, y| {
                 assert_eq!(y, 0);
                 stopped.set(true);
                 probe(x, y)
@@ -889,6 +958,61 @@ mod tests {
         );
         assert!(partial.is_none());
     }
+
+    #[test]
+    fn independent_coverage_includes_a_target_only_used_by_the_last_plane() {
+        let mut picture = picture();
+        let mut base = picture.slices.pop().unwrap();
+        base.lists = [vec![Some(FrameId(9))], vec![]];
+        picture.slices = (0..3)
+            .map(|id| {
+                let mut s = base.clone();
+                s.colour_plane_id = Some(id);
+                s
+            })
+            .collect();
+        let cell = |component: Component, _, _| {
+            let mut cell = probe(0, 0)?;
+            cell.slice_index = component as usize;
+            cell.motion = [None; 2];
+            cell.mode = Prediction::Intra;
+            if component == Component::Cr {
+                cell.mode = Prediction::Inter;
+                cell.motion[0] = Some(MotionVector {
+                    dx: 4,
+                    dy: 0,
+                    ref_idx: 0,
+                    field: None,
+                });
+            }
+            Some(cell)
+        };
+        let (stats, usage) = ReferenceUsage::measure(Some(&picture), 2, 2, cell, || false).unwrap();
+        let usage = usage.unwrap();
+        assert_eq!(stats.cells, 3);
+        assert_eq!(stats.referenced(), 1);
+        assert_eq!(
+            usage.target(FrameId(9)).unwrap(),
+            ReferenceCoverage {
+                samples: ReferenceSamples::AllColourPlanes,
+                used: 4,
+                total: 12,
+                used_cells: 1,
+                total_cells: 3
+            }
+        );
+        assert_eq!(
+            usage.slot(2, 0, 0).unwrap().samples,
+            ReferenceSamples::ColourPlane(2)
+        );
+        assert_eq!(usage.slot(2, 0, 0).unwrap().used, 4);
+        assert_eq!(usage.slot(0, 0, 0).unwrap().used, 0);
+        assert!(
+            ReferenceUsage::analyze(&picture, 2, 2, |_, x, y| cell(Component::Y, x, y), || false)
+                .is_none()
+        );
+    }
+
     #[test]
     fn projection_preserves_quarters_until_follow_and_rejects_extension() {
         let p = ReferencePoint {

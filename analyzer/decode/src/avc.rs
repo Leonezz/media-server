@@ -170,11 +170,13 @@ fn present(
     if let Some(capture) = capture {
         observe::record(capture, &mut picture)?;
     }
-    let blocks = picture.blocks.map(|mbs| {
-        let map = AvcBlockMap::new(geometry, mbs, picture.slices);
-        let geometry = map.picture_geometry();
-        crate::blocks::indexed(map, geometry, session, target.id)
-    });
+    let blocks = blocks::indexed(
+        session,
+        target.id,
+        geometry,
+        picture.observations,
+        picture.slices,
+    )?;
     let layout = match geometry.chroma.subsampling() {
         None => PlaneLayout::Monochrome,
         Some((x, y)) => PlaneLayout::from_subsampling(false, x != 0, y != 0),

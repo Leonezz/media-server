@@ -1,6 +1,7 @@
 mod fields;
 mod groups;
 mod pairs;
+mod planes;
 
 use std::{collections::BTreeMap, env, fs, path::Path};
 
@@ -107,9 +108,12 @@ fn pcm_observation_uses_physical_nal_positions() {
     let observed = report.parsed.unwrap();
     assert_eq!(plain.pixels, observed.pixels);
     assert_eq!(plain.ready, observed.ready);
-    assert!(plain.blocks.is_none() && plain.sample.is_none());
-    assert_eq!(observed.blocks.unwrap()[0].mode, Mode::Pcm);
-    let sample = observed.sample.unwrap();
+    assert!(plain.observations.is_empty());
+    assert_eq!(
+        observed.observations[0].blocks.as_ref().unwrap()[0].mode,
+        Mode::Pcm
+    );
+    let sample = observed.observations[0].sample.as_ref().unwrap();
     assert_eq!(sample.unit.method, Method::Pcm);
     assert_eq!(&sample.planes[0].pre_filter[..4], &[0, 0, 1, 74]);
     assert_eq!(sample.planes[1].pre_filter, [96; 64]);
@@ -195,8 +199,14 @@ fn inferred_frames_never_acquire_pixels_or_output_identities() {
     assert_eq!(second.picture.slices[0].lists[0], [Some(42)]);
     assert_eq!(second.pixels, first.pixels);
     assert_eq!(second.pixels, observed.pixels);
-    assert_eq!(second.sample, observed.sample);
-    assert_eq!(second.blocks.unwrap()[0].mode, Mode::Skip);
+    assert_eq!(
+        second.observations[0].sample,
+        observed.observations[0].sample
+    );
+    assert_eq!(
+        second.observations[0].blocks.as_ref().unwrap()[0].mode,
+        Mode::Skip
+    );
     for (plane, expected) in second.pixels.planes.iter().zip([74, 96, 147]) {
         assert!(plane.visible_rows().flatten().all(|&v| v == expected));
     }
@@ -374,20 +384,23 @@ fn high10_reconstruction_matches_independent_display_order_samples() {
             assert_eq!(frame.slices[0].cabac, cabac);
             if id == 0 {
                 assert_eq!(frame.slices[0].initial_qp, qp);
-                let mb = &frame.blocks.as_ref().unwrap()[0];
+                let mb = &frame.observations[0].blocks.as_ref().unwrap()[0];
                 assert_eq!(mb.qp[0], qp);
                 let mut traced = Decoder::default();
                 let report = traced.inspect(0, &slices, 0, point, || false);
                 let observed = report.parsed.unwrap();
                 assert_eq!(observed.pixels, frame.pixels);
-                assert_eq!(observed.sample, frame.sample);
+                assert_eq!(
+                    observed.observations[0].sample,
+                    frame.observations[0].sample
+                );
                 let field = report
                     .tree
                     .find_by_path("body.symbols.macroblock[0].qp_y")
                     .unwrap();
                 assert_eq!(field.value, wire_codec::SyntaxValue::Int(qp.into()));
                 assert_eq!(field.span.effective_bits, 0);
-                let y = &observed.sample.as_ref().unwrap().planes[0];
+                let y = &observed.observations[0].sample.as_ref().unwrap().planes[0];
                 assert_eq!(y.prediction[0], 512);
                 assert_eq!(y.transform.as_ref().unwrap().qp, (qp + 12) as u8);
             }
@@ -479,8 +492,11 @@ fn high422_prediction_residuals_and_filters_match_full_height_chroma() {
                 let report = Decoder::default().inspect(0, &slices, 0, point, || false);
                 let observed = report.parsed.unwrap();
                 assert_eq!(observed.pixels, frame.pixels);
-                assert_eq!(observed.sample, frame.sample);
-                let sample = observed.sample.unwrap();
+                assert_eq!(
+                    observed.observations[0].sample,
+                    frame.observations[0].sample
+                );
+                let sample = observed.observations[0].sample.as_ref().unwrap();
                 let cb = &sample.planes[1];
                 assert_eq!(cb.point, (4, 13));
                 if pcm {
@@ -557,7 +573,7 @@ fn high444_separate_residuals_follow_the_common_prediction_grid() {
                 .decode(id as u32, &slices, capture, || false)
                 .unwrap();
             assert_eq!(frame.pixels.geometry.bit_depth, depth);
-            let point = frame.sample.as_ref().unwrap();
+            let point = frame.observations[0].sample.as_ref().unwrap();
             assert_eq!(point.planes.len(), 3);
             for (plane, sample) in frame.pixels.planes.iter().zip(&point.planes) {
                 assert_eq!((plane.crop.width, plane.crop.height), (51, 35));
@@ -567,7 +583,10 @@ fn high444_separate_residuals_follow_the_common_prediction_grid() {
                 let report = Decoder::default().inspect(0, &slices, 0, capture, || false);
                 let observed = report.parsed.unwrap();
                 assert_eq!(observed.pixels, frame.pixels);
-                assert_eq!(observed.sample, frame.sample);
+                assert_eq!(
+                    observed.observations[0].sample,
+                    frame.observations[0].sample
+                );
                 assert!(
                     report
                         .tree
@@ -719,11 +738,17 @@ fn reference_samples_share_the_existing_420_storage_ceiling() {
         .as_mut()
         .unwrap()
         .separate_colour_plane_flag = Some(true);
-    assert!(!sps.supports_reconstruction());
+    assert!(sps.supports_reconstruction());
     assert!(matches!(
         Geometry::from_sps(&sps),
-        Err(DecodeError::Unsupported("separate colour planes"))
+        Err(DecodeError::Limit("reference sample storage"))
     ));
+    sps.max_num_ref_frames = 2;
+    sps.profile_idc_related
+        .as_mut()
+        .unwrap()
+        .bit_depth_chroma_minus8 = 0;
+    assert_eq!(Geometry::from_sps(&sps).unwrap().bit_depth, 10);
 }
 
 // JM 19.0, four 32×32 pictures with moving ramps and hard edges.
@@ -792,7 +817,7 @@ fn reference_encoder_high_depth_pictures_match_after_reordering() {
                     .parsed
                     .unwrap();
                 assert_eq!(result.pixels, frame.pixels);
-                assert_eq!(result.sample, frame.sample);
+                assert_eq!(result.observations[0].sample, frame.observations[0].sample);
             }
             pictures.insert(frame.id, frame.pixels);
             order.extend(frame.ready);
@@ -872,8 +897,8 @@ fn both_entropy_modes_preserve_the_filter_inputs_and_output() {
         let report = Decoder::default().inspect(2, &slices, 0, capture, || false);
         let frame = report.parsed.unwrap();
         assert_eq!(plain.pixels, frame.pixels);
-        assert_eq!(plain.sample, frame.sample);
-        assert_eq!(plain.blocks, frame.blocks);
+        assert_eq!(plain.observations[0].sample, frame.observations[0].sample);
+        assert_eq!(plain.observations[0].blocks, frame.observations[0].blocks);
         assert_eq!(frame.slices[0].cabac, index == 1);
         assert_eq!(frame.slices[0].macroblocks, 2);
         assert_eq!(
@@ -892,7 +917,7 @@ fn both_entropy_modes_preserve_the_filter_inputs_and_output() {
             == [
                 171, 171, 171, 171, 171, 171, 171, 169, 164, 162, 162, 162, 162, 162, 162, 162
             ]));
-        let selected = frame.sample.unwrap();
+        let selected = frame.observations[0].sample.as_ref().unwrap();
         assert_eq!(
             selected.planes[0].filter.before[..8],
             [65, 65, 65, 65, 72, 72, 72, 72]
@@ -1030,7 +1055,7 @@ fn coded_and_display_order_are_independent_across_multislice_b_and_drain() {
         assert_eq!(image.id, id);
         assert_eq!(image.picture.poc, [0, 4, 2][i]);
         assert_eq!(image.slices[1].first_mb, 3);
-        let map = observed.blocks.unwrap();
+        let map = observed.observations[0].blocks.as_ref().unwrap();
         for (address, block) in map.iter().enumerate() {
             assert_eq!(block.slice_index, address as u32 / 3);
         }
@@ -1063,7 +1088,7 @@ fn coded_and_display_order_are_independent_across_multislice_b_and_drain() {
                 .is_some()
         );
         if i == 2 {
-            let probe = observed.sample.unwrap();
+            let probe = observed.observations[0].sample.as_ref().unwrap();
             assert_eq!(map[5].mode, Mode::Skip);
             assert!(
                 probe
@@ -1072,7 +1097,7 @@ fn coded_and_display_order_are_independent_across_multislice_b_and_drain() {
                     .iter()
                     .all(|m| m.is_some_and(|v| v.difference.is_none() && !v.index_coded))
             );
-            for inputs in probe.planes {
+            for inputs in &probe.planes {
                 assert_eq!(
                     inputs
                         .inputs
@@ -1211,7 +1236,13 @@ fn selected_macroblock_links_match_physical_ranges_in_both_entropy_modes() {
                 .tree
                 .find_by_path(&format!("body.symbols.macroblock[{address}]"))
                 .unwrap();
-            let origin = decoded.sample.as_ref().unwrap().origin.clone().unwrap();
+            let origin = decoded.observations[0]
+                .sample
+                .as_ref()
+                .unwrap()
+                .origin
+                .clone()
+                .unwrap();
             assert_eq!(
                 origin,
                 element.span.start.to_wire_bits()..element.span.end.to_wire_bits()
@@ -1233,8 +1264,14 @@ fn selected_macroblock_links_match_physical_ranges_in_both_entropy_modes() {
                 );
                 let actual = page.parsed.unwrap();
                 assert_eq!(actual.pixels, plain.pixels);
-                assert_eq!(actual.sample, decoded.sample);
-                assert_eq!(actual.blocks, decoded.blocks);
+                assert_eq!(
+                    actual.observations[0].sample,
+                    decoded.observations[0].sample
+                );
+                assert_eq!(
+                    actual.observations[0].blocks,
+                    decoded.observations[0].blocks
+                );
                 assert!(
                     page.tree.diagnostics.is_empty(),
                     "{:?}",
@@ -1307,16 +1344,25 @@ fn skip_links_follow_the_actual_run_or_the_retired_cabac_bits() {
             let report = decoder.clone().inspect(2, &slices, 0, request, || false);
             let observed = report.parsed.unwrap();
             assert_eq!(first.pixels, observed.pixels);
-            assert_eq!(plain.sample, observed.sample);
+            assert_eq!(
+                plain.observations[0].sample,
+                observed.observations[0].sample
+            );
             assert!(
-                observed
+                observed.observations[0]
                     .blocks
+                    .as_ref()
                     .unwrap()
                     .iter()
                     .all(|m| m.mode == Mode::Skip)
             );
             check_nal_coverage(&report.tree, slices[0].nal);
-            let origin = observed.sample.unwrap().origin;
+            let origin = observed.observations[0]
+                .sample
+                .as_ref()
+                .unwrap()
+                .origin
+                .clone();
             let owner = if data == CAVLC {
                 let run = report
                     .tree

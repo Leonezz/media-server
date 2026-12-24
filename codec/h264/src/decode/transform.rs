@@ -74,7 +74,7 @@ fn resolve<const N: usize>(raw: &ScalingListRaw<N>, default: [u8; N]) -> [u8; N]
 }
 
 impl Scaling {
-    pub fn new(sps: &Sps, pps: &Pps, precision: Precision) -> Self {
+    pub fn new(sps: &Sps, pps: &Pps, precision: Precision, plane: Option<u8>) -> Self {
         let high = sps.profile_idc_related.as_ref();
         let seq = high.and_then(|x| x.seq_scaling_matrix.as_ref());
         let pic = pps
@@ -94,6 +94,14 @@ impl Scaling {
         }
         if let Some(pic) = pic {
             scaling.apply(pic, seq.is_some());
+        }
+        // §8.5.8. Select after applying both sets of fallback rules.
+        // Independent planes use the monochrome transform paths below.
+        if let Some(c) = plane.map(usize::from) {
+            for inter in 0..2 {
+                scaling.small[3 * inter] = scaling.small[3 * inter + c];
+                scaling.large[inter] = scaling.large[2 * c + inter];
+            }
         }
         scaling
     }

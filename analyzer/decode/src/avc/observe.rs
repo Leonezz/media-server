@@ -268,11 +268,21 @@ pub(super) fn record(
     capture: &mut Capture,
     picture: &mut DecodedPicture,
 ) -> Result<(), VideoIssue> {
-    let sample = picture
+    let info = picture
+        .slices
+        .get(capture.slice)
+        .ok_or("Missing AVC observation slice")?;
+    let plane = info.colour_plane_id.map(usize::from);
+    let observation = picture
+        .observations
+        .get_mut(plane.unwrap_or(0))
+        .filter(|o| o.colour_plane_id == info.colour_plane_id)
+        .ok_or("Missing AVC plane observation")?;
+    let sample = observation
         .sample
         .take()
         .ok_or("Missing AVC point observation")?;
-    let mb = picture
+    let mb = observation
         .blocks
         .as_ref()
         .and_then(|b| picture.pixels.geometry.macroblock_at(b, sample.point))
@@ -285,14 +295,24 @@ pub(super) fn record(
         return Err("AVC point observation belongs to a different slice".into());
     }
     capture.origin = sample.origin;
-    let filter = picture.slices[capture.slice].filter;
+    let filter = info.filter;
     capture.filters.settings = Some(FilterSettings::SliceOffsets {
         disable_idc: filter.disable_idc,
         alpha_c0: filter.alpha_c0,
         beta: filter.beta,
     });
-    capture.record(prediction(&sample.unit, mb.mode, sample.rows)?);
-    for (c, mut p) in sample.planes.into_iter().enumerate() {
+    let mut unit = prediction(&sample.unit, mb.mode, sample.rows)?;
+    if let Some(c) = plane
+        && let Weighting::Explicit(lists) = unit.weighting
+    {
+        unit.weighting = Weighting::ExplicitPlane {
+            component: analyzer_playback::reconstruction::Component::ALL[c],
+            lists: lists.map(|w| w.map(|weights| weights[0])),
+        };
+    }
+    capture.record(unit);
+    for (index, mut p) in sample.planes.into_iter().enumerate() {
+        let c = plane.unwrap_or(index);
         for group in p.inputs.drain(..) {
             capture.inputs.record(
                 c,

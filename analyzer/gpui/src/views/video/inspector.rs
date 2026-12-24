@@ -457,6 +457,7 @@ impl StageContributor for BlockEvidenceContributor {
         let view = store
             .active_prediction()
             .filter(|v| Some(v.point) == video.locked);
+        let map = map.for_component(store.prediction_component((x, y)));
         let block = map.at(x, y);
         let overlay = if block.is_some() {
             video.blocks

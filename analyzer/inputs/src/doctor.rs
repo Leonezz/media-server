@@ -1212,6 +1212,7 @@ mod tests {
                     field: None,
                     sub_unit_id: SubUnitId(id),
                     slice_type: SliceKind::P,
+                    colour_plane_id: None,
                     dependent: false,
                     lists: [vec![Some(FrameId(0)), None, None], vec![]],
                 })

@@ -187,7 +187,11 @@ impl<'a> Request<'a> {
                     // This backend submits one coded picture per timestamp.
                     // Independent fields need two submissions and weaving.
                     let picture = session.picture_references(id)?;
-                    if picture.field_pair() || picture.missing_slot_count() != 0 {
+                    // Each independent plane needs its own prediction state.
+                    if picture.field_pair()
+                        || picture.missing_slot_count() != 0
+                        || picture.slices.iter().any(|s| s.colour_plane_id.is_some())
+                    {
                         return None;
                     }
                 }

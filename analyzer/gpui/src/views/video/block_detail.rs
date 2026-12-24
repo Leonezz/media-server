@@ -113,7 +113,7 @@ impl BlockDetail<'_> {
                         self.store,
                         trace,
                         report,
-                        analyzer_playback::reconstruction::Component::Y,
+                        trace.block.evidence.colour_plane.unwrap_or_default(),
                         self.layout,
                     )));
                 } else {

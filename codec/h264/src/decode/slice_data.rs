@@ -114,7 +114,7 @@ impl SliceData<'_> {
             top_origin: None,
             field: separate,
             entropy: Entropy::cavlc(precision),
-            scaling: Scaling::new(self.sps, self.pps, precision),
+            scaling: Scaling::new(self.sps, self.pps, precision, h.colour_plane_id),
         };
         c.scope(f.slice_data, |c| -> Result<()> {
             if cabac {
@@ -164,6 +164,7 @@ impl SliceData<'_> {
         let nonzero_cabac_alignment = trailing(c, cabac)? || state.nonzero_cabac_alignment;
         Ok(SliceInfo {
             kind: h.slice_type,
+            colour_plane_id: h.colour_plane_id,
             cabac,
             first_mb: first as u32,
             slice_group: self.groups.group(first),

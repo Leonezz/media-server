@@ -121,7 +121,7 @@ impl DecodedPicture {
     pub fn trace_prediction(
         &self,
         session: &AnalysisSession,
-        point: (u32, u32),
+        point: impl Into<analyzer_playback::prediction::TracePoint>,
         cancelled: impl Fn() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         self.trace_prediction_with(&mut self.playback.video(), session, point, cancelled)
@@ -133,7 +133,7 @@ impl DecodedPicture {
         &self,
         decoder: &mut VideoCursor,
         session: &AnalysisSession,
-        point: (u32, u32),
+        point: impl Into<analyzer_playback::prediction::TracePoint>,
         cancelled: impl Fn() -> bool,
     ) -> Result<PredictionTrace, PredictionError> {
         if !self.playback.same_set(decoder.playback()) {
@@ -309,7 +309,7 @@ impl DecodeJob {
                 // A best-effort preview can still have pixels. Only a verified map
                 // can distinguish an unused candidate from missing observations.
                 if matches!(&*picture.state, DecodeState::Ready(_))
-                    && let Some(map) = frame.blocks.as_ref().and_then(|m| m.motion_grid())
+                    && let Some(map) = frame.blocks.as_ref().filter(|m| m.motion_grid().is_some())
                 {
                     #[cfg(feature = "diagnostics")]
                     let _references =
@@ -318,7 +318,7 @@ impl DecodeJob {
                         session.picture_references(key.frame_id),
                         frame.width(),
                         frame.height(),
-                        |x, y| map.prediction_at(x, y),
+                        |component, x, y| map.for_component(component).prediction_at(x, y),
                         cancelled,
                     ) {
                         picture.prediction_stats = Some(stats);

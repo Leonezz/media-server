@@ -39,6 +39,7 @@ pub struct Picture {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceReferences {
+    pub colour_plane_id: Option<u8>,
     pub slice_type: SliceType,
     /// Active reference slots for L0 and L1. Missing slots retain their indices.
     /// These are candidates, not evidence of use by an individual coded block.
@@ -119,8 +120,53 @@ fn same_sequence(a: &Sps, b: &Sps) -> bool {
         && a.mb_adaptive_frame_field_flag == b.mb_adaptive_frame_field_flag
         && a.frame_cropping == b.frame_cropping
         && a.get_chroma_format_idc() == b.get_chroma_format_idc()
+        && a.separate_colour_planes() == b.separate_colour_planes()
         && a.get_bit_depth_luma_minus8() == b.get_bit_depth_luma_minus8()
         && a.get_bit_depth_chroma_minus8() == b.get_bit_depth_chroma_minus8()
+}
+
+/// §7.4.1.2. Ordinary FMO pictures may deliver macroblock zero late.
+/// With separate colour planes the order is checked within each plane.
+/// Crossing from Cr to Y, for example, does not start a new picture.
+struct SliceOrigins {
+    separate: bool,
+    last: [Option<u64>; 3],
+}
+
+impl SliceOrigins {
+    fn new(sps: &Sps) -> Self {
+        Self {
+            separate: sps.separate_colour_planes(),
+            last: [None; 3],
+        }
+    }
+
+    fn observe(&mut self, slice: &SliceHeader) -> H264CodecResult<()> {
+        if slice.redundant_pic_cnt != 0 {
+            return Ok(());
+        }
+        let start = slice.first_mb_in_slice;
+        match (self.separate, slice.colour_plane_id) {
+            (false, None) => {
+                if start == 0 {
+                    self.last[0] = Some(start);
+                }
+            }
+            (true, Some(plane @ 0..=2)) => {
+                let last = &mut self.last[usize::from(plane)];
+                if last.map_or(start != 0, |previous| start <= previous) {
+                    return Err(invalid("invalid AVC slice order within a colour plane"));
+                }
+                *last = Some(start);
+            }
+            _ => return Err(invalid("inconsistent AVC colour plane")),
+        }
+        Ok(())
+    }
+
+    fn complete(&self) -> bool {
+        self.last[0].is_some() && (!self.separate || self.last[1..].iter().all(Option::is_some))
+    }
 }
 
 /// One independent tracker per elementary stream. Cloning snapshots only
@@ -207,10 +253,11 @@ impl PictureTracker {
         let order = self.order.next(&first, sps)?;
         let (prediction_poc, poc) = order.frames();
         let mut lists = Vec::new();
-        let mut has_origin = false;
+        let mut origins = SliceOrigins::new(sps);
         let mut add = |slice: &SliceHeader| -> H264CodecResult<()> {
-            has_origin |= slice.redundant_pic_cnt == 0 && slice.first_mb_in_slice == 0;
+            origins.observe(slice)?;
             lists.push(SliceReferences {
+                colour_plane_id: slice.colour_plane_id,
                 slice_type: slice.slice_type,
                 field: None,
                 lists: self.dpb.lists(slice, sps, prediction_poc)?,
@@ -230,7 +277,7 @@ impl PictureTracker {
             }
             add(&slice)?;
         }
-        if !has_origin {
+        if !origins.complete() {
             return Err(invalid("missing AVC slice containing macroblock zero"));
         }
         // Every slice must see the same pre-picture DPB. Apply MMCO only once.
@@ -267,7 +314,8 @@ impl PictureTracker {
         let mut poc = self.order.next(&header, sps)?.marked;
         fields[parity as usize] = poc;
         let mut lists = vec![self.dpb.field_lists(&header, sps, poc, parity, None)?];
-        let mut origin = header.first_mb_in_slice == 0;
+        let mut origins = SliceOrigins::new(sps);
+        origins.observe(&header)?;
         let mut original_marking = None;
         for slice in rest {
             let (slice, active) = slice?;
@@ -284,7 +332,7 @@ impl PictureTracker {
                 &slice
             } else {
                 if original_marking.is_some()
-                    || !origin
+                    || !origins.complete()
                     || !header.complementary_field(&slice)
                     || slice.redundant_pic_cnt != 0
                     || !(matches!(slice.marking, RefMarking::Sliding | RefMarking::None)
@@ -302,10 +350,10 @@ impl PictureTracker {
                 poc = self.order.advance(&slice, sps, true)?.marked;
                 fields[parity as usize] = poc;
                 header = slice;
-                origin = false;
+                origins = SliceOrigins::new(sps);
                 &header
             };
-            origin |= slice.first_mb_in_slice == 0 && slice.redundant_pic_cnt == 0;
+            origins.observe(slice)?;
             lists.push(self.dpb.field_lists(
                 slice,
                 sps,
@@ -314,7 +362,7 @@ impl PictureTracker {
                 (original_marking.is_some() && reference).then_some(id),
             )?);
         }
-        if !origin {
+        if !origins.complete() {
             return Err(invalid("incomplete complementary AVC fields"));
         }
         let marking = original_marking.ok_or_else(|| invalid("missing second AVC field"))?;
