@@ -57,11 +57,23 @@ impl Session {
     }
 
     async fn with_auth(auth: AdmissionService, options: Vec<SetupOption>) -> Self {
+        Self::with_playback(auth, options, Default::default()).await
+    }
+
+    async fn with_playback(
+        auth: AdmissionService,
+        options: Vec<SetupOption>,
+        playback: server_utils::playback::Playback,
+    ) -> Self {
         let mut center = StreamCenter::new();
         let handle = center.handle();
         tokio::spawn(async move { center.run().await.unwrap() });
-        let mut bindings =
-            SessionBindings::new("127.0.0.1:55000".parse().unwrap(), handle.clone(), auth);
+        let mut bindings = SessionBindings::new(
+            "127.0.0.1:55000".parse().unwrap(),
+            handle.clone(),
+            auth,
+            playback,
+        );
         let mut engine = MoqtSessionEngine::try_new(
             Instant::now(),
             MoqtVersion::V1,
@@ -960,6 +972,7 @@ async fn ingest_rejects_excess_published_tracks() {
 
 mod admission;
 mod audio;
+mod demand;
 mod drain;
 
 #[tokio::test]

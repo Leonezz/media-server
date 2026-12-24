@@ -14,7 +14,7 @@ use std::{
 
 use observability::ObservabilityHub;
 use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
-use server_utils::auth::AdmissionService;
+use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::{
     control::StreamControl, errors::StreamCenterResult, gop::MediaFrame,
     stream_center::StreamCenterHandle,
@@ -76,6 +76,7 @@ impl MoqSessionTask {
         ep_tx: mpsc::Sender<EndpointFeedback>,
         center: StreamCenterHandle,
         auth: AdmissionService,
+        playback: Playback,
         obs_hub: ObservabilityHub,
     ) -> Self {
         Self {
@@ -88,7 +89,7 @@ impl MoqSessionTask {
             control,
             ep_tx,
             obs_hub,
-            bindings: SessionBindings::new(peer_addr, center, auth),
+            bindings: SessionBindings::new(peer_addr, center, auth, playback),
             admissions: binding::Admissions::default(),
             drain_until: None,
         }

@@ -1,5 +1,5 @@
 //! Bound authentication and center preparation independently of transport I/O.
-use super::{Rejection, RequestResult, SessionBindings};
+use super::{Rejection, RequestResult, SessionBindings, SourceNeed};
 use moq_adapter::egress::MoqStandardTrackKind;
 use moq_formats::{
     primitives::{Location, RequestId, TrackNamespace},
@@ -14,9 +14,9 @@ use server_utils::auth::{
     AdmissionService, AuthCredential, AuthError, AuthProtocol, Grant, MoqOperation, MoqTarget,
     PlayIntent, PublishIntent, RequestMeta, authorize,
 };
+use server_utils::playback::{Playback, SourceLease};
 use std::time::Instant;
 use stream_center::{
-    errors::StreamCenterError,
     events::{Publication, PublicationKey, PublishRequest, SubscribeRequest, Subscription},
     stream_center::StreamCenterHandle,
     stream_source::{PlayProtocol, PublishProtocol},
@@ -88,7 +88,7 @@ pub(super) fn request(event: &MoqtSessionEvent) -> Option<(RequestId, &[MessageP
 pub(in crate::session) enum Prepared {
     Existing,
     Published(Box<Publication>),
-    Subscribed(Box<Subscription>),
+    Subscribed(Box<Subscription>, Option<SourceLease>),
 }
 
 pub(in crate::session) type Completed = (
@@ -334,12 +334,24 @@ impl Admissions {
         };
         if prepared.is_none() && bindings.needs_binding(&work) {
             let center = bindings.center.clone();
+            let playback = bindings.playback.clone();
             let current = bindings.bound.as_ref().map(|b| b.publication.clone());
             self.preparing = Some(id);
             let handle = self.tasks.spawn(async move {
                 let deadline = work.meta.received_at + std::time::Duration::from_secs(5);
                 let deadline = grant.expires_at.map_or(deadline, |t| t.min(deadline));
-                let result = tokio::time::timeout_at(deadline, work.bind(center, current, &grant))
+                let bind = async {
+                    // timeout_at polls the inner future once even when the
+                    // deadline elapsed while this task was queued.
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(Rejection::new(
+                            RequestErrorCode::InternalError,
+                            "binding timeout",
+                        ));
+                    }
+                    work.bind(center, current, &grant, playback).await
+                };
+                let result = tokio::time::timeout_at(deadline, bind)
                     .await
                     .unwrap_or_else(|error| {
                         Err(
@@ -371,6 +383,7 @@ impl Admission {
         center: StreamCenterHandle,
         current: Option<PublicationKey>,
         grant: &Grant,
+        playback: Playback,
     ) -> RequestResult<Prepared> {
         let endpoint = EndpointInfo::new(self.meta.session_id.clone(), self.meta.peer_addr);
         if matches!(self.scope, TokenScope::Publish(_)) {
@@ -388,23 +401,31 @@ impl Admission {
             return Ok(Prepared::Published(Box::new(publication)));
         }
         let intent = play_intent(self.stream.clone());
-        let mut request = match current {
+        // Initial FETCH and bounded ranges must never dial. A connection
+        // already bound by PUBLISH can only consume its own generation.
+        let source = match &self.event {
+            MoqtSessionEvent::SubscribeRequested { request, .. }
+                if current.is_none() && SourceNeed::for_subscribe(request) == SourceNeed::Live =>
+            {
+                playback
+                    .acquire(&intent.stream, intent.options.tracks())
+                    .await
+                    .map_err(|err| Rejection::subscription(err, "moq.acquire_source"))?
+            }
+            _ => None,
+        };
+        let pinned = current.or_else(|| source.as_ref().map(|lease| lease.key().clone()));
+        let mut request = match pinned {
             Some(key) => SubscribeRequest::same_publication(PlayProtocol::MoQ, key, intent.options),
             None => SubscribeRequest::current(PlayProtocol::MoQ, intent.stream, intent.options),
         };
         request.endpoint = endpoint;
         request.attributes = grant.attributes.clone();
-        let subscription = center.subscribe(request).await.map_err(|error| {
-            let code = match error {
-                StreamCenterError::StreamNotFound(_)
-                | StreamCenterError::PublicationChanged
-                | StreamCenterError::TrackUnavailable => RequestErrorCode::TrackDoesNotExist,
-                StreamCenterError::Closed => RequestErrorCode::GoingAway,
-                _ => RequestErrorCode::InternalError,
-            };
-            Rejection::new(code, "subscription failed").center(error, "moq.subscribe")
-        })?;
-        Ok(Prepared::Subscribed(Box::new(subscription)))
+        let subscription = center
+            .subscribe(request)
+            .await
+            .map_err(|err| Rejection::subscription(err, "moq.subscribe"))?;
+        Ok(Prepared::Subscribed(Box::new(subscription), source))
     }
 }
 

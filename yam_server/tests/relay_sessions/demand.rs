@@ -402,3 +402,71 @@ async fn hls_and_dash_share_one_upstream_until_the_packager_goes_idle() {
         b.tasks.shutdown()
     );
 }
+
+#[tokio::test]
+async fn moq_underlays_share_one_pull_and_count_sessions_not_track_aliases() {
+    let mut origin = Node::new();
+    let mut edge = Node::new();
+    let (quic_view, wt_view) = (Node::new(), Node::new());
+    let url = origin.serve("rtmp", "in").await;
+    let mut monitor = edge.on_demand(&url);
+    let mut options = EndpointOptions {
+        protocol: Some(Protocol::MoqQuic),
+        ..Default::default()
+    };
+    let quic_url = edge.endpoint("moq-quic", "out", &mut options).await;
+    let wt_url = quic_url.replacen("moqt://", "https://", 1);
+    let quic = Pull::try_with_options(&quic_url, stream("out"), options.clone()).unwrap();
+    options.protocol = Some(Protocol::MoqWt);
+    let wt = Pull::try_with_options(&wt_url, stream("out"), options).unwrap();
+    let publisher = origin.publish("in").await;
+    let stop = CancellationToken::new();
+    super::supervised::feed_until(&publisher, async {
+        origin.ready("in").await;
+        let verify = async {
+            tokio::join!(quic_view.verify_media(), wt_view.verify_media());
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(monitor.demand(), Some(2));
+            assert_eq!(origin.ready("in").await.subscriber_count, 1);
+            assert_eq!(edge.ready("out").await.subscriber_count, 2);
+            stop.cancel();
+        };
+        let (a, b, ()) = tokio::join!(
+            Box::pin(async {
+                quic.run(&quic_view.center, stop.clone())
+                    .await
+                    .expect("MoQ QUIC")
+            }),
+            Box::pin(async {
+                wt.run(&wt_view.center, stop.clone())
+                    .await
+                    .expect("MoQ WebTransport")
+            }),
+            verify,
+        );
+        assert_eq!(a.end, SessionEnd::Stopped);
+        assert_eq!(b.end, SessionEnd::Stopped);
+        monitor
+            .wait_for(|s| s.phase == JobPhase::Dormant)
+            .await
+            .unwrap();
+        assert_eq!(monitor.demand(), Some(0));
+        assert!(matches!(
+            edge.center.describe(&stream("out")).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+        // The RTMP peer handles EOF on a separate event loop. Check that
+        // side as well within feed_until's deadline.
+        while origin.ready("in").await.subscriber_count != 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    publisher.close().await.unwrap();
+    tokio::join!(
+        origin.tasks.shutdown(),
+        edge.tasks.shutdown(),
+        quic_view.tasks.shutdown(),
+        wt_view.tasks.shutdown()
+    );
+}

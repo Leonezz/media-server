@@ -10,6 +10,7 @@ use moq_formats::{
 };
 use moq_proto::moqt_engine::{MoqtSessionEngine, MoqtSessionEvent};
 use server_utils::auth::{AdmissionService, AuthError, Grant};
+use server_utils::playback::Playback;
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
     events::PublicationKey,
@@ -20,7 +21,11 @@ use stream_types::StreamIdentifier;
 use uuid::Uuid;
 use yams_diagnostics::{ContextError, ContextFrame, FailureCount, frame, log_failure, reason};
 
-use super::{UNSUPPORTED_AUDIO, egress::Egress, ingest::Ingest};
+use super::{
+    UNSUPPORTED_AUDIO,
+    egress::{Egress, SourceNeed},
+    ingest::Ingest,
+};
 use crate::obs::{MoqSessionObs, MoqSessionRole};
 
 type RequestResult<T> = Result<T, Rejection>;
@@ -59,6 +64,18 @@ impl Rejection {
         let frame = ContextFrame::new(stage).with_reason(error.reason());
         self.caused_by(error, frame)
     }
+
+    #[track_caller]
+    fn subscription(error: StreamCenterError, stage: &'static str) -> Self {
+        let code = match error {
+            StreamCenterError::StreamNotFound(_)
+            | StreamCenterError::PublicationChanged
+            | StreamCenterError::TrackUnavailable => RequestErrorCode::TrackDoesNotExist,
+            StreamCenterError::Closed => RequestErrorCode::GoingAway,
+            _ => RequestErrorCode::InternalError,
+        };
+        Self::new(code, "subscription failed").center(error, stage)
+    }
 }
 
 mod admission;
@@ -87,6 +104,7 @@ pub(super) struct SessionBindings {
     pub(super) obs: Option<MoqSessionObs>,
     center: StreamCenterHandle,
     auth: AdmissionService,
+    playback: Playback,
     bound: Option<BoundStream>,
     failures: FailureCount,
     rejections: FailureCount,
@@ -97,12 +115,14 @@ impl SessionBindings {
         peer_addr: SocketAddr,
         center: StreamCenterHandle,
         auth: AdmissionService,
+        playback: Playback,
     ) -> Self {
         Self {
             session_id: format!("moq-{}", Uuid::new_v4()),
             peer_addr,
             center,
             auth,
+            playback,
             obs: None,
             bound: None,
             failures: FailureCount::default(),
@@ -329,7 +349,8 @@ impl SessionBindings {
                     .parameters
                     .iter()
                     .any(|p| matches!(p, MessageParameter::NewGroupRequest(_)));
-                let egress = self.subscriber(moqt, grant, resource, kind)?;
+                let need = SourceNeed::for_subscribe(&request);
+                let egress = self.subscriber(moqt, grant, resource, kind, need)?;
                 egress.subscribe(moqt, request, kind);
                 if wants_keyframe {
                     egress.request_keyframe();
@@ -337,7 +358,7 @@ impl SessionBindings {
             }
             MoqtSessionEvent::FetchRequested { request, .. } => {
                 let (kind, start, end) = fetch.unwrap();
-                self.subscriber(moqt, grant, resource, kind)?
+                self.subscriber(moqt, grant, resource, kind, SourceNeed::Local)?
                     .fetch(moqt, &request, kind, start, end);
             }
             _ => unreachable!(),
@@ -392,6 +413,7 @@ impl SessionBindings {
         grant: Grant,
         resource: Prepared,
         kind: MoqStandardTrackKind,
+        need: SourceNeed,
     ) -> RequestResult<&mut Egress> {
         let check_track = |egress: &Egress| {
             if egress.supports(kind) {
@@ -417,18 +439,23 @@ impl SessionBindings {
                             .center(err, "moq.dispatch_pending")
                     })?;
                 check_track(egress)?;
+                if need == SourceNeed::Live {
+                    egress
+                        .retain_source(&self.playback)
+                        .map_err(|err| Rejection::subscription(err, "moq.retain_source"))?;
+                }
                 restrict_expiry(&mut egress.grant, &grant);
                 return Ok(egress);
             }
             slot => slot,
         };
-        let Prepared::Subscribed(subscription) = resource else {
+        let Prepared::Subscribed(subscription, source) = resource else {
             return Err(Rejection::new(
                 RequestErrorCode::InternalError,
                 "missing subscription",
             ));
         };
-        let egress = Egress::new(*subscription, moqt, grant).map_err(|err| {
+        let egress = Egress::new(*subscription, moqt, grant, source).map_err(|err| {
             Rejection::new(RequestErrorCode::InternalError, "initial delivery failed")
                 .center(err, "moq.initial_snapshot")
         })?;

@@ -112,7 +112,8 @@ impl Node {
         )
         .prepare(self.tasks.cancellation())
         .await
-        .unwrap();
+        .unwrap()
+        .with_playback(self.playback.clone());
         let port = server.bound_port();
         options.moq_cert_sha256_hashes = Some(server.cert_hashes_handle().current_sha256_hashes());
         self.tasks.start(|stop| server.run_until(stop));
