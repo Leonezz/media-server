@@ -548,7 +548,7 @@ async fn source_failure_immediately_aborts_sibling_push_sinks_and_preserves_root
 
 #[tokio::test(start_paused = true)]
 async fn sink_failure_aborts_earlier_indexed_sibling_and_preserves_non_cancelled_error() {
-    for failing_sink_returns_err in [true, false] {
+    for (failing_sink_returns_err, live_source) in [(true, false), (true, true), (false, true)] {
         let cancel = CancellationToken::new();
         let (src_tx, src_rx) = mpsc::channel(4);
         for i in 0..2 {
@@ -559,7 +559,7 @@ async fn sink_failure_aborts_earlier_indexed_sibling_and_preserves_non_cancelled
                 })
                 .unwrap();
         }
-        let mut held_src_tx = (!failing_sink_returns_err).then_some(src_tx);
+        let mut held_src_tx = live_source.then_some(src_tx);
         let stop = cancel.child_token();
         let stop_wait = stop.clone();
         let source = MediaSourceHandle {
@@ -612,18 +612,24 @@ async fn sink_failure_aborts_earlier_indexed_sibling_and_preserves_non_cancelled
             }),
         };
 
-        // Sink 1 (index 1): fails during drain (or closes rx unexpectedly with Ok)
+        // WHIP drops its input before waiting for DELETE. A live source must
+        // stop immediately, but the failing worker still owns that cleanup.
         let (tx1, mut rx1) = mpsc::channel(4);
+        let closing = CancellationToken::new();
         let sink1 = MediaSinkHandle {
             tx: tx1,
             kind: SinkKind::Network {
-                abort: CancellationToken::new(),
+                abort: closing.clone(),
             },
             task: tokio::spawn(async move {
-                let _ = rx1.recv().await;
+                rx1.recv().await.unwrap();
                 drop(rx1);
                 if failing_sink_returns_err {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tokio::select! {
+                        biased;
+                        () = closing.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
+                        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
                     Err(ClientError::Timeout("publish drain"))
                 } else {
                     Ok(SinkCompletion::Complete(SinkReport::default()))
