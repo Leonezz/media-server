@@ -19,6 +19,17 @@ pub struct BlockLayout {
     pub field: Field,
 }
 
+impl BlockLayout {
+    /// Frequency scan order as indices into raster-ordered coefficients.
+    pub fn scan(self) -> &'static [usize; 64] {
+        if self.field == Field::Progressive {
+            &PROGRESSIVE
+        } else {
+            &INTERLACED
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire_transient(bit)]
 #[wire_transient(suffix)]
@@ -70,12 +81,7 @@ impl WireInspectWith<BlockLayout> for Coefficients {
         c.msb_bits(f.data, len, |b| {
             let mut blocks = vec![[0; 64]; n];
             read_dc(b, &mut blocks)?;
-            let scan = if ctx.field == Field::Progressive {
-                &PROGRESSIVE
-            } else {
-                &INTERLACED
-            };
-            read_ac(b, &mut blocks, scan, pad)?;
+            read_ac(b, &mut blocks, ctx.scan(), pad)?;
             super::align(b, f.padding_bit, f.zero_bit)?;
             for i in 0..3 {
                 if !b.has_bits(8) {

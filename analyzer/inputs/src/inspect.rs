@@ -67,13 +67,16 @@ impl Inspector for crate::index::SessionIndex {
     }
     fn contextual_unit(
         &self,
+        root: &wire_codec::SyntaxNode,
         node: &wire_codec::SyntaxNode,
         enclosing: &[u8],
     ) -> Option<crate::SubUnitKind> {
-        if let Some(kind) = crate::audio::contextual_unit(node) {
+        if let Some(kind) = crate::audio::contextual_unit(root, node) {
             return Some(kind);
         }
-        self.container_configs.video.contextual(node, enclosing)
+        self.container_configs
+            .video
+            .contextual(root, node, enclosing)
     }
     fn unit(&self, kind: crate::SubUnitKind) -> UnitProfile {
         crate::syntax::unit(self.container_configs.video, kind)

@@ -39,7 +39,7 @@ const fn provider(common: VideoCodecCommon, create: fn() -> Box<dyn AccessUnits>
             })
         },
         sample: |raw, _, _| trace(Vp8Frame::inspect_bytes(raw)),
-        contextual: |_, _| None,
+        contextual: |_, _, _| None,
         mount: None,
     }
 }

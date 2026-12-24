@@ -2,6 +2,7 @@
 //! frames. The caller owns the output and may interrupt at slice boundaries.
 mod alpha;
 mod coefficients;
+mod probe;
 mod transform;
 
 use bytes::Bytes;
@@ -15,6 +16,7 @@ use transform::Transform;
 
 pub use alpha::{AlphaLayout, AlphaSamples};
 pub use coefficients::{BlockLayout, Coefficients};
+pub use probe::{BlockTrace, ColorPlane, SliceAt};
 
 const MAX_PIXELS: usize = 8192 * 4320;
 
@@ -63,10 +65,9 @@ pub fn decode_with_framing(
     let width = usize::from(h.horizontal_size);
     let height = usize::from(h.vertical_size);
     let pixels = width * height;
-    let (bit_depth, chroma_width, chroma) = match h.chroma {
-        Chroma::Yuv422 => (10, width.div_ceil(2), Plane::Chroma422),
-        Chroma::Yuv444 => (12, width, Plane::Chroma444),
-    };
+    let bit_depth = h.chroma.decoded_depth();
+    let chroma = ColorPlane::Cb.geometry(h.chroma);
+    let chroma_width = width.div_ceil(chroma.step_x());
     if cancelled() {
         return Err(ProResError::Cancelled);
     }
@@ -115,7 +116,43 @@ enum Plane {
     Chroma444,
 }
 
+impl Chroma {
+    /// Native output precision for the color planes in this representation.
+    pub const fn decoded_depth(self) -> u8 {
+        match self {
+            Self::Yuv422 => 10,
+            Self::Yuv444 => 12,
+        }
+    }
+}
+
 impl Plane {
+    fn step_x(self) -> usize {
+        if matches!(self, Self::Chroma422) {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn layout(self, field: Field, slice: &Slice) -> Result<BlockLayout, ProResError> {
+        if !matches!(slice.width_in_mb, 1 | 2 | 4 | 8) {
+            return Err(invalid("slice width", slice.width_in_mb));
+        }
+        Ok(BlockLayout {
+            field,
+            blocks: slice.width_in_mb * self.blocks() as u8,
+        })
+    }
+
+    fn origin(self, slice: &Slice, i: usize) -> (usize, usize) {
+        let (bx, by) = self.position(i);
+        (
+            usize::from(slice.mb_x) * 16 / self.step_x() + bx * 8,
+            usize::from(slice.mb_y) * 16 + by * 8,
+        )
+    }
+
     fn blocks(self) -> usize {
         match self {
             Self::Chroma422 => 2,
@@ -158,17 +195,11 @@ impl Region<'_> {
         weights: &[u8; 64],
         plane: Plane,
     ) -> Result<(), ProResError> {
-        let layout = BlockLayout {
-            field: self.field,
-            blocks: self.slice.width_in_mb * plane.blocks() as u8,
-        };
+        let layout = plane.layout(self.field, self.slice)?;
         let data = Coefficients::decode_with_exact(self.raw.slice(part.range()), layout)
             .map_err(|e| partition(part, e))?;
-        let left = usize::from(self.slice.mb_x) * plane.blocks() * 4;
         for (i, block) in data.blocks.iter().enumerate() {
-            let (bx, by) = plane.position(i);
-            let x = left + bx * 8;
-            let y = usize::from(self.slice.mb_y) * 16 + by * 8;
+            let (x, y) = plane.origin(self.slice, i);
             if x >= width || y >= self.height {
                 continue;
             }

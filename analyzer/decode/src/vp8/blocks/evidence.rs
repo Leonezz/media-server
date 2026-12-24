@@ -112,6 +112,7 @@ impl Observation {
             })
             .collect();
         Ok(SampleEvidence {
+            rows: analyzer_playback::regions::SampleRows::Frame,
             fields: Vec::new(),
             resampling: None,
             input_error: None,

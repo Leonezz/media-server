@@ -33,7 +33,11 @@ pub(super) const PRORES: Binding = Binding {
     },
     roots: &["sample_data", "prores_frame"],
     sample: |raw, framing, _| inspect(raw, shape(framing)),
-    contextual: |_, _| None,
+    contextual: |root, node, _| {
+        (root.desc == ProResFrame::SCHEMA.root.descriptor()
+            && node.desc == ProResFrame::F.body.descriptor())
+        .then_some(u::PRORES_FRAME)
+    },
     mount: None,
 };
 

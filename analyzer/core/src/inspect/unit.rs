@@ -50,10 +50,11 @@ impl InspectView {
         {
             return None;
         }
-        let kind = session
-            .queries()
-            .inspector()?
-            .contextual_unit(field, &self.raw_bytes[local.clone()])?;
+        let kind = session.queries().inspector()?.contextual_unit(
+            root,
+            field,
+            &self.raw_bytes[local.clone()],
+        )?;
         if let ByteBacking::Reassembled {
             bytes,
             source_ranges,

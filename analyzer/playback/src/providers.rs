@@ -113,6 +113,8 @@ pub fn read_unit_page(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoProbes {
     PreviewOnly,
+    /// Independently coded regions and samples with no reference pictures.
+    Intra,
     /// List-indexed motion cells and recursive sample dependencies.
     MotionGrid,
     /// Native coding regions, direct sample reads and picture slot usage.

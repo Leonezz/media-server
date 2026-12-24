@@ -108,7 +108,7 @@ pub(crate) struct Binding {
     unit: fn(SubUnitKind) -> Option<UnitProfile>,
     pub roots: &'static [&'static str],
     pub sample: fn(Bytes, Framing, &VideoParameters) -> Trace,
-    pub contextual: fn(&SyntaxNode, &[u8]) -> Option<SubUnitKind>,
+    pub contextual: fn(&SyntaxNode, &SyntaxNode, &[u8]) -> Option<SubUnitKind>,
     pub mount: Option<Mount>,
 }
 
@@ -216,8 +216,15 @@ impl Bindings {
     pub fn unit(self, kind: SubUnitKind) -> Option<UnitProfile> {
         self.0.iter().find_map(|b| (b.unit)(kind))
     }
-    pub fn contextual(self, node: &SyntaxNode, enclosing: &[u8]) -> Option<SubUnitKind> {
-        self.0.iter().find_map(|b| (b.contextual)(node, enclosing))
+    pub fn contextual(
+        self,
+        root: &SyntaxNode,
+        node: &SyntaxNode,
+        enclosing: &[u8],
+    ) -> Option<SubUnitKind> {
+        self.0
+            .iter()
+            .find_map(|b| (b.contextual)(root, node, enclosing))
     }
 }
 

@@ -43,7 +43,7 @@ pub(super) const VP8: Binding = Binding {
     },
     roots: &["sample_data", "vpcc_record", "vpcc_full_box", "vp8_frame"],
     sample: |raw, _, _| trace(Vp8Frame::inspect_bytes(raw)),
-    contextual: |node, _| {
+    contextual: |_, node, _| {
         (node.desc == Vp8Frame::F.compressed_data.descriptor()).then_some(u::VP8_FRAME)
     },
     mount: None,
@@ -97,7 +97,7 @@ pub(super) const VP9: Binding = Binding {
         "vp9_frame",
     ],
     sample: |raw, _, _| trace(Vp9Superframe::inspect_sample(raw)),
-    contextual: |node, _| {
+    contextual: |_, node, _| {
         (node.desc == Vp9Frame::F.coded_frame.descriptor()).then_some(u::VP9_FRAME)
     },
     mount: None,

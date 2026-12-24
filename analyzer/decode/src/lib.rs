@@ -90,8 +90,8 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<video::Decoder<vp9::Vp9Decoder>>::default(),
         },
         VideoProvider {
-            probes: analyzer_playback::VideoProbes::PreviewOnly,
-            inspect_unit: None,
+            probes: analyzer_playback::VideoProbes::Intra,
+            inspect_unit: Some(prores::inspect_unit),
             accepts_configuration: None,
             codec: PRORES_ID,
             create: || Box::<video::Decoder<prores::ProResDecoder>>::default(),

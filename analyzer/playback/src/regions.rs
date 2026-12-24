@@ -78,8 +78,29 @@ pub struct Resampling {
     pub reads: Vec<SampleRead>,
 }
 
+/// Vertical sampling grid of the reconstruction matrix. Field rows
+/// alternate in the visible frame, regardless of their coding order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleRows {
+    Frame,
+    TopField,
+    BottomField,
+}
+
+impl SampleRows {
+    pub fn display_row(self, row: u32) -> Option<u32> {
+        match self {
+            Self::Frame => Some(row),
+            Self::TopField => row.checked_mul(2),
+            Self::BottomField => row.checked_mul(2)?.checked_add(1),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SampleEvidence {
+    pub rows: SampleRows,
     pub resampling: Option<Resampling>,
     /// Additional measurements for this component and sample only.
     pub fields: Vec<(&'static str, String)>,

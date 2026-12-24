@@ -2,7 +2,7 @@
 use bytes::Bytes;
 use codec_prores::{
     Alpha, Field, ProResError,
-    decode::{AlphaLayout, AlphaSamples, BlockLayout, Coefficients, decode},
+    decode::{AlphaLayout, AlphaSamples, BlockLayout, Coefficients, ColorPlane, decode},
 };
 use wire_codec::{BitHit, BitPos, SyntaxTree, SyntaxValue, WireDecodeWith, WireInspectWith};
 
@@ -156,7 +156,27 @@ fn chroma_444_visits_columns_before_rows() {
     raw[43] = 3;
     let coeffs = pack("100000 010000 010000 010000");
     raw.extend(coeffs.repeat(3));
-    let out = decode(Bytes::from(raw), &mut || false).unwrap();
+    let raw = Bytes::from(raw);
+    let out = decode(raw.clone(), &mut || false).unwrap();
+    let at = out.frame.slice_at(9, 2).unwrap();
+    for (plane, index, value) in [
+        (ColorPlane::Y, 1, 2064),
+        (ColorPlane::Cb, 2, 2080),
+        (ColorPlane::Cr, 2, 2080),
+    ] {
+        let trace = at
+            .block(plane, raw.slice(plane.partition(at.slice).range()))
+            .unwrap();
+        assert_eq!(
+            (trace.index, trace.origin, trace.selected),
+            (index, (8, 0), 17)
+        );
+        assert_eq!(trace.samples, [value; 64]);
+        assert_eq!(trace.unclipped, [i64::from(value); 64]);
+        // Each 010000 adds four quantized DC levels.
+        assert_eq!(trace.levels.unwrap()[0], 4 * index as i32);
+        assert!(at.block(plane, raw.clone()).is_err());
+    }
     assert_eq!(out.bit_depth, 12);
     let corners = |p: &[u16]| [p[0], p[8], p[128], p[136]];
     assert_eq!(corners(&out.y), [2048, 2064, 2080, 2096]);
@@ -176,7 +196,27 @@ fn weaves_both_field_orders_without_losing_an_odd_last_line() {
             raw[39 + offset] = 16;
             raw[44 + offset] = dc;
         }
-        let out = decode(Bytes::from(raw), &mut || false).unwrap();
+        let raw = Bytes::from(raw);
+        let out = decode(raw.clone(), &mut || false).unwrap();
+        assert!(out.frame.slice_at(16, 0).is_none());
+        assert!(out.frame.slice_at(15, 17).is_none());
+        for y in [0, 1, 15, 16] {
+            let at = out.frame.slice_at(15, y).unwrap();
+            let is_top = y % 2 == 0;
+            assert_eq!(at.index, usize::from(is_top != (mode == 0x84)));
+            assert_eq!(at.field, if is_top { Field::Top } else { Field::Bottom });
+            let trace = at
+                .block(ColorPlane::Y, raw.slice(at.slice.luma.range()))
+                .unwrap();
+            assert_eq!(trace.origin, (8, y / 16 * 8));
+            assert_eq!(trace.selected, ((y / 2 % 8) * 8 + 7) as usize);
+            assert_eq!(trace.samples, [if is_top { top } else { bottom }; 64]);
+            let chroma = at
+                .block(ColorPlane::Cb, raw.slice(at.slice.cb.range()))
+                .unwrap();
+            assert_eq!(chroma.origin, (0, y / 16 * 8));
+            assert_eq!(chroma.samples, [512; 64]);
+        }
         for (y, row) in out.y.as_chunks::<16>().0.iter().copied().enumerate() {
             assert_eq!(row, [if y % 2 == 0 { top } else { bottom }; 16]);
         }

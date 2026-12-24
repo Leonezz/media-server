@@ -156,7 +156,7 @@ fn native_sample(sample: &SampleEvidence, depth: u8) -> Value {
             })
         })
         .collect();
-    json!({"bit_depth":depth, "rect":block.rect,"selected":index,"fields":sample.fields,
+    json!({"bit_depth":depth, "rows":sample.rows, "rect":block.rect,"selected":index,"fields":sample.fields,
         "predictor":block.predictor.get(index),"residual":block.residual.get(index),
         "pre_filter":block.pre_filter.get(index),"stages":stages,"inputs":inputs,
         "resampling":sample.resampling.as_ref().map(|v|json!({"first_stage":v.first_stage,

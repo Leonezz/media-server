@@ -136,7 +136,7 @@ impl AccessUnits for Av1Index {
     }
 }
 
-fn contextual(node: &SyntaxNode, _: &[u8]) -> Option<SubUnitKind> {
+fn contextual(_: &SyntaxNode, node: &SyntaxNode, _: &[u8]) -> Option<SubUnitKind> {
     let f = &Av1Obu::F;
     let kind = if node.desc == f.frame_payload.descriptor() {
         Av1ObuType::Frame

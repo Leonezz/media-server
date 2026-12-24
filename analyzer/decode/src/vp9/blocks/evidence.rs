@@ -98,6 +98,7 @@ impl Map {
             return Err(EvidenceError::Unverified);
         }
         Ok(SampleEvidence {
+            rows: analyzer_playback::regions::SampleRows::Frame,
             fields: Vec::new(),
             resampling: None,
             input_error: None,

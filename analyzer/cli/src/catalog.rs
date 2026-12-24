@@ -218,6 +218,12 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                     probes[op] = json!(Availability::NotImplemented);
                 }
             }
+            VideoProbes::Intra => {
+                for op in ["motion", "verified_references"] {
+                    probes[op] = json!(Availability::NotApplicable);
+                }
+                probes["max_trace_depth"] = 0.into();
+            }
             VideoProbes::MotionGrid => {
                 probes["motion_model"] = "reference_lists".into();
                 probes["max_trace_depth"] = analyzer_playback::dependencies::MAX_DEPTH.into();

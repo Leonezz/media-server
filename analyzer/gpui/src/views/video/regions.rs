@@ -4,7 +4,9 @@ use analyzer_playback::{
     dependencies::{Point, ReadRole},
     model::BlockRect,
     reconstruction::{Component, ResidualSource},
-    regions::{Displacement, EvidenceError, RegionDetails, RegionProbe, SampleEvidence},
+    regions::{
+        Displacement, EvidenceError, RegionDetails, RegionProbe, SampleEvidence, SampleRows,
+    },
 };
 use gpui::Div;
 
@@ -428,6 +430,7 @@ fn visible_sample(
     crop: BlockRect,
     layout: PlaneLayout,
     component: Component,
+    rows: SampleRows,
     columns: Option<&[std::ops::Range<u32>]>,
     index: usize,
 ) -> Option<Point> {
@@ -446,7 +449,7 @@ fn visible_sample(
         rect.x.checked_add(col as u32)?
     };
     let y = rect.y.checked_add((index / stride) as u32)?;
-    layout.visible_luma(component, crop, (x, y))
+    layout.visible_luma(component, crop, (x, rows.display_row(y)?))
 }
 
 fn reading(read: &analyzer_playback::dependencies::SampleRead) -> Div {
@@ -557,6 +560,7 @@ fn samples(
             move |zoom, _, cx| update_video(&viewport, cx, |v| v.region_zoom = zoom),
         ));
     }
+    let rows = trace.rows;
     let selected_coefficient = video.region_coefficient;
     // A matrix may share its caption with a scalar or another prediction input.
     // Identify the rendered cells independently of translated labels.
@@ -620,9 +624,15 @@ fn samples(
                             v.region_coefficient = index;
                             return;
                         }
-                        if let Some(at) =
-                            visible_sample(rect, crop, layout, component, columns.as_deref(), index)
-                        {
+                        if let Some(at) = visible_sample(
+                            rect,
+                            crop,
+                            layout,
+                            component,
+                            rows,
+                            columns.as_deref(),
+                            index,
+                        ) {
                             v.locked = Some(at);
                             v.region_input_page = 0;
                         }
@@ -868,6 +878,33 @@ mod tests {
             width: 4,
             height: 4,
         };
+        for (rows, y) in [(SampleRows::TopField, 6), (SampleRows::BottomField, 7)] {
+            assert_eq!(
+                visible_sample(
+                    rect,
+                    crop,
+                    PlaneLayout::Yuv422,
+                    Component::Cb,
+                    rows,
+                    None,
+                    13
+                ),
+                Some((10, y))
+            );
+            let crop = BlockRect { height: 7, ..crop };
+            assert_eq!(
+                visible_sample(
+                    rect,
+                    crop,
+                    PlaneLayout::Yuv422,
+                    Component::Cb,
+                    rows,
+                    None,
+                    13
+                ),
+                (y == 6).then_some((10, 6))
+            );
+        }
         let spans = [6..8, 8..9, 9..11, 11..11];
         assert_eq!(
             visible_sample(
@@ -875,6 +912,7 @@ mod tests {
                 crop,
                 PlaneLayout::Yuv420,
                 Component::Y,
+                SampleRows::Frame,
                 Some(&spans),
                 6
             ),
@@ -886,6 +924,7 @@ mod tests {
                 crop,
                 PlaneLayout::Yuv420,
                 Component::Y,
+                SampleRows::Frame,
                 Some(&spans),
                 7
             ),
@@ -897,6 +936,7 @@ mod tests {
                 crop,
                 PlaneLayout::Yuv420,
                 Component::Y,
+                SampleRows::Frame,
                 Some(&spans),
                 16
             ),
@@ -908,15 +948,39 @@ mod tests {
             ..rect
         };
         assert_eq!(
-            visible_sample(out, crop, PlaneLayout::Yuv420, Component::Y, None, 9),
+            visible_sample(
+                out,
+                crop,
+                PlaneLayout::Yuv420,
+                Component::Y,
+                SampleRows::Frame,
+                None,
+                9
+            ),
             Some((10, 1))
         );
         assert_eq!(
-            visible_sample(rect, crop, PlaneLayout::Yuv420, Component::Cb, None, 5),
+            visible_sample(
+                rect,
+                crop,
+                PlaneLayout::Yuv420,
+                Component::Cb,
+                SampleRows::Frame,
+                None,
+                5
+            ),
             Some((10, 2))
         );
         assert_eq!(
-            visible_sample(rect, crop, PlaneLayout::Yuv420, Component::Cr, None, 6),
+            visible_sample(
+                rect,
+                crop,
+                PlaneLayout::Yuv420,
+                Component::Cr,
+                SampleRows::Frame,
+                None,
+                6
+            ),
             None
         );
     }

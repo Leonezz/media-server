@@ -167,7 +167,7 @@ pub(super) const AVC: Binding = Binding {
             (width.unwrap_or(0), p.avc()),
         )),
     },
-    contextual: |node, bytes| {
+    contextual: |_, node, bytes| {
         if node.desc != NalUnit::F.body.descriptor() {
             return None;
         }
@@ -236,7 +236,7 @@ pub(super) const HEVC: Binding = Binding {
             (width.unwrap_or(0), p.hevc()),
         )),
     },
-    contextual: |node, bytes| {
+    contextual: |_, node, bytes| {
         if node.desc != HevcNalUnit::F.payload.descriptor() {
             return None;
         }

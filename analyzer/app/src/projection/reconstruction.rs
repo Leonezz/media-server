@@ -496,6 +496,7 @@ fn coefficient_matrix(
         fields.push(MatrixField::metric(Dequant, dq[i].to_string()));
     }
     let scan = match t.scan {
+        Scan::Named(name) => name.into(),
         Scan::Zigzag => t!("recon_zigzag"),
         Scan::Interleaved => t!("recon_four_lists"),
         Scan::Diagonal => t!("recon_diagonal"),

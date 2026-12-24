@@ -100,7 +100,7 @@ pub(crate) struct Syntax {
     watches: &'static [&'static str],
     pub trace: fn(Bytes, PacketLayout) -> Trace,
     /// Fields in this syntax that need decoder context for a complete read.
-    contextual: Option<fn(&wire_codec::SyntaxNode) -> bool>,
+    contextual: Option<fn(&wire_codec::SyntaxNode, &wire_codec::SyntaxNode) -> bool>,
 }
 
 impl Syntax {
@@ -154,7 +154,7 @@ pub(crate) const ADTS: Syntax = Syntax {
     badge: "ADTS",
     configuration: false,
     watches: &["sampling_frequency_index", "aac_frame_length"],
-    contextual: Some(AdtsFrame::is_contextual),
+    contextual: Some(|_, node| AdtsFrame::is_contextual(node)),
     trace: trace::<AdtsFrame>,
 };
 const RAW_DATA_BLOCK: Syntax = Syntax {
@@ -164,7 +164,7 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
     badge: "AAC",
     configuration: false,
     watches: &["id_syn_ele", "element_instance_tag"],
-    contextual: Some(RawDataBlockUnit::is_contextual),
+    contextual: Some(|_, node| RawDataBlockUnit::is_contextual(node)),
     trace: trace::<RawDataBlockUnit>,
 };
 const OPUS_HEAD: Syntax = Syntax {
@@ -194,7 +194,7 @@ const OPUS_PACKET: Syntax = Syntax {
     badge: "Opus",
     configuration: false,
     watches: &["config", "c"],
-    contextual: Some(OpusAccessUnit::is_contextual),
+    contextual: Some(|_, node| OpusAccessUnit::is_contextual(node)),
     trace: |bytes, layout| {
         let report = OpusAccessUnit::inspect_bytes_with(bytes, layout.streams);
         (report.tree, report.parsed.err().map(|e| e.to_string()))
@@ -211,7 +211,7 @@ const MPEG_FRAME: Syntax = Syntax {
         "sampling_frequency_index",
         "main_data_begin",
     ],
-    contextual: Some(|node| node.desc == Mp3Frame::F.main_data.descriptor()),
+    contextual: Some(|_, node| node.desc == Mp3Frame::F.main_data.descriptor()),
     trace: trace::<Mp3Frame>,
 };
 const DAC3: Syntax = Syntax {
@@ -231,7 +231,10 @@ const SYNCFRAME: Syntax = Syntax {
     badge: "AC-3",
     configuration: false,
     watches: &["fscod", "frmsizecod", "acmod", "lfeon"],
-    contextual: Some(|node| node.desc == Ac3Frame::F.body.descriptor()),
+    contextual: Some(|root, node| {
+        root.desc == Ac3Frame::SCHEMA.root.descriptor()
+            && node.desc == Ac3Frame::F.body.descriptor()
+    }),
     trace: trace::<Ac3Frame>,
 };
 
@@ -643,9 +646,12 @@ fn syntaxes() -> impl Iterator<Item = &'static Syntax> {
     }))
 }
 
-pub(crate) fn contextual_unit(node: &wire_codec::SyntaxNode) -> Option<SubUnitKind> {
+pub(crate) fn contextual_unit(
+    root: &wire_codec::SyntaxNode,
+    node: &wire_codec::SyntaxNode,
+) -> Option<SubUnitKind> {
     syntaxes()
-        .find(|syntax| syntax.contextual.is_some_and(|matches| matches(node)))
+        .find(|syntax| syntax.contextual.is_some_and(|matches| matches(root, node)))
         .map(|syntax| syntax.kind)
 }
 

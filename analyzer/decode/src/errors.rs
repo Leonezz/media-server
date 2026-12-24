@@ -47,6 +47,9 @@ pub(crate) enum VideoIssue {
     #[context(from = codec_vp8::decode::DecodeError)]
     #[error("{}", vp8_failure(.0).1)]
     Vp8,
+    #[context(from = wire_codec::GraftError, diagnostic)]
+    #[error("Could not attach video partition syntax")]
+    Partition,
     #[context(from = codec_prores::ProResError, diagnostic)]
     #[error("Could not reconstruct ProRes frame")]
     ProRes,
@@ -142,6 +145,7 @@ impl Diagnostic for VideoIssue {
             Self::Vp9(source) => reason!(vp9_failure(source).0),
             Self::Vp8(source) => reason!(vp8_failure(source).0),
             Self::Hevc(source) => source.diagnostic_or("hevc.decoder"),
+            Self::Partition(source) => source.diagnostic_or("video.partition"),
             Self::ProRes(source) => source.diagnostic_or("prores.decoder"),
         })
     }

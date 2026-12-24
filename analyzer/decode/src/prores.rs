@@ -1,8 +1,15 @@
 //! A ProRes record produces one output picture, including paired fields.
 //! Only the file reader decides which bytes are present in the record.
+mod blocks;
+mod inspect;
+mod sample;
+
+pub(super) use inspect::inspect_unit;
+
 use analyzer_core::{AnalysisSession, FrameId, MediaFrame};
 use analyzer_playback::{
-    ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout, VideoPlanes,
+    BlockMap, ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout,
+    VideoPlanes,
 };
 use codec_prores::{Alpha, Chroma, FieldOrder, ProResError, decode::decode_with_framing};
 
@@ -36,6 +43,13 @@ impl PictureDecoder for ProResDecoder {
     }
 }
 
+fn plane_layout(chroma: Chroma) -> PlaneLayout {
+    match chroma {
+        Chroma::Yuv422 => PlaneLayout::Yuv422,
+        Chroma::Yuv444 => PlaneLayout::Yuv444,
+    }
+}
+
 fn reconstruct(
     session: &AnalysisSession,
     target: &MediaFrame,
@@ -45,14 +59,18 @@ fn reconstruct(
     if cancelled() {
         return Err(VideoIssue::Cancelled);
     }
-    if !target.is_corrupted || matches!(purpose, DecodePurpose::Preview(Some(_))) {
+    let picture = if !target.is_corrupted || matches!(purpose, DecodePurpose::Preview(Some(_))) {
         let display = Display::resolve(session, target.id, purpose)?;
         if display.record != target.id {
             return Err(VideoIssue::Invalid(
                 "ProRes display belongs to another record",
             ));
         }
-    }
+        (purpose != DecodePurpose::Thumbnail && !target.is_corrupted && !target.is_error_propagated)
+            .then_some(display.picture)
+    } else {
+        None
+    };
     let units = session.sub_units_of(target.id);
     let [unit] = units.as_slice() else {
         return Err(VideoIssue::Invalid("Expected one ProRes frame"));
@@ -68,10 +86,7 @@ fn reconstruct(
         u32::from(header.horizontal_size),
         u32::from(header.vertical_size),
     );
-    let layout = match header.chroma {
-        Chroma::Yuv422 => PlaneLayout::Yuv422,
-        Chroma::Yuv444 => PlaneLayout::Yuv444,
-    };
+    let layout = plane_layout(header.chroma);
     let planes = VideoPlanes::try_from_wide(
         size,
         layout,
@@ -101,7 +116,15 @@ fn reconstruct(
     let color = ColorConversion::new(analyzer_inputs::prores_signal(header), DefaultMatrix::Bt709);
     Ok(DecodedVideoFrame {
         planes,
-        blocks: None,
+        blocks: picture.map(|picture| {
+            BlockMap::new(blocks::Observation {
+                source_id: session.source_id,
+                revision: session.revision,
+                unit: unit.id,
+                picture,
+                frame: output.frame,
+            })
+        }),
         block_error: None,
         color,
         pts_ms: target.pts_ms,

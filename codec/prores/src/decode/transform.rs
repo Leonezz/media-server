@@ -29,19 +29,32 @@ impl Transform {
         }
     }
 
-    fn sample(&self, value: f64) -> u16 {
-        ((value + 256.) * self.scale).round().clamp(0., self.max) as u16
+    pub(super) fn quantizer(index: u8) -> u16 {
+        u16::from(index) + 3 * u16::from(index.saturating_sub(128))
     }
 
     pub(super) fn block(&self, block: &[i32; 64], weights: &[u8; 64], index: u8) -> [[u16; 8]; 8] {
-        let scale = f64::from(index) + 3. * f64::from(index.saturating_sub(128));
+        self.project(block, weights, index, |_, sample| sample)
+    }
+
+    pub(super) fn project<T: Copy>(
+        &self,
+        block: &[i32; 64],
+        weights: &[u8; 64],
+        index: u8,
+        emit: impl Fn(f64, u16) -> T,
+    ) -> [[T; 8]; 8] {
+        let sample = |value: f64| {
+            let rounded = ((value + 256.) * self.scale).round();
+            emit(rounded, rounded.clamp(0., self.max) as u16)
+        };
+        let scale = f64::from(Self::quantizer(index));
         let coefficient = |i: usize| f64::from(block[i]) * f64::from(weights[i]) * scale * 0.125;
         if block[1..].iter().all(|&v| v == 0) {
-            return [[self.sample(coefficient(0) * 0.125); 8]; 8];
+            return [[sample(coefficient(0) * 0.125); 8]; 8];
         }
         let dequantized = std::array::from_fn(|y| std::array::from_fn(|x| coefficient(8 * y + x)));
-        self.idct(dequantized)
-            .map(|row| row.map(|x| self.sample(x)))
+        self.idct(dequantized).map(|row| row.map(sample))
     }
 
     fn idct(&self, coefficients: [[f64; 8]; 8]) -> [[f64; 8]; 8] {

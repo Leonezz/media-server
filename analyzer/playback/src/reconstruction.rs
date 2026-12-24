@@ -61,6 +61,7 @@ pub enum TransformKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scan {
+    Named(&'static str),
     Zigzag,
     /// AVC CAVLC 8×8 uses four interleaved 16-coefficient lists.
     Interleaved,
