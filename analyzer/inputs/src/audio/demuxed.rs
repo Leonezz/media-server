@@ -65,8 +65,10 @@ impl DemuxedAudio {
     ) -> DemuxedRecord {
         let codec = identify((&config).into());
         let mut record = DemuxedRecord::new(codec, FrameKind::Config, format);
-        if let Some(provider) = binding(&record.codec) {
-            (provider.demuxed)(provider, Some(&config), None, &mut record);
+        if let Some(provider) = binding(&record.codec)
+            && let Some(project) = provider.demuxed
+        {
+            project(provider, Some(&config), None, &mut record);
         }
         draft.container_configs.audio_configs.insert(
             id,
@@ -106,14 +108,16 @@ impl DemuxedAudio {
                 .is_multiple_of(1_000_000)
                 .then_some((ns.get() / 1_000_000) as i64)
         });
-        if let Some(provider) = binding(&record.codec) {
+        if let Some(provider) = binding(&record.codec)
+            && let Some(project) = provider.demuxed
+        {
             let config = self
                 .latest
                 .and_then(|id| draft.container_configs.audio_configs.get(&id))
                 .map(|negotiated| &negotiated.config)
                 .filter(|c| provider.common.contains(&(*c).into()));
             record.syntax = provider.packet(config);
-            (provider.demuxed)(provider, config, Some(payload), &mut record);
+            project(provider, config, Some(payload), &mut record);
         }
         record
     }

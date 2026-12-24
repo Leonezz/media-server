@@ -39,6 +39,8 @@ pub mod targets {
         InspectTarget::named("AacAudioSpecificConfig");
     pub const AAC_RAW_DATA_BLOCK: InspectTarget = InspectTarget::named("AacRawDataBlock");
     pub const MP3_FRAME: InspectTarget = InspectTarget::named("Mp3Frame");
+    pub const EAC3_PACKET: InspectTarget = InspectTarget::named("Eac3Packet");
+    pub const EC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ec3SpecificBox");
     pub const AC3_FRAME: InspectTarget = InspectTarget::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: InspectTarget = InspectTarget::named("Ac3SpecificBox");
     pub const AAC_ADTS_FRAME: InspectTarget = InspectTarget::named("AacAdtsFrame");
@@ -74,6 +76,8 @@ pub mod units {
     pub const VP9_SUPERFRAME_INDEX: SubUnitKind = SubUnitKind::named("Vp9SuperframeIndex");
     pub const AAC_RAW_DATA_BLOCK: SubUnitKind = SubUnitKind::named("AacRawDataBlock");
     pub const MP3_FRAME: SubUnitKind = SubUnitKind::named("Mp3Frame");
+    pub const EAC3_PACKET: SubUnitKind = SubUnitKind::named("Eac3Packet");
+    pub const EC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ec3SpecificBox");
     pub const AC3_FRAME: SubUnitKind = SubUnitKind::named("Ac3Syncframe");
     pub const AC3_SPECIFIC_BOX: SubUnitKind = SubUnitKind::named("Ac3SpecificBox");
     pub const AAC_ADTS_FRAME: SubUnitKind = SubUnitKind::named("AacAdtsFrame");
@@ -226,6 +230,8 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
             "mp3_frame",
             "ac3_syncframe",
             "ac3_specific_box",
+            "ec3_specific_box",
+            "eac3_packet",
         ],
     }
 }

@@ -13,6 +13,7 @@ use crate::Ac3Error;
 /// integrity information are preserved even without PCM reconstruction.
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "eac3_packet")]
+#[wire_scope(substreams)]
 #[wire_scope(frame)]
 #[wire_scope(syncframe)]
 pub struct Eac3Packet {
@@ -25,6 +26,10 @@ pub struct Eac3Packet {
 }
 
 impl Eac3Packet {
+    /// Six one-block groups, each with at most eight independent programmes
+    /// and eight dependent frames per programme. frmsiz is an 11-bit word count.
+    pub const MAX_BYTES: usize = 6 * 8 * (1 + 8) * 4096;
+
     pub fn frames(&self) -> &[Eac3Frame] {
         &self.frames
     }
@@ -120,19 +125,23 @@ impl Eac3Packet {
             independent: 0,
             blocks: 0,
         };
-        let mut group = Group::default();
-        loop {
-            let index = packet.frames.len();
-            c.scope_indexed(f.frame, index as u32, |c| {
-                let (len, primary) = Eac3Frame::window(c);
-                let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, primary))?;
-                group.push(&mut packet, frame)
-            })?;
-            if !c.has_remaining() {
-                break;
+        // A contextual read replaces all synchronous frames atomically,
+        // even when this sample contains several primary sync frames.
+        c.scope(f.substreams, |c| {
+            let mut group = Group::default();
+            loop {
+                let index = packet.frames.len();
+                c.scope_indexed(f.frame, index as u32, |c| {
+                    let (len, primary) = Eac3Frame::window(c);
+                    let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, primary))?;
+                    group.push(&mut packet, frame)
+                })?;
+                if !c.has_remaining() {
+                    break;
+                }
             }
-        }
-        group.finish(&packet)?;
+            group.finish(&packet)
+        })?;
         Ok(packet)
     }
 }

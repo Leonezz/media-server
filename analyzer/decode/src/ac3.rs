@@ -1,16 +1,22 @@
-//! Keep each native speaker and the six time-domain blocks. Monitoring and
+//! Keep native speakers and the primary time-domain blocks. Monitoring and
 //! optional dynamic range processing must not change the measured spectrum.
+mod enhanced;
+
+pub(super) use enhanced::inspect_unit as inspect_enhanced;
 use std::{ops::Range, sync::Arc};
 
 use analyzer_core::{AnalysisSession, FrameId, InspectView, SubUnit};
-use analyzer_inputs::{codecs::AC3_ID, effective_audio_config, units};
+use analyzer_inputs::{
+    codecs::{AC3_ID, EAC3_ID},
+    effective_audio_config, units,
+};
 use analyzer_playback::{
     AudioDecoder, AudioProbe, AudioPurpose, AudioRegion, AudioSeries, ChannelLayout, DecodeError,
     DecodeResult, DecodedAudioChunk, FrameError, Speaker,
 };
 use codec_ac3::{
     Ac3Config,
-    decode::{Channel, DecodedFrame, Decoder, SpectrumInfo},
+    decode::{BlockInfo, Channel, DecodedFrame, Decoder, SpectrumInfo},
 };
 use codec_common::audio::AudioConfig;
 use wire_codec::{InspectFocus, WireDecode};
@@ -22,7 +28,53 @@ use crate::{
 
 #[derive(Default)]
 pub struct Ac3Decoder {
+    kind: Format,
     active: Option<(Position, Decoder)>,
+}
+
+#[derive(Default, Clone, Copy)]
+enum Format {
+    #[default]
+    Standard,
+    Enhanced,
+}
+
+impl Ac3Decoder {
+    pub(super) fn enhanced() -> Self {
+        Self {
+            kind: Format::Enhanced,
+            active: None,
+        }
+    }
+}
+
+impl Format {
+    fn decode(
+        self,
+        decoder: &mut Decoder,
+        access: &Access<'_>,
+        purpose: AudioPurpose,
+    ) -> Result<DecodedAudioChunk, AudioIssue> {
+        match self {
+            Self::Enhanced => enhanced::decode(decoder, access, purpose),
+            Self::Standard => {
+                let output = decoder.decode(&access.bytes()?)?;
+                let cfg = output.frame.config();
+                let declared = declaration(access, cfg)?;
+                let layout = speakers(&output.channels);
+                let probe = (purpose == AudioPurpose::Analysis)
+                    .then(|| probe(access, &output, declared, &layout).map(Arc::new))
+                    .transpose()?;
+                Ok(DecodedAudioChunk {
+                    gaps: Vec::new(),
+                    layout,
+                    sample_rate: cfg.sample_rate(),
+                    samples: output.samples,
+                    probe,
+                })
+            }
+        }
+    }
 }
 
 fn decoder() -> Decoder {
@@ -157,8 +209,22 @@ fn probe(
             ));
         }
     }
+    Ok(AudioProbe {
+        title: "AC-3",
+        fields,
+        sources: access.origins(0..output.frame.frame_size() * 8)?,
+        regions: block_regions(access, &output.blocks, cfg.acmod(), layout)?,
+    })
+}
+
+fn block_regions(
+    access: &Access<'_>,
+    blocks: &[BlockInfo],
+    acmod: u8,
+    layout: &ChannelLayout,
+) -> Result<Vec<AudioRegion>, AudioIssue> {
     let mut regions = Vec::new();
-    for (idx, block) in output.blocks.iter().enumerate() {
+    for (idx, block) in blocks.iter().enumerate() {
         let samples = idx * 256..(idx + 1) * 256;
         let mut block_fields = vec![
             (
@@ -175,7 +241,7 @@ fn probe(
                 .into(),
             ),
         ];
-        if cfg.acmod() == 2 {
+        if acmod == 2 {
             block_fields.push(("Rematrix bands", flags(&block.rematrix)));
         }
         for (i, gain) in block.dynamic_range.iter().enumerate() {
@@ -238,12 +304,7 @@ fn probe(
             regions.push(region);
         }
     }
-    Ok(AudioProbe {
-        title: "AC-3",
-        fields,
-        sources: access.origins(0..output.frame.frame_size() * 8)?,
-        regions,
-    })
+    Ok(regions)
 }
 
 impl AudioDecoder for Ac3Decoder {
@@ -254,43 +315,33 @@ impl AudioDecoder for Ac3Decoder {
         purpose: AudioPurpose,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> DecodeResult<DecodedAudioChunk> {
+        let (codec, stage) = match self.kind {
+            Format::Standard => (AC3_ID, "ac3.decode"),
+            Format::Enhanced => (EAC3_ID, "eac3.decode"),
+        };
         let previous = self.active.take();
         let record = session.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
         let run = || -> Result<_, AudioIssue> {
             check(cancelled)?;
-            let access = Access::new(session, record, AC3_ID)?;
-            let bytes = access.bytes()?;
+            let access = Access::new(session, record, codec)?;
             let mut decoder = match previous {
                 Some((position, decoder)) if access.follows(position) => decoder,
                 _ => {
                     let mut fresh = decoder();
                     // Only the previous overlap tail crosses a syncframe boundary.
                     if let Some(prior) = access.prior(1)? {
-                        let warm = fresh.decode(&prior.bytes()?)?;
-                        declaration(&prior, warm.frame.config())?;
+                        self.kind.decode(&mut fresh, &prior, AudioPurpose::Pcm)?;
                     }
                     fresh
                 }
             };
             check(cancelled)?;
-            let output = decoder.decode(&bytes)?;
-            let cfg = output.frame.config();
-            let declared = declaration(&access, cfg)?;
-            let layout = speakers(&output.channels);
-            let probe = (purpose == AudioPurpose::Analysis)
-                .then(|| probe(&access, &output, declared, &layout).map(Arc::new))
-                .transpose()?;
+            let output = self.kind.decode(&mut decoder, &access, purpose)?;
             check(cancelled)?;
             self.active = Some((access.position, decoder));
-            Ok(DecodedAudioChunk {
-                gaps: Vec::new(),
-                layout,
-                sample_rate: cfg.sample_rate(),
-                samples: output.samples,
-                probe,
-            })
+            Ok(output)
         };
-        run().map_err(|issue| issue.at(record, "ac3.decode"))
+        run().map_err(|issue| issue.at(record, stage))
     }
 }
 
@@ -300,16 +351,24 @@ pub(super) fn inspect_unit(
     focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<InspectView, FrameError> {
-    audio::inspect(session, unit, AC3_ID, focus, cancelled, |_, bytes, _| {
-        if unit.kind != units::AC3_FRAME {
-            return Err(AudioIssue::InvalidUnit);
-        }
-        // Block syntax has no cross-frame dependency. A missing overlap
-        // cannot hide valid exponents, bit allocation or a partial diagnostic.
-        let report = decoder().inspect(bytes);
-        Ok((
-            report.tree,
-            report.parsed.err().map(|error| error.to_string()),
-        ))
-    })
+    audio::inspect(
+        session,
+        unit,
+        AC3_ID,
+        4096,
+        focus,
+        cancelled,
+        |_, bytes, _| {
+            if unit.kind != units::AC3_FRAME {
+                return Err(AudioIssue::InvalidUnit);
+            }
+            // Block syntax has no cross-frame dependency. A missing overlap
+            // cannot hide valid exponents, bit allocation or a partial diagnostic.
+            let report = decoder().inspect(bytes);
+            Ok((
+                report.tree,
+                report.parsed.err().map(|error| error.to_string()),
+            ))
+        },
+    )
 }

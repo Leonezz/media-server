@@ -299,17 +299,17 @@ fn decoding_primary_keeps_each_crc_seed_and_skips_additional_programmes() {
     coverage(&r.tree, input.len());
     assert!(
         r.tree
-            .find_by_path("frame[0].syncframe.body.bits.audblk[0]")
+            .find_by_path("substreams.frame[0].syncframe.body.bits.audblk[0]")
             .is_some()
     );
     assert!(
         r.tree
-            .find_by_path("frame[1].syncframe.body.bits.audblk[0]")
+            .find_by_path("substreams.frame[1].syncframe.body.bits.audblk[0]")
             .is_none()
     );
     field(
         &r.tree,
-        "frame[2].syncframe.header.codes.substreamid",
+        "substreams.frame[2].syncframe.header.codes.substreamid",
         (ENHANCED.len() + 64) * 8 + 18,
         3,
         SyntaxValue::UInt(1),
@@ -371,7 +371,7 @@ fn decoding_multiple_short_syncframes_commits_only_the_complete_packet() {
             let node = r
                 .tree
                 .find_by_path(&format!(
-                    "frame[{frame}].syncframe.body.bits.audblk[{local}]"
+                    "substreams.frame[{frame}].syncframe.body.bits.audblk[{local}]"
                 ))
                 .unwrap();
             assert_eq!(

@@ -370,3 +370,38 @@ fn prores_private_fourcc_controls_access_and_body_spans_use_stored_bytes() {
         );
     }
 }
+
+#[test]
+fn enhanced_ac3_blocks_supply_the_primary_clock_and_isolate_a_bad_crc() {
+    let bytes = include_bytes!("../../../../decode/tests/audio.mp4").as_slice();
+    let mp4 = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
+    let f = mp4
+        .frames
+        .iter()
+        .find(|f| f.track_id == mp4.tracks[2].id && f.kind == FrameKind::Audio)
+        .unwrap();
+    let raw = mp4.sample_bytes(f, 4096).unwrap();
+    let mut damaged = raw.to_vec();
+    *damaged.last_mut().unwrap() ^= 1;
+    let packet = |ms: u8, b: &[u8]| block(&[&[0x81, 0, ms, 0x80][..], b].concat());
+    let s = open_mkv(&[
+        &tracks(&entry(1, 2, b"A_EAC3", &[])),
+        CLUSTER,
+        b"\xe7\x80",
+        &packet(0, &raw),
+        &packet(32, &damaged),
+        &packet(64, &raw),
+    ]);
+    let t = &s.tracks[0];
+    assert_eq!(t.codec, codecs::EAC3);
+    assert_eq!((t.sample_rate, t.channels), (Some(48000), Some(1)));
+    assert_eq!(s.frames.len(), 3);
+    for (i, f) in s.frames.iter().enumerate() {
+        assert_eq!(f.is_corrupted, i == 1);
+        if i != 1 {
+            assert_eq!(f.kind, FrameKind::Audio);
+            let unit = s.sub_units_of(f.id)[0];
+            assert_eq!(s.source.slice(unit.byte_range.clone()).unwrap(), raw);
+        }
+    }
+}

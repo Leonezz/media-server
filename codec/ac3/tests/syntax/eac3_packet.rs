@@ -30,14 +30,14 @@ fn packets_index_synchronous_services_and_match_the_configuration() {
     coverage(&r.tree, input.len());
     field(
         &r.tree,
-        "frame[4].syncframe.header.codes.strmtyp",
+        "substreams.frame[4].syncframe.header.codes.strmtyp",
         4 * 512 + 16,
         2,
         SyntaxValue::UInt(1),
     );
     field(
         &r.tree,
-        "frame[5].syncframe.header.codes.substreamid",
+        "substreams.frame[5].syncframe.header.codes.substreamid",
         5 * 512 + 18,
         3,
         SyntaxValue::UInt(1),
@@ -97,12 +97,16 @@ fn packet_order_and_block_boundaries_are_checked_before_returning_a_partial_prog
     assert!(r.parsed.is_err());
     field(
         &r.tree,
-        "frame[0].syncframe.header.syncword",
+        "substreams.frame[0].syncframe.header.syncword",
         0,
         16,
         SyntaxValue::UInt(0x0b77),
     );
-    assert!(r.tree.find_by_path("frame[1].syncframe.header").is_some());
+    assert!(
+        r.tree
+            .find_by_path("substreams.frame[1].syncframe.header")
+            .is_some()
+    );
 }
 
 #[test]
@@ -175,7 +179,7 @@ fn dependent_channel_pairs_and_second_lfe_match_dec3_bit_order() {
     assert!(Eac3Packet::decode_exact(&bad[..]).is_err());
     let map = r
         .tree
-        .find_by_path("frame[1].syncframe.body.bits.bsi.chanmap")
+        .find_by_path("substreams.frame[1].syncframe.body.bits.bsi.chanmap")
         .unwrap();
     assert_eq!(map.status, NodeStatus::Invalid);
     assert_eq!(map.span.wire_bits(), 16);

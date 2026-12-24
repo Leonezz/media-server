@@ -151,7 +151,17 @@ pub(crate) fn sample(
         return Recorded::new(None);
     };
     let mut output = Recorded::new(provider.packet(config));
-    if let Some(framing) = provider.framing {
+    if codec.id() == Some(EAC3_ID) {
+        match eac3::packet(bytes, None) {
+            Ok(packet) => {
+                let rate = packet.sample_rate();
+                output.rate = Some(rate);
+                output.channels = Some(packet.primary().channels().into());
+                output.clock = Some((packet.samples_per_channel(), rate));
+            }
+            Err(err) => output.error = Some(err.into()),
+        }
+    } else if let Some(framing) = provider.framing {
         match framing.read(bytes) {
             Ok(info) => {
                 output.rate = Some(info.rate);
