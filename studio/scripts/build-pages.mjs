@@ -7,7 +7,7 @@ import { packageCatalog } from './packages.mjs';
 import { analyzerRedirect, landingPage, locales, origin } from './landing.mjs';
 
 const out = 'dist/pages';
-const assets = ['app.js', 'quickstart.js', 'scene.js', 'style.css', 'analyzer.css', 'analyzer.js', 'yams.svg', 'media-server.webp', 'studio.webp'];
+const assets = ['app.js', 'quickstart.js', 'scene.js', 'style.css', 'analyzer.css', 'analyzer.js', 'yams.svg', 'favicon.ico', 'media-server.webp', 'studio.webp'];
 await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });
 const catalog = await packageCatalog(out, process.env);
