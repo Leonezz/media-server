@@ -1,3 +1,6 @@
+#[path = "syntax/eac3.rs"]
+mod eac3;
+
 use std::collections::VecDeque;
 
 use bytes::Bytes;
@@ -48,12 +51,12 @@ fn field(tree: &SyntaxTree, path: &str, start: usize, bits: u64, value: SyntaxVa
     assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
 }
 
-fn truncated<T>(bytes: &'static [u8])
+fn truncated<T>(bytes: &[u8])
 where
     T: WireDecode<Error = Ac3Error> + WireInspect<Error = Ac3Error> + std::fmt::Debug,
 {
     for n in 0..bytes.len() {
-        let input = Bytes::from_static(&bytes[..n]);
+        let input = Bytes::copy_from_slice(&bytes[..n]);
         let mut reader = ByteReader::from_bytes(input.clone());
         let plain = T::decode(&mut reader).unwrap_err();
         let (inspect, tail) = T::inspect_prefix(input.clone());

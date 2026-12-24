@@ -10,6 +10,14 @@ pub enum Ac3Error {
     SyncWord(u16),
     #[error("unsupported AC-3 bitstream id {0}, expected 0..=8")]
     UnsupportedBsid(u8),
+    #[error("unsupported Enhanced AC-3 bitstream id {0}, expected 11..=16")]
+    UnsupportedEac3Bsid(u8),
+    #[error("Enhanced AC-3 {field} declares an invalid extent of {value} bits")]
+    EnhancedExtent { field: &'static str, value: usize },
+    #[error(
+        "Enhanced AC-3 substreams use inconsistent sample rates ({actual} Hz, expected {expected} Hz)"
+    )]
+    SubstreamRate { expected: u32, actual: u32 },
     #[error("invalid AC-3 {field} {value}, expected 0..={max}")]
     InvalidField {
         field: &'static str,
@@ -35,6 +43,11 @@ impl Diagnostic for Ac3Error {
             Self::Wire(ref cause) => return cause.diagnostic(),
             Self::SyncWord(value) => reason!("ac3.sync_word", value),
             Self::UnsupportedBsid(bsid) => reason!("ac3.unsupported_bsid", bsid),
+            Self::UnsupportedEac3Bsid(bsid) => reason!("eac3.unsupported_bsid", bsid),
+            Self::EnhancedExtent { field, value } => reason!("eac3.extent", field, bits = value),
+            Self::SubstreamRate { expected, actual } => {
+                reason!("eac3.sample_rate", expected, actual)
+            }
             Self::InvalidField { field, value, max } => {
                 reason!("ac3.invalid_field", field, value, max)
             }

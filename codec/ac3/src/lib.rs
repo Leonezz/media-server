@@ -1,15 +1,20 @@
-//! AC-3 sync frames and ISO BMFF decoder configuration (ETSI TS 102 366).
+//! AC-3 and Enhanced AC-3 sync frames and ISO BMFF decoder configuration (ETSI TS 102 366).
 //! The frame parser exposes BSI and integrity information without decoding PCM.
 
 mod bsi;
 mod config;
 #[cfg(feature = "decode")]
 pub mod decode;
+mod eac3;
 mod error;
 mod frame;
+mod trailer;
 
 pub use bsi::{BitStreamInfo, ProgramInfo};
 pub use config::Ac3Config;
+pub use eac3::{
+    Eac3Config, Eac3Frame, Eac3StreamType, EnhancedBitStreamInfo, IndependentSubstream,
+};
 pub use error::Ac3Error;
 pub use frame::Ac3Frame;
 

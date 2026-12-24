@@ -10,6 +10,7 @@ mod coupling;
 mod spectrum;
 mod transform;
 
+use crate::trailer::{read_aux, remaining};
 use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, InspectOptions, InspectReport, StructSchema, WireDecodeWith,
@@ -186,9 +187,6 @@ struct Pending<'a>(&'a mut Decoder);
 #[wire_scope(bits)]
 #[wire_scope(audblk)]
 #[wire_scope(fill)]
-#[wire_scope(user_data)]
-#[wire_scope(word)]
-#[wire_transient(auxbits, hex)]
 struct Syntax;
 
 impl WireDecodeWith<Pending<'_>> for DecodedFrame {
@@ -234,7 +232,13 @@ impl WireInspectWith<Pending<'_>> for DecodedFrame {
                     blocks.push(block);
                 }
                 let auxdatal = b.scope(Ac3Frame::F.auxdata, |b| {
-                    read_aux(b, available == body_len, u16::from_be_bytes(tail))
+                    read_aux(
+                        b,
+                        available == body_len,
+                        u16::from_be_bytes(tail),
+                        f.fill,
+                        Ac3Frame::F.crcrsv,
+                    )
                 })?;
                 Ok::<_, Ac3Error>((bsi, auxdatal, (samples, blocks)))
             })
@@ -247,67 +251,4 @@ impl WireInspectWith<Pending<'_>> for DecodedFrame {
             blocks: blocks.try_into().expect("six chunks per sync frame"),
         })
     }
-}
-
-/// BitCursor provides has_bits on both borrowed and tracing readers. The
-/// largest permitted sync frame is 1920 words (table 4.13).
-fn remaining(b: &impl BitCursor) -> usize {
-    let (mut low, mut high) = (0, 1920 * 16 + 1);
-    while low + 1 < high {
-        let mid = (low + high) / 2;
-        if b.has_bits(mid) {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    low
-}
-
-fn read_aux(b: &mut impl BitCursor, complete: bool, tail: u16) -> Result<Option<u16>, Ac3Error> {
-    let f = Syntax::F;
-    let left = remaining(b);
-    // Look ahead at the two flags immediately before CRC2 to locate the
-    // variable-width fill. Consume the actual fields only on the shared cursor.
-    let present = complete && tail & 2 != 0;
-    let overhead = if present { 16 } else { 2 };
-    let available = if complete {
-        left.saturating_sub(overhead)
-    } else {
-        left
-    };
-    let data = if present {
-        usize::from(tail >> 2).min(available)
-    } else {
-        0
-    };
-    if available > data {
-        b.scope(f.fill, |b| read_aux_bits(b, available - data))?;
-    }
-    if data > 0 {
-        b.scope(f.user_data, |b| read_aux_bits(b, data))?;
-    }
-    let length = if present {
-        Some(b.try_map_bits(Ac3Frame::F.auxdatal, 14, |v| {
-            let bits = v as u16;
-            if usize::from(bits) > available {
-                return Err(Ac3Error::InvalidAuxLength { bits, available });
-            }
-            Ok(bits)
-        })?)
-    } else {
-        None
-    };
-    b.bit(Ac3Frame::F.auxdatae)?;
-    b.bit(Ac3Frame::F.crcrsv)?;
-    Ok(length)
-}
-
-fn read_aux_bits(b: &mut impl BitCursor, count: usize) -> Result<(), Ac3Error> {
-    for (idx, chunk) in (0..count).step_by(64).enumerate() {
-        b.scope_indexed(Syntax::F.word, idx as u32, |b| {
-            b.bits(Syntax::F.auxbits, (count - chunk).min(64) as u32)
-        })?;
-    }
-    Ok(())
 }
