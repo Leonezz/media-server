@@ -3,6 +3,7 @@
 
 mod decoder;
 mod media;
+mod metal;
 mod source;
 mod surface;
 
@@ -35,6 +36,16 @@ enum Failure {
     Software,
     #[error("Unsupported display dimensions or storage")]
     Dimensions,
+    #[error("Cannot preserve the source colour interpretation")]
+    Color,
+    #[error("Metal resource unavailable during {0}")]
+    Gpu(&'static str),
+    #[error("Metal failed during {operation}")]
+    Metal {
+        operation: &'static str,
+        #[source]
+        source: objc2::rc::Retained<objc2_foundation::NSError>,
+    },
     #[error("Unexpected pixel format")]
     PixelFormat,
     #[error("The output could not be tied to one input sample")]
@@ -56,6 +67,13 @@ impl Diagnostic for Failure {
             Self::Empty => reason!("video.hardware.empty"),
             Self::Software => reason!("video.hardware.software"),
             Self::Dimensions => reason!("video.hardware.dimensions"),
+            Self::Color => reason!("video.hardware.color"),
+            Self::Gpu(operation) => reason!("video.hardware.metal_resource", api = *operation),
+            Self::Metal { operation, source } => reason!(
+                "video.hardware.metal",
+                api = *operation,
+                status = source.code() as i64
+            ),
             Self::PixelFormat => reason!("video.hardware.pixel_format"),
             Self::Callback => reason!("video.hardware.callback"),
             Self::Dropped => reason!("video.hardware.dropped"),
@@ -68,6 +86,7 @@ impl Diagnostic for Failure {
 #[derive(Default)]
 struct Renderer {
     active: Option<(Position, Decoder)>,
+    converter: Option<metal::Converter>,
     retry: Option<(Configuration, Instant)>,
 }
 
@@ -152,7 +171,16 @@ impl Renderer {
         check()?;
         let image = decoder.submit(target, true)?.ok_or(Failure::Dropped)?;
         check()?;
-        let result = surface::read(&image, target.id, bounds, cancelled)?;
+        let surface = surface::Surface::new(&image, request.color(), bounds)?;
+        let converter = match &mut self.converter {
+            Some(c) => c,
+            slot @ None => slot.insert(metal::Converter::new()?),
+        };
+        check()?;
+        let result = converter.render(&image, surface, target.id, cancelled)?;
+        if Instant::now() >= deadline {
+            return Err(Failure::Deadline);
+        }
         self.active = Some((replay.position, decoder));
         Ok(result)
     }

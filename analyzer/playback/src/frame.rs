@@ -198,6 +198,32 @@ impl YuvMatrix {
                 | Self::Smpte240Full
         )
     }
+    /// Rv, Gu, Gv, Bu scaled by 256 for the integer RGB8 conversion.
+    /// Subtract the two green terms. Identity samples are already RGB.
+    pub const fn chroma_coefficients(self) -> Option<[i32; 4]> {
+        Some(match self {
+            Self::Identity => return None,
+            Self::Bt601 => [409, 100, 208, 516],
+            Self::Bt709 => [459, 55, 136, 541],
+            Self::Bt2020 => [430, 48, 167, 548],
+            Self::Smpte240 => [459, 66, 139, 532],
+            Self::Bt601Full => [359, 88, 183, 454],
+            Self::Bt709Full => [403, 48, 120, 475],
+            Self::Bt2020Full => [377, 42, 146, 482],
+            Self::Smpte240Full => [403, 58, 122, 467],
+        })
+    }
+
+    /// Kr and Kb for expansion into nonlinear RGB before a transfer function.
+    pub const fn luma_weights(self) -> Option<(f32, f32)> {
+        Some(match self {
+            Self::Identity => return None,
+            Self::Bt709 | Self::Bt709Full => (0.2126, 0.0722),
+            Self::Bt601 | Self::Bt601Full => (0.299, 0.114),
+            Self::Bt2020 | Self::Bt2020Full => (0.2627, 0.0593),
+            Self::Smpte240 | Self::Smpte240Full => (0.212, 0.087),
+        })
+    }
     #[inline]
     pub fn rgb(self, y: u8, u: u8, v: u8) -> (u8, u8, u8) {
         self.rgb_at_depth([y.into(), u.into(), v.into()], 8)
@@ -217,19 +243,9 @@ impl YuvMatrix {
         };
         let d = i32::from(u) - (128 << shift);
         let e = i32::from(v) - (128 << shift);
-        let (rv, gu, gv, bu) = match self {
-            Self::Identity => {
-                let to_byte = |sample| ((i32::from(sample) * 255 + max / 2) / max) as u8;
-                return (to_byte(v), to_byte(y), to_byte(u));
-            }
-            Self::Bt601 => (409, 100, 208, 516),
-            Self::Bt709 => (459, 55, 136, 541),
-            Self::Bt2020 => (430, 48, 167, 548),
-            Self::Smpte240 => (459, 66, 139, 532),
-            Self::Bt601Full => (359, 88, 183, 454),
-            Self::Bt709Full => (403, 48, 120, 475),
-            Self::Bt2020Full => (377, 42, 146, 482),
-            Self::Smpte240Full => (403, 58, 122, 467),
+        let Some([rv, gu, gv, bu]) = self.chroma_coefficients() else {
+            let to_byte = |sample| ((i32::from(sample) * 255 + max / 2) / max) as u8;
+            return (to_byte(v), to_byte(y), to_byte(u));
         };
         let channel = |delta: i32| {
             let sum = c + delta;

@@ -11,7 +11,7 @@ env:
 
 jobs:
   hardware-display:
-    name: VideoToolbox display backend
+    name: VideoToolbox and Metal display backend
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -22,7 +22,7 @@ jobs:
           key: analyzer-videotoolbox
       # The hosted VM need not expose a hardware decoder. Tests requiring
       # the media engine run separately on physical Macs.
-      - run: cargo test -p analyzer-videotoolbox
+      - run: cargo test -p analyzer-playback -p analyzer-videotoolbox
       - run: cargo clippy -p analyzer-videotoolbox --all-targets -- -D warnings
 
   studio:
@@ -115,6 +115,7 @@ jobs:
           check_deps analyzer-gpui "$HARDWARE_DISPLAY" --target "$MAC_TARGET" --no-default-features
           check_deps analyzer-gpui "$HARDWARE_DISPLAY" --target x86_64-unknown-linux-gnu
           check_deps analyzer-videotoolbox 'analyzer-(app|decode|runtime|gpui|live|tui)|gpui' --target "$MAC_TARGET"
+          check_deps analyzer-videotoolbox 'objc2(-[^ ]+)?|analyzer-(core|inputs|playback)' --target x86_64-unknown-linux-gnu --depth 1
           ANALYZER_BACKENDS='analyzer-(inputs|decode|live|gpui)|codec-[a-z0-9-]+|[a-z0-9-]+-(formats|adapter|client)|media-core|stream-center|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|opus|symphonia-codec-[a-z0-9-]+'
           for crate in analyzer-core analyzer-app analyzer-playback analyzer-runtime; do
             check_deps "$crate" "$ANALYZER_BACKENDS"

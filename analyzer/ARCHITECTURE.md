@@ -757,6 +757,14 @@ mapping for the SDR preview. Probes and thumbnails use the same conversion.
 Keep conflicting declarations visible and flag unsupported transforms as
 approximate. Never feed display-mapped RGB into sample or filter analysis.
 
+For MP4 display, resolve the signal at the indexed picture even when the
+platform reports different colour tags. The macOS backend requests 8- or
+10-bit bi-planar images and holds both Core Video texture views until Metal
+completes the conversion. The GPU writes a size-bounded BGRA image. Only a
+copy of that image crosses the worker boundary. Any failure discards the
+resume point and leaves the native path available. The backend never
+publishes a decoded sample or an analysis result.
+
 **Provenance.** Distinguish parsed fields with byte or bit spans, codec-derived
 state, decoder observations and computed measurements. A derived value can link
 to its owning slice and inputs. Only a recorded span can highlight exact bits.

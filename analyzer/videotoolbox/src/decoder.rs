@@ -6,11 +6,11 @@ use std::{
     sync::{Mutex, Once},
 };
 
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString, CFType};
 use objc2_core_media::{CMTime, CMVideoFormatDescription};
 use objc2_core_video::{
-    CVImageBuffer, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelFormatType_32BGRA,
+    CVImageBuffer, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+    kCVPixelBufferPixelFormatTypeKey,
 };
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord,
@@ -64,14 +64,15 @@ impl Decoder {
                 &[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder],
                 &[CFBoolean::new(true)],
             );
-            let pixel = CFNumber::new_i32(kCVPixelFormatType_32BGRA as i32);
+            let pixel = super::surface::formats();
             let surface = CFDictionary::<CFString, CFType>::empty();
             let attrs = CFDictionary::<CFString, CFType>::from_slices(
                 &[
                     kCVPixelBufferPixelFormatTypeKey,
                     kCVPixelBufferIOSurfacePropertiesKey,
+                    kCVPixelBufferMetalCompatibilityKey,
                 ],
-                &[&pixel, &surface],
+                &[&pixel, &surface, CFBoolean::new(true)],
             );
             VTDecompressionSession::create(
                 None,

@@ -28,12 +28,8 @@ impl Source {
     fn new(matrix: YuvMatrix, depth: u8) -> Self {
         let max = ((1u32 << depth) - 1) as f32;
         let step = (1u32 << (depth - 8)) as f32;
-        let (kr, kb) = match matrix {
-            YuvMatrix::Identity => return Self::Gbr(1. / max),
-            YuvMatrix::Bt709 | YuvMatrix::Bt709Full => (0.2126, 0.0722),
-            YuvMatrix::Bt601 | YuvMatrix::Bt601Full => (0.299, 0.114),
-            YuvMatrix::Bt2020 | YuvMatrix::Bt2020Full => (0.2627, 0.0593),
-            YuvMatrix::Smpte240 | YuvMatrix::Smpte240Full => (0.212, 0.087),
+        let Some((kr, kb)) = matrix.luma_weights() else {
+            return Self::Gbr(1. / max);
         };
         let (black, white, excursion) = if matrix.full_range() {
             (0., max, max)

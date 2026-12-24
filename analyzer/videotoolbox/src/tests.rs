@@ -7,6 +7,13 @@ use analyzer_playback::{Playback, display::DisplayBounds};
 use super::{create, source::Request};
 
 #[test]
+fn compile_the_preview_pipeline_when_a_device_is_available() {
+    if objc2_metal::MTLCreateSystemDefaultDevice().is_some() {
+        super::metal::Converter::new().unwrap();
+    }
+}
+
+#[test]
 fn replay_is_bound_to_the_source_revision_and_validated_before_submission() {
     let bytes = include_bytes!("../../decode/tests/vp9-422.mp4");
     let open = || Inputs::from_bytes("movie.mp4", bytes.as_slice().into(), None).unwrap();
@@ -121,5 +128,70 @@ fn hardware_avc_seek_matches_continuous_output() {
             .unwrap()
             .into_bgra();
         assert_eq!(seek, pictures[i], "seek to record {}", id.0);
+    }
+}
+
+// Same source codes as the native preview suite. The MP4 sample
+// description says PQ but the active SPS identifies HLG.
+#[test]
+fn display_uses_the_indexed_signal_even_when_the_container_disagrees() {
+    let session = Inputs::from_bytes(
+        "movie.mp4",
+        include_bytes!("contradict.mp4").as_slice().into(),
+        None,
+    )
+    .unwrap();
+    let request = Request::new(&session, FrameId(1)).unwrap();
+    let color = request.color();
+    assert_eq!(
+        color.mapping(),
+        analyzer_playback::DisplayMapping::Bt2020Hlg
+    );
+    assert_eq!(color.container().unwrap().transfer, Some(16));
+    assert!(color.conflicting());
+}
+
+#[test]
+#[ignore = "requires Metal and hardware HEVC Main 10"]
+fn metal_hdr_surfaces_match_native_probes_through_resize_seek_and_cancel() {
+    let playback = Playback::default().with_display(create);
+    let mut cursor = playback.display();
+    for (bytes, grey, patch) in [
+        (
+            include_bytes!("../../decode/tests/nclx-hevc.mp4").as_slice(),
+            131,
+            [116, 118, 196],
+        ),
+        (
+            include_bytes!("contradict.mp4").as_slice(),
+            102,
+            [98, 99, 125],
+        ),
+    ] {
+        let session = Inputs::from_bytes("movie.mp4", bytes.into(), None).unwrap();
+        let mut original = None;
+        for n in [64, 16, 64] {
+            let bounds = DisplayBounds::new(n, n);
+            let record = FrameId(1);
+            let (w, h, bgra) = cursor
+                .render(&session, record, bounds, || false)
+                .unwrap()
+                .into_bgra();
+            assert_eq!((w, h), (n, n));
+            for (x, y, target) in [(w / 2, 0, [grey; 3]), (7 * w / 8, h / 2, patch)] {
+                let offset = (y * w + x) as usize * 4;
+                assert_eq!(bgra[offset + 3], 255);
+                for (v, expect) in bgra[offset..offset + 3].iter().zip(target) {
+                    assert!(v.abs_diff(expect) <= 1, "{v} vs {expect}");
+                }
+            }
+            if n == 64 {
+                if let Some(last) = original.take() {
+                    assert_eq!(bgra, last);
+                }
+                original = Some(bgra);
+            }
+            assert!(cursor.render(&session, record, bounds, || true).is_none());
+        }
     }
 }

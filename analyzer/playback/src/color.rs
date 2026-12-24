@@ -98,6 +98,11 @@ impl ColorConversion {
     }
 
     pub fn matrix(self) -> YuvMatrix {
+        self.matrix_with_default_range(false)
+    }
+
+    /// The surface format may supply a range when neither input did.
+    pub fn matrix_with_default_range(self, full: bool) -> YuvMatrix {
         let signal = self.effective();
         let default = match self.default_matrix {
             DefaultMatrix::Bt601 => 6,
@@ -108,7 +113,7 @@ impl ColorConversion {
             .filter(|&id| id != 2)
             .and_then(|v| u8::try_from(v).ok())
             .unwrap_or(default);
-        YuvMatrix::from_cicp(code, signal.full_range.unwrap_or(false))
+        YuvMatrix::from_cicp(code, signal.full_range.unwrap_or(full))
     }
 
     pub fn mapping(self) -> DisplayMapping {

@@ -89,6 +89,8 @@ ring = "0.17.14"
 rustix = { version = "1.1", features = ["fs"] }
 semver = "1.0"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false }
 objc2-core-media = { version = "0.3.2", default-features = false }

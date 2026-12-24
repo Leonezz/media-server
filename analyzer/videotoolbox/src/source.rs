@@ -57,6 +57,22 @@ fn intact(frame: &MediaFrame) -> bool {
 }
 
 impl<'a> Request<'a> {
+    pub fn color(&self) -> analyzer_playback::ColorConversion {
+        use analyzer_playback::{ColorConversion, DefaultMatrix};
+        let default = match &self.key.format {
+            b"avc1" | b"avc3" | b"hvc1" | b"hev1" => DefaultMatrix::Bt709,
+            _ => DefaultMatrix::Bt601,
+        };
+        // Core Video can substitute the container's transfer function even
+        // when the coded SPS names a different one. Resolve by record here.
+        let coded =
+            analyzer_inputs::indexed_video_color(self.session, self.target).unwrap_or_default();
+        ColorConversion::new(coded, default).with_container(analyzer_inputs::ingest::video_color(
+            self.session,
+            self.target,
+        ))
+    }
+
     pub fn new(session: &'a AnalysisSession, target: FrameId) -> Option<Self> {
         let frame = session.frame(target)?;
         let description = session.mp4_description(target)?;
