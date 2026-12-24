@@ -15,7 +15,7 @@ use analyzer_core::{AnalysisSession, InputFormat};
 use analyzer_inputs::VideoInput;
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
-    http::native::NativeHttp1Backend,
+    http::{native::NativeHttp1Backend, redact_url_for_debug},
     sink::{ClientControl, SequencedMediaFrame, SessionOptions},
     tap::{
         HttpBodyKind, ManifestKind, TapBoxPosition, TapEvent, TapHandshakeEvent, TapQosEvent,
@@ -645,7 +645,8 @@ impl LiveCaptureHandle {
             return Err(LiveCaptureError::MissingHost);
         }
         let moq_verification = drivers::moq_verification(protocol, options.moq_cert_sha256)?;
-        let display_name = redact_url(&url);
+        let display_name = redact_url_for_debug(&parsed_url);
+        let start = (driver.prepare)(url, parsed_url)?;
         let accumulator = LiveSessionAccumulator::new(display_name.clone(), format);
         // Reconstructed inputs (e.g. FLV) already carry a header before
         // connecting. Charge it before handing ownership to the pull task.
@@ -672,9 +673,7 @@ impl LiveCaptureHandle {
         let rt = runtime().ctx(LiveCaptureError::Runtime, |error| {
             frame!("capture.runtime").with_reason(error.diagnostic())
         })?;
-        let worker = rt.spawn((driver.run)(Pull {
-            url,
-            parsed_url,
+        let worker = rt.spawn(start(Pull {
             strip: options.strip_transport,
             moq_verification,
             feed: feed.clone(),
@@ -1151,6 +1150,48 @@ mod tests {
         let session = live.snapshot().unwrap();
         assert_eq!(session.source.as_slice(), &raw);
         assert_eq!(session.frames.len() + session.sub_units.len(), 2);
+    }
+
+    #[test]
+    fn invalid_endpoints_fail_before_capture_admission() {
+        use analyzer_inputs::protocols::{MOQ, RTSP};
+        use moq_client::errors::MoqClientError;
+        use rtsp_client::errors::RtspClientError;
+
+        for (url, protocol) in [
+            ("moqt://127.0.0.1:0/moq/live/PRIVATE", MOQ),
+            ("wt://127.0.0.1/moq/PRIVATE", MOQ),
+            ("https://127.0.0.1/moq/live/PRIVATE/../demo", MOQ),
+            ("rtsp://viewer:PRIVATE@127.0.0.1:0/live/demo", RTSP),
+            ("rtsps://viewer:PRIVATE@127.0.0.1/live/demo#PRIVATE", RTSP),
+        ] {
+            let selected = Some(protocol);
+            assert_eq!(resolve_protocol(url, selected).unwrap().0, protocol);
+            let error = LiveCaptureHandle::start_with_options(
+                url,
+                CaptureOptions {
+                    protocol: selected,
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("an invalid endpoint must never return a capture handle");
+            assert!(matches!(error, LiveCaptureError::InvalidUrl(_)));
+            if protocol == MOQ {
+                assert!(matches!(
+                    find_source::<MoqClientError>(&error),
+                    Some(MoqClientError::InvalidUrl(_))
+                ));
+            } else {
+                assert!(matches!(
+                    find_source::<RtspClientError>(&error),
+                    Some(RtspClientError::InvalidUrl(_))
+                ));
+            }
+            let diagnostic = format!("{error:?} {error} {}", error.public_message());
+            assert!(!diagnostic.contains("PRIVATE"));
+            assert!(!diagnostic.contains(url));
+        }
     }
 
     #[test]

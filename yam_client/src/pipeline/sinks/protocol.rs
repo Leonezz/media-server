@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use client_utils::{
-    http::{DefaultHttpBackend, redact_url, redact_url_for_debug},
+    http::{DefaultHttpBackend, redact_url_for_debug},
     sink::{ClientControl, SessionOptions},
 };
 use cmaf_client::client::{CmafClient, CmafClientConfig};
@@ -12,13 +12,9 @@ use moq_client::{
 };
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
-use rtsp_client::{
-    client::{RtspClient, RtspClientConfig},
-    url::RtspTargetUrl,
-};
+use rtsp_client::client::{RtspClient, RtspClientConfig};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 use webrtc_client::client::{
     WebRtcClient, WebRtcClientConfig, WebRtcControl, WhipProbe, WhipPublishSpec,
 };
@@ -36,15 +32,15 @@ use crate::{
     },
     tap::ClientTap,
     target::{
-        ProtocolKind, build_client_auth, build_http_config, build_moq_cert_verification,
-        build_tls_config, discover_moq_hashes, map_ice_policy, map_moq_underlay,
-        map_rtsp_transport, parse_headers, parse_ice_servers,
+        Direction, Endpoint, PreparedTarget, build_client_auth, build_http_config,
+        build_moq_cert_verification, build_tls_config, discover_moq_hashes, map_ice_policy,
+        map_rtsp_transport, moq_underlay_and_report_kind, parse_headers, parse_ice_servers,
     },
 };
 
 crate::cli::debug_options!(
     ProtocolPushConfig,
-    protocol,
+    target,
     rtsp_transport,
     ice_policy,
     moq_underlay,
@@ -53,8 +49,7 @@ crate::cli::debug_options!(
 
 #[derive(Clone)]
 pub struct ProtocolPushConfig {
-    pub url: String,
-    pub protocol: ProtocolKind,
+    pub target: PreparedTarget,
     pub global: GlobalOpts,
     pub rtsp_transport: RtspTransportMode,
     pub ice_policy: IcePolicyChoice,
@@ -87,8 +82,8 @@ pub fn spawn_protocol_push_sink(
             ..Default::default()
         };
 
-        match cfg.protocol {
-            ProtocolKind::Rtmp => {
+        match cfg.target.endpoint {
+            Endpoint::Rtmp(ref url) => {
                 let mut client_cfg = RtmpClientConfig {
                     session,
                     connect_timeout: cfg.global.connect_timeout,
@@ -102,11 +97,11 @@ pub fn spawn_protocol_push_sink(
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = RtmpClient::new(client_cfg)
                     .with_tap(tap)
-                    .push(&cfg.url, &mut frame_rx, Some(&mut ctrl_rx))
+                    .push(url, &mut frame_rx, Some(&mut ctrl_rx))
                     .await?;
                 Ok(SinkReport {
                     kind: "rtmp-push".into(),
-                    target: Some(redact_url(&cfg.url)),
+                    target: Some(cfg.target.display),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.total_tx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -117,8 +112,7 @@ pub fn spawn_protocol_push_sink(
                     })),
                 })
             }
-            ProtocolKind::Rtsp => {
-                let target = RtspTargetUrl::parse(&cfg.url)?;
+            Endpoint::Rtsp(target) => {
                 let mut client_cfg = RtspClientConfig {
                     session,
                     connect_timeout: cfg.global.connect_timeout,
@@ -138,7 +132,7 @@ pub fn spawn_protocol_push_sink(
                     .await?;
                 Ok(SinkReport {
                     kind: "rtsp-push".into(),
-                    target: Some(redact_url(&cfg.url)),
+                    target: Some(cfg.target.display),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.total_tx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -150,7 +144,7 @@ pub fn spawn_protocol_push_sink(
                     })),
                 })
             }
-            ProtocolKind::Whip => {
+            Endpoint::Whip(ref url) => {
                 let http = build_http_config(&cfg.global)?;
                 let ice_servers = parse_ice_servers(&cfg.ice_servers)?;
                 let client_cfg = WebRtcClientConfig {
@@ -166,7 +160,7 @@ pub fn spawn_protocol_push_sink(
                 let report = if cfg.simulcast.is_empty() && cfg.ice_restart_after.is_none() {
                     let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
                     let _stopper = spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
-                    client.push_with_probe(&cfg.url, frame_rx, Some(ctrl_rx), WhipProbe {
+                    client.push_with_probe(url, frame_rx, Some(ctrl_rx), WhipProbe {
                         keyframe_request_tx: cfg.keyframe_tx,
                         ..Default::default()
                     }).await?
@@ -210,13 +204,13 @@ pub fn spawn_protocol_push_sink(
                         ..Default::default()
                     };
                     with_controls(
-                        client.push_with_spec(&cfg.url, spec, frame_rx, Some(ctrl_rx)),
+                        client.push_with_spec(url, spec, frame_rx, Some(ctrl_rx)),
                         ctrl_tx, controls,
                     ).await?
                 };
                 Ok(SinkReport {
                     kind: "whip-push".into(),
-                    target: Some(redact_url(&cfg.url)),
+                    target: Some(cfg.target.display),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.bytes_sent,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -224,7 +218,7 @@ pub fn spawn_protocol_push_sink(
                     detail: None,
                 })
             }
-            ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
+            Endpoint::Moq(target) => {
                 let discovered = tokio::select! {
                     _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
                     result = discover_moq_hashes(&cfg.global) => result?,
@@ -234,9 +228,12 @@ pub fn spawn_protocol_push_sink(
                     MoqPublishModeChoice::Publish => MoqPublishMode::PublishTracks,
                     MoqPublishModeChoice::Announce => MoqPublishMode::PublishNamespace,
                 };
+                let (underlay, kind) = moq_underlay_and_report_kind(
+                    cfg.moq_underlay, &target, Direction::Push,
+                );
                 let client_cfg = MoqClientConfig {
                     session,
-                    underlay: map_moq_underlay(cfg.moq_underlay, cfg.protocol),
+                    underlay,
                     cert_verification,
                     auth: cfg.global.bearer.as_ref().map(|t| {
                         moq_formats::transport::params::AuthToken::UseValue {
@@ -253,15 +250,12 @@ pub fn spawn_protocol_push_sink(
                 let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let client = MoqClient::new(client_cfg).with_tap(tap);
-                let report = client.push_with_keyframe_notify(
-                    &cfg.url, frame_rx, Some(ctrl_rx), cfg.keyframe_tx,
+                let report = client.push_target(
+                    target, frame_rx, Some(ctrl_rx), cfg.keyframe_tx,
                 ).await?;
                 Ok(SinkReport {
-                    kind: match cfg.protocol {
-                        ProtocolKind::MoqWebTransport => "moq-wt-push".into(),
-                        _ => "moq-quic-push".into(),
-                    },
-                    target: Some(redact_url(&cfg.url)),
+                    kind: kind.into(),
+                    target: Some(cfg.target.display),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.bytes_sent,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -269,7 +263,7 @@ pub fn spawn_protocol_push_sink(
                     detail: None,
                 })
             }
-            ProtocolKind::Cmaf => {
+            Endpoint::Cmaf(ref url) => {
                 let mut http = build_http_config(&cfg.global)?;
                 http.connect_timeout = cfg.global.connect_timeout;
                 let client_cfg = CmafClientConfig {
@@ -279,17 +273,16 @@ pub fn spawn_protocol_push_sink(
                     extra_headers: parse_headers(&cfg.global.headers)?,
                     ..Default::default()
                 };
-                let url = Url::parse(&cfg.url)?;
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
                 let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = CmafClient::<DefaultHttpBackend>::new(client_cfg)
                     .with_tap(tap)
-                    .push(&url, &mut frame_rx, Some(&mut ctrl_rx))
+                    .push(url, &mut frame_rx, Some(&mut ctrl_rx))
                     .await?;
                 Ok(SinkReport {
                     kind: "cmaf-push".into(),
-                    target: Some(redact_url(&cfg.url)),
+                    target: Some(cfg.target.display),
                     frames_consumed: report.frames_published,
                     bytes_sent: report.bytes_sent,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -301,14 +294,13 @@ pub fn spawn_protocol_push_sink(
                     })),
                 })
             }
-            ProtocolKind::HttpFlv
-            | ProtocolKind::Httpfmp4
-            | ProtocolKind::Hls
-            | ProtocolKind::Dash
-            | ProtocolKind::Whep => Err(ClientError::InvalidArgument(format!(
-                "{:?} is a playback protocol and cannot be used as a push sink",
-                cfg.protocol
-            ))),
+            Endpoint::HttpFlv(_)
+            | Endpoint::Httpfmp4(_)
+            | Endpoint::Hls(_)
+            | Endpoint::Dash(_)
+            | Endpoint::Whep(_) => Err(ClientError::InvalidArgument(
+                "a playback protocol cannot be used as a push sink".into(),
+            )),
         }
         .map(SinkCompletion::Complete)
     });

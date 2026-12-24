@@ -2161,7 +2161,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
             },
         },
         tap::ClientTap,
-        target::ProtocolKind,
+        target::{Direction, PreparedTarget, ProtocolKind},
     };
 
     let srv = TestServer::start().await;
@@ -2350,8 +2350,12 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
         let keyframe_tx = src.keyframe_tx.clone();
         let sink = spawn_protocol_push_sink(
             ProtocolPushConfig {
-                url: case.push_url.clone(),
-                protocol: case.push_proto,
+                target: PreparedTarget::parse(
+                    &case.push_url,
+                    Some(case.push_proto),
+                    Direction::Push,
+                )
+                .unwrap(),
                 global: global.clone(),
                 rtsp_transport: RtspTransportMode::Tcp,
                 ice_policy: IcePolicyChoice::UdpAndTcp,
@@ -2434,8 +2438,12 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
         let pull_cancel = CancellationToken::new();
         let pull_src = spawn_protocol_pull_source(
             ProtocolPullConfig {
-                url: case.pull_url.clone(),
-                protocol: case.pull_proto,
+                target: PreparedTarget::parse(
+                    &case.pull_url,
+                    Some(case.pull_proto),
+                    Direction::Pull,
+                )
+                .unwrap(),
                 global: global.clone(),
                 rtsp_transport: RtspTransportMode::Tcp,
                 whep_mode: WhepModeChoice::ClientOffer,

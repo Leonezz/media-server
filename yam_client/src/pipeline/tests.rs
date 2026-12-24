@@ -926,7 +926,7 @@ fn protocol_pull_and_push_reject_invalid_timeouts_upfront() {
             sinks::protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
             sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
         },
-        target::ProtocolKind,
+        target::{Direction, PreparedTarget},
     };
 
     for bad in [Duration::ZERO, Duration::MAX] {
@@ -936,8 +936,12 @@ fn protocol_pull_and_push_reject_invalid_timeouts_upfront() {
                 ..GlobalOpts::default()
             };
             let cfg = ProtocolPullConfig {
-                url: "rtmp://127.0.0.1:1935/live/demo".into(),
-                protocol: ProtocolKind::Rtmp,
+                target: PreparedTarget::parse(
+                    "rtmp://127.0.0.1:1935/live/demo",
+                    None,
+                    Direction::Pull,
+                )
+                .unwrap(),
                 global,
                 rtsp_transport: RtspTransportMode::Tcp,
                 whep_mode: WhepModeChoice::ClientOffer,
@@ -965,8 +969,8 @@ fn protocol_pull_and_push_reject_invalid_timeouts_upfront() {
             ..GlobalOpts::default()
         };
         let push_cfg = ProtocolPushConfig {
-            url: "rtsp://127.0.0.1:8554/live/demo".into(),
-            protocol: ProtocolKind::Rtsp,
+            target: PreparedTarget::parse("rtsp://127.0.0.1:8554/live/demo", None, Direction::Push)
+                .unwrap(),
             global,
             rtsp_transport: RtspTransportMode::Tcp,
             ice_policy: IcePolicyChoice::UdpAndTcp,
