@@ -2,7 +2,7 @@
 //! output against its original PTS, including pictures discarded as preroll.
 use std::collections::BTreeMap;
 
-use analyzer_core::{AnalysisSession, FrameId, FrameKind};
+use analyzer_core::{AnalysisSession, FrameId, presentation::Restart};
 use analyzer_display_source::{H26x420, Request, Sample};
 use analyzer_playback::{ColorConversion, display::PlaneFormat};
 
@@ -152,7 +152,7 @@ impl<'a> Batch<'a> {
                     Some(v) => Some(stamp(v)?),
                     None => None,
                 },
-                key: session.frame(id)?.kind == FrameKind::VideoKey,
+                key: session.presentation().restart(id) == Restart::Candidate,
             });
         }
         if !(1..=MAX_PICTURES).contains(&retained) {
@@ -171,6 +171,7 @@ impl<'a> Batch<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use analyzer_core::FrameKind;
     use analyzer_inputs::Inputs;
     use std::path::PathBuf;
 

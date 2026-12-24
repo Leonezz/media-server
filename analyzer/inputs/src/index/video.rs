@@ -6,7 +6,8 @@ use super::{parameters, references};
 use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
 use analyzer_core::{
     AnalyzerResult, FrameId, Key, RecordContext, ReferenceLists, TrackId, VideoAnalyzer,
-    ViewDescriptor, ViewKind, presentation::PresentationIndex,
+    ViewDescriptor, ViewKind,
+    presentation::{PresentationIndex, Restart},
 };
 use imbl::HashMap;
 
@@ -133,7 +134,20 @@ impl VideoAnalyzer for NalVideo {
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<Option<FrameId>> {
         self.configs.record(graph, record)?;
-        Ok(self.lists.observe(record, graph))
+        let recovered = self.lists.observe(record, graph);
+        // A container key flag remains visible on the source record. An
+        // active reference to an earlier picture rules out a cold restart.
+        let id = record.frame.id;
+        if graph.restart(id) == Restart::Candidate
+            && self
+                .lists
+                .references
+                .picture(id)
+                .is_some_and(|picture| picture.slots().flatten().any(|&source| source < id))
+        {
+            graph.set_restart(id, Restart::Dependent);
+        }
+        Ok(recovered)
     }
     fn pending_start(&self, _: &PresentationIndex) -> Option<usize> {
         self.lists.fields.pending_start()
