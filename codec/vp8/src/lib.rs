@@ -251,7 +251,7 @@ mod tests {
         use wire_codec::WireInspect;
         let rec = VpCodecConfigurationRecord {
             profile: VpProfile::Profile0,
-            level: VpLevel::Undefined,
+            level: VpLevel::L1_0,
             bit_depth: VpBitDepth::Bit8,
             chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
             video_full_range_flag: true,
@@ -280,15 +280,22 @@ mod tests {
         assert_eq!(u8::from(VpProfile::try_from(2u8).unwrap()), 2);
         assert!(VpProfile::try_from(4u8).is_err());
         assert_eq!(u8::from(VpLevel::try_from(31u8).unwrap()), 31);
+        assert_eq!(VpLevel::estimate_for_picture(512, 72), VpLevel::L1_0);
+        assert_eq!(VpLevel::estimate_for_picture(768, 48), VpLevel::L1_1);
+        assert_eq!(VpLevel::estimate_for_picture(48, 768), VpLevel::L1_1);
         assert!(VpLevel::try_from(12u8).is_err());
-        let mut invalid = bare.to_vec();
-        invalid[1] = 255;
-        assert!(VpCodecConfigurationRecord::decode_exact(&invalid[..]).is_err());
-        let report = VpCodecConfigurationRecord::inspect_slice(&invalid);
-        assert!(report.parsed.is_err());
-        let level = report.tree.find_by_path("level").unwrap();
-        assert_eq!(level.status, wire_codec::NodeStatus::Invalid);
-        assert_eq!(level.span.byte_range(), 1..2);
+        // The old v1.0 "undefined" code is absent from the v1.1 table.
+        for code in [0, 255] {
+            let mut invalid = bare.to_vec();
+            invalid[1] = code;
+            assert!(VpCodecConfigurationRecord::decode_exact(&invalid[..]).is_err());
+            let report = VpCodecConfigurationRecord::inspect_slice(&invalid);
+            assert!(report.parsed.is_err());
+            let level = report.tree.find_by_path("level").unwrap();
+            assert_eq!(level.status, wire_codec::NodeStatus::Invalid);
+            assert_eq!(level.span.byte_range(), 1..2);
+            assert_eq!(level.value, wire_codec::SyntaxValue::UInt(code.into()));
+        }
         assert_eq!(u8::from(VpBitDepth::try_from(10u8).unwrap()), 10);
         assert!(VpBitDepth::try_from(9u8).is_err());
         assert_eq!(u8::from(VpChromaSubsampling::try_from(3u8).unwrap()), 3);
@@ -481,7 +488,7 @@ mod tests {
 
         let full_box = VpcCFullBox::from(VpCodecConfigurationRecord {
             profile: VpProfile::Profile0,
-            level: VpLevel::Undefined,
+            level: VpLevel::L1_0,
             bit_depth: VpBitDepth::Bit8,
             chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
             video_full_range_flag: true,

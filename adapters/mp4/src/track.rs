@@ -706,12 +706,22 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             };
             // A malformed description has no truthful decoder declaration.
             let record = VpCodecConfigurationRecord::decode_vpcc_flexible(vpcc, codec).ok()?;
-            Some(format!(
-                "{prefix}.{:02}.{:02}.{:02}",
-                record.profile.as_u8(),
-                record.level.as_u8(),
-                record.bit_depth.as_u8()
-            ))
+            // A short codec string implicitly declares all five default color fields.
+            let defaults = VpCodecConfigurationRecord::from_codec_fields(
+                record.profile,
+                record.level,
+                record.bit_depth,
+            );
+            if record == defaults {
+                Some(format!(
+                    "{prefix}.{:02}.{:02}.{:02}",
+                    record.profile.as_u8(),
+                    record.level.as_u8(),
+                    record.bit_depth.as_u8()
+                ))
+            } else {
+                Some(format!("{prefix}.{record}"))
+            }
         }
         SampleEntry::Mp4a { esds, .. } => {
             let dc = esds.es_descriptor.decoder_config.as_ref()?;

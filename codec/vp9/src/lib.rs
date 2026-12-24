@@ -27,14 +27,14 @@ mod tests {
     };
 
     #[test]
-    fn vp09_fields_keep_zero_level_on_wire_and_distinguish_invalid_values() {
+    fn vp09_fields_preserve_declared_levels_and_distinguish_invalid_values() {
         use wire_codec::{BitHit, NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};
-        let valid = "vp09.00.00.08.00.01.01.01.00";
+        let valid = "vp09.00.31.08.00.01.01.01.00";
         let report = Vp09CodecStringParams::inspect_text(valid);
         let params = report.parsed.unwrap();
         assert_eq!(params, valid.parse().unwrap());
-        assert_eq!(params.level, crate::config::VpLevel::Undefined);
+        assert_eq!(params.level, crate::config::VpLevel::L3_1);
         assert_eq!(params.to_string(), &valid[5..]);
         let record = crate::config::VpCodecConfigurationRecord::from(params);
         assert_eq!(Vp09CodecStringParams::from(record), params);
@@ -49,7 +49,7 @@ mod tests {
         }
         assert_eq!(end, valid.len());
         let level = report.tree.find_by_path("level").unwrap();
-        assert_eq!(level.value, SyntaxValue::UInt(0));
+        assert_eq!(level.value, SyntaxValue::UInt(31));
         assert_eq!(level.span.byte_range(), 8..10);
         for (input, field, range, code) in [
             (
@@ -58,6 +58,7 @@ mod tests {
                 11..18,
                 "wire.invalid_integer",
             ),
+            ("vp09.00.00.08", "level", 8..10, "vpcc.level"),
             ("00.31", "bit_depth", 5..5, "wire.invalid_integer"),
             ("00.31.09", "bit_depth", 6..8, "vpcc.bit_depth"),
             (
@@ -97,10 +98,10 @@ mod tests {
         for (text, field) in [
             ("vp09.0.10.08", "profile"),
             ("vp09.00.255.08", "level"),
-            ("vp09.00.00.8", "bit_depth"),
-            ("vp09.00.00.08.00", "colour_primaries"),
-            ("vp09.00.00.08.00.01.01.01", "video_full_range_flag"),
-            ("vp09.00.00.08.00.01.01.01.0", "video_full_range_flag"),
+            ("vp09.00.31.8", "bit_depth"),
+            ("vp09.00.31.08.00", "colour_primaries"),
+            ("vp09.00.31.08.00.01.01.01", "video_full_range_flag"),
+            ("vp09.00.31.08.00.01.01.01.0", "video_full_range_flag"),
         ] {
             let report = Vp09CodecStringParams::inspect_text(text);
             assert!(report.parsed.is_err(), "{text}");
@@ -110,7 +111,12 @@ mod tests {
                 NodeStatus::Invalid
             );
         }
-        assert!("vp09.00.00.08".parse::<Vp09CodecStringParams>().is_ok());
+        let short = "vp09.00.31.08".parse::<Vp09CodecStringParams>().unwrap();
+        let explicit = "vp09.00.31.08.01.01.01.01.00"
+            .parse::<Vp09CodecStringParams>()
+            .unwrap();
+        assert_eq!(short, explicit);
+        assert_eq!(short.to_string(), "00.31.08.01.01.01.01.00");
     }
 
     #[test]

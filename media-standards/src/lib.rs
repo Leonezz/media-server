@@ -62,6 +62,15 @@ mod tests {
         assert_eq!(QUICKTIME.kind, DocumentKind::TechnicalNote);
         assert_eq!(IANA_RTP_PARAMETERS.kind, DocumentKind::Registry);
         assert_eq!(ETSI_TS_102_366_V141.kind, DocumentKind::Specification);
+        for (old, current) in [
+            (&VP_ISOBMFF_1_0, &VP_ISOBMFF_1_1),
+            (&ISO_14496_12_2022, &ISO_14496_12_2026),
+            (&ISO_23009_1_2022, &ISO_23009_1_2026),
+        ] {
+            assert_eq!(old.id, current.id);
+            assert_ne!(old.edition, current.edition);
+            assert_ne!(old.url, current.url);
+        }
         for doc in [&ID3V2_2, &ID3V2_3, &ID3V2_4] {
             assert_eq!(get(Publisher::Id3, "ID3v2", doc.edition), Some(doc));
         }

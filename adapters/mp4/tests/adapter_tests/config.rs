@@ -371,7 +371,10 @@ fn midstream_codec_reconfig_and_rfc6381_regressions() {
         btrt: None,
         visual_ext: VisualSampleExtensions::default(),
     };
-    assert_eq!(rfc6381_codec_string(&vp8).as_deref(), Some("vp08.00.10.08"));
+    assert_eq!(
+        rfc6381_codec_string(&vp8).as_deref(),
+        Some("vp08.00.10.08.00.01.01.01.00")
+    );
 
     let mp3_esds = EsdsBox::from_mpeg_audio(ObjectTypeIndication::Mpeg1Audio, 128_000).unwrap();
     let mp3_entry = SampleEntry::Mp4a {
@@ -656,7 +659,7 @@ fn vp_configuration_and_declaration_share_one_validated_record() {
         let source = entry(input);
         assert_eq!(
             rfc6381_codec_string(&source).as_deref(),
-            Some("vp09.00.31.08")
+            Some("vp09.00.31.08.00.01.01.01.00")
         );
         let DecodedTrackConfig::Video { config, .. } = decode_sample_entry(&source).unwrap() else {
             panic!("expected video");
@@ -669,6 +672,7 @@ fn vp_configuration_and_declaration_share_one_validated_record() {
     }
     for invalid in [
         full.slice(..7),
+        Bytes::from_static(&[0, 0, 0x82, 1, 1, 1, 0, 0]),
         Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0xa0, 1, 1, 1, 0, 0]),
         Bytes::from_static(&[0, 31, 0x84, 1, 1, 1, 0, 0]),
         Bytes::from_static(&[0, 31, 0x80, 1, 1, 0, 0, 0]),
@@ -698,7 +702,10 @@ fn vp9_profile_two_is_valid_only_under_its_own_sample_entry() {
             btrt: None,
             visual_ext: VisualSampleExtensions::default(),
         };
-        assert_eq!(rfc6381_codec_string(&vp9).as_deref(), Some("vp09.02.10.10"));
+        assert_eq!(
+            rfc6381_codec_string(&vp9).as_deref(),
+            Some("vp09.02.10.10.01.02.02.02.00")
+        );
         let DecodedTrackConfig::Video {
             codec: VideoCodecCommon::VP9,
             config,
