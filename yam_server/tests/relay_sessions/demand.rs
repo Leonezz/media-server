@@ -470,3 +470,131 @@ async fn moq_underlays_share_one_pull_and_count_sessions_not_track_aliases() {
         wt_view.tasks.shutdown()
     );
 }
+
+// The middle node sees only its own source and subscribers. The complete
+// topology is chosen here by the test, outside of all three relay owners.
+#[tokio::test]
+async fn a_rejoining_edge_reuses_the_parent_until_both_branches_go_idle() {
+    fn play_until<T>(
+        pull: &Pull,
+        viewer: &Node,
+        check: impl Future<Output = T>,
+    ) -> impl Future<Output = T> {
+        // Nested branches must not inline all of their protocol futures on
+        // the test thread's stack. Always await release before reusing a name.
+        let check = Box::pin(check);
+        async move {
+            let stop = CancellationToken::new();
+            let (result, value) =
+                tokio::join!(Box::pin(pull.run(&viewer.center, stop.clone())), async {
+                    let value = check.await;
+                    stop.cancel();
+                    value
+                });
+            assert_eq!(result.unwrap().end, SessionEnd::Stopped);
+            value
+        }
+    }
+
+    let (mut origin, mut middle) = (Node::new(), Node::new());
+    let (mut left, mut right) = (Node::new(), Node::new());
+    let (a, b) = (Node::new(), Node::new());
+    let mut parent = middle.on_demand(&origin.serve("rtmp", "in").await);
+    let shared = middle.serve("rtmp", "out").await;
+    let mut left_job = left.on_demand(&shared);
+    let mut right_job = right.on_demand(&shared);
+    let flv = Pull::try_new(&left.serve("http", "out").await, stream("out")).unwrap();
+    let rtmp = Pull::try_new(&right.serve("rtmp", "out").await, stream("out")).unwrap();
+    let publisher = origin.publish("in").await;
+
+    super::supervised::feed_until(&publisher, async {
+        origin.ready("in").await;
+        for job in [&parent, &left_job, &right_job] {
+            assert_eq!(job.snapshot().attempts, 0);
+            assert_eq!(job.demand(), Some(0));
+        }
+        let original = play_until(&rtmp, &b, async {
+            let (root, old_left, sibling) = play_until(&flv, &a, async {
+                tokio::join!(a.verify_media(), b.verify_media());
+                let root = middle.ready("out").await;
+                assert_eq!(root.subscriber_count, 2);
+                assert_eq!(parent.demand(), Some(2));
+                assert_eq!(parent.snapshot().attempts, 1);
+                assert_eq!(origin.ready("in").await.subscriber_count, 1);
+                (
+                    root.key(),
+                    left.ready("out").await.key(),
+                    right.ready("out").await.key(),
+                )
+            })
+            .await;
+
+            left_job
+                .wait_for(|s| s.phase == JobPhase::Dormant)
+                .await
+                .unwrap();
+            while parent.demand() != Some(1) {
+                sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(left_job.demand(), Some(0));
+            assert!(matches!(
+                left.center.describe(&stream("out")).await,
+                Err(StreamCenterError::StreamNotFound(_))
+            ));
+            b.verify_media().await;
+            assert_eq!(right.ready("out").await.key(), sibling);
+
+            play_until(&flv, &a, async {
+                tokio::join!(a.verify_media(), b.verify_media());
+                assert_ne!(left.ready("out").await.key(), old_left);
+                assert_eq!(right.ready("out").await.key(), sibling);
+                assert_eq!(middle.ready("out").await.key(), root);
+                assert_eq!(parent.demand(), Some(2));
+                assert_eq!(parent.snapshot().attempts, 1);
+                assert_eq!(left_job.snapshot().attempts, 2);
+                assert_eq!(right_job.snapshot().attempts, 1);
+                assert_eq!(origin.ready("in").await.subscriber_count, 1);
+            })
+            .await;
+            root
+        })
+        .await;
+        for job in [&mut left_job, &mut right_job, &mut parent] {
+            job.wait_for(|s| s.phase == JobPhase::Dormant)
+                .await
+                .unwrap();
+            assert_eq!(job.demand(), Some(0));
+        }
+        while origin.ready("in").await.subscriber_count != 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        // Once the whole path has drained, only the requested branch and
+        // the common parent may start a new generation.
+        play_until(&rtmp, &b, async {
+            b.verify_media().await;
+            assert_ne!(middle.ready("out").await.key(), original);
+            assert_eq!(parent.snapshot().attempts, 2);
+            assert_eq!(parent.demand(), Some(1));
+            assert_eq!(right_job.snapshot().attempts, 2);
+            assert_eq!(left_job.snapshot().phase, JobPhase::Dormant);
+            assert_eq!(left_job.snapshot().attempts, 2);
+        })
+        .await;
+        parent
+            .wait_for(|s| s.phase == JobPhase::Dormant)
+            .await
+            .unwrap();
+        assert_eq!(parent.demand(), Some(0));
+    })
+    .await;
+    publisher.close().await.unwrap();
+    tokio::join!(
+        origin.tasks.shutdown(),
+        middle.tasks.shutdown(),
+        left.tasks.shutdown(),
+        right.tasks.shutdown(),
+        a.tasks.shutdown(),
+        b.tasks.shutdown()
+    );
+}
