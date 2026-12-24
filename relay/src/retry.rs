@@ -54,6 +54,8 @@ fn transport(error: &ClientUtilsError) -> bool {
         }
         ClientUtilsError::Dial { source, .. } => transport(source),
         ClientUtilsError::HttpStatus { status, .. } => retry_status(*status),
+        ClientUtilsError::TlsHandshake(error) => interrupted_transport(error),
+        ClientUtilsError::HttpProtocol(error) => error.is_transport_interruption(),
         ClientUtilsError::Io(error) => interrupted_transport(error),
         ClientUtilsError::DialTimeout(_)
         | ClientUtilsError::DeliveryTimeout
@@ -70,12 +72,32 @@ impl RelayError {
         use RtmpClientError as Rtmp;
         use RtspClientError as Rtsp;
         use StreamCenterError as Center;
+        use cmaf_client::errors::CmafClientError as Cmaf;
+        use dash_client::errors::DashClientError as Dash;
+        use hls_client::errors::HlsClientError as Hls;
+        use httpfmp4_client::errors::HttpFmp4ClientError as Fmp4;
 
         match self {
             Self::Rtmp(Rtmp::ClientUtils(e))
             | Self::Rtsp(Rtsp::ClientUtils(e))
-            | Self::HttpFlv(Flv::ClientUtils(e)) => transport(e),
-            Self::HttpFlv(Flv::UnexpectedHttpStatus { status }) => retry_status(*status),
+            | Self::HttpFlv(Flv::ClientUtils(e))
+            | Self::HttpFmp4(Fmp4::ClientUtils(e))
+            | Self::Hls(Hls::ClientUtils(e))
+            | Self::Dash(Dash::ClientUtils(e)) => transport(e),
+            Self::Cmaf(error) => match error.upload_failure() {
+                Cmaf::ClientUtils(error) => transport(error),
+                Cmaf::UnexpectedHttpStatus { status } => *status == 409 || retry_status(*status),
+                Cmaf::Mp4Adapter(error) => error.requires_new_init(),
+                Cmaf::WriteStallTimeout(_) => true,
+                _ => false,
+            },
+            Self::HttpFlv(Flv::UnexpectedHttpStatus { status })
+            | Self::HttpFmp4(Fmp4::UnexpectedHttpStatus { status })
+            | Self::Hls(Hls::UnexpectedHttpStatus { status })
+            | Self::Dash(Dash::UnexpectedHttpStatus { status }) => retry_status(*status),
+            Self::HttpFmp4(Fmp4::Mp4Adapter(error))
+            | Self::Dash(Dash::Mp4Adapter(error))
+            | Self::Hls(Hls::Mp4Adapter(error)) => error.is_truncated_fragment(),
             Self::Rtsp(Rtsp::Datagram(error)) => interrupted_transport(error),
             Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
             Self::Rtmp(Rtmp::Io(error)) | Self::Rtsp(Rtsp::Io(error)) => {
@@ -97,6 +119,11 @@ impl RelayError {
                 | Rtsp::PublicationProbeLimit { .. },
             )
             | Self::HttpFlv(Flv::ReadIdleTimeout(_) | Flv::UnexpectedEof { .. })
+            | Self::HttpFmp4(Fmp4::ReadIdleTimeout(_))
+            | Self::Hls(
+                Hls::ReadIdleTimeout(_) | Hls::MissingSegment { .. } | Hls::MissingPart { .. },
+            )
+            | Self::Dash(Dash::ReadIdleTimeout(_) | Dash::MissingSegment { .. })
             | Self::Center(
                 Center::Busy
                 | Center::StreamNotFound(_)
@@ -121,7 +148,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn udp_interruption_retains_its_io_cause_and_permanent_errors_stop() {
+    fn udp_and_tls_interruption_retain_the_io_cause_and_permanent_errors_stop() {
         use std::io::{Error, ErrorKind};
         use yams_diagnostics::{ResultExt, find_source};
         for (kind, retry) in [
@@ -130,6 +157,10 @@ mod tests {
             (ErrorKind::InvalidData, false),
             (ErrorKind::PermissionDenied, false),
         ] {
+            let tls = Err::<(), _>(Error::from(kind))
+                .at(ClientUtilsError::TlsHandshake)
+                .unwrap_err();
+            assert_eq!(transport(&tls), retry);
             let source = Err::<(), _>(Error::from(kind))
                 .at(RtspClientError::Datagram)
                 .unwrap_err();
@@ -156,6 +187,19 @@ mod tests {
         delay.record_progress(Duration::ZERO);
         assert!(delay.next() <= Duration::from_millis(500));
         assert_eq!(delay.log_count(), Some(1));
+    }
+
+    #[test]
+    fn a_publish_conflict_is_retryable_only_for_ingest() {
+        let cmaf = |status| {
+            RelayError::Cmaf(cmaf_client::errors::CmafClientError::UnexpectedHttpStatus { status })
+        };
+        assert!(cmaf(409).retryable());
+        assert!(!cmaf(403).retryable());
+        assert!(
+            !RelayError::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status: 409 })
+                .retryable()
+        );
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Trusted local configuration only. Clients cannot select an outbound URL.
 use serde::Deserialize;
 use stream_relay::{
-    Direction, EndpointOptions, MAX_JOBS, Protocol, Pull, Push, RelayPlan, RtspTransportPreference,
-    Transfer,
+    CmafMethod, Direction, EndpointOptions, MAX_JOBS, Protocol, Pull, Push, RelayPlan,
+    RtspTransportPreference, Transfer,
 };
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, reason};
@@ -40,6 +40,7 @@ struct JobInput {
     url: String,
     protocol: Option<Protocol>,
     rtsp_transport: Option<RtspTransport>,
+    cmaf_method: Option<CmafMethod>,
 }
 
 impl RawAppConfig {
@@ -70,6 +71,7 @@ impl RawAppConfig {
             let options = EndpointOptions {
                 protocol: input.protocol,
                 rtsp_transport: input.rtsp_transport.map(Into::into),
+                cmaf_method: input.cmaf_method,
             };
             let transfer = match input.direction {
                 Direction::Pull => {

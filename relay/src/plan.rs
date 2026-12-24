@@ -67,11 +67,15 @@ impl Transfer {
             Self::Pull(pull) => match &pull.remote {
                 Source::Rtmp(target) => Remote::rtmp(target),
                 Source::Rtsp(target) => Remote::rtsp(target),
-                Source::HttpFlv(url) => Remote::http(url),
+                Source::HttpFlv(url)
+                | Source::HttpFmp4(url)
+                | Source::Hls(url)
+                | Source::Dash(url) => Remote::http(url),
             },
             Self::Push(push) => match &push.remote {
                 Destination::Rtmp(target) => Remote::rtmp(target),
                 Destination::Rtsp(target) => Remote::rtsp(target),
+                Destination::Cmaf(url, _) => Remote::http(url),
             },
         }
     }
@@ -294,6 +298,35 @@ mod tests {
             plan.check_listener("127.0.0.1:8555".parse().unwrap())
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn http_writers_compare_decoded_segments_but_preserve_escaped_separators() {
+        let push = |key: &str, url: &str| {
+            Transfer::Push(
+                Push::try_with_options(
+                    StreamIdentifier::new("live".into(), key.into()).unwrap(),
+                    url,
+                    crate::EndpointOptions {
+                        protocol: Some(crate::Protocol::Cmaf),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let plan = |other| {
+            RelayPlan::try_new(vec![
+                ("one".into(), push("one", "https://host/live/camera?sig=a")),
+                ("two".into(), push("two", other)),
+            ])
+        };
+        assert!(matches!(
+            plan("https://HOST:443/live/%63amera?sig=b"),
+            Err(PlanError::DuplicateTarget)
+        ));
+        assert!(plan("https://host/live%2Fcamera").is_ok());
+        assert!(plan("https://host/live/%2563amera").is_ok());
     }
 
     #[test]

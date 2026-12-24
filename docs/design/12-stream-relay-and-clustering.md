@@ -144,11 +144,27 @@ url = "rtmp://127.0.0.1:31935/live/out"
 通过 `yam_server --config <path>` 选用配置文件。[INI 示例](../../config/config.example.ini)使用 `[relay]` 下的 `jobs` JSON 数组。环境变量 `YAM_RELAY_JOBS` 接受同一组 JSON 对象，整体覆盖文件中的任务，`[]` 停用全部任务。配置变更在重启后生效。仅运行中继也可关闭所有监听入口，仍需设置准入模式。
 
 - 每个对象都需要 `id`、`direction`、`app`、`stream`、`url`。app 和 stream 始终指本地。可显式指定 `protocol`，与 URL 或方向冲突会在启动前拒绝。省略时按 URL 识别 RTMP(S)、RTSP(S)，拉取 HTTP(S) 时默认按 HTTP-FLV 处理。RTMP、RTSP 支持双向。静态 Push 用默认播放策略。TLS 依赖客户端的证书校验。
-- RTSP 两个方向都可指定 `rtsp_transport = "tcp"`（默认交错 TCP）、`"udp"`（单播 RTP/RTCP）或 `"udp-fallback-tcp"`（优先 UDP，SETUP 遇到 461 时回退，拉流还处理 UDP 首包超时）。其他协议不接受该字段。RTSP 转推在首个音视频样本到达后探测轨道，再执行 ANNOUNCE、SETUP、RECORD。目标发出的 PLI 和 FIR 经当前订阅回传，重复请求合并。
+- HTTP(S) 拉流可选 `protocol = "httpflv"`、`"httpfmp4"`、`"hls"` 或 `"dash"`。清单和分片由相应客户端处理，使用其直播与低延迟默认策略及子资源访问范围。不会根据扩展名猜测清单类型。
+- CMAF 转推须明确设置 `protocol = "cmaf"`，可选 `cmaf_method = "post"`（默认）或 `"put"`。收到带配置的音频样本或有同层配置的视频关键帧后才发起上传。订阅已完成选层，等价配置的 RID 切换沿用当前视频轨。新增轨道或样本描述变化时，常驻任务重新上传初始化段。本地源结束后排空分片并等待最终 2xx。上传尚未完成时出现的早期 2xx 视作失败。
+- RTSP 两个方向都可指定 `rtsp_transport = "tcp"`（默认交错 TCP）、`"udp"`（单播 RTP/RTCP）或 `"udp-fallback-tcp"`（优先 UDP，SETUP 遇到 461 时回退，拉流还处理 UDP 首包超时）。其他协议不接受该字段。RTSP 转推在首个音视频样本到达后探测轨道，再执行 ANNOUNCE、SETUP、RECORD。目标发出的 PLI 和 FIR 经当前订阅回传，重复请求合并。新增未声明轨道时，常驻转推重新探测并执行 ANNOUNCE。播放前发布代次或协商版本已变化时，YAMS 返回 503，让拉流端重新执行 DESCRIBE。
 - 单节点最多 64 个任务，任务配置限制为 256 KiB。ID 允许 1–64 个 ASCII 字母、数字、点、下划线或短横线，作为公开诊断标识，不放密钥。远端 URL 上限 8192 字节。拒绝重复 ID、重复本地拉流发布名、重复远端发布目标以及已知映射构成的环。目标的查询参数不区分发布名。
 - [启动装配](../../yam_server/src/lib.rs)在绑定前检查明确指向本机监听的地址，取得动态或接管端口后再次检查。检查不解析 DNS 别名，也无法判断代理和其他节点内部的路由。静态部署仍需运营方保证全局无环。
 - Push 在[本地发布出现时](../../streamcenter/src/stream_center/handle.rs)重新申请订阅。等待开播不占连接尝试或媒体超时预算。需要探测媒体的转推在首个样本到达前仅保留最新一份元数据、视频配置和音频配置。未产生样本就结束的发布直接返回等待。会话 20 秒内没有音视频样本进展就结束。源结束后 Push 最多排空 3 秒，主动停止会通知协议客户端，最多等待 1 秒完成协议清理。本地资源释放等待 2 秒。停服还受宿主总期限约束。
-- 临时失败采用带抖动的指数退避，首次等待 250–500 毫秒，上限 30 秒。交付跨度达到 30 秒后重置。权限拒绝、明确不支持的媒体和未确认释放会停止对应任务。单个失败不会停止其他转推。进程就绪只说明任务已装配，实际媒体应通过本地流和下游解码验证。
+- 同名发布占用时保留原发布。RTMP 暂时不可用、RTSP 503、CMAF 上传 409 和网络中断均可恢复。临时失败采用带抖动的指数退避，首次等待 250–500 毫秒，上限 30 秒。交付跨度达到 30 秒后重置。权限拒绝、明确不支持的媒体和未确认释放会停止对应任务。单个失败不会停止其他转推。进程就绪只说明任务已装配，实际媒体应通过本地流和下游解码验证。
+
+### 4.2 协议与方向
+
+| `protocol` | 拉流 | 转推 | 远端 URL 示例 |
+| --- | --- | --- | --- |
+| `rtmp` | 支持 | 支持 | `rtmp://origin:1935/live/camera` |
+| `rtsp` | 支持 | 支持 | `rtsp://origin:8554/live/camera` |
+| `httpflv` | 支持 | — | `https://origin/live_stream/v1/live/camera.flv` |
+| `httpfmp4` | 支持 | — | `https://origin/fmp4/v1/live/camera.mp4` |
+| `hls` | 支持 | — | `https://origin/hls/v1/live/camera/master.m3u8` |
+| `dash` | 支持 | — | `https://origin/dash/v1/live/camera/manifest.mpd` |
+| `cmaf` | — | 支持 | `https://edge/cmaf/v1/live/camera` |
+
+地址以对端实际入口为准。明文监听使用 `http`，TLS 终止点使用 `https`。任务传递编码后的音视频帧，不替换编码。输入的轨道必须能由输出协议和封装表达。HLS 和 DASH 拉流沿用客户端可读取的清单与分片类型，直播结束后常驻任务会按退避策略重新请求。
 
 ## 5. 按需回源
 

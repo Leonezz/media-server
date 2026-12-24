@@ -227,6 +227,7 @@ async fn offline_push_waits_without_retries_or_a_client_and_stops_immediately() 
 async fn temporary_remote_publish_collision_recovers_without_replacing_the_incumbent() {
     publish_collision("rtmp", Default::default(), "rtmp.publish_busy").await;
     publish_collision("rtsp", Default::default(), "rtsp.status").await;
+    publish_collision("cmaf", cmaf_options(), "http.status").await;
 }
 
 async fn publish_collision(kind: &str, options: EndpointOptions, expected: &'static str) {
@@ -338,7 +339,12 @@ async fn silent_generations_then_live(kind: &str, options: EndpointOptions) {
     let mut status = service.watch("edge").unwrap();
     let stop = CancellationToken::new();
     let check = async {
-        for (generation, quiet) in [0, 6, 7].into_iter().enumerate() {
+        let starts = if kind == "cmaf" {
+            &[0, 6, 7, 1][..]
+        } else {
+            &[0, 6, 7][..]
+        };
+        for (generation, &quiet) in starts.iter().enumerate() {
             let source = node.publish("in").await;
             let state = wait(&mut status, JobPhase::Connecting).await;
             assert_eq!(state.publication, Some(source.id()));
@@ -365,6 +371,10 @@ async fn silent_generations_then_live(kind: &str, options: EndpointOptions) {
                         .await
                         .unwrap();
                 }
+                if generation == 3 {
+                    // A complete IDR without its sample entry cannot start an upload.
+                    source.send(live::video_frames(None).1).await.unwrap();
+                }
                 tokio::time::advance(Duration::from_secs(quiet)).await;
                 tokio::task::yield_now().await;
             }
@@ -382,7 +392,10 @@ async fn silent_generations_then_live(kind: &str, options: EndpointOptions) {
         feed_until(&publisher, async {
             edge.verify_media().await;
             let state = wait(&mut status, JobPhase::Delivering).await;
-            assert_eq!((state.attempts, state.retries), (4, 0));
+            assert_eq!(
+                (state.attempts, state.retries),
+                (starts.len() as u64 + 1, 0)
+            );
         })
         .await;
         stop.cancel();
@@ -443,9 +456,16 @@ async fn companion_after_publication(
             _ = async {
                 let transition = wait(&mut status, JobPhase::Backoff).await;
                 assert_eq!(transition.attempts, 1);
-                edge.verify_media().await;
+                let expected = match (kind, first) {
+                    ("cmaf", TrackSelection::VideoOnly) => "mp4.audio_configuration_changed",
+                    ("cmaf", TrackSelection::AudioOnly) => "mp4.video_configuration_changed",
+                    ("rtsp", _) => "rtsp.unannounced_track",
+                    _ => unreachable!(),
+                };
+                assert_eq!(transition.last_error, Some(expected));
                 let restored = wait(&mut status, JobPhase::Delivering).await;
-                assert!(restored.attempts >= 2);
+                assert_eq!(restored.attempts, 2);
+                edge.verify_media().await;
                 assert_eq!(restored.publication, Some(source.id()));
                 assert_ne!(edge.ready("out").await.key(), first_key);
             } => {}
@@ -468,4 +488,231 @@ async fn rtsp_reannounces_when_the_companion_track_arrives_after_record() {
     for first in [TrackSelection::VideoOnly, TrackSelection::AudioOnly] {
         companion_after_publication("rtsp", Default::default(), first).await;
     }
+}
+
+#[tokio::test]
+async fn truncated_fmp4_download_retries_but_a_permanent_denial_stops_the_job() {
+    let node = Node::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}/resource", listener.local_addr().unwrap());
+    let options = EndpointOptions {
+        protocol: Some(Protocol::HttpFmp4),
+        ..Default::default()
+    };
+    let pull = Pull::try_with_options(&url, stream("copy"), options).unwrap();
+    let plan = RelayPlan::try_new(vec![("resource".into(), Transfer::Pull(pull))]).unwrap();
+    let service = RelayService::new(node.center.clone(), plan);
+    let mut status = service.watch("resource").unwrap();
+    let stop = CancellationToken::new();
+    let check = async {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n\x00\x00"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\x00\x00",
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            while !data.ends_with(b"\r\n\r\n") {
+                assert!(conn.read_buf(&mut data).await.unwrap() > 0 && data.len() <= 8192);
+            }
+            conn.write_all(response).await.unwrap();
+            conn.shutdown().await.unwrap();
+        }
+        let failed = wait(&mut status, JobPhase::Failed).await;
+        assert_eq!((failed.attempts, failed.retries), (3, 2));
+        assert_eq!(failed.last_error, Some("http.status"));
+        assert!(matches!(
+            node.center.describe(&stream("copy")).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+        stop.cancel();
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(service.run_until(stop.clone()), check)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    node.tasks.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cmaf_skips_empty_uploads_and_can_publish_a_delayed_generation() {
+    silent_generations_then_live("cmaf", cmaf_options()).await;
+}
+
+#[tokio::test]
+async fn interrupted_tls_handshakes_back_off_for_each_http_reader() {
+    for protocol in [
+        Protocol::HttpFmp4,
+        Protocol::HttpFlv,
+        Protocol::Hls,
+        Protocol::Dash,
+    ] {
+        let node = Node::new();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("https://{}/stream", listener.local_addr().unwrap());
+        let pull = Pull::try_with_options(
+            &url,
+            stream("copy"),
+            EndpointOptions {
+                protocol: Some(protocol),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let service = RelayService::new(
+            node.center.clone(),
+            RelayPlan::try_new(vec![("tls".into(), Transfer::Pull(pull))]).unwrap(),
+        );
+        let mut status = service.watch("tls").unwrap();
+        let stop = CancellationToken::new();
+        let check = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 512];
+            assert!(socket.read(&mut hello).await.unwrap() > 0);
+            socket.shutdown().await.unwrap();
+            let state = wait(&mut status, JobPhase::Backoff).await;
+            assert_eq!(state.retries, 1);
+            assert_eq!(state.last_error, Some("tls.eof"));
+            assert!(state.publication.is_none());
+            stop.cancel();
+        };
+        let (result, ()) = timeout(LIMIT, async {
+            tokio::join!(service.run_until(stop.clone()), check)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        node.tasks.shutdown().await;
+    }
+}
+
+fn cmaf_options() -> EndpointOptions {
+    EndpointOptions {
+        protocol: Some(Protocol::Cmaf),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn cmaf_restarts_when_a_new_track_requires_a_new_init_segment() {
+    use stream_types::TrackSelection;
+    for first in [TrackSelection::VideoOnly, TrackSelection::AudioOnly] {
+        companion_after_publication("cmaf", cmaf_options(), first).await;
+    }
+}
+
+#[tokio::test]
+async fn cmaf_reconfiguration_obeys_the_previous_uploads_final_status() {
+    use stream_types::TrackSelection;
+
+    for (code, phase, retries) in [(403, JobPhase::Failed, 0), (503, JobPhase::Backoff, 1)] {
+        let node = Node::new();
+        let source = node.publish("in").await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}/live/out", listener.local_addr().unwrap());
+        let push = Push::try_with_options(stream("in"), &url, cmaf_options()).unwrap();
+        let service = RelayService::new(
+            node.center.clone(),
+            RelayPlan::try_new(vec![("edge".into(), Transfer::Push(push))]).unwrap(),
+        );
+        let mut status = service.watch("edge").unwrap();
+        let stop = CancellationToken::new();
+        let check = async {
+            let config = || AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
+            let mut ts = 0;
+            let mut wire = Vec::new();
+            // First commit a video-only initialization segment.
+            let mut peer = tokio::select! {
+                _ = live::feed_tracks(&source, config(), TrackSelection::VideoOnly, &mut ts) => unreachable!(),
+                peer = async {
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    while !wire.windows(4).any(|b| b == b"moov") {
+                        assert!(wire.len() < 256 * 1024 && peer.read_buf(&mut wire).await.unwrap() > 0);
+                    }
+                    peer
+                } => peer,
+            };
+            // Adding audio ends the old upload. Reject it only after the final chunk.
+            tokio::select! {
+                _ = live::feed_tracks(&source, config(), TrackSelection::Auto, &mut ts) => unreachable!(),
+                _ = async {
+                    while !wire.ends_with(b"\r\n0\r\n\r\n") {
+                        assert!(wire.len() < 512 * 1024 && peer.read_buf(&mut wire).await.unwrap() > 0);
+                    }
+                } => {}
+            }
+            let response = format!(
+                "HTTP/1.1 {code} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            peer.write_all(response.as_bytes()).await.unwrap();
+            let state = wait(&mut status, phase).await;
+            assert_eq!(state.last_error, Some("http.status"));
+            assert_eq!((state.attempts, state.retries), (1, retries));
+            assert_eq!(node.ready("in").await.subscriber_count, 0);
+            stop.cancel();
+        };
+        let (result, ()) = timeout(LIMIT, async {
+            tokio::join!(service.run_until(stop.clone()), check)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        source.close().await.unwrap();
+        node.tasks.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn cmaf_keeps_delivering_video_after_the_source_changes_rid() {
+    use stream_types::TrackSelection;
+    let node = Node::new();
+    let mut edge = Node::new();
+    let url = edge.serve("cmaf", "out").await;
+    let push = Push::try_with_options(stream("in"), &url, cmaf_options()).unwrap();
+    let service = RelayService::new(
+        node.center.clone(),
+        RelayPlan::try_new(vec![("edge".into(), Transfer::Push(push))]).unwrap(),
+    );
+    let mut status = service.watch("edge").unwrap();
+    let stop = CancellationToken::new();
+    let source = node.publish("in").await;
+    let exercise = async {
+        let config = || AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
+        let mut ts = 0;
+        tokio::select! {
+            _ = live::feed_layer(&source, config(), TrackSelection::Auto, &mut ts, Some("first")) => unreachable!(),
+            _ = edge.verify_media() => {}
+        }
+        let cutoff = ts;
+        // Fresh audio keeps crossing the bridge while the old layer goes idle.
+        // The next video must have been produced by the replacement RID.
+        tokio::select! {
+            _ = live::feed_layer(&source, config(), TrackSelection::Auto, &mut ts, Some("next")) => unreachable!(),
+            _ = async {
+                let mut viewer = edge.center.subscribe(SubscribeRequest::current(
+                    PlayProtocol::RTMP, stream("out"), Default::default())).await.unwrap();
+                let (mut video, mut audio) = (0, 0);
+                while video < 3 || audio < 3 {
+                    let frame = viewer.recv().await.unwrap().expect("unexpected outage during equivalent layer switch");
+                    if frame.get_decode_timestamp_ms() <= cutoff {continue}
+                    if frame.is_video_key_frame() {video += 1}
+                    if matches!(frame, MediaFrame::Audio{..}) {audio += 1}
+                }
+                viewer.close().await.unwrap();
+                assert_eq!(wait(&mut status, JobPhase::Delivering).await.attempts,1);
+            } => {}
+        }
+        stop.cancel();
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(service.run_until(stop.clone()), exercise)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    source.close().await.unwrap();
+    tokio::join!(node.tasks.shutdown(), edge.tasks.shutdown());
 }

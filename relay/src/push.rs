@@ -1,4 +1,8 @@
-use client_utils::sink::ClientControl;
+use client_utils::{
+    http::{DefaultHttpBackend, HttpMethod},
+    sink::ClientControl,
+};
+use cmaf_client::client::{CmafClient, CmafClientConfig};
 use media_core::MediaFrame;
 use rtmp_client::client::RtmpClient;
 use stream_center::{
@@ -12,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Direction, Push, RelayError, SessionEnd, SessionReport,
+    CmafMethod, Direction, Push, RelayError, SessionEnd, SessionReport,
     endpoint::Destination,
     session::{Attempt, Claim, drive, media_by},
 };
@@ -73,11 +77,11 @@ impl Push {
             attempt.bound(subscription.publication().id);
             // Probe-driven clients must not interpret an empty generation as
             // incompatible media. RTMP needs only the stream name to start.
-            let initial = if matches!(self.remote, Destination::Rtsp(_)) {
+            let initial = if matches!(self.remote, Destination::Rtsp(_) | Destination::Cmaf(..)) {
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return Ok(SessionEnd::Stopped),
-                    ready = media_by(attempt.deadline, "source_start", first_media(subscription)) => {
+                    ready = media_by(attempt.deadline, "source_start", first_media(subscription, &self.remote)) => {
                         let Some(input) = ready?? else { return Ok(SessionEnd::SourceEnded) };
                         Some(input)
                     }
@@ -94,14 +98,7 @@ impl Push {
                 stop,
                 commands,
                 self.send(rx, controls, feedback),
-                feed(
-                    subscription,
-                    initial,
-                    self.playback.tracks(),
-                    tx,
-                    requests,
-                    attempt,
-                ),
+                feed(subscription, initial, self, tx, requests, attempt),
             )
             .await
         };
@@ -126,6 +123,18 @@ impl Push {
         feedback: mpsc::Sender<Option<String>>,
     ) -> Result<(), RelayError> {
         match &self.remote {
+            Destination::Cmaf(url, method) => {
+                let ingest_method = match method {
+                    CmafMethod::Post => HttpMethod::Post,
+                    CmafMethod::Put => HttpMethod::Put,
+                };
+                CmafClient::<DefaultHttpBackend>::new(CmafClientConfig {
+                    ingest_method,
+                    ..Default::default()
+                })
+                .push(url, &mut rx, Some(&mut controls))
+                .await?;
+            }
             Destination::Rtmp(target) => {
                 RtmpClient::default()
                     .push_target(target.clone(), &mut rx, Some(&mut controls))
@@ -164,13 +173,32 @@ impl InitialMedia {
     }
 }
 
-async fn first_media(subscription: &mut Subscription) -> Result<Option<InitialMedia>, RelayError> {
+async fn first_media(
+    subscription: &mut Subscription,
+    destination: &Destination,
+) -> Result<Option<InitialMedia>, RelayError> {
     let (mut metadata, mut video, mut audio) = (None, None, None);
     while let Some(frame) = subscription.recv().await? {
         match frame {
             MediaFrame::Metadata { .. } => metadata = Some(frame),
             MediaFrame::VideoConfig { .. } => video = Some(frame),
             MediaFrame::AudioConfig { .. } => audio = Some(frame),
+            // Without a sample entry the CMAF muxer would ignore this input,
+            // turning a short-lived publication into a zero-byte HTTP upload.
+            MediaFrame::Video { .. }
+                if matches!(destination, Destination::Cmaf(..))
+                    && (!frame.is_video_key_frame()
+                        || video
+                            .as_ref()
+                            .is_none_or(|v| v.video_layer() != frame.video_layer())) =>
+            {
+                continue;
+            }
+            MediaFrame::Audio { .. }
+                if matches!(destination, Destination::Cmaf(..)) && audio.is_none() =>
+            {
+                continue;
+            }
             sample @ (MediaFrame::Video { .. } | MediaFrame::Audio { .. }) => {
                 return Ok(Some(InitialMedia {
                     metadata,
@@ -208,7 +236,7 @@ fn select_metadata(frame: &mut MediaFrame, tracks: TrackSelection) {
 async fn feed(
     subscription: &mut Subscription,
     initial: Option<InitialMedia>,
-    tracks: TrackSelection,
+    push: &Push,
     tx: mpsc::Sender<MediaFrame>,
     mut requests: mpsc::Receiver<Option<String>>,
     attempt: &mut Attempt,
@@ -256,7 +284,13 @@ async fn feed(
         if Attempt::sample(&frame) {
             attempt.accepted();
         }
-        select_metadata(&mut frame, tracks);
+        select_metadata(&mut frame, push.playback.tracks());
+        if matches!(push.remote, Destination::Cmaf(..)) && frame.video_layer().is_some() {
+            // The center has already selected one video track, including
+            // keyframe-gated switches. The muxer must not pin the first RID.
+            // A changed sample entry still requires a new upload and init.
+            frame = frame.with_video_layer(None);
+        }
         permit.send(frame);
     }
 }

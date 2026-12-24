@@ -923,6 +923,31 @@ fn relay_protocol_selection_rejects_conflicts_before_startup() {
 }
 
 #[test]
+fn relay_http_directions_and_upload_options_are_validated_per_route() {
+    let cfg = |protocol: &str, direction: &str, method: Option<&str>| {
+        let mut job = serde_json::json!({
+            "id": "one", "protocol": protocol, "direction": direction,
+            "url":"https://example.org/signed?key=hidden", "app":"live", "stream":"cam"
+        });
+        if let Some(method) = method {
+            job["cmaf_method"] = method.into();
+        }
+        let raw = serde_json::json!([job]).to_string();
+        load(&[], &[("YAM_RELAY_JOBS", &raw)])
+    };
+    for protocol in ["httpflv", "httpfmp4", "hls", "dash"] {
+        assert_eq!(cfg(protocol, "pull", None).unwrap().relays.len(), 1);
+        assert!(cfg(protocol, "push", None).is_err());
+        assert!(cfg(protocol, "pull", Some("post")).is_err());
+    }
+    for method in [None, Some("post"), Some("put")] {
+        assert_eq!(cfg("cmaf", "push", method).unwrap().relays.len(), 1);
+    }
+    assert!(cfg("cmaf", "pull", None).is_err());
+    assert!(cfg("cmaf", "push", Some("get")).is_err());
+}
+
+#[test]
 fn ini_toml_and_environment_preserve_the_same_nested_json() {
     const RAW: &str = r#"[{"id":"cam","direction":"pull","app":"live","stream":"\u76f4\u64ad","url":"rtmp://host/live/camera?sig=a\u0026b=2"}]"#;
     let parse = |file: Option<&std::path::Path>| {
