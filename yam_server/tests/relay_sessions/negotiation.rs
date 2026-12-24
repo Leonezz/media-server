@@ -187,3 +187,104 @@ async fn cmaf_method_is_visible_in_the_ingest_request() {
     source.close().await.unwrap();
     node.tasks.shutdown().await;
 }
+
+// Observe the actual WHEP HTTP exchanges. Forward all bytes unchanged, including
+// any part of the body already read. Never retain or print credentials or SDP.
+#[derive(Debug, PartialEq, Eq)]
+enum OfferStep {
+    ClientOffer,
+    EmptyPost,
+    Answer,
+}
+
+pub(super) struct WhepTrace {
+    expected: WhepSignalingMode,
+    steps: tokio::sync::mpsc::Receiver<OfferStep>,
+}
+
+impl WhepTrace {
+    pub(super) async fn observe(
+        node: &mut Node,
+        url: &mut String,
+        expected: WhepSignalingMode,
+    ) -> Self {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpStream,
+        };
+        let (origin, path) = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        let origin = origin.parse::<std::net::SocketAddr>().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        *url = format!("http://{}/{path}", listener.local_addr().unwrap());
+        let (observed, steps) = tokio::sync::mpsc::channel(4);
+        node.tasks.start(|stop| async move {
+            let mut active = futures::stream::FuturesUnordered::new();
+            loop {
+                let (mut client, _) = tokio::select! {
+                    _ = stop.cancelled() => return Ok::<_, std::io::Error>(()),
+                    Some(result) = active.next() => { result?; continue; }
+                    peer = listener.accept(), if active.len() < 8 => peer?,
+                };
+                let observed = observed.clone();
+                active.push(async move {
+                    let mut bytes = vec![0; 16 * 1024];
+                    let mut used = 0;
+                    let end = loop {
+                        let n = client.read(&mut bytes[used..]).await?;
+                        assert!(n > 0, "missing or oversized WHEP header");
+                        used += n;
+                        if let Some(end) = bytes[..used].windows(4).position(|w| w == b"\r\n\r\n") {
+                            break end;
+                        }
+                    };
+                    let head = std::str::from_utf8(&bytes[..end]).unwrap();
+                    let header = |name: &str| {
+                        head.lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find_map(|(key, value)| {
+                                key.eq_ignore_ascii_case(name).then(|| value.trim())
+                            })
+                    };
+                    let sdp = header("content-type") == Some("application/sdp");
+                    let body = header("content-length").is_some_and(|n| n != "0");
+                    if head.starts_with("POST ") {
+                        assert_eq!(header("yams-follow-tracks"), Some("1"));
+                        assert_eq!(body, sdp);
+                        observed
+                            .try_send(if sdp {
+                                OfferStep::ClientOffer
+                            } else {
+                                OfferStep::EmptyPost
+                            })
+                            .unwrap();
+                    } else if head.starts_with("PATCH ") && sdp {
+                        assert!(body);
+                        observed.try_send(OfferStep::Answer).unwrap();
+                    }
+                    let mut upstream = TcpStream::connect(origin).await?;
+                    upstream.write_all(&bytes[..used]).await?;
+                    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+                    Ok::<_, std::io::Error>(())
+                });
+            }
+        });
+        Self { expected, steps }
+    }
+
+    pub(super) fn verify(mut self) {
+        let mut actual = Vec::new();
+        while let Ok(step) = self.steps.try_recv() {
+            actual.push(step);
+        }
+        match self.expected {
+            WhepSignalingMode::ClientOffer => assert_eq!(actual, [OfferStep::ClientOffer]),
+            WhepSignalingMode::ServerOffer => {
+                assert_eq!(actual, [OfferStep::EmptyPost, OfferStep::Answer])
+            }
+        }
+    }
+}

@@ -76,6 +76,7 @@ impl RelayError {
         use dash_client::errors::DashClientError as Dash;
         use hls_client::errors::HlsClientError as Hls;
         use httpfmp4_client::errors::HttpFmp4ClientError as Fmp4;
+        use webrtc_client::errors::WebRtcClientError as Rtc;
 
         match self {
             Self::Rtmp(Rtmp::ClientUtils(e))
@@ -83,7 +84,8 @@ impl RelayError {
             | Self::HttpFlv(Flv::ClientUtils(e))
             | Self::HttpFmp4(Fmp4::ClientUtils(e))
             | Self::Hls(Hls::ClientUtils(e))
-            | Self::Dash(Dash::ClientUtils(e)) => transport(e),
+            | Self::Dash(Dash::ClientUtils(e))
+            | Self::WebRtc(Rtc::ClientUtils(e)) => transport(e),
             Self::Cmaf(error) => match error.upload_failure() {
                 Cmaf::ClientUtils(error) => transport(error),
                 Cmaf::UnexpectedHttpStatus { status } => *status == 409 || retry_status(*status),
@@ -95,6 +97,12 @@ impl RelayError {
             | Self::HttpFmp4(Fmp4::UnexpectedHttpStatus { status })
             | Self::Hls(Hls::UnexpectedHttpStatus { status })
             | Self::Dash(Dash::UnexpectedHttpStatus { status }) => retry_status(*status),
+            // WHIP may still be relinquishing the previous publisher. WHEP
+            // returns a conflict when the source changed during negotiation.
+            Self::WebRtc(Rtc::UnexpectedHttpStatus { status }) => {
+                *status == 409 || retry_status(*status)
+            }
+            Self::WebRtc(error) if error.is_transport_interruption() => true,
             Self::HttpFmp4(Fmp4::Mp4Adapter(error))
             | Self::Dash(Dash::Mp4Adapter(error))
             | Self::Hls(Hls::Mp4Adapter(error)) => error.is_truncated_fragment(),
@@ -124,6 +132,11 @@ impl RelayError {
                 Hls::ReadIdleTimeout(_) | Hls::MissingSegment { .. } | Hls::MissingPart { .. },
             )
             | Self::Dash(Dash::ReadIdleTimeout(_) | Dash::MissingSegment { .. })
+            | Self::WebRtc(
+                Rtc::Timeout(_)
+                | Rtc::WhipTracksChanged(_)
+                | Rtc::PeerClosed,
+            )
             | Self::Center(
                 Center::Busy
                 | Center::StreamNotFound(_)
@@ -255,5 +268,24 @@ mod tests {
         assert!(RelayError::Rtmp(RtmpClientError::PlayBusy { stage: "play" }).retryable());
         assert!(!rejected("NetStream.Play.Rejected").retryable());
         assert!(!RelayError::Close(StreamCenterError::Closed).retryable());
+    }
+
+    #[test]
+    fn webrtc_transport_loss_retries_but_denials_and_incompatible_tracks_stop() {
+        use webrtc_client::errors::WebRtcClientError as Rtc;
+
+        assert!(RelayError::from(Rtc::PeerClosed).retryable());
+        assert!(
+            RelayError::from(Rtc::Timeout(
+                webrtc_client::errors::WebRtcTimeout::IceConsent
+            ))
+            .retryable()
+        );
+        assert!(RelayError::from(Rtc::UnexpectedHttpStatus { status: 404 }).retryable());
+        assert!(RelayError::from(Rtc::UnexpectedHttpStatus { status: 409 }).retryable());
+        assert!(!RelayError::from(Rtc::UnexpectedHttpStatus { status: 403 }).retryable());
+        assert!(!RelayError::from(Rtc::NoSupportedMediaTracks).retryable());
+        assert!(RelayError::from(Rtc::Io(std::io::ErrorKind::ConnectionReset.into())).retryable());
+        assert!(!RelayError::from(Rtc::Io(std::io::ErrorKind::InvalidData.into())).retryable());
     }
 }

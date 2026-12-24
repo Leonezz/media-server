@@ -9,6 +9,7 @@ use httpfmp4_client::errors::HttpFmp4ClientError;
 use rtmp_client::errors::RtmpClientError;
 use rtsp_client::errors::RtspClientError;
 use stream_center::{errors::StreamCenterError, events::PublishError};
+use webrtc_client::errors::WebRtcClientError;
 use yams_diagnostics::{ContextError, Diagnostic, Reason, reason, with_context};
 
 /// Keep original failures available for retry decisions without formatting
@@ -43,6 +44,8 @@ pub enum RelayError {
     Dash(#[from] DashClientError),
     #[error("CMAF upload failed")]
     Cmaf(#[from] CmafClientError),
+    #[error("WebRTC transfer failed")]
+    WebRtc(#[from] WebRtcClientError),
     #[error("stream center operation failed")]
     Center(#[from] StreamCenterError),
     #[error("local publication rejected a frame")]
@@ -88,6 +91,7 @@ impl Diagnostic for RelayError {
             Self::Hls(error) => return error.diagnostic(),
             Self::Dash(error) => return error.diagnostic(),
             Self::Cmaf(error) => return error.diagnostic(),
+            Self::WebRtc(error) => return error.diagnostic(),
             Self::Center(error) | Self::Close(error) => error.reason(),
             Self::Ingress(error) => error.reason(),
             Self::EmptySource => reason!("relay.empty_source"),

@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
 };
 
 use percent_encoding::percent_decode_str;
@@ -11,7 +11,7 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use crate::{
     Pull, Push,
-    endpoint::{Destination, RtspEndpoint, Source},
+    endpoint::{Destination, RtspEndpoint, Source, TargetHost},
 };
 
 pub const MAX_JOBS: usize = 64;
@@ -70,12 +70,13 @@ impl Transfer {
                 Source::HttpFlv(url)
                 | Source::HttpFmp4(url)
                 | Source::Hls(url)
-                | Source::Dash(url) => Remote::http(url),
+                | Source::Dash(url)
+                | Source::Whep(url, _) => Remote::http(url),
             },
             Self::Push(push) => match &push.remote {
                 Destination::Rtmp(target) => Remote::rtmp(target),
                 Destination::Rtsp(target) => Remote::rtsp(target),
-                Destination::Cmaf(url, _) => Remote::http(url),
+                Destination::Cmaf(url, _) | Destination::Whip(url) => Remote::http(url),
             },
         }
     }
@@ -91,7 +92,7 @@ enum Resource<'a> {
 
 #[derive(PartialEq, Eq, Hash)]
 struct Remote<'a> {
-    host: String,
+    host: TargetHost,
     port: u16,
     resource: Resource<'a>,
 }
@@ -107,7 +108,7 @@ fn path_identity(path: &str) -> Vec<Cow<'_, [u8]>> {
 impl<'a> Remote<'a> {
     fn new(host: &str, port: u16, resource: Resource<'a>) -> Self {
         Self {
-            host: host.trim_end_matches('.').to_ascii_lowercase(),
+            host: TargetHost::from(host),
             port,
             resource,
         }
@@ -222,17 +223,15 @@ impl RelayPlan {
             if port != addr.port() {
                 continue;
             }
-            let ip = host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .ok()
-                .map(|ip| ip.to_canonical());
             let listener = addr.ip().to_canonical();
-            let localhost = host.trim_end_matches('.').eq_ignore_ascii_case("localhost");
-            if ip == Some(listener)
-                || (localhost && (listener.is_unspecified() || listener.is_loopback()))
-                || (listener.is_unspecified() && ip.is_some_and(|ip| ip.is_loopback()))
-            {
+            let local = match host {
+                TargetHost::Localhost => listener.is_unspecified() || listener.is_loopback(),
+                TargetHost::Ip(ip) => {
+                    ip == listener || (listener.is_unspecified() && ip.is_loopback())
+                }
+                TargetHost::Domain(_) => false,
+            };
+            if local {
                 return Err(PlanError::LocalListener { index });
             }
         }
@@ -288,7 +287,13 @@ mod tests {
 
     #[test]
     fn reject_self_dials_but_allow_other_nodes_on_the_same_host() {
-        for host in ["localhost", "127.0.0.1", "[::1]"] {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "127.0.0.1",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+        ] {
             let route = transfer(true, "a", &format!("rtsp://{host}:8554/live/camera"));
             let plan = RelayPlan::try_new(vec![("camera".into(), route)]).unwrap();
             assert!(matches!(

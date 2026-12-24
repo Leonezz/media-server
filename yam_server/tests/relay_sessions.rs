@@ -2,7 +2,10 @@
 use std::{net::Ipv4Addr, time::Duration};
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use codec_common::{
+    audio::{AudioCodecCommon, OpusConfig},
+    video::VideoCodecCommon,
+};
 use http_server::server::HttpServer;
 use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
 use rtsp_server::server::RtspServer;
@@ -16,7 +19,7 @@ use stream_center::{
 };
 use stream_relay::{
     CmafMethod, EndpointOptions, Protocol, Pull, Push, RelayError, RtspTransportPreference,
-    SessionEnd,
+    SessionEnd, WhepSignalingMode,
 };
 use stream_types::StreamIdentifier;
 use tokio::{
@@ -24,6 +27,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
+use webrtc_server::{
+    config::{IceTcp, WebRtcServerConfig},
+    server::WebRtcServer,
+};
 
 #[path = "../../servers/utils/tests/support/services.rs"]
 mod services_owner;
@@ -99,6 +106,26 @@ impl Node {
                 let server = RtspServer::new(listener, center, auth);
                 self.tasks.start(|stop| server.run_until(stop));
             }
+            "whep" | "whip" => {
+                let server = WebRtcServer::new(
+                    WebRtcServerConfig {
+                        address: "127.0.0.1".parse().unwrap(),
+                        port: 0,
+                        candidate_ips: "127.0.0.1".parse().unwrap(),
+                        ice_tcp: IceTcp::Disabled,
+                        ..Default::default()
+                    },
+                    center.clone(),
+                )
+                .prepare()
+                .await
+                .unwrap();
+                let signaling = server.signaling();
+                self.tasks.start(|stop| server.run_until(stop));
+                let server = HttpServer::try_new(listener, center, Some(signaling), auth).unwrap();
+                self.tasks.start(|stop| server.run_until(stop));
+                return format!("http://{addr}/webrtc/v1/{scheme}/live/{name}");
+            }
             "http" | "httpfmp4" | "hls" | "dash" | "cmaf" => {
                 let config = http_server::sessions::cmaf_packager::CmafPackagerConfig::builder()
                     .segmenter(mp4_adapter::cmaf::CmafSegmenterConfig {
@@ -131,6 +158,10 @@ impl Node {
     }
 
     async fn verify_media(&self) {
+        self.verify_tracks(AudioCodecCommon::AAC).await;
+    }
+
+    async fn verify_tracks(&self, expected_audio: AudioCodecCommon) {
         let desc = self.ready("out").await;
         let mut viewer = self
             .center
@@ -156,10 +187,7 @@ impl Node {
                     video = true;
                 }
                 MediaFrame::AudioConfig { config, .. } => {
-                    assert_eq!(
-                        AudioCodecCommon::from(config.as_ref()),
-                        AudioCodecCommon::AAC
-                    );
+                    assert_eq!(AudioCodecCommon::from(config.as_ref()), expected_audio);
                     audio = true;
                 }
                 MediaFrame::Audio { payload, .. } => {
@@ -212,10 +240,26 @@ async fn cascade(
     let mut origin = Node::new();
     let middle = Node::new();
     let mut edge = Node::new();
-    let input = origin.serve(input_kind, "in").await;
+    let mut input = origin.serve(input_kind, "in").await;
+    let trace = if input_kind == "whep" {
+        Some(
+            negotiation::WhepTrace::observe(
+                &mut origin,
+                &mut input,
+                input_options.whep_mode.unwrap_or_default(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let output = edge.serve(output_kind, "out").await;
     let mut publisher = origin.publish("in").await;
-    let audio = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
+    let audio = if input_kind == "whep" {
+        OpusConfig::default().into()
+    } else {
+        AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into()
+    };
     let pull = Pull::try_with_options(&input, stream("copy"), input_options).unwrap();
     let push = Push::try_with_options(stream("copy"), &output, output_options).unwrap();
     let stop = CancellationToken::new();
@@ -231,11 +275,12 @@ async fn cascade(
                 .unwrap()
         };
         let verify = async {
+            let expected_audio = AudioCodecCommon::from(&audio);
             tokio::select! {
                 _ = live::feed(&publisher, audio) => unreachable!(),
-                _ = edge.verify_media() => {}
+                _ = edge.verify_tracks(expected_audio) => {}
             }
-            if input_kind == "rtsp" && output_kind == "rtsp" {
+            if input_kind == "whep" || (input_kind == "rtsp" && output_kind == "rtsp") {
                 verify_feedback(&edge, &mut publisher).await;
             }
             assert_eq!(middle.ready("copy").await.subscriber_count, 1);
@@ -247,6 +292,9 @@ async fn cascade(
         assert_eq!(first.publication, second.publication);
         assert!(first.publication.is_some() && first.samples >= 5 && second.samples >= 5);
         assert_ne!(first.session_id, second.session_id);
+        if let Some(trace) = trace {
+            trace.verify();
+        }
         let next = middle.publish("copy").await;
         assert_ne!(first.publication, Some(next.id()));
         next.close().await.unwrap();
@@ -328,6 +376,24 @@ async fn hls_to_cmaf() {
 #[tokio::test]
 async fn dash_to_cmaf() {
     to_cmaf("dash", Protocol::Dash, CmafMethod::Post).await;
+}
+
+#[tokio::test]
+async fn whep_to_whip_relays_opus_and_feedback_with_either_offer_mode() {
+    for whep_mode in [None, Some(WhepSignalingMode::ServerOffer)] {
+        let input = EndpointOptions {
+            protocol: Some(Protocol::Whep),
+            whep_mode,
+            ..Default::default()
+        };
+        let output = EndpointOptions {
+            protocol: Some(Protocol::Whip),
+            ..Default::default()
+        };
+        timeout(LIMIT, Box::pin(cascade("whep", "whip", input, output)))
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

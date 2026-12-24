@@ -96,6 +96,7 @@ pub fn interrupted_transport(error: &(dyn std::error::Error + 'static)) -> bool 
                 | ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted
                 | ErrorKind::BrokenPipe
+                | ErrorKind::WriteZero
                 | ErrorKind::NetworkUnreachable
                 | ErrorKind::HostUnreachable
                 | ErrorKind::NotConnected

@@ -2,9 +2,10 @@
 use std::time::Instant;
 
 use codec_common::video::VideoCodecCommon;
+use tokio::sync::watch;
 
 use crate::{
-    events::TrackSnapshot,
+    events::{PrimaryCodecs, TrackSnapshot},
     gop::{CacheUpdate, GopQueue, MediaFrame},
     metadata::StreamMetadata,
 };
@@ -14,6 +15,7 @@ use super::{FrameDrop, simulcast::Layers};
 #[derive(Debug)]
 pub(super) struct Timeline {
     pub(super) snapshot: TrackSnapshot,
+    pub(super) codecs: watch::Sender<PrimaryCodecs>,
     pub(super) layers: Layers,
     /// Unlayered media, shared audio, and the primary GOP for stream-wide statistics.
     pub(super) shared: GopQueue,
@@ -58,6 +60,7 @@ impl VideoContinuity {
 impl Timeline {
     pub(super) fn new(snapshot: TrackSnapshot) -> Self {
         Self {
+            codecs: watch::Sender::new(snapshot.primary_codecs()),
             snapshot,
             layers: Layers::default(),
             shared: GopQueue::new(60_000, 8000),
@@ -118,6 +121,7 @@ impl Timeline {
             (update, None)
         };
         let primary = rid == best.as_deref();
+        let before = self.snapshot.primary_codecs();
         let changed = cache_update == CacheUpdate::NewConfig;
         match frame {
             MediaFrame::AudioConfig { config, .. } => {
@@ -133,6 +137,11 @@ impl Timeline {
                 self.observe_video(rid, frame_info.codec_id, false, primary)
             }
             MediaFrame::Metadata { .. } => {}
+        }
+        // The source owns this snapshot. No watch lock on steady-state frames.
+        let after = self.snapshot.primary_codecs();
+        if after != before {
+            self.codecs.send_replace(after);
         }
         Ok(FrameUpdate { primary, best })
     }
@@ -226,6 +235,26 @@ mod tests {
             timeline.record(&frame(FrameType::CodedFrames), now),
             Err(FrameDrop::BeforeKeyframe)
         ));
+    }
+
+    #[test]
+    fn only_accepted_primary_codec_changes_wake_track_observers() {
+        let mut timeline = Timeline::new(TrackSnapshot::default());
+        let mut rx = timeline.codecs.subscribe();
+        let now = Instant::now();
+        assert!(
+            timeline
+                .record(&frame(FrameType::CodedFrames), now)
+                .is_err()
+        );
+        assert!(!rx.has_changed().unwrap());
+        assert!(timeline.record(&frame(FrameType::KeyFrame), now).is_ok());
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(rx.borrow_and_update().video, Some(VideoCodecCommon::VP8));
+        assert!(timeline.record(&frame(FrameType::KeyFrame), now).is_ok());
+        assert!(!rx.has_changed().unwrap());
+        drop(timeline);
+        assert!(rx.has_changed().is_err());
     }
 
     #[test]

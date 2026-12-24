@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, net::IpAddr};
 
 use client_utils::http::{DefaultHttpBackend, HttpClient};
 use rtmp_client::url::RtmpTargetUrl;
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use stream_center::stream_center::StreamCenterHandle;
 use stream_types::{PlaybackOptions, StreamIdentifier};
 use url::Url;
+use webrtc_client::client::{WebRtcClient, WebRtcClientConfig, WhepSignalingMode};
 
 use crate::RelayError;
 
@@ -33,6 +34,8 @@ pub enum Protocol {
     Hls,
     Dash,
     Cmaf,
+    Whep,
+    Whip,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -53,6 +56,8 @@ impl Protocol {
             Self::Hls => "hls",
             Self::Dash => "dash",
             Self::Cmaf => "cmaf",
+            Self::Whep => "whep",
+            Self::Whip => "whip",
         }
     }
 }
@@ -63,6 +68,7 @@ pub struct EndpointOptions {
     pub protocol: Option<Protocol>,
     pub rtsp_transport: Option<RtspTransportPreference>,
     pub cmaf_method: Option<CmafMethod>,
+    pub whep_mode: Option<WhepSignalingMode>,
 }
 
 impl EndpointOptions {
@@ -83,6 +89,7 @@ impl EndpointOptions {
         if self.protocol.is_some_and(|selected| selected != protocol)
             || (protocol != Protocol::Rtsp && self.rtsp_transport.is_some())
             || (protocol != Protocol::Cmaf && self.cmaf_method.is_some())
+            || (protocol != Protocol::Whep && self.whep_mode.is_some())
         {
             return Err(RelayError::InvalidOptions);
         }
@@ -109,6 +116,49 @@ impl RtspEndpoint {
         config.engine.transport = self.transport;
         RtspClient::new(config)
     }
+}
+
+// Use the same address identity for ICE disclosure, listener checks and
+// duplicate destinations. Never resolve DNS or change the wire URL here.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum TargetHost {
+    Localhost,
+    Ip(IpAddr),
+    Domain(String),
+}
+
+impl From<&str> for TargetHost {
+    fn from(host: &str) -> Self {
+        let host = host.trim_end_matches('.');
+        if host.eq_ignore_ascii_case("localhost") {
+            Self::Localhost
+        } else if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Self::Ip(ip.to_canonical())
+        } else {
+            Self::Domain(host.to_ascii_lowercase())
+        }
+    }
+}
+
+pub(crate) fn webrtc_client(url: &Url, whep_mode: WhepSignalingMode) -> WebRtcClient {
+    let mut config = WebRtcClientConfig {
+        whep_mode,
+        follow_whep_tracks: true,
+        ..Default::default()
+    };
+    // Keep local-only signaling local. Other trusted peers need reachable
+    // host candidates instead of the client's loopback-only default.
+    match TargetHost::from(url.host_str().expect("checked WebRTC origin")) {
+        TargetHost::Localhost => {}
+        TargetHost::Ip(ip) if ip.is_loopback() => {
+            if ip.is_ipv6() {
+                config.bind_address = ip;
+                config.candidate_ips = vec![ip];
+            }
+        }
+        _ => config = config.with_auto_host_interfaces(),
+    }
+    WebRtcClient::new(config)
 }
 
 fn validate(local: &StreamIdentifier, raw: &str) -> Result<Url, RelayError> {
@@ -143,6 +193,7 @@ pub(crate) enum Source {
     HttpFmp4(Url),
     Hls(Url),
     Dash(Url),
+    Whep(Url, WhepSignalingMode),
 }
 
 impl Pull {
@@ -164,7 +215,8 @@ impl Pull {
             Protocol::HttpFmp4 => Source::HttpFmp4(url),
             Protocol::Hls => Source::Hls(url),
             Protocol::Dash => Source::Dash(url),
-            Protocol::Cmaf => return Err(RelayError::UnsupportedProtocol),
+            Protocol::Whep => Source::Whep(url, options.whep_mode.unwrap_or_default()),
+            Protocol::Cmaf | Protocol::Whip => return Err(RelayError::UnsupportedProtocol),
         };
         Ok(Self { remote, local })
     }
@@ -181,6 +233,7 @@ impl Pull {
             Source::HttpFmp4(_) => Protocol::HttpFmp4,
             Source::Hls(_) => Protocol::Hls,
             Source::Dash(_) => Protocol::Dash,
+            Source::Whep(..) => Protocol::Whep,
         }
     }
 }
@@ -206,6 +259,7 @@ pub(crate) enum Destination {
     Rtmp(RtmpTargetUrl),
     Rtsp(RtspEndpoint),
     Cmaf(Url, CmafMethod),
+    Whip(Url),
 }
 
 impl Push {
@@ -223,7 +277,12 @@ impl Push {
             Protocol::Rtmp => Destination::Rtmp(RtmpTargetUrl::from_url(&url)?),
             Protocol::Rtsp => Destination::Rtsp(RtspEndpoint::parse(remote, &options)?),
             Protocol::Cmaf => Destination::Cmaf(url, options.cmaf_method.unwrap_or_default()),
-            Protocol::HttpFlv | Protocol::HttpFmp4 | Protocol::Hls | Protocol::Dash => {
+            Protocol::Whip => Destination::Whip(url),
+            Protocol::HttpFlv
+            | Protocol::HttpFmp4
+            | Protocol::Hls
+            | Protocol::Dash
+            | Protocol::Whep => {
                 return Err(RelayError::UnsupportedProtocol);
             }
         };
@@ -239,6 +298,7 @@ impl Push {
             Destination::Rtmp(_) => Protocol::Rtmp,
             Destination::Rtsp(_) => Protocol::Rtsp,
             Destination::Cmaf(..) => Protocol::Cmaf,
+            Destination::Whip(_) => Protocol::Whip,
         }
     }
 
@@ -266,6 +326,24 @@ mod tests {
 
     fn id() -> StreamIdentifier {
         StreamIdentifier::new("live".into(), "secret-name".into()).unwrap()
+    }
+
+    #[test]
+    fn webrtc_keeps_loopback_signaling_on_loopback_interfaces() {
+        for host in [
+            "localhost",
+            "LocalHost.",
+            "127.0.0.2",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+        ] {
+            let url = Url::parse(&format!("http://{host}/live")).unwrap();
+            let client = webrtc_client(&url, Default::default());
+            let config = client.config();
+            assert!(config.bind_address.is_loopback(), "{host}");
+            assert_eq!(config.candidate_ips, [config.bind_address]);
+            assert_eq!(config.bind_address.is_ipv6(), host == "[::1]");
+        }
     }
 
     #[test]

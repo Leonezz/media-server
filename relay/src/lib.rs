@@ -18,3 +18,4 @@ pub use plan::{MAX_JOBS, PlanError, RelayPlan, Transfer};
 pub use rtsp_client::engine::RtspTransportPreference;
 pub use service::{JobMonitor, JobPhase, JobStatus, RelayService, ServiceError};
 pub use session::{SessionEnd, SessionReport};
+pub use webrtc_client::client::WhepSignalingMode;

@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use stream_relay::{
     CmafMethod, Direction, EndpointOptions, MAX_JOBS, Protocol, Pull, Push, RelayPlan,
-    RtspTransportPreference, Transfer,
+    RtspTransportPreference, Transfer, WhepSignalingMode,
 };
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, reason};
@@ -31,6 +31,22 @@ impl From<RtspTransport> for RtspTransportPreference {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum WhepMode {
+    ClientOffer,
+    ServerOffer,
+}
+
+impl From<WhepMode> for WhepSignalingMode {
+    fn from(mode: WhepMode) -> Self {
+        match mode {
+            WhepMode::ClientOffer => Self::ClientOffer,
+            WhepMode::ServerOffer => Self::ServerOffer,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobInput {
     id: String,
@@ -41,6 +57,7 @@ struct JobInput {
     protocol: Option<Protocol>,
     rtsp_transport: Option<RtspTransport>,
     cmaf_method: Option<CmafMethod>,
+    whep_mode: Option<WhepMode>,
 }
 
 impl RawAppConfig {
@@ -72,6 +89,7 @@ impl RawAppConfig {
                 protocol: input.protocol,
                 rtsp_transport: input.rtsp_transport.map(Into::into),
                 cmaf_method: input.cmaf_method,
+                whep_mode: input.whep_mode.map(Into::into),
             };
             let transfer = match input.direction {
                 Direction::Pull => {

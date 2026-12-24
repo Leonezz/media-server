@@ -7,7 +7,7 @@ use media_core::MediaFrame;
 use rtmp_client::client::RtmpClient;
 use stream_center::{
     control::StreamControl,
-    events::{SubscribeRequest, Subscription},
+    events::{PrimaryCodecs, SubscribeRequest, Subscription},
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
@@ -77,7 +77,10 @@ impl Push {
             attempt.bound(subscription.publication().id);
             // Probe-driven clients must not interpret an empty generation as
             // incompatible media. RTMP needs only the stream name to start.
-            let initial = if matches!(self.remote, Destination::Rtsp(_) | Destination::Cmaf(..)) {
+            let initial = if matches!(
+                self.remote,
+                Destination::Rtsp(_) | Destination::Cmaf(..) | Destination::Whip(_)
+            ) {
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return Ok(SessionEnd::Stopped),
@@ -97,7 +100,12 @@ impl Push {
                 attempt.id,
                 stop,
                 commands,
-                self.send(rx, controls, feedback),
+                self.send(
+                    rx,
+                    controls,
+                    feedback,
+                    subscription.snapshot().primary_codecs(),
+                ),
                 feed(subscription, initial, self, tx, requests, attempt),
             )
             .await
@@ -121,8 +129,19 @@ impl Push {
         mut rx: mpsc::Receiver<MediaFrame>,
         mut controls: mpsc::Receiver<ClientControl>,
         feedback: mpsc::Sender<Option<String>>,
+        codecs: PrimaryCodecs,
     ) -> Result<(), RelayError> {
         match &self.remote {
+            Destination::Whip(url) => {
+                let client = crate::endpoint::webrtc_client(url, Default::default());
+                let tracks = self.playback.tracks();
+                let probe = webrtc_client::client::WhipProbe {
+                    audio: codecs.audio.filter(|_| tracks.audio()),
+                    video: codecs.video.filter(|_| tracks.video()),
+                    keyframe_request_tx: Some(feedback),
+                };
+                Box::pin(client.push_with_probe(url.as_str(), rx, Some(controls), probe)).await?;
+            }
             Destination::Cmaf(url, method) => {
                 let ingest_method = match method {
                     CmafMethod::Post => HttpMethod::Post,
