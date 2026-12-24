@@ -277,7 +277,7 @@ async fn silent_generations_then_live(kind: &str, options: EndpointOptions) {
     let mut status = service.watch("edge").unwrap();
     let stop = CancellationToken::new();
     let check = async {
-        for (generation, quiet) in [0, 6].into_iter().enumerate() {
+        for (generation, quiet) in [0, 6, 7].into_iter().enumerate() {
             let source = node.publish("in").await;
             let state = wait(&mut status, JobPhase::Connecting).await;
             assert_eq!(state.publication, Some(source.id()));
@@ -292,6 +292,18 @@ async fn silent_generations_then_live(kind: &str, options: EndpointOptions) {
                     })
                     .await
                     .unwrap();
+                if generation == 2 {
+                    let config: codec_common::audio::AudioConfig =
+                        AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap().into();
+                    source
+                        .send(MediaFrame::AudioConfig {
+                            timestamp_nano: 0,
+                            audio_format: config.audio_format().unwrap(),
+                            config: Box::new(config),
+                        })
+                        .await
+                        .unwrap();
+                }
                 tokio::time::advance(Duration::from_secs(quiet)).await;
                 tokio::task::yield_now().await;
             }
@@ -309,7 +321,7 @@ async fn silent_generations_then_live(kind: &str, options: EndpointOptions) {
         feed_until(&publisher, async {
             edge.verify_media().await;
             let state = wait(&mut status, JobPhase::Delivering).await;
-            assert_eq!((state.attempts, state.retries), (3, 0));
+            assert_eq!((state.attempts, state.retries), (4, 0));
         })
         .await;
         stop.cancel();

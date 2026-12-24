@@ -147,23 +147,39 @@ impl Push {
     }
 }
 
-// Keep at most the latest metadata snapshot and the first config or sample.
-// The client consumes both through the same bounded queue as later frames.
+// One snapshot of each header and the first sample, bounded independently
+// of how often an idle source refreshes metadata or decoder configuration.
 struct InitialMedia {
     metadata: Option<MediaFrame>,
-    first: MediaFrame,
+    video: Option<MediaFrame>,
+    audio: Option<MediaFrame>,
+    sample: MediaFrame,
+}
+
+impl InitialMedia {
+    fn frames(self) -> impl Iterator<Item = MediaFrame> {
+        [self.metadata, self.video, self.audio, Some(self.sample)]
+            .into_iter()
+            .flatten()
+    }
 }
 
 async fn first_media(subscription: &mut Subscription) -> Result<Option<InitialMedia>, RelayError> {
-    let mut metadata = None;
+    let (mut metadata, mut video, mut audio) = (None, None, None);
     while let Some(frame) = subscription.recv().await? {
-        if !frame.is_metadata() {
-            return Ok(Some(InitialMedia {
-                metadata,
-                first: frame,
-            }));
+        match frame {
+            MediaFrame::Metadata { .. } => metadata = Some(frame),
+            MediaFrame::VideoConfig { .. } => video = Some(frame),
+            MediaFrame::AudioConfig { .. } => audio = Some(frame),
+            sample @ (MediaFrame::Video { .. } | MediaFrame::Audio { .. }) => {
+                return Ok(Some(InitialMedia {
+                    metadata,
+                    video,
+                    audio,
+                    sample,
+                }));
+            }
         }
-        metadata = Some(frame);
     }
     Ok(None)
 }
@@ -197,9 +213,7 @@ async fn feed(
     mut requests: mpsc::Receiver<Option<String>>,
     attempt: &mut Attempt,
 ) -> Result<(), RelayError> {
-    let mut initial = initial
-        .into_iter()
-        .flat_map(|start| start.metadata.into_iter().chain([start.first]));
+    let mut initial = initial.into_iter().flat_map(InitialMedia::frames);
     let mut warned = false;
     loop {
         // A feedback request never renews the deadline or consumes a frame.
