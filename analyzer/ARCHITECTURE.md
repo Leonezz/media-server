@@ -11,19 +11,22 @@ decoder references, timestamps, the H.264 syntax tree, audio and an MP4 export.
 
 ## Crate boundaries
 
-The imports column lists direct Cargo dependencies within `analyzer/`, omitting the
-common `analyzer-` prefix.
+The imports column lists direct production dependencies within `analyzer/`,
+omitting the common `analyzer-` prefix. Platform and feature gates apply.
 
 | Crate | Imports | Responsibility and entry point |
 | --- | --- | --- |
 | [`analyzer-core`](core/src/lib.rs) | — | Publish immutable sessions, index records and byte ranges, evaluate queries and navigate across layers. |
 | [`analyzer-inputs`](inputs/src/lib.rs) | `core` | Assemble recording readers, track analyzers, inspectors, diagnostic rules and clip writers. |
 | [`analyzer-live`](live/src/capture.rs) | `core`, `inputs` | Own protocol clients and the capture inbox. Join transport events to media and publish snapshots on demand. |
-| [`analyzer-playback`](playback/src/lib.rs) | `core` | Define optional decoder interfaces, decoded media and probe results. |
+| [`analyzer-playback`](playback/src/lib.rs) | `core` | Define decoder and display interfaces, decoded media and probe results. |
+| [`analyzer-display-source`](display-source/src/lib.rs) | `core`, `inputs`, `playback` | Resolve a display request to an indexed sample and a bounded replay in decode order. |
+| [`analyzer-videotoolbox`](videotoolbox/src/lib.rs) | `core`, `display-source`, `playback` on macOS | Own the VideoToolbox session, verify picture identity and convert surfaces with Metal. |
+| [`analyzer-gstreamer`](gstreamer/src/lib.rs) | `core`, `display-source`, `playback` with `hardware` | Run a hardware decoder pipeline for one batch and match its outputs to indexed pictures. |
 | [`analyzer-decode`](decode/src/lib.rs) | `core`, `inputs`, `playback` | Supply video and audio decoders and their sample probes. |
 | [`analyzer-app`](app/src/engine.rs) | `core`, `playback` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
 | [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `playback` | Prepare sessions, poll captures, run decode, audio window and thumbnail jobs, and write exports with caller-supplied services. |
-| [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to GPUI, schedule work and render views. |
+| [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `inputs`, `live`, `playback`, `runtime`, optionally `videotoolbox` or `gstreamer` | Install playback providers, schedule work and render the workspace in GPUI. |
 | [`analyzer-cli`](cli/src/main.rs) | `core`, `inputs`, `live`, optionally `app`, `playback`, `decode`, `runtime` and `tui` | Discover registered capabilities, query indexed entities, diagnose, inspect and extract recordings. Follow live revisions, run plans and translate selections to CLI requests. |
 | [`analyzer-tui`](tui/src/lib.rs) | `app`, `core`, `inputs`, `live`, `playback`, `runtime` | Bind the workspace to a terminal and own its input, background jobs and screen lifetime. |
 
@@ -126,6 +129,13 @@ A [track producer](inputs/src/ingest/presentation.rs) keeps codec state local
 to one track. An input can reconstruct a hidden picture, trigger a redisplay or
 contain several pictures. [Picture flow](app/src/projection/picture_flow.rs)
 keeps the trigger and the original coded units separately addressable.
+
+For AVC in MP4 and Matroska, [pair complementary fields](inputs/src/index/video/fields.rs)
+on the same track before publishing a complete picture. The first sample owns
+the display. Both retain their physical timing and byte ranges. A query into
+either field budgets replay through the last record of the action. The
+[presentation timeline](app/src/projection/presentation.rs) combines adjacent
+or overlapping field intervals when both durations are known.
 
 Install providers and [view contributors](gpui/src/presenters/registry.rs) at the
 host boundary. Duplicate identities fail registration. An additional codec using
@@ -794,19 +804,35 @@ mapping for the SDR preview. Probes and thumbnails use the same conversion.
 Keep conflicting declarations visible and flag unsupported transforms as
 approximate. Never feed display-mapped RGB into sample or filter analysis.
 
+**Display backends.** The [desktop host](gpui/src/main.rs) installs a
+[`DisplayBackend`](playback/src/display.rs) factory for playback and thumbnails.
+Each consumer owns its cursor. The [shared planner](display-source/src/lib.rs)
+checks the source revision, track, active description and replay limits before
+submission. A backend returns a bounded BGRA image for the requested record
+or declines. The runtime can then use native reconstruction. Only native
+reconstruction supplies planes, sample probes and block evidence.
+
 For MP4 and Matroska display, resolve the signal at the indexed picture
 even when the platform reports different colour tags. Use the active ISO
 sample entry or Matroska codec record. A VP9 keyframe can initialize
 its own WebM replay without turning a derived vpcC into a source record.
 Matroska uses the signed presentation timestamp and has no implied DTS.
-The macOS backend accepts 8- or 10-bit bi-planar images for AVC, HEVC,
+
+On macOS, `hardware-video` enables VideoToolbox by default.
+The backend accepts 8- or 10-bit bi-planar images for AVC, HEVC,
 AV1 and VP9. For ProRes, match the FourCC and picture header. Request
 10-bit 4:2:2 or 16-bit 4:4:4 surfaces and require a separate full-range
 alpha plane when signalled. Complete body-only records in CoreMedia's
-buffer. Hold all Core Video texture views until Metal completes the conversion. The GPU writes a size-bounded BGRA image. Only a
-copy of that image crosses the worker boundary. Any failure discards the
-resume point and leaves the native path available. The backend never
-publishes a decoded sample or an analysis result.
+buffer. Hold all Core Video texture views until Metal completes the
+conversion. Only a copy of the resulting image crosses the worker boundary.
+Discard the resume point on failure.
+
+On Linux and Windows, `gstreamer-video` selects an explicit VA or D3D11
+[decoder](gstreamer/src/pipeline.rs) for AVC or HEVC. Associate each NV12 or
+P010 output with the original timestamp in its [reference metadata](gstreamer/src/output.rs).
+The decoder can rewrite presentation timestamps during reordering. Drain and
+verify the entire batch before publishing any image. A missing, duplicate or
+unknown timestamp invalidates the batch.
 
 **Provenance.** Distinguish parsed fields with byte or bit spans, codec-derived
 state, decoder observations and computed measurements. A derived value can link
