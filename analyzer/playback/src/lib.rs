@@ -2,6 +2,8 @@
 //! An optional block probe is retained by the picture that was verified.
 
 use std::{any::Any, fmt::Debug, sync::Arc};
+mod color;
+pub use color::{ColorConversion, DefaultMatrix, DisplayMapping};
 pub mod dependencies;
 pub mod display;
 pub mod model;

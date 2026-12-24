@@ -131,7 +131,7 @@ pub(super) fn render(
         VideoComparison::Pinned(pinned) => {
             let point = available.and_then(|frame| {
                 let (x, y) = locked.ok_or(t!("pair_select"))?;
-                if frame.source_bit_depth() != current.source_bit_depth() || frame.matrix != current.matrix {
+                if frame.source_bit_depth() != current.source_bit_depth() || frame.matrix() != current.matrix() {
                     return Err(t!("pair_format_mismatch"));
                 }
                 let target = frame.probe_pixel(x, y).ok_or(t!("pair_outside_pin"))?;

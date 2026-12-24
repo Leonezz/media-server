@@ -51,7 +51,9 @@ pub(super) fn run(
     };
     let mut report = target.report(s, command);
     let info = json!({"width":frame.width(),"height":frame.height(),"source_bit_depth":frame.source_bit_depth(),
-        "preview_bit_depth":8,"layout":frame.layout(),"matrix":format!("{:?}",frame.matrix),
+        "preview_bit_depth":8,"layout":frame.layout(),"matrix":format!("{:?}",frame.matrix()),
+        "color":{"coded":frame.color.coded(),"container":frame.color.container(),
+            "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.color.mapping()},
         "pts_us":s.frame(target.record).and_then(|f|crate::selection::Clock::Pts.read(s,f)),
         "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});
     let allow_write = damage.is_none() || !strict;

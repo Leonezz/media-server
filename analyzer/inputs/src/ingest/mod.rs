@@ -28,6 +28,13 @@ pub(crate) mod presentation;
 pub mod signaling;
 pub(crate) mod vp;
 
+/// Colour information belongs to the sample's actual description, even
+/// when another description of its track is now active.
+pub fn video_color(session: &crate::AnalysisSession, id: FrameId) -> Option<crate::VideoColor> {
+    use self::mp4::MovieInventory;
+    session.mp4_description(id)?.color
+}
+
 /// Opaque container state shared by an ingest draft and its published snapshots.
 /// Each format owns its accessors and the meaning of configuration offsets.
 #[derive(Debug, Clone, Default)]

@@ -1348,6 +1348,8 @@
   "pixel_probe": "像素探针",
   "pixel_qp": "QP / 切片 QP",
   "pixel_rgb": "RGB 预览 · %{matrix} 有限范围",
+  "pixel_rgb_approximate": " · 暂不支持该颜色描述，色彩为近似值。",
+  "pixel_rgb_conflict": " · 容器与码流的颜色标记有冲突，优先使用码流值。",
   "pixel_rgb_full": "RGB 预览 · %{matrix} 全范围",
   "pixel_select": "请先锁定像素",
   "pixel_source_field": "定位字段",

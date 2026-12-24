@@ -385,8 +385,7 @@ mod tests {
             },
             bit_depth: 12,
             chroma_format: codec_hevc::params::HevcChromaFormatIdc::Chroma420,
-            matrix_coeffs: None,
-            full_range: false,
+            video_signal: None,
             planes: [vec![0; 256], vec![4079; 64], vec![0; 64]],
         };
         let area = geometry(image.width, image.height, image.crop);

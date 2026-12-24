@@ -10,7 +10,7 @@ use analyzer_core::{
     AnalysisSession, ByteBacking, FrameId, FrameKind, InspectView, MediaFrame, SubUnit, SubUnitKind,
 };
 use analyzer_inputs::{AvcUnit, DecoderParameters};
-use analyzer_playback::{DecodedVideoFrame, FrameError, PlaneLayout, VideoPlanes, YuvMatrix};
+use analyzer_playback::{DecodedVideoFrame, FrameError, PlaneLayout, VideoPlanes};
 use codec_h264::{
     decode::{self, DecodedPicture, Decoder, Slice},
     nalu_type::NALUType,
@@ -138,7 +138,7 @@ fn present(
         blocks,
         block_error: None,
         planes,
-        matrix: YuvMatrix::from_cicp(picture.matrix_coefficients.unwrap_or(1), picture.full_range),
+        color: crate::video::h26x_color(picture.video_signal),
         pts_ms: target.pts_ms,
         label: format!("{} (H.264, {}-bit)", target.summary, geometry.bit_depth),
     })

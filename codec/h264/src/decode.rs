@@ -232,10 +232,14 @@ impl Decoder {
             .vui_parameters
             .as_ref()
             .and_then(|vui| vui.video_signal_type.as_ref());
-        let full_range = signal.is_some_and(|v| v.video_full_range_flag);
-        let matrix_coefficients = signal
-            .and_then(|v| v.colour_description.as_ref())
-            .map(|c| c.matrix_coefficients);
+        let video_signal = signal.map(|v| codec_h26x::VideoSignal {
+            full_range: v.video_full_range_flag,
+            colour: v.colour_description.map(|c| codec_h26x::ColourDescription {
+                primaries: c.colour_primaries,
+                transfer: c.transfer_characteristics,
+                matrix: c.matrix_coefficients,
+            }),
+        });
         if slices.len() > geometry.count() {
             return Err(Invalid("slice count exceeds macroblocks"));
         }
@@ -316,8 +320,7 @@ impl Decoder {
             ready,
             discarded,
             pixels,
-            matrix_coefficients,
-            full_range,
+            video_signal,
             slices: infos,
             blocks: capture.blocks.then_some(blocks),
             sample,

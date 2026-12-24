@@ -165,7 +165,10 @@ fn synthesize_yuv420_test_frame(
         .unwrap(),
         blocks: None,
         block_error: None,
-        matrix: analyzer_playback::frame::YuvMatrix::Bt709,
+        color: analyzer_playback::ColorConversion::new(
+            Default::default(),
+            analyzer_playback::DefaultMatrix::Bt709,
+        ),
         pts_ms,
         label: label.to_owned(),
     }

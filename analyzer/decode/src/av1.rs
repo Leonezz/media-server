@@ -13,8 +13,7 @@ use analyzer_core::{
 };
 use analyzer_inputs::units;
 use analyzer_playback::{
-    DecodedVideoFrame, FrameError, PlaneLayout, VideoPlanes,
-    frame::YuvMatrix,
+    ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout, VideoPlanes,
     regions::{PictureUse, PictureUses},
 };
 use codec_av1::{
@@ -414,7 +413,15 @@ fn preview(
         )?,
         blocks: map.map(analyzer_playback::BlockMap::new),
         block_error: None,
-        matrix: YuvMatrix::from_cicp(color.matrix_coefficients.as_u8(), color.color_range),
+        color: ColorConversion::new(
+            analyzer_core::VideoColor::new(
+                color.color_primaries.as_u8().into(),
+                color.transfer_characteristics.as_u8().into(),
+                color.matrix_coefficients.as_u8().into(),
+                color.color_range,
+            ),
+            DefaultMatrix::Bt601,
+        ),
         pts_ms: record.pts_ms,
         label: format!("{} (AV1)", record.summary),
     })

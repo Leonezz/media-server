@@ -71,9 +71,8 @@ pub struct Image {
     pub crop: Rect,
     pub bit_depth: u8,
     pub chroma_format: HevcChromaFormatIdc,
-    /// CICP matrix_coeffs and range signalled by the active SPS VUI.
-    pub matrix_coeffs: Option<u8>,
-    pub full_range: bool,
+    /// Colour declaration of the SPS that reconstructed this picture.
+    pub video_signal: Option<codec_h26x::VideoSignal>,
     pub planes: [Vec<u16>; 3],
 }
 
@@ -152,8 +151,7 @@ impl Image {
             crop,
             bit_depth,
             chroma_format,
-            matrix_coeffs: sps.vui.matrix_coeffs,
-            full_range: sps.vui.video_full_range_flag,
+            video_signal: sps.vui.video_signal,
             planes: [
                 vec![0; pixels],
                 vec![0; chroma_pixels],

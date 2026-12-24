@@ -7,8 +7,8 @@ use analyzer_core::{
     presentation::{ActionKind, DecodeAction, PictureId},
 };
 use analyzer_playback::{
-    BlockMap, DecodedVideoFrame, FrameError, PlaneLayout, VideoPlanes,
-    frame::YuvMatrix,
+    BlockMap, ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout,
+    VideoPlanes,
     regions::{PictureUse, PictureUses},
 };
 use codec_vp9::{
@@ -337,10 +337,34 @@ fn preview(
 ) -> Result<DecodedVideoFrame, VideoIssue> {
     let color = frame.color;
     let depth = color.bit_depth.as_u8();
-    let matrix = match color.color_space {
-        Vp9ColorSpace::Unknown => config.map_or(2, |c| c.matrix_coefficients.as_u8()),
-        space => space.to_cicp_triplet().2.as_u8(),
-    };
+    let (primaries, transfer, matrix) = color.color_space.to_cicp_triplet();
+    // VP9 signals the colour space but has no separate transfer field.
+    // A vpcC can specify PQ or HLG even for a BT.2020 frame header.
+    let signal = analyzer_core::VideoColor::new(
+        config
+            .map(|c| c.colour_primaries.as_u8())
+            .filter(|&v| v != 2)
+            .unwrap_or(primaries.as_u8())
+            .into(),
+        config
+            .map(|c| c.transfer_characteristics.as_u8())
+            .filter(|&v| v != 2)
+            .unwrap_or(if color.color_space == Vp9ColorSpace::Bt2020 {
+                2
+            } else {
+                transfer.as_u8()
+            })
+            .into(),
+        match color.color_space {
+            Vp9ColorSpace::Unknown => config.map_or(2, |c| c.matrix_coefficients.as_u8()),
+            _ => matrix.as_u8(),
+        }
+        .into(),
+        color.color_space == Vp9ColorSpace::Srgb
+            || config.map_or(color.color_range.is_full_range(), |c| {
+                c.video_full_range_flag
+            }),
+    );
     Ok(DecodedVideoFrame {
         planes: VideoPlanes::try_from_rows(
             (frame.width as u32, frame.height as u32),
@@ -351,13 +375,7 @@ fn preview(
         )?,
         blocks: map.map(BlockMap::new),
         block_error: None,
-        matrix: YuvMatrix::from_cicp(
-            matrix,
-            color.color_space == Vp9ColorSpace::Srgb
-                || config.map_or(color.color_range.is_full_range(), |c| {
-                    c.video_full_range_flag
-                }),
-        ),
+        color: ColorConversion::new(signal, DefaultMatrix::Bt601),
         pts_ms: record.pts_ms,
         label: format!("{} (VP9)", record.summary),
     })

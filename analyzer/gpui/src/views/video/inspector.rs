@@ -83,12 +83,28 @@ fn picture_format(frame: &DecodedVideoFrame) -> String {
 }
 
 fn color_conversion(frame: &DecodedVideoFrame) -> String {
-    if frame.matrix.full_range() {
-        t!("pixel_rgb_full", matrix = frame.matrix.label())
+    let matrix = frame.matrix();
+    let mut text = if matrix.full_range() {
+        t!("pixel_rgb_full", matrix = matrix.label())
     } else {
-        t!("pixel_rgb", matrix = frame.matrix.label())
+        t!("pixel_rgb", matrix = matrix.label())
     }
-    .into_owned()
+    .into_owned();
+    let mapping = frame.color.mapping();
+    match mapping {
+        analyzer_playback::DisplayMapping::Matrix => {}
+        analyzer_playback::DisplayMapping::Approximate => {
+            text.push_str(&t!("pixel_rgb_approximate"))
+        }
+        _ => {
+            text.push_str(" · ");
+            text.push_str(mapping.label());
+        }
+    }
+    if frame.color.conflicting() {
+        text.push_str(&t!("pixel_rgb_conflict"));
+    }
+    text
 }
 
 fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: InspectorLayout) -> Div {
@@ -181,7 +197,7 @@ pub(crate) fn color_details(
             format!("{}, {}, {}", pixel.r, pixel.g, pixel.b),
         ),
     ];
-    if frame.matrix != YuvMatrix::Identity
+    if frame.matrix() != YuvMatrix::Identity
         && let Some((u, v)) = frame.layout().point(Component::Cb, (x, y))
     {
         fields.push((t!("inspector_chroma_pos"), format!("({u}, {v})")));
@@ -624,7 +640,10 @@ mod tests {
         let frame = DecodedVideoFrame {
             blocks: None,
             block_error: None,
-            matrix: YuvMatrix::Identity,
+            color: analyzer_playback::ColorConversion::new(
+                analyzer_core::VideoColor::new(1, 13, 0, true),
+                analyzer_playback::DefaultMatrix::Bt601,
+            ),
             planes: analyzer_playback::VideoPlanes::try_from_rows(
                 (2, 2),
                 PlaneLayout::Yuv444,

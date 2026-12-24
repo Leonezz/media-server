@@ -750,6 +750,13 @@ positions. Distinguish coded padding from boundary extension. Show interpolation
 support only when the decoder exposes it. Keep native-depth samples and signed
 residuals separate from 8-bit previews and overlay textures.
 
+The decoder preserves the active coded colour description. The input reader
+exposes the colour declaration for the exact sample description. Playback
+resolves missing fields and owns range expansion, gamut conversion and HDR
+mapping for the SDR preview. Probes and thumbnails use the same conversion.
+Keep conflicting declarations visible and flag unsupported transforms as
+approximate. Never feed display-mapped RGB into sample or filter analysis.
+
 **Provenance.** Distinguish parsed fields with byte or bit spans, codec-derived
 state, decoder observations and computed measurements. A derived value can link
 to its owning slice and inputs. Only a recorded span can highlight exact bits.

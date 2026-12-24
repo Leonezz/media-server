@@ -292,12 +292,18 @@ impl Video {
         };
         if area.height >= 3 {
             let meta = format!(
-                "{}×{} · {} · {} bit · {}",
+                "{}×{} · {} · {} bit · {} · {}{}",
                 image.width(),
                 image.height(),
                 image.layout().label(),
                 image.source_bit_depth(),
-                image.matrix.label()
+                image.matrix().label(),
+                image.color.mapping().label(),
+                if image.color.conflicting() {
+                    " · color tags disagree"
+                } else {
+                    ""
+                }
             );
             frame.render_widget(Line::styled(meta, DIM), area);
             area.y += 1;

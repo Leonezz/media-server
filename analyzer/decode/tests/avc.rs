@@ -1674,7 +1674,7 @@ fn lossless_rgb_keeps_gbr_plane_order_and_matches_rgb24_after_seeks() {
         let id = ids[index];
         assert!(decoder.supports_thumbnail(&session, id));
         let frame = ready(decoder.decode_thumbnail(&session, id, || false));
-        assert_eq!(frame.matrix, analyzer_playback::YuvMatrix::Identity);
+        assert_eq!(frame.matrix(), analyzer_playback::YuvMatrix::Identity);
         assert_eq!(
             Component::ALL.map(|c| frame.component_name(c)),
             ["G", "B", "R"]
@@ -2081,7 +2081,7 @@ fn monochrome_and_lossless_intra_keep_only_the_actual_samples_and_transform_step
             1
         } else {
             assert_eq!(picture.layout(), PlaneLayout::Yuv420);
-            assert_eq!(picture.matrix, YuvMatrix::Bt709Full);
+            assert_eq!(picture.matrix(), YuvMatrix::Bt709Full);
             assert!(
                 picture.planes.as_u8().unwrap()[0]
                     .iter()

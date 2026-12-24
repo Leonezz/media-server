@@ -39,8 +39,7 @@ pub struct DecodedPicture {
     pub discarded: Vec<u32>,
     pub pixels: Arc<Pixels>,
     /// VUI values from the active sequence, not from a different sample description.
-    pub matrix_coefficients: Option<u8>,
-    pub full_range: bool,
+    pub video_signal: Option<codec_h26x::VideoSignal>,
     pub slices: Vec<SliceInfo>,
     /// Raster order, including the coded padding outside the visible window.
     pub blocks: Option<Vec<Macroblock>>,

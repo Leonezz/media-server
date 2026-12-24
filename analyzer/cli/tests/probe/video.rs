@@ -111,6 +111,34 @@ fn references_use_measured_coverage_and_keep_hidden_pictures() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn the_pixel_report_distinguishes_container_colour_from_coded_samples() {
+    let input = "../decode/tests/nclx-hevc.mp4";
+    let data = &report(&["video", "pixel", input, "--record", "1", "--xy", "32,0"])["data"];
+    let color = &data["frame"]["color"];
+    assert!(color["coded"]["transfer"].is_null() || color["coded"]["transfer"] == 2);
+    assert_eq!(color["container"]["transfer"], 16);
+    assert_eq!(color["effective"]["primaries"], 9);
+    assert_eq!(color["mapping"], "bt2020_pq");
+    assert_eq!(color["conflict"], false);
+    assert_eq!(data["samples"]["y"], 509);
+    assert_eq!(data["preview"]["rgb"], json!([131, 131, 131]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preview.png");
+    report(&[
+        "video",
+        "frame",
+        input,
+        "--record",
+        "1",
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    let png = image::open(path).unwrap().to_rgba8();
+    assert_eq!(data["preview"]["rgb"], json!(&png.get_pixel(32, 0).0[..3]));
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn native_pixel_histogram_and_png_share_the_same_visible_picture() {
     let input = "../decode/tests/vp9-10.ivf";
     let data = &report(&[

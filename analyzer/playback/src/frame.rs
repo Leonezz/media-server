@@ -207,7 +207,7 @@ impl YuvMatrix {
     /// RGB8 output. Limited ranges scale by powers of two. Full range uses
     /// the entire code space, e.g. 0..1023 at ten bits.
     #[inline]
-    fn rgb_at_depth(self, [y, u, v]: [u16; 3], depth: u8) -> (u8, u8, u8) {
+    pub(crate) fn rgb_at_depth(self, [y, u, v]: [u16; 3], depth: u8) -> (u8, u8, u8) {
         let shift = depth - 8;
         let max = (1i32 << depth) - 1;
         let c = if self.full_range() {
@@ -254,7 +254,7 @@ pub struct DecodedVideoFrame {
     /// A failed optional inspection does not invalidate a decoded preview.
     pub block_error: Option<crate::BlockError>,
     pub planes: VideoPlanes,
-    pub matrix: YuvMatrix,
+    pub color: crate::ColorConversion,
     pub pts_ms: i64,
     pub label: String,
 }
@@ -270,6 +270,10 @@ impl DecodedVideoFrame {
 
     pub fn layout(&self) -> PlaneLayout {
         self.planes.layout
+    }
+
+    pub fn matrix(&self) -> YuvMatrix {
+        self.color.matrix()
     }
 
     pub fn source_bit_depth(&self) -> u8 {
@@ -289,7 +293,7 @@ impl DecodedVideoFrame {
     }
 
     pub fn component_name(&self, component: Component) -> &'static str {
-        match (self.matrix, component) {
+        match (self.matrix(), component) {
             (YuvMatrix::Identity, Component::Y) => "G",
             (YuvMatrix::Identity, Component::Cb) => "B",
             (YuvMatrix::Identity, Component::Cr) => "R",
@@ -328,8 +332,9 @@ impl DecodedVideoFrame {
     pub fn probe_pixel(&self, x: u32, y: u32) -> Option<PixelSample> {
         let [luma_y, chroma_u, chroma_v] = self.yuv_at(x, y)?;
         let (r, g, b) = self
-            .matrix
-            .rgb_at_depth([luma_y, chroma_u, chroma_v], self.source_bit_depth());
+            .color
+            .renderer(self.source_bit_depth())
+            .rgb([luma_y, chroma_u, chroma_v]);
         Some(PixelSample {
             x,
             y,
@@ -372,6 +377,8 @@ impl DecodedVideoFrame {
         let (sx, sy) = chroma.unwrap_or_default();
         let uv_w = w.div_ceil(1 << sx);
         let shift = depth - 8;
+        let renderer = self.color.renderer(depth);
+        let identity = self.matrix() == YuvMatrix::Identity;
         let mut out = vec![0; w * h * 4];
         for py in 0..h {
             let y_row = py * w;
@@ -386,7 +393,7 @@ impl DecodedVideoFrame {
                     (128 << shift, 128 << shift)
                 };
                 let (r, g, b) = match channel {
-                    ChannelView::Rgb => self.matrix.rgb_at_depth([luma, cb, cr], depth),
+                    ChannelView::Rgb => renderer.rgb([luma, cb, cr]),
                     ChannelView::LumaY => {
                         let value = (luma >> shift) as u8;
                         (value, value, value)
@@ -397,7 +404,7 @@ impl DecodedVideoFrame {
                         } else {
                             cr
                         }) >> shift) as u8;
-                        if self.matrix == YuvMatrix::Identity {
+                        if identity {
                             (value, value, value)
                         } else {
                             let opposite = 128 - value / 2;
@@ -671,6 +678,13 @@ mod plane_tests {
         );
     }
 
+    fn color_signal(matrix: u16, full: bool) -> crate::ColorConversion {
+        crate::ColorConversion::new(
+            analyzer_core::VideoColor::new(2, 2, matrix, full),
+            crate::DefaultMatrix::Bt709,
+        )
+    }
+
     fn picture(layout: PlaneLayout) -> DecodedVideoFrame {
         let (w, h) = layout.dimensions(Component::Cb, (5, 3)).unwrap_or_default();
         let n = (w * h) as u8;
@@ -693,7 +707,7 @@ mod plane_tests {
             .unwrap(),
             pts_ms: 0,
             label: String::new(),
-            matrix: YuvMatrix::Bt709Full,
+            color: color_signal(1, true),
             block_error: None,
             blocks: None,
         }
@@ -701,7 +715,7 @@ mod plane_tests {
     #[test]
     fn rendering_uses_low_bits_and_quantizes_once_for_probes_and_textures() {
         let mut mono = picture(PlaneLayout::Monochrome);
-        mono.matrix = YuvMatrix::Bt709;
+        mono.color = color_signal(1, false);
         let y = [64u16, 66, 940, 1023];
         mono.planes = VideoPlanes::try_from_rows(
             (4, 1),
@@ -742,7 +756,7 @@ mod plane_tests {
             || false,
         )
         .unwrap();
-        color.matrix = YuvMatrix::Identity;
+        color.color = color_signal(0, true);
         assert_eq!(
             color.to_bgra(ChannelView::Rgb),
             [0, 0, 255, 255, 128, 255, 0, 255]
@@ -869,7 +883,7 @@ mod plane_tests {
             assert_eq!(frame.to_bgra(channel), frame.to_bgra(ChannelView::LumaY));
         }
         let mut color = picture(PlaneLayout::Yuv444);
-        color.matrix = YuvMatrix::Identity;
+        color.color = color_signal(0, true);
         assert_eq!(
             Component::ALL.map(|c| color.component_name(c)),
             ["G", "B", "R"]
@@ -883,8 +897,8 @@ mod plane_tests {
         assert_eq!(mono.yuv_histogram().u_bins, [0; 64]);
         assert_eq!(mono.to_rgba(ChannelView::Rgb)[56..], [94, 94, 94, 255]);
         let mut gbr = picture(PlaneLayout::Yuv444);
-        gbr.matrix = YuvMatrix::from_cicp(0, true);
-        assert!(gbr.matrix.full_range());
+        gbr.color = color_signal(0, true);
+        assert!(gbr.matrix().full_range());
         assert_eq!(gbr.to_rgba(ChannelView::Rgb)[56..], [164, 94, 114, 255]);
         assert_eq!(gbr.to_bgra(ChannelView::Rgb)[56..], [114, 94, 164, 255]);
     }

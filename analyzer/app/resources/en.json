@@ -1348,6 +1348,8 @@
   "pixel_probe": "Pixel probe",
   "pixel_qp": "QP / Slice QP",
   "pixel_rgb": "RGB preview · %{matrix} limited range",
+  "pixel_rgb_approximate": " · Approximate colour. Unsupported colour description.",
+  "pixel_rgb_conflict": " · Colour tags disagree. Using coded values.",
   "pixel_rgb_full": "RGB preview · %{matrix} full range",
   "pixel_select": "Pin a pixel first",
   "pixel_source_field": "Locate field",

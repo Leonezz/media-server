@@ -59,8 +59,8 @@ pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError
     };
     let a = frame(s.left, ids.left)?;
     let b = frame(s.right, ids.right)?;
-    if (a.width(), a.height(), a.layout(), a.matrix)
-        != (b.width(), b.height(), b.layout(), b.matrix)
+    if (a.width(), a.height(), a.layout(), a.matrix())
+        != (b.width(), b.height(), b.layout(), b.matrix())
     {
         return Err(ProbeError::Unavailable(
             "video geometry, plane layout or color matrix differs",
@@ -94,8 +94,9 @@ pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError
         Some(s.left),
         ids.selection(),
         json!({
-        "measurement":"preview_u8","layout":a.layout(),"matrix":format!("{:?}",a.matrix),
+        "measurement":"preview_u8","layout":a.layout(),"matrix":format!("{:?}",a.matrix()),
         "left_bit_depth":da,"right_bit_depth":db,"rows":rows,
+        "left_color":a.color.effective(),"right_color":b.color.effective(),
         "native_comparison":if da == db { "sample_codes" } else { "bit_depth_mismatch" }}),
     ))
 }

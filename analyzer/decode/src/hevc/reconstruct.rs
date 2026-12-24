@@ -6,7 +6,7 @@ use analyzer_core::{
     ReferenceTarget, SliceKind,
 };
 use analyzer_inputs::DecoderParameters;
-use analyzer_playback::{DecodedVideoFrame, PlaneLayout, VideoPlanes, YuvMatrix};
+use analyzer_playback::{DecodedVideoFrame, PlaneLayout, VideoPlanes};
 use codec_hevc::{
     decode::{AccessUnit, Capture, DecodeError, DecodedPicture, Decoder, Inspection, Segment},
     picture::ReferenceTarget as Target,
@@ -237,8 +237,6 @@ pub(super) fn preview(
 ) -> Result<DecodedVideoFrame, VideoIssue> {
     let image = decoded.image;
     let depth = image.bit_depth;
-    // Preserve the existing BT.709 fallback for an unspecified matrix.
-    let matrix = image.matrix_coeffs.filter(|&v| v != 2).unwrap_or(1);
     let (sub_w, sub_h) = image.chroma_format.sub_width_height_c(false);
     let layout = PlaneLayout::from_subsampling(!image.has_chroma(), sub_w == 2, sub_h == 2);
     let planes = VideoPlanes::try_from_rows(
@@ -258,7 +256,7 @@ pub(super) fn preview(
     )?;
     Ok(DecodedVideoFrame {
         planes,
-        matrix: YuvMatrix::from_cicp(matrix, image.full_range),
+        color: crate::video::h26x_color(image.video_signal),
         blocks: decoded.blocks.map(HevcBlockMap::new).map(|map| {
             let geometry = map.picture_geometry();
             crate::blocks::indexed(map, geometry, session, frame.id)

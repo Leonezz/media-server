@@ -6,7 +6,9 @@ use analyzer_core::{
     AnalysisSession, FrameId, MediaFrame,
     presentation::{ActionKind, PictureId},
 };
-use analyzer_playback::{BlockMap, DecodedVideoFrame, FrameError, VideoPlanes, frame::YuvMatrix};
+use analyzer_playback::{
+    BlockMap, ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, VideoPlanes,
+};
 use analyzer_playback::{
     PredictionError,
     dependencies::Point,
@@ -269,7 +271,7 @@ fn display(
         planes,
         blocks: observation.map(BlockMap::new),
         block_error: None,
-        matrix: YuvMatrix::Bt601,
+        color: ColorConversion::new(Default::default(), DefaultMatrix::Bt601),
         pts_ms: record.pts_ms,
         label: format!("{} (VP8)", record.summary),
     })

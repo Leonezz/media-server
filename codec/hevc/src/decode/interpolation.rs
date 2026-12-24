@@ -209,8 +209,7 @@ mod tests {
                 crop: Rect::square(0, 0, 16),
                 bit_depth,
                 chroma_format: crate::params::HevcChromaFormatIdc::Chroma420,
-                matrix_coeffs: None,
-                full_range: false,
+                video_signal: None,
                 planes: std::array::from_fn(|c| {
                     let len = if c == 0 { 256 } else { 64 };
                     (0..len)

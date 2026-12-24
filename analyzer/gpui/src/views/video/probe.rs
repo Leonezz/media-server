@@ -10,7 +10,7 @@ pub(super) fn sample_values(
         ("Y", pixel.luma_y.to_string())
     } else {
         (
-            if frame.matrix == YuvMatrix::Identity {
+            if frame.matrix() == YuvMatrix::Identity {
                 "G, B, R"
             } else {
                 "Y, Cb, Cr"

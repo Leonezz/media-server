@@ -256,7 +256,7 @@ fn reference_compatibility_excludes_range_and_redisplay_uses_each_picture_metada
         (2, Bt601),
     ] {
         let frame = ready(c.decode_frame(&s, FrameId(id)));
-        assert_eq!(frame.matrix, color);
+        assert_eq!(frame.matrix(), color);
         assert_eq!(frame.yuv_at(0, 0), Some([81, 90, 240]));
         assert_eq!(frame.pts_ms, s.frames[id as usize].pts_ms);
     }
@@ -865,7 +865,7 @@ fn asymmetric_chroma_and_gbr_use_native_probe_coordinates_after_a_seek() {
             assert!(cursor.supports_thumbnail(&s, id));
             let f = ready(cursor.decode_frame(&s, id));
             assert_eq!(
-                (f.layout(), f.source_bit_depth(), f.matrix),
+                (f.layout(), f.source_bit_depth(), f.matrix()),
                 (layout, depth, matrix)
             );
             assert_eq!((f.width(), f.height()), (35, 29));
