@@ -29,6 +29,7 @@ mod tests {
         let raw = [9, 0, 0, 0, 0xff, 0xff, 0xfe, 0xff, 0, 0, 0];
         let decoded = FLVTagHeader::decode_exact(&raw[..]).unwrap();
         assert_eq!(decoded.timestamp, 0xffff_fffe);
+        assert_eq!(decoded.signed_timestamp_ms(), -2);
         assert_eq!(decoded.encode_to_vec().unwrap(), raw);
         let report = FLVTagHeader::inspect_slice(&raw);
         assert_eq!(report.parsed.unwrap().timestamp, decoded.timestamp);

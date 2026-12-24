@@ -228,7 +228,7 @@ pub(crate) fn read_tags(
         let clamped_end = tag_end.min(bytes.len());
         let tag_range = tag_start..clamped_end;
 
-        let dts_ms = tag_hdr.timestamp as i64;
+        let dts_ms = i64::from(tag_hdr.signed_timestamp_ms());
         let frame_id = FrameId(draft.frames.len() as u32);
         let packet_id = PacketId(draft.packets.len() as u32);
 
@@ -404,7 +404,7 @@ fn process_decoded_flv_tag(
     } = indexer;
     let frame_id = FrameId(draft.frames.len() as u32);
     let packet_id = PacketId(draft.packets.len() as u32);
-    let dts_ms = i64::from(tag.tag_header.timestamp);
+    let dts_ms = i64::from(tag.tag_header.signed_timestamp_ms());
     let base_ptr = tag_bytes.as_ptr() as usize;
     let body_start_default = tag_range.start + FLVTagHeader::LEN;
 
@@ -827,6 +827,23 @@ mod tests {
             local.presentation().displays()
         );
         local
+    }
+
+    #[test]
+    fn signed_tag_times_agree_for_file_capture_and_truncated_video() {
+        let mut tag = tag_bytes(9, &[b"\x17\x02\0\0\0"]).to_vec();
+        tag[4..8].copy_from_slice(&[0xff, 0xff, 0xfe, 0xff]);
+        let session = video_file_and_capture(&[Bytes::copy_from_slice(&tag)]);
+        assert_eq!(session.frames[0].dts_ms, -2);
+        let time = session.frame_time(session.frames[0].id).unwrap();
+        assert_eq!(time.ticks, 0xffff_fffe);
+        assert_eq!(time.micros(), -2_000);
+
+        let mut file = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        file.extend_from_slice(&tag[..tag.len() - 1]);
+        let draft = ingest_flv(&ByteSource::from_bytes("short.flv", file.into())).unwrap();
+        assert!(draft.frames[0].is_corrupted);
+        assert_eq!(draft.frames[0].dts_ms, -2);
     }
 
     #[test]

@@ -26,16 +26,19 @@ impl WireInspect for FLVTagHeader {
         let timestamp = (u32::from(timestamp_extended) << 24) | timestamp_low;
         let _stream_id = c.u24_be(f.stream_id)?;
 
-        c.computed(f.effective_timestamp_ms, || {
-            (SyntaxValue::Int(i64::from(timestamp as i32)), None)
-        });
-
-        Ok(FLVTagHeader {
+        let header = FLVTagHeader {
             tag_type,
             data_size,
             timestamp,
             filter_enabled,
-        })
+        };
+        c.computed(f.effective_timestamp_ms, || {
+            (
+                SyntaxValue::Int(i64::from(header.signed_timestamp_ms())),
+                None,
+            )
+        });
+        Ok(header)
     }
 }
 

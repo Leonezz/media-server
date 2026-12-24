@@ -167,7 +167,7 @@ impl crate::SessionQueries for SessionIndex {
         let frame = session.frame(id)?;
         (self.format == crate::formats::FLV).then_some(FrameTime {
             domain: ClockDomain::MediaPts { timescale: 1000 },
-            ticks: frame.dts_ms as u64,
+            ticks: u64::from(frame.dts_ms as u32),
             elapsed_ticks: frame.pts_ms.into(),
             numerator: 1,
             denominator: 1000,

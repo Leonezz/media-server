@@ -79,4 +79,10 @@ pub struct FLVTagHeader {
 
 impl FLVTagHeader {
     pub const LEN: usize = 11;
+
+    /// FLV Annex E.4.1 defines the combined tag time as SI32. Keep the
+    /// original bits available for round trips and unsigned RTMP clocks.
+    pub const fn signed_timestamp_ms(&self) -> i32 {
+        self.timestamp as i32
+    }
 }
