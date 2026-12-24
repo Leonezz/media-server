@@ -124,7 +124,8 @@ fn add_samples(plane: &mut Plane, rect: Rect, stride: usize, residual: &[i32]) {
             .iter_mut()
             .enumerate()
         {
-            *sample = (i32::from(*sample) + residual[src + i]).clamp(0, 255) as u8;
+            *sample =
+                (i32::from(*sample) + residual[src + i]).clamp(0, plane.precision.max()) as u16;
         }
     }
 }
@@ -200,13 +201,15 @@ pub(super) fn reconstruct(
                 }
                 Some(i32::from(sample))
             };
-            let mut boundary = Boundary::gather(size, chroma, &mut take);
+            let mut boundary =
+                Boundary::gather(size, chroma, plane.precision.midpoint(), &mut take);
             if size == 8 && !chroma {
                 boundary.smooth();
             }
             boundary.predict(plane, rect, mode, chroma)?;
             if let Some(p) = &mut capture {
-                let default = (!boundary.has_top && !boundary.has_left).then_some(128);
+                let default =
+                    (!boundary.has_top && !boundary.has_left).then_some(boundary.midpoint as u16);
                 p.inputs.push(Input {
                     source: Source::Intra {
                         block: rect,
@@ -226,6 +229,7 @@ pub(super) fn reconstruct(
 }
 
 struct Boundary {
+    midpoint: i32,
     top: [i32; 16],
     left: [i32; 16],
     corner: Option<i32>,
@@ -244,10 +248,11 @@ impl Boundary {
     fn gather(
         size: usize,
         chroma: bool,
+        midpoint: i32,
         take: &mut impl FnMut(isize, isize, Role) -> Option<i32>,
     ) -> Self {
-        let mut top = [128; 16];
-        let mut left = [128; 16];
+        let mut top = [midpoint; 16];
+        let mut left = [midpoint; 16];
         let corner = take(-1, -1, Role::Corner);
         let mut has_top = false;
         let mut has_left = false;
@@ -267,6 +272,7 @@ impl Boundary {
             }
         }
         Self {
+            midpoint,
             top,
             left,
             corner,
@@ -307,7 +313,7 @@ impl Boundary {
         let use_left = self.has_left && (x == 0 || y != 0 || !self.has_top);
         let count = (i32::from(use_top) + i32::from(use_left)) * n as i32;
         if count == 0 {
-            return 128;
+            return self.midpoint;
         }
         let mut sum = count / 2;
         if use_top {
@@ -326,7 +332,7 @@ impl Boundary {
             for d in 1..=n / 2 {
                 let a = centre
                     .checked_sub(d)
-                    .map_or(self.corner.unwrap_or(128), |i| line[i]);
+                    .map_or(self.corner.unwrap_or(self.midpoint), |i| line[i]);
                 total += d as i32 * (line[centre + d] - a);
             }
             ((if n == 16 { 5 } else { 34 }) * total + 32) >> 6
@@ -375,7 +381,7 @@ impl Boundary {
                     2 => dc[if chroma { y / 4 * 2 + x / 4 } else { 0 }],
                     3 if plane_mode => {
                         ((a + b * (x as i32 - centre) + c * (y as i32 - centre) + 16) >> 5)
-                            .clamp(0, 255)
+                            .clamp(0, plane.precision.max())
                     }
                     3 => {
                         let i = x + y;
@@ -398,7 +404,7 @@ impl Boundary {
                     7 => forward(&self.top[..2 * n], x, y),
                     8 => forward(&self.left[..n], y, x),
                     _ => return Err(Invalid("intra prediction mode")),
-                } as u8;
+                } as u16;
             }
         }
         Ok(())
@@ -409,7 +415,7 @@ impl Boundary {
     fn edge(&self, offset: i32, transpose: bool) -> i32 {
         let k = if transpose { -offset } else { offset };
         match k.cmp(&0) {
-            std::cmp::Ordering::Equal => self.corner.unwrap_or(128),
+            std::cmp::Ordering::Equal => self.corner.unwrap_or(self.midpoint),
             std::cmp::Ordering::Greater => self.top[k as usize - 1],
             std::cmp::Ordering::Less => self.left[(-k) as usize - 1],
         }

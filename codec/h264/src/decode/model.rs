@@ -81,23 +81,12 @@ pub struct Geometry {
 
 impl Geometry {
     pub(super) fn from_sps(sps: &Sps) -> Result<Self> {
-        if !sps.frame_mbs_only() {
-            return Err(Unsupported("field coding or MBAFF"));
+        if let Some(limit) = sps.reconstruction_limit() {
+            return Err(Unsupported(limit));
         }
         let chroma = sps
             .get_chroma_format_idc()
             .unwrap_or(ChromaFormatIdc::Chroma420);
-        if !matches!(
-            chroma,
-            ChromaFormatIdc::Monochrome | ChromaFormatIdc::Chroma420
-        ) {
-            return Err(Unsupported("chroma format"));
-        }
-        if sps.get_bit_depth_luma_minus8().unwrap_or(0) != 0
-            || sps.get_bit_depth_chroma_minus8().unwrap_or(0) != 0
-        {
-            return Err(Unsupported("sample bit depth"));
-        }
         let mb_width = sps.pic_width_in_mbs_minus1.saturating_add(1);
         let mb_height = sps.pic_height_in_map_units_minus1.saturating_add(1);
         // Annex A level 6.2 MaxFS. Bound each dimension too, before allocating
@@ -130,9 +119,15 @@ impl Geometry {
                 width: width as u32,
                 height: height as u32,
             },
-            bit_depth: 8,
+            bit_depth: 8 + sps.get_bit_depth_luma_minus8().unwrap_or(0) as u8,
             chroma,
         })
+    }
+
+    pub(super) fn precision(self) -> Precision {
+        Precision {
+            extra_bits: self.bit_depth - 8,
+        }
     }
 
     pub fn plane_count(self) -> usize {
@@ -159,6 +154,42 @@ impl Geometry {
     }
 }
 
+/// Extra sample bits from the checked SPS. QP used in syntax and
+/// deblocking is signed. Only inverse scaling and bypass use QP prime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Precision {
+    pub extra_bits: u8,
+}
+
+impl Precision {
+    pub fn max(self) -> i32 {
+        (256 << self.extra_bits) - 1
+    }
+
+    pub fn midpoint(self) -> i32 {
+        128 << self.extra_bits
+    }
+
+    pub fn qp_offset(self) -> i8 {
+        6 * self.extra_bits as i8
+    }
+
+    pub fn update_qp(self, previous: i8, delta: i8) -> i8 {
+        // Equation 7-39. Shift into the nonnegative range before wrapping.
+        let offset = self.qp_offset();
+        (previous + delta + offset).rem_euclid(52 + offset) - offset
+    }
+
+    pub fn check_level(self, level: i32) -> Result<i32> {
+        let bound = 1 << (15 + self.extra_bits);
+        if (-bound..bound).contains(&level) {
+            Ok(level)
+        } else {
+            Err(Invalid("transform coefficient range"))
+        }
+    }
+}
+
 /// Native Y, Cb and Cr, with no chroma synthesis for monochrome sequences.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pixels {
@@ -171,11 +202,12 @@ pub struct Plane {
     pub width: usize,
     pub height: usize,
     pub crop: Rect,
-    pub samples: Vec<u8>,
+    pub samples: Vec<u16>,
+    pub(super) precision: Precision,
 }
 
 impl Plane {
-    pub fn visible_rows(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+    pub fn visible_rows(&self) -> impl ExactSizeIterator<Item = &[u16]> {
         let x = self.crop.x as usize;
         let end = x + self.crop.width as usize;
         self.samples
@@ -185,11 +217,11 @@ impl Plane {
             .map(move |r| &r[x..end])
     }
 
-    pub(super) fn at(&self, x: usize, y: usize) -> u8 {
+    pub(super) fn at(&self, x: usize, y: usize) -> u16 {
         self.samples[y * self.width + x]
     }
 
-    pub(super) fn region(&self, rect: Rect) -> Vec<u8> {
+    pub(super) fn region(&self, rect: Rect) -> Vec<u16> {
         let mut out = Vec::with_capacity((rect.width * rect.height) as usize);
         for y in rect.y..rect.y + rect.height {
             let start = y as usize * self.width + rect.x as usize;
@@ -210,6 +242,7 @@ impl Pixels {
                 Plane {
                     width,
                     height,
+                    precision: geometry.precision(),
                     samples: vec![0; width * height],
                     crop: Rect {
                         x: crop.x >> shift,
@@ -230,7 +263,7 @@ pub struct SliceInfo {
     pub cabac: bool,
     pub first_mb: u32,
     pub macroblocks: u32,
-    pub initial_qp: u8,
+    pub initial_qp: i8,
     /// Some encoders set spare low bits in the final arithmetic byte.
     /// They carry no bins. Retain this nonconformance without dropping
     /// otherwise complete pictures.
@@ -280,7 +313,7 @@ pub struct Macroblock {
     /// Absent for skips. Raw syntax is kept separate from the effective mode.
     pub mb_type: Option<u8>,
     pub sub_mb_type: Option<[u8; 4]>,
-    pub qp: [u8; 3],
+    pub qp: [i8; 3],
     pub pattern: u8,
     pub transform_8x8: Option<bool>,
     pub intra_modes: [u8; 16],

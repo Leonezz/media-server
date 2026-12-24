@@ -3,7 +3,7 @@
 
 use wire_codec::{BitCursor, SyntaxValue};
 
-use super::{Category, Invalid, Neighbours, Result, Syntax, limited_ue, value, vlc};
+use super::{Category, Invalid, Neighbours, Precision, Result, Syntax, limited_ue, value, vlc};
 
 // Table 9-4. Separate codebooks apply when no chroma pattern is sent.
 #[rustfmt::skip]
@@ -77,13 +77,18 @@ fn token(
     Ok((total, trailing))
 }
 
-fn level(c: &mut impl BitCursor, length: &mut u32, skip_one: bool) -> Result<i32> {
+fn level(
+    c: &mut impl BitCursor,
+    length: &mut u32,
+    skip_one: bool,
+    precision: Precision,
+) -> Result<i32> {
     let f = Syntax::F;
     let mut prefix = 0;
     while !c.bit(f.level_prefix)? {
         prefix += 1;
-        // An 8-bit sequence cannot use levels beyond the signed 16-bit range.
-        if prefix > 19 {
+        // For prefix >= 16 the leading contribution grows as 2^(prefix-3).
+        if prefix > 19 + u32::from(precision.extra_bits) {
             return Err(c.field_error(f.level_prefix, Invalid("level_prefix")));
         }
     }
@@ -106,14 +111,12 @@ fn level(c: &mut impl BitCursor, length: &mut u32, skip_one: bool) -> Result<i32
         code += 2;
     }
     let magnitude = (code / 2 + 1) as i32;
-    if magnitude > 32768 {
-        return Err(Invalid("CAVLC level"));
-    }
     *length = (*length).max(1);
     if *length < 6 && magnitude > (3 << (*length - 1)) {
         *length += 1;
     }
     let signed = if code & 1 == 0 { magnitude } else { -magnitude };
+    precision.check_level(signed)?;
     value(c, signed);
     Ok(signed)
 }
@@ -123,6 +126,7 @@ pub(super) fn residual(
     cat: Category,
     n: Neighbours,
     levels: &mut [i32],
+    precision: Precision,
 ) -> Result<u8> {
     let f = Syntax::F;
     let (count, trailing) = c.scope(f.coeff_token, |c| token(c, cat, n, levels.len()))?;
@@ -141,7 +145,12 @@ pub(super) fn residual(
             }
         } else {
             c.scope_indexed(f.level, index as u32, |c| {
-                level(c, &mut suffix_length, index == trailing && trailing < 3)
+                level(
+                    c,
+                    &mut suffix_length,
+                    index == trailing && trailing < 3,
+                    precision,
+                )
             })?
         };
     }

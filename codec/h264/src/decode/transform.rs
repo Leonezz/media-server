@@ -2,7 +2,7 @@
 //! 7.4.2.2, 8.5.6–8.5.13). The two one-dimensional passes run in the
 //! specified order: the signed half/quarter shifts do not commute.
 
-use super::{Dc, DecodeError::Invalid, PlaneSample, Result, Transform};
+use super::{Dc, DecodeError::Invalid, PlaneSample, Precision, Result, Transform};
 use crate::{
     pps::Pps,
     scaling_list::{ScalingListRaw, SeqScalingMatrix},
@@ -41,6 +41,7 @@ pub(super) struct Scaling {
     small: [[u8; 16]; 6],
     large: [[u8; 64]; 2],
     pub bypass_zero: bool,
+    pub precision: Precision,
 }
 
 fn resolve<const N: usize>(raw: &ScalingListRaw<N>, default: [u8; N]) -> [u8; N] {
@@ -52,7 +53,7 @@ fn resolve<const N: usize>(raw: &ScalingListRaw<N>, default: [u8; N]) -> [u8; N]
 }
 
 impl Scaling {
-    pub fn new(sps: &Sps, pps: &Pps) -> Self {
+    pub fn new(sps: &Sps, pps: &Pps, precision: Precision) -> Self {
         let high = sps.profile_idc_related.as_ref();
         let seq = high.and_then(|x| x.seq_scaling_matrix.as_ref());
         let pic = pps
@@ -60,6 +61,7 @@ impl Scaling {
             .as_ref()
             .and_then(|x| x.pic_scaling_matrix.as_ref());
         let mut scaling = Self {
+            precision,
             small: [[16; 16]; 6],
             large: [[16; 64]; 2],
             bypass_zero: high.is_some_and(|x| x.qpprime_y_zero_transform_bypass_flag),
@@ -99,9 +101,9 @@ impl Scaling {
     }
 }
 
-pub(super) fn component_qp(y: u8, pps: &Pps) -> [u8; 3] {
+pub(super) fn component_qp(y: i8, pps: &Pps, precision: Precision) -> [i8; 3] {
     // Table 8-15 after clipping qPI.
-    const HIGH: [u8; 22] = [
+    const HIGH: [i8; 22] = [
         29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
     ];
     let cb = i64::from(pps.chroma_qp_index_offset);
@@ -110,11 +112,13 @@ pub(super) fn component_qp(y: u8, pps: &Pps) -> [u8; 3] {
         .as_ref()
         .map_or(cb, |x| x.second_chroma_qp_index_offset);
     let qp = |offset: i64| {
-        let index = (i64::from(y) + offset).clamp(0, 51) as u8;
+        let index = offset
+            .saturating_add(i64::from(y))
+            .clamp(-i64::from(precision.qp_offset()), 51) as i8;
         if index < 30 {
             index
         } else {
-            HIGH[usize::from(index - 30)]
+            HIGH[(index - 30) as usize]
         }
     };
     [y, qp(cb), qp(cr)]
@@ -174,9 +178,8 @@ impl Quant<'_> {
         let product = i64::from(raw) * i64::from(factor);
         let bias = if round { 1 << (shift - 1) } else { 0 };
         let level = ((product << (self.qp / 6)) + bias) >> shift;
-        i16::try_from(level)
-            .map(i32::from)
-            .map_err(|_| Invalid("scaled transform coefficient"))
+        let level = i32::try_from(level).map_err(|_| Invalid("scaled transform coefficient"))?;
+        self.scaling.precision.check_level(level)
     }
 
     /// Produce one inverse-transform input per 4×4 block in raster order.
@@ -207,6 +210,7 @@ impl Quant<'_> {
         if !self.bypass {
             let factor = self.factor(false, 0, 0);
             for value in &mut output[..scan.len()] {
+                self.scaling.precision.check_level(*value)?;
                 *value = self.scaled(*value, factor, if luma { 6 } else { 5 }, luma)?;
             }
         }

@@ -11,7 +11,7 @@ mod vlc;
 
 use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
-use super::{DecodeError::Invalid, Result};
+use super::{DecodeError::Invalid, Precision, Result};
 use crate::slice::SliceType;
 
 #[derive(WireSchema)]
@@ -119,10 +119,23 @@ pub(super) struct Neighbours {
 pub(super) struct Entropy {
     arithmetic: Option<cabac::Engine>,
     previous_delta: bool,
+    precision: Precision,
 }
 
 impl Entropy {
-    pub fn cabac(c: &mut impl BitCursor, qp: u8, init: Option<u8>) -> Result<Self> {
+    pub fn cavlc(precision: Precision) -> Self {
+        Self {
+            precision,
+            ..Self::default()
+        }
+    }
+
+    pub fn cabac(
+        c: &mut impl BitCursor,
+        qp: u8,
+        init: Option<u8>,
+        precision: Precision,
+    ) -> Result<Self> {
         while !c.is_byte_aligned() {
             if !c.bit(Syntax::F.cabac_alignment_one_bit)? {
                 return Err(c.field_error(
@@ -133,6 +146,7 @@ impl Entropy {
         }
         Ok(Self {
             arithmetic: Some(cabac::Engine::start(c, qp, init)?),
+            precision,
             previous_delta: false,
         })
     }
@@ -312,10 +326,14 @@ impl Entropy {
 
     pub fn delta(&mut self, c: &mut impl BitCursor) -> Result<i8> {
         c.scope(Syntax::F.mb_qp_delta, |c| {
+            let half = 26 + self.precision.qp_offset() / 2;
             let delta = match &mut self.arithmetic {
                 Some(a) => {
-                    let code =
-                        a.unary(c, [60 + usize::from(self.previous_delta), 62, 63], 53)? as i8;
+                    let code = a.unary(
+                        c,
+                        [60 + usize::from(self.previous_delta), 62, 63],
+                        (2 * half + 1) as u8,
+                    )? as i8;
                     if code & 1 != 0 {
                         (code + 1) / 2
                     } else {
@@ -326,7 +344,7 @@ impl Entropy {
                     i8::try_from(v).map_err(|_| Invalid("mb_qp_delta"))
                 })?,
             };
-            if !(-26..=25).contains(&delta) {
+            if !(-half..half).contains(&delta) {
                 return Err(Invalid("mb_qp_delta"));
             }
             self.previous_delta = delta != 0;
@@ -345,8 +363,8 @@ impl Entropy {
     ) -> Result<u8> {
         c.scope_indexed(Syntax::F.residual_block, index, |c| {
             match &mut self.arithmetic {
-                Some(a) => a.residual(c, cat, neighbours, levels),
-                None => cavlc::residual(c, cat, neighbours, levels),
+                Some(a) => a.residual(c, cat, neighbours, levels, self.precision),
+                None => cavlc::residual(c, cat, neighbours, levels, self.precision),
             }
         })
     }
@@ -374,6 +392,40 @@ mod tests {
             1
         );
         Ok(levels)
+    }
+
+    #[test]
+    fn mb_delta_limits_follow_qp_bd_offset_in_plain_and_traced_reads() {
+        // se(v) codes for -33, -32, 31 and 32.
+        for (bytes, expected) in [
+            ([0x02, 0x18], None),
+            ([0x02, 0x08], Some(-32)),
+            ([0x07, 0xc0], Some(31)),
+            ([0x02, 0x00], None),
+        ] {
+            let make = || Entropy::cavlc(Precision { extra_bits: 2 });
+            let mut plain = OwnedRbspBitReader::new(&bytes);
+            let result = make().delta(&mut plain);
+            let report = inspect_rbsp(Syntax::SCHEMA.root, &bytes, |c| make().delta(c));
+            match expected {
+                Some(delta) => {
+                    assert_eq!(result.unwrap(), delta);
+                    assert_eq!(report.parsed.unwrap(), delta);
+                    let code = report.tree.find_by_path("mb_qp_delta.code_num").unwrap();
+                    assert_eq!(code.value, SyntaxValue::Int(i64::from(delta)));
+                    assert_eq!(code.span.effective_bits, plain.logical_bits_read());
+                }
+                None => {
+                    assert!(matches!(result, Err(Invalid("mb_qp_delta"))));
+                    assert!(matches!(report.parsed, Err(Invalid("mb_qp_delta"))));
+                }
+            }
+            let mut low = OwnedRbspBitReader::new(&bytes);
+            assert!(matches!(
+                Entropy::default().delta(&mut low),
+                Err(Invalid("mb_qp_delta"))
+            ));
+        }
     }
 
     #[test]
@@ -405,12 +457,12 @@ mod tests {
     #[test]
     fn arithmetic_start_and_terminal_share_the_ninth_bit() {
         let mut c = OwnedRbspBitReader::new(&[0xfe, 0x80]);
-        let mut reader = Entropy::cabac(&mut c, 26, None).unwrap();
+        let mut reader = Entropy::cabac(&mut c, 26, None, Precision::default()).unwrap();
         assert!(reader.end_flag(&mut c).unwrap());
         assert_eq!(c.logical_bits_read(), 9);
         assert_eq!(c.read_bits(7).unwrap(), 0);
         let report = inspect_rbsp(Syntax::SCHEMA.root, &[0xff, 0], |c| {
-            Entropy::cabac(c, 26, None)
+            Entropy::cabac(c, 26, None, Precision::default())
         });
         assert!(matches!(report.parsed, Err(Invalid("codIOffset"))));
         assert_eq!(
@@ -418,7 +470,7 @@ mod tests {
             NodeStatus::Invalid
         );
         let report = inspect_rbsp(Syntax::SCHEMA.root, &[0xff], |c| {
-            Entropy::cabac(c, 26, None)
+            Entropy::cabac(c, 26, None, Precision::default())
         });
         assert!(matches!(
             report.parsed,

@@ -10,7 +10,7 @@ use crate::decode::{
 type Resolved<'a> = [Option<(&'a Reference, Motion)>; 2];
 
 impl Inter<'_> {
-    fn weights(&self, resolved: Resolved<'_>) -> Result<Weighting> {
+    fn weights(&self, resolved: Resolved<'_>, extra_bits: u8) -> Result<Weighting> {
         if let Some(weights) = &self.header.prediction_weights {
             let mut effective = [None; 2];
             for (list, entry) in resolved.into_iter().enumerate() {
@@ -27,7 +27,7 @@ impl Inter<'_> {
                         weights.chroma_denom.unwrap_or(0)
                     };
                     let (weight, offset) = flags[component].map_or((1 << denominator, 0), |w| {
-                        (i32::from(w.scale), i32::from(w.offset))
+                        (i32::from(w.scale), i32::from(w.offset) << extra_bits)
                     });
                     EffectiveWeight {
                         weight,
@@ -74,6 +74,7 @@ impl Inter<'_> {
                 let reference = self.store.resolve(self.refs, list, m.index)?;
                 if reference.pixels.geometry.width != pixels.geometry.width
                     || reference.pixels.geometry.height != pixels.geometry.height
+                    || reference.pixels.geometry.bit_depth != pixels.geometry.bit_depth
                     || reference.pixels.geometry.chroma != pixels.geometry.chroma
                 {
                     return Err(Invalid("reference geometry"));
@@ -84,7 +85,7 @@ impl Inter<'_> {
         if resolved.iter().all(Option::is_none) {
             return Err(Invalid("empty prediction lists"));
         }
-        unit.weighting = self.weights(resolved)?;
+        unit.weighting = self.weights(resolved, pixels.geometry.precision().extra_bits)?;
         for (component, out) in pixels.planes.iter_mut().enumerate() {
             let chroma = component != 0;
             let shift = usize::from(chroma);
@@ -136,13 +137,14 @@ impl Inter<'_> {
                                     motion,
                                     phase,
                                     denominator,
-                                    interpolated: interpolated as u8,
+                                    interpolated: interpolated as u16,
                                 },
                                 reads,
                             });
                         }
                     }
-                    out.samples[y * out.width + x] = weights.combine(predictors);
+                    out.samples[y * out.width + x] =
+                        weights.combine(predictors, out.precision.max());
                 }
             }
         }
@@ -179,9 +181,9 @@ impl Blend {
         }
     }
 
-    fn combine(&self, [a, b]: [i32; 2]) -> u8 {
+    fn combine(&self, [a, b]: [i32; 2], max: i32) -> u16 {
         let total = self.weights[0] * a + self.weights[1] * b + self.bias;
-        ((total >> self.shift) + self.offset).clamp(0, 255) as u8
+        ((total >> self.shift) + self.offset).clamp(0, max) as u16
     }
 }
 
@@ -238,7 +240,7 @@ impl Grid<'_> {
             };
             total += weight * value;
         }
-        (total >> 5).clamp(0, 255)
+        (total >> 5).clamp(0, self.plane.precision.max())
     }
 
     /// For a quarter offset on one axis, derive the companion half-pel
@@ -268,11 +270,11 @@ impl Grid<'_> {
                 }
             }
         }
-        let d = (total >> 10).clamp(0, 255);
+        let d = (total >> 10).clamp(0, self.plane.precision.max());
         if (u, v) == (2, 2) {
             d
         } else {
-            (d + (companion >> 5).clamp(0, 255) + 1) >> 1
+            (d + (companion >> 5).clamp(0, self.plane.precision.max()) + 1) >> 1
         }
     }
 

@@ -255,15 +255,7 @@ pub(super) const HEVC: Binding = Binding {
 /// A lossless stream can use a High 4:4:4 Predictive profile with 4:2:0
 /// samples. Use the actual format for both track and picture eligibility.
 pub fn supports_avc_preview_format(sps: &Sps) -> bool {
-    use codec_h264::sps::chroma_format_idc::ChromaFormatIdc;
-
-    sps.frame_mbs_only()
-        && sps.get_bit_depth_luma_minus8().unwrap_or(0) == 0
-        && sps.get_bit_depth_chroma_minus8().unwrap_or(0) == 0
-        && !matches!(
-            sps.get_chroma_format_idc(),
-            Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
-        )
+    sps.supports_reconstruction()
 }
 
 fn avc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {

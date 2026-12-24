@@ -36,7 +36,7 @@ fn selected(p: &PlaneSample, stride: usize) -> usize {
     (y as usize / 4 % stride) * stride + (x as usize / 4 % stride)
 }
 
-impl Blocks<'_, '_> {
+impl<'a> Blocks<'a, '_> {
     fn context(&self, plane: usize, raster: usize, dc: bool) -> Neighbours {
         let at = self.at;
         let intra = self.mb.mode.intra();
@@ -66,13 +66,14 @@ impl Blocks<'_, '_> {
         Neighbours { left, top, intra }
     }
 
-    fn quant(&self, plane: usize) -> Quant<'_> {
+    fn quant(&self, component: usize) -> Quant<'a> {
+        let offset = self.scaling.precision.qp_offset();
         Quant {
             scaling: self.scaling,
-            qp: self.mb.qp[plane],
-            component: plane,
+            qp: (self.mb.qp[component] + offset) as u8,
+            component,
             intra: self.mb.mode.intra(),
-            bypass: self.mb.qp[0] == 0 && self.scaling.bypass_zero,
+            bypass: self.mb.qp[0] == -offset && self.scaling.bypass_zero,
         }
     }
 
@@ -89,14 +90,7 @@ impl Blocks<'_, '_> {
         if self.mb.dc[component] == 0 && self.probe.is_none() {
             return Ok([0; 16]);
         }
-        let scaling = self.scaling;
-        let q = Quant {
-            scaling,
-            qp: self.mb.qp[component],
-            component,
-            intra: self.mb.mode.intra(),
-            bypass: self.mb.qp[0] == 0 && scaling.bypass_zero,
-        };
+        let q = self.quant(component);
         let p = self.probe.as_mut().map(|p| &mut p.planes[component]);
         let index = p.as_ref().map_or(0, |p| selected(p, width));
         q.dc(list, p, index)
@@ -150,13 +144,7 @@ impl Blocks<'_, '_> {
             if count == 0 && self.mb.dc[component] == 0 {
                 continue;
             }
-            let q = Quant {
-                scaling: self.scaling,
-                qp: self.mb.qp[component],
-                component,
-                intra: self.mb.mode.intra(),
-                bypass: self.mb.qp[0] == 0 && self.scaling.bypass_zero,
-            };
+            let q = self.quant(component);
             let p = self
                 .probe
                 .as_mut()
@@ -204,13 +192,7 @@ impl Blocks<'_, '_> {
                     continue;
                 }
             }
-            let q = Quant {
-                scaling: self.scaling,
-                qp: self.mb.qp[0],
-                component: 0,
-                intra: self.mb.mode.intra(),
-                bypass: self.mb.qp[0] == 0 && self.scaling.bypass_zero,
-            };
+            let q = self.quant(0);
             let p = self.probe.as_mut().map(|p| &mut p.planes[0]).filter(|p| {
                 let (x, y) = p.point;
                 (x as usize / 8 % 2) + 2 * (y as usize / 8 % 2) == group

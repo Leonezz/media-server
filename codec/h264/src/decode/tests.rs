@@ -273,12 +273,19 @@ fn compare(path: &Path) {
     assert!(decoder.drain().is_empty());
     let mut offset = 0;
     for id in order {
-        for (component, plane) in decoded.remove(&id).unwrap().planes.iter().enumerate() {
+        let pixels = decoded.remove(&id).unwrap();
+        let bytes = if pixels.geometry.bit_depth > 8 { 2 } else { 1 };
+        for (component, plane) in pixels.planes.iter().enumerate() {
             for (row, samples) in plane.visible_rows().enumerate() {
-                let next = &expected[offset..offset + samples.len()];
+                let next = &expected[offset..offset + samples.len() * bytes];
+                let reference = next.chunks_exact(bytes).map(|b| match b {
+                    [lo, hi] => u16::from_le_bytes([*lo, *hi]),
+                    _ => u16::from(b[0]),
+                });
                 if let Some((x, (got, want))) = samples
                     .iter()
-                    .zip(next)
+                    .copied()
+                    .zip(reference)
                     .enumerate()
                     .find(|(_, (x, y))| x != y)
                 {
@@ -286,7 +293,7 @@ fn compare(path: &Path) {
                         "{path:?} picture {id}, plane {component}, ({x},{row}) decoded {got}, expected {want}"
                     );
                 }
-                offset += samples.len();
+                offset += next.len();
             }
         }
     }
@@ -296,6 +303,7 @@ fn compare(path: &Path) {
 
 /// Point AVC_TEST_STREAMS at a directory of paired .264 and planar .yuv
 /// files (ITU-T H.264.1 or independently decoded reference pictures).
+/// Samples above 8 bits use little-endian 16-bit storage.
 #[test]
 #[ignore = "external AVC conformance bitstreams"]
 fn compare_all_visible_samples_in_display_order() {
@@ -309,6 +317,180 @@ fn compare_all_visible_samples_in_display_order() {
         }
     }
     assert!(count > 0);
+}
+
+// Six cropped testsrc2 pictures at 50×34, libx264 with threads=1,
+// keyint=6, B-adapt off and two B pictures. QP 3 (CABAC and monochrome),
+// 38 (CAVLC), or 0 (lossless). FNV-1a over each visible plane of FFmpeg's
+// native little-endian output in display order. Monochrome has no Cb/Cr.
+#[test]
+fn high10_reconstruction_matches_independent_display_order_samples() {
+    const INIT: u64 = 0xcbf29ce484222325;
+    for (bytes, cabac, qp, expected) in [
+        (
+            include_bytes!("../../tests/fixtures/high10-cabac.264").as_slice(),
+            true,
+            -12,
+            [0x79c71701832222c2, 0x2a3325f885b0f6bb, 0x5ba7db4347599f47],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/high10-cavlc.264").as_slice(),
+            false,
+            23,
+            [0x6a46d96094de04ed, 0x9ed8ee49bae76c32, 0x5d47159814e4eb76],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/high10-lossless.264").as_slice(),
+            true,
+            -12,
+            [0xbf6d321f71f878e4, 0x59a3bde97e9695b0, 0x0a9ebdc0df50467f],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/high10-mono.264").as_slice(),
+            true,
+            -12,
+            [0x4af45e95d489ba76, INIT, INIT],
+        ),
+    ] {
+        let units = stream(Bytes::from_static(bytes));
+        assert_eq!(units.len(), 6);
+        let mut decoder = Decoder::default();
+        let mut pictures = BTreeMap::new();
+        let mut order = Vec::new();
+        for (id, unit) in units.iter().enumerate() {
+            let slices = unit.slices();
+            let point = Capture {
+                blocks: true,
+                point: Some((0, 0)),
+            };
+            let frame = decoder.decode(id as u32, &slices, point, || false).unwrap();
+            let p = &frame.pixels;
+            assert_eq!(p.geometry.bit_depth, 10);
+            assert_eq!(p.planes.len(), if expected[1] == INIT { 1 } else { 3 });
+            assert_eq!((p.geometry.crop.width, p.geometry.crop.height), (50, 34));
+            assert_eq!(frame.slices[0].cabac, cabac);
+            if id == 0 {
+                assert_eq!(frame.slices[0].initial_qp, qp);
+                let mb = &frame.blocks.as_ref().unwrap()[0];
+                assert_eq!(mb.qp[0], qp);
+                let mut traced = Decoder::default();
+                let report = traced.inspect(0, &slices, 0, point, || false);
+                let observed = report.parsed.unwrap();
+                assert_eq!(observed.pixels, frame.pixels);
+                assert_eq!(observed.sample, frame.sample);
+                let field = report
+                    .tree
+                    .find_by_path("body.symbols.macroblock[0].qp_y")
+                    .unwrap();
+                assert_eq!(field.value, wire_codec::SyntaxValue::Int(qp.into()));
+                assert_eq!(field.span.effective_bits, 0);
+                let y = &observed.sample.as_ref().unwrap().planes[0];
+                assert_eq!(y.prediction[0], 512);
+                assert_eq!(y.transform.as_ref().unwrap().qp, (qp + 12) as u8);
+            }
+            order.extend(frame.ready);
+            pictures.insert(frame.id, frame.pixels);
+        }
+        order.extend(decoder.drain());
+        assert_eq!(order.len(), 6);
+        let mut hashes = [INIT; 3];
+        for id in order {
+            let pixels = pictures.remove(&id).unwrap();
+            for (hash, plane) in hashes.iter_mut().zip(&pixels.planes) {
+                for &value in plane.visible_rows().flatten() {
+                    assert!(value < 1024);
+                    for b in value.to_le_bytes() {
+                        *hash = (*hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                    }
+                }
+            }
+        }
+        assert_eq!(hashes, expected);
+    }
+}
+
+#[test]
+fn pcm_reads_the_signalled_depth_and_exposes_unaligned_sample_positions() {
+    // Independent CAVLC I_PCM IDR. Each group contains eight samples.
+    for (depth, sps, group, expected) in [
+        (
+            9,
+            [0xa4, 0x8b],
+            &[0x88, 0xd2, 0x7f, 0x38, 0x78, 0x8d, 0x27, 0xf3, 0x87][..],
+            [273, 329, 505, 391],
+        ),
+        (
+            10,
+            [0xa6, 0xcb],
+            &[0x84, 0x64, 0x9f, 0xe5, 0x87, 0x84, 0x64, 0x9f, 0xe5, 0x87][..],
+            [529, 585, 1017, 391],
+        ),
+    ] {
+        let mut data = vec![0, 0, 1, 0x67, 0x6e, 0, 0x0a];
+        data.extend(sps);
+        data.extend([
+            0xbc, 0x80, 0, 0, 1, 0x68, 0xce, 6, 0x4b, 0x20, 0, 0, 1, 0x65, 0x88, 0x84, 0xa0, 0xd0,
+        ]);
+        data.extend(group.repeat(48));
+        data.push(0x80);
+        let units = stream(data.into());
+        let slices = units[0].slices();
+        let report = Decoder::default().inspect(0, &slices, 0, Capture::default(), || false);
+        let frame = report.parsed.unwrap();
+        assert_eq!(frame.pixels.geometry.bit_depth, depth);
+        for plane in &frame.pixels.planes {
+            let (groups, tail) = plane.samples.as_chunks::<4>();
+            assert!(tail.is_empty() && groups.iter().all(|v| *v == expected));
+        }
+        check_nal_coverage(&report.tree, slices[0].nal);
+        let samples = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.name() == "pcm_sample")
+            .collect::<Vec<_>>();
+        assert_eq!(samples.len(), 384);
+        assert_eq!(samples[1].span.start.to_wire_bits(), 40 + u64::from(depth));
+        assert_eq!(samples[1].span.effective_bits, u32::from(depth));
+        assert_eq!(
+            samples[1].value,
+            wire_codec::SyntaxValue::UInt(expected[1].into())
+        );
+    }
+}
+
+#[test]
+fn high10_qp_wrap_and_transform_bounds_use_the_active_depth() {
+    let p = Precision { extra_bits: 2 };
+    assert_eq!(p.update_qp(-12, -1), 51);
+    assert_eq!(p.update_qp(51, 1), -12);
+    assert_eq!(p.update_qp(-12, -32), 20);
+    assert_eq!(p.check_level(-131072).unwrap(), -131072);
+    assert_eq!(p.check_level(131071).unwrap(), 131071);
+    assert!(p.check_level(131072).is_err());
+    assert!(p.check_level(-131073).is_err());
+    assert!(Precision::default().check_level(32768).is_err());
+}
+
+#[test]
+fn unsupported_sample_formats_stay_out_of_both_eligibility_and_reconstruction() {
+    let units = stream(Bytes::from_static(include_bytes!(
+        "../../tests/fixtures/high10-cabac.264"
+    )));
+    let slice = units[0].slices()[0];
+    let (_, source) = slice.parameters.parse_slice(slice.nal).unwrap();
+    assert!(source.supports_reconstruction());
+    for (luma, chroma) in [(2, 0), (0, 2), (4, 4)] {
+        let mut sps = source.clone();
+        let fields = sps.profile_idc_related.as_mut().unwrap();
+        fields.bit_depth_luma_minus8 = luma;
+        fields.bit_depth_chroma_minus8 = chroma;
+        assert!(!sps.supports_reconstruction());
+        assert!(matches!(
+            Geometry::from_sps(&sps),
+            Err(DecodeError::Unsupported("sample bit depth"))
+        ));
+    }
 }
 
 // Two squares, encoded independently by libx264 (threads=1, ipratio=1,

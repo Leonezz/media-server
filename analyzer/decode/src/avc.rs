@@ -127,7 +127,12 @@ fn present(
             .pixels
             .planes
             .get(component)
-            .map(|p| p.visible_rows().flatten().copied().collect())
+            .map(|p| {
+                p.visible_rows()
+                    .flatten()
+                    .map(|s| (s >> (geometry.bit_depth - 8)) as u8)
+                    .collect()
+            })
             .unwrap_or_default()
     };
     Ok(DecodedVideoFrame {

@@ -75,7 +75,7 @@ pub(super) struct SliceData<'a> {
 }
 
 struct State {
-    qp: u8,
+    qp: i8,
     address: usize,
     entropy: Entropy,
     scaling: Scaling,
@@ -87,16 +87,17 @@ impl SliceData<'_> {
         let h = self.header;
         let cabac = self.pps.entropy_coding_mode_flag;
         let inter = h.slice_type != SliceType::I;
-        let qp = (26 + i64::from(self.pps.pic_init_qp_minus26) + h.slice_qp_delta) as u8;
+        let precision = self.pixels.geometry.precision();
+        let qp = (26 + i64::from(self.pps.pic_init_qp_minus26) + h.slice_qp_delta) as i8;
         let mut state = State {
             qp,
             address: h.first_mb_in_slice as usize,
-            entropy: Entropy::default(),
-            scaling: Scaling::new(self.sps, self.pps),
+            entropy: Entropy::cavlc(precision),
+            scaling: Scaling::new(self.sps, self.pps, precision),
         };
         c.scope(f.slice_data, |c| -> Result<()> {
             if cabac {
-                state.entropy = Entropy::cabac(c, qp, h.cabac_init_idc)?;
+                state.entropy = Entropy::cabac(c, qp.max(0) as u8, h.cabac_init_idc, precision)?;
             }
             loop {
                 if !cabac && inter {
@@ -259,12 +260,12 @@ impl SliceData<'_> {
             }
             if mb.pattern != 0 || matches!(mb.mode, Mode::Intra16(_)) {
                 let delta = entropy.delta(c)?;
-                state.qp = (i16::from(state.qp) + i16::from(delta)).rem_euclid(52) as u8;
+                state.qp = geometry.precision().update_qp(state.qp, delta);
             } else {
                 entropy.no_delta();
             }
-            mb.qp = component_qp(state.qp, pps);
-            c.computed(f.qp_y, || (SyntaxValue::UInt(u64::from(state.qp)), None));
+            mb.qp = component_qp(state.qp, pps, geometry.precision());
+            c.computed(f.qp_y, || (SyntaxValue::Int(i64::from(state.qp)), None));
             let residual = Blocks {
                 at,
                 entropy,
@@ -340,7 +341,7 @@ fn pcm(
             for row in y..y + size {
                 let start = row * plane.width + x;
                 for sample in &mut plane.samples[start..start + size] {
-                    *sample = c.u8_bits(f.pcm_sample, 8)?;
+                    *sample = c.u16_bits(f.pcm_sample, u32::from(pixels.geometry.bit_depth))?;
                 }
             }
             Ok(())

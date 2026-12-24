@@ -1091,7 +1091,7 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
                     // x264 codes the P picture entirely as I16x16.
                     let sample = sample.unwrap();
                     assert_eq!(sample.intra_mode, None);
-                    assert_eq!(sample.chroma_qp, [(qp - 2) as u8; 2]);
+                    assert_eq!(sample.chroma_qp, [qp - 2; 2]);
                     assert_eq!(sample.chroma_dc, Some([false; 2]));
                     assert_eq!(sample.chroma_ac, [0; 2]);
                     assert_eq!(
@@ -1276,8 +1276,11 @@ fn thumbnail_selection_follows_the_active_avc_format() {
     let playback = analyzer_decode::playback();
     let mut decoder = playback.video();
     let middle = keys[1].id;
-    assert!(!decoder.supports_thumbnail(&session, middle));
-    assert!(decoder.decode_frame(&session, middle).frame().is_none());
+    assert!(decoder.supports_thumbnail(&session, middle));
+    let full = ready(decoder.decode_frame(&session, middle));
+    assert_eq!(full.source_bit_depth, 10);
+    assert_eq!((full.width, full.height), (32, 32));
+    assert!(full.blocks.is_some());
     let slice = session.picture_references(middle).unwrap().slices[0].sub_unit_id;
     let unit = session.sub_unit(slice).unwrap();
     let inspect = playback.unit_inspector(&session, slice).unwrap();
@@ -1298,7 +1301,79 @@ fn thumbnail_selection_follows_the_active_avc_format() {
             DecodeState::Ready(_)
         ));
     }
-    assert!(!decoder.supports_thumbnail(&session, middle));
+    let thumb = ready(decoder.decode_thumbnail(&session, middle, || false));
+    assert_eq!(thumb.source_bit_depth, 10);
+    assert_eq!(thumb.y_plane, full.y_plane);
+    assert_eq!(thumb.u_plane, full.u_plane);
+    assert_eq!(thumb.v_plane, full.v_plane);
+    assert!(thumb.blocks.is_none());
+}
+
+#[test]
+fn high10_analysis_replays_native_values_across_seeks_and_subsampled_edges() {
+    for (bytes, components, y) in [
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/high10-cabac.264").as_slice(),
+            3,
+            296,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/high10-mono.264").as_slice(),
+            1,
+            270,
+        ),
+    ] {
+        let source = ByteSource::from_bytes("high10.h264", Bytes::from_static(bytes));
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids.len(), 6);
+        let mut decoder = analyzer_decode::playback().video();
+        for i in [2, 0, 5, 1] {
+            let id = ids[i];
+            let frame = ready(decoder.decode_frame(&session, id));
+            assert_eq!(frame.source_bit_depth, 10);
+            assert_eq!((frame.width, frame.height), (50, 34));
+            let trace = decoder
+                .trace_prediction(&session, id, &frame, (0, 0), || false)
+                .unwrap();
+            let filtered = trace.filters.unwrap();
+            assert_eq!(trace.reconstruction.bit_depth, 10);
+            for c in 0..components {
+                assert_eq!(trace.inputs.planes[c].issue, None);
+                let area = &filtered.planes[c];
+                let v = area.output()[area.index_at((0, 0)).unwrap()];
+                assert_eq!(
+                    frame.component_at(Component::ALL[c], 0, 0),
+                    Some((v >> 2) as u8)
+                );
+                let block = trace.reconstruction.planes[c].as_ref().unwrap();
+                if i == 0 {
+                    assert_eq!(block.predictor[0], 512);
+                    if c == 0 {
+                        assert_eq!(v, y);
+                    }
+                }
+            }
+            if i == 0 {
+                let mb = frame.blocks.as_ref().unwrap().at(0, 0).unwrap();
+                assert_eq!((mb.qp_y, mb.slice_qp_y), (-12, -12));
+                if components == 3 {
+                    assert_eq!(mb.evidence.sample.unwrap().chroma_qp, [-12; 2]);
+                }
+            }
+            let edge = decoder
+                .trace_prediction(&session, id, &frame, (49, 33), || false)
+                .unwrap();
+            assert!(edge.filters.is_ok());
+        }
+    }
 }
 
 #[test]

@@ -102,6 +102,28 @@ impl Sps {
         self.frame_mbs_only_flag
     }
 
+    /// Sample-format eligibility only. Slice tools and picture budgets
+    /// are checked using the active parameter sets by the decoder.
+    pub fn supports_reconstruction(&self) -> bool {
+        self.reconstruction_limit().is_none()
+    }
+
+    pub(crate) fn reconstruction_limit(&self) -> Option<&'static str> {
+        let depth = self.get_bit_depth_luma_minus8().unwrap_or(0);
+        if !self.frame_mbs_only() {
+            Some("field coding or MBAFF")
+        } else if matches!(
+            self.get_chroma_format_idc(),
+            Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
+        ) {
+            Some("chroma format")
+        } else if depth > 2 || self.get_bit_depth_chroma_minus8().unwrap_or(0) != depth {
+            Some("sample bit depth")
+        } else {
+            None
+        }
+    }
+
     // H.264 §7.4.2.1.1. A field pair doubles the vertical crop unit.
     fn crop_units(&self) -> (u64, u64) {
         let (x, y) = match self

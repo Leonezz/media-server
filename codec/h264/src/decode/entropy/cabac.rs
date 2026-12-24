@@ -4,7 +4,7 @@
 use wire_codec::{BitCursor, SyntaxValue};
 
 use super::{
-    Category, Invalid, Neighbours, Result, SliceType, Syntax,
+    Category, Invalid, Neighbours, Precision, Result, SliceType, Syntax,
     contexts::{INITIAL, LAST_8X8, RANGE_LPS, SIGNIFICANT_8X8, TRANS_LPS},
     value,
 };
@@ -129,10 +129,10 @@ impl Engine {
     }
 
     /// Bypass-coded UEGk suffix. Bound the prefix before growing the shift.
-    fn suffix(&mut self, c: &mut impl BitCursor, mut k: u32) -> Result<i32> {
+    fn suffix(&mut self, c: &mut impl BitCursor, mut k: u32, max: u32) -> Result<i32> {
         let mut base = 0;
         while self.bypass(c)? != 0 {
-            if k >= 15 {
+            if k >= max {
                 return Err(Invalid("CABAC escape prefix"));
             }
             base += 1 << k;
@@ -256,7 +256,7 @@ impl Engine {
         }
         let mut delta = magnitude as i32;
         if magnitude == 9 {
-            delta += self.suffix(c, 3)?;
+            delta += self.suffix(c, 3, 15)?;
         }
         if self.bypass(c)? != 0 {
             delta = -delta;
@@ -302,6 +302,7 @@ impl Engine {
         cat: Category,
         n: Neighbours,
         levels: &mut [i32],
+        precision: Precision,
     ) -> Result<u8> {
         let f = Syntax::F;
         let k = cat as usize;
@@ -358,9 +359,9 @@ impl Engine {
                     let mut code =
                         i32::from(self.unary(c, [abs + first, abs + next, abs + next], 14)?);
                     if code == 14 {
-                        code += self.suffix(c, 0)?;
+                        code += self.suffix(c, 0, 15 + u32::from(precision.extra_bits))?;
                     }
-                    if code > 32767 {
+                    if code >= 1 << (15 + precision.extra_bits) {
                         return Err(Invalid("coeff_abs_level_minus1"));
                     }
                     value(c, code);
@@ -371,7 +372,7 @@ impl Engine {
                 value(c, bit);
                 Ok(bit != 0)
             })?;
-            levels[pos] = if sign { -magnitude } else { magnitude };
+            levels[pos] = precision.check_level(if sign { -magnitude } else { magnitude })?;
             if magnitude == 1 {
                 ones += 1;
             } else {

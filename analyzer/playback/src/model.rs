@@ -29,7 +29,7 @@ pub struct CoefficientSample {
     pub intra_mode: Option<u8>,
     pub luma: Option<LumaResidual>,
     pub chroma_intra_mode: Option<u8>,
-    pub chroma_qp: [u8; 2],
+    pub chroma_qp: [i8; 2],
     pub chroma_ac: [u8; 2],
     /// Coded DC groups for the entire macroblock, unavailable for CAVLC.
     pub chroma_dc: Option<[bool; 2]>,

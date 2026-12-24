@@ -3,8 +3,8 @@
 //! invocation snapshots its inputs before writing either side of the edge.
 
 use super::{
-    Filter, Input, Macroblock, Pixels, Plane, PlaneSample, Read, Result, Role, SliceInfo, Source,
-    check_cancelled, probe::Probe,
+    Filter, Input, Macroblock, Pixels, Plane, PlaneSample, Precision, Read, Result, Role,
+    SliceInfo, Source, check_cancelled, probe::Probe,
 };
 use crate::picture::Picture;
 
@@ -65,6 +65,7 @@ fn strength(
 }
 
 struct Threshold {
+    precision: Precision,
     alpha: i32,
     beta: i32,
     index: usize,
@@ -72,8 +73,14 @@ struct Threshold {
 }
 
 impl Threshold {
-    fn new(filter: Filter, component: usize, p: &Macroblock, q: &Macroblock) -> Option<Self> {
-        let average = (p.qp[component] + q.qp[component]).div_ceil(2) as i8;
+    fn new(
+        filter: Filter,
+        component: usize,
+        p: &Macroblock,
+        q: &Macroblock,
+        precision: Precision,
+    ) -> Option<Self> {
+        let average = (p.qp[component] + q.qp[component] + 1) >> 1;
         let index = |offset: i8| {
             (average + offset)
                 .min(51)
@@ -83,8 +90,9 @@ impl Threshold {
         let a = index(filter.alpha_c0)?;
         let b = index(filter.beta)?;
         Some(Self {
-            alpha: ALPHA[a],
-            beta: BETA[b],
+            precision,
+            alpha: ALPHA[a] << precision.extra_bits,
+            beta: BETA[b] << precision.extra_bits,
             index: a,
             chroma: component != 0,
         })
@@ -117,11 +125,11 @@ impl Threshold {
                 samples[4] = (2 * q1 + q0 + p1 + 2) >> 2;
             }
         } else {
-            let base = CLIP[usize::from(bs - 1)][self.index];
+            let base = CLIP[usize::from(bs - 1)][self.index] << self.precision.extra_bits;
             let bound = base + i32::from(self.chroma) + i32::from(flat_p) + i32::from(flat_q);
             let delta = ((4 * (q0 - p0) + p1 - q1 + 4) >> 3).clamp(-bound, bound);
-            samples[3] = (p0 + delta).clamp(0, 255);
-            samples[4] = (q0 - delta).clamp(0, 255);
+            samples[3] = (p0 + delta).clamp(0, self.precision.max());
+            samples[4] = (q0 - delta).clamp(0, self.precision.max());
             let center = (p0 + q0 + 1) >> 1;
             if flat_p {
                 samples[2] = p1 + ((p2 + center - 2 * p1) >> 1).clamp(-base, base);
@@ -165,7 +173,7 @@ impl Lane {
             2
         };
         for i in 4 - reach..4 + reach {
-            plane.samples[index(i)] = after[i] as u8;
+            plane.samples[index(i)] = after[i] as u16;
         }
         let Some(probe) = probe else {
             return;
@@ -180,7 +188,7 @@ impl Lane {
                 let pos = index(i);
                 Read {
                     at: ((pos % plane.width) as u32, (pos / plane.width) as u32),
-                    value: before[i] as u8,
+                    value: before[i] as u16,
                     extended_from: None,
                     role: if self.strength != 4 && matches!(i, 0 | 7) {
                         Role::LoadedOnly
@@ -196,8 +204,8 @@ impl Lane {
                 edge: (self.x as u32, self.y as u32),
                 order: self.order,
                 strength: self.strength,
-                before: before[chosen] as u8,
-                after: after[chosen] as u8,
+                before: before[chosen] as u16,
+                after: after[chosen] as u16,
             },
             reads,
         });
@@ -258,7 +266,8 @@ pub(super) fn picture(
                     if chroma && edge % 2 == 1 {
                         continue;
                     }
-                    let Some(t) = Threshold::new(settings, component, p, q) else {
+                    let Some(t) = Threshold::new(settings, component, p, q, geometry.precision())
+                    else {
                         continue;
                     };
                     let shift = usize::from(chroma);
