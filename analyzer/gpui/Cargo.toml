@@ -13,6 +13,7 @@ path = "src/main.rs"
 [features]
 default = ["hardware-video"]
 hardware-video = ["dep:analyzer-videotoolbox"]
+gstreamer-video = ["dep:analyzer-gstreamer"]
 linux-desktop = ["gpui-kit/x11"]
 diagnostics = [
     "gpui-kit/profiler",
@@ -56,6 +57,9 @@ thiserror.workspace = true
 
 [dev-dependencies]
 yams-diagnostics = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+analyzer-gstreamer = { workspace = true, optional = true, features = ["hardware"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 analyzer-videotoolbox = { workspace = true, optional = true }

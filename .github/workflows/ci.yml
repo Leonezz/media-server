@@ -25,6 +25,28 @@ jobs:
       - run: cargo test -p analyzer-playback -p analyzer-display-source -p analyzer-videotoolbox
       - run: cargo clippy -p analyzer-display-source -p analyzer-videotoolbox --all-targets -- -D warnings
 
+  gstreamer-display:
+    name: Optional Linux hardware display
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: analyzer-gstreamer
+      - name: Install optional GStreamer and desktop development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config cmake \
+            libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev libxcb1-dev libx11-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base
+      # Device tests require an actual VA driver and remain opt-in.
+      - run: cargo check -p analyzer-gstreamer --no-default-features
+      - run: cargo test -p analyzer-gstreamer -p analyzer-display-source --features analyzer-gstreamer/hardware
+      - run: cargo clippy -p analyzer-gstreamer --features hardware --all-targets -- -D warnings
+      - run: cargo check -p analyzer-gpui --features linux-desktop,gstreamer-video
+
   studio:
     name: Studio media playback
     runs-on: ubuntu-latest
@@ -107,13 +129,28 @@ jobs:
           # A reader or decoder belongs to the binary that installs it. Test
           # normal dependencies only so fixtures may exercise real integrations.
           MAC_TARGET=aarch64-apple-darwin
-          HARDWARE_DISPLAY='analyzer-display-source|analyzer-videotoolbox|objc2-video-toolbox'
+          HARDWARE_DISPLAY='analyzer-display-source|analyzer-videotoolbox|analyzer-gstreamer|gstreamer(-[a-z0-9]+)*|objc2-video-toolbox'
           for crate in analyzer-core analyzer-app analyzer-playback analyzer-runtime analyzer-decode analyzer-inputs yam_server; do
             check_deps "$crate" "$HARDWARE_DISPLAY" --target "$MAC_TARGET"
           done
           check_deps analyzer-cli "$HARDWARE_DISPLAY" --target "$MAC_TARGET" --features tui,deep-analysis
           check_deps analyzer-gpui "$HARDWARE_DISPLAY" --target "$MAC_TARGET" --no-default-features
-          check_deps analyzer-gpui "$HARDWARE_DISPLAY" --target x86_64-unknown-linux-gnu
+          GST_DEPS='analyzer-gstreamer|gstreamer(-[a-z0-9]+)*'
+          check_deps analyzer-gstreamer 'gstreamer(-[a-z0-9]+)*|analyzer-(core|inputs|playback|display-source)' --no-default-features
+          check_deps analyzer-gstreamer 'analyzer-(app|decode|runtime|gpui|live|tui|videotoolbox)|gpui|objc2-video-toolbox' --target x86_64-unknown-linux-gnu --features hardware
+          check_deps analyzer-gpui "$GST_DEPS" --target "$MAC_TARGET" --features gstreamer-video
+          check_deps analyzer-display-source "$GST_DEPS" --target "$MAC_TARGET"
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            check_deps analyzer-gpui "$HARDWARE_DISPLAY" --target "$target"
+            check_deps analyzer-gpui 'analyzer-videotoolbox|objc2-video-toolbox' --target "$target" --features gstreamer-video
+            graph=$(cargo tree -p analyzer-gpui --target "$target" --features gstreamer-video --edges normal --prefix none --format '{p}')
+            for crate in analyzer-gstreamer gstreamer gstreamer-app gstreamer-video; do
+              if [[ ! "$graph" =~ (^|[[:space:]])$crate[[:space:]]v ]]; then
+                echo "Missing $crate in optional hardware display on $target"
+                exit 1
+              fi
+            done
+          done
           check_deps analyzer-display-source 'analyzer-(app|decode|runtime|gpui|live|tui|videotoolbox)|gpui|objc2-video-toolbox' --target "$MAC_TARGET"
           check_deps analyzer-videotoolbox 'analyzer-(app|decode|runtime|gpui|live|tui)|gpui' --target "$MAC_TARGET"
           check_deps analyzer-videotoolbox 'objc2(-[^ ]+)?|analyzer-(core|inputs|playback|display-source)|codec-prores' --target x86_64-unknown-linux-gnu --depth 1
