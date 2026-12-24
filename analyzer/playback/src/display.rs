@@ -11,11 +11,33 @@ const MAX_DISPLAY_PIXELS: u32 = 1920 * 1080;
 pub struct DisplayBounds {
     width: u32,
     height: u32,
+    supersample: bool,
 }
 
 impl DisplayBounds {
     pub const fn new(width: u32, height: u32) -> Self {
-        Self { width, height }
+        Self {
+            width,
+            height,
+            supersample: false,
+        }
+    }
+
+    /// Request up to two samples per output pixel along each axis. Round
+    /// the final size first so narrow or odd aspect ratios keep the same grid.
+    pub const fn supersampled_2x(self) -> Self {
+        Self {
+            supersample: true,
+            ..self
+        }
+    }
+
+    fn samples(self, pixels: u32) -> u32 {
+        if self.supersample {
+            pixels.saturating_mul(2)
+        } else {
+            pixels
+        }
     }
 
     /// Preserve aspect ratio, avoid upscaling and enforce the shared display budget.
@@ -26,7 +48,10 @@ impl DisplayBounds {
         let scale = (self.width as f64 / width as f64)
             .min(self.height as f64 / height as f64)
             .min(1.);
-        let scaled = |n: u32| (n as f64 * scale).round().max(1.) as u32;
+        let scaled = |n: u32| {
+            let pixels = (n as f64 * scale).round().max(1.) as u32;
+            self.samples(pixels).min(n)
+        };
         let size = (scaled(width), scaled(height));
         (size.0.checked_mul(size.1)? <= MAX_DISPLAY_PIXELS).then_some(size)
     }
@@ -129,8 +154,8 @@ impl DisplayCursor {
         let backend = self.backend.get_or_insert_with(create);
         let surface = backend.render(session, record, bounds, &mut cancelled)?;
         (surface.record == record
-            && surface.width <= bounds.width
-            && surface.height <= bounds.height
+            && surface.width <= bounds.samples(bounds.width)
+            && surface.height <= bounds.samples(bounds.height)
             && !cancelled())
         .then_some(surface)
     }
@@ -139,6 +164,27 @@ impl DisplayCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supersampling_preserves_the_output_grid_and_limits_the_intermediate_image() {
+        let target = DisplayBounds::new(96, 54);
+        let samples = target.supersampled_2x();
+        for ((w, h), expected) in [
+            ((1920, 806), (192, 80)),
+            ((806, 1920), (46, 108)),
+            ((191, 73), (191, 73)),
+            ((4000, 1), (192, 1)),
+            ((16, 9), (16, 9)),
+        ] {
+            let (sw, sh) = samples.fit(w, h).unwrap();
+            assert_eq!((sw, sh), expected);
+            assert_eq!(target.fit(sw, sh), target.fit(w, h));
+        }
+        let poster = DisplayBounds::new(960, 540).supersampled_2x();
+        assert_eq!(poster.fit(3840, 2160), Some((1920, 1080)));
+        let large = DisplayBounds::new(1920, 1080).supersampled_2x();
+        assert_eq!(large.fit(3840, 2160), None);
+    }
 
     #[test]
     fn pixels_require_exact_dimensions_and_checked_storage() {

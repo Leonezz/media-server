@@ -87,7 +87,14 @@ fn thumbnail(
     // seek may amortize session setup across several decoder submissions.
     let native_first =
         isolated && record.kind == FrameKind::VideoKey && display.prefer_native_still(session, id);
-    let mut render = || crate::display::render(display, session, id, request.bounds(), &stopped);
+    // Keep the same sampling grid and final filter across isolated keys,
+    // hardware batches and native fallback. Even a poster fits in 1920 x 1080.
+    let target = request.bounds();
+    let samples = target.supersampled_2x();
+    let mut render = || {
+        let src = crate::display::render(display, session, id, samples, &stopped)?;
+        downsample(src, target)
+    };
     if !native_first && let Some(image) = render() {
         return Some(image);
     }
@@ -103,12 +110,13 @@ fn thumbnail(
         return Some(image);
     }
     let frame = state.as_ref()?.frame()?;
-    let (width, height) = request.bounds().fit(frame.width(), frame.height())?;
-    // Sample at twice the thumbnail resolution. This avoids allocating and
-    // converting a full-size BGRA image for every 4K/8K keyframe.
-    let sw = (2 * width).min(frame.width());
-    let sh = (2 * height).min(frame.height());
-    let src = sample_picture(frame, sw, sh, stopped)?;
+    let (sw, sh) = samples.fit(frame.width(), frame.height())?;
+    downsample(sample_picture(frame, sw, sh, stopped)?, target)
+}
+
+fn downsample(src: RgbaImage, target: DisplayBounds) -> Option<RgbaImage> {
+    let (sw, sh) = src.dimensions();
+    let (width, height) = target.fit(sw, sh)?;
     if (sw, sh) == (width, height) {
         Some(src)
     } else {
@@ -204,6 +212,43 @@ mod tests {
             ThumbnailRequest::from(id).bounds().fit(3840, 2160),
             Some((96, 54))
         );
+    }
+
+    #[test]
+    fn display_thumbnails_filter_the_same_source_samples_as_native_thumbnails() {
+        use analyzer_playback::display::{DisplayBackend, DisplaySurface};
+
+        struct Stripes;
+        impl DisplayBackend for Stripes {
+            fn render(
+                &mut self,
+                _: &AnalysisSession,
+                id: FrameId,
+                bounds: DisplayBounds,
+                _: &mut dyn FnMut() -> bool,
+            ) -> Option<DisplaySurface> {
+                let (w, h) = bounds.fit(192, 108)?;
+                let image = RgbaImage::from_fn(w, h, |x, _| {
+                    let column = (2 * x + 1) * 192 / (2 * w);
+                    let value = (column % 2) as u8 * 200;
+                    Rgba([value, 31, 71, 200 - value])
+                });
+                DisplaySurface::from_bgra(id, w, h, image.into_raw())
+            }
+        }
+
+        let source = analyzer_inputs::Inputs::from_bytes(
+            "test.flv",
+            analyzer_decode::build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
+        let playback = analyzer_playback::Playback::default().with_display(|| Box::new(Stripes));
+        let images = build(playback, &source, &[FrameId(3)], &AtomicBool::new(false));
+        let image = images[0].1.as_ref().unwrap();
+        assert_eq!(image.dimensions(), (96, 54));
+        // Point sampling alone would select the odd column at every output pixel.
+        assert_eq!(image.get_pixel(48, 27).0, [100, 31, 71, 100]);
     }
 
     #[test]

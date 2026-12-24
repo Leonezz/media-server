@@ -822,6 +822,11 @@ submission. A backend returns a bounded BGRA image for the requested record
 or declines. The runtime can then use native reconstruction. Only native
 reconstruction supplies planes, sample probes and block evidence.
 
+For thumbnails, both paths sample at up to twice the final width and
+height, within the display budget. The runtime applies the same triangle
+filter to both images. A change from a single keyframe to a batch must
+keep the sampling grid and filtering consistent.
+
 For MP4 and Matroska display, resolve the signal at the indexed picture
 even when the platform reports different colour tags. Use the active ISO
 sample entry or Matroska codec record. A VP9 keyframe can initialize
