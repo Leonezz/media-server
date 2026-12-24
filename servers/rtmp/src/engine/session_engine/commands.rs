@@ -4,7 +4,8 @@ use std::{collections::HashMap, time::Instant};
 use rtmp_formats::{
     chunk::ChunkMessageCommonHeader,
     commands::{
-        CallCommandRequest, ConnectCommandRequest, CreateStreamCommandRequest, RtmpC2SCommands,
+        CallCommandRequest, ConnectCommandRequest, CreateStreamCommandRequest, FourCCInfo,
+        RtmpC2SCommands,
         consts::{RESPONSE_STREAM_ID, four_cc},
     },
     protocol_control::SetPeerBandWidthLimitType,
@@ -69,8 +70,8 @@ impl RtmpSessionEngine {
 
         // An explicit capability map takes precedence over the legacy list.
         // Keep untrusted names and arbitrary strings out of session state.
-        let accepts = |cc: &str| {
-            if let Some(map) = &command.audio_four_cc_info {
+        let accepts = |cc: &str, map: Option<&HashMap<String, FourCCInfo>>| {
+            if let Some(map) = map {
                 return map
                     .get("*")
                     .or_else(|| map.get(cc))
@@ -81,10 +82,18 @@ impl RtmpSessionEngine {
                 .as_ref()
                 .is_some_and(|list| list.iter().any(|v| v == cc || v == "*"))
         };
+        let audio = |cc| accepts(cc, command.audio_four_cc_info.as_ref());
+        let nano_offsets = command
+            .caps_ex_info
+            .is_some_and(|caps| caps.support_mod_ex && caps.support_timestamp_nano);
         self.flv_options = flv_adapter::FlvMuxOptions::negotiated(
-            true,
-            accepts(four_cc::MP3),
-            accepts(four_cc::AC3),
+            nano_offsets,
+            audio(four_cc::MP3),
+            audio(four_cc::AC3),
+        )
+        .restrict_fourcc(
+            audio(four_cc::AAC),
+            accepts(four_cc::AVC, command.video_four_cc_info.as_ref()),
         );
         self.connect_info = RtmpConnectInfo {
             app,

@@ -50,7 +50,7 @@ impl RtmpSessionEngine {
                 limit_bytes: MAX_OUTPUT,
             });
         }
-        let muxed = self.flv_mux.mux(frame, self.flv_options);
+        let muxed = self.flv_mux.mux_rtmp(frame, self.flv_options);
         let variant = match muxed {
             Err(FlvAdapterError::UnsupportedAudioCodec(_)) => {
                 RtmpServerError::UnsupportedPlaybackAudio

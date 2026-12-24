@@ -32,7 +32,7 @@ impl FlvDemuxState {
 
     pub(super) fn decode_audio(
         &mut self,
-        dts_ms: u32,
+        dts_ms: u64,
         header: AudioTagHeader,
         body: Bytes,
     ) -> FlvAdapterResult<SmallVec<[MediaFrame; 1]>> {
@@ -57,7 +57,7 @@ impl FlvDemuxState {
         if self.audio_track.is_some_and(|id| id != track_id) {
             return Err(FlvAdapterError::MultipleTracks("audio"));
         }
-        let timestamp_nano = timestamp_ns(dts_ms, info.timestamp_nano);
+        let timestamp_nano = timestamp_ns(dts_ms, info.timestamp_nano)?;
         // FFmpeg announces a self-describing enhanced stream with an empty
         // SequenceStart. It contains no decoder configuration or media.
         if info.is_enhanced_rtmp
@@ -213,7 +213,12 @@ impl FlvDemuxState {
                 format.sample_rate,
                 format.sample_format,
                 format.channels,
-                timestamp_nano + offset,
+                timestamp_nano
+                    .checked_add(offset)
+                    .ok_or(FlvAdapterError::MediaTimeOverflow {
+                        dts_ms: timestamp_nano / 1_000_000,
+                        offset_ns: timestamp_nano % 1_000_000 + offset,
+                    })?,
             );
             info.duration_nano = NonZeroU64::new(elapsed_samples * 1_000_000_000 / rate - offset);
             out.push(MediaFrame::Audio {

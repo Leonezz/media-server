@@ -38,10 +38,12 @@ pub fn aggregate_tags(
                         offset,
                     });
                 }
-                let delta = *time_offset
-                    .get_or_insert_with(|| i64::from(timestamp_ms) - i64::from(header.timestamp));
-                let timestamp = (i64::from(header.timestamp) + delta).clamp(0, i64::from(u32::MAX));
-                Ok((header.tag_type, timestamp as u32, body))
+                // RTMP §7.1.6 normalizes every sub-message to the outer
+                // clock. Both sets of timestamps are 32-bit serial numbers.
+                let delta =
+                    *time_offset.get_or_insert_with(|| timestamp_ms.wrapping_sub(header.timestamp));
+                let timestamp = header.timestamp.wrapping_add(delta);
+                Ok((header.tag_type, timestamp, body))
             });
         failed = tag.is_err();
         Some(tag)
@@ -81,10 +83,10 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_timestamps_are_relative_to_the_first_sub_tag_and_saturate() {
+    fn aggregate_timestamps_are_relative_to_the_first_sub_tag_and_wrap() {
         for (start, expected) in [
-            (5, [5, 0, 25]),
-            (u32::MAX, [u32::MAX, u32::MAX - 20, u32::MAX]),
+            (5, [5, 5u32.wrapping_sub(20), 25]),
+            (u32::MAX, [u32::MAX, u32::MAX - 20, 19]),
         ] {
             let decoded: Vec<_> = aggregate_tags(start, aggregate())
                 .map(|tag| {

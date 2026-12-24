@@ -318,6 +318,95 @@ fn aggregate_frames_retain_their_shared_chunk_lineage_and_relative_time() {
 }
 
 #[test]
+fn aggregate_and_ordinary_messages_share_one_play_clock_until_reset() {
+    use rtmp_formats::{
+        chunk::reader::Reader,
+        commands::{OnStatusCommand, RtmpS2CCommands},
+    };
+
+    let now = Instant::now();
+    let new_engine = |mode| {
+        RtmpClientEngine::new(
+            RtmpTargetUrl::parse("rtmp://localhost/live/clock").unwrap(),
+            mode,
+            Default::default(),
+            now,
+        )
+    };
+    let mut engine = new_engine(RtmpClientMode::play());
+    engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
+    // The inner clock crosses bit 31. The outer clock wraps three ms later.
+    let aggregate = Bytes::from_static(
+        b"\x08\0\0\x04\xff\xff\xff\x7f\0\0\0\xaf\0\x12\x08\0\0\0\x0f\
+          \x08\0\0\x04\0\0\x02\x80\0\0\0\xaf\x01\x01\x02\0\0\0\x0f",
+    );
+    engine
+        .handle_inbound_media(
+            now,
+            0xffff_fffe,
+            RtmpUserMessageBody::Aggregate { payload: aggregate },
+            &ChunkUnits::new(),
+            &mut NoopTap,
+        )
+        .unwrap();
+    let ordinary = |engine: &mut RtmpClientEngine| {
+        engine
+            .handle_inbound_media(
+                now,
+                4,
+                RtmpUserMessageBody::Audio {
+                    payload: Bytes::from_static(b"\xaf\x01\x03"),
+                },
+                &ChunkUnits::new(),
+                &mut NoopTap,
+            )
+            .unwrap();
+    };
+    ordinary(&mut engine);
+    let mut publisher = new_engine(RtmpClientMode::publish_live());
+    publisher.phase = RtmpClientPhase::Publishing { stream_id: 1 };
+    let mut reader = Reader::new();
+    for ms in [0xffff_fffe, 0x1_0000_0001, 0x1_0000_0004] {
+        let Some(RtmpClientEvent::MediaFrame(item)) = engine.events.pop_front() else {
+            panic!("expected a demuxed frame");
+        };
+        assert_eq!(item.frame.get_decode_timestamp_ms(), ms);
+        publisher
+            .push_media_frame(now, &item.frame, &mut NoopTap)
+            .unwrap();
+        let mut wire = publisher.take_outbound();
+        let (message, _) = reader
+            .read_chunk(&mut wire, true)
+            .unwrap()
+            .unwrap()
+            .completed
+            .unwrap();
+        assert_eq!(message.header.timestamp, ms as u32);
+        assert!(wire.is_empty());
+    }
+    let reset = OnStatusCommand {
+        command_name: "onStatus".into(),
+        transaction_id: 0,
+        info_object: [("level", "status"), ("code", "NetStream.Play.Reset")]
+            .into_iter()
+            .map(|(k, v)| (k.into(), amf_formats::string(v, amf_formats::Version::Amf0)))
+            .collect(),
+    };
+    engine
+        .handle_s2c_command(now, RtmpS2CCommands::OnStatus(reset), &mut NoopTap)
+        .unwrap();
+    let mut reconnected = new_engine(RtmpClientMode::play());
+    reconnected.phase = RtmpClientPhase::Playing { stream_id: 1 };
+    for play in [&mut engine, &mut reconnected] {
+        ordinary(play);
+        let Some(RtmpClientEvent::MediaFrame(item)) = play.events.pop_front() else {
+            panic!("expected media on the new play clock");
+        };
+        assert_eq!(item.frame.get_decode_timestamp_ms(), 4);
+    }
+}
+
+#[test]
 fn tcp_eof_is_not_a_clean_end_in_a_partial_rtmp_message() {
     let now = Instant::now();
     let mut engine = RtmpClientEngine::new(

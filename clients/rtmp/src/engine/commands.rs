@@ -320,6 +320,12 @@ impl RtmpClientEngine {
             });
         }
         match self.phase {
+            RtmpClientPhase::WaitingPlayStart { .. } | RtmpClientPhase::Playing { .. }
+                if code == "NetStream.Play.Reset" =>
+            {
+                // A reset starts a new play timeline on the same connection.
+                self.flv_demux_state = Default::default();
+            }
             RtmpClientPhase::WaitingPlayStart { stream_id } if code == "NetStream.Play.Start" => {
                 self.phase = RtmpClientPhase::Playing { stream_id };
                 self.events

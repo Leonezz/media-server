@@ -201,6 +201,46 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn recording_and_replay_preserve_each_au_from_a_negative_start() {
+        use client_utils::tap::NoopTap;
+        use httpflv_client::engine::FlvStreamDemuxEngine;
+
+        let decode = |wire: &[u8]| {
+            let mut demux = FlvStreamDemuxEngine::default();
+            let mut out = Vec::new();
+            demux
+                .push_bytes(wire, std::time::Instant::now(), &mut NoopTap, &mut out)
+                .unwrap();
+            demux.finish_eof().unwrap();
+            out.into_iter().map(|item| item.frame).collect::<Vec<_>>()
+        };
+        let mut file = b"FLV\x01\x04\0\0\0\x09\0\0\0\0".to_vec();
+        // Two 1152-sample, 48 kHz MP3 frames in a single tag at -2 ms.
+        file.extend_from_slice(b"\x08\0\x03\xc1\xff\xff\xfe\xff\0\0\0\x2f");
+        for _ in 0..2 {
+            file.extend_from_slice(b"\xff\xfb\xa4\x44");
+            file.resize(file.len() + 476, 0);
+        }
+        file.extend_from_slice(&972u32.to_be_bytes());
+        let frames = decode(&file);
+        let mut recording = Vec::new();
+        let report = write_flv(
+            &mut recording,
+            frames,
+            FlvOutputMode::Standard,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(report.frames_consumed, 2);
+        let replay = decode(&recording);
+        let [MediaFrame::AudioConfig { .. }, a, b] = replay.as_slice() else {
+            panic!("expected the config and both samples");
+        };
+        assert_eq!(a.get_decode_timestamp_ns(), 0);
+        assert_eq!(b.get_decode_timestamp_ns(), 24_000_000);
+    }
+
     #[tokio::test]
     async fn flv_file_sink_and_source_round_trip() {
         let dir = tempfile::tempdir().unwrap();
@@ -321,7 +361,7 @@ mod tests {
             assert!(report.contains(fact), "{report}");
         }
         let mut invalid = valid.clone();
-        invalid.set_decode_timestamp_ns((u64::from(u32::MAX) + 1) * 1_000_000);
+        invalid.set_decode_timestamp_ns((i32::MAX as u64 + 1) * 1_000_000);
         let error = write(vec![
             narrow.clone(),
             oversize.clone(),
@@ -363,7 +403,7 @@ mod tests {
         std::fs::write(&path, b"original").unwrap();
         let [narrow, oversize, valid] = avc_recording_frames();
         let mut invalid = valid.clone();
-        invalid.set_decode_timestamp_ns((u64::from(u32::MAX) + 1) * 1_000_000);
+        invalid.set_decode_timestamp_ns((i32::MAX as u64 + 1) * 1_000_000);
         for frames in [vec![narrow.clone(), oversize], vec![narrow, valid, invalid]] {
             let sink = spawn_flv_file_sink(
                 path.clone(),

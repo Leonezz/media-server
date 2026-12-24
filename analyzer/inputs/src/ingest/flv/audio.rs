@@ -2,7 +2,7 @@
 use std::ops::Range;
 
 use codec_common::audio::AudioConfig;
-use flv_adapter::{FlvDemuxState, flv_tag_to_media_frames};
+use flv_adapter::FlvDemuxState;
 use flv_formats::tag::{
     FLVTag,
     audio_tag_header::{AudioTagHeader, SoundRate, SoundType},
@@ -123,7 +123,12 @@ impl AudioIndex {
         framing: Framing,
     ) -> Result<Vec<Sample>, &'static str> {
         let mut demux = self.demux.clone();
-        let frames = flv_tag_to_media_frames(tag, &mut demux)
+        // Index raw wire ticks independently of the playback time origin.
+        let frames = demux
+            .decode_at(
+                tag.body_with_filter.body,
+                u64::from(tag.tag_header.timestamp),
+            )
             .map_err(|error| error.diagnostic_or("flv.audio").code())?;
         let mut samples = Vec::with_capacity(frames.len());
         for frame in frames {
@@ -209,8 +214,7 @@ impl AudioIndex {
         };
         let mut audio = classify_audio_header(header);
         let filtered = tag.tag_header.filter_enabled;
-        // The live adapter advances an unsigned clock for each AU. Translate
-        // the tag origin once, preserving sub-ms offsets even across zero.
+        // Translate raw AU ticks once, preserving sub-ms offsets across zero.
         let clock_shift_ns = (i64::from(tag.tag_header.signed_timestamp_ms())
             - i64::from(tag.tag_header.timestamp))
             * 1_000_000;

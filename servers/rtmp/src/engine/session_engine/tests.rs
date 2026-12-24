@@ -186,12 +186,16 @@ fn enhanced_aac_uses_asc_across_ordinary_and_aggregate_tags_and_resets_on_republ
     assert_eq!(audio_format.sample_rate.as_hz(), 44_100);
     assert_eq!(audio_format.channels.count(), 1);
     let ordinary = engine
-        .demux_rtmp_media(&test_media_header(20), audio(sample))
+        .demux_rtmp_media(&test_media_header(0xffff_ffea), audio(sample))
         .unwrap();
     // Aggregate carries offsets relative to the first sub-tag. The empty
     // sequence end is a control marker and emits no media frame.
     let mut aggregate = BytesMut::new();
-    for (timestamp, bytes) in [(500, sample.as_slice()), (520, sample), (530, b"\x92mp4a")] {
+    for (timestamp, bytes) in [
+        (0xffff_fffe, sample.as_slice()),
+        (1, sample),
+        (11, b"\x92mp4a"),
+    ] {
         let hdr = FLVTagHeader {
             tag_type: FLVTagType::Audio,
             data_size: bytes.len() as u32,
@@ -204,7 +208,7 @@ fn enhanced_aac_uses_asc_across_ordinary_and_aggregate_tags_and_resets_on_republ
     }
     let batched = engine
         .demux_rtmp_media(
-            &test_media_header(40),
+            &test_media_header(0xffff_fffe),
             RtmpUserMessageBody::Aggregate {
                 payload: aggregate.freeze(),
             },
@@ -212,7 +216,12 @@ fn enhanced_aac_uses_asc_across_ordinary_and_aggregate_tags_and_resets_on_republ
         .unwrap();
     assert_eq!(ordinary.len(), 1);
     assert_eq!(batched.len(), 2);
-    for (frame, ms) in ordinary.iter().chain(&batched).zip([20, 40, 60]) {
+    for (frame, ms) in
+        ordinary
+            .iter()
+            .chain(&batched)
+            .zip([0xffff_ffea, 0xffff_fffe, 0x1_0000_0001])
+    {
         let MediaFrame::Audio {
             frame_info,
             payload,
@@ -228,12 +237,12 @@ fn enhanced_aac_uses_asc_across_ordinary_and_aggregate_tags_and_resets_on_republ
         .handle_delete_stream(DeleteStreamCommand::new(1.0))
         .unwrap();
     engine.accept_publish(now, &reply).unwrap();
-    // The new stream may use another track ID on the same connection.
+    // The new stream may use another track ID and clock epoch on the same connection.
     let next = engine
         .demux_rtmp_media(&test_media_header(0), audio(b"\x95\x00mp4a\x07\x11\x90"))
         .unwrap();
     assert!(
-        matches!(&next[0], MediaFrame::AudioConfig {audio_format, ..}
+        matches!(&next[0], MediaFrame::AudioConfig {audio_format, timestamp_nano: 0, ..}
         if audio_format.sample_rate.as_hz() == 48_000 && audio_format.channels.count() == 2)
     );
 }
@@ -363,24 +372,68 @@ fn unnegotiated_ac3_is_a_playback_rejection_without_a_media_chunk() {
 }
 
 #[test]
-fn egress_rejects_invalid_flv_timestamp_before_queueing_bytes() {
+fn fractional_aac_egress_requires_modex_nano_and_fourcc_support() {
+    use rtmp_formats::commands::{CapsExInfo, caps_ex_mask};
+
+    let now = Instant::now();
+    let source = b"\x97\x02\x07\xa1\x20\x01mp4a\x01";
+    let frames = FlvDemuxState::default()
+        .demux_body(FLVTagType::Audio, 12, Bytes::from_static(source))
+        .unwrap();
+    let both = caps_ex_mask::MOD_EX | caps_ex_mask::TIMESTAMP_NANO_OFFSET;
+    for (caps, fourcc, enhanced) in [
+        (0, true, false),
+        (caps_ex_mask::MOD_EX, true, false),
+        (caps_ex_mask::TIMESTAMP_NANO_OFFSET, true, false),
+        (both, false, false),
+        (both, true, true),
+    ] {
+        let mut engine = RtmpSessionEngine::new(test_config(), now);
+        let mut connect = sample_connect_request("live", "rtmp://host/live");
+        connect.command_object.caps_ex_info = Some(CapsExInfo::from(caps));
+        connect.command_object.four_cc_list = fourcc.then(|| vec!["mp4a".into()]);
+        engine
+            .handle_c2s_command(RtmpC2SCommands::Connect(connect), &test_media_header(0))
+            .unwrap();
+        engine.accept_play(now).unwrap();
+        let mut reader = Reader::new();
+        decode_all_s2c(&mut reader, engine.take_outbound(now));
+        assert!(engine.push_egress_frame(now, &frames[0]).unwrap());
+        let messages = decode_all_s2c(&mut reader, engine.take_outbound(now));
+        let [message] = messages.as_slice() else {
+            panic!("expected one audio message")
+        };
+        assert_eq!(message.header.timestamp, 12);
+        let expected: &[u8] = if enhanced { source } else { b"\xaf\x01\x01" };
+        assert!(matches!(&message.chunk_message_body,
+            RtmpChunkMessageBody::RtmpUserMessage(body)
+                if matches!(body.as_ref(), RtmpUserMessageBody::Audio { payload }
+                    if payload.as_ref() == expected)
+        ));
+    }
+}
+
+#[test]
+fn egress_wraps_unsigned_video_time_across_both_boundaries() {
     let now = Instant::now();
     let mut engine = RtmpSessionEngine::new(test_config(), now);
     engine.accept_play(now).unwrap();
-    let pending = engine.pending_outbound_len();
-    let frame = sample_vp8_keyframe(u64::from(u32::MAX) + 1);
-    let error = engine.push_egress_frame(now, &frame).unwrap_err();
-    assert!(matches!(error, RtmpServerError::FlvMux(_)));
-    assert!(matches!(
-        yams_diagnostics::find_source::<flv_adapter::errors::FlvAdapterError>(&error),
-        Some(flv_adapter::errors::FlvAdapterError::TimestampOutOfRange { .. })
-    ));
-    let report = yams_diagnostics::DiagnosticReport::capture(&error);
-    assert_eq!(report.code(), "flv.timestamp");
-    assert_eq!(report.reason(), Some(&error.reason()));
-    assert_eq!(report.frames()[0].operation(), "rtmp.mux");
-    assert!(report.to_string().contains("dts_ns=4294967296000000"));
-    assert_eq!(engine.pending_outbound_len(), pending);
+    let mut reader = Reader::new();
+    decode_all_s2c(&mut reader, engine.take_outbound(now));
+    for ms in [0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0x1_0000_0001] {
+        let frame = sample_vp8_keyframe(ms);
+        assert!(engine.push_egress_frame(now, &frame).unwrap());
+        let messages = decode_all_s2c(&mut reader, engine.take_outbound(now));
+        let [message] = messages.as_slice() else {
+            panic!("expected one video message");
+        };
+        assert_eq!(message.header.timestamp, ms as u32);
+        assert!(matches!(&message.chunk_message_body,
+            RtmpChunkMessageBody::RtmpUserMessage(body)
+                if matches!(body.as_ref(), RtmpUserMessageBody::Video { payload }
+                    if payload.starts_with(b"\x91vp08"))
+        ));
+    }
 }
 
 #[test]

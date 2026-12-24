@@ -282,7 +282,7 @@ mod tests {
     fn failed_tag_retains_its_adapter_reason_timestamp_and_pending_prefix() {
         let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig::default()).unwrap();
         let prefix = engine.buf.clone();
-        let timestamp = u64::from(u32::MAX) + 1;
+        let timestamp = i32::MAX as u64 + 1;
         let error = engine
             .write_flv_tag(&make_vp8_video_frame(timestamp, true))
             .unwrap_err();
