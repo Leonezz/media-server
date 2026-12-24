@@ -59,6 +59,11 @@ pub enum Mp4AdapterError {
     #[error("invalid fragmented MP4 stream: {0}")]
     InvalidFragment(String),
 
+    #[error("unexpected EOF in MP4 box at byte {offset} ({buffered} bytes buffered)")]
+    TruncatedBox { offset: u64, buffered: usize },
+    #[error("unexpected EOF at byte {offset} waiting for fragment mdat")]
+    TruncatedFragment { offset: u64 },
+
     #[error("invalid fragment layout at {0}")]
     FragmentLayout(#[from] crate::fragment::FragmentIssue),
 
@@ -119,6 +124,16 @@ pub enum Mp4AdapterError {
 
 pub type Mp4AdapterResult<T> = Result<T, Mp4AdapterError>;
 
+impl Mp4AdapterError {
+    /// The input ended in a partial top-level box or between moof and mdat.
+    pub fn is_truncated_fragment(&self) -> bool {
+        matches!(
+            self,
+            Self::TruncatedBox { .. } | Self::TruncatedFragment { .. }
+        )
+    }
+}
+
 impl Diagnostic for Mp4AdapterError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
@@ -143,6 +158,10 @@ impl Diagnostic for Mp4AdapterError {
             Self::MissingMoov => reason!("mp4.missing_moov"),
             Self::MissingMoof => reason!("mp4.missing_moof"),
             Self::InvalidFragment(_) => reason!("mp4.invalid_fragment"),
+            Self::TruncatedBox { offset, buffered } => {
+                reason!("mp4.truncated_box", offset, buffered)
+            }
+            Self::TruncatedFragment { offset } => reason!("mp4.missing_mdat", offset),
             Self::FragmentLayout(ref issue) => reason!(
                 "mp4.fragment_layout",
                 track_id = issue.track_id,

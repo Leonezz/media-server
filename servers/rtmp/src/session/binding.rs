@@ -16,7 +16,7 @@ use yams_diagnostics::log_failure;
 
 use super::{EGRESS_BATCH_CAP, RtmpSession};
 use crate::{
-    engine::{RtmpEngineEvent, RtmpPublishReply, RtmpSessionEngine},
+    engine::{PublishRejection, RtmpEngineEvent, RtmpPublishReply, RtmpSessionEngine},
     errors::RtmpServerResult,
 };
 
@@ -222,7 +222,7 @@ impl RtmpSession {
             Ok(request) => request,
             Err(error) => {
                 self.engine
-                    .reject_publish(Instant::now(), &reply, &error.to_string())?;
+                    .reject_publish(Instant::now(), &reply, PublishRejection::Rejected)?;
                 return Err(error.into());
             }
         };
@@ -254,9 +254,9 @@ impl RtmpSession {
             }
             Err(err) => {
                 let reason = match err {
-                    StreamCenterError::DuplicateStream(_) => "stream already published",
-                    StreamCenterError::Busy => "stream service is busy",
-                    _ => "could not publish stream",
+                    StreamCenterError::DuplicateStream(_) => PublishRejection::NameInUse,
+                    StreamCenterError::Busy => PublishRejection::Busy,
+                    _ => PublishRejection::Rejected,
                 };
                 self.engine.reject_publish(Instant::now(), &reply, reason)?;
                 if matches!(reply, RtmpPublishReply::Call { .. }) {

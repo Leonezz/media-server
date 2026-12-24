@@ -293,6 +293,21 @@ impl TransportEngine {
         self.received.clear();
     }
 
+    /// Queue a final authenticated alert on the nominated pair. The driver
+    /// still owns flushing the physical writes. Repeated calls are inert.
+    pub fn send_close_notify(&mut self, now: Instant) -> WebRtcProtoResult<bool> {
+        if !self.can_send_media() {
+            return Ok(false);
+        }
+        let packets = self.dtls.close_notify()?;
+        let mut queued = !packets.is_empty();
+        for packet in packets {
+            queued &= self.queue(now, packet.into(), false, None);
+        }
+        self.close();
+        Ok(queued)
+    }
+
     /// A sampled candidate failure does not by itself terminate the connection.
     pub fn pop_ice_failure(&mut self) -> Option<(u64, IceFailure)> {
         self.failures

@@ -365,6 +365,17 @@ async fn paths_and_parameters_have_one_unambiguous_representation() {
             .unwrap();
         assert_eq!(resp.status().as_u16(), status, "{path}");
     }
+    for values in [vec!["true"], vec!["1", "1"], vec!["1,1"]] {
+        let mut req = request(Method::POST, "/webrtc/v1/whep/live/x", Body::empty());
+        for value in values {
+            req.headers_mut()
+                .append("yams-follow-tracks", value.parse().unwrap());
+        }
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     for credentials in [
         vec!["Bearer"],
         vec!["Bearer x", "Bearer y"],

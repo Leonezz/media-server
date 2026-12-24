@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, net::IpAddr};
 
 use client_utils::http::{DefaultHttpBackend, HttpClient};
 use rtmp_client::url::RtmpTargetUrl;
@@ -10,12 +10,19 @@ use rtsp_client::{
 use serde::Deserialize;
 use stream_center::stream_center::StreamCenterHandle;
 use stream_types::{PlaybackOptions, StreamIdentifier};
-use url::{Host, Url};
+use url::Url;
 use webrtc_client::client::{WebRtcClient, WebRtcClientConfig, WhepSignalingMode};
 
 use crate::RelayError;
 
 const MAX_URL_BYTES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Pull,
+    Push,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -37,6 +44,22 @@ pub enum CmafMethod {
     #[default]
     Post,
     Put,
+}
+
+impl Protocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rtmp => "rtmp",
+            Self::Rtsp => "rtsp",
+            Self::HttpFlv => "httpflv",
+            Self::HttpFmp4 => "httpfmp4",
+            Self::Hls => "hls",
+            Self::Dash => "dash",
+            Self::Cmaf => "cmaf",
+            Self::Whep => "whep",
+            Self::Whip => "whip",
+        }
+    }
 }
 
 /// The same checks apply to trusted server configuration and direct callers.
@@ -95,20 +118,44 @@ impl RtspEndpoint {
     }
 }
 
+// Use the same address identity for ICE disclosure, listener checks and
+// duplicate destinations. Never resolve DNS or change the wire URL here.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum TargetHost {
+    Localhost,
+    Ip(IpAddr),
+    Domain(String),
+}
+
+impl From<&str> for TargetHost {
+    fn from(host: &str) -> Self {
+        let host = host.trim_end_matches('.');
+        if host.eq_ignore_ascii_case("localhost") {
+            Self::Localhost
+        } else if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Self::Ip(ip.to_canonical())
+        } else {
+            Self::Domain(host.to_ascii_lowercase())
+        }
+    }
+}
+
 pub(crate) fn webrtc_client(url: &Url, whep_mode: WhepSignalingMode) -> WebRtcClient {
     let mut config = WebRtcClientConfig {
         whep_mode,
+        follow_whep_tracks: true,
         ..Default::default()
     };
     // Keep local-only signaling local. Other trusted peers need reachable
     // host candidates instead of the client's loopback-only default.
-    match url.host() {
-        Some(Host::Ipv4(ip)) if ip.is_loopback() => {}
-        Some(Host::Ipv6(ip)) if ip.is_loopback() => {
-            config.bind_address = ip.into();
-            config.candidate_ips = vec![ip.into()];
+    match TargetHost::from(url.host_str().expect("checked WebRTC origin")) {
+        TargetHost::Localhost => {}
+        TargetHost::Ip(ip) if ip.is_loopback() => {
+            if ip.is_ipv6() {
+                config.bind_address = ip;
+                config.candidate_ips = vec![ip];
+            }
         }
-        Some(Host::Domain("localhost")) => {}
         _ => config = config.with_auto_host_interfaces(),
     }
     WebRtcClient::new(config)
@@ -178,15 +225,15 @@ impl Pull {
         &self.local
     }
 
-    pub fn protocol(&self) -> &'static str {
+    pub fn protocol(&self) -> Protocol {
         match self.remote {
-            Source::Rtmp(_) => "rtmp",
-            Source::Rtsp(_) => "rtsp",
-            Source::HttpFlv(_) => "httpflv",
-            Source::HttpFmp4(_) => "httpfmp4",
-            Source::Hls(_) => "hls",
-            Source::Dash(_) => "dash",
-            Source::Whep(..) => "whep",
+            Source::Rtmp(_) => Protocol::Rtmp,
+            Source::Rtsp(_) => Protocol::Rtsp,
+            Source::HttpFlv(_) => Protocol::HttpFlv,
+            Source::HttpFmp4(_) => Protocol::HttpFmp4,
+            Source::Hls(_) => Protocol::Hls,
+            Source::Dash(_) => Protocol::Dash,
+            Source::Whep(..) => Protocol::Whep,
         }
     }
 }
@@ -246,12 +293,12 @@ impl Push {
         })
     }
 
-    pub fn protocol(&self) -> &'static str {
+    pub fn protocol(&self) -> Protocol {
         match self.remote {
-            Destination::Rtmp(_) => "rtmp",
-            Destination::Rtsp(_) => "rtsp",
-            Destination::Cmaf(..) => "cmaf",
-            Destination::Whip(_) => "whip",
+            Destination::Rtmp(_) => Protocol::Rtmp,
+            Destination::Rtsp(_) => Protocol::Rtsp,
+            Destination::Cmaf(..) => Protocol::Cmaf,
+            Destination::Whip(_) => Protocol::Whip,
         }
     }
 
@@ -279,6 +326,24 @@ mod tests {
 
     fn id() -> StreamIdentifier {
         StreamIdentifier::new("live".into(), "secret-name".into()).unwrap()
+    }
+
+    #[test]
+    fn webrtc_keeps_loopback_signaling_on_loopback_interfaces() {
+        for host in [
+            "localhost",
+            "LocalHost.",
+            "127.0.0.2",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+        ] {
+            let url = Url::parse(&format!("http://{host}/live")).unwrap();
+            let client = webrtc_client(&url, Default::default());
+            let config = client.config();
+            assert!(config.bind_address.is_loopback(), "{host}");
+            assert_eq!(config.candidate_ips, [config.bind_address]);
+            assert_eq!(config.bind_address.is_ipv6(), host == "[::1]");
+        }
     }
 
     #[test]
@@ -321,7 +386,7 @@ mod tests {
         let push = Push::try_new(id(), "rtmp://secret-host/app/secret-key?token=secret").unwrap();
         assert!(!format!("{push:?}").contains("secret"));
         let push = Push::try_new(id(), "rtsp://user:secret@secret-host/live/cam").unwrap();
-        assert_eq!(push.protocol(), "rtsp");
+        assert_eq!(push.protocol(), Protocol::Rtsp);
         assert!(!format!("{push:?}").contains("secret"));
         assert!(matches!(
             Pull::try_with_options(

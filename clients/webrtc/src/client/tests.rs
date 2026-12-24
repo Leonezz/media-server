@@ -20,7 +20,7 @@ use webrtc_proto::{
 };
 
 use super::*;
-use crate::errors::WebRtcClientError;
+use crate::errors::{WebRtcClientError, WebRtcTimeout};
 
 #[tokio::test]
 async fn gathering_combines_configuration_and_both_discovery_responses() {
@@ -602,7 +602,10 @@ async fn whip_signaling_deadline_cleans_up_a_resource_with_an_unfinished_answer(
     .await
     .expect("an incomplete answer leaked the resource");
     assert!(
-        matches!(result, Err(WebRtcClientError::Timeout("signaling"))),
+        matches!(
+            result,
+            Err(WebRtcClientError::Timeout(WebRtcTimeout::Signaling))
+        ),
         "{result:?}"
     );
 }
@@ -972,7 +975,10 @@ async fn whip_passive_dtls_stalled_after_stun_establishment_times_out_and_delete
     .await
     .expect("passive DTLS stall hung the WHIP client");
     assert!(
-        matches!(result, Err(WebRtcClientError::Timeout("DTLS handshake"))),
+        matches!(
+            result,
+            Err(WebRtcClientError::Timeout(WebRtcTimeout::DtlsHandshake))
+        ),
         "expected DTLS handshake timeout, got {result:?}"
     );
     assert_eq!(

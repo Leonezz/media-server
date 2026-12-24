@@ -16,7 +16,9 @@ use rtsp_client::client::{RtspClient, RtspClientConfig};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use webrtc_client::client::{WebRtcClient, WebRtcClientConfig, WebRtcControl, WhipPublishSpec};
+use webrtc_client::client::{
+    WebRtcClient, WebRtcClientConfig, WebRtcControl, WhipProbe, WhipPublishSpec,
+};
 use webrtc_proto::negotiate::WhipSimulcastLayerSpec;
 
 use crate::{
@@ -160,7 +162,10 @@ pub fn spawn_protocol_push_sink(
                 let report = if cfg.simulcast.is_empty() && cfg.ice_restart_after.is_none() {
                     let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
                     let _stopper = spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
-                    client.push_with_keyframe_notify(&cfg.url, frame_rx, Some(ctrl_rx), cfg.keyframe_tx).await?
+                    client.push_with_probe(&cfg.url, frame_rx, Some(ctrl_rx), WhipProbe {
+                        keyframe_request_tx: cfg.keyframe_tx,
+                        ..Default::default()
+                    }).await?
                 } else {
                     let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
                     let _stopper = spawn_cancel_bridge(

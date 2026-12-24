@@ -90,6 +90,7 @@ fn delete(id: &str) -> WebRtcDeleteSessionRequest {
 
 fn play_request(offer_sdp: Option<String>, params: Option<&str>) -> WhepPlayRequest {
     WhepPlayRequest {
+        follow_tracks: false,
         authorization: authorized(
             AuthProtocol::Whep,
             PlayIntent {
@@ -804,6 +805,7 @@ async fn single_track_and_unknown_sources_do_not_advertise_unusable_media() {
         let offer = client_offer(true, true);
         for (video, audio, complete) in [
             (Some(VideoCodecCommon::VP8), None, true),
+            (Some(VideoCodecCommon::VP8), None, false),
             (None, Some(AudioCodecCommon::OPUS), true),
             (None, Some(AudioCodecCommon::AAC), true),
             (None, None, true),
@@ -828,15 +830,27 @@ async fn single_track_and_unknown_sources_do_not_advertise_unusable_media() {
                         );
                     }
                     assert!(bus.delete(delete(&res.session_id)).await.unwrap().deleted);
+                } else if !complete {
+                    assert!(matches!(res, Err(WebRtcSignalingError::Unavailable)));
+                    let malformed = open_play(&bus, request(Some("invalid offer".into()))).await;
+                    assert!(matches!(
+                        malformed,
+                        Err(WebRtcSignalingError::InvalidDescription(_))
+                    ));
                 } else {
-                    assert!(res.is_err(), "an unusable track list must fail negotiation");
+                    assert!(matches!(res, Err(WebRtcSignalingError::BadRequest(_))));
                 }
                 wait_for_subscribers(&tx, 0).await;
             }
             if playable_audio || playable_video {
                 // The peer requested only the other media kind.
                 let opposite = client_offer(!playable_video, !playable_audio);
-                assert!(open_play(&bus, request(Some(opposite))).await.is_err());
+                let result = open_play(&bus, request(Some(opposite))).await;
+                if complete {
+                    assert!(matches!(result, Err(WebRtcSignalingError::BadRequest(_))));
+                } else {
+                    assert!(matches!(result, Err(WebRtcSignalingError::Unavailable)));
+                }
                 wait_for_subscribers(&tx, 0).await;
             }
             publisher.close().await.unwrap();

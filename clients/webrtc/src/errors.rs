@@ -5,6 +5,38 @@ use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
+pub enum WebRtcTimeout {
+    #[error("ICE establishment")]
+    IceEstablish,
+    #[error("ICE consent expired")]
+    IceConsent,
+    #[error("DTLS handshake")]
+    DtlsHandshake,
+    #[error("signaling")]
+    Signaling,
+    #[context]
+    #[error("ICE restart")]
+    IceRestart,
+    #[context]
+    #[error("layer selection")]
+    LayerSelection,
+}
+
+impl WebRtcTimeout {
+    fn phase(&self) -> &'static str {
+        match self {
+            Self::IceEstablish => "ice_establish",
+            Self::IceConsent => "ice_consent",
+            Self::DtlsHandshake => "dtls_handshake",
+            Self::Signaling => "signaling",
+            Self::IceRestart(_) => "ice_restart",
+            Self::LayerSelection(_) => "layer_selection",
+        }
+    }
+}
+
+#[with_context]
+#[derive(Debug, Error)]
 pub enum WebRtcClientError {
     #[context]
     #[error("WebRTC transport write failed")]
@@ -57,14 +89,17 @@ pub enum WebRtcClientError {
     #[error("no supported video or audio media tracks negotiated")]
     NoSupportedMediaTracks,
 
-    #[error("peer closed WebRTC transport during publication")]
+    #[error("WHIP source track changed since the initial offer: {0:?}")]
+    WhipTracksChanged(rtp_formats::payload_types::RtpCodec),
+
+    #[error("peer closed WebRTC transport")]
     PeerClosed,
 
     #[error("webrtc protocol error: {0}")]
     Protocol(String),
 
     #[error("webrtc client timed out waiting for {0}")]
-    Timeout(&'static str),
+    Timeout(#[from] WebRtcTimeout),
 }
 
 impl Diagnostic for WebRtcClientError {
@@ -86,20 +121,12 @@ impl Diagnostic for WebRtcClientError {
             Self::RtpAdapter(e) => e.diagnostic_or("webrtc.rtp_adapter"),
             Self::MissingLocationHeader => reason!("webrtc.missing_location"),
             Self::NoSupportedMediaTracks => reason!("webrtc.no_tracks"),
+            Self::WhipTracksChanged(codec) => {
+                reason!("webrtc.whip_tracks_changed", codec = codec.as_sdp_name())
+            }
             Self::PeerClosed => reason!("webrtc.peer_closed"),
             Self::Protocol(_) => reason!("webrtc.protocol"),
-            Self::Timeout(stage) => {
-                let phase = match *stage {
-                    "ICE establishment" => "ice_establish",
-                    "ICE consent expired" => "ice_consent",
-                    "DTLS handshake" => "dtls_handshake",
-                    "ICE restart" => "ice_restart",
-                    "layer selection" => "layer_selection",
-                    "signaling" => "signaling",
-                    _ => "unknown",
-                };
-                reason!("client.timeout", phase)
-            }
+            Self::Timeout(stage) => reason!("client.timeout", phase = stage.phase()),
         })
     }
 }

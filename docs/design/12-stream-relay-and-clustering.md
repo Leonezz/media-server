@@ -145,13 +145,15 @@ url = "rtmp://127.0.0.1:31935/live/out"
 
 - 每个对象都需要 `id`、`direction`、`app`、`stream`、`url`。app 和 stream 始终指本地。可显式指定 `protocol`，与 URL 或方向冲突会在启动前拒绝。省略时按 URL 识别 RTMP(S)、RTSP(S)，拉取 HTTP(S) 时默认按 HTTP-FLV 处理。RTMP、RTSP 支持双向。静态 Push 用默认播放策略。TLS 依赖客户端的证书校验。
 - HTTP(S) 拉流可选 `protocol = "httpflv"`、`"httpfmp4"`、`"hls"` 或 `"dash"`。清单和分片由相应客户端处理，使用其直播与低延迟默认策略及子资源访问范围。不会根据扩展名猜测清单类型。
-- CMAF 转推须明确设置 `protocol = "cmaf"`，可选 `cmaf_method = "post"`（默认）或 `"put"`。本地源结束后排空分片并等待最终 2xx。上传尚未完成时出现的早期 2xx 视作失败。
-- WebRTC 使用 HTTP(S) 信令。拉流指定 `protocol = "whep"`，可选 `whep_mode = "client-offer"`（默认）或 `"server-offer"`。转推指定 `protocol = "whip"`，自动探测订阅轨道。WHIP 音频只支持 Opus，遇到 AAC 会报告 `webrtc.unsupported_whip_audio` 并停止任务。下游的 PLI/FIR 通过有界通道回传，等待下一帧期间仍可请求关键帧。
-- WebRTC 对回环地址和 `localhost` 使用本机候选地址。其他受信目标会收到从活动网卡收集的 ICE 候选地址，部署时需检查网络可达性和地址披露范围。
-- RTSP 两个方向都可指定 `rtsp_transport = "tcp"`（默认交错 TCP）、`"udp"`（单播 RTP/RTCP）或 `"udp-fallback-tcp"`（优先 UDP，SETUP 遇到 461 时回退，拉流还处理 UDP 首包超时）。其他协议不接受该字段。RTSP 推送从本次订阅的配置探测轨道，再执行 ANNOUNCE、SETUP、RECORD。
+- CMAF 转推须明确设置 `protocol = "cmaf"`，可选 `cmaf_method = "post"`（默认）或 `"put"`。收到首个音视频样本后才发起上传。本地源结束后排空分片并等待最终 2xx。上传尚未完成时出现的早期 2xx 视作失败。
+- RTSP 两个方向都可指定 `rtsp_transport = "tcp"`（默认交错 TCP）、`"udp"`（单播 RTP/RTCP）或 `"udp-fallback-tcp"`（优先 UDP，SETUP 遇到 461 时回退，拉流还处理 UDP 首包超时）。其他协议不接受该字段。RTSP 转推在首个音视频样本到达后探测轨道，再执行 ANNOUNCE、SETUP、RECORD。目标发出的 PLI 和 FIR 经当前订阅回传，重复请求合并。
+- WebRTC 使用 HTTP(S) 信令。拉流指定 `protocol = "whep"`，可选 `whep_mode = "client-offer"`（默认）或 `"server-offer"`。转推指定 `protocol = "whip"`，收到本地首个音视频样本后探测订阅轨道。WHIP 音频只支持 Opus，遇到 AAC 会报告 `webrtc.unsupported_whip_audio` 并停止任务。下游的 PLI/FIR 通过有界通道回传，等待下一帧期间仍可请求关键帧。
+- 已发布但尚未确认所需轨道时，YAMS 的 WHEP 入口对有效的建会请求返回 503。已明确缺失或不兼容的轨道仍按协商失败处理。
+- 常驻 WHIP 转推探测到新的音视频轨时会结束旧会话，重新订阅并协商。WHEP 拉流请求双轨时，Relay 在 POST 上发送 `Yams-Follow-Tracks: 1`。YAMS 源节点只在允许自动选轨、原先未知的另一轨已可协商时，以 DTLS `close_notify` 结束原会话。任务按退避策略发起新请求，重新授权、协商和订阅。单次调用由调用方决定是否重连。第三方 WHEP 源可能忽略这个扩展，此时仍按初次 SDP 提供媒体。
+- WebRTC 对回环地址（含 IPv4 映射的 IPv6 地址）、`localhost` 和 `localhost.` 仅提供回环候选地址。其他受信目标会收到从活动网卡收集的 ICE 候选地址，部署时需检查网络可达性和地址披露范围。
 - 单节点最多 64 个任务，任务配置限制为 256 KiB。ID 允许 1–64 个 ASCII 字母、数字、点、下划线或短横线，作为公开诊断标识，不放密钥。远端 URL 上限 8192 字节。拒绝重复 ID、重复本地拉流发布名、重复远端发布目标以及已知映射构成的环。目标的查询参数不区分发布名。
 - [启动装配](../../yam_server/src/lib.rs)在绑定前检查明确指向本机监听的地址，取得动态或接管端口后再次检查。检查不解析 DNS 别名，也无法判断代理和其他节点内部的路由。静态部署仍需运营方保证全局无环。
-- Push 在[本地发布出现时](../../streamcenter/src/stream_center/handle.rs)重新申请订阅。等待开播不占连接尝试或媒体超时预算。会话 20 秒内没有音视频样本进展就结束。源结束后 Push 最多排空 3 秒，主动停止会通知协议客户端，最多等待 1 秒完成协议清理。本地资源释放等待 2 秒。停服还受宿主总期限约束。
+- Push 在[本地发布出现时](../../streamcenter/src/stream_center/handle.rs)重新申请订阅。等待开播不占连接尝试或媒体超时预算。需要探测媒体的转推在首个样本到达前仅保留最新一份元数据、视频配置和音频配置。未产生样本就结束的发布直接返回等待。会话 20 秒内没有音视频样本进展就结束。源结束后 Push 最多排空 3 秒，主动停止会通知协议客户端，最多等待 1 秒完成协议清理。本地资源释放等待 2 秒。停服还受宿主总期限约束。
 - 临时失败采用带抖动的指数退避，首次等待 250–500 毫秒，上限 30 秒。交付跨度达到 30 秒后重置。权限拒绝、明确不支持的媒体和未确认释放会停止对应任务。单个失败不会停止其他转推。进程就绪只说明任务已装配，实际媒体应通过本地流和下游解码验证。
 
 ### 4.2 协议与方向
@@ -189,7 +191,7 @@ url = "rtmp://127.0.0.1:31935/live/out"
 | --- | --- |
 | `id`、`direction`、`protocol`、`app`、`stream` | 任务 ID、方向、协议族和本地流名。响应不包含远端 URL、查询参数、凭据或原始错误 |
 | `phase` | `pending` 等待启动、`waiting` 等待本地发布、`connecting` 正在连接、`delivering` 本地已有样本交付、`releasing` 释放中、`backoff` 等待重试、`failed` 终止失败、`stopped` 已停止 |
-| `attempts`、`retries`、`retry_in_ms` | 实际发起的连接尝试次数、安排退避的次数、距下次重试的剩余毫秒数。没有重试计划时剩余时间为 `null` |
+| `attempts`、`retries`、`retry_in_ms` | 进入客户端的尝试次数（含拨号前的媒体探测，等待本地开播期间不计数）、安排退避的次数、距下次重试的剩余毫秒数。没有重试计划时剩余时间为 `null` |
 | `session_id`、`publication_id` | 当次尝试的会话 ID 与绑定的本地发布代次。退避或失败期间保留最近一次尝试的信息，尚未获取时为 `null` |
 | `samples`、`last_error` | 当次尝试交付的音视频样本数和最近的安全错误码。样本计数首次交付时更新，持续传送时最多每秒刷新一次，释放时再次更新 |
 

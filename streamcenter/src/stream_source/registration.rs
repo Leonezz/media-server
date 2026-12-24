@@ -122,10 +122,7 @@ impl StreamSource {
             ticket: Arc::downgrade(&ticket),
         };
         let handler = SubscribeHandler {
-            owner: ResourceOwner {
-                lifetime,
-                _ticket: ticket,
-            },
+            owner: ResourceOwner::new(lifetime, ticket),
             events: self.obs.events.clone(),
             id,
             sequence: self.sequence,
@@ -165,6 +162,7 @@ impl StreamSource {
             registration,
             frames,
             control: self.subscriber_control_sender.clone(),
+            codecs: self.timeline.codecs.subscribe(),
             snapshot,
             selected_layer: rid,
             available_layers: if self.request.track_ids.simulcast_rids.is_empty() {

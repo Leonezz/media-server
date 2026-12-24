@@ -10,7 +10,7 @@ use tokio::{sync::mpsc, time};
 use webrtc_proto::negotiate::WhipSimulcastLayerSpec;
 
 use super::{
-    WhipPublishSpec,
+    WhipProbe, WhipPublishSpec,
     session::{Media, MediaAction},
 };
 use crate::{
@@ -19,18 +19,31 @@ use crate::{
 };
 
 pub(super) struct Publication {
+    // A partial explicit offer deliberately ignores the other media kind.
+    // Probed offers must surface that transition to their session owner.
+    discovered: bool,
     spec: WhipPublishSpec,
     pending: Vec<MediaFrame>,
     input: mpsc::Receiver<MediaFrame>,
 }
 
 impl Publication {
-    pub(super) fn new(
+    pub(super) fn explicit(spec: WhipPublishSpec, input: mpsc::Receiver<MediaFrame>) -> Self {
+        Self {
+            discovered: false,
+            spec,
+            pending: Vec::new(),
+            input,
+        }
+    }
+
+    pub(super) fn probed(
         spec: WhipPublishSpec,
         pending: Vec<MediaFrame>,
         input: mpsc::Receiver<MediaFrame>,
     ) -> Self {
         Self {
+            discovered: true,
             spec,
             pending,
             input,
@@ -64,9 +77,23 @@ impl Media for Publication {
             Some(frame) => Some(frame),
             None => self.input.recv().await,
         };
-        Ok(frame.map_or(MediaAction::End, |frame| {
-            MediaAction::Frame(Box::new(frame))
-        }))
+        let Some(frame) = frame else {
+            return Ok(MediaAction::End);
+        };
+        if self.discovered {
+            if self.spec.audio_codec.is_none()
+                && frame.is_audio()
+                && let Some(codec) = WebRtcClientEngine::frame_audio_codec(&frame)?
+            {
+                return Err(WebRtcClientError::WhipTracksChanged(codec.into()));
+            }
+            if let Some(codec) = video_codec(&frame)?
+                && self.spec.video_codec != Some(codec)
+            {
+                return Err(WebRtcClientError::WhipTracksChanged(codec.into()));
+            }
+        }
+        Ok(MediaAction::Frame(Box::new(frame)))
     }
 
     fn on_event(&mut self, event: WebRtcClientEvent) -> WebRtcClientResult<()> {
@@ -87,9 +114,10 @@ impl Media for Publication {
 pub(super) async fn probe(
     frames: &mut mpsc::Receiver<MediaFrame>,
     controls: &mut Option<mpsc::Receiver<ClientControl>>,
+    probe: WhipProbe,
 ) -> WebRtcClientResult<Option<(WhipPublishSpec, Vec<MediaFrame>)>> {
     let Some(rx) = controls else {
-        return probe_initial_whip_frames(frames).await.map(Some);
+        return probe_initial_whip_frames(frames, probe).await.map(Some);
     };
     tokio::select! {
         biased;
@@ -101,68 +129,60 @@ pub(super) async fn probe(
             }
             std::future::pending::<()>().await
         } => Ok(None),
-        result = probe_initial_whip_frames(frames) => result.map(Some),
+        result = probe_initial_whip_frames(frames, probe) => result.map(Some),
     }
+}
+
+fn video_codec(frame: &MediaFrame) -> WebRtcClientResult<Option<RtpVideoCodec>> {
+    let codec = match frame {
+        MediaFrame::VideoConfig { config, .. } => config.as_ref().into(),
+        MediaFrame::Video { frame_info, .. } => frame_info.codec_id,
+        _ => return Ok(None),
+    };
+    Ok(Some(RtpVideoCodec::try_from(codec)?))
 }
 
 fn record_probed_whip_frame(
     frame: &MediaFrame,
-    video_codec: &mut Option<RtpVideoCodec>,
+    video: &mut Option<RtpVideoCodec>,
     audio_codec: &mut Option<RtpAudioCodec>,
     discovered_rids: &mut Vec<String>,
 ) -> WebRtcClientResult<bool> {
-    if let Some(codec) = WebRtcClientEngine::frame_audio_codec(frame)? {
+    // Validate audio declarations, but a metadata hint alone cannot
+    // establish a track. Only samples, configuration or a source snapshot can.
+    if let Some(codec) = WebRtcClientEngine::frame_audio_codec(frame)?
+        && frame.is_audio()
+    {
         *audio_codec = Some(codec);
     }
-    Ok(match frame {
-        MediaFrame::Metadata { metadata, .. } => {
-            if video_codec.is_none()
-                && let Some(vc) = metadata.video_codec
-            {
-                *video_codec = RtpVideoCodec::try_from(vc).ok();
-            }
-            false
+    if let Some(codec) = video_codec(frame)? {
+        *video = Some(codec);
+        if let Some(rid) = frame.video_layer()
+            && !discovered_rids.iter().any(|r| r == rid)
+        {
+            discovered_rids.push(rid.to_owned());
         }
-        MediaFrame::VideoConfig { config, .. } => {
-            if video_codec.is_none() {
-                *video_codec = RtpVideoCodec::try_from(
-                    codec_common::video::VideoCodecCommon::from(config.as_ref()),
-                )
-                .ok();
-            }
-            if let Some(rid) = frame.video_layer()
-                && !discovered_rids.iter().any(|r| r == rid)
-            {
-                discovered_rids.push(rid.to_owned());
-            }
-            false
-        }
-        MediaFrame::AudioConfig { .. } => false,
-        MediaFrame::Video { frame_info, .. } => {
-            if video_codec.is_none() {
-                *video_codec = RtpVideoCodec::try_from(frame_info.codec_id).ok();
-            }
-            if let Some(rid) = frame.video_layer()
-                && !discovered_rids.iter().any(|r| r == rid)
-            {
-                discovered_rids.push(rid.to_owned());
-            }
-            true
-        }
-        MediaFrame::Audio { .. } => true,
-    })
+    }
+    Ok(matches!(
+        frame,
+        MediaFrame::Audio { .. } | MediaFrame::Video { .. }
+    ))
 }
 
 const PROBE_BYTES: usize = 8 * 1024 * 1024;
 
 async fn probe_initial_whip_frames(
     frame_rx: &mut mpsc::Receiver<MediaFrame>,
+    probe: WhipProbe,
 ) -> WebRtcClientResult<(WhipPublishSpec, Vec<MediaFrame>)> {
     let mut buffered = Vec::new();
     let mut bytes = 0usize;
     let deadline = time::Instant::now() + Duration::from_secs(5);
-    let mut video_codec: Option<RtpVideoCodec> = None;
-    let mut audio_codec: Option<RtpAudioCodec> = None;
+    let mut video_codec = probe.video.map(RtpVideoCodec::try_from).transpose()?;
+    let mut audio_codec = probe
+        .audio
+        .map(webrtc_proto::negotiate::whip_audio_codec)
+        .transpose()?;
     let mut discovered_rids: Vec<String> = Vec::new();
 
     // Stop probing at the first limit once a track is usable. Do not drain
@@ -229,7 +249,7 @@ async fn probe_initial_whip_frames(
             video_fmtp: None,
             simulcast_layers,
             audio_codec,
-            keyframe_request_tx: None,
+            keyframe_request_tx: probe.keyframe_request_tx,
         },
         buffered,
     ))
@@ -260,7 +280,7 @@ mod tests {
     #[test]
     fn keyframe_feedback_is_bounded_and_optional_when_the_receiver_closes() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut publication = Publication::new(
+        let mut publication = Publication::probed(
             WhipPublishSpec {
                 keyframe_request_tx: Some(tx),
                 ..Default::default()
@@ -282,6 +302,96 @@ mod tests {
         drop(rx);
         publication.on_event(request()).unwrap();
         assert!(publication.spec.keyframe_request_tx.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_metadata_cannot_mask_a_track_and_sparse_audio_survives_reprobe() {
+        use codec_common::{
+            audio::{AudioCodecCommon, OpusConfig},
+            video::VideoCodecCommon,
+        };
+        use rtp_formats::payload_types::RtpCodec;
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let source = async move {
+            tx.send(MediaFrame::Metadata {
+                timestamp_nano: 0,
+                metadata: Box::new(media_core::StreamMetadata {
+                    audio_codec: Some(AudioCodecCommon::OPUS),
+                    video_codec: Some(VideoCodecCommon::AVC),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+            tx.send(MediaFrame::audio_config(0, OpusConfig::default().into()).unwrap())
+                .await
+                .unwrap();
+        };
+        let ((), result) = tokio::join!(
+            source,
+            probe_initial_whip_frames(&mut rx, WhipProbe::default())
+        );
+        let (spec, _) = result.unwrap();
+        assert_eq!(spec.audio_codec, Some(RtpAudioCodec::Opus));
+        assert_eq!(spec.video_codec, None);
+
+        let (tx, rx) = mpsc::channel(1);
+        let mut first = Publication::probed(spec, vec![], rx);
+        tx.try_send(video(8, "low")).unwrap();
+        assert!(matches!(
+            first.drive_media().await,
+            Err(WebRtcClientError::WhipTracksChanged(RtpCodec::Video(
+                RtpVideoCodec::Vp8
+            )))
+        ));
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(video(8, "low")).unwrap();
+        drop(tx);
+        let probe = WhipProbe {
+            audio: Some(AudioCodecCommon::OPUS),
+            ..Default::default()
+        };
+        let (spec, _) = probe_initial_whip_frames(&mut rx, probe).await.unwrap();
+        assert_eq!(spec.video_codec, Some(RtpVideoCodec::Vp8));
+        assert_eq!(spec.audio_codec, Some(RtpAudioCodec::Opus));
+    }
+
+    #[tokio::test]
+    async fn only_a_new_actual_track_in_an_auto_offer_requests_reopening() {
+        use rtp_formats::payload_types::RtpCodec;
+        let spec = || WhipPublishSpec {
+            audio_codec: Some(RtpAudioCodec::Opus),
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel(2);
+        let mut auto = Publication::probed(spec(), Vec::new(), rx);
+        tx.try_send(MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::new(media_core::StreamMetadata {
+                video_codec: Some(codec_common::video::VideoCodecCommon::VP8),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        tx.try_send(video(5, "high")).unwrap();
+        assert!(matches!(
+            auto.drive_media().await,
+            Ok(MediaAction::Frame(_))
+        ));
+        assert!(matches!(
+            auto.drive_media().await,
+            Err(WebRtcClientError::WhipTracksChanged(RtpCodec::Video(
+                RtpVideoCodec::Vp8
+            )))
+        ));
+        let (tx, rx) = mpsc::channel(1);
+        let mut explicit = Publication::explicit(spec(), rx);
+        tx.try_send(video(5, "high")).unwrap();
+        assert!(matches!(
+            explicit.drive_media().await,
+            Ok(MediaAction::Frame(_))
+        ));
     }
 
     #[tokio::test]
@@ -326,7 +436,7 @@ mod tests {
                 tx.try_send(video(16, "low")).unwrap();
                 tx.try_send(frame).unwrap();
                 assert!(matches!(
-                    probe_initial_whip_frames(&mut rx).await,
+                    probe_initial_whip_frames(&mut rx, WhipProbe::default()).await,
                     Err(WebRtcClientError::Proto(WebRtcProtoError::UnsupportedWhipAudio(c))) if c == codec
                 ));
             }
@@ -339,7 +449,9 @@ mod tests {
         tx.try_send(video(PROBE_BYTES / 2, "low")).unwrap();
         tx.try_send(video(PROBE_BYTES / 2, "high")).unwrap();
         tx.try_send(video(16, "low")).unwrap();
-        let (spec, buffered) = probe_initial_whip_frames(&mut rx).await.unwrap();
+        let (spec, buffered) = probe_initial_whip_frames(&mut rx, WhipProbe::default())
+            .await
+            .unwrap();
         assert_eq!(spec.simulcast_layers.len(), 2);
         assert_eq!(buffered.len(), 2);
         assert_eq!(buffered[0].video_layer(), Some("low"));
@@ -353,7 +465,7 @@ mod tests {
         tx.try_send(video(16, "low")).unwrap();
         tx.try_send(video(MAX_SAMPLE_BYTES + 1, "high")).unwrap();
         assert!(matches!(
-            probe_initial_whip_frames(&mut rx).await,
+            probe_initial_whip_frames(&mut rx, WhipProbe::default()).await,
             Err(WebRtcClientError::RtpAdapter(
                 RtpAdapterError::SampleTooLarge
             ))
@@ -381,7 +493,9 @@ mod tests {
             })
             .unwrap();
         }
-        let (spec, buffered) = probe_initial_whip_frames(&mut rx).await.unwrap();
+        let (spec, buffered) = probe_initial_whip_frames(&mut rx, WhipProbe::default())
+            .await
+            .unwrap();
         assert_eq!(spec.audio_codec, Some(RtpAudioCodec::Opus));
         assert_eq!(buffered.len(), 256);
         assert_eq!(rx.len(), 44);
@@ -397,9 +511,12 @@ mod tests {
             })
             .unwrap();
         }
-        let result = time::timeout(Duration::from_secs(1), probe_initial_whip_frames(&mut rx))
-            .await
-            .unwrap();
+        let result = time::timeout(
+            Duration::from_secs(1),
+            probe_initial_whip_frames(&mut rx, WhipProbe::default()),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             result,
             Err(WebRtcClientError::NoSupportedMediaTracks)

@@ -1,23 +1,95 @@
 use std::time::Duration;
 
 use client_utils::{errors::ClientUtilsError, sink::ClientControl};
+use futures::future::BoxFuture;
 use media_core::MediaFrame;
-use stream_center::{errors::StreamCenterResult, events::PublicationId};
+use stream_center::{
+    errors::{StreamCenterError, StreamCenterResult},
+    events::PublicationId,
+};
 use stream_types::EndpointInfo;
 use tokio::{
     sync::{mpsc, watch},
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use yams_diagnostics::{ContextError, Diagnostic, frame, log_failure};
+use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame, log_failure};
 
-use crate::{JobPhase, JobStatus, RelayError};
+use crate::{Direction, JobPhase, JobStatus, RelayError};
 
 const DRAIN: Duration = Duration::from_secs(3);
 const STOP: Duration = Duration::from_secs(1);
 const RELEASE: Duration = Duration::from_secs(2);
 const MEDIA_IDLE: Duration = Duration::from_secs(20);
+
+/// A submitted request can commit even when the other half of a transfer
+/// finishes first. Keep its reply outside the cancellable media future.
+pub(crate) enum Claim<'a, T> {
+    Empty,
+    Pending(BoxFuture<'a, StreamCenterResult<T>>),
+    Owned(T),
+}
+
+impl<'a, T> Claim<'a, T> {
+    pub(crate) async fn acquire(
+        &mut self,
+        request: impl Future<Output = StreamCenterResult<T>> + Send + 'a,
+    ) -> StreamCenterResult<&mut T> {
+        *self = Self::Pending(Box::pin(request));
+        let Self::Pending(reply) = self else {
+            unreachable!()
+        };
+        let result = reply.await;
+        *self = Self::Empty;
+        *self = Self::Owned(result?);
+        let Self::Owned(owner) = self else {
+            unreachable!()
+        };
+        Ok(owner)
+    }
+
+    /// The caller bounds receipt and close together. Dropping the claim also
+    /// drops the receiver or sole owner, preserving the center's RAII fallback.
+    pub(crate) async fn close<F: Future<Output = StreamCenterResult<()>>>(
+        self,
+        close: impl FnOnce(T) -> F,
+    ) -> StreamCenterResult<()> {
+        let owner = match self {
+            Self::Empty => return Ok(()),
+            Self::Owned(owner) => owner,
+            Self::Pending(reply) => match reply.await {
+                Ok(owner) => owner,
+                Err(error) => {
+                    // A rejected command transferred no ownership.
+                    tracing::debug!(
+                        operation = "relay.claim",
+                        code = error.reason().code(),
+                        "in-flight request rejected during shutdown"
+                    );
+                    return Ok(());
+                }
+            },
+        };
+        close(owner).await
+    }
+}
+
+pub(crate) async fn media_by<T>(
+    deadline: Instant,
+    stage: &'static str,
+    operation: impl Future<Output = T>,
+) -> Result<T, RelayError> {
+    timeout_at(deadline, operation)
+        .await
+        .ctx(RelayError::MediaTimeout, |_| {
+            frame!(
+                "relay.media",
+                stage,
+                idle_ms = MEDIA_IDLE.as_millis() as u64
+            )
+        })
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionEnd {
@@ -26,15 +98,11 @@ pub enum SessionEnd {
     DestinationEnded,
 }
 
-pub(crate) enum Direction {
-    Pull,
-    Push,
-}
-
 /// A client owns its protocol shutdown (TEARDOWN, deleteStream, etc.).
 /// Keep polling it on local cancellation and preserve any earlier media error.
 pub(crate) async fn drive(
     direction: Direction,
+    session_id: Uuid,
     stop: &CancellationToken,
     commands: mpsc::Sender<ClientControl>,
     client: impl Future<Output = Result<(), RelayError>>,
@@ -64,7 +132,7 @@ pub(crate) async fn drive(
             Ok(()) => tokio::select! {
                 _ = stop.cancelled() => Ok(SessionEnd::Stopped),
                 result = timeout(DRAIN, &mut client) => {
-                    result.map_err(|_| RelayError::DrainTimeout)??;
+                    result.ctx(RelayError::DrainTimeout, |_| frame!("relay.drain",timeout_ms = DRAIN.as_millis() as u64))??;
                     return Ok(SessionEnd::SourceEnded);
                 }
             },
@@ -74,7 +142,8 @@ pub(crate) async fn drive(
     // means the client has already started its own cleanup.
     if let Err(mpsc::error::TrySendError::Full(_)) = commands.try_send(ClientControl::Stop) {
         tracing::warn!(
-            operation = "relay.stop",
+            operation = "relay.stop", code = "relay.control_full", %session_id,
+            capacity = commands.max_capacity(), timeout_ms = STOP.as_millis() as u64,
             "relay control channel full during shutdown"
         );
     }
@@ -90,11 +159,16 @@ pub(crate) async fn drive(
             "relay.stop",
             &error,
             error.diagnostic_or("relay.stop"),
-            "client failed during relay shutdown"
+            "client failed during relay shutdown",
+            session_id = tracing::field::display(session_id)
         ),
-        Err(_) => tracing::warn!(
-            operation = "relay.stop",
-            "relay client shutdown deadline elapsed"
+        Err(error) => log_failure!(
+            WARN,
+            "relay.stop",
+            &error,
+            yams_diagnostics::reason!("relay.stop_timeout", timeout_ms = STOP.as_millis() as u64),
+            "relay client shutdown deadline elapsed",
+            session_id = tracing::field::display(session_id)
         ),
     }
     interrupted
@@ -217,11 +291,21 @@ impl Attempt {
                 s.samples = self.samples;
             });
         }
-        let cleanup = match timeout(RELEASE, close).await {
-            Ok(result) => result.map_err(RelayError::Close),
-            Err(_) => Err(RelayError::CloseTimeout),
-        };
+        let cleanup = timeout(RELEASE, close)
+            .await
+            .ctx(RelayError::CloseTimeout, |_| {
+                frame!("relay.release", timeout_ms = RELEASE.as_millis() as u64)
+            })
+            .and_then(|result| result.map_err(RelayError::Close));
         if let Err(error) = cleanup {
+            // The old owner confirmed termination, albeit with a failed source.
+            // A lost registry or a deadline does not provide that guarantee.
+            if let RelayError::Close(source @ StreamCenterError::SourceFailed) = error {
+                return match result {
+                    Err(transfer) => Err(transfer),
+                    Ok(_) => Err(RelayError::Center(source)),
+                };
+            }
             let Err(transfer) = result else {
                 return Err(error);
             };
@@ -231,7 +315,7 @@ impl Attempt {
                 &error,
                 error.diagnostic_or("relay.release"),
                 "relay cleanup failed after a transfer failure",
-                session_id = self.id.to_string()
+                session_id = tracing::field::display(self.id)
             );
             let context = frame!("relay.transfer").with_reason(transfer.diagnostic());
             return Err(RelayError::Unconfirmed {
@@ -249,6 +333,68 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn confirmed_source_failure_preserves_the_transfer_error_and_is_not_a_lost_reply() {
+        let failed = || async { Err(StreamCenterError::SourceFailed) };
+        let err = Attempt::new()
+            .release(Err(RelayError::EmptySource), failed())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RelayError::EmptySource));
+        let err = Attempt::new()
+            .release(Ok(SessionEnd::SourceEnded), failed())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RelayError::Center(StreamCenterError::SourceFailed)
+        ));
+        let err = Attempt::new()
+            .release(Ok(SessionEnd::SourceEnded), async {
+                Err(StreamCenterError::Closed)
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RelayError::Close(StreamCenterError::Closed)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_keeps_the_elapsed_source_and_operation() {
+        let error = media_by(Instant::now(), "ingress", std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert!(yams_diagnostics::find_source::<tokio::time::error::Elapsed>(&error).is_some());
+        let report = yams_diagnostics::DiagnosticReport::capture(&error).to_string();
+        assert!(
+            report.contains("relay.media")
+                && report.contains("ingress")
+                && report.contains("20000"),
+            "{report}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_timeout_keeps_the_source_and_budget() {
+        let (commands, _controls) = mpsc::channel(1);
+        let error = drive(
+            Direction::Push,
+            Uuid::now_v7(),
+            &CancellationToken::new(),
+            commands,
+            std::future::pending(),
+            async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, RelayError::DrainTimeout(_)));
+        assert!(yams_diagnostics::find_source::<tokio::time::error::Elapsed>(&error).is_some());
+        let report = yams_diagnostics::DiagnosticReport::capture(&error).to_string();
+        assert!(
+            report.contains("relay.drain") && report.contains("timeout_ms=3000"),
+            "{report}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn local_failure_notifies_transport_and_bounds_shutdown_without_losing_the_cause() {
         let (commands, mut controls) = mpsc::channel(2);
@@ -263,14 +409,15 @@ mod tests {
         let start = Instant::now();
         let result = drive(
             Direction::Pull,
+            Uuid::now_v7(),
             &CancellationToken::new(),
             commands,
             client,
-            async { Err(RelayError::MediaTimeout) },
+            async { Err(RelayError::EmptySource) },
         )
         .await;
         assert!(saw_stop);
-        assert!(matches!(result, Err(RelayError::MediaTimeout)));
+        assert!(matches!(result, Err(RelayError::EmptySource)));
         assert_eq!(start.elapsed(), STOP);
     }
 
@@ -284,12 +431,12 @@ mod tests {
             yams_diagnostics::find_source::<RelayError>(result.source().unwrap()).unwrap();
         assert!(matches!(primary, RelayError::EmptySource));
         assert!(matches!(result, RelayError::Unconfirmed { cleanup, .. }
-            if matches!(*cleanup, RelayError::CloseTimeout)));
+            if matches!(*cleanup, RelayError::CloseTimeout(_))));
         assert!(matches!(
             Attempt::new()
                 .release(Ok(SessionEnd::Stopped), std::future::pending())
                 .await,
-            Err(RelayError::CloseTimeout)
+            Err(RelayError::CloseTimeout(_))
         ));
     }
 
