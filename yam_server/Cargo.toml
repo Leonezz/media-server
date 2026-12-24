@@ -34,7 +34,7 @@ moq-server = { workspace = true }
 rtsp-server = { workspace = true }
 webrtc-server = { workspace = true }
 ice-formats = { workspace = true }
-server-utils = { workspace = true }
+server-utils = { workspace = true, features = ["playback"] }
 stream-center = { workspace = true }
 stream-relay = { workspace = true }
 

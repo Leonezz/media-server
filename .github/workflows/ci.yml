@@ -87,6 +87,9 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features host-logging
           cargo test --target-dir "$MIN_TARGET" -p observability --no-default-features --features otlp-config
           check_deps stream-types 'media-core|stream-center|server-utils|codec-[a-z0-9-]+|http|hyper|tower|tokio'
+          check_deps server-utils 'stream-center|stream-relay' --no-default-features
+          check_deps server-utils 'stream-relay|[a-z0-9-]+-client' --no-default-features --features playback
+          cargo check -p server-utils --no-default-features --features playback
           check_deps stream-relay 'yam_client|yam_server|[a-z0-9-]+-server|server-utils|analyzer-[a-z0-9-]+'
           for package in client-utils rtmp-client rtsp-client httpflv-client httpfmp4-client hls-client dash-client cmaf-client webrtc-client moq-client; do
             check_deps "$package" 'stream-center|stream-relay'

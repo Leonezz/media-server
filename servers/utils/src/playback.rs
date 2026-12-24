@@ -1,0 +1,169 @@
+//! Authorized playback entry points can ask the host for a live source.
+//! No protocol server receives a routing table, URL or client credential.
+use std::{
+    fmt,
+    ops::{Deref, DerefMut},
+    pin::Pin,
+    sync::Arc,
+};
+
+use stream_center::{
+    errors::{StreamCenterError, StreamCenterResult},
+    events::{PublicationKey, SubscribeRequest, Subscription},
+    stream_center::StreamCenterHandle,
+    stream_source::PlayProtocol,
+};
+use stream_types::{EndpointInfo, PublicAttributes, StreamIdentifier, TrackSelection};
+
+use crate::auth::PlayIntent;
+
+pub type SourceReply<'a> =
+    Pin<Box<dyn Future<Output = StreamCenterResult<Option<SourceLease>>> + Send + 'a>>;
+
+pub trait SourceProvider: Send + Sync {
+    fn acquire<'a>(
+        &'a self,
+        stream: &'a StreamIdentifier,
+        tracks: TrackSelection,
+    ) -> SourceReply<'a>;
+}
+
+#[must_use = "retain the source until the live consumer releases its subscription"]
+pub struct SourceLease {
+    key: PublicationKey,
+    owner: Box<dyn Send + Sync>,
+}
+
+impl SourceLease {
+    pub fn new(key: PublicationKey, owner: impl Send + Sync + 'static) -> Self {
+        Self {
+            key,
+            owner: Box::new(owner),
+        }
+    }
+
+    pub fn key(&self) -> &PublicationKey {
+        &self.key
+    }
+}
+
+impl fmt::Debug for SourceLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SourceLease")
+            .field("publication", &self.key.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Playback(Option<Arc<dyn SourceProvider>>);
+
+impl fmt::Debug for Playback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Playback")
+            .field("configured", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl Playback {
+    pub fn new(provider: impl SourceProvider + 'static) -> Self {
+        Self(Some(Arc::new(provider)))
+    }
+
+    /// Invoke only on initial, authorized live access. Generation-specific
+    /// requests, feedback, management and historical retrieval bypass this.
+    pub async fn acquire(
+        &self,
+        stream: &StreamIdentifier,
+        tracks: TrackSelection,
+    ) -> StreamCenterResult<Option<SourceLease>> {
+        let Some(provider) = &self.0 else {
+            return Ok(None);
+        };
+        let lease = provider.acquire(stream, tracks).await?;
+        if lease
+            .as_ref()
+            .is_some_and(|source| &source.key.stream_id != stream)
+        {
+            return Err(StreamCenterError::PublicationChanged);
+        }
+        Ok(lease)
+    }
+
+    /// The caller applies the request and grant deadline to this entire
+    /// operation. A late response can only drop the two owned resources.
+    pub async fn subscribe(
+        &self,
+        center: &StreamCenterHandle,
+        protocol: PlayProtocol,
+        intent: PlayIntent,
+        endpoint: EndpointInfo,
+        attributes: PublicAttributes,
+    ) -> StreamCenterResult<LiveSubscription> {
+        let lease = self
+            .acquire(&intent.stream, intent.options.tracks())
+            .await?;
+        let mut request = match &lease {
+            Some(source) => {
+                SubscribeRequest::same_publication(protocol, source.key.clone(), intent.options)
+            }
+            None => SubscribeRequest::current(protocol, intent.stream, intent.options),
+        };
+        request.endpoint = endpoint;
+        request.attributes = attributes;
+        let subscription = center.subscribe(request).await?;
+        LiveSubscription::try_new(subscription, lease)
+    }
+}
+
+/// Field order releases the registration before its source on early drop.
+pub struct LiveSubscription {
+    subscription: Subscription,
+    _owner: Option<Box<dyn Send + Sync>>,
+}
+
+impl fmt::Debug for LiveSubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveSubscription")
+            .field("id", &self.subscription.id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LiveSubscription {
+    /// Negotiated protocols may have acquired the source before describing
+    /// the tracks. Once bound, the subscription owns the definitive key.
+    pub fn try_new(
+        subscription: Subscription,
+        lease: Option<SourceLease>,
+    ) -> StreamCenterResult<Self> {
+        if lease
+            .as_ref()
+            .is_some_and(|source| source.key() != subscription.publication())
+        {
+            return Err(StreamCenterError::PublicationChanged);
+        }
+        Ok(Self {
+            subscription,
+            _owner: lease.map(|source| source.owner),
+        })
+    }
+
+    pub async fn close(self) -> StreamCenterResult<()> {
+        self.subscription.close().await
+    }
+}
+
+impl Deref for LiveSubscription {
+    type Target = Subscription;
+    fn deref(&self) -> &Self::Target {
+        &self.subscription
+    }
+}
+
+impl DerefMut for LiveSubscription {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.subscription
+    }
+}

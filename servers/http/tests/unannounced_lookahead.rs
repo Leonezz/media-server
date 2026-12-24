@@ -48,6 +48,7 @@ fn build_test_app(
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        playback: Default::default(),
         stream_center: handle.clone(),
         signaling: None,
         observability: ObservabilityHub::noop(),

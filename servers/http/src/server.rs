@@ -19,7 +19,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use ice_formats::IceServerConfig;
 use observability::ObservabilityHub;
-use server_utils::auth::AdmissionService;
+use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::stream_center::StreamCenterHandle;
 
 use crate::{
@@ -37,6 +37,7 @@ pub struct HttpServerContext {
     pub protocols_info: watch::Receiver<ServerProtocolsInfo>,
     pub moq_cert_hashes_getter: Option<DynamicCertHashesGetter>,
     pub relays: Option<Arc<dyn RelayManagement>>,
+    pub playback: Playback,
     pub stream_center: StreamCenterHandle,
     pub signaling: Option<webrtc_signaling::WebRtcSignaling>,
     pub observability: ObservabilityHub,
@@ -249,6 +250,7 @@ impl HttpServer {
                 protocols_info: watch::channel(protocols_info).1,
                 moq_cert_hashes_getter: None,
                 relays: None,
+                playback: Default::default(),
                 stream_center,
                 signaling,
                 observability: ObservabilityHub::noop(),
@@ -302,6 +304,11 @@ impl HttpServer {
 
     pub fn with_moq_cert_hashes_getter(mut self, getter: DynamicCertHashesGetter) -> Self {
         self.context.moq_cert_hashes_getter = Some(getter);
+        self
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.context.playback = playback;
         self
     }
 
@@ -1087,6 +1094,7 @@ mod tests {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
             relays: None,
+            playback: Default::default(),
             stream_center: handle.clone(),
             signaling: None,
             observability: ObservabilityHub::noop(),

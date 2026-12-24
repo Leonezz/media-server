@@ -1,11 +1,48 @@
-//! Project relay facts into the HTTP management API without giving protocol
+//! Project relay control and playback capabilities without giving protocol
 //! servers access to jobs, client libraries or outbound addresses.
 use http_server::config::{
     RelayCommand, RelayJobInfo, RelayManagement, RelayRejection, RelayRejectionKind, RelayReply,
 };
-use stream_relay::{ControlError, Direction, JobMonitor, JobPhase, PlanError, RelayHandle};
+use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
+use stream_center::errors::StreamCenterError;
+use stream_relay::{
+    ControlError, DemandCoordinator, DemandError, Direction, JobMonitor, JobPhase, PlanError,
+    RelayHandle, RelayService,
+};
+use stream_types::{StreamIdentifier, TrackSelection};
 use tokio::time::Instant;
-use yams_diagnostics::Diagnostic;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
+
+/// Inject the same demand owner into every live playback server on this node.
+pub fn relay_playback(service: &RelayService) -> Playback {
+    let demand = service.demand();
+    if demand.is_empty() {
+        Playback::default()
+    } else {
+        Playback::new(Sources(demand))
+    }
+}
+
+struct Sources(DemandCoordinator);
+
+impl SourceProvider for Sources {
+    fn acquire<'a>(
+        &'a self,
+        stream: &'a StreamIdentifier,
+        tracks: TrackSelection,
+    ) -> SourceReply<'a> {
+        Box::pin(async move {
+            let result = self.0.acquire(stream, tracks).await;
+            if let Err(DemandError::Center(error)) = result {
+                return Err(error);
+            }
+            let lease = result.ctx(StreamCenterError::Source, |error| {
+                frame!("relay.acquire").with_reason(error.diagnostic())
+            })?;
+            Ok(lease.map(|lease| SourceLease::new(lease.key().clone(), lease)))
+        })
+    }
+}
 
 pub(crate) struct Management(pub(crate) RelayHandle);
 
