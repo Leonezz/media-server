@@ -207,6 +207,10 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 
 推流可选 RTMP、RTSP、WHIP、CMAF 和 MoQ。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
 
+普通 WHIP 输出根据实际配置和样本探测轨道。元数据只能提供线索。收到首个样本后，伴随轨道的探测窗口最长为 40 毫秒，按实际投递时间计算。同一文件用 `--pace asap` 和 `--pace realtime` 可能得到不同结果。
+
+如果单轨协商后才收到另一轨道的配置或样本，`push` 和 `pipe` 会报告 `webrtc.whip_tracks_changed`，在关停期限内等待 WHIP DELETE 完成，并以状态码 1 退出。命令不会自动重连或重放输入。`pipe` 同时停止其他输出，丢弃本次暂存的录制文件，保留已有文件。需要持续转推和重新协商时，使用[常驻 Relay](design/12-stream-relay-and-clustering.md)。
+
 <a id="analyzer"></a>
 
 ### 2.9 YAMS Analyzer 文件、直播与诊断报告

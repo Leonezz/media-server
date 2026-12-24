@@ -44,6 +44,7 @@ struct TestServer {
     rtmp_port: u16,
     rtsp_port: u16,
     moq_port: u16,
+    observability: ObservabilityHub,
     tasks: ServiceTasks,
 }
 
@@ -117,7 +118,7 @@ impl TestServer {
         let http_port = http_listener.local_addr().unwrap().port();
         let http = HttpServer::try_new(http_listener, tx, Some(signaling), auth)
             .unwrap()
-            .with_observability(obs_hub)
+            .with_observability(obs_hub.clone())
             .with_protocols_info(ServerProtocolsInfo {
                 version: "0.1.0".into(),
                 http: ProtocolEndpointInfo {
@@ -152,6 +153,7 @@ impl TestServer {
             rtmp_port,
             rtsp_port,
             moq_port,
+            observability: obs_hub,
             tasks,
         }
     }
@@ -2505,3 +2507,6 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
 
     srv.shutdown().await;
 }
+
+#[path = "e2e/whip.rs"]
+mod whip;
