@@ -189,6 +189,11 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline(always)]
+    fn vi64(&mut self, _field: FieldSpec) -> WireCodecResult<u64> {
+        self.read_vi64()
+    }
+
+    #[inline(always)]
     fn quic_varint(&mut self, _field: FieldSpec) -> WireCodecResult<u64> {
         self.read_quic_varint()
     }

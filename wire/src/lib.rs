@@ -18,7 +18,7 @@ pub mod xml;
 
 pub use bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader};
 pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};
-pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len};
+pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len, vi64_len};
 pub use byte_writer::ByteWriter;
 pub use errors::{TextFieldError, WireCodecError, WireCodecResult};
 pub use inspect::semantics::{
@@ -393,6 +393,44 @@ mod tests {
         assert_eq!(split.len(), 2);
         assert_eq!(&split[0][..], &[0x67, 0x42]);
         assert_eq!(&split[1][..], &[0x65, 0x11, 0x22]);
+    }
+
+    #[test]
+    fn vi64_examples_boundaries_and_segmented_inputs() {
+        // MOQT draft-23 Table 4 includes a non-minimal encoding of 37.
+        for (raw, value) in [
+            (&[0x25][..], 37),
+            (&[0x80, 0x25], 37),
+            (&[0xbb, 0xbd], 15_293),
+            (&[0xed, 0x7f, 0x3e, 0x7d], 226_442_877),
+            (&[0xfa, 0xa1, 0xa0, 0xe4, 0x03, 0xd8], 2_893_212_287_960),
+            (
+                &[0xfc, 0x89, 0x98, 0xab, 0xc6, 0x6b, 0xc0],
+                151_288_809_941_952,
+            ),
+            (&[0xff; 9], u64::MAX),
+        ] {
+            for cut in 0..raw.len() {
+                let mut partial = ByteReader::from_slice(&raw[..cut]);
+                assert_eq!(partial.try_read_vi64(), None);
+                assert_eq!(partial.remaining(), cut);
+                let mut split = ByteReader::new(split_buffer(raw, cut));
+                assert_eq!(split.read_vi64().unwrap(), value);
+                assert_eq!(split.remaining(), 0);
+            }
+            let mut buf = BytesMut::new();
+            ByteWriter::new(&mut buf).write_vi64(value);
+            assert_eq!(&buf[..], &raw[raw.len() - vi64_len(value)..]);
+        }
+        for width in 1..=8 {
+            let limit = 1u64 << (7 * width);
+            for (value, len) in [(limit - 1, width), (limit, width + 1)] {
+                let mut buf = BytesMut::new();
+                ByteWriter::new(&mut buf).write_vi64(value);
+                assert_eq!(buf.len(), len);
+                assert_eq!(ByteReader::from_slice(&buf).read_vi64().unwrap(), value);
+            }
+        }
     }
 
     #[test]

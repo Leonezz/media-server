@@ -250,7 +250,7 @@ struct InboundUniState {
     local_request_end: RequestId,
     buf: BytesMut,
     header: Option<UniStreamHeader>,
-    next_expected_obj_id: ObjectId,
+    previous_object: Option<ObjectId>,
     resolved_subgroup: Option<SubgroupId>,
     fin_seen: bool,
 }
@@ -262,7 +262,7 @@ struct ActiveOutboundSubgroup {
     pending_buf: BytesMut,
     pending_fin: bool,
     finished: bool,
-    next_expected_obj_id: ObjectId,
+    previous_object: ObjectId,
 }
 
 pub(crate) const MAX_QUEUED_STREAM_BYTES: usize = 32 * 1024 * 1024;

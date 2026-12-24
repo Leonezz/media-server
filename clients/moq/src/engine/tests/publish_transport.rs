@@ -698,7 +698,7 @@ async fn publish_tracks_waits_for_catalog_accept_and_sends_catalog_before_media(
         else {
             panic!("expected PUBLISH");
         };
-        reqs.insert(req.track.name.clone(), (bi, req));
+        reqs.insert(req.track.name_str().unwrap().to_owned(), (bi, req));
     }
     let (cat_bi, cat_req) = reqs.remove("catalog").unwrap();
     let (video_bi, video_req) = reqs.remove("video").unwrap();

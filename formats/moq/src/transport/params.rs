@@ -11,7 +11,7 @@ use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     primitives::{GroupId, Location, PublisherPriority, RequestId, SubscriberPriority},
     transport::kvp::{RawKeyValuePair, RawParamValue, decode_counted_kvps, encode_counted_kvps},
-    varint::{QuicVarInt, read_varint_u64_cursor, write_varint_u64},
+    varint::{QuicVarInt, read_varint_u64_cursor, read_vi64_cursor, write_varint_u64},
 };
 
 /// Authorization token alias operations.
@@ -19,15 +19,15 @@ use crate::{
 #[wire(name = "auth_token", spec = media_standards::MOQT_23, syntax = "8.9", semantics = "9.1.4")]
 #[wire_transient(
     alias_type,
-    doc = "QUIC varint operation selector for the peer token cache (0x0 DELETE, 0x1 REGISTER, 0x2 USE_ALIAS, 0x3 USE_VALUE)."
+    doc = "Variable-length operation selector for the peer token cache (0x0 DELETE, 0x1 REGISTER, 0x2 USE_ALIAS, 0x3 USE_VALUE)."
 )]
 #[wire_transient(
     alias,
-    doc = "QUIC varint cache identifier present in DELETE (0x0), REGISTER (0x1), and USE_ALIAS (0x2) token payloads."
+    doc = "Variable-length cache identifier present in DELETE (0x0), REGISTER (0x1), and USE_ALIAS (0x2) token payloads."
 )]
 #[wire_transient(
     token_type,
-    doc = "QUIC varint application-defined token format identifier present in REGISTER (0x1) and USE_VALUE (0x3) payloads."
+    doc = "Variable-length application-defined token format identifier present in REGISTER (0x1) and USE_VALUE (0x3) payloads."
 )]
 #[wire_transient(
     token_value,
@@ -72,11 +72,11 @@ impl WireInspect for AuthToken {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let alias_type = read_varint_u64_cursor(cursor, f.alias_type, "auth_token.alias_type")
+        let alias_type = read_vi64_cursor(cursor, f.alias_type, "auth_token.alias_type")
             .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias_type".to_owned()))?;
         match alias_type {
             0x0 => {
-                let alias = read_varint_u64_cursor(cursor, f.alias, "auth_token.alias")
+                let alias = read_vi64_cursor(cursor, f.alias, "auth_token.alias")
                     .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
                 if cursor.has_remaining() {
                     return Err(MoqFormatError::MalformedAuthToken(
@@ -86,12 +86,12 @@ impl WireInspect for AuthToken {
                 Ok(Self::Delete { alias })
             }
             0x1 => {
-                let alias = read_varint_u64_cursor(cursor, f.alias, "auth_token.alias")
+                let alias = read_vi64_cursor(cursor, f.alias, "auth_token.alias")
                     .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
-                let token_type =
-                    read_varint_u64_cursor(cursor, f.token_type, "auth_token.token_type").map_err(
-                        |_| MoqFormatError::MalformedAuthToken("missing token_type".to_owned()),
-                    )?;
+                let token_type = read_vi64_cursor(cursor, f.token_type, "auth_token.token_type")
+                    .map_err(|_| {
+                        MoqFormatError::MalformedAuthToken("missing token_type".to_owned())
+                    })?;
                 Ok(Self::Register {
                     alias,
                     token_type,
@@ -99,7 +99,7 @@ impl WireInspect for AuthToken {
                 })
             }
             0x2 => {
-                let alias = read_varint_u64_cursor(cursor, f.alias, "auth_token.alias")
+                let alias = read_vi64_cursor(cursor, f.alias, "auth_token.alias")
                     .map_err(|_| MoqFormatError::MalformedAuthToken("missing alias".to_owned()))?;
                 if cursor.has_remaining() {
                     return Err(MoqFormatError::MalformedAuthToken(
@@ -109,10 +109,10 @@ impl WireInspect for AuthToken {
                 Ok(Self::UseAlias { alias })
             }
             0x3 => {
-                let token_type =
-                    read_varint_u64_cursor(cursor, f.token_type, "auth_token.token_type").map_err(
-                        |_| MoqFormatError::MalformedAuthToken("missing token_type".to_owned()),
-                    )?;
+                let token_type = read_vi64_cursor(cursor, f.token_type, "auth_token.token_type")
+                    .map_err(|_| {
+                        MoqFormatError::MalformedAuthToken("missing token_type".to_owned())
+                    })?;
                 Ok(Self::UseValue {
                     token_type,
                     token_value: cursor.remaining_bytes(f.token_value),
@@ -139,29 +139,29 @@ impl WireEncode for AuthToken {
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         match self {
             Self::Delete { alias } => {
-                write_varint_u64(writer, 0x0)?;
-                write_varint_u64(writer, *alias)?;
+                writer.write_vi64(0x0);
+                writer.write_vi64(*alias);
             }
             Self::Register {
                 alias,
                 token_type,
                 token_value,
             } => {
-                write_varint_u64(writer, 0x1)?;
-                write_varint_u64(writer, *alias)?;
-                write_varint_u64(writer, *token_type)?;
+                writer.write_vi64(0x1);
+                writer.write_vi64(*alias);
+                writer.write_vi64(*token_type);
                 writer.write_slice(token_value);
             }
             Self::UseAlias { alias } => {
-                write_varint_u64(writer, 0x2)?;
-                write_varint_u64(writer, *alias)?;
+                writer.write_vi64(0x2);
+                writer.write_vi64(*alias);
             }
             Self::UseValue {
                 token_type,
                 token_value,
             } => {
-                write_varint_u64(writer, 0x3)?;
-                write_varint_u64(writer, *token_type)?;
+                writer.write_vi64(0x3);
+                writer.write_vi64(*token_type);
                 writer.write_slice(token_value);
             }
         }
@@ -170,22 +170,20 @@ impl WireEncode for AuthToken {
 
     fn encoded_size_hint(&self) -> usize {
         match self {
-            Self::Delete { alias } | Self::UseAlias { alias } => {
-                1 + QuicVarInt::encoded_len(*alias)
-            }
+            Self::Delete { alias } | Self::UseAlias { alias } => 1 + wire_codec::vi64_len(*alias),
             Self::Register {
                 alias,
                 token_type,
                 token_value,
             } => {
-                1 + QuicVarInt::encoded_len(*alias)
-                    + QuicVarInt::encoded_len(*token_type)
+                1 + wire_codec::vi64_len(*alias)
+                    + wire_codec::vi64_len(*token_type)
                     + token_value.len()
             }
             Self::UseValue {
                 token_type,
                 token_value,
-            } => 1 + QuicVarInt::encoded_len(*token_type) + token_value.len(),
+            } => 1 + wire_codec::vi64_len(*token_type) + token_value.len(),
         }
     }
 }
@@ -320,7 +318,18 @@ pub enum GroupOrder {
     Descending,
 }
 
+impl wire_codec::InspectLabel for GroupOrder {}
+
 impl GroupOrder {
+    pub(super) fn explicit(self) -> MoqFormatResult<Self> {
+        if self == Self::Default {
+            return Err(MoqFormatError::ProtocolViolation(
+                "group order must be ascending or descending".to_owned(),
+            ));
+        }
+        Ok(self)
+    }
+
     pub const fn to_wire(self) -> u64 {
         match self {
             Self::Default => 0x0,
@@ -348,12 +357,10 @@ impl GroupOrder {
     spec = media_standards::MOQT_16,
     syntax = "5.1.2",
     reference(spec = media_standards::MOQT_16, clause = "9.2.2.5", role = informative),
-    note = "Also used inline in draft-14 PUBLISH_OK. Draft-23 replaces SUBSCRIPTION_FILTER (0x21) with LOCATION_FILTER."
 )]
 #[wire_transient(
     filter_type,
-    doc = "Filter mode discriminator (0x1 Next Group Start, 0x2 Largest Object, 0x3 AbsoluteStart, 0x4 AbsoluteRange).",
-    note = "The local LatestObject variant names the draft's Largest Object filter."
+    doc = "Filter mode discriminator (0x1 Next Group Start, 0x2 Largest Object, 0x3 AbsoluteStart, 0x4 AbsoluteRange)."
 )]
 #[wire_scope(
     start,

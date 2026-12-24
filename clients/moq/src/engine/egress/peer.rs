@@ -56,7 +56,11 @@ impl<T: WireTap> MoqClientEngine<T> {
             return;
         }
 
-        let Some(track_kind) = MoqStandardTrackKind::from_track_name(&req.track.name) else {
+        let Some(track_kind) = req
+            .track
+            .name_str()
+            .and_then(MoqStandardTrackKind::from_track_name)
+        else {
             if let Some(moqt) = self.driver.moqt_mut() {
                 moqt.reject_request(
                     req.request_id,
@@ -119,7 +123,9 @@ impl<T: WireTap> MoqClientEngine<T> {
     pub(in crate::engine) fn on_peer_fetch_requested(&mut self, req: FetchRequest) {
         let (track_kind, start, end) = match &req.mode {
             FetchMode::Standalone { track, start, end } => {
-                let Some(kind) = MoqStandardTrackKind::from_track_name(&track.name)
+                let Some(kind) = track
+                    .name_str()
+                    .and_then(MoqStandardTrackKind::from_track_name)
                     .filter(|_| track.namespace == self.namespace)
                 else {
                     if let Some(moqt) = self.driver.moqt_mut() {

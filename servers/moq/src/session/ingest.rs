@@ -112,15 +112,17 @@ impl Ingest {
         now: Instant,
         request: PublishRequest,
     ) -> bool {
+        let Some(name) = request.track.name_str() else {
+            return false;
+        };
         if self.published_tracks.len() >= MAX_PUBLISHED_TRACKS
-            || !self.depackager.expect_track_at(&request.track.name, now)
+            || !self.depackager.expect_track_at(name, now)
         {
             return false;
         }
         self.published_tracks
-            .insert(request.request_id, request.track.name.clone());
-        self.subscribed_track_names
-            .insert(request.track.name.clone());
+            .insert(request.request_id, name.to_owned());
+        self.subscribed_track_names.insert(name.to_owned());
         moqt.accept_publish(request.request_id, request.track, request.track_alias);
         true
     }
@@ -241,7 +243,11 @@ impl Ingest {
         if moqt.is_closed() {
             return;
         }
-        let stat = self.track_stats.entry(track.name.clone()).or_default();
+        let Some(name) = track.name_str() else {
+            moqt.close_session("non-text track on MSF publication");
+            return;
+        };
+        let stat = self.track_stats.entry(name.to_owned()).or_default();
         stat.alias = alias.0;
         if stat.last_group != Some(group_id) {
             stat.last_group = Some(group_id);
@@ -254,14 +260,9 @@ impl Ingest {
         if !is_catalog {
             self.expire_pending(now);
         }
-        let result = self.depackager.on_media_object_at(
-            now,
-            &track.name,
-            group_id,
-            object_id,
-            properties,
-            payload,
-        );
+        let result = self
+            .depackager
+            .on_media_object_at(now, name, group_id, object_id, properties, payload);
         if is_catalog {
             self.expire_pending(now);
         }
@@ -289,7 +290,7 @@ impl Ingest {
             Err(error) => {
                 if let Some(count) = self
                     .track_stats
-                    .get_mut(&track.name)
+                    .get_mut(name)
                     .and_then(|stat| stat.dropped_objects.record())
                 {
                     log_failure!(
@@ -318,7 +319,7 @@ impl Ingest {
                 }
             }
         }
-        if track.name == FullTrackName::CATALOG_TRACK_NAME {
+        if is_catalog {
             for name in self.depackager.declared_media_track_names() {
                 let priority = SubscriberPriority(if name.contains("audio") { 32 } else { 64 });
                 self.subscribe(moqt, name, priority);

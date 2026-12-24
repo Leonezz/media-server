@@ -42,7 +42,6 @@ pub const MSG_SETUP: u64 = 0x2F00;
     name = "control_stream_message",
     spec = media_standards::MOQT_23,
     syntax = "9",
-    note = "Combines draft-23 SETUP with draft-16 framing and request limits."
 )]
 #[wire_transient(
     message_type,
@@ -57,7 +56,6 @@ pub const MSG_SETUP: u64 = 0x2F00;
     syntax = "9",
     unit = "bytes",
     doc = "16-bit big-endian byte length of message_payload.",
-    note = "Draft-23 uses a variable-length integer instead."
 )]
 #[wire_transient(
     message_payload,
@@ -79,7 +77,7 @@ pub const MSG_SETUP: u64 = 0x2F00;
     unit = "ms",
     syntax = "9.2",
     doc = "GOAWAY drain timeout in milliseconds before forced session close.",
-    note = "Parser treats timeout as optional if omitted; MOQT draft-23 always includes Timeout (vi64)."
+    note = "Zero indicates no specific timeout."
 )]
 #[wire_transient(
     request_id,
@@ -88,7 +86,6 @@ pub const MSG_SETUP: u64 = 0x2F00;
     syntax = "9.5",
     syntax = "9.6",
     doc = "Exclusive request ID limit sent in MAX_REQUEST_ID or REQUESTS_BLOCKED.",
-    note = "Neither message is defined in draft-23."
 )]
 pub enum ControlStreamMessage {
     Setup(SetupMessage),
@@ -103,7 +100,6 @@ pub enum ControlStreamMessage {
     name = "request_stream_message",
     spec = media_standards::MOQT_23,
     syntax = "9",
-    note = "Combines request streams with draft-16 framing and several draft-14 message bodies. The references describe individual fields, not conformance to a single draft."
 )]
 #[wire_transient(
     message_type,
@@ -112,7 +108,6 @@ pub enum ControlStreamMessage {
     spec = media_standards::MOQT_16,
     table = "9",
     doc = "MOQT request stream message type varint.",
-    note = "Uses SUBSCRIBE_NAMESPACE 0x11, PUBLISH_OK 0x1E and FETCH_OK 0x18. Draft-23 moves SUBSCRIBE_NAMESPACE to 0x50 and reserves the two response codes."
 )]
 #[wire_transient(
     message_length,
@@ -121,7 +116,6 @@ pub enum ControlStreamMessage {
     syntax = "9",
     unit = "bytes",
     doc = "16-bit big-endian byte length of message_payload.",
-    note = "Draft-23 uses a variable-length integer instead."
 )]
 #[wire_transient(
     message_payload,
@@ -153,9 +147,11 @@ pub enum ControlStreamMessage {
     group_order,
     direct_only,
     spec = media_standards::MOQT_14,
-    semantics = "9.7",
-    doc = "Group delivery order preference (0x0 Default, 0x1 Ascending, 0x2 Descending).",
-    note = "The implementation reads this as a varint. Draft-14 uses a single byte."
+    syntax = "9.13",
+    syntax = "9.14",
+    syntax = "9.16",
+    syntax = "9.17",
+    doc = "One-byte group order. 1 selects ascending and 2 descending. A FETCH request may use 0 for the publisher's preference."
 )]
 #[wire_transient(
     content_exists,
@@ -167,7 +163,9 @@ pub enum ControlStreamMessage {
 )]
 #[wire_scope(
     location,
-    syntax = "8.2",
+    direct_only,
+    spec = media_standards::MOQT_14,
+    syntax = "1.4.1",
     doc = "Object coordinate (Group, Object) for largest_location, FETCH bounds, or FETCH_OK end_location."
 )]
 #[wire_transient(
@@ -223,7 +221,6 @@ pub enum ControlStreamMessage {
     table = "9.16",
     syntax = "9.16.3",
     doc = "FETCH mode discriminator (0x1 Standalone, 0x2 RelativeJoining, 0x3 AbsoluteJoining).",
-    note = "Joining FETCH types 0x2 and 0x3 are from pre-draft-23; MOQT draft-23 uses FILL_PARAMETERS."
 )]
 #[wire_transient(
     joining_id,
@@ -252,7 +249,6 @@ pub enum ControlStreamMessage {
     spec = media_standards::MOQT_14,
     syntax = "9.17",
     doc = "Boolean byte indicating end-of-track in FETCH_OK.",
-    note = "Draft-23 replaces FETCH_OK with REQUEST_OK."
 )]
 #[wire_transient(
     retry_interval,

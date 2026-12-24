@@ -245,7 +245,7 @@ impl MoqtSessionEngine {
                     local_request_end,
                     buf: BytesMut::new(),
                     header: None,
-                    next_expected_obj_id: ObjectId(0),
+                    previous_object: None,
                     resolved_subgroup: None,
                     fin_seen: false,
                 });
@@ -287,13 +287,14 @@ impl MoqtSessionEngine {
                                     &mut state.buf,
                                 ) {
                                     Ok(Some(rec)) => {
-                                        let obj_id = ObjectId(
-                                            state
-                                                .next_expected_obj_id
-                                                .0
-                                                .saturating_add(rec.object_id_delta),
-                                        );
-                                        state.next_expected_obj_id = obj_id.next();
+                                        let obj_id = match rec.object_id(state.previous_object) {
+                                            Ok(id) => id,
+                                            Err(err) => {
+                                                protocol_err = Some(err);
+                                                break;
+                                            }
+                                        };
+                                        state.previous_object = Some(obj_id);
                                         let subgroup_id =
                                             *state.resolved_subgroup.get_or_insert_with(|| {
                                                 sub_hdr.resolved_subgroup_id(Some(obj_id))
@@ -516,6 +517,7 @@ impl MoqtSessionEngine {
                 publisher_priority: Some(obj.publisher_priority),
                 has_properties: true,
                 end_of_group_on_fin: true,
+                first_object: obj.object_id.0 == 0,
             };
 
             let mut init_buf = BytesMut::with_capacity(32 + obj.payload.len());
@@ -575,7 +577,7 @@ impl MoqtSessionEngine {
                         pending_buf: BytesMut::new(),
                         pending_fin: false,
                         finished: false,
-                        next_expected_obj_id: obj.object_id.next(),
+                        previous_object: obj.object_id,
                     },
                 );
             }
@@ -600,7 +602,17 @@ impl MoqtSessionEngine {
         else {
             return Ok(false);
         };
-        let delta = obj.object_id.0.saturating_sub(sub.next_expected_obj_id.0);
+        let delta = obj
+            .object_id
+            .0
+            .checked_sub(sub.previous_object.0)
+            .and_then(|distance| distance.checked_sub(1))
+            .ok_or_else(|| {
+                MoqFormatError::ProtocolViolation("non-increasing subgroup Object ID".to_owned())
+            })
+            .ctx(MoqProtoError::EncodeObject, |err| {
+                object_failure("moq.encode_object", track_alias, obj, err)
+            })?;
 
         let rec = SubgroupObjectRecord {
             object_id_delta: delta,
@@ -628,7 +640,7 @@ impl MoqtSessionEngine {
         } else {
             sub.pending_buf.extend_from_slice(&obj_buf);
         }
-        sub.next_expected_obj_id = obj.object_id.next();
+        sub.previous_object = obj.object_id;
         Ok(true)
     }
 

@@ -96,7 +96,7 @@ pub const H3_SETTING_WT_ENABLED: u64 = 0x2c7c_f000;
     constraint = "7.2.4.1",
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "3.1", role = semantics),
     doc = "HTTP/3 SETTINGS identifier varint (including WebTransport capability settings).",
-    note = "Reserved HTTP/2 setting identifiers 0x02..=0x05 are rejected."
+    note = "HTTP/2 setting identifiers 0x02 through 0x05 are reserved in HTTP/3."
 )]
 #[wire_transient(
     setting_val,

@@ -173,6 +173,10 @@ impl MoqtSessionEngine {
         if !self.peer_request_active(request_id) {
             return false;
         }
+        let group_order = match group_order {
+            GroupOrder::Default => GroupOrder::Ascending,
+            explicit => explicit,
+        };
         let mut data_buf = BytesMut::with_capacity(256);
         {
             let mut writer = ByteWriter::new(&mut data_buf);
@@ -184,7 +188,13 @@ impl MoqtSessionEngine {
                 );
                 return false;
             }
-            for obj in objects {
+            // Reverse whole groups only. Object IDs within a group stay ascending.
+            let mut groups = objects.chunk_by(|a, b| a.group_id == b.group_id);
+            let ordered = std::iter::from_fn(|| match group_order {
+                GroupOrder::Descending => groups.next_back(),
+                _ => groups.next(),
+            });
+            for obj in ordered.flatten() {
                 let rec = FetchObjectRecord {
                     group_id: obj.group_id,
                     subgroup_id: SubgroupId(0),
@@ -194,23 +204,24 @@ impl MoqtSessionEngine {
                     status: ObjectStatus::Normal,
                     payload: obj.payload.clone(),
                 };
-                if writer.len().saturating_add(rec.payload.len()) > super::MAX_QUEUED_STREAM_BYTES
-                    || rec.encode(&mut writer).is_err()
-                    || writer.len() > super::MAX_QUEUED_STREAM_BYTES
+                let reject = if writer.len().saturating_add(rec.payload.len())
+                    > super::MAX_QUEUED_STREAM_BYTES
                 {
-                    self.reject_request(
-                        request_id,
-                        RequestErrorCode::InternalError,
-                        "FETCH exceeds send budget",
-                    );
+                    Some("FETCH exceeds send budget")
+                } else if rec.encode(&mut writer).is_err() {
+                    Some("invalid FETCH object")
+                } else if writer.len() > super::MAX_QUEUED_STREAM_BYTES {
+                    Some("FETCH exceeds send budget")
+                } else {
+                    None
+                };
+                if let Some(reason) = reject {
+                    self.reject_request(request_id, RequestErrorCode::InternalError, reason);
                     return false;
                 }
             }
         }
 
-        let Some(req_stream) = self.peer_req_id_to_stream.remove(&request_id) else {
-            return false;
-        };
         let ok = RequestStreamMessage::FetchOk(moq_formats::transport::messages::FetchOkMessage {
             request_id,
             group_order,
@@ -218,14 +229,24 @@ impl MoqtSessionEngine {
             end_location,
             parameters: Vec::new(),
         });
-        if let Ok(bytes) = ok.encode_to_bytes() {
-            self.record_tx_trace(req_stream, "FETCH_OK", &bytes);
-            self.pending_actions.push(MoqtTransportAction::WriteStream {
-                stream_id: req_stream,
-                bytes,
-                fin: true,
-            });
-        }
+        // Keep the request stream available for REQUEST_ERROR until both encodings succeed.
+        let Ok(bytes) = ok.encode_to_bytes() else {
+            self.reject_request(
+                request_id,
+                RequestErrorCode::InternalError,
+                "invalid FETCH response",
+            );
+            return false;
+        };
+        let Some(req_stream) = self.peer_req_id_to_stream.remove(&request_id) else {
+            return false;
+        };
+        self.record_tx_trace(req_stream, "FETCH_OK", &bytes);
+        self.pending_actions.push(MoqtTransportAction::WriteStream {
+            stream_id: req_stream,
+            bytes,
+            fin: true,
+        });
 
         self.pending_actions
             .push(MoqtTransportAction::OpenUniDataStream {

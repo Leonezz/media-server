@@ -4,8 +4,9 @@ use tokio_util::{
     codec::Decoder,
 };
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, DEFAULT_MAX_WIRE_FRAME_LEN, FramedWireCodec, StructSchema,
-    WireCodecError, WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireFrame, WireInspect,
+    ByteCursor, ByteReader, ByteWriter, DEFAULT_MAX_WIRE_FRAME_LEN, FramedWireCodec, InspectLabel,
+    InspectValues, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireCodecError,
+    WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireFrame, WireInspect,
     WireInspectWith, WireSchema,
 };
 
@@ -13,7 +14,7 @@ use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     loc::LocProperty,
     primitives::{GroupId, ObjectId, PublisherPriority, RequestId, SubgroupId, TrackAlias},
-    varint::{QuicVarInt, read_varint_u64_cursor, write_varint_u64},
+    varint::{read_varint_u64_cursor, read_vi64_cursor, write_varint_u64},
 };
 
 /// Unidirectional Fetch stream header type identifier (`0x05`).
@@ -31,7 +32,7 @@ pub enum SubgroupIdMode {
     Explicit(SubgroupId),
 }
 
-/// Strongly-typed `SUBGROUP_HEADER` (`0b0XX1XXXX` bitfield, `draft-ietf-moq-transport` main branch).
+/// `SUBGROUP_HEADER` flags and fields from MOQT draft-23, section 11.3.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SubgroupHeader {
     pub track_alias: TrackAlias,
@@ -43,6 +44,8 @@ pub struct SubgroupHeader {
     pub has_properties: bool,
     /// `END_OF_GROUP` bit (`0x08`): Whether stream FIN implicitly marks the end of `group_id`.
     pub end_of_group_on_fin: bool,
+    /// The first object in this stream is the first published in the subgroup.
+    pub first_object: bool,
 }
 
 impl SubgroupHeader {
@@ -51,7 +54,16 @@ impl SubgroupHeader {
     pub const BIT_END_OF_GROUP: u64 = 0x08;
     pub const BIT_SUBGROUP_MARKER: u64 = 0x10;
     pub const BIT_DEFAULT_PRIORITY: u64 = 0x20;
-    pub const KNOWN_BITS_MASK: u64 = 0x3F;
+    pub const BIT_FIRST_OBJECT: u64 = 0x40;
+    pub const KNOWN_BITS_MASK: u64 = 0x7F;
+
+    fn mode_bits(raw_type: u64) -> MoqFormatResult<u64> {
+        let mode = (raw_type & Self::MASK_SUBGROUP_ID_MODE) >> 1;
+        if raw_type & !Self::KNOWN_BITS_MASK != 0 || mode == 0b11 {
+            return Err(MoqFormatError::InvalidStreamHeader(raw_type));
+        }
+        Ok(mode)
+    }
 
     pub fn type_flags(&self) -> u64 {
         let mut flags = Self::BIT_SUBGROUP_MARKER;
@@ -63,6 +75,9 @@ impl SubgroupHeader {
             SubgroupIdMode::FirstObjectId => 0x02,
             SubgroupIdMode::Explicit(_) => 0x04,
         };
+        if self.first_object {
+            flags |= Self::BIT_FIRST_OBJECT;
+        }
         if self.end_of_group_on_fin {
             flags |= Self::BIT_END_OF_GROUP;
         }
@@ -85,11 +100,11 @@ impl WireEncode for SubgroupHeader {
     type Error = MoqFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        write_varint_u64(writer, self.type_flags())?;
-        write_varint_u64(writer, self.track_alias.0)?;
-        write_varint_u64(writer, self.group_id.0)?;
+        writer.write_vi64(self.type_flags());
+        writer.write_vi64(self.track_alias.0);
+        writer.write_vi64(self.group_id.0);
         if let SubgroupIdMode::Explicit(sub_id) = self.subgroup_id_mode {
-            write_varint_u64(writer, sub_id.0)?;
+            writer.write_vi64(sub_id.0);
         }
         if let Some(prio) = self.publisher_priority {
             writer.write_u8(prio.0);
@@ -98,11 +113,11 @@ impl WireEncode for SubgroupHeader {
     }
 
     fn encoded_size_hint(&self) -> usize {
-        QuicVarInt::encoded_len(self.type_flags())
-            + QuicVarInt::encoded_len(self.track_alias.0)
-            + QuicVarInt::encoded_len(self.group_id.0)
+        wire_codec::vi64_len(self.type_flags())
+            + wire_codec::vi64_len(self.track_alias.0)
+            + wire_codec::vi64_len(self.group_id.0)
             + match self.subgroup_id_mode {
-                SubgroupIdMode::Explicit(sub_id) => QuicVarInt::encoded_len(sub_id.0),
+                SubgroupIdMode::Explicit(sub_id) => wire_codec::vi64_len(sub_id.0),
                 _ => 0,
             }
             + usize::from(self.publisher_priority.is_some())
@@ -119,12 +134,13 @@ impl WireEncode for FetchHeader {
     type Error = MoqFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        write_varint_u64(writer, STREAM_TYPE_FETCH_HEADER)?;
-        write_varint_u64(writer, self.request_id.0)
+        writer.write_vi64(STREAM_TYPE_FETCH_HEADER);
+        writer.write_vi64(self.request_id.0);
+        Ok(())
     }
 
     fn encoded_size_hint(&self) -> usize {
-        1 + QuicVarInt::encoded_len(self.request_id.0)
+        1 + wire_codec::vi64_len(self.request_id.0)
     }
 }
 
@@ -140,7 +156,7 @@ impl WireEncode for FetchHeader {
     stream_type,
     hex,
     doc = "Unidirectional stream type varint (0x05 FETCH_HEADER, or 0b0XX1XXXX SUBGROUP_HEADER flags).",
-    note = "SUBGROUP_HEADER sets bit 0x10; bits above 0x3F and SUBGROUP_ID_MODE 0b11 are rejected."
+    note = "Bit 0x10 identifies a subgroup, 0x40 signals First Object. Values above 0x7F and subgroup ID mode 0b11 are invalid."
 )]
 #[wire_transient(
     request_id,
@@ -209,38 +225,25 @@ impl WireInspect for UniStreamHeader {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let raw_type = read_varint_u64_cursor(cursor, f.stream_type, "uni_stream.type")?;
+        let raw_type = read_vi64_cursor(cursor, f.stream_type, "uni_stream.type")?;
         if raw_type == STREAM_TYPE_FETCH_HEADER {
-            let req_id = read_varint_u64_cursor(cursor, f.request_id, "fetch_header.request_id")?;
+            let req_id = read_vi64_cursor(cursor, f.request_id, "fetch_header.request_id")?;
             return Ok(Self::Fetch(FetchHeader {
                 request_id: RequestId(req_id),
             }));
         }
 
         if (raw_type & SubgroupHeader::BIT_SUBGROUP_MARKER) != 0 {
-            if (raw_type & !SubgroupHeader::KNOWN_BITS_MASK) != 0 {
-                return Err(MoqFormatError::ProtocolViolation(format!(
-                    "reserved bits set in SUBGROUP_HEADER type {raw_type:#x}"
-                )));
-            }
-            let mode_bits = (raw_type & SubgroupHeader::MASK_SUBGROUP_ID_MODE) >> 1;
-            if mode_bits == 0b11 {
-                return Err(MoqFormatError::ProtocolViolation(format!(
-                    "reserved SUBGROUP_ID_MODE 0b11 in SUBGROUP_HEADER {raw_type:#x}"
-                )));
-            }
+            let mode_bits = SubgroupHeader::mode_bits(raw_type)?;
             let track_alias =
-                read_varint_u64_cursor(cursor, f.track_alias, "subgroup_header.track_alias")?;
-            let group_id = read_varint_u64_cursor(cursor, f.group_id, "subgroup_header.group_id")?;
+                read_vi64_cursor(cursor, f.track_alias, "subgroup_header.track_alias")?;
+            let group_id = read_vi64_cursor(cursor, f.group_id, "subgroup_header.group_id")?;
             let subgroup_id_mode = match mode_bits {
                 0b00 => SubgroupIdMode::Zero,
                 0b01 => SubgroupIdMode::FirstObjectId,
                 0b10 => {
-                    let sub_id = read_varint_u64_cursor(
-                        cursor,
-                        f.subgroup_id,
-                        "subgroup_header.subgroup_id",
-                    )?;
+                    let sub_id =
+                        read_vi64_cursor(cursor, f.subgroup_id, "subgroup_header.subgroup_id")?;
                     SubgroupIdMode::Explicit(SubgroupId(sub_id))
                 }
                 _ => unreachable!(),
@@ -260,12 +263,11 @@ impl WireInspect for UniStreamHeader {
                 publisher_priority,
                 has_properties: (raw_type & SubgroupHeader::BIT_PROPERTIES) != 0,
                 end_of_group_on_fin: (raw_type & SubgroupHeader::BIT_END_OF_GROUP) != 0,
+                first_object: (raw_type & SubgroupHeader::BIT_FIRST_OBJECT) != 0,
             }));
         }
 
-        Err(MoqFormatError::ProtocolViolation(format!(
-            "unknown MOQT unidirectional stream type {raw_type:#x}"
-        )))
+        Err(MoqFormatError::InvalidStreamHeader(raw_type))
     }
 }
 
@@ -280,31 +282,21 @@ impl WireDecode for UniStreamHeader {
 impl WireFrame for UniStreamHeader {
     fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
         let mut peek = ByteReader::from_slice(buf);
-        let Some(raw_type) = peek.try_read_quic_varint() else {
+        let Some(raw_type) = peek.try_read_vi64() else {
             return Ok(None);
         };
         if raw_type == STREAM_TYPE_FETCH_HEADER {
-            if peek.try_read_quic_varint().is_none() {
+            if peek.try_read_vi64().is_none() {
                 return Ok(None);
             }
             return Ok(Some(buf.len() - peek.remaining()));
         }
         if (raw_type & SubgroupHeader::BIT_SUBGROUP_MARKER) != 0 {
-            if (raw_type & !SubgroupHeader::KNOWN_BITS_MASK) != 0 {
-                return Err(MoqFormatError::ProtocolViolation(format!(
-                    "reserved bits set in SUBGROUP_HEADER type {raw_type:#x}"
-                )));
-            }
-            let mode_bits = (raw_type & SubgroupHeader::MASK_SUBGROUP_ID_MODE) >> 1;
-            if mode_bits == 0b11 {
-                return Err(MoqFormatError::ProtocolViolation(format!(
-                    "reserved SUBGROUP_ID_MODE 0b11 in SUBGROUP_HEADER {raw_type:#x}"
-                )));
-            }
-            if peek.try_read_quic_varint().is_none() || peek.try_read_quic_varint().is_none() {
+            let mode_bits = SubgroupHeader::mode_bits(raw_type)?;
+            if peek.try_read_vi64().is_none() || peek.try_read_vi64().is_none() {
                 return Ok(None);
             }
-            if mode_bits == 0b10 && peek.try_read_quic_varint().is_none() {
+            if mode_bits == 0b10 && peek.try_read_vi64().is_none() {
                 return Ok(None);
             }
             if (raw_type & SubgroupHeader::BIT_DEFAULT_PRIORITY) == 0 && peek.advance(1).is_err() {
@@ -312,45 +304,123 @@ impl WireFrame for UniStreamHeader {
             }
             return Ok(Some(buf.len() - peek.remaining()));
         }
-        Err(MoqFormatError::ProtocolViolation(format!(
-            "unknown MOQT unidirectional stream type {raw_type:#x}"
-        )))
+        Err(MoqFormatError::InvalidStreamHeader(raw_type))
     }
 }
 
-/// Object status codes used by this implementation. The assignments differ from draft-23.
+/// Object Status as carried in SUBGROUP, DATAGRAM and fixed-layout FETCH records.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum ObjectStatus {
     #[default]
-    Normal,
-    ObjectDoesNotExist,
-    GroupDoesNotExist,
-    EndOfGroup,
-    EndOfTrack,
+    Normal = 0,
+    /// FETCH only (draft-14 §10.2.1.1).
+    ObjectDoesNotExist = 1,
+    EndOfGroup = 3,
+    EndOfTrack = 4,
 }
+
+impl InspectLabel for ObjectStatus {}
 
 impl ObjectStatus {
     pub const fn to_wire(self) -> u64 {
-        match self {
-            Self::Normal => 0x0,
-            Self::ObjectDoesNotExist => 0x1,
-            Self::GroupDoesNotExist => 0x3,
-            Self::EndOfGroup => 0x4,
-            Self::EndOfTrack => 0x5,
-        }
+        self as u64
     }
 
-    pub fn from_wire(v: u64) -> MoqFormatResult<Self> {
-        match v {
-            0x0 => Ok(Self::Normal),
-            0x1 => Ok(Self::ObjectDoesNotExist),
-            0x3 => Ok(Self::GroupDoesNotExist),
-            0x4 => Ok(Self::EndOfGroup),
-            0x5 => Ok(Self::EndOfTrack),
-            other => Err(MoqFormatError::ProtocolViolation(format!(
-                "unknown object_status {other:#x}"
-            ))),
+    const fn entry(self) -> ValueInfo {
+        let label = match self {
+            Self::Normal => "Normal",
+            Self::ObjectDoesNotExist => "Object Does Not Exist",
+            Self::EndOfGroup => "End of Group",
+            Self::EndOfTrack => "End of Track",
+        };
+        ValueInfo {
+            key: ValueKey::Exact(self.to_wire()),
+            label,
+            status: ValueStatus::Assigned,
+            summary: None,
+            refs: &[],
         }
+    }
+}
+
+struct SubscriptionStatus;
+struct FetchStatus;
+
+const SUBSCRIPTION_CODES: [ObjectStatus; 3] = [
+    ObjectStatus::Normal,
+    ObjectStatus::EndOfGroup,
+    ObjectStatus::EndOfTrack,
+];
+const FETCH_CODES: [ObjectStatus; 4] = [
+    ObjectStatus::Normal,
+    ObjectStatus::ObjectDoesNotExist,
+    ObjectStatus::EndOfGroup,
+    ObjectStatus::EndOfTrack,
+];
+
+const fn status_entries<const N: usize>(codes: [ObjectStatus; N]) -> [ValueInfo; N] {
+    let mut entries = [ObjectStatus::Normal.entry(); N];
+    let mut index = 0;
+    while index < N {
+        entries[index] = codes[index].entry();
+        index += 1;
+    }
+    entries
+}
+
+impl InspectValues for SubscriptionStatus {
+    const TABLE: &'static ValueTable = &ValueTable::new(
+        "moqt.23.object_status",
+        &[],
+        &status_entries(SUBSCRIPTION_CODES),
+    );
+}
+
+impl InspectValues for FetchStatus {
+    const TABLE: &'static ValueTable =
+        &ValueTable::new("moqt.14.object_status", &[], &status_entries(FETCH_CODES));
+}
+
+#[derive(Clone, Copy)]
+enum ObjectLayout {
+    Subscription,
+    Fetch,
+}
+
+impl ObjectLayout {
+    // The fixed-layout FETCH allows extension headers on end markers. In a
+    // SUBGROUP or DATAGRAM only Normal objects can carry properties.
+    fn status(self, code: u64, properties: bool, payload: bool) -> MoqFormatResult<ObjectStatus> {
+        use ObjectStatus::*;
+        let invalid = || match self {
+            Self::Subscription => MoqFormatError::InvalidObjectStatus {
+                code,
+                properties,
+                payload,
+            },
+            Self::Fetch => MoqFormatError::InvalidFetchStatus {
+                code,
+                properties,
+                payload,
+            },
+        };
+        let status = match self {
+            Self::Subscription => SUBSCRIPTION_CODES.as_slice(),
+            Self::Fetch => FETCH_CODES.as_slice(),
+        }
+        .iter()
+        .copied()
+        .find(|status| status.to_wire() == code)
+        .ok_or_else(invalid)?;
+        if status != Normal
+            && (payload
+                || (properties
+                    && (matches!(self, Self::Subscription) || status == ObjectDoesNotExist)))
+        {
+            return Err(invalid());
+        }
+        Ok(status)
     }
 }
 
@@ -379,10 +449,7 @@ pub struct SubgroupObjectRecord {
     #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, role = semantics))]
     pub properties: Vec<LocProperty>,
     /// Object status code encoded when `payload_len` is zero.
-    #[wire(
-        informative = "11.1.1",
-        note = "Local codes 1, 3, 4 and 5 mean missing object, missing group, end of group and end of track. Draft-23 assigns 3 and 4 to end of group and end of track and omits 1 and 5."
-    )]
+    #[wire(semantics = "11.1.1", values = SubscriptionStatus)]
     pub status: ObjectStatus,
     /// Raw object payload bytes (present when `payload_len > 0`).
     pub payload: Bytes,
@@ -406,12 +473,17 @@ fn checked_object_len(prefix: usize, length: u64) -> MoqFormatResult<usize> {
 // Validate each advertised length before waiting for the corresponding bytes.
 // A properties block must also leave room for at least the payload length.
 fn peek_object_len(
+    layout: ObjectLayout,
     mut peek: ByteReader<&[u8]>,
     size: usize,
     has_properties: bool,
 ) -> MoqFormatResult<Option<usize>> {
+    let read = match layout {
+        ObjectLayout::Subscription => ByteReader::try_read_vi64,
+        ObjectLayout::Fetch => ByteReader::try_read_quic_varint,
+    };
     if has_properties {
-        let Some(prop_len) = peek.try_read_quic_varint() else {
+        let Some(prop_len) = read(&mut peek) else {
             return Ok(None);
         };
         let offset = size - peek.remaining();
@@ -421,10 +493,10 @@ fn peek_object_len(
             return Ok(None);
         }
     }
-    let Some(len) = peek.try_read_quic_varint() else {
+    let Some(len) = read(&mut peek) else {
         return Ok(None);
     };
-    if len == 0 && peek.try_read_quic_varint().is_none() {
+    if len == 0 && read(&mut peek).is_none() {
         return Ok(None);
     }
     checked_object_len(size - peek.remaining(), len).map(Some)
@@ -444,12 +516,26 @@ fn take_object(buf: &mut BytesMut, len: Option<usize>) -> MoqFormatResult<Option
 }
 
 impl SubgroupObjectRecord {
+    /// The first delta is absolute. Subsequent deltas count skipped Object IDs.
+    pub fn object_id(&self, previous: Option<ObjectId>) -> MoqFormatResult<ObjectId> {
+        let Some(ObjectId(base)) = previous else {
+            return Ok(ObjectId(self.object_id_delta));
+        };
+        base.checked_add(1)
+            .and_then(|next| next.checked_add(self.object_id_delta))
+            .map(ObjectId)
+            .ok_or(MoqFormatError::DeltaEncodingOverflow {
+                base,
+                delta: self.object_id_delta,
+            })
+    }
+
     pub fn peek_frame_len_with(has_properties: bool, buf: &[u8]) -> MoqFormatResult<Option<usize>> {
         let mut peek = ByteReader::from_slice(buf);
-        if peek.try_read_quic_varint().is_none() {
+        if peek.try_read_vi64().is_none() {
             return Ok(None);
         }
-        peek_object_len(peek, buf.len(), has_properties)
+        peek_object_len(ObjectLayout::Subscription, peek, buf.len(), has_properties)
     }
 
     /// Non-blocking Subgroup Object parser for incremental stream buffers.
@@ -470,22 +556,29 @@ impl WireEncodeWith<bool> for SubgroupObjectRecord {
         writer: &mut ByteWriter<'_>,
         has_properties: bool,
     ) -> Result<(), Self::Error> {
-        if !self.payload.is_empty() && self.status != ObjectStatus::Normal {
-            return Err(MoqFormatError::ProtocolViolation(
-                "non-empty object payload must have ObjectStatus::Normal".to_owned(),
-            ));
-        }
-        write_varint_u64(writer, self.object_id_delta)?;
-        if has_properties {
-            LocProperty::encode_object_properties(&self.properties, writer)?;
-        }
-        write_varint_u64(writer, self.payload.len() as u64)?;
-        if self.payload.is_empty() {
-            write_varint_u64(writer, self.status.to_wire())?;
-        } else {
-            writer.write_slice(&self.payload);
-        }
-        Ok(())
+        writer.transaction(|writer| {
+            ObjectLayout::Subscription.status(
+                self.status.to_wire(),
+                !self.properties.is_empty(),
+                !self.payload.is_empty(),
+            )?;
+            if !has_properties && !self.properties.is_empty() {
+                return Err(MoqFormatError::ProtocolViolation(
+                    "SUBGROUP_HEADER omits the properties block".to_owned(),
+                ));
+            }
+            writer.write_vi64(self.object_id_delta);
+            if has_properties {
+                LocProperty::encode_object_properties(&self.properties, writer)?;
+            }
+            writer.write_vi64(self.payload.len() as u64);
+            if self.payload.is_empty() {
+                writer.write_vi64(self.status.to_wire());
+            } else {
+                writer.write_slice(&self.payload);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -499,11 +592,11 @@ impl WireInspectWith<bool> for SubgroupObjectRecord {
     ) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let object_id_delta =
-            read_varint_u64_cursor(cursor, f.object_id_delta, "subgroup_object.id_delta")?;
+            read_vi64_cursor(cursor, f.object_id_delta, "subgroup_object.id_delta")?;
         let properties = if has_properties {
             let prop_len = checked_object_len(
                 0,
-                read_varint_u64_cursor(cursor, f.prop_len, "subgroup_object.prop_len")?,
+                read_vi64_cursor(cursor, f.prop_len, "subgroup_object.prop_len")?,
             )?;
             cursor
                 .sub_bytes(f.properties, prop_len, |sub| {
@@ -517,14 +610,12 @@ impl WireInspectWith<bool> for SubgroupObjectRecord {
         };
         let payload_len = checked_object_len(
             0,
-            read_varint_u64_cursor(cursor, f.payload_len, "subgroup_object.payload_len")?,
+            read_vi64_cursor(cursor, f.payload_len, "subgroup_object.payload_len")?,
         )?;
         let (status, payload) = if payload_len == 0 {
-            let st = ObjectStatus::from_wire(read_varint_u64_cursor(
-                cursor,
-                f.status,
-                "subgroup_object.status",
-            )?)?;
+            let st = cursor.try_map_vi64(f.status, |code| {
+                ObjectLayout::Subscription.status(code, !properties.is_empty(), false)
+            })?;
             (st, Bytes::new())
         } else {
             let data = cursor
@@ -558,15 +649,13 @@ impl WireDecodeWith<bool> for SubgroupObjectRecord {
     name = "fetch_object_record",
     spec = media_standards::MOQT_14,
     syntax = "10.4.4",
-    note = "Uses the fixed draft-14 layout with properties in place of extension headers. Draft-23 uses serialization flags and omits Object Status on fetch streams."
 )]
 #[wire_transient(
     prop_len,
     unit = "bytes",
     direct_only,
-    spec = media_standards::MOQT_23,
-    syntax = "8.4",
-    doc = "Byte length of the object properties block."
+    syntax = "10.4.4",
+    doc = "Byte length of the FETCH object extension headers."
 )]
 #[wire_transient(
     payload_len,
@@ -582,20 +671,16 @@ pub struct FetchObjectRecord {
     pub object_id: ObjectId,
     /// Publisher delivery priority byte (0 highest .. 255 lowest).
     pub publisher_priority: PublisherPriority,
-    /// Delta-encoded Key-Value-Pair object properties block (such as LOC properties).
+    /// Object extension headers, each carrying an absolute type followed by its value.
     #[wire(
         direct_only,
-        spec = media_standards::MOQT_23,
-        syntax = "8.4",
-        semantics = "11.1.2",
+        syntax = "1.4.2",
+        semantics = "10.2.1.2",
         reference(spec = media_standards::LOC_05, role = semantics)
     )]
     pub properties: Vec<LocProperty>,
     /// Object status code encoded when `payload_len` is zero.
-    #[wire(
-        informative = "10.2.1.1",
-        note = "Local codes 3, 4 and 5 mean missing group, end of group and end of track. Draft-14 assigns 3 and 4 to end of group and end of track and omits 5."
-    )]
+    #[wire(semantics = "10.2.1.1", values = FetchStatus)]
     pub status: ObjectStatus,
     /// Raw object payload bytes (present when `payload_len > 0`).
     pub payload: Bytes,
@@ -613,18 +698,30 @@ impl WireEncode for FetchObjectRecord {
     type Error = MoqFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        write_varint_u64(writer, self.group_id.0)?;
-        write_varint_u64(writer, self.subgroup_id.0)?;
-        write_varint_u64(writer, self.object_id.0)?;
-        writer.write_u8(self.publisher_priority.0);
-        LocProperty::encode_object_properties(&self.properties, writer)?;
-        write_varint_u64(writer, self.payload.len() as u64)?;
-        if self.payload.is_empty() {
-            write_varint_u64(writer, self.status.to_wire())?;
-        } else {
-            writer.write_slice(&self.payload);
-        }
-        Ok(())
+        writer.transaction(|writer| {
+            ObjectLayout::Fetch.status(
+                self.status.to_wire(),
+                !self.properties.is_empty(),
+                !self.payload.is_empty(),
+            )?;
+            write_varint_u64(writer, self.group_id.0)?;
+            write_varint_u64(writer, self.subgroup_id.0)?;
+            write_varint_u64(writer, self.object_id.0)?;
+            writer.write_u8(self.publisher_priority.0);
+            let raw = self
+                .properties
+                .iter()
+                .map(LocProperty::to_raw)
+                .collect::<MoqFormatResult<Vec<_>>>()?;
+            super::kvp::encode_fetch_extensions(&raw, writer)?;
+            write_varint_u64(writer, self.payload.len() as u64)?;
+            if self.payload.is_empty() {
+                write_varint_u64(writer, self.status.to_wire())?;
+            } else {
+                writer.write_slice(&self.payload);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -662,7 +759,10 @@ impl WireInspect for FetchObjectRecord {
             .sub_bytes(f.properties, prop_len, |sub| {
                 let bytes = sub.remaining_bytes(f.properties);
                 let mut prop_reader = ByteReader::new(bytes);
-                LocProperty::decode_object_properties_body(&mut prop_reader)
+                super::kvp::decode_fetch_extensions(&mut prop_reader)?
+                    .into_iter()
+                    .map(LocProperty::from_raw)
+                    .collect::<MoqFormatResult<Vec<_>>>()
             })
             .map_err(|e| e.at_field("fetch_object.properties"))?;
 
@@ -671,11 +771,9 @@ impl WireInspect for FetchObjectRecord {
             read_varint_u64_cursor(cursor, f.payload_len, "fetch_object.payload_len")?,
         )?;
         let (status, payload) = if payload_len == 0 {
-            let st = ObjectStatus::from_wire(read_varint_u64_cursor(
-                cursor,
-                f.status,
-                "fetch_object.status",
-            )?)?;
+            let st = cursor.try_map_quic_varint(f.status, |code| {
+                ObjectLayout::Fetch.status(code, !properties.is_empty(), false)
+            })?;
             (st, Bytes::new())
         } else {
             let data = cursor
@@ -716,7 +814,7 @@ impl WireFrame for FetchObjectRecord {
         if peek.advance(1).is_err() {
             return Ok(None);
         }
-        peek_object_len(peek, buf.len(), true)
+        peek_object_len(ObjectLayout::Fetch, peek, buf.len(), true)
     }
 }
 
@@ -732,7 +830,13 @@ impl WireFrame for FetchObjectRecord {
     hex,
     doc = "OBJECT_DATAGRAM Type Flags bitfield (0x01 Properties, 0x02 EndOfGroup, 0x04 ZeroObjectId, 0x08 DefaultPriority, 0x20 Status).",
     constraint = "11.2.1",
-    note = "Bit 0x10 and bits above 0x2F are rejected; MOQT draft-23 also forbids combining Status (0x20) with EndOfGroup (0x02)."
+    note = "Only bits 0x01, 0x02, 0x04, 0x08 and 0x20 may be set. Status and EndOfGroup are mutually exclusive."
+)]
+#[wire_transient(
+    prop_len,
+    unit = "bytes",
+    syntax = "11.1.2",
+    doc = "Byte length of the datagram properties block when the Properties flag is set."
 )]
 pub struct ObjectDatagram {
     /// Track alias identifying the subscribed track.
@@ -749,10 +853,7 @@ pub struct ObjectDatagram {
     #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, role = semantics))]
     pub properties: Vec<LocProperty>,
     /// Object status code (present instead of payload when Status bit 0x20 is set).
-    #[wire(
-        informative = "11.1.1",
-        note = "Local codes 1, 3, 4 and 5 mean missing object, missing group, end of group and end of track. Draft-23 assigns 3 and 4 to end of group and end of track and omits 1 and 5."
-    )]
+    #[wire(semantics = "11.1.1", values = SubscriptionStatus)]
     pub status: ObjectStatus,
     /// Remaining datagram payload bytes (present when Status bit 0x20 is clear).
     pub payload: Bytes,
@@ -764,50 +865,66 @@ impl ObjectDatagram {
     pub const BIT_ZERO_OBJECT_ID: u64 = 0x04;
     pub const BIT_DEFAULT_PRIORITY: u64 = 0x08;
     pub const BIT_STATUS_MODE: u64 = 0x20;
+
+    fn validate_flags(flags: u64) -> MoqFormatResult<u64> {
+        let conflict = Self::BIT_STATUS_MODE | Self::BIT_END_OF_GROUP;
+        if flags & !0x2f != 0 || flags & conflict == conflict {
+            return Err(MoqFormatError::InvalidStreamHeader(flags));
+        }
+        Ok(flags)
+    }
 }
 
 impl WireEncode for ObjectDatagram {
     type Error = MoqFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let is_status = self.payload.is_empty() && self.status != ObjectStatus::Normal;
-        let mut flags = 0u64;
-        if !self.properties.is_empty() {
-            flags |= Self::BIT_PROPERTIES;
-        }
-        if self.end_of_group {
-            flags |= Self::BIT_END_OF_GROUP;
-        }
-        if self.object_id.is_none_or(|id| id.0 == 0) {
-            flags |= Self::BIT_ZERO_OBJECT_ID;
-        }
-        if self.publisher_priority.is_none() {
-            flags |= Self::BIT_DEFAULT_PRIORITY;
-        }
-        if is_status {
-            flags |= Self::BIT_STATUS_MODE;
-        }
+        writer.transaction(|writer| {
+            ObjectLayout::Subscription.status(
+                self.status.to_wire(),
+                !self.properties.is_empty(),
+                !self.payload.is_empty(),
+            )?;
+            let is_status = self.status != ObjectStatus::Normal;
+            let mut flags = 0u64;
+            if !self.properties.is_empty() {
+                flags |= Self::BIT_PROPERTIES;
+            }
+            if self.end_of_group {
+                flags |= Self::BIT_END_OF_GROUP;
+            }
+            if self.object_id.is_none_or(|id| id.0 == 0) {
+                flags |= Self::BIT_ZERO_OBJECT_ID;
+            }
+            if self.publisher_priority.is_none() {
+                flags |= Self::BIT_DEFAULT_PRIORITY;
+            }
+            if is_status {
+                flags |= Self::BIT_STATUS_MODE;
+            }
 
-        write_varint_u64(writer, flags)?;
-        write_varint_u64(writer, self.track_alias.0)?;
-        write_varint_u64(writer, self.group_id.0)?;
-        if let Some(obj_id) = self.object_id
-            && obj_id.0 != 0
-        {
-            write_varint_u64(writer, obj_id.0)?;
-        }
-        if let Some(prio) = self.publisher_priority {
-            writer.write_u8(prio.0);
-        }
-        if !self.properties.is_empty() {
-            LocProperty::encode_object_properties(&self.properties, writer)?;
-        }
-        if is_status {
-            write_varint_u64(writer, self.status.to_wire())?;
-        } else {
-            writer.write_slice(&self.payload);
-        }
-        Ok(())
+            Self::validate_flags(flags)?;
+            writer.write_vi64(flags);
+            writer.write_vi64(self.track_alias.0);
+            writer.write_vi64(self.group_id.0);
+            if let Some(obj_id) = self.object_id
+                && obj_id.0 != 0
+            {
+                writer.write_vi64(obj_id.0);
+            }
+            if let Some(prio) = self.publisher_priority {
+                writer.write_u8(prio.0);
+            }
+            if !self.properties.is_empty() {
+                LocProperty::encode_object_properties(&self.properties, writer)?;
+            }
+            if is_status {
+                writer.write_vi64(self.status.to_wire());
+            } else {
+                writer.write_slice(&self.payload);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -817,26 +934,17 @@ impl WireInspect for ObjectDatagram {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let flags = read_varint_u64_cursor(cursor, f.flags, "datagram.flags")?;
-        if (flags & 0x10) != 0 || (flags & !0x2F) != 0 {
-            return Err(MoqFormatError::ProtocolViolation(format!(
-                "invalid OBJECT_DATAGRAM flags {flags:#x}"
-            )));
-        }
-        let track_alias = TrackAlias(read_varint_u64_cursor(
+        let flags = cursor.try_map_vi64(f.flags, Self::validate_flags)?;
+        let track_alias = TrackAlias(read_vi64_cursor(
             cursor,
             f.track_alias,
             "datagram.track_alias",
         )?);
-        let group_id = GroupId(read_varint_u64_cursor(
-            cursor,
-            f.group_id,
-            "datagram.group_id",
-        )?);
+        let group_id = GroupId(read_vi64_cursor(cursor, f.group_id, "datagram.group_id")?);
         let object_id = if (flags & Self::BIT_ZERO_OBJECT_ID) != 0 {
             Some(ObjectId(0))
         } else {
-            Some(ObjectId(read_varint_u64_cursor(
+            Some(ObjectId(read_vi64_cursor(
                 cursor,
                 f.object_id,
                 "datagram.object_id",
@@ -851,8 +959,10 @@ impl WireInspect for ObjectDatagram {
             Some(PublisherPriority(p))
         };
         let properties = if (flags & Self::BIT_PROPERTIES) != 0 {
-            let prop_len =
-                read_varint_u64_cursor(cursor, f.properties, "datagram.prop_len")? as usize;
+            let prop_len = checked_object_len(
+                0,
+                read_vi64_cursor(cursor, f.prop_len, "datagram.prop_len")?,
+            )?;
             cursor
                 .sub_bytes(f.properties, prop_len, |sub| {
                     let bytes = sub.remaining_bytes(f.properties);
@@ -864,15 +974,15 @@ impl WireInspect for ObjectDatagram {
             Vec::new()
         };
         let (status, payload) = if (flags & Self::BIT_STATUS_MODE) != 0 {
-            let st = ObjectStatus::from_wire(read_varint_u64_cursor(
-                cursor,
-                f.status,
-                "datagram.status",
-            )?)?;
+            let st = cursor.try_map_vi64(f.status, |code| {
+                ObjectLayout::Subscription.status(code, flags & Self::BIT_PROPERTIES != 0, false)
+            })?;
             if cursor.has_remaining() {
-                return Err(MoqFormatError::ProtocolViolation(
-                    "trailing bytes in status OBJECT_DATAGRAM".to_owned(),
-                ));
+                return Err(MoqFormatError::InvalidObjectStatus {
+                    code: st.to_wire(),
+                    properties: flags & Self::BIT_PROPERTIES != 0,
+                    payload: true,
+                });
             }
             (st, Bytes::new())
         } else {

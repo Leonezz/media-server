@@ -81,6 +81,25 @@ pub trait ByteCursor {
     }
     fn uleb128_bounded(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64>;
     fn quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
+    fn vi64(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
+
+    fn try_map_vi64<T, E, F>(&mut self, field: FieldSpec, map: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u64) -> Result<T, E>,
+    {
+        map(self.vi64(field)?)
+    }
+
+    fn try_map_quic_varint<T, E, F>(&mut self, field: FieldSpec, map: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u64) -> Result<T, E>,
+    {
+        map(self.quic_varint(field)?)
+    }
 
     fn array<const N: usize>(&mut self, field: FieldSpec) -> WireCodecResult<[u8; N]>;
     fn bytes(&mut self, field: FieldSpec, len: usize) -> WireCodecResult<Bytes>;

@@ -26,7 +26,6 @@ pub const LOC_MICROSECOND_TIMESCALE: u64 = 1_000_000;
     syntax = "3.1",
     semantics = "3.1",
     reference(spec = media_standards::LOC_05, clause = "2.3.2.2", role = semantics),
-    note = "Parser accepts 1..=3 bytes; LOC draft-05 allows 1..=4 bytes."
 )]
 #[wire_transient(
     flags,
@@ -46,10 +45,7 @@ pub struct VideoFrameMarking {
     /// `TID` (`0x07`): 3-bit temporal layer identifier (`0..=7`).
     #[wire(note = "3-bit value (0..=7).")]
     pub temporal_layer_id: u8,
-    /// Optional second byte `LID` (`0..=63` spatial/quality layer ID).
-    #[wire(
-        note = "Implementation stores 6-bit LID in the upper 6 bits (byte >> 2); RFC 9626 defines LID as an 8-bit field."
-    )]
+    /// Optional 8-bit spatial or quality Layer ID (LID).
     pub spatial_layer_id: Option<u8>,
     /// Optional third byte `TL0PICIDX`.
     #[wire(
@@ -127,7 +123,7 @@ impl WireInspect for VideoFrameMarking {
             ))
         })?;
         let spatial_layer_id = if cursor.has_remaining() {
-            Some(cursor.u8(f.spatial_layer_id)? >> 2)
+            Some(cursor.u8(f.spatial_layer_id)?)
         } else {
             None
         };
@@ -181,13 +177,7 @@ impl WireEncode for VideoFrameMarking {
             | (self.temporal_layer_id & 0x07);
         writer.write_u8(b0);
         if let Some(lid) = self.spatial_layer_id {
-            if lid > 63 {
-                return Err(MoqFormatError::InvalidLocProperty {
-                    property_id: LocProperty::ID_VIDEO_FRAME_MARKING,
-                    reason: format!("spatial_layer_id {lid} > 63"),
-                });
-            }
-            writer.write_u8(lid << 2);
+            writer.write_u8(lid);
             if let Some(tl0) = self.tl0_pic_idx {
                 writer.write_u8(tl0);
             }
@@ -302,6 +292,11 @@ impl LocProperty {
                 })?;
                 Ok(Self::Timescale(nz))
             }
+            // LOC-05 allows four octets, but RFC 9626 defines fields only
+            // through TL0PICIDX. Preserve a longer value without guessing its layout.
+            (Self::ID_VIDEO_FRAME_MARKING, RawParamValue::Bytes(b)) if b.len() == 4 => Ok(
+                Self::Unknown(RawKeyValuePair::odd(Self::ID_VIDEO_FRAME_MARKING, b)?),
+            ),
             (Self::ID_VIDEO_FRAME_MARKING, RawParamValue::Bytes(b)) => {
                 Ok(Self::VideoFrameMarking(VideoFrameMarking::from_bytes(&b)?))
             }

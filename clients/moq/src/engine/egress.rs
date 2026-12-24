@@ -333,7 +333,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         forward: bool,
         group_order: GroupOrder,
     ) {
-        if let Some(kind) = MoqStandardTrackKind::from_track_name(&track.name) {
+        if let Some(kind) = track
+            .name_str()
+            .and_then(MoqStandardTrackKind::from_track_name)
+        {
             let accepted = PublishTrackState::Accepted {
                 alias: track_alias,
                 forward,

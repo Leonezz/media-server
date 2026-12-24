@@ -142,7 +142,7 @@ impl WireFrame for QuicVarInt {
     }
 }
 
-/// Write a validated 62-bit `vi64` into `writer`.
+/// Write a validated 62-bit QUIC varint into `writer`.
 #[inline]
 pub fn write_varint_u64(writer: &mut ByteWriter<'_>, val: u64) -> MoqFormatResult<()> {
     if val > QUIC_VARINT_MAX {
@@ -152,7 +152,18 @@ pub fn write_varint_u64(writer: &mut ByteWriter<'_>, val: u64) -> MoqFormatResul
     Ok(())
 }
 
-/// Read a 62-bit `vi64` from `cursor`, tagging EOF errors with `ctx`.
+/// Read a draft-23 vi64 and preserve the field context on truncation.
+pub(crate) fn read_vi64_cursor<C: ByteCursor>(
+    cursor: &mut C,
+    field: FieldSpec,
+    ctx: &'static str,
+) -> MoqFormatResult<u64> {
+    cursor
+        .vi64(field)
+        .map_err(|e| MoqFormatError::wire_field(ctx, e))
+}
+
+/// Read a 62-bit QUIC varint from `cursor`, tagging EOF errors with `ctx`.
 #[inline]
 pub fn read_varint_u64_cursor<C: ByteCursor>(
     cursor: &mut C,
@@ -164,7 +175,7 @@ pub fn read_varint_u64_cursor<C: ByteCursor>(
         .map_err(|e| MoqFormatError::wire_field(ctx, e))
 }
 
-/// Read a `vi64` length-prefixed [`Bytes`] from `cursor`.
+/// Read a QUIC varint length-prefixed [`Bytes`] from `cursor`.
 pub fn read_varint_bytes_cursor<C: ByteCursor>(
     cursor: &mut C,
     len_field: FieldSpec,
@@ -177,7 +188,7 @@ pub fn read_varint_bytes_cursor<C: ByteCursor>(
         .map_err(|e| MoqFormatError::wire_field(ctx, e))
 }
 
-/// Read a `vi64` length-prefixed UTF-8 string from `cursor`.
+/// Read a QUIC varint length-prefixed UTF-8 string from `cursor`.
 pub fn read_varint_string_cursor<C: ByteCursor>(
     cursor: &mut C,
     len_field: FieldSpec,
@@ -191,7 +202,7 @@ pub fn read_varint_string_cursor<C: ByteCursor>(
     })
 }
 
-/// Read a 62-bit `vi64` from `reader`, tagging EOF errors with `ctx`.
+/// Read a 62-bit QUIC varint from `reader`, tagging EOF errors with `ctx`.
 #[inline]
 pub fn read_varint_u64<B: Buf + Clone>(
     reader: &mut ByteReader<B>,
@@ -202,7 +213,7 @@ pub fn read_varint_u64<B: Buf + Clone>(
         .map_err(|e| MoqFormatError::wire_field(ctx, e))
 }
 
-/// Write a `vi64` length-prefixed byte slice.
+/// Write a QUIC varint length-prefixed byte slice.
 #[inline]
 pub fn write_varint_bytes(writer: &mut ByteWriter<'_>, bytes: &[u8]) -> MoqFormatResult<()> {
     write_varint_u64(writer, bytes.len() as u64)?;
@@ -210,7 +221,7 @@ pub fn write_varint_bytes(writer: &mut ByteWriter<'_>, bytes: &[u8]) -> MoqForma
     Ok(())
 }
 
-/// Read a `vi64` length-prefixed [`Bytes`] from `reader` (zero-copy when `B = Bytes`).
+/// Read a QUIC varint length-prefixed [`Bytes`] from `reader` (zero-copy when `B = Bytes`).
 pub fn read_varint_bytes<B: Buf + Clone>(
     reader: &mut ByteReader<B>,
     ctx: &'static str,
@@ -221,13 +232,13 @@ pub fn read_varint_bytes<B: Buf + Clone>(
         .map_err(|e| MoqFormatError::wire_field(ctx, e))
 }
 
-/// Write a `vi64` length-prefixed UTF-8 string.
+/// Write a QUIC varint length-prefixed UTF-8 string.
 #[inline]
 pub fn write_varint_str(writer: &mut ByteWriter<'_>, s: &str) -> MoqFormatResult<()> {
     write_varint_bytes(writer, s.as_bytes())
 }
 
-/// Read a `vi64` length-prefixed UTF-8 string.
+/// Read a QUIC varint length-prefixed UTF-8 string.
 pub fn read_varint_string<B: Buf + Clone>(
     reader: &mut ByteReader<B>,
     field: &'static str,

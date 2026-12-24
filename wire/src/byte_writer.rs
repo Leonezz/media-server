@@ -202,6 +202,19 @@ impl<'a> ByteWriter<'a> {
         }
     }
 
+    /// Encode a MOQT vi64 in its shortest form, including the nine-octet escape.
+    pub fn write_vi64(&mut self, value: u64) {
+        let width = crate::vi64_len(value);
+        if width == 9 {
+            self.buf.put_u8(0xff);
+            self.buf.put_u64(value);
+        } else {
+            let mut bytes = value.to_be_bytes();
+            bytes[8 - width] |= !(0xffu8 >> (width - 1));
+            self.buf.put_slice(&bytes[8 - width..]);
+        }
+    }
+
     /// Write an RFC 9000 §16 62-bit QUIC variable-length integer (`1`, `2`, `4`, or `8` bytes).
     #[inline]
     pub fn write_quic_varint(&mut self, val: u64) -> WireCodecResult<()> {

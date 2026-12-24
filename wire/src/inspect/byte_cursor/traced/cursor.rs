@@ -317,7 +317,29 @@ impl ByteCursor for InspectByteReader {
     }
 
     fn quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
-        self.read_quic_varint(field)
+        self.try_map_quic_varint(field, Ok)
+    }
+
+    fn vi64(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
+        self.try_map_vi64(field, Ok)
+    }
+
+    fn try_map_vi64<T, E, F>(&mut self, field: FieldSpec, map: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u64) -> Result<T, E>,
+    {
+        self.read_mapped_varint(field, BitCoding::Vi64, |r| r.peek_vi64(), map)
+    }
+
+    fn try_map_quic_varint<T, E, F>(&mut self, field: FieldSpec, map: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u64) -> Result<T, E>,
+    {
+        self.read_mapped_varint(field, BitCoding::QuicVarInt, |r| r.peek_quic_varint(), map)
     }
 
     fn array<const N: usize>(&mut self, field: FieldSpec) -> WireCodecResult<[u8; N]> {

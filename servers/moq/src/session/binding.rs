@@ -6,7 +6,9 @@ use std::{net::SocketAddr, time::Instant};
 use moq_adapter::{egress::MoqStandardTrackKind, errors::MoqAdapterError};
 use moq_formats::{
     primitives::{RequestId, TrackNamespace},
-    transport::{error_codes::RequestErrorCode, params::MessageParameter},
+    transport::{
+        data_streams::ObjectStatus, error_codes::RequestErrorCode, params::MessageParameter,
+    },
 };
 use moq_proto::moqt_engine::{MoqtSessionEngine, MoqtSessionEvent};
 use server_utils::auth::{AdmissionService, AuthError, Grant};
@@ -227,6 +229,7 @@ impl SessionBindings {
                 tracing::debug!(session = %self.session_id, "upstream MoQ publisher accepted server SUBSCRIBE");
             }
             MoqtSessionEvent::InboundObject {
+                status: ObjectStatus::Normal,
                 track,
                 track_alias,
                 group_id,
@@ -273,6 +276,7 @@ impl SessionBindings {
             // Live publishers can shed an old GOP under congestion. No FIN
             // or synthetic media is delivered for the discarded suffix.
             MoqtSessionEvent::InboundDataReset { .. }
+            | MoqtSessionEvent::InboundObject { .. }
             | MoqtSessionEvent::PublishRequested { .. }
             | MoqtSessionEvent::PublishNamespaceRequested { .. }
             | MoqtSessionEvent::SubscribeRequested { .. }
@@ -324,7 +328,7 @@ impl SessionBindings {
                 }
             }
             MoqtSessionEvent::SubscribeRequested { request, .. } => {
-                let kind = standard_track(&request.track.name)?;
+                let kind = standard_track(&request.track)?;
                 let wants_keyframe = request
                     .parameters
                     .iter()
@@ -451,13 +455,12 @@ impl SessionBindings {
         error: RequestErrorCode,
     ) -> RequestResult<StreamIdentifier> {
         let invalid = || Rejection::new(error, "invalid namespace");
-        let [prefix, app, name] = namespace.0.as_slice() else {
-            return Err(invalid());
-        };
-        if prefix != TrackNamespace::YAMS_PREFIX {
+        // Only the canonical three-field YAMS namespace can become an authorized target.
+        if namespace.0.len() != 3 {
             return Err(invalid());
         }
-        let id = StreamIdentifier::new(app.clone(), name.clone()).map_err(|error| {
+        let (app, name) = namespace.to_yams_stream().ok_or_else(invalid)?;
+        let id = StreamIdentifier::new(app.to_owned(), name.to_owned()).map_err(|error| {
             invalid().caused_by(
                 error,
                 frame!("moq.namespace").with_reason(reason!("moq.invalid_namespace")),

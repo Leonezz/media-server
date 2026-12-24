@@ -346,6 +346,136 @@ fn cancel_before_stream_credit_drops_pending_opens_and_traces() {
     assert!(client.drain_wire_traces().is_empty());
 }
 
+fn cached_fetch_object(group: u64, object: u64) -> PackagedMoqObject {
+    PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(group),
+        object_id: ObjectId(object),
+        publisher_priority: Default::default(),
+        properties: vec![],
+        payload: Bytes::from_static(b"sample"),
+        is_keyframe: object == 0,
+    }
+}
+
+#[test]
+fn fetch_orders_groups_without_reversing_objects_within_a_group() {
+    let objects = [
+        cached_fetch_object(0, 0),
+        cached_fetch_object(0, 1),
+        cached_fetch_object(1, 0),
+        cached_fetch_object(1, 1),
+    ];
+    let end = Location {
+        group: GroupId(1),
+        object: ObjectId(1),
+    };
+    for (requested, resolved, expected) in [
+        (
+            GroupOrder::Default,
+            GroupOrder::Ascending,
+            [(0, 0), (0, 1), (1, 0), (1, 1)],
+        ),
+        (
+            GroupOrder::Descending,
+            GroupOrder::Descending,
+            [(1, 0), (1, 1), (0, 0), (0, 1)],
+        ),
+    ] {
+        let (mut client, mut server) = pair();
+        let mode = FetchMode::Standalone {
+            track: track(),
+            start: Location::ZERO,
+            end,
+        };
+        let id = client
+            .send_fetch(mode, Default::default(), requested, vec![])
+            .unwrap();
+        let sid = open(&mut client, &mut server, id);
+        assert!(server.fulfill_fetch(id, requested, end, &objects));
+        let actions = server.poll().actions;
+        let [
+            MoqtTransportAction::WriteStream {
+                stream_id,
+                bytes,
+                fin: true,
+            },
+            MoqtTransportAction::OpenUniDataStream {
+                initial_bytes,
+                fin: true,
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("unexpected FETCH actions: {actions:?}")
+        };
+        assert_eq!(*stream_id, sid);
+        client.handle_bi_stream_data(sid, bytes, true);
+        assert!(matches!(client.poll().events.as_slice(),
+            [MoqtSessionEvent::FetchAccepted { request_id, group_order, .. }]
+                if *request_id == id && *group_order == resolved));
+        client.handle_uni_stream_data(
+            StreamId::new(Side::Server, Dir::Uni, 0),
+            initial_bytes,
+            true,
+        );
+        let mut events = client.poll().events;
+        assert!(
+            matches!(events.pop(), Some(MoqtSessionEvent::FetchStreamFinished { request_id }) if request_id == id)
+        );
+        let delivered = events.into_iter().map(|event| match event {
+            MoqtSessionEvent::InboundFetchObject {
+                group_id,
+                object_id,
+                ..
+            } => (group_id.0, object_id.0),
+            other => panic!("unexpected FETCH event: {other:?}"),
+        });
+        assert!(delivered.eq(expected));
+    }
+}
+
+#[test]
+fn fetch_encoding_failure_rejects_without_publishing_a_partial_stream() {
+    for bad_end in [true, false] {
+        let (mut client, mut server) = pair();
+        let mode = FetchMode::Standalone {
+            track: track(),
+            start: Location::ZERO,
+            end: Location::ZERO,
+        };
+        let id = client
+            .send_fetch(mode, Default::default(), GroupOrder::Ascending, vec![])
+            .unwrap();
+        let sid = open(&mut client, &mut server, id);
+        let mut objects = vec![cached_fetch_object(0, 0)];
+        let mut end = Location::ZERO;
+        // Both the legacy FETCH record and the response location have 62-bit IDs.
+        if bad_end {
+            end.object = ObjectId(1 << 62);
+        } else {
+            objects.push(cached_fetch_object(0, 1 << 62));
+        }
+        assert!(!server.fulfill_fetch(id, GroupOrder::Ascending, end, &objects));
+        let actions = server.poll().actions;
+        let [
+            MoqtTransportAction::WriteStream {
+                stream_id,
+                bytes,
+                fin: true,
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("FETCH must only send REQUEST_ERROR: {actions:?}")
+        };
+        assert_eq!(*stream_id, sid);
+        client.handle_bi_stream_data(sid, bytes, true);
+        assert!(matches!(client.poll().events.as_slice(),
+            [MoqtSessionEvent::RequestRejected { request_id, .. }] if *request_id == id));
+        assert!(!server.peer_request_active(id));
+    }
+}
+
 #[test]
 fn fetch_data_and_request_fin_can_arrive_in_either_order() {
     for data_first in [false, true] {
@@ -359,15 +489,7 @@ fn fetch_data_and_request_fin_can_arrive_in_either_order() {
             .send_fetch(mode, Default::default(), GroupOrder::Ascending, vec![])
             .unwrap();
         let sid = open(&mut client, &mut server, id);
-        let object = PackagedMoqObject {
-            track: MoqStandardTrackKind::Video,
-            group_id: GroupId(0),
-            object_id: ObjectId(0),
-            publisher_priority: Default::default(),
-            properties: vec![],
-            payload: Bytes::from_static(b"sample"),
-            is_keyframe: true,
-        };
+        let object = cached_fetch_object(0, 0);
         server.fulfill_fetch(id, GroupOrder::Ascending, Location::ZERO, &[object]);
         let mut actions = server.poll().actions;
         assert_eq!(actions.len(), 2);
@@ -600,7 +722,7 @@ fn reset_cancels_the_request_and_releases_inbound_data_without_a_fin() {
         matches!(server.poll().events.as_slice(), [MoqtSessionEvent::RequestCancelled { request_id }] if *request_id == id)
     );
     let uni = StreamId::new(Side::Client, Dir::Uni, 0);
-    server.handle_uni_stream_data(uni, &[0x40], false);
+    server.handle_uni_stream_data(uni, &[0x80], false);
     assert!(server.inbound_uni.contains_key(&uni));
     server.handle_stream_reset(uni, StreamResetErrorCode::Cancelled);
     assert!(!server.inbound_uni.contains_key(&uni));
@@ -627,23 +749,26 @@ fn invalid_subgroup_and_datagram_encodings_do_not_commit_bytes_or_evict_groups()
     let key = *server.active_video_group_order.front().unwrap();
 
     obj.group_id = GroupId(2);
-    let invalid_alias = TrackAlias(u64::MAX);
-    let error = server
-        .send_subgroup_object(invalid_alias, &obj, order)
-        .unwrap_err();
+    // Every u64 is a legal vi64. Fail after the header by supplying an invalid LOC property.
+    obj.properties
+        .push(moq_formats::loc::LocProperty::VideoFrameMarking(
+            moq_formats::loc::VideoFrameMarking {
+                temporal_layer_id: 8,
+                ..Default::default()
+            },
+        ));
+    let error = server.send_subgroup_object(alias, &obj, order).unwrap_err();
     assert!(matches!(
         error,
-        crate::errors::MoqProtoError::EncodeSubgroupHeader(_)
+        crate::errors::MoqProtoError::EncodeObject(_)
     ));
     assert!(matches!(
         yams_diagnostics::find_source::<moq_formats::errors::MoqFormatError>(&error),
-        Some(moq_formats::errors::MoqFormatError::VarIntOverflow(
-            u64::MAX
-        ))
+        Some(moq_formats::errors::MoqFormatError::InvalidLocProperty { .. })
     ));
     let report = yams_diagnostics::DiagnosticReport::capture(&error);
-    assert_eq!(report.code(), "moq.varint_overflow");
-    assert_eq!(report.frames()[0].operation(), "moq.encode_subgroup_header");
+    assert_eq!(report.code(), "moq.invalid_property");
+    assert_eq!(report.frames()[0].operation(), "moq.encode_first_object");
     assert!(!format!("{report} {error:?}").contains("PRIVATE_"));
     assert!(
         server.poll().actions.is_empty(),
@@ -651,15 +776,6 @@ fn invalid_subgroup_and_datagram_encodings_do_not_commit_bytes_or_evict_groups()
     );
     assert_eq!(server.active_video_group_order.as_slices().0, &[key]);
     assert!(server.outbound_subgroups.contains_key(&key));
-    obj.object_id = ObjectId(u64::MAX);
-    assert!(matches!(
-        server.send_subgroup_object(alias, &obj, order),
-        Err(crate::errors::MoqProtoError::EncodeObject(_))
-    ));
-    assert!(
-        server.poll().actions.is_empty(),
-        "header with a partial first object"
-    );
     assert!(matches!(
         server.send_datagram_object(alias, &obj),
         Err(crate::errors::MoqProtoError::EncodeDatagram(_))
@@ -668,17 +784,23 @@ fn invalid_subgroup_and_datagram_encodings_do_not_commit_bytes_or_evict_groups()
     assert_eq!(server.outbound_subgroups.len(), 1);
 
     obj.group_id = GroupId(1);
+    obj.object_id = ObjectId(1);
     let error = server.send_subgroup_object(alias, &obj, order).unwrap_err();
     let report = yams_diagnostics::DiagnosticReport::capture(&error);
     assert_eq!(report.frames()[0].operation(), "moq.encode_object");
     let sub = &server.outbound_subgroups[&key];
     assert!(sub.pending_buf.is_empty());
-    assert_eq!(sub.next_expected_obj_id, ObjectId(1));
-    obj.object_id = ObjectId(1);
+    assert_eq!(sub.previous_object, ObjectId(0));
+    obj.properties.clear();
     assert!(server.send_subgroup_object(alias, &obj, order).unwrap());
+    assert_eq!(server.outbound_subgroups[&key].previous_object, ObjectId(1));
+    assert!(server.send_subgroup_object(alias, &obj, order).is_err());
+    obj.object_id = ObjectId(u64::MAX);
+    assert!(server.send_subgroup_object(alias, &obj, order).unwrap());
+    assert!(server.send_subgroup_object(alias, &obj, order).is_err());
     assert_eq!(
-        server.outbound_subgroups[&key].next_expected_obj_id,
-        ObjectId(2)
+        server.outbound_subgroups[&key].previous_object,
+        obj.object_id
     );
 }
 
@@ -994,6 +1116,7 @@ fn encode_subgroup_wire(alias: TrackAlias, payload_len: usize) -> Bytes {
         publisher_priority: Some(PublisherPriority(64)),
         has_properties: false,
         end_of_group_on_fin: true,
+        first_object: false,
     }
     .encode(&mut writer)
     .unwrap();

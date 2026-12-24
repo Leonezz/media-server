@@ -185,8 +185,10 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                 }
                 for ev in poll.moqt_events {
                     if let MoqtSessionEvent::SubscribeRequested { request, .. } = ev
-                        && let Some(kind) =
-                            MoqStandardTrackKind::from_track_name(&request.track.name)
+                        && let Some(kind) = request
+                            .track
+                            .name_str()
+                            .and_then(MoqStandardTrackKind::from_track_name)
                         && let Some(moqt) = srv_drv.moqt_mut()
                     {
                         let alias = moqt.accept_subscribe(
