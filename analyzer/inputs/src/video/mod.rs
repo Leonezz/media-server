@@ -2,6 +2,8 @@
 //! reader, syntax, presentation timeline and preview requirements. There
 //! is no process-wide registration or decoder dependency.
 mod av1;
+mod color;
+pub use color::{av1_signal, h26x_signal, indexed_video_color};
 mod demuxed;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 mod nal;

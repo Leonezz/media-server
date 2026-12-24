@@ -48,6 +48,8 @@ pub struct Picture {
     /// RASL needs the preceding GOP. A skipped RASL has no decode start.
     pub decode_start: Option<u32>,
     pub poc: i64,
+    /// VUI of the SPS used by this picture's first slice.
+    pub video_signal: Option<codec_h26x::VideoSignal>,
     pub temporal_id: u8,
     /// Reference status within this temporal sub-layer. A higher temporal
     /// sub-layer can still reference a sub-layer non-reference picture.
@@ -274,6 +276,7 @@ impl PictureTracker {
             self.dpb = next;
         }
         Ok(Picture {
+            video_signal: sps.vui.video_signal,
             pps_id: first.pps_id,
             decode_start: if ty.is_rasl() {
                 seq.previous_irap

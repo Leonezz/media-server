@@ -19,6 +19,12 @@ fn decode(bytes: impl Into<Bytes>, format: InputFormat) -> DecodedVideoFrame {
     let mut cursor = analyzer_decode::playback().video();
     let state = cursor.decode_frame(&session, id);
     let frame = state.frame().unwrap().clone();
+    let indexed = analyzer_inputs::indexed_video_color(&session, id).unwrap_or_default();
+    assert_eq!(
+        indexed,
+        frame.color.coded(),
+        "display and native must use the active colour description"
+    );
     let thumb = cursor.decode_thumbnail(&session, id, || false);
     let rgba = frame.to_rgba(ChannelView::Rgb);
     assert_eq!(rgba, thumb.frame().unwrap().to_rgba(ChannelView::Rgb));

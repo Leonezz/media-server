@@ -98,6 +98,22 @@ pub struct Sps {
 }
 
 impl Sps {
+    /// Video signal attached to this sequence, independent of pixel decoding.
+    pub fn video_signal(&self) -> Option<codec_h26x::VideoSignal> {
+        let signal = self
+            .vui_parameters
+            .as_ref()
+            .and_then(|vui| vui.video_signal_type.as_ref());
+        signal.map(|v| codec_h26x::VideoSignal {
+            full_range: v.video_full_range_flag,
+            colour: v.colour_description.map(|c| codec_h26x::ColourDescription {
+                primaries: c.colour_primaries,
+                transfer: c.transfer_characteristics,
+                matrix: c.matrix_coefficients,
+            }),
+        })
+    }
+
     pub fn frame_mbs_only(&self) -> bool {
         self.frame_mbs_only_flag
     }

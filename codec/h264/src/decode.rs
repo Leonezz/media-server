@@ -227,19 +227,7 @@ impl Decoder {
             return Err(DecodeError::MultiplePictures);
         }
         let geometry = Geometry::from_sps(first.sps)?;
-        let signal = first
-            .sps
-            .vui_parameters
-            .as_ref()
-            .and_then(|vui| vui.video_signal_type.as_ref());
-        let video_signal = signal.map(|v| codec_h26x::VideoSignal {
-            full_range: v.video_full_range_flag,
-            colour: v.colour_description.map(|c| codec_h26x::ColourDescription {
-                primaries: c.colour_primaries,
-                transfer: c.transfer_characteristics,
-                matrix: c.matrix_coefficients,
-            }),
-        });
+        let video_signal = first.sps.video_signal();
         if slices.len() > geometry.count() {
             return Err(Invalid("slice count exceeds macroblocks"));
         }

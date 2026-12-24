@@ -25,6 +25,8 @@ pub struct Picture {
     pub prediction_poc: i64,
     /// PicOrderCnt after decoded reference picture marking.
     pub poc: i64,
+    /// VUI of the SPS used by this picture's first slice.
+    pub video_signal: Option<codec_h26x::VideoSignal>,
     pub is_reference: bool,
     /// Applied once for the whole picture, after construction of every list.
     pub marking: RefMarking,
@@ -180,6 +182,7 @@ impl PictureTracker {
         // Every slice must see the same pre-picture DPB. Apply MMCO only once.
         self.dpb.mark(&first, sps, poc, id)?;
         Ok(Picture {
+            video_signal: sps.video_signal(),
             frame_num: first.frame_num,
             prediction_poc,
             poc,

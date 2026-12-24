@@ -449,6 +449,7 @@ mod tests {
 
     fn picture() -> PictureReferences {
         PictureReferences {
+            color: None,
             dpb: Default::default(),
             poc: 2,
             details: PictureDetails::FrameNumber {

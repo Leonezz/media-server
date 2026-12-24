@@ -1648,6 +1648,7 @@ mod block_tests {
         };
         block.motion = [Some(mv), Some(mv)];
         let picture = PictureReferences {
+            color: None,
             dpb: Default::default(),
             poc: 2,
             details: PictureDetails::FrameNumber {

@@ -301,6 +301,7 @@ impl Tracker {
                     })
                     .collect();
                 Ok(PictureReferences {
+                    color: picture.video_signal.map(crate::h26x_signal),
                     poc: picture.poc,
                     dpb: DpbTransition::capture(
                         previous,
@@ -366,6 +367,7 @@ impl Tracker {
                     })
                     .collect();
                 Ok(PictureReferences {
+                    color: picture.video_signal.map(crate::h26x_signal),
                     poc: picture.poc,
                     dpb: DpbTransition::capture(
                         previous,

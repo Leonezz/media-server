@@ -6,14 +6,8 @@ use analyzer_playback::{
 };
 
 pub(super) fn h26x_color(signal: Option<codec_h26x::VideoSignal>) -> ColorConversion {
-    let description = signal.and_then(|s| s.colour);
     ColorConversion::new(
-        analyzer_core::VideoColor {
-            primaries: description.map(|c| c.primaries.into()),
-            transfer: description.map(|c| c.transfer.into()),
-            matrix: description.map(|c| c.matrix.into()),
-            full_range: signal.map(|s| s.full_range),
-        },
+        signal.map(analyzer_inputs::h26x_signal).unwrap_or_default(),
         DefaultMatrix::Bt709,
     )
 }

@@ -20,6 +20,8 @@ pub enum ReferenceTarget {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PictureReferences {
+    /// Signal from this picture's active sequence, without display defaults.
+    pub color: Option<crate::VideoColor>,
     pub poc: i64,
     pub details: PictureDetails,
     /// Relative to this picture’s temporal sub-layer, where present.
