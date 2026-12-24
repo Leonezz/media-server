@@ -1,3 +1,5 @@
+use crate::commands::transaction_key;
+
 use super::*;
 
 impl RtmpS2CCommands {
@@ -18,8 +20,8 @@ impl RtmpS2CCommands {
 
         if (cmd_name == s2c_command_names::RESULT || cmd_name == s2c_command_names::ERROR)
             && let Ok(Some(tx_f64)) = Value::read_number(&mut peek, version)
-            && tx_f64 >= 0.0
-            && let Some(&expected_kind) = pending_txs.get(&(tx_f64.round() as u64))
+            && let Some(key) = transaction_key(tx_f64)
+            && let Some(&expected_kind) = pending_txs.get(&key)
         {
             return Self::decode_with(reader, (version, expected_kind));
         }
@@ -50,7 +52,7 @@ impl WireInspectWith<Version> for RtmpS2CCommands {
 
         let third_obj = optional_object(reader, version)?;
 
-        if is_result_or_error && (tx_id - 1.0).abs() < f64::EPSILON && third_obj.is_some() {
+        if is_result_or_error && tx_id == 1.0 && third_obj.is_some() {
             let information = optional_value(reader, version)?;
             return Ok(RtmpS2CCommands::Connect(ConnectCommandResponse {
                 success: cmd_name == s2c_command_names::RESULT,

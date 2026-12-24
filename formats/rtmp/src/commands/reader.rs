@@ -180,6 +180,31 @@ mod tests {
     }
 
     #[test]
+    fn transaction_just_below_one_is_not_a_connect_reply() {
+        use tokio_util::bytes::Bytes;
+        use wire_codec::{BitHit, BitPos, SyntaxValue};
+
+        // AMF0 _error, the f64 immediately below 1, and an empty command object.
+        let input =
+            Bytes::from_static(b"\x02\0\x06_error\0\x3f\xef\xff\xff\xff\xff\xff\xff\x03\0\0\x09");
+        let id = 1.0_f64.next_down();
+        let command = RtmpS2CCommands::decode_with_exact(input.clone(), Version::Amf0).unwrap();
+        let report = RtmpS2CCommands::inspect_bytes_with(input.clone(), Version::Amf0);
+        assert!(report.tree.diagnostics.is_empty());
+        for parsed in [command, report.parsed.unwrap()] {
+            assert!(matches!(parsed, RtmpS2CCommands::Call(reply) if reply.transaction_id == id));
+        }
+        let node = report.tree.find_by_path("number").unwrap();
+        assert_eq!(node.value, SyntaxValue::Float(id));
+        assert_eq!(node.span.byte_range(), 10..18);
+        assert_eq!(&input[node.span.byte_range()], &id.to_be_bytes());
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::from_byte(10)),
+            BitHit::Node(node.id)
+        );
+    }
+
+    #[test]
     fn large_connect_response_over_2048_bytes_and_optional_fields_inspect_cleanly() {
         let mut buf = BytesMut::new();
         let mut bw = ByteWriter::new(&mut buf);
