@@ -342,3 +342,49 @@ fn quicktime_mp4a_configuration_inside_wave_stays_in_its_own_child() {
     input[79] = b'v';
     assert!(SampleDescriptionBox::decode_exact(Bytes::from(input)).is_err());
 }
+
+#[test]
+fn quicktime_alias_entries_are_local_only_for_an_explicit_empty_self_reference() {
+    use mp4_formats::boxes::DataReferenceBox;
+    for (word, payload, local) in [
+        (1u32, &[][..], true),
+        (0, b"external", false),
+        (1, b"alias", false),
+        (3, b"", false),
+        (0x01000001, b"", false),
+    ] {
+        let input = Bytes::from(
+            [
+                &b"\0\0\0\0\0\0\0\x01"[..],
+                &(12 + payload.len() as u32).to_be_bytes(),
+                b"alis",
+                &word.to_be_bytes(),
+                payload,
+            ]
+            .concat(),
+        );
+        let r = DataReferenceBox::inspect_bytes(input.clone());
+        let data = r.parsed.unwrap();
+        assert_eq!(data, DataReferenceBox::decode_exact(input.clone()).unwrap());
+        assert_eq!(data.entries[0].is_self_contained(), local);
+        assert_eq!(data.encode_to_bytes().unwrap(), input);
+        coverage(&r.tree, input.len());
+        field(
+            &r.tree,
+            "entries[0].box_payload.alias.full_header.flags",
+            17,
+            3,
+            SyntaxValue::UInt((word & 0xffffff).into()),
+        );
+        if !payload.is_empty() {
+            let node = r
+                .tree
+                .find_by_path("entries[0].box_payload.alias.record")
+                .unwrap();
+            assert_eq!(&input[node.span.byte_range()], payload);
+        }
+    }
+    let short = Bytes::from_static(b"\0\0\0\0\0\0\0\x01\0\0\0\x0balis\0\0\0");
+    assert!(DataReferenceBox::decode_exact(short.clone()).is_err());
+    assert!(DataReferenceBox::inspect_bytes(short).parsed.is_err());
+}

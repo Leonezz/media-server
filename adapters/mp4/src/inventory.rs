@@ -334,10 +334,11 @@ pub(crate) fn local_data(track: &TrackBox, entry: &SampleEntry) -> bool {
     };
     match &track.mdia.minf.dinf {
         None => index == 1,
-        Some(dinf) => matches!(
-            dinf.dref.entries.get(usize::from(slot)),
-            Some(mp4_formats::boxes::DataReferenceEntry::Url(url)) if url.is_self_contained()
-        ),
+        Some(dinf) => dinf
+            .dref
+            .entries
+            .get(usize::from(slot))
+            .is_some_and(|entry| entry.is_self_contained()),
     }
 }
 

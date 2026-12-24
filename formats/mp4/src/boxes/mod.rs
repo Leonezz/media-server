@@ -28,7 +28,8 @@ pub use container::{
     UserDataBox,
 };
 pub use dinf::{
-    DataEntryUrlBox, DataEntryUrnBox, DataInformationBox, DataReferenceBox, DataReferenceEntry,
+    DataEntryAliasBox, DataEntryUrlBox, DataEntryUrnBox, DataInformationBox, DataReferenceBox,
+    DataReferenceEntry,
 };
 pub use elst::{EditListBox, EditListEntry};
 pub use fragment::{

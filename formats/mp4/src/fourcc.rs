@@ -49,6 +49,7 @@ impl FourCC {
     pub const HMHD: Self = Self(*b"hmhd");
     pub const DINF: Self = Self(*b"dinf");
     pub const DREF: Self = Self(*b"dref");
+    pub const ALIS: Self = Self(*b"alis");
     pub const URL_: Self = Self(*b"url ");
     pub const URN_: Self = Self(*b"urn ");
     pub const STBL: Self = Self(*b"stbl");
