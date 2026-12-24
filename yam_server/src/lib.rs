@@ -488,7 +488,7 @@ fn announce_ready(mut output: impl io::Write, endpoints: &str) {
 fn record_shutdown_error(result: &mut AppResult<()>, stage: &'static str, error: AppError) {
     if result.is_ok() {
         *result = Err(error);
-    } else {
+    } else if !error.already_reported() {
         log_failure!(
             WARN,
             "server.shutdown",
@@ -841,6 +841,37 @@ mod tests {
             .with_writer(logs.writer())
             .finish();
         (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[test]
+    fn relay_failure_is_preserved_without_reporting_it_again_at_shutdown() {
+        use stream_center::errors::StreamCenterError;
+        let relay_failure = || {
+            AppError::service(
+                "Relay",
+                "run",
+                stream_relay::ServiceError::Release {
+                    job_id: "ingress".into(),
+                    source: Box::new(stream_relay::RelayError::Close(StreamCenterError::Closed)),
+                },
+            )
+        };
+        let (logs, _guard) = capture_shutdown_logs();
+        let mut result = Ok(());
+        record_shutdown_error(&mut result, "protocols", relay_failure());
+        record_shutdown_error(&mut result, "protocols", relay_failure());
+        let error = result.unwrap_err();
+        assert!(error.already_reported());
+        assert!(yams_diagnostics::find_source::<StreamCenterError>(&error).is_some());
+        assert!(logs.contents().is_empty());
+        assert!(
+            !AppError::service(
+                "Relay",
+                "start",
+                io::Error::from(io::ErrorKind::PermissionDenied)
+            )
+            .already_reported()
+        );
     }
 
     #[test]

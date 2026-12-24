@@ -266,3 +266,59 @@ async fn temporary_remote_publish_collision_recovers_without_replacing_the_incum
     result.unwrap();
     tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
 }
+
+#[tokio::test]
+async fn temporary_rtmp_play_capacity_recovers_after_the_last_slot_is_released() {
+    let center = StreamCenter::with_limits(
+        observability::ObservabilityHub::noop(),
+        stream_center::stream_center::CenterLimits {
+            subscriptions: 1,
+            subscriptions_per_source: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut origin = Node {
+        center: center.handle(),
+        tasks: ServiceTasks::new(center),
+    };
+    let node = Node::new();
+    let url = origin.serve("rtmp", "in").await;
+    let source = origin.publish("in").await;
+    let viewer = origin
+        .center
+        .subscribe(SubscribeRequest::same_publication(
+            PlayProtocol::RTMP,
+            source.key().clone(),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    let plan = RelayPlan::try_new(vec![(
+        "ingest".into(),
+        Transfer::Pull(Pull::try_new(&url, stream("out")).unwrap()),
+    )])
+    .unwrap();
+    let service = RelayService::new(node.center.clone(), plan);
+    let mut status = service.watch("ingest").unwrap();
+    let stop = CancellationToken::new();
+    let exercise = async {
+        feed_until(&source, async {
+            let rejected = wait(&mut status, JobPhase::Backoff).await;
+            assert_eq!(rejected.last_error, Some("rtmp.play_busy"));
+            viewer.close().await.unwrap();
+            node.verify_media().await;
+            assert!(wait(&mut status, JobPhase::Delivering).await.attempts >= 2);
+        })
+        .await;
+        stop.cancel();
+    };
+    let (result, ()) = timeout(LIMIT * 2, async {
+        tokio::join!(service.run_until(stop.clone()), exercise)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    source.close().await.unwrap();
+    tokio::join!(origin.tasks.shutdown(), node.tasks.shutdown());
+}

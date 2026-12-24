@@ -427,10 +427,7 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
             .unwrap_err();
         assert!(matches!(
             err,
-            RtmpClientError::CommandRejected {
-                stage: "play",
-                code: "NetStream.Play.StreamNotFound",
-            }
+            RtmpClientError::PlayNotFound { stage: "play" }
         ));
     }
 

@@ -75,13 +75,15 @@ async fn async_main(config: yam_server::config::AppConfig) {
     let obs_hub = ObservabilityHub::with_defaults();
     let outcome = yam_server::app_run_with_observability(config, obs_hub).await;
     if let Err(error) = &outcome {
-        log_failure!(
-            ERROR,
-            "server.run",
-            error,
-            error.reason(),
-            "Media server terminated unexpectedly"
-        );
+        if !error.already_reported() {
+            log_failure!(
+                ERROR,
+                "server.run",
+                error,
+                error.reason(),
+                "Media server terminated unexpectedly"
+            );
+        }
         crate::logger::stderr(format_args!(
             "media server failed: {}",
             error.public_message()
