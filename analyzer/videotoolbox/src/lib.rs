@@ -9,13 +9,15 @@ mod surface;
 #[cfg(test)]
 mod tests;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use analyzer_core::{AnalysisSession, FrameId};
 use analyzer_playback::display::{DisplayBackend, DisplayBounds, DisplaySurface};
 use yams_diagnostics::{Diagnostic, Reason, log_failure, reason};
 
-use analyzer_display_source::{Configuration, Position, Replay, Request, independent_dimensions};
+use analyzer_display_source::{
+    Position, REPLAY_TIMEOUT, Replay, ReplayCooldown, Request, prefer_native_cold_still,
+};
 use decoder::Decoder;
 
 pub fn create() -> Box<dyn DisplayBackend> {
@@ -86,18 +88,12 @@ impl Diagnostic for Failure {
 struct Renderer {
     active: Option<(Position, Decoder)>,
     converter: Option<metal::Converter>,
-    retry: Option<(Configuration, Instant)>,
+    cooldown: ReplayCooldown,
 }
 
 impl DisplayBackend for Renderer {
     fn prefer_native_still(&self, session: &AnalysisSession, record: FrameId) -> bool {
-        // The cost of a new VideoToolbox session and Metal pipeline can
-        // exceed native decoding for an isolated small key picture.
-        const MAX_STILL_PIXELS: u64 = 640 * 360;
-        self.active.is_none()
-            && independent_dimensions(session, record)
-                .and_then(|(w, h)| w.checked_mul(h))
-                .is_some_and(|area| (1..=MAX_STILL_PIXELS).contains(&area))
+        self.active.is_none() && prefer_native_cold_still(session, record)
     }
 
     fn render(
@@ -109,27 +105,22 @@ impl DisplayBackend for Renderer {
     ) -> Option<DisplaySurface> {
         let request = Request::new(session, record)?;
         let now = Instant::now();
-        if self
-            .retry
-            .is_some_and(|(key, retry)| key == request.key() && now < retry)
-        {
+        if self.cooldown.blocked(request.key(), now) {
             return None;
         }
         let replay = request.plan(
             self.active.as_ref().map(|(position, _)| *position),
             cancelled,
         )?;
-        let deadline = now + Duration::from_secs(2);
+        let deadline = now + REPLAY_TIMEOUT;
         match self.replay(&request, replay, bounds, deadline, cancelled) {
             Ok(surface) => {
-                self.retry = None;
+                self.cooldown.succeeded();
                 Some(surface)
             }
             Err(Failure::Cancelled) => None,
             Err(error) => {
-                // Allow a busy hardware decoder to recover. One cooldown per
-                // cursor also bounds retry and diagnostic volume on long clips.
-                self.retry = Some((request.key(), Instant::now() + Duration::from_secs(5)));
+                self.cooldown.failed(request.key(), Instant::now());
                 log_failure!(
                     WARN,
                     "analyzer.display.videotoolbox",

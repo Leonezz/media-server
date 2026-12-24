@@ -1,5 +1,5 @@
 //! Select an exact display and its bounded decode-order replay from an index.
-//! Only source records and configuration facts live here. Each backend owns
+//! Shared limits apply to attempts with the same configuration. Each backend owns
 //! its device, compressed-buffer lifetime and output verification.
 use analyzer_core::{
     AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, SampleBinding, SourceId,
@@ -9,10 +9,13 @@ use analyzer_inputs::{DecoderParameters, codecs};
 use analyzer_playback::MAX_ANALYSIS_RECORDS;
 
 mod description;
+mod h26x;
+mod limits;
 pub use description::{Description, RequiredOutput};
+pub use h26x::{H26x420, H26xProfile, prefer_native_cold_still};
 
-const MAX_SAMPLE: usize = 16 << 20;
-const MAX_REPLAY_BYTES: usize = 64 << 20;
+use limits::MAX_SAMPLE;
+pub use limits::{MAX_REPLAY_BYTES, REPLAY_TIMEOUT, ReplayCooldown};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Reuse identity for one indexed source, track, configuration and output.
@@ -47,6 +50,13 @@ pub struct Sample<'a> {
     pub dts: Option<i64>,
 }
 
+impl Sample<'_> {
+    // All samples have already been bounded by the initial plan.
+    fn len(&self) -> usize {
+        self.bytes.len() + self.prefix.as_ref().map_or(0, |p| p.len())
+    }
+}
+
 #[derive(Clone, Copy)]
 /// A backend may reuse this position after it has submitted the full replay.
 pub struct Position {
@@ -71,43 +81,6 @@ fn intact(frame: &MediaFrame) -> bool {
 /// Bound both individual dimensions and the total output allocation.
 pub fn valid_size(width: i32, height: i32) -> bool {
     (1..=8192).contains(&width) && (1..=8192).contains(&height) && width * height <= 8192 * 4320
-}
-
-/// Source dimensions for a key picture with an independent AVC or HEVC
-/// decode boundary. Backends decide how the cold-start cost affects routing.
-pub fn independent_dimensions(session: &AnalysisSession, id: FrameId) -> Option<(u64, u64)> {
-    let frame = session.frame(id)?;
-    if frame.kind != FrameKind::VideoKey {
-        return None;
-    }
-    let picture = session.picture_references(id)?;
-    match frame.codec.id()? {
-        codecs::AVC_ID => {
-            let first = picture.slices.first()?.sub_unit_id;
-            let nal = session
-                .source
-                .as_slice()
-                .get(session.sub_unit(first)?.byte_range.clone())?;
-            let (header, sps) = session.avc_parameter_sets(first)?.parse_slice(nal).ok()?;
-            header.idr_pic_id?;
-            Some((sps.get_video_width(), sps.get_video_height()))
-        }
-        codecs::HEVC_ID => {
-            let PictureDetails::ReferenceSet {
-                decode_start: Some(anchor),
-                ..
-            } = picture.details
-            else {
-                return None;
-            };
-            if anchor != id {
-                return None;
-            }
-            let sps = session.hevc_decoder_parameters(id)?.sequence;
-            Some((sps.cropped_width().into(), sps.cropped_height().into()))
-        }
-        _ => None,
-    }
 }
 
 impl<'a> Request<'a> {
@@ -206,6 +179,52 @@ impl<'a> Request<'a> {
             prores,
             target,
         })
+    }
+
+    /// Extend a cold replay by a bounded number of pictures for backends
+    /// that must drain delayed outputs. Never prefetch beyond a new random
+    /// access point, a change in binding or the original replay budgets.
+    pub fn batch(
+        &self,
+        following: usize,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<Sample<'a>>> {
+        let Replay {
+            mut samples,
+            mut position,
+            ..
+        } = self.plan(None, cancelled)?;
+        let mut remaining = samples
+            .iter()
+            .try_fold(MAX_REPLAY_BYTES, |bytes, s| bytes.checked_sub(s.len()))?;
+        let ids = self.session.track_frames(self.key.track);
+        let next = ids.partition_point(|&id| id <= self.target);
+        let count = following.min(MAX_ANALYSIS_RECORDS.saturating_sub(samples.len()));
+        let end = next.saturating_add(count).min(ids.len());
+        for &id in ids.range(next..end) {
+            if cancelled() {
+                return None;
+            }
+            let Some(request) = Self::new(self.session, id) else {
+                break;
+            };
+            if request.key != self.key || request.anchor != self.anchor {
+                break;
+            }
+            let Some(replay) = request.plan(Some(position), cancelled) else {
+                break;
+            };
+            if !replay.resume || replay.samples.len() != 1 {
+                break;
+            }
+            let Some(bytes) = remaining.checked_sub(replay.samples[0].len()) else {
+                break;
+            };
+            remaining = bytes;
+            position = replay.position;
+            samples.extend(replay.samples);
+        }
+        (!cancelled()).then_some(samples)
     }
 
     /// Check the complete replay before submitting its first sample. An

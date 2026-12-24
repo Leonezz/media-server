@@ -237,3 +237,101 @@ fn prores_replay_preserves_stored_bytes_and_reopens_for_alpha() {
     assert!(Request::new(&prores_samples(b"apcn", 160), FrameId(0)).is_none());
     assert!(Request::new(&prores_samples(b"ap4h", 161), FrameId(0)).is_none());
 }
+
+#[test]
+fn the_portable_420_description_uses_the_bound_parameter_bytes() {
+    let mp4 = Inputs::from_bytes(
+        "clip.mp4",
+        include_bytes!("support/contradict.mp4").as_slice().into(),
+        None,
+    )
+    .unwrap();
+    let mkv = matroska_hevc();
+    let a = Request::new(&mp4, FrameId(1)).unwrap().h26x_420().unwrap();
+    let b = Request::new(&mkv, FrameId(1)).unwrap().h26x_420().unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.depth, 10);
+    assert_eq!(
+        a.initialization,
+        mp4.source
+            .slice(mp4.frames[0].payload_range.clone())
+            .unwrap()
+    );
+    assert_eq!(
+        a.initialization,
+        mkv.source
+            .slice(mkv.frames[0].payload_range.clone())
+            .unwrap()
+    );
+    let vp9 = Inputs::from_bytes(
+        "clip.mp4",
+        include_bytes!("../../decode/tests/vp9-422.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
+    assert!(Request::new(&vp9, FrameId(1)).unwrap().h26x_420().is_none());
+}
+
+#[test]
+fn prefetch_keeps_the_replay_prefix_and_stops_before_an_ineligible_sample() {
+    let mut session = Inputs::from_bytes(
+        "movie.mp4",
+        include_bytes!("../../decode/tests/vp9-422.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
+    let ids = |s: &analyzer_core::AnalysisSession, id, following| {
+        Some(
+            Request::new(s, FrameId(id))?
+                .batch(following, &mut || false)?
+                .into_iter()
+                .map(|unit| unit.id.0)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(ids(&session, 1, 0).unwrap(), [1]);
+    assert_eq!(ids(&session, 1, 2).unwrap(), [1, 2, 3]);
+    assert_eq!(ids(&session, 2, 1).unwrap(), [1, 2, 3]);
+    let mut polls = 0;
+    assert!(
+        Request::new(&session, FrameId(1))
+            .unwrap()
+            .batch(2, &mut || {
+                polls += 1;
+                polls > 2
+            })
+            .is_none()
+    );
+    session.frames[2].is_corrupted = true;
+    assert_eq!(ids(&session, 1, usize::MAX).unwrap(), [1]);
+    assert!(ids(&session, 3, 1).is_none());
+    let mkv = matroska_hevc();
+    assert_eq!(ids(&mkv, 1, usize::MAX).unwrap(), [1]);
+    assert_eq!(ids(&mkv, 3, usize::MAX).unwrap(), [3]);
+}
+
+#[test]
+fn a_device_failure_defers_only_the_same_replay_configuration() {
+    use analyzer_display_source::ReplayCooldown;
+    use std::time::{Duration, Instant};
+
+    let mut session = matroska_hevc();
+    let key = |s: &analyzer_core::AnalysisSession, id| Request::new(s, FrameId(id)).unwrap().key();
+    let first = key(&session, 1);
+    let now = Instant::now();
+    let mut cooldown = ReplayCooldown::default();
+    assert!(!cooldown.blocked(first, now));
+    cooldown.failed(first, now);
+    assert!(cooldown.blocked(first, now));
+    assert!(!cooldown.blocked(first, now + Duration::from_secs(5)));
+    assert!(!cooldown.blocked(key(&session, 3), now));
+    assert!(!cooldown.blocked(key(&matroska_hevc(), 1), now));
+    session.revision += 1;
+    assert!(!cooldown.blocked(key(&session, 1), now));
+    cooldown.succeeded();
+    assert!(!cooldown.blocked(first, now));
+}
