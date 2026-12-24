@@ -32,8 +32,25 @@ pub(crate) mod vp;
 /// Colour information belongs to the sample's actual description, even
 /// when another description of its track is now active.
 pub fn video_color(session: &crate::AnalysisSession, id: FrameId) -> Option<crate::VideoColor> {
+    use self::matroska::MatroskaSession;
     use self::mp4::MovieInventory;
-    session.mp4_description(id)?.color
+    if let Some(desc) = session.mp4_description(id) {
+        return desc.color;
+    }
+    let video = session.matroska_track(session.frame(id)?.track_id)?.video?;
+    let color = video.colour?;
+    Some(crate::VideoColor {
+        primaries: u16::try_from(color.primaries).ok(),
+        transfer: u16::try_from(color.transfer).ok(),
+        matrix: u16::try_from(color.matrix).ok(),
+        // RFC 9559 §5.1.4.1.28.25. Unspecified and matrix-defined
+        // ranges do not assert either of the two explicit values.
+        full_range: match color.range {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        },
+    })
 }
 
 /// Opaque container state shared by an ingest draft and its published snapshots.

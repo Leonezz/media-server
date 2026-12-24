@@ -501,7 +501,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 各编码的预览与下钻范围如下。
 
-- [硬件预览](../analyzer/videotoolbox/src/lib.rs)　macOS 桌面端对可定位的 MP4 视频样本尝试 VideoToolbox 硬解和 Metal 转色、缩放。支持范围取决于设备、码流配置和实际输出平面。播放和缩略图只接收已确认帧号的 BGRA 图像。暂停检查优先用原生解码，只有硬件能出图时会标记“仅显示画面”。遇到不支持的采样、色彩转换或硬件故障时会尝试原生解码。可用 `cargo build -p analyzer-gpui --no-default-features` 构建不含硬解后端的桌面端。
+- [硬件预览](../analyzer/videotoolbox/src/lib.rs)　macOS 桌面端对可定位的 MP4、Matroska 和 WebM 视频样本尝试 VideoToolbox 硬解和 Metal 转色、缩放。支持范围取决于设备、码流配置和实际输出平面。播放和缩略图只接收已确认帧号的 BGRA 图像。暂停检查优先用原生解码，只有硬件能出图时会标记“仅显示画面”。遇到不支持的采样、色彩转换或硬件故障时会尝试原生解码。可用 `cargo build -p analyzer-gpui --no-default-features` 构建不含硬解后端的桌面端。
 
 - [色彩和动态范围](../analyzer/playback/src/color.rs)　原生预览、RGB 取样、缩略图和 PNG 共用色彩转换。BT.2020 PQ / HLG 按 1,000 cd/m² 参考峰值映射到 100 cd/m² 的 SDR 预览，超出参考峰值的高光会截断。支持 BT.2020 SDR 和 Display P3 转 sRGB，超出目标色域的颜色会裁剪。恒定亮度 BT.2020、ICtCp 或不完整的 HDR 声明只给出近似预览。分量值、直方图和重建证据保留原始精度。
 

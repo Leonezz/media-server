@@ -270,6 +270,24 @@ fn preroll_and_invisible_blocks_stay_decodable_but_are_skipped_on_the_presentati
 }
 
 #[test]
+fn colour_declarations_preserve_the_difference_between_explicit_and_matrix_defined_range() {
+    for (value, expected) in [(0, None), (1, Some(false)), (2, Some(true)), (3, None)] {
+        let mut video = b"\xb0\x81\x40\xba\x81\x40".to_vec();
+        let mut color = b"\x55\xb1\x81\x09\x55\xba\x81\x12\x55\xbb\x81\x09\x55\xb9\x81".to_vec();
+        color.push(value);
+        video.extend(element(&[0x55, 0xb0], &color));
+        let t = tracks(&entry(1, 1, b"V_VP9", &element(&[0xe0], &video)));
+        let session = open(&[&t, CLUSTER, b"\xe7\x80", &block(b"\x81\0\0\x80raw")]).unwrap();
+        let signal = crate::ingest::video_color(&session, FrameId(0)).unwrap();
+        assert_eq!(signal.full_range, expected);
+        assert_eq!(
+            (signal.primaries, signal.transfer, signal.matrix),
+            (Some(9), Some(18), Some(9))
+        );
+    }
+}
+
+#[test]
 fn unsupported_transforms_and_bad_private_bytes_do_not_hide_other_tracks() {
     use crate::TrackCapabilityReason;
     let compressed = element(&[0x62, 0x40], b"\x50\x34\x88\x42\x54\x81\x03\x42\x55\x81!");

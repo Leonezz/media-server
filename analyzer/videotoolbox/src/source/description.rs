@@ -1,0 +1,161 @@
+//! Prepare a platform description from indexed input. Preserve original
+//! sample entries and codec records, including configuration changes.
+use std::borrow::Cow;
+
+use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, SampleBinding, VideoColor};
+use analyzer_inputs::{
+    MatroskaSession, Movie, MovieInventory, codecs, ingest::mp4::Mp4DescriptionStatus,
+};
+
+const MAX_ENTRY: usize = 1 << 20;
+
+fn configuration<'a>(
+    session: &'a AnalysisSession,
+    frame: &MediaFrame,
+    binding: SampleBinding,
+) -> Option<&'a MediaFrame> {
+    let config = session.frame(binding.configuration?)?;
+    (config.track_id == frame.track_id
+        && config.kind == FrameKind::Config
+        && config.codec == frame.codec
+        && !config.is_corrupted
+        && !config.is_error_propagated)
+        .then_some(config)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Derived {
+    pub(super) keyframe: FrameId,
+    pub(super) color: VideoColor,
+}
+
+/// CoreMedia accepts a complete ISO sample entry or a codec-specific
+/// initialization record and dimensions. Keep the original declaration
+/// intact in each case. Matroska has no ISO sample-entry header.
+pub(crate) enum Description<'a> {
+    Iso(&'a [u8]),
+    Private {
+        atom: &'static str,
+        data: Cow<'a, [u8]>,
+        derived: Option<Derived>,
+        width: i32,
+        height: i32,
+    },
+}
+
+impl<'a> Description<'a> {
+    pub(super) fn resolve(
+        session: &'a AnalysisSession,
+        frame: &MediaFrame,
+        binding: SampleBinding,
+        anchor: FrameId,
+    ) -> Option<([u8; 4], Self)> {
+        if let Some(description) = session.mp4_description(frame.id) {
+            let config = configuration(session, frame, binding)?;
+            if description.status != Mp4DescriptionStatus::Supported
+                || description.codec != frame.codec
+                || !(1..=MAX_ENTRY).contains(&description.range.len())
+                || description.record.as_ref()? != &config.payload_range
+            {
+                return None;
+            }
+            let entry = session.source.as_slice().get(description.range.clone())?;
+            return Some((description.format, Self::Iso(entry)));
+        }
+        let sample = session.matroska_sample(frame.id)?;
+        let video = session.matroska_track(frame.track_id)?.video?;
+        let width = i32::try_from(video.width).ok()?;
+        let height = i32::try_from(video.height).ok()?;
+        if video.alpha_mode != 0 || !crate::media::valid_size(width, height) {
+            return None;
+        }
+        // A WebM VP9 feature list is not a vpcC box. Read only the
+        // proven keyframe and keep this configuration local to its GOP.
+        if frame.codec == codecs::VP9 && binding.configuration.is_none() {
+            let key = session.frame(anchor)?;
+            if key.track_id != frame.track_id
+                || key.kind != FrameKind::VideoKey
+                || session.sample_binding(key) != binding
+                || !super::intact(key)
+            {
+                return None;
+            }
+            let bytes = session.sample_bytes(key, super::MAX_SAMPLE).ok()?;
+            let init = analyzer_inputs::Vp9Restart::from_keyframe(&bytes)?;
+            if init.width != width as u32 || init.height != height as u32 {
+                return None;
+            }
+            return Some((
+                *b"vp09",
+                Self::Private {
+                    atom: "vpcC",
+                    data: Cow::Owned(init.vpcc),
+                    width,
+                    height,
+                    derived: Some(Derived {
+                        keyframe: anchor,
+                        color: init.signal,
+                    }),
+                },
+            ));
+        }
+        let config = configuration(session, frame, binding)?;
+        if !(1..=MAX_ENTRY).contains(&config.payload_range.len()) {
+            return None;
+        }
+        let (format, atom) = match frame.codec.id()? {
+            codecs::AVC_ID if sample.length_size.is_some() => (*b"avc1", "avcC"),
+            codecs::HEVC_ID if sample.length_size.is_some() => (*b"hvc1", "hvcC"),
+            codecs::AV1_ID => (*b"av01", "av1C"),
+            _ => return None,
+        };
+        let data = session
+            .source
+            .as_slice()
+            .get(config.payload_range.clone())?;
+        Some((
+            format,
+            Self::Private {
+                atom,
+                data: Cow::Borrowed(data),
+                derived: None,
+                width,
+                height,
+            },
+        ))
+    }
+
+    pub(super) fn derived(&self) -> Option<Derived> {
+        match self {
+            Self::Private { derived, .. } => *derived,
+            Self::Iso(_) => None,
+        }
+    }
+
+    pub(super) fn timestamps(
+        &self,
+        session: &AnalysisSession,
+        id: FrameId,
+    ) -> Option<(i64, Option<i64>)> {
+        match self {
+            Self::Iso(_) => {
+                let record = session.mp4_record(id)?;
+                if record.status != Mp4DescriptionStatus::Supported || record.clock().is_none() {
+                    return None;
+                }
+                Some((
+                    i64::try_from(record.pts_ns).ok()?,
+                    Some(i64::try_from(record.dts_ns).ok()?),
+                ))
+            }
+            Self::Private { .. } => {
+                session.matroska_sample(id)?;
+                let time = session.frame_time(id)?;
+                if time.numerator != 1 || time.denominator != 1_000_000_000 {
+                    return None;
+                }
+                Some((i64::try_from(time.elapsed_ticks).ok()?, None))
+            }
+        }
+    }
+}

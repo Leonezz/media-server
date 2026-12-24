@@ -168,3 +168,33 @@ impl AccessUnits for Reader {
         Outcome::new(kind, parsed.is_err())
     }
 }
+
+/// A VP9 keyframe can initialize a decoder without an out-of-band codec
+/// record. This synthesized record is only for decoder startup. It is not
+/// a configuration frame and has no source coordinates in the recording.
+pub struct Vp9Restart {
+    pub width: u32,
+    pub height: u32,
+    pub signal: analyzer_core::VideoColor,
+    pub vpcc: Vec<u8>,
+}
+
+impl Vp9Restart {
+    pub fn from_keyframe(raw: &Bytes) -> Option<Self> {
+        use codec_vp9::config::{VpcCFullBox, inspect_vp9_sample, vpcc_from_vp9_intra_info};
+        use wire_codec::WireEncode;
+
+        let header = inspect_vp9_sample(raw).ok()?;
+        if !header.is_keyframe() {
+            return None;
+        }
+        let intra = header.intra_info()?;
+        let config = vpcc_from_vp9_intra_info(header.profile, intra, None).ok()?;
+        Some(Self {
+            width: intra.width.get(),
+            height: intra.height.get(),
+            signal: super::vp9_signal(intra.color_config, None),
+            vpcc: VpcCFullBox::from(config).encode_to_vec().ok()?,
+        })
+    }
+}

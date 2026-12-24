@@ -18,8 +18,8 @@ mod video;
 pub use builder::SessionBuilder;
 pub use syntax::{HttpPartKind, targets, units};
 pub use video::{
-    AvcUnit, DemuxedVideo, VideoInput, VideoRecord, av1_signal, avc_units, h26x_signal,
-    indexed_video_color,
+    AvcUnit, DemuxedVideo, VideoInput, VideoRecord, Vp9Restart, av1_signal, avc_units, h26x_signal,
+    indexed_video_color, vp9_signal,
 };
 pub mod demo;
 pub use detect::detect_format;

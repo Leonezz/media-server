@@ -21,7 +21,7 @@ objc2-metal = { workspace = true, features = [
     "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePipeline",
     "MTLLibrary", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes",
 ] }
-objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString"] }
 objc2-core-media = { workspace = true, features = ["std", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMFormatDescriptionBridge", "CMSampleBuffer", "CMTime"] }
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "CVMetalTexture", "CVMetalTextureCache", "objc2", "objc2-metal"] }
 objc2-video-toolbox = { workspace = true, features = ["std", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTSession", "VTUtilities", "objc2-core-media", "objc2-core-video"] }

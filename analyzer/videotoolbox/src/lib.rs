@@ -1,4 +1,4 @@
-//! Optional, display-only macOS decoder for indexed MP4 samples.
+//! Optional, display-only macOS decoder for indexed MP4 and Matroska samples.
 #![cfg(target_os = "macos")]
 
 mod decoder;

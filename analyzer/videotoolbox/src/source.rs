@@ -4,12 +4,12 @@ use analyzer_core::{
     AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, SampleBinding, SourceId,
     TrackId, presentation::ActionKind,
 };
-use analyzer_inputs::{
-    DecoderParameters, Movie, MovieInventory, ingest::mp4::Mp4DescriptionStatus,
-};
+use analyzer_inputs::{DecoderParameters, codecs};
 use analyzer_playback::MAX_ANALYSIS_RECORDS;
 
-const MAX_ENTRY: usize = 1 << 20;
+mod description;
+pub(super) use description::Description;
+
 const MAX_SAMPLE: usize = 16 << 20;
 const MAX_REPLAY_BYTES: usize = 64 << 20;
 
@@ -19,13 +19,14 @@ pub(super) struct Configuration {
     revision: u64,
     track: TrackId,
     binding: SampleBinding,
+    derived_at: Option<FrameId>,
     pub format: [u8; 4],
 }
 
 pub(super) struct Request<'a> {
     session: &'a AnalysisSession,
     pub key: Configuration,
-    pub entry: &'a [u8],
+    pub description: Description<'a>,
     pub anchor: FrameId,
     target: FrameId,
 }
@@ -34,7 +35,7 @@ pub(super) struct Sample<'a> {
     pub id: FrameId,
     pub bytes: &'a [u8],
     pub pts: i64,
-    pub dts: i64,
+    pub dts: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,8 +66,12 @@ impl<'a> Request<'a> {
         };
         // Core Video can substitute the container's transfer function even
         // when the coded SPS names a different one. Resolve by record here.
-        let coded =
-            analyzer_inputs::indexed_video_color(self.session, self.target).unwrap_or_default();
+        let coded = self
+            .description
+            .derived()
+            .map(|init| init.color)
+            .or_else(|| analyzer_inputs::indexed_video_color(self.session, self.target))
+            .unwrap_or_default();
         ColorConversion::new(coded, default).with_container(analyzer_inputs::ingest::video_color(
             self.session,
             self.target,
@@ -75,28 +80,13 @@ impl<'a> Request<'a> {
 
     pub fn new(session: &'a AnalysisSession, target: FrameId) -> Option<Self> {
         let frame = session.frame(target)?;
-        let description = session.mp4_description(target)?;
-        if !intact(frame)
-            || description.status != Mp4DescriptionStatus::Supported
-            || description.codec != frame.codec
-            || !(1..=MAX_ENTRY).contains(&description.range.len())
-        {
+        if !intact(frame) || session.presentation().has_display(target) == Some(false) {
             return None;
         }
         let binding = session.sample_binding(frame);
-        let config = session.frame(binding.configuration?)?;
-        if config.track_id != frame.track_id
-            || config.is_corrupted
-            || description.record.as_ref()? != &config.payload_range
-        {
-            return None;
-        }
-        // Supply the complete stsd entry, including colr and clap when present.
-        // Never substitute a different track's configuration or rewrite a sample.
-        let entry = session.source.as_slice().get(description.range.clone())?;
-        let anchor = match &description.format {
-            b"avc1" | b"avc3" => session.nearest_keyframe_before(target)?,
-            b"hvc1" | b"hev1" => {
+        let anchor = match frame.codec.id()? {
+            codecs::AVC_ID => session.nearest_keyframe_before(target)?,
+            codecs::HEVC_ID => {
                 let PictureDetails::ReferenceSet { decode_start, .. } =
                     session.picture_references(target)?.details
                 else {
@@ -104,7 +94,7 @@ impl<'a> Request<'a> {
                 };
                 decode_start?
             }
-            b"av01" | b"vp09" => {
+            codecs::AV1_ID | codecs::VP9_ID => {
                 // Multiple internal actions are fine, multiple outputs are not.
                 let index = session.presentation();
                 let mut displays = index.displays_for_record(target);
@@ -115,17 +105,19 @@ impl<'a> Request<'a> {
             }
             _ => return None,
         };
+        let (format, description) = Description::resolve(session, frame, binding, anchor)?;
         let key = Configuration {
+            derived_at: description.derived().map(|init| init.keyframe),
             source: session.source_id,
             revision: session.revision,
             track: frame.track_id,
             binding,
-            format: description.format,
+            format,
         };
         Some(Self {
             session,
             key,
-            entry,
+            description,
             anchor,
             target,
         })
@@ -168,13 +160,10 @@ impl<'a> Request<'a> {
                 return None;
             }
             let frame = session.frame(id)?;
-            let record = session.mp4_record(id)?;
-            if session.sample_binding(frame) != self.key.binding
-                || record.status != Mp4DescriptionStatus::Supported
-                || record.clock().is_none()
-            {
+            if session.sample_binding(frame) != self.key.binding {
                 return None;
             }
+            let (pts, dts) = self.description.timestamps(session, id)?;
             match &self.key.format {
                 b"avc1" | b"avc3" => {
                     if session.has_multiple_avc_pictures(id)
@@ -218,8 +207,8 @@ impl<'a> Request<'a> {
             samples.push(Sample {
                 id,
                 bytes: session.source.as_slice().get(frame.payload_range.clone())?,
-                pts: i64::try_from(record.pts_ns).ok()?,
-                dts: i64::try_from(record.dts_ns).ok()?,
+                pts,
+                dts,
             });
         }
         if samples.last()?.id != self.target {

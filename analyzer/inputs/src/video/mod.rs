@@ -3,7 +3,8 @@
 //! is no process-wide registration or decoder dependency.
 mod av1;
 mod color;
-pub use color::{av1_signal, h26x_signal, indexed_video_color};
+pub use color::{av1_signal, h26x_signal, indexed_video_color, vp9_signal};
+pub use vp::Vp9Restart;
 mod demuxed;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 mod nal;

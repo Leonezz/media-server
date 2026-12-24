@@ -762,8 +762,12 @@ mapping for the SDR preview. Probes and thumbnails use the same conversion.
 Keep conflicting declarations visible and flag unsupported transforms as
 approximate. Never feed display-mapped RGB into sample or filter analysis.
 
-For MP4 display, resolve the signal at the indexed picture even when the
-platform reports different colour tags. The macOS backend requests 8- or
+For MP4 and Matroska display, resolve the signal at the indexed picture
+even when the platform reports different colour tags. Use the active ISO
+sample entry or Matroska codec record. A VP9 keyframe can initialize
+its own WebM replay without turning a derived vpcC into a source record.
+Matroska uses the signed presentation timestamp and has no implied DTS.
+The macOS backend requests 8- or
 10-bit bi-planar images and holds both Core Video texture views until Metal
 completes the conversion. The GPU writes a size-bounded BGRA image. Only a
 copy of that image crosses the worker boundary. Any failure discards the

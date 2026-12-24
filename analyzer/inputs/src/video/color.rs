@@ -4,6 +4,10 @@ use analyzer_core::{AnalysisSession, FrameId, VideoColor};
 use codec_av1::seq::Av1ColorConfig;
 use codec_common::video::VideoConfig;
 use codec_h26x::VideoSignal;
+use codec_vp9::{
+    config::VpCodecConfigurationRecord,
+    header::{Vp9ColorConfig, Vp9ColorSpace},
+};
 use media_core::MediaFrame;
 
 use crate::{Movie, codecs};
@@ -24,6 +28,40 @@ pub fn av1_signal(color: Av1ColorConfig) -> VideoColor {
         color.transfer_characteristics.as_u8().into(),
         color.matrix_coefficients.as_u8().into(),
         color.color_range,
+    )
+}
+
+pub fn vp9_signal(
+    color: Vp9ColorConfig,
+    config: Option<&VpCodecConfigurationRecord>,
+) -> VideoColor {
+    let (primaries, transfer, matrix) = color.color_space.to_cicp_triplet();
+    // VP9 signals the colour space but has no separate transfer field.
+    // A vpcC can specify PQ or HLG even for a BT.2020 frame header.
+    VideoColor::new(
+        config
+            .map(|c| c.colour_primaries.as_u8())
+            .filter(|&v| v != 2)
+            .unwrap_or(primaries.as_u8())
+            .into(),
+        config
+            .map(|c| c.transfer_characteristics.as_u8())
+            .filter(|&v| v != 2)
+            .unwrap_or(if color.color_space == Vp9ColorSpace::Bt2020 {
+                2
+            } else {
+                transfer.as_u8()
+            })
+            .into(),
+        match color.color_space {
+            Vp9ColorSpace::Unknown => config.map_or(2, |c| c.matrix_coefficients.as_u8()),
+            _ => matrix.as_u8(),
+        }
+        .into(),
+        color.color_space == Vp9ColorSpace::Srgb
+            || config.map_or(color.color_range.is_full_range(), |c| {
+                c.video_full_range_flag
+            }),
     )
 }
 

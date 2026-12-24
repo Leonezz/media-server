@@ -2,16 +2,19 @@
 //! escape a synchronous call, even if a decoder retains compressed samples.
 use std::ptr::{self, NonNull};
 
-use objc2_core_foundation::{CFRetained, CFString, Type};
+use objc2_core_foundation::{CFData, CFDictionary, CFRetained, CFString, Type};
 use objc2_core_media::{
     CMBlockBuffer, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMVideoFormatDescription,
+    CMVideoFormatDescriptionCreate,
     CMVideoFormatDescriptionCreateFromBigEndianImageDescriptionData,
-    CMVideoFormatDescriptionGetDimensions, kCMImageDescriptionFlavor_ISOFamily, kCMTimeInvalid,
+    CMVideoFormatDescriptionGetDimensions,
+    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+    kCMImageDescriptionFlavor_ISOFamily, kCMTimeInvalid,
 };
 
 use super::{
     Failure,
-    source::{Request, Sample},
+    source::{Description, Request, Sample},
 };
 
 pub(super) fn check(operation: &'static str, status: i32) -> Result<(), Failure> {
@@ -33,17 +36,49 @@ pub(super) fn format(
     request: &Request<'_>,
 ) -> Result<CFRetained<CMVideoFormatDescription>, Failure> {
     let mut raw = ptr::null();
-    // SAFETY: The validated stsd range lives through this call. CoreMedia
-    // reads it as const bytes and creates its own format description.
-    let status = unsafe {
-        CMVideoFormatDescriptionCreateFromBigEndianImageDescriptionData(
-            None,
-            NonNull::from(&request.entry[0]),
-            request.entry.len(),
-            CFString::system_encoding(),
-            Some(kCMImageDescriptionFlavor_ISOFamily),
-            NonNull::from(&mut raw),
-        )
+    let status = match &request.description {
+        Description::Iso(entry) => {
+            // SAFETY: The nonempty stsd range lives through this call.
+            // CoreMedia copies the immutable sample entry into its own description.
+            unsafe {
+                CMVideoFormatDescriptionCreateFromBigEndianImageDescriptionData(
+                    None,
+                    NonNull::from(&entry[0]),
+                    entry.len(),
+                    CFString::system_encoding(),
+                    Some(kCMImageDescriptionFlavor_ISOFamily),
+                    NonNull::from(&mut raw),
+                )
+            }
+        }
+        Description::Private {
+            atom,
+            data,
+            width,
+            height,
+            ..
+        } => {
+            let name = CFString::from_str(atom);
+            let bytes = CFData::from_bytes(data);
+            let atoms = CFDictionary::<CFString, CFData>::from_slices(&[&name], &[&bytes]);
+            // SAFETY: This key takes a CFDictionary of four-character names
+            // to raw decoder configuration payloads. Both dictionaries retain
+            // their contents and remain live until CoreMedia has returned.
+            unsafe {
+                let extensions = CFDictionary::from_slices(
+                    &[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms],
+                    &[&*atoms],
+                );
+                CMVideoFormatDescriptionCreate(
+                    None,
+                    u32::from_be_bytes(request.key.format),
+                    *width,
+                    *height,
+                    Some(extensions.as_opaque()),
+                    NonNull::from(&mut raw),
+                )
+            }
+        }
     };
     check("description", status)?;
     // SAFETY: Create returned a retained video description.
@@ -90,14 +125,16 @@ pub(super) fn sample(
     };
     check("copy", status)?;
     let mut raw = ptr::null_mut();
-    // SAFETY: Both timestamps are finite nanoseconds. There is exactly one
+    // SAFETY: PTS and any known DTS are finite nanoseconds. There is one
     // indexed sample and the timing and size arrays each have one element.
     let (status, pts) = unsafe {
         let pts = CMTime::new(data.pts, 1_000_000_000);
         let timing = CMSampleTimingInfo {
             duration: kCMTimeInvalid,
             presentationTimeStamp: pts,
-            decodeTimeStamp: CMTime::new(data.dts, 1_000_000_000),
+            decodeTimeStamp: data
+                .dts
+                .map_or(kCMTimeInvalid, |dts| CMTime::new(dts, 1_000_000_000)),
         };
         let status = CMSampleBuffer::create_ready(
             None,
