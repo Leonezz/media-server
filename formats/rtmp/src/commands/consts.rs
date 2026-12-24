@@ -20,6 +20,13 @@ pub mod s2c_command_names {
     pub const ON_STATUS: &str = "onStatus";
 }
 
+/// Status codes shared by FMLE RPC errors and NetStream publish responses.
+pub mod publish_status {
+    pub const NAME_IN_USE: &str = "NetStream.Publish.BadName";
+    pub const BUSY: &str = "NetStream.Publish.Busy";
+    pub const REJECTED: &str = "NetStream.Publish.Rejected";
+}
+
 pub const AMF0_ENCODING: u8 = 0;
 pub const AMF3_ENCODING: u8 = 3;
 

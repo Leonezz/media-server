@@ -15,5 +15,5 @@ mod session;
 pub use endpoint::{Pull, Push};
 pub use error::RelayError;
 pub use plan::{MAX_JOBS, PlanError, RelayPlan, Transfer};
-pub use service::{JobPhase, JobStatus, RelayService, ServiceError};
+pub use service::{JobPhase, JobStatus, JobWatcher, RelayService, ServiceError};
 pub use session::{SessionEnd, SessionReport};

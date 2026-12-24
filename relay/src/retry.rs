@@ -13,14 +13,23 @@ const STABLE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Backoff {
-    failures: u32,
+    failures: u64,
 }
 
 impl Backoff {
-    pub(super) fn next(&mut self, media_duration: Duration) -> Duration {
+    // Clean local EOF also ends an attempt, without scheduling a retry.
+    pub(super) fn record_progress(&mut self, media_duration: Duration) {
         if media_duration >= STABLE {
             self.failures = 0;
         }
+    }
+
+    // Report the first retry and powers of two in each unstable period.
+    pub(super) fn log_count(&self) -> Option<u64> {
+        self.failures.is_power_of_two().then_some(self.failures)
+    }
+
+    pub(super) fn next(&mut self) -> Duration {
         let ceiling_ms = (500_u64 << self.failures.min(6)).min(30_000);
         self.failures = self.failures.saturating_add(1);
         Duration::from_millis(rand::random_range(ceiling_ms / 2..=ceiling_ms))
@@ -60,6 +69,7 @@ impl RelayError {
             Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
             Self::Rtmp(
                 Rtmp::Io(_)
+                | Rtmp::PublishBusy { .. }
                 | Rtmp::UnexpectedEof(_)
                 | Rtmp::ReadIdleTimeout(_)
                 | Rtmp::WriteStallTimeout(_)
@@ -102,10 +112,19 @@ mod tests {
     fn cap_and_reset_depend_on_media_progress() {
         let mut delay = Backoff::default();
         for ceiling in [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
-            let ms = delay.next(Duration::ZERO).as_millis();
+            delay.record_progress(Duration::ZERO);
+            let ms = delay.next().as_millis();
             assert!((ceiling / 2..=ceiling).contains(&ms));
+            assert_eq!(
+                delay.log_count().is_some(),
+                matches!(delay.failures, 1 | 2 | 4 | 8)
+            );
         }
-        assert!(delay.next(STABLE) <= Duration::from_millis(500));
+        // A stable generation ends normally, then its replacement fails immediately.
+        delay.record_progress(STABLE);
+        delay.record_progress(Duration::ZERO);
+        assert!(delay.next() <= Duration::from_millis(500));
+        assert_eq!(delay.log_count(), Some(1));
     }
 
     #[test]

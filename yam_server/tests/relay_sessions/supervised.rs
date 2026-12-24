@@ -1,12 +1,9 @@
-use stream_relay::{JobPhase, JobStatus, RelayPlan, RelayService, Transfer};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::watch,
-};
+use stream_relay::{JobPhase, JobStatus, JobWatcher, RelayPlan, RelayService, Transfer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 
-async fn wait(status: &mut watch::Receiver<JobStatus>, phase: JobPhase) -> JobStatus {
+async fn wait(status: &mut JobWatcher, phase: JobPhase) -> JobStatus {
     match timeout(
         LIMIT,
         status.wait_for(|s| s.phase == phase || s.phase == JobPhase::Failed),
@@ -15,7 +12,7 @@ async fn wait(status: &mut watch::Receiver<JobStatus>, phase: JobPhase) -> JobSt
     {
         Ok(Ok(state)) => {
             assert_eq!(state.phase, phase, "{state:?}");
-            state.clone()
+            state
         }
         Ok(Err(_)) => panic!("status closed before {phase:?}"),
         Err(_) => panic!("waiting for {phase:?} stalled"),
@@ -50,7 +47,7 @@ async fn push_follows_republication_and_a_blocked_sibling_has_its_own_lifetime()
     let check = async {
         wait(&mut good, JobPhase::Waiting).await;
         wait(&mut slow, JobPhase::Waiting).await;
-        assert_eq!(good.borrow().attempts, 0);
+        assert_eq!(good.snapshot().attempts, 0);
         let first = node.publish("in").await;
         feed_until(&first, async {
             let (stalled, _) = blocked.accept().await.unwrap();
@@ -62,8 +59,8 @@ async fn push_follows_republication_and_a_blocked_sibling_has_its_own_lifetime()
             let backoff = wait(&mut slow, JobPhase::Backoff).await;
             assert!(backoff.last_error.is_some() && backoff.retry_at.is_some());
             edge.verify_media().await;
-            assert_eq!(good.borrow().attempts, 1);
-            assert_eq!(good.borrow().retries, 0);
+            assert_eq!(good.snapshot().attempts, 1);
+            assert_eq!(good.snapshot().retries, 0);
         })
         .await;
         let old = first.id();
@@ -136,12 +133,19 @@ async fn pull_recovers_after_missing_source_and_disconnect_with_a_new_generation
     .await
     .unwrap();
     result.unwrap();
-    assert_eq!(status.borrow().phase, JobPhase::Stopped);
+    assert_eq!(status.snapshot().phase, JobPhase::Stopped);
     tokio::join!(node.tasks.shutdown(), origin.tasks.shutdown());
 }
 
 #[tokio::test]
 async fn authorization_failure_is_terminal_and_does_not_end_the_service() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let node = Node::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!(
@@ -186,7 +190,13 @@ async fn authorization_failure_is_terminal_and_does_not_end_the_service() {
     .await
     .unwrap();
     result.unwrap();
-    assert_eq!(standby.borrow().phase, JobPhase::Stopped);
+    assert_eq!(standby.snapshot().phase, JobPhase::Stopped);
+    let output = logs.contents();
+    assert_eq!(output.matches("relay job stopped").count(), 1, "{output}");
+    for expected in ["relay.run", "http.status", "denied", "session_id"] {
+        assert!(output.contains(expected), "{output}");
+    }
+    assert!(!output.contains("hidden"));
     node.tasks.shutdown().await;
 }
 
@@ -203,12 +213,56 @@ async fn offline_push_waits_without_retries_or_a_client_and_stops_immediately() 
     let check = async {
         wait(&mut status, JobPhase::Waiting).await;
         tokio::time::advance(Duration::from_secs(60)).await;
-        assert_eq!(status.borrow().attempts, 0);
-        assert_eq!(status.borrow().retries, 0);
+        assert_eq!(status.snapshot().attempts, 0);
+        assert_eq!(status.snapshot().retries, 0);
         stop.cancel();
         wait(&mut status, JobPhase::Stopped).await;
     };
     let (result, ()) = tokio::join!(service.run_until(stop.clone()), check);
     result.unwrap();
     node.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn temporary_remote_publish_collision_recovers_without_replacing_the_incumbent() {
+    let origin = Node::new();
+    let mut edge = Node::new();
+    let url = edge.serve("rtmp", "out").await;
+    // The previous sender has ended locally, but its unpublish is still in transit.
+    let incumbent = edge.publish("out").await;
+    let source = origin.publish("in").await;
+    let plan = RelayPlan::try_new(vec![(
+        "edge".into(),
+        Transfer::Push(Push::try_new(stream("in"), &url).unwrap()),
+    )])
+    .unwrap();
+    let service = RelayService::new(origin.center.clone(), plan);
+    let mut status = service.watch("edge").unwrap();
+    let stop = CancellationToken::new();
+    let exercise = async {
+        feed_until(&source, async {
+            let rejected = wait(&mut status, JobPhase::Backoff).await;
+            assert_eq!(rejected.last_error, Some("rtmp.publish_busy"));
+            assert_eq!(
+                edge.center.describe(&stream("out")).await.unwrap().key(),
+                *incumbent.key()
+            );
+            incumbent.close().await.unwrap();
+            edge.verify_media().await;
+            let restored = wait(&mut status, JobPhase::Delivering).await;
+            assert!(restored.attempts >= 2);
+            assert_eq!(restored.publication, Some(source.id()));
+        })
+        .await;
+        source.close().await.unwrap();
+        wait(&mut status, JobPhase::Waiting).await;
+        stop.cancel();
+    };
+    let (result, ()) = timeout(LIMIT * 2, async {
+        tokio::join!(service.run_until(stop.clone()), exercise)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
 }
