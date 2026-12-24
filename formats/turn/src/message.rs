@@ -23,8 +23,12 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "turn_message", spec = media_standards::RFC8656)]
-#[wire_scope(stun, spec = media_standards::RFC8489, syntax = "5")]
-#[wire_scope(channel_data, syntax = "12.4")]
+#[wire_scope(stun, spec = media_standards::RFC8489, syntax = "5", doc = "STUN-formatted TURN control or data message selected when the first byte is in 0x00-0x03 (leading bits 00).")]
+#[wire_scope(
+    channel_data,
+    syntax = "12.4",
+    doc = "TURN ChannelData frame selected when the first byte is in 0x40-0x4F (channel numbers 0x4000-0x4FFF)."
+)]
 pub enum Message {
     Stun(stun_formats::message::Message),
     ChannelData(ChannelData),

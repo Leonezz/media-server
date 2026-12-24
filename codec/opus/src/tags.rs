@@ -32,9 +32,14 @@ const MAX_COMMENT_COUNT: usize = 4_096;
 /// compared case-insensitively per Vorbis Comment / RFC 7845 §5.2 rules.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "comment", spec = media_standards::RFC7845, syntax = "5.2")]
-#[wire_transient(delimiter)]
+#[wire_transient(
+    delimiter,
+    doc = "Literal '=' separator byte dividing the ASCII field name from the UTF-8 comment value."
+)]
 pub struct OpusCommentTag {
+    /// Case-insensitive tag key made of printable ASCII bytes (0x20..=0x7D) excluding '='.
     pub field: String,
+    /// UTF-8 comment value following the first '=' delimiter.
     pub value: String,
 }
 
@@ -120,12 +125,28 @@ impl fmt::Display for OpusCommentTag {
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "opus_tags", spec = media_standards::RFC7845, syntax = "5.2")]
 #[wire_transient(magic_signature, doc = "MUST be b\"OpusTags\"")]
-#[wire_transient(vendor_length, unit = "bytes")]
-#[wire_transient(user_comment_list_length)]
-#[wire_transient(comment_length, unit = "bytes")]
-#[wire_transient(comment_data)]
+#[wire_transient(
+    vendor_length,
+    unit = "bytes",
+    doc = "Unsigned 32-bit little-endian byte length of the following UTF-8 vendor string."
+)]
+#[wire_transient(
+    user_comment_list_length,
+    doc = "Unsigned 32-bit little-endian count of length-prefixed user comment entries that follow."
+)]
+#[wire_transient(
+    comment_length,
+    unit = "bytes",
+    doc = "Unsigned 32-bit little-endian byte length of the following UTF-8 FIELD=VALUE comment string."
+)]
+#[wire_transient(
+    comment_data,
+    doc = "Length-bounded UTF-8 FIELD=VALUE text decoded into an individual OpusCommentTag."
+)]
 pub struct OpusTags {
+    /// UTF-8 encoder or muxer vendor string whose byte length is given by vendor_length.
     pub vendor: String,
+    /// User comment list entries indexed by position (0..user_comment_list_length), each scoping a comment_length and UTF-8 comment_data tag.
     pub comments: Vec<OpusCommentTag>,
 }
 

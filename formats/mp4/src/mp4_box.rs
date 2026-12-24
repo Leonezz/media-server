@@ -22,25 +22,50 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
 #[wire(name = "mp4_box", variant_scopes)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_payload)]
+#[wire_scope(
+    box_header,
+    doc = "Leading box header framing this top-level box and declaring its type and payload length."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of this top-level box dispatched by box_type."
+)]
+#[wire_transient(
+    unknown_payload,
+    doc = "Unparsed payload bytes of an unrecognized top-level box type."
+)]
 pub enum Mp4Box {
+    /// File type and brand compatibility declaration ('ftyp') payload.
     Ftyp(FileTypeBox),
+    /// Segment type and brand compatibility declaration ('styp') payload for media segments.
     Styp(SegmentTypeBox),
+    /// Progressive download bitrate and initial delay table ('pdin') payload.
     Pdin(ProgressiveDownloadInfoBox),
+    /// Movie metadata container ('moov') payload holding the movie header and tracks.
     Moov(Box<MovieBox>),
+    /// Movie fragment metadata container ('moof') payload.
     Moof(MovieFragmentBox),
+    /// Media data container ('mdat') payload holding raw media samples.
     Mdat(MediaDataBox),
+    /// Free-space padding ('free') payload whose contents may be ignored.
     Free(FreeSpaceBox),
+    /// Skippable free-space padding ('skip') payload whose contents may be ignored.
     Skip(FreeSpaceBox),
+    /// Segment index ('sidx') payload mapping subsegment byte ranges and durations.
     Sidx(SegmentIndexBox),
+    /// Subsegment index mapping byte ranges to the levels defined by the level assignment box.
     Ssix(SubsegmentIndexBox),
+    /// Producer reference time ('prft') payload associating NTP wall-clock time with media time.
     Prft(ProducerReferenceTimeBox),
+    /// In-band event message ('emsg') payload carrying timed application events.
     Emsg(EventMessageBox),
+    /// Movie fragment random access ('mfra') payload indexing fragment sync points.
     Mfra(MovieFragmentRandomAccessBox),
+    /// Protection system specific header ('pssh') payload carrying DRM initialization data.
     Pssh(ProtectionSystemSpecificHeaderBox),
+    /// Untimed descriptive metadata in a meta box, including the handler that identifies its format.
     Meta(MetaBox),
+    /// User-defined metadata container ('udta') payload.
     Udta(UserDataBox),
     #[wire(skip)]
     Unknown(RawBox),

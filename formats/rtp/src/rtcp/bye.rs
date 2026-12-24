@@ -27,11 +27,19 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 /// ```
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "rtcp_bye_packet", spec = media_standards::RFC3550, syntax = "6.6")]
-#[wire_transient(reason_length)]
-#[wire_transient(padding)]
+#[wire_transient(
+    reason_length,
+    doc = "Optional 1-byte UTF-8 byte length of the leaving reason when bytes remain after the SSRC list."
+)]
+#[wire_transient(
+    padding,
+    doc = "Trailing zero alignment bytes padding the optional reason text to a 32-bit boundary."
+)]
 pub struct RtcpByePacket {
+    /// Indexed SSRC or CSRC identifiers of sources leaving the session (count set by common header SC, 0..=31).
     #[wire(rename = "ssrc", hex)]
     pub ssrc_list: Vec<u32>,
+    /// Optional UTF-8 text explaining why the listed sources are leaving (up to 255 bytes).
     pub leave_reason: Option<String>,
 }
 

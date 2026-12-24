@@ -107,11 +107,17 @@ impl fmt::Display for SDPAddrType {
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "sdp_origin", spec = media_standards::RFC8866, syntax = "5.2")]
 pub struct SDPOrigin {
+    /// Originator username token on the creating host, or "-" when user IDs are unsupported.
     pub user_name: String,
+    /// Numeric session identifier used with the other origin fields to uniquely identify the session.
     pub session_id: u64,
+    /// Monotonic version number for this session description, incremented on session updates.
     pub session_version: u64,
+    /// Network type of the originating host address (typically "IN" for Internet).
     pub net_type: SDPNetType,
+    /// Address type interpreting the unicast address field (typically "IP4" or "IP6").
     pub addr_type: SDPAddrType,
+    /// Unicast IP address or FQDN of the host that created the session description.
     pub unicast_address: String,
 }
 
@@ -173,12 +179,24 @@ impl fmt::Display for SDPAddress {
 
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "sdp_connection", spec = media_standards::RFC8866, syntax = "5.7")]
-#[wire_transient(address)]
-#[wire_transient(ttl)]
-#[wire_transient(range)]
+#[wire_transient(
+    address,
+    doc = "Base unicast or multicast IP address or FQDN before any slash-delimited multicast parameters."
+)]
+#[wire_transient(
+    ttl,
+    doc = "IPv4 multicast time-to-live from 0 to 255, written after the first slash and omitted for IPv6."
+)]
+#[wire_transient(
+    range,
+    doc = "Optional count of contiguous multicast addresses (after TTL for IPv4, or after the first slash for IPv6)."
+)]
 pub struct SDPConnectionInformation {
+    /// Network type for the connection address (typically "IN" for Internet).
     pub net_type: SDPNetType,
+    /// Address type interpreting the connection address (typically "IP4" or "IP6").
     pub addr_type: SDPAddrType,
+    /// Destination address with optional multicast TTL (IPv4 only) and contiguous address count.
     pub connection_address: SDPAddress,
 }
 
@@ -247,7 +265,9 @@ impl fmt::Display for SDPBandwidthType {
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "sdp_bandwidth", spec = media_standards::RFC8866, syntax = "5.8")]
 pub struct SDPBandWidthInformation {
+    /// Bandwidth modifier specifying how the limit is interpreted (e.g., CT for conference total or AS for application-specific).
     pub bw_type: SDPBandwidthType,
+    /// Numeric bandwidth limit whose unit is determined by bw_type (kilobits per second for CT and AS).
     pub bandwidth: u64,
 }
 
@@ -534,9 +554,13 @@ impl From<&str> for SDPMediaProtocol {
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "sdp_media_line", spec = media_standards::RFC8866, syntax = "5.14")]
 pub struct SDPMediaLine {
+    /// Top-level media type for this section (such as audio, video, text, or application).
     pub media_type: SDPMediaType,
+    /// Transport port followed by an optional slash and port count. Zero normally rejects or disables this media section.
     pub port: SDPRangedPort,
+    /// Transport protocol profile for this media stream (such as udp, RTP/AVP, or RTP/SAVPF).
     pub protocol: SDPMediaProtocol,
+    /// Ordered media format identifiers indexed by position (RTP payload types in preference order for RTP profiles).
     pub format: Vec<String>,
 }
 
@@ -595,11 +619,17 @@ pub trait SDPAttrManager {
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "sdp_media", spec = media_standards::RFC8866, syntax = "5.14")]
 pub struct SDPMediaDescription {
+    /// Media header line ("m=") declaring the media type, port, transport protocol, and supported formats.
     pub media_line: SDPMediaLine,
+    /// Optional media-level title ("i=") providing human-readable information about this media stream.
     pub media_title: Option<SDPSessionInformation>,
+    /// Media-level connection lines ("c=") indexed by appearance, overriding the session-level connection address.
     pub connection_information: Vec<SDPConnectionInformation>,
+    /// Media-level bandwidth lines ("b=") indexed by appearance, scoped to this media description.
     pub bandwidth: Vec<SDPBandWidthInformation>,
+    /// Optional obsolete media-level encryption key line ("k=") carrying a method and optional key.
     pub encryption_key: Option<SDPEncryptionKeys>,
+    /// Media-level attribute lines ("a=") indexed by appearance, scoping property, codec, and extension parameters to this media section.
     pub attributes: Vec<SDPAttribute>,
 }
 
@@ -696,24 +726,49 @@ impl fmt::Display for SDPMediaDescription {
 
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "sdp", spec = media_standards::RFC8866, syntax = "5")]
-#[wire_transient(start_time)]
-#[wire_transient(stop_time)]
-#[wire_transient(repeat_times)]
-#[wire_transient(time_zones)]
+#[wire_transient(
+    start_time,
+    doc = "Session start time as an NTP timestamp in seconds from a t= line (0 for an unbounded start)."
+)]
+#[wire_transient(
+    stop_time,
+    doc = "Session stop time as an NTP timestamp in seconds from a t= line (0 for an unbounded end)."
+)]
+#[wire_transient(
+    repeat_times,
+    doc = "Repeat schedule line (r=) indexed per active time entry, specifying interval, duration, and offsets."
+)]
+#[wire_transient(
+    time_zones,
+    doc = "Time-zone adjustment line (z=) indexed to its preceding repeat entry, listing adjustment-time and offset pairs."
+)]
 pub struct Sdp {
+    /// SDP protocol version number from the mandatory "v=" line (0 for current SDP).
     pub version: SDPVersion,
+    /// Mandatory session-level origin line ("o=") identifying the creator, session ID, version, and host address.
     pub origin: SDPOrigin,
+    /// Mandatory session-level textual name ("s="), or a single space or "-" when no name is given.
     pub session_name: SDPSessionName,
+    /// Optional session-level human-readable description ("i=") for the entire session.
     pub session_information: Option<SDPSessionInformation>,
+    /// Optional session-level URI ("u=") referencing additional information about the session.
     pub uri: Option<SDPUri>,
+    /// Session-level contact email lines ("e=") indexed by appearance.
     pub email_address: Vec<SDPEmail>,
+    /// Session-level contact phone lines ("p=") indexed by appearance.
     pub phone_number: Vec<SDPPhoneNumber>,
+    /// Optional session-level connection line ("c=") inherited by media descriptions without their own "c=" line.
     pub connection_information: Option<SDPConnectionInformation>,
+    /// Session-level bandwidth lines ("b=") indexed by appearance, applying across the session.
     pub bandwidth_information: Vec<SDPBandWidthInformation>,
+    /// Session-level active time blocks ("t=") indexed by appearance, with any associated repeat and time-zone lines.
     pub time_information: Vec<SDPTimeInformation>,
 
+    /// Optional obsolete session-level encryption key line ("k=") carrying a method and optional key.
     pub encryption_keys: Option<SDPEncryptionKeys>,
+    /// Session-level attribute lines ("a=") indexed by appearance, applying to the session or as defaults for media sections.
     pub attributes: Vec<SDPAttribute>,
+    /// Media description sections ("m=") indexed by appearance, each defining one media stream and its overrides.
     pub media_description: Vec<SDPMediaDescription>,
 }
 

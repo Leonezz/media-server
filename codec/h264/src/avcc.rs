@@ -5,15 +5,22 @@ use crate::{errors::H264CodecError, nalu::NalUnit, nalu_type::NALUType, slice::A
 /// Length-prefixed AVC NAL units in a sample.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "avcc_nalu_stream", spec = media_standards::ISO_14496_15_2022, syntax = "5.3")]
-#[wire_scope(entry)]
+#[wire_scope(
+    entry,
+    doc = "One length-prefixed NAL unit entry in the sample stream, indexed sequentially from 0."
+)]
 #[wire_transient(
     nalu_length,
     unit = "bytes",
     doc = "Sample NAL unit length. The active AVC configuration selects the prefix width.",
     semantics = "5.3.3.1"
 )]
-#[wire_scope(nalu)]
+#[wire_scope(
+    nalu,
+    doc = "Single NAL unit payload bounded by the entry's preceding nalu_length prefix."
+)]
 pub struct AvccNaluStream {
+    /// Sequence of NAL units decoded from the sample's length-prefixed entries.
     pub nalus: Vec<NalUnit>,
 }
 

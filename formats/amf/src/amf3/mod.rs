@@ -37,16 +37,47 @@ mod amf3_marker {
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(name = "amf3_value", spec = media_standards::AMF3, syntax = "3")]
-#[wire_transient(marker, hex)]
-#[wire_transient(u29)]
-#[wire_transient(double)]
-#[wire_transient(string)]
-#[wire_transient(date_timestamp)]
-#[wire_transient(byte_array)]
-#[wire_transient(is_fixed)]
-#[wire_transient(is_weak)]
-#[wire_transient(entry_val)]
-#[wire_scope(entry)]
+#[wire_transient(
+    marker,
+    hex,
+    doc = "Leading AMF 3 type marker byte (0x00..=0x11) selecting the value representation that follows."
+)]
+#[wire_transient(
+    u29,
+    doc = "AMF 3 variable-length 1-to-4-byte U29 integer encoding signed 29-bit integers or inline-vs-reference headers (low bit 0 = reference, 1 = inline)."
+)]
+#[wire_transient(
+    double,
+    doc = "IEEE 754 big-endian 64-bit floating-point payload for an AMF 3 Double value."
+)]
+#[wire_transient(
+    string,
+    doc = "UTF-8 bytes of an inline AMF 3 String, XML, XMLDocument, trait class name, or property key whose byte length comes from its U29 header."
+)]
+#[wire_transient(
+    date_timestamp,
+    doc = "IEEE 754 big-endian 64-bit float milliseconds since the Unix epoch for an inline AMF 3 Date value."
+)]
+#[wire_transient(
+    byte_array,
+    doc = "Raw binary payload bytes of an inline AMF 3 ByteArray whose length is encoded in its U29 header."
+)]
+#[wire_transient(
+    is_fixed,
+    doc = "1-byte flag in an AMF 3 Vector header indicating whether the vector has fixed length (nonzero) or variable length (0)."
+)]
+#[wire_transient(
+    is_weak,
+    doc = "1-byte flag in an AMF 3 Dictionary header indicating weak-key references (1) versus strong keys (0)."
+)]
+#[wire_transient(
+    entry_val,
+    doc = "Fixed-width big-endian numeric element (i32, u32, or f64) within an AMF 3 typed Vector."
+)]
+#[wire_scope(
+    entry,
+    doc = "Indexed nested AMF 3 value scope for array elements, object property values, vector objects, or alternating dictionary key/value slots."
+)]
 pub enum Value {
     /// @see: 3.2 undefined Type
     Undefined,

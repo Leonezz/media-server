@@ -6,20 +6,62 @@ use super::{Leaf, Mv, Result, TileError, WarpSample, cdf::Model, stack::Stack, s
 
 #[derive(WireSchema)]
 #[wire(spec = media_standards::AV1, syntax = "5.11")]
-#[wire_scope(motion_vector)]
-#[wire_scope(mv_component)]
-#[wire_transient(drl_mode)]
-#[wire_transient(mv_joint)]
-#[wire_transient(mv_sign)]
-#[wire_transient(mv_class)]
-#[wire_transient(mv_class0_bit)]
-#[wire_transient(mv_class0_fr)]
-#[wire_transient(mv_class0_hp)]
-#[wire_transient(mv_bit)]
-#[wire_transient(mv_fr)]
-#[wire_transient(mv_hp)]
-#[wire_transient(use_obmc)]
-#[wire_transient(motion_mode)]
+#[wire_scope(
+    motion_vector,
+    doc = "Coded motion-vector difference group for intra block copy (index 0) or a NEWMV reference slot (index 0 or 1), containing mv_joint and nonzero mv_component scopes."
+)]
+#[wire_scope(
+    mv_component,
+    doc = "Nonzero motion-vector delta component group, indexed by axis (0 = vertical/row, 1 = horizontal/column), containing sign, class, integer, and fractional symbols."
+)]
+#[wire_transient(
+    drl_mode,
+    doc = "Adaptive flag repeated up to twice to select the dynamic reference-MV list index. True advances to the next candidate and false keeps the current one."
+)]
+#[wire_transient(
+    mv_joint,
+    doc = "Adaptive symbol (0-3) indicating which motion-vector delta axes are nonzero (0 = none, 1 = horizontal, 2 = vertical, 3 = both)."
+)]
+#[wire_transient(
+    mv_sign,
+    doc = "Adaptive sign flag for a nonzero motion-vector delta component (false = positive, true = negative)."
+)]
+#[wire_transient(
+    mv_class,
+    doc = "Adaptive magnitude class symbol (0-10) for a motion-vector delta component. Class 0 uses mv_class0_* symbols, and class c >= 1 encodes integer offset 2^c plus c mv_bit flags."
+)]
+#[wire_transient(
+    mv_class0_bit,
+    doc = "Adaptive flag for a class-0 motion-vector delta giving its integer luma-sample magnitude (0 or 1) and selecting the mv_class0_fr context."
+)]
+#[wire_transient(
+    mv_class0_fr,
+    doc = "Adaptive symbol (0-3) for a class-0 motion-vector delta giving its quarter-pel fractional offset when integer MVs are not forced."
+)]
+#[wire_transient(
+    mv_class0_hp,
+    doc = "Adaptive flag for a class-0 motion-vector delta supplying the eighth-pel precision bit when allow_high_precision_mv is enabled."
+)]
+#[wire_transient(
+    mv_bit,
+    doc = "Adaptive flag repeated mv_class times (LSB to MSB) for class >= 1 to form the lower integer magnitude bits added to 2^mv_class."
+)]
+#[wire_transient(
+    mv_fr,
+    doc = "Adaptive symbol (0-3) for a class >= 1 motion-vector delta giving its quarter-pel fractional offset when integer MVs are not forced."
+)]
+#[wire_transient(
+    mv_hp,
+    doc = "Adaptive flag for a class >= 1 motion-vector delta supplying the eighth-pel precision bit when allow_high_precision_mv is enabled."
+)]
+#[wire_transient(
+    use_obmc,
+    doc = "Adaptive flag for switchable single-reference inter blocks without eligible warp samples selecting simple translation (false) or OBMC (true)."
+)]
+#[wire_transient(
+    motion_mode,
+    doc = "Adaptive symbol for switchable single-reference inter blocks with eligible warp samples selecting simple translation (0), OBMC (1), or local warp (2)."
+)]
 struct Motion;
 
 impl Reader<'_> {

@@ -410,12 +410,30 @@ impl Vp9PictureGroupEntry {
 /// Scalability Structure (`SS`, present when `V = 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
 #[wire(spec = media_standards::RFC9628, syntax = "4.2.1")]
-#[wire_transient(ss_header)]
-#[wire_transient(ss_width)]
-#[wire_transient(ss_height)]
-#[wire_transient(ss_n_g)]
-#[wire_transient(ss_pg_header)]
-#[wire_transient(ss_p_diff)]
+#[wire_transient(
+    ss_header,
+    doc = "Scalability structure header byte packing 3-bit N_S (spatial layers minus one), Y (resolutions), and G (picture group) flags."
+)]
+#[wire_transient(
+    ss_width,
+    doc = "16-bit non-zero spatial layer width in pixels (repeated N_S + 1 times when Y=1)."
+)]
+#[wire_transient(
+    ss_height,
+    doc = "16-bit non-zero spatial layer height in pixels (repeated N_S + 1 times when Y=1)."
+)]
+#[wire_transient(
+    ss_n_g,
+    doc = "Number of picture entries (N_G, 0..=255) in the picture group description when G=1."
+)]
+#[wire_transient(
+    ss_pg_header,
+    doc = "Indexed picture-group frame header (0..N_G) packing 3-bit TID, U switching-up flag, and 2-bit P_DIFF count R."
+)]
+#[wire_transient(
+    ss_p_diff,
+    doc = "One-byte backward PictureID distance for this picture-group reference. YAMS accepts values from 1 to 127."
+)]
 pub struct Vp9ScalabilityStructure {
     /// `N_S` (`0..=7`), signaling `N_S + 1` spatial layers.
     #[wire(skip)]
@@ -573,15 +591,42 @@ impl Vp9ScalabilityStructure {
 /// VP9 RTP Payload Descriptor.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "vp9_payload_descriptor", spec = media_standards::RFC9628, syntax = "4.2")]
-#[wire_transient(header_byte)]
-#[wire_transient(i)]
-#[wire_transient(p)]
-#[wire_transient(l)]
-#[wire_transient(f_bit)]
-#[wire_transient(v_bit)]
-#[wire_transient(layer_header)]
-#[wire_transient(p_diff)]
-#[wire_transient(tl0_pic_idx)]
+#[wire_transient(
+    header_byte,
+    doc = "Required first descriptor octet packing the I, P, L, F, B, E, V, and Z flags."
+)]
+#[wire_transient(
+    i,
+    doc = "Signals a PictureID, with its M bit selecting a 7-bit or 15-bit identifier."
+)]
+#[wire_transient(
+    p,
+    doc = "Indicates inter-picture prediction. In flexible mode this signals one to three reference deltas."
+)]
+#[wire_transient(
+    l,
+    doc = "Signals the layer indices octet and, in non-flexible mode, the temporal base-layer index."
+)]
+#[wire_transient(
+    f_bit,
+    doc = "Selects flexible prediction mode. Predicted pictures then carry explicit reference deltas in the descriptor."
+)]
+#[wire_transient(
+    v_bit,
+    doc = "Signals a scalability structure describing spatial layers and optional picture dependencies."
+)]
+#[wire_transient(
+    layer_header,
+    doc = "Layer indices octet (present when L=1) packing 3-bit TID, U switching-up flag, 3-bit SID, and D inter-layer flag."
+)]
+#[wire_transient(
+    p_diff,
+    doc = "Flexible-mode reference octet (present when F=1 and P=1) packing a 7-bit non-zero PictureID delta and 1-bit continuation flag."
+)]
+#[wire_transient(
+    tl0_pic_idx,
+    doc = "Non-flexible-mode 8-bit temporal layer zero picture index (present when F=0 and L=1)."
+)]
 pub struct Vp9PayloadDescriptor {
     /// `I`: Optional 7-bit or 15-bit PictureID.
     pub picture_id: Option<Vp9PictureId>,

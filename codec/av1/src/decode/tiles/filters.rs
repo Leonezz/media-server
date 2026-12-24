@@ -7,17 +7,50 @@ use super::{Cdef, Leaf, Restoration, Result, TileError, cdf::Model, state::Reade
 
 #[derive(WireSchema)]
 #[wire(spec = media_standards::AV1, syntax = "5.11")]
-#[wire_scope(restoration_unit)]
-#[wire_scope(wiener_tap)]
-#[wire_scope(sgr_xqd)]
-#[wire_transient(cdef_idx)]
-#[wire_transient(use_wiener)]
-#[wire_transient(use_sgrproj)]
-#[wire_transient(restoration_type)]
-#[wire_transient(lr_sgr_set)]
-#[wire_transient(subexp_more_bools)]
-#[wire_transient(subexp_bools)]
-#[wire_transient(subexp_unif_bools)]
+#[wire_scope(
+    restoration_unit,
+    doc = "Loop-restoration unit syntax group for one plane unit intersecting the current superblock, indexed by (plane << 24) | (row << 12) | col."
+)]
+#[wire_scope(
+    wiener_tap,
+    doc = "Wiener tap coded as a signed subexponential value at index (1 - axis) * 3 + tap. Vertical taps come first and chroma skips tap 0."
+)]
+#[wire_scope(
+    sgr_xqd,
+    doc = "Self-guided restoration weight group, indexed by filter stage (0 or 1) when its epsilon is nonzero, containing its signed sub-exponential code."
+)]
+#[wire_transient(
+    cdef_idx,
+    doc = "Equiprobable bypass literal of cdef_bits bits selecting the CDEF filter strength preset for a 64x64 block on its first non-skip coding block."
+)]
+#[wire_transient(
+    use_wiener,
+    doc = "Adaptive flag for a Wiener-configured plane selecting whether this restoration unit applies Wiener filtering (true) or no restoration (false)."
+)]
+#[wire_transient(
+    use_sgrproj,
+    doc = "Adaptive flag for an SGRPROJ-configured plane selecting whether this restoration unit applies self-guided restoration (true) or no restoration (false)."
+)]
+#[wire_transient(
+    restoration_type,
+    doc = "Adaptive symbol for a switchable plane selecting the unit's restoration filter (0 = none, 1 = Wiener, 2 = self-guided projection)."
+)]
+#[wire_transient(
+    lr_sgr_set,
+    doc = "4-bit equiprobable bypass literal indexing the 16-entry self-guided restoration parameter table that sets filter radii and which sgr_xqd weights are coded."
+)]
+#[wire_transient(
+    subexp_more_bools,
+    doc = "Equiprobable bypass continuation flag in signed sub-exponential coding. True advances to the next bucket and false selects subexp_bools in the current bucket."
+)]
+#[wire_transient(
+    subexp_bools,
+    doc = "Equiprobable bypass literal giving the unsigned offset within the selected sub-exponential bucket before inverse recentering around the previous tap or weight."
+)]
+#[wire_transient(
+    subexp_unif_bools,
+    doc = "Non-symmetric unsigned bypass code in 0..(count - start) giving the offset in the final sub-exponential bucket before inverse recentering."
+)]
 struct Filter;
 
 impl Reader<'_> {

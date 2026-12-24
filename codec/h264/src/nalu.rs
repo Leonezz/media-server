@@ -9,6 +9,7 @@ use crate::nalu_header::NaluHeader;
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "h264_nal_unit", spec = media_standards::H264_V15, syntax = "7.3.1", semantics = "7.4.1")]
 pub struct NalUnit {
+    /// One-byte NAL unit header carrying reference priority and payload type.
     pub header: NaluHeader,
     /// Wire-ready EBSP payload bytes excluding the 1-byte NAL header.
     pub body: Bytes,

@@ -13,7 +13,10 @@ use super::payload_types::RtcpPayloadType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtcp_common_header", spec = media_standards::RFC3550, syntax = "6.4.1")]
-#[wire_scope(flags)]
+#[wire_scope(
+    flags,
+    doc = "First RTCP header octet packing the 2-bit version, padding flag, and 5-bit count, subtype, or feedback format (RC)."
+)]
 pub struct RtcpCommonHeader {
     /// RTCP protocol version.
     #[wire(constraint = "6.4.1", note = "This specification defines version 2.")]

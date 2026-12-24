@@ -429,26 +429,70 @@ impl InspectLabel for HevcSubLayerCountMinus1 {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.3", reference(spec = media_standards::ISO_14496_15_2022, role = informative, clause = "Annex E.3"))]
 #[wire(name = "profile_tier_level")]
-#[wire_transient(prefix)]
-#[wire_transient(separator)]
-#[wire_transient(extra)]
-#[wire_transient(padding)]
-#[wire_scope(sub_layer_flags)]
-#[wire_scope(sub_layer_ptl)]
-#[wire_transient(sub_layer_profile_present_flag)]
-#[wire_transient(sub_layer_level_present_flag)]
-#[wire_transient(reserved_zero_2bits)]
-#[wire_transient(sub_layer_profile_info, hex)]
-#[wire_transient(sub_layer_constraint_flags, hex)]
-#[wire_transient(sub_layer_level_idc)]
+#[wire_transient(
+    prefix,
+    doc = "Optional RFC 6381 codec string prefix token (hvc1 or hev1) before the first dot separator."
+)]
+#[wire_transient(
+    separator,
+    doc = "Dot delimiter separating components of an RFC 6381 HEVC codec string."
+)]
+#[wire_transient(
+    extra,
+    doc = "Unexpected trailing tokens beyond the six constraint bytes in an RFC 6381 HEVC codec string."
+)]
+#[wire_transient(
+    padding,
+    doc = "Leading or trailing whitespace trimmed around an RFC 6381 HEVC codec string."
+)]
+#[wire_scope(
+    sub_layer_flags,
+    doc = "Per-sub-layer presence flags indexed by sub-layer index (0..max_num_sub_layers_minus1), holding profile and level presence bits."
+)]
+#[wire_scope(
+    sub_layer_ptl,
+    doc = "Conditional per-sub-layer profile, constraint, and level data indexed by sub-layer index when either presence flag is 1."
+)]
+#[wire_transient(
+    sub_layer_profile_present_flag,
+    doc = "1-bit flag indicating whether profile and constraint fields are present for this sub-layer in sub_layer_ptl."
+)]
+#[wire_transient(
+    sub_layer_level_present_flag,
+    doc = "1-bit flag indicating whether an 8-bit sub_layer_level_idc is present for this sub-layer in sub_layer_ptl."
+)]
+#[wire_transient(
+    reserved_zero_2bits,
+    doc = "Two zero bits per unused sub-layer slot, present only when the stream has more than one temporal sub-layer."
+)]
+#[wire_transient(
+    sub_layer_profile_info,
+    hex,
+    doc = "40-bit sub-layer profile block combining 2-bit profile space, 1-bit tier flag, 5-bit profile IDC, and 32-bit compatibility flags."
+)]
+#[wire_transient(
+    sub_layer_constraint_flags,
+    hex,
+    doc = "48-bit sub-layer constraint indicator flags bitmask present when sub_layer_profile_present_flag is 1."
+)]
+#[wire_transient(
+    sub_layer_level_idc,
+    doc = "8-bit sub-layer level indicator (30 times the level number) present when sub_layer_level_present_flag is 1."
+)]
 pub struct HevcProfileTierLevel {
+    /// 2-bit profile namespace (0 = general, 1 = A, 2 = B, 3 = C), encoded as an optional A/B/C prefix in RFC 6381 strings.
     pub general_profile_space: HevcProfileSpace,
+    /// 1-bit tier indicator (0 = Main tier / L, 1 = High tier / H) selecting the applicable level limits.
     pub general_tier_flag: HevcTier,
+    /// 5-bit primary HEVC profile identifier (0..=31, e.g., 1 = Main, 2 = Main 10, 4 = Format Range Extensions).
     pub general_profile_idc: HevcProfileIdc,
+    /// Profile compatibility mask with bit 31 minus j set for profile j. The HEVC codec string reverses the bit order before hexadecimal encoding.
     #[wire(hex)]
     pub general_profile_compatibility_flags: u32,
+    /// 48-bit (6-byte) constraint indicator bitmask for source scan, frame-only, and sub-profile constraints.
     #[wire(hex)]
     pub general_constraint_indicator_flags: HevcConstraintFlags,
+    /// 8-bit general level indicator equal to 30 times the level number (e.g., 93 = 3.1, 120 = 4.0, 255 = 8.5).
     pub general_level_idc: HevcLevel,
 }
 

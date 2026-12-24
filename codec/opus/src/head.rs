@@ -350,13 +350,34 @@ impl AmbisonicsLayout {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
 #[wire(spec = media_standards::RFC7845, syntax = "5.1.1", reference(spec = media_standards::RFC8486, role = semantics))]
 #[wire(name = "channel_mapping_table")]
-#[wire_transient(stream_count)]
-#[wire_transient(coupled_count)]
-#[wire_transient(mapping_entry)]
-#[wire_scope(column)]
-#[wire_scope(row)]
-#[wire_transient(demixing_matrix_q15)]
-#[wire_transient(raw_mapping)]
+#[wire_transient(
+    stream_count,
+    doc = "Total number of coded Opus streams (N, 1..=255) in each multistream packet when mapping family is nonzero."
+)]
+#[wire_transient(
+    coupled_count,
+    doc = "Number M of stereo pairs among the N coded streams. M cannot exceed N, and N + M cannot exceed 255."
+)]
+#[wire_transient(
+    mapping_entry,
+    doc = "Output routing for mapping families 1, 2 and 255. Each byte selects a decoded channel below N + M or uses 255 for silence."
+)]
+#[wire_scope(
+    column,
+    doc = "Demixing coefficients for one decoded channel in mapping family 3, indexed from zero through N + M minus one."
+)]
+#[wire_scope(
+    row,
+    doc = "Output channel index within a column of the family 3 demixing matrix, starting at zero."
+)]
+#[wire_transient(
+    demixing_matrix_q15,
+    doc = "Signed 16-bit little-endian Q15 demixing matrix coefficient for family 3 projection Ambisonics."
+)]
+#[wire_transient(
+    raw_mapping,
+    doc = "Remaining unparsed mapping table bytes preserved verbatim for unrecognized mapping families (4..=254)."
+)]
 pub enum OpusChannelMapping {
     /// Family `0` (RFC 7845 §5.1.1.1): Single-stream RTP mono (`1`ch) or stereo (`2`ch), no mapping table.
     Family0,
@@ -777,9 +798,14 @@ fn validate_mapping_entries(
     note = "Must be OpusHead.",
     constraint = "5.1"
 )]
-#[wire_transient(mapping_family)]
+#[wire_transient(
+    mapping_family,
+    doc = "Channel mapping family code selecting speaker layout and table format (0 single-stream with no table, 1 Vorbis, 2-3 Ambisonics, 255 discrete, 4..=254 unrecognized)."
+)]
 pub struct OpusHead {
+    /// Identification header version split into a major and minor nibble. Version 1 has major 0 and minor 1.
     pub version: OpusHeadVersion,
+    /// Number of output audio channels (1..=255), constraining valid mapping families and mapping table size.
     pub output_channel_count: NonZeroU8,
     /// Number of samples (at 48 kHz) to discard from decoder output at startup.
     #[wire(unit = "samples")]

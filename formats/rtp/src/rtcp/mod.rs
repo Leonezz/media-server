@@ -50,10 +50,22 @@ pub trait RtcpPacketTrait {
 
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "rtcp_packet", spec = media_standards::RFC3550, syntax = "6.1")]
-#[wire_scope(common_header)]
-#[wire_scope(body)]
-#[wire_scope(unpadded)]
-#[wire_transient(padding)]
+#[wire_scope(
+    common_header,
+    doc = "Leading 4-byte RTCP common header declaring version, padding, count/subtype/FMT, packet type, and word length."
+)]
+#[wire_scope(
+    body,
+    doc = "RTCP packet body of length * 4 bytes following the common header, dispatched by packet type."
+)]
+#[wire_scope(
+    unpadded,
+    doc = "Packet body slice with trailing P-bit padding stripped before type-specific RTCP decoding."
+)]
+#[wire_transient(
+    padding,
+    doc = "Trailing RTCP padding octets present when the header P bit is set. The final octet holds the total padding length."
+)]
 pub enum RtcpPacket {
     SenderReport(RtcpSenderReport),
     ReceiverReport(RtcpReceiverReport),

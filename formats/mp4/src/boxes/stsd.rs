@@ -25,7 +25,9 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "pasp", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.4")]
 pub struct PixelAspectRatioBox {
+    /// Horizontal spacing of adjacent pixels. Dividing by the vertical spacing gives the pixel aspect ratio.
     pub h_spacing: u32,
+    /// Vertical spacing of adjacent pixels, used as the denominator of the pixel aspect ratio.
     pub v_spacing: u32,
 }
 
@@ -65,10 +67,13 @@ impl WireEncode for PixelAspectRatioBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "btrt", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.2")]
 pub struct BitRateBox {
+    /// Size of the decoding buffer for the elementary stream.
     #[wire(unit = "bytes")]
     pub buffer_size_db: u32,
+    /// Maximum bitrate over any one-second window.
     #[wire(unit = "bps")]
     pub max_bitrate: u32,
+    /// Average bitrate of the elementary stream, or 0 if unspecified.
     #[wire(unit = "bps")]
     pub avg_bitrate: u32,
 }
@@ -111,26 +116,51 @@ impl WireEncode for BitRateBox {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_14496_12_2022, syntax = "12.1.3")]
 #[wire(name = "visual_sample_entry_header")]
-#[wire_transient(reserved_6)]
-#[wire_transient(pre_defined_2)]
-#[wire_transient(reserved_2)]
-#[wire_transient(pre_defined_12)]
-#[wire_transient(reserved_4)]
-#[wire_transient(pre_defined_trailing)]
+#[wire_transient(
+    reserved_6,
+    doc = "Six reserved bytes of the base `SampleEntry` header, normally zero."
+)]
+#[wire_transient(
+    pre_defined_2,
+    doc = "Two predefined bytes preceding `reserved_2`, normally zero."
+)]
+#[wire_transient(
+    reserved_2,
+    doc = "Two reserved bytes following `pre_defined_2`, normally zero."
+)]
+#[wire_transient(
+    pre_defined_12,
+    doc = "Twelve predefined bytes (three 32-bit values) preceding `width`, normally zero."
+)]
+#[wire_transient(
+    reserved_4,
+    doc = "Four reserved bytes following `vert_resolution`, normally zero."
+)]
+#[wire_transient(
+    pre_defined_trailing,
+    doc = "Two trailing predefined bytes at the end of the visual header, normally `0xFFFF` (`-1`)."
+)]
 pub struct VisualSampleEntryHeader {
     /// One-based index into the data reference box for this track.
     #[wire(semantics = "8.7.2")]
     pub data_reference_index: u16,
+    /// Maximum visual width of the stream described by this sample entry.
     #[wire(unit = "px")]
     pub width: u16,
+    /// Maximum visual height of the stream described by this sample entry.
     #[wire(unit = "px")]
     pub height: u16,
+    /// Horizontal display resolution as a 16.16 fixed-point value in pixels per inch (typically `0x00480000` for 72 dpi).
     #[wire(hex)]
     pub horiz_resolution: u32,
+    /// Vertical display resolution as a 16.16 fixed-point value in pixels per inch (typically `0x00480000` for 72 dpi).
     #[wire(hex)]
     pub vert_resolution: u32,
+    /// Number of compressed video frames stored in each sample (typically 1).
     pub frame_count: u16,
+    /// Fixed 32-byte Pascal string (leading length byte plus name text padded with zeros) identifying the compressor for display.
     pub compressor_name: [u8; 32],
+    /// Pixel colour depth code (`0x0018` indicates colour images with no alpha channel).
     pub depth: u16,
 }
 
@@ -218,21 +248,51 @@ impl WireEncode for VisualSampleEntryHeader {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_14496_12_2022, syntax = "12.2.3")]
 #[wire(name = "audio_sample_entry_header")]
-#[wire_transient(reserved_6)]
-#[wire_transient(revision)]
-#[wire_transient(vendor)]
-#[wire_transient(pre_defined)]
-#[wire_transient(reserved_2)]
+#[wire_transient(
+    reserved_6,
+    doc = "Six reserved bytes of the base `SampleEntry` header, normally zero."
+)]
+#[wire_transient(
+    revision,
+    doc = "Two-byte QuickTime revision level field (reserved as zero in ISO BMFF)."
+)]
+#[wire_transient(
+    vendor,
+    doc = "Four-byte QuickTime vendor identifier (reserved as zero in ISO BMFF)."
+)]
+#[wire_transient(
+    pre_defined,
+    doc = "Two predefined bytes following `sample_size` (QuickTime compression ID, normally zero)."
+)]
+#[wire_transient(
+    reserved_2,
+    doc = "Two reserved bytes preceding `sample_rate_fixed` (QuickTime packet size, normally zero)."
+)]
 #[wire_transient(
     sample_rate_fixed,
     hex,
     doc = "Sample rate represented as 16.16 fixed point."
 )]
-#[wire_transient(qt_v1_ext)]
-#[wire_transient(qt_v2_struct_size)]
-#[wire_transient(qt_v2_sample_rate)]
-#[wire_transient(qt_v2_channels)]
-#[wire_transient(qt_v2_ext)]
+#[wire_transient(
+    qt_v1_ext,
+    doc = "Four 32-bit QuickTime sound description fields that YAMS reads before the child boxes for entry version 1."
+)]
+#[wire_transient(
+    qt_v2_struct_size,
+    doc = "Declared byte size of the QuickTime Sound Sample Description v2 header structure, present only when `version` is 2."
+)]
+#[wire_transient(
+    qt_v2_sample_rate,
+    doc = "IEEE 754 64-bit floating-point audio sample rate in Hz that overrides `sample_rate_fixed` when finite and positive, present only when `version` is 2."
+)]
+#[wire_transient(
+    qt_v2_channels,
+    doc = "32-bit audio channel count overriding `channel_count` when within `1..=65535`, present only when `version` is 2."
+)]
+#[wire_transient(
+    qt_v2_ext,
+    doc = "Remaining 20 bytes of the QuickTime Sound Sample Description v2 extension before child boxes, present only when `version` is 2."
+)]
 #[wire_computed(
     computed_sample_rate_hz,
     unit = "Hz",
@@ -242,8 +302,11 @@ pub struct AudioSampleEntryHeader {
     /// One-based index into the data reference box for this track.
     #[wire(semantics = "8.7.2")]
     pub data_reference_index: u16,
+    /// Audio entry version. YAMS treats 0 as the base layout and reads QuickTime extensions of 16 bytes for 1 and 36 bytes for 2.
     pub version: u16,
+    /// Number of audio channels in the entry header (may be overridden by `qt_v2_channels` in version 2).
     pub channel_count: u16,
+    /// Sample bit depth declared in the audio sample entry header (typically 16).
     #[wire(unit = "bits")]
     pub sample_size: u16,
     /// Sample rate in Hz (for v0/v1: integer part of 16.16 fixed-point; for v2: truncated `f64`).
@@ -383,27 +446,90 @@ impl HevcSampleEntryKind {
 /// Strongly-typed `stsd` Sample Entry (ISO/IEC 14496-12 / -14 / -15, AV1, VPx, Opus and AC-3).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sample_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.2")]
-#[wire_scope(visual)]
-#[wire_scope(audio)]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(codec_config)]
-#[wire_scope(pasp)]
-#[wire_scope(btrt)]
-#[wire_scope(esds)]
-#[wire_scope(colr)]
-#[wire_scope(clap)]
-#[wire_scope(clli)]
-#[wire_scope(mdcv)]
-#[wire_scope(fiel)]
-#[wire_scope(chnl)]
-#[wire_scope(sinf)]
-#[wire_transient(enc_child)]
-#[wire_transient(unknown_box)]
-#[wire_transient(reserved_6)]
-#[wire_transient(data_reference_index)]
-#[wire_transient(unknown_payload)]
+#[wire_scope(
+    visual,
+    doc = "Common 78-byte visual sample entry header for video and `encv` entries."
+)]
+#[wire_scope(
+    audio,
+    doc = "Audio sample entry header (including any QuickTime v1/v2 extension) for audio and `enca` entries."
+)]
+#[wire_scope(
+    child_box,
+    doc = "Child box container inside the sample entry, indexed from zero in wire order."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Header of an individual child box inside the sample entry."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Payload of an individual child box bounded by its declared size."
+)]
+#[wire_transient(
+    codec_config,
+    doc = "Raw codec-specific configuration box payload (`avcC`, `hvcC`, `av1C`, `vpcC`, `dOps`, or 3-byte `dac3`)."
+)]
+#[wire_scope(
+    pasp,
+    doc = "Optional `PixelAspectRatioBox` (`pasp`) child inside a visual sample entry."
+)]
+#[wire_scope(
+    btrt,
+    doc = "Optional `BitRateBox` (`btrt`) child inside a visual or audio sample entry."
+)]
+#[wire_scope(
+    esds,
+    doc = "Required `EsdsBox` (`esds`) child carrying MPEG-4 descriptors inside an `mp4a` entry."
+)]
+#[wire_scope(
+    colr,
+    doc = "Optional `ColourInformationBox` (`colr`) child inside a visual sample entry."
+)]
+#[wire_scope(
+    clap,
+    doc = "Optional `CleanApertureBox` (`clap`) child inside a visual sample entry."
+)]
+#[wire_scope(
+    clli,
+    doc = "Optional `ContentLightLevelBox` (`clli`) child inside a visual sample entry."
+)]
+#[wire_scope(
+    mdcv,
+    doc = "Optional `MasteringDisplayColourVolumeBox` (`mdcv`) child inside a visual sample entry."
+)]
+#[wire_scope(
+    fiel,
+    doc = "Optional `FieldHandlingBox` (`fiel`) child inside a visual sample entry."
+)]
+#[wire_scope(
+    chnl,
+    doc = "Optional `ChannelLayoutBox` (`chnl`) child inside an audio sample entry."
+)]
+#[wire_scope(
+    sinf,
+    doc = "Required `ProtectionSchemeInfoBox` (`sinf`) child inside an encrypted (`encv` or `enca`) sample entry."
+)]
+#[wire_transient(
+    enc_child,
+    doc = "Raw payload of an additional child box preserved verbatim inside an encrypted (`encv` or `enca`) sample entry."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Skipped payload of an unrecognized or duplicate child box inside a sample entry."
+)]
+#[wire_transient(
+    reserved_6,
+    doc = "Six reserved bytes of the base `SampleEntry` header in an opaque unrecognized entry when at least 8 bytes are available."
+)]
+#[wire_transient(
+    data_reference_index,
+    doc = "One-based index into the track's data reference box for an opaque unrecognized entry when at least 8 bytes are available."
+)]
+#[wire_transient(
+    unknown_payload,
+    doc = "Remaining unparsed bytes of an unrecognized sample entry after its base header, or full payload if shorter than 8 bytes."
+)]
 pub enum SampleEntry {
     Avc {
         kind: AvcSampleEntryKind,
@@ -1032,10 +1158,20 @@ fn extract_visual_children<C: ByteCursor>(
     doc = "Declared number of sample descriptions following the count.",
     unit = "entries"
 )]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(extra_entry)]
+#[wire_scope(
+    box_header,
+    doc = "Box header of each child sample entry inside `stsd`, whose `box_type` selects the entry format."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload of each child sample entry box inside `stsd`."
+)]
+#[wire_transient(
+    extra_entry,
+    doc = "Skipped bytes of a child box beyond `entry_count`, or the remainder of a malformed entry kept as an opaque placeholder during movie scanning."
+)]
 pub struct SampleDescriptionBox {
+    /// Version and flags introducing the track's indexed list of sample entry formats.
     pub full_header: FullBoxHeader,
     /// Descriptions indexed from one by sample-to-chunk or fragment metadata.
     pub entries: Vec<SampleEntry>,

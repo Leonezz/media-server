@@ -17,10 +17,22 @@ use crate::{
 /// Authorization token alias operations.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "auth_token", spec = media_standards::MOQT_23, syntax = "8.9", semantics = "9.1.4")]
-#[wire_transient(alias_type)]
-#[wire_transient(alias)]
-#[wire_transient(token_type)]
-#[wire_transient(token_value)]
+#[wire_transient(
+    alias_type,
+    doc = "QUIC varint operation selector for the peer token cache (0x0 DELETE, 0x1 REGISTER, 0x2 USE_ALIAS, 0x3 USE_VALUE)."
+)]
+#[wire_transient(
+    alias,
+    doc = "QUIC varint cache identifier present in DELETE (0x0), REGISTER (0x1), and USE_ALIAS (0x2) token payloads."
+)]
+#[wire_transient(
+    token_type,
+    doc = "QUIC varint application-defined token format identifier present in REGISTER (0x1) and USE_VALUE (0x3) payloads."
+)]
+#[wire_transient(
+    token_value,
+    doc = "Remaining unframed authorization token bytes present in REGISTER (0x1) and USE_VALUE (0x3) payloads."
+)]
 pub enum AuthToken {
     /// `DELETE` (`0x0`): Evict `alias` from peer token cache.
     Delete { alias: u64 },

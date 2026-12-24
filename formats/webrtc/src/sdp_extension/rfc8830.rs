@@ -57,9 +57,14 @@ pub fn sanitize_msid_token(raw: &str, fallback: &str) -> String {
 /// media-level `a=msid:<msid-id> [<msid-appdata>]` attribute.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::WireSchema)]
 #[wire(name = "sdp_msid", spec = media_standards::RFC8830, syntax = "2")]
-#[wire_transient(extra)]
+#[wire_transient(
+    extra,
+    doc = "Unexpected trailing space-separated token rejected during msid validation."
+)]
 pub struct Msid {
+    /// MediaStream identifier (1-64 SDP token characters) bound to this media section, or "-" when unassociated with any stream.
     pub id: String,
+    /// Optional application-specific token (1-64 SDP token characters), identifying the MediaStreamTrack under WMS semantics.
     pub appdata: Option<String>,
 }
 

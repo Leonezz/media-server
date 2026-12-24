@@ -10,10 +10,13 @@ use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "elst_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.6")]
 pub struct EditListEntry {
+    /// Duration of this edit segment in the movie timescale (32-bit in version 0, 64-bit in version 1).
     pub segment_duration: u64,
     /// Track media start time in track timescale, or `-1` for an empty edit (pause/delay).
     pub media_time: i64,
+    /// Integer part of the 16.16 playback rate for this edit segment (1 for normal speed, 0 for a dwell on media_time).
     pub media_rate_integer: i16,
+    /// Fractional part of the 16.16 playback rate for this edit segment (0 for integer playback speeds).
     pub media_rate_fraction: i16,
 }
 
@@ -57,9 +60,14 @@ impl WireInspectWith<u8> for EditListEntry {
 /// `EditListBox` (`elst` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "elst", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.6")]
-#[wire_transient(entry_count)]
+#[wire_transient(
+    entry_count,
+    doc = "32-bit count of edit list entries (12 bytes each in version 0, 20 bytes each in version 1)."
+)]
 pub struct EditListBox {
+    /// FullBox header. Version 0 uses 32-bit and version 1 uses 64-bit segment_duration and media_time.
     pub full_header: FullBoxHeader,
+    /// Indexed edit list entries (0..entry_count) mapping media time onto the movie presentation timeline.
     pub entries: Vec<EditListEntry>,
 }
 

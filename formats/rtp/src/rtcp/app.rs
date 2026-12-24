@@ -30,10 +30,13 @@ use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types:
 pub struct RtcpAppPacket {
     #[wire(skip)]
     pub header: RtcpCommonHeader,
+    /// SSRC or CSRC of the source associated with this application-defined packet.
     #[wire(hex)]
     pub ssrc: u32,
+    /// Four-character ASCII identifier naming the set of application-defined RTCP packets.
     #[wire(fourcc)]
     pub name: [u8; 4],
+    /// Application-dependent data bytes following the 4-byte ASCII name.
     pub payload: Bytes,
 }
 

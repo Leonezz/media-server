@@ -13,14 +13,38 @@ use crate::{
 /// HEVC scaling list data. At size 3 only matrices 0 and 3 are present.
 #[derive(WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.4")]
-#[wire_scope(scaling_list_data)]
-#[wire_scope(size)]
-#[wire_scope(matrix)]
-#[wire_scope(coefficient)]
-#[wire_transient(scaling_list_pred_mode_flag)]
-#[wire_transient(scaling_list_pred_matrix_id_delta)]
-#[wire_transient(scaling_list_dc_coef_minus8)]
-#[wire_transient(scaling_list_delta_coef)]
+#[wire_scope(
+    scaling_list_data,
+    doc = "Quantization scaling list tables across all four transform sizes (4x4, 8x8, 16x16, and 32x32)."
+)]
+#[wire_scope(
+    size,
+    doc = "Scaling list group indexed by transform size ID (0 = 4x4, 1 = 8x8, 2 = 16x16, 3 = 32x32)."
+)]
+#[wire_scope(
+    matrix,
+    doc = "Single scaling matrix indexed by matrix ID (0..=5 for 4x4..16x16, 0 and 3 for 32x32, intra then inter)."
+)]
+#[wire_scope(
+    coefficient,
+    doc = "Indexed wrapper for each explicitly coded scaling coefficient delta in diagonal scan order (16 for 4x4, 64 otherwise)."
+)]
+#[wire_transient(
+    scaling_list_pred_mode_flag,
+    doc = "False copies a default or earlier matrix via prediction delta. True signals explicit coefficient deltas."
+)]
+#[wire_transient(
+    scaling_list_pred_matrix_id_delta,
+    doc = "Matrix copy offset (0 selects the inferred default, nonzero copies matrix_id - delta * step, with step 3 at 32x32 and 1 otherwise)."
+)]
+#[wire_transient(
+    scaling_list_dc_coef_minus8,
+    doc = "Signed DC scaling coefficient minus 8 (-7..=247, yielding 1..=255) for explicit 16x16 and 32x32 matrices, also seeds the first coefficient."
+)]
+#[wire_transient(
+    scaling_list_delta_coef,
+    doc = "Signed delta (-128..=127) added modulo 256 to the previous coefficient to derive a nonzero (1..=255) scaling entry."
+)]
 struct ScalingList;
 
 // Table 7-6 in diagonal scan order, intra then inter.
@@ -148,32 +172,110 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<ScalingLists> {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.2.2.1", semantics = "7.4.3.2.1")]
-#[wire_transient(log2_min_luma_transform_block_size_minus2)]
-#[wire_transient(log2_diff_max_min_luma_transform_block_size)]
-#[wire_transient(sps_scaling_list_data_present_flag)]
-#[wire_transient(pcm_enabled_flag)]
-#[wire_transient(pcm_sample_bit_depth_luma_minus1)]
-#[wire_transient(pcm_sample_bit_depth_chroma_minus1)]
-#[wire_transient(log2_min_pcm_luma_coding_block_size_minus3)]
-#[wire_transient(log2_diff_max_min_pcm_luma_coding_block_size)]
-#[wire_transient(pcm_loop_filter_disabled_flag)]
-#[wire_transient(vui_parameters_present_flag)]
-#[wire_scope(vui_parameters)]
-#[wire_transient(sps_extension_present_flag)]
-#[wire_transient(sps_range_extension_flag)]
-#[wire_transient(sps_multilayer_extension_flag)]
-#[wire_transient(sps_3d_extension_flag)]
-#[wire_transient(sps_extension_4bits)]
-#[wire_scope(sps_range_extension)]
-#[wire_transient(transform_skip_rotation_enabled_flag)]
-#[wire_transient(transform_skip_context_enabled_flag)]
-#[wire_transient(implicit_rdpcm_enabled_flag)]
-#[wire_transient(explicit_rdpcm_enabled_flag)]
-#[wire_transient(extended_precision_processing_flag)]
-#[wire_transient(intra_smoothing_disabled_flag)]
-#[wire_transient(high_precision_offsets_enabled_flag)]
-#[wire_transient(persistent_rice_adaptation_enabled_flag)]
-#[wire_transient(cabac_bypass_alignment_enabled_flag)]
+#[wire_transient(
+    log2_min_luma_transform_block_size_minus2,
+    doc = "Base-2 logarithm minus 2 of the minimum luma transform block size, yielding 2^(value + 2) samples (strictly smaller than the minimum coding block)."
+)]
+#[wire_transient(
+    log2_diff_max_min_luma_transform_block_size,
+    doc = "Difference between base-2 logarithms of the maximum and minimum luma transform block sizes (max at most min(CTB size, 32))."
+)]
+#[wire_transient(
+    sps_scaling_list_data_present_flag,
+    doc = "Present when scaling_list_enabled_flag is set. True if custom scaling_list_data syntax follows in the SPS."
+)]
+#[wire_transient(
+    pcm_enabled_flag,
+    doc = "Enables I_PCM coding units and gates the PCM sample bit depths, block size bounds, and loop-filter flag in the SPS."
+)]
+#[wire_transient(
+    pcm_sample_bit_depth_luma_minus1,
+    doc = "Luma PCM sample bit depth minus 1 (4-bit unsigned, yielding 1..=bit_depth_luma bits per sample)."
+)]
+#[wire_transient(
+    pcm_sample_bit_depth_chroma_minus1,
+    doc = "Chroma PCM sample bit depth minus 1 (4-bit unsigned, at most bit_depth_chroma when chroma is jointly coded)."
+)]
+#[wire_transient(
+    log2_min_pcm_luma_coding_block_size_minus3,
+    doc = "Base-2 logarithm minus 3 of the minimum luma coding block size for I_PCM blocks (yielding 2^(value + 3) samples, up to 32)."
+)]
+#[wire_transient(
+    log2_diff_max_min_pcm_luma_coding_block_size,
+    doc = "Difference between base-2 logarithms of the maximum and minimum I_PCM luma coding block sizes."
+)]
+#[wire_transient(
+    pcm_loop_filter_disabled_flag,
+    doc = "Disables deblocking and SAO loop filtering on reconstructed samples inside I_PCM coding units."
+)]
+#[wire_transient(
+    vui_parameters_present_flag,
+    doc = "True if the vui_parameters syntax structure is present in this SPS."
+)]
+#[wire_scope(
+    vui_parameters,
+    doc = "Video Usability Information (VUI) block containing display geometry, colour signalling, timing, HRD, and bitstream restrictions."
+)]
+#[wire_transient(
+    sps_extension_present_flag,
+    doc = "True if SPS extension selector flags and any enabled extension syntax payloads follow."
+)]
+#[wire_transient(
+    sps_range_extension_flag,
+    doc = "True if the sps_range_extension syntax block follows the SPS extension selector flags."
+)]
+#[wire_transient(
+    sps_multilayer_extension_flag,
+    doc = "True if the SPS multilayer extension syntax follows in the SPS extension area."
+)]
+#[wire_transient(
+    sps_3d_extension_flag,
+    doc = "True if the SPS 3D extension syntax follows in the SPS extension area."
+)]
+#[wire_transient(
+    sps_extension_4bits,
+    doc = "Four reserved extension selector bits for future SPS extensions."
+)]
+#[wire_scope(
+    sps_range_extension,
+    doc = "Format range extension tool flags governing transform skip, RDPCM, extended precision, and CABAC options."
+)]
+#[wire_transient(
+    transform_skip_rotation_enabled_flag,
+    doc = "Enables 180-degree rotation of 4x4 intra residual blocks using transform skip or transquant bypass."
+)]
+#[wire_transient(
+    transform_skip_context_enabled_flag,
+    doc = "Enables a dedicated significance-map context model for transform-skipped and bypass blocks."
+)]
+#[wire_transient(
+    implicit_rdpcm_enabled_flag,
+    doc = "Enables implicit residual DPCM for horizontal or vertical intra prediction with transform skip or transquant bypass."
+)]
+#[wire_transient(
+    explicit_rdpcm_enabled_flag,
+    doc = "Allows inter blocks using transform skip or transquant bypass to signal residual DPCM and its direction."
+)]
+#[wire_transient(
+    extended_precision_processing_flag,
+    doc = "Enables extended dynamic range during inverse transform and residual scaling for high bit depths."
+)]
+#[wire_transient(
+    intra_smoothing_disabled_flag,
+    doc = "Disables reference sample smoothing before intra prediction."
+)]
+#[wire_transient(
+    high_precision_offsets_enabled_flag,
+    doc = "Enables weighted prediction offsets at the full sample bit depth. Otherwise the decoder scales offsets from eight-bit precision."
+)]
+#[wire_transient(
+    persistent_rice_adaptation_enabled_flag,
+    doc = "Enables persistent Golomb-Rice parameter adaptation across coding tree blocks for transform coefficient coding."
+)]
+#[wire_transient(
+    cabac_bypass_alignment_enabled_flag,
+    doc = "Aligns the CABAC arithmetic decoder state before decoding bypass-coded coefficient syntax elements."
+)]
 pub(crate) struct SliceSps {
     #[wire(skip)]
     pub(crate) sps: HevcSps,
@@ -185,8 +287,11 @@ pub(crate) struct SliceSps {
     pub(crate) pic_size_in_ctbs: u64,
     #[wire(skip)]
     pub(crate) pic_height_in_ctbs: u64,
+    /// Enables sample adaptive offset (SAO) filtering and gates per-slice SAO flags in slice headers.
     pub(crate) sample_adaptive_offset_enabled_flag: bool,
+    /// Enables temporal motion vector prediction for the sequence and gates slice_temporal_mvp_enabled_flag in non-IDR slices.
     pub(crate) sps_temporal_mvp_enabled_flag: bool,
+    /// Signals a screen content coding extension to the sequence parameter set. YAMS rejects slices using this extension.
     pub(crate) sps_scc_extension_flag: bool,
     #[wire(skip)]
     pub(super) rps: ReferenceSets,
@@ -200,10 +305,15 @@ pub(crate) struct SliceSps {
     pub(crate) min_tb_log2: u8,
     #[wire(skip)]
     pub(crate) max_tb_log2: u8,
+    /// Maximum transform tree split depth for inter-coded coding units (0..=ctb_log2 - min_tb_log2).
     pub(crate) max_transform_hierarchy_depth_inter: u8,
+    /// Maximum transform tree split depth for intra-coded coding units (0..=ctb_log2 - min_tb_log2).
     pub(crate) max_transform_hierarchy_depth_intra: u8,
+    /// Enables asymmetric motion partitioning (AMP) for inter prediction blocks.
     pub(crate) amp_enabled_flag: bool,
+    /// Enables bilinear strong intra smoothing on 32x32 luma intra prediction reference samples.
     pub(crate) strong_intra_smoothing_enabled_flag: bool,
+    /// Enables quantization scaling lists for the sequence and gates sps_scaling_list_data_present_flag.
     pub(crate) scaling_list_enabled_flag: bool,
     #[wire(skip)]
     pub(crate) scaling_lists: Option<ScalingLists>,
@@ -383,61 +493,168 @@ impl SliceSps {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.2.3.1", semantics = "7.4.3.3.1")]
-#[wire_transient(cu_qp_delta_enabled_flag)]
-#[wire_transient(diff_cu_qp_delta_depth)]
-#[wire_transient(uniform_spacing_flag)]
-#[wire_scope(column)]
-#[wire_transient(column_width_minus1)]
-#[wire_scope(row)]
-#[wire_transient(row_height_minus1)]
-#[wire_transient(deblocking_filter_control_present_flag)]
-#[wire_transient(pps_scaling_list_data_present_flag)]
-#[wire_transient(pps_extension_present_flag)]
-#[wire_transient(pps_range_extension_flag)]
-#[wire_transient(pps_multilayer_extension_flag)]
-#[wire_transient(pps_3d_extension_flag)]
-#[wire_transient(pps_scc_extension_flag)]
-#[wire_transient(pps_extension_4bits)]
-#[wire_scope(pps_range_extension)]
-#[wire_transient(cross_component_prediction_enabled_flag)]
-#[wire_transient(diff_cu_chroma_qp_offset_depth)]
-#[wire_transient(chroma_qp_offset_list_len_minus1)]
-#[wire_scope(chroma_offset)]
-#[wire_transient(cb_qp_offset_list)]
-#[wire_transient(cr_qp_offset_list)]
-#[wire_transient(log2_sao_offset_scale_luma)]
-#[wire_transient(log2_sao_offset_scale_chroma)]
-#[wire_scope(rbsp_trailing_bits)]
-#[wire_transient(rbsp_stop_one_bit)]
-#[wire_transient(rbsp_alignment_zero_bit)]
+#[wire_transient(
+    cu_qp_delta_enabled_flag,
+    doc = "Enables coding-unit luma QP deltas and gates diff_cu_qp_delta_depth in the PPS."
+)]
+#[wire_transient(
+    diff_cu_qp_delta_depth,
+    doc = "Difference between CTB size and minimum luma quantization group size in quadtree depth levels (0..=3)."
+)]
+#[wire_transient(
+    uniform_spacing_flag,
+    doc = "True if tile columns and rows are uniformly spaced. False signals explicit column widths and row heights."
+)]
+#[wire_scope(
+    column,
+    doc = "Tile column width entry indexed from zero. The remaining picture width determines the final column."
+)]
+#[wire_transient(
+    column_width_minus1,
+    doc = "Width minus 1 in CTBs of the indexed non-uniform tile column."
+)]
+#[wire_scope(
+    row,
+    doc = "Tile row height entry indexed from zero. The remaining picture height determines the final row."
+)]
+#[wire_transient(
+    row_height_minus1,
+    doc = "Height minus 1 in CTBs of the indexed non-uniform tile row."
+)]
+#[wire_transient(
+    deblocking_filter_control_present_flag,
+    doc = "True if deblocking filter override and default disable/offset control fields are present in the PPS."
+)]
+#[wire_transient(
+    pps_scaling_list_data_present_flag,
+    doc = "True if custom scaling_list_data syntax follows in the PPS to override SPS or default scaling lists."
+)]
+#[wire_transient(
+    pps_extension_present_flag,
+    doc = "True if PPS extension selector flags and any enabled extension syntax payloads follow."
+)]
+#[wire_transient(
+    pps_range_extension_flag,
+    doc = "True if the pps_range_extension syntax block follows the PPS extension selector flags."
+)]
+#[wire_transient(
+    pps_multilayer_extension_flag,
+    doc = "Signals a multilayer extension to the picture parameter set, which YAMS does not support."
+)]
+#[wire_transient(
+    pps_3d_extension_flag,
+    doc = "Signals a 3D extension to the picture parameter set, which YAMS does not support."
+)]
+#[wire_transient(
+    pps_scc_extension_flag,
+    doc = "Signals a screen content coding extension to the picture parameter set, which YAMS does not support."
+)]
+#[wire_transient(
+    pps_extension_4bits,
+    doc = "Four reserved picture parameter set extension bits that YAMS requires to be zero."
+)]
+#[wire_scope(
+    pps_range_extension,
+    doc = "Format range extension parameters for transform skip size, cross-component prediction, chroma QP offset lists, and SAO scaling."
+)]
+#[wire_transient(
+    cross_component_prediction_enabled_flag,
+    doc = "Enables cross-component residual prediction from luma to chroma in the PPS range extension."
+)]
+#[wire_transient(
+    diff_cu_chroma_qp_offset_depth,
+    doc = "Difference between CTB size and minimum chroma QP offset group size in quadtree depth levels (0..=3)."
+)]
+#[wire_transient(
+    chroma_qp_offset_list_len_minus1,
+    doc = "Number of entries minus 1 (0..=5, yielding 1..=6 pairs) in the PPS chroma QP offset list."
+)]
+#[wire_scope(
+    chroma_offset,
+    doc = "Indexed Cb/Cr QP offset pair within the PPS chroma QP offset list."
+)]
+#[wire_transient(
+    cb_qp_offset_list,
+    doc = "Signed Cb QP offset (-12..=12) for the indexed entry in the PPS chroma QP offset list."
+)]
+#[wire_transient(
+    cr_qp_offset_list,
+    doc = "Signed Cr QP offset (-12..=12) for the indexed entry in the PPS chroma QP offset list."
+)]
+#[wire_transient(
+    log2_sao_offset_scale_luma,
+    doc = "Base-2 logarithm (0..=6) of the scaling factor applied to luma SAO sample offsets."
+)]
+#[wire_transient(
+    log2_sao_offset_scale_chroma,
+    doc = "Base-2 logarithm (0..=6) of the scaling factor applied to chroma SAO sample offsets."
+)]
+#[wire_scope(
+    rbsp_trailing_bits,
+    doc = "RBSP trailing stop bit and zero-bit padding aligning the PPS to its final byte boundary."
+)]
+#[wire_transient(
+    rbsp_stop_one_bit,
+    doc = "Mandatory RBSP terminating bit with fixed value 1."
+)]
+#[wire_transient(
+    rbsp_alignment_zero_bit,
+    doc = "Remaining zero-valued alignment bits (1..=7 bits) padding the PPS RBSP to the byte boundary."
+)]
 pub(crate) struct SlicePps {
     #[wire(skip)]
     pub(crate) pps: HevcPps,
+    /// True if cabac_init_flag is present in inter slice headers referencing this PPS.
     pub(crate) cabac_init_present_flag: bool,
+    /// Default active reference count minus 1 (0..=14, yielding 1..=15 entries) for list 0 when not overridden in a slice.
     pub(crate) num_ref_idx_l0_default_active_minus1: u8,
+    /// Default active reference count minus 1 (0..=14, yielding 1..=15 entries) for list 1 when not overridden in a slice.
     pub(crate) num_ref_idx_l1_default_active_minus1: u8,
+    /// Signed initial luma QP minus 26 (-74..=25) used as the base for slice_qp_delta.
     pub(crate) init_qp_minus26: i64,
+    /// Picture-level signed Cb QP offset (-12..=12) added before any slice-level Cb QP offset.
     pub(crate) pps_cb_qp_offset: i64,
+    /// Picture-level signed Cr QP offset (-12..=12) added before any slice-level Cr QP offset.
     pub(crate) pps_cr_qp_offset: i64,
+    /// True if slice_cb_qp_offset and slice_cr_qp_offset are present in slice headers referencing this PPS.
     pub(crate) pps_slice_chroma_qp_offsets_present_flag: bool,
+    /// Enables explicit weighted prediction (pred_weight_table) in P slice headers referencing this PPS.
     pub(crate) weighted_pred_flag: bool,
+    /// Enables explicit weighted biprediction (pred_weight_table) in B slice headers referencing this PPS.
     pub(crate) weighted_bipred_flag: bool,
+    /// Enables tile partitioning, gating tile grid syntax in the PPS and entry point offsets in slice headers.
     pub(crate) tiles_enabled_flag: bool,
+    /// Enables wavefront parallel processing (WPP) and gates entry point offsets in slice headers.
     pub(crate) entropy_coding_sync_enabled_flag: bool,
+    /// Number of tile columns minus 1 (0..=19, yielding 1..=20 columns) when tiles are enabled.
     pub(crate) num_tile_columns_minus1: u32,
+    /// Number of tile rows minus 1 (0..=21, yielding 1..=22 rows) when tiles are enabled.
     pub(crate) num_tile_rows_minus1: u32,
+    /// Permits loop filtering across slice boundaries and gates slice_loop_filter_across_slices_enabled_flag when any loop filter is active.
     pub(crate) pps_loop_filter_across_slices_enabled_flag: bool,
+    /// Permits slice headers to signal deblocking_filter_override_flag to change PPS deblocking defaults.
     pub(crate) deblocking_filter_override_enabled_flag: bool,
+    /// Disables deblocking by default for pictures using this PPS and omits default PPS beta and tC offsets when true.
     pub(crate) pps_deblocking_filter_disabled_flag: bool,
+    /// Enables ref_pic_lists_modification syntax in inter slice headers when more than one current reference picture exists.
     pub(crate) lists_modification_present_flag: bool,
+    /// True if slice_segment_header_extension_length and extension bytes are present in slice headers.
     pub(crate) slice_segment_header_extension_present_flag: bool,
+    /// Enables the PPS range-extension chroma QP offset list and gates cu_chroma_qp_offset_enabled_flag in slice headers.
     pub(crate) chroma_qp_offset_list_enabled_flag: bool,
+    /// Enables sign bit hiding for transform coefficient groups.
     pub(crate) sign_data_hiding_enabled_flag: bool,
+    /// Restricts intra prediction to use only neighbouring samples from intra-coded blocks.
     pub(crate) constrained_intra_pred_flag: bool,
+    /// Enables transform skip coding and gates log2_max_transform_skip_block_size_minus2 in the PPS range extension.
     pub(crate) transform_skip_enabled_flag: bool,
+    /// Enables lossless coding units that bypass transform, quantization, and in-loop filters.
     pub(crate) transquant_bypass_enabled_flag: bool,
+    /// Enables deblocking and SAO loop filtering across tile boundaries when tiles are enabled.
     pub(crate) loop_filter_across_tiles_enabled_flag: bool,
+    /// Half of the default PPS deblocking filter beta offset (-6..=6, representing -12..=12 in steps of 2).
     pub(crate) pps_beta_offset_div2: i8,
+    /// Half of the default PPS deblocking filter tC offset (-6..=6, representing -12..=12 in steps of 2).
     pub(crate) pps_tc_offset_div2: i8,
     #[wire(skip)]
     pub(crate) cu_qp_delta_depth: Option<u8>,
@@ -447,7 +664,9 @@ pub(crate) struct SlicePps {
     pub(crate) row_heights: Vec<u64>,
     #[wire(skip)]
     pub(crate) scaling_lists: Option<ScalingLists>,
+    /// Base-2 logarithm minus 2 (0..=4) of the parallel merge estimation region size (4..=64 luma samples).
     pub(crate) log2_parallel_merge_level_minus2: u8,
+    /// Base-2 logarithm minus 2 (0..=3) of the maximum transform-skip block size (4..=32 samples) in the PPS range extension.
     pub(crate) log2_max_transform_skip_block_size_minus2: u8,
     #[wire(skip)]
     pub(crate) sao_scale: [u8; 2],

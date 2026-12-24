@@ -21,15 +21,28 @@ use crate::{
 /// 32-bit `SampleFlags` bitfield.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, WireSchema)]
 #[wire(name = "sample_flags", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.3")]
-#[wire_scope(bits)]
-#[wire_transient(reserved_4bits)]
+#[wire_scope(
+    bits,
+    doc = "32-bit big-endian packed bitfield encoding sample dependency, padding, sync, and degradation priority flags."
+)]
+#[wire_transient(
+    reserved_4bits,
+    doc = "4 reserved leading bits (MSB bits 31..28, written as 0)."
+)]
 pub struct SampleFlags {
+    /// 2-bit leading-sample flag (0 = unknown, 1 = leading with prior dependency, 2 = not leading, 3 = independent leading).
     pub is_leading: u8,
+    /// 2-bit sample dependency indicator (0 = unknown, 1 = depends on others, 2 = independent / I-picture, 3 = reserved).
     pub sample_depends_on: u8,
+    /// 2-bit indicator of whether other samples depend on this one (0 = unknown, 1 = depended on, 2 = disposable, 3 = reserved).
     pub sample_is_depended_on: u8,
+    /// 2-bit redundant-coding indicator (0 = unknown, 1 = has redundant coding, 2 = no redundant coding, 3 = reserved).
     pub sample_has_redundancy: u8,
+    /// 3-bit count (0..=7) of trailing padding bits at the end of the sample.
     pub sample_padding_value: u8,
+    /// A set bit marks a non-sync sample. A clear bit marks a sync sample.
     pub sample_is_non_sync_sample: bool,
+    /// Priority assigned to this sample for deciding which samples to drop when delivery bandwidth is constrained.
     pub sample_degradation_priority: u16,
 }
 
@@ -142,7 +155,9 @@ impl WireEncode for SampleFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "mehd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.2")]
 pub struct MovieExtendsHeaderBox {
+    /// FullBox version and flags. Version 0 stores fragment_duration as 32-bit and version 1 as 64-bit.
     pub full_header: FullBoxHeader,
+    /// Total duration of the movie including all movie fragments in mvhd timescale ticks (32-bit in v0, 64-bit in v1).
     #[wire(unit = "ticks")]
     pub fragment_duration: u64,
 }
@@ -203,13 +218,19 @@ impl WireEncode for MovieExtendsHeaderBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "trex", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.3")]
 pub struct TrackExtendsBox {
+    /// FullBox version and flags for this track extends defaults box.
     pub full_header: FullBoxHeader,
+    /// Track identifier matching tkhd.track_id for which these fragment defaults apply.
     pub track_id: u32,
+    /// Default 1-based sample description index into stsd used when tfhd omits sample_description_index.
     pub default_sample_description_index: u32,
+    /// Default sample duration in track mdhd timescale ticks used when omitted from tfhd and trun.
     #[wire(unit = "ticks")]
     pub default_sample_duration: u32,
+    /// Default sample size in bytes used when omitted from tfhd and trun.
     #[wire(unit = "bytes")]
     pub default_sample_size: u32,
+    /// Default 32-bit sample flags applied to samples when omitted from tfhd and trun.
     pub default_sample_flags: SampleFlags,
 }
 
@@ -262,14 +283,30 @@ impl WireEncode for TrackExtendsBox {
 /// `MovieExtendsBox` (`mvex`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, WireSchema)]
 #[wire(name = "mvex", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.1")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry parsed sequentially inside mvex."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box inside mvex."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload byte range of a child box inside mvex."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Unrecognized or duplicate child box payload skipped inside mvex."
+)]
 pub struct MovieExtendsBox {
+    /// Optional MovieExtendsHeaderBox (mehd) declaring the overall duration across all movie fragments.
     pub mehd: Option<MovieExtendsHeaderBox>,
+    /// Per-track TrackExtendsBox (trex) entries supplying default fragment sample metadata, indexed in encounter order.
     pub trexs: Vec<TrackExtendsBox>,
+    /// Optional LevelAssignmentBox (leva) assigning tracks or sample groups to scalability or indexing levels.
     pub leva: Option<LevelAssignmentBox>,
+    /// Optional TrackExtensionPropertiesBox (trep) entries carrying additional per-track extension boxes, indexed in encounter order.
     pub treps: Vec<TrackExtensionPropertiesBox>,
 }
 
@@ -357,7 +394,9 @@ impl WireEncode for MovieExtendsBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "mfhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.5")]
 pub struct MovieFragmentHeaderBox {
+    /// FullBox version and flags for this movie fragment header.
     pub full_header: FullBoxHeader,
+    /// Sequence number identifying this movie fragment in stream order.
     pub sequence_number: u32,
 }
 
@@ -412,15 +451,22 @@ impl TfhdFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "tfhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.7")]
 pub struct TrackFragmentHeaderBox {
+    /// Flags select optional tfhd fields, an empty duration and a moof-relative base. ISO BMFF defines version 0. YAMS also accepts version 1.
     pub full_header: FullBoxHeader,
+    /// Track identifier matching tkhd.track_id for the samples in this track fragment.
     pub track_id: u32,
+    /// File byte offset for fragment data. If omitted, use the moof start for the first traf or default-base-is-moof, otherwise the previous traf's data end.
     #[wire(hex)]
     pub base_data_offset: Option<u64>,
+    /// Optional 1-based sample description index into stsd overriding trex, present when flags bit 0x000002 is set.
     pub sample_description_index: Option<u32>,
+    /// Optional default sample duration in track mdhd timescale ticks overriding trex, present when flags bit 0x000008 is set.
     #[wire(unit = "ticks")]
     pub default_sample_duration: Option<u32>,
+    /// Optional default sample size in bytes overriding trex, present when flags bit 0x000010 is set.
     #[wire(unit = "bytes")]
     pub default_sample_size: Option<u32>,
+    /// Optional default 32-bit sample flags overriding trex, present when flags bit 0x000020 is set.
     pub default_sample_flags: Option<SampleFlags>,
 }
 
@@ -550,7 +596,9 @@ impl WireEncode for TrackFragmentHeaderBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "tfdt", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.12")]
 pub struct TrackFragmentDecodeTimeBox {
+    /// FullBox version and flags. Version 0 stores base_media_decode_time as 32-bit and version 1 as 64-bit.
     pub full_header: FullBoxHeader,
+    /// Cumulative decode time of all prior samples before this track fragment in track mdhd timescale ticks (32-bit in v0, 64-bit in v1).
     #[wire(unit = "ticks")]
     pub base_media_decode_time: u64,
 }
@@ -627,11 +675,15 @@ impl TrunFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, WireSchema)]
 #[wire(name = "trun_sample", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.8")]
 pub struct TrunSample {
+    /// Optional sample duration in track mdhd timescale ticks, present when trun flags bit 0x000100 is set.
     #[wire(unit = "ticks")]
     pub duration: Option<u32>,
+    /// Optional sample size in bytes, present when trun flags bit 0x000200 is set.
     #[wire(unit = "bytes")]
     pub size: Option<u32>,
+    /// Optional per-sample 32-bit SampleFlags, present when trun flags bit 0x000400 is set.
     pub flags: Option<SampleFlags>,
+    /// Optional PTS-minus-DTS offset in track mdhd timescale ticks (unsigned u32 in trun v0, signed i32 in v1), present when flags bit 0x000800 is set.
     #[wire(unit = "ticks")]
     pub composition_time_offset: Option<i64>,
 }
@@ -705,10 +757,15 @@ impl WireInspectWith<(u8, u32)> for TrunSample {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "trun", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.8")]
 pub struct TrackRunBox {
+    /// FullBox version (0 = unsigned, 1 = signed composition offsets) and trun flags selecting data_offset (0x000001), first_sample_flags (0x000004), and per-sample columns (0x000100..0x000800).
     pub full_header: FullBoxHeader,
+    /// Number of samples in this track run, matching the row count of samples.
     pub sample_count: u32,
+    /// Optional signed 32-bit byte offset added to the tfhd base data offset to locate the first sample of this run, present when flags bit 0x000001 is set.
     pub data_offset: Option<i32>,
+    /// Optional 32-bit SampleFlags applied only to the first sample of this run, present when flags bit 0x000004 is set.
     pub first_sample_flags: Option<SampleFlags>,
+    /// Per-sample entries indexed by sample order (0..sample_count) containing the columns enabled by trun flags 0x000100..0x000800.
     pub samples: Vec<TrunSample>,
 }
 
@@ -892,19 +949,40 @@ impl WireEncode for TrackRunBox {
 /// `TrackFragmentBox` (`traf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "traf", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.6")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry parsed sequentially inside traf."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box inside traf."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload byte range of a child box inside traf."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Unrecognized or duplicate child box payload skipped inside traf."
+)]
 pub struct TrackFragmentBox {
+    /// Required TrackFragmentHeaderBox (tfhd) identifying the track and fragment-level defaults.
     pub tfhd: TrackFragmentHeaderBox,
+    /// Optional TrackFragmentDecodeTimeBox (tfdt) giving the base media decode time of this fragment.
     pub tfdt: Option<TrackFragmentDecodeTimeBox>,
+    /// TrackRunBox (trun) runs describing contiguous sample sequences in this fragment, indexed in encounter order.
     pub truns: Vec<TrackRunBox>,
+    /// Optional SampleDependencyTypeBox (sdtp) supplying per-sample dependency flags for this fragment.
     pub sdtp: Option<SampleDependencyTypeBox>,
+    /// SampleToGroupBox (sbgp) tables mapping fragment samples to sample groups, indexed in encounter order.
     pub sbgp: Vec<SampleToGroupBox>,
+    /// SampleGroupDescriptionBox (sgpd) tables defining fragment-local sample group entries, indexed in encounter order.
     pub sgpd: Vec<SampleGroupDescriptionBox>,
+    /// SampleAuxiliaryInformationSizesBox (saiz) tables giving per-sample auxiliary information sizes, indexed in encounter order.
     pub saiz: Vec<SampleAuxiliaryInformationSizesBox>,
+    /// Auxiliary data offset tables in file order. Each offset is relative to the base data offset established by the track fragment header.
     pub saio: Vec<SampleAuxiliaryInformationOffsetsBox>,
+    /// Optional SampleEncryptionBox (senc) carrying per-sample IVs and subsample encryption maps for this fragment.
     pub senc: Option<SampleEncryptionBox>,
 }
 
@@ -1043,13 +1121,28 @@ impl WireEncode for TrackFragmentBox {
 /// `MovieFragmentBox` (`moof`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "moof", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.4")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry parsed sequentially inside moof."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Standard box header delimiting a child box inside moof."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload byte range of a child box inside moof."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Unrecognized or duplicate child box payload skipped inside moof."
+)]
 pub struct MovieFragmentBox {
+    /// Required MovieFragmentHeaderBox (mfhd) carrying the movie fragment sequence number.
     pub mfhd: MovieFragmentHeaderBox,
+    /// ProtectionSystemSpecificHeaderBox (pssh) headers scoped to this movie fragment, indexed in encounter order.
     pub pssh: Vec<ProtectionSystemSpecificHeaderBox>,
+    /// TrackFragmentBox (traf) containers for tracks present in this movie fragment, indexed in encounter order.
     pub trafs: Vec<TrackFragmentBox>,
 }
 

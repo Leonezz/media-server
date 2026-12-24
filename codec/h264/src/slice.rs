@@ -79,64 +79,196 @@ pub enum SliceType {
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.3", semantics = "7.4.3")]
 #[wire(name = "slice_header")]
-#[wire_transient(colour_plane_id)]
-#[wire_scope(poc)]
-#[wire_transient(num_ref_idx_active_override_flag)]
-#[wire_transient(num_ref_idx_l0_active_minus1)]
-#[wire_transient(num_ref_idx_l1_active_minus1)]
-#[wire_scope(ref_pic_list_modification)]
-#[wire_transient(ref_pic_list_modification_flag_l0)]
-#[wire_transient(ref_pic_list_modification_flag_l1)]
-#[wire_scope(list0)]
-#[wire_scope(list1)]
-#[wire_transient(modification_of_pic_nums_idc)]
-#[wire_transient(abs_diff_pic_num_minus1)]
-#[wire_transient(long_term_pic_num)]
-#[wire_scope(pred_weight_table)]
-#[wire_transient(luma_log2_weight_denom)]
-#[wire_transient(chroma_log2_weight_denom)]
-#[wire_transient(luma_weight_l0_flag)]
-#[wire_transient(luma_weight_l0)]
-#[wire_transient(luma_offset_l0)]
-#[wire_transient(chroma_weight_l0_flag)]
-#[wire_scope(chroma)]
-#[wire_transient(chroma_weight_l0)]
-#[wire_transient(chroma_offset_l0)]
-#[wire_transient(luma_weight_l1_flag)]
-#[wire_transient(luma_weight_l1)]
-#[wire_transient(luma_offset_l1)]
-#[wire_transient(chroma_weight_l1_flag)]
-#[wire_transient(chroma_weight_l1)]
-#[wire_transient(chroma_offset_l1)]
-#[wire_scope(dec_ref_pic_marking)]
-#[wire_transient(long_term_reference_flag)]
-#[wire_transient(adaptive_ref_pic_marking_mode_flag)]
-#[wire_scope(operation)]
-#[wire_transient(memory_management_control_operation)]
-#[wire_transient(difference_of_pic_nums_minus1)]
-#[wire_transient(long_term_frame_idx)]
-#[wire_transient(max_long_term_frame_idx_plus1)]
+#[wire_transient(
+    colour_plane_id,
+    doc = "Identifies the colour plane (0 for Y, 1 for Cb, 2 for Cr) when separate_colour_plane_flag is enabled in the SPS."
+)]
+#[wire_scope(
+    poc,
+    doc = "Type 1 picture order delta. Index 0 applies to a field or the top of a frame. Index 1 is optional for the bottom of a frame."
+)]
+#[wire_transient(
+    num_ref_idx_active_override_flag,
+    doc = "When true, overrides the PPS default active reference picture list count(s) with slice-level values."
+)]
+#[wire_transient(
+    num_ref_idx_l0_active_minus1,
+    doc = "Maximum reference index (active count minus 1) for reference picture list 0 when overriding the PPS default."
+)]
+#[wire_transient(
+    num_ref_idx_l1_active_minus1,
+    doc = "Maximum reference index (active count minus 1) for reference picture list 1 in B slices when overriding the PPS default."
+)]
+#[wire_scope(
+    ref_pic_list_modification,
+    doc = "Reference picture list reordering flags and modification entries for list 0 and, in B slices, list 1."
+)]
+#[wire_transient(
+    ref_pic_list_modification_flag_l0,
+    doc = "When true, reference picture list 0 modification entries follow."
+)]
+#[wire_transient(
+    ref_pic_list_modification_flag_l1,
+    doc = "When true, reference picture list 1 modification entries follow in B slices."
+)]
+#[wire_scope(
+    list0,
+    doc = "List 0 entry indexed by reordering command or by reference slot in the prediction weight table."
+)]
+#[wire_scope(
+    list1,
+    doc = "List 1 entry in a B slice, indexed by reordering command or by reference slot in the prediction weight table."
+)]
+#[wire_transient(
+    modification_of_pic_nums_idc,
+    doc = "Reorders references by subtracting (0) or adding (1) a PicNum difference or selecting a long-term PicNum (2). Code 3 ends the list."
+)]
+#[wire_transient(
+    abs_diff_pic_num_minus1,
+    doc = "Absolute difference minus 1 between the target and predicted short-term PicNum for list reordering operations 0 and 1."
+)]
+#[wire_transient(
+    long_term_pic_num,
+    doc = "Identifies a long-term reference picture for list reordering (idc 2) or marking unused for reference (MMCO 2)."
+)]
+#[wire_scope(
+    pred_weight_table,
+    doc = "Explicit weighted prediction table containing log2 denominators and per-reference luma and chroma weights and offsets."
+)]
+#[wire_transient(
+    luma_log2_weight_denom,
+    doc = "Base-2 logarithm (0 to 7) of the scaling denominator applied to luma prediction weights."
+)]
+#[wire_transient(
+    chroma_log2_weight_denom,
+    doc = "Base-2 logarithm (0 to 7) of the scaling denominator applied to chroma prediction weights when chroma is coded."
+)]
+#[wire_transient(
+    luma_weight_l0_flag,
+    doc = "When true, explicit luma weight and offset follow for this list 0 reference. Otherwise unit weight and zero offset apply."
+)]
+#[wire_transient(
+    luma_weight_l0,
+    doc = "Signed luma prediction scaling factor (-128 to 127) for this list 0 reference."
+)]
+#[wire_transient(
+    luma_offset_l0,
+    doc = "Signed additive luma prediction offset (-128 to 127) for this list 0 reference."
+)]
+#[wire_transient(
+    chroma_weight_l0_flag,
+    doc = "When true, explicit Cb and Cr weights and offsets follow for this list 0 reference. Otherwise unit weight and zero offset apply."
+)]
+#[wire_scope(
+    chroma,
+    doc = "Chroma prediction weight and offset pair, indexed by component (0 for Cb, 1 for Cr)."
+)]
+#[wire_transient(
+    chroma_weight_l0,
+    doc = "Signed chroma prediction scaling factor (-128 to 127) for this list 0 reference and chroma component."
+)]
+#[wire_transient(
+    chroma_offset_l0,
+    doc = "Signed additive chroma prediction offset (-128 to 127) for this list 0 reference and chroma component."
+)]
+#[wire_transient(
+    luma_weight_l1_flag,
+    doc = "When true, explicit luma weight and offset follow for this list 1 reference. Otherwise unit weight and zero offset apply."
+)]
+#[wire_transient(
+    luma_weight_l1,
+    doc = "Signed luma prediction scaling factor (-128 to 127) for this list 1 reference."
+)]
+#[wire_transient(
+    luma_offset_l1,
+    doc = "Signed additive luma prediction offset (-128 to 127) for this list 1 reference."
+)]
+#[wire_transient(
+    chroma_weight_l1_flag,
+    doc = "When true, explicit Cb and Cr weights and offsets follow for this list 1 reference. Otherwise unit weight and zero offset apply."
+)]
+#[wire_transient(
+    chroma_weight_l1,
+    doc = "Signed chroma prediction scaling factor (-128 to 127) for this list 1 reference and chroma component."
+)]
+#[wire_transient(
+    chroma_offset_l1,
+    doc = "Signed additive chroma prediction offset (-128 to 127) for this list 1 reference and chroma component."
+)]
+#[wire_scope(
+    dec_ref_pic_marking,
+    doc = "Decoded reference picture marking syntax controlling DPB retention and eviction when nal_ref_idc is nonzero."
+)]
+#[wire_transient(
+    long_term_reference_flag,
+    doc = "In IDR slices, marks the decoded picture as a long-term reference (index 0) when true, or a short-term reference when false."
+)]
+#[wire_transient(
+    adaptive_ref_pic_marking_mode_flag,
+    doc = "In non-IDR reference slices, selects explicit MMCO operations when true or sliding-window reference marking when false."
+)]
+#[wire_scope(
+    operation,
+    doc = "Memory management control operation entry, indexed sequentially in bitstream order through the terminating operation 0."
+)]
+#[wire_transient(
+    memory_management_control_operation,
+    doc = "DPB control command (0 end, 1 unmark short-term, 2 unmark long-term, 3 promote short-term to long-term, 4 set max long-term index, 5 clear DPB, 6 mark current long-term)."
+)]
+#[wire_transient(
+    difference_of_pic_nums_minus1,
+    doc = "Difference minus 1 subtracted from CurrPicNum to identify the target short-term reference picture for MMCO 1 or 3."
+)]
+#[wire_transient(
+    long_term_frame_idx,
+    doc = "Long-term frame index assigned to a short-term reference picture (MMCO 3) or to the current picture (MMCO 6)."
+)]
+#[wire_transient(
+    max_long_term_frame_idx_plus1,
+    doc = "One plus the maximum allowed long-term frame index for MMCO 4, or 0 to disallow all long-term reference pictures."
+)]
 #[wire_computed(
     slice_qp_y,
     doc = "Initial luma quantizer for this slice, equal to 26 + pic_init_qp_minus26 + slice_qp_delta."
 )]
-#[wire_transient(sp_for_switch_flag)]
-#[wire_transient(slice_qs_delta)]
-#[wire_transient(slice_group_change_cycle)]
+#[wire_transient(
+    sp_for_switch_flag,
+    doc = "In SP slices, selects switching-mode decoding when true or normal SP decoding when false."
+)]
+#[wire_transient(
+    slice_qs_delta,
+    doc = "Signed offset added to the PPS initial QSy to derive the slice QSy quantizer (0 to 51) in SP and SI slices."
+)]
+#[wire_transient(
+    slice_group_change_cycle,
+    doc = "Step controlling the size of slice group 0 for map types 3 to 5. Its maximum is the picture map-unit count divided by the change rate, rounded up."
+)]
 pub struct SliceHeader {
     #[wire(skip)]
     pub nal_ref_idc: u8,
+    /// Raster-scan address of the first macroblock (or macroblock pair in MBAFF frames) in this slice.
     pub first_mb_in_slice: u64,
+    /// Slice type codes 0 through 4 select P, B, I, SP and SI. Adding 5 declares that all slices of the picture share that type.
     pub slice_type: SliceType,
+    /// Identifies the active picture parameter set (0 to 255) governing this slice.
     pub pic_parameter_set_id: u8,
+    /// Wrapping frame identifier coded in log2_max_frame_num_minus4 + 4 bits, shared across slices of a frame and reset on IDR.
     pub frame_num: u16,
+    /// Present when frame_mbs_only_flag is false. True for a coded field slice and false for a coded frame slice.
     pub field_pic_flag: Option<bool>,
+    /// Present when field_pic_flag is true. True for a bottom field and false for a top field.
     pub bottom_field_flag: Option<bool>,
+    /// Identifier from 0 through 65535 that distinguishes consecutive IDR pictures.
     pub idr_pic_id: Option<u16>,
+    /// Low bits of the picture order count modulo MaxPicOrderCntLsb, present for picture order count type 0.
     pub pic_order_cnt_lsb: Option<u16>,
+    /// Signed difference between the bottom-field and top-field picture order counts for a type-0 coded frame.
     pub delta_pic_order_cnt_bottom: i64,
+    /// Signed picture order count offset from the expected type-1 cycle value for this frame or field.
     pub delta_pic_order_cnt: [i64; 2],
+    /// Zero for primary coded slices, or a positive identifier (1 to 127) for redundant coded slices when enabled in the PPS.
     pub redundant_pic_cnt: u8,
+    /// Selects spatial (1) or temporal (0) motion vector prediction for direct and skip modes in a B slice.
     pub direct_spatial_mv_pred_flag: Option<bool>,
     #[wire(skip)]
     bottom_field_pic_order_in_frame_present_flag: bool,
@@ -149,11 +281,17 @@ pub struct SliceHeader {
     pub marking: RefMarking,
     #[wire(skip)]
     pub prediction_weights: Option<PredictionWeights>,
+    /// In IDR slices, discards earlier DPB pictures without output when true, or outputs them before clearing when false.
     pub no_output_of_prior_pics_flag: Option<bool>,
+    /// Selects one of the three CABAC context initialization tables (0 to 2) for inter slices when CABAC is active.
     pub cabac_init_idc: Option<u8>,
+    /// Signed offset added to the PPS initial QPy to derive the slice initial luma quantizer (SliceQPy).
     pub slice_qp_delta: i64,
+    /// Deblocking filter mode (0 enabled, 1 disabled and offsets omitted, 2 disabled across slice boundaries only).
     pub disable_deblocking_filter_idc: Option<u8>,
+    /// Half of the signed offset (-6 to 6, representing -12 to 12) applied to the deblocking filter alpha and tC0 thresholds.
     pub slice_alpha_c0_offset_div2: Option<i64>,
+    /// Half of the signed offset (-6 to 6, representing -12 to 12) applied to the deblocking filter beta threshold.
     pub slice_beta_offset_div2: Option<i64>,
 }
 

@@ -52,12 +52,28 @@ impl<T: Into<u32>> From<(NalUnit, u8, T)> for MtapNalUnit<T> {
 /// ```
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtp_h264_mtap16", spec = media_standards::RFC6184, syntax = "5.7.2")]
-#[wire_transient(nal_size)]
-#[wire_transient(don_diff)]
-#[wire_transient(ts_offset)]
-#[wire_transient(nal_header)]
-#[wire_transient(nal_unit)]
+#[wire_transient(
+    nal_size,
+    doc = "RFC 6184 counts only the NAL unit in bytes. YAMS also counts the one-byte DOND and two-byte timestamp offset."
+)]
+#[wire_transient(
+    don_diff,
+    doc = "8-bit decoding order number difference (DOND) added modulo 65536 to decode_order_number_base for this unit."
+)]
+#[wire_transient(
+    ts_offset,
+    doc = "16-bit unsigned RTP timestamp offset added to the RTP header timestamp for this unit."
+)]
+#[wire_transient(
+    nal_header,
+    doc = "First octet of the NAL unit, carrying the forbidden bit, reference priority and unit type."
+)]
+#[wire_transient(
+    nal_unit,
+    doc = "NAL payload after the header byte. YAMS reads nal_size minus four bytes for MTAP16."
+)]
 pub struct Mtap16Format {
+    /// Decoding order number of the first NAL unit in decoding order, used as the base for each MTAP16 delta.
     pub decode_order_number_base: u16,
     #[wire(skip)]
     pub nal_units: Vec<MtapNalUnit<u16>>,
@@ -155,12 +171,28 @@ impl WireEncode for Mtap16Format {
 /// ```
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtp_h264_mtap24", spec = media_standards::RFC6184, syntax = "5.7.2")]
-#[wire_transient(nal_size)]
-#[wire_transient(don_diff)]
-#[wire_transient(ts_offset)]
-#[wire_transient(nal_header)]
-#[wire_transient(nal_unit)]
+#[wire_transient(
+    nal_size,
+    doc = "RFC 6184 counts only the NAL unit in bytes. YAMS also counts the one-byte DOND and three-byte timestamp offset."
+)]
+#[wire_transient(
+    don_diff,
+    doc = "8-bit decoding order number difference (DOND) added modulo 65536 to decode_order_number_base for this unit."
+)]
+#[wire_transient(
+    ts_offset,
+    doc = "24-bit unsigned RTP timestamp offset added to the RTP header timestamp for this unit."
+)]
+#[wire_transient(
+    nal_header,
+    doc = "First octet of the NAL unit, carrying the forbidden bit, reference priority and unit type."
+)]
+#[wire_transient(
+    nal_unit,
+    doc = "NAL payload after the header byte. YAMS reads nal_size minus five bytes for MTAP24."
+)]
 pub struct Mtap24Format {
+    /// Decoding order number of the first NAL unit in decoding order, used as the base for each MTAP24 delta.
     pub decode_order_number_base: u16,
     #[wire(skip)]
     pub nal_units: Vec<MtapNalUnit<u32>>,

@@ -11,13 +11,21 @@ use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
 /// `MediaHeaderBox` (`mdhd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "mdhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.2")]
-#[wire_transient(pre_defined)]
+#[wire_transient(
+    pre_defined,
+    doc = "2-byte pre-defined field following language, written as 0 and skipped on decode."
+)]
 pub struct MediaHeaderBox {
+    /// FullBox header. Version 0 uses 32-bit and version 1 uses 64-bit timestamps and duration.
     pub full_header: FullBoxHeader,
+    /// Media creation time in seconds since midnight 1904-01-01 UTC (32-bit in version 0, 64-bit in version 1).
     pub creation_time: u64,
+    /// Media last modification time in seconds since midnight 1904-01-01 UTC (32-bit in version 0, 64-bit in version 1).
     pub modification_time: u64,
+    /// Nonzero media clock frequency in ticks per second used by sample durations and timestamps in this track.
     #[wire(unit = "ticks/s")]
     pub timescale: NonZeroU32,
+    /// Media duration in media timescale ticks (32-bit in version 0, 64-bit in version 1).
     #[wire(unit = "ticks")]
     pub duration: u64,
     /// Unpacked ISO-639-2/T 3-letter language code (`"und"` by default).

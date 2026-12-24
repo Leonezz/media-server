@@ -16,16 +16,29 @@ pub mod writer;
 /// +-+-+-+-+-+-+-+-+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "flv_header", spec = media_standards::FLV_10_1, syntax = "Annex E.2")]
-#[wire_scope(type_flags)]
-#[wire_transient(type_flags_reserved_5bits)]
-#[wire_transient(type_flags_reserved_1bit)]
+#[wire_scope(
+    type_flags,
+    doc = "MSB-first bitfield byte combining reserved bits with the audio and video presence flags."
+)]
+#[wire_transient(
+    type_flags_reserved_5bits,
+    doc = "Five high bits reserved as zero in the FLV TypeFlags byte."
+)]
+#[wire_transient(
+    type_flags_reserved_1bit,
+    doc = "Bit reserved as zero between the FLV audio and video flags."
+)]
 pub struct FLVHeader {
+    /// 3-byte ASCII file signature identifying an FLV stream ("FLV").
     #[wire(constraint = "Annex E.2", note = "Must be the three bytes FLV.")]
     flv_marker: [u8; 3],
+    /// FLV container format version byte (1 for standard FLV).
     flv_version: u8, // flv version
     // reserved: 5 bits,       // should be 0
+    /// 1-bit flag set when audio tags are present in the FLV stream.
     has_audio: bool, // 1 means there are audio tags
     // type_flags_reserved: bits, // should be 0
+    /// 1-bit flag set when video tags are present in the FLV stream.
     has_video: bool, // 1 means there are video tags
     /// Offset from the start of the file to the first PreviousTagSize.
     #[wire(unit = "bytes")]

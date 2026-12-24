@@ -26,7 +26,9 @@ fn decode_c_string(bytes: &[u8]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "url ", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.2")]
 pub struct DataEntryUrlBox {
+    /// FullBox header (version 0). Flag bit 0x000001 indicates media data is in the same file.
     pub full_header: FullBoxHeader,
+    /// NUL-terminated UTF-8 URL of external media data, omitted when self-contained flag 0x000001 is set and payload is empty.
     pub location: String,
 }
 
@@ -111,8 +113,11 @@ impl WireEncode for DataEntryUrlBox {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "urn ", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.2")]
 pub struct DataEntryUrnBox {
+    /// FullBox header (version 0). Flag bit 0x000001 indicates media data is in the same file.
     pub full_header: FullBoxHeader,
+    /// NUL-terminated UTF-8 URN name identifying external media data, omitted when the payload is empty (self-contained).
     pub name: String,
+    /// Optional NUL-terminated UTF-8 location URL following the NUL-terminated name.
     pub location: String,
 }
 
@@ -228,14 +233,25 @@ impl DataReferenceEntry {
 /// `DataReferenceBox` (`dref` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "dref", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.2")]
-#[wire_transient(entry_count)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_scope(url)]
-#[wire_scope(urn)]
-#[wire_transient(unknown_payload)]
+#[wire_transient(
+    entry_count,
+    doc = "32-bit count of data reference child boxes following this field."
+)]
+#[wire_scope(box_header, doc = "Header of the current data reference child box.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current data reference child box."
+)]
+#[wire_scope(url, doc = "Parsed 'url ' data entry payload when box_type is 'url '.")]
+#[wire_scope(urn, doc = "Parsed 'urn ' data entry payload when box_type is 'urn '.")]
+#[wire_transient(
+    unknown_payload,
+    doc = "Unparsed payload bytes of an unrecognized data reference entry box."
+)]
 pub struct DataReferenceBox {
+    /// Version and flags introducing the data reference table. YAMS accepts version 0.
     pub full_header: FullBoxHeader,
+    /// Indexed data reference entries (0..entry_count) referenced by 1-based sample entry data_reference_index.
     pub entries: Vec<DataReferenceEntry>,
 }
 
@@ -341,11 +357,21 @@ impl WireEncode for DataReferenceBox {
 /// `DataInformationBox` (`dinf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "dinf", spec = media_standards::ISO_14496_12_2022, syntax = "8.7.1")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry within the data information container."
+)]
+#[wire_scope(box_header, doc = "Header of the current child box within dinf.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within dinf."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Skipped payload bytes of an unrecognized or duplicate child box within dinf."
+)]
 pub struct DataInformationBox {
+    /// Required 'dref' child box declaring the locations of media data for the track.
     pub dref: DataReferenceBox,
 }
 

@@ -6,9 +6,18 @@ use crate::errors::SDPError;
 
 #[derive(Clone, WireSchema)]
 #[wire(name = "rtpmap", spec = media_standards::RFC8866, syntax = "6.6")]
-#[wire_transient(space)]
-#[wire_transient(slash)]
-#[wire_transient(extra)]
+#[wire_transient(
+    space,
+    doc = "Single ASCII space separating the payload type from the encoding specification."
+)]
+#[wire_transient(
+    slash,
+    doc = "Slash delimiter separating encoding name, clock rate, and optional encoding parameters."
+)]
+#[wire_transient(
+    extra,
+    doc = "Unexpected trailing slash-delimited token rejected during rtpmap validation."
+)]
 pub struct RtpMap {
     /// Payload type bound within this media description.
     pub payload_type: u8,
@@ -17,6 +26,7 @@ pub struct RtpMap {
     /// Frequency of the RTP timestamp clock for this binding.
     #[wire(unit = "Hz")]
     pub clock_rate: u64,
+    /// Optional numeric encoding parameter following the clock rate, such as the audio channel count.
     pub encoding_params: Option<u64>,
 }
 

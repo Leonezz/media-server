@@ -14,8 +14,10 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "tref_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.3.3")]
 pub struct TrackReferenceTypeBox {
+    /// Four-character box type from the enclosing child box header naming the reference relation (such as 'cdsc', 'sync', 'dpnd', or 'subt').
     #[wire(fourcc)]
     pub reference_type: FourCC,
+    /// Sequential 32-bit target track_id values (indexed from 0) spanning the child box payload.
     pub track_ids: Vec<u32>,
 }
 
@@ -62,10 +64,20 @@ impl WireEncode for TrackReferenceTypeBox {
 /// `TrackReferenceBox` (`tref`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "tref", spec = media_standards::ISO_14496_12_2022, syntax = "8.3.3")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
+#[wire_scope(
+    child_box,
+    doc = "Indexed track reference child box entry within tref."
+)]
+#[wire_scope(
+    box_header,
+    doc = "Header of the current track reference child box, whose box_type names the reference relation."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current track reference child box."
+)]
 pub struct TrackReferenceBox {
+    /// Indexed parsed track reference boxes linking this track to other track IDs.
     pub references: Vec<TrackReferenceTypeBox>,
 }
 

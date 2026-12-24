@@ -16,8 +16,11 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "vmhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.2")]
 pub struct VideoMediaHeaderBox {
+    /// FullBox header (version 0, flags conventionally set to 1).
     pub full_header: FullBoxHeader,
+    /// Composition transfer mode for this video track (0 indicates direct copy).
     pub graphics_mode: u16,
+    /// Three 16-bit RGB color values (indexed 0..3 as red, green, blue) used by graphics_mode.
     pub opcolor: [u16; 3],
 }
 
@@ -81,9 +84,11 @@ impl WireEncode for VideoMediaHeaderBox {
 /// `SoundMediaHeaderBox` (`smhd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "smhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.2")]
-#[wire_transient(reserved)]
+#[wire_transient(reserved, doc = "2-byte reserved zero padding following balance.")]
 pub struct SoundMediaHeaderBox {
+    /// Version and flags for the sound media header containing the stereo balance. YAMS accepts version 0.
     pub full_header: FullBoxHeader,
+    /// Stereo balance as a signed 8.8 fixed-point value (-1.0 full left, 0.0 center, +1.0 full right).
     pub balance: i16,
 }
 
@@ -133,6 +138,7 @@ impl WireEncode for SoundMediaHeaderBox {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "nmhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.5.2")]
 pub struct NullMediaHeaderBox {
+    /// FullBox header (must be version 0) for tracks without a specialized media header.
     pub full_header: FullBoxHeader,
 }
 
@@ -174,6 +180,7 @@ impl WireEncode for NullMediaHeaderBox {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "sthd", spec = media_standards::ISO_14496_12_2022, syntax = "12.6.2")]
 pub struct SubtitleMediaHeaderBox {
+    /// FullBox header (must be version 0) for subtitle tracks.
     pub full_header: FullBoxHeader,
 }
 
@@ -214,12 +221,17 @@ impl WireEncode for SubtitleMediaHeaderBox {
 /// `HintMediaHeaderBox` (`hmhd` FullBox payload).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "hmhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.4.3")]
-#[wire_transient(reserved)]
+#[wire_transient(reserved, doc = "4-byte reserved zero padding following avg_bitrate.")]
 pub struct HintMediaHeaderBox {
+    /// Version and flags for the hint track's packet size and bitrate statistics. YAMS accepts version 0.
     pub full_header: FullBoxHeader,
+    /// Largest protocol data unit (PDU) size in bytes across this hint track.
     pub max_pdu_size: u16,
+    /// Average protocol data unit (PDU) size in bytes across the presentation.
     pub avg_pdu_size: u16,
+    /// Maximum bitrate in bits per second over any one-second window.
     pub max_bitrate: u32,
+    /// Average bitrate in bits per second across the entire presentation.
     pub avg_bitrate: u32,
 }
 

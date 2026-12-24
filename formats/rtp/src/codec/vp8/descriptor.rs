@@ -328,16 +328,46 @@ impl From<Vp8TemporalKeyField> for u8 {
 /// VP8 RTP Payload Descriptor (`1..=6` octets).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "vp8_payload_descriptor", spec = media_standards::RFC7741, syntax = "4.2")]
-#[wire_transient(header_byte)]
-#[wire_transient(x)]
-#[wire_transient(r1)]
-#[wire_transient(r2)]
-#[wire_transient(ext_byte)]
-#[wire_transient(i)]
-#[wire_transient(l)]
-#[wire_transient(t)]
-#[wire_transient(k)]
-#[wire_transient(rsv)]
+#[wire_transient(
+    header_byte,
+    doc = "Required first descriptor octet packing X, reserved, N, S, reserved, and 3-bit PID fields."
+)]
+#[wire_transient(
+    x,
+    doc = "Signals an extension octet containing the I, L, T and K presence flags."
+)]
+#[wire_transient(
+    r1,
+    doc = "First reserved bit in the descriptor. Senders write zero and receivers ignore it."
+)]
+#[wire_transient(
+    r2,
+    doc = "Second reserved bit in the descriptor. Senders write zero and receivers ignore it."
+)]
+#[wire_transient(
+    ext_byte,
+    doc = "Optional extension control octet (present when X=1) packing I, L, T, K flags and 4 reserved bits."
+)]
+#[wire_transient(
+    i,
+    doc = "Signals a PictureID, with its M bit selecting a 7-bit or 15-bit identifier."
+)]
+#[wire_transient(
+    l,
+    doc = "Signals the eight-bit index of the associated temporal base-layer picture."
+)]
+#[wire_transient(
+    t,
+    doc = "Makes TID and the layer-sync bit meaningful in the shared extension octet. K alone also carries the octet."
+)]
+#[wire_transient(
+    k,
+    doc = "Makes the five-bit keyframe index meaningful in the shared extension octet. T alone also carries the octet."
+)]
+#[wire_transient(
+    rsv,
+    doc = "Four reserved extension bits that senders set to zero and receivers ignore."
+)]
 pub struct Vp8PayloadDescriptor {
     /// `N`: Non-reference frame (`true` => frame may be discarded without affecting other frames).
     #[wire(rename = "n")]

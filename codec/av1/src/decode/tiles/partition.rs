@@ -5,11 +5,26 @@ use super::{Leaf, Result, TileError, cdf::Model, state::Reader};
 
 #[derive(WireSchema)]
 #[wire(spec = media_standards::AV1, syntax = "5.11")]
-#[wire_scope(partition_node)]
-#[wire_scope(block)]
-#[wire_transient(partition)]
-#[wire_transient(split_or_horz)]
-#[wire_transient(split_or_vert)]
+#[wire_scope(
+    partition_node,
+    doc = "Recursive partition decision node group for a square region (>= 8x8) within frame bounds, indexed by (y * mi_cols + x) * 6 + log2(side_in_4x4), containing partition, split_or_horz, or split_or_vert."
+)]
+#[wire_scope(
+    block,
+    doc = "Leaf coding block syntax group, indexed by top-left 4x4 MI raster offset y * mi_cols + x, containing block mode/prediction syntax and residual transform scopes."
+)]
+#[wire_transient(
+    partition,
+    doc = "Adaptive symbol selecting the interior block partition (0 = none, 1 = horz, 2 = vert, 3 = split, 4-7 = T-splits, 8-9 = 4-way horz/vert, depending on block size)."
+)]
+#[wire_transient(
+    split_or_horz,
+    doc = "Non-adaptive binary arithmetic flag at the bottom frame boundary (derived from the partition CDF without updating it). False selects horizontal split and true selects quad-split."
+)]
+#[wire_transient(
+    split_or_vert,
+    doc = "Non-adaptive binary arithmetic flag at the right frame boundary (derived from the partition CDF without updating it). False selects vertical split and true selects quad-split."
+)]
 struct Partition;
 
 impl Reader<'_> {

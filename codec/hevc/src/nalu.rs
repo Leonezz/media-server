@@ -372,7 +372,10 @@ impl InspectLabel for HevcTemporalIdPlus1 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.1.2", semantics = "7.4.2.2")]
 #[wire(name = "hevc_nalu_header")]
-#[wire_scope(nalu_header)]
+#[wire_scope(
+    nalu_header,
+    doc = "Packed 2-byte NAL unit header containing forbidden_zero_bit, 6-bit nal_unit_type, 6-bit nuh_layer_id, and 3-bit nuh_temporal_id_plus1."
+)]
 #[wire_transient(
     forbidden_zero_bit,
     doc = "Forbidden bit at the start of the NAL unit.",
@@ -507,7 +510,9 @@ impl WireEncode for HevcNaluHeader {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "hevc_nalu", spec = media_standards::H265_V10, syntax = "7.3.1.1", semantics = "7.4.2.1")]
 pub struct HevcNalUnit {
+    /// 2-byte HEVC NAL unit header identifying payload syntax type, layer ID, and temporal sub-layer.
     pub header: HevcNaluHeader,
+    /// Remaining EBSP payload bytes after the 2-byte header, retaining any emulation-prevention 0x03 bytes.
     #[wire(rename = "ebsp_payload")]
     pub payload: Bytes,
 }

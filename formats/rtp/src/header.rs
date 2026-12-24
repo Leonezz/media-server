@@ -65,7 +65,10 @@ impl CsrcList {
 /// +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "rtp_header", spec = media_standards::RFC3550, syntax = "5.1")]
-#[wire_scope(flags)]
+#[wire_scope(
+    flags,
+    doc = "First two fixed-header octets packing V, P, X, CC, M, and 7-bit payload type."
+)]
 #[wire_transient(
     version,
     doc = "RTP protocol version.",
@@ -99,6 +102,7 @@ pub struct RtpHeader {
     /// Identifiers of the sources contributing to a mixed packet.
     #[wire(rename = "csrc", hex)]
     csrc_list: CsrcList,
+    /// Optional profile-defined header extension following the CSRC list when the X bit is set.
     #[wire(syntax = "5.3.1")]
     header_extension: Option<RtpHeaderExtension>,
 }
@@ -108,7 +112,10 @@ pub const TWO_BYTE_EXTENSION_PROFILE: u16 = 0x1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::RFC8285, syntax = "4")]
-#[wire_scope(header)]
+#[wire_scope(
+    header,
+    doc = "One-byte extension element header packing the 4-bit local ID and 4-bit length-minus-one."
+)]
 #[wire_transient(
     len_minus_1,
     syntax = "4.2",
@@ -123,6 +130,7 @@ pub const TWO_BYTE_EXTENSION_PROFILE: u16 = 0x1000;
 pub struct RtpHeaderExtensionEntry {
     /// Local identifier bound to an extension URI by signaling.
     pub id: u8,
+    /// Extension element data bytes (1..=16 bytes in one-byte form, 0..=255 bytes in two-byte form).
     pub payload: Bytes,
 }
 
@@ -134,16 +142,36 @@ pub struct RtpHeaderExtensionEntry {
     unit = "words",
     doc = "Number of 32-bit words following the extension header."
 )]
-#[wire_scope(extension_data)]
-#[wire_scope(entry)]
-#[wire_transient(padding_zero)]
-#[wire_transient(terminator_0xf0, hex)]
-#[wire_transient(trailing_padding)]
-#[wire_transient(opaque_bytes)]
+#[wire_scope(
+    extension_data,
+    doc = "32-bit-aligned extension body of length * 4 bytes parsed into entries for one-byte or two-byte profiles."
+)]
+#[wire_scope(
+    entry,
+    doc = "Indexed one-byte or two-byte header extension element within extension_data."
+)]
+#[wire_transient(
+    padding_zero,
+    doc = "Single zero padding octet skipped between or after header extension elements."
+)]
+#[wire_transient(
+    terminator_0xf0,
+    hex,
+    doc = "One-byte form terminator octet (ID=15) ending extension element parsing."
+)]
+#[wire_transient(
+    trailing_padding,
+    doc = "Remaining alignment padding bytes after the one-byte form ID=15 terminator."
+)]
+#[wire_transient(
+    opaque_bytes,
+    doc = "Unparsed extension bytes for unknown profile identifiers or a truncated element tail."
+)]
 pub struct RtpHeaderExtension {
     /// Profile identifier selecting the extension format.
     #[wire(hex)]
     profile_defined: u16,
+    /// Raw 32-bit-aligned extension payload bytes (length * 4 bytes) following the 4-byte extension header.
     bytes: Bytes,
 }
 

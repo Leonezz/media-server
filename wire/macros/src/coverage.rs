@@ -88,13 +88,11 @@ impl Inventory {
                 } else {
                     self.problems.push(format!("{name} has no source"));
                 }
-                self.summaries += usize::from(field.doc.is_some());
-                if field.role == ItemRole::Computed {
-                    self.computed += 1;
-                    if field.doc.is_none() {
-                        self.problems
-                            .push(format!("{name} lacks a derivation summary"));
-                    }
+                self.computed += usize::from(field.role == ItemRole::Computed);
+                if field.doc.is_some() {
+                    self.summaries += 1;
+                } else {
+                    self.problems.push(format!("{name} lacks a field summary"));
                 }
             }
         }
@@ -145,54 +143,68 @@ fn audit_distinguishes_local_metadata_from_missing_evidence() {
         #[derive(WireSchema)]
         #[wire(spec = A, syntax = "3")]
         #[wire_computed(diagnostic, local, doc = "Reports the missing input.")]
-        #[wire_transient(id)]
-        #[wire_transient(extra, direct_only, spec = B)]
+        #[wire_transient(id, doc = "Selects the record type.")]
+        #[wire_transient(extra, direct_only, spec = B, doc = "Indicates an extended header.")]
         struct Header;
 
         #[derive(WireSchema)]
         #[wire(local, doc = "Groups decoded data by the selected version.")]
-        #[wire_scope(payload, spec = A)]
+        #[wire_scope(payload, spec = A, doc = "Contains the version-specific record.")]
         struct Wrapper;
 
         #[derive(WireSchema)]
         #[wire(spec = A, constraint = "5")]
-        #[wire_transient(code, values = Codes)]
-        #[wire_computed(count, spec = B)]
+        #[wire_transient(code, values = Codes, doc = "Selects the payload format.")]
         struct Incomplete;
     };
     let mut audit = Inventory::default();
     audit.items(Path::new("example.rs"), &file.items);
     assert_eq!((audit.roots, audit.local_roots), (3, 1));
-    assert_eq!((audit.direct, audit.inherited, audit.local), (3, 1, 1));
-    assert_eq!(audit.problems.len(), 2);
+    assert_eq!((audit.direct, audit.inherited, audit.local), (2, 1, 1));
+    assert_eq!(audit.problems.len(), 1);
     assert!(audit.problems[0].contains("Incomplete.code has no source"));
-    assert!(audit.problems[1].contains("Incomplete.count lacks a derivation"));
-}
-
-// These older fields already have references, but still lack a short
-// explanation. Keep that backlog separate from the zero-tolerance source
-// audit. New crates start with no allowance.
-fn summary_gap_limit(name: &str) -> usize {
-    match name {
-        "codec/av1" => 425,
-        "codec/h264" => 304,
-        "codec/hevc" => 457,
-        "codec/opus" => 23,
-        "formats/amf" => 27,
-        "formats/flv" => 14,
-        "formats/moq" => 5,
-        "formats/mp4" => 527,
-        "formats/rtmp" => 79,
-        "formats/rtp" => 181,
-        "formats/sdp" => 54,
-        "formats/stun" | "formats/turn" => 6,
-        "formats/webrtc" => 34,
-        _ => 0,
-    }
 }
 
 #[test]
-fn schema_ids_are_unique_and_definitions_have_sources() {
+fn audit_requires_a_summary_for_each_field_even_with_a_documented_parent() {
+    let file: syn::File = syn::parse_quote! {
+        /// Header shared by all messages.
+        #[derive(WireSchema)]
+        #[wire(spec = A, syntax = "3")]
+        #[wire_transient(flags)]
+        #[wire_scope(entry)]
+        #[wire_computed(count, spec = B)]
+        struct Header {
+            version: u8,
+            /// Size of the payload in bytes.
+            length: u16,
+        }
+
+        #[derive(WireSchema)]
+        #[wire(spec = A, variant_scopes)]
+        enum Payload {
+            Audio,
+            #[wire(skip)]
+            Unknown,
+        }
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!((audit.fields, audit.summaries, audit.computed), (6, 1, 1));
+    assert_eq!(
+        audit.problems,
+        [
+            "example.rs::Header.version lacks a field summary",
+            "example.rs::Header.flags lacks a field summary",
+            "example.rs::Header.entry lacks a field summary",
+            "example.rs::Header.count lacks a field summary",
+            "example.rs::Payload.audio lacks a field summary",
+        ]
+    );
+}
+
+#[test]
+fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut problems = Vec::new();
     for lib in ["codec", "formats"] {
@@ -204,13 +216,6 @@ fn schema_ids_are_unique_and_definitions_have_sources() {
             let name = format!("{lib}/{}", dir.file_name().unwrap().to_string_lossy());
             let mut inventory = Inventory::default();
             inventory.directory(&dir.join("src"));
-            let missing = inventory.fields - inventory.summaries;
-            let limit = summary_gap_limit(&name);
-            if missing > limit {
-                problems.push(format!(
-                    "{name}: {missing} fields without a summary (limit {limit})"
-                ));
-            }
             eprintln!(
                 "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries, {} computed",
                 inventory.roots,

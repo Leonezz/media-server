@@ -16,6 +16,7 @@ pub mod writer;
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtmp_set_chunk_size", spec = media_standards::ADOBE_RTMP, syntax = "5.4.1")]
 pub struct SetChunkSize {
+    /// Nonzero maximum chunk payload in bytes with the high bit reserved as zero. YAMS caps the decoded size at 0xFFFFFF.
     pub chunk_size: u32, // 31 bits, in [1, 0xFFFFFF]
 }
 
@@ -28,6 +29,7 @@ pub struct SetChunkSize {
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtmp_abort_message", spec = media_standards::ADOBE_RTMP, syntax = "5.4.2")]
 pub struct AbortMessage {
+    /// Big-endian 32-bit chunk stream ID whose partially received message the peer must discard.
     pub chunk_stream_id: u32,
 }
 
@@ -40,6 +42,7 @@ pub struct AbortMessage {
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtmp_acknowledgement", spec = media_standards::ADOBE_RTMP, syntax = "5.4.3")]
 pub struct Acknowledgement {
+    /// Cumulative bytes received by the peer sending the acknowledgement, modulo 2^32.
     pub sequence_number: u32,
 }
 
@@ -52,6 +55,7 @@ pub struct Acknowledgement {
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtmp_window_ack_size", spec = media_standards::ADOBE_RTMP, syntax = "5.4.4")]
 pub struct WindowAckSize {
+    /// Big-endian 32-bit byte interval after which the peer must send an Acknowledgement message.
     pub size: u32,
 }
 
@@ -121,13 +125,18 @@ impl TryFrom<u8> for SetPeerBandWidthLimitType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtmp_set_peer_bandwidth", spec = media_standards::ADOBE_RTMP, syntax = "5.4.5")]
 pub struct SetPeerBandwidth {
+    /// Big-endian 32-bit output bandwidth window size in bytes requested for the peer.
     pub size: u32,
+    /// 1-byte rule governing how the peer applies size (0 = Hard, 1 = Soft, 2 = Dynamic).
     pub limit_type: SetPeerBandWidthLimitType,
 }
 
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtmp_protocol_control_message", spec = media_standards::ADOBE_RTMP, syntax = "5.4")]
-#[wire_scope(body)]
+#[wire_scope(
+    body,
+    doc = "Typed protocol control payload scope selected by the chunk header message type ID (1, 2, 3, 5, or 6)."
+)]
 pub enum ProtocolControlMessage {
     SetChunkSize(SetChunkSize),
     Abort(AbortMessage),

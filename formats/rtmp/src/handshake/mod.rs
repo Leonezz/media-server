@@ -11,22 +11,29 @@ pub mod writer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtmp_c0s0_packet", spec = media_standards::ADOBE_RTMP, syntax = "5.2.2")]
 pub struct C0S0Packet {
+    /// 1-byte RTMP protocol version identifier sent in C0/S0 (3 for standard RTMP).
     pub version: Version,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtmp_c1s1_packet", spec = media_standards::ADOBE_RTMP, syntax = "5.2.3")]
 pub struct C1S1Packet {
+    /// Sender's initial timestamp in milliseconds, used as the epoch for its subsequent RTMP chunks.
     pub timestamp: time::Duration,
+    /// Big-endian 32-bit field set to zero in the simple handshake (or version indicator in complex handshakes).
     pub zeros: u32,
+    /// 1528-byte random payload distinguishing this peer's handshake from other connections.
     pub random_bytes: [u8; 1528],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtmp_c2s2_packet", spec = media_standards::ADOBE_RTMP, syntax = "5.2.4")]
 pub struct C2S2Packet {
+    /// Big-endian 32-bit timestamp in milliseconds echoed from the peer's C1 or S1 packet.
     pub timestamp: time::Duration,
+    /// Local time in milliseconds when the peer's C1 or S1 was read, measured against the sender's handshake epoch.
     pub timestamp2: time::Duration,
+    /// 1528-byte echo of the peer's C1 or S1 random_bytes confirming handshake receipt.
     pub random_echo: [u8; 1528],
 }
 

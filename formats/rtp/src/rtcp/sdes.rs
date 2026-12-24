@@ -51,10 +51,16 @@ impl TryFrom<u8> for SDESItemType {
 
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "sdes_body", spec = media_standards::RFC3550, syntax = "6.5")]
-#[wire_transient(prefix_length)]
+#[wire_transient(
+    prefix_length,
+    doc = "Byte length of the PRIV item prefix string (present only for item_type PRIV)."
+)]
 pub struct SDESBody {
+    /// Byte length of the SDES item payload following this octet (for PRIV, includes the 1-byte prefix_length and prefix).
     length: u8,
+    /// UTF-8 application prefix string identifying a private extension (present only for item_type PRIV).
     prefix: Option<String>,
+    /// UTF-8 text without a terminator. For a private item, subtract the prefix length byte and the prefix itself from the item length.
     value: String,
 }
 
@@ -146,7 +152,9 @@ impl WireEncode for SDESBody {
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "sdes_item", spec = media_standards::RFC3550, syntax = "6.5")]
 pub struct SDESItem {
+    /// 1-byte SDES item type code (1=CNAME through 8=PRIV) selecting how item_body is interpreted.
     item_type: SDESItemType,
+    /// Length-prefixed UTF-8 item payload (with an additional prefix string for PRIV items).
     item_body: SDESBody,
 }
 
@@ -197,10 +205,20 @@ impl WireEncode for SDESItem {
 
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "sdes_chunk", spec = media_standards::RFC3550, syntax = "6.5")]
-#[wire_transient(item_type)]
-#[wire_transient(padding)]
-#[wire_scope(item_body)]
+#[wire_transient(
+    item_type,
+    doc = "Indexed 1-byte SDES item type code (1..=8), or 0 terminating this chunk's item list."
+)]
+#[wire_transient(
+    padding,
+    doc = "Zero padding bytes (1..=3) after the terminating 0-type octet to align the chunk to a 32-bit boundary."
+)]
+#[wire_scope(
+    item_body,
+    doc = "Length-prefixed SDES item paired by index with the preceding nonzero item type."
+)]
 pub struct SDESChunk {
+    /// SSRC or CSRC of the source described by the items in this chunk.
     #[wire(hex)]
     pub ssrc: u32,
     #[wire(skip)]
@@ -313,6 +331,7 @@ impl WireEncode for SDESChunk {
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "rtcp_sdes_packet", spec = media_standards::RFC3550, syntax = "6.5")]
 pub struct RtcpSourceDescriptionPacket {
+    /// Indexed per-source SDES chunks (0..=31, count given by common header SC).
     #[wire(rename = "chunk")]
     chunks: Vec<SDESChunk>,
 }

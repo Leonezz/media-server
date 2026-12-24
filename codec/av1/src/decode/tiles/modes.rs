@@ -5,30 +5,102 @@ use super::{Leaf, Result, cdf::Model, state::Reader};
 
 #[derive(WireSchema)]
 #[wire(spec = media_standards::AV1, syntax = "5.11")]
-#[wire_transient(segment_id)]
-#[wire_transient(seg_id_predicted)]
-#[wire_transient(skip_mode)]
-#[wire_transient(skip)]
-#[wire_transient(delta_q_abs)]
-#[wire_transient(delta_q_rem_bits)]
-#[wire_transient(delta_q_abs_bits)]
-#[wire_transient(delta_q_sign_bit)]
-#[wire_transient(delta_lf_abs)]
-#[wire_transient(delta_lf_rem_bits)]
-#[wire_transient(delta_lf_abs_bits)]
-#[wire_transient(delta_lf_sign_bit)]
-#[wire_transient(use_intrabc)]
-#[wire_transient(is_inter)]
-#[wire_transient(intra_frame_y_mode)]
-#[wire_transient(y_mode)]
-#[wire_transient(uv_mode)]
-#[wire_transient(angle_delta_y)]
-#[wire_transient(angle_delta_uv)]
-#[wire_transient(cfl_alpha_signs)]
-#[wire_transient(cfl_alpha_u)]
-#[wire_transient(cfl_alpha_v)]
-#[wire_transient(use_filter_intra)]
-#[wire_transient(filter_intra_mode)]
+#[wire_transient(
+    segment_id,
+    doc = "Interleaved rank around the spatially predicted segment ID. A skipped block can carry this code when segmentation precedes the skip decision."
+)]
+#[wire_transient(
+    seg_id_predicted,
+    doc = "Reuses the colocated segment ID during a temporal map update. With seg_id_pre_skip the decoder reads this flag before deciding whether to skip."
+)]
+#[wire_transient(
+    skip_mode,
+    doc = "Adaptive flag for eligible inter blocks (>= 8x8) enabling compound skip mode, which infers skip_mode_frame references, NEAREST_NEARESTMV, and no residual."
+)]
+#[wire_transient(
+    skip,
+    doc = "Adaptive flag indicating that the coding block has no coded residual transform coefficients."
+)]
+#[wire_transient(
+    delta_q_abs,
+    doc = "Adaptive symbol (0-3) for the superblock quantizer delta magnitude. 0-2 are direct step counts and 3 escapes to delta_q_rem_bits and delta_q_abs_bits."
+)]
+#[wire_transient(
+    delta_q_rem_bits,
+    doc = "3-bit equiprobable bypass literal decoded when delta_q_abs is 3, giving one less than the bit width (1-8) of delta_q_abs_bits."
+)]
+#[wire_transient(
+    delta_q_abs_bits,
+    doc = "Equiprobable bypass literal of (delta_q_rem_bits + 1) bits forming the escaped quantizer delta magnitude as value + (1 << width) + 1."
+)]
+#[wire_transient(
+    delta_q_sign_bit,
+    doc = "Equiprobable bypass sign bit for a nonzero quantizer delta (false = positive, true = negative), applied after shifting by delta_q_res."
+)]
+#[wire_transient(
+    delta_lf_abs,
+    doc = "Adaptive symbol (0-3) for a superblock loop-filter delta magnitude (once if shared, or per plane/direction with delta_lf_multi). 3 escapes to delta_lf_rem_bits."
+)]
+#[wire_transient(
+    delta_lf_rem_bits,
+    doc = "3-bit equiprobable bypass literal decoded when delta_lf_abs is 3, giving one less than the bit width (1-8) of delta_lf_abs_bits."
+)]
+#[wire_transient(
+    delta_lf_abs_bits,
+    doc = "Equiprobable bypass literal of (delta_lf_rem_bits + 1) bits forming the escaped loop-filter delta magnitude as value + (1 << width) + 1."
+)]
+#[wire_transient(
+    delta_lf_sign_bit,
+    doc = "Equiprobable bypass sign bit for a nonzero loop-filter delta (false = positive, true = negative), applied after shifting by delta_lf_res."
+)]
+#[wire_transient(
+    use_intrabc,
+    doc = "Enables prediction by copying a previously decoded block in the same frame when intra block copy is allowed."
+)]
+#[wire_transient(
+    is_inter,
+    doc = "Adaptive flag in inter frames selecting inter prediction (true) or intra prediction (false) for the coding block."
+)]
+#[wire_transient(
+    intra_frame_y_mode,
+    doc = "Adaptive symbol (0-12) selecting the luma intra prediction mode in intra frames, using above and left neighbor mode context."
+)]
+#[wire_transient(
+    y_mode,
+    doc = "Adaptive symbol (0-12) selecting the luma intra prediction mode for an intra-coded block in an inter frame, keyed by block size group."
+)]
+#[wire_transient(
+    uv_mode,
+    doc = "Adaptive symbol selecting the chroma intra prediction mode (0-12, plus 13 for Chroma from Luma when block dimensions allow CfL)."
+)]
+#[wire_transient(
+    angle_delta_y,
+    doc = "Luma angle adjustment in three-degree steps after subtracting 3. Directional modes omit it for 4x4, 4x8 and 8x4 blocks."
+)]
+#[wire_transient(
+    angle_delta_uv,
+    doc = "Chroma angle adjustment in three-degree steps after subtracting 3. Directional modes omit it for 4x4, 4x8 and 8x4 blocks."
+)]
+#[wire_transient(
+    cfl_alpha_signs,
+    doc = "Adaptive symbol (0-7) jointly encoding nonzero-pair CfL signs for U and V via (symbol + 1) in base 3 (0 = zero, 1 = negative, 2 = positive). Nonzero signs trigger cfl_alpha_u/v."
+)]
+#[wire_transient(
+    cfl_alpha_u,
+    doc = "Adaptive symbol (0-15, representing magnitude 1-16 in eighths) for the U-plane CfL alpha scaling factor when U sign is nonzero."
+)]
+#[wire_transient(
+    cfl_alpha_v,
+    doc = "Adaptive symbol (0-15, representing magnitude 1-16 in eighths) for the V-plane CfL alpha scaling factor when V sign is nonzero."
+)]
+#[wire_transient(
+    use_filter_intra,
+    doc = "Adaptive flag for DC luma intra blocks (<= 32x32 without luma palette) enabling filter-intra prediction and signaling filter_intra_mode."
+)]
+#[wire_transient(
+    filter_intra_mode,
+    doc = "Adaptive symbol (0-4) selecting the filter-intra tap preset when use_filter_intra is true."
+)]
 struct Mode;
 
 impl Reader<'_> {

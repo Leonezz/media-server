@@ -24,7 +24,13 @@ use crate::errors::{MoqFormatError, MoqFormatResult};
     WireSchema,
 )]
 #[wire(name = "quic_varint", spec = media_standards::RFC9000, syntax = "16")]
-pub struct QuicVarInt(#[wire(name = "value")] pub u64);
+pub struct QuicVarInt(
+    #[wire(
+        name = "value",
+        doc = "Unsigned value of up to 62 bits. The two leading bits select a total width of 1, 2, 4 or 8 bytes."
+    )]
+    pub u64,
+);
 
 impl QuicVarInt {
     pub const ZERO: Self = Self(0);

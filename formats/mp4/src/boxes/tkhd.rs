@@ -21,9 +21,18 @@ impl TrackHeaderFlags {
 /// `TrackHeaderBox` (`tkhd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "tkhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.3.2")]
-#[wire_transient(reserved_32)]
-#[wire_transient(reserved_64)]
-#[wire_transient(reserved_16)]
+#[wire_transient(
+    reserved_32,
+    doc = "4-byte reserved zero field between track_id and duration."
+)]
+#[wire_transient(
+    reserved_64,
+    doc = "8-byte reserved zero field between duration and layer."
+)]
+#[wire_transient(
+    reserved_16,
+    doc = "2-byte reserved zero field between volume and matrix."
+)]
 #[wire_computed(
     width_px,
     unit = "px",
@@ -35,6 +44,7 @@ impl TrackHeaderFlags {
     doc = "Integer part of the declared 16.16 display height."
 )]
 pub struct TrackHeaderBox {
+    /// Version 0 uses 32-bit times and duration, version 1 uses 64 bits. Flags 1, 2 and 4 mark enabled, in-movie and in-preview tracks.
     pub full_header: FullBoxHeader,
     /// Track creation time relative to the 1904 epoch.
     #[wire(unit = "seconds")]

@@ -8,34 +8,115 @@ use crate::{slice::AvcParameterSets, sps::Sps, vui::hrd_parameters::HrdParameter
 
 #[derive(WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
-#[wire_transient(seq_parameter_set_id)]
-#[wire_scope(nal_hrd)]
-#[wire_scope(vcl_hrd)]
-#[wire_transient(initial_cpb_removal_delay)]
-#[wire_transient(initial_cpb_removal_delay_offset)]
-#[wire_transient(cpb_removal_delay)]
-#[wire_transient(dpb_output_delay)]
-#[wire_transient(pic_struct)]
-#[wire_scope(clock_timestamp)]
-#[wire_transient(clock_timestamp_flag)]
-#[wire_transient(ct_type)]
-#[wire_transient(nuit_field_based_flag)]
-#[wire_transient(counting_type)]
-#[wire_transient(full_timestamp_flag)]
-#[wire_transient(discontinuity_flag)]
-#[wire_transient(cnt_dropped_flag)]
-#[wire_transient(n_frames)]
-#[wire_transient(seconds_flag)]
-#[wire_transient(seconds_value)]
-#[wire_transient(minutes_flag)]
-#[wire_transient(minutes_value)]
-#[wire_transient(hours_flag)]
-#[wire_transient(hours_value)]
-#[wire_transient(time_offset)]
-#[wire_transient(recovery_frame_cnt)]
-#[wire_transient(exact_match_flag)]
-#[wire_transient(broken_link_flag)]
-#[wire_transient(changing_slice_group_idc)]
+#[wire_transient(
+    seq_parameter_set_id,
+    doc = "Identifies the sequence parameter set (0 to 31) supplying HRD parameters for this buffering period."
+)]
+#[wire_scope(
+    nal_hrd,
+    doc = "NAL HRD initial CPB removal delay entry, indexed by delivery schedule (SchedSelIdx)."
+)]
+#[wire_scope(
+    vcl_hrd,
+    doc = "VCL HRD initial CPB removal delay entry, indexed by delivery schedule (SchedSelIdx)."
+)]
+#[wire_transient(
+    initial_cpb_removal_delay,
+    doc = "Nonzero delay in 90 kHz ticks between initial CPB arrival and removal of the first access unit, with bit width from the active SPS HRD."
+)]
+#[wire_transient(
+    initial_cpb_removal_delay_offset,
+    doc = "Initial CPB delivery time offset in 90 kHz ticks paired with initial_cpb_removal_delay, using the same SPS HRD bit width."
+)]
+#[wire_transient(
+    cpb_removal_delay,
+    doc = "Clock ticks after the preceding buffering-period access unit before removing this access unit from the CPB, with width from the active SPS HRD."
+)]
+#[wire_transient(
+    dpb_output_delay,
+    doc = "Clock ticks between CPB removal and DPB output of the decoded picture, with width from the active SPS HRD."
+)]
+#[wire_transient(
+    pic_struct,
+    doc = "Display structure (frame, field, or frame doubling/tripling, 0 to 8) that also selects how many clock_timestamp slots follow (1 to 3)."
+)]
+#[wire_scope(
+    clock_timestamp,
+    doc = "Clock timestamp slot indexed by display output order within pic_struct, holding a presence flag and optional timestamp fields."
+)]
+#[wire_transient(
+    clock_timestamp_flag,
+    doc = "Indicates whether timestamp fields follow in this clock_timestamp slot."
+)]
+#[wire_transient(
+    ct_type,
+    doc = "Source picture scan type, with 0 for progressive, 1 for interlaced and 2 for unknown."
+)]
+#[wire_transient(
+    nuit_field_based_flag,
+    doc = "Selects field intervals (1) or frame intervals (0) for num_units_in_tick when computing the clock timestamp."
+)]
+#[wire_transient(
+    counting_type,
+    doc = "Method for counting and optionally dropping n_frames values (0 to 6)."
+)]
+#[wire_transient(
+    full_timestamp_flag,
+    doc = "When true, codes seconds, minutes, and hours unconditionally. When false, gates them with nested presence flags."
+)]
+#[wire_transient(
+    discontinuity_flag,
+    doc = "Indicates a discontinuity between the current and previous clock timestamps."
+)]
+#[wire_transient(
+    cnt_dropped_flag,
+    doc = "Indicates that one or more n_frames counts were skipped according to counting_type."
+)]
+#[wire_transient(
+    n_frames,
+    doc = "Eight-bit frame counter within the current second for the clock timestamp."
+)]
+#[wire_transient(
+    seconds_flag,
+    doc = "Signals a seconds value and the minutes presence flag in a partial timestamp."
+)]
+#[wire_transient(
+    seconds_value,
+    doc = "Seconds component of the clock timestamp (0 to 59)."
+)]
+#[wire_transient(
+    minutes_flag,
+    doc = "Signals a minutes value and the hours presence flag in a partial timestamp with seconds."
+)]
+#[wire_transient(
+    minutes_value,
+    doc = "Minutes component of the clock timestamp (0 to 59)."
+)]
+#[wire_transient(
+    hours_flag,
+    doc = "Signals an hours value in a partial timestamp that already includes minutes."
+)]
+#[wire_transient(hours_value, doc = "Hours component of the clock timestamp (0 to 23).")]
+#[wire_transient(
+    time_offset,
+    doc = "Signed clock offset in units of 1/time_scale, coded in time_offset_length bits (24 bits when HRD is absent, omitted when length is zero)."
+)]
+#[wire_transient(
+    recovery_frame_cnt,
+    doc = "Number of frame_num increments in decoding order after this access unit before decoded output reaches the recovery point."
+)]
+#[wire_transient(
+    exact_match_flag,
+    doc = "Indicates whether pictures from the recovery point onward match decoding from the start of the sequence bit-for-bit."
+)]
+#[wire_transient(
+    broken_link_flag,
+    doc = "Indicates a broken link or splice at this access unit where pictures earlier in output order may be undecodable."
+)]
+#[wire_transient(
+    changing_slice_group_idc,
+    doc = "Indicates slice-group coverage during gradual decoding refresh (0 for full picture, 1 or 2 for restricted slice-group recovery)."
+)]
 struct Sei;
 
 /// Only the parts of the SPS that determine the layout of pic_timing().

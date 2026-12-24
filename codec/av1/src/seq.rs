@@ -341,19 +341,36 @@ impl From<Av1ChromaSamplePosition> for u8 {
 /// AV1 `color_config()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "color_config", spec = media_standards::AV1, syntax = "5.5.2", semantics = "6.4.2")]
-#[wire_transient(high_bitdepth)]
-#[wire_transient(twelve_bit)]
+#[wire_transient(
+    high_bitdepth,
+    doc = "Flag indicating a sample bit depth above 8 bits (10-bit unless twelve_bit selects 12-bit in Professional profile)."
+)]
+#[wire_transient(
+    twelve_bit,
+    doc = "Selects 12-bit (1) or 10-bit (0) samples in a Professional profile sequence with high_bitdepth set."
+)]
 pub struct Av1ColorConfig {
+    /// Sample bit depth (8, 10, or 12 bits) derived from seq_profile, high_bitdepth, and twelve_bit.
     pub bit_depth: Av1BitDepth,
+    /// Flag indicating monochrome video with a single luma plane and no chroma planes, omitted and inferred false in High profile.
     pub mono_chrome: bool,
+    /// Flag indicating that explicit CICP color primaries, transfer characteristics, and matrix coefficients are signaled.
     pub color_description_present: bool,
+    /// Eight-bit CICP color primaries code identifying the chromaticity coordinates of the source primaries.
     pub color_primaries: CicpColorPrimaries,
+    /// Eight-bit CICP transfer characteristics code specifying the opto-electronic transfer function.
     pub transfer_characteristics: CicpTransferCharacteristics,
+    /// Eight-bit CICP matrix coefficients code defining luma and chroma derivation from RGB (Identity requires 4:4:4).
     pub matrix_coefficients: CicpMatrixCoefficients,
+    /// Flag selecting full sample swing (1) over studio swing (0), omitted and inferred true for non-monochrome sRGB identity.
     pub color_range: bool,
+    /// Horizontal chroma subsampling flag (1 halves chroma width relative to luma), explicitly signaled only for 12-bit Professional non-sRGB color.
     pub subsampling_x: bool,
+    /// Vertical chroma subsampling flag (1 halves chroma height relative to luma), explicitly signaled only for 12-bit Professional color when subsampling_x is set.
     pub subsampling_y: bool,
+    /// Two-bit chroma sample position (0 unknown, 1 vertical, 2 colocated, 3 reserved), signaled only for non-monochrome 4:2:0 video.
     pub chroma_sample_position: Av1ChromaSamplePosition,
+    /// Flag allowing separate quantizer index deltas for the U and V chroma planes, omitted and inferred false for monochrome.
     pub separate_uv_delta_q: bool,
 }
 
@@ -418,67 +435,212 @@ impl Default for Av1ColorConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
 #[wire(spec = media_standards::AV1, syntax = "5.5.1", semantics = "6.4.1")]
 #[wire(name = "sequence_header_obu")]
-#[wire_scope(seq_bits)]
-#[wire_scope(operating_point)]
-#[wire_transient(timing_info_present_flag)]
-#[wire_transient(num_units_in_display_tick)]
-#[wire_transient(time_scale)]
-#[wire_transient(equal_picture_interval)]
-#[wire_transient(num_ticks_per_picture_minus_1)]
-#[wire_transient(decoder_model_info_present_flag)]
-#[wire_transient(buffer_delay_length_minus_1)]
-#[wire_transient(num_units_in_decoding_tick)]
-#[wire_transient(buffer_removal_time_length_minus_1)]
-#[wire_transient(frame_presentation_time_length_minus_1)]
-#[wire_transient(initial_display_delay_present_flag)]
-#[wire_transient(operating_points_cnt_minus_1)]
-#[wire_transient(operating_point_idc)]
-#[wire_transient(decoder_model_present_for_this_op)]
-#[wire_transient(decoder_buffer_delay)]
-#[wire_transient(encoder_buffer_delay)]
-#[wire_transient(low_delay_mode_flag)]
-#[wire_transient(initial_display_delay_present_for_this_op)]
-#[wire_transient(frame_width_bits_minus_1)]
-#[wire_transient(frame_height_bits_minus_1)]
-#[wire_transient(frame_id_numbers_present_flag)]
-#[wire_transient(delta_frame_id_length_minus_2)]
-#[wire_transient(additional_frame_id_length_minus_1)]
-#[wire_transient(use_128x128_superblock)]
-#[wire_transient(enable_filter_intra)]
-#[wire_transient(enable_intra_edge_filter)]
-#[wire_transient(enable_interintra_compound)]
-#[wire_transient(enable_masked_compound)]
-#[wire_transient(enable_warped_motion)]
-#[wire_transient(enable_dual_filter)]
-#[wire_transient(enable_order_hint)]
-#[wire_transient(enable_jnt_comp)]
-#[wire_transient(enable_ref_frame_mvs)]
-#[wire_transient(seq_choose_screen_content_tools)]
-#[wire_transient(seq_force_screen_content_tools)]
-#[wire_transient(seq_choose_integer_mv)]
-#[wire_transient(seq_force_integer_mv)]
-#[wire_transient(order_hint_bits_minus_1)]
-#[wire_transient(enable_superres)]
-#[wire_transient(enable_cdef)]
-#[wire_transient(enable_restoration)]
-#[wire_transient(trailing_one_bit)]
-#[wire_transient(trailing_zero_bit)]
+#[wire_scope(
+    seq_bits,
+    doc = "Bit-level payload of sequence_header_obu() spanning all sequence syntax fields through trailing_bits()."
+)]
+#[wire_scope(
+    operating_point,
+    doc = "Indexed operating-point declaration specifying layer mask, level, optional tier, buffer delays, and initial display delay."
+)]
+#[wire_transient(
+    timing_info_present_flag,
+    doc = "Flag indicating that display timing parameters (timing_info) follow in the sequence header."
+)]
+#[wire_transient(
+    num_units_in_display_tick,
+    doc = "Number of time_scale units corresponding to one tick of the display clock."
+)]
+#[wire_transient(
+    time_scale,
+    doc = "Number of clock units per second used to interpret display and decoding tick intervals."
+)]
+#[wire_transient(
+    equal_picture_interval,
+    doc = "Flag indicating that consecutive output pictures are spaced by a constant number of display ticks."
+)]
+#[wire_transient(
+    num_ticks_per_picture_minus_1,
+    doc = "UVLC-coded number of display ticks per picture minus one, present when equal_picture_interval is set."
+)]
+#[wire_transient(
+    decoder_model_info_present_flag,
+    doc = "Flag indicating that decoder buffer model field widths and decoding tick parameters follow."
+)]
+#[wire_transient(
+    buffer_delay_length_minus_1,
+    doc = "Five-bit value plus one giving the bit width (1 to 32) of decoder_buffer_delay and encoder_buffer_delay."
+)]
+#[wire_transient(
+    num_units_in_decoding_tick,
+    doc = "Number of time_scale units corresponding to one tick of the decoding clock."
+)]
+#[wire_transient(
+    buffer_removal_time_length_minus_1,
+    doc = "Five-bit value plus one giving the bit width (1 to 32) of buffer_removal_time in frame headers."
+)]
+#[wire_transient(
+    frame_presentation_time_length_minus_1,
+    doc = "Five-bit value plus one giving the bit width (1 to 32) of frame_presentation_time in frame headers."
+)]
+#[wire_transient(
+    initial_display_delay_present_flag,
+    doc = "Flag indicating that operating points include presence flags for initial display delay values."
+)]
+#[wire_transient(
+    operating_points_cnt_minus_1,
+    doc = "Five-bit value plus one giving the number of operating points (1 to 32) declared by the sequence."
+)]
+#[wire_transient(
+    operating_point_idc,
+    doc = "Twelve-bit bitmask selecting temporal layers (bits 0 to 7) and spatial layers (bits 8 to 11) for this operating point, or zero for all layers."
+)]
+#[wire_transient(
+    decoder_model_present_for_this_op,
+    doc = "Flag indicating that decoder and encoder buffer delay parameters follow for this operating point."
+)]
+#[wire_transient(
+    decoder_buffer_delay,
+    doc = "Delay in 1/90000-second units between frame arrival in the smoothing buffer and removal for decoding for this operating point."
+)]
+#[wire_transient(
+    encoder_buffer_delay,
+    doc = "Delay in 1/90000-second units between encoding a frame and transmitting its first bit for this operating point."
+)]
+#[wire_transient(
+    low_delay_mode_flag,
+    doc = "Flag enabling low-delay smoothing buffer operation for this operating point."
+)]
+#[wire_transient(
+    initial_display_delay_present_for_this_op,
+    doc = "Flag indicating that an initial display delay value is signaled for this operating point."
+)]
+#[wire_transient(
+    frame_width_bits_minus_1,
+    doc = "Four-bit value plus one giving the bit width (1 to 16) used to code max_frame_width_minus_1 and frame widths."
+)]
+#[wire_transient(
+    frame_height_bits_minus_1,
+    doc = "Four-bit value plus one giving the bit width (1 to 16) used to code max_frame_height_minus_1 and frame heights."
+)]
+#[wire_transient(
+    frame_id_numbers_present_flag,
+    doc = "Flag indicating that frame headers carry explicit frame ID numbers and that ID length fields follow."
+)]
+#[wire_transient(
+    delta_frame_id_length_minus_2,
+    doc = "Four-bit value plus two giving the bit width of delta_frame_id_minus_1 elements used to reference prior frames."
+)]
+#[wire_transient(
+    additional_frame_id_length_minus_1,
+    doc = "Three-bit value plus one added to the delta frame ID width to form the total frame ID bit width (at most 16 bits)."
+)]
+#[wire_transient(
+    use_128x128_superblock,
+    doc = "Flag selecting 128x128 luma superblocks instead of 64x64 superblocks."
+)]
+#[wire_transient(
+    enable_filter_intra,
+    doc = "Flag allowing recursive filter intra prediction modes in frames of this sequence."
+)]
+#[wire_transient(
+    enable_intra_edge_filter,
+    doc = "Flag enabling smoothing and upsampling filters on intra prediction reference edge samples."
+)]
+#[wire_transient(
+    enable_interintra_compound,
+    doc = "Flag allowing combined inter and intra compound prediction modes within inter frames."
+)]
+#[wire_transient(
+    enable_masked_compound,
+    doc = "Flag allowing wedge and difference-modulated masked compound inter prediction."
+)]
+#[wire_transient(
+    enable_warped_motion,
+    doc = "Allows eligible inter frame headers to enable local warped motion prediction with allow_warped_motion."
+)]
+#[wire_transient(
+    enable_dual_filter,
+    doc = "Flag allowing separate horizontal and vertical interpolation filters for inter prediction."
+)]
+#[wire_transient(
+    enable_order_hint,
+    doc = "Flag enabling picture order hints and gating distance-weighted compound prediction, motion field estimation, and order_hint_bits_minus_1."
+)]
+#[wire_transient(
+    enable_jnt_comp,
+    doc = "Flag allowing distance-weighted compound inter prediction based on reference order hints."
+)]
+#[wire_transient(
+    enable_ref_frame_mvs,
+    doc = "Flag allowing temporal motion field estimation from previous reference frames."
+)]
+#[wire_transient(
+    seq_choose_screen_content_tools,
+    doc = "Lets each frame select screen content tools. A clear bit signals the sequence-wide choice."
+)]
+#[wire_transient(
+    seq_force_screen_content_tools,
+    doc = "Sequence-wide screen content tools setting (0 disabled, 1 enabled) signaled when seq_choose_screen_content_tools is clear."
+)]
+#[wire_transient(
+    seq_choose_integer_mv,
+    doc = "Lets each frame select integer motion vectors. A clear bit signals the sequence-wide choice."
+)]
+#[wire_transient(
+    seq_force_integer_mv,
+    doc = "Sequence-wide integer motion-vector setting (0 fractional allowed, 1 integer forced) signaled when seq_choose_integer_mv is clear."
+)]
+#[wire_transient(
+    order_hint_bits_minus_1,
+    doc = "Three-bit value plus one giving the bit width (1 to 8) of order_hint fields in frame headers."
+)]
+#[wire_transient(
+    enable_superres,
+    doc = "Flag allowing frame-level horizontal super-resolution upscaling during decoding."
+)]
+#[wire_transient(
+    enable_cdef,
+    doc = "Flag allowing the constrained directional enhancement filter (CDEF) after deblocking."
+)]
+#[wire_transient(
+    enable_restoration,
+    doc = "Flag allowing loop restoration filters (Wiener and self-guided) at the end of the in-loop filter stage."
+)]
+#[wire_transient(
+    trailing_one_bit,
+    doc = "Mandatory trailing 1 bit marking the end of sequence_header_obu() before zero alignment bits."
+)]
+#[wire_transient(
+    trailing_zero_bit,
+    doc = "Zero padding bits following trailing_one_bit to byte-align and finish the sequence header OBU."
+)]
 #[wire_computed(
     resolution,
     doc = "Maximum coded dimensions in pixels, adding one to each of the two signaled maxima."
 )]
 pub struct Av1SequenceHeader {
+    /// Three-bit AV1 profile (0 Main, 1 High, 2 Professional) constraining supported bit depths and chroma subsampling.
     pub seq_profile: Av1Profile,
+    /// Flag indicating that the coded video sequence contains only a single still picture.
     pub still_picture: bool,
+    /// Flag requiring still_picture to be set and omitting timing, multi-operating-point, and inter-frame sequence syntax.
     pub reduced_still_picture_header: bool,
+    /// Level index of the current operating point, with 31 denoting maximum parameters. The top-level member represents operating point 0.
     pub seq_level_idx_0: Av1Level,
+    /// Tier of the current operating point, inferred as Main below level 4.0. The top-level member represents operating point 0.
     pub seq_tier_0: Av1Tier,
+    /// Frames to decode before initial display minus one for the current operating point. The top-level member represents operating point 0.
     pub initial_display_delay_minus_1_0: Option<Av1InitialDisplayDelay>,
+    /// Maximum coded frame width in luma pixels, encoded on the wire as max_frame_width_minus_1.
     #[wire(rename = "max_frame_width_minus_1", unit = "px")]
     pub max_frame_width: NonZeroU32,
+    /// Maximum coded frame height in luma pixels, encoded on the wire as max_frame_height_minus_1.
     #[wire(rename = "max_frame_height_minus_1", unit = "px")]
     pub max_frame_height: NonZeroU32,
+    /// Sequence color configuration specifying bit depth, monochrome mode, CICP color description, sample range, and chroma subsampling.
     pub color_config: Av1ColorConfig,
+    /// Flag indicating that frame headers in this sequence may signal film grain synthesis parameters.
     pub film_grain_params_present: bool,
     #[wire(skip)]
     pub tools: Av1SequenceTools,

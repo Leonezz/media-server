@@ -25,7 +25,9 @@ use crate::{
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "stun_message", spec = media_standards::RFC8489, syntax = "5")]
 pub struct Message {
+    /// Fixed 20-byte STUN header carrying message type, body length, magic cookie, and transaction ID.
     header: MessageHeader,
+    /// Sequence of 4-byte-aligned STUN attribute TLVs indexed by appearance within the header-declared body length.
     attributes: Vec<RawAttribute>,
 }
 

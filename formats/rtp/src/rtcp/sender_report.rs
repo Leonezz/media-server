@@ -120,11 +120,15 @@ impl WireEncode for SenderInfo {
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "rtcp_sender_report", spec = media_standards::RFC3550, syntax = "6.4.1")]
 pub struct RtcpSenderReport {
+    /// SSRC of the active sender originating this sender report.
     #[wire(hex)]
     pub sender_ssrc: u32,
+    /// 20-byte sender timing and transmission counters correlating NTP wallclock time with the RTP clock.
     pub sender_info: SenderInfo,
+    /// Indexed per-source reception statistics blocks (0..=31, count given by common header RC).
     #[wire(rename = "report_block")]
     report_blocks: Vec<ReportBlock>,
+    /// Optional profile-specific extension bytes remaining after the reception report blocks.
     profile_specific_extension: Option<Bytes>,
 }
 

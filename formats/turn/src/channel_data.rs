@@ -26,12 +26,18 @@ pub const TURN_CHANNEL_DATA_HEADER_LEN: usize = 4;
 // +-------------------------------+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "turn_channel_data", spec = media_standards::RFC8656, syntax = "12.4")]
-#[wire_transient(padding)]
+#[wire_transient(
+    padding,
+    doc = "Up to three bytes align ChannelData to a four-byte boundary. Alignment is required over TCP or TLS over TCP and optional over UDP."
+)]
 pub struct ChannelData {
+    /// TURN channel number from 0x4000 through 0x4FFF identifying the peer binding for this payload.
     #[wire(hex)]
     pub channel_number: u16,
+    /// Byte length of the application data, excluding the four-byte ChannelData header and any padding.
     #[wire(unit = "bytes")]
     pub length: u16,
+    /// Raw application payload bytes of the length declared in the header, relayed over the bound channel.
     pub application_data: Vec<u8>,
 }
 

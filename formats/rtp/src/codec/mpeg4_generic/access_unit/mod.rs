@@ -13,6 +13,7 @@ pub mod writer;
 pub struct AccessUnit {
     #[wire(skip)]
     pub header: AuHeader,
+    /// Complete MPEG-4 access unit payload sized by AU-size, constantSize, or remaining packet bytes.
     pub body: Bytes,
 
     #[wire(skip)]
@@ -36,6 +37,7 @@ impl fmt::Debug for AccessUnit {
 pub struct AccessUnitFragment {
     #[wire(skip)]
     pub header: AuHeader,
+    /// Fragment of a single MPEG-4 access unit spanning the remaining bytes of the RTP payload.
     pub body: BytesMut,
 
     #[wire(skip)]
@@ -69,8 +71,14 @@ impl AccessUnitFragment {
 /// ```
 #[derive(Debug, WireSchema)]
 #[wire(name = "access_unit_section", spec = media_standards::RFC3640, syntax = "3.2.3")]
-#[wire_scope(fragment)]
-#[wire_scope(access_unit)]
+#[wire_scope(
+    fragment,
+    doc = "Single access unit fragment chosen when the RTP marker bit is clear or payload bytes are shorter than AU-size."
+)]
+#[wire_scope(
+    access_unit,
+    doc = "Indexed complete access unit in the packet, ordered to match au_header_section entries."
+)]
 pub struct AccessUnitSection {
     #[wire(skip)]
     pub access_units_or_fragment: Either<Vec<AccessUnit>, AccessUnitFragment>,

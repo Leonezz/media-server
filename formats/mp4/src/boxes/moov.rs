@@ -26,11 +26,18 @@ use crate::{
 /// `EditBox` (`edts`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "edts", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.5")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire_scope(child_box, doc = "Indexed child box entry within the edit container.")]
+#[wire_scope(box_header, doc = "Header of the current child box within edts.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within edts."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Skipped payload bytes of an unrecognized or duplicate child box within edts."
+)]
 pub struct EditBox {
+    /// Edit list mapping track media time to the movie timeline. YAMS requires an elst child when an edts box is present.
     pub elst: EditListBox,
 }
 
@@ -80,21 +87,43 @@ impl WireEncode for EditBox {
 /// `SampleTableBox` (`stbl`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "stbl", spec = media_standards::ISO_14496_12_2022, syntax = "8.5.1")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_scope(stz2)]
-#[wire_transient(unknown_box)]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry within the sample table container."
+)]
+#[wire_scope(box_header, doc = "Header of the current child box within stbl.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within stbl."
+)]
+#[wire_scope(
+    stz2,
+    doc = "Compact sample size ('stz2') child payload, unpacked into stsz when no 'stsz' was seen."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Skipped payload bytes of an unrecognized or duplicate child box within stbl."
+)]
 pub struct SampleTableBox {
+    /// Required 'stsd' child box describing sample entry formats and codec initialization data.
     pub stsd: SampleDescriptionBox,
+    /// Required 'stts' child box mapping sample indices to decoding time deltas.
     pub stts: TimeToSampleBox,
+    /// Optional 'ctts' child box supplying composition time offsets between decode and presentation order.
     pub ctts: Option<CompositionOffsetBox>,
+    /// Required 'stsc' child box mapping sample runs to media chunks and sample description indices.
     pub stsc: SampleToChunkBox,
+    /// Required sample size table populated from the first 'stsz' or compact 'stz2' child box.
     pub stsz: SampleSizeBox,
+    /// Required chunk byte-offset table populated from the first 32-bit 'stco' or 64-bit 'co64' child box.
     pub stco: ChunkOffsetBox,
+    /// Optional 'stss' child box listing 1-based random-access sync sample numbers.
     pub stss: Option<SyncSampleBox>,
+    /// Optional 'sdtp' child box declaring per-sample coding dependency and redundancy flags.
     pub sdtp: Option<SampleDependencyTypeBox>,
+    /// Indexed 'sbgp' child boxes assigning runs of samples to sample group descriptions.
     pub sbgp: Vec<SampleToGroupBox>,
+    /// Indexed 'sgpd' child boxes defining payload descriptions for sample groups.
     pub sgpd: Vec<SampleGroupDescriptionBox>,
 }
 
@@ -289,13 +318,25 @@ impl WireEncode for SampleTableBox {
 /// `MediaInformationBox` (`minf`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "minf", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.4")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry within the media information container."
+)]
+#[wire_scope(box_header, doc = "Header of the current child box within minf.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within minf."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Skipped payload bytes of an unrecognized or duplicate child box within minf."
+)]
 pub struct MediaInformationBox {
+    /// Media header selected by the track handler. YAMS accepts a missing header and generates a handler-specific default on output.
     pub media_header: Option<MediaHeaderVariant>,
+    /// Data reference locations for this track's media. YAMS accepts a missing dinf and supplies a default on output.
     pub dinf: Option<DataInformationBox>,
+    /// Required 'stbl' child box indexing sample timing, sizes, descriptions, and byte offsets.
     pub stbl: SampleTableBox,
 }
 
@@ -417,13 +458,22 @@ impl MediaInformationBox {
 /// `MediaBox` (`mdia`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "mdia", spec = media_standards::ISO_14496_12_2022, syntax = "8.4.1")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire_scope(child_box, doc = "Indexed child box entry within the media container.")]
+#[wire_scope(box_header, doc = "Header of the current child box within mdia.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within mdia."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Skipped payload bytes of an unrecognized or duplicate child box within mdia."
+)]
 pub struct MediaBox {
+    /// Required 'mdhd' child box declaring media timescale, duration, timestamps, and language.
     pub mdhd: MediaHeaderBox,
+    /// Required 'hdlr' child box declaring the track media handler type and name.
     pub hdlr: HandlerBox,
+    /// Required 'minf' child box containing the media header, data references, and sample table.
     pub minf: MediaInformationBox,
 }
 
@@ -520,16 +570,28 @@ impl WireEncode for MediaBox {
 /// `TrackBox` (`trak`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "trak", spec = media_standards::ISO_14496_12_2022, syntax = "8.3.1")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire_scope(child_box, doc = "Indexed child box entry within the track container.")]
+#[wire_scope(box_header, doc = "Header of the current child box within trak.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within trak."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Skipped payload bytes of an unrecognized or duplicate child box within trak."
+)]
 pub struct TrackBox {
+    /// Required 'tkhd' child box declaring track ID, flags, presentation duration, and display geometry.
     pub tkhd: TrackHeaderBox,
+    /// Optional 'tref' child box declaring typed references from this track to other tracks.
     pub tref: Option<TrackReferenceBox>,
+    /// Optional 'edts' child box holding the track's edit list.
     pub edts: Option<EditBox>,
+    /// Required 'mdia' child box containing the track's media header, handler, and sample table.
     pub mdia: MediaBox,
+    /// Optional 'udta' child box carrying track-level user-defined metadata.
     pub udta: Option<UserDataBox>,
+    /// Optional 'meta' child box carrying track-level structured metadata.
     pub meta: Option<MetaBox>,
 }
 
@@ -651,17 +713,28 @@ impl WireEncode for TrackBox {
 /// `MovieBox` (`moov`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "moov", spec = media_standards::ISO_14496_12_2022, syntax = "8.2.1")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(unknown_box)]
+#[wire_scope(child_box, doc = "Indexed child box entry within the movie container.")]
+#[wire_scope(box_header, doc = "Header of the current child box within moov.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within moov."
+)]
+#[wire_transient(
+    unknown_box,
+    doc = "Skipped payload bytes of an unrecognized, duplicate, or failed-inventory track child box within moov."
+)]
 pub struct MovieBox {
+    /// Required 'mvhd' child box declaring overall movie timescale, duration, rate, volume, and next_track_id.
     pub mvhd: MovieHeaderBox,
+    /// Indexed 'trak' child boxes defining each media, hint, or metadata track in encounter order.
     pub tracks: Vec<TrackBox>,
     /// Strongly-typed `mvex` (`MovieExtendsBox`) when present (fragmented MP4 / CMAF).
     pub mvex: Option<MovieExtendsBox>,
+    /// Optional 'udta' child box carrying movie-level user-defined metadata.
     pub udta: Option<UserDataBox>,
+    /// Optional 'meta' child box carrying movie-level structured metadata.
     pub meta: Option<MetaBox>,
+    /// Indexed 'pssh' child boxes carrying movie-level DRM protection system initialization headers.
     pub pssh: Vec<ProtectionSystemSpecificHeaderBox>,
 }
 

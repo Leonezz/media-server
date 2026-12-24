@@ -38,15 +38,26 @@ impl TryFrom<u8> for FLVTagType {
 
 #[derive(Debug, WireSchema)]
 #[wire(name = "flv_tag_header", spec = media_standards::FLV_10_1, syntax = "Annex E.4.1")]
-#[wire_scope(tag_flags)]
-#[wire_transient(reserved_2bits)]
+#[wire_scope(
+    tag_flags,
+    doc = "MSB-first bitfield byte packing the 2 reserved bits, the Filter flag, and the 5-bit TagType."
+)]
+#[wire_transient(
+    reserved_2bits,
+    doc = "Two high bits reserved as zero in the FLV tag flags byte."
+)]
 #[wire_transient(
     timestamp_low24,
     unit = "ms",
     doc = "Low 24 bits of the tag timestamp."
 )]
 #[wire_transient(timestamp_extended, doc = "High byte of the tag timestamp.")]
-#[wire_transient(stream_id, note = "Must be zero.", constraint = "Annex E.4.1")]
+#[wire_transient(
+    stream_id,
+    note = "Must be zero.",
+    constraint = "Annex E.4.1",
+    doc = "Big-endian 24-bit stream identifier, always zero in standard FLV files."
+)]
 #[wire_computed(effective_timestamp_ms, doc = "Combined 31-bit FLV timestamp in ms")]
 pub struct FLVTagHeader {
     /// Selects the payload grammar following the tag header.
@@ -55,8 +66,10 @@ pub struct FLVTagHeader {
     /// Bytes in the tag body, excluding the tag header and PreviousTagSize.
     #[wire(unit = "bytes")]
     pub data_size: u32,
+    /// Tag time in milliseconds. YAMS combines the low 24 bits and the extension byte, then clears the high bit.
     #[wire(unit = "ms")]
     pub timestamp: u32,
+    /// 1-bit Filter flag indicating whether an encryption filter header precedes the tag payload.
     pub filter_enabled: bool,
     // stream_id: u32, // always 0
 }

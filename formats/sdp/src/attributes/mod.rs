@@ -44,12 +44,26 @@ where
 /// a=<attribute-name>:<attribute-value>
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "sdp_attribute", spec = media_standards::RFC8866, syntax = "5.13")]
-#[wire_scope(rtpmap)]
-#[wire_scope(fmtp)]
-#[wire_transient(attr_value)]
-#[wire_transient(colon)]
+#[wire_scope(
+    rtpmap,
+    doc = "Structured RTP payload type mapping parsed from an rtpmap attribute value."
+)]
+#[wire_scope(
+    fmtp,
+    doc = "Structured format-specific parameters parsed from an fmtp attribute value."
+)]
+#[wire_transient(
+    attr_value,
+    doc = "Value portion of a recognized built-in value attribute other than rtpmap or fmtp."
+)]
+#[wire_transient(
+    colon,
+    doc = "Colon delimiter separating the attribute name from its value in value attributes."
+)]
 pub struct SDPTrivialAttribute {
+    /// Attribute token preceding any colon, identifying a property or value attribute at session or media level.
     pub name: String,
+    /// Raw attribute value following the colon for unrecognized or extension attributes, absent for property attributes.
     pub value: Option<String>,
 }
 

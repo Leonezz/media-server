@@ -85,10 +85,22 @@ pub enum AggregatedPayload {
 
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtp_h264_aggregation_nal_units", spec = media_standards::RFC6184, syntax = "5.7")]
-#[wire_scope(stap_a)]
-#[wire_scope(stap_b)]
-#[wire_scope(mtap16)]
-#[wire_scope(mtap24)]
+#[wire_scope(
+    stap_a,
+    doc = "Single-Time Aggregation Packet type A body (NAL type 24) carrying same-timestamp NAL units without DON."
+)]
+#[wire_scope(
+    stap_b,
+    doc = "Single-Time Aggregation Packet type B body (NAL type 25) carrying same-timestamp NAL units with a leading DON."
+)]
+#[wire_scope(
+    mtap16,
+    doc = "Multi-Time Aggregation Packet body (NAL type 26) carrying NAL units with DON deltas and 16-bit timestamp offsets."
+)]
+#[wire_scope(
+    mtap24,
+    doc = "Multi-Time Aggregation Packet body (NAL type 27) carrying NAL units with DON deltas and 24-bit timestamp offsets."
+)]
 pub struct AggregationNalUnits {
     #[wire(skip)]
     pub header: AggregatedHeader,

@@ -62,11 +62,20 @@ pub trait StunAttributeExt: Sized {
 /// the 16-bit Length field and appends 0-3 zero bytes to align on a 4-byte boundary.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "stun_raw_attribute", spec = media_standards::RFC8489, syntax = "14")]
-#[wire_transient(length, unit = "bytes")]
-#[wire_transient(padding)]
+#[wire_transient(
+    length,
+    unit = "bytes",
+    doc = "Byte length of the unpadded attribute value, excluding the 4-byte TLV header and alignment padding."
+)]
+#[wire_transient(
+    padding,
+    doc = "Up to three bytes align the next attribute to a four-byte boundary. YAMS preserves them for any subsequent integrity or fingerprint check."
+)]
 pub struct RawAttribute {
+    /// 16-bit attribute type code (0x0000-0x7FFF comprehension-required, 0x8000-0xFFFF comprehension-optional).
     #[wire(hex)]
     pub attr_type: u16,
+    /// Unpadded attribute payload bytes whose length is given by the TLV length field.
     pub value: Vec<u8>,
     // Padding is covered by MESSAGE-INTEGRITY and FINGERPRINT. Preserve all
     // received octets across framing, even when the sender did not zero them.

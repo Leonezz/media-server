@@ -10,19 +10,58 @@ use crate::{
 
 #[derive(WireSchema)]
 #[wire(name = "quantization_params", spec = media_standards::AV1, syntax = "5.9.12")]
-#[wire_transient(base_q_idx)]
-#[wire_scope(delta_q_y_dc)]
-#[wire_scope(delta_q_u_dc)]
-#[wire_scope(delta_q_u_ac)]
-#[wire_scope(delta_q_v_dc)]
-#[wire_scope(delta_q_v_ac)]
-#[wire_transient(delta_coded)]
-#[wire_transient(delta_q)]
-#[wire_transient(diff_uv_delta)]
-#[wire_transient(using_qmatrix)]
-#[wire_transient(qm_y)]
-#[wire_transient(qm_u)]
-#[wire_transient(qm_v)]
+#[wire_transient(
+    base_q_idx,
+    doc = "Base frame quantizer index. Zero omits delta_q_present and permits lossless coding when the effective quantizer and deltas are zero."
+)]
+#[wire_scope(
+    delta_q_y_dc,
+    doc = "Optional signed quantizer delta for the luma DC component."
+)]
+#[wire_scope(
+    delta_q_u_dc,
+    doc = "Optional signed quantizer delta for the Cb DC component on non-monochrome frames (shared with Cr when diff_uv_delta is zero)."
+)]
+#[wire_scope(
+    delta_q_u_ac,
+    doc = "Optional signed quantizer delta for the Cb AC component on non-monochrome frames (shared with Cr when diff_uv_delta is zero)."
+)]
+#[wire_scope(
+    delta_q_v_dc,
+    doc = "Optional signed quantizer delta for the Cr DC component when diff_uv_delta is set."
+)]
+#[wire_scope(
+    delta_q_v_ac,
+    doc = "Optional signed quantizer delta for the Cr AC component when diff_uv_delta is set."
+)]
+#[wire_transient(
+    delta_coded,
+    doc = "Indicates whether a signed 7-bit delta_q value follows in this component scope. Zero implies a delta of 0."
+)]
+#[wire_transient(
+    delta_q,
+    doc = "Signed 7-bit quantizer offset (-64..=63) added to base_q_idx for the enclosing component."
+)]
+#[wire_transient(
+    diff_uv_delta,
+    doc = "Signals independent Cr DC and AC quantizer deltas when the sequence enables separate_uv_delta_q."
+)]
+#[wire_transient(
+    using_qmatrix,
+    doc = "Enables quantization matrices for this frame and gates the per-plane qm_y, qm_u, and optional qm_v level indices."
+)]
+#[wire_transient(
+    qm_y,
+    doc = "4-bit quantization matrix level index (0..=15) for the luma plane when using_qmatrix is set."
+)]
+#[wire_transient(
+    qm_u,
+    doc = "4-bit quantization matrix level index (0..=15) for the Cb plane (also reused for Cr unless separate_uv_delta_q is set)."
+)]
+#[wire_transient(
+    qm_v,
+    doc = "4-bit quantization matrix level index (0..=15) for the Cr plane when using_qmatrix and separate_uv_delta_q are set."
+)]
 struct Quant;
 
 fn delta<C: BitCursor>(b: &mut C, scope: ScopeSpec) -> Av1CodecResult<i8> {
@@ -80,14 +119,38 @@ impl Quantization {
 
 #[derive(WireSchema)]
 #[wire(name = "segmentation_params", spec = media_standards::AV1, syntax = "5.9.14")]
-#[wire_transient(segmentation_enabled)]
-#[wire_transient(segmentation_update_map)]
-#[wire_transient(segmentation_temporal_update)]
-#[wire_transient(segmentation_update_data)]
-#[wire_scope(segment)]
-#[wire_scope(feature)]
-#[wire_transient(feature_enabled)]
-#[wire_transient(feature_value)]
+#[wire_transient(
+    segmentation_enabled,
+    doc = "Enables frame segmentation. When zero, all remaining segmentation syntax is omitted and features default to disabled."
+)]
+#[wire_transient(
+    segmentation_update_map,
+    doc = "Signals an updated segment ID map in tile data. With no primary reference, the update is implicit."
+)]
+#[wire_transient(
+    segmentation_temporal_update,
+    doc = "Predicts updated segment IDs temporally from the primary reference map when segmentation_update_map is set."
+)]
+#[wire_transient(
+    segmentation_update_data,
+    doc = "Selects new segment feature tables. A clear bit reuses the primary reference's tables and omits the per-segment syntax."
+)]
+#[wire_scope(
+    segment,
+    doc = "Feature table for one segment, indexed 0..=7 when segmentation_update_data is active."
+)]
+#[wire_scope(
+    feature,
+    doc = "Single segmentation feature entry indexed 0..=7 within a segment (quantizer, loop-filter levels, reference frame, skip, global MV)."
+)]
+#[wire_transient(
+    feature_enabled,
+    doc = "Enables this feature for the enclosing segment and gates feature_value for value-bearing features (indices 0..=5)."
+)]
+#[wire_transient(
+    feature_value,
+    doc = "Enabled segment feature data, using 9 signed bits for ALT_Q, 7 signed bits for loop filter adjustments or 3 bits for a reference index."
+)]
 struct Seg;
 
 impl Segmentation {
@@ -155,17 +218,50 @@ impl Segmentation {
 
 #[derive(WireSchema)]
 #[wire(name = "loop_filter_params", spec = media_standards::AV1, syntax = "5.9.11")]
-#[wire_scope(plane)]
-#[wire_transient(loop_filter_level)]
-#[wire_transient(loop_filter_sharpness)]
-#[wire_transient(loop_filter_delta_enabled)]
-#[wire_transient(loop_filter_delta_update)]
-#[wire_scope(reference)]
-#[wire_transient(update_ref_delta)]
-#[wire_transient(loop_filter_ref_deltas)]
-#[wire_scope(mode)]
-#[wire_transient(update_mode_delta)]
-#[wire_transient(loop_filter_mode_deltas)]
+#[wire_scope(
+    plane,
+    doc = "Deblocking filter strength slot indexed 0..=3 (luma vertical, luma horizontal, Cb, Cr). Chroma slots are omitted when monochrome or luma levels are zero."
+)]
+#[wire_transient(
+    loop_filter_level,
+    doc = "6-bit deblocking filter strength (0..=63) for the enclosing direction or chroma plane."
+)]
+#[wire_transient(
+    loop_filter_sharpness,
+    doc = "3-bit deblocking filter sharpness level (0..=7) controlling edge-threshold flatness."
+)]
+#[wire_transient(
+    loop_filter_delta_enabled,
+    doc = "Enables reference-frame and mode deltas for deblocking strength and gates loop_filter_delta_update."
+)]
+#[wire_transient(
+    loop_filter_delta_update,
+    doc = "Signals updates to loop-filter reference and mode deltas. When zero, retains inherited or default deltas."
+)]
+#[wire_scope(
+    reference,
+    doc = "Loop-filter delta update slot indexed 0..=7 by reference frame type (INTRA through ALTREF)."
+)]
+#[wire_transient(
+    update_ref_delta,
+    doc = "Indicates whether a new signed 7-bit loop_filter_ref_deltas value follows for this reference type."
+)]
+#[wire_transient(
+    loop_filter_ref_deltas,
+    doc = "Signed 7-bit deblocking strength delta (-64..=63) for the enclosing reference frame type."
+)]
+#[wire_scope(
+    mode,
+    doc = "Loop-filter delta update slot indexed 0..=1 by prediction mode group."
+)]
+#[wire_transient(
+    update_mode_delta,
+    doc = "Indicates whether a new signed 7-bit loop_filter_mode_deltas value follows for this mode group."
+)]
+#[wire_transient(
+    loop_filter_mode_deltas,
+    doc = "Signed 7-bit deblocking strength delta (-64..=63) for the enclosing prediction mode group."
+)]
 struct Filter;
 
 impl LoopFilter {
@@ -213,13 +309,34 @@ impl LoopFilter {
 
 #[derive(WireSchema)]
 #[wire(name = "cdef_params", spec = media_standards::AV1, syntax = "5.9.19")]
-#[wire_transient(cdef_damping_minus_3)]
-#[wire_transient(cdef_bits)]
-#[wire_scope(strength)]
-#[wire_transient(cdef_y_pri_strength)]
-#[wire_transient(cdef_y_sec_strength)]
-#[wire_transient(cdef_uv_pri_strength)]
-#[wire_transient(cdef_uv_sec_strength)]
+#[wire_transient(
+    cdef_damping_minus_3,
+    doc = "Raw 2-bit value biased by -3 giving the CDEF filter damping parameter (3..=6)."
+)]
+#[wire_transient(
+    cdef_bits,
+    doc = "2-bit width (0..=3) of per-block CDEF preset indices, defining 1 << cdef_bits (1..=8) strength entries."
+)]
+#[wire_scope(
+    strength,
+    doc = "CDEF filter strength preset indexed from 0 to (1 << cdef_bits) - 1."
+)]
+#[wire_transient(
+    cdef_y_pri_strength,
+    doc = "4-bit luma primary directional CDEF strength (0..=15) for this preset."
+)]
+#[wire_transient(
+    cdef_y_sec_strength,
+    doc = "Luma secondary CDEF strength code. Codes 0 through 2 give the strength directly and code 3 means 4."
+)]
+#[wire_transient(
+    cdef_uv_pri_strength,
+    doc = "4-bit chroma primary directional CDEF strength (0..=15) on non-monochrome frames."
+)]
+#[wire_transient(
+    cdef_uv_sec_strength,
+    doc = "Chroma secondary CDEF strength code. Codes 0 through 2 give the strength directly and code 3 means 4."
+)]
 struct Directional;
 
 impl Cdef {
@@ -248,11 +365,26 @@ impl Cdef {
 
 #[derive(WireSchema)]
 #[wire(name = "lr_params", spec = media_standards::AV1, syntax = "5.9.20")]
-#[wire_scope(plane)]
-#[wire_transient(lr_type)]
-#[wire_transient(lr_unit_shift)]
-#[wire_transient(lr_unit_extra_shift)]
-#[wire_transient(lr_uv_shift)]
+#[wire_scope(
+    plane,
+    doc = "Loop restoration type entry indexed by plane (0 for Y, plus 1 for U and 2 for V when non-monochrome)."
+)]
+#[wire_transient(
+    lr_type,
+    doc = "Raw 2-bit loop restoration mode code for the plane (0 none, 1 switchable, 2 Wiener, 3 self-guided projection)."
+)]
+#[wire_transient(
+    lr_unit_shift,
+    doc = "Doubles the base restoration unit size and allows an extra shift for 64 by 64 superblocks."
+)]
+#[wire_transient(
+    lr_unit_extra_shift,
+    doc = "Further doubles the luma loop restoration unit size to 256 samples on 64x64 superblocks when lr_unit_shift is set."
+)]
+#[wire_transient(
+    lr_uv_shift,
+    doc = "Halves the chroma loop restoration unit size relative to luma on 4:2:0 frames when chroma restoration is enabled."
+)]
 struct Lr;
 
 impl Restoration {

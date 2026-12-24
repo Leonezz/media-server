@@ -17,16 +17,26 @@ use crate::{
 /// standard box header (`size`, `type`, optional `largesize` & `usertype`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "box_header", spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
-#[wire_transient(size, unit = "bytes")]
-#[wire_transient(largesize, unit = "bytes")]
+#[wire_transient(
+    size,
+    unit = "bytes",
+    doc = "Compact 32-bit total box size in bytes including the header. 0 extends to EOF or parent end and 1 selects the 64-bit largesize field."
+)]
+#[wire_transient(
+    largesize,
+    unit = "bytes",
+    doc = "Extended 64-bit total box size in bytes including the header, present only when size is 1."
+)]
 #[wire_computed(
     computed_payload_size,
     unit = "bytes",
     doc = "Declared box size minus the complete header, including any large size and UUID. Absent for open-ended boxes."
 )]
 pub struct BoxHeader {
+    /// Four-character box type identifier. 'uuid' indicates a 16-byte extended user_type follows.
     #[wire(fourcc)]
     pub box_type: FourCC,
+    /// 16-byte extended UUID box type, present only when box_type is 'uuid'.
     #[wire(hex)]
     pub user_type: Option<[u8; 16]>,
     #[wire(skip)]
@@ -217,7 +227,9 @@ impl WireEncode for BoxHeader {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "full_box_header", spec = media_standards::ISO_14496_12_2022, syntax = "4.2")]
 pub struct FullBoxHeader {
+    /// 8-bit format version that controls version-dependent field widths and layout in the enclosing box.
     pub version: u8,
+    /// 24-bit box-specific option flags.
     #[wire(hex)]
     pub flags: u32,
 }

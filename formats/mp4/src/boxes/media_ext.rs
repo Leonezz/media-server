@@ -30,15 +30,42 @@ pub enum ColourType {
 /// `ColourInformationBox` (`colr`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "colr", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.5")]
-#[wire_transient(colour_type)]
-#[wire_transient(colour_primaries)]
-#[wire_transient(transfer_characteristics)]
-#[wire_transient(matrix_coefficients)]
-#[wire_scope(nclx_flags)]
-#[wire_transient(full_range_flag)]
-#[wire_transient(reserved)]
-#[wire_transient(icc_profile)]
-#[wire_transient(unknown_payload)]
+#[wire_transient(
+    colour_type,
+    doc = "Four-character colour profile type (`nclx`, `rICC`, or `prof`) selecting the following payload syntax."
+)]
+#[wire_transient(
+    colour_primaries,
+    doc = "Chromaticity coordinates code for `nclx` colour information."
+)]
+#[wire_transient(
+    transfer_characteristics,
+    doc = "Opto-electronic transfer function code for `nclx` colour information."
+)]
+#[wire_transient(
+    matrix_coefficients,
+    doc = "Matrix coefficients code used to derive luma and chroma signals for `nclx` colour information."
+)]
+#[wire_scope(
+    nclx_flags,
+    doc = "Bit-packed byte holding the `nclx` full-range flag and trailing reserved bits."
+)]
+#[wire_transient(
+    full_range_flag,
+    doc = "One-bit `nclx` flag indicating full-range luma and chroma values when set, or limited range when clear."
+)]
+#[wire_transient(
+    reserved,
+    doc = "Seven trailing reserved bits in the `nclx` flags byte."
+)]
+#[wire_transient(
+    icc_profile,
+    doc = "Remaining bytes carrying the restricted (`rICC`) or unrestricted (`prof`) ICC colour profile payload."
+)]
+#[wire_transient(
+    unknown_payload,
+    doc = "Remaining unparsed payload bytes for an unrecognized colour type."
+)]
 pub struct ColourInformationBox {
     #[wire(skip)]
     pub colour_type: ColourType,
@@ -131,13 +158,21 @@ impl WireEncode for ColourInformationBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "clap", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.4")]
 pub struct CleanApertureBox {
+    /// Numerator of the rational clean aperture width in pixels.
     pub clean_aperture_width_n: u32,
+    /// Denominator of the rational clean aperture width.
     pub clean_aperture_width_d: u32,
+    /// Numerator of the rational clean aperture height in pixels.
     pub clean_aperture_height_n: u32,
+    /// Denominator of the rational clean aperture height.
     pub clean_aperture_height_d: u32,
+    /// Signed numerator of the rational horizontal offset from the image center to the clean aperture center in pixels.
     pub horiz_off_n: i32,
+    /// Denominator of the rational horizontal offset.
     pub horiz_off_d: u32,
+    /// Signed numerator of the rational vertical offset from the image center to the clean aperture center in pixels.
     pub vert_off_n: i32,
+    /// Denominator of the rational vertical offset.
     pub vert_off_d: u32,
 }
 
@@ -189,7 +224,9 @@ impl WireEncode for CleanApertureBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "clli", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.6")]
 pub struct ContentLightLevelBox {
+    /// Maximum light level of any single pixel in the content, in candelas per square meter (cd/m2).
     pub max_content_light_level: u16,
+    /// Maximum frame-average light level across the content, in candelas per square meter (cd/m2).
     pub max_pic_average_light_level: u16,
 }
 
@@ -229,9 +266,13 @@ impl WireEncode for ContentLightLevelBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "mdcv", spec = media_standards::ISO_14496_12_2022, syntax = "12.1.7")]
 pub struct MasteringDisplayColourVolumeBox {
+    /// Three CIE 1931 (x, y) mastering display primary coordinates, stored as six sequential values in units of 0.00002.
     pub display_primaries: [(u16, u16); 3],
+    /// Mastering display white point CIE 1931 (x, y) coordinates, stored as two sequential values in units of 0.00002.
     pub white_point: (u16, u16),
+    /// Nominal maximum display mastering luminance in units of 0.0001 cd/m2.
     pub max_display_mastering_luminance: u32,
+    /// Nominal minimum display mastering luminance in units of 0.0001 cd/m2.
     pub min_display_mastering_luminance: u32,
 }
 
@@ -348,8 +389,11 @@ impl WireEncode for FieldHandlingBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "chnl_position", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.4")]
 pub struct ChannelPosition {
+    /// CICP speaker position code. Value 126 signals explicit azimuth and elevation coordinates that follow.
     pub speaker_position: u8,
+    /// Signed horizontal speaker angle in degrees, present only when `speaker_position` is 126.
     pub azimuth: Option<i16>,
+    /// Signed vertical speaker angle in degrees, present only when `speaker_position` is 126.
     pub elevation: Option<i8>,
 }
 
@@ -377,11 +421,17 @@ impl WireInspect for ChannelPosition {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "chnl", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.4")]
 pub struct ChannelLayoutBox {
+    /// FullBox version and flags header. YAMS supports only version 0.
     pub full_header: FullBoxHeader,
+    /// Bitmask selecting channel layout fields when bit 0 (`0x01`) is set and object count when bit 1 (`0x02`) is set.
     pub stream_structure: u8,
+    /// Channel layout code for a channel-based stream. Zero signals explicit positions, while a predefined layout uses a bitmap of omitted channels.
     pub defined_layout: Option<u8>,
+    /// Explicit speaker position entries indexed from zero, present when bit 0 of `stream_structure` is set and `defined_layout` is 0.
     pub positions: Vec<ChannelPosition>,
+    /// Bitmask of channels omitted from `defined_layout`, present when bit 0 of `stream_structure` is set and `defined_layout` is non-zero.
     pub omitted_channels_map: Option<u64>,
+    /// Number of audio objects in the stream, present when bit 1 of `stream_structure` is set.
     pub object_count: Option<u8>,
 }
 

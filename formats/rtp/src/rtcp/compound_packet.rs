@@ -21,8 +21,12 @@ pub enum RtcpValidationMode {
 
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "rtcp_compound_packet", spec = media_standards::RFC3550, syntax = "6.1")]
-#[wire_scope(common_header)]
+#[wire_scope(
+    common_header,
+    doc = "Indexed 4-byte RTCP common header preceding each stacked packet in the datagram."
+)]
 pub struct RtcpCompoundPacket {
+    /// RTCP packet body paired by index with its common header in a compound or reduced-size datagram.
     #[wire(rename = "packet")]
     packets: Vec<RtcpPacket>,
 }

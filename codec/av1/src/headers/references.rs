@@ -10,11 +10,26 @@ use crate::{
 
 #[derive(WireSchema)]
 #[wire(name = "frame_references", spec = media_standards::AV1, syntax = "5.9.2")]
-#[wire_transient(frame_refs_short_signaling)]
-#[wire_transient(last_frame_idx)]
-#[wire_transient(gold_frame_idx)]
-#[wire_scope(reference)]
-#[wire_transient(ref_frame_idx)]
+#[wire_transient(
+    frame_refs_short_signaling,
+    doc = "Uses the LAST and GOLDEN slot indices and order hints to derive the remaining reference slots."
+)]
+#[wire_transient(
+    last_frame_idx,
+    doc = "Reference slot selected as LAST in short signaling. Its order hint must precede that of the current frame."
+)]
+#[wire_transient(
+    gold_frame_idx,
+    doc = "Reference slot selected as GOLDEN in short signaling. Its order hint must precede that of the current frame."
+)]
+#[wire_scope(
+    reference,
+    doc = "Logical reference slot entry indexed 0..=6 (LAST through ALTREF), carrying slot selection, order hint, and optional frame ID delta."
+)]
+#[wire_transient(
+    ref_frame_idx,
+    doc = "Explicit 3-bit physical reference slot index (0..=7) for this logical reference when short signaling is not used."
+)]
 #[wire_computed(
     derived_ref_frame_idx,
     rename = "ref_frame_idx",
@@ -22,20 +37,50 @@ use crate::{
     semantics = "7.8",
     doc = "Slot selected by short signaling from LAST, GOLDEN and relative order hints."
 )]
-#[wire_transient(delta_frame_id_minus_1)]
+#[wire_transient(
+    delta_frame_id_minus_1,
+    doc = "Raw unsigned frame ID offset biased by -1 validating the selected reference slot's frame ID when frame IDs are enabled."
+)]
 #[wire_computed(
     order_hint,
     doc = "Order hint read from the stored header of the selected reference slot."
 )]
-#[wire_scope(size_reference)]
-#[wire_transient(found_ref)]
-#[wire_transient(frame_width_minus_1)]
-#[wire_transient(frame_height_minus_1)]
-#[wire_transient(use_superres)]
-#[wire_transient(coded_denom)]
-#[wire_transient(render_and_frame_size_different)]
-#[wire_transient(render_width_minus_1)]
-#[wire_transient(render_height_minus_1)]
+#[wire_scope(
+    size_reference,
+    doc = "Candidate reference slot probe indexed 0..=6 while searching for a reference frame whose dimensions to inherit."
+)]
+#[wire_transient(
+    found_ref,
+    doc = "Stops the size reference search and inherits upscaled and render dimensions from the enclosing reference slot."
+)]
+#[wire_transient(
+    frame_width_minus_1,
+    doc = "Frame width in pixels minus one, before super-resolution downscaling. The decoded width cannot exceed the sequence maximum."
+)]
+#[wire_transient(
+    frame_height_minus_1,
+    doc = "Frame height in pixels minus one. The decoded height cannot exceed the sequence maximum."
+)]
+#[wire_transient(
+    use_superres,
+    doc = "Enables horizontal super-resolution downscaling of coded width when allowed by the sequence and gates coded_denom."
+)]
+#[wire_transient(
+    coded_denom,
+    doc = "Add 9 to this three-bit code to obtain the super-resolution denominator used to compute the coded width."
+)]
+#[wire_transient(
+    render_and_frame_size_different,
+    doc = "Signals explicit render dimensions. A clear bit uses the upscaled frame dimensions."
+)]
+#[wire_transient(
+    render_width_minus_1,
+    doc = "Raw 16-bit render width biased by -1 in pixels when render_and_frame_size_different is set."
+)]
+#[wire_transient(
+    render_height_minus_1,
+    doc = "Raw 16-bit render height biased by -1 in pixels when render_and_frame_size_different is set."
+)]
 #[wire_computed(
     frame_width,
     unit = "px",

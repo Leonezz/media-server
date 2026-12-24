@@ -15,12 +15,18 @@ pub mod writer;
 #[derive(Debug, Clone, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct ProfileIdcRelated {
+    /// Chroma format, with 0 for monochrome, 1 for 4:2:0, 2 for 4:2:2 and 3 for 4:4:4. The default is 4:2:0.
     pub chroma_format_idc: ChromaFormatIdc, // ue(v), should be in [0, 3]
     // if( chroma_format_idc == 3 ) {
+    /// Present only for 4:4:4 chroma. When true, codes the three colour planes as separate monochrome pictures (defaults to false).
     pub separate_colour_plane_flag: Option<bool>, // u(1)
-    pub bit_depth_luma_minus8: u64,               // ue(v)
-    pub bit_depth_chroma_minus8: u64,             // ue(v)
+    /// Luma bit depth minus eight. If absent, the bit depth defaults to eight.
+    pub bit_depth_luma_minus8: u64, // ue(v)
+    /// Chroma bit depth minus eight. If absent, the bit depth defaults to eight.
+    pub bit_depth_chroma_minus8: u64, // ue(v)
+    /// Enables lossless bypass of transform, scaling, and deblocking whenever the luma quantization parameter QP'Y equals 0.
     pub qpprime_y_zero_transform_bypass_flag: bool, // u(1)
+    /// Indicates whether SPS-level scaling list presence flags and optional custom scaling lists follow.
     #[allow(unused)]
     seq_scaling_matrix_present_flag: bool, // u(1),
     // if seq_scaling_matrix_present_flag {
@@ -32,20 +38,29 @@ pub struct ProfileIdcRelated {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct PicOrderCntType1 {
+    /// When true, omits delta_pic_order_cnt fields from slice headers and infers their values as 0.
     pub delta_pic_order_always_zero_flag: bool, // u(1)
-    pub offset_for_non_ref_pic: i64,            // se(v)
-    pub offset_for_top_to_bottom_field: i64,    // se(v)
+    /// Signed picture order count offset applied to non-reference pictures.
+    pub offset_for_non_ref_pic: i64, // se(v)
+    /// Signed picture order count offset from the top field to the bottom field of a coded frame.
+    pub offset_for_top_to_bottom_field: i64, // se(v)
+    /// Number of reference-frame entries (0 to 255) in the repeating picture order count cycle.
     #[allow(unused)]
     num_ref_frames_in_pic_order_cnt_cycle: u64, // ue(v)
-    pub offset_for_ref_frame: Vec<i64>,         // se(v)
+    /// Signed picture order count offsets for each reference frame in the cycle, repeated num_ref_frames_in_pic_order_cnt_cycle times.
+    pub offset_for_ref_frame: Vec<i64>, // se(v)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct FrameCropping {
-    pub frame_crop_left_offset: u64,   // ue(v)
-    pub frame_crop_right_offset: u64,  // ue(v)
-    pub frame_crop_top_offset: u64,    // ue(v)
+    /// Left-edge cropping offset in horizontal crop units (multiplied by CropUnitX to get luma samples).
+    pub frame_crop_left_offset: u64, // ue(v)
+    /// Right-edge cropping offset in horizontal crop units (multiplied by CropUnitX to get luma samples).
+    pub frame_crop_right_offset: u64, // ue(v)
+    /// Top-edge cropping offset in vertical crop units (multiplied by CropUnitY, which doubles when frame_mbs_only_flag is false).
+    pub frame_crop_top_offset: u64, // ue(v)
+    /// Bottom-edge cropping offset in vertical crop units (multiplied by CropUnitY, which doubles when frame_mbs_only_flag is false).
     pub frame_crop_bottom_offset: u64, // ue(v)
 }
 
@@ -53,49 +68,78 @@ pub struct FrameCropping {
 #[derive(Debug, Clone, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 #[wire(name = "h264_sps")]
-#[wire_scope(rbsp)]
+#[wire_scope(
+    rbsp,
+    doc = "RBSP bitstream of the sequence parameter set after emulation-prevention removal."
+)]
 pub struct Sps {
-    pub profile_idc: u8,            // u(8)
+    /// AVC profile code, such as 66 for Baseline, 77 for Main or 100 for High. The profile determines whether additional SPS fields follow.
+    pub profile_idc: u8, // u(8)
+    /// Indicates conformance to the Baseline profile constraints when true.
     pub constraint_set0_flag: bool, // u(1)
+    /// Indicates conformance to the Main profile constraints when true.
     pub constraint_set1_flag: bool, // u(1)
+    /// Indicates conformance to the Extended profile constraints when true.
     pub constraint_set2_flag: bool, // u(1)
+    /// Profile-dependent constraint flag (for example, selects Level 1b when level_idc is 11 in Baseline, Main, or Extended profiles).
     pub constraint_set3_flag: bool, // u(1)
+    /// Profile-dependent constraint flag (for example, indicates Progressive High constraints when profile_idc is 100).
     pub constraint_set4_flag: bool, // u(1)
+    /// Profile-dependent constraint flag (for example, indicates Constrained High constraints when profile_idc is 100).
     pub constraint_set5_flag: bool, // u(1)
-    pub reserved_zero_2bits: u8,    // u(2), equal to 0
-    pub level_idc: u8,              // u(8)
-    pub seq_parameter_set_id: u8,   // ue(v), value shoud be in [0, 31]
+    /// Two bits reserved as zero between constraint_set5_flag and level_idc.
+    pub reserved_zero_2bits: u8, // u(2), equal to 0
+    /// Level identifier encoded as ten times the level number (for example, 31 for Level 3.1).
+    pub level_idc: u8, // u(8)
+    /// Identifier of this sequence parameter set (0 to 31), referenced by picture parameter sets.
+    pub seq_parameter_set_id: u8, // ue(v), value shoud be in [0, 31]
     // if( profile_idc == 100 || profile_idc == 110 ||
     //     profile_idc == 122 || profile_idc == 244 || profile_idc == 44 ||
     //     profile_idc == 83  || profile_idc == 86  || profile_idc == 118 ||
     //     profile_idc == 128 || profile_idc == 138 || profile_idc == 139 ||
     //     profile_idc == 134 || profile_idc == 135 ) {
+    /// Chroma format, bit-depth, lossless bypass, and scaling-matrix parameters present only for High, 4:4:4, Scalable, and Multiview profile_idc values.
     pub profile_idc_related: Option<ProfileIdcRelated>,
     // }
+    /// Bit width minus 4 of slice header frame_num (actual width is value + 4 bits, giving MaxFrameNum = 2^(value + 4)).
     pub log2_max_frame_num_minus4: u64, // ue(v)
-    pub pic_order_cnt_type: u64,        // ue(v)
+    /// Picture order count decoding method (0 explicit LSB, 1 cycle-based delta, 2 derived from frame_num), selecting the following POC syntax.
+    pub pic_order_cnt_type: u64, // ue(v)
     // if pic_order_cnt_type == 0 {
+    /// Width in bits of pic_order_cnt_lsb minus four, signaled for picture order count type 0.
     pub log2_max_pic_order_cnt_lsb_minus4: Option<u64>, // ue(v)
     // } else if pic_order_cnt_type == 1 {
+    /// Cycle-based picture order count offset parameters present only when pic_order_cnt_type is 1.
     pub pic_order_cnt_type_1: Option<PicOrderCntType1>,
     // }
-    pub max_num_ref_frames: u64,                    // ue(v),
+    /// Maximum number of short-term and long-term reference frames that may be used for inter prediction.
+    pub max_num_ref_frames: u64, // ue(v),
+    /// Indicates whether gaps in slice header frame_num values are permitted in the coded video sequence.
     pub gaps_in_frame_num_value_allowed_flag: bool, // u(1)
-    pub pic_width_in_mbs_minus1: u64,               // ue(v)
-    pub pic_height_in_map_units_minus1: u64,        // ue(v)
-    frame_mbs_only_flag: bool,                      // u(1),
+    /// Coded picture width in 16-sample macroblocks minus 1 (uncropped luma width is (value + 1) * 16 samples).
+    pub pic_width_in_mbs_minus1: u64, // ue(v)
+    /// Coded picture height in map units minus 1 (uncropped frame height is (value + 1) * 16 * (2 - frame_mbs_only_flag) luma samples).
+    pub pic_height_in_map_units_minus1: u64, // ue(v)
+    /// When true, restricts the sequence to frame macroblocks only. When false, allows fields and includes mb_adaptive_frame_field_flag.
+    frame_mbs_only_flag: bool, // u(1),
     // if !frame_mbs_only_flag {
+    /// Enables macroblock-adaptive frame and field coding when frame-only coding is disabled. Defaults to false.
     pub mb_adaptive_frame_field_flag: Option<bool>, // u(1)
     // }
+    /// Selects 8x8 motion vector derivation for B_Skip and B_Direct modes (required to be true when frame_mbs_only_flag is false).
     pub direct_8x8_inference_flag: bool, // u(1)
+    /// Indicates whether the frame cropping offset parameters follow to trim the decoded frame dimensions.
     #[allow(unused)]
     frame_cropping_flag: bool, // u(1)
     // if frame_cropping_flag {
+    /// Cropping offsets defining the output display rectangle, present only when frame_cropping_flag is true.
     pub frame_cropping: Option<FrameCropping>,
     // }
+    /// Indicates whether Video Usability Information (VUI) parameters follow in this SPS.
     #[allow(unused)]
     vui_parameters_present_flag: bool, // u(1)
     // if vui_parameters_present_flag {
+    /// Video Usability Information block (aspect ratio, colour, timing, HRD, and buffering limits), present only when vui_parameters_present_flag is true.
     pub vui_parameters: Option<VuiParameters>,
     // }
 }

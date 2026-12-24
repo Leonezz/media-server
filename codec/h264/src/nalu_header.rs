@@ -12,7 +12,7 @@ use crate::{
 /// AVC NAL unit header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "h264_nalu_header", spec = media_standards::H264_V15, syntax = "7.3.1", semantics = "7.4.1")]
-#[wire_scope(bits)]
+#[wire_scope(bits, doc = "Bit-packed fields of the one-byte NAL unit header.")]
 pub struct NaluHeader {
     /// Forbidden bit preceding the reference indicator.
     #[wire(constraint = "7.4.1", note = "Must be zero.")]

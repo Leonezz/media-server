@@ -29,9 +29,18 @@ use crate::codec::h264::{errors::RtpH264Error, util};
 /// ```
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtp_h264_stap_a", spec = media_standards::RFC6184, syntax = "5.7.1")]
-#[wire_transient(nal_size)]
-#[wire_transient(nal_header)]
-#[wire_transient(nal_unit)]
+#[wire_transient(
+    nal_size,
+    doc = "Nonzero byte length of this NAL unit including its header, encoded as a 16-bit integer."
+)]
+#[wire_transient(
+    nal_header,
+    doc = "First byte (1-byte H.264 NAL unit header) of an aggregated NAL unit sharing the packet RTP timestamp."
+)]
+#[wire_transient(
+    nal_unit,
+    doc = "Remaining bytes of the aggregated NAL unit after its 1-byte header (nal_size - 1 bytes)."
+)]
 pub struct StapAFormat {
     #[wire(skip)]
     pub nal_units: Vec<NalUnit>,
@@ -102,10 +111,20 @@ impl WireEncode for StapAFormat {
 /// ```
 #[derive(Debug, WireSchema)]
 #[wire(name = "rtp_h264_stap_b", spec = media_standards::RFC6184, syntax = "5.7.1")]
-#[wire_transient(nal_size)]
-#[wire_transient(nal_header)]
-#[wire_transient(nal_unit)]
+#[wire_transient(
+    nal_size,
+    doc = "Nonzero byte length of this NAL unit including its header, encoded as a 16-bit integer."
+)]
+#[wire_transient(
+    nal_header,
+    doc = "First byte (1-byte H.264 NAL unit header) of an aggregated NAL unit sharing the packet RTP timestamp."
+)]
+#[wire_transient(
+    nal_unit,
+    doc = "Remaining bytes of the aggregated NAL unit after its 1-byte header (nal_size - 1 bytes)."
+)]
 pub struct StapBFormat {
+    /// 16-bit decoding order number (DON) of the first aggregated NAL unit. Subsequent units increment DON modulo 65536.
     pub decode_order_number: u16,
     #[wire(skip)]
     pub nal_units: Vec<NalUnit>,

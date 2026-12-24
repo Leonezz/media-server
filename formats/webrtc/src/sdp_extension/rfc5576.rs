@@ -12,8 +12,11 @@ use super::rfc8830::Msid;
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_ssrc", spec = media_standards::RFC5576, syntax = "4.1")]
 pub struct Ssrc {
+    /// 32-bit unsigned RTP SSRC identifier within the media section to which this source attribute binds.
     pub id: u32,
+    /// Source-level attribute name before any colon (such as cname or msid).
     pub attribute: String,
+    /// Optional source-level attribute value following the colon, absent for property-only source attributes.
     pub value: Option<String>,
 }
 
@@ -168,7 +171,9 @@ impl fmt::Display for SsrcGroupSemantics {
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_ssrc_group", spec = media_standards::RFC5576, syntax = "4.2")]
 pub struct SsrcGroup {
+    /// Grouping semantics token defining the relationship among the listed SSRCs (such as FID, FEC, FEC-FR, or SIM).
     pub semantics: SsrcGroupSemantics,
+    /// One or more RTP source identifiers in the order specified by the group's semantics.
     #[wire(rename = "ssrc")]
     pub ssrcs: Vec<u32>,
 }

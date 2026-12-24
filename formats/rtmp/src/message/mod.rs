@@ -46,12 +46,30 @@ pub mod writer;
 ///
 #[derive(WireSchema)]
 #[wire(name = "rtmp_user_message_body", spec = media_standards::ADOBE_RTMP, syntax = "7.1")]
-#[wire_scope(payload)]
-#[wire_scope(command)]
-#[wire_transient(metadata)]
-#[wire_transient(audio)]
-#[wire_transient(video)]
-#[wire_transient(aggregate)]
+#[wire_scope(
+    payload,
+    doc = "Message body bounded by the byte length declared in the RTMP chunk message header."
+)]
+#[wire_scope(
+    command,
+    doc = "AMF0 or AMF3 command payload decoded as a client-to-server or server-to-client RTMP command message."
+)]
+#[wire_transient(
+    metadata,
+    doc = "Raw AMF0 or AMF3 data message payload bytes carrying stream metadata or cue points."
+)]
+#[wire_transient(
+    audio,
+    doc = "Raw audio message payload bytes carrying FLV-formatted audio data."
+)]
+#[wire_transient(
+    video,
+    doc = "Raw video message payload bytes carrying FLV-formatted video data."
+)]
+#[wire_transient(
+    aggregate,
+    doc = "Raw aggregate message payload bytes bundling multiple timestamped sub-messages."
+)]
 pub enum RtmpUserMessageBody {
     C2SCommand(RtmpC2SCommands),
     S2Command(RtmpS2CCommands),

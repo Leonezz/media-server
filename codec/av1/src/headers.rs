@@ -124,26 +124,86 @@ pub struct HeaderContext<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av1_frame_header", spec = media_standards::AV1, syntax = "5.9")]
-#[wire_scope(uncompressed_header)]
-#[wire_scope(alignment)]
-#[wire_transient(zero_bit)]
-#[wire_scope(frame_references)]
-#[wire_scope(frame_size)]
-#[wire_transient(allow_intrabc)]
-#[wire_transient(allow_high_precision_mv)]
-#[wire_transient(is_filter_switchable)]
-#[wire_transient(interpolation_filter)]
-#[wire_transient(is_motion_mode_switchable)]
-#[wire_transient(use_ref_frame_mvs)]
-#[wire_transient(disable_frame_end_update_cdf)]
-#[wire_scope(tile_info)]
-#[wire_scope(quantization_params)]
-#[wire_scope(segmentation_params)]
-#[wire_transient(delta_q_present)]
-#[wire_transient(delta_q_res)]
-#[wire_transient(delta_lf_present)]
-#[wire_transient(delta_lf_res)]
-#[wire_transient(delta_lf_multi)]
+#[wire_scope(
+    uncompressed_header,
+    doc = "Uncompressed frame header with byte alignment in a frame OBU or a stop bit and zero padding in a standalone frame header OBU."
+)]
+#[wire_scope(
+    alignment,
+    doc = "Zero-padding bit scope indexed sequentially from 0 while advancing to the next byte boundary."
+)]
+#[wire_transient(
+    zero_bit,
+    doc = "Zero bit padding the frame header to a byte boundary."
+)]
+#[wire_scope(
+    frame_references,
+    doc = "Inter-frame reference slot assignments and optional delta frame ID checks, omitted on intra frames."
+)]
+#[wire_scope(
+    frame_size,
+    doc = "Coded, upscaled, and render dimensions together with optional super-resolution scaling."
+)]
+#[wire_transient(
+    allow_intrabc,
+    doc = "Enables intra block copy on intra frames without super-resolution, which disables in-loop filters and delta loop-filter coding."
+)]
+#[wire_transient(
+    allow_high_precision_mv,
+    doc = "Enables eighth-pel motion vector precision and higher-precision global translation parameters on inter frames when integer MVs are not forced."
+)]
+#[wire_transient(
+    is_filter_switchable,
+    doc = "Selects per-block switchable interpolation filtering on inter frames. When zero, a fixed 2-bit interpolation_filter follows."
+)]
+#[wire_transient(
+    interpolation_filter,
+    doc = "Raw 2-bit frame-wide sub-pixel interpolation filter selection when is_filter_switchable is zero."
+)]
+#[wire_transient(
+    is_motion_mode_switchable,
+    doc = "Enables per-block motion mode selection beyond simple translation on inter frames."
+)]
+#[wire_transient(
+    use_ref_frame_mvs,
+    doc = "Enables temporal motion vector prediction from reference frames on non-error-resilient inter frames."
+)]
+#[wire_transient(
+    disable_frame_end_update_cdf,
+    doc = "Prevents the context-update tile from saving adapted CDF tables at the end of the frame."
+)]
+#[wire_scope(
+    tile_info,
+    doc = "Tile grid spacing, superblock-based column and row boundaries, context-update tile ID, and tile size width."
+)]
+#[wire_scope(
+    quantization_params,
+    doc = "Base quantizer index, per-plane DC/AC quantizer deltas, and optional quantization matrix levels."
+)]
+#[wire_scope(
+    segmentation_params,
+    doc = "Per-segment map update flags and optional feature enables and values for up to eight segments."
+)]
+#[wire_transient(
+    delta_q_present,
+    doc = "Enables per-superblock quantizer deltas and gates their resolution and the loop-filter delta syntax."
+)]
+#[wire_transient(
+    delta_q_res,
+    doc = "Raw 2-bit left-shift exponent scaling superblock quantizer deltas when delta_q_present is set."
+)]
+#[wire_transient(
+    delta_lf_present,
+    doc = "Signals superblock-level loop-filter delta coding when delta_q_present is set and allow_intrabc is clear."
+)]
+#[wire_transient(
+    delta_lf_res,
+    doc = "Raw 2-bit left-shift exponent scaling superblock loop-filter deltas when delta_lf_present is set."
+)]
+#[wire_transient(
+    delta_lf_multi,
+    doc = "Signals separate loop-filter deltas for the luma directions and any chroma planes. A clear bit uses one shared delta."
+)]
 #[wire_computed(
     coded_lossless,
     doc = "True when every segment has quantizer index zero and all plane quantizer deltas are zero."
@@ -152,16 +212,46 @@ pub struct HeaderContext<'a> {
     all_lossless,
     doc = "True when coded_lossless holds and the coded and upscaled widths match."
 )]
-#[wire_scope(loop_filter_params)]
-#[wire_scope(cdef_params)]
-#[wire_scope(lr_params)]
-#[wire_transient(tx_mode_select)]
-#[wire_transient(reference_select)]
-#[wire_transient(skip_mode_present)]
-#[wire_transient(allow_warped_motion)]
-#[wire_transient(reduced_tx_set)]
-#[wire_scope(global_motion_params)]
-#[wire_scope(film_grain_params)]
+#[wire_scope(
+    loop_filter_params,
+    doc = "Deblocking filter levels, sharpness, and optional reference and mode deltas, omitted when coded lossless or intraBC is active."
+)]
+#[wire_scope(
+    cdef_params,
+    doc = "Constrained directional enhancement filter damping and per-preset strengths, omitted when disabled, coded lossless, or intraBC is active."
+)]
+#[wire_scope(
+    lr_params,
+    doc = "Loop restoration filter types per plane and restoration unit sizing, omitted when disabled, all lossless, or intraBC is active."
+)]
+#[wire_transient(
+    tx_mode_select,
+    doc = "Allows per-block transform size selection. A clear bit uses the largest allowed size for frames with lossy coding."
+)]
+#[wire_transient(
+    reference_select,
+    doc = "Enables compound inter prediction using two reference frames and gates skip_mode_present on inter frames."
+)]
+#[wire_transient(
+    skip_mode_present,
+    doc = "Enables compound skip-mode signaling in tiles when reference_select is set and a valid reference pair is derived from order hints."
+)]
+#[wire_transient(
+    allow_warped_motion,
+    doc = "Enables local warped-motion prediction on non-error-resilient inter frames when allowed by the sequence."
+)]
+#[wire_transient(
+    reduced_tx_set,
+    doc = "Restricts coded blocks to the reduced set of transform types."
+)]
+#[wire_scope(
+    global_motion_params,
+    doc = "Per-reference global motion model types and sub-exponentially coded parameters, omitted on intra frames."
+)]
+#[wire_scope(
+    film_grain_params,
+    doc = "Display-only film grain synthesis model or reference inheritance, present when sequence grain is enabled on shown or showable frames."
+)]
 pub enum FrameSyntax {
     ShowExisting {
         slot: u8,

@@ -12,7 +12,9 @@ use sdp_formats::{
 pub struct RtcpFb {
     /// Payload type string (numeric PT like `"96"` or wildcard `"*"`).
     pub payload_type: String,
+    /// RTCP feedback type token (such as nack, ack, ccm, or transport-cc) enabled for the bound payload type.
     pub fb_type: String,
+    /// Optional feedback subtype and trailing parameters qualifying fb_type (such as pli under nack or fir under ccm).
     pub param: Option<String>,
 }
 

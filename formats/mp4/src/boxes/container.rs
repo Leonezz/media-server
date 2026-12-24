@@ -17,6 +17,7 @@ use crate::{
 pub struct FreeSpaceBox {
     #[wire(skip)]
     pub box_type: FourCC,
+    /// Arbitrary ignored padding bytes spanning the remainder of the free or skip box.
     pub data: Bytes,
 }
 
@@ -72,6 +73,7 @@ impl WireEncode for FreeSpaceBox {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "mdat", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.1")]
 pub struct MediaDataBox {
+    /// Opaque media sample bytes spanning the remainder of the box, addressed by chunk and run offsets.
     pub data: Bytes,
 }
 
@@ -108,7 +110,9 @@ impl WireEncode for MediaDataBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "pdin_entry", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.3")]
 pub struct ProgressiveDownloadInfoEntry {
+    /// Download rate in bytes per second to which initial_delay applies.
     pub rate: u32,
+    /// Suggested playback startup delay in milliseconds when downloading at rate.
     pub initial_delay: u32,
 }
 
@@ -129,7 +133,9 @@ impl WireInspect for ProgressiveDownloadInfoEntry {
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "pdin", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.3")]
 pub struct ProgressiveDownloadInfoBox {
+    /// Version and flags before the download rate and initial delay pairs. YAMS accepts version 0.
     pub full_header: FullBoxHeader,
+    /// Sequential 8-byte (rate, initial_delay) entries (indexed from 0) spanning the remainder of the box.
     pub entries: Vec<ProgressiveDownloadInfoEntry>,
 }
 
@@ -195,10 +201,17 @@ impl WireEncode for ProgressiveDownloadInfoBox {
 /// `UserDataBox` (`udta`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "udta", spec = media_standards::ISO_14496_12_2022, syntax = "8.10.1")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry within the user data container."
+)]
+#[wire_scope(box_header, doc = "Header of the current child box within udta.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within udta."
+)]
 pub struct UserDataBox {
+    /// Raw payload bytes of each child box preserved in encounter order.
     pub children: Vec<RawBox>,
 }
 
@@ -244,12 +257,21 @@ impl WireEncode for UserDataBox {
 /// `MetaBox` (`meta` FullBox payload).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "meta", spec = media_standards::ISO_14496_12_2022, syntax = "8.11.1")]
-#[wire_scope(child_box)]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
+#[wire_scope(
+    child_box,
+    doc = "Indexed child box entry within the metadata container."
+)]
+#[wire_scope(box_header, doc = "Header of the current child box within meta.")]
+#[wire_scope(
+    box_payload,
+    doc = "Bounded payload bytes of the current child box within meta."
+)]
 pub struct MetaBox {
+    /// Version and flags before the metadata handler and child boxes. YAMS accepts version 0.
     pub full_header: FullBoxHeader,
+    /// First 'hdlr' child box declaring the metadata format handler.
     pub hdlr: Option<HandlerBox>,
+    /// Raw payload bytes of all remaining child boxes in encounter order.
     pub children: Vec<RawBox>,
 }
 
