@@ -64,13 +64,28 @@ impl WireInspect for ProResFrame {
     type Error = ProResError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_with(c, |_| Ok(()))
+    }
+}
+
+impl ProResFrame {
+    /// Allow reconstruction to bound decoded area before reading the
+    /// slice tables. Pure syntax inspection does not allocate these planes.
+    pub(super) fn read_with(
+        c: &mut impl ByteCursor,
+        check: impl FnOnce(&FrameHeader) -> Result<(), ProResError>,
+    ) -> Result<Self, ProResError> {
         let f = Self::F;
         let frame_size = Self::prefix(c)?;
         let body_len = frame_size as usize - PREFIX;
         // Keep a short prefix inspectable without ever borrowing a byte
         // from a following frame. Every declared extent must be consumed.
         c.sub_bytes(f.body, body_len.min(c.remaining()), |body| {
-            let header = body.scope(f.header, |c| FrameHeader::read(c, body_len))?;
+            let header = body.scope(f.header, |c| {
+                let h = FrameHeader::read(c, body_len)?;
+                check(&h)?;
+                Ok::<_, ProResError>(h)
+            })?;
             let mut offset = PREFIX + usize::from(header.frame_header_size);
             let mut pictures = Vec::with_capacity(header.order.pictures());
             for index in 0..header.order.pictures() {

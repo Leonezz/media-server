@@ -110,7 +110,7 @@ jobs:
           check_deps codec-h264 'openh264(-sys2)?|h264r-(decoder|common)|analyzer-[a-z-]+' --features decode
           cargo test -p codec-h264 --no-default-features
           cargo test -p codec-h264 --features decode
-          for crate in codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
+          for crate in codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac; do
             check_deps "$crate" "$NATIVE_BACKENDS|analyzer-[a-z-]+" --features decode
             cargo test -p "$crate" --no-default-features
             cargo test -p "$crate" --features decode

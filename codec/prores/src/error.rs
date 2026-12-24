@@ -3,6 +3,16 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProResError {
+    #[cfg(feature = "decode")]
+    #[error("ProRes decode cancelled")]
+    Cancelled,
+    #[cfg(feature = "decode")]
+    #[error("invalid ProRes component at byte {offset}: {source}")]
+    Partition {
+        offset: usize,
+        #[source]
+        source: Box<ProResError>,
+    },
     #[error("ProRes input error: {0}")]
     Wire(#[from] WireCodecError),
     #[error("invalid ProRes {field} value {value}")]
@@ -20,6 +30,10 @@ pub enum ProResError {
 impl Diagnostic for ProResError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
+            #[cfg(feature = "decode")]
+            Self::Cancelled => reason!("prores.cancelled"),
+            #[cfg(feature = "decode")]
+            Self::Partition { offset, .. } => reason!("prores.partition", offset),
             Self::Wire(ref err) => return err.diagnostic(),
             Self::Invalid { field, value } => reason!("prores.invalid", field, value),
             Self::Version(version) => reason!("prores.version", version),

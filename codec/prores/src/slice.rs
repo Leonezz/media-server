@@ -44,6 +44,8 @@ pub struct Slice {
     pub slice_header_size: u8,
     pub quantization_index: u8,
     pub luma: Component,
+    /// A luma-only slice codes both chroma lengths as zero. The two
+    /// empty ranges still identify the precise end of the luma payload.
     pub cb: Component,
     pub cr: Component,
     pub alpha: Option<Component>,
@@ -51,7 +53,7 @@ pub struct Slice {
 
 impl Slice {
     pub(super) fn min_size(alpha: bool) -> usize {
-        if alpha { 8 + 4 } else { 6 + 3 }
+        if alpha { 8 + 4 } else { 6 + 1 }
     }
 
     pub fn range(&self) -> Range<usize> {
@@ -67,7 +69,7 @@ impl Slice {
     ) -> Result<Self, ProResError> {
         let f = Self::F;
         let fields = if alpha { 8 } else { 6 };
-        let tail = if alpha { 4 } else { 3 };
+        let tail = if alpha { 4 } else { 1 };
         let slice_header_size = c.msb_fields::<1, _, _, ProResError, _>(f.flags, |b| {
             let len = b.try_map_bits(f.slice_header_size, 5, |v| {
                 if (v as u8) < fields || v + tail > u64::from(size) {
@@ -86,10 +88,18 @@ impl Slice {
         })?;
         let mut left = size - u16::from(slice_header_size);
         let y = c.try_map_u16_be(f.coded_size_of_y_data, |n| {
+            // The FFmpeg grayscale variant omits both chroma partitions
+            // together. A lone Cb or Cr is never a partial success.
+            if !alpha && n == left {
+                return Ok(n);
+            }
             part("coded_size_of_y_data", n, left, 2 + u16::from(alpha))
         })?;
         left -= y;
         let u = c.try_map_u16_be(f.coded_size_of_cb_data, |n| {
+            if left == 0 && n == 0 {
+                return Ok(0);
+            }
             part("coded_size_of_cb_data", n, left, 1 + u16::from(alpha))
         })?;
         left -= u;
@@ -136,7 +146,7 @@ impl Slice {
 }
 
 fn part(name: &'static str, n: u16, available: u16, reserve: u16) -> Result<u16, ProResError> {
-    if n == 0 || n > available - reserve {
+    if n == 0 || n > available.saturating_sub(reserve) {
         return Err(invalid(name, n));
     }
     Ok(n)

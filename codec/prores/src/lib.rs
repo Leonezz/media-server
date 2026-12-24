@@ -2,6 +2,8 @@
 //!
 //! A coded frame has one progressive picture or two ordered fields. Component
 //! offsets are relative to the start of the frame, including its size field.
+#[cfg(feature = "decode")]
+pub mod decode;
 mod error;
 mod frame;
 mod header;

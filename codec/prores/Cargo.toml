@@ -8,6 +8,7 @@ authors.workspace = true
 
 [features]
 default = []
+decode = []
 
 [dependencies]
 bytes.workspace = true
