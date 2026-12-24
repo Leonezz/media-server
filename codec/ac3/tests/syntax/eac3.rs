@@ -1,6 +1,9 @@
 use super::*;
 use codec_ac3::Eac3Config;
 
+#[path = "eac3_packet.rs"]
+mod packet;
+
 #[cfg(feature = "decode")]
 #[path = "eac3_decode.rs"]
 mod native;

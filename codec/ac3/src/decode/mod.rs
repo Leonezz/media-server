@@ -9,6 +9,7 @@ mod block;
 mod coupling;
 mod enhanced;
 mod plan;
+mod primary;
 mod spectrum;
 mod transform;
 
@@ -22,6 +23,7 @@ use wire_codec::{
 use self::{block::Blocks, plan::FramePlan};
 use crate::{Ac3Config, Ac3Error, Ac3Frame, BitStreamInfo, config::DecoderConfig};
 pub use enhanced::{DecodedEac3Frame, eac3_channel_layout};
+pub use primary::DecodedEac3Primary;
 
 /// PCM order. The two programmes in 1+1 mode are not a stereo pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,7 +107,7 @@ pub struct CouplingInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockInfo {
-    /// Physical [start, end) relative to the sync word, including side information.
+    /// Physical [start, end) relative to the input frame or packet, including side information.
     pub start_bit: usize,
     pub end_bit: usize,
     /// Last signalled gain word per programme, or None for implicit unity.

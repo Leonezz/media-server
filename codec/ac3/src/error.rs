@@ -34,6 +34,17 @@ pub enum Ac3Error {
         "Enhanced AC-3 substreams use inconsistent sample rates ({actual} Hz, expected {expected} Hz)"
     )]
     SubstreamRate { expected: u32, actual: u32 },
+    #[error(
+        "Enhanced AC-3 channel map {map:#06x} describes {actual} channels, expected {expected}"
+    )]
+    ChannelMap { map: u16, actual: u8, expected: u8 },
+    #[error("Enhanced AC-3 frame {frame}: {field} is {actual}, expected {expected}")]
+    Packet {
+        frame: usize,
+        field: &'static str,
+        actual: u32,
+        expected: u32,
+    },
     #[error("invalid AC-3 {field} {value}, expected 0..={max}")]
     InvalidField {
         field: &'static str,
@@ -76,6 +87,17 @@ impl Diagnostic for Ac3Error {
             Self::SubstreamRate { expected, actual } => {
                 reason!("eac3.sample_rate", expected, actual)
             }
+            Self::ChannelMap {
+                map,
+                actual,
+                expected,
+            } => reason!("eac3.channel_map", map, actual, expected),
+            Self::Packet {
+                frame,
+                field,
+                actual,
+                expected,
+            } => reason!("eac3.packet", frame, field, actual, expected),
             Self::InvalidField { field, value, max } => {
                 reason!("ac3.invalid_field", field, value, max)
             }

@@ -8,10 +8,11 @@ use super::EnhancedBitStreamInfo;
 use crate::{Ac3Error, config::checked, frame::crc16, trailer::read_aux};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Eac3StreamType {
-    Independent,
-    Dependent,
-    Converted,
+    Independent = 0,
+    Dependent = 1,
+    Converted = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
@@ -87,6 +88,26 @@ pub struct Eac3Frame {
 }
 
 impl Eac3Frame {
+    /// Bound per-frame lookahead (in particular the CRC dither seed) to one
+    /// syncframe. An incomplete or invalid envelope is re-read in its own
+    /// scope so the original field and physical position carry the error.
+    pub(super) fn window(c: &impl ByteCursor) -> (usize, bool) {
+        let mut prefix = [0; 4];
+        let count = c.peek_up_to(&mut prefix);
+        match Header::read(&mut ByteReader::from_slice(&prefix[..count])) {
+            Ok(h) => (
+                h.frame_size().min(c.remaining()),
+                h.stream_type() != Eac3StreamType::Dependent && h.substreamid == 0,
+            ),
+            Err(_) => (count, false),
+        }
+    }
+
+    /// Independent (including converted) substream zero.
+    pub fn is_primary(&self) -> bool {
+        self.stream_type() != Eac3StreamType::Dependent && self.substream_id() == 0
+    }
+
     pub fn frame_size(&self) -> usize {
         self.header.frame_size()
     }

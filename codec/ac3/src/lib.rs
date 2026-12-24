@@ -13,7 +13,7 @@ mod trailer;
 pub use bsi::{BitStreamInfo, ProgramInfo};
 pub use config::Ac3Config;
 pub use eac3::{
-    Eac3Config, Eac3Frame, Eac3StreamType, EnhancedBitStreamInfo, IndependentSubstream,
+    Eac3Config, Eac3Frame, Eac3Packet, Eac3StreamType, EnhancedBitStreamInfo, IndependentSubstream,
 };
 pub use error::Ac3Error;
 #[cfg(feature = "decode")]

@@ -5,6 +5,9 @@ mod bsi;
 mod config;
 mod frame;
 mod mixing;
+mod packet;
+
+pub use packet::Eac3Packet;
 
 pub use bsi::EnhancedBitStreamInfo;
 pub use frame::{Eac3Frame, Eac3StreamType};

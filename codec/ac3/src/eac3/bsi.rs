@@ -121,7 +121,23 @@ impl EnhancedBitStreamInfo {
             (None, None)
         };
         let chanmap = if kind == Eac3StreamType::Dependent && b.bit(f.chanmape)? {
-            Some(b.u16_bits(f.chanmap, 16)?)
+            let expected = FULL_BAND_CHANNELS[acmod as usize] + u8::from(lfeon);
+            Some(b.try_map_bits(f.chanmap, 16, |v| {
+                let map = v as u16;
+                // Table E.1.4. Lc/Rc, Lrs/Rrs, Lsd/Rsd, Lw/Rw, Vhl/Vhr
+                // and Lts/Rts each occupy one bit but identify two channels.
+                const PAIRS: u16 = 0x0674;
+                let actual = (map.count_ones() + (map & PAIRS).count_ones()) as u8;
+                if actual == expected {
+                    Ok(map)
+                } else {
+                    Err(Ac3Error::ChannelMap {
+                        map,
+                        actual,
+                        expected,
+                    })
+                }
+            })?)
         } else {
             None
         };
