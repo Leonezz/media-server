@@ -584,7 +584,7 @@ impl EsDescriptor {
 )]
 #[wire_computed(descriptor_size, unit = "bytes", spec = media_standards::ISO_14496_1_2010, doc = "ES descriptor body length from the low seven bits of successive size bytes, most significant group first.")]
 pub struct EsdsBox {
-    /// FullBox version and flags header. YAMS supports only version 0.
+    /// Version 0 and the 24-bit FullBox flags.
     pub full_header: FullBoxHeader,
     /// Top-level `ES_Descriptor` payload bounded by `descriptor_size`.
     pub es_descriptor: EsDescriptor,
@@ -654,13 +654,7 @@ impl WireInspect for EsdsBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::ESDS,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::ESDS))?;
         let _tag = c.try_map_u8(f.descriptor_tag, |raw_tag| {
             let tag = DescriptorTag::from(raw_tag);
             if tag != DescriptorTag::EsDescr {
@@ -704,7 +698,7 @@ impl WireEncode for EsdsBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::ESDS)?;
         let body = self.es_descriptor.encode_body()?;
         write_tagged_descriptor(writer, DescriptorTag::EsDescr, &body)
     }

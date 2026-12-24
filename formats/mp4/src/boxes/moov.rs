@@ -32,13 +32,10 @@ use crate::{
     box_payload,
     doc = "Bounded payload bytes of the current child box within edts."
 )]
-#[wire_transient(
-    unknown_box,
-    doc = "Skipped payload bytes of an unrecognized or duplicate child box within edts."
-)]
+#[wire_transient(unknown_box, doc = "Payload of an extension box within edts.")]
 pub struct EditBox {
-    /// Edit list mapping track media time to the movie timeline. YAMS requires an elst child when an edts box is present.
-    pub elst: EditListBox,
+    /// Optional edit list mapping track media time to the movie timeline.
+    pub elst: Option<EditListBox>,
 }
 
 impl WireInspect for EditBox {
@@ -49,7 +46,14 @@ impl WireInspect for EditBox {
         let f = &Self::F;
         let mut elst = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-            if hdr.box_type == FourCC::ELST && elst.is_none() {
+            if hdr.box_type == FourCC::ELST {
+                if elst.is_some() {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::EDTS,
+                        field: "elst",
+                        reason: "multiple edit lists".to_owned(),
+                    });
+                }
                 let parsed = sub.scope(f.elst, EditListBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 elst = Some(parsed);
@@ -57,10 +61,6 @@ impl WireInspect for EditBox {
                 sub.advance(f.unknown_box, sub.remaining())?;
             }
             Ok(())
-        })?;
-        let elst = elst.ok_or(Mp4FormatError::MissingRequiredBox {
-            parent: FourCC::EDTS,
-            child: FourCC::ELST,
         })?;
         Ok(Self { elst })
     }
@@ -79,7 +79,9 @@ impl WireEncode for EditBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_slice(&encode_box(FourCC::ELST, &self.elst)?);
+        if let Some(elst) = &self.elst {
+            writer.write_slice(&encode_box(FourCC::ELST, elst)?);
+        }
         Ok(())
     }
 }
@@ -332,9 +334,9 @@ impl WireEncode for SampleTableBox {
     doc = "Skipped payload bytes of an unrecognized or duplicate child box within minf."
 )]
 pub struct MediaInformationBox {
-    /// Media header selected by the track handler. YAMS accepts a missing header and generates a handler-specific default on output.
+    /// Media header selected by the track handler.
     pub media_header: Option<MediaHeaderVariant>,
-    /// Data reference locations for this track's media. YAMS accepts a missing dinf and supplies a default on output.
+    /// Data reference locations for this track's media.
     pub dinf: Option<DataInformationBox>,
     /// Required 'stbl' child box indexing sample timing, sizes, descriptions, and byte offsets.
     pub stbl: SampleTableBox,

@@ -44,7 +44,7 @@ impl InspectLabel for SampleDependencyFlags {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sdtp", spec = media_standards::ISO_14496_12_2022, syntax = "8.6.4")]
 pub struct SampleDependencyTypeBox {
-    /// FullBox version and flags header. YAMS supports only version 0.
+    /// Version 0 and the 24-bit FullBox flags.
     pub full_header: FullBoxHeader,
     /// Per-sample dependency bytes indexed from zero in sample order, each packing 2-bit leading, depends-on, depended-on, and redundancy flags.
     pub samples: Vec<SampleDependencyFlags>,
@@ -56,13 +56,7 @@ impl WireInspect for SampleDependencyTypeBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::SDTP,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::SDTP))?;
         let count = c.remaining();
         let samples = c.table_entries(f.samples, count, |ec, idx| {
             Ok::<_, Mp4FormatError>(SampleDependencyFlags(ec.u8_indexed(f.samples, idx)?))
@@ -87,7 +81,7 @@ impl WireEncode for SampleDependencyTypeBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::SDTP)?;
         for s in &self.samples {
             writer.write_u8(s.0);
         }

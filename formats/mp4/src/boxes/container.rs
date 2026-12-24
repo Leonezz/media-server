@@ -133,7 +133,7 @@ impl WireInspect for ProgressiveDownloadInfoEntry {
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "pdin", spec = media_standards::ISO_14496_12_2022, syntax = "8.1.3")]
 pub struct ProgressiveDownloadInfoBox {
-    /// Version and flags before the download rate and initial delay pairs. YAMS accepts version 0.
+    /// Version and flags before the download rate and initial delay pairs. The version is 0.
     pub full_header: FullBoxHeader,
     /// Sequential 8-byte (rate, initial_delay) entries (indexed from 0) spanning the remainder of the box.
     pub entries: Vec<ProgressiveDownloadInfoEntry>,
@@ -145,13 +145,7 @@ impl WireInspect for ProgressiveDownloadInfoBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::PDIN,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::PDIN))?;
         if !c.remaining().is_multiple_of(8) {
             return Err(Mp4FormatError::InvalidField {
                 box_type: FourCC::PDIN,
@@ -189,7 +183,7 @@ impl WireEncode for ProgressiveDownloadInfoBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::PDIN)?;
         for e in &self.entries {
             writer.write_u32_be(e.rate);
             writer.write_u32_be(e.initial_delay);
@@ -267,7 +261,7 @@ impl WireEncode for UserDataBox {
     doc = "Bounded payload bytes of the current child box within meta."
 )]
 pub struct MetaBox {
-    /// Version and flags before the metadata handler and child boxes. YAMS accepts version 0.
+    /// Version and flags before the metadata handler and child boxes. The version is 0.
     pub full_header: FullBoxHeader,
     /// First 'hdlr' child box declaring the metadata format handler.
     pub hdlr: Option<HandlerBox>,
@@ -281,13 +275,7 @@ impl WireInspect for MetaBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::META,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::META))?;
         let mut hdlr = None;
         let mut children = Vec::new();
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
@@ -325,7 +313,7 @@ impl WireEncode for MetaBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::META)?;
         if let Some(hdlr) = &self.hdlr {
             writer.write_slice(&encode_box(FourCC::HDLR, hdlr)?);
         }

@@ -868,7 +868,7 @@ impl WireEncode for TrackFragmentRandomAccessBox {
 }
 
 /// `MovieFragmentRandomAccessOffsetBox` (`mfro` FullBox payload).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "mfro", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.11")]
 pub struct MovieFragmentRandomAccessOffsetBox {
     /// FullBox version (must be 0) and flags for this movie fragment random access offset box.
@@ -877,21 +877,32 @@ pub struct MovieFragmentRandomAccessOffsetBox {
     pub size: u32,
 }
 
+impl MovieFragmentRandomAccessOffsetBox {
+    fn decode_offset<C: ByteCursor>(c: &mut C, expected: Option<u32>) -> Mp4FormatResult<Self> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::MFRO))?;
+        let size = c.try_map_u32_be(f.size, |size| {
+            if let Some(total) = expected
+                && total != size
+            {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::MFRO,
+                    field: "size",
+                    reason: format!("expected enclosing mfra size {total}, got {size}"),
+                });
+            }
+            Ok(size)
+        })?;
+        Ok(Self { full_header, size })
+    }
+}
+
 impl WireInspect for MovieFragmentRandomAccessOffsetBox {
     type Error = Mp4FormatError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::MFRO,
-                version: full_header.version,
-            });
-        }
-        let size = c.u32_be(f.size)?;
-        Ok(Self { full_header, size })
+        Self::decode_offset(c, None)
     }
 }
 
@@ -908,13 +919,7 @@ impl WireEncode for MovieFragmentRandomAccessOffsetBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if self.full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::MFRO,
-                version: self.full_header.version,
-            });
-        }
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::MFRO)?;
         writer.write_u32_be(self.size);
         Ok(())
     }
@@ -937,24 +942,35 @@ impl WireEncode for MovieFragmentRandomAccessOffsetBox {
 )]
 #[wire_transient(
     unknown_box,
-    doc = "Unrecognized or duplicate child box payload skipped inside mfra."
+    doc = "Payload of an extension box preceding the final mfro."
 )]
 pub struct MovieFragmentRandomAccessBox {
     /// Per-track TrackFragmentRandomAccessBox (tfra) index tables, indexed in encounter order.
     pub tfras: Vec<TrackFragmentRandomAccessBox>,
-    /// Final child recording the total byte size of the enclosing mfra for backward lookup. YAMS also accepts an mfra without this child.
-    pub mfro: Option<MovieFragmentRandomAccessOffsetBox>,
+    /// Required final child recording the total byte size of the enclosing mfra for backward lookup.
+    pub mfro: MovieFragmentRandomAccessOffsetBox,
 }
 
-impl WireInspect for MovieFragmentRandomAccessBox {
-    type Error = Mp4FormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+impl MovieFragmentRandomAccessBox {
+    pub(crate) fn decode_payload<C: ByteCursor>(
+        c: &mut C,
+        header_size: u64,
+    ) -> Mp4FormatResult<Self> {
+        let total = header_size
+            .checked_add(c.remaining() as u64)
+            .and_then(|size| u32::try_from(size).ok())
+            .ok_or(Mp4FormatError::SizeOverflow("mfra total size"))?;
         let f = &Self::F;
         let mut tfras = Vec::new();
         let mut mfro = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+            if mfro.is_some() {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::MFRA,
+                    field: "mfro",
+                    reason: "mfro must be the final child".to_owned(),
+                });
+            }
             let t = hdr.box_type;
             if t == FourCC::TFRA {
                 let idx = tfras.len() as u32;
@@ -962,8 +978,10 @@ impl WireInspect for MovieFragmentRandomAccessBox {
                     sub.scope_indexed(f.tfras, idx, TrackFragmentRandomAccessBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 tfras.push(parsed);
-            } else if t == FourCC::MFRO && mfro.is_none() {
-                let parsed = sub.scope(f.mfro, MovieFragmentRandomAccessOffsetBox::decode_wire)?;
+            } else if t == FourCC::MFRO {
+                let parsed = sub.scope(f.mfro, |c| {
+                    MovieFragmentRandomAccessOffsetBox::decode_offset(c, Some(total))
+                })?;
                 finish_exact_sub(sub)?;
                 mfro = Some(parsed);
             } else {
@@ -971,7 +989,21 @@ impl WireInspect for MovieFragmentRandomAccessBox {
             }
             Ok(())
         })?;
+        let mfro = mfro.ok_or(Mp4FormatError::MissingRequiredBox {
+            parent: FourCC::MFRA,
+            child: FourCC::MFRO,
+        })?;
         Ok(Self { tfras, mfro })
+    }
+}
+
+impl WireInspect for MovieFragmentRandomAccessBox {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        // Standalone payloads use the same compact header as encode_box.
+        Self::decode_payload(c, 8)
     }
 }
 
@@ -988,32 +1020,20 @@ impl WireEncode for MovieFragmentRandomAccessBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let mut encoded_tfras = Vec::with_capacity(self.tfras.len());
-        let mut tfras_len = 0usize;
-        for tfra in &self.tfras {
-            let encoded = encode_box(FourCC::TFRA, tfra)?;
-            tfras_len = tfras_len
-                .checked_add(encoded.len())
-                .ok_or(Mp4FormatError::SizeOverflow("mfra tfras size"))?;
-            encoded_tfras.push(encoded);
-        }
-        for encoded in &encoded_tfras {
-            writer.write_slice(encoded);
-        }
-        if let Some(mfro) = &self.mfro {
-            // Enclosing `mfra` box size = 8-byte `mfra` header + all `tfra` boxes + 16-byte `mfro` box.
-            let total_mfra_bytes = 8usize
-                .checked_add(tfras_len)
-                .and_then(|v| v.checked_add(16))
+        writer.transaction(|writer| {
+            let start = writer.len();
+            for tfra in &self.tfras {
+                writer.write_slice(&encode_box(FourCC::TFRA, tfra)?);
+            }
+            // mfro.size includes the compact mfra header and the final 16-byte mfro.
+            let size = (writer.len() - start)
+                .checked_add(8 + 16)
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or(Mp4FormatError::SizeOverflow("mfra total size"))?;
-            let resolved_mfro = MovieFragmentRandomAccessOffsetBox {
-                full_header: mfro.full_header,
-                size: total_mfra_bytes,
-            };
-            writer.write_slice(&encode_box(FourCC::MFRO, &resolved_mfro)?);
-        }
-        Ok(())
+            let offset = MovieFragmentRandomAccessOffsetBox { size, ..self.mfro };
+            writer.write_slice(&encode_box(FourCC::MFRO, &offset)?);
+            Ok(())
+        })
     }
 }
 

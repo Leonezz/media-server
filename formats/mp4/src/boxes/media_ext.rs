@@ -421,7 +421,7 @@ impl WireInspect for ChannelPosition {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "chnl", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.4")]
 pub struct ChannelLayoutBox {
-    /// FullBox version and flags header. YAMS supports only version 0.
+    /// Version and flags selecting the channel layout syntax.
     pub full_header: FullBoxHeader,
     /// Bitmask selecting channel layout fields when bit 0 (`0x01`) is set and object count when bit 1 (`0x02`) is set.
     pub stream_structure: u8,
@@ -441,13 +441,7 @@ impl WireInspect for ChannelLayoutBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::CHNL,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::CHNL))?;
         let stream_structure = c.u8(f.stream_structure)?;
         let has_channels = (stream_structure & 0x01) != 0;
         let has_objects = (stream_structure & 0x02) != 0;
@@ -503,7 +497,7 @@ impl WireEncode for ChannelLayoutBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::CHNL)?;
         writer.write_u8(self.stream_structure);
         if (self.stream_structure & 0x01) != 0 {
             let layout = self.defined_layout.unwrap_or(0);

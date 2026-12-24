@@ -76,6 +76,10 @@ documents! {
         Some("https://www.opus-codec.org/docs/opus_in_isobmff.html")),
     (QUICKTIME, Apple, TechnicalNote, "Apple TN2162", "1999-12-14", "Uncompressed Y´CbCr Video in QuickTime Files",
         Some("https://developer.apple.com/library/archive/technotes/tn2162/_index.html")),
+    (QT_SOUND_V1, Apple, Specification, "QuickTime sound sample description", "1", "QuickTime File Format — Sound sample description version 1",
+        Some("https://developer.apple.com/documentation/quicktime-file-format/sound_sample_description_version_1")),
+    (QT_SOUND_V2, Apple, Specification, "QuickTime sound sample description", "2", "QuickTime File Format — Sound sample description version 2",
+        Some("https://developer.apple.com/documentation/quicktime-file-format/sound_sample_description_version_2")),
     // Versioned copies of the ID3 documents mirrored by id3lib and Mutagen.
     (ID3V1, Id3, Specification, "ID3v1", "1.0/1.1", "ID3v1 and ID3v1.1",
         Some("https://id3lib.sourceforge.net/id3/id3v1.html")),

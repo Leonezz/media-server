@@ -241,6 +241,36 @@ impl FullBoxHeader {
             flags: flags & 0x00FF_FFFF,
         }
     }
+
+    fn require_v0(box_type: FourCC, version: u8) -> Mp4FormatResult<u8> {
+        match version {
+            0 => Ok(version),
+            _ => Err(Mp4FormatError::UnsupportedVersion { box_type, version }),
+        }
+    }
+
+    fn decode_checked<C: ByteCursor>(
+        c: &mut C,
+        check: impl FnOnce(u8) -> Mp4FormatResult<u8>,
+    ) -> Mp4FormatResult<Self> {
+        let f = &Self::F;
+        let version = c.try_map_u8(f.version, check)?;
+        let flags = c.u24_be(f.flags)?;
+        Ok(Self { version, flags })
+    }
+
+    pub(crate) fn decode_v0<C: ByteCursor>(c: &mut C, box_type: FourCC) -> Mp4FormatResult<Self> {
+        Self::decode_checked(c, |v| Self::require_v0(box_type, v))
+    }
+
+    pub(crate) fn encode_v0(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        box_type: FourCC,
+    ) -> Mp4FormatResult<()> {
+        Self::require_v0(box_type, self.version)?;
+        self.encode(writer)
+    }
 }
 
 impl WireInspect for FullBoxHeader {
@@ -248,10 +278,7 @@ impl WireInspect for FullBoxHeader {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        let f = &Self::F;
-        let version = c.u8(f.version)?;
-        let flags = c.u24_be(f.flags)?;
-        Ok(Self { version, flags })
+        Self::decode_checked(c, Ok)
     }
 }
 

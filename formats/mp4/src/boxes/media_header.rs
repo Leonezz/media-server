@@ -40,13 +40,7 @@ impl WireInspect for VideoMediaHeaderBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::VMHD,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::VMHD))?;
         let graphics_mode = c.u16_be(f.graphics_mode)?;
         let r = c.u16_be_indexed(f.opcolor, 0)?;
         let g = c.u16_be_indexed(f.opcolor, 1)?;
@@ -72,7 +66,7 @@ impl WireEncode for VideoMediaHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::VMHD)?;
         writer.write_u16_be(self.graphics_mode);
         for c in self.opcolor {
             writer.write_u16_be(c);
@@ -86,7 +80,7 @@ impl WireEncode for VideoMediaHeaderBox {
 #[wire(name = "smhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.2.2")]
 #[wire_transient(reserved, doc = "2-byte reserved zero padding following balance.")]
 pub struct SoundMediaHeaderBox {
-    /// Version and flags for the sound media header containing the stereo balance. YAMS accepts version 0.
+    /// Version and flags for the sound media header containing the stereo balance. The version is 0.
     pub full_header: FullBoxHeader,
     /// Stereo balance as a signed 8.8 fixed-point value (-1.0 full left, 0.0 center, +1.0 full right).
     pub balance: i16,
@@ -98,13 +92,7 @@ impl WireInspect for SoundMediaHeaderBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::SMHD,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::SMHD))?;
         let balance = c.i16_be(f.balance)?;
         c.advance(f.reserved, 2)?;
         Ok(Self {
@@ -127,7 +115,7 @@ impl WireEncode for SoundMediaHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::SMHD)?;
         writer.write_i16_be(self.balance);
         writer.write_u16_be(0);
         Ok(())
@@ -148,13 +136,7 @@ impl WireInspect for NullMediaHeaderBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::NMHD,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::NMHD))?;
         Ok(Self { full_header })
     }
 }
@@ -172,7 +154,7 @@ impl WireEncode for NullMediaHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)
+        self.full_header.encode_v0(writer, FourCC::NMHD)
     }
 }
 
@@ -190,13 +172,7 @@ impl WireInspect for SubtitleMediaHeaderBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::STHD,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::STHD))?;
         Ok(Self { full_header })
     }
 }
@@ -214,7 +190,7 @@ impl WireEncode for SubtitleMediaHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)
+        self.full_header.encode_v0(writer, FourCC::STHD)
     }
 }
 
@@ -223,7 +199,7 @@ impl WireEncode for SubtitleMediaHeaderBox {
 #[wire(name = "hmhd", spec = media_standards::ISO_14496_12_2022, syntax = "12.4.3")]
 #[wire_transient(reserved, doc = "4-byte reserved zero padding following avg_bitrate.")]
 pub struct HintMediaHeaderBox {
-    /// Version and flags for the hint track's packet size and bitrate statistics. YAMS accepts version 0.
+    /// Version and flags for the hint track's packet size and bitrate statistics. The version is 0.
     pub full_header: FullBoxHeader,
     /// Largest protocol data unit (PDU) size in bytes across this hint track.
     pub max_pdu_size: u16,
@@ -241,13 +217,7 @@ impl WireInspect for HintMediaHeaderBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::HMHD,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::HMHD))?;
         let max_pdu_size = c.u16_be(f.max_pdu_size)?;
         let avg_pdu_size = c.u16_be(f.avg_pdu_size)?;
         let max_bitrate = c.u32_be(f.max_bitrate)?;
@@ -276,7 +246,7 @@ impl WireEncode for HintMediaHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::HMHD)?;
         writer.write_u16_be(self.max_pdu_size);
         writer.write_u16_be(self.avg_pdu_size);
         writer.write_u32_be(self.max_bitrate);

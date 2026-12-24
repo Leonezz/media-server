@@ -451,7 +451,7 @@ impl TfhdFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "tfhd", spec = media_standards::ISO_14496_12_2022, syntax = "8.8.7")]
 pub struct TrackFragmentHeaderBox {
-    /// Flags select optional tfhd fields, an empty duration and a moof-relative base. ISO BMFF defines version 0. YAMS also accepts version 1.
+    /// Flags select optional tfhd fields, an empty duration and a moof-relative base. The version is 0.
     pub full_header: FullBoxHeader,
     /// Track identifier matching tkhd.track_id for the samples in this track fragment.
     pub track_id: u32,
@@ -488,13 +488,7 @@ impl WireInspect for TrackFragmentHeaderBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version > 1 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::TFHD,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::TFHD))?;
         let flags = full_header.flags;
         let track_id = c.u32_be(f.track_id)?;
         let base_data_offset = if (flags & TfhdFlags::BASE_DATA_OFFSET_PRESENT) != 0 {
@@ -548,12 +542,6 @@ impl WireEncode for TrackFragmentHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        if self.full_header.version > 1 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::TFHD,
-                version: self.full_header.version,
-            });
-        }
         let mut effective_flags = self.full_header.flags
             & (TfhdFlags::DURATION_IS_EMPTY | TfhdFlags::DEFAULT_BASE_IS_MOOF);
         if self.base_data_offset.is_some() {
@@ -571,7 +559,8 @@ impl WireEncode for TrackFragmentHeaderBox {
         if self.default_sample_flags.is_some() {
             effective_flags |= TfhdFlags::DEFAULT_SAMPLE_FLAGS_PRESENT;
         }
-        FullBoxHeader::new(self.full_header.version, effective_flags).encode(writer)?;
+        FullBoxHeader::new(self.full_header.version, effective_flags)
+            .encode_v0(writer, FourCC::TFHD)?;
         writer.write_u32_be(self.track_id);
         if let Some(v) = self.base_data_offset {
             writer.write_u64_be(v);

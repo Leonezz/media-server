@@ -628,9 +628,9 @@ fn extract_audio_properties(
             .as_ref()
             .is_some_and(|dc| dc.object_type_indication.may_contain_aac());
         // Never use AudioSampleEntry rate as a fallback for undecoded AAC, and never treat
-        // ISO 14496-14 v0/v1 AudioSampleEntry.channel_count (often placeholder 2) as trustworthy.
+        // the version 0 AudioSampleEntry.channel_count (often placeholder 2) as trustworthy.
         let sample_rate = (!is_aac_oti && audio.sample_rate_hz > 0).then_some(audio.sample_rate_hz);
-        let channels = if audio.version == 2 && audio.channel_count > 0 {
+        let channels = if (audio.version == 2 || audio.is_iso_v1()) && audio.channel_count > 0 {
             Some(audio.channel_count)
         } else {
             chnl.as_ref().and_then(|layout| {

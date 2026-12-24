@@ -462,7 +462,7 @@ fn fmp4_stream_demux_preserves_timeline_shift_across_reinit_moov_until_reset() {
     // Give the init moov an explicit media_time=3000 (33.33ms @ 90 kHz) edit list so
     // edited sample 0 starts at -33.33ms and establishes timeline_shift_ns = 33.33ms.
     moov_box.tracks[0].edts = Some(mp4_formats::boxes::EditBox {
-        elst: mp4_formats::boxes::EditListBox {
+        elst: Some(mp4_formats::boxes::EditListBox {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![mp4_formats::boxes::EditListEntry {
                 segment_duration: 0,
@@ -470,7 +470,7 @@ fn fmp4_stream_demux_preserves_timeline_shift_across_reinit_moov_until_reset() {
                 media_rate_integer: 1,
                 media_rate_fraction: 0,
             }],
-        },
+        }),
     });
     let moov = encode_box(FourCC::MOOV, &moov_box).unwrap();
     let moof_raw = MovieFragmentBox::decode_exact(frag_boxes[0].1.clone()).unwrap();

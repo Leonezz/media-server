@@ -249,7 +249,7 @@ impl DataReferenceEntry {
     doc = "Unparsed payload bytes of an unrecognized data reference entry box."
 )]
 pub struct DataReferenceBox {
-    /// Version and flags introducing the data reference table. YAMS accepts version 0.
+    /// Version and flags introducing the data reference table. The version is 0.
     pub full_header: FullBoxHeader,
     /// Indexed data reference entries (0..entry_count) referenced by 1-based sample entry data_reference_index.
     pub entries: Vec<DataReferenceEntry>,
@@ -270,13 +270,7 @@ impl WireInspect for DataReferenceBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
-        if full_header.version != 0 {
-            return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::DREF,
-                version: full_header.version,
-            });
-        }
+        let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::DREF))?;
         let entry_count = c.u32_be(f.entry_count)? as usize;
         let min_bytes = entry_count
             .checked_mul(8)
@@ -345,7 +339,7 @@ impl WireEncode for DataReferenceBox {
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let count = u32::try_from(self.entries.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("dref entry count"))?;
-        self.full_header.encode(writer)?;
+        self.full_header.encode_v0(writer, FourCC::DREF)?;
         writer.write_u32_be(count);
         for entry in &self.entries {
             writer.write_slice(&entry.encode_box_bytes()?);
