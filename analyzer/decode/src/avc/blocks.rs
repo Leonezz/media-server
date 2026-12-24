@@ -244,6 +244,7 @@ mod tests {
     fn macroblock(mode: Mode) -> Macroblock {
         Macroblock {
             address: 0,
+            field_coded: false,
             slice_index: 0,
             mode,
             mb_type: None,

@@ -59,12 +59,12 @@ fn inferred(index: u8, vector: [i16; 2]) -> Motion {
     }
 }
 
-pub(super) fn distance(poc: i64, a: &Reference, b: &Reference) -> Option<Scale> {
-    let td = b.poc.saturating_sub(a.poc).clamp(-128, 127) as i32;
+pub(super) fn distance(poc: i64, a: i64, b: i64) -> Option<Scale> {
+    let td = b.saturating_sub(a).clamp(-128, 127) as i32;
     if td == 0 {
         return None;
     }
-    let tb = poc.saturating_sub(a.poc).clamp(-128, 127) as i32;
+    let tb = poc.saturating_sub(a).clamp(-128, 127) as i32;
     let tx = (16384 + (td / 2).abs()) / td;
     Some(Scale {
         td,
@@ -82,23 +82,28 @@ impl Inter<'_> {
         x: isize,
         y: isize,
     ) -> Option<Neighbour> {
-        self.cell(mb, ready, x, y).map(|cell| Neighbour {
+        let (cell, rows) = self.cell(mb, ready, x, y)?;
+        // Report the actual neighbour's 4×4 origin, even when the
+        // predictor has converted its vector to the current row grid.
+        let line = self.at.rows.physical(self.at.y.checked_add_signed(y)?);
+        let top = (line >> u8::from(rows.field())) & !3;
+        Some(Neighbour {
             position: (
-                (self.at.x as isize + 4 * x) as u32,
-                (self.at.y as isize + 4 * y) as u32,
+                self.at.x.checked_add_signed(x)? as u32 & !3,
+                rows.physical(top) as u32,
             ),
             motion: cell.motion[list],
         })
     }
 
     fn candidates(&self, mb: &Macroblock, ready: u16, p: Part, list: usize) -> Candidates {
-        let x = p.x as isize;
-        let y = p.y as isize;
+        let x = 4 * p.x as isize;
+        let y = 4 * p.y as isize;
         let get = |a, b| self.neighbour(mb, ready, list, a, b);
         [
             get(x - 1, y),
             get(x, y - 1),
-            get(x + p.width as isize, y - 1).or_else(|| get(x - 1, y - 1)),
+            get(x + 4 * p.width as isize, y - 1).or_else(|| get(x - 1, y - 1)),
         ]
     }
 
@@ -140,7 +145,7 @@ impl Inter<'_> {
             }
         } else {
             // The forced-zero branch does not consult C or its fallback D.
-            neighbours[2] = get(4, -1).or_else(|| get(-1, -1));
+            neighbours[2] = get(16, -1).or_else(|| get(-1, -1));
             predictor(neighbours, 0, p)
         };
         unit.method = Method::Skip { forced_zero };
@@ -155,12 +160,10 @@ impl Inter<'_> {
         } else {
             part.y * 4 + part.x
         };
-        let col = pic.at(self.address, cell);
+        let (position, rows, col) = pic.collocated(self.address, cell, self.at.rows, self.poc);
         let observed = Collocated {
-            position: (
-                (self.at.x + 4 * (cell % 4)) as u32,
-                (self.at.y + 4 * (cell / 4)) as u32,
-            ),
+            rows,
+            position,
             motion: col.as_ref().map(|c| (c.list, c.motion)),
             reference_poc: col.as_ref().map(|c| c.poc),
             scale: None,
@@ -235,15 +238,33 @@ impl Inter<'_> {
                     .iter()
                     .position(|id| *id == Some(col.picture))
                     .ok_or(Invalid("co-located reference absent from L0"))?;
-                (index as u8, col.motion.vector)
+                // MapColToList0 searches the frame list first. A field
+                // reference keeps its parity when both blocks are fields.
+                let mut vector = col.motion.vector;
+                let mut slot = index as u8;
+                if self.at.rows.field() {
+                    slot *= 2;
+                    if col.field {
+                        slot += col.motion.index % 2;
+                    } else {
+                        vector[1] /= 2;
+                    }
+                } else if col.field {
+                    vector[1] = vector[1].wrapping_mul(2);
+                }
+                (slot, vector)
             } else {
                 (0, [0; 2])
             };
-            let previous = self.store.resolve(self.refs, 0, index)?;
+            let previous = self.store.resolve(self.refs, 0, self.at.rows.slot(index))?;
             let mut l0 = vector;
             let mut l1 = [0; 2];
             if !previous.long_term
-                && let Some(scale) = distance(self.poc, previous, next)
+                && let Some(scale) = distance(
+                    self.poc,
+                    previous.order(self.at.rows.reference(index)),
+                    next.order(self.at.rows),
+                )
             {
                 observed.scale = Some(scale);
                 for axis in 0..2 {

@@ -5,7 +5,7 @@ use wire_codec::{BitCursor, SyntaxValue};
 
 use super::{
     Category, Invalid, Neighbours, Precision, Result, SliceType, Syntax,
-    contexts::{INITIAL, LAST_8X8, RANGE_LPS, SIGNIFICANT_8X8, TRANS_LPS},
+    contexts::{INITIAL, LAST_8X8, RANGE_LPS, SIGNIFICANT_8X8, SIGNIFICANT_FIELD_8X8, TRANS_LPS},
     value,
 };
 
@@ -50,8 +50,7 @@ impl Engine {
             }
         });
         let mut states = [State { mps: 0, index: 0 }; 1024];
-        states[..276].copy_from_slice(&initial[..276]);
-        states[399..460].copy_from_slice(&initial[276..]);
+        states[..initial.len()].copy_from_slice(&initial);
         if common_444 {
             // Tables 9-25..33. Cb and Cr start with the corresponding
             // luma (m, n) pairs and adapt independently from the first bin.
@@ -60,7 +59,11 @@ impl Engine {
                 (105..149, 484, 528),
                 (166..210, 572, 616),
                 (402..417, 660, 718),
+                (436..451, 675, 733),
                 (417..426, 690, 748),
+                (451..460, 699, 757),
+                (277..321, 776, 820),
+                (338..382, 864, 908),
                 (426..436, 708, 766),
                 (227..257, 952, 982),
             ] {
@@ -351,7 +354,30 @@ impl Engine {
             [480, 557, 645, 1002],
             [1020, 718, 748, 766],
         ];
+        // Field scans have independent probability models. The coded
+        // block and magnitude contexts are shared between both scans.
+        const FIELD: [[usize; 2]; 14] = [
+            [277, 338],
+            [292, 353],
+            [306, 367],
+            [321, 382],
+            [324, 385],
+            [436, 451],
+            [776, 864],
+            [791, 879],
+            [805, 893],
+            [675, 699],
+            [820, 908],
+            [835, 923],
+            [849, 937],
+            [733, 757],
+        ];
         let [coded, sig, last, abs] = BASE[cat as usize];
+        let ([sig, last], significant) = if n.field {
+            (FIELD[cat as usize], &SIGNIFICANT_FIELD_8X8)
+        } else {
+            ([sig, last], &SIGNIFICANT_8X8)
+        };
         if cat != Category::Luma8 || self.common_444 {
             let available = |count: Option<u8>| usize::from(count.map_or(n.intra, |v| v != 0));
             let context = coded + available(n.left) + 2 * available(n.top);
@@ -372,7 +398,7 @@ impl Engine {
         for pos in 0..levels.len() {
             let final_pos = pos + 1 == levels.len();
             if !final_pos {
-                let inc = increment(pos, &SIGNIFICANT_8X8);
+                let inc = increment(pos, significant);
                 if !c.scope_indexed(f.significant_coeff_flag, pos as u32, |c| {
                     self.flag(c, sig + inc)
                 })? {

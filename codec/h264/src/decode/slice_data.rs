@@ -1,4 +1,4 @@
-//! Frame-coded slice_data(), macroblock_layer(), PCM and RBSP termination.
+//! Frame-picture slice_data(), macroblock_layer(), PCM and RBSP termination.
 
 use wire_codec::{
     BitCursor, RbspBitCursor, SyntaxValue,
@@ -11,7 +11,7 @@ use super::{
     entropy::{Entropy, Syntax},
     inter::Inter,
     intra,
-    neighbours::Location,
+    neighbours::{Location, pair_modes},
     probe::Probe,
     reference::Store,
     residual::Blocks,
@@ -81,6 +81,8 @@ struct State {
     address: usize,
     /// A skipped upper macroblock inherits its mode from the lower one.
     pending_top: bool,
+    top_origin: Option<std::ops::Range<u64>>,
+    field: bool,
     entropy: Entropy,
     scaling: Scaling,
 }
@@ -104,6 +106,8 @@ impl SliceData<'_> {
             qp,
             address: first,
             pending_top: false,
+            top_origin: None,
+            field: false,
             entropy: Entropy::cavlc(precision),
             scaling: Scaling::new(self.sps, self.pps, precision),
         };
@@ -182,13 +186,27 @@ impl SliceData<'_> {
         if address.is_multiple_of(geometry.stride()) {
             check_cancelled(self.cancel)?;
         }
-        let [x, y] = geometry.origin(index);
+        let [x, y] = geometry.origin(index, false);
+        let top = address.is_multiple_of(2);
+        let modes = if geometry.mbaff {
+            pair_modes(geometry, self.blocks, self.index, index)
+        } else {
+            [None; 2]
+        };
+        if geometry.mbaff && top {
+            // §9.3.3.1.1.1. CABAC needs spatial neighbours before it
+            // knows whether the pair mode will be explicitly coded.
+            state.field = modes[0].or(modes[1]).unwrap_or(false);
+        }
         let f = Syntax::F;
         let cabac = self.pps.entropy_coding_mode_flag;
         let origin = self
             .probe
             .as_ref()
-            .filter(|p| Rect::square(x, y, 16).contains(p.point))
+            .filter(|p| {
+                let height = if geometry.mbaff { 32 } else { 16 };
+                p.display.0 as usize / 16 == x / 16 && p.display.1 as usize / height == y / height
+            })
             .map(|_| {
                 boundary(
                     self.nal,
@@ -201,9 +219,13 @@ impl SliceData<'_> {
         c.scope_indexed(f.macroblock, address as u32, |c| -> Result<()> {
             c.computed(f.mb_addr, || (SyntaxValue::UInt(address as u64), None));
             c.computed(f.mb_origin_x, || (SyntaxValue::UInt(x as u64), None));
-            c.computed(f.mb_origin_y, || (SyntaxValue::UInt(y as u64), None));
+            // For an upper member the first physical line is invariant
+            // even before the field flag of a skipped pair is known.
+            if !geometry.mbaff || top {
+                c.computed(f.mb_origin_y, || (SyntaxValue::UInt(y as u64), None));
+            }
             let skip = if cabac && self.header.slice_type != SliceType::I {
-                let at = Location::new(geometry, self.blocks, self.index, index);
+                let at = Location::new(geometry, self.blocks, self.index, index, state.field);
                 state.entropy.skip_flag(
                     c,
                     self.header.slice_type == SliceType::B,
@@ -214,7 +236,6 @@ impl SliceData<'_> {
             };
             c.computed(f.skipped, || (SyntaxValue::Bool(skip), None));
             if geometry.mbaff {
-                let top = address.is_multiple_of(2);
                 if top && skip {
                     // §7.4.4. Keep its syntax and QP in the upper group but
                     // do not predict until the pair mode is known.
@@ -222,10 +243,13 @@ impl SliceData<'_> {
                     state.pending_top = true;
                     return Ok(());
                 }
-                // All accepted neighbours are frame pairs. Both the
-                // inferred mode for a double skip and ctxIdxInc are zero.
-                if !skip && (top || state.pending_top) && state.entropy.field_flag(c, 0)? {
-                    return Err(DecodeError::Unsupported("field-coded macroblock pair"));
+                if !skip && (top || state.pending_top) {
+                    let inc = modes.into_iter().filter(|m| *m == Some(true)).count();
+                    state.field = state.entropy.field_flag(c, inc)?;
+                }
+                if !top {
+                    let line = if state.field { y - 15 } else { y };
+                    c.computed(f.mb_origin_y, || (SyntaxValue::UInt(line as u64), None));
                 }
                 if state.pending_top {
                     state.pending_top = false;
@@ -245,7 +269,17 @@ impl SliceData<'_> {
             && let Some(probe) = self.probe.as_mut()
         {
             let end = boundary(self.nal, c.nal_position(), cabac, false);
-            probe.origin = (start < end).then_some(start..end);
+            let span = (start < end).then_some(start..end);
+            if state.pending_top {
+                state.top_origin = span;
+            } else if probe.address == Some(address) {
+                probe.origin = span;
+            } else if geometry.mbaff
+                && !top
+                && let Some(span) = state.top_origin.take()
+            {
+                probe.origin = Some(span);
+            }
         }
         state.address += 1;
         Ok(())
@@ -260,13 +294,14 @@ impl SliceData<'_> {
     ) -> Result<()> {
         let geometry = self.pixels.geometry;
         let address = geometry.raster_index(coded);
-        let at = Location::new(geometry, self.blocks, self.index, address);
+        let at = Location::new(geometry, self.blocks, self.index, address, state.field);
         let f = Syntax::F;
         let mut mb = Macroblock::new(self.index, coded as u32);
+        mb.field_coded = state.field;
         let mut probe = self
             .probe
             .as_deref_mut()
-            .filter(|p| Rect::square(at.x, at.y, 16).contains(p.point));
+            .and_then(|p| p.select(geometry, at, coded).then_some(p));
         let h = self.header;
         let pps = self.pps;
         let cabac = pps.entropy_coding_mode_flag;
@@ -326,14 +361,16 @@ impl SliceData<'_> {
                 header: h,
                 refs: &self.picture.slices[self.index as usize],
                 store: self.store,
-                poc: self.picture.prediction_poc,
+                poc: at
+                    .rows
+                    .select(self.picture.prediction_poc, self.picture.prediction_fields),
                 direct_8x8: self.sps.direct_8x8_inference_flag,
                 weighted_bipred_idc: pps.weighted_bipred_idc,
             }
             .predict(c, entropy, &mut mb, self.pixels, probe.as_deref_mut())?;
         }
         if !skip && !matches!(mb.mode, Mode::Intra16(_)) {
-            let adjacent = [at.left, at.top].map(|m| m.map(|b| b.pattern));
+            let adjacent = at.patterns();
             mb.pattern = entropy.pattern(c, mb.mode.intra(), chroma_pattern, adjacent)?;
         }
         if enabled && large_inter && mb.pattern & 15 != 0 {
@@ -367,6 +404,7 @@ impl SliceData<'_> {
                     plane,
                     rect,
                     grid,
+                    at.rows,
                     &residual[component],
                     probe.as_mut().map(|p| &mut p.planes[component]),
                 );
@@ -417,7 +455,7 @@ fn pcm(
         let y = rect.y as usize;
         c.scope_indexed(f.pcm_plane, component as u32, |c| -> Result<()> {
             for row in y..y + grid.height() {
-                let start = row * plane.width + x;
+                let start = at.rows.physical(row) * plane.width + x;
                 for sample in &mut plane.samples[start..start + grid.width()] {
                     *sample = c.u16_bits(f.pcm_sample, u32::from(pixels.geometry.bit_depth))?;
                 }
@@ -426,7 +464,7 @@ fn pcm(
         })?;
         if let Some(p) = &mut probe {
             p.planes[component].rect = rect;
-            p.planes[component].pre_filter = plane.region(rect);
+            p.planes[component].pre_filter = plane.region(rect, at.rows);
         }
     }
     Ok(nonzero)

@@ -18,6 +18,27 @@ const SCAN8: [u8; 64] = [
     35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,
     58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63,
 ];
+const FIELD4: [u8; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+const FIELD8: [u8; 64] = [
+    0, 8, 16, 1, 9, 24, 32, 17, 2, 25, 40, 48, 56, 33, 10, 3, 18, 41, 49, 57, 26, 11, 4, 19, 34,
+    42, 50, 58, 27, 12, 5, 20, 35, 43, 51, 59, 28, 13, 6, 21, 36, 44, 52, 60, 29, 14, 22, 37, 45,
+    53, 61, 30, 7, 15, 38, 46, 54, 62, 23, 31, 39, 47, 55, 63,
+];
+
+// The scaling matrix always uses the zig-zag scan, even if coefficient
+// levels are sent in field order (§8.5.7). Index the weights by position.
+const fn inverse_scan<const N: usize>(scan: [u8; N]) -> [u8; N] {
+    let mut inverse = [0; N];
+    let mut i = 0;
+    while i < N {
+        inverse[scan[i] as usize] = i as u8;
+        i += 1;
+    }
+    inverse
+}
+
+const WEIGHT4: [u8; 16] = inverse_scan(SCAN4);
+const WEIGHT8: [u8; 64] = inverse_scan(SCAN8);
 
 // Tables 7-3 and 7-4 in transmission order (not raster order).
 #[rustfmt::skip]
@@ -136,10 +157,11 @@ pub(super) struct Quant<'a> {
     pub component: usize,
     pub intra: bool,
     pub bypass: bool,
+    pub field: bool,
 }
 
 impl Quant<'_> {
-    fn factor(&self, large: bool, scan: usize, raster: usize) -> i32 {
+    fn factor(&self, large: bool, raster: usize) -> i32 {
         // Equations 8-313..318. The weight is in scan order but the
         // normalization class is a function of the raster coordinates.
         const N4: [[i32; 3]; 6] = [
@@ -169,14 +191,16 @@ impl Quant<'_> {
                 (0, 2) | (2, 0) => 4,
                 _ => 5,
             };
-            i32::from(self.scaling.large[2 * self.component + inter][scan]) * N8[m][class]
+            i32::from(self.scaling.large[2 * self.component + inter][usize::from(WEIGHT8[raster])])
+                * N8[m][class]
         } else {
             let class = match ((raster / 4) & 1, raster & 1) {
                 (0, 0) => 0,
                 (1, 1) => 1,
                 _ => 2,
             };
-            i32::from(self.scaling.small[3 * inter + self.component][scan]) * N4[m][class]
+            i32::from(self.scaling.small[3 * inter + self.component][usize::from(WEIGHT4[raster])])
+                * N4[m][class]
         }
     }
 
@@ -199,6 +223,7 @@ impl Quant<'_> {
         let scan: &[u8] = match list.len() {
             4 => &[0, 1, 2, 3],
             8 => &[0, 2, 1, 4, 6, 3, 5, 7],
+            _ if self.field => &FIELD4,
             _ => &SCAN4,
         };
         for (&value, &slot) in list.iter().zip(scan) {
@@ -234,7 +259,7 @@ impl Quant<'_> {
                 qp: self.qp + if scan.len() == 8 { 3 } else { 0 },
                 ..*self
             };
-            let factor = dc.factor(false, 0, 0);
+            let factor = dc.factor(false, 0);
             let round = scan.len() != 4;
             for value in &mut output[..scan.len()] {
                 self.scaling.precision.check_level(*value)?;
@@ -268,7 +293,12 @@ impl Quant<'_> {
         capture: Option<&mut PlaneSample>,
     ) -> Result<[i32; 64]> {
         let large = list.len() == 64;
-        let scan: &[u8] = if large { &SCAN8 } else { &SCAN4 };
+        let scan: &[u8] = match (large, self.field) {
+            (true, true) => &FIELD8,
+            (true, false) => &SCAN8,
+            (false, true) => &FIELD4,
+            (false, false) => &SCAN4,
+        };
         let mut data = [0; 64];
         let mut levels = capture.as_ref().map(|_| vec![0; scan.len()]);
         for (i, &level) in list.iter().enumerate() {
@@ -282,7 +312,7 @@ impl Quant<'_> {
                 } else {
                     self.scaled(
                         level,
-                        self.factor(large, i, index),
+                        self.factor(large, index),
                         if large { 6 } else { 4 },
                         true,
                     )?
@@ -393,8 +423,9 @@ mod tests {
                     component: i / 2,
                     intra: i % 2 == 0,
                     bypass: false,
+                    field: false,
                 }
-                .factor(true, 0, 0)
+                .factor(true, 0)
             })
         };
         assert_eq!(scales(&scaling), [220, 240, 260, 280, 300, 320]);

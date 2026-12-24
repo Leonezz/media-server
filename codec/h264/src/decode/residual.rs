@@ -39,6 +39,7 @@ impl<'a> Blocks<'a, '_> {
             return Neighbours {
                 left: at.left.map(group),
                 top: at.top.map(group),
+                field: self.mb.field_coded,
                 intra,
             };
         }
@@ -60,23 +61,30 @@ impl<'a> Blocks<'a, '_> {
             }
         };
         let left = if raster.is_multiple_of(width) {
-            at.left.map(|m| neighbour(m, raster + width - 1))
+            at.block(-1, (raster / width) as isize, grid.width(), grid.height())
+                .map(|(m, i)| neighbour(m, i))
         } else {
             Some(current[raster - 1])
         };
         let top = if raster < width {
-            at.top
-                .map(|m| neighbour(m, raster + width * (grid.height() / 4 - 1)))
+            at.block(raster as isize, -1, grid.width(), grid.height())
+                .map(|(m, i)| neighbour(m, i))
         } else {
             Some(current[raster - width])
         };
-        Neighbours { left, top, intra }
+        Neighbours {
+            left,
+            top,
+            intra,
+            field: self.mb.field_coded,
+        }
     }
 
     fn quant(&self, component: usize) -> Quant<'a> {
         let offset = self.scaling.precision.qp_offset();
         Quant {
             scaling: self.scaling,
+            field: self.mb.field_coded,
             qp: (self.mb.qp[component] + offset) as u8,
             component,
             intra: self.mb.mode.intra(),

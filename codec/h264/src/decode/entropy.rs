@@ -122,6 +122,7 @@ pub(super) struct Neighbours {
     pub left: Option<u8>,
     pub top: Option<u8>,
     pub intra: bool,
+    pub field: bool,
 }
 
 #[derive(Default)]
@@ -415,6 +416,7 @@ mod tests {
             left: None,
             top: None,
             intra: true,
+            field: false,
         };
         assert_eq!(
             Entropy::default().residual(c, 4, Category::Luma4, n, &mut levels)?,
@@ -517,6 +519,7 @@ mod tests {
                 left: None,
                 top: None,
                 intra: true,
+                field: false,
             };
             assert_eq!(
                 Entropy::default().residual(c, 17, Category::ChromaDc, n, &mut levels)?,

@@ -23,6 +23,9 @@ pub struct Picture {
     pub frame_num: u16,
     /// PicOrderCnt used for list construction and prediction before MMCO 5.
     pub prediction_poc: i64,
+    /// TopFieldOrderCnt and BottomFieldOrderCnt before marking. MBAFF
+    /// uses both independently for direct and implicit weighted prediction.
+    pub prediction_fields: [i64; 2],
     /// PicOrderCnt after decoded reference picture marking.
     pub poc: i64,
     /// VUI of the SPS used by this picture's first slice.
@@ -154,7 +157,8 @@ impl PictureTracker {
                 on_gap(self);
             }
         }
-        let (prediction_poc, poc) = self.order.next(&first, sps)?;
+        let order = self.order.next(&first, sps)?;
+        let (prediction_poc, poc) = order.frames();
         let mut lists = Vec::new();
         let mut has_origin = false;
         let mut add = |slice: &SliceHeader| -> H264CodecResult<()> {
@@ -186,6 +190,7 @@ impl PictureTracker {
             video_signal: sps.video_signal(),
             frame_num: first.frame_num,
             prediction_poc,
+            prediction_fields: order.fields,
             poc,
             is_reference: first.nal_ref_idc != 0,
             marking: first.marking,
@@ -203,6 +208,18 @@ struct OrderState {
     previous_msb: i64,
     previous_lsb: i64,
     highest_poc: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OrderCounts {
+    fields: [i64; 2],
+    marked: i64,
+}
+
+impl OrderCounts {
+    fn frames(self) -> (i64, i64) {
+        (self.fields[0].min(self.fields[1]), self.marked)
+    }
 }
 
 impl OrderState {
@@ -302,7 +319,7 @@ impl OrderState {
 
     /// Return order counts before and after MMCO 5. Use wider intermediates
     /// for signed Exp-Golomb offsets and check the resulting field counts.
-    fn next(&mut self, h: &SliceHeader, sps: &Sps) -> H264CodecResult<(i64, i64)> {
+    fn next(&mut self, h: &SliceHeader, sps: &Sps) -> H264CodecResult<OrderCounts> {
         let modulus = max_frame_num(sps)?;
         let reference = h.nal_ref_idc != 0;
         let idr = h.idr_pic_id.is_some();
@@ -359,7 +376,8 @@ impl OrderState {
             _ => return Err(invalid("invalid AVC pic_order_cnt_type")),
         };
         let top = Self::field(top)?;
-        let before = top.min(Self::field(bottom)?);
+        let bottom = Self::field(bottom)?;
+        let before = top.min(bottom);
         if idr && before != 0 {
             return Err(invalid("nonzero AVC IDR picture order count"));
         }
@@ -377,10 +395,16 @@ impl OrderState {
                 previous_lsb: top - before,
                 ..Self::default()
             };
-            Ok((before, 0))
+            Ok(OrderCounts {
+                fields: [top, bottom],
+                marked: 0,
+            })
         } else {
             self.highest_poc = self.highest_poc.max(before);
-            Ok((before, before))
+            Ok(OrderCounts {
+                fields: [top, bottom],
+                marked: before,
+            })
         }
     }
 }
@@ -534,7 +558,7 @@ mod tests {
             h.frame_num = frame;
             h.nal_ref_idc = r;
             h.pic_order_cnt_lsb = Some(lsb);
-            assert_eq!(order.next(&h, &s).unwrap(), (expected, expected));
+            assert_eq!(order.next(&h, &s).unwrap().frames(), (expected, expected));
         }
         h.marking = RefMarking::Adaptive(vec![Mmco::Reset]);
         h.frame_num = 5;
@@ -542,12 +566,14 @@ mod tests {
         h.pic_order_cnt_lsb = Some(10);
         assert!(order.clone().next(&h, &s).is_err());
         h.pic_order_cnt_lsb = Some(12);
-        assert_eq!(order.next(&h, &s).unwrap(), (26, 0));
+        let counts = order.next(&h, &s).unwrap();
+        assert_eq!(counts.fields, [28, 26]);
+        assert_eq!(counts.frames(), (26, 0));
         h.pic_order_cnt_lsb = Some(10);
         h.frame_num = 1;
         h.marking = RefMarking::Sliding;
         h.delta_pic_order_cnt_bottom = 0;
-        assert_eq!(order.next(&h, &s).unwrap(), (10, 10));
+        assert_eq!(order.next(&h, &s).unwrap().frames(), (10, 10));
     }
 
     #[test]
@@ -557,7 +583,7 @@ mod tests {
         let mut order = OrderState::default();
         assert!(order.clone().next(&h, &s).is_err());
         h.delta_pic_order_cnt_bottom = -1;
-        assert_eq!(order.next(&h, &s).unwrap(), (0, 0));
+        assert_eq!(order.next(&h, &s).unwrap().frames(), (0, 0));
         h.nal_ref_idc = 0;
         h.idr_pic_id = None;
         assert!(order.next(&h, &s).is_err());
@@ -702,7 +728,7 @@ mod tests {
             h.idr_pic_id = (frame == 0).then_some(0);
             h.nal_ref_idc = r;
             h.delta_pic_order_cnt = delta;
-            assert_eq!(order.next(&h, &s).unwrap(), (poc, poc));
+            assert_eq!(order.next(&h, &s).unwrap().frames(), (poc, poc));
         }
     }
 
@@ -717,11 +743,11 @@ mod tests {
             let expected = i64::from(n) * 2;
             if n == 16 {
                 h.nal_ref_idc = 0;
-                assert_eq!(order.next(&h, &s).unwrap().0, expected - 1);
+                assert_eq!(order.next(&h, &s).unwrap().frames().0, expected - 1);
                 assert!(order.next(&h, &s).is_err());
             }
             h.nal_ref_idc = 1;
-            assert_eq!(order.next(&h, &s).unwrap().0, expected);
+            assert_eq!(order.next(&h, &s).unwrap().frames().0, expected);
         }
     }
 }

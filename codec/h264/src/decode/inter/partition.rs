@@ -124,7 +124,7 @@ impl Parts {
         if !skip {
             let lists = if b { 2 } else { 1 };
             for list in 0..lists {
-                let active = inter.header.active_refs[list];
+                let active = inter.header.active_refs[list] << u8::from(mb.field_coded);
                 for mut part in parts
                     .iter()
                     .filter(|p| p.uses(list) && p.sub.unwrap_or(0) == 0)

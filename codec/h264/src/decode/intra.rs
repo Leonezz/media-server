@@ -6,7 +6,7 @@ use wire_codec::BitCursor;
 use super::{
     DecodeError::Invalid,
     Grid, Input, Macroblock, Method, Mode, Pixels, Plane, PlaneSample, Read, Rect, Result, Role,
-    Source, Unit,
+    Rows, Source, Unit,
     entropy::Entropy,
     neighbours::{Location, RASTER},
     probe::Probe,
@@ -40,20 +40,21 @@ pub(super) fn modes(
         }
     } else {
         let step = if mb.transform_8x8 == Some(true) { 4 } else { 1 };
-        let external = |m: Option<&Macroblock>, n: usize| {
-            m.filter(|b| available(constrained, b))
-                .map(|b| b.intra_modes[n])
+        let external = |x, y| {
+            at.block(x, y, 16, 16)
+                .filter(|(b, _)| available(constrained, b))
+                .map(|(b, n)| b.intra_modes[n])
         };
         for (i, &raster) in RASTER.iter().step_by(step).enumerate() {
             let x = raster % 4;
             let y = raster / 4;
             let left = if x == 0 {
-                external(at.left, 4 * y + 3)
+                external(-1, y as isize)
             } else {
                 Some(mb.intra_modes[raster - 1])
             };
             let top = if y == 0 {
-                external(at.top, 12 + x)
+                external(x as isize, -1)
             } else {
                 Some(mb.intra_modes[raster - 4])
             };
@@ -92,6 +93,7 @@ pub(super) fn add(
     plane: &mut Plane,
     rect: Rect,
     grid: Grid,
+    rows: Rows,
     residual: &[i32],
     capture: Option<&mut PlaneSample>,
 ) {
@@ -101,7 +103,7 @@ pub(super) fn add(
         debug_assert!(rect.contains((p.rect.x, p.rect.y)));
     }
     if let Some(p) = capture {
-        p.prediction = plane.region(p.rect);
+        p.prediction = plane.region(p.rect, rows);
         let ox = p.rect.x as usize % stride;
         let oy = p.rect.y as usize % grid.height();
         for y in oy..oy + p.rect.height as usize {
@@ -109,18 +111,18 @@ pub(super) fn add(
             p.residual
                 .extend_from_slice(&residual[start..start + p.rect.width as usize]);
         }
-        add_samples(plane, rect, grid, residual);
-        p.pre_filter = plane.region(p.rect);
+        add_samples(plane, rect, grid, rows, residual);
+        p.pre_filter = plane.region(p.rect, rows);
     } else {
-        add_samples(plane, rect, grid, residual);
+        add_samples(plane, rect, grid, rows, residual);
     }
 }
 
-fn add_samples(plane: &mut Plane, rect: Rect, grid: Grid, residual: &[i32]) {
+fn add_samples(plane: &mut Plane, rect: Rect, grid: Grid, rows: Rows, residual: &[i32]) {
     let stride = grid.width();
     for y in rect.y as usize..(rect.y + rect.height) as usize {
         let x = rect.x as usize;
-        let start = y * plane.width + x;
+        let start = rows.physical(y) * plane.width + x;
         let src = y % grid.height() * stride + x % stride;
         for (i, sample) in plane.samples[start..start + rect.width as usize]
             .iter_mut()
@@ -189,13 +191,13 @@ pub(super) fn reconstruct(
                         return None;
                     }
                 } else if !at
-                    .external(sx, sy, grid.width() as isize, grid.height() as isize)
+                    .external(sx, sy, grid.width(), grid.height())
                     .is_some_and(|m| available(constrained, m))
                 {
                     return None;
                 }
                 let px = origin_x.checked_add_signed(sx)?;
-                let py = origin_y.checked_add_signed(sy)?;
+                let py = at.rows.physical(origin_y.checked_add_signed(sy)?);
                 let sample = plane.at(px, py);
                 if capture.is_some() {
                     reads.push(Read {
@@ -212,10 +214,14 @@ pub(super) fn reconstruct(
             if size == 8 && !chroma {
                 boundary.smooth();
             }
-            boundary.predict(plane, rect, mode, chroma)?;
+            boundary.predict(plane, rect, mode, chroma, at.rows)?;
             if let Some(p) = &mut capture {
-                let default =
-                    (!boundary.has_top && !boundary.has_left).then_some(boundary.midpoint as u16);
+                let has_left = if chroma {
+                    boundary.available_left((p.point.1 as usize % height) / 4 * 4, 4)
+                } else {
+                    boundary.available_left(0, height)
+                };
+                let default = (!boundary.has_top && !has_left).then_some(boundary.midpoint as u16);
                 p.inputs.push(Input {
                     source: Source::Intra {
                         block: rect,
@@ -225,7 +231,7 @@ pub(super) fn reconstruct(
                     reads,
                 });
             }
-            add(plane, rect, grid, &residual[component], capture);
+            add(plane, rect, grid, at.rows, &residual[component], capture);
             for &cell in &RASTER[n * step..(n + 1) * step] {
                 done[cell] = true;
             }
@@ -240,7 +246,7 @@ struct Boundary {
     left: [i32; 16],
     corner: Option<i32>,
     has_top: bool,
-    has_left: bool,
+    left_mask: u16,
 }
 
 fn smooth(a: i32, b: i32, c: i32) -> i32 {
@@ -261,20 +267,21 @@ impl Boundary {
         let mut top = [midpoint; 16];
         let mut left = [midpoint; 16];
         let corner = take(-1, -1, Role::Corner);
-        let mut has_top = false;
-        let mut has_left = false;
+        let mut top_count = 0;
+        let mut left_mask = 0;
         for i in 0..height {
             if i < size
                 && let Some(sample) = take(i as isize, -1, Role::Top)
             {
-                has_top = true;
+                top_count += 1;
                 top[i] = sample;
             }
             if let Some(sample) = take(-1, i as isize, Role::Left) {
-                has_left = true;
+                left_mask |= 1 << i;
                 left[i] = sample;
             }
         }
+        let has_top = top_count == size;
         if has_top && !chroma && size < 16 {
             for i in size..size * 2 {
                 top[i] = take(i as isize, -1, Role::Top).unwrap_or(top[size - 1]);
@@ -286,8 +293,15 @@ impl Boundary {
             left,
             corner,
             has_top,
-            has_left,
+            left_mask,
         }
+    }
+
+    // §8.3. An edge is usable for DC only when all of its samples
+    // are available. Chroma tests this separately per 4×4 region.
+    fn available_left(&self, y: usize, n: usize) -> bool {
+        let mask = ((1u32 << n) - 1) << y;
+        u32::from(self.left_mask) & mask == mask
     }
 
     fn smooth(&mut self) {
@@ -295,7 +309,11 @@ impl Boundary {
         let corner = self.corner;
         self.corner = corner.map(|v| {
             smooth(
-                if self.has_left { self.left[0] } else { v },
+                if self.available_left(0, 1) {
+                    self.left[0]
+                } else {
+                    v
+                },
                 v,
                 if self.has_top { self.top[0] } else { v },
             )
@@ -311,15 +329,16 @@ impl Boundary {
         if self.has_top {
             filter(&mut self.top);
         }
-        if self.has_left {
+        if self.available_left(0, 8) {
             filter(&mut self.left[..8]);
         }
     }
 
     fn dc(&self, x: usize, y: usize, n: usize) -> i32 {
         // Chroma off-diagonal 4×4 regions prefer a single adjacent side.
-        let use_top = self.has_top && (y == 0 || x != 0 || !self.has_left);
-        let use_left = self.has_left && (x == 0 || y != 0 || !self.has_top);
+        let left = self.available_left(y, n);
+        let use_top = self.has_top && (y == 0 || x != 0 || !left);
+        let use_left = left && (x == 0 || y != 0 || !self.has_top);
         let count = (i32::from(use_top) + i32::from(use_left)) * n as i32;
         if count == 0 {
             return self.midpoint;
@@ -353,7 +372,14 @@ impl Boundary {
         ]
     }
 
-    fn predict(&self, plane: &mut Plane, rect: Rect, mode: u8, chroma: bool) -> Result<()> {
+    fn predict(
+        &self,
+        plane: &mut Plane,
+        rect: Rect,
+        mode: u8,
+        chroma: bool,
+        rows: Rows,
+    ) -> Result<()> {
         let n = rect.width as usize;
         let height = rect.height as usize;
         let mode = if chroma {
@@ -363,9 +389,10 @@ impl Boundary {
         };
         let plane_mode = mode == 3 && (n == 16 || chroma);
         let both = plane_mode || matches!(mode, 4..=6);
-        if both && (!self.has_top || !self.has_left || self.corner.is_none())
+        let has_left = self.available_left(0, height);
+        if both && (!self.has_top || !has_left || self.corner.is_none())
             || !self.has_top && matches!(mode, 0 | 3 | 7)
-            || !self.has_left && matches!(mode, 1 | 8)
+            || !has_left && matches!(mode, 1 | 8)
         {
             return Err(Invalid("unavailable intra prediction neighbour"));
         }
@@ -387,7 +414,7 @@ impl Boundary {
             }
         }
         for y in 0..height {
-            let start = (rect.y as usize + y) * plane.width + rect.x as usize;
+            let start = rows.physical(rect.y as usize + y) * plane.width + rect.x as usize;
             for (x, out) in plane.samples[start..start + n].iter_mut().enumerate() {
                 *out = match mode {
                     0 => self.top[x],
@@ -452,5 +479,30 @@ fn forward(line: &[i32], x: usize, y: usize) -> i32 {
         avg(p(0), p(1))
     } else {
         smooth(p(0), p(1), p(2))
+    }
+}
+
+// With constrained intra prediction the macroblocks to the left can
+// differ in availability, including on successive lines of a frame block.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dc_requires_all_samples_of_the_selected_edge() {
+        let partial = Boundary::gather(4, 4, false, 128, &mut |_, y, role| match role {
+            Role::Left if y % 2 == 1 => Some(64),
+            _ => None,
+        });
+        assert_eq!(partial.dc(0, 0, 4), 128);
+        let chroma = Boundary::gather(8, 8, true, 128, &mut |_, y, role| match role {
+            Role::Left if y < 4 => Some(64),
+            Role::Top => Some(32),
+            _ => None,
+        });
+        assert_eq!(chroma.dc(0, 0, 4), 48);
+        assert_eq!(chroma.dc(4, 0, 4), 32);
+        assert_eq!(chroma.dc(0, 4, 4), 32);
+        assert_eq!(chroma.dc(4, 4, 4), 32);
     }
 }

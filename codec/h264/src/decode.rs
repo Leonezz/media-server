@@ -326,6 +326,7 @@ impl Decoder {
             pixels,
             video_signal,
             slices: infos,
+            field_chroma: geometry.field_chroma(&blocks),
             blocks: capture.blocks.then_some(blocks),
             sample,
         })

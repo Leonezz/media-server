@@ -43,6 +43,10 @@ pub struct DecodedPicture {
     pub slices: Vec<SliceInfo>,
     /// Raster order, including the coded padding outside the visible window.
     pub blocks: Option<Vec<Macroblock>>,
+    /// One flag per 16×32 luma pair in raster order for mixed-grid 4:2:0.
+    /// Kept even without the optional analysis map. A field pair uses
+    /// alternate chroma rows, a frame pair uses adjacent rows.
+    pub field_chroma: Option<Vec<bool>>,
     pub sample: Option<Sample>,
 }
 
@@ -160,6 +164,43 @@ impl Geometry {
         }
     }
 
+    /// Locate a coded luma sample in the retained raster map. A field
+    /// pair alternates members on successive display lines (§6.4.1).
+    pub fn macroblock_at(self, blocks: &[Macroblock], (x, y): (u32, u32)) -> Option<&Macroblock> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let slot = |row: u32| {
+            blocks.get(
+                (row as usize)
+                    .checked_mul(self.stride())?
+                    .checked_add(x as usize / 16)?,
+            )
+        };
+        let mb = slot(y / 16)?;
+        if mb.field_coded {
+            slot(y / 32 * 2 + y % 2)
+        } else {
+            Some(mb)
+        }
+    }
+
+    pub(super) fn field_chroma(self, blocks: &[Macroblock]) -> Option<Vec<bool>> {
+        if !self.mbaff
+            || self.chroma != ChromaFormatIdc::Chroma420
+            || !blocks.iter().any(|mb| mb.field_coded)
+        {
+            return None;
+        }
+        let width = self.stride();
+        Some(
+            blocks
+                .chunks_exact(width * 2)
+                .flat_map(|pair| pair[..width].iter().map(|mb| mb.field_coded))
+                .collect(),
+        )
+    }
+
     pub(super) fn stride(self) -> usize {
         self.width as usize / 16
     }
@@ -179,15 +220,76 @@ impl Geometry {
         (2 * (pair / width) + address % 2) * width + pair % width
     }
 
-    pub(super) fn origin(self, address: usize) -> [usize; 2] {
+    pub(super) fn origin(self, address: usize, field: bool) -> [usize; 2] {
         [
             16 * (address % self.stride()),
-            16 * (address / self.stride()),
+            16 * ((address / self.stride()) >> u8::from(field)),
         ]
     }
 }
 
-/// Per-component sampling in a frame-coded macroblock.
+/// Mapping between an AVC coding grid and its display lines. Apply this
+/// after chroma subsampling, independently on every component plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rows {
+    #[default]
+    Frame,
+    Top,
+    Bottom,
+}
+
+impl Rows {
+    pub(super) fn new(field: bool, row: usize) -> Self {
+        match (field, row % 2) {
+            (false, _) => Self::Frame,
+            (true, 0) => Self::Top,
+            _ => Self::Bottom,
+        }
+    }
+
+    pub fn field(self) -> bool {
+        self != Self::Frame
+    }
+
+    pub fn slot(self, index: u8) -> u8 {
+        index >> u8::from(self.field())
+    }
+
+    /// §8.2.4.2.5. List entries alternate same and opposite parity.
+    pub fn reference(self, index: u8) -> Self {
+        match (self, index % 2) {
+            (Self::Top, 1) => Self::Bottom,
+            (Self::Bottom, 1) => Self::Top,
+            _ => self,
+        }
+    }
+
+    pub(super) fn select(self, frame: i64, fields: [i64; 2]) -> i64 {
+        match self {
+            Self::Frame => frame,
+            Self::Top => fields[0],
+            Self::Bottom => fields[1],
+        }
+    }
+
+    pub(super) fn chroma_adjustment(self, index: u8) -> i32 {
+        match (self, self.reference(index)) {
+            (Self::Top, Self::Bottom) => -2,
+            (Self::Bottom, Self::Top) => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn physical(self, y: usize) -> usize {
+        match self {
+            Self::Frame => y,
+            Self::Top => 2 * y,
+            Self::Bottom => 2 * y + 1,
+        }
+    }
+}
+
+/// Per-component sampling in a macroblock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Grid {
     pub x: u8,
@@ -285,10 +387,10 @@ impl Plane {
         self.samples[y * self.width + x]
     }
 
-    pub(super) fn region(&self, rect: Rect) -> Vec<u16> {
+    pub(super) fn region(&self, rect: Rect, rows: Rows) -> Vec<u16> {
         let mut out = Vec::with_capacity((rect.width * rect.height) as usize);
         for y in rect.y..rect.y + rect.height {
-            let start = y as usize * self.width + rect.x as usize;
+            let start = rows.physical(y as usize) * self.width + rect.x as usize;
             out.extend_from_slice(&self.samples[start..start + rect.width as usize]);
         }
         out
@@ -370,6 +472,9 @@ impl Mode {
 pub struct Macroblock {
     /// CurrMbAddr, also used by the indexed syntax tree.
     pub address: u32,
+    /// A field pair occupies alternate sample lines in each component.
+    /// Even addresses own the top field, odd addresses the bottom field.
+    pub field_coded: bool,
     pub slice_index: u32,
     pub mode: Mode,
     /// Absent for skips. Raw syntax is kept separate from the effective mode.
@@ -388,9 +493,14 @@ pub struct Macroblock {
 }
 
 impl Macroblock {
+    pub fn rows(&self) -> Rows {
+        Rows::new(self.field_coded, self.address as usize)
+    }
+
     pub(super) fn new(slice_index: u32, address: u32) -> Self {
         Self {
             address,
+            field_coded: false,
             slice_index,
             mode: Mode::Skip,
             mb_type: None,

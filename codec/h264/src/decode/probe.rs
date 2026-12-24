@@ -2,7 +2,7 @@
 //! of arithmetic inputs are filled by the prediction and filtering kernels
 //! themselves, before any sample is overwritten.
 
-use super::{DecodeError::Invalid, Geometry, Motion, Pixels, Rect, Result};
+use super::{DecodeError::Invalid, Geometry, Motion, Pixels, Rect, Result, Rows};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -10,7 +10,12 @@ pub struct Sample {
     /// skip refers to the run that drove it. An entirely implicit arithmetic
     /// decision that retired no bits has no independent range.
     pub origin: Option<std::ops::Range<u64>>,
+    /// Physical luma coordinates, as supplied to Capture.
     pub point: (u32, u32),
+    /// The unit and reconstruction matrices use this coding grid. Reads
+    /// and in-loop filter edges identify the physical samples they touched.
+    pub rows: Rows,
+    pub address: u32,
     pub unit: Unit,
     pub planes: Vec<PlaneSample>,
 }
@@ -88,6 +93,7 @@ pub enum Rule {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Collocated {
+    pub rows: Rows,
     pub position: (u32, u32),
     pub motion: Option<(usize, Motion)>,
     pub reference_poc: Option<i64>,
@@ -215,6 +221,9 @@ pub enum Role {
 }
 
 pub(super) struct Probe {
+    pub display: (u32, u32),
+    pub rows: Rows,
+    pub address: Option<usize>,
     pub origin: Option<std::ops::Range<u64>>,
     pub point: (u32, u32),
     pub unit: Option<Unit>,
@@ -228,26 +237,54 @@ impl Probe {
         }
         let point = (x, y);
         let planes = (0..geometry.plane_count())
-            .map(|i| {
-                let grid = geometry.grid(i);
-                PlaneSample {
-                    point: (point.0 >> grid.x, point.1 >> grid.y),
-                    ..Default::default()
-                }
-            })
+            .map(|_| PlaneSample::default())
             .collect();
         Ok(Self {
             origin: None,
+            address: None,
+            display: point,
+            rows: Rows::Frame,
             point,
             unit: None,
             planes,
         })
     }
 
+    /// The upper member may be skipped and its row mapping remain
+    /// undecided until the lower member is read. Select only once both
+    /// the sample grid and the member of the pair are known.
+    pub fn select(
+        &mut self,
+        geometry: Geometry,
+        at: super::neighbours::Location<'_>,
+        address: usize,
+    ) -> bool {
+        let (x, y) = self.display;
+        let local_y = y >> u32::from(at.rows.field());
+        if at.rows.physical(local_y as usize) != y as usize
+            || !Rect::square(at.x, at.y, 16).contains((x, local_y))
+        {
+            return false;
+        }
+        self.address = Some(address);
+        self.rows = at.rows;
+        self.point = (x, local_y);
+        for (i, plane) in self.planes.iter_mut().enumerate() {
+            let grid = geometry.grid(i);
+            plane.point = (x >> grid.x, local_y >> grid.y);
+        }
+        true
+    }
+
     pub fn before_filter(&mut self, pixels: &Pixels) {
         for (p, plane) in self.planes.iter_mut().zip(&pixels.planes) {
             let (x, y) = p.point;
-            let crop = plane.crop;
+            let mut crop = plane.crop;
+            // MBAFF crop units contain a complete pair of rows on all planes.
+            if self.rows.field() {
+                crop.y /= 2;
+                crop.height /= 2;
+            }
             let n = crop.width.min(crop.height).min(8);
             let center =
                 |v: u32, start, extent| v.saturating_sub(n / 2).clamp(start, start + extent - n);
@@ -258,17 +295,19 @@ impl Probe {
                 height: n,
             };
             p.filter.rect = rect;
-            p.filter.before = plane.region(rect);
+            p.filter.before = plane.region(rect, self.rows);
         }
     }
 
     pub fn finish(mut self, pixels: &Pixels) -> Result<Sample> {
         for (p, plane) in self.planes.iter_mut().zip(&pixels.planes) {
-            p.filter.after = plane.region(p.filter.rect);
+            p.filter.after = plane.region(p.filter.rect, self.rows);
         }
         Ok(Sample {
             origin: self.origin,
-            point: self.point,
+            point: self.display,
+            rows: self.rows,
+            address: self.address.ok_or(Invalid("missing selected macroblock"))? as u32,
             unit: self
                 .unit
                 .ok_or(Invalid("missing selected prediction unit"))?,

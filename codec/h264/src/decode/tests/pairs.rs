@@ -181,7 +181,7 @@ fn bottom_signals_pair_mode_after_a_skipped_top_and_skip_runs_stop_at_pair_bound
 // Prefixes of independent JM 19.0 MbInterlace=1 streams. The first
 // macroblock is explicitly field coded in both entropy modes.
 #[test]
-fn field_pair_is_detected_before_prediction_and_does_not_publish_a_picture() {
+fn truncated_field_pair_does_not_publish_a_picture_or_keep_stale_references() {
     let key = stream(Bytes::from_static(CABAC));
     for (pps, nal) in [
         (
@@ -212,8 +212,14 @@ fn field_pair_is_detected_before_prediction_and_does_not_publish_a_picture() {
             .unwrap();
         let report = decoder.inspect(1, &slices, 0, Capture::default(), || false);
         assert!(
-            matches!(report.parsed,Err(DecodeError::Macroblock{slice:0,address:0,ref source})
-            if matches!(source.as_ref(),DecodeError::Unsupported("field-coded macroblock pair"))),
+            matches!(
+                report.parsed,
+                Err(DecodeError::Macroblock {
+                    slice: 0,
+                    address: 0,
+                    ..
+                })
+            ),
             "{:?}",
             report.parsed.err()
         );
@@ -227,7 +233,7 @@ fn field_pair_is_detected_before_prediction_and_does_not_publish_a_picture() {
             report
                 .tree
                 .find_by_path("body.symbols.macroblock[0].mb_type")
-                .is_none()
+                .is_some()
         );
         assert!(
             decoder
@@ -276,4 +282,235 @@ fn half_a_pair_or_an_out_of_bounds_first_map_unit_cannot_commit() {
         assert_eq!(decoder.tracker.reference_count(), 0);
         assert!(decoder.drain().is_empty());
     }
+}
+
+// JM 19.0, I picture, 64×64, QP 26. Disabled deblocking isolates the
+// field scan, spatial prediction and entropy contexts from the filter.
+// JM reconstruction and independent FFmpeg output agree byte for byte.
+#[test]
+fn field_pairs_reconstruct_in_their_own_sample_grid() {
+    for (data, hashes) in [
+        (
+            include_bytes!("../../../tests/fixtures/mbaff-field-cavlc.264").as_slice(),
+            [0x39f3dbbe1831b613, 0x5325adb304925c2b, 0x8e1e62937607f75b],
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/mbaff-field-cabac.264").as_slice(),
+            [0x468504f52934f42d, 0x0e5cbf46f89cdbdc, 0x44ee6b19d787268c],
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/mbaff-mixed-cabac.264").as_slice(),
+            [0x676ca2d4349ea834, 0x141f9da7340d1f47, 0x9369f4f0bcdf3ebb],
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/mbaff-mixed-cavlc.264").as_slice(),
+            [0xc0c1606583b547ff, 0x955642010c818f75, 0x85d8f159daecf2d0],
+        ),
+    ] {
+        let units = stream(Bytes::from_static(data));
+        let slices = units[0].slices();
+        let capture = Capture {
+            blocks: true,
+            point: None,
+        };
+        let plain = Decoder::default()
+            .decode(0, &slices, capture, || false)
+            .unwrap();
+        let report = Decoder::default().inspect(0, &slices, 0, capture, || false);
+        let frame = report.parsed.unwrap();
+        assert_eq!(frame.pixels, plain.pixels);
+        assert_eq!(frame.blocks, plain.blocks);
+        assert_eq!(frame.slices[0].filter.disable_idc, 1);
+        let tree = &report.tree;
+        assert!(tree.diagnostics.is_empty());
+        assert!(tree.omitted_ranges().is_empty());
+        let nal = slices[0].nal;
+        assert_eq!(tree.root().unwrap().span.byte_range(), 0..nal.len());
+        let blocks = frame.blocks.unwrap();
+        assert!(blocks.iter().any(|m| m.field_coded));
+        for pair in 0..8 {
+            let top = frame.pixels.geometry.raster_index(pair * 2);
+            let bot = frame.pixels.geometry.raster_index(pair * 2 + 1);
+            assert_eq!(blocks[top].field_coded, blocks[bot].field_coded);
+            let path = format!(
+                "body.symbols.macroblock[{}].mb_field_decoding_flag",
+                pair * 2
+            );
+            let field = blocks[top].field_coded;
+            if field {
+                for n in 0..2 {
+                    let mb = pair * 2 + n;
+                    let path = format!("body.symbols.macroblock[{mb}].mb_origin_y");
+                    let line = 32 * (pair / 4) + n;
+                    assert_eq!(
+                        tree.find_by_path(&path).unwrap().value,
+                        wire_codec::SyntaxValue::UInt(line as u64)
+                    );
+                }
+            }
+            if frame.slices[0].cabac {
+                let value = tree.find_by_path(&format!("{path}.value")).unwrap();
+                assert_eq!(value.value, wire_codec::SyntaxValue::Int(i64::from(field)));
+                let inc = u64::from(top % 4 != 0 && blocks[top - 1].field_coded)
+                    + u64::from(top >= 8 && blocks[top - 8].field_coded);
+                let ctx = tree.find_by_path(&format!("{path}.ctx_idx")).unwrap();
+                assert_eq!(ctx.value, wire_codec::SyntaxValue::UInt(70 + inc));
+            } else {
+                let node = tree.find_by_path(&format!("{path}.code_bit")).unwrap();
+                assert_eq!(node.value, wire_codec::SyntaxValue::Bool(field));
+                assert_eq!(node.span.effective_bits, 1);
+                assert_eq!(
+                    tree.node_at_bit(node.span.start),
+                    wire_codec::BitHit::Node(node.id)
+                );
+            }
+        }
+        if nal.ends_with(&[0, 0, 3]) {
+            let pos = wire_codec::BitPos::new(nal.len() as u32 - 1, 7);
+            assert!(matches!(
+                tree.node_at_bit(pos),
+                wire_codec::BitHit::EmulationPreventionByte { .. }
+            ));
+        }
+        assert_eq!(
+            visible_hashes(vec![0], BTreeMap::from([(0, frame.pixels)])),
+            hashes
+        );
+    }
+}
+
+// Mixed pairs, 12-bit 4:2:0 and 4:2:2 with temporal and spatial direct
+// prediction (JM 19.0). The last stream is 10-bit monochrome x264, BFF,
+// implicit weighting and two slices. Hashes are over displayed planes.
+#[test]
+fn field_motion_and_filter_probes_read_the_selected_parity() {
+    let mut methods = [false; 3];
+    let mut opposite = false;
+    for (data, count, hashes) in [
+        (
+            include_bytes!("../../../tests/fixtures/mbaff-direct-temporal.264").as_slice(),
+            7,
+            [0xcbf4082756d8d061, 0xdf4fc8019882459f, 0x32894478493504a8],
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/mbaff-direct-spatial.264").as_slice(),
+            7,
+            [0xd7bffcea9f7db89f, 0x937e843e3900a1cf, 0xa12507a6aadb8058],
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/mbaff-weighted.264").as_slice(),
+            13,
+            [0x1c7039609f428dc5, 0xcbf29ce484222325, 0xcbf29ce484222325],
+        ),
+    ] {
+        let units = stream(Bytes::from_static(data));
+        assert_eq!(units.len(), count);
+        let mut decoder = Decoder::default();
+        let mut pictures = BTreeMap::new();
+        let mut order = Vec::new();
+        let mut parities = [false; 2];
+        for (i, unit) in units.iter().enumerate() {
+            let before = decoder.clone();
+            let slices = unit.slices();
+            let capture = Capture {
+                blocks: true,
+                point: None,
+            };
+            let frame = decoder
+                .decode(i as u32, &slices, capture, || false)
+                .unwrap();
+            let g = frame.pixels.geometry;
+            // Probe one pair per picture. Exercise alternate fields and direct modes.
+            let blocks = frame.blocks.as_ref().unwrap();
+            let site = blocks
+                .iter()
+                .filter(|b| b.field_coded)
+                .flat_map(|b| b.cells.iter().enumerate().map(move |(i, c)| (b, i, c)))
+                .max_by_key(|(b, _, cell)| {
+                    let odd = cell.motion.iter().flatten().any(|m| m.index % 2 == 1);
+                    (!opposite && odd, cell.direct || b.mode == Mode::Direct, odd)
+                });
+            if let Some((pair, cell, _)) = site {
+                let first = pair.address & !1;
+                let [x, y] = g.origin(g.raster_index(first as usize), false);
+                for (n, rows) in [Rows::Top, Rows::Bottom].into_iter().enumerate() {
+                    let point = (
+                        (x + cell % 4 * 4 + 2) as u32,
+                        (y + cell / 4 * 8 + 6 + n) as u32,
+                    );
+                    let captured = before
+                        .clone()
+                        .decode(
+                            i as u32,
+                            &slices,
+                            Capture {
+                                point: Some(point),
+                                ..capture
+                            },
+                            || false,
+                        )
+                        .unwrap();
+                    assert_eq!(captured.pixels, frame.pixels);
+                    let probe = captured.sample.unwrap();
+                    assert_eq!(probe.point, point);
+                    assert_eq!(probe.address, first + n as u32);
+                    assert_eq!(probe.rows, rows);
+                    assert_eq!(
+                        g.macroblock_at(blocks, point).unwrap().address,
+                        probe.address
+                    );
+                    if g.chroma.subsampling() == Some((1, 1)) {
+                        assert!(frame.field_chroma.as_ref().unwrap()[first as usize / 2]);
+                    } else {
+                        assert!(frame.field_chroma.is_none());
+                    }
+                    let local = (point.0, point.1 / 2);
+                    assert!(probe.unit.rect.contains(local));
+                    methods[0] |= matches!(probe.unit.method, Method::SpatialDirect { .. });
+                    methods[1] |= probe.unit.method == Method::TemporalDirect;
+                    methods[2] |= matches!(probe.unit.weighting, Weighting::Implicit(_));
+                    let slice = blocks[g.raster_index(probe.address as usize)].slice_index;
+                    for (c, plane) in probe.planes.iter().enumerate() {
+                        let grid = g.grid(c);
+                        assert_eq!(plane.point, (local.0 >> grid.x, local.1 >> grid.y));
+                        assert!(plane.rect.contains(plane.point));
+                        let r = plane.filter.rect;
+                        assert!(r.contains(plane.point));
+                        for (k, &value) in plane.filter.after.iter().enumerate() {
+                            let x = r.x as usize + k % r.width as usize;
+                            let y = r.y as usize + k / r.width as usize;
+                            assert_eq!(value, frame.pixels.planes[c].at(x, 2 * y + n));
+                        }
+                        for input in &plane.inputs {
+                            if let Source::Inter {
+                                motion,
+                                picture,
+                                list,
+                                ..
+                            } = input.source
+                            {
+                                let refs = &frame.picture.slices[slice as usize].lists[list];
+                                assert_eq!(refs[usize::from(motion.index / 2)], Some(picture));
+                                let other = usize::from(motion.index % 2);
+                                assert!(!input.reads.is_empty());
+                                assert!(
+                                    input.reads.iter().all(|r| r.at.1 as usize % 2 == n ^ other)
+                                );
+                                opposite |= other == 1;
+                                parities[n] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            order.extend(frame.ready);
+            pictures.insert(frame.id, frame.pixels);
+        }
+        assert_eq!(parities, [true; 2]);
+        order.extend(decoder.drain());
+        assert_eq!(order.len(), count);
+        assert_eq!(visible_hashes(order, pictures), hashes);
+    }
+    assert_eq!(methods, [true; 3]);
+    assert!(opposite);
 }

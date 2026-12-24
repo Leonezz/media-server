@@ -1,9 +1,9 @@
-//! In-loop filtering of frame-coded macroblocks (H.264 §8.7). Edges are
+//! In-loop filtering of frame and field macroblocks (H.264 §8.7). Edges are
 //! visited in increasing CurrMbAddr order, vertical before horizontal. Each
 //! invocation snapshots its inputs before writing either side of the edge.
 
 use super::{
-    Filter, Input, Macroblock, Pixels, Plane, PlaneSample, Precision, Read, Result, Role,
+    Filter, Input, Macroblock, Pixels, Plane, PlaneSample, Precision, Read, Result, Role, Rows,
     SliceInfo, Source, check_cancelled, probe::Probe,
 };
 use crate::picture::Picture;
@@ -40,24 +40,30 @@ fn strength(
     q: &Macroblock,
     pi: usize,
     qi: usize,
-    outer: bool,
+    strong: bool,
 ) -> u8 {
     if p.mode.intra() || q.mode.intra() {
-        return if outer { 4 } else { 3 };
+        return if strong { 4 } else { 3 };
     }
     if nonzero(p, pi) || nonzero(q, qi) {
         return 2;
+    }
+    if p.field_coded != q.field_coded {
+        return 1;
     }
     // Slots in different slices need not identify the same picture. A B
     // edge is seamless if either pairing matches all pictures and vectors.
     let close = |a: usize, b: usize| match (p.cells[pi].motion[a], q.cells[qi].motion[b]) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let left = picture.slices[p.slice_index as usize].lists[a][usize::from(x.index)];
-            let right = picture.slices[q.slice_index as usize].lists[b][usize::from(y.index)];
+            let left = picture.slices[p.slice_index as usize].lists[a]
+                [usize::from(p.rows().slot(x.index))];
+            let right = picture.slices[q.slice_index as usize].lists[b]
+                [usize::from(q.rows().slot(y.index))];
             left == right
+                && p.rows().reference(x.index) == q.rows().reference(y.index)
                 && x.vector[0].abs_diff(y.vector[0]) < 4
-                && x.vector[1].abs_diff(y.vector[1]) < 4
+                && x.vector[1].abs_diff(y.vector[1]) < if p.field_coded { 2 } else { 4 }
         }
         _ => false,
     };
@@ -149,11 +155,16 @@ struct Lane {
     order: u64,
     vertical: bool,
     strength: u8,
+    field_step: bool,
 }
 
 impl Lane {
-    fn filter(&self, plane: &mut Plane, t: &Threshold, probe: Option<&mut PlaneSample>) {
-        let step = if self.vertical { 1 } else { plane.width };
+    fn filter(&self, plane: &mut Plane, t: &Threshold, probe: Option<(Rows, &mut PlaneSample)>) {
+        let step = if self.vertical {
+            1
+        } else {
+            plane.width << u8::from(self.field_step)
+        };
         let center = self.y * plane.width + self.x;
         let radius = if t.chroma { 2 } else { 4 };
         let indices = 4 - radius..4 + radius;
@@ -176,11 +187,11 @@ impl Lane {
         for i in 4 - reach..4 + reach {
             plane.samples[index(i)] = after[i] as u16;
         }
-        let Some(probe) = probe else {
+        let Some((rows, probe)) = probe else {
             return;
         };
         let (x, y) = probe.point;
-        let at = y as usize * plane.width + x as usize;
+        let at = rows.physical(y as usize) * plane.width + x as usize;
         let Some(chosen) = (4 - reach..4 + reach).find(|&i| index(i) == at) else {
             return;
         };
@@ -213,6 +224,228 @@ impl Lane {
     }
 }
 
+// A boundary may touch two different macroblocks on its p side.
+// Keep each side's QP, slice availability and strength together.
+#[derive(Clone, Copy)]
+enum Portion {
+    Whole,
+    // A frame macroblock meets a field pair on its left.
+    Alternate(usize),
+    // A field macroblock meets a frame pair on its left.
+    Half(usize),
+    // A frame pair below a field pair is filtered twice, one field at a time.
+    Horizontal(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Edge<'a> {
+    p: &'a Macroblock,
+    q: &'a Macroblock,
+    vertical: bool,
+    edge: usize,
+    portion: Portion,
+}
+
+impl<'a> Edge<'a> {
+    // §8.7. Return one invocation for an ordinary boundary or two
+    // ordered invocations when the adjoining macroblock pair is split.
+    fn parts(
+        blocks: &'a [Macroblock],
+        index: usize,
+        stride: usize,
+        vertical: bool,
+        edge: usize,
+    ) -> [Option<Self>; 2] {
+        let q = &blocks[index];
+        let row = index / stride;
+        let make = |slot: usize, portion| {
+            Some(Self {
+                p: &blocks[slot],
+                q,
+                vertical,
+                edge,
+                portion,
+            })
+        };
+        if edge != 0 {
+            return [make(index, Portion::Whole), None];
+        }
+        let top = index - (row % 2) * stride;
+        if vertical {
+            if index.is_multiple_of(stride) {
+                return [None; 2];
+            }
+            if blocks[index - 1].field_coded == q.field_coded {
+                return [make(index - 1, Portion::Whole), None];
+            }
+            return [0, 1].map(|n| {
+                make(
+                    top - 1 + n * stride,
+                    if q.field_coded {
+                        Portion::Half(n)
+                    } else {
+                        Portion::Alternate(n)
+                    },
+                )
+            });
+        }
+        if q.field_coded {
+            if top < 2 * stride {
+                return [None; 2];
+            }
+            let above = if blocks[top - stride].field_coded {
+                index - 2 * stride
+            } else {
+                top - stride
+            };
+            [make(above, Portion::Whole), None]
+        } else if row == 0 {
+            [None; 2]
+        } else if blocks[index - stride].field_coded {
+            [0, 1].map(|n| make(index - (2 - n) * stride, Portion::Horizontal(n)))
+        } else {
+            [make(index - stride, Portion::Whole), None]
+        }
+    }
+
+    fn strengths(self, picture: &Picture) -> [u8; 16] {
+        let Self {
+            p,
+            q,
+            edge,
+            vertical,
+            portion,
+        } = self;
+        let mut result = [0; 16];
+        let width = if matches!(portion, Portion::Half(_)) {
+            2
+        } else {
+            4
+        };
+        for (i, chunk) in result.chunks_exact_mut(width).enumerate() {
+            let lane = i * width;
+            let (pi, qi) = if vertical {
+                let qi = 4 * (lane / 4) + edge;
+                let pi = match portion {
+                    Portion::Half(_) => 4 * ((lane / 2) % 4) + 3,
+                    Portion::Alternate(_) => {
+                        4 * ((lane / 2 + 8 * (q.address as usize % 2)) / 4) + 3
+                    }
+                    _ if edge == 0 => qi + 3,
+                    _ => qi - 1,
+                };
+                (pi, qi)
+            } else {
+                let qi = 4 * edge + lane / 4;
+                (if edge == 0 { qi + 12 } else { qi - 4 }, qi)
+            };
+            let strong = edge == 0 && (vertical || !(p.field_coded || q.field_coded));
+            chunk.fill(strength(picture, p, q, pi, qi, strong));
+        }
+        result
+    }
+
+    fn owns(self, lane: usize, count: usize) -> bool {
+        match self.portion {
+            Portion::Alternate(n) => lane % 2 == n,
+            Portion::Half(n) => lane / (count / 2) == n,
+            _ => true,
+        }
+    }
+
+    fn filter(
+        self,
+        pixels: &mut Pixels,
+        settings: Filter,
+        picture: &Picture,
+        [x, origin_y]: [usize; 2],
+        mut probe: Option<&mut Probe>,
+    ) {
+        let Self {
+            p,
+            q,
+            edge,
+            vertical,
+            portion,
+        } = self;
+        let geometry = pixels.geometry;
+        let rows = q.rows();
+        let address = q.address as usize;
+        if settings.disable_idc == 2 && p.slice_index != q.slice_index {
+            return;
+        }
+        let strengths = self.strengths(picture);
+        if strengths == [0; 16] {
+            return;
+        }
+        let pass = if let Portion::Horizontal(n) = portion {
+            n
+        } else {
+            0
+        };
+        let field_step = q.field_coded || matches!(portion, Portion::Horizontal(_));
+        for (component, plane) in pixels.planes.iter_mut().enumerate() {
+            let grid = geometry.grid(component);
+            let (across, along) = if vertical {
+                (grid.x, grid.y)
+            } else {
+                (grid.y, grid.x)
+            };
+            // Retain every horizontal 4:2:2 chroma edge even if
+            // the corresponding luma block has an 8×8 transform.
+            let alternate = if grid.subsampled() {
+                across != 0
+            } else {
+                q.transform_8x8 == Some(true)
+            };
+            if alternate && edge % 2 == 1 {
+                continue;
+            }
+            let Some(t) = Threshold::new(
+                settings,
+                component,
+                p,
+                q,
+                geometry.precision(),
+                grid.subsampled(),
+            ) else {
+                continue;
+            };
+            let count = 16 >> along;
+            for lane in 0..count {
+                if !self.owns(lane, count) {
+                    continue;
+                }
+                // Chroma uses the co-sited luma strength from
+                // the same field (§8.7.2).
+                let bs = strengths[lane << along];
+                if bs == 0 {
+                    continue;
+                }
+                let rel = edge * (4 >> across);
+                let (dx, dy) = if vertical { (rel, lane) } else { (lane, rel) };
+                let invocation = Lane {
+                    x: (x >> grid.x) + dx,
+                    y: rows.physical((origin_y >> grid.y) + dy) + pass,
+                    vertical,
+                    field_step,
+                    strength: bs,
+                    order: (address * 256
+                        + usize::from(!vertical) * 128
+                        + edge * 32
+                        + pass * 16
+                        + lane) as u64,
+                };
+                invocation.filter(
+                    plane,
+                    &t,
+                    probe.as_mut().map(|p| (p.rows, &mut p.planes[component])),
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn picture(
     pixels: &mut Pixels,
     blocks: &[Macroblock],
@@ -232,83 +465,14 @@ pub(super) fn picture(
         if settings.disable_idc == 1 {
             continue;
         }
-        let [x, y] = geometry.origin(addr);
+        let origin = geometry.origin(addr, q.field_coded);
         for vertical in [true, false] {
-            let offset = if vertical { 1 } else { geometry.stride() };
             for edge in 0..4 {
-                if edge == 0 && (if vertical { x } else { y }) == 0 {
-                    continue;
-                }
-                let p = if edge == 0 { &blocks[addr - offset] } else { q };
-                if settings.disable_idc == 2 && p.slice_index != q.slice_index {
-                    continue;
-                }
-                let strengths: [u8; 4] = std::array::from_fn(|segment| {
-                    let qi = if vertical {
-                        segment * 4 + edge
-                    } else {
-                        edge * 4 + segment
-                    };
-                    let pi = if vertical {
-                        if edge == 0 { qi + 3 } else { qi - 1 }
-                    } else if edge == 0 {
-                        qi + 12
-                    } else {
-                        qi - 4
-                    };
-                    strength(picture, p, q, pi, qi, edge == 0)
-                });
-                if strengths == [0; 4] {
-                    continue;
-                }
-                for (component, plane) in pixels.planes.iter_mut().enumerate() {
-                    let grid = geometry.grid(component);
-                    let (across, along) = if vertical {
-                        (grid.x, grid.y)
-                    } else {
-                        (grid.y, grid.x)
-                    };
-                    // 4:2:2 retains all four horizontal chroma edges,
-                    // including when luma uses 8×8 transforms.
-                    let alternate = if !grid.subsampled() {
-                        q.transform_8x8 == Some(true)
-                    } else {
-                        across != 0
-                    };
-                    if alternate && edge % 2 == 1 {
-                        continue;
-                    }
-                    let Some(t) = Threshold::new(
-                        settings,
-                        component,
-                        p,
-                        q,
-                        geometry.precision(),
-                        grid.subsampled(),
-                    ) else {
-                        continue;
-                    };
-                    for lane in 0..(16 >> along) {
-                        let bs = strengths[lane >> (2 - along)];
-                        if bs == 0 {
-                            continue;
-                        }
-                        let rel = edge * (4 >> across);
-                        let (dx, dy) = if vertical { (rel, lane) } else { (lane, rel) };
-                        let invocation = Lane {
-                            x: (x >> grid.x) + dx,
-                            y: (y >> grid.y) + dy,
-                            vertical,
-                            strength: bs,
-                            order: (addr * 128 + usize::from(!vertical) * 64 + edge * 16 + lane)
-                                as u64,
-                        };
-                        invocation.filter(
-                            plane,
-                            &t,
-                            probe.as_mut().map(|p| &mut p.planes[component]),
-                        );
-                    }
+                for boundary in Edge::parts(blocks, addr, geometry.stride(), vertical, edge)
+                    .into_iter()
+                    .flatten()
+                {
+                    boundary.filter(pixels, settings, picture, origin, probe.as_deref_mut());
                 }
             }
         }

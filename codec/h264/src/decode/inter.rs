@@ -1,5 +1,5 @@
 //! Motion syntax, neighbouring predictors, reference selection and sample
-//! prediction for progressive P and B macroblocks (§§7.3.5, 8.4).
+//! prediction for P and B macroblocks (§§7.3.5, 8.4).
 
 mod compensate;
 mod motion;
@@ -8,7 +8,7 @@ mod partition;
 use wire_codec::BitCursor;
 
 use super::{
-    Cell, DecodeError::Invalid, Macroblock, Method, Mode, Motion, Pixels, Rect, Result, Unit,
+    Cell, DecodeError::Invalid, Macroblock, Method, Mode, Motion, Pixels, Rect, Result, Rows, Unit,
     entropy::Entropy, neighbours::Location, probe::Probe, reference::Store,
 };
 use crate::{picture::SliceReferences, slice::SliceHeader};
@@ -64,20 +64,46 @@ impl Part {
 }
 
 impl Inter<'_> {
-    fn cell(&self, mb: &Macroblock, ready: u16, x: isize, y: isize) -> Option<Cell> {
-        let index = y.rem_euclid(4) as usize * 4 + x.rem_euclid(4) as usize;
-        if (0..4).contains(&x) && (0..4).contains(&y) {
-            return (ready & (1 << index) != 0).then_some(mb.cells[index]);
+    fn cell(&self, mb: &Macroblock, ready: u16, x: isize, y: isize) -> Option<(Cell, Rows)> {
+        // Table 6-4 works on sample coordinates. In particular, the D
+        // fallback at yP-1 can belong to the opposite field from yP-4.
+        if (0..16).contains(&x) && (0..16).contains(&y) {
+            let index = y as usize / 4 * 4 + x as usize / 4;
+            return (ready & (1 << index) != 0).then_some((mb.cells[index], mb.rows()));
         }
-        Some(self.at.external(x, y, 4, 4)?.cells[index])
+        let (other, px, py) = self.at.locate(x, y, 16, 16)?;
+        let index = py / 4 * 4 + px / 4;
+        let mut cell = other.cells[index];
+        // §§8.4.1.3.2, 9.3.3.1.1.6–7. Neighbour motion lives in
+        // the neighbour's coding grid. Normalise it before prediction
+        // and before deriving ref_idx and mvd contexts.
+        if other.field_coded != mb.field_coded {
+            for m in cell.motion.iter_mut().flatten() {
+                if mb.field_coded {
+                    m.index *= 2;
+                    m.vector[1] /= 2;
+                    if let Some(delta) = &mut m.difference {
+                        delta[1] /= 2;
+                    }
+                } else {
+                    m.index /= 2;
+                    m.vector[1] = m.vector[1].wrapping_mul(2);
+                    if let Some(delta) = &mut m.difference {
+                        // The context only distinguishes magnitudes through 32.
+                        delta[1] = delta[1].saturating_mul(2);
+                    }
+                }
+            }
+        }
+        Some((cell, other.rows()))
     }
 
     fn adjacent(&self, mb: &Macroblock, p: Part) -> [Option<Cell>; 2] {
-        let x = p.x as isize;
-        let y = p.y as isize;
+        let x = 4 * p.x as isize;
+        let y = 4 * p.y as isize;
         [
-            self.cell(mb, u16::MAX, x - 1, y),
-            self.cell(mb, u16::MAX, x, y - 1),
+            self.cell(mb, u16::MAX, x - 1, y).map(|v| v.0),
+            self.cell(mb, u16::MAX, x, y - 1).map(|v| v.0),
         ]
     }
 

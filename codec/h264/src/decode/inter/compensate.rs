@@ -3,7 +3,7 @@
 
 use super::{Inter, Invalid, Motion, Pixels, Result, Unit, motion::distance};
 use crate::decode::{
-    EffectiveWeight, Input, Plane, Read, Role, Source, Weighting, probe::Probe,
+    EffectiveWeight, Input, Plane, Read, Role, Rows, Source, Weighting, probe::Probe,
     reference::Reference,
 };
 
@@ -18,7 +18,7 @@ impl Inter<'_> {
                     continue;
                 };
                 let flags = weights.lists[list]
-                    .get(usize::from(m.index))
+                    .get(usize::from(self.at.rows.slot(m.index)))
                     .ok_or(Invalid("prediction weight slot"))?;
                 effective[list] = Some(std::array::from_fn(|component| {
                     let denominator = if component == 0 {
@@ -46,16 +46,20 @@ impl Inter<'_> {
             }
             return Ok(Weighting::Explicit(effective));
         }
-        if let [Some((a, _)), Some((b, _))] = resolved
+        if let [Some((a, x)), Some((b, y))] = resolved
             && self.weighted_bipred_idc == 2
         {
             let w1 = if a.long_term || b.long_term {
                 32
             } else {
-                distance(self.poc, a, b)
-                    .map(|s| s.factor >> 2)
-                    .filter(|w| (-64..=128).contains(w))
-                    .unwrap_or(32)
+                distance(
+                    self.poc,
+                    a.order(self.at.rows.reference(x.index)),
+                    b.order(self.at.rows.reference(y.index)),
+                )
+                .map(|s| s.factor >> 2)
+                .filter(|w| (-64..=128).contains(w))
+                .unwrap_or(32)
             };
             return Ok(Weighting::Implicit([64 - w1, w1]));
         }
@@ -71,7 +75,9 @@ impl Inter<'_> {
         let mut resolved = [None; 2];
         for (list, m) in unit.motion.into_iter().enumerate() {
             if let Some(m) = m {
-                let reference = self.store.resolve(self.refs, list, m.index)?;
+                let reference = self
+                    .store
+                    .resolve(self.refs, list, self.at.rows.slot(m.index))?;
                 if reference.pixels.geometry.width != pixels.geometry.width
                     || reference.pixels.geometry.height != pixels.geometry.height
                     || reference.pixels.geometry.bit_depth != pixels.geometry.bit_depth
@@ -102,7 +108,12 @@ impl Inter<'_> {
                 item.map(|(reference, motion)| {
                     // Represent both axes in eighths for bilinear chroma.
                     // With 4:2:2, one vertical quarter-pel spans two eighths.
-                    let [x, y] = motion.vector.map(i32::from);
+                    let [x, mut y] = motion.vector.map(i32::from);
+                    // Table 8-10. Top and bottom 4:2:0 fields have
+                    // different chroma siting, even with zero luma motion.
+                    if grid.y == 1 {
+                        y += self.at.rows.chroma_adjustment(motion.index);
+                    }
                     let displacement =
                         [x << (precision - 2 - grid.x), y << (precision - 2 - grid.y)];
                     let base = displacement.map(|q| q >> precision);
@@ -123,6 +134,7 @@ impl Inter<'_> {
                         let mut reads = Vec::new();
                         let mut grid = Grid {
                             plane: &reference.pixels.planes[component],
+                            rows: self.at.rows.reference(motion.index),
                             x: x as i32 + base[0],
                             y: y as i32 + base[1],
                             reads: selected.then_some(&mut reads),
@@ -148,7 +160,7 @@ impl Inter<'_> {
                             });
                         }
                     }
-                    out.samples[y * out.width + x] =
+                    out.samples[self.at.rows.physical(y) * out.width + x] =
                         weights.combine(predictors, out.precision.max());
                 }
             }
@@ -194,6 +206,7 @@ impl Blend {
 
 struct Grid<'a> {
     plane: &'a Plane,
+    rows: Rows,
     x: i32,
     y: i32,
     reads: Option<&'a mut Vec<Read>>,
@@ -205,14 +218,21 @@ impl Grid<'_> {
     fn get(&mut self, dx: i32, dy: i32, role: Role) -> i32 {
         let requested = (self.x + dx, self.y + dy);
         let px = requested.0.clamp(0, self.plane.width as i32 - 1);
-        let py = requested.1.clamp(0, self.plane.height as i32 - 1);
-        let value = self.plane.at(px as usize, py as usize);
+        let height = self.plane.height >> u8::from(self.rows.field());
+        let py = requested.1.clamp(0, height as i32 - 1);
+        let line = self.rows.physical(py as usize);
+        let value = self.plane.at(px as usize, line);
         if let Some(reads) = &mut self.reads {
             reads.push(Read {
-                at: (px as u32, py as u32),
+                at: (px as u32, line as u32),
                 value,
                 role,
-                extended_from: ((px, py) != requested).then_some(requested),
+                extended_from: ((px, py) != requested).then(|| {
+                    (
+                        requested.0,
+                        (requested.1 << u8::from(self.rows.field())) + self.rows.physical(0) as i32,
+                    )
+                }),
             });
         }
         i32::from(value)
