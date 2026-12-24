@@ -80,7 +80,7 @@ impl Pull {
                     .map_err(|_| RelayError::MediaTimeout)??,
             );
             attempt.bound(publication.id());
-            let supports_feedback = matches!(self.remote, Source::Rtsp(_));
+            let supports_feedback = matches!(self.remote, Source::Rtsp(_) | Source::Whep(..));
             if !supports_feedback {
                 publication.ignore_control();
             }
@@ -113,6 +113,10 @@ impl Pull {
                     .client()
                     .pull_target(target.target.clone(), &mut sink, Some(&mut controls))
                     .await?;
+            }
+            Source::Whep(url, mode) => {
+                let client = crate::endpoint::webrtc_client(url, *mode);
+                Box::pin(client.pull_into_sink(url.as_str(), &mut sink, Some(controls))).await?;
             }
             Source::HttpFlv(url) => {
                 HttpFlvClient::<DefaultHttpBackend>::default()

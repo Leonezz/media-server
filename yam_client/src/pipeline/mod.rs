@@ -93,7 +93,7 @@ pub struct MediaSourceHandle {
     stop: CancellationToken,
     pub rx: mpsc::Receiver<MediaFrame>,
     pub task: JoinHandle<ClientResult<SourceReport>>,
-    pub keyframe_tx: Option<mpsc::UnboundedSender<Option<String>>>,
+    pub keyframe_tx: Option<mpsc::Sender<Option<String>>>,
 }
 
 pub(crate) enum SinkCompletion {

@@ -57,6 +57,9 @@ pub enum WebRtcClientError {
     #[error("no supported video or audio media tracks negotiated")]
     NoSupportedMediaTracks,
 
+    #[error("peer closed WebRTC transport during publication")]
+    PeerClosed,
+
     #[error("webrtc protocol error: {0}")]
     Protocol(String),
 
@@ -83,6 +86,7 @@ impl Diagnostic for WebRtcClientError {
             Self::RtpAdapter(e) => e.diagnostic_or("webrtc.rtp_adapter"),
             Self::MissingLocationHeader => reason!("webrtc.missing_location"),
             Self::NoSupportedMediaTracks => reason!("webrtc.no_tracks"),
+            Self::PeerClosed => reason!("webrtc.peer_closed"),
             Self::Protocol(_) => reason!("webrtc.protocol"),
             Self::Timeout(stage) => {
                 let phase = match *stage {

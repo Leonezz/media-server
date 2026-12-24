@@ -141,6 +141,50 @@ async fn pull_recovers_after_missing_source_and_disconnect_with_a_new_generation
 }
 
 #[tokio::test]
+async fn whip_rejects_aac_before_signaling_and_releases_the_subscription() {
+    let node = Node::new();
+    let publisher = node.publish("in").await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!(
+        "http://{}/whip?token=hidden",
+        listener.local_addr().unwrap()
+    );
+    let push = Push::try_with_options(
+        stream("in"),
+        &url,
+        EndpointOptions {
+            protocol: Some(Protocol::Whip),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let plan = RelayPlan::try_new(vec![("out".into(), Transfer::Push(push))]).unwrap();
+    let service = RelayService::new(node.center.clone(), plan);
+    let mut status = service.watch("out").unwrap();
+    let stop = CancellationToken::new();
+    feed_until(&publisher, async {
+        node.ready("in").await;
+        let check = async {
+            let state = wait(&mut status, JobPhase::Failed).await;
+            assert_eq!(state.last_error, Some("webrtc.unsupported_whip_audio"));
+            assert_eq!((state.attempts, state.retries), (1, 0));
+            assert_eq!(node.ready("in").await.subscriber_count, 0);
+            assert!(
+                timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(service.run_until(stop.clone()), check);
+        result.unwrap();
+    })
+    .await;
+    publisher.close().await.unwrap();
+    node.tasks.shutdown().await;
+}
+
+#[tokio::test]
 async fn authorization_failure_is_terminal_and_does_not_end_the_service() {
     let node = Node::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

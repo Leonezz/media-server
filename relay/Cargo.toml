@@ -29,3 +29,4 @@ rtmp-client = { workspace = true }
 rtsp-client = { workspace = true }
 stream-center = { workspace = true }
 stream-types = { workspace = true }
+webrtc-client = { workspace = true }

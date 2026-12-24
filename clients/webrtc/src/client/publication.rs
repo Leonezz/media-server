@@ -73,7 +73,10 @@ impl Media for Publication {
         if let WebRtcClientEvent::KeyframeRequested { rid, .. } = event
             && let Some(tx) = &self.spec.keyframe_request_tx
         {
-            let _ = tx.send(rid);
+            // Feedback is advisory. A full queue must not stall ICE or RTP.
+            if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(rid) {
+                self.spec.keyframe_request_tx = None;
+            }
         }
         Ok(())
     }
@@ -252,6 +255,33 @@ mod tests {
             },
         }
         .with_video_layer(Some(rid.into()))
+    }
+
+    #[test]
+    fn keyframe_feedback_is_bounded_and_optional_when_the_receiver_closes() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut publication = Publication::new(
+            WhipPublishSpec {
+                keyframe_request_tx: Some(tx),
+                ..Default::default()
+            },
+            vec![],
+            mpsc::channel(1).1,
+        );
+        let request = || WebRtcClientEvent::KeyframeRequested {
+            media_ssrc: 42,
+            rid: Some("low".into()),
+        };
+        publication.on_event(request()).unwrap();
+        publication.on_event(request()).unwrap();
+        assert_eq!(rx.try_recv().unwrap().as_deref(), Some("low"));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(rx);
+        publication.on_event(request()).unwrap();
+        assert!(publication.spec.keyframe_request_tx.is_none());
     }
 
     #[tokio::test]

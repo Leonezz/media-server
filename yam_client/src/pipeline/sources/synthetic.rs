@@ -335,7 +335,7 @@ pub fn spawn_synthetic_source(
     };
 
     let (tx, rx) = mpsc::channel(64);
-    let (keyframe_tx, mut keyframe_rx) = mpsc::unbounded_channel::<Option<String>>();
+    let (keyframe_tx, mut keyframe_rx) = mpsc::channel::<Option<String>>(16);
 
     let stop = cancel.child_token();
     let cancel = stop.clone();

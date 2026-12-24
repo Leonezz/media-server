@@ -117,7 +117,7 @@ pub struct WhipPublishSpec {
     pub simulcast_layers: Vec<WhipSimulcastLayerSpec>,
     pub audio_codec: Option<RtpAudioCodec>,
     /// Optional notification channel receiving `Some(rid)` or `None` whenever the server sends RTCP `PLI`/`FIR`.
-    pub keyframe_request_tx: Option<mpsc::UnboundedSender<Option<String>>>,
+    pub keyframe_request_tx: Option<mpsc::Sender<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -277,11 +277,24 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
     pub async fn push(
         &self,
         url: &str,
+        frame_rx: mpsc::Receiver<MediaFrame>,
+        control_rx: Option<mpsc::Receiver<ClientControl>>,
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
+        self.push_with_keyframe_notify(url, frame_rx, control_rx, None)
+            .await
+    }
+
+    /// Probe tracks as in [`Self::push`] and forward PLI/FIR without blocking media.
+    /// A full channel suppresses new requests until the consumer catches up.
+    pub async fn push_with_keyframe_notify(
+        &self,
+        url: &str,
         mut frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
+        keyframe_request_tx: Option<mpsc::Sender<Option<String>>>,
     ) -> WebRtcClientResult<WebRtcSessionReport> {
-        let _ = self.prepare_signaling(url)?;
-        let Some((spec, buffered)) = self
+        self.prepare_signaling(url)?;
+        let Some((mut spec, buffered)) = self
             .config
             .session
             .until_cancelled(publication::probe(&mut frame_rx, &mut control_rx))
@@ -289,6 +302,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         else {
             return Ok(WebRtcSessionReport::default());
         };
+        spec.keyframe_request_tx = keyframe_request_tx;
         self.run_session(url, Publication::new(spec, buffered, frame_rx), control_rx)
             .await
     }

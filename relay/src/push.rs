@@ -6,6 +6,7 @@ use cmaf_client::client::{CmafClient, CmafClientConfig};
 use media_core::MediaFrame;
 use rtmp_client::client::RtmpClient;
 use stream_center::{
+    control::StreamControl,
     events::{SubscribeRequest, Subscription},
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
@@ -61,12 +62,13 @@ impl Push {
         attempt.bound(subscription.publication().id);
         let (tx, rx) = mpsc::channel(1);
         let (commands, controls) = mpsc::channel(1);
+        let (feedback, requests) = mpsc::channel(1);
         let result = drive(
             Direction::Push,
             stop,
             commands,
-            self.send(rx, controls),
-            feed(&mut subscription, tx, attempt),
+            self.send(rx, controls, feedback),
+            feed(&mut subscription, tx, requests, attempt),
         )
         .await;
         attempt.release(result, subscription.close()).await
@@ -76,8 +78,19 @@ impl Push {
         &self,
         mut rx: mpsc::Receiver<MediaFrame>,
         mut controls: mpsc::Receiver<ClientControl>,
+        feedback: mpsc::Sender<Option<String>>,
     ) -> Result<(), RelayError> {
         match &self.remote {
+            Destination::Whip(url) => {
+                let client = crate::endpoint::webrtc_client(url, Default::default());
+                Box::pin(client.push_with_keyframe_notify(
+                    url.as_str(),
+                    rx,
+                    Some(controls),
+                    Some(feedback),
+                ))
+                .await?;
+            }
             Destination::Cmaf(url, method) => {
                 let ingest_method = match method {
                     CmafMethod::Post => HttpMethod::Post,
@@ -109,25 +122,42 @@ impl Push {
 async fn feed(
     subscription: &mut Subscription,
     tx: mpsc::Sender<MediaFrame>,
+    mut requests: mpsc::Receiver<Option<String>>,
     attempt: &mut Attempt,
 ) -> Result<(), RelayError> {
+    let mut warned = false;
+    let mut permit = None;
     loop {
-        let permit = timeout_at(attempt.deadline, tx.reserve())
-            .await
-            .map_err(|_| RelayError::MediaTimeout)?;
-        let Ok(permit) = permit else {
-            // The transport future owns the error. Its completion is joined by transfer().
-            return Ok(());
-        };
-        let Some(frame) = timeout_at(attempt.deadline, subscription.recv())
-            .await
-            .map_err(|_| RelayError::MediaTimeout)??
-        else {
-            return Ok(());
-        };
-        if Attempt::sample(&frame) {
-            attempt.accepted();
+        // Honor feedback even while waiting for the encoder or a slow peer.
+        // Feedback never renews the media deadline or consumes a frame.
+        tokio::select! {
+            _ = tokio::time::sleep_until(attempt.deadline) => return Err(RelayError::MediaTimeout),
+            Some(rid) = requests.recv() => {
+                let control = match rid {
+                    None => StreamControl::RequestKeyFrame,
+                    Some(layer_id) => StreamControl::RequestLayerKeyFrame { layer_id },
+                };
+                if let Err(error) = subscription.try_control(control) && !warned {
+                    yams_diagnostics::log_failure!(
+                        DEBUG, "relay.keyframe", &error, error.reason(),
+                        "source did not accept keyframe feedback",
+                        session_id = tracing::field::display(attempt.id)
+                    );
+                    warned = true;
+                }
+            }
+            reserved = tx.reserve(), if permit.is_none() => {
+                // The client future owns any transport error.
+                let Ok(slot) = reserved else { return Ok(()) };
+                permit = Some(slot);
+            }
+            frame = subscription.recv(), if permit.is_some() => {
+                let Some(frame) = frame? else { return Ok(()) };
+                if Attempt::sample(&frame) {
+                    attempt.accepted();
+                }
+                permit.take().expect("reserved before reading").send(frame);
+            }
         }
-        permit.send(frame);
     }
 }

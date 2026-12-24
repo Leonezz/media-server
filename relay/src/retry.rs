@@ -56,6 +56,7 @@ impl RelayError {
         use dash_client::errors::DashClientError as Dash;
         use hls_client::errors::HlsClientError as Hls;
         use httpfmp4_client::errors::HttpFmp4ClientError as Fmp4;
+        use webrtc_client::errors::WebRtcClientError as Rtc;
 
         match self {
             Self::Rtmp(Rtmp::ClientUtils(e))
@@ -64,12 +65,14 @@ impl RelayError {
             | Self::HttpFmp4(Fmp4::ClientUtils(e))
             | Self::Hls(Hls::ClientUtils(e))
             | Self::Dash(Dash::ClientUtils(e))
-            | Self::Cmaf(Cmaf::ClientUtils(e)) => transport(e),
+            | Self::Cmaf(Cmaf::ClientUtils(e))
+            | Self::WebRtc(Rtc::ClientUtils(e)) => transport(e),
             Self::HttpFlv(Flv::UnexpectedHttpStatus { status })
             | Self::HttpFmp4(Fmp4::UnexpectedHttpStatus { status })
             | Self::Hls(Hls::UnexpectedHttpStatus { status })
             | Self::Dash(Dash::UnexpectedHttpStatus { status })
-            | Self::Cmaf(Cmaf::UnexpectedHttpStatus { status }) => retry_status(*status),
+            | Self::Cmaf(Cmaf::UnexpectedHttpStatus { status })
+            | Self::WebRtc(Rtc::UnexpectedHttpStatus { status }) => retry_status(*status),
             Self::Rtsp(Rtsp::UnexpectedStatus { status, .. }) => retry_status(u16::from(*status)),
             Self::Rtmp(
                 Rtmp::Io(_)
@@ -94,6 +97,14 @@ impl RelayError {
             )
             | Self::Dash(Dash::ReadIdleTimeout(_) | Dash::MissingSegment { .. })
             | Self::Cmaf(Cmaf::WriteStallTimeout(_))
+            | Self::WebRtc(
+                Rtc::Io(_)
+                | Rtc::Write(_)
+                | Rtc::Dial(_)
+                | Rtc::Socket(_)
+                | Rtc::Timeout(_)
+                | Rtc::PeerClosed,
+            )
             | Self::Center(
                 Center::Busy
                 | Center::StreamNotFound(_)
@@ -142,5 +153,16 @@ mod tests {
         assert!(rejected("NetStream.Play.StreamNotFound").retryable());
         assert!(!rejected("NetStream.Play.Rejected").retryable());
         assert!(!RelayError::CloseTimeout.retryable());
+    }
+
+    #[test]
+    fn webrtc_transport_loss_retries_but_denials_and_incompatible_tracks_stop() {
+        use webrtc_client::errors::WebRtcClientError as Rtc;
+
+        assert!(RelayError::from(Rtc::PeerClosed).retryable());
+        assert!(RelayError::from(Rtc::Timeout("ICE consent expired")).retryable());
+        assert!(RelayError::from(Rtc::UnexpectedHttpStatus { status: 404 }).retryable());
+        assert!(!RelayError::from(Rtc::UnexpectedHttpStatus { status: 403 }).retryable());
+        assert!(!RelayError::from(Rtc::NoSupportedMediaTracks).retryable());
     }
 }

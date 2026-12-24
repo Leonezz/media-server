@@ -59,7 +59,7 @@ pub struct ProtocolPushConfig {
     pub simulcast: Vec<SimulcastSpec>,
     pub moq_underlay: MoqUnderlayChoice,
     pub moq_publish_mode: MoqPublishModeChoice,
-    pub keyframe_tx: Option<mpsc::UnboundedSender<Option<String>>>,
+    pub keyframe_tx: Option<mpsc::Sender<Option<String>>>,
 }
 
 pub fn spawn_protocol_push_sink(
@@ -160,7 +160,7 @@ pub fn spawn_protocol_push_sink(
                 let report = if cfg.simulcast.is_empty() && cfg.ice_restart_after.is_none() {
                     let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
                     let _stopper = spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
-                    client.push(&cfg.url, frame_rx, Some(ctrl_rx)).await?
+                    client.push_with_keyframe_notify(&cfg.url, frame_rx, Some(ctrl_rx), cfg.keyframe_tx).await?
                 } else {
                     let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
                     let _stopper = spawn_cancel_bridge(
@@ -244,25 +244,9 @@ pub fn spawn_protocol_push_sink(
                 let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let client = MoqClient::new(client_cfg).with_tap(tap);
-                let report = if let Some(upstream) = cfg.keyframe_tx {
-                    let (tx, mut rx) = mpsc::unbounded_channel();
-                    let forward = async move {
-                        while rx.recv().await.is_some() {
-                            // The source can reach EOF before the final publisher drain.
-                            if upstream.send(None).is_err() {
-                                break;
-                            }
-                        }
-                    };
-                    let push = client.push_with_keyframe_notify(&cfg.url, frame_rx, Some(ctrl_rx), Some(tx));
-                    tokio::pin!(push);
-                    tokio::select! {
-                        result = &mut push => result,
-                        () = forward => push.await,
-                    }?
-                } else {
-                    client.push(&cfg.url, frame_rx, Some(ctrl_rx)).await?
-                };
+                let report = client.push_with_keyframe_notify(
+                    &cfg.url, frame_rx, Some(ctrl_rx), cfg.keyframe_tx,
+                ).await?;
                 Ok(SinkReport {
                     kind: match cfg.protocol {
                         ProtocolKind::MoqWebTransport => "moq-wt-push".into(),

@@ -932,7 +932,7 @@ fn relay_http_directions_and_upload_options_are_validated_per_route() {
         let raw = serde_json::json!([job]).to_string();
         load(&[], &[("YAM_RELAY_JOBS", &raw)])
     };
-    for protocol in ["httpflv", "httpfmp4", "hls", "dash"] {
+    for protocol in ["httpflv", "httpfmp4", "hls", "dash", "whep"] {
         assert_eq!(cfg(protocol, "pull", None).unwrap().relays.len(), 1);
         assert!(cfg(protocol, "push", None).is_err());
         assert!(cfg(protocol, "pull", Some("post")).is_err());
@@ -942,4 +942,24 @@ fn relay_http_directions_and_upload_options_are_validated_per_route() {
     }
     assert!(cfg("cmaf", "pull", None).is_err());
     assert!(cfg("cmaf", "push", Some("get")).is_err());
+    assert_eq!(cfg("whip", "push", None).unwrap().relays.len(), 1);
+    assert!(cfg("whip", "pull", None).is_err());
+    assert!(cfg("whip", "push", Some("post")).is_err());
+}
+
+#[test]
+fn whep_offer_mode_only_applies_to_whep() {
+    let cfg = |protocol: &str, mode: &str| {
+        let raw = serde_json::json!([{
+            "id": "one", "protocol": protocol, "whep_mode": mode, "direction": "pull",
+            "url":"https://example.org/signed?key=hidden", "app":"live", "stream":"cam"
+        }])
+        .to_string();
+        load(&[], &[("YAM_RELAY_JOBS", &raw)])
+    };
+    for mode in ["client-offer", "server-offer"] {
+        assert_eq!(cfg("whep", mode).unwrap().relays.len(), 1);
+        assert!(cfg("hls", mode).is_err());
+    }
+    assert!(cfg("whep", "unknown").is_err());
 }

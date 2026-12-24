@@ -15,7 +15,7 @@ impl<T: WireTap> Session<'_, T> {
         &mut self,
         frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
-        keyframe_req_tx: Option<mpsc::UnboundedSender<()>>,
+        mut keyframe_req_tx: Option<mpsc::Sender<Option<String>>>,
     ) -> MoqClientResult<()> {
         let mut active_frame_rx = Some(frame_rx);
         let mut blocked_state = None;
@@ -26,8 +26,11 @@ impl<T: WireTap> Session<'_, T> {
             for ev in self.engine.poll_events() {
                 match ev {
                     MoqClientEngineEvent::KeyframeRequested => {
-                        if let Some(tx) = &keyframe_req_tx {
-                            let _ = tx.send(());
+                        // A pending request is enough. Never block the transport.
+                        if let Some(tx) = &keyframe_req_tx
+                            && let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(None)
+                        {
+                            keyframe_req_tx = None;
                         }
                     }
                     MoqClientEngineEvent::RequestRejected { code, .. } => {

@@ -379,13 +379,14 @@ impl<T: WireTap> MoqClient<T> {
     }
 
     /// Push live [`MediaFrame`]s with an optional callback channel notified whenever a subscriber/server
-    /// sends `REQUEST_UPDATE` (`NewGroupRequest`).
+    /// sends `REQUEST_UPDATE` (`NewGroupRequest`). MoQ requests have no RID.
+    /// A pending notification can coalesce later requests.
     pub async fn push_with_keyframe_notify(
         &self,
         url: &str,
         frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
-        keyframe_req_tx: Option<mpsc::UnboundedSender<()>>,
+        keyframe_req_tx: Option<mpsc::Sender<Option<String>>>,
     ) -> MoqClientResult<MoqSessionReport> {
         let target = MoqTargetUrl::parse(url)?;
         let setup_deadline = self.setup_deadline()?;

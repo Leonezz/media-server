@@ -331,9 +331,7 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
             }
             Ok(DriveEnd::EngineClosed(Some("dtls_close_notify"))) if playback => Ok(()),
             Ok(DriveEnd::EngineClosed(reason)) => Err(match reason {
-                Some("dtls_close_notify") => WebRtcClientError::Protocol(
-                    "peer closed WebRTC transport during publication".into(),
-                ),
+                Some("dtls_close_notify") => WebRtcClientError::PeerClosed,
                 Some("ice_establish_timeout") => WebRtcClientError::Timeout("ICE establishment"),
                 Some("ice_consent_expired") => WebRtcClientError::Timeout("ICE consent expired"),
                 other => WebRtcClientError::Protocol(format!(
@@ -1187,7 +1185,7 @@ mod tests {
                     )
                     .await
                     .expect_err("WHIP must reject early server dtls_close_notify");
-                assert!(matches!(err, WebRtcClientError::Protocol(_)));
+                assert!(matches!(err, WebRtcClientError::PeerClosed));
             } else {
                 let (frame_tx, mut frame_rx) = mpsc::channel(4);
                 let mut sink = client_utils::sink::TokioMpscMediaSink::new(frame_tx);
