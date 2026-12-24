@@ -56,6 +56,11 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             read: Read::Progressive(read_flv),
         },
         FormatReader {
+            signature: |b| b.starts_with(ogg_formats::CAPTURE_PATTERN),
+            extension: |e| matches!(e, "ogg" | "ogv" | "oga" | "ogx" | "opus" | "spx"),
+            ..FormatReader::new(OGG, ogg::read)
+        },
+        FormatReader {
             signature: matroska::signature,
             extension: |e| matches!(e, "mkv" | "mk3d" | "mka" | "mks" | "webm" | "weba"),
             ..FormatReader::new(MATROSKA, matroska::read)
@@ -172,6 +177,18 @@ fn looks_like_sdp(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ogg_capture_pattern_selects_a_recording_reader_with_or_without_an_extension() {
+        for file in [
+            None,
+            Some(Path::new("capture.opus")),
+            Some(Path::new("unknown.bin")),
+        ] {
+            let kind = detect_format(b"OggS\0\x02", file);
+            assert_eq!(kind.short_label(), "Ogg");
+        }
+    }
 
     #[test]
     fn matroska_recording_signature_precedes_raw_av1() {

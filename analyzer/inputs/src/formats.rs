@@ -54,6 +54,18 @@ pub const AV1_OBU: InputFormat = InputFormat::new(
         ..FormatProfile::new("AV1 OBU", "AV1")
     },
 );
+pub const OGG: InputFormat = InputFormat::new(
+    "Ogg",
+    &FormatProfile {
+        layout: RecordLayout::Frames,
+        boundary: RecordBoundary::Fragment,
+        extension: Some("ogg"),
+        clocks: Clocks::Presentation,
+        container_fields: &["serial_number", "sequence_number", "checksum_valid"],
+        presentation_fields: &["granule_position"],
+        ..FormatProfile::new("Ogg", "Ogg")
+    },
+);
 pub const MATROSKA: InputFormat = InputFormat::new(
     "Matroska",
     &FormatProfile {

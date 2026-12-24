@@ -24,6 +24,7 @@ pub mod flv;
 pub mod ivf;
 pub mod matroska;
 pub mod mp4;
+pub mod ogg;
 pub mod pcap;
 pub(crate) mod presentation;
 pub mod signaling;
@@ -46,6 +47,7 @@ pub struct ContainerConfigs {
     pub(crate) adts: adts::Index,
     pub(crate) audio_configs: imbl::HashMap<FrameId, crate::audio::IndexedAudioConfig>,
     pub(crate) matroska: matroska::Records,
+    pub(crate) ogg: ogg::Records,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
     pub(crate) pcap: pcap::PcapRecords,

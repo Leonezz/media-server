@@ -29,6 +29,7 @@ amf-formats.workspace = true
 id3-formats.workspace = true
 ivf-formats.workspace = true
 matroska-formats.workspace = true
+ogg-formats.workspace = true
 mp4-formats.workspace = true
 mp4-adapter.workspace = true
 rtp-adapter.workspace = true

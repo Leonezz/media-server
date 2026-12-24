@@ -109,6 +109,8 @@ impl Syntax {
             scope: SyntaxScope::Codec,
             role: if self.configuration {
                 RecordRole::Configuration
+            } else if self.target == targets::OPUS_TAGS {
+                RecordRole::Data
             } else {
                 RecordRole::Audio
             },
@@ -122,6 +124,8 @@ impl Syntax {
             badge: self.badge,
             role: if self.configuration {
                 UnitRole::Configuration
+            } else if self.target == targets::OPUS_TAGS {
+                UnitRole::Metadata
             } else {
                 UnitRole::Audio
             },
@@ -166,6 +170,16 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
     watches: &["id_syn_ele", "element_instance_tag"],
     contextual: Some(RawDataBlockUnit::is_contextual),
     trace: trace::<RawDataBlockUnit>,
+};
+const OPUS_TAGS: Syntax = Syntax {
+    kind: units::OPUS_TAGS,
+    target: targets::OPUS_TAGS,
+    label: "OpusTags",
+    badge: "OpusTags",
+    configuration: false,
+    watches: &["vendor", "user_comment_list_length"],
+    contextual: None,
+    trace: trace::<codec_opus::tags::OpusTagsPacket>,
 };
 const OPUS_HEAD: Syntax = Syntax {
     kind: units::OPUS_HEAD,
@@ -636,11 +650,13 @@ pub(crate) fn identify(codec: AudioCodecCommon) -> CodecKind {
 }
 
 fn syntaxes() -> impl Iterator<Item = &'static Syntax> {
-    std::iter::once(&ADTS).chain(BUILTINS.iter().flat_map(|b| {
-        [b.sample, b.mp4_config, b.flv.as_ref().map(|flv| flv.header)]
-            .into_iter()
-            .flatten()
-    }))
+    [&ADTS, &OPUS_TAGS]
+        .into_iter()
+        .chain(BUILTINS.iter().flat_map(|b| {
+            [b.sample, b.mp4_config, b.flv.as_ref().map(|flv| flv.header)]
+                .into_iter()
+                .flatten()
+        }))
 }
 
 pub(crate) fn contextual_unit(node: &wire_codec::SyntaxNode) -> Option<SubUnitKind> {

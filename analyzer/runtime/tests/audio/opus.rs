@@ -132,7 +132,47 @@ fn matroska_lace_preserves_multistream_sources_and_trims_priming_and_padding_onc
     let mut bytes = webm_header();
     bytes.extend(element(&[0xa0], &block));
     let s = analyzer_inputs::Inputs::from_bytes("opus.webm", bytes.into(), None).unwrap();
-    let ids = [FrameId(1), FrameId(2), FrameId(3)];
+    assert_multistream_window(&s, [FrameId(1), FrameId(2), FrameId(3)]);
+}
+
+#[test]
+fn ogg_granule_trim_matches_the_same_multistream_webm_packets() {
+    fn page(n: u32, flags: u8, granule: u64, packets: &[&[u8]]) -> Vec<u8> {
+        let mut data = b"OggS\0".to_vec();
+        data.push(flags);
+        data.extend(granule.to_le_bytes());
+        data.extend(7_u32.to_le_bytes());
+        data.extend(n.to_le_bytes());
+        data.extend([0, 0, 0, 0, packets.len() as u8]);
+        for packet in packets {
+            assert!(packet.len() < 255);
+            data.push(packet.len() as u8);
+        }
+        data.extend(packets.concat());
+        let mut checksum = 0_u32;
+        for b in &data {
+            checksum ^= u32::from(*b) << 24;
+            for _ in 0..8 {
+                checksum = (checksum << 1) ^ ((checksum >> 31) * 0x04c11db7);
+            }
+        }
+        data[22..26].copy_from_slice(&checksum.to_le_bytes());
+        data
+    }
+    let mut opus = b"OpusHead\x01\x06\x38\x01\x44\xac\0\0\0\xfd".to_vec();
+    opus.extend_from_slice(&SURROUND[10..]);
+    let file = [
+        page(0, 2, 0, &[&opus]),
+        page(1, 0, 0, &[b"OpusTags\x01\0\0\0v\0\0\0\0"]),
+        page(2, 0, 240, &PACKETS[..1]),
+        page(3, 4, 672, &PACKETS[1..]),
+    ]
+    .concat();
+    let s = analyzer_inputs::Inputs::from_bytes("sample.opus", file.into(), None).unwrap();
+    assert_multistream_window(&s, [FrameId(2), FrameId(3), FrameId(4)]);
+}
+
+fn assert_multistream_window(s: &AnalysisSession, ids: [FrameId; 3]) {
     let projection = s.queries().container().unwrap();
     let mut decoder = playback().audio();
     let mut samples = Vec::new();
@@ -145,15 +185,14 @@ fn matroska_lace_preserves_multistream_sources_and_trims_priming_and_padding_onc
             Some([0..0, 72..240, 0..192][i].clone())
         );
         let pcm = decoder
-            .decode_request(&s, id, AudioPurpose::Pcm, &mut || false)
+            .decode_request(s, id, AudioPurpose::Pcm, &mut || false)
             .unwrap();
         assert_eq!(pcm.layout.len(), 6);
         assert_eq!(pcm.samples.len(), 240 * 6);
         samples.extend(pcm.samples);
     }
-    assert_contextual_streams(&s, ids[2], &[0, 26, 55, 69, 82]);
-    let context =
-        analyze_audio_context(playback(), &s, ids[2], 1, &AtomicBool::new(false)).unwrap();
+    assert_contextual_streams(s, ids[2], &[0, 26, 55, 69, 82]);
+    let context = analyze_audio_context(playback(), s, ids[2], 1, &AtomicBool::new(false)).unwrap();
     assert_eq!(context.start_us, 0);
     assert_eq!(context.skipped, 0);
     assert_eq!(context.samples(), 360);
