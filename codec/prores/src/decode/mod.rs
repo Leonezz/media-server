@@ -1,0 +1,221 @@
+//! Bounded in-process ProRes reconstruction. No state is shared between
+//! frames. The caller owns the output and may interrupt at slice boundaries.
+mod alpha;
+mod coefficients;
+mod transform;
+
+use bytes::Bytes;
+use wire_codec::{BitCursor, ByteReader, FieldSpec, ScopeSpec, WireCodecError, WireDecodeWith};
+
+use crate::{
+    Alpha, Chroma, Component, Field, ProResError, ProResFrame, Slice,
+    error::{bounded, invalid},
+};
+use transform::Transform;
+
+pub use alpha::{AlphaLayout, AlphaSamples};
+pub use coefficients::{BlockLayout, Coefficients};
+
+const MAX_PIXELS: usize = 8192 * 4320;
+
+#[derive(Debug)]
+pub struct DecodedFrame {
+    /// Includes color description and field order. Fields are woven into
+    /// frame coordinates without spatial or temporal interpolation.
+    pub frame: ProResFrame,
+    /// Color planes are tightly packed, 10-bit for 4:2:2 and 12-bit for 4:4:4.
+    pub bit_depth: u8,
+    pub y: Vec<u16>,
+    pub cb: Vec<u16>,
+    pub cr: Vec<u16>,
+    /// Original lossless values at the depth specified by the frame header.
+    pub alpha: Option<Vec<u16>>,
+}
+
+/// Decode one complete compressed frame. An error or cancellation never
+/// returns a partially reconstructed picture.
+pub fn decode(
+    raw: Bytes,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<DecodedFrame, ProResError> {
+    if cancelled() {
+        return Err(ProResError::Cancelled);
+    }
+    let mut reader = ByteReader::from_bytes(raw.clone());
+    let frame = ProResFrame::read_with(&mut reader, |h| {
+        let pixels = usize::from(h.horizontal_size) * usize::from(h.vertical_size);
+        bounded("decoded pixels", pixels, MAX_PIXELS)
+    })?;
+    if reader.remaining() != 0 {
+        return Err(WireCodecError::TrailingBytes(reader.remaining()).into());
+    }
+    let h = &frame.header;
+    let width = usize::from(h.horizontal_size);
+    let height = usize::from(h.vertical_size);
+    let pixels = width * height;
+    let (bit_depth, chroma_width, chroma) = match h.chroma {
+        Chroma::Yuv422 => (10, width.div_ceil(2), Plane::Chroma422),
+        Chroma::Yuv444 => (12, width, Plane::Chroma444),
+    };
+    if cancelled() {
+        return Err(ProResError::Cancelled);
+    }
+    let transform = Transform::new(bit_depth);
+    let mut y = vec![0; pixels];
+    let neutral = 1u16 << (bit_depth - 1);
+    let mut cb = vec![neutral; chroma_width * height];
+    let mut cr = vec![neutral; chroma_width * height];
+    let mut alpha = (h.alpha != Alpha::None).then(|| vec![0; pixels]);
+    for picture in &frame.pictures {
+        for slice in &picture.slices {
+            if cancelled() {
+                return Err(ProResError::Cancelled);
+            }
+            let region = Region {
+                slice,
+                field: picture.field,
+                raw: &raw,
+                transform: &transform,
+                height: usize::from(picture.height),
+            };
+            region.color(slice.luma, &mut y, width, &h.luma_matrix, Plane::Luma)?;
+            if !slice.cb.range().is_empty() {
+                region.color(slice.cb, &mut cb, chroma_width, &h.chroma_matrix, chroma)?;
+                region.color(slice.cr, &mut cr, chroma_width, &h.chroma_matrix, chroma)?;
+            }
+            if let (Some(part), Some(dest)) = (slice.alpha, &mut alpha) {
+                region.alpha(part, dest, width, h.alpha)?;
+            }
+        }
+    }
+    Ok(DecodedFrame {
+        frame,
+        bit_depth,
+        y,
+        cb,
+        cr,
+        alpha,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Plane {
+    Luma,
+    Chroma422,
+    Chroma444,
+}
+
+impl Plane {
+    fn blocks(self) -> usize {
+        match self {
+            Self::Chroma422 => 2,
+            _ => 4,
+        }
+    }
+    /// In 4:4:4 the two chroma blocks in a column precede the next
+    /// column. Luma is always in row-major order (figures 6–8).
+    fn position(self, i: usize) -> (usize, usize) {
+        match self {
+            Self::Luma => ((i / 4) * 2 + i % 2, (i / 2) % 2),
+            Self::Chroma422 => (i / 2, i % 2),
+            Self::Chroma444 => ((i / 4) * 2 + (i / 2) % 2, i % 2),
+        }
+    }
+}
+
+struct Region<'a> {
+    slice: &'a Slice,
+    field: Field,
+    height: usize,
+    raw: &'a Bytes,
+    transform: &'a Transform,
+}
+
+impl Region<'_> {
+    fn line(&self, row: usize) -> usize {
+        match self.field {
+            Field::Progressive => row,
+            Field::Top => 2 * row,
+            Field::Bottom => 2 * row + 1,
+        }
+    }
+
+    fn color(
+        &self,
+        part: Component,
+        dst: &mut [u16],
+        width: usize,
+        weights: &[u8; 64],
+        plane: Plane,
+    ) -> Result<(), ProResError> {
+        let layout = BlockLayout {
+            field: self.field,
+            blocks: self.slice.width_in_mb * plane.blocks() as u8,
+        };
+        let data = Coefficients::decode_with_exact(self.raw.slice(part.range()), layout)
+            .map_err(|e| partition(part, e))?;
+        let left = usize::from(self.slice.mb_x) * plane.blocks() * 4;
+        for (i, block) in data.blocks.iter().enumerate() {
+            let (bx, by) = plane.position(i);
+            let x = left + bx * 8;
+            let y = usize::from(self.slice.mb_y) * 16 + by * 8;
+            if x >= width || y >= self.height {
+                continue;
+            }
+            let values = self
+                .transform
+                .block(block, weights, self.slice.quantization_index);
+            let count = 8.min(width - x);
+            for (j, row) in values.iter().take(self.height - y).enumerate() {
+                let start = self.line(y + j) * width + x;
+                dst[start..start + count].copy_from_slice(&row[..count]);
+            }
+        }
+        Ok(())
+    }
+
+    fn alpha(
+        &self,
+        part: Component,
+        dst: &mut [u16],
+        width: usize,
+        depth: Alpha,
+    ) -> Result<(), ProResError> {
+        let left = usize::from(self.slice.mb_x) * 16;
+        let top = usize::from(self.slice.mb_y) * 16;
+        let stride = usize::from(self.slice.width_in_mb) * 16;
+        let rows = (self.height - top).min(16) as u8;
+        let data = AlphaSamples::decode_with_exact(
+            self.raw.slice(part.range()),
+            AlphaLayout::slice(depth, self.slice.width_in_mb, rows)?,
+        )
+        .map_err(|e| partition(part, e))?;
+        let count = stride.min(width - left);
+        for (j, row) in data.samples.chunks_exact(stride).enumerate() {
+            let start = self.line(top + j) * width + left;
+            dst[start..start + count].copy_from_slice(&row[..count]);
+        }
+        Ok(())
+    }
+}
+
+fn partition(part: Component, source: ProResError) -> ProResError {
+    ProResError::Partition {
+        offset: part.range().start,
+        source: Box::new(source),
+    }
+}
+
+fn align(b: &mut impl BitCursor, scope: ScopeSpec, zero: FieldSpec) -> Result<(), ProResError> {
+    let mut i = 0;
+    while !b.is_byte_aligned() {
+        b.scope_indexed(scope, i, |b| {
+            if b.bit(zero)? {
+                return Err(b.field_error(zero, invalid("zero_bit", 1u8)));
+            }
+            Ok::<_, ProResError>(())
+        })?;
+        i += 1;
+    }
+    Ok(())
+}
