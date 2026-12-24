@@ -199,8 +199,12 @@ flowchart TD
    the signed millisecond offset to DTS so the tree, presentation lanes and time
    lookup agree even when PTS precedes DTS.
    The [Matroska reader](inputs/src/ingest/matroska.rs) inventories elements and
-   tracks before indexing blocks. Each lace has its own source range and
-   configuration. A block's signed PTS may precede zero and supplies no DTS.
+   tracks before indexing blocks. Each packet in a lace has its own source
+   range and configuration. A block's signed PTS may precede zero and supplies
+   no DTS. The [block clock](inputs/src/ingest/matroska/time.rs) uses audio
+   sample counts to locate successive packets and carries fractional
+   nanoseconds across boundaries. BlockDuration supplies the end of the block.
+   A packet with no known clock can use a share of the declared duration.
    Visibility flags affect presentation only. Opus priming and end padding
    constrain playback windows while the decoder retains its packet history.
    The [Ogg reader](inputs/src/ingest/ogg.rs) checks each physical page
@@ -245,6 +249,12 @@ flowchart TD
   `reconstruction_record` for a slice and `continuation_of` for a record
   that solely completes an earlier picture. Reference scans count the pair
   once. A hidden reconstruction still has its own dependencies.
+  For HEVC, the [picture index](inputs/src/index/references.rs) selects the PPS
+  at the first base-layer slice. The [track summary](inputs/src/index/video.rs)
+  and native reconstruction use that same snapshot. An externally supplied
+  base layer limits preview even if a later picture is self-contained.
+  Enhancement-only samples keep their physical records and contribute no
+  base-layer presentation.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range
