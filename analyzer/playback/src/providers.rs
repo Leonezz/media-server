@@ -121,6 +121,9 @@ pub enum VideoProbes {
 pub struct VideoProvider {
     pub probes: VideoProbes,
     pub inspect_unit: Option<UnitInspector>,
+    /// Reject only configurations known to be unsupported from indexed
+    /// headers. Missing or damaged input still needs a real decode diagnostic.
+    pub accepts_configuration: Option<fn(&AnalysisSession, &analyzer_core::MediaFrame) -> bool>,
     pub codec: CodecId,
     pub create: fn() -> Box<dyn VideoBackend>,
 }
@@ -477,6 +480,7 @@ mod tests {
     const VIDEO: VideoProvider = VideoProvider {
         probes: VideoProbes::PreviewOnly,
         inspect_unit: None,
+        accepts_configuration: None,
         codec: CODEC,
         create: || panic!("factory must not run at registration"),
     };

@@ -116,10 +116,23 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
         return Availability::MissingPrerequisite;
     };
     let status = track_status(s, track, operation);
-    if status != Availability::Available || frame.codec == track.codec {
-        return status;
+    let status = if status == Availability::Available && frame.codec != track.codec {
+        provider(track.kind, &frame.codec, operation)
+    } else {
+        status
+    };
+    #[cfg(feature = "deep-analysis")]
+    if status == Availability::Available
+        && let Some(check) = frame
+            .codec
+            .id()
+            .and_then(|id| analyzer_decode::playback().video_provider(id))
+            .and_then(|provider| provider.accepts_configuration)
+        && !check(s, frame)
+    {
+        return Availability::UnsupportedConfiguration;
     }
-    provider(track.kind, &frame.codec, operation)
+    status
 }
 
 pub fn decode_status(s: &AnalysisSession, frame: &MediaFrame) -> Availability {

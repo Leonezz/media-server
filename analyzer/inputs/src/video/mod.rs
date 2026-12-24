@@ -6,7 +6,7 @@ mod demuxed;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 mod nal;
 pub(crate) use nal::NAL_WATCHES;
-pub use nal::{AvcUnit, avc_units, supports_avc_preview_format};
+pub use nal::{AvcUnit, avc_units};
 #[cfg(test)]
 mod tests;
 mod vp;

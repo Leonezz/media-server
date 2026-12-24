@@ -51,6 +51,54 @@ fn indexed_slice(unit: &SubUnit) -> bool {
     )
 }
 
+fn primary_slice(kind: NALUType) -> bool {
+    matches!(kind, NALUType::NonIDRSlice | NALUType::IDRSlice)
+}
+
+/// Use the snapshot at each indexed NAL. Reassembled slices can lack a
+/// physical unit. Leave those to the decoder instead of assembling them twice.
+fn check_indexed(session: &AnalysisSession, frame: &MediaFrame) -> Result<bool, VideoIssue> {
+    use decode::DecodeError;
+    let mut count = 0;
+    for &id in &frame.sub_units {
+        let Some(unit) = session.sub_unit(id) else {
+            return Err("Missing indexed AVC unit".into());
+        };
+        let SubUnitKind::Tagged {
+            schema: analyzer_inputs::units::H264_NALU,
+            code,
+        } = unit.kind
+        else {
+            continue;
+        };
+        let kind = NALUType::from_header_byte(code);
+        if !kind.is_vcl() {
+            continue;
+        }
+        if !primary_slice(kind) {
+            return Ok(false);
+        }
+        count += 1;
+        if count > decode::MAX_SLICES {
+            return Err(DecodeError::Limit("slice count").into());
+        }
+        let parameters = session
+            .avc_parameter_sets(id)
+            .ok_or(DecodeError::Invalid("missing parameter sets"))?;
+        let nal = session.source.slice(unit.byte_range.clone())?;
+        match (Slice { nal, parameters }).check_configuration() {
+            Ok(()) => {}
+            Err(DecodeError::Unsupported(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn accepts_configuration(session: &AnalysisSession, frame: &MediaFrame) -> bool {
+    !matches!(check_indexed(session, frame), Ok(false))
+}
+
 impl Native {
     fn input<'a>(
         session: &'a AnalysisSession,
@@ -73,7 +121,7 @@ impl Native {
             if !kind.is_vcl() {
                 continue;
             }
-            if !matches!(kind, NALUType::NonIDRSlice | NALUType::IDRSlice) {
+            if !primary_slice(kind) {
                 return Err("Unsupported AVC slice partition or extension".into());
             }
             if slices.len() == decode::MAX_SLICES {
@@ -155,25 +203,7 @@ impl PictureDecoder for AvcDecoder {
         {
             return false;
         }
-        let Some(slice) = frame
-            .sub_units
-            .iter()
-            .filter_map(|&id| session.sub_unit(id))
-            .find(|unit| indexed_slice(unit))
-        else {
-            // A reassembled slice can lack a physical ID. Do not assemble
-            // the whole picture twice just to answer a scheduling query.
-            return true;
-        };
-        let Some(parameters) = session.avc_parameter_sets(slice.id) else {
-            return false;
-        };
-        let Ok(bytes) = session.source.slice(slice.byte_range.clone()) else {
-            return false;
-        };
-        parameters
-            .parse_slice(bytes)
-            .is_ok_and(|(_, sps)| analyzer_inputs::supports_avc_preview_format(sps))
+        matches!(check_indexed(session, frame), Ok(true))
     }
 
     fn decode(

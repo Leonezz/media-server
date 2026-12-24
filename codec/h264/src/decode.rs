@@ -127,6 +127,17 @@ fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<He
     Ok(Header { syntax, pps, sps })
 }
 
+impl Slice<'_> {
+    /// Check the tools and picture format selected by this slice without
+    /// allocating a picture, consuming entropy data or changing the DPB.
+    pub fn check_configuration(self) -> Result<()> {
+        let (syntax, sps) = self.parameters.parse_slice(self.nal)?;
+        resolve(self, syntax, sps)?;
+        Geometry::from_sps(sps)?;
+        Ok(())
+    }
+}
+
 fn check_cancelled(cancel: &mut dyn FnMut() -> bool) -> Result<()> {
     if cancel() {
         Err(DecodeError::Cancelled)
