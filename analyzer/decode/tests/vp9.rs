@@ -999,7 +999,7 @@ fn mp4_accepts_profile_one_but_rejects_a_disagreeing_chroma_declaration() {
     let mut data = include_bytes!("vp9-422.mp4").to_vec();
     let open_mp4 = |data: Vec<u8>| Inputs::from_bytes("video.mp4", data.into(), None).unwrap();
     let s = open_mp4(data.clone());
-    assert!(playback().can_preview(&s.tracks[0]));
+    assert!(playback().can_preview(&s, s.tracks[0].id));
     let id = s.frames.last().unwrap().id;
     let mut cursor = playback().video();
     assert!(cursor.supports_thumbnail(&s, id));

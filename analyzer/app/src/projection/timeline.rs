@@ -150,7 +150,15 @@ impl TimelineModel {
         );
         let time = media.then(|| session.frame_time(frame.id)).flatten();
         let duration_us = time.and_then(|_| super::presentation::declared_duration(session, frame));
-        let pts = time.map(|t| self.presentation.push(frame, t, duration_us));
+        // A hidden reconstruction still has a source timestamp in the
+        // record strip, but it occupies no position in the display lane.
+        let pts = time.map(|t| {
+            if session.presentation().has_display(frame.id) == Some(false) {
+                t.micros()
+            } else {
+                self.presentation.push(frame, t, duration_us)
+            }
+        });
         // In FLV only, the next media DTS on the same track can finalize an
         // otherwise unknown duration. Metadata never closes a sample.
         if session.format.layout() == analyzer_core::RecordLayout::Tags && media {

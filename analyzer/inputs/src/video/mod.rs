@@ -237,6 +237,7 @@ pub(crate) struct Outcome {
     pub damaged: bool,
     pub dimensions: Option<(u32, u32)>,
     pub length_size: Option<u8>,
+    pub preview_limit: Option<TrackCapabilityReason>,
 }
 impl Outcome {
     fn new(kind: FrameKind, damaged: bool) -> Self {
@@ -245,6 +246,7 @@ impl Outcome {
             damaged,
             dimensions: None,
             length_size: None,
+            preview_limit: None,
         }
     }
 }

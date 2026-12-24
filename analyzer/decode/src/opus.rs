@@ -304,11 +304,13 @@ impl AudioDecoder for OpusDecoder {
             .ok_or(DecodeError::FrameNotFound(frame_id.0))?;
         if !matches!(
             session.format,
-            analyzer_inputs::formats::FLV | analyzer_inputs::formats::MP4
+            analyzer_inputs::formats::FLV
+                | analyzer_inputs::formats::MP4
+                | analyzer_inputs::formats::MATROSKA
         ) && session.origin != SessionOrigin::LiveTransport
         {
             return Err(AudioIssue::Unsupported(
-                "Opus requires MP4, Enhanced FLV or a demuxed live packet",
+                "Opus requires a demuxed recording or live packet",
             )
             .at(frame, "opus.input"));
         }

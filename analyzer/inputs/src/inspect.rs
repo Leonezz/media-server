@@ -1,5 +1,5 @@
-use crate::index::parameters::ParameterQuery;
 use crate::ingest::flv::FlvSession;
+use crate::{MatroskaSession, SampleFraming, index::parameters::ParameterQuery};
 mod framing;
 mod http;
 pub use analyzer_core::inspect::*;
@@ -80,6 +80,16 @@ impl Inspector for crate::index::SessionIndex {
     }
     fn packet_role(&self, session: &AnalysisSession, p: &crate::PacketRecord) -> RecordRole {
         use crate::Movie;
+        if p.inspect_target == crate::targets::MATROSKA_RECORD
+            && let Some(frame) = p.frame_id.and_then(|id| session.frame(id))
+        {
+            return match frame.kind {
+                FrameKind::Config => RecordRole::Configuration,
+                FrameKind::Audio => RecordRole::Audio,
+                FrameKind::VideoKey | FrameKind::VideoDelta => RecordRole::Video,
+                _ => RecordRole::Data,
+            };
+        }
         if matches!(
             session.mp4_box_type(p.id).as_ref(),
             Some(b"ftyp" | b"styp" | b"moov")
@@ -206,6 +216,33 @@ fn inspect_builtin(
         crate::targets::RTSP_RESPONSE => inspect_text_bytes::<RtspResponse>(&slice),
         crate::targets::SDP_SESSION => inspect_text_bytes::<Sdp>(&slice),
         crate::targets::ISOBMFF_BOX => mp4::inspect_box(session, &backing, &slice),
+        crate::targets::MATROSKA_RECORD => {
+            let limit = if matches!(&backing, ByteBacking::StreamSlice{layer_range,..} if layer_range.start==0)
+            {
+                matroska_formats::SizeLimit::default()
+            } else {
+                session
+                    .matroska_document()
+                    .map(|d| d.size_limit)
+                    .unwrap_or_default()
+            };
+            from_report(
+                &slice,
+                matroska_formats::Record::inspect_bytes_with(slice.clone(), limit),
+            )
+        }
+        crate::targets::MATROSKA_SAMPLE => {
+            if let Some(f) = media
+                && let Some(binding) = bindings.get(&f.codec)
+            {
+                let width = session.sample_nalu_length_size(f.id);
+                let (tree, error) =
+                    (binding.sample)(slice.clone(), Framing::Sample(width), parameters);
+                (slice.clone(), tree, error)
+            } else {
+                from_report(&slice, Raw::inspect_bytes(slice.clone()))
+            }
+        }
         crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice, parameters),
         crate::targets::HLS_PLAYLIST => inspect_text_bytes::<HlsPlaylist>(&slice),
         crate::targets::DASH_MPD => inspect_text_bytes::<Mpd>(&slice),

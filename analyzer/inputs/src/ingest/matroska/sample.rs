@@ -1,0 +1,426 @@
+//! One codec parser per Matroska track. Configuration changes are
+//! actual source records. Each lace points to its own access unit and
+//! back to the single physical packet that carried it.
+use std::collections::HashMap;
+
+use matroska_formats::{Frames, Lacing};
+
+use crate::{
+    CodecKind, FrameKind, MediaFrame, MediaTrack, SubUnitId, TrackCapabilities,
+    TrackCapabilityReason, TrackKind, audio::recorded, codecs::*, video,
+};
+
+use super::{
+    time::{BlockClock, NS},
+    *,
+};
+
+const MAX_FRAMES: usize = 4_000_000;
+
+pub(super) struct Input {
+    pub packet: PacketId,
+    pub start: usize,
+    pub cluster: u64,
+    pub scale: u64,
+    pub data: Frames,
+}
+
+pub(super) struct State {
+    id: TrackId,
+    codec: CodecKind,
+    configuration: Option<FrameId>,
+    length_size: Option<u8>,
+    invalid: bool,
+    limit: Option<TrackCapabilityReason>,
+    gop: u32,
+    video: video::Track,
+    priming: super::time::Priming,
+}
+
+// A transformed track is inspectable, but the stored bytes cannot be
+// passed verbatim to this codec. Keep the original CodecID on Track.
+fn codec(track: &Track) -> CodecKind {
+    let opaque = || CodecKind::Unknown(track.codec_id.clone());
+    if track.content_encodings.is_some() {
+        return opaque();
+    }
+    match (track.track_type, track.codec_id.as_str()) {
+        (1, "V_MPEG4/ISO/AVC") => AVC,
+        (1, "V_MPEGH/ISO/HEVC") => HEVC,
+        (1, "V_AV1") => AV1,
+        (1, "V_VP8") => VP8,
+        (1, "V_VP9") => VP9,
+        (2, "A_AAC") => AAC,
+        (2, "A_OPUS") => OPUS,
+        (2, "A_MPEG/L3") => MP3,
+        (2, "A_AC3") => AC3,
+        _ => opaque(),
+    }
+}
+
+fn has_config(codec: &CodecKind) -> bool {
+    // WebM VP9 codec feature records are not ISO vpcC records.
+    matches!(
+        codec.id(),
+        Some(AVC_ID | HEVC_ID | AV1_ID | AAC_ID | OPUS_ID)
+    )
+}
+
+fn describe(id: TrackId, codec: CodecKind, t: &Track) -> MediaTrack {
+    let kind = match t.track_type {
+        1 => TrackKind::Video,
+        2 => TrackKind::Audio,
+        _ => TrackKind::Unknown,
+    };
+    MediaTrack {
+        id,
+        kind,
+        codec,
+        label: format!("#{} · {}", t.number, t.codec_id),
+        timescale: NS,
+        width: t.video.and_then(|v| u32::try_from(v.width).ok()),
+        height: t.video.and_then(|v| u32::try_from(v.height).ok()),
+        sample_rate: t.audio.and_then(|a| {
+            let hz = a.output_sampling_frequency;
+            (hz.fract() == 0. && hz <= f64::from(u32::MAX)).then_some(hz as u32)
+        }),
+        channels: t.audio.and_then(|a| u16::try_from(a.channels).ok()),
+        source_track_id: u32::try_from(t.number).ok(),
+        decoder_config: None,
+        init_packet: None,
+        container_info: None,
+    }
+}
+
+pub(super) fn prepare(
+    draft: &mut IngestDraft,
+    bytes: &Bytes,
+    records: &mut Records,
+) -> AnalyzerResult<HashMap<u64, State>> {
+    let mut states = HashMap::new();
+    for index in 0..records.tracks.len() {
+        let decl = &records.tracks[index];
+        let track = &decl.track;
+        let id = TrackId(index as u32);
+        let number = track.number;
+        let codec = codec(track);
+        draft.tracks.push(describe(id, codec.clone(), track));
+        let known = codec.id().is_some();
+        let reason = if track.content_encodings.is_some() {
+            Some(TrackCapabilityReason::PreviewLimit(
+                analyzer_core::model::PreviewLimit::new(
+                    crate::Key::literal("matroska_content_encoding"),
+                    "Matroska content encoding",
+                ),
+            ))
+        } else if !known {
+            Some(TrackCapabilityReason::NoPreviewDecoder {
+                codec: codec.clone(),
+            })
+        } else {
+            None
+        };
+        records.capabilities.push(TrackCapabilities {
+            discovered: true,
+            demux_supported: track.content_encodings.is_none(),
+            indexed: false,
+            syntax_inspectable: known,
+            preview_compatible: false,
+            reason,
+        });
+        let required = matches!(codec.id(), Some(AVC_ID | HEVC_ID | OPUS_ID | AAC_ID));
+        let mut state = State {
+            id,
+            codec,
+            configuration: None,
+            length_size: None,
+            invalid: required,
+            limit: None,
+            gop: 0,
+            video: video::Track::default(),
+            priming: Default::default(),
+        };
+        if has_config(&state.codec)
+            && let Some(private) = track.codec_private.clone()
+        {
+            let range = absolute(decl.start, private);
+            let offset = range.start;
+            at(
+                state.configure(draft, records, bytes, decl.packet, range),
+                offset,
+            )?;
+        }
+        states.insert(number, state);
+    }
+    Ok(states)
+}
+
+struct Unit {
+    kind: FrameKind,
+    children: Vec<SubUnitId>,
+    damaged: bool,
+    duration_ns: Option<u64>,
+    audible: Option<recorded::Audible>,
+    limit: Option<TrackCapabilityReason>,
+    diagnosis: Option<&'static str>,
+}
+
+fn frame_id(draft: &IngestDraft) -> Result<FrameId> {
+    if draft.frames.len() >= MAX_FRAMES || draft.sub_units.len() >= u32::MAX as usize {
+        return Err(Fault::Budget { what: "frames" });
+    }
+    Ok(FrameId(draft.frames.len() as u32))
+}
+
+impl State {
+    fn configure(
+        &mut self,
+        draft: &mut IngestDraft,
+        records: &mut Records,
+        bytes: &Bytes,
+        packet: PacketId,
+        range: Range<usize>,
+    ) -> Result<()> {
+        let id = frame_id(draft)?;
+        let raw = bytes.slice(range.clone());
+        let unit = self.index(draft, id, raw.clone(), range.clone(), FrameKind::Config);
+        if self.configuration.is_none() {
+            draft.tracks[self.id.0 as usize].decoder_config = Some(raw);
+        }
+        self.configuration = Some(id);
+        self.invalid = unit.damaged;
+        // Only descriptions actually used by a block constrain the track.
+        self.limit = unit.limit.clone();
+        let frame = self.frame(id, packet, range, unit, None);
+        append(draft, records, frame, None);
+        Ok(())
+    }
+
+    pub(super) fn block(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &Bytes,
+        records: &mut Records,
+        input: Input,
+    ) -> Result<()> {
+        let Input {
+            packet,
+            start,
+            cluster,
+            scale,
+            data,
+        } = input;
+        let track = &records.tracks[self.id.0 as usize].track;
+        if !track.lacing && data.block.lacing != Lacing::None {
+            return Err(Fault::Lacing(track.number));
+        }
+        let delay_ns = track.codec_delay_ns;
+        let mut clock = BlockClock::new(cluster, scale, track, &data)?;
+        if let Some(r) = data.codec_state.clone()
+            && has_config(&self.codec)
+        {
+            self.configure(draft, records, bytes, packet, absolute(start, r))?;
+        }
+        let count = data.block.frames.len();
+        let keyframe = data.is_keyframe();
+        let track = &draft.tracks[self.id.0 as usize];
+        let kind = match track.kind {
+            TrackKind::Video if self.codec.id().is_some() => {
+                if keyframe {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                }
+            }
+            TrackKind::Audio if self.codec.id().is_some() => FrameKind::Audio,
+            _ => FrameKind::Unit,
+        };
+        let caps = &mut records.capabilities[self.id.0 as usize];
+        caps.indexed = true;
+        if caps.reason.is_none() {
+            caps.reason = self.limit.clone();
+        }
+        if self.invalid && caps.reason.is_none() {
+            let code = if self.configuration.is_some() {
+                "invalid_codec_config"
+            } else {
+                "missing_codec_config"
+            };
+            caps.reason = Some(TrackCapabilityReason::InvalidDecoderConfig { code: code.into() });
+        }
+        caps.preview_compatible = caps.reason.is_none();
+        for (index, extent) in data.block.frames.into_iter().enumerate() {
+            let range = absolute(start + data.block_offset, extent);
+            let id = frame_id(draft)?;
+            let mut unit = self.index(draft, id, bytes.slice(range.clone()), range.clone(), kind);
+            unit.damaged |= self.invalid;
+            if unit.kind == FrameKind::VideoKey {
+                if unit.damaged {
+                    unit.kind = FrameKind::VideoDelta;
+                } else {
+                    self.gop += 1;
+                }
+            }
+            let stamp = clock.next(index, unit.duration_ns)?;
+            unit.duration_ns = stamp.duration_ns;
+            if let Some(span) = unit.audible.as_mut() {
+                let skip = self
+                    .configuration
+                    .and_then(|id| draft.container_configs.audio_configs.get(&id))
+                    .and_then(|cfg| {
+                        if let codec_common::audio::AudioConfig::Opus(opus) = &cfg.config {
+                            Some(opus.pre_skip)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                self.priming.apply(span, delay_ns, skip, stamp.time);
+            }
+            let sample = MatroskaSample {
+                audible: unit.audible,
+                cluster_timestamp: cluster,
+                relative_timestamp: data.block.timestamp,
+                lace_index: index as u8,
+                lace_count: count as u16,
+                keyframe,
+                invisible: data.block.invisible,
+                suppress_output: matches!(kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                    && (data.block.invisible || stamp.time.is_some_and(|t| t.elapsed_ticks < 0)),
+                discardable: data.block.discardable,
+                duration_ns: stamp.duration_ns,
+                discard_padding_ns: data.discard_padding_ns,
+                length_size: self.length_size,
+            };
+            if let Some(time) = stamp.time {
+                draft.frame_times.insert(id, time);
+            }
+            let frame = self.frame(id, packet, range, unit, stamp.time);
+            append(draft, records, frame, Some(sample));
+        }
+        super::time::discard(records, count, data.discard_padding_ns);
+        Ok(())
+    }
+
+    fn index(
+        &mut self,
+        draft: &mut IngestDraft,
+        id: FrameId,
+        raw: Bytes,
+        range: Range<usize>,
+        kind: FrameKind,
+    ) -> Unit {
+        let mut unit = Unit {
+            kind,
+            children: Vec::new(),
+            damaged: raw.is_empty(),
+            duration_ns: None,
+            audible: None,
+            limit: None,
+            diagnosis: None,
+        };
+        if let Some(binding) = draft.container_configs.video.get(&self.codec) {
+            let outcome = self.video.index(
+                Some(binding),
+                video::Packet {
+                    bytes: raw,
+                    start: range.start,
+                    id,
+                    kind,
+                    framing: video::Framing::Sample(self.length_size),
+                    truncated: false,
+                    units: &mut draft.sub_units,
+                    children: &mut unit.children,
+                },
+            );
+            if kind == FrameKind::Config {
+                self.length_size = outcome.length_size;
+            }
+            unit.kind = outcome.kind;
+            unit.limit = outcome.preview_limit;
+            unit.damaged |= outcome.damaged;
+        } else if crate::audio::binding(&self.codec).is_some() {
+            let audio = if kind == FrameKind::Config {
+                recorded::configuration(draft, id, &self.codec, raw)
+            } else {
+                let config = self
+                    .configuration
+                    .and_then(|id| draft.container_configs.audio_configs.get(&id));
+                recorded::sample(&self.codec, config.map(|v| &v.config), raw)
+            };
+            unit.children = audio.index(draft, id, range);
+            if kind == FrameKind::Config
+                && let Some(config) = draft.container_configs.audio_configs.get(&id)
+            {
+                unit.limit = crate::audio::binding(&self.codec)
+                    .and_then(|b| b.preview_limit(&config.config));
+            }
+            if let Some(error) = &audio.error {
+                unit.damaged = true;
+                unit.diagnosis = Some(error.diagnostic_or("audio.record").code());
+            }
+            unit.duration_ns = audio.duration_ns();
+            unit.audible = audio.clock.and_then(recorded::Audible::full);
+            let track = &mut draft.tracks[self.id.0 as usize];
+            track.sample_rate = audio.rate.or(track.sample_rate);
+            track.channels = audio.channels.or(track.channels);
+        }
+        unit
+    }
+
+    fn frame(
+        &self,
+        id: FrameId,
+        packet: PacketId,
+        range: Range<usize>,
+        unit: Unit,
+        time: Option<crate::FrameTime>,
+    ) -> MediaFrame {
+        let pts_ms = time.map_or(0, |t| t.micros() / 1000);
+        let mut summary = format!(
+            "{} {} · {}B",
+            self.codec.short_name(),
+            unit.kind.short_badge(),
+            range.len()
+        );
+        if let Some(code) = unit.diagnosis {
+            summary.push_str(" · ");
+            summary.push_str(code);
+        }
+        MediaFrame {
+            id,
+            track_id: self.id,
+            index: id.0 as usize,
+            kind: unit.kind,
+            codec: self.codec.clone(),
+            dts_ms: pts_ms,
+            pts_ms,
+            cts_ms: 0,
+            duration_ms: unit.duration_ns.map(|d| (d / 1_000_000) as i64),
+            summary,
+            byte_range: range.clone(),
+            payload_range: range,
+            gop_index: self.gop,
+            sub_units: unit.children,
+            packet_ids: vec![packet],
+            is_corrupted: unit.damaged,
+            is_error_propagated: false,
+        }
+    }
+}
+
+fn append(
+    draft: &mut IngestDraft,
+    records: &mut Records,
+    frame: MediaFrame,
+    sample: Option<MatroskaSample>,
+) {
+    let packet = &mut draft.packets[frame.packet_ids[0].0 as usize];
+    if packet.frame_id.is_none() {
+        packet.frame_id = Some(frame.id);
+    } else {
+        packet.extra_frame_ids.push(frame.id);
+    }
+    records.samples.push(sample);
+    draft.frames.push(frame);
+}

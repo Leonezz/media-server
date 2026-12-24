@@ -35,6 +35,7 @@ pub use index::analyzers;
 pub use index::references::DecoderParameters;
 pub use ingest::SampleFraming;
 pub use ingest::ivf::IvfSession;
+pub use ingest::matroska::{MatroskaSample, MatroskaSession};
 pub use ingest::mp4::{Movie, MovieInventory};
 pub use model::Inputs;
 

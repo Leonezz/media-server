@@ -22,6 +22,7 @@ use tokio_util::bytes::Bytes;
 use wire_codec::{SyntaxTree, WireDecode, WireFrame, WireInspect, WireInspectWith};
 
 mod demuxed;
+pub(crate) mod recorded;
 pub use demuxed::{DemuxedAudio, DemuxedRecord};
 
 use crate::{
@@ -38,10 +39,10 @@ pub fn effective_audio_config(
 ) -> Option<&AudioConfig> {
     use crate::{Movie, index::BuiltinSession};
     let containers = &session.builtin()?.container_configs;
-    if !containers.negotiated.is_empty()
+    if !containers.audio_configs.is_empty()
         && let Some(frame) = session.frame(id)
         && let Some(header) = session.sample_binding(frame).configuration
-        && let Some(config) = containers.negotiated.get(&header)
+        && let Some(config) = containers.audio_configs.get(&header)
     {
         return Some(&config.config);
     }
@@ -61,12 +62,34 @@ pub fn effective_audio_config(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct NegotiatedAudio {
+pub(crate) struct IndexedAudioConfig {
     pub config: AudioConfig,
     pub duration_us: Option<u64>,
 }
 
 pub(crate) type Trace = (SyntaxTree, Option<String>);
+
+fn index_unit(
+    draft: &mut crate::ingest::IngestDraft,
+    frame_id: crate::FrameId,
+    range: std::ops::Range<usize>,
+    syntax: Option<&'static Syntax>,
+) -> Vec<crate::SubUnitId> {
+    use crate::{SubUnit, SubUnitId};
+    let Some(syntax) = syntax.filter(|_| !range.is_empty()) else {
+        return Vec::new();
+    };
+    let id = SubUnitId(draft.sub_units.len() as u32);
+    draft.sub_units.push(SubUnit {
+        id,
+        frame_id,
+        kind: syntax.kind,
+        label: syntax.label.to_owned(),
+        byte_range: range,
+        inspect_target: syntax.target,
+    });
+    vec![id]
+}
 
 pub(crate) struct Syntax {
     pub kind: SubUnitKind,

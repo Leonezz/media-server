@@ -27,12 +27,7 @@ pub(super) const AV1: Binding = Binding {
         let VideoConfig::Av1(av1) = config else {
             return None;
         };
-        (!av1.av1c.has_valid_sampling()).then(|| {
-            TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
-                Key::literal("unsupported_av1_format"),
-                "Unsupported AV1 profile, bit depth or chroma sampling",
-            ))
-        })
+        sampling_limit(&av1.av1c)
     },
     configuration: Some(Syntax {
         embeds_units: true,
@@ -86,6 +81,15 @@ pub(super) const AV1: Binding = Binding {
     mount: Some(mount_frame_headers),
 };
 
+fn sampling_limit(config: &Av1CodecConfigurationRecord) -> Option<TrackCapabilityReason> {
+    (!config.has_valid_sampling()).then(|| {
+        TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+            Key::literal("unsupported_av1_format"),
+            "Unsupported AV1 profile, bit depth or chroma sampling",
+        ))
+    })
+}
+
 impl AccessUnits for Av1Index {
     fn negotiated(&mut self, config: &VideoConfig) {
         if let VideoConfig::Av1(av1) = config
@@ -110,10 +114,12 @@ impl AccessUnits for Av1Index {
                 packet.units,
                 packet.children,
             );
-            return Outcome::new(
+            let mut result = Outcome::new(
                 packet.kind,
                 parsed.is_err() || record.parse_sequence_header().is_err(),
             );
+            result.preview_limit = sampling_limit(&record);
+            return result;
         }
         let parsed = self.collect_payload(
             packet.bytes,
