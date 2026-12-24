@@ -1,5 +1,7 @@
 //! Single-source ISO/IEC 23009-1 MPEG-DASH MPD XML cursor parser backed by `wire_codec::TextCursor`.
 
+use std::collections::BTreeSet;
+
 use wire_codec::{
     FieldSpec, InspectLabel, ScopeTarget, TextCursor, TextInspect,
     xml::{Attribute, StartTag, XmlReader},
@@ -11,7 +13,7 @@ use crate::{
     types::{
         AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, ContentType, IsoDuration,
         Latency, MpdType, Period, Representation, SegmentTemplate, SegmentTimelineEntry,
-        ServiceDescription, UtcTiming,
+        ServiceDescription, UtcTiming, register_service_id,
     },
 };
 
@@ -128,6 +130,7 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
 
     let mut base_url = None;
     let mut service_descriptions = Vec::new();
+    let mut service_ids = BTreeSet::new();
     let mut utc_timings = Vec::new();
     let mut periods = Vec::new();
     let mut sd_idx = 0u32;
@@ -147,7 +150,9 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
                         Mpd::F.service_description,
                         Some(sd_idx),
                         child,
-                        decode_service_description_cursor,
+                        |c, xml, tag| {
+                            decode_service_description_cursor(c, xml, tag, &mut service_ids)
+                        },
                     )?;
                     sd_idx += 1;
                     service_descriptions.push(sd);
@@ -212,16 +217,29 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
     tag: StartTag<'a>,
+    service_ids: &mut BTreeSet<u32>,
 ) -> DashFormatResult<ServiceDescription> {
     let f = &ServiceDescription::F;
     let mut id = None;
-    let mut latency = None;
+    let mut latencies = Vec::new();
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
 
     for attr in &tag.attrs {
         match attr.name {
-            "id" => id = Some(record_attribute(c, f.id, attr)?),
+            "id" => {
+                id = Some(
+                    c.try_map_uint_str(f.id, attr.raw, |_| {
+                        let value = attr
+                            .value
+                            .parse::<u32>()
+                            .map_err(|e| DashFormatError::number("ServiceDescription@id", e))?;
+                        register_service_id(service_ids, value)?;
+                        Ok::<_, DashFormatError>((u64::from(value), value))
+                    })
+                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
+                );
+            }
             _ => {
                 c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
@@ -229,10 +247,21 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
         }
     }
 
+    let id = id.ok_or(DashFormatError::MissingAttribute {
+        element: "ServiceDescription",
+        name: "id",
+    })?;
     if !tag.self_closing {
         while let Some(child) = xml.next_child(c, f.unknown_element)? {
             if child.local_name() == "Latency" {
-                latency = Some(xml.element(c, f.latency, None, child, decode_latency_cursor)?);
+                let index = latencies.len() as u32;
+                latencies.push(xml.element(
+                    c,
+                    f.latencies,
+                    Some(index),
+                    child,
+                    decode_latency_cursor,
+                )?);
             } else {
                 let child_span = xml.skip(c, &child, f.unknown_element)?;
                 c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
@@ -241,7 +270,7 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
         }
     }
 
-    Ok(ServiceDescription { id, latency })
+    Ok(ServiceDescription { id, latencies })
 }
 
 fn decode_latency_cursor<'a, C: TextCursor<'a>>(
@@ -255,9 +284,19 @@ fn decode_latency_cursor<'a, C: TextCursor<'a>>(
 
     for attr in &tag.attrs {
         match attr.name {
-            "target" => lat.target_ms = Some(parse_uint_cursor(c, f.target_ms, attr, "target")?),
-            "min" => lat.min_ms = Some(parse_uint_cursor(c, f.min_ms, attr, "min")?),
-            "max" => lat.max_ms = Some(parse_uint_cursor(c, f.max_ms, attr, "max")?),
+            "referenceId" => {
+                lat.reference_id = Some(parse_uint_cursor(
+                    c,
+                    f.reference_id,
+                    attr,
+                    "Latency@referenceId",
+                )?);
+            }
+            "target" => {
+                lat.target_ms = Some(parse_unsigned_int_cursor(c, f.target_ms, attr, "target")?)
+            }
+            "min" => lat.min_ms = Some(parse_unsigned_int_cursor(c, f.min_ms, attr, "min")?),
+            "max" => lat.max_ms = Some(parse_unsigned_int_cursor(c, f.max_ms, attr, "max")?),
             _ => {
                 c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
@@ -265,7 +304,14 @@ fn decode_latency_cursor<'a, C: TextCursor<'a>>(
         }
     }
 
-    xml.skip(c, &tag, ServiceDescription::F.unknown_element)?;
+    if !tag.self_closing {
+        let mut index = 0;
+        while let Some(child) = xml.next_child(c, f.unknown_element)? {
+            let span = xml.skip(c, &child, f.unknown_element)?;
+            c.record_str_indexed(f.unknown_element, index, span);
+            index += 1;
+        }
+    }
     Ok(lat)
 }
 
@@ -374,14 +420,16 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
         }
     }
 
-    Ok(Period {
+    let period = Period {
         id,
         start,
         duration,
         base_url,
         segment_template,
         adaptation_sets,
-    })
+    };
+    period.validate_template_timing()?;
+    Ok(period)
 }
 
 fn decode_audio_channel_configuration<'a, C: TextCursor<'a>>(
@@ -480,12 +528,17 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                 )?);
             }
             "startWithSAP" => {
-                start_with_sap = Some(parse_uint_cursor(
-                    c,
-                    f.start_with_sap,
-                    attr,
-                    "startWithSAP",
-                )?);
+                start_with_sap = Some(
+                    c.try_map_uint_str(f.start_with_sap, attr.raw, |_| {
+                        let value = attr
+                            .value
+                            .parse::<u8>()
+                            .map_err(|e| DashFormatError::number("startWithSAP", e))?;
+                        crate::types::validate_start_with_sap(value)?;
+                        Ok::<_, DashFormatError>((u64::from(value), value))
+                    })
+                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
+                );
             }
             "lang" => lang = Some(record_attribute(c, f.lang, attr)?),
             _ => {
@@ -579,15 +632,21 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "id" => {
-                id = Some(record_non_empty_attribute(
-                    c,
-                    f.id,
-                    attr,
-                    "Representation@id",
-                )?)
+                let TextLabel(value) = c
+                    .try_map_str(f.id, attr.raw, |_| {
+                        crate::types::validate_representation_id(&attr.value)?;
+                        Ok::<_, DashFormatError>(TextLabel(attr.value.to_string()))
+                    })
+                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?;
+                id = Some(value);
             }
             "bandwidth" => {
-                bandwidth = Some(parse_uint_cursor(c, f.bandwidth, attr, "bandwidth")?);
+                bandwidth = Some(parse_unsigned_int_cursor(
+                    c,
+                    f.bandwidth,
+                    attr,
+                    "bandwidth",
+                )?);
             }
             "codecs" => codecs = Some(record_attribute(c, f.codecs, attr)?),
             "mimeType" => mime_type = Some(record_attribute(c, f.mime_type, attr)?),
@@ -690,7 +749,8 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                     .try_map_uint_str(f.timescale, attr.raw, |_| {
                         let v = attr
                             .value
-                            .parse::<u64>()
+                            .parse::<u32>()
+                            .map(u64::from)
                             .map_err(|e| DashFormatError::number("timescale", e))?;
                         if v == 0 {
                             return Err(DashFormatError::number(
@@ -703,7 +763,18 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                     .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?;
                 has_timescale = true;
             }
-            "duration" => duration = Some(parse_uint_cursor(c, f.duration, attr, "duration")?),
+            "duration" => {
+                duration = Some(parse_unsigned_int_cursor(c, f.duration, attr, "duration")?)
+            }
+            "endNumber" => {
+                check_timing_extension(
+                    c,
+                    f.end_number,
+                    attr,
+                    "SegmentTemplate@endNumber",
+                    None::<u64>,
+                )?;
+            }
             "startNumber" => {
                 start_number = parse_uint_cursor(c, f.start_number, attr, "startNumber")?;
                 has_start_number = true;
@@ -788,6 +859,40 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
     })
 }
 
+// Timing extensions must not silently turn into sequential, fixed-duration
+// requests. Only the default sequence size is equivalent to a single segment.
+fn check_timing_extension<'a, C, N>(
+    c: &mut C,
+    field: FieldSpec,
+    attr: &Attribute<'a>,
+    name: &'static str,
+    supported: Option<N>,
+) -> DashFormatResult<()>
+where
+    C: TextCursor<'a>,
+    N: Copy
+        + Into<u64>
+        + InspectLabel
+        + PartialEq
+        + std::str::FromStr<Err = std::num::ParseIntError>,
+{
+    c.try_map_uint_str(field, attr.raw, |_| {
+        let value = attr
+            .value
+            .parse::<N>()
+            .map_err(|e| DashFormatError::number(name, e))?;
+        if Some(value) != supported {
+            return Err(DashFormatError::UnsupportedTimelineAttribute {
+                name,
+                byte_offset: None,
+            });
+        }
+        Ok((value.into(), value))
+    })
+    .map(|_| ())
+    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
+}
+
 fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     xml: &mut XmlReader<'a>,
@@ -803,6 +908,11 @@ fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
         match attr.name {
             "t" => t = Some(parse_uint_cursor(c, f.t, attr, "S@t")?),
             "d" => d = Some(parse_uint_cursor(c, f.d, attr, "S@d")?),
+            "p" => check_timing_extension(c, f.p, attr, "S@p", None::<u32>)?,
+            "pE" => check_timing_extension(c, f.p_e, attr, "S@pE", None::<u32>)?,
+            "ssp" => check_timing_extension(c, f.ssp, attr, "S@ssp", None::<u32>)?,
+            "k" => check_timing_extension(c, f.k, attr, "S@k", Some(1u32))?,
+            "n" => check_timing_extension(c, f.n, attr, "S@n", None::<u64>)?,
             "r" => {
                 r = Some(
                     c.try_map_int_str(f.r, attr.raw, |_| {
@@ -936,6 +1046,16 @@ fn parse_audio_sampling_rate_cursor<'a, C: TextCursor<'a>>(
         })
     }
     .map_err(|e: DashFormatError| e.at_byte(c.byte_offset_of(attr.raw)))
+}
+
+// Keep the arithmetic domain wide while respecting xs:unsignedInt on the wire.
+fn parse_unsigned_int_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    attr: &Attribute<'a>,
+    context: &'static str,
+) -> DashFormatResult<u64> {
+    parse_uint_cursor::<_, u32>(c, field, attr, context).map(u64::from)
 }
 
 fn parse_uint_cursor<'a, C, N>(

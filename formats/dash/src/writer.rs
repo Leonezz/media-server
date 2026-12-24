@@ -1,6 +1,6 @@
 //! Deterministic ISO/IEC 23009-1 MPEG-DASH / LL-DASH MPD XML serializer.
 
-use std::fmt::Write;
+use std::{collections::BTreeSet, fmt::Write};
 
 use wire_codec::xml::{is_valid_xml_char, write_escaped};
 
@@ -9,7 +9,7 @@ use crate::{
     mpd::Mpd,
     types::{
         AdaptationSet, AudioChannelConfiguration, AudioSamplingRate, Period, Representation,
-        SegmentTemplate, ServiceDescription, UtcTiming, format_decimal,
+        SegmentTemplate, ServiceDescription, UtcTiming, format_decimal, register_service_id,
     },
 };
 
@@ -32,7 +32,21 @@ fn check_non_empty_xml_str(name: &'static str, value: &str) -> DashFormatResult<
     Ok(())
 }
 
+fn check_unsigned_int(context: &'static str, value: u64) -> DashFormatResult<()> {
+    if value > u64::from(u32::MAX) {
+        return Err(DashFormatError::number(
+            context,
+            NumberError::UnsignedIntOverflow(value),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
+    check_unsigned_int("SegmentTemplate@timescale", tpl.timescale)?;
+    if let Some(duration) = tpl.duration {
+        check_unsigned_int("SegmentTemplate@duration", duration)?;
+    }
     if tpl.timescale == 0 {
         return Err(DashFormatError::number(
             "SegmentTemplate@timescale",
@@ -96,9 +110,19 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
     if let Some(ref base) = mpd.base_url {
         check_xml_str("MPD/BaseURL", base)?;
     }
+    let mut service_ids = BTreeSet::new();
     for sd in &mpd.service_descriptions {
-        if let Some(ref id) = sd.id {
-            check_xml_str("ServiceDescription@id", id)?;
+        register_service_id(&mut service_ids, sd.id)?;
+        for latency in &sd.latencies {
+            for (name, value) in [
+                ("Latency@target", latency.target_ms),
+                ("Latency@min", latency.min_ms),
+                ("Latency@max", latency.max_ms),
+            ] {
+                if let Some(value) = value {
+                    check_unsigned_int(name, value)?;
+                }
+            }
         }
     }
     for utc in &mpd.utc_timings {
@@ -108,6 +132,7 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
         }
     }
     for period in &mpd.periods {
+        period.validate_template_timing()?;
         if let Some(ref id) = period.id {
             check_xml_str("Period@id", id)?;
         }
@@ -118,6 +143,9 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
             validate_segment_template(tpl)?;
         }
         for aset in &period.adaptation_sets {
+            if let Some(sap) = aset.start_with_sap {
+                crate::types::validate_start_with_sap(sap)?;
+            }
             validate_rates(aset.frame_rate.as_deref(), aset.audio_sampling_rate)?;
             validate_audio_channels(&aset.audio_channel_configurations)?;
             if let Some(ref ct) = aset.content_type {
@@ -139,7 +167,9 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
                 validate_segment_template(tpl)?;
             }
             for rep in &aset.representations {
-                check_non_empty_xml_str("Representation@id", &rep.id)?;
+                check_xml_str("Representation@id", &rep.id)?;
+                crate::types::validate_representation_id(&rep.id)?;
+                check_unsigned_int("Representation@bandwidth", rep.bandwidth)?;
                 validate_rates(rep.frame_rate.as_deref(), rep.audio_sampling_rate)?;
                 validate_audio_channels(&rep.audio_channel_configurations)?;
                 if let Some(ref codecs) = rep.codecs {
@@ -218,14 +248,16 @@ pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
 }
 
 fn write_service_description<W: Write>(out: &mut W, sd: &ServiceDescription) -> std::fmt::Result {
-    out.write_str("  <ServiceDescription")?;
-    if let Some(ref id) = sd.id {
-        out.write_str(" id=\"")?;
-        write_escaped(out, id)?;
-        out.write_char('"')?;
+    write!(out, "  <ServiceDescription id=\"{}\"", sd.id)?;
+    if sd.latencies.is_empty() {
+        return out.write_str("/>\n");
     }
-    if let Some(lat) = sd.latency {
-        out.write_str(">\n    <Latency")?;
+    out.write_str(">\n")?;
+    for lat in &sd.latencies {
+        out.write_str("    <Latency")?;
+        if let Some(id) = lat.reference_id {
+            write!(out, " referenceId=\"{id}\"")?;
+        }
         if let Some(t) = lat.target_ms {
             write!(out, " target=\"{t}\"")?;
         }
@@ -235,10 +267,9 @@ fn write_service_description<W: Write>(out: &mut W, sd: &ServiceDescription) -> 
         if let Some(max) = lat.max_ms {
             write!(out, " max=\"{max}\"")?;
         }
-        out.write_str("/>\n  </ServiceDescription>\n")
-    } else {
-        out.write_str("/>\n")
+        out.write_str("/>\n")?;
     }
+    out.write_str("  </ServiceDescription>\n")
 }
 
 fn write_utc_timing<W: Write>(out: &mut W, utc: &UtcTiming) -> std::fmt::Result {

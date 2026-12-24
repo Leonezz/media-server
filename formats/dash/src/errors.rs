@@ -49,6 +49,8 @@ pub enum NumberError {
     RateCount,
     #[error("minimum sample rate exceeds maximum sample rate")]
     RateOrder,
+    #[error("{0} exceeds the xs:unsignedInt range")]
+    UnsignedIntOverflow(u64),
     #[error("expected a positive number")]
     Positive,
     #[error("expected a non-negative finite number")]
@@ -121,6 +123,11 @@ pub enum DashFormatError {
         detail: &'static str,
         byte_offset: Option<usize>,
     },
+    #[error("unsupported DASH timeline attribute {name}")]
+    UnsupportedTimelineAttribute {
+        name: &'static str,
+        byte_offset: Option<usize>,
+    },
     #[context]
     #[error("invalid ISO 8601 duration")]
     InvalidDuration,
@@ -159,6 +166,7 @@ impl DashFormatError {
     pub(crate) fn at_byte(mut self, offset: Option<usize>) -> Self {
         match &mut self {
             Self::InvalidAttribute { byte_offset, .. }
+            | Self::UnsupportedTimelineAttribute { byte_offset, .. }
             | Self::InvalidNumber { byte_offset, .. } => *byte_offset = offset,
             _ => {}
         }
@@ -200,6 +208,9 @@ impl Diagnostic for DashFormatError {
             Self::InvalidAttribute {
                 name, byte_offset, ..
             } => field_reason("dash.invalid_attribute", name, byte_offset),
+            Self::UnsupportedTimelineAttribute { name, byte_offset } => {
+                field_reason("dash.unsupported_timeline_attribute", name, byte_offset)
+            }
             Self::InvalidDuration(_) => reason!("dash.invalid_duration"),
             Self::InvalidTemplate(_) => reason!("dash.invalid_template"),
             Self::InvalidNumber {
@@ -212,6 +223,7 @@ impl Diagnostic for DashFormatError {
                     NumberError::Float(_) => "float",
                     NumberError::RateCount => "rate_count",
                     NumberError::RateOrder => "rate_order",
+                    NumberError::UnsignedIntOverflow(_) => "unsigned_int_overflow",
                     NumberError::Positive => "positive",
                     NumberError::NonNegative => "non_negative",
                 };

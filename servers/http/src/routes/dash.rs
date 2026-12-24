@@ -55,7 +55,7 @@ pub(crate) async fn serve(
             })
             .await?;
 
-            let mpd = build_mpd(snapshots, &query_suffix);
+            let mpd = build_mpd(snapshots, &query_suffix)?;
             let body = render_manifest(&mpd)?;
             Ok((
                 [
@@ -118,7 +118,10 @@ fn ac3_channel_configuration(config: &Ac3Config) -> AudioChannelConfiguration {
     }
 }
 
-fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &str) -> Mpd {
+fn build_mpd(
+    entries: Vec<(String, String, DashWindowSnapshot)>,
+    query_suffix: &str,
+) -> HttpServerResult<Mpd> {
     let all_ended = entries.iter().all(|(_, _, s)| s.ended);
     let all_independent = entries.iter().all(|(_, _, s)| s.all_segments_independent);
     let any_video = entries.iter().any(|(_, _, s)| s.init.has_video);
@@ -179,11 +182,23 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
             } else {
                 "audio/mp4"
             };
+            // Use the effective decoder configuration that produced this init segment.
+            // The compatibility field in mp4a can be a fraction of the output rate.
+            let audio_sampling_rate = snap
+                .init
+                .audio_config
+                .as_deref()
+                .map(AudioConfig::audio_format)
+                .transpose()
+                .ctx(HttpServerError::DashManifest, |error| {
+                    frame!("dash.audio_sampling_rate").with_reason(error.diagnostic())
+                })?
+                .map(|format| AudioSamplingRate::Single(format.sample_rate.as_hz()));
             let ac3 = match snap.init.audio_config.as_deref() {
                 Some(AudioConfig::Ac3(cfg)) => Some(cfg),
                 _ => None,
             };
-            Representation {
+            Ok(Representation {
                 id,
                 bandwidth: snap.bandwidth_bps,
                 codecs: snap.init.codecs_attr(),
@@ -191,9 +206,7 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
                 width: snap.init.video_dimensions.map(|(w, _)| w),
                 height: snap.init.video_dimensions.map(|(_, h)| h),
                 frame_rate: None,
-                audio_sampling_rate: ac3
-                    .map(Ac3Config::sample_rate)
-                    .map(AudioSamplingRate::Single),
+                audio_sampling_rate,
                 audio_channel_configurations: ac3
                     .map(ac3_channel_configuration)
                     .into_iter()
@@ -212,9 +225,9 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
                     availability_time_complete: live.then_some(false),
                     timeline: snap.timeline,
                 }),
-            }
+            })
         })
-        .collect();
+        .collect::<HttpServerResult<_>>()?;
 
     let segment_alignment = Some(representations.len() <= 1);
     let content_type = match (any_video, any_audio) {
@@ -222,11 +235,10 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
         (true, false) => ContentType::Video,
         (false, _) => ContentType::Audio,
     };
-    let profiles = if any_video && any_audio {
-        "urn:mpeg:dash:profile:isoff-live:2011".to_owned()
-    } else {
-        "urn:mpeg:dash:profile:isoff-live:2011,urn:mpeg:dash:profile:cmaf:2019".to_owned()
-    };
+    // ISO/IEC 23009-1:2026 §§8.12.4.2, 8.12.5 require the CMAF profile's
+    // timeline to use the track mdhd clock. This window reports milliseconds
+    // even for single-track presentations. The media can still be CMAF.
+    let profiles = "urn:mpeg:dash:profile:isoff-live:2011".to_owned();
 
     let adaptation_set = AdaptationSet {
         id: Some(0),
@@ -244,7 +256,7 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
         representations,
     };
 
-    Mpd {
+    Ok(Mpd {
         mpd_type: if all_ended {
             MpdType::Static
         } else {
@@ -267,12 +279,13 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
             Vec::new()
         } else {
             vec![ServiceDescription {
-                id: Some("ll-dash".to_owned()),
-                latency: Some(Latency {
+                id: 0,
+                latencies: vec![Latency {
+                    reference_id: None,
                     target_ms: Some(part_target_ms.saturating_mul(3).max(500)),
                     min_ms: Some(part_target_ms.max(100)),
                     max_ms: Some(target_seg_ms.max(2000)),
-                }),
+                }],
             }]
         },
         utc_timings: if all_ended {
@@ -291,7 +304,7 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
             segment_template: None,
             adaptation_sets: vec![adaptation_set],
         }],
-    }
+    })
 }
 
 fn timeline_end_ms(timeline: &[dash_formats::types::SegmentTimelineEntry]) -> Option<u64> {
@@ -386,6 +399,29 @@ mod tests {
     }
 
     #[test]
+    fn manifest_keeps_the_decoder_error_if_the_output_clock_is_missing() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        use codec_common::errors::CodecCommonError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let mut snapshot = dummy_snapshot(42, 1, 0, &[1000]);
+        let mut asc = AudioSpecificConfig::parse(&[0x17, 0x80, 0xbb, 0x80, 0x10]).unwrap();
+        asc.sampling_frequency = None;
+        snapshot.init.has_audio = true;
+        snapshot.init.audio_config = Some(AudioConfig::from(asc).into());
+        let error = build_mpd(vec![("main".into(), "stream/".into(), snapshot)], "").unwrap_err();
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(matches!(
+            find_source::<CodecCommonError>(&error),
+            Some(CodecCommonError::InvalidSamplingFrequencyIndex(15))
+        ));
+        assert_eq!(
+            DiagnosticReport::capture(&error).code(),
+            "codec.invalid_sampling_frequency"
+        );
+    }
+
+    #[test]
     fn manifest_output_keeps_the_xml_error_and_never_displays_the_value() {
         use dash_formats::errors::DashFormatError;
         use yams_diagnostics::{DiagnosticReport, find_source};
@@ -396,7 +432,8 @@ mod tests {
                 dummy_snapshot(42, 1, 0, &[1000]),
             )],
             "",
-        );
+        )
+        .unwrap();
         mpd.profiles = "PRIVATE\0".into();
         let error = render_manifest(&mpd).unwrap_err();
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -433,7 +470,7 @@ mod tests {
                 dummy_snapshot(500_000, 1, 2_000, &[2_000, 2_000, 3_000]),
             ),
         ];
-        let mpd = build_mpd(entries, "");
+        let mpd = build_mpd(entries, "").unwrap();
         assert_eq!(mpd.mpd_type, MpdType::Static);
         assert_eq!(
             mpd.media_presentation_duration
