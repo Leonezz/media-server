@@ -1,6 +1,10 @@
 use super::*;
 use codec_ac3::Eac3Config;
 
+#[cfg(feature = "decode")]
+#[path = "eac3_decode.rs"]
+mod native;
+
 #[test]
 fn dec3_covers_each_stream_and_preserves_unassigned_extension_bytes() {
     // EC3SpecificBox bodies from an FFmpeg 48 kHz mono movie and an

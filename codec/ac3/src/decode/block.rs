@@ -5,11 +5,13 @@ use super::{
     allocation::Allocation,
     coded_order,
     coupling::Coupling,
+    enhanced::unsupported_if_set,
+    plan::FramePlan,
     remaining,
     spectrum::{Dither, Mantissas, Spectrum},
     transform::synthesize,
 };
-use crate::{Ac3Config, Ac3Error};
+use crate::{Ac3Error, Eac3Feature, config::DecoderConfig};
 
 #[derive(WireSchema)]
 #[wire_scope(switch)]
@@ -20,6 +22,8 @@ use crate::{Ac3Config, Ac3Error};
 #[wire_transient(dynrng)]
 #[wire_transient(dynrng2e)]
 #[wire_transient(dynrng2)]
+#[wire_transient(spxstre)]
+#[wire_transient(spxinu)]
 #[wire_scope(coupling)]
 #[wire_transient(rematstr)]
 #[wire_scope(rematrix)]
@@ -60,7 +64,8 @@ pub(super) fn update(
 }
 
 pub(super) struct Blocks {
-    config: Ac3Config,
+    config: DecoderConfig,
+    plan: Option<FramePlan>,
     /// Maps a PCM slot to the index in AC-3 bitstream order.
     order: Vec<(usize, Channel)>,
     channels: Vec<Spectrum>,
@@ -73,13 +78,17 @@ pub(super) struct Blocks {
 }
 
 impl Blocks {
-    pub(super) fn new(config: Ac3Config, crc1: u16) -> Self {
-        let mut order: Vec<_> = coded_order(config).into_iter().enumerate().collect();
+    pub(super) fn new(config: DecoderConfig, seed: u16, plan: Option<FramePlan>) -> Self {
+        let mut order: Vec<_> = coded_order(config.acmod, config.lfeon)
+            .into_iter()
+            .enumerate()
+            .collect();
         order.sort_unstable_by_key(|&(_, channel)| channel);
         let channels = (0..order.len()).map(|_| Spectrum::new()).collect();
-        let full_band = order.len() - usize::from(config.lfeon());
+        let full_band = order.len() - usize::from(config.lfeon);
         Self {
             config,
+            plan,
             order,
             channels,
             full_band,
@@ -87,7 +96,7 @@ impl Blocks {
             dynamic_range: [None; 2],
             rematrix: [false; 4],
             allocation: Allocation::default(),
-            noise: Dither::new(crc1),
+            noise: Dither::new(seed),
         }
     }
 
@@ -101,24 +110,32 @@ impl Blocks {
     ) -> Result<BlockInfo, Ac3Error> {
         let f = Syntax::F;
         let initial = remaining(b);
+        let plan = self.plan.as_ref();
+        let strategy = plan.map(|p| &p.blocks[usize::from(block)]);
         let full = &mut self.channels[..self.full_band];
         for (ch, spectrum) in full.iter_mut().enumerate() {
-            spectrum.switch = b.scope_indexed(f.switch, ch as u32, |b| b.bit(f.blksw))?;
+            spectrum.switch = plan.is_none_or(|p| p.switches)
+                && b.scope_indexed(f.switch, ch as u32, |b| b.bit(f.blksw))?;
         }
         for (ch, spectrum) in full.iter_mut().enumerate() {
-            spectrum.dither = b.scope_indexed(f.noise, ch as u32, |b| b.bit(f.dithflag))?;
+            spectrum.dither = plan.is_some_and(|p| !p.dither)
+                || b.scope_indexed(f.noise, ch as u32, |b| b.bit(f.dithflag))?;
         }
         if b.bit(f.dynrnge)? {
             self.dynamic_range[0] = Some(b.u8_bits(f.dynrng, 8)?);
         }
-        if self.config.acmod() == 0 && b.bit(f.dynrng2e)? {
+        if self.config.acmod == 0 && b.bit(f.dynrng2e)? {
             self.dynamic_range[1] = Some(b.u8_bits(f.dynrng2, 8)?);
         }
-        let stereo = self.config.acmod() == 2;
+        if plan.is_some() && (block == 0 || b.bit(f.spxstre)?) {
+            unsupported_if_set(b, f.spxinu, Eac3Feature::SpectralExtension)?;
+        }
+        let stereo = self.config.acmod == 2;
         b.scope(f.coupling, |b| {
-            self.coupling.read(b, block, self.full_band, stereo)
+            self.coupling
+                .read(b, block, self.full_band, stereo, strategy)
         })?;
-        if stereo && update(b, block, f.rematstr, block == 0)? {
+        if stereo && ((plan.is_some() && block == 0) || update(b, block, f.rematstr, block == 0)?) {
             self.rematrix.fill(false);
             for (band, &start) in REMATRIX[..4].iter().enumerate() {
                 if self.coupling.active && start >= self.coupling.start {
@@ -136,19 +153,20 @@ impl Blocks {
                 &mut self.channels,
                 self.full_band,
                 &mut self.coupling,
+                strategy,
             )
         })?;
         b.scope(f.bit_allocation, |b| {
             self.allocation.read(
                 b,
                 block,
-                self.config.fscod(),
+                self.config,
                 &mut self.channels,
-                self.full_band,
                 &mut self.coupling,
+                plan.map(|p| &p.allocation),
             )
         })?;
-        if b.bit(f.skiple)? {
+        if plan.is_none_or(|p| p.skip) && b.bit(f.skiple)? {
             let bytes = b.u32_bits(f.skipl, 9)?;
             for idx in 0..bytes {
                 b.scope_indexed(f.skip, idx, |b| b.u8_bits(f.skipfld, 8))?;

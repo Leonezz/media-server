@@ -16,6 +16,8 @@ pub use eac3::{
     Eac3Config, Eac3Frame, Eac3StreamType, EnhancedBitStreamInfo, IndependentSubstream,
 };
 pub use error::Ac3Error;
+#[cfg(feature = "decode")]
+pub use error::Eac3Feature;
 pub use frame::Ac3Frame;
 
 /// Six 256-sample audio blocks per AC-3 sync frame, per channel.

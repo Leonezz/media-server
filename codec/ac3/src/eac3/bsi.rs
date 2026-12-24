@@ -62,6 +62,16 @@ pub struct EnhancedBitStreamInfo {
 }
 
 impl EnhancedBitStreamInfo {
+    #[cfg(feature = "decode")]
+    pub(crate) fn decoder_config(&self) -> crate::config::DecoderConfig {
+        crate::config::DecoderConfig {
+            fscod: self.fscod,
+            bsid: self.bsid,
+            acmod: self.acmod,
+            lfeon: self.lfeon,
+        }
+    }
+
     pub fn sample_rate(&self) -> u32 {
         SAMPLE_RATES[self.fscod as usize]
     }

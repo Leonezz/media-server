@@ -136,6 +136,7 @@ impl Eac3Frame {
             Eac3StreamType,
             u8,
             &EnhancedBitStreamInfo,
+            usize,
         ) -> Result<T, Ac3Error>,
     ) -> Result<(Self, T), Ac3Error> {
         let f = Self::F;
@@ -148,7 +149,7 @@ impl Eac3Frame {
             body.msb_bits(f.bits, available, |b| {
                 let kind = header.stream_type();
                 let bsi = b.scope(f.bsi, |b| EnhancedBitStreamInfo::read(b, kind))?;
-                let output = read_audio(b, kind, header.substreamid, &bsi)?;
+                let output = read_audio(b, kind, header.substreamid, &bsi, header.frame_size())?;
                 let auxdatal = b.scope(f.auxdata, |b| {
                     read_aux(
                         b,
@@ -213,7 +214,8 @@ impl WireInspect for Eac3Frame {
     type Error = Ac3Error;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Ac3Error> {
-        let (frame, ()) = Self::read_with(c, Self::F.audio_blocks_and_fill, |_, _, _, _| Ok(()))?;
+        let (frame, ()) =
+            Self::read_with(c, Self::F.audio_blocks_and_fill, |_, _, _, _, _| Ok(()))?;
         Ok(frame)
     }
 }
