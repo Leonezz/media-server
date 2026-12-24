@@ -88,6 +88,7 @@ fn matches_cell(unit: &PredictionUnit, block: VideoBlock) -> bool {
             let indexed = block.evidence.intra_mode;
             block.mode == Prediction::Intra && indexed.is_none_or(|m| m == *mode)
         }
+        Decision::Palette { .. } => block.mode == Prediction::Palette,
         Decision::Pcm => matches!(block.mode, Prediction::Pcm | Prediction::Intra),
         Decision::NeighborPrediction {
             kind: MotionMethod::Inter,
@@ -161,7 +162,10 @@ fn consistent(unit: &PredictionUnit) -> bool {
     };
     if !weights_match
         || (!active.contains(&true)
-            && !matches!(unit.decision, Decision::Intra { .. } | Decision::Pcm))
+            && !matches!(
+                unit.decision,
+                Decision::Intra { .. } | Decision::Pcm | Decision::Palette { .. }
+            ))
     {
         return false;
     }
@@ -172,6 +176,17 @@ fn consistent(unit: &PredictionUnit) -> bool {
             most_probable,
         } => vectors == [None; 2] && selected.is_none_or(|i| most_probable.get(i) == Some(mode)),
         Decision::Pcm => vectors == [None; 2],
+        Decision::Palette {
+            entries,
+            reused,
+            escape,
+            ..
+        } => {
+            vectors == [None; 2]
+                && *entries <= 64
+                && reused <= entries
+                && (*escape || *entries != 0)
+        }
         Decision::Merge {
             candidates,
             selected,

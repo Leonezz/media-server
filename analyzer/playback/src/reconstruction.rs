@@ -60,6 +60,27 @@ pub enum ResidualSource {
     Skip,
     NoTransformTree,
     Pcm,
+    /// Row-major palette decisions on this component's sample grid.
+    Palette(Vec<PaletteSample>),
+}
+
+impl ResidualSource {
+    pub fn has_predictor(&self) -> bool {
+        !matches!(self, Self::Pcm | Self::Palette(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteSample {
+    Entry {
+        index: u8,
+        predictor: Option<u8>,
+    },
+    /// The signalled escape value, before scaling with QP′. Bypass has no QP′.
+    Escape {
+        value: u16,
+        qp: Option<u8>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

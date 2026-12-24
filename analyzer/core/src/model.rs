@@ -31,6 +31,13 @@ pub enum Prediction {
     Skip,
     Direct,
     Pcm,
+    Palette,
+}
+
+impl Prediction {
+    pub fn is_intra(self) -> bool {
+        matches!(self, Self::Intra | Self::Pcm | Self::Palette)
+    }
 }
 
 /// Vertical sampling grid of the reconstruction matrix. Field rows

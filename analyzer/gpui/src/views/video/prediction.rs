@@ -271,6 +271,9 @@ fn source_flow(
         .and_then(|patch| patch.prediction?.0.get(patch.locked).copied());
     let mut flow = stack().text_size(metrics().small);
     let Some(motion) = report.motion.as_ref() else {
+        if trace.block.mode == analyzer_playback::model::Prediction::Palette {
+            return flow.child(note(t!("recon_palette_help")));
+        }
         if trace.block.mode == analyzer_playback::model::Prediction::Pcm {
             return flow.child(note(t!("inspector_raw")));
         }

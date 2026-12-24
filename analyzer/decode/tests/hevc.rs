@@ -2241,3 +2241,107 @@ fn adaptive_colour_preserves_the_inputs_to_each_inverse_lift() {
         assert_eq!(cross, offsets == [-2, -4, -6]);
     }
 }
+
+#[test]
+fn palette_decisions_match_native_samples_and_have_no_prediction() {
+    use analyzer_playback::reconstruction::PaletteSample;
+    let mut reused_entry = false;
+    let mut bypass_escape = false;
+    let mut scaled_escape = false;
+    let mut transposed = false;
+    for bytes in [
+        include_bytes!("../../../codec/hevc/tests/fixtures/scc-palette-mono.h265").as_slice(),
+        include_bytes!("../../../codec/hevc/tests/fixtures/scc-palette-pps.h265").as_slice(),
+        include_bytes!("../../../codec/hevc/tests/fixtures/scc-palette-422.h265").as_slice(),
+        include_bytes!("../../../codec/hevc/tests/fixtures/scc-palette-wavefront.h265").as_slice(),
+    ] {
+        let (session, ids) = stream(bytes);
+        let mut cursor = analyzer_decode::playback().video();
+        let mut observed = false;
+        for &id in ids.iter().rev() {
+            assert!(cursor.supports_thumbnail(&session, id));
+            let DecodeState::Ready(frame) = cursor.decode_frame(&session, id) else {
+                panic!("missing palette frame")
+            };
+            let DecodeState::Ready(thumb) = cursor.decode_thumbnail(&session, id, || false) else {
+                panic!("missing palette thumbnail")
+            };
+            assert_eq!(frame.planes, thumb.planes);
+            for (x, y) in [
+                (0, 0),
+                (16, 0),
+                (30, 15),
+                (47, 63),
+                (63, 63),
+                (128, 123),
+                (191, 191),
+            ] {
+                if x >= frame.width() || y >= frame.height() {
+                    continue;
+                }
+                let trace = cursor
+                    .trace_prediction(&session, id, &frame, (x, y), || false)
+                    .unwrap();
+                if trace.block.mode != Prediction::Palette {
+                    continue;
+                }
+                observed = true;
+                let Decision::Palette {
+                    entries,
+                    reused,
+                    escape,
+                    transpose,
+                } = trace.unit.decision
+                else {
+                    panic!("missing palette")
+                };
+                transposed |= transpose;
+                assert!(entries <= 64 && reused <= entries);
+                for &component in frame.layout().components() {
+                    let c = component as usize;
+                    let block = trace.reconstruction.planes[c].as_ref().unwrap();
+                    let ResidualSource::Palette(samples) = &block.source else {
+                        panic!("missing palette decisions")
+                    };
+                    assert!(block.predictor.is_empty() && block.residual.is_empty());
+                    assert_eq!(samples.len(), block.pre_filter.len());
+                    for (sample, &pixel) in samples.iter().zip(&block.pre_filter) {
+                        match *sample {
+                            PaletteSample::Entry { index, predictor } => {
+                                assert!(index < entries);
+                                assert_eq!(predictor.is_some(), index < reused);
+                                reused_entry |= predictor.is_some();
+                            }
+                            PaletteSample::Escape { value, qp } => {
+                                assert!(escape);
+                                if let Some(q) = qp {
+                                    scaled_escape = true;
+                                    let scale =
+                                        [40u64, 45, 51, 57, 64, 72][usize::from(q % 6)] << (q / 6);
+                                    assert_eq!(
+                                        u64::from(pixel),
+                                        ((u64::from(value) * scale + 32) >> 6)
+                                            .min((1 << frame.source_bit_depth()) - 1)
+                                    );
+                                } else {
+                                    bypass_escape = true;
+                                    assert_eq!(pixel, value);
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(trace.inputs.planes[c].issue, None);
+                    let at = trace.component_sample(component).unwrap();
+                    let filter = &trace.filters.as_ref().unwrap().planes[c];
+                    let value = filter.output()[filter.index_at(at).unwrap()];
+                    assert_eq!(frame.component_at(component, x, y), Some(value));
+                }
+            }
+        }
+        assert!(observed);
+    }
+    assert!(
+        reused_entry && scaled_escape && bypass_escape && transposed,
+        "{reused_entry} {scaled_escape} {bypass_escape} {transposed}"
+    );
+}

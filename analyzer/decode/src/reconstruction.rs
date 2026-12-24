@@ -86,7 +86,13 @@ impl ReconstructionCapture {
         );
     }
 
-    fn direct(&mut self, c: usize, rect: BlockRect, source: ResidualSource, dc: Option<DcGroup>) {
+    pub(crate) fn direct(
+        &mut self,
+        c: usize,
+        rect: BlockRect,
+        source: ResidualSource,
+        dc: Option<DcGroup>,
+    ) {
         self.record(
             c,
             ReconstructionBlock {
@@ -163,6 +169,7 @@ fn verify(block: &ReconstructionBlock, depth: u8, sampling: (u8, u8)) -> Result<
     let direct = matches!(
         block.source,
         ResidualSource::Pcm
+            | ResidualSource::Palette(_)
             | ResidualSource::Skip
             | ResidualSource::NoTransformTree
             | ResidualSource::Uncoded
@@ -176,7 +183,12 @@ fn verify(block: &ReconstructionBlock, depth: u8, sampling: (u8, u8)) -> Result<
     {
         return Err("Incomplete or out-of-range pre-filter samples");
     }
-    if block.source == ResidualSource::Pcm {
+    if let ResidualSource::Palette(samples) = &block.source
+        && samples.len() != len
+    {
+        return Err("Missing palette decisions for pre-filter samples");
+    }
+    if !block.source.has_predictor() {
         return Ok(());
     }
     if block.predictor.len() != len

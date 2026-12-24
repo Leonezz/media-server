@@ -934,6 +934,7 @@ fn describe(block: VideoBlock) -> (String, String) {
         Prediction::Skip => t!("block_skip"),
         Prediction::Direct => t!("block_direct"),
         Prediction::Pcm => "PCM".into(),
+        Prediction::Palette => t!("mv_palette"),
     };
     let evidence = block.evidence;
     let mut label = format!("{} · ", block_title(&block));

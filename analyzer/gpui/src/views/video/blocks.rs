@@ -146,7 +146,7 @@ impl Band {
             BlockOverlay::References => {
                 // A zero vector is still a real reference. Missing vectors on
                 // an inter cell cannot prove that no reference was used.
-                let intra = matches!(mode, Prediction::Intra | Prediction::Pcm);
+                let intra = mode.is_intra();
                 Some(match (intra, motion) {
                     (true, [None, None]) => Self::NoRef,
                     (false, [Some(_), None]) => Self::L0,
@@ -170,6 +170,7 @@ impl Band {
                 Self::Mode(Prediction::Skip),
                 Self::Mode(Prediction::Direct),
                 Self::Mode(Prediction::Pcm),
+                Self::Mode(Prediction::Palette),
             ],
             _ => &[],
         }
@@ -187,6 +188,7 @@ impl Band {
             Self::Mode(Prediction::Skip) => ("Skip".into(), colors::warning()),
             Self::Mode(Prediction::Direct) => ("Direct".into(), colors::escape()),
             Self::Mode(Prediction::Pcm) => ("PCM".into(), colors::text_muted()),
+            Self::Mode(Prediction::Palette) => (t!("mv_palette"), colors::config()),
         }
     }
 
@@ -203,6 +205,7 @@ impl Band {
             Self::Mode(Prediction::Skip) => stats.skip,
             Self::Mode(Prediction::Direct) => stats.direct,
             Self::Mode(Prediction::Pcm) => stats.pcm,
+            Self::Mode(Prediction::Palette) => stats.palette,
         }
     }
 }
@@ -1194,11 +1197,12 @@ mod tests {
     #[test]
     fn both_distributions_cover_the_picture_without_double_counting_lists() {
         let stats = PredictionStats {
-            cells: 10,
+            cells: 11,
             intra: 2,
             skip: 3,
             direct: 1,
             pcm: 1,
+            palette: 1,
             inter: 3,
             l0_only: 3,
             l1_only: 2,
@@ -1215,7 +1219,8 @@ mod tests {
             );
         }
         assert_eq!(Band::Both.cells(stats), 2);
-        assert_eq!(Band::NoRef.cells(stats), 3);
+        assert_eq!(Band::NoRef.cells(stats), 4);
+        assert_eq!(Band::Mode(Prediction::Palette).cells(stats), 1);
         assert_eq!(
             distribution_summary(BlockOverlay::Motion, stats),
             t!("video_all_static", count = 7)
@@ -1418,6 +1423,7 @@ mod tests {
         assert_eq!(band(Prediction::Direct, [None, None]), Band::Unknown);
         assert_eq!(band(Prediction::Intra, [None, None]), Band::NoRef);
         assert_eq!(band(Prediction::Pcm, [None, None]), Band::NoRef);
+        assert_eq!(band(Prediction::Palette, [None, None]), Band::NoRef);
         assert_eq!(band(Prediction::Intra, [mv, None]), Band::Unknown);
         for mode in [BlockOverlay::References, BlockOverlay::Prediction] {
             for (i, band) in Band::legend(mode).iter().enumerate() {

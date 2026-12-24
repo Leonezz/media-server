@@ -58,6 +58,7 @@ fn prediction(crop: BlockRect, x: u32, y: u32, ctu: &Ctu, cell: &Cell) -> Predic
             Mode::Intra(_) => Prediction::Intra,
             Mode::Inter => Prediction::Inter,
             Mode::Pcm => Prediction::Pcm,
+            Mode::Palette => Prediction::Palette,
             Mode::Skip => Prediction::Skip,
         },
         motion: cell.motion.map(|m| m.map(vector)),
@@ -139,7 +140,7 @@ impl HevcBlockMap {
                 Mode::Intra(mode) => Some(mode),
                 _ => None,
             },
-            luma_cbf: (cell.mode != Mode::Pcm).then_some(cell.cbf),
+            luma_cbf: (!matches!(cell.mode, Mode::Pcm | Mode::Palette)).then_some(cell.cbf),
             filters: filters(ctu, cell),
             motion: p.motion,
         })

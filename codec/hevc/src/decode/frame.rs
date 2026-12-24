@@ -178,11 +178,12 @@ pub enum Mode {
     Skip,
     Intra(u8),
     Pcm,
+    Palette,
 }
 
 impl Mode {
     pub fn intra(self) -> bool {
-        matches!(self, Self::Intra(_) | Self::Pcm)
+        matches!(self, Self::Intra(_) | Self::Pcm | Self::Palette)
     }
 }
 

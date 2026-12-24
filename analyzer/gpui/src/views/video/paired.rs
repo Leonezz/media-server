@@ -7,7 +7,7 @@ use analyzer_app::{
     ReferenceGraph, ReferencePoint, ReferenceRegion, ReferenceSlot, StageDataKind, VideoComparison,
     project_reference_point,
 };
-use analyzer_core::model::{MotionVector, Prediction, PredictionCell};
+use analyzer_core::model::{MotionVector, PredictionCell};
 use analyzer_decode::{DecodeState, DecodedVideoFrame};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, InteractiveElement, IntoElement, ParentElement,
@@ -81,9 +81,7 @@ fn projection(
     if slot.slice != cell.slice_index {
         return Err(t!("pair_slice"));
     }
-    if cell.motion.iter().all(Option::is_none)
-        && !matches!(cell.mode, Prediction::Intra | Prediction::Pcm)
-    {
+    if cell.motion.iter().all(Option::is_none) && !cell.mode.is_intra() {
         return Err(t!("pair_no_motion"));
     }
     let mv = slot.motion(cell).ok_or(t!("pair_unused"))?;

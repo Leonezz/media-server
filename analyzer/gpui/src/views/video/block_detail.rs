@@ -218,6 +218,9 @@ impl BlockDetail<'_> {
     fn quantization(&self) -> Div {
         let b = self.block;
         let title = section_title(t!("inspector_quantization"), format!("{} bit", self.depth));
+        if b.mode == Prediction::Palette {
+            return group().child(title).child(note(t!("recon_palette_help")));
+        }
         if b.mode == Prediction::Pcm {
             return group().child(title).child(note(t!("inspector_raw")));
         }
@@ -369,6 +372,7 @@ impl BlockDetail<'_> {
             return section.child(note(match b.mode {
                 Prediction::Intra => t!("inspector_intra"),
                 Prediction::Pcm => t!("inspector_raw"),
+                Prediction::Palette => t!("recon_palette_help"),
                 _ => t!("pair_no_motion"),
             }));
         }

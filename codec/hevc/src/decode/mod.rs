@@ -10,6 +10,7 @@ mod frame;
 mod inter;
 mod interpolation;
 mod intra;
+mod palette;
 mod residual;
 mod stream;
 pub mod trace;

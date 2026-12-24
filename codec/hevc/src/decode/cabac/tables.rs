@@ -156,6 +156,10 @@ contexts! {
     res_scale_sign_flag : 2 => [[154; 2]; 3];
     // Table 9-39. One context shared by all transform sizes.
     tu_residual_act_flag : 1 => [[154]; 3];
+    palette_mode_flag : 1 => [[154]; 3];
+    palette_transpose_flag : 1 => [[154]; 3];
+    copy_above_palette_indices_flag : 1 => [[154]; 3];
+    palette_run_prefix : 8 => [[154; 8]; 3];
     cu_chroma_qp_offset_flag : 1 => [
         [154],
         [154],

@@ -8,7 +8,9 @@ use analyzer_playback::{
         Amvp, CandidateOrigin, Collocated, Decision, MergeCandidate, PredictionUnit, TemporalScale,
         Weight, Weighting,
     },
-    reconstruction::{FilterSettings, ResidualSource, SaoMerge, Scan, Transform, TransformKind},
+    reconstruction::{
+        FilterSettings, PaletteSample, ResidualSource, SaoMerge, Scan, Transform, TransformKind,
+    },
 };
 use codec_hevc::decode::{DecodedPicture, Image, SaoMerge as Merge, Segment, trace as h};
 
@@ -104,6 +106,17 @@ impl h::Observer for Probe<'_> {
     fn prediction(&mut self, unit: h::Prediction) {
         let decision = match unit.decision {
             h::Decision::Pcm => Decision::Pcm,
+            h::Decision::Palette {
+                entries,
+                reused,
+                escape,
+                transpose,
+            } => Decision::Palette {
+                entries,
+                reused,
+                escape,
+                transpose,
+            },
             h::Decision::Intra {
                 mode,
                 most_probable,
@@ -140,7 +153,10 @@ impl h::Observer for Probe<'_> {
                 })
             })),
         };
-        if matches!(decision, Decision::Pcm | Decision::Intra { .. }) {
+        if matches!(
+            decision,
+            Decision::Pcm | Decision::Palette { .. } | Decision::Intra { .. }
+        ) {
             self.capture
                 .intra(area(unit.rect), unit.index, unit.partition, decision);
             return;
@@ -197,6 +213,20 @@ impl h::Observer for Probe<'_> {
         match block {
             h::Residual::Skip(r) => out.coding_unit(r.x, r.y, r.width, ResidualSource::Skip),
             h::Residual::Pcm(r) => out.coding_unit(r.x, r.y, r.width, ResidualSource::Pcm),
+            h::Residual::Palette { c, rect, samples } => {
+                let samples = samples
+                    .into_iter()
+                    .map(|s| match s {
+                        h::PaletteSample::Entry { index, predictor } => {
+                            PaletteSample::Entry { index, predictor }
+                        }
+                        h::PaletteSample::Escape { value, qp } => {
+                            PaletteSample::Escape { value, qp }
+                        }
+                    })
+                    .collect();
+                out.direct(c, area(rect), ResidualSource::Palette(samples), None);
+            }
             h::Residual::NoTree(r) => {
                 out.coding_unit(r.x, r.y, r.width, ResidualSource::NoTransformTree)
             }

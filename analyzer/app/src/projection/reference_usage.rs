@@ -35,7 +35,7 @@ impl ReferenceSlot {
         if self.slice != cell.slice_index {
             return None;
         }
-        if matches!(cell.mode, Prediction::Intra | Prediction::Pcm) {
+        if cell.mode.is_intra() {
             return Some(false);
         }
         if cell.motion.iter().all(Option::is_none) {
@@ -47,9 +47,7 @@ impl ReferenceSlot {
     /// Preserve the distinction between a selectable candidate and a vector
     /// actually used here, even if another slot points at the same picture.
     pub fn motion(self, cell: PredictionCell) -> Option<MotionVector> {
-        if self.slice != cell.slice_index
-            || matches!(cell.mode, Prediction::Intra | Prediction::Pcm)
-        {
+        if self.slice != cell.slice_index || cell.mode.is_intra() {
             return None;
         }
         let mv = (*cell.motion.get(self.list)?)?;
@@ -272,6 +270,7 @@ pub struct PredictionStats {
     pub skip: u64,
     pub direct: u64,
     pub pcm: u64,
+    pub palette: u64,
     pub l0_only: u64,
     pub l1_only: u64,
     pub both: u64,
@@ -291,6 +290,7 @@ impl PredictionStats {
             Prediction::Skip => self.skip += 1,
             Prediction::Direct => self.direct += 1,
             Prediction::Pcm => self.pcm += 1,
+            Prediction::Palette => self.palette += 1,
         }
         match motion {
             [Some(_), Some(_)] => self.both += 1,
@@ -408,8 +408,7 @@ impl ReferenceUsage {
                     || cell.width != column
                     || column > width - x
                     || cell.height > height - y
-                    || matches!(mode, Prediction::Intra | Prediction::Pcm)
-                        != motion.iter().all(Option::is_none)
+                    || mode.is_intra() != motion.iter().all(Option::is_none)
                 {
                     return None;
                 }

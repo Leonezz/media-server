@@ -1,5 +1,5 @@
 //! H.265 §9.3. The arithmetic registers belong to one substream. Only the
-//! probabilities and Rice state are copied at WPP and segment boundaries.
+//! probabilities, Rice state and palette predictor cross substream boundaries.
 //!
 //! An arithmetic bin may be decided without consuming any additional input.
 //! The preload owns the first nine bits. Thereafter, each decoded bin or
@@ -114,10 +114,11 @@ macro_rules! contexts {
         $(#[wire_transient($name)])*
         struct Decision;
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Debug, PartialEq, Eq)]
         pub(in crate::decode) struct Models {
             $(pub(super) $name: [Probability; $n],)*
             pub(in crate::decode) rice: [u8; 4],
+            pub(in crate::decode) palette: Vec<[u16; 3]>,
         }
 
         impl Models {
@@ -130,6 +131,7 @@ macro_rules! contexts {
                 Self {
                     $($name: $values[t].map(|v| Probability::init(v, qp)),)*
                     rice: [0; 4],
+                    palette: Vec::new(),
                 }
             }
         }
@@ -153,6 +155,23 @@ use tables::{LPS_RANGE, NEXT_LPS};
 #[wire(name = "slice_segment_data")]
 #[wire_transient(substream)]
 #[wire_scope(coding_tree_unit)]
+#[wire_scope(palette_coding)]
+#[wire_scope(predictor)]
+#[wire_scope(palette_component)]
+#[wire_scope(palette_entry)]
+#[wire_scope(palette_index)]
+#[wire_scope(palette_run)]
+#[wire_scope(palette_escape)]
+#[wire_transient(palette_predictor_run)]
+#[wire_transient(num_signalled_palette_entries)]
+#[wire_transient(new_palette_entries)]
+#[wire_transient(palette_escape_val_present_flag)]
+#[wire_transient(num_palette_indices_minus1)]
+#[wire_transient(palette_idx_idc)]
+#[wire_transient(copy_above_indices_for_final_run_flag)]
+#[wire_transient(palette_run_prefix)]
+#[wire_transient(palette_run_suffix)]
+#[wire_transient(palette_escape_val)]
 #[wire_scope(coding_unit)]
 #[wire_scope(prediction_unit)]
 #[wire_scope(intra_chroma)]
@@ -299,6 +318,15 @@ impl<'a> Cabac<'a> {
         }
         self.reader.trace.exit(group);
         result
+    }
+
+    // Both copy flags share the probability, but retain their own wire fields.
+    pub fn final_copy(&mut self) -> Result<bool> {
+        self.arithmetic.decision(
+            self.reader,
+            &mut self.models.copy_above_palette_indices_flag[0],
+            Syntax::F.copy_above_indices_for_final_run_flag,
+        )
     }
 
     pub fn sao_up(&mut self) -> Result<bool> {

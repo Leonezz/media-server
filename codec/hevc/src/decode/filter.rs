@@ -136,7 +136,9 @@ impl Frame<'_, '_> {
             qp: (i32::from(p.qp) + i32::from(q.qp) + 1) >> 1,
             beta_offset: 2 * i32::from(beta_offset),
             tc_offset: 2 * i32::from(tc_offset),
-            bypass: [p.bypass, q.bypass],
+            // Palette samples skip deblocking on their own side only.
+            // SAO still uses the actual transquant bypass flag (§8.7).
+            bypass: [p, q].map(|cell| cell.bypass || cell.mode == super::Mode::Palette),
         })
     }
 

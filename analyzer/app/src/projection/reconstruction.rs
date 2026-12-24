@@ -210,7 +210,10 @@ pub fn sample_patch(
     let mut patch = SamplePatch {
         columns,
         locked: (py - y0) as usize * columns + (px - x0) as usize,
-        prediction: (block.source != ResidualSource::Pcm).then(|| (Vec::new(), Vec::new())),
+        prediction: block
+            .source
+            .has_predictor()
+            .then(|| (Vec::new(), Vec::new())),
         pre_filter: Vec::new(),
         output: filter.map(|_| Vec::new()),
     };
@@ -293,6 +296,7 @@ pub fn project_reconstruction(
         ResidualSource::Uncoded => (t!("recon_no_residual"), None, t!("recon_no_residual_help")),
         ResidualSource::Skip => (t!("recon_skipped"), None, t!("recon_skipped_help")),
         ResidualSource::NoTransformTree => (t!("recon_no_tree"), None, t!("recon_no_tree_help")),
+        ResidualSource::Palette(_) => (t!("mv_palette"), None, t!("recon_palette_help")),
         ResidualSource::Pcm => ("PCM".into(), None, t!("recon_pcm_help")),
     };
     let qp = transform
@@ -342,7 +346,30 @@ fn sample_matrix(
     let mut fields = Vec::new();
     let pre = block.pre_filter[i];
     let mut note = t!("recon_pre_filter").into_owned();
-    if block.source != ResidualSource::Pcm {
+    if let ResidualSource::Palette(samples) = &block.source {
+        use analyzer_playback::reconstruction::PaletteSample;
+        match samples[i] {
+            PaletteSample::Entry { index, predictor } => {
+                fields.push(MatrixField::context(t!("palette_index"), index.to_string()));
+                if let Some(slot) = predictor {
+                    fields.push(MatrixField::context(
+                        t!("palette_predictor"),
+                        slot.to_string(),
+                    ));
+                }
+            }
+            PaletteSample::Escape { value, qp } => {
+                fields.push(MatrixField::context(
+                    t!("palette_escape_value"),
+                    value.to_string(),
+                ));
+                if let Some(qp) = qp {
+                    fields.push(MatrixField::context("QP′".into(), qp.to_string()));
+                }
+            }
+        }
+    }
+    if block.source.has_predictor() {
         choices.push(Prediction);
         let pred = block.predictor[i];
         let delta = block.residual[i];
@@ -702,6 +729,51 @@ mod tests {
         assert_eq!(
             report.coefficients.err(),
             Some(t!("recon_cross_component_only"))
+        );
+    }
+
+    #[test]
+    fn palette_selection_shows_only_the_entry_or_escape_that_produced_the_sample() {
+        use analyzer_playback::reconstruction::PaletteSample::*;
+        let mut data = chroma();
+        let block = data.planes[1].as_mut().unwrap();
+        let mut samples = vec![
+            Entry {
+                index: 2,
+                predictor: Some(5)
+            };
+            16
+        ];
+        samples[3] = Escape {
+            value: 12,
+            qp: Some(8),
+        };
+        block.source = ResidualSource::Palette(samples);
+        block.predictor.clear();
+        block.residual.clear();
+        block.dc = None;
+        let selection = ReconstructionSelection::default().component(Component::Cb);
+        let first = project_reconstruction(&data, (8, 0), selection).unwrap();
+        assert_eq!(first.samples.choices, [MatrixStage::PreFilter]);
+        assert_eq!(first.coefficients.err(), Some(t!("recon_palette_help")));
+        assert_eq!(
+            first.samples.fields[0],
+            MatrixField::context(t!("palette_index"), "2".into())
+        );
+        assert_eq!(
+            first.samples.fields[1],
+            MatrixField::context(t!("palette_predictor"), "5".into())
+        );
+        let escape =
+            project_reconstruction(&data, (8, 0), selection.cell(MatrixStage::PreFilter, 3))
+                .unwrap();
+        assert_eq!(
+            escape.samples.fields[0],
+            MatrixField::context(t!("palette_escape_value"), "12".into())
+        );
+        assert_eq!(
+            escape.samples.fields[1],
+            MatrixField::context("QP′".into(), "8".into())
         );
     }
 

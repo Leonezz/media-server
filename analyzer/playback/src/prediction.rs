@@ -123,6 +123,12 @@ pub struct PredictionUnit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     Pcm,
+    Palette {
+        entries: u8,
+        reused: u8,
+        escape: bool,
+        transpose: bool,
+    },
     Intra {
         mode: u8,
         most_probable: Vec<u8>,

@@ -6,7 +6,7 @@ use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame, reason, with_contex
 
 use crate::{
     model::{BlockRect, PictureGeometry},
-    prediction::{Decision, PredictionTrace, Weighting},
+    prediction::{PredictionTrace, Weighting},
     reconstruction::Component,
 };
 use analyzer_core::{
@@ -439,7 +439,7 @@ impl Observation {
                 region.deblocked[i]
             };
         }
-        let pcm = matches!(trace.unit.decision, Decision::Pcm);
+        let predicted = block.source.has_predictor();
         Ok(Self {
             depth,
             address: Address {
@@ -459,8 +459,8 @@ impl Observation {
                 .iter()
                 .any(Option::is_some)
                 .then_some(trace.unit.weighting),
-            predictor: (!pcm).then(|| block.predictor[index]),
-            residual: (!pcm).then(|| block.residual[index]),
+            predictor: predicted.then(|| block.predictor[index]),
+            residual: predicted.then(|| block.residual[index]),
             pre_filter,
             value,
             operations,

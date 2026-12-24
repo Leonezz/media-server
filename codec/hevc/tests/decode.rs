@@ -786,11 +786,36 @@ fn full_resolution_chroma_preserves_the_original_slice_header() {
     }
 }
 
-// SCM 8.8 (HM 16.21), 32×32 and 64×64 gradients. Plane hashes use the reference
+// SCM 8.8 (HM 16.21), gradients and synthetic screen patterns from 32×32 to 192×192. Plane hashes use the reference
 // decoder's native little-endian output. Low-delay files have no reordering.
 #[test]
 fn screen_content_uses_active_tools_instead_of_a_profile_gate() {
     for (data, count, expected) in [
+        (
+            include_bytes!("fixtures/scc-palette-mono.h265").as_slice(),
+            2,
+            [0xb517b9dce50cf4a5, 0xcbf29ce484222325, 0xcbf29ce484222325],
+        ),
+        (
+            include_bytes!("fixtures/scc-palette-pps.h265").as_slice(),
+            2,
+            [0xdfbe720e04caee70, 0x132ce73af4d4e35e, 0x0acbaa8508f95308],
+        ),
+        (
+            include_bytes!("fixtures/scc-palette-422.h265").as_slice(),
+            2,
+            [0x439d0c83c15d13e1, 0x315de84a6e5c5b9a, 0xf35c155d498f4972],
+        ),
+        (
+            include_bytes!("fixtures/scc-palette-wavefront.h265").as_slice(),
+            1,
+            [0xc1a027a87d01b3c5, 0x4c2ac0af3f8c2945, 0xf8f6ab48340a3485],
+        ),
+        (
+            include_bytes!("fixtures/scc-palette-tiles.h265").as_slice(),
+            1,
+            [0xc1a027a87d01b3c5, 0x4c2ac0af3f8c2945, 0xf8f6ab48340a3485],
+        ),
         (
             include_bytes!("fixtures/scc-act.h265").as_slice(),
             1,
@@ -916,6 +941,48 @@ fn screen_content_keeps_valid_parameters_for_unsupported_picture_tools() {
 }
 
 #[test]
+fn palette_symbols_and_escape_values_preserve_their_cabac_positions() {
+    let mut input = pictures(Bytes::from_static(include_bytes!(
+        "fixtures/scc-palette-pps.h265"
+    )))
+    .remove(0);
+    let (decoded, tree) = inspect_first(&input, None);
+    let (nal, sets) = &input.0[0];
+    check_nal(&tree, nal, sets);
+    let direct = input
+        .decode(&mut Decoder::default(), 0, Capture::default())
+        .unwrap();
+    assert_eq!(decoded.unwrap().image, direct.image);
+    for (name, parent) in [
+        ("palette_idx_idc", "palette_index"),
+        ("palette_run_prefix", "palette_run"),
+        ("palette_escape_val", "palette_escape"),
+    ] {
+        let mut found = false;
+        for node in tree.nodes.iter().filter(|n| n.name() == name) {
+            assert_eq!(tree.get(node.parent.unwrap()).unwrap().name(), parent);
+            if node.span.effective_bits != 0 {
+                assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+                found = true;
+            }
+        }
+        assert!(found, "{name}");
+    }
+    let boundary = tree
+        .nodes
+        .iter()
+        .rev()
+        .find(|n| {
+            n.name() == "palette_escape_val" && n.span.effective_bits != 0 && n.span.start.bit == 0
+        })
+        .unwrap()
+        .span
+        .start
+        .byte as usize;
+    check_truncated_symbol(&mut input, boundary, "palette_escape_val");
+}
+
+#[test]
 fn adaptive_colour_flags_belong_to_their_transform_units() {
     let mut input = pictures(Bytes::from_static(include_bytes!("fixtures/scc-act.h265"))).remove(0);
     let (decoded, tree) = inspect_first(&input, None);
@@ -948,11 +1015,15 @@ fn adaptive_colour_flags_belong_to_their_transform_units() {
         .span
         .start
         .byte as usize;
+    check_truncated_symbol(&mut input, boundary, "tu_residual_act_flag");
+}
+
+fn check_truncated_symbol(input: &mut PictureInput, boundary: usize, name: &str) {
     input.0[0].0.truncate(boundary);
     let plain = input
         .decode(&mut Decoder::default(), 0, Capture::default())
         .unwrap_err();
-    let (inspected, prefix) = inspect_first(&input, None);
+    let (inspected, prefix) = inspect_first(input, None);
     for error in [plain, inspected.unwrap_err()] {
         let DecodeError::Segment {
             segment: 0,
@@ -973,8 +1044,60 @@ fn adaptive_colour_flags_belong_to_their_transform_units() {
     let failed = prefix
         .nodes
         .iter()
-        .find(|n| n.name() == "tu_residual_act_flag" && n.status == NodeStatus::Truncated)
+        .find(|n| n.name() == name && n.status == NodeStatus::Truncated)
         .unwrap();
     assert_eq!(prefix.diagnostics[0].span, failed.span);
     assert_eq!(failed.span.start, BitPos::from_byte(boundary));
+}
+
+#[test]
+fn wavefront_rejects_a_mid_row_slice_that_continues_into_the_next_row() {
+    // The independent slice starts at CTU 2 in a 3-column picture.
+    // Its dependent segment at CTU 3 would carry stale predictor state.
+    let input = pictures(Bytes::from_static(include_bytes!(
+        "fixtures/scc-palette-mid-row.h265"
+    )))
+    .remove(0);
+    let plain = input.decode(&mut Decoder::default(), 0, Capture::default());
+    let mut observed = None;
+    let watched = input.decode(
+        &mut Decoder::default(),
+        0,
+        Capture {
+            inspect: Some(Inspection {
+                segment: 2,
+                focus: None,
+                receive: &mut |tree| observed = Some(tree),
+            }),
+            ..Default::default()
+        },
+    );
+    let (nal, sets) = &input.0[2];
+    let (_, start) = sets.slice_and_data(nal).unwrap();
+    for result in [plain, watched] {
+        let DecodeError::Segment {
+            segment: 2,
+            ctu: 3,
+            position,
+            source,
+            ..
+        } = result.unwrap_err()
+        else {
+            panic!("unreported WPP boundary")
+        };
+        assert_eq!(position, BitPos::from_byte(start));
+        assert!(matches!(
+            *source,
+            DecodeError::Invalid("mid-row WPP slice or segment crosses rows")
+        ));
+    }
+    let tree = observed.unwrap();
+    assert!(!tree.diagnostics.is_empty());
+    assert_eq!(tree.root().unwrap().status, NodeStatus::Invalid);
+    assert_eq!(
+        tree.find_by_path("slice_segment_header.dependent_slice_segment_flag")
+            .unwrap()
+            .value,
+        SyntaxValue::Bool(true)
+    );
 }

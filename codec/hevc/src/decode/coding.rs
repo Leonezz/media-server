@@ -234,6 +234,15 @@ impl Frame<'_, '_> {
             cell.bypass = bypass;
         });
         let intra = intra_slice || (!skip && c.pred_mode_flag(0)?);
+        if intra
+            && log <= self.sps.max_tb_log2
+            && self.sps.screen.palette.is_some()
+            && c.palette_mode_flag(0)?
+        {
+            return c.group(Syntax::F.palette_coding, 0, |c| {
+                self.palette(c, rect, bypass)
+            });
+        }
         let (chroma_mode, force_split, max_depth) = if intra {
             let split = log == self.sps.min_cb_log2 && !c.part_mode(0)?;
             if !split
@@ -455,7 +464,7 @@ impl Frame<'_, '_> {
         Ok(())
     }
 
-    fn delta_qp(&mut self, c: &mut Cabac<'_>, chroma: bool) -> Result<()> {
+    pub(super) fn delta_qp(&mut self, c: &mut Cabac<'_>, chroma: bool) -> Result<()> {
         let f = Syntax::F;
         if self.pps.cu_qp_delta_depth.is_some() && !self.qp.delta_read {
             self.qp.delta_read = true;

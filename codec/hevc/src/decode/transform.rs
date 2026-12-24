@@ -126,7 +126,7 @@ impl Frame<'_, '_> {
         (matrix, scale.dc)
     }
 
-    fn component_qp(&self, c: usize, act: bool) -> i32 {
+    pub(super) fn component_qp(&self, c: usize, act: bool) -> i32 {
         let offset = 6 * i32::from(self.image.bit_depth - 8);
         let y = i32::from(self.qp.value);
         if c == 0 {

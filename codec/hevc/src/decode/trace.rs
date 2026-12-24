@@ -78,6 +78,12 @@ pub struct Temporal {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Pcm,
+    Palette {
+        entries: u8,
+        reused: u8,
+        escape: bool,
+        transpose: bool,
+    },
     Intra {
         mode: u8,
         most_probable: [u8; 3],
@@ -148,8 +154,21 @@ pub enum ResidualInput {
     },
 }
 
+/// Evidence for each direct palette sample in displayed component order.
+/// An escape is raw when bypassed and quantized otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteSample {
+    Entry { index: u8, predictor: Option<u8> },
+    Escape { value: u16, qp: Option<u8> },
+}
+
 pub enum Residual<'a> {
     Pcm(Rect),
+    Palette {
+        c: usize,
+        rect: Rect,
+        samples: Vec<PaletteSample>,
+    },
     Skip(Rect),
     NoTree(Rect),
     Uncoded {

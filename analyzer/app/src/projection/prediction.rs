@@ -158,6 +158,7 @@ fn method(trace: &PredictionTrace) -> Cow<'static, str> {
     let skip = trace.block.mode == Prediction::Skip;
     match &trace.unit.decision {
         Decision::Pcm => "PCM".into(),
+        Decision::Palette { .. } => t!("mv_palette"),
         Decision::Intra { .. } => t!("mv_intra"),
         Decision::NeighborPrediction { kind, .. } => match kind {
             MotionMethod::Inter => t!("mv_inter"),
@@ -201,6 +202,26 @@ fn selected_motion(picture: &PictureReferences, trace: &PredictionTrace) -> Opti
 fn decision_groups(trace: &PredictionTrace) -> Vec<DecisionGroup> {
     let mut groups = Vec::new();
     match &trace.unit.decision {
+        Decision::Palette {
+            entries,
+            reused,
+            escape,
+            transpose,
+        } => {
+            let mut g = DecisionGroup::new(t!("mv_palette"));
+            g.row(t!("palette_entries"), entries.to_string());
+            g.row(t!("palette_reused"), reused.to_string());
+            let state = |enabled| {
+                if enabled {
+                    t!("filter_enabled")
+                } else {
+                    t!("overview_track_disabled")
+                }
+            };
+            g.row(t!("palette_escape"), state(*escape));
+            g.row(t!("palette_transpose"), state(*transpose));
+            groups.push(g);
+        }
         Decision::Pcm => {
             let mut g = DecisionGroup::new(t!("mv_pcm"));
             g.row(t!("video_prediction"), t!("mv_bypass"));
