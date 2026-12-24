@@ -23,9 +23,7 @@ pub(crate) use requests::{Cleanup, CleanupTicket, NewSubscription, SourceCommand
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{
-        IngressSender, Publication, PublicationId, PublicationKey, PublishRequest, ResourceLifetime,
-    },
+    events::{IngressSender, Publication, PublicationId, PublicationKey, PublishRequest},
     obs::StreamCenterObs,
     stream_source::StreamSource,
 };
@@ -38,7 +36,6 @@ struct StreamSourceHandles {
     task_id: Id,
     closing: bool,
     publication_id: PublicationId,
-    lifetime: ResourceLifetime,
     ticket: Arc<CleanupTicket>,
     obs: StreamCenterObs,
 }
@@ -235,8 +232,7 @@ impl StreamCenter {
             "source_ended"
         };
         handles.obs.close(reason);
-        drop(handles.ticket);
-        handles.lifetime.finish(outcome.is_ok());
+        handles.ticket.lifetime.finish(outcome.is_ok());
         outcome
     }
 
@@ -310,11 +306,11 @@ impl StreamCenter {
                     return;
                 }
                 let ticket = (|| {
-                    Ok(CleanupTicket {
-                        _global: acquire(&self.subscriptions)?,
-                        _local: Some(acquire(&stream.subscriptions)?),
-                        abort: stream.ticket.abort.clone(),
-                    })
+                    Ok(CleanupTicket::new(
+                        acquire(&self.subscriptions)?,
+                        Some(acquire(&stream.subscriptions)?),
+                        stream.ticket.abort.clone(),
+                    ))
                 })();
                 let ticket = match ticket {
                     Ok(ticket) => Arc::new(ticket),
@@ -422,12 +418,7 @@ impl StreamCenter {
         obs.on_published(key.id);
         let abort = self.sources.spawn(async move { source.run().await });
         let task_id = abort.id();
-        let ticket = Arc::new(CleanupTicket {
-            _global: quota,
-            _local: None,
-            abort,
-        });
-        let lifetime = ResourceLifetime::default();
+        let ticket = Arc::new(CleanupTicket::new(quota, None, abort));
         self.source_keys.insert(task_id, key.clone());
         self.streams.insert(
             stream_id,
@@ -439,7 +430,6 @@ impl StreamCenter {
                 closing: false,
                 publication_id: key.id,
                 ticket: ticket.clone(),
-                lifetime: lifetime.clone(),
                 obs,
             },
         );
@@ -449,7 +439,7 @@ impl StreamCenter {
             center: Arc::downgrade(&self.event_sender),
             frames,
             control,
-            lifetime,
+            lifetime: ticket.lifetime.clone(),
             ticket: Arc::downgrade(&ticket),
         }));
     }
@@ -462,7 +452,7 @@ impl Default for StreamCenter {
 impl Drop for StreamCenter {
     fn drop(&mut self) {
         for stream in self.streams.values() {
-            stream.lifetime.disconnected();
+            stream.ticket.lifetime.disconnected();
         }
     }
 }

@@ -55,6 +55,14 @@ pub struct DiagnosticReport {
 }
 
 impl DiagnosticReport {
+    /// Classify a status snapshot like [Self::reason] before fallback, without
+    /// allocating a report or copying the context frames into a watch channel.
+    pub fn attached_reason<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a Reason> {
+        typed_causes::<ContextError>(error)
+            .filter_map(|link| link.context().reason())
+            .last()
+    }
+
     /// Follow the ordinary `Error::source` chain, including through unmodified
     /// wrappers. Only explicitly attached context is exported.
     pub fn capture(error: &(dyn Error + 'static)) -> Self {

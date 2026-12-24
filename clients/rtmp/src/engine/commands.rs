@@ -8,7 +8,8 @@ use rtmp_formats::commands::{
     CreateStreamCommandRequest, DeleteStreamCommand, FourCCInfo, OnStatusCommand, PlayCommand,
     PublishCommand, RtmpC2SCommands, RtmpS2CCommands, RtmpS2CCommandsType,
     consts::{
-        audio_codecs, c2s_command_names, four_cc, publish_status, s2c_command_names, video_codecs,
+        audio_codecs, c2s_command_names, four_cc, play_status, publish_status, s2c_command_names,
+        video_codecs,
     },
 };
 use tokio_util::either::Either;
@@ -306,7 +307,10 @@ impl RtmpClientEngine {
 
         let failed_playback = matches!(
             code.as_str(),
-            "NetStream.Play.StreamNotFound" | "NetStream.Play.Failed" | "NetStream.Play.Rejected"
+            play_status::BUSY
+                | play_status::NOT_FOUND
+                | "NetStream.Play.Failed"
+                | "NetStream.Play.Rejected"
         );
         let rejection_stage = match self.phase {
             RtmpClientPhase::WaitingPlayStart { .. } if level == "error" || failed_playback => {
@@ -333,6 +337,13 @@ impl RtmpClientEngine {
             self.phase = RtmpClientPhase::Closed;
             if publishing && let Some(error) = temporary_publish_error(stage, &code) {
                 return Err(error);
+            }
+            if !publishing {
+                match code.as_str() {
+                    play_status::BUSY => return Err(RtmpClientError::PlayBusy { stage }),
+                    play_status::NOT_FOUND => return Err(RtmpClientError::PlayNotFound { stage }),
+                    _ => {}
+                }
             }
             return Err(RtmpClientError::CommandRejected {
                 stage,
@@ -375,7 +386,6 @@ fn public_status_code(code: &str) -> &'static str {
         "NetStream.Play.Stop" => "NetStream.Play.Stop",
         "NetStream.Play.Complete" => "NetStream.Play.Complete",
         "NetStream.Play.UnpublishNotify" => "NetStream.Play.UnpublishNotify",
-        "NetStream.Play.StreamNotFound" => "NetStream.Play.StreamNotFound",
         "NetStream.Play.Failed" => "NetStream.Play.Failed",
         "NetStream.Play.Rejected" => "NetStream.Play.Rejected",
         "NetStream.Publish.BadName" => "NetStream.Publish.BadName",
