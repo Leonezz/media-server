@@ -272,7 +272,7 @@ mod tests {
         packetizer.access_units.push(Bytes::from(vec![0x33; 22]));
         let packets = packetizer.build().unwrap();
         assert_eq!(packets.len(), 3);
-        let mut sequence = RtpMpeg4GenericSequencer::new(params.clone(), 22, 1);
+        let mut sequence = RtpMpeg4GenericSequencer::try_new(params.clone(), 22).unwrap();
         sequence.enqueue(packets[0].clone()).unwrap();
         let error = sequence.enqueue(packets[2].clone()).unwrap_err();
         assert!(matches!(
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(report.code(), "rtp.mpeg4_fragment");
         assert_eq!(report.frames()[0].operation(), "rtp.mpeg4_sequence");
         assert!(sequence.try_dump().is_empty());
-        let mut small = RtpMpeg4GenericSequencer::new(params, 21, 1);
+        let mut small = RtpMpeg4GenericSequencer::try_new(params, 21).unwrap();
         assert!(small.enqueue(packets[0].clone()).is_err());
         for pkt in packets {
             sequence.enqueue(pkt).unwrap();

@@ -79,7 +79,7 @@ pub(crate) struct ReassemblyBudget {
 #[cfg(feature = "codecs")]
 impl ReassemblyBudget {
     pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_PACKETS: usize = 8192;
+    pub(crate) const MAX_PACKETS: usize = 8192;
 
     /// An invalid packet before the marker also invalidates later packets
     /// belonging to this unit. The caller returns the original typed error.
@@ -240,6 +240,12 @@ mod media {
     pub trait RtpBufferedSequencer {
         fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError>;
         fn try_dump(&mut self) -> Vec<RtpBufferItem>;
+
+        /// End of an ordered input. Release complete units still waiting
+        /// for reordering, never an unfinished fragment.
+        fn finish(&mut self) -> Vec<RtpBufferItem> {
+            self.try_dump()
+        }
     }
 
     /// A single enqueue can release a whole reordered batch. Process every

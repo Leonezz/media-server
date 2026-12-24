@@ -1,153 +1,180 @@
-use super::RtpMpeg4GenericBufferItem;
-use crate::codec::mpeg4_generic::errors::RtpMpeg4Error;
-use std::{collections::VecDeque, time};
-use utils::traits::buffer::GenericSequencer;
+use std::collections::{BTreeMap, btree_map::Entry};
+
 use yams_diagnostics::FailureCount;
 
-pub struct RtpMpeg4GenericDeInterleavingBuffer {
-    de_interleaving_buffer_capacity: usize,
-    max_displacement: u64,
-    buffer: VecDeque<RtpMpeg4GenericBufferItem>,
+use crate::{
+    codec::mpeg4_generic::{
+        errors::{RtpMpeg4Error, RtpMpeg4Result},
+        parameters::{mode::Mode, rfc3640::RtpMpeg4Fmtp},
+    },
+    errors::RtpError,
+    packet::sequencer::ReassemblyBudget,
+};
 
-    next_au_index: u64,
-    last_packet_dumping_instant: Option<time::Instant>,
-    initial_buffer_size: usize,
-    initial_buffering: bool,
+use super::RtpMpeg4GenericBufferItem;
+
+/// RFC 3640 §§3.2.3.2–3. The transport sequencer already ordered the
+/// packets. Here the key is the extended media timestamp of one complete AU.
+pub(super) struct Interleaving {
+    duration: i64,
+    displacement: i64,
+    byte_limit: usize,
+    next: Option<i64>,
+    early: BTreeMap<i64, RtpMpeg4GenericBufferItem>,
+    early_bytes: usize,
     gaps: FailureCount,
-    stale: FailureCount,
 }
 
-impl RtpMpeg4GenericDeInterleavingBuffer {
-    pub fn new(capacity: usize, max_displacement: u64, initial_buffer_size: usize) -> Self {
-        Self {
-            de_interleaving_buffer_capacity: capacity,
-            max_displacement,
-            buffer: VecDeque::new(),
-            next_au_index: 0,
-            initial_buffer_size,
-            last_packet_dumping_instant: None,
-            initial_buffering: true,
+impl Interleaving {
+    pub(super) fn negotiate(params: &RtpMpeg4Fmtp) -> RtpMpeg4Result<Option<Self>> {
+        params.validate()?;
+        let incompatible = |reason| RtpMpeg4Error::IncompatibleFmtp {
+            mode: params.mode,
+            reason,
+        };
+        let displacement = params.max_displacement.unwrap_or(0);
+        if displacement == 0 {
+            if params.de_interleave_buffer_size.is_some_and(|n| n > 0) {
+                return Err(incompatible(
+                    "de-interleaveBufferSize requires a positive maxDisplacement",
+                ));
+            }
+            return Ok(None);
+        }
+
+        // Only these two modes have a supported, fixed-duration AAC layout.
+        if !matches!(params.mode, Mode::AAChbr | Mode::AAClbr)
+            || params.constant_duration.is_none()
+            || params.size_length != params.default_au_size_length()
+            || params.index_length != params.default_au_index_size_length()
+            || params.index_delta_length != params.default_au_index_size_length()
+            || params.cts_delta_length.unwrap_or(0) != 0
+            || params.dts_delta_length.unwrap_or(0) != 0
+            || params.stream_state_indication.unwrap_or(0) != 0
+            || params.random_access_indication.unwrap_or(false)
+        {
+            return Err(incompatible(
+                "unsupported interleaved AAC header layout or duration",
+            ));
+        }
+        let duration = u64::from(params.au_duration()?);
+        let periods = displacement / duration;
+        if displacement.saturating_add(duration) > i32::MAX as u64
+            || periods == 0
+            || periods > ReassemblyBudget::MAX_PACKETS as u64
+        {
+            return Err(incompatible("unsupported AAC displacement window"));
+        }
+        // Without an explicit size, budget for every possible early AU at
+        // the largest size representable by the negotiated 6/13-bit field.
+        let max_au = (1u64 << params.size_length.expect("validated AAC size length")) - 1;
+        let bytes = params.de_interleave_buffer_size.unwrap_or(periods * max_au);
+        if params.de_interleave_buffer_size == Some(0) || bytes > ReassemblyBudget::MAX_BYTES as u64
+        {
+            return Err(incompatible(
+                "invalid or unsupported de-interleaveBufferSize",
+            ));
+        }
+        Ok(Some(Self {
+            duration: duration as i64,
+            displacement: displacement as i64,
+            byte_limit: bytes as usize,
+            next: None,
+            early: BTreeMap::new(),
+            early_bytes: 0,
             gaps: FailureCount::default(),
-            stale: FailureCount::default(),
-        }
+        }))
     }
-    fn smallest_au_index_item_index(&self) -> Option<(u64, usize)> {
-        if self.buffer.is_empty() {
-            return None;
-        }
-        let mut result = (u64::MAX, 0);
-        for (i, item) in self.buffer.iter().enumerate() {
-            let au_index = item
-                .access_unit
-                .header
-                .au_index
-                .expect("no au index is set for item of deinterleaving buffer")
-                + item.rtp_header.sequence_number as u64;
-            if au_index < result.0 {
-                result = (au_index, i);
+
+    pub(super) fn enqueue(
+        &mut self,
+        first_timestamp: u32,
+        packet: impl ExactSizeIterator<Item = RtpMpeg4GenericBufferItem>,
+        ready: &mut Vec<RtpMpeg4GenericBufferItem>,
+    ) -> RtpMpeg4Result<()> {
+        let reference = self
+            .early
+            .last_key_value()
+            .map(|(&t, _)| t)
+            .or_else(|| self.next.map(|next| next - self.duration))
+            .unwrap_or_else(|| i64::from(first_timestamp));
+        let mut added = Vec::with_capacity(packet.len());
+        let mut bytes = self.early_bytes;
+        for item in packet {
+            let raw = item.access_unit.rtp_timestamp;
+            let ts = reference + i64::from(raw.wrapping_sub(reference as u32) as i32);
+            if self.next.is_some_and(|next| ts < next) {
+                continue;
+            }
+            if let Entry::Vacant(entry) = self.early.entry(ts) {
+                added.push(ts);
+                bytes += item.access_unit.body.len();
+                entry.insert(item);
             }
         }
-        Some(result)
-    }
-}
-
-impl GenericSequencer for RtpMpeg4GenericDeInterleavingBuffer {
-    type Error = RtpMpeg4Error;
-    type In = Vec<RtpMpeg4GenericBufferItem>;
-    type Out = RtpMpeg4GenericBufferItem;
-    fn enqueue(&mut self, mut packet: Self::In) -> Result<(), Self::Error> {
-        let bytes = self.buffer.iter().chain(&packet).fold(0usize, |n, item| {
-            n.saturating_add(item.access_unit.body.len())
-        });
-        if bytes > crate::packet::sequencer::ReassemblyBudget::MAX_BYTES
-            || self.buffer.len().saturating_add(packet.len()) > self.de_interleaving_buffer_capacity
-        {
-            return Err(crate::errors::RtpError::ReorderCapacity.into());
+        let Some((&latest, _)) = self.early.last_key_value() else {
+            return Ok(());
+        };
+        // A missing predecessor of t could still arrive if it is at most
+        // maxDisplacement behind the largest timestamp seen. This also
+        // selects a safe first AU when a stream begins out of decoding order.
+        let mut next = self.next;
+        let mut count = 0;
+        for (&ts, item) in &self.early {
+            // At startup a predecessor would make every buffered AU early.
+            // If their sum exceeds the signaled size, an earlier start is
+            // impossible even before the time window has elapsed (§3.2.3.3).
+            let start_known = next.is_none() && bytes > self.byte_limit;
+            if next != Some(ts)
+                && !start_known
+                && latest - (ts - self.duration) <= self.displacement
+            {
+                break;
+            }
+            bytes -= item.access_unit.body.len();
+            count += 1;
+            next = Some(ts + self.duration);
         }
-        let _ = packet.iter_mut().fold(None, |prev, item| {
-            item.access_unit.header.au_index = Some(if let Some(prev) = prev {
-                prev + item.access_unit.header.au_index_delta.unwrap_or(0) + 1
-            } else {
-                item.access_unit.header.au_index.unwrap_or(0)
-            });
-            Some(item.access_unit.header.au_index.unwrap())
-        });
-
-        self.buffer.extend(packet);
+        // Only early AUs count against the advertised buffer. A packet
+        // closing a gap can release the whole queue without further storage.
+        if bytes > self.byte_limit || self.early.len() - count > ReassemblyBudget::MAX_PACKETS {
+            for ts in added {
+                self.early.remove(&ts);
+            }
+            return Err(RtpError::ReorderCapacity.into());
+        }
+        self.release(count, bytes, ready);
         Ok(())
     }
 
-    fn try_dump(&mut self) -> Vec<Self::Out> {
-        if self.buffer.is_empty() {
-            return vec![];
-        }
-        // The outer RTP sequence window already put these packets in order.
-        // Fragmented access units consume several RTP sequence numbers, not several AU indices.
-        if self.max_displacement == 0 {
-            return self.buffer.drain(..).collect();
-        }
-        if self.initial_buffering && self.buffer.len() < self.initial_buffer_size {
-            return vec![];
-        }
-        let mut result = vec![];
-        if self.initial_buffering {
-            self.initial_buffering = false;
-            let (_, index) = self.smallest_au_index_item_index().unwrap_or((0, 0));
-
-            let item = self.buffer.remove(index).unwrap();
-            self.next_au_index = item.access_unit.header.au_index.unwrap_or(0)
-                + item.rtp_header.sequence_number as u64
-                + 1;
-            result.push(item);
-        }
-        while let Some((min_au_index, index)) = self.smallest_au_index_item_index() {
-            if self.next_au_index < min_au_index {
-                if let Some(last_dumping) = self.last_packet_dumping_instant
-                    && last_dumping.elapsed().as_millis() > 500
-                {
-                    if let Some(count) = self.gaps.record() {
-                        tracing::warn!(
-                            operation = "rtp.mpeg4_deinterleave",
-                            code = "rtp.au_gap",
-                            expected = self.next_au_index,
-                            available = min_au_index,
-                            count,
-                            "Releasing next AAC access unit after gap timeout"
-                        );
-                    }
-                    result.push(self.buffer.remove(index).unwrap());
-                    self.next_au_index = min_au_index + 1;
-                }
-                break;
+    fn release(
+        &mut self,
+        count: usize,
+        remaining_bytes: usize,
+        ready: &mut Vec<RtpMpeg4GenericBufferItem>,
+    ) {
+        self.early_bytes = remaining_bytes;
+        for _ in 0..count {
+            let (ts, item) = self.early.pop_first().expect("validated ready prefix");
+            if let Some(expected) = self.next
+                && ts > expected
+                && let Some(count) = self.gaps.record()
+            {
+                tracing::warn!(
+                    operation = "rtp.mpeg4_deinterleave",
+                    code = "rtp.au_gap",
+                    expected_timestamp = expected as u32,
+                    available_timestamp = ts as u32,
+                    count,
+                    "Releasing an AAC access unit after a media gap"
+                );
             }
-            if self.next_au_index > min_au_index {
-                let item = self.buffer.remove(index).unwrap();
-                if self.next_au_index - min_au_index < 10000 {
-                    if let Some(count) = self.stale.record() {
-                        tracing::debug!(
-                            operation = "rtp.mpeg4_deinterleave",
-                            code = "rtp.stale_au",
-                            expected = self.next_au_index,
-                            received = min_au_index,
-                            sequence = item.rtp_header.sequence_number,
-                            count,
-                            "Discarding late AAC access unit"
-                        );
-                    }
-                } else {
-                    result.push(item);
-                    self.next_au_index = min_au_index + 1;
-                }
-                continue;
-            }
-            // here: min_au_index = self.next_au_index
-            result.push(self.buffer.remove(index).unwrap());
-            self.next_au_index = min_au_index + 1;
+            self.next = Some(ts + self.duration);
+            ready.push(item);
         }
+    }
 
-        if !result.is_empty() {
-            self.last_packet_dumping_instant = Some(time::Instant::now());
-        }
-        result
+    pub(super) fn finish(&mut self, ready: &mut Vec<RtpMpeg4GenericBufferItem>) {
+        self.release(self.early.len(), 0, ready);
     }
 }

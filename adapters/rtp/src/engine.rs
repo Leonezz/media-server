@@ -306,7 +306,28 @@ impl RtpIngestTrackEngine {
             }
         }
 
-        for item in self.depacketizer.try_dump() {
+        let units = self.depacketizer.try_dump();
+        self.emit_units(units, &mut out);
+        out
+    }
+
+    /// At a clean end of input both the transport window and the codec's
+    /// reordering window can contain complete, independently usable AUs.
+    pub fn finish(&mut self) -> RtpIngestOutput {
+        let ordered = std::mem::replace(
+            &mut self.pkt_sequencer,
+            RtpTrivialSequencer::new_realtime(self.source_config.reorder_capacity.max(16)),
+        )
+        .finish();
+        self.gap_watchdog = SequencerGapWatchdog::new(self.source_config.max_gap_wait);
+        let mut out = self.feed_ordered_packets(ordered);
+        let units = self.depacketizer.finish();
+        self.emit_units(units, &mut out);
+        out
+    }
+
+    fn emit_units(&mut self, units: Vec<RtpBufferItem>, out: &mut RtpIngestOutput) {
+        for item in units {
             let item_rtp_ts = item.rtp_timestamp();
             let inband =
                 match extract_inband_video_config(&item, self.last_inband_config_sig.as_deref()) {
@@ -388,8 +409,6 @@ impl RtpIngestTrackEngine {
                 .with_video_layer(self.layer_id.clone());
             out.frames.push(from_packet(frame));
         }
-
-        out
     }
 
     /// Build the same validated payload reader used by [`Self::from_sdp`].
@@ -435,13 +454,8 @@ impl RtpIngestTrackEngine {
                 if params.constant_duration.is_none() {
                     params.constant_duration = asc.output_samples_per_frame().map(u64::from);
                 }
-                let initial_buf = if params.max_displacement.unwrap_or(0) > 0 {
-                    10
-                } else {
-                    1
-                };
                 Ok((
-                    Box::new(RtpMpeg4GenericSequencer::new(*params, 10_000, initial_buf)),
+                    Box::new(RtpMpeg4GenericSequencer::try_from(*params)?),
                     audio(format, AudioConfig::AAC(asc)),
                 ))
             }

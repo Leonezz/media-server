@@ -179,6 +179,16 @@ impl RtspClientEngine {
         Ok(())
     }
 
+    /// Called after the last queued UDP datagram at a clean play EOF.
+    pub(crate) fn finish_ingest<T: WireTap>(&mut self, now: Instant, tap: &mut T) {
+        for idx in 0..self.tracks.len() {
+            if let ClientTrackPipeline::Ingest(ingest) = &mut self.tracks[idx].pipeline {
+                let out = ingest.finish();
+                self.emit_ingested_frames(now, idx, out, tap);
+            }
+        }
+    }
+
     pub(super) fn send_bye<T: WireTap>(&mut self, now: Instant, tap: &mut T) {
         for idx in 0..self.tracks.len() {
             if let Err(error) = self.enqueue_bye(now, idx, tap) {

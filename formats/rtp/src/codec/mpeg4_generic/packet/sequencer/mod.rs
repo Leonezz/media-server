@@ -7,16 +7,18 @@ use crate::{
     },
     errors::RtpError,
     header::RtpHeader,
-    packet::sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer},
+    packet::sequencer::{
+        ReassemblyBudget, RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer,
+    },
 };
-use de_interleaving::RtpMpeg4GenericDeInterleavingBuffer;
+use de_interleaving::Interleaving;
 use fragments::RtpMpeg4GenericFragmentationBuffer;
 use tokio_util::either::Either;
-use utils::traits::buffer::{GenericFragmentComposer, GenericSequencer};
+use utils::traits::buffer::GenericFragmentComposer;
 use wire_codec::WireDecodeWith;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-pub mod de_interleaving;
+mod de_interleaving;
 pub mod fragments;
 
 #[derive(Debug)]
@@ -27,27 +29,38 @@ pub struct RtpMpeg4GenericBufferItem {
 
 pub struct RtpMpeg4GenericSequencer {
     params: RtpMpeg4Fmtp,
-    de_interleaving_buffer: RtpMpeg4GenericDeInterleavingBuffer,
+    interleaving: Option<Interleaving>,
+    ready: Vec<RtpMpeg4GenericBufferItem>,
+    ready_bytes: usize,
     fragmentation_buffer: Option<RtpMpeg4GenericFragmentationBuffer>,
 }
 
+impl TryFrom<RtpMpeg4Fmtp> for RtpMpeg4GenericSequencer {
+    type Error = RtpMpeg4Error;
+
+    fn try_from(params: RtpMpeg4Fmtp) -> RtpMpeg4Result<Self> {
+        Self::try_new(params, ReassemblyBudget::MAX_BYTES)
+    }
+}
+
 impl RtpMpeg4GenericSequencer {
-    pub fn new(param: RtpMpeg4Fmtp, capacity: usize, initial_buffer_size: usize) -> Self {
-        let de_interleaving_buffer = RtpMpeg4GenericDeInterleavingBuffer::new(
-            capacity,
-            param.max_displacement.unwrap_or(0),
-            initial_buffer_size,
-        );
-        let fragmentation_buffer = if param.allow_fragmentation() {
-            Some(RtpMpeg4GenericFragmentationBuffer::new(capacity))
-        } else {
-            None
-        };
-        Self {
-            params: param,
-            de_interleaving_buffer,
+    /// Reject unusable receive windows before a track is selected.
+    pub fn validate_parameters(params: &RtpMpeg4Fmtp) -> RtpMpeg4Result<()> {
+        Interleaving::negotiate(params).map(drop)
+    }
+
+    pub(super) fn try_new(params: RtpMpeg4Fmtp, max_fragment_bytes: usize) -> RtpMpeg4Result<Self> {
+        let interleaving = Interleaving::negotiate(&params)?;
+        let fragmentation_buffer = params
+            .allow_fragmentation()
+            .then(|| RtpMpeg4GenericFragmentationBuffer::new(max_fragment_bytes));
+        Ok(Self {
+            params,
+            interleaving,
             fragmentation_buffer,
-        }
+            ready: Vec::new(),
+            ready_bytes: 0,
+        })
     }
 
     fn on_fragmented(
@@ -72,26 +85,56 @@ impl RtpMpeg4GenericSequencer {
         rtp_header: RtpHeader,
         access_units: Vec<AccessUnit>,
     ) -> RtpMpeg4Result<()> {
-        let to_buffer_items = || -> Vec<_> {
-            access_units
-                .into_iter()
-                .map(|item| RtpMpeg4GenericBufferItem {
-                    rtp_header: rtp_header.clone(),
-                    access_unit: item,
-                })
-                .collect()
-        };
-        self.de_interleaving_buffer.enqueue(to_buffer_items())?;
+        // Bound ready output independently of early AUs. A full interleaving
+        // window must still accept a packet that can release its contents.
+        let mut bytes = self.ready_bytes;
+        if self.ready.len().saturating_add(access_units.len()) > ReassemblyBudget::MAX_PACKETS {
+            return Err(RtpError::ReorderCapacity.into());
+        }
+        for item in &access_units {
+            if self.interleaving.is_none() && item.header.au_index_delta().unwrap_or(0) > 0 {
+                return Err(RtpMpeg4Error::IncompatibleFmtp {
+                    mode: self.params.mode,
+                    reason: "interleaved AUs require maxDisplacement and constantDuration",
+                });
+            }
+            bytes = bytes.saturating_add(item.body.len());
+            if bytes > ReassemblyBudget::MAX_BYTES {
+                return Err(RtpError::ReorderCapacity.into());
+            }
+        }
+        let items = access_units
+            .into_iter()
+            .map(|access_unit| RtpMpeg4GenericBufferItem {
+                rtp_header: rtp_header.clone(),
+                access_unit,
+            });
+        let first_new = self.ready.len();
+        if let Some(order) = &mut self.interleaving {
+            order.enqueue(rtp_header.timestamp, items, &mut self.ready)?;
+        } else {
+            self.ready.extend(items);
+        }
+        for item in &self.ready[first_new..] {
+            self.ready_bytes += item.access_unit.body.len();
+        }
         Ok(())
     }
+
     fn process(&mut self, packet: RtpMpeg4GenericPacket) -> RtpMpeg4Result<()> {
-        let actual = packet
+        let headers = packet
             .au_header_section
             .as_ref()
-            .map_or(0, |section| section.headers().len());
-        if actual == 0 {
-            return Err(RtpMpeg4Error::MissingAuHeaders);
+            .ok_or(RtpMpeg4Error::MissingAuHeaders)?
+            .headers();
+        let first = headers.first().ok_or(RtpMpeg4Error::MissingAuHeaders)?;
+        if self.interleaving.is_some() && first.au_index() != Some(0) {
+            return Err(RtpMpeg4Error::IncompatibleFmtp {
+                mode: self.params.mode,
+                reason: "constant-duration interleaving requires a zero first AU-Index",
+            });
         }
+        let actual = headers.len();
         match packet.au_section.access_units_or_fragment {
             Either::Left(aus) => {
                 if aus.len() != actual {
@@ -132,10 +175,18 @@ impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
     }
 
     fn try_dump(&mut self) -> Vec<crate::packet::sequencer::RtpBufferItem> {
-        self.de_interleaving_buffer
-            .try_dump()
-            .into_iter()
+        self.ready_bytes = 0;
+        self.ready
+            .drain(..)
             .map(|item| RtpBufferItem::Audio(RtpBufferAudioItem::AAC(item)))
             .collect()
+    }
+
+    fn finish(&mut self) -> Vec<RtpBufferItem> {
+        if let Some(order) = &mut self.interleaving {
+            order.finish(&mut self.ready);
+        }
+        self.fragmentation_buffer = None;
+        self.try_dump()
     }
 }

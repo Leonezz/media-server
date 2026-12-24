@@ -327,23 +327,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let mut datagram = PendingWrite::default();
         let write_timeout = config.engine.write_timeout;
         let mut tcp_eof = false;
+        let mut ingest_finished = false;
         let reason = loop {
             if config.session.cancellation.is_cancelled() {
                 break DriveBreak::Cancelled;
             }
             self.drain_events(media, tap).await?;
             let reading = self.pending.is_none();
-            if reading
-                && tcp_eof
-                && let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)?
-            {
-                self.engine.handle_udp_datagram(
-                    now_std(),
-                    index,
-                    is_rtcp,
-                    &udp_scratch[..n],
-                    tap,
-                )?;
+            if reading && tcp_eof && !ingest_finished {
+                if let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)? {
+                    self.engine.handle_udp_datagram(
+                        now_std(),
+                        index,
+                        is_rtcp,
+                        &udp_scratch[..n],
+                        tap,
+                    )?;
+                } else {
+                    // Feed complete tail AUs through the same event and
+                    // backpressure path before closing the delivery driver.
+                    self.engine.finish_ingest(now_std(), tap);
+                    ingest_finished = true;
+                }
                 continue;
             }
             if reading && (tcp_eof || self.engine.phase() == RtspClientPhase::Closed) {
