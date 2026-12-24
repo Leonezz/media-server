@@ -926,3 +926,45 @@ async fn whip_video_only_does_not_offer_the_unselected_aac_from_the_source_snaps
     publisher.close().await.unwrap();
     tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
 }
+
+#[tokio::test]
+async fn whep_source_eof_drains_the_relay_without_an_idle_timeout() {
+    for mode in [
+        WhepSignalingMode::ClientOffer,
+        WhepSignalingMode::ServerOffer,
+    ] {
+        let mut origin = Node::new();
+        let edge = Node::new();
+        let publisher = origin.publish("in").await;
+        let url = origin.serve("whep", "in").await;
+        let options = EndpointOptions {
+            protocol: Some(Protocol::Whep),
+            whep_mode: Some(mode),
+            ..Default::default()
+        };
+        let pull = Pull::try_with_options(&url, stream("out"), options).unwrap();
+        let mut session = Box::pin(async {
+            origin.ready("in").await;
+            pull.run(&edge.center, CancellationToken::new()).await
+        });
+        feed_audio_until(&publisher, OpusConfig::default().into(), async {
+            tokio::select! {
+                result = &mut session => panic!("early WHEP exit: {result:?}"),
+                _ = edge.verify_tracks(AudioCodecCommon::OPUS) => {}
+            }
+        })
+        .await;
+        publisher.close().await.unwrap();
+        let report = timeout(Duration::from_secs(2), session)
+            .await
+            .expect("WHEP peer did not signal the end of the stream")
+            .unwrap();
+        assert_eq!(report.end, SessionEnd::SourceEnded);
+        assert!(report.samples > 0);
+        assert!(matches!(
+            edge.center.describe(&stream("out")).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+        tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
+    }
+}
