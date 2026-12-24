@@ -130,9 +130,7 @@ impl Sps {
         // §7.4.2.1.1. A monochrome sequence still carries both fields,
         // but only the luma bit depth is used to reconstruct samples.
         let mono = self.get_chroma_format_idc() == Some(ChromaFormatIdc::Monochrome);
-        if !self.frame_mbs_only() && self.mb_adaptive_frame_field_flag != Some(false) {
-            Some("MBAFF")
-        } else if self
+        if self
             .profile_idc_related
             .as_ref()
             .and_then(|p| p.separate_colour_plane_flag)

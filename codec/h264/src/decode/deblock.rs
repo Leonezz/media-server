@@ -1,5 +1,5 @@
 //! In-loop filtering of frame-coded macroblocks (H.264 §8.7). Edges are
-//! visited in raster macroblock order, vertical before horizontal. Each
+//! visited in increasing CurrMbAddr order, vertical before horizontal. Each
 //! invocation snapshots its inputs before writing either side of the edge.
 
 use super::{
@@ -222,8 +222,10 @@ pub(super) fn picture(
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<()> {
     let geometry = pixels.geometry;
-    for (addr, q) in blocks.iter().enumerate() {
-        if addr.is_multiple_of(geometry.stride()) {
+    for address in 0..blocks.len() {
+        let addr = geometry.raster_index(address);
+        let q = &blocks[addr];
+        if address.is_multiple_of(geometry.stride()) {
             check_cancelled(cancel)?;
         }
         let settings = slices[q.slice_index as usize].filter;

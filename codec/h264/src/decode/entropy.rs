@@ -39,6 +39,7 @@ use crate::slice::SliceType;
 #[wire_computed(qp_y)]
 #[wire_transient(mb_skip_run)]
 #[wire_scope(mb_skip_flag)]
+#[wire_scope(mb_field_decoding_flag)]
 #[wire_scope(mb_type)]
 #[wire_scope(sub_mb_type)]
 #[wire_scope(transform_size_8x8_flag)]
@@ -174,6 +175,15 @@ impl Entropy {
             .ok_or(Invalid("mb_skip_flag in CAVLC"))?;
         c.scope(Syntax::F.mb_skip_flag, |c| {
             engine.flag(c, if b { 24 } else { 11 } + inc)
+        })
+    }
+
+    pub fn field_flag(&mut self, c: &mut impl BitCursor, inc: usize) -> Result<bool> {
+        c.scope(Syntax::F.mb_field_decoding_flag, |c| {
+            match &mut self.arithmetic {
+                Some(a) => a.flag(c, 70 + inc),
+                None => Ok(c.bit(Syntax::F.code_bit)?),
+            }
         })
     }
 

@@ -244,8 +244,8 @@ impl Decoder {
         }
         let geometry = Geometry::from_sps(first.sps)?;
         let video_signal = first.sps.video_signal();
-        if slices.len() > geometry.count() {
-            return Err(Invalid("slice count exceeds macroblocks"));
+        if slices.len() > geometry.count() >> usize::from(geometry.mbaff) {
+            return Err(Invalid("slice count exceeds map units"));
         }
         let limits = Limits::new(first.sps, geometry.count())?;
         let discard = first.syntax.no_output_of_prior_pics_flag.unwrap_or(false);
@@ -261,7 +261,7 @@ impl Decoder {
         let mut probe = capture.point.map(|p| Probe::new(geometry, p)).transpose()?;
         check_cancelled(cancel)?;
         let mut pixels = Pixels::new(geometry);
-        let mut blocks = vec![Macroblock::new(u32::MAX); geometry.count()];
+        let mut blocks = vec![Macroblock::new(u32::MAX, u32::MAX); geometry.count()];
         let mut infos = Vec::with_capacity(slices.len());
         for (index, (h, mut plain)) in headers.into_iter().enumerate() {
             check_cancelled(cancel)?;

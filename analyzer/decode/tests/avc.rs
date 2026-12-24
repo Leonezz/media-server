@@ -2192,3 +2192,45 @@ fn avc_field_picture_header_cannot_select_the_native_thumbnail_decoder() {
     let mut cursor = analyzer_decode::playback().video();
     assert!(!cursor.supports_thumbnail(&session, key.id));
 }
+
+#[test]
+fn mbaff_point_uses_coded_pair_address_in_its_own_slice() {
+    for data in [
+        include_bytes!("../../../codec/h264/tests/fixtures/mbaff-skip-cavlc.264").as_slice(),
+        include_bytes!("../../../codec/h264/tests/fixtures/mbaff-skip-cabac.264").as_slice(),
+    ] {
+        let session =
+            analyzer_inputs::Inputs::from_bytes("paired.h264", Bytes::from_static(data), None)
+                .unwrap();
+        let id = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap()
+            .id;
+        let playback = analyzer_decode::playback();
+        let mut cursor = playback.video();
+        let frame = ready(cursor.decode_frame(&session, id));
+        let slices = &session.picture_references(id).unwrap().slices;
+        assert_eq!(slices.len(), 2);
+        for (point, address) in [((0, 16), 1), ((17, 0), 2), ((32, 32), 10), ((17, 48), 9)] {
+            let trace = cursor
+                .trace_prediction(&session, id, &frame, point, || false)
+                .unwrap();
+            assert_eq!(trace.slice, slices[address as usize / 6].sub_unit_id);
+            assert_eq!(trace.block.address, address);
+            let origin = trace.origin.unwrap();
+            let unit = origin.resolve(&session).unwrap();
+            let read = playback.unit_inspector(&session, unit.id).unwrap();
+            let view = read(&session, unit, None, &mut || false).unwrap();
+            let node = view
+                .tree
+                .find_by_path(&format!("body.symbols.macroblock[{address}]"))
+                .unwrap();
+            assert_eq!(
+                node.span.start.to_wire_bits()..node.span.end.to_wire_bits(),
+                origin.bits
+            );
+        }
+    }
+}

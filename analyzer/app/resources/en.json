@@ -1284,7 +1284,7 @@
   "overview_track_reason_unsupported_aac_profile": "Preview supports AAC-LC, HE-AAC and HE-AACv2",
   "overview_track_reason_unsupported_aac_sample_rate": "AAC has no scalefactor band layout at this sample rate",
   "overview_track_reason_unsupported_av1_format": "Unsupported AV1 profile, bit depth or chroma sampling",
-  "overview_track_reason_unsupported_avc_format": "Native H.264 analysis requires frame pictures without MBAFF, 8–14 bits per sample, matching depths for coded components and no separate colour planes",
+  "overview_track_reason_unsupported_avc_format": "Native H.264 analysis requires frame pictures with frame-coded macroblocks, 8–14 bits per sample, matching depths for coded components and no separate colour planes",
   "overview_track_reason_unsupported_entry": "Unsupported sample entry %{fourcc}",
   "overview_track_reason_unsupported_hevc_format": "Native HEVC analysis requires 8, 10 or 12 bits with a common depth and no separate colour planes",
   "overview_track_reason_unsupported_opus_mapping": "Preview does not support Opus mapping family %{family}",

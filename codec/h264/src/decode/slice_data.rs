@@ -77,7 +77,10 @@ pub(super) struct SliceData<'a> {
 struct State {
     nonzero_cabac_alignment: bool,
     qp: i8,
+    /// Next CurrMbAddr in coding order, independent of pixel storage.
     address: usize,
+    /// A skipped upper macroblock inherits its mode from the lower one.
+    pending_top: bool,
     entropy: Entropy,
     scaling: Scaling,
 }
@@ -90,10 +93,17 @@ impl SliceData<'_> {
         let inter = h.slice_type != SliceType::I;
         let precision = self.pixels.geometry.precision();
         let qp = (26 + i64::from(self.pps.pic_init_qp_minus26) + h.slice_qp_delta) as i8;
+        let mbaff = self.pixels.geometry.mbaff;
+        let first = h
+            .first_mb_in_slice
+            .checked_mul(1 + u64::from(mbaff))
+            .filter(|&address| address < self.blocks.len() as u64)
+            .ok_or(Invalid("first_mb_in_slice"))? as usize;
         let mut state = State {
             nonzero_cabac_alignment: false,
             qp,
-            address: h.first_mb_in_slice as usize,
+            address: first,
+            pending_top: false,
             entropy: Entropy::cavlc(precision),
             scaling: Scaling::new(self.sps, self.pps, precision),
         };
@@ -126,7 +136,9 @@ impl SliceData<'_> {
                     }
                 }
                 self.one(c, &mut state, None)?;
-                let end = if cabac {
+                let end = if cabac && mbaff && !state.address.is_multiple_of(2) {
+                    false
+                } else if cabac {
                     state.entropy.end_flag(c)?
                 } else {
                     !c.more_rbsp_data()
@@ -135,14 +147,17 @@ impl SliceData<'_> {
                     break;
                 }
             }
+            if mbaff && !state.address.is_multiple_of(2) {
+                return Err(Invalid("incomplete macroblock pair"));
+            }
             Ok(())
         })?;
         let nonzero_cabac_alignment = trailing(c, cabac)? || state.nonzero_cabac_alignment;
         Ok(SliceInfo {
             kind: h.slice_type,
             cabac,
-            first_mb: h.first_mb_in_slice as u32,
-            macroblocks: state.address as u32 - h.first_mb_in_slice as u32,
+            first_mb: first as u32,
+            macroblocks: (state.address - first) as u32,
             initial_qp: qp,
             nonzero_cabac_alignment,
             filter: Filter::from(h),
@@ -159,153 +174,71 @@ impl SliceData<'_> {
         if address >= self.blocks.len() {
             return Err(Invalid("macroblock address"));
         }
-        if self.blocks[address].slice_index != u32::MAX {
+        let geometry = self.pixels.geometry;
+        let index = geometry.raster_index(address);
+        if self.blocks[index].slice_index != u32::MAX {
             return Err(Invalid("overlapping slices"));
         }
-        let geometry = self.pixels.geometry;
         if address.is_multiple_of(geometry.stride()) {
             check_cancelled(self.cancel)?;
         }
-        let at = Location::new(geometry, self.blocks, self.index, address);
+        let [x, y] = geometry.origin(index);
         let f = Syntax::F;
-        let mut mb = Macroblock::new(self.index);
-        let mut probe = self
+        let cabac = self.pps.entropy_coding_mode_flag;
+        let origin = self
             .probe
-            .as_deref_mut()
-            .filter(|p| Rect::square(at.x, at.y, 16).contains(p.point));
-        let h = self.header;
-        let pps = self.pps;
-        let cabac = pps.entropy_coding_mode_flag;
-        let origin = probe.as_ref().map(|_| {
-            boundary(
-                self.nal,
-                skip_start.unwrap_or_else(|| c.nal_position()),
-                cabac,
-                true,
-            )
-        });
-        // Only ChromaArrayType 1 and 2 carry separate chroma syntax.
-        let chroma_pattern = geometry.grid(1).subsampled();
-        let b = h.slice_type == SliceType::B;
-        let enabled = pps.more_data.as_ref().is_some_and(|v| v.transform_8x8_flag);
-        let size_context = || at.count(|m| m.transform_8x8 == Some(true));
-        let entropy = &mut state.entropy;
+            .as_ref()
+            .filter(|p| Rect::square(x, y, 16).contains(p.point))
+            .map(|_| {
+                boundary(
+                    self.nal,
+                    skip_start.unwrap_or_else(|| c.nal_position()),
+                    cabac,
+                    true,
+                )
+            });
+        let mut error_address = address;
         c.scope_indexed(f.macroblock, address as u32, |c| -> Result<()> {
             c.computed(f.mb_addr, || (SyntaxValue::UInt(address as u64), None));
-            c.computed(f.mb_origin_x, || (SyntaxValue::UInt(at.x as u64), None));
-            c.computed(f.mb_origin_y, || (SyntaxValue::UInt(at.y as u64), None));
-            let skip = skip_start.is_some()
-                || (cabac
-                    && h.slice_type != SliceType::I
-                    && entropy.skip_flag(c, b, at.count(|m| m.mode != Mode::Skip))?);
-            c.computed(f.skipped, || (SyntaxValue::Bool(skip), None));
-            if !skip {
-                let inc = match h.slice_type {
-                    SliceType::I => at.count(|m| m.mode != Mode::IntraNxN),
-                    SliceType::B => at.count(|m| !matches!(m.mode, Mode::Skip | Mode::Direct)),
-                    _ => 0,
-                };
-                let (code, intra) = entropy.mb_type(c, h.slice_type, inc, chroma_pattern)?;
-                mb.mb_type = Some(code);
-                mb.mode = match intra {
-                    Some(0) => Mode::IntraNxN,
-                    Some(25) => Mode::Pcm,
-                    Some(n) => {
-                        let v = n - 1;
-                        mb.pattern = (v / 12) * 15 + ((v / 4) % 3) * 16;
-                        Mode::Intra16(v % 4)
-                    }
-                    None if b && code == 0 => Mode::Direct,
-                    None => Mode::Inter,
-                };
-            }
-            if mb.mode == Mode::Pcm {
-                entropy.no_delta();
-                mb.pattern = 47;
-                mb.nonzero.fill([16; 16]);
-                mb.dc.fill(16);
-                state.nonzero_cabac_alignment |=
-                    pcm(c, at, self.pixels, probe.as_deref_mut(), cabac)?;
-                return entropy.restart_after_pcm(c);
-            }
-            let mut large_inter = false;
-            if mb.mode.intra() {
-                if mb.mode == Mode::IntraNxN && enabled {
-                    mb.transform_8x8 = Some(entropy.transform_8x8(c, size_context())?);
-                }
-                intra::modes(
+            c.computed(f.mb_origin_x, || (SyntaxValue::UInt(x as u64), None));
+            c.computed(f.mb_origin_y, || (SyntaxValue::UInt(y as u64), None));
+            let skip = if cabac && self.header.slice_type != SliceType::I {
+                let at = Location::new(geometry, self.blocks, self.index, index);
+                state.entropy.skip_flag(
                     c,
-                    entropy,
-                    at,
-                    &mut mb,
-                    pps.constrained_intra_pred_flag,
-                    chroma_pattern,
-                    probe.as_deref_mut(),
-                )?;
+                    self.header.slice_type == SliceType::B,
+                    at.count(|m| m.mode != Mode::Skip),
+                )?
             } else {
-                large_inter = Inter {
-                    at,
-                    address,
-                    header: h,
-                    refs: &self.picture.slices[self.index as usize],
-                    store: self.store,
-                    poc: self.picture.prediction_poc,
-                    direct_8x8: self.sps.direct_8x8_inference_flag,
-                    weighted_bipred_idc: pps.weighted_bipred_idc,
+                skip_start.is_some()
+            };
+            c.computed(f.skipped, || (SyntaxValue::Bool(skip), None));
+            if geometry.mbaff {
+                let top = address.is_multiple_of(2);
+                if top && skip {
+                    // §7.4.4. Keep its syntax and QP in the upper group but
+                    // do not predict until the pair mode is known.
+                    c.computed(f.qp_y, || (SyntaxValue::Int(i64::from(state.qp)), None));
+                    state.pending_top = true;
+                    return Ok(());
                 }
-                .predict(c, entropy, &mut mb, self.pixels, probe.as_deref_mut())?;
-            }
-            if !skip && !matches!(mb.mode, Mode::Intra16(_)) {
-                let adjacent = [at.left, at.top].map(|m| m.map(|b| b.pattern));
-                mb.pattern = entropy.pattern(c, mb.mode.intra(), chroma_pattern, adjacent)?;
-            }
-            if enabled && large_inter && mb.pattern & 15 != 0 {
-                mb.transform_8x8 = Some(entropy.transform_8x8(c, size_context())?);
-            }
-            if mb.pattern != 0 || matches!(mb.mode, Mode::Intra16(_)) {
-                let delta = entropy.delta(c)?;
-                state.qp = geometry.precision().update_qp(state.qp, delta);
-            } else {
-                entropy.no_delta();
-            }
-            mb.qp = component_qp(state.qp, pps, geometry.precision());
-            c.computed(f.qp_y, || (SyntaxValue::Int(i64::from(state.qp)), None));
-            let residual = Blocks {
-                at,
-                entropy,
-                mb: &mut mb,
-                scaling: &state.scaling,
-                cabac,
-                geometry,
-                probe: probe.as_deref_mut(),
-            }
-            .read(c)?;
-            if !mb.mode.intra() {
-                for (component, plane) in self.pixels.planes.iter_mut().enumerate() {
-                    let grid = geometry.grid(component);
-                    let rect = grid.component(Rect::square(at.x, at.y, 16));
-                    intra::add(
-                        plane,
-                        rect,
-                        grid,
-                        &residual[component],
-                        probe.as_mut().map(|p| &mut p.planes[component]),
-                    );
+                // All accepted neighbours are frame pairs. Both the
+                // inferred mode for a double skip and ctxIdxInc are zero.
+                if !skip && (top || state.pending_top) && state.entropy.field_flag(c, 0)? {
+                    return Err(DecodeError::Unsupported("field-coded macroblock pair"));
                 }
-                return Ok(());
+                if state.pending_top {
+                    state.pending_top = false;
+                    error_address = address - 1;
+                    self.reconstruct(c, state, address - 1, true)?;
+                    error_address = address;
+                }
             }
-            intra::reconstruct(
-                at,
-                &mb,
-                pps.constrained_intra_pred_flag,
-                self.pixels,
-                &residual,
-                probe,
-            )
+            self.reconstruct(c, state, address, skip)
         })
         .map_err(|source| DecodeError::Macroblock {
             slice: self.index,
-            address,
+            address: error_address,
             source: Box::new(source),
         })?;
         if let Some(start) = origin
@@ -314,8 +247,141 @@ impl SliceData<'_> {
             let end = boundary(self.nal, c.nal_position(), cabac, false);
             probe.origin = (start < end).then_some(start..end);
         }
-        self.blocks[address] = mb;
         state.address += 1;
+        Ok(())
+    }
+
+    fn reconstruct(
+        &mut self,
+        c: &mut impl NalCursor,
+        state: &mut State,
+        coded: usize,
+        skip: bool,
+    ) -> Result<()> {
+        let geometry = self.pixels.geometry;
+        let address = geometry.raster_index(coded);
+        let at = Location::new(geometry, self.blocks, self.index, address);
+        let f = Syntax::F;
+        let mut mb = Macroblock::new(self.index, coded as u32);
+        let mut probe = self
+            .probe
+            .as_deref_mut()
+            .filter(|p| Rect::square(at.x, at.y, 16).contains(p.point));
+        let h = self.header;
+        let pps = self.pps;
+        let cabac = pps.entropy_coding_mode_flag;
+        let chroma_pattern = geometry.grid(1).subsampled();
+        let b = h.slice_type == SliceType::B;
+        let enabled = pps.more_data.as_ref().is_some_and(|v| v.transform_8x8_flag);
+        let size_context = || at.count(|m| m.transform_8x8 == Some(true));
+        let entropy = &mut state.entropy;
+        if !skip {
+            let inc = match h.slice_type {
+                SliceType::I => at.count(|m| m.mode != Mode::IntraNxN),
+                SliceType::B => at.count(|m| !matches!(m.mode, Mode::Skip | Mode::Direct)),
+                _ => 0,
+            };
+            let (code, intra) = entropy.mb_type(c, h.slice_type, inc, chroma_pattern)?;
+            mb.mb_type = Some(code);
+            mb.mode = match intra {
+                Some(0) => Mode::IntraNxN,
+                Some(25) => Mode::Pcm,
+                Some(n) => {
+                    let v = n - 1;
+                    mb.pattern = (v / 12) * 15 + ((v / 4) % 3) * 16;
+                    Mode::Intra16(v % 4)
+                }
+                None if b && code == 0 => Mode::Direct,
+                None => Mode::Inter,
+            };
+        }
+        if mb.mode == Mode::Pcm {
+            entropy.no_delta();
+            mb.pattern = 47;
+            mb.nonzero.fill([16; 16]);
+            mb.dc.fill(16);
+            state.nonzero_cabac_alignment |= pcm(c, at, self.pixels, probe.as_deref_mut(), cabac)?;
+            entropy.restart_after_pcm(c)?;
+            self.blocks[address] = mb;
+            return Ok(());
+        }
+        let mut large_inter = false;
+        if mb.mode.intra() {
+            if mb.mode == Mode::IntraNxN && enabled {
+                mb.transform_8x8 = Some(entropy.transform_8x8(c, size_context())?);
+            }
+            intra::modes(
+                c,
+                entropy,
+                at,
+                &mut mb,
+                pps.constrained_intra_pred_flag,
+                chroma_pattern,
+                probe.as_deref_mut(),
+            )?;
+        } else {
+            large_inter = Inter {
+                at,
+                address,
+                header: h,
+                refs: &self.picture.slices[self.index as usize],
+                store: self.store,
+                poc: self.picture.prediction_poc,
+                direct_8x8: self.sps.direct_8x8_inference_flag,
+                weighted_bipred_idc: pps.weighted_bipred_idc,
+            }
+            .predict(c, entropy, &mut mb, self.pixels, probe.as_deref_mut())?;
+        }
+        if !skip && !matches!(mb.mode, Mode::Intra16(_)) {
+            let adjacent = [at.left, at.top].map(|m| m.map(|b| b.pattern));
+            mb.pattern = entropy.pattern(c, mb.mode.intra(), chroma_pattern, adjacent)?;
+        }
+        if enabled && large_inter && mb.pattern & 15 != 0 {
+            mb.transform_8x8 = Some(entropy.transform_8x8(c, size_context())?);
+        }
+        if mb.pattern != 0 || matches!(mb.mode, Mode::Intra16(_)) {
+            let delta = entropy.delta(c)?;
+            state.qp = geometry.precision().update_qp(state.qp, delta);
+        } else {
+            entropy.no_delta();
+        }
+        mb.qp = component_qp(state.qp, pps, geometry.precision());
+        if coded == state.address {
+            c.computed(f.qp_y, || (SyntaxValue::Int(i64::from(state.qp)), None));
+        }
+        let residual = Blocks {
+            at,
+            entropy,
+            mb: &mut mb,
+            scaling: &state.scaling,
+            cabac,
+            geometry,
+            probe: probe.as_deref_mut(),
+        }
+        .read(c)?;
+        if !mb.mode.intra() {
+            for (component, plane) in self.pixels.planes.iter_mut().enumerate() {
+                let grid = geometry.grid(component);
+                let rect = grid.component(Rect::square(at.x, at.y, 16));
+                intra::add(
+                    plane,
+                    rect,
+                    grid,
+                    &residual[component],
+                    probe.as_mut().map(|p| &mut p.planes[component]),
+                );
+            }
+        } else {
+            intra::reconstruct(
+                at,
+                &mb,
+                pps.constrained_intra_pred_flag,
+                self.pixels,
+                &residual,
+                probe,
+            )?;
+        }
+        self.blocks[address] = mb;
         Ok(())
     }
 }

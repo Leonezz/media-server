@@ -158,7 +158,7 @@ impl AvcBlockMap {
             rect: visible_square(crop, x + crop.x, y + crop.y, 16),
             cell: prediction.cell,
             sample: sample(mb, i, self.chroma),
-            address: address as u32,
+            address: mb.address,
             slice_index: prediction.slice_index,
             qp_y: mb.qp[0],
             slice_qp_y: slice.initial_qp,
@@ -243,6 +243,7 @@ mod tests {
 
     fn macroblock(mode: Mode) -> Macroblock {
         Macroblock {
+            address: 0,
             slice_index: 0,
             mode,
             mb_type: None,
@@ -271,6 +272,7 @@ mod tests {
 
     fn map(mb: Macroblock, cabac: bool) -> AvcBlockMap {
         let picture = Geometry {
+            mbaff: false,
             width: 16,
             height: 16,
             bit_depth: 8,

@@ -76,6 +76,8 @@ pub struct Geometry {
     pub crop: Rect,
     pub bit_depth: u8,
     pub chroma: ChromaFormatIdc,
+    /// In a frame picture, MBAFF changes the traversal and slice address units.
+    pub mbaff: bool,
 }
 
 impl Geometry {
@@ -127,6 +129,7 @@ impl Geometry {
             },
             bit_depth: 8 + sps.get_bit_depth_luma_minus8().unwrap_or(0) as u8,
             chroma,
+            mbaff: sps.mb_adaptive_frame_field_flag == Some(true) && !sps.frame_mbs_only(),
         })
     }
 
@@ -163,6 +166,17 @@ impl Geometry {
 
     pub(super) fn count(self) -> usize {
         self.stride() * (self.height as usize / 16)
+    }
+
+    /// §6.4.1. Storage and co-located motion are always in raster order.
+    /// The input is a checked CurrMbAddr, in bitstream order.
+    pub(super) fn raster_index(self, address: usize) -> usize {
+        if !self.mbaff {
+            return address;
+        }
+        let pair = address / 2;
+        let width = self.stride();
+        (2 * (pair / width) + address % 2) * width + pair % width
     }
 
     pub(super) fn origin(self, address: usize) -> [usize; 2] {
@@ -305,6 +319,7 @@ impl Pixels {
 pub struct SliceInfo {
     pub kind: SliceType,
     pub cabac: bool,
+    /// First CurrMbAddr. The raw first_mb_in_slice counts pairs for MBAFF.
     pub first_mb: u32,
     pub macroblocks: u32,
     pub initial_qp: i8,
@@ -353,6 +368,8 @@ impl Mode {
 /// sub-lists. DC belongs to the whole component, independently of AC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Macroblock {
+    /// CurrMbAddr, also used by the indexed syntax tree.
+    pub address: u32,
     pub slice_index: u32,
     pub mode: Mode,
     /// Absent for skips. Raw syntax is kept separate from the effective mode.
@@ -371,8 +388,9 @@ pub struct Macroblock {
 }
 
 impl Macroblock {
-    pub(super) fn new(slice_index: u32) -> Self {
+    pub(super) fn new(slice_index: u32, address: u32) -> Self {
         Self {
+            address,
             slice_index,
             mode: Mode::Skip,
             mb_type: None,
