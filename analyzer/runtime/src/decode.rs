@@ -341,7 +341,7 @@ impl DecodeJob {
             } else if let Some(frame) = picture.state.frame() {
                 #[cfg(feature = "diagnostics")]
                 let _convert = tracing::trace_span!(target: "analyzer::perf", "BGRA conversion",
-                    width = frame.width, height = frame.height)
+                    width = frame.width(), height = frame.height())
                 .entered();
                 RgbaImage::from_raw(frame.width(), frame.height(), frame.to_bgra(channel))
             } else if !self.reference_only && key.action.is_none() && channel == ChannelView::Rgb {
