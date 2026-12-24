@@ -99,7 +99,13 @@ impl SliceData<'_> {
         };
         c.scope(f.slice_data, |c| -> Result<()> {
             if cabac {
-                state.entropy = Entropy::cabac(c, qp.max(0) as u8, h.cabac_init_idc, precision)?;
+                state.entropy = Entropy::cabac(
+                    c,
+                    qp.max(0) as u8,
+                    h.cabac_init_idc,
+                    precision,
+                    self.pixels.geometry.common_444(),
+                )?;
             }
             loop {
                 if !cabac && inter {
@@ -178,7 +184,8 @@ impl SliceData<'_> {
                 true,
             )
         });
-        let colour = geometry.plane_count() > 1;
+        // Only ChromaArrayType 1 and 2 carry separate chroma syntax.
+        let chroma_pattern = geometry.grid(1).subsampled();
         let b = h.slice_type == SliceType::B;
         let enabled = pps.more_data.as_ref().is_some_and(|v| v.transform_8x8_flag);
         let size_context = || at.count(|m| m.transform_8x8 == Some(true));
@@ -198,14 +205,9 @@ impl SliceData<'_> {
                     SliceType::B => at.count(|m| !matches!(m.mode, Mode::Skip | Mode::Direct)),
                     _ => 0,
                 };
-                let code = entropy.mb_type(c, h.slice_type, inc)?;
+                let (code, intra) = entropy.mb_type(c, h.slice_type, inc, chroma_pattern)?;
                 mb.mb_type = Some(code);
-                let offset = match h.slice_type {
-                    SliceType::I => 0,
-                    SliceType::P => 5,
-                    _ => 23,
-                };
-                mb.mode = match code.checked_sub(offset) {
+                mb.mode = match intra {
                     Some(0) => Mode::IntraNxN,
                     Some(25) => Mode::Pcm,
                     Some(n) => {
@@ -220,8 +222,7 @@ impl SliceData<'_> {
             if mb.mode == Mode::Pcm {
                 entropy.no_delta();
                 mb.pattern = 47;
-                mb.luma.fill(16);
-                mb.chroma_ac.fill([16; 8]);
+                mb.nonzero.fill([16; 16]);
                 mb.dc.fill(16);
                 state.nonzero_cabac_alignment |=
                     pcm(c, at, self.pixels, probe.as_deref_mut(), cabac)?;
@@ -238,7 +239,7 @@ impl SliceData<'_> {
                     at,
                     &mut mb,
                     pps.constrained_intra_pred_flag,
-                    colour,
+                    chroma_pattern,
                     probe.as_deref_mut(),
                 )?;
             } else {
@@ -256,7 +257,7 @@ impl SliceData<'_> {
             }
             if !skip && !matches!(mb.mode, Mode::Intra16(_)) {
                 let adjacent = [at.left, at.top].map(|m| m.map(|b| b.pattern));
-                mb.pattern = entropy.pattern(c, mb.mode.intra(), colour, adjacent)?;
+                mb.pattern = entropy.pattern(c, mb.mode.intra(), chroma_pattern, adjacent)?;
             }
             if enabled && large_inter && mb.pattern & 15 != 0 {
                 mb.transform_8x8 = Some(entropy.transform_8x8(c, size_context())?);

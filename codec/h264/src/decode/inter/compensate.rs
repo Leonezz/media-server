@@ -87,8 +87,8 @@ impl Inter<'_> {
         }
         unit.weighting = self.weights(resolved, pixels.geometry.precision().extra_bits)?;
         for (component, out) in pixels.planes.iter_mut().enumerate() {
-            let chroma = component != 0;
             let grid = pixels.geometry.grid(component);
+            let chroma = grid.subsampled();
             let rect = grid.component(unit.rect);
             let x0 = rect.x as usize;
             let y0 = rect.y as usize;

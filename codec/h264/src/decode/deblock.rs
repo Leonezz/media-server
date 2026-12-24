@@ -26,12 +26,12 @@ const CLIP: [[i32;36];3] = [
 
 fn nonzero(mb: &Macroblock, index: usize) -> bool {
     if mb.transform_8x8 != Some(true) {
-        return mb.luma[index] != 0;
+        return mb.nonzero[0][index] != 0;
     }
     let start = index & 10;
     [0, 1, 4, 5]
         .into_iter()
-        .any(|offset| mb.luma[start + offset] != 0)
+        .any(|offset| mb.nonzero[0][start + offset] != 0)
 }
 
 fn strength(
@@ -79,6 +79,7 @@ impl Threshold {
         p: &Macroblock,
         q: &Macroblock,
         precision: Precision,
+        chroma: bool,
     ) -> Option<Self> {
         let average = (p.qp[component] + q.qp[component] + 1) >> 1;
         let index = |offset: i8| {
@@ -94,7 +95,7 @@ impl Threshold {
             alpha: ALPHA[a] << precision.extra_bits,
             beta: BETA[b] << precision.extra_bits,
             index: a,
-            chroma: component != 0,
+            chroma,
         })
     }
 
@@ -267,7 +268,7 @@ pub(super) fn picture(
                     };
                     // 4:2:2 retains all four horizontal chroma edges,
                     // including when luma uses 8×8 transforms.
-                    let alternate = if component == 0 {
+                    let alternate = if !grid.subsampled() {
                         q.transform_8x8 == Some(true)
                     } else {
                         across != 0
@@ -275,8 +276,14 @@ pub(super) fn picture(
                     if alternate && edge % 2 == 1 {
                         continue;
                     }
-                    let Some(t) = Threshold::new(settings, component, p, q, geometry.precision())
-                    else {
+                    let Some(t) = Threshold::new(
+                        settings,
+                        component,
+                        p,
+                        q,
+                        geometry.precision(),
+                        grid.subsampled(),
+                    ) else {
                         continue;
                     };
                     for lane in 0..(16 >> along) {

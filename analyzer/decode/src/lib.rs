@@ -26,8 +26,8 @@ pub use ac3::Ac3Decoder;
 pub use analyzer_playback::MAX_ANALYSIS_RECORDS;
 pub use analyzer_playback::model::{BlockEvidence, VideoBlock};
 pub use analyzer_playback::model::{
-    BlockRect, BoundaryStrengths, CoefficientSample, LoopFilters, LumaResidual, MotionVector,
-    Prediction, SampleAdaptiveOffset,
+    BlockRect, BoundaryStrengths, ChromaSample, CoefficientSample, ComponentResidual, LoopFilters,
+    MotionVector, Prediction, SampleAdaptiveOffset,
 };
 pub use avc::{AvcBlock, AvcBlockMap};
 pub use blocks::CodecBlocks;

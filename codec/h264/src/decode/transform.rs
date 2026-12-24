@@ -39,7 +39,7 @@ const DEFAULT8: [[u8;64];2] = [
 
 pub(super) struct Scaling {
     small: [[u8; 16]; 6],
-    large: [[u8; 64]; 2],
+    large: [[u8; 64]; 6],
     pub bypass_zero: bool,
     pub precision: Precision,
 }
@@ -63,7 +63,7 @@ impl Scaling {
         let mut scaling = Self {
             precision,
             small: [[16; 16]; 6],
-            large: [[16; 64]; 2],
+            large: [[16; 64]; 6],
             bypass_zero: high.is_some_and(|x| x.qpprime_y_zero_transform_bypass_flag),
         };
         // Table 7-2 rule B keeps the sequence Y lists but still propagates
@@ -91,12 +91,18 @@ impl Scaling {
                 default
             };
         }
-        for (i, default) in DEFAULT8.into_iter().enumerate() {
-            if present[6 + i] {
-                self.large[i] = resolve(&matrix.scaling_list_8x8[i], default);
-            } else if !rule_b {
-                self.large[i] = default;
-            }
+        // 8×8 lists alternate intra and inter for each component.
+        for (i, raw) in matrix.scaling_list_8x8.iter().enumerate() {
+            let default = DEFAULT8[i % 2];
+            self.large[i] = if present[6 + i] {
+                resolve(raw, default)
+            } else if i >= 2 {
+                self.large[i - 2]
+            } else if rule_b {
+                self.large[i]
+            } else {
+                default
+            };
         }
     }
 }
@@ -163,7 +169,7 @@ impl Quant<'_> {
                 (0, 2) | (2, 0) => 4,
                 _ => 5,
             };
-            i32::from(self.scaling.large[inter][scan]) * N8[m][class]
+            i32::from(self.scaling.large[2 * self.component + inter][scan]) * N8[m][class]
         } else {
             let class = match ((raster / 4) & 1, raster & 1) {
                 (0, 0) => 0,
@@ -355,4 +361,48 @@ fn inverse8([a, b, c, d, e, f, g, h]: [i32; 8]) -> [i32; 8] {
             even[7 - i] - odd[7 - i]
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high444_scales_each_component_and_propagates_only_within_prediction_class() {
+        let mut scaling = Scaling {
+            small: [[16; 16]; 6],
+            large: [[16; 64]; 6],
+            bypass_zero: false,
+            precision: Precision::default(),
+        };
+        let mut matrix = SeqScalingMatrix {
+            seq_scaling_list_present_flag: [false; 12],
+            scaling_list_4x4: [ScalingListRaw::default(); 6],
+            scaling_list_8x8: [ScalingListRaw::default(); 6],
+        };
+        for (i, weight) in [11, 12, 13, 14, 15, 16].into_iter().enumerate() {
+            matrix.seq_scaling_list_present_flag[6 + i] = true;
+            matrix.scaling_list_8x8[i].scale.fill(weight);
+        }
+        scaling.apply(&matrix, false);
+        let scales = |s: &Scaling| {
+            std::array::from_fn::<_, 6, _>(|i| {
+                Quant {
+                    scaling: s,
+                    qp: 0,
+                    component: i / 2,
+                    intra: i % 2 == 0,
+                    bypass: false,
+                }
+                .factor(true, 0, 0)
+            })
+        };
+        assert_eq!(scales(&scaling), [220, 240, 260, 280, 300, 320]);
+
+        matrix.seq_scaling_list_present_flag.fill(false);
+        matrix.seq_scaling_list_present_flag[8] = true;
+        matrix.scaling_list_8x8[2].scale.fill(17);
+        scaling.apply(&matrix, true);
+        assert_eq!(scales(&scaling), [220, 240, 340, 240, 340, 240]);
+    }
 }

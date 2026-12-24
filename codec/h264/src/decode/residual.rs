@@ -23,14 +23,6 @@ pub(super) struct Blocks<'a, 'b> {
     pub probe: Option<&'b mut Probe>,
 }
 
-fn counts(mb: &Macroblock, plane: usize) -> &[u8] {
-    if plane == 0 {
-        &mb.luma
-    } else {
-        &mb.chroma_ac[plane - 1]
-    }
-}
-
 fn selected(p: &PlaneSample, grid: Grid) -> usize {
     let (x, y) = p.point;
     (y as usize % grid.height() / 4) * (grid.width() / 4) + x as usize % grid.width() / 4
@@ -52,15 +44,29 @@ impl<'a> Blocks<'a, '_> {
         }
         let grid = self.geometry.grid(plane);
         let width = grid.width() / 4;
-        let current = counts(self.mb, plane);
+        let current = &self.mb.nonzero[plane];
+        // §9.3.3.1.1.9. An 8×8 flag only takes context from another
+        // 8×8 transform (or PCM). The converse uses the containing 8×8.
+        let neighbour = |m: &Macroblock, i: usize| {
+            if self.cabac
+                && self.mb.transform_8x8 == Some(true)
+                && !grid.subsampled()
+                && m.mode != Mode::Pcm
+                && m.transform_8x8 != Some(true)
+            {
+                0
+            } else {
+                m.nonzero[plane][i]
+            }
+        };
         let left = if raster.is_multiple_of(width) {
-            at.left.map(|m| counts(m, plane)[raster + width - 1])
+            at.left.map(|m| neighbour(m, raster + width - 1))
         } else {
             Some(current[raster - 1])
         };
         let top = if raster < width {
             at.top
-                .map(|m| counts(m, plane)[raster + width * (grid.height() / 4 - 1)])
+                .map(|m| neighbour(m, raster + width * (grid.height() / 4 - 1)))
         } else {
             Some(current[raster - width])
         };
@@ -81,10 +87,15 @@ impl<'a> Blocks<'a, '_> {
     fn dc(&mut self, c: &mut impl BitCursor, component: usize) -> Result<[i32; 16]> {
         let mut levels = [0; 16];
         let grid = self.geometry.grid(component);
-        let (index, cat) = if component == 0 {
-            (0, Category::LumaDc)
-        } else {
+        // In common 4:4:4 each component repeats residual_luma().
+        // Give each copy distinct slots for DC and 16 scanned blocks.
+        let (index, cat) = if grid.subsampled() {
             (16 + component as u32, Category::ChromaDc)
+        } else {
+            (
+                17 * component as u32,
+                [Category::LumaDc, Category::CbDc, Category::CrDc][component],
+            )
         };
         let n = self.context(component, 0, true);
         let list = &mut levels[..grid.width() * grid.height() / 16];
@@ -105,23 +116,23 @@ impl<'a> Blocks<'a, '_> {
         dc: Option<[i32; 16]>,
         out: &mut [i32],
     ) -> Result<()> {
-        let luma = component == 0;
         let grid = self.geometry.grid(component);
+        let full = !grid.subsampled();
         let stride = grid.width() / 4;
-        let kind = if !luma {
+        let kind = if !full {
             Category::ChromaAc
         } else if dc.is_some() {
-            Category::LumaAc
+            [Category::LumaAc, Category::CbAc, Category::CrAc][component]
         } else {
-            Category::Luma4
+            [Category::Luma4, Category::Cb4, Category::Cr4][component]
         };
-        let indices: &[usize] = if luma {
+        let indices: &[usize] = if full {
             &RASTER
         } else {
             &[0, 1, 2, 3, 4, 5, 6, 7][..stride * (grid.height() / 4)]
         };
         for (i, &raster) in indices.iter().enumerate() {
-            let coded = if luma {
+            let coded = if full {
                 self.mb.pattern & (1 << (i / 4)) != 0
             } else {
                 self.mb.pattern >= 32
@@ -130,8 +141,8 @@ impl<'a> Blocks<'a, '_> {
             let mut count = 0;
             if coded {
                 let n = self.context(component, raster, false);
-                let index = if luma {
-                    i + 1
+                let index = if full {
+                    17 * component + i + 1
                 } else {
                     19 + (component - 1) * indices.len() + i
                 };
@@ -142,11 +153,7 @@ impl<'a> Blocks<'a, '_> {
                     n,
                     &mut levels[usize::from(dc.is_some())..],
                 )?;
-                if luma {
-                    self.mb.luma[raster] = count;
-                } else {
-                    self.mb.chroma_ac[component - 1][raster] = count;
-                }
+                self.mb.nonzero[component][raster] = count;
             }
             if count == 0 && self.mb.dc[component] == 0 {
                 continue;
@@ -163,31 +170,39 @@ impl<'a> Blocks<'a, '_> {
         Ok(())
     }
 
-    fn large(&mut self, c: &mut impl BitCursor, out: &mut [i32]) -> Result<()> {
+    fn large(&mut self, c: &mut impl BitCursor, component: usize, out: &mut [i32]) -> Result<()> {
+        let first = 1 + 17 * component as u32;
         for group in 0..4 {
             if self.mb.pattern & (1 << group) == 0 {
                 continue;
             }
             let mut levels = [0; 64];
             if self.cabac {
-                let n = self.context(0, RASTER[4 * group], false);
-                let count =
-                    self.entropy
-                        .residual(c, 1 + group as u32, Category::Luma8, n, &mut levels)?;
+                let n = self.context(component, RASTER[4 * group], false);
+                let count = self.entropy.residual(
+                    c,
+                    first + group as u32,
+                    [Category::Luma8, Category::Cb8, Category::Cr8][component],
+                    n,
+                    &mut levels,
+                )?;
+                if count == 0 {
+                    continue;
+                }
                 for &raster in &RASTER[group * 4..group * 4 + 4] {
-                    self.mb.luma[raster] = count;
+                    self.mb.nonzero[component][raster] = count;
                 }
             } else {
                 // Four syntax lists share a single 8×8 transform (§7.3.5.3.1).
                 for part in 0..4 {
                     let index = group * 4 + part;
                     let raster = RASTER[index];
-                    let n = self.context(0, raster, false);
+                    let n = self.context(component, raster, false);
                     let mut list = [0; 16];
-                    self.mb.luma[raster] = self.entropy.residual(
+                    self.mb.nonzero[component][raster] = self.entropy.residual(
                         c,
-                        1 + index as u32,
-                        Category::Luma4,
+                        first + index as u32,
+                        [Category::Luma4, Category::Cb4, Category::Cr4][component],
                         n,
                         &mut list,
                     )?;
@@ -199,11 +214,15 @@ impl<'a> Blocks<'a, '_> {
                     continue;
                 }
             }
-            let q = self.quant(0);
-            let p = self.probe.as_mut().map(|p| &mut p.planes[0]).filter(|p| {
-                let (x, y) = p.point;
-                (x as usize / 8 % 2) + 2 * (y as usize / 8 % 2) == group
-            });
+            let q = self.quant(component);
+            let p = self
+                .probe
+                .as_mut()
+                .map(|p| &mut p.planes[component])
+                .filter(|p| {
+                    let (x, y) = p.point;
+                    (x as usize / 8 % 2) + 2 * (y as usize / 8 % 2) == group
+                });
             let data = q.block(&levels, None, !self.cabac, p)?;
             copy_block(out, 16, group, 8, &data);
         }
@@ -215,14 +234,15 @@ impl<'a> Blocks<'a, '_> {
         let separate = matches!(self.mb.mode, Mode::Intra16(_));
         if let Some(probe) = &mut self.probe {
             for (component, plane) in probe.planes.iter_mut().enumerate() {
-                if component != 0 && self.mb.pattern < 16 {
+                let subsampled = self.geometry.grid(component).subsampled();
+                if subsampled && self.mb.pattern < 16 {
                     plane.rect = self
                         .geometry
                         .grid(component)
                         .component(Rect::square(self.at.x, self.at.y, 16));
                     continue;
                 }
-                let size = if component != 0 {
+                let size = if subsampled {
                     4
                 } else if large {
                     8
@@ -238,13 +258,16 @@ impl<'a> Blocks<'a, '_> {
         let mut out = [[0; 256]; 3];
         if self.mb.pattern != 0 || separate {
             c.scope(Syntax::F.residual, |c| -> Result<()> {
-                let dc = separate.then(|| self.dc(c, 0)).transpose()?;
-                if large {
-                    self.large(c, &mut out[0])?;
-                } else {
-                    self.small(c, 0, dc, &mut out[0])?;
+                let full_planes = if self.geometry.common_444() { 3 } else { 1 };
+                for (component, band) in out.iter_mut().enumerate().take(full_planes) {
+                    let dc = separate.then(|| self.dc(c, component)).transpose()?;
+                    if large {
+                        self.large(c, component, band)?;
+                    } else {
+                        self.small(c, component, dc, band)?;
+                    }
                 }
-                if self.geometry.plane_count() > 1 && self.mb.pattern >= 16 {
+                if self.geometry.grid(1).subsampled() && self.mb.pattern >= 16 {
                     let cb = self.dc(c, 1)?;
                     let cr = self.dc(c, 2)?;
                     self.small(c, 1, Some(cb), &mut out[1])?;
@@ -257,7 +280,7 @@ impl<'a> Blocks<'a, '_> {
             let planes = self.geometry.plane_count();
             for (i, band) in out.iter_mut().enumerate().take(planes) {
                 let p = self.probe.as_mut().map(|p| &mut p.planes[i]);
-                dpcm(self.mb, i, self.geometry.grid(i), band, p);
+                dpcm(self.mb, self.geometry.grid(i), band, p);
             }
         }
         Ok(out)
@@ -275,15 +298,9 @@ fn copy_block(out: &mut [i32], stride: usize, index: usize, width: usize, block:
 
 // §8.5.15: in transform bypass, directional residual accumulation runs
 // across the entire prediction block, not the separate AC transforms.
-fn dpcm(
-    mb: &Macroblock,
-    component: usize,
-    grid: Grid,
-    values: &mut [i32],
-    mut capture: Option<&mut PlaneSample>,
-) {
+fn dpcm(mb: &Macroblock, grid: Grid, values: &mut [i32], mut capture: Option<&mut PlaneSample>) {
     let stride = grid.width();
-    let size = if component != 0 {
+    let size = if grid.subsampled() {
         stride
     } else if matches!(mb.mode, Mode::Intra16(_)) {
         16
@@ -292,10 +309,14 @@ fn dpcm(
     } else {
         4
     };
-    let height = if component != 0 { grid.height() } else { size };
+    let height = if grid.subsampled() {
+        grid.height()
+    } else {
+        size
+    };
     for y in (0..grid.height()).step_by(height) {
         for x in (0..stride).step_by(size) {
-            let vertical = if component != 0 {
+            let vertical = if grid.subsampled() {
                 match mb.chroma_mode {
                     Some(2) => true,
                     Some(1) => false,

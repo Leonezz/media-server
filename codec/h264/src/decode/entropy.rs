@@ -95,7 +95,7 @@ fn limited_ue(c: &mut impl BitCursor, max: u8, name: &'static str) -> Result<u8>
     })
 }
 
-/// Frame-coded block categories for monochrome, 4:2:0 and 4:2:2.
+/// Frame-coded block categories including common-mode 4:4:4.
 /// Discriminants are ctxBlockCat in tables 9-34 and 9-40.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Category {
@@ -105,6 +105,14 @@ pub(super) enum Category {
     ChromaDc,
     ChromaAc,
     Luma8,
+    CbDc,
+    CbAc,
+    Cb4,
+    Cb8,
+    CrDc,
+    CrAc,
+    Cr4,
+    Cr8,
 }
 
 /// Spatial context is derived at the point where the transform block is visited.
@@ -135,6 +143,7 @@ impl Entropy {
         qp: u8,
         init: Option<u8>,
         precision: Precision,
+        common_444: bool,
     ) -> Result<Self> {
         while !c.is_byte_aligned() {
             if !c.bit(Syntax::F.cabac_alignment_one_bit)? {
@@ -145,7 +154,7 @@ impl Entropy {
             }
         }
         Ok(Self {
-            arithmetic: Some(cabac::Engine::start(c, qp, init)?),
+            arithmetic: Some(cabac::Engine::start(c, qp, init, common_444)?),
             precision,
             previous_delta: false,
         })
@@ -180,23 +189,33 @@ impl Entropy {
         })
     }
 
-    pub fn mb_type(&mut self, c: &mut impl BitCursor, kind: SliceType, inc: usize) -> Result<u8> {
+    /// Return the original code and its Intra macroblock type, if present.
+    pub fn mb_type(
+        &mut self,
+        c: &mut impl BitCursor,
+        kind: SliceType,
+        inc: usize,
+        chroma_pattern: bool,
+    ) -> Result<(u8, Option<u8>)> {
         c.scope(Syntax::F.mb_type, |c| {
+            let offset = match kind {
+                SliceType::I => 0,
+                SliceType::P => 5,
+                SliceType::B => 23,
+                _ => return Err(Invalid("slice type")),
+            };
             let code = match &mut self.arithmetic {
                 Some(a) => a.mb_type(c, kind, inc)?,
-                None => limited_ue(
-                    c,
-                    match kind {
-                        SliceType::I => 25,
-                        SliceType::P => 30,
-                        SliceType::B => 48,
-                        _ => return Err(Invalid("slice type")),
-                    },
-                    "mb_type",
-                )?,
+                None => limited_ue(c, offset + 25, "mb_type")?,
             };
             value(c, code);
-            Ok(code)
+            let intra = code.checked_sub(offset);
+            // §7.4.5: CodedBlockPatternChroma must be zero in 4:0:0
+            // and common 4:4:4, including implicit I_16x16 patterns.
+            if !chroma_pattern && matches!(intra, Some(5..=12 | 17..=24)) {
+                return Err(Invalid("I16 chroma pattern"));
+            }
+            Ok((code, intra))
         })
     }
 
@@ -455,6 +474,32 @@ mod tests {
     }
 
     #[test]
+    fn common_pattern_rejects_an_implicit_i16_chroma_group_at_mb_type() {
+        // I_16x16_0_1_0 is mb_type 5 in an I slice. ue(5) = 00110.
+        let bytes = [0b0011_0111];
+        let mut plain = OwnedRbspBitReader::new(&bytes);
+        assert!(matches!(
+            Entropy::default().mb_type(&mut plain, SliceType::I, 0, false),
+            Err(Invalid("I16 chroma pattern"))
+        ));
+        let report = inspect_rbsp(Syntax::SCHEMA.root, &bytes, |c| {
+            Entropy::default().mb_type(c, SliceType::I, 0, false)
+        });
+        assert!(matches!(report.parsed, Err(Invalid("I16 chroma pattern"))));
+        let node = report.tree.find_by_path("mb_type").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.effective_bits, 5);
+        assert_eq!(plain.logical_bits_read(), 5);
+        let mut valid = OwnedRbspBitReader::new(&bytes);
+        assert_eq!(
+            Entropy::default()
+                .mb_type(&mut valid, SliceType::I, 0, true)
+                .unwrap(),
+            (5, Some(5))
+        );
+    }
+
+    #[test]
     fn chroma_dc_422_uses_its_own_token_and_total_zeros_tables() {
         fn read(c: &mut impl BitCursor) -> Result<[i32; 8]> {
             let mut levels = [0; 8];
@@ -516,12 +561,12 @@ mod tests {
     #[test]
     fn arithmetic_start_and_terminal_share_the_ninth_bit() {
         let mut c = OwnedRbspBitReader::new(&[0xfe, 0x80]);
-        let mut reader = Entropy::cabac(&mut c, 26, None, Precision::default()).unwrap();
+        let mut reader = Entropy::cabac(&mut c, 26, None, Precision::default(), false).unwrap();
         assert!(reader.end_flag(&mut c).unwrap());
         assert_eq!(c.logical_bits_read(), 9);
         assert_eq!(c.read_bits(7).unwrap(), 0);
         let report = inspect_rbsp(Syntax::SCHEMA.root, &[0xff, 0], |c| {
-            Entropy::cabac(c, 26, None, Precision::default())
+            Entropy::cabac(c, 26, None, Precision::default(), false)
         });
         assert!(matches!(report.parsed, Err(Invalid("codIOffset"))));
         assert_eq!(
@@ -529,7 +574,7 @@ mod tests {
             NodeStatus::Invalid
         );
         let report = inspect_rbsp(Syntax::SCHEMA.root, &[0xff], |c| {
-            Entropy::cabac(c, 26, None, Precision::default())
+            Entropy::cabac(c, 26, None, Precision::default(), false)
         });
         assert!(matches!(
             report.parsed,

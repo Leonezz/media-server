@@ -1061,7 +1061,7 @@ mod tests {
                 0x67, 0xf4, 0, 0x0a, 0x91, 0x9b, 0x28, 0x84, 0xd8, 8, 0x80, 0, 0, 3, 0, 0x80, 0, 0,
                 5, 7, 0x89, 0x12, 0xcb,
             ]),
-            Some(crate::codecs::avc_format())
+            None
         );
         // libx264 -crf 0 -pix_fmt yuv420p, 64x64 at 5 fps.
         assert_eq!(

@@ -23,7 +23,7 @@ pub(super) fn modes(
     at: Location<'_>,
     mb: &mut Macroblock,
     constrained: bool,
-    colour: bool,
+    chroma_pattern: bool,
     mut probe: Option<&mut Probe>,
 ) -> Result<()> {
     if let Mode::Intra16(mode) = mb.mode {
@@ -79,7 +79,7 @@ pub(super) fn modes(
             }
         }
     }
-    if colour {
+    if chroma_pattern {
         let inc = at.count(|m| m.chroma_mode.is_some_and(|v| v > 0));
         mb.chroma_mode = Some(entropy.chroma_mode(c, inc)?);
     }
@@ -142,7 +142,7 @@ pub(super) fn reconstruct(
 ) -> Result<()> {
     for (component, plane) in pixels.planes.iter_mut().enumerate() {
         let grid = pixels.geometry.grid(component);
-        let chroma = component != 0;
+        let chroma = grid.subsampled();
         let size = if chroma {
             grid.width()
         } else if matches!(mb.mode, Mode::Intra16(_)) {

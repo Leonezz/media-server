@@ -112,8 +112,13 @@ impl Sps {
         let depth = self.get_bit_depth_luma_minus8().unwrap_or(0);
         if !self.frame_mbs_only() {
             Some("field coding or MBAFF")
-        } else if self.get_chroma_format_idc() == Some(ChromaFormatIdc::Chroma444) {
-            Some("chroma format")
+        } else if self
+            .profile_idc_related
+            .as_ref()
+            .and_then(|p| p.separate_colour_plane_flag)
+            == Some(true)
+        {
+            Some("separate colour planes")
         } else if depth > 2 || self.get_bit_depth_chroma_minus8().unwrap_or(0) != depth {
             Some("sample bit depth")
         } else {

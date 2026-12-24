@@ -140,6 +140,10 @@ impl Geometry {
         Grid { x, y }
     }
 
+    pub(super) fn common_444(self) -> bool {
+        self.chroma == ChromaFormatIdc::Chroma444
+    }
+
     pub(super) fn precision(self) -> Precision {
         Precision {
             extra_bits: self.bit_depth - 8,
@@ -178,6 +182,10 @@ pub(super) struct Grid {
 }
 
 impl Grid {
+    pub fn subsampled(self) -> bool {
+        self.x != 0 || self.y != 0
+    }
+
     pub fn width(self) -> usize {
         16 >> self.x
     }
@@ -354,8 +362,9 @@ pub struct Macroblock {
     pub transform_8x8: Option<bool>,
     pub intra_modes: [u8; 16],
     pub chroma_mode: Option<u8>,
-    pub luma: [u8; 16],
-    pub chroma_ac: [[u8; 8]; 2],
+    /// Per component, indexed on its own 4×4 grid. For 8×8 CAVLC
+    /// each cell carries one interleaved list, not a spatial count.
+    pub nonzero: [[u8; 16]; 3],
     pub dc: [u8; 3],
     pub cells: [Cell; 16],
 }
@@ -372,8 +381,7 @@ impl Macroblock {
             transform_8x8: None,
             intra_modes: [2; 16],
             chroma_mode: None,
-            luma: [0; 16],
-            chroma_ac: [[0; 8]; 2],
+            nonzero: [[0; 16]; 3],
             dc: [0; 3],
             cells: [Cell::default(); 16],
         }

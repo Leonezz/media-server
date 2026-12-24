@@ -1,7 +1,7 @@
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, SliceKind};
 use analyzer_decode::CodecBlocks;
 use analyzer_decode::{
-    BlockEvidence, BlockRect, DecodeState, DecodedVideoFrame, LumaResidual, MotionVector,
+    BlockEvidence, BlockRect, ComponentResidual, DecodeState, DecodedVideoFrame, MotionVector,
     Prediction, VideoDecoder,
 };
 use analyzer_playback::dependencies::{InputKind, ReadRole};
@@ -721,19 +721,24 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
                 let first_row = y < if large { 8 } else { 4 };
                 assert_eq!(sample.intra_mode, Some(if first_row { 2 } else { 0 }));
                 let luma = if large {
-                    LumaResidual::Coded8x8 {
+                    ComponentResidual::Coded8x8 {
                         coded: x < 8 || y < 8,
                     }
                 } else {
-                    LumaResidual::Nonzero4x4 {
+                    ComponentResidual::Nonzero4x4 {
                         nonzero: if first_row { 2 } else { 0 },
                     }
                 };
                 assert_eq!(sample.luma, Some(luma));
-                assert_eq!(sample.chroma_intra_mode, Some(0));
-                assert_eq!(sample.chroma_qp, [22, 22]);
-                assert_eq!(sample.chroma_dc, Some([true, true]));
-                assert_eq!(sample.chroma_ac, [1, 0]);
+                assert_eq!(sample.chroma.unwrap().intra_mode, Some(0));
+                assert_eq!(sample.chroma.unwrap().qp, [22, 22]);
+                assert_eq!(
+                    sample.chroma.unwrap().residual,
+                    [1, 0].map(|ac_nonzero| ComponentResidual::GroupedDc {
+                        ac_nonzero,
+                        dc_coded: true
+                    })
+                );
             }
         }
     }
@@ -1091,12 +1096,17 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
                     // x264 codes the P picture entirely as I16x16.
                     let sample = sample.unwrap();
                     assert_eq!(sample.intra_mode, None);
-                    assert_eq!(sample.chroma_qp, [qp - 2; 2]);
-                    assert_eq!(sample.chroma_dc, Some([false; 2]));
-                    assert_eq!(sample.chroma_ac, [0; 2]);
+                    assert_eq!(sample.chroma.unwrap().qp, [qp - 2; 2]);
+                    assert_eq!(
+                        sample.chroma.unwrap().residual,
+                        [ComponentResidual::GroupedDc {
+                            ac_nonzero: 0,
+                            dc_coded: false
+                        }; 2]
+                    );
                     assert_eq!(
                         sample.luma,
-                        Some(LumaResidual::GroupedDc {
+                        Some(ComponentResidual::GroupedDc {
                             ac_nonzero: 0,
                             dc_coded: row == 0 && col == 0,
                         })
@@ -1133,9 +1143,15 @@ fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
             } else {
                 let sample = sample.unwrap();
                 assert_eq!(sample.intra_mode, None);
-                assert_eq!(sample.chroma_intra_mode, None);
-                assert_eq!(sample.chroma_dc, Some([false; 2]));
-                assert_eq!(sample.luma, Some(LumaResidual::Uncoded));
+                assert_eq!(sample.chroma.unwrap().intra_mode, None);
+                assert_eq!(
+                    sample.chroma.unwrap().residual,
+                    [ComponentResidual::GroupedDc {
+                        ac_nonzero: 0,
+                        dc_coded: false
+                    }; 2]
+                );
+                assert_eq!(sample.luma, Some(ComponentResidual::Uncoded));
             }
             assert_eq!(
                 block.mode,
@@ -1365,7 +1381,7 @@ fn high10_analysis_replays_native_values_across_seeks_and_subsampled_edges() {
                 let mb = frame.blocks.as_ref().unwrap().at(0, 0).unwrap();
                 assert_eq!((mb.qp_y, mb.slice_qp_y), (-12, -12));
                 if components == 3 {
-                    assert_eq!(mb.evidence.sample.unwrap().chroma_qp, [-12; 2]);
+                    assert_eq!(mb.evidence.sample.unwrap().chroma.unwrap().qp, [-12; 2]);
                 }
             }
             let edge = decoder
@@ -1448,6 +1464,139 @@ fn high422_chroma_traces_reach_the_last_row_after_seeks() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn high444_replay_uses_all_three_full_resolution_grids() {
+    for (bytes, depth) in [
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/444-cabac.264").as_slice(),
+            8,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/444-cavlc.264").as_slice(),
+            10,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/444-ten.264").as_slice(),
+            10,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/444-lossless.264").as_slice(),
+            10,
+        ),
+    ] {
+        let source = ByteSource::from_bytes("444.h264", Bytes::from_static(bytes));
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids.len(), 6);
+        let mut decoder = analyzer_decode::playback().video();
+        let mut inter = false;
+        for index in [2, 0, 5, 3, 1, 4] {
+            let id = ids[index];
+            let frame = ready(decoder.decode_frame(&session, id));
+            assert_eq!(frame.layout, analyzer_playback::PlaneLayout::Yuv444);
+            assert_eq!(
+                (frame.width, frame.height, frame.source_bit_depth),
+                (51, 35, depth)
+            );
+            for point in [(8, 13), (50, 34)] {
+                let evidence = frame
+                    .blocks
+                    .as_ref()
+                    .unwrap()
+                    .at(point.0, point.1)
+                    .unwrap()
+                    .evidence;
+                if let Some(pattern) = evidence.pattern {
+                    assert_eq!(pattern.chroma, None);
+                }
+                if let Some(sample) = evidence.sample {
+                    assert_eq!(sample.chroma.unwrap().intra_mode, None);
+                }
+                let trace = decoder
+                    .trace_prediction(&session, id, &frame, point, || false)
+                    .unwrap();
+                let filters = trace.filters.unwrap();
+                let luma = trace.reconstruction.planes[0].as_ref().unwrap();
+                for c in 1..=2 {
+                    let inputs = &trace.inputs.planes[c];
+                    assert_eq!(inputs.issue, None);
+                    for group in &inputs.groups {
+                        if let InputKind::Inter { denominator, .. } = group.kind {
+                            inter = true;
+                            assert_eq!(denominator, 4);
+                        }
+                    }
+                    let block = trace.reconstruction.planes[c].as_ref().unwrap();
+                    assert_eq!(block.rect, luma.rect);
+                    let area = &filters.planes[c];
+                    let v = area.output()[area.index_at(point).unwrap()];
+                    assert_eq!(
+                        frame.component_at(Component::ALL[c], point.0, point.1),
+                        Some((v >> (depth - 8)) as u8)
+                    );
+                }
+            }
+        }
+        assert!(inter);
+    }
+}
+
+#[test]
+fn lossless_rgb_keeps_gbr_plane_order_and_matches_rgb24_after_seeks() {
+    // libx264rgb lossless testsrc 35×23. FNV-1a of FFmpeg RGB24 output.
+    let source = ByteSource::from_bytes(
+        "rgb.h264",
+        Bytes::from_static(include_bytes!(
+            "../../../codec/h264/tests/fixtures/444-rgb.264"
+        )),
+    );
+    let session =
+        analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+            .unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    let expected = [
+        0x63fb7f980d9fa5c0,
+        0x3a9e55c0d376da90,
+        0xecf2c33be831fa80,
+        0xa08332efe061de40,
+        0x38c7ddfe1bfddd9f,
+    ];
+    assert_eq!(ids.len(), expected.len());
+    let mut decoder = analyzer_decode::playback().video();
+    for index in [3, 1, 4, 0, 2] {
+        let id = ids[index];
+        assert!(decoder.supports_thumbnail(&session, id));
+        let frame = ready(decoder.decode_thumbnail(&session, id, || false));
+        assert_eq!(frame.matrix, analyzer_playback::YuvMatrix::Identity);
+        assert_eq!(
+            Component::ALL.map(|c| frame.component_name(c)),
+            ["G", "B", "R"]
+        );
+        let bytes = frame.to_rgba(analyzer_playback::ChannelView::Rgb);
+        let (pixels, tail) = bytes.as_chunks::<4>();
+        assert!(tail.is_empty());
+        let hash = pixels
+            .iter()
+            .flat_map(|p| &p[..3])
+            .fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+        assert_eq!(hash, expected[index]);
     }
 }
 

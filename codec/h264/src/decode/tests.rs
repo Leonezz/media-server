@@ -512,6 +512,73 @@ fn high422_prediction_residuals_and_filters_match_full_height_chroma() {
     }
 }
 
+// libx264 testsrc2, 51×35 at 7 fps. Plane order and golden samples
+// were taken from FFmpeg's native-depth raw output in display order.
+#[test]
+fn high444_separate_residuals_follow_the_common_prediction_grid() {
+    for (bytes, depth, expected) in [
+        (
+            include_bytes!("../../tests/fixtures/444-cabac.264").as_slice(),
+            8,
+            [0x380c82c5df4a9ff9, 0x14a525a73ade28ca, 0xb695c4766b4df5f7],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/444-cavlc.264").as_slice(),
+            10,
+            [0xf839874a60a70a61, 0xe05b2b82bd8c934, 0x9763a27fc34e2dfe],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/444-ten.264").as_slice(),
+            10,
+            [0x94fa3c066b06952e, 0xaf0dab6473856e93, 0xc46ed0937193fbc3],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/444-lossless.264").as_slice(),
+            10,
+            [0x778f8f4186ad7244, 0x6f2540b22850af18, 0x4eb549339d2c8eb0],
+        ),
+    ] {
+        let units = stream(Bytes::from_static(bytes));
+        assert_eq!(units.len(), 6);
+        let mut decoder = Decoder::default();
+        let mut pictures = BTreeMap::new();
+        let mut order = Vec::new();
+        for (id, unit) in units.iter().enumerate() {
+            let slices = unit.slices();
+            let capture = Capture {
+                blocks: true,
+                point: Some((50, 34)),
+            };
+            let frame = decoder
+                .decode(id as u32, &slices, capture, || false)
+                .unwrap();
+            assert_eq!(frame.pixels.geometry.bit_depth, depth);
+            let point = frame.sample.as_ref().unwrap();
+            assert_eq!(point.planes.len(), 3);
+            for (plane, sample) in frame.pixels.planes.iter().zip(&point.planes) {
+                assert_eq!((plane.crop.width, plane.crop.height), (51, 35));
+                assert_eq!(sample.point, (50, 34));
+            }
+            if id == 0 {
+                let report = Decoder::default().inspect(0, &slices, 0, capture, || false);
+                let observed = report.parsed.unwrap();
+                assert_eq!(observed.pixels, frame.pixels);
+                assert_eq!(observed.sample, frame.sample);
+                assert!(
+                    report
+                        .tree
+                        .find_by_path("body.symbols.macroblock[0].residual.residual_block[35]")
+                        .is_some()
+                );
+            }
+            pictures.insert(frame.id, frame.pixels);
+            order.extend(frame.ready);
+        }
+        order.extend(decoder.drain());
+        assert_eq!(visible_hashes(order, pictures), expected);
+    }
+}
+
 #[test]
 fn pcm_alignment_exception_is_limited_to_the_last_spare_cabac_bit() {
     let mut malformed = pcm();
@@ -634,6 +701,25 @@ fn reference_samples_share_the_existing_420_storage_ceiling() {
     assert!(Geometry::from_sps(&sps).is_ok());
     sps.max_num_ref_frames = u64::MAX;
     assert!(Geometry::from_sps(&sps).is_err());
+    sps.max_num_ref_frames = 2;
+    let profile = sps.profile_idc_related.as_mut().unwrap();
+    profile.chroma_format_idc = ChromaFormatIdc::Chroma444;
+    profile.separate_colour_plane_flag = Some(false);
+    assert!(Geometry::from_sps(&sps).is_ok());
+    sps.max_num_ref_frames = 3;
+    assert!(matches!(
+        Geometry::from_sps(&sps),
+        Err(DecodeError::Limit("reference sample storage"))
+    ));
+    sps.profile_idc_related
+        .as_mut()
+        .unwrap()
+        .separate_colour_plane_flag = Some(true);
+    assert!(!sps.supports_reconstruction());
+    assert!(matches!(
+        Geometry::from_sps(&sps),
+        Err(DecodeError::Unsupported("separate colour planes"))
+    ));
 }
 
 #[test]
