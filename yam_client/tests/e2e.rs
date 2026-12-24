@@ -10,7 +10,10 @@ use http_server::{
 };
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use observability::ObservabilityHub;
-use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
+use rtmp_server::{
+    config::{ChunkSize, RtmpSessionConfig},
+    server::RtmpServer,
+};
 use rtsp_server::server::RtspServer;
 use server_utils::auth::{
     AdmissionService, StunAuthError, StunCredential, StunCredentialProvider, StunDecision,
@@ -79,7 +82,7 @@ impl TestServer {
         let rtmp = RtmpServer::new(
             rtmp_listener,
             RtmpSessionConfig {
-                chunk_size: 60000,
+                chunk_size: ChunkSize::try_from(60_000).unwrap(),
                 write_timeout_ms: 10000,
                 read_timeout_ms: 10000,
             },

@@ -32,7 +32,7 @@ impl WireEncode for SetChunkSize {
     type Error = ChunkMessageError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_u32_be(Self::validate(self.chunk_size)?);
+        writer.write_u32_be(self.chunk_size.get());
         Ok(())
     }
 

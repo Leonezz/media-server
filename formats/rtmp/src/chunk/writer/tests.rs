@@ -2,7 +2,6 @@ use tokio_util::bytes::Bytes;
 
 use super::*;
 use crate::chunk::{errors::ChunkMessageError, reader::Reader};
-use crate::protocol_control::ProtocolControlMessage;
 
 #[test]
 fn rejected_length_leaves_the_wire_and_compression_state_unchanged() {
@@ -29,7 +28,9 @@ fn rejected_length_leaves_the_wire_and_compression_state_unchanged() {
 fn writer_header_compression_and_non_monotonic_rollback_roundtrip() {
     let mut writer = Writer::new();
     let mut reader = Reader::new();
-    writer.write_set_chunk_size(64).unwrap();
+    writer
+        .write_set_chunk_size(ChunkSize::try_from(64).unwrap())
+        .unwrap();
 
     // 1. Type 0 initial video (100 bytes @ ts=50)
     writer
@@ -66,7 +67,7 @@ fn writer_header_compression_and_non_monotonic_rollback_roundtrip() {
                 ..
             })) => match msg.chunk_message_body {
                 RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(s)) => {
-                    reader.set_chunk_size(s.chunk_size as usize);
+                    reader.set_chunk_size(s.chunk_size);
                 }
                 RtmpChunkMessageBody::RtmpUserMessage(_) => {
                     decoded_ts.push(msg.header.timestamp);
@@ -88,10 +89,11 @@ fn writer_header_compression_and_non_monotonic_rollback_roundtrip() {
 fn continuations_use_the_timestamp_field_of_their_message_header() {
     let mut writer = Writer::new();
     let mut reader = Reader::new();
-    writer.write_set_chunk_size(4).unwrap();
+    let size = ChunkSize::try_from(4).unwrap();
+    writer.write_set_chunk_size(size).unwrap();
     let mut wire = writer.take_bytes();
     assert!(reader.read_chunk(&mut wire, false).unwrap().is_some());
-    reader.set_chunk_size(4);
+    reader.set_chunk_size(size);
 
     // Absolute, repeated absolute, short delta above the 24-bit limit, long delta.
     for (index, ts) in [
@@ -143,45 +145,114 @@ fn continuations_use_the_timestamp_field_of_their_message_header() {
 #[test]
 fn chunk_size_preserves_all_31_bits_and_only_caps_the_effective_size() {
     use crate::{flow_control::RtmpFlowControl, protocol_control::SetChunkSize};
-    use wire_codec::{WireDecode, WireEncode, WireInspect};
+    use wire_codec::{
+        BitHit, BitPos, BitSpan, NodeStatus, SyntaxValue, WireCodecError, WireDecode, WireEncode,
+        WireInspect,
+    };
 
     for value in [1u32, 0xff_ffff, 0x100_0000, 0x7fff_ffff] {
         let raw = value.to_be_bytes();
         let size = SetChunkSize::decode_exact(&raw[..]).unwrap();
-        assert_eq!(size.chunk_size, value);
+        let report = SetChunkSize::inspect_slice(&raw);
+        assert_eq!(report.parsed.unwrap().chunk_size, size.chunk_size);
+        let field = report.tree.find_by_path("chunk_size").unwrap();
+        assert_eq!(field.value, SyntaxValue::UInt(u64::from(value)));
+        assert_eq!(field.span, BitSpan::from_byte_range(0, 4));
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(3, 7)),
+            BitHit::Node(field.id)
+        );
+        assert_eq!(size.chunk_size.get(), value);
         assert_eq!(size.encode_to_vec().unwrap(), raw);
         let mut writer = Writer::new();
-        writer.write_set_chunk_size(value).unwrap();
+        writer.write_set_chunk_size(size.chunk_size).unwrap();
         assert!(writer.buffer().ends_with(&raw));
         let effective = value.min(0xff_ffff);
         assert_eq!(writer.chunk_size, effective as usize);
-        let mut flow = RtmpFlowControl::new(128);
+        let mut flow = RtmpFlowControl::new(ChunkSize::INITIAL);
         flow.handle_protocol_control(
             ProtocolControlMessage::SetChunkSize(size),
             &mut Reader::new(),
             &mut writer,
         )
         .unwrap();
-        assert_eq!(flow.in_chunk_size, effective);
+        assert_eq!(flow.in_chunk_size.get(), value);
+        assert_eq!(flow.in_chunk_size.effective(), effective as usize);
+        assert_eq!(flow.out_chunk_size, ChunkSize::INITIAL);
+    }
+    for available in 0..4 {
+        let bytes = &[0x7f, 0xff, 0xff, 0xff][..available];
+        let report = SetChunkSize::inspect_slice(bytes);
+        for result in [SetChunkSize::decode_exact(bytes), report.parsed] {
+            assert!(matches!(
+                result,
+                Err(ChunkMessageError::Wire(
+                    WireCodecError::UnexpectedEof { .. }
+                ))
+            ));
+        }
+        let field = report.tree.find_by_path("chunk_size").unwrap();
+        assert_eq!(field.status, NodeStatus::Truncated);
+        assert_eq!(
+            report.tree.diagnostics[0].span.end,
+            BitPos::from_byte(available)
+        );
     }
     for value in [0u32, 0x8000_0000, 0x8000_0001, u32::MAX] {
         let report = SetChunkSize::inspect_slice(&value.to_be_bytes());
         assert!(matches!(report.parsed, Err(ChunkMessageError::InvalidChunkSize(n)) if n == value));
         assert_eq!(
             report.tree.find_by_path("chunk_size").unwrap().status,
-            wire_codec::NodeStatus::Invalid
+            NodeStatus::Invalid
         );
-        assert!(
-            SetChunkSize { chunk_size: value }
-                .encode_to_bytes()
-                .is_err()
-        );
+        assert!(matches!(
+            SetChunkSize::decode_exact(&value.to_be_bytes()[..]),
+            Err(ChunkMessageError::InvalidChunkSize(n)) if n == value
+        ));
         let mut writer = Writer::new();
-        let initial = writer.chunk_size;
-        assert!(writer.write_set_chunk_size(value).is_err());
-        assert!(writer.buffer().is_empty());
-        assert_eq!(writer.chunk_size, initial);
+        writer
+            .write_set_chunk_size(ChunkSize::try_from(4).unwrap())
+            .unwrap();
+        let prefix = writer.buffer().to_vec();
+        let result = ChunkSize::try_from(value).and_then(|size| writer.write_set_chunk_size(size));
+        assert!(matches!(result, Err(ChunkMessageError::InvalidChunkSize(n)) if n == value));
+        assert_eq!(writer.buffer(), prefix);
+        assert_eq!(writer.get_bytes_written(), prefix.len() as u64);
+        assert_eq!(writer.chunk_size, 4);
     }
+}
+
+#[test]
+fn generic_writer_applies_chunk_size_after_the_last_control_byte() {
+    use crate::protocol_control::SetChunkSize;
+    use wire_codec::WireDecode;
+
+    let mut writer = Writer::new();
+    let message = SetChunkSize::decode_exact(&[0u8, 0, 0, 1][..]).unwrap();
+    writer
+        .write(
+            ChunkMessage {
+                header: ChunkMessageCommonHeader {
+                    basic_header: ChunkBasicHeader::new(0, 2).unwrap(),
+                    timestamp: 0,
+                    message_length: 4,
+                    message_type_id: 1,
+                    message_stream_id: 0,
+                    extended_timestamp_enabled: false,
+                },
+                chunk_message_body: RtmpChunkMessageBody::ProtocolControl(
+                    ProtocolControlMessage::SetChunkSize(message),
+                ),
+            },
+            amf_formats::Version::Amf0,
+        )
+        .unwrap();
+    assert_eq!(writer.take_bytes().len(), 16);
+    writer.write_video(Bytes::from_static(b"abc"), 0).unwrap();
+    // First chunk has a 12-byte header, followed by two format-3 continuations.
+    let bytes = writer.take_bytes();
+    assert_eq!(bytes.len(), 12 + 3 + 2);
+    assert_eq!(&bytes[12..], b"a\xc6b\xc6c");
 }
 
 #[test]
@@ -189,6 +260,7 @@ fn chunk_size_changes_take_effect_after_the_control_message() {
     let mut writer = Writer::new();
     let mut reader = Reader::new();
     for size in [1, 8] {
+        let size = ChunkSize::try_from(size).unwrap();
         writer.write_set_chunk_size(size).unwrap();
         let mut wire = writer.take_bytes();
         loop {
@@ -203,7 +275,7 @@ fn chunk_size_changes_take_effect_after_the_control_message() {
                     assert!(
                         matches!(msg.chunk_message_body, RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(value)) if value.chunk_size == size)
                     );
-                    reader.set_chunk_size(size as usize);
+                    reader.set_chunk_size(size);
                     break;
                 }
                 result => panic!("unexpected chunk size result {result:?}"),

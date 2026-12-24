@@ -1,9 +1,9 @@
 use super::{ChunkMessageResult, RtmpChunkMessageBody, Writer, csid};
 use crate::{
     protocol_control::{
-        AbortMessage, Acknowledgement, ProtocolControlMessage, ProtocolControlMessageType,
-        SetChunkSize, SetPeerBandWidthLimitType, SetPeerBandwidth, WindowAckSize,
-        consts::PROTOCOL_CONTROL_MESSAGE_STREAM_ID,
+        AbortMessage, Acknowledgement, ChunkSize, ProtocolControlMessage,
+        ProtocolControlMessageType, SetChunkSize, SetPeerBandWidthLimitType, SetPeerBandwidth,
+        WindowAckSize, consts::PROTOCOL_CONTROL_MESSAGE_STREAM_ID,
     },
     user_control::{
         UserControlEvent,
@@ -12,12 +12,10 @@ use crate::{
 };
 
 impl Writer {
-    pub fn write_set_chunk_size(&mut self, chunk_size: u32) -> ChunkMessageResult<()> {
-        let message = SetChunkSize { chunk_size };
-        let effective = message.effective()?;
-        self.write_protocol_control(ProtocolControlMessage::SetChunkSize(message))?;
-        self.chunk_size = effective as usize;
-        Ok(())
+    pub fn write_set_chunk_size(&mut self, chunk_size: ChunkSize) -> ChunkMessageResult<()> {
+        self.write_protocol_control(ProtocolControlMessage::SetChunkSize(SetChunkSize {
+            chunk_size,
+        }))
     }
 
     pub fn write_abort_message(&mut self, chunk_stream_id: u32) -> ChunkMessageResult<()> {

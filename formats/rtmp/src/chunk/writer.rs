@@ -3,7 +3,10 @@ use std::{cmp::min, collections::HashMap};
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode, WireEncodeWith};
 
-use crate::message::{RtmpMessageType, RtmpUserMessageBody};
+use crate::{
+    message::{RtmpMessageType, RtmpUserMessageBody},
+    protocol_control::{ChunkSize, ProtocolControlMessage},
+};
 
 mod commands;
 mod control;
@@ -14,7 +17,7 @@ mod tests;
 use super::{
     ChunkBasicHeader, ChunkBasicHeaderType, ChunkMessage, ChunkMessageCommonHeader, Csid,
     RtmpChunkMessageBody,
-    consts::{MAX_TIMESTAMP, csid},
+    consts::{MAX_MESSAGE_LENGTH, MAX_TIMESTAMP, csid},
     errors::ChunkMessageResult,
 };
 
@@ -54,7 +57,7 @@ impl Writer {
         Self {
             inner: BytesMut::with_capacity(4096),
             context: ChunkMessageWriteContext::new(),
-            chunk_size: 128,
+            chunk_size: ChunkSize::INITIAL.effective(),
             bytes_written: 0,
         }
     }
@@ -112,8 +115,16 @@ impl Writer {
     where
         F: FnMut(RawOutboundChunk),
     {
+        // The control message itself still uses the old size, including
+        // continuations. Commit the change only after writing every chunk.
+        let mut new_chunk_size = None;
         let bytes: Bytes = match value.chunk_message_body {
-            RtmpChunkMessageBody::ProtocolControl(message) => message.encode_to_bytes()?,
+            RtmpChunkMessageBody::ProtocolControl(message) => {
+                if let ProtocolControlMessage::SetChunkSize(size) = &message {
+                    new_chunk_size = Some(size.chunk_size);
+                }
+                message.encode_to_bytes()?
+            }
             RtmpChunkMessageBody::UserControl(message) => message.encode_to_bytes()?,
             RtmpChunkMessageBody::RtmpUserMessage(message) => match *message {
                 RtmpUserMessageBody::MetaData { payload }
@@ -124,10 +135,10 @@ impl Writer {
             },
         };
 
-        if bytes.len() > 0xFF_FFFF {
+        if bytes.len() > MAX_MESSAGE_LENGTH {
             return Err(wire_codec::WireCodecError::LengthOverflow {
                 value: bytes.len(),
-                max: 0xFF_FFFF,
+                max: MAX_MESSAGE_LENGTH,
             }
             .into());
         }
@@ -168,6 +179,9 @@ impl Writer {
                 break;
             }
             offset = end;
+        }
+        if let Some(size) = new_chunk_size {
+            self.chunk_size = size.effective();
         }
         Ok(bytes)
     }

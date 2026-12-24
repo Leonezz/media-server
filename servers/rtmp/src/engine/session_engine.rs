@@ -241,8 +241,8 @@ impl RtmpSessionEngine {
         RtmpEngineStats {
             total_rx_bytes: self.total_rx_bytes,
             total_tx_bytes: self.total_tx_bytes,
-            in_chunk_size: self.flow_control.in_chunk_size,
-            out_chunk_size: self.flow_control.out_chunk_size,
+            in_chunk_size: self.flow_control.in_chunk_size.get(),
+            out_chunk_size: self.flow_control.out_chunk_size.get(),
             window_ack_size: self.flow_control.peer_window_ack_size,
             peer_bandwidth: self.flow_control.peer_bandwidth.as_ref().map(|b| b.size),
         }

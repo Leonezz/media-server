@@ -11,7 +11,7 @@ use rtmp_formats::{
         RtmpC2SCommands, RtmpS2CCommands, SeekCommand,
     },
     handshake::{C0S0Packet, C1S1Packet, Version, consts::RTMP_HANDSHAKE_SIZE},
-    protocol_control::{ProtocolControlMessage, SetChunkSize},
+    protocol_control::{ChunkSize, ProtocolControlMessage, SetChunkSize},
 };
 use stream_center::gop::MediaFrame;
 use tokio_util::bytes::Bytes;
@@ -22,7 +22,7 @@ use crate::errors::RtmpServerError;
 
 fn test_config() -> RtmpSessionConfig {
     RtmpSessionConfig {
-        chunk_size: 4096,
+        chunk_size: ChunkSize::try_from(4096).unwrap(),
         write_timeout_ms: 5_000,
         read_timeout_ms: 10_000,
     }
@@ -76,6 +76,48 @@ fn drive_simple_handshake(engine: &mut RtmpSessionEngine, now: Instant) -> Bytes
     out
 }
 
+#[test]
+fn handshake_preserves_the_declared_chunk_size_and_inbound_failure_is_atomic() {
+    let now = Instant::now();
+    let control = |raw: u32| {
+        let mut bytes = vec![2, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0];
+        bytes.extend_from_slice(&raw.to_be_bytes());
+        bytes
+    };
+    for raw in [1u32, 0xff_ffff, 0x100_0000, 0x7fff_ffff] {
+        let config = RtmpSessionConfig {
+            chunk_size: ChunkSize::try_from(raw).unwrap(),
+            ..test_config()
+        };
+        let mut engine = RtmpSessionEngine::new(config, now);
+        assert_eq!(&drive_simple_handshake(&mut engine, now)[..], control(raw));
+        assert_eq!(engine.stats().out_chunk_size, raw);
+        assert_eq!(engine.stats().in_chunk_size, 128);
+    }
+
+    for invalid in [0, 0x8000_0000] {
+        let mut engine = RtmpSessionEngine::new(test_config(), now);
+        drive_simple_handshake(&mut engine, now);
+        engine.feed_inbound(now, &control(0x100_0000));
+        assert!(
+            engine
+                .step(now, 0, &[0; 1528], &[0; 1528])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(engine.stats().in_chunk_size, 0x100_0000);
+        engine.feed_inbound(now, &control(invalid));
+        let error = engine.step(now, 0, &[0; 1528], &[0; 1528]).unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<ChunkMessageError>(&error),
+            Some(ChunkMessageError::InvalidChunkSize(n)) if *n == invalid
+        ));
+        assert_eq!(engine.stats().in_chunk_size, 0x100_0000);
+        assert_eq!(engine.stats().out_chunk_size, 4096);
+        assert!(engine.take_outbound(now).is_empty());
+    }
+}
+
 fn decode_all_s2c(reader: &mut Reader, mut bytes: BytesMut) -> Vec<ChunkMessage> {
     let mut msgs = Vec::new();
     while !bytes.is_empty() {
@@ -88,7 +130,7 @@ fn decode_all_s2c(reader: &mut Reader, mut bytes: BytesMut) -> Vec<ChunkMessage>
                     ProtocolControlMessage::SetChunkSize(SetChunkSize { chunk_size }),
                 ) = &msg.chunk_message_body
                 {
-                    reader.set_chunk_size(*chunk_size as usize);
+                    reader.set_chunk_size(*chunk_size);
                 }
                 msgs.push(msg);
             }
@@ -457,7 +499,8 @@ fn sans_io_publish_pipeline_and_aggregate_over_4_3_seconds_no_panic() {
 
     // Client pipelines Connect + CreateStream + Publish("cam1?token=xyz") + Aggregate at t=10_000ms (> 4.295s!)
     let mut c2s = Writer::new();
-    c2s.write_set_chunk_size(4096).unwrap();
+    c2s.write_set_chunk_size(ChunkSize::try_from(4096).unwrap())
+        .unwrap();
     c2s.write_connect_request(sample_connect_request("live", "rtmp://127.0.0.1/live"))
         .unwrap();
     c2s.write_create_stream_request(CreateStreamCommandRequest::new(2.0))

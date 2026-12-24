@@ -11,7 +11,7 @@ use http_server::sessions::{
 use moq_server::config::{CertificateSource, MoqServerConfig};
 use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
 use observability::{OtlpConfig, OtlpEndpoint};
-use rtmp_server::config::RtmpSessionConfig;
+use rtmp_server::config::{ChunkSize, RtmpSessionConfig};
 use server_utils::auth::{AdmissionService, PlayIntent};
 use webrtc_server::config::{ExplicitIps, WebRtcServerConfig};
 use yams_diagnostics::{Diagnostic, reason};
@@ -279,13 +279,18 @@ impl TryFrom<RawAppConfig> for AppConfig {
         } else {
             Ipv4Addr::UNSPECIFIED
         });
-        let chunk_size = raw.get("rtmp_server.chunk_size", 60_000)?;
-        if !(1..=0x7fff_ffff).contains(&chunk_size) {
-            return Err(raw.error(
-                "rtmp_server.chunk_size",
-                "expected a positive 31-bit chunk size",
-            ));
-        }
+        let chunk_size =
+            ChunkSize::try_from(raw.get("rtmp_server.chunk_size", 60_000)?).map_err(|error| {
+                let cause = error
+                    .diagnostic()
+                    .unwrap_or_else(|| reason!("rtmp.invalid_chunk_size"));
+                raw.invalid_value(
+                    "rtmp_server.chunk_size",
+                    "expected a positive 31-bit chunk size",
+                    error,
+                    cause,
+                )
+            })?;
         let dir = raw.get("logger.dir", PathBuf::from("./logs/"))?;
         if dir.as_os_str().is_empty() {
             return Err(raw.error("logger.dir", "empty log directory"));

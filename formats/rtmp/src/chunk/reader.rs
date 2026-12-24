@@ -7,7 +7,8 @@ use crate::{
     chunk::errors::ChunkMessageError,
     commands::{RtmpS2CCommands, RtmpS2CCommandsType},
     message::{RtmpMessageType, RtmpUserMessageBody},
-    protocol_control, user_control,
+    protocol_control::{self, ChunkSize},
+    user_control,
 };
 
 use super::{
@@ -106,7 +107,7 @@ impl Reader {
         Self {
             context: HashMap::new(),
             reserved: 0,
-            chunk_size: 128,
+            chunk_size: ChunkSize::INITIAL.effective(),
             bytes_received: 0,
             total_bytes_read: 0,
         }
@@ -122,10 +123,8 @@ impl Reader {
         self.total_bytes_read
     }
 
-    pub fn set_chunk_size(&mut self, size: usize) -> usize {
-        let old_size = self.chunk_size;
-        self.chunk_size = size.max(1);
-        old_size
+    pub fn set_chunk_size(&mut self, size: ChunkSize) {
+        self.chunk_size = size.effective();
     }
 
     pub fn abort_chunk_message(&mut self, csid: u32) {
@@ -700,7 +699,7 @@ mod tests {
     #[test]
     fn partial_tcp_reads_and_type3_continuations_preserve_exact_timestamp() {
         let mut reader = Reader::new();
-        reader.set_chunk_size(4096);
+        reader.set_chunk_size(ChunkSize::try_from(4096).unwrap());
 
         // 1. Frame 0 (Type 0, csid=6, ts=0, len=100, video=9, stream_id=1)
         let mut wire = BytesMut::new();
