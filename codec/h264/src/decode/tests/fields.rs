@@ -1,4 +1,4 @@
-//! Frame-coded pictures in sequences that also permit field pictures.
+//! Frame pictures and complementary field pictures in interlaced sequences.
 use super::*;
 
 const CABAC: &[u8] = include_bytes!("../../../tests/fixtures/paff-frame-cabac.264");
@@ -79,7 +79,7 @@ fn frame_slices_keep_full_height_crop_and_reordering_in_both_entropy_modes() {
 }
 
 #[test]
-fn field_headers_are_inspectable_but_cannot_enter_a_frame_transaction() {
+fn individual_field_headers_are_valid_but_incomplete_for_display() {
     // JM 19.0, PicInterlace=1. Prefixes extend through the full slice
     // headers of the leading top IDR and its complementary bottom field.
     let mut params = AvcParameterSets::default();
@@ -103,14 +103,11 @@ fn field_headers_are_inspectable_but_cannot_enter_a_frame_transaction() {
         assert!(sps.supports_reconstruction());
         assert_eq!(header.field_pic_flag, Some(true));
         assert_eq!(header.bottom_field_flag, Some(bottom));
-        assert!(matches!(
-            slice.check_configuration(),
-            Err(DecodeError::Unsupported("field picture"))
-        ));
+        slice.check_configuration().unwrap();
         let report = decoder.inspect(1, &[slice], 0, Capture::default(), || false);
         assert!(matches!(
             report.parsed,
-            Err(DecodeError::Unsupported("field picture"))
+            Err(DecodeError::Invalid("missing complementary field"))
         ));
         assert_eq!(
             report
@@ -126,7 +123,7 @@ fn field_headers_are_inspectable_but_cannot_enter_a_frame_transaction() {
             .unwrap();
         assert!(matches!(
             decoder.decode(1, &[key[0], slice], Capture::default(), || false),
-            Err(DecodeError::Unsupported("field picture"))
+            Err(DecodeError::MultiplePictures)
         ));
         assert!(
             decoder
@@ -181,4 +178,149 @@ fn changing_pair_mode_invalidates_references_until_an_idr() {
     assert!(tracker.push(2, [Ok((p, &changed))]).is_err());
     assert_eq!(tracker.retained_references().count(), 0);
     tracker.push(3, [Ok((idr, &changed))]).unwrap();
+}
+
+// JM 19.0 PicInterlace=1 and 2. Reference luma/chroma hashes from the
+// decoded, interleaved 64×64 frames, including both fields of B pictures.
+#[test]
+fn complementary_fields_are_a_single_atomic_display_output() {
+    for (data, counts, expected) in [
+        (
+            include_bytes!("../../../tests/fixtures/paff-fields-cabac.264").as_slice(),
+            &[2; 7][..],
+            [0x1977ee819495fc7e, 0x0c4e6501cc6edcf3, 0x44b148cd12a84280],
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/paff-mixed-cavlc.264").as_slice(),
+            &[1, 1, 1, 2][..],
+            [0x723311de2788b665, 0xb27166b0298e9b5a, 0xa90a7345e032b0f9],
+        ),
+    ] {
+        let units = stream(Bytes::from_static(data));
+        let mut decoder = Decoder::default();
+        let mut traced = Decoder::default();
+        let mut order = Vec::new();
+        let mut pictures = BTreeMap::new();
+        let mut next = 0;
+        for (id, &count) in counts.iter().enumerate() {
+            let id = id as u32;
+            let slices: Vec<_> = units[next..next + count]
+                .iter()
+                .flat_map(AccessUnit::slices)
+                .collect();
+            next += count;
+            assert_eq!(slices.len(), count);
+            let capture = Capture {
+                blocks: true,
+                point: Some((5, 63)),
+            };
+            let image = decoder.decode(id, &slices, capture, || false).unwrap();
+            let report = traced.inspect(id, &slices, count - 1, capture, || false);
+            let other = report.parsed.unwrap();
+            assert_eq!(image.pixels, other.pixels);
+            assert_eq!(image.sample, other.sample);
+            let blocks = image.blocks.as_ref().unwrap();
+            assert_eq!(blocks.len(), 16);
+            if count == 2 {
+                let flag = report
+                    .tree
+                    .find_by_path("slice_header.bottom_field_flag")
+                    .unwrap();
+                assert_eq!(flag.value, wire_codec::SyntaxValue::Bool(true));
+                assert_eq!(image.slices[0].macroblocks, 8);
+                assert_eq!(image.slices[1].macroblocks, 8);
+                for (position, mb) in blocks.iter().enumerate() {
+                    assert!(mb.field_coded);
+                    assert_eq!(mb.slice_index as usize, position / 4 % 2);
+                }
+            }
+            order.extend(image.ready);
+            pictures.insert(id, image.pixels);
+        }
+        assert_eq!(next, units.len());
+        order.extend(decoder.drain());
+        assert_eq!(order.len(), counts.len());
+        assert_eq!(visible_hashes(order, pictures), expected);
+    }
+}
+
+#[test]
+fn a_failed_second_field_discards_the_first_and_cancellation_is_retryable() {
+    let units = stream(Bytes::from_static(include_bytes!(
+        "../../../tests/fixtures/paff-fields-cabac.264"
+    )));
+    let pair = |n: usize| {
+        units[2 * n..2 * n + 2]
+            .iter()
+            .flat_map(AccessUnit::slices)
+            .collect::<Vec<_>>()
+    };
+    let key = pair(0);
+    let next = pair(1);
+    let mut decoder = Decoder::default();
+    let decode = |decoder: &mut Decoder, id, slices: &[Slice<'_>]| {
+        decoder.decode(id, slices, Capture::default(), || false)
+    };
+    let original = decode(&mut decoder, 0, &key).unwrap();
+    let mut steps = 0;
+    let target = decoder
+        .clone()
+        .decode(1, &next, Capture::default(), || {
+            steps += 1;
+            false
+        })
+        .unwrap();
+    let mut count = 0;
+    let cancelled = decoder.decode(1, &next, Capture::default(), || {
+        count += 1;
+        count == steps
+    });
+    assert!(matches!(cancelled, Err(DecodeError::Cancelled)));
+    let retry = decode(&mut decoder, 1, &next).unwrap();
+    assert_eq!(retry.pixels, target.pixels);
+    assert_eq!(retry.ready, target.ready);
+    for malformed in [
+        vec![key[0]],
+        vec![key[0], key[0]],
+        vec![key[0], key[1], key[0]],
+        vec![
+            key[0],
+            Slice {
+                nal: &key[1].nal[..key[1].nal.len() / 2],
+                ..key[1]
+            },
+        ],
+    ] {
+        assert!(decode(&mut decoder, 0, &malformed).is_err());
+        assert!(decoder.drain().is_empty());
+        assert!(decode(&mut decoder, 1, &next).is_err());
+        assert_eq!(
+            decode(&mut decoder, 0, &key).unwrap().pixels,
+            original.pixels
+        );
+    }
+}
+
+#[test]
+fn field_marking_only_combines_complete_pairs_of_short_term_evictions() {
+    use crate::slice::{Mmco::*, RefMarking::*};
+    assert_eq!(
+        Adaptive(vec![
+            ForgetShort(5),
+            ForgetShort(2),
+            ForgetShort(3),
+            ForgetShort(4)
+        ])
+        .paired(),
+        Some(Adaptive(vec![ForgetShort(1), ForgetShort(2)]))
+    );
+    for unsupported in [
+        Idr { long_term: true },
+        Adaptive(vec![ForgetShort(3), ForgetShort(4)]),
+        Adaptive(vec![ForgetShort(2)]),
+        Adaptive(vec![Reset]),
+        Adaptive(vec![MarkLong(0)]),
+    ] {
+        assert!(unsupported.paired().is_none());
+    }
 }

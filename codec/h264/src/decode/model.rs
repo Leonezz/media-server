@@ -186,10 +186,7 @@ impl Geometry {
     }
 
     pub(super) fn field_chroma(self, blocks: &[Macroblock]) -> Option<Vec<bool>> {
-        if !self.mbaff
-            || self.chroma != ChromaFormatIdc::Chroma420
-            || !blocks.iter().any(|mb| mb.field_coded)
-        {
+        if self.chroma != ChromaFormatIdc::Chroma420 || !blocks.iter().any(|mb| mb.field_coded) {
             return None;
         }
         let width = self.stride();
@@ -220,6 +217,18 @@ impl Geometry {
         (2 * (pair / width) + address % 2) * width + pair % width
     }
 
+    /// A separate field has its own CurrMbAddr space. The retained map
+    /// interleaves its macroblock rows with those of the other field.
+    pub(super) fn raster(self, address: usize, field: Option<crate::picture::Parity>) -> usize {
+        match field {
+            Some(parity) => {
+                let stride = self.stride();
+                (2 * (address / stride) + parity as usize) * stride + address % stride
+            }
+            None => self.raster_index(address),
+        }
+    }
+
     pub(super) fn origin(self, address: usize, field: bool) -> [usize; 2] {
         [
             16 * (address % self.stride()),
@@ -236,6 +245,32 @@ pub enum Rows {
     Frame,
     Top,
     Bottom,
+}
+
+impl From<crate::picture::Parity> for Rows {
+    fn from(p: crate::picture::Parity) -> Self {
+        match p {
+            crate::picture::Parity::Top => Self::Top,
+            crate::picture::Parity::Bottom => Self::Bottom,
+        }
+    }
+}
+
+impl crate::picture::SliceReferences {
+    /// Map the bitstream ref_idx to the active list. Only an MBAFF
+    /// field macroblock expands each frame slot to two indices.
+    pub fn slot(&self, rows: Rows, index: u8) -> u8 {
+        if self.field().is_some() {
+            index
+        } else {
+            rows.slot(index)
+        }
+    }
+
+    pub fn target_rows(&self, rows: Rows, list: usize, index: u8) -> Rows {
+        self.target_field(list, usize::from(index))
+            .map_or_else(|| rows.reference(index), Rows::from)
+    }
 }
 
 impl Rows {
@@ -272,8 +307,8 @@ impl Rows {
         }
     }
 
-    pub(super) fn chroma_adjustment(self, index: u8) -> i32 {
-        match (self, self.reference(index)) {
+    pub(super) fn chroma_adjustment(self, target: Self) -> i32 {
+        match (self, target) {
             (Self::Top, Self::Bottom) => -2,
             (Self::Bottom, Self::Top) => 2,
             _ => 0,
@@ -473,8 +508,10 @@ pub struct Macroblock {
     /// CurrMbAddr, also used by the indexed syntax tree.
     pub address: u32,
     /// A field pair occupies alternate sample lines in each component.
-    /// Even addresses own the top field, odd addresses the bottom field.
+    /// For MBAFF, even addresses own the top field, odd ones the bottom.
     pub field_coded: bool,
+    /// Independent coded fields retain their own macroblock addresses.
+    pub field_picture: Option<crate::picture::Parity>,
     pub slice_index: u32,
     pub mode: Mode,
     /// Absent for skips. Raw syntax is kept separate from the effective mode.
@@ -494,13 +531,17 @@ pub struct Macroblock {
 
 impl Macroblock {
     pub fn rows(&self) -> Rows {
-        Rows::new(self.field_coded, self.address as usize)
+        self.field_picture.map_or_else(
+            || Rows::new(self.field_coded, self.address as usize),
+            Rows::from,
+        )
     }
 
     pub(super) fn new(slice_index: u32, address: u32) -> Self {
         Self {
             address,
             field_coded: false,
+            field_picture: None,
             slice_index,
             mode: Mode::Skip,
             mb_type: None,
@@ -526,10 +567,26 @@ pub struct Cell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Motion {
     pub index: u8,
+    /// Explicit reference-list parity for an independent field slice.
+    pub field_target: Option<crate::picture::Parity>,
     /// True only if a ref_idx syntax element selected this slot.
     pub index_coded: bool,
     /// Quarter-luma-sample units.
     pub vector: [i16; 2],
     /// None for skip and direct even when their displacement is nonzero.
     pub difference: Option<[i16; 2]>,
+}
+
+impl Motion {
+    pub fn slot(self, source: Rows) -> u8 {
+        if self.field_target.is_some() {
+            self.index
+        } else {
+            source.slot(self.index)
+        }
+    }
+    pub fn target(self, source: Rows) -> Rows {
+        self.field_target
+            .map_or_else(|| source.reference(self.index), Rows::from)
+    }
 }

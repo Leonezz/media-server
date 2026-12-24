@@ -62,8 +62,18 @@ pub enum SliceKind {
     SI,
 }
 
+/// Active fields in one independently coded slice. Keep the bitstream
+/// index and the selected parity even when both slots name the same frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldReferences {
+    pub rows: crate::model::SampleRows,
+    pub poc: i64,
+    pub targets: [Vec<Option<crate::model::SampleRows>>; 2],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceReferences {
+    pub field: Option<Box<FieldReferences>>,
     pub sub_unit_id: SubUnitId,
     pub slice_type: SliceKind,
     pub dependent: bool,
@@ -100,6 +110,10 @@ impl fmt::Display for PictureReferences {
 }
 
 impl PictureReferences {
+    pub fn field_pair(&self) -> bool {
+        self.slices.first().is_some_and(|s| s.field.is_some())
+    }
+
     pub fn slots(&self) -> impl Iterator<Item = &Option<FrameId>> {
         self.slices.iter().flat_map(|s| s.lists.iter().flatten())
     }
@@ -155,9 +169,21 @@ impl PictureReferences {
     }
 }
 
+fn field_name(rows: crate::model::SampleRows) -> &'static str {
+    use crate::model::SampleRows;
+    match rows {
+        SampleRows::Frame => "frame",
+        SampleRows::TopField => "top",
+        SampleRows::BottomField => "bottom",
+    }
+}
+
 impl fmt::Display for SliceReferences {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.slice_type)?;
+        if let Some(field) = &self.field {
+            write!(f, " · {} · POC {}", field_name(field.rows), field.poc)?;
+        }
         if self.dependent {
             f.write_str(" (dependent segment)")?;
         }
@@ -171,7 +197,18 @@ impl fmt::Display for SliceReferences {
                     f.write_str(", ")?;
                 }
                 match slot {
-                    Some(id) => write!(f, "#{}", id.0)?,
+                    Some(id) => {
+                        write!(f, "#{}", id.0)?;
+                        if let Some(rows) = self
+                            .field
+                            .as_ref()
+                            .and_then(|field| field.targets[i].get(index))
+                            .copied()
+                            .flatten()
+                        {
+                            write!(f, " {}", field_name(rows))?;
+                        }
+                    }
                     None => f.write_str("?")?,
                 }
             }

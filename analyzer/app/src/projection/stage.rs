@@ -1676,6 +1676,7 @@ mod block_tests {
             },
             is_reference: false,
             slices: vec![SliceReferences {
+                field: None,
                 sub_unit_id: SubUnitId(20),
                 slice_type: SliceKind::B,
                 dependent: false,

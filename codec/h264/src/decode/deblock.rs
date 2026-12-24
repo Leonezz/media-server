@@ -56,12 +56,11 @@ fn strength(
     let close = |a: usize, b: usize| match (p.cells[pi].motion[a], q.cells[qi].motion[b]) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let left = picture.slices[p.slice_index as usize].lists[a]
-                [usize::from(p.rows().slot(x.index))];
-            let right = picture.slices[q.slice_index as usize].lists[b]
-                [usize::from(q.rows().slot(y.index))];
-            left == right
-                && p.rows().reference(x.index) == q.rows().reference(y.index)
+            let left = &picture.slices[p.slice_index as usize];
+            let right = &picture.slices[q.slice_index as usize];
+            left.lists[a][usize::from(left.slot(p.rows(), x.index))]
+                == right.lists[b][usize::from(right.slot(q.rows(), y.index))]
+                && left.target_rows(p.rows(), a, x.index) == right.target_rows(q.rows(), b, y.index)
                 && x.vector[0].abs_diff(y.vector[0]) < 4
                 && x.vector[1].abs_diff(y.vector[1]) < if p.field_coded { 2 } else { 4 }
         }
@@ -451,12 +450,25 @@ pub(super) fn picture(
     blocks: &[Macroblock],
     picture: &Picture,
     slices: &[SliceInfo],
+    field: Option<crate::picture::Parity>,
     mut probe: Option<&mut Probe>,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<()> {
     let geometry = pixels.geometry;
-    for address in 0..blocks.len() {
-        let addr = geometry.raster_index(address);
+    let count = blocks.len() >> usize::from(field.is_some());
+    if (0..count).any(|addr| blocks[geometry.raster(addr, field)].slice_index == u32::MAX) {
+        return Err(super::DecodeError::Invalid("missing macroblocks"));
+    }
+    check_cancelled(cancel)?;
+    if let Some(p) = probe.as_mut() {
+        if field.is_some_and(|parity| p.display.1 as usize % 2 != parity as usize) {
+            probe = None
+        } else {
+            p.before_filter(pixels)
+        }
+    }
+    for address in 0..count {
+        let addr = geometry.raster(address, field);
         let q = &blocks[addr];
         if address.is_multiple_of(geometry.stride()) {
             check_cancelled(cancel)?;

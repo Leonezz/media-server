@@ -198,6 +198,18 @@ impl SliceHeader {
             && self.idr_pic_id == other.idr_pic_id
     }
 
+    /// §3.35–37. This predicate only joins two successive access units
+    /// for presentation. Slices from different fields are never one picture.
+    pub fn complementary_field(&self, other: &Self) -> bool {
+        self.field_pic_flag == Some(true)
+            && other.field_pic_flag == Some(true)
+            && matches!((self.bottom_field_flag,other.bottom_field_flag),(Some(a),Some(b)) if a!=b)
+            && self.frame_num == other.frame_num
+            && (self.nal_ref_idc != 0) == (other.nal_ref_idc != 0)
+            && other.idr_pic_id.is_none()
+            && !matches!(&other.marking,RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset))
+    }
+
     pub fn inspect_ebsp(
         header: NaluHeader,
         body: &[u8],

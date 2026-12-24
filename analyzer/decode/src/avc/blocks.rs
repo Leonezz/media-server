@@ -67,9 +67,9 @@ pub(super) fn vector(rows: Rows, m: Motion) -> MotionVector {
         dx: m.vector[0],
         dy: m.vector[1],
         field: rows.field().then(|| FieldReference {
-            slot: rows.slot(m.index),
+            slot: m.slot(rows),
             source: sampling(rows),
-            target: sampling(rows.reference(m.index)),
+            target: sampling(m.target(rows)),
         }),
     }
 }
@@ -122,7 +122,7 @@ impl AvcBlockMap {
     pub(super) fn new(g: Geometry, mbs: Vec<Macroblock>, slices: Vec<SliceInfo>) -> Self {
         Self {
             geometry: g,
-            fields: g.mbaff && mbs.iter().any(|mb| mb.field_coded),
+            fields: mbs.iter().any(|mb| mb.field_coded),
             mbs: mbs.into(),
             slices: slices.into(),
         }
@@ -281,6 +281,7 @@ mod tests {
         Macroblock {
             address: 0,
             field_coded: false,
+            field_picture: None,
             slice_index: 0,
             mode,
             mb_type: None,

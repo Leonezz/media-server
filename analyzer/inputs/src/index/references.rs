@@ -170,6 +170,11 @@ impl ReferenceIndex {
                 // Each frame is indexed once in decoding order. Multiple slots
                 // and slices can name the same picture, so only append it once.
                 for &candidate in picture.slots().flatten() {
+                    // A second field can read its already reconstructed first
+                    // field. Keep that list slot, without a frame-level cycle.
+                    if candidate == frame.id {
+                        continue;
+                    }
                     let dependents = self.dependents.entry(candidate).or_default();
                     if dependents.last() != Some(&frame.id) {
                         dependents.push(frame.id);
@@ -296,6 +301,7 @@ impl Tracker {
                             sub_unit_id,
                             slice_type,
                             dependent: false,
+                            field: field_references(&s, picture.prediction_fields),
                             lists: frame_lists(s.lists),
                         }
                     })
@@ -347,6 +353,7 @@ impl Tracker {
                             sub_unit_id,
                             slice_type,
                             dependent: s.dependent,
+                            field: None,
                             lists: frame_lists(s.lists),
                         }
                     })
@@ -404,6 +411,28 @@ impl Tracker {
     }
 }
 
+fn field_references(
+    slice: &avc::SliceReferences,
+    pocs: [i64; 2],
+) -> Option<Box<crate::FieldReferences>> {
+    use crate::model::SampleRows;
+    let field = slice.field()?;
+    let rows = |p| match p {
+        avc::Parity::Top => SampleRows::TopField,
+        avc::Parity::Bottom => SampleRows::BottomField,
+    };
+    let targets = std::array::from_fn(|list| {
+        (0..slice.lists[list].len())
+            .map(|index| slice.target_field(list, index).map(rows))
+            .collect()
+    });
+    Some(Box::new(crate::FieldReferences {
+        rows: rows(field),
+        poc: pocs[field as usize],
+        targets,
+    }))
+}
+
 fn frame_lists(lists: [Vec<Option<u32>>; 2]) -> [Vec<Option<FrameId>>; 2] {
     lists.map(|list| list.into_iter().map(|id| id.map(FrameId)).collect())
 }
@@ -414,7 +443,6 @@ pub trait DecoderParameters {
     fn avc_parameter_sets(&self, unit: SubUnitId) -> Option<&codec_h264::slice::AvcParameterSets>;
     fn hevc_parameter_sets(&self, unit: SubUnitId)
     -> Option<&codec_hevc::slice::HevcParameterSets>;
-    fn has_multiple_avc_pictures(&self, id: FrameId) -> bool;
     fn avc_decoder_parameters(&self, id: FrameId) -> Option<&codec_h264::slice::AvcParameterSets>;
     fn hevc_decoder_parameters(
         &self,
@@ -454,38 +482,6 @@ impl DecoderParameters for AnalysisSession {
             VideoParameters::Hevc(sets) => Some(sets),
             _ => None,
         }
-    }
-
-    /// A successful picture index has already verified every slice identity.
-    /// If the DPB could not be reconstructed, compare only parseable VCL
-    /// headers against the parameter sets active at each NAL. An unsupported
-    /// slice alone does not establish that a second picture is present.
-    fn has_multiple_avc_pictures(&self, id: FrameId) -> bool {
-        if self.picture_references(id).is_some() {
-            return false;
-        }
-        let Some(frame) = self.frame(id) else {
-            return false;
-        };
-        let mut slices = frame.sub_units.iter().filter_map(|&unit| {
-            let unit = self.sub_unit(unit)?;
-            let SubUnitKind::Tagged {
-                schema: crate::units::H264_NALU,
-                code: nal_type,
-            } = unit.kind
-            else {
-                return None;
-            };
-            if !NALUType::from_header_byte(nal_type).is_vcl() {
-                return None;
-            }
-            let params = self.video_parameters(Some(id), unit.byte_range.start);
-            let nal = self.source.slice(unit.byte_range.clone()).ok()?;
-            params.avc().parse_slice(nal).ok().map(|(slice, _)| slice)
-        });
-        slices
-            .next()
-            .is_some_and(|first| slices.any(|next| !first.same_picture(&next)))
     }
 
     /// Use the parameter snapshot visible at the first coded slice, including

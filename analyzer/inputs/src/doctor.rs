@@ -1209,6 +1209,7 @@ mod tests {
             is_reference: true,
             slices: [0, 1]
                 .map(|id| SliceReferences {
+                    field: None,
                     sub_unit_id: SubUnitId(id),
                     slice_type: SliceKind::P,
                     dependent: false,

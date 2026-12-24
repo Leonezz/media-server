@@ -70,7 +70,7 @@ pub(crate) fn aac_core_coder() -> TrackCapabilityReason {
 pub(crate) fn avc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_avc_format"),
-        "Native H.264 analysis requires frame pictures with frame-coded macroblocks, 8–14 bits per sample, matching depths for coded components and no separate colour planes",
+        "Native H.264 analysis requires 8–14 bits per sample, matching depths for coded components and no separate colour planes",
     ))
 }
 pub(crate) fn hevc_format() -> TrackCapabilityReason {

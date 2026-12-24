@@ -112,10 +112,10 @@ fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<He
         .parameters
         .picture(syntax.pic_parameter_set_id)
         .ok_or(DecodeError::Invalid("missing PPS"))?;
-    // The SPS permits both picture structures. This decoder currently
-    // constructs frame reference lists, including for frame pictures in PAFF.
-    if !sps.frame_mbs_only() && syntax.field_pic_flag != Some(false) {
-        return Err(DecodeError::Unsupported("field picture"));
+    if syntax.field_pic_flag == Some(true) && syntax.marking.paired().is_none() {
+        return Err(DecodeError::Unsupported(
+            "unpaired or long-term field marking",
+        ));
     }
     if pps.num_slice_groups_minus1 != 0 {
         return Err(DecodeError::Unsupported("slice groups"));
@@ -135,11 +135,18 @@ fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<He
 impl Slice<'_> {
     /// Check the tools and picture format selected by this slice without
     /// allocating a picture, consuming entropy data or changing the DPB.
-    pub fn check_configuration(self) -> Result<()> {
+    /// Return the independently coded field, if one must be paired.
+    pub fn check_configuration(self) -> Result<Option<crate::picture::Parity>> {
         let (syntax, sps) = self.parameters.parse_slice(self.nal)?;
-        resolve(self, syntax, sps)?;
+        let header = resolve(self, syntax, sps)?;
         Geometry::from_sps(sps)?;
-        Ok(())
+        Ok(header.syntax.bottom_field_flag.map(|bottom| {
+            if bottom {
+                crate::picture::Parity::Bottom
+            } else {
+                crate::picture::Parity::Top
+            }
+        }))
     }
 }
 
@@ -152,7 +159,7 @@ fn check_cancelled(cancel: &mut dyn FnMut() -> bool) -> Result<()> {
 }
 
 impl Decoder {
-    /// Consume one complete picture in decoding order. Pixels are returned
+    /// Consume one frame or complementary field pair in decoding order. Pixels are returned
     /// immediately under the input identity, even when display is delayed.
     /// Use ready and drain() when presentation order is required.
     pub fn decode(
@@ -236,15 +243,24 @@ impl Decoder {
         }
 
         let first = &headers[0].0;
-        if headers[1..]
+        let split = headers
             .iter()
-            .any(|(h, _)| !first.syntax.same_picture(&h.syntax))
-        {
-            return Err(DecodeError::MultiplePictures);
+            .position(|(h, _)| !first.syntax.same_picture(&h.syntax));
+        if let Some(i) = split {
+            let second = &headers[i].0.syntax;
+            if !first.syntax.complementary_field(second)
+                || headers[i + 1..]
+                    .iter()
+                    .any(|(h, _)| !second.same_picture(&h.syntax))
+            {
+                return Err(DecodeError::MultiplePictures);
+            }
+        } else if first.syntax.field_pic_flag == Some(true) {
+            return Err(Invalid("missing complementary field"));
         }
         let geometry = Geometry::from_sps(first.sps)?;
         let video_signal = first.sps.video_signal();
-        if slices.len() > geometry.count() >> usize::from(geometry.mbaff) {
+        if slices.len() > geometry.count() >> usize::from(geometry.mbaff && split.is_none()) {
             return Err(Invalid("slice count exceeds map units"));
         }
         let limits = Limits::new(first.sps, geometry.count())?;
@@ -263,8 +279,35 @@ impl Decoder {
         let mut pixels = Pixels::new(geometry);
         let mut blocks = vec![Macroblock::new(u32::MAX, u32::MAX); geometry.count()];
         let mut infos = Vec::with_capacity(slices.len());
+        let mut field = picture.slices[0].field();
+        if field.is_some() {
+            // Both parities use separate planes of the interleaved map,
+            // even before the first macroblock in either has been read.
+            for mb in &mut blocks {
+                mb.field_coded = true
+            }
+        }
+
         for (index, (h, mut plain)) in headers.into_iter().enumerate() {
             check_cancelled(cancel)?;
+            if split == Some(index) {
+                deblock::picture(
+                    &mut pixels,
+                    &blocks,
+                    &picture,
+                    &infos,
+                    field,
+                    probe.as_mut(),
+                    cancel,
+                )?;
+                if picture.is_reference
+                    && let Some(first) = field
+                {
+                    self.store
+                        .stage_field(id, &picture, first, geometry, &blocks);
+                }
+                field = picture.slices[index].field();
+            }
             if Geometry::from_sps(h.sps)? != geometry {
                 return Err(Invalid("slice geometry changed within a picture"));
             }
@@ -294,19 +337,12 @@ impl Decoder {
             }
             infos.push(info);
         }
-        if blocks.iter().any(|m| m.slice_index == u32::MAX) {
-            return Err(Invalid("missing macroblocks"));
-        }
-        check_cancelled(cancel)?;
-        if let Some(p) = &mut probe {
-            p.before_filter(&pixels);
-        }
-        check_cancelled(cancel)?;
         deblock::picture(
             &mut pixels,
             &blocks,
             &picture,
             &infos,
+            field,
             probe.as_mut(),
             cancel,
         )?;

@@ -4,7 +4,7 @@ use analyzer_core::{
     AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, SampleBinding, SourceId,
     TrackId, presentation::ActionKind,
 };
-use analyzer_inputs::{DecoderParameters, codecs};
+use analyzer_inputs::codecs;
 use analyzer_playback::MAX_ANALYSIS_RECORDS;
 
 use super::surface::Output;
@@ -184,9 +184,10 @@ impl<'a> Request<'a> {
             let (pts, dts) = self.description.timestamps(session, id)?;
             match &self.key.format {
                 b"avc1" | b"avc3" => {
-                    if session.has_multiple_avc_pictures(id)
-                        || session.picture_references(id)?.missing_slot_count() != 0
-                    {
+                    // This backend submits one coded picture per timestamp.
+                    // Independent fields need two submissions and weaving.
+                    let picture = session.picture_references(id)?;
+                    if picture.field_pair() || picture.missing_slot_count() != 0 {
                         return None;
                     }
                 }

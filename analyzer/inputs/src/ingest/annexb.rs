@@ -58,6 +58,7 @@ pub(super) fn ingest_annexb_observed(
     let mut frame_dts_ms = 0i64;
     let mut gop_index = 0u32;
     let mut avc = codec_h264::picture::PictureBoundary::default();
+    let mut fields = FieldPairing::default();
     let mut hevc = codec_hevc::picture::PictureBoundary::default();
 
     for (full_range, nalu_range) in nalu_ranges {
@@ -71,7 +72,11 @@ pub(super) fn ingest_annexb_observed(
         let (placement, dimensions) = if is_hevc {
             (hevc.observe(nal), hevc.picture_dimensions())
         } else {
-            (avc.observe(nal), avc.picture_dimensions())
+            let placement = avc.observe(nal);
+            (
+                fields.observe(&mut draft, &avc, nalu_bytes, placement),
+                avc.picture_dimensions(),
+            )
         };
         // Annex B has no sample entry. Describe the initial visible picture
         // without applying a later SPS retroactively to the whole track.
@@ -145,12 +150,12 @@ pub(super) fn ingest_annexb_observed(
             }
             if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
                 frame.summary = format!(
-                    "{} access unit ({} NALs, {}B)",
+                    "{} ({} NALs, {}B)",
                     match (is_hevc, frame.kind) {
-                        (true, FrameKind::VideoKey) => "HEVC IRAP",
-                        (true, _) => "HEVC non-IRAP",
-                        (false, FrameKind::VideoKey) => "H.264 IDR",
-                        (false, _) => "H.264 non-IDR",
+                        (true, FrameKind::VideoKey) => "HEVC IRAP access unit",
+                        (true, _) => "HEVC non-IRAP access unit",
+                        (false, FrameKind::VideoKey) => "H.264 IDR frame",
+                        (false, _) => "H.264 non-IDR frame",
                     },
                     frame.sub_units.len(),
                     frame.byte_range.len(),
@@ -178,6 +183,75 @@ pub(super) fn ingest_annexb_observed(
     }
 
     Ok(draft)
+}
+
+/// Annex B exposes two access units for a complementary pair. Delay
+/// assigning intervening prefix NALs to either display record until the
+/// next slice has selected its own parameter sets.
+#[derive(Default)]
+struct FieldPairing {
+    pending: Option<(usize, codec_h264::slice::SliceHeader)>,
+}
+
+impl FieldPairing {
+    fn observe(
+        &mut self,
+        draft: &mut IngestDraft,
+        boundary: &codec_h264::picture::PictureBoundary,
+        nal: &[u8],
+        placement: NalPlacement,
+    ) -> NalPlacement {
+        use codec_h264::nalu_type::NALUType::*;
+        let Some(&header) = nal.first() else {
+            self.pending = None;
+            return placement;
+        };
+        match codec_h264::nalu_type::NALUType::from_header_byte(header) {
+            SPS | PPS | SPSExtension | AccessUnitDelimiter | SEI | FillerData => return placement,
+            IDRSlice | NonIDRSlice if placement == NalPlacement::SamePicture => return placement,
+            IDRSlice | NonIDRSlice => {}
+            _ => {
+                self.pending = None;
+                return placement;
+            }
+        }
+        let previous = self.pending.take();
+        let Some(slice) = boundary
+            .last_slice()
+            .filter(|s| s.field_pic_flag == Some(true))
+        else {
+            return placement;
+        };
+        if let Some((index, first)) = previous
+            && first.complementary_field(slice)
+        {
+            Self::attach_prefix(draft, index);
+            return NalPlacement::SamePicture;
+        }
+        let index = draft.frames.len() - usize::from(placement == NalPlacement::AfterPrefix);
+        self.pending = Some((index, slice.clone()));
+        placement
+    }
+
+    fn attach_prefix(draft: &mut IngestDraft, index: usize) {
+        if draft.frames.len() == index + 1 {
+            return;
+        }
+        let prefix = draft.frames.split_off(index + 1);
+        let first = &mut draft.frames[index];
+        for frame in prefix {
+            for unit in frame.sub_units {
+                draft.sub_units[unit.0 as usize].frame_id = first.id;
+                first.sub_units.push(unit);
+            }
+            for packet in frame.packet_ids {
+                let record = &mut draft.packets[packet.0 as usize];
+                record.frame_id = Some(first.id);
+                record.arrival_us = first.dts_ms.saturating_mul(1000);
+                first.packet_ids.push(packet);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +290,51 @@ mod tests {
         }
         crate::Inputs::from_source(ByteSource::from_bytes("slices", Bytes::from(raw)), format)
             .unwrap()
+    }
+
+    #[test]
+    fn field_pairs_keep_intervening_headers_and_each_slice_in_source_order() {
+        let bytes = include_bytes!("../../../../codec/h264/tests/fixtures/paff-fields-cabac.264");
+        let mut units: Vec<_> = find_annexb_nalu_ranges(bytes)
+            .into_iter()
+            .map(|(_, r)| &bytes[r])
+            .collect();
+        let first = units.iter().position(|n| n[0] & 31 == 5).unwrap();
+        let pps = units[1];
+        units.splice(first + 1..first + 1, [AUD, pps, SEI]);
+        let s = stream(crate::formats::AVC_ANNEX_B, &units);
+        let frames: Vec<_> = s
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .collect();
+        assert_eq!(frames.len(), 7);
+        let key = frames[0];
+        assert_eq!(key.sub_units.len(), 5);
+        assert_eq!(key.packet_ids.len(), 5);
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!(f.dts_ms, 33 * i as i64);
+            assert_eq!(f.duration_ms, Some(33));
+            let picture = s.picture_references(f.id).unwrap();
+            assert_eq!(picture.slices.len(), 2);
+            assert_eq!(picture.slices[0].sub_unit_id, f.sub_units[0]);
+            assert_eq!(picture.slices[1].sub_unit_id, *f.sub_units.last().unwrap());
+            for (&unit, &packet) in f.sub_units.iter().zip(&f.packet_ids) {
+                let u = s.sub_unit(unit).unwrap();
+                assert_eq!(u.frame_id, f.id);
+                let p = &s.packets[packet.0 as usize];
+                assert_eq!(p.frame_id, Some(f.id));
+                assert_eq!(p.arrival_us, f.dts_ms * 1000);
+                assert!(
+                    p.byte_range.start <= u.byte_range.start
+                        && u.byte_range.end <= p.byte_range.end
+                );
+                assert_eq!(
+                    s.source.slice(u.byte_range.clone()).unwrap(),
+                    units[unit.0 as usize]
+                );
+            }
+        }
     }
 
     #[test]

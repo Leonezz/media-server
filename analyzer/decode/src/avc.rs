@@ -87,7 +87,14 @@ fn check_indexed(session: &AnalysisSession, frame: &MediaFrame) -> Result<bool, 
             .ok_or(DecodeError::Invalid("missing parameter sets"))?;
         let nal = session.source.slice(unit.byte_range.clone())?;
         match (Slice { nal, parameters }).check_configuration() {
-            Ok(()) => {}
+            Ok(Some(_))
+                if !session
+                    .picture_references(frame.id)
+                    .is_some_and(|p| p.field_pair()) =>
+            {
+                return Ok(false);
+            }
+            Ok(_) => {}
             Err(DecodeError::Unsupported(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
         }
@@ -108,9 +115,6 @@ impl Native {
         let mut slices = Vec::new();
         if frame.kind == FrameKind::Signaling {
             return Ok(slices);
-        }
-        if frame.sub_units.len() > 1 && session.has_multiple_avc_pictures(frame.id) {
-            return Err("Frame contains multiple AVC pictures".into());
         }
         for unit in analyzer_inputs::avc_units(session, frame.id)? {
             if cancelled() {

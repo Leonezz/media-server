@@ -130,6 +130,13 @@ impl Inter<'_> {
             } else {
                 self.explicit(mb, ready, part, &mut unit)?;
             }
+            if self.refs.field().is_some() {
+                for (list, motion) in unit.motion.iter_mut().enumerate() {
+                    if let Some(m) = motion {
+                        m.field_target = self.refs.target_field(list, usize::from(m.index));
+                    }
+                }
+            }
             let selected = probe.as_deref_mut().filter(|p| unit.rect.contains(p.point));
             self.compensate(pixels, &mut unit, selected)?;
             for cell in part.cells() {

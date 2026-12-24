@@ -18,7 +18,7 @@ impl Inter<'_> {
                     continue;
                 };
                 let flags = weights.lists[list]
-                    .get(usize::from(self.at.rows.slot(m.index)))
+                    .get(usize::from(self.refs.slot(self.at.rows, m.index)))
                     .ok_or(Invalid("prediction weight slot"))?;
                 effective[list] = Some(std::array::from_fn(|component| {
                     let denominator = if component == 0 {
@@ -54,8 +54,8 @@ impl Inter<'_> {
             } else {
                 distance(
                     self.poc,
-                    a.order(self.at.rows.reference(x.index)),
-                    b.order(self.at.rows.reference(y.index)),
+                    a.order(self.refs.target_rows(self.at.rows, 0, x.index)),
+                    b.order(self.refs.target_rows(self.at.rows, 1, y.index)),
                 )
                 .map(|s| s.factor >> 2)
                 .filter(|w| (-64..=128).contains(w))
@@ -75,15 +75,21 @@ impl Inter<'_> {
         let mut resolved = [None; 2];
         for (list, m) in unit.motion.into_iter().enumerate() {
             if let Some(m) = m {
-                let reference = self
-                    .store
-                    .resolve(self.refs, list, self.at.rows.slot(m.index))?;
-                if reference.pixels.geometry.width != pixels.geometry.width
-                    || reference.pixels.geometry.height != pixels.geometry.height
-                    || reference.pixels.geometry.bit_depth != pixels.geometry.bit_depth
-                    || reference.pixels.geometry.chroma != pixels.geometry.chroma
+                let reference =
+                    self.store
+                        .resolve(self.refs, list, self.refs.slot(self.at.rows, m.index))?;
+                if reference.geometry.width != pixels.geometry.width
+                    || reference.geometry.height != pixels.geometry.height
+                    || reference.geometry.bit_depth != pixels.geometry.bit_depth
+                    || reference.geometry.chroma != pixels.geometry.chroma
                 {
                     return Err(Invalid("reference geometry"));
+                }
+                if !reference.available(
+                    self.at.rows,
+                    self.refs.target_rows(self.at.rows, list, m.index),
+                ) {
+                    return Err(Invalid("incomplete field reference"));
                 }
                 resolved[list] = Some((reference, m));
             }
@@ -104,21 +110,22 @@ impl Inter<'_> {
             let weights = Blend::new(unit.weighting, component, resolved);
             let precision = if chroma { 3 } else { 2 };
             let denominator = 1u8 << precision;
-            let inputs = resolved.map(|item| {
-                item.map(|(reference, motion)| {
+            let inputs: [_; 2] = std::array::from_fn(|list| {
+                resolved[list].map(|(reference, motion)| {
+                    let target = self.refs.target_rows(self.at.rows, list, motion.index);
                     // Represent both axes in eighths for bilinear chroma.
                     // With 4:2:2, one vertical quarter-pel spans two eighths.
                     let [x, mut y] = motion.vector.map(i32::from);
                     // Table 8-10. Top and bottom 4:2:0 fields have
                     // different chroma siting, even with zero luma motion.
                     if grid.y == 1 {
-                        y += self.at.rows.chroma_adjustment(motion.index);
+                        y += self.at.rows.chroma_adjustment(target);
                     }
                     let displacement =
                         [x << (precision - 2 - grid.x), y << (precision - 2 - grid.y)];
                     let base = displacement.map(|q| q >> precision);
                     let phase = displacement.map(|q| (q as u8) & (denominator - 1));
-                    (reference, motion, base, phase)
+                    (reference, motion, base, phase, target)
                 })
             });
             for y in y0..y0 + height {
@@ -128,13 +135,13 @@ impl Inter<'_> {
                         .as_ref()
                         .is_some_and(|p| p.point == (x as u32, y as u32));
                     for (list, input) in inputs.iter().enumerate() {
-                        let Some(&(reference, motion, base, phase)) = input.as_ref() else {
+                        let Some(&(reference, motion, base, phase, target)) = input.as_ref() else {
                             continue;
                         };
                         let mut reads = Vec::new();
                         let mut grid = Grid {
-                            plane: &reference.pixels.planes[component],
-                            rows: self.at.rows.reference(motion.index),
+                            plane: reference.plane(component, out),
+                            rows: target,
                             x: x as i32 + base[0],
                             y: y as i32 + base[1],
                             reads: selected.then_some(&mut reads),
@@ -150,7 +157,7 @@ impl Inter<'_> {
                                 source: Source::Inter {
                                     list,
                                     picture: reference.id,
-                                    geometry: reference.pixels.geometry,
+                                    geometry: reference.geometry,
                                     motion,
                                     phase,
                                     denominator,

@@ -43,6 +43,53 @@ pub struct SliceReferences {
     /// Active reference slots for L0 and L1. Missing slots retain their indices.
     /// These are candidates, not evidence of use by an individual coded block.
     pub lists: [Vec<Option<u32>>; 2],
+    field: Option<FieldLists>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parity {
+    Top,
+    Bottom,
+}
+
+impl Parity {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+    fn of(h: &SliceHeader) -> H264CodecResult<Self> {
+        match h.bottom_field_flag {
+            Some(false) => Ok(Self::Top),
+            Some(true) => Ok(Self::Bottom),
+            None => Err(invalid("missing AVC field parity")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FieldLists {
+    current: Parity,
+    targets: [Vec<Option<Parity>>; 2],
+}
+
+impl SliceReferences {
+    /// Independent field slices select one field per active slot. MBAFF
+    /// slices still use a frame list and expand it per macroblock pair.
+    pub fn field(&self) -> Option<Parity> {
+        self.field.as_ref().map(|f| f.current)
+    }
+
+    pub fn target_field(&self, list: usize, index: usize) -> Option<Parity> {
+        self.field
+            .as_ref()?
+            .targets
+            .get(list)?
+            .get(index)
+            .copied()
+            .flatten()
+    }
 }
 
 fn invalid(message: &str) -> H264CodecError {
@@ -133,9 +180,6 @@ impl PictureTracker {
         if first.redundant_pic_cnt != 0 {
             return Err(invalid("missing primary AVC coded picture"));
         }
-        if first.field_pic_flag == Some(true) {
-            return Err(invalid("AVC field picture reference lists are unsupported"));
-        }
         if sps.max_num_ref_frames > 16 {
             return Err(invalid("AVC reference capacity exceeds 16 frames"));
         }
@@ -157,6 +201,9 @@ impl PictureTracker {
                 on_gap(self);
             }
         }
+        if first.field_pic_flag == Some(true) {
+            return self.fields(id, first, sps, slices);
+        }
         let order = self.order.next(&first, sps)?;
         let (prediction_poc, poc) = order.frames();
         let mut lists = Vec::new();
@@ -165,6 +212,7 @@ impl PictureTracker {
             has_origin |= slice.redundant_pic_cnt == 0 && slice.first_mb_in_slice == 0;
             lists.push(SliceReferences {
                 slice_type: slice.slice_type,
+                field: None,
                 lists: self.dpb.lists(slice, sps, prediction_poc)?,
             });
             Ok(())
@@ -194,6 +242,92 @@ impl PictureTracker {
             poc,
             is_reference: first.nal_ref_idc != 0,
             marking: first.marking,
+            slices: lists,
+        })
+    }
+
+    // A pair consumes one output identity. Build lists for its second
+    // field only after applying first-field marking. The complete pair
+    // still occupies one slot in the reference store.
+    fn fields<'a>(
+        &mut self,
+        id: u32,
+        first: SliceHeader,
+        sps: &'a Sps,
+        rest: impl Iterator<Item = H264CodecResult<(SliceHeader, &'a Sps)>>,
+    ) -> H264CodecResult<Picture> {
+        if sps.frame_mbs_only() {
+            return Err(invalid("field in frame-only AVC sequence"));
+        }
+        let reference = first.nal_ref_idc != 0;
+        let mut header = first;
+        let mut fields = [0; 2];
+        let mut parity = Parity::of(&header)?;
+        let mut poc = self.order.next(&header, sps)?.marked;
+        fields[parity as usize] = poc;
+        let mut lists = vec![self.dpb.field_lists(&header, sps, poc, parity, None)?];
+        let mut origin = header.first_mb_in_slice == 0;
+        let mut original_marking = None;
+        for slice in rest {
+            let (slice, active) = slice?;
+            if !std::ptr::eq(sps, active) && !same_sequence(sps, active) {
+                return Err(invalid("inconsistent AVC field sequence"));
+            }
+            let slice = if header.same_picture(&slice) {
+                if slice.marking != header.marking
+                    || slice.no_output_of_prior_pics_flag != header.no_output_of_prior_pics_flag
+                {
+                    return Err(invalid("inconsistent AVC field marking"));
+                }
+                &slice
+            } else {
+                if original_marking.is_some()
+                    || !origin
+                    || !header.complementary_field(&slice)
+                    || slice.redundant_pic_cnt != 0
+                    || !(matches!(slice.marking, RefMarking::Sliding | RefMarking::None)
+                        || matches!(&slice.marking,RefMarking::Adaptive(ops) if ops.is_empty()))
+                {
+                    return Err(invalid("inconsistent complementary AVC fields"));
+                }
+                let marking = header
+                    .marking
+                    .paired()
+                    .ok_or_else(|| invalid("unsupported AVC reference field marking"))?;
+                original_marking = Some(std::mem::replace(&mut header.marking, marking));
+                self.dpb.mark(&header, sps, poc, id)?;
+                parity = parity.other();
+                poc = self.order.advance(&slice, sps, true)?.marked;
+                fields[parity as usize] = poc;
+                header = slice;
+                origin = false;
+                &header
+            };
+            origin |= slice.first_mb_in_slice == 0 && slice.redundant_pic_cnt == 0;
+            lists.push(self.dpb.field_lists(
+                slice,
+                sps,
+                poc,
+                parity,
+                (original_marking.is_some() && reference).then_some(id),
+            )?);
+        }
+        if !origin {
+            return Err(invalid("incomplete complementary AVC fields"));
+        }
+        let marking = original_marking.ok_or_else(|| invalid("missing second AVC field"))?;
+        let poc = fields[0].min(fields[1]);
+        if reference {
+            self.dpb.finish_pair(id, poc)?
+        }
+        Ok(Picture {
+            video_signal: sps.video_signal(),
+            frame_num: header.frame_num,
+            prediction_poc: poc,
+            prediction_fields: fields,
+            poc,
+            is_reference: reference,
+            marking,
             slices: lists,
         })
     }
@@ -320,10 +454,18 @@ impl OrderState {
     /// Return order counts before and after MMCO 5. Use wider intermediates
     /// for signed Exp-Golomb offsets and check the resulting field counts.
     fn next(&mut self, h: &SliceHeader, sps: &Sps) -> H264CodecResult<OrderCounts> {
+        self.advance(h, sps, false)
+    }
+    fn advance(
+        &mut self,
+        h: &SliceHeader,
+        sps: &Sps,
+        second: bool,
+    ) -> H264CodecResult<OrderCounts> {
         let modulus = max_frame_num(sps)?;
         let reference = h.nal_ref_idc != 0;
         let idr = h.idr_pic_id.is_some();
-        if !idr {
+        if !idr && !second {
             let expected = (u32::from(self.previous_reference) + 1) % modulus;
             if h.frame_num == self.previous_reference {
                 return Err(invalid("AVC frame_num repeats the previous reference"));
@@ -365,7 +507,7 @@ impl OrderState {
             }
             1 => Self::type_one(sps, number, reference, h.delta_pic_order_cnt)?,
             2 => {
-                if !reference && self.previous_frame == h.frame_num {
+                if !reference && !second && self.previous_frame == h.frame_num {
                     return Err(invalid(
                         "consecutive non-reference AVC pictures with POC type 2",
                     ));
@@ -377,7 +519,11 @@ impl OrderState {
         };
         let top = Self::field(top)?;
         let bottom = Self::field(bottom)?;
-        let before = top.min(bottom);
+        let before = match h.bottom_field_flag {
+            Some(false) => top,
+            Some(true) => bottom,
+            None => top.min(bottom),
+        };
         if idr && before != 0 {
             return Err(invalid("nonzero AVC IDR picture order count"));
         }

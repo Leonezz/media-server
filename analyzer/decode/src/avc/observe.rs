@@ -161,7 +161,7 @@ fn input(source: Source, rows: decode::Rows) -> Result<InputKind, VideoIssue> {
             interpolated,
         } => InputKind::Inter {
             list,
-            slot: usize::from(rows.slot(motion.index)),
+            slot: usize::from(motion.slot(rows)),
             frame: FrameId(picture),
             geometry: geometry(g),
             motion_qpel: motion.vector,

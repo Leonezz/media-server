@@ -334,6 +334,11 @@ impl Observation {
                 None => DependencyError::MissingPicture(trace.frame),
             }
         })?;
+        let source = picture
+            .slices
+            .get(trace.block.slice_index)
+            .filter(|s| s.sub_unit_id == trace.slice)
+            .ok_or(DependencyError::MissingSlice(trace.slice))?;
         let slice = session
             .sub_unit(trace.slice)
             .filter(|s| s.frame_id == trace.frame)
@@ -447,7 +452,7 @@ impl Observation {
                 at,
                 stage,
             },
-            poc: picture.poc,
+            poc: source.field.as_ref().map_or(picture.poc, |f| f.poc),
             slice: trace.slice,
             origin: trace.origin.clone(),
             slice_bytes: slice.byte_range.clone(),

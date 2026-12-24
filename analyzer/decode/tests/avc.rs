@@ -2289,3 +2289,92 @@ fn mbaff_field_probes_follow_alternating_display_lines() {
         }
     }
 }
+
+#[test]
+fn independent_fields_keep_parity_and_slice_identity_across_seeks_and_probes() {
+    use analyzer_core::model::SampleRows;
+    use analyzer_playback::dependencies::{Observation, Stage};
+    let data = include_bytes!("../../../codec/h264/tests/fixtures/paff-fields-cabac.264");
+    let session =
+        analyzer_inputs::Inputs::from_bytes("pair.h264", Bytes::from_static(data), None).unwrap();
+    let playback = analyzer_decode::playback();
+    let mut cursor = playback.video();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 7);
+    let mut same_frame = false;
+    let mut used = false;
+    for &id in ids.iter().rev() {
+        assert!(cursor.supports_thumbnail(&session, id));
+        let frame = ready(cursor.decode_frame(&session, id));
+        let thumb = ready(cursor.decode_thumbnail(&session, id, || false));
+        assert_eq!(frame.planes, thumb.planes);
+        let picture = session.picture_references(id).unwrap();
+        assert!(picture.field_pair());
+        assert_eq!(picture.slices.len(), 2);
+        assert!(
+            !session
+                .reference_dependents(id)
+                .iter()
+                .any(|&target| target == id)
+        );
+        for (parity, rows) in [SampleRows::TopField, SampleRows::BottomField]
+            .into_iter()
+            .enumerate()
+        {
+            let slice = &picture.slices[parity];
+            let field = slice.field.as_ref().unwrap();
+            assert_eq!(field.rows, rows);
+            let point = (21, 38 + parity as u32);
+            let trace = cursor
+                .trace_prediction(&session, id, &frame, point, || false)
+                .unwrap();
+            assert_eq!(trace.slice, slice.sub_unit_id);
+            assert_eq!(trace.block.address, 5);
+            assert_eq!(trace.block.evidence.rows, rows);
+            assert_eq!(trace.coded, (21, 19));
+            let unit = session.sub_unit(trace.slice).unwrap();
+            let inspect = playback.unit_inspector(&session, unit.id).unwrap();
+            let view = inspect(&session, unit, None, &mut || false).unwrap();
+            assert_eq!(view.error_message, None);
+            assert_eq!(
+                view.tree
+                    .find_by_path("slice_header.bottom_field_flag")
+                    .unwrap()
+                    .value,
+                wire_codec::SyntaxValue::Bool(parity == 1)
+            );
+            for &component in frame.layout().components() {
+                let obs =
+                    Observation::from_trace(&session, &trace, component, Stage::Output, 0).unwrap();
+                assert_eq!(obs.issue, None);
+                assert_eq!(obs.poc, field.poc);
+                assert_eq!(
+                    obs.value,
+                    frame.component_at(component, point.0, point.1).unwrap()
+                );
+            }
+            for list in 0..2 {
+                assert_eq!(slice.lists[list].len(), field.targets[list].len());
+                for (idx, &target) in slice.lists[list].iter().enumerate() {
+                    if target == Some(id) {
+                        same_frame = true;
+                        assert_eq!(parity, 1);
+                        assert_eq!(field.targets[list][idx], Some(SampleRows::TopField));
+                    }
+                }
+                if let Some(mv) = trace.unit.motion[list] {
+                    used = true;
+                    let slot = mv.slot();
+                    assert_eq!(slot, usize::from(mv.ref_idx));
+                    assert_eq!(field.targets[list][slot], Some(mv.field.unwrap().target));
+                }
+            }
+        }
+    }
+    assert!(used && same_frame);
+}

@@ -4,8 +4,10 @@
 
 use std::sync::Arc;
 
-use super::{DecodeError::MissingReference, Macroblock, Motion, Pixels, Result, Rows};
-use crate::picture::{Picture, PictureTracker, ReferenceSlot, SliceReferences};
+use super::{
+    DecodeError::MissingReference, Geometry, Macroblock, Motion, Pixels, Plane, Result, Rows,
+};
+use crate::picture::{Parity, Picture, PictureTracker, ReferenceSlot, SliceReferences};
 
 #[derive(Clone, Copy)]
 struct Field {
@@ -20,11 +22,31 @@ struct CoLocatedMb {
     fields: [Field; 16],
 }
 
-type InputLists = [Vec<Option<(u32, [i64; 2])>>; 2];
+#[derive(Clone, Copy)]
+struct Input {
+    id: u32,
+    fields: [i64; 2],
+    target: Option<crate::picture::Parity>,
+}
 
+struct InputLists {
+    separate: bool,
+    lists: [Vec<Option<Input>>; 2],
+}
+
+#[derive(Default)]
 struct Grid {
     blocks: Vec<CoLocatedMb>,
     inputs: Vec<InputLists>,
+}
+
+/// Only the first field of the current transaction can borrow samples
+/// from the interleaved destination. Complete references own an immutable
+/// surface that survives advancing the decoder.
+#[derive(Clone)]
+enum Surface {
+    Complete(Arc<Pixels>),
+    FirstField(Parity),
 }
 
 #[derive(Clone)]
@@ -33,12 +55,14 @@ pub(super) struct Reference {
     pub poc: i64,
     pub fields: [i64; 2],
     pub long_term: bool,
-    pub pixels: Arc<Pixels>,
+    pub geometry: Geometry,
+    surface: Surface,
     grid: Arc<Grid>,
 }
 
 pub(super) struct CoLocated {
     pub field: bool,
+    pub target: Rows,
     pub list: usize,
     pub motion: Motion,
     pub picture: u32,
@@ -46,6 +70,22 @@ pub(super) struct CoLocated {
 }
 
 impl Reference {
+    pub fn available(&self, source: Rows, target: Rows) -> bool {
+        match self.surface {
+            Surface::Complete(_) => true,
+            Surface::FirstField(first) => {
+                source == Rows::from(first.other()) && target == Rows::from(first)
+            }
+        }
+    }
+
+    pub fn plane<'a>(&'a self, component: usize, destination: &'a Plane) -> &'a Plane {
+        match &self.surface {
+            Surface::Complete(pixels) => &pixels.planes[component],
+            Surface::FirstField(_) => destination,
+        }
+    }
+
     pub fn order(&self, rows: Rows) -> i64 {
         rows.select(self.poc, self.fields)
     }
@@ -58,8 +98,9 @@ impl Reference {
         cell: usize,
         rows: Rows,
         poc: i64,
+        target: Option<crate::picture::Parity>,
     ) -> ((u32, u32), Rows, Option<CoLocated>) {
-        let stride = self.pixels.geometry.stride();
+        let stride = self.geometry.stride();
         let pair = address - (address / stride % 2) * stride;
         let y = cell / 4;
         let parity = address / stride % 2;
@@ -70,7 +111,7 @@ impl Reference {
                 (usize::from(top >= bottom), 2 * parity + y / 2)
             }
             (true, false) => (y / 2, 2 * y % 4),
-            _ => (parity, y),
+            _ => (target.map_or(parity, |v| v as usize), y),
         };
         let index = pair + member * stride;
         let source = Rows::new(field, member);
@@ -97,20 +138,31 @@ impl Reference {
             return None;
         }
         let list = usize::from(field.list);
-        let (picture, fields) = self.grid.inputs.get(mb.slice as usize)?[list]
-            .get(usize::from(rows.slot(field.index)))
+        let inputs = self.grid.inputs.get(mb.slice as usize)?;
+        let slot = if inputs.separate {
+            field.index
+        } else {
+            rows.slot(field.index)
+        };
+        let Input {
+            id: picture,
+            fields,
+            target,
+        } = inputs.lists[list]
+            .get(usize::from(slot))
             .copied()
             .flatten()?;
         let motion = Motion {
+            field_target: target,
             index: field.index,
             index_coded: false,
             vector: field.vector,
             difference: None,
         };
-        let poc = rows
-            .reference(field.index)
-            .select(fields[0].min(fields[1]), fields);
+        let target = motion.target(rows);
+        let poc = target.select(fields[0].min(fields[1]), fields);
         Some(CoLocated {
+            target,
             field: rows.field(),
             list,
             motion,
@@ -137,6 +189,85 @@ impl Store {
             .ok_or(MissingReference { list, index })
     }
 
+    fn grid(&self, picture: &Picture, blocks: &[Macroblock]) -> Arc<Grid> {
+        let inputs = picture
+            .slices
+            .iter()
+            .map(|s| InputLists {
+                separate: s.field().is_some(),
+                lists: std::array::from_fn(|list| {
+                    s.lists[list]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, key)| {
+                            key.and_then(|v| self.by_id(v)).map(|r| Input {
+                                id: r.id,
+                                fields: r.fields,
+                                target: s.target_field(list, slot),
+                            })
+                        })
+                        .collect()
+                }),
+            })
+            .collect();
+        let blocks = blocks
+            .iter()
+            .map(|mb| CoLocatedMb {
+                field: mb.field_coded,
+                slice: mb.slice_index,
+                fields: mb.cells.map(|cell| {
+                    let list = usize::from(cell.motion[0].is_none());
+                    match cell.motion[list] {
+                        Some(m) => Field {
+                            list: list as u8,
+                            index: m.index,
+                            vector: m.vector,
+                        },
+                        None => Field {
+                            list: 2,
+                            index: 0,
+                            vector: [0; 2],
+                        },
+                    }
+                }),
+            })
+            .collect();
+        Arc::new(Grid { blocks, inputs })
+    }
+
+    pub fn stage_field(
+        &mut self,
+        id: u32,
+        picture: &Picture,
+        first: Parity,
+        geometry: Geometry,
+        blocks: &[Macroblock],
+    ) {
+        // Direct mode consults only L1[0]. A second P or I field
+        // never needs a separate co-located grid for this first field.
+        let collocated = picture
+            .slices
+            .iter()
+            .any(|s| s.lists[1].first() == Some(&Some(id)));
+        // An IDR may reuse an output identity. Never let the next field
+        // resolve it to a surface from the preceding coded video sequence.
+        self.0.retain(|r| r.id != id);
+        let grid = if collocated {
+            self.grid(picture, blocks)
+        } else {
+            Arc::default()
+        };
+        self.0.push(Reference {
+            id,
+            poc: picture.poc,
+            fields: picture.prediction_fields,
+            long_term: false,
+            geometry,
+            surface: Surface::FirstField(first),
+            grid,
+        });
+    }
+
     pub fn update(
         &mut self,
         tracker: &PictureTracker,
@@ -149,42 +280,6 @@ impl Store {
         for (key, slot) in tracker.retained_references() {
             let long_term = matches!(slot, ReferenceSlot::Long(_));
             if key == id {
-                let inputs = picture
-                    .slices
-                    .iter()
-                    .map(|s| {
-                        std::array::from_fn(|list| {
-                            s.lists[list]
-                                .iter()
-                                .map(|key| {
-                                    key.and_then(|v| self.by_id(v)).map(|r| (r.id, r.fields))
-                                })
-                                .collect()
-                        })
-                    })
-                    .collect();
-                let blocks = blocks
-                    .iter()
-                    .map(|mb| CoLocatedMb {
-                        field: mb.field_coded,
-                        slice: mb.slice_index,
-                        fields: mb.cells.map(|cell| {
-                            let list = usize::from(cell.motion[0].is_none());
-                            match cell.motion[list] {
-                                Some(m) => Field {
-                                    list: list as u8,
-                                    index: m.index,
-                                    vector: m.vector,
-                                },
-                                None => Field {
-                                    list: 2,
-                                    index: 0,
-                                    vector: [0; 2],
-                                },
-                            }
-                        }),
-                    })
-                    .collect();
                 retained.push(Reference {
                     id,
                     poc: picture.poc,
@@ -192,8 +287,9 @@ impl Store {
                         .prediction_fields
                         .map(|v| v - picture.prediction_poc + picture.poc),
                     long_term,
-                    pixels: Arc::clone(pixels),
-                    grid: Arc::new(Grid { blocks, inputs }),
+                    surface: Surface::Complete(Arc::clone(pixels)),
+                    geometry: pixels.geometry,
+                    grid: self.grid(picture, blocks),
                 });
             } else if let Some(old) = self.by_id(key) {
                 retained.push(Reference {

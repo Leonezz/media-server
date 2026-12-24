@@ -95,11 +95,13 @@ impl SliceData<'_> {
         let inter = h.slice_type != SliceType::I;
         let precision = self.pixels.geometry.precision();
         let qp = (26 + i64::from(self.pps.pic_init_qp_minus26) + h.slice_qp_delta) as i8;
-        let mbaff = self.pixels.geometry.mbaff;
+        let separate = h.field_pic_flag == Some(true);
+        let mbaff = self.pixels.geometry.mbaff && !separate;
+        let count = self.blocks.len() >> usize::from(separate);
         let first = h
             .first_mb_in_slice
             .checked_mul(1 + u64::from(mbaff))
-            .filter(|&address| address < self.blocks.len() as u64)
+            .filter(|&address| address < count as u64)
             .ok_or(Invalid("first_mb_in_slice"))? as usize;
         let mut state = State {
             nonzero_cabac_alignment: false,
@@ -107,7 +109,7 @@ impl SliceData<'_> {
             address: first,
             pending_top: false,
             top_origin: None,
-            field: false,
+            field: separate,
             entropy: Entropy::cavlc(precision),
             scaling: Scaling::new(self.sps, self.pps, precision),
         };
@@ -123,7 +125,7 @@ impl SliceData<'_> {
             }
             loop {
                 if !cabac && inter {
-                    let left = self.blocks.len().saturating_sub(state.address);
+                    let left = count.saturating_sub(state.address);
                     let skip_start = c.nal_position();
                     let run = c.try_map_ue(f.mb_skip_run, |v| {
                         if v <= left as u64 {
@@ -175,11 +177,13 @@ impl SliceData<'_> {
         skip_start: Option<usize>,
     ) -> Result<()> {
         let address = state.address;
-        if address >= self.blocks.len() {
+        let field = self.picture.slices[self.index as usize].field();
+        if address >= (self.blocks.len() >> usize::from(field.is_some())) {
             return Err(Invalid("macroblock address"));
         }
         let geometry = self.pixels.geometry;
-        let index = geometry.raster_index(address);
+        let index = geometry.raster(address, field);
+        let mbaff = geometry.mbaff && field.is_none();
         if self.blocks[index].slice_index != u32::MAX {
             return Err(Invalid("overlapping slices"));
         }
@@ -188,12 +192,12 @@ impl SliceData<'_> {
         }
         let [x, y] = geometry.origin(index, false);
         let top = address.is_multiple_of(2);
-        let modes = if geometry.mbaff {
+        let modes = if mbaff {
             pair_modes(geometry, self.blocks, self.index, index)
         } else {
             [None; 2]
         };
-        if geometry.mbaff && top {
+        if mbaff && top {
             // §9.3.3.1.1.1. CABAC needs spatial neighbours before it
             // knows whether the pair mode will be explicitly coded.
             state.field = modes[0].or(modes[1]).unwrap_or(false);
@@ -204,7 +208,10 @@ impl SliceData<'_> {
             .probe
             .as_ref()
             .filter(|p| {
-                let height = if geometry.mbaff { 32 } else { 16 };
+                let height = if mbaff || field.is_some() { 32 } else { 16 };
+                if field.is_some_and(|parity| p.display.1 as usize % 2 != parity as usize) {
+                    return false;
+                }
                 p.display.0 as usize / 16 == x / 16 && p.display.1 as usize / height == y / height
             })
             .map(|_| {
@@ -221,8 +228,9 @@ impl SliceData<'_> {
             c.computed(f.mb_origin_x, || (SyntaxValue::UInt(x as u64), None));
             // For an upper member the first physical line is invariant
             // even before the field flag of a skipped pair is known.
-            if !geometry.mbaff || top {
-                c.computed(f.mb_origin_y, || (SyntaxValue::UInt(y as u64), None));
+            if !mbaff || top {
+                let line = field.map_or(y, |parity| y / 32 * 32 + parity as usize);
+                c.computed(f.mb_origin_y, || (SyntaxValue::UInt(line as u64), None));
             }
             let skip = if cabac && self.header.slice_type != SliceType::I {
                 let at = Location::new(geometry, self.blocks, self.index, index, state.field);
@@ -235,7 +243,7 @@ impl SliceData<'_> {
                 skip_start.is_some()
             };
             c.computed(f.skipped, || (SyntaxValue::Bool(skip), None));
-            if geometry.mbaff {
+            if mbaff {
                 if top && skip {
                     // §7.4.4. Keep its syntax and QP in the upper group but
                     // do not predict until the pair mode is known.
@@ -274,7 +282,7 @@ impl SliceData<'_> {
                 state.top_origin = span;
             } else if probe.address == Some(address) {
                 probe.origin = span;
-            } else if geometry.mbaff
+            } else if mbaff
                 && !top
                 && let Some(span) = state.top_origin.take()
             {
@@ -293,11 +301,13 @@ impl SliceData<'_> {
         skip: bool,
     ) -> Result<()> {
         let geometry = self.pixels.geometry;
-        let address = geometry.raster_index(coded);
+        let field = self.picture.slices[self.index as usize].field();
+        let address = geometry.raster(coded, field);
         let at = Location::new(geometry, self.blocks, self.index, address, state.field);
         let f = Syntax::F;
         let mut mb = Macroblock::new(self.index, coded as u32);
         mb.field_coded = state.field;
+        mb.field_picture = field;
         let mut probe = self
             .probe
             .as_deref_mut()

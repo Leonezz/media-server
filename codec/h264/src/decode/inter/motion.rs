@@ -53,6 +53,7 @@ fn predictor(input: Candidates, index: u8, part: Part) -> Predictor {
 fn inferred(index: u8, vector: [i16; 2]) -> Motion {
     Motion {
         index,
+        field_target: None,
         index_coded: false,
         vector,
         difference: None,
@@ -160,7 +161,13 @@ impl Inter<'_> {
         } else {
             part.y * 4 + part.x
         };
-        let (position, rows, col) = pic.collocated(self.address, cell, self.at.rows, self.poc);
+        let (position, rows, col) = pic.collocated(
+            self.address,
+            cell,
+            self.at.rows,
+            self.poc,
+            self.refs.target_field(1, 0),
+        );
         let observed = Collocated {
             rows,
             position,
@@ -236,17 +243,26 @@ impl Inter<'_> {
             let (index, vector) = if let Some(col) = col {
                 let index = self.refs.lists[0]
                     .iter()
-                    .position(|id| *id == Some(col.picture))
+                    .enumerate()
+                    .position(|(i, id)| {
+                        *id == Some(col.picture)
+                            && (self.refs.field().is_none()
+                                || !col.field
+                                || self.refs.target_rows(self.at.rows, 0, i as u8) == col.target)
+                    })
                     .ok_or(Invalid("co-located reference absent from L0"))?;
                 // MapColToList0 searches the frame list first. A field
                 // reference keeps its parity when both blocks are fields.
                 let mut vector = col.motion.vector;
                 let mut slot = index as u8;
                 if self.at.rows.field() {
-                    slot *= 2;
-                    if col.field {
-                        slot += col.motion.index % 2;
-                    } else {
+                    if self.refs.field().is_none() {
+                        slot *= 2;
+                        if col.field {
+                            slot += u8::from(col.target != self.at.rows);
+                        }
+                    }
+                    if !col.field {
                         vector[1] /= 2;
                     }
                 } else if col.field {
@@ -256,14 +272,16 @@ impl Inter<'_> {
             } else {
                 (0, [0; 2])
             };
-            let previous = self.store.resolve(self.refs, 0, self.at.rows.slot(index))?;
+            let previous = self
+                .store
+                .resolve(self.refs, 0, self.refs.slot(self.at.rows, index))?;
             let mut l0 = vector;
             let mut l1 = [0; 2];
             if !previous.long_term
                 && let Some(scale) = distance(
                     self.poc,
-                    previous.order(self.at.rows.reference(index)),
-                    next.order(self.at.rows),
+                    previous.order(self.refs.target_rows(self.at.rows, 0, index)),
+                    next.order(self.refs.target_rows(self.at.rows, 1, 0)),
                 )
             {
                 observed.scale = Some(scale);
