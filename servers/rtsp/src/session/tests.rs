@@ -1040,6 +1040,14 @@ async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
     }
     struct Source(stream_center::events::PublicationKey, Arc<Semaphore>);
     impl SourceProvider for Source {
+        fn retain(
+            &self,
+            _: &stream_center::events::PublicationKey,
+        ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
+        {
+            panic!("initial playback must acquire by authorized stream")
+        }
+
         fn acquire<'a>(
             &'a self,
             stream: &'a StreamIdentifier,

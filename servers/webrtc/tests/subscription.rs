@@ -348,6 +348,14 @@ struct ReservedSource(
     Arc<tokio::sync::Semaphore>,
 );
 impl SourceProvider for ReservedSource {
+    fn retain(
+        &self,
+        _: &stream_center::events::PublicationKey,
+    ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
+    {
+        panic!("initial playback must acquire by authorized stream")
+    }
+
     fn acquire<'a>(
         &'a self,
         stream: &'a StreamIdentifier,

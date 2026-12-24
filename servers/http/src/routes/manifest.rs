@@ -8,57 +8,78 @@ use axum::{
 };
 
 use server_utils::auth::{AuthError, AuthorizedRequest, PlayIntent};
-use stream_center::{errors::StreamCenterError, events::PublicationKey};
+use stream_center::errors::StreamCenterError;
 use stream_types::{LayerId, LayerSelection};
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
     server::{HttpServerContext, delivery::WindowRequest},
-    sessions::cmaf_packager::{CmafPackagerHandle, CmafPackagerResult, ResolvedWindow},
+    sessions::cmaf_packager::{
+        CmafPackagerError, CmafPackagerHandle, CmafPackagerResult, ResolvedWindow,
+        manager::SelectedPublication,
+    },
 };
 
 use super::media::encode_path_segment;
 
-async fn select_publication(
+pub(super) async fn select_publication(
     ctx: &HttpServerContext,
     request: &AuthorizedRequest<PlayIntent>,
-) -> CmafPackagerResult<(PublicationKey, Vec<String>)> {
-    if request.grant().is_expired() {
-        return Err(crate::sessions::cmaf_packager::CmafPackagerError::Forbidden);
-    }
+) -> CmafPackagerResult<(SelectedPublication, Vec<String>)> {
+    use crate::sessions::{BoundedControl, GrantDeadline};
+
+    ctx.cmaf_packager.check_access(request)?;
+    let mut expiry = GrantDeadline::new(request.grant().expires_at);
     let intent = request.payload();
     let layer = intent.options.preferred_layer();
     let tracks = intent.options.tracks();
-    let mut expiry = crate::sessions::GrantDeadline::new(request.grant().expires_at);
-    let desc = match expiry
-        .run_control(ctx.stream_center.describe_layer(&intent.stream, layer))
-        .await
-    {
-        crate::sessions::BoundedControl::GrantExpired => {
-            return Err(crate::sessions::cmaf_packager::CmafPackagerError::Forbidden);
-        }
-        crate::sessions::BoundedControl::Timeout(elapsed) => {
-            return Err(
-                crate::sessions::cmaf_packager::CmafPackagerError::describe_timeout(elapsed),
-            );
-        }
-        crate::sessions::BoundedControl::Ready(desc) => desc,
+    let select = async {
+        // A retained end-of-stream manifest is still a valid response.
+        // Resolve it before a miss can start a new upstream connection.
+        let (desc, publication) = match ctx
+            .stream_center
+            .describe_layer(&intent.stream, layer)
+            .await
+        {
+            Ok(desc) => {
+                let live = SelectedPublication::Live(desc.key(), ctx.playback.clone());
+                (desc, live)
+            }
+            Err(error @ StreamCenterError::StreamNotFound(_)) => {
+                if let Some((key, layers)) = ctx.cmaf_packager.resolve_retained_manifest_layers(
+                    &intent.stream,
+                    tracks,
+                    layer,
+                ) {
+                    return Ok((SelectedPublication::Retained(key), layers));
+                }
+                let source = ctx
+                    .playback
+                    .acquire(&intent.stream, tracks)
+                    .await?
+                    .ok_or(error)?;
+                let desc = ctx
+                    .stream_center
+                    .describe_layer(&intent.stream, layer)
+                    .await?;
+                if desc.snapshot.publication_id != source.key().id {
+                    return Err(StreamCenterError::PublicationChanged.into());
+                }
+                (desc, SelectedPublication::Started(Arc::new(source)))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let layers = if layer.is_none() && tracks.video() {
+            desc.track_ids.simulcast_rids
+        } else {
+            Vec::new()
+        };
+        Ok((publication, layers))
     };
-    match desc {
-        Ok(desc) => {
-            let publication = desc.key();
-            let layers = if layer.is_none() && tracks.video() {
-                desc.track_ids.simulcast_rids
-            } else {
-                Vec::new()
-            };
-            Ok((publication, layers))
-        }
-        Err(err @ StreamCenterError::StreamNotFound(_)) => ctx
-            .cmaf_packager
-            .resolve_retained_manifest_layers(&intent.stream, tracks, layer)
-            .ok_or_else(|| err.into()),
-        Err(err) => Err(err.into()),
+    match expiry.run_control(select).await {
+        BoundedControl::GrantExpired => Err(CmafPackagerError::Forbidden),
+        BoundedControl::Timeout(elapsed) => Err(CmafPackagerError::describe_timeout(elapsed)),
+        BoundedControl::Ready(result) => result,
     }
 }
 

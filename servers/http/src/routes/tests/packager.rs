@@ -77,6 +77,102 @@ async fn packager_event(hub: &ObservabilityHub, kind: &str, instance: Option<&st
 }
 
 #[tokio::test]
+async fn only_live_windows_retain_a_source_and_cached_assets_never_reacquire_it() {
+    use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    struct Source {
+        key: stream_center::events::PublicationKey,
+        owners: Arc<Semaphore>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl SourceProvider for Source {
+        fn retain(
+            &self,
+            key: &stream_center::events::PublicationKey,
+        ) -> stream_center::errors::StreamCenterResult<Option<SourceLease>> {
+            assert_eq!(key, &self.key);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let owner = self.owners.clone().try_acquire_owned().unwrap();
+            Ok(Some(SourceLease::new(self.key.clone(), owner)))
+        }
+
+        fn acquire<'a>(&'a self, _: &'a StreamIdentifier, _: TrackSelection) -> SourceReply<'a> {
+            panic!("existing local publication and historical assets must not dial")
+        }
+    }
+    let (center, task) = spawn_center();
+    let manager = CmafPackagerManager::default();
+    let sid = StreamIdentifier::new("live".into(), "on-demand".into()).unwrap();
+    let mut publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
+        .await
+        .unwrap();
+    publisher.ignore_control();
+    send_first_part(&mut publisher).await;
+    let owners = Arc::new(Semaphore::new(4));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = super::playback_router(
+        &center,
+        manager.clone(),
+        AdmissionService::local_development(),
+        ObservabilityHub::noop(),
+        Playback::new(Source {
+            key: publisher.key().clone(),
+            owners: owners.clone(),
+            calls: calls.clone(),
+        }),
+    );
+    let master = "/hls/v1/live/on-demand/master.m3u8?tracks=video";
+    let mpd = "/dash/v1/live/on-demand/manifest.mpd?tracks=video";
+    let playlist = "/hls/v1/live/on-demand/index.m3u8?tracks=video";
+    let first = String::from_utf8(read_window_response(&app, playlist).await.to_vec()).unwrap();
+    let id = first
+        .split_once("instances/")
+        .unwrap()
+        .1
+        .split('/')
+        .next()
+        .unwrap();
+    assert_eq!(owners.available_permits(), 3);
+    for path in [master, mpd] {
+        let body = String::from_utf8(read_window_response(&app, path).await.to_vec()).unwrap();
+        assert!(body.contains(id));
+        assert_eq!(owners.available_permits(), 3);
+    }
+    assert_eq!(manager.active_packager_count(), 1);
+    let before = calls.load(Ordering::SeqCst);
+    assert_eq!(before, 1, "a manifest refresh re-acquired the live lease");
+    publisher.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while owners.available_permits() != 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(manager.active_packager_count(), 1);
+    for path in [master, mpd, playlist] {
+        read_window_response(&app, path).await;
+    }
+    for protocol in ["hls", "dash"] {
+        let path = format!("/{protocol}/v1/live/on-demand/instances/{id}/init.mp4?tracks=video");
+        read_window_response(&app, &path).await;
+    }
+    let pinned = format!("/hls/v1/live/on-demand/instances/{id}/index.m3u8?tracks=video");
+    let data = read_window_response(&app, &pinned).await;
+    assert!(
+        std::str::from_utf8(&data)
+            .unwrap()
+            .contains("#EXT-X-ENDLIST")
+    );
+    manager.shutdown_and_wait().await;
+    assert_eq!(calls.load(Ordering::SeqCst), before);
+    task.abort();
+}
+
+#[tokio::test]
 async fn packager_identity_survives_protocol_order_republish_and_disabled_observation() {
     const HLS: &str = "/hls/v1/live/shared/master.m3u8?tracks=video";
     const DASH: &str = "/dash/v1/live/shared/manifest.mpd?tracks=video";

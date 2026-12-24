@@ -23,6 +23,9 @@ pub type SourceReply<'a> =
     Pin<Box<dyn Future<Output = StreamCenterResult<Option<SourceLease>>> + Send + 'a>>;
 
 pub trait SourceProvider: Send + Sync {
+    /// Hold this exact existing generation. Never start a new source.
+    fn retain(&self, key: &PublicationKey) -> StreamCenterResult<Option<SourceLease>>;
+
     fn acquire<'a>(
         &'a self,
         stream: &'a StreamIdentifier,
@@ -71,6 +74,18 @@ impl fmt::Debug for Playback {
 impl Playback {
     pub fn new(provider: impl SourceProvider + 'static) -> Self {
         Self(Some(Arc::new(provider)))
+    }
+
+    /// Keep a known live generation for a newly committed consumer.
+    pub fn retain(&self, key: &PublicationKey) -> StreamCenterResult<Option<SourceLease>> {
+        let Some(provider) = &self.0 else {
+            return Ok(None);
+        };
+        let lease = provider.retain(key)?;
+        if lease.as_ref().is_some_and(|source| source.key() != key) {
+            return Err(StreamCenterError::PublicationChanged);
+        }
+        Ok(lease)
     }
 
     /// Invoke only on initial, authorized live access. Generation-specific

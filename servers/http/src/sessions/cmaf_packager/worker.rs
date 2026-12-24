@@ -7,6 +7,7 @@ use std::{
 
 use mp4_adapter::cmaf::{CmafEvent, CmafSegmenter};
 use observability::ObservabilityHub;
+use server_utils::playback::SourceLease;
 use stream_center::{
     errors::StreamCenterError, events::SubscribeRequest, stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
@@ -49,6 +50,7 @@ pub(super) async fn run_packager_loop(
     center: StreamCenterHandle,
     hub: ObservabilityHub,
     registry: Arc<RwLock<PackagerRegistry>>,
+    source: Option<Arc<SourceLease>>,
 ) {
     let obs = CmafPackagerObs::register(&hub, &entry.handle, &entry.publication, &options);
     drop(hub);
@@ -277,6 +279,8 @@ pub(super) async fn run_packager_loop(
     }
 
     drop(subscription);
+    // Cached segments can outlive the worker's need for live media.
+    drop(source);
 
     if keep_after_eos {
         let eos_grace = handle.config().eos_grace();
