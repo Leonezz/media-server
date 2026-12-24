@@ -399,9 +399,7 @@ impl WebRtcSession {
                     track_change = None;
                     // Sender shutdown is handled by the ordinary media EOF.
                     if change.is_some() {
-                        if let Err(error) = self.notify_track_change(&mut outbound).await {
-                            error.report(&self.session_id);
-                        }
+                        self.notify_whep_end(&mut outbound).await;
                         break Some("source_tracks_changed");
                     }
                 }
@@ -515,6 +513,7 @@ impl WebRtcSession {
                             break Some("stream_error");
                         }
                         StreamLoopEvent::SubscribeFrame(Ok(None)) => {
+                            self.notify_whep_end(&mut outbound).await;
                             tracing::info!(session_id = %self.session_id, "stream source closed, ending WHEP session");
                             break Some("stream_closed");
                         }
@@ -532,16 +531,21 @@ impl WebRtcSession {
         self.cleanup(close_override).await
     }
 
-    // An SDP answer cannot grow a new media section. Give a following peer
-    // an authenticated EOF, without waiting for an ICE/idle timeout.
-    async fn notify_track_change(
+    // Both a clean EOF and a track change end the current SDP session. A source
+    // can also close before the handshake, when no authenticated route exists.
+    async fn notify_whep_end(&mut self, outbound: &mut WriteQueue) {
+        if let Some(route) = self.engine.active_route()
+            && let Err(error) = self.send_whep_close(outbound, route).await
+        {
+            error.report(&self.session_id);
+        }
+    }
+
+    async fn send_whep_close(
         &mut self,
         outbound: &mut WriteQueue,
+        route: (TransportId, SocketAddr),
     ) -> Result<(), SessionFailure> {
-        let route = self
-            .engine
-            .active_route()
-            .ok_or(SessionFailure::CloseRouteLost)?;
         if !self
             .engine
             .send_close_notify(Instant::now())
@@ -557,7 +561,7 @@ impl WebRtcSession {
         )
         .await
         .ctx(WriteError::Timeout, |_| {
-            frame!("whep.track_change", timeout_ms = TIMEOUT_MS)
+            frame!("whep.close_notify", timeout_ms = TIMEOUT_MS)
                 .with_reason(reason!("webrtc.notify_timeout"))
         })??;
         Ok(())

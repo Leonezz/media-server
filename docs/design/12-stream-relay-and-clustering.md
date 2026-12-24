@@ -150,6 +150,7 @@ url = "rtmp://127.0.0.1:31935/live/out"
 - WebRTC 使用 HTTP(S) 信令。拉流指定 `protocol = "whep"`，可选 `whep_mode = "client-offer"`（默认）或 `"server-offer"`。转推指定 `protocol = "whip"`，收到本地首个音视频样本后探测订阅轨道。WHIP 音频只支持 Opus，遇到 AAC 会报告 `webrtc.unsupported_whip_audio` 并停止任务。下游的 PLI/FIR 通过有界通道回传，等待下一帧期间仍可请求关键帧。
 - 已发布但尚未确认所需轨道时，YAMS 的 WHEP 入口对有效的建会请求返回 503。已明确缺失或不兼容的轨道仍按协商失败处理。
 - 常驻 WHIP 转推探测到新的音视频轨时会结束旧会话，重新订阅并协商。WHEP 拉流请求双轨时，Relay 在 POST 上发送 `Yams-Follow-Tracks: 1`。YAMS 源节点只在允许自动选轨、原先未知的另一轨已可协商时，以 DTLS `close_notify` 结束原会话。任务按退避策略发起新请求，重新授权、协商和订阅。单次调用由调用方决定是否重连。第三方 WHEP 源可能忽略这个扩展，此时仍按初次 SDP 提供媒体。
+- YAMS 的 WHEP 源正常结束时，若有已完成握手的活动路径，也会发送 DTLS `close_notify`。拉流端收到后排空已接收的样本并按正常 EOF 处理。若网络中断导致通知未到达，仍由传输超时兜底。
 - WebRTC 对回环地址（含 IPv4 映射的 IPv6 地址）、`localhost` 和 `localhost.` 仅提供回环候选地址。其他受信目标会收到从活动网卡收集的 ICE 候选地址，部署时需检查网络可达性和地址披露范围。
 - MoQ 原生 QUIC 使用 `moqt://`、`moq://` 或 `quic://`，默认 UDP 4443。WebTransport 使用 `wt://` 或显式设置 `protocol = "moq-wt"` 的 `https://`，默认 UDP 443。两种传输都按 `/route/app/stream` 解析，禁止把凭据放进 URL。相同主机、端口和解码后命名空间只允许一个转推任务。本机自连检查区分 UDP 和 TCP。
 - MoQ 默认使用系统信任根。自签名端点可以设置 `moq_cert_sha256_hashes`，内容是 1–16 个经可信渠道核对的 64 位十六进制叶证书 SHA-256 指纹。可同时配置轮换前后的指纹。显式空列表或无效值会在启动前拒绝。需要原生鉴权时可在受保护的任务配置里设置 `moq_token`，按类型 0 的 `USE_VALUE` 随命名空间请求发送，限 1–8192 字节且不含控制字符。
