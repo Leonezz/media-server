@@ -190,17 +190,32 @@ impl Quant<'_> {
         selected: usize,
     ) -> Result<[i32; 16]> {
         let mut output = [0; 16];
-        let luma = self.component == 0;
-        let scan: &[u8] = if luma { &SCAN4 } else { &[0, 1, 2, 3] };
+        let scan: &[u8] = match list.len() {
+            4 => &[0, 1, 2, 3],
+            8 => &[0, 2, 1, 4, 6, 3, 5, 7],
+            _ => &SCAN4,
+        };
         for (&value, &slot) in list.iter().zip(scan) {
             output[usize::from(slot)] = value;
         }
         let levels = capture.as_ref().map(|_| output[..scan.len()].to_vec());
         if !self.bypass {
-            if luma {
-                separable(&mut output, hadamard4);
-            } else {
-                separable(&mut output, |[x, y]| [x + y, x - y]);
+            match scan.len() {
+                4 => separable(&mut output, |[x, y]| [x + y, x - y]),
+                8 => {
+                    // Equation 8-325. Two samples per row, four per column.
+                    for row in output[..8].as_chunks_mut::<2>().0 {
+                        let [a, b] = *row;
+                        *row = [a + b, a - b];
+                    }
+                    for x in 0..2 {
+                        let column = std::array::from_fn(|y| output[2 * y + x]);
+                        for (y, v) in hadamard4(column).into_iter().enumerate() {
+                            output[2 * y + x] = v;
+                        }
+                    }
+                }
+                _ => separable(&mut output, hadamard4),
             }
         }
         let hadamard = capture
@@ -208,14 +223,21 @@ impl Quant<'_> {
             .filter(|_| !self.bypass)
             .map(|_| output[..scan.len()].to_vec());
         if !self.bypass {
-            let factor = self.factor(false, 0, 0);
+            // 4:2:2 uses QP_DC = QP + 3 for the separate DC group.
+            let dc = Quant {
+                qp: self.qp + if scan.len() == 8 { 3 } else { 0 },
+                ..*self
+            };
+            let factor = dc.factor(false, 0, 0);
+            let round = scan.len() != 4;
             for value in &mut output[..scan.len()] {
                 self.scaling.precision.check_level(*value)?;
-                *value = self.scaled(*value, factor, if luma { 6 } else { 5 }, luma)?;
+                *value = dc.scaled(*value, factor, if round { 6 } else { 5 }, round)?;
             }
         }
         if let (Some(sample), Some(levels)) = (capture, levels) {
             sample.dc = Some(Dc {
+                columns: if scan.len() == 16 { 4 } else { 2 },
                 scan_to_raster: scan.to_vec(),
                 levels,
                 hadamard: hadamard.unwrap_or_default(),

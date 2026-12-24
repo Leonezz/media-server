@@ -87,27 +87,34 @@ impl Geometry {
         let chroma = sps
             .get_chroma_format_idc()
             .unwrap_or(ChromaFormatIdc::Chroma420);
+        const MAX_FS: u64 = 139_264;
         let mb_width = sps.pic_width_in_mbs_minus1.saturating_add(1);
         let mb_height = sps.pic_height_in_map_units_minus1.saturating_add(1);
         // Annex A level 6.2 MaxFS. Bound each dimension too, before allocating
         // even a row of pixels or narrowing to the public coordinate type.
-        if mb_width > 1055 || mb_height > 1055 || mb_width * mb_height > 139264 {
+        if mb_width > 1055 || mb_height > 1055 || mb_width * mb_height > MAX_FS {
             return Err(Limit("picture dimensions"));
+        }
+        // Keep the original 4:2:0 ceiling for reference planes plus the
+        // picture under construction. Annex A caps the DPB at 5 * MaxFS
+        // macroblocks for level 6.2. Divide before adding a frame to an
+        // untrusted max_num_ref_frames.
+        const MAX_SAMPLES: u64 = 6 * MAX_FS * (256 + 2 * 64);
+        let chroma_samples = chroma.subsampling().map_or(0, |(x, y)| 256 >> (x + y));
+        let samples = mb_width * mb_height * (256 + 2 * chroma_samples);
+        if sps.max_num_ref_frames >= MAX_SAMPLES / samples {
+            return Err(Limit("reference sample storage"));
         }
         let width = sps.get_video_width();
         let height = sps.get_video_height();
         if width == 0 || height == 0 {
             return Err(Invalid("frame crop"));
         }
-        let scale = if chroma == ChromaFormatIdc::Chroma420 {
-            2
-        } else {
-            1
-        };
+        let (scale_x, scale_y) = sps.crop_units();
         let (x, y) = sps.frame_cropping.as_ref().map_or((0, 0), |crop| {
             (
-                crop.frame_crop_left_offset * scale,
-                crop.frame_crop_top_offset * scale,
+                crop.frame_crop_left_offset * scale_x,
+                crop.frame_crop_top_offset * scale_y,
             )
         });
         Ok(Self {
@@ -122,6 +129,15 @@ impl Geometry {
             bit_depth: 8 + sps.get_bit_depth_luma_minus8().unwrap_or(0) as u8,
             chroma,
         })
+    }
+
+    pub(super) fn grid(self, component: usize) -> Grid {
+        let (x, y) = if component == 0 {
+            (0, 0)
+        } else {
+            self.chroma.subsampling().unwrap_or((0, 0))
+        };
+        Grid { x, y }
     }
 
     pub(super) fn precision(self) -> Precision {
@@ -151,6 +167,31 @@ impl Geometry {
             16 * (address % self.stride()),
             16 * (address / self.stride()),
         ]
+    }
+}
+
+/// Per-component sampling in a frame-coded macroblock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Grid {
+    pub x: u8,
+    pub y: u8,
+}
+
+impl Grid {
+    pub fn width(self) -> usize {
+        16 >> self.x
+    }
+    pub fn height(self) -> usize {
+        16 >> self.y
+    }
+
+    pub fn component(self, rect: Rect) -> Rect {
+        Rect {
+            x: rect.x >> self.x,
+            y: rect.y >> self.y,
+            width: rect.width >> self.x,
+            height: rect.height >> self.y,
+        }
     }
 }
 
@@ -235,21 +276,15 @@ impl Pixels {
     pub(super) fn new(geometry: Geometry) -> Self {
         let planes = (0..geometry.plane_count())
             .map(|component| {
-                let shift = usize::from(component != 0);
-                let width = (geometry.width as usize) >> shift;
-                let height = (geometry.height as usize) >> shift;
-                let crop = geometry.crop;
+                let grid = geometry.grid(component);
+                let width = (geometry.width as usize) >> grid.x;
+                let height = (geometry.height as usize) >> grid.y;
                 Plane {
                     width,
                     height,
                     precision: geometry.precision(),
                     samples: vec![0; width * height],
-                    crop: Rect {
-                        x: crop.x >> shift,
-                        y: crop.y >> shift,
-                        width: crop.width >> shift,
-                        height: crop.height >> shift,
-                    },
+                    crop: grid.component(geometry.crop),
                 }
             })
             .collect();
@@ -264,7 +299,8 @@ pub struct SliceInfo {
     pub first_mb: u32,
     pub macroblocks: u32,
     pub initial_qp: i8,
-    /// Some encoders set spare low bits in the final arithmetic byte.
+    /// Some encoders set spare low bits at a CABAC flush before I_PCM
+    /// or at the end of a slice.
     /// They carry no bins. Retain this nonconformance without dropping
     /// otherwise complete pictures.
     pub nonzero_cabac_alignment: bool,
@@ -319,7 +355,7 @@ pub struct Macroblock {
     pub intra_modes: [u8; 16],
     pub chroma_mode: Option<u8>,
     pub luma: [u8; 16],
-    pub chroma_ac: [[u8; 4]; 2],
+    pub chroma_ac: [[u8; 8]; 2],
     pub dc: [u8; 3],
     pub cells: [Cell; 16],
 }
@@ -337,7 +373,7 @@ impl Macroblock {
             intra_modes: [2; 16],
             chroma_mode: None,
             luma: [0; 16],
-            chroma_ac: [[0; 4]; 2],
+            chroma_ac: [[0; 8]; 2],
             dc: [0; 3],
             cells: [Cell::default(); 16],
         }

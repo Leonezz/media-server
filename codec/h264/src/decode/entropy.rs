@@ -95,7 +95,7 @@ fn limited_ue(c: &mut impl BitCursor, max: u8, name: &'static str) -> Result<u8>
     })
 }
 
-/// Only the dependent block categories of frame-coded 4:2:0 and monochrome.
+/// Frame-coded block categories for monochrome, 4:2:0 and 4:2:2.
 /// Discriminants are ctxBlockCat in tables 9-34 and 9-40.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Category {
@@ -452,6 +452,65 @@ mod tests {
             assert_eq!(node.span.start.to_wire_bits(), start);
             assert_eq!(node.span.effective_bits, len);
         }
+    }
+
+    #[test]
+    fn chroma_dc_422_uses_its_own_token_and_total_zeros_tables() {
+        fn read(c: &mut impl BitCursor) -> Result<[i32; 8]> {
+            let mut levels = [0; 8];
+            let n = Neighbours {
+                left: None,
+                top: None,
+                intra: true,
+            };
+            assert_eq!(
+                Entropy::default().residual(c, 17, Category::ChromaDc, n, &mut levels)?,
+                1
+            );
+            Ok(levels)
+        }
+        // nC = -2. Token 01, negative sign, total_zeros = 7 (00000).
+        let bytes = [0b0110_0000, 0xa5];
+        let mut plain = OwnedRbspBitReader::new(&bytes);
+        let levels = read(&mut plain).unwrap();
+        assert_eq!(levels, [0, 0, 0, 0, 0, 0, 0, -1]);
+        assert_eq!(plain.logical_bits_read(), 8);
+        assert_eq!(plain.read_bits(8).unwrap(), 0xa5);
+        let report = inspect_rbsp(Syntax::SCHEMA.root, &bytes, |c| read(c));
+        assert_eq!(report.parsed.unwrap(), levels);
+        for (field, start, len) in [
+            ("coeff_token", 0, 2),
+            ("trailing_ones_sign_flag", 2, 1),
+            ("total_zeros", 3, 5),
+        ] {
+            let node = report
+                .tree
+                .find_by_path(&format!("residual_block[17].{field}"))
+                .unwrap();
+            assert_eq!(node.span.start.to_wire_bits(), start);
+            assert_eq!(node.span.effective_bits, len);
+        }
+        // Start the symbol a bit late to cut the final zero run short.
+        let short = [0b0011_0000];
+        let mut plain = OwnedRbspBitReader::new(&short);
+        plain.read_bits(1).unwrap();
+        assert!(matches!(
+            read(&mut plain),
+            Err(super::super::DecodeError::Wire(_))
+        ));
+        let report = inspect_rbsp(Syntax::SCHEMA.root, &short, |c| {
+            c.bit(Syntax::F.code_bit)?;
+            read(c)
+        });
+        assert!(matches!(
+            report.parsed,
+            Err(super::super::DecodeError::Wire(_))
+        ));
+        let node = report
+            .tree
+            .find_by_path("residual_block[17].total_zeros")
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated);
     }
 
     #[test]

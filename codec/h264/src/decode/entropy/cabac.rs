@@ -317,16 +317,19 @@ impl Engine {
         let sig = [105, 120, 134, 149, 152, 402][k];
         let last = [166, 181, 195, 210, 213, 417][k];
         let abs = [227, 237, 247, 257, 266, 426][k];
+        // Equation 9-22 pairs successive positions of a 2×4 chroma
+        // DC group. The last two pairs share the third context.
+        let increment = |pos: usize, large: &[u8]| match cat {
+            Category::Luma8 => usize::from(large[pos]),
+            Category::ChromaDc => (pos / (levels.len() / 4)).min(2),
+            _ => pos,
+        };
         let mut indices = [0usize; 64];
         let mut count = 0;
         for pos in 0..levels.len() {
             let final_pos = pos + 1 == levels.len();
             if !final_pos {
-                let inc = if cat == Category::Luma8 {
-                    usize::from(SIGNIFICANT_8X8[pos])
-                } else {
-                    pos
-                };
+                let inc = increment(pos, &SIGNIFICANT_8X8);
                 if !c.scope_indexed(f.significant_coeff_flag, pos as u32, |c| {
                     self.flag(c, sig + inc)
                 })? {
@@ -338,11 +341,7 @@ impl Engine {
             if final_pos {
                 break;
             }
-            let inc = if cat == Category::Luma8 {
-                usize::from(LAST_8X8[pos])
-            } else {
-                pos
-            };
+            let inc = increment(pos, &LAST_8X8);
             if c.scope_indexed(f.last_significant_coeff_flag, pos as u32, |c| {
                 self.flag(c, last + inc)
             })? {

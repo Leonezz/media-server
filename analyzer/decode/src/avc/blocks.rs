@@ -30,7 +30,7 @@ pub struct AvcBlock {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvcBlockMap {
     geometry: PictureGeometry,
-    colour: bool,
+    chroma: Option<(u8, u8)>,
     mbs: Arc<[Macroblock]>,
     slices: Arc<[SliceInfo]>,
 }
@@ -56,8 +56,8 @@ pub(super) fn vector(m: Motion) -> MotionVector {
     motion_vector(m.index, m.vector)
 }
 
-fn sample(mb: &Macroblock, i: usize, colour: bool) -> Option<CoefficientSample> {
-    let c = i / 8 * 2 + (i % 4) / 2;
+fn sample(mb: &Macroblock, i: usize, chroma: Option<(u8, u8)>) -> Option<CoefficientSample> {
+    let c = chroma.map_or(0, |(sx, sy)| ((i / 4) >> sy) * (4 >> sx) + ((i % 4) >> sx));
     let luma = match mb.mode {
         Mode::Skip | Mode::Pcm => return None,
         Mode::Intra16(_) => LumaResidual::GroupedDc {
@@ -82,7 +82,7 @@ fn sample(mb: &Macroblock, i: usize, colour: bool) -> Option<CoefficientSample> 
         chroma_intra_mode: mb.chroma_mode,
         chroma_qp: [mb.qp[1], mb.qp[2]],
         chroma_ac: mb.chroma_ac.map(|ac| ac[c]),
-        chroma_dc: colour.then_some([mb.dc[1] != 0, mb.dc[2] != 0]),
+        chroma_dc: chroma.is_some().then_some([mb.dc[1] != 0, mb.dc[2] != 0]),
     })
 }
 
@@ -90,7 +90,7 @@ impl AvcBlockMap {
     pub(super) fn new(g: Geometry, mbs: Vec<Macroblock>, slices: Vec<SliceInfo>) -> Self {
         Self {
             geometry: geometry(g),
-            colour: g.plane_count() > 1,
+            chroma: g.chroma.subsampling(),
             mbs: mbs.into(),
             slices: slices.into(),
         }
@@ -143,7 +143,7 @@ impl AvcBlockMap {
         Some(AvcBlock {
             rect: visible_square(crop, x + crop.x, y + crop.y, 16),
             cell: prediction.cell,
-            sample: sample(mb, i, self.colour),
+            sample: sample(mb, i, self.chroma),
             address: address as u32,
             slice_index: prediction.slice_index,
             qp_y: mb.qp[0],
@@ -239,7 +239,7 @@ mod tests {
             intra_modes: [2; 16],
             chroma_mode: None,
             luma: std::array::from_fn(|i| i as u8),
-            chroma_ac: [[1, 2, 3, 4], [8, 7, 6, 5]],
+            chroma_ac: [[1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]],
             dc: [0, 1, 0],
             cells: [Cell::default(); 16],
         }
@@ -339,21 +339,28 @@ mod tests {
     }
 
     #[test]
+    fn chroma_ac_uses_the_component_row_of_the_selected_luma_cell() {
+        let mb = macroblock(Mode::Inter);
+        assert_eq!(sample(&mb, 15, Some((1, 0))).unwrap().chroma_ac, [8, 1]);
+        assert_eq!(sample(&mb, 15, Some((1, 1))).unwrap().chroma_ac, [4, 5]);
+    }
+
+    #[test]
     fn direct_residual_and_qp_zero_coefficients_cannot_turn_into_skip_or_pcm() {
         let mut mb = macroblock(Mode::Direct);
         mb.pattern = 0;
         assert_eq!(
-            sample(&mb, 1, true).unwrap().luma,
+            sample(&mb, 1, Some((1, 1))).unwrap().luma,
             Some(LumaResidual::Uncoded)
         );
         mb.pattern = 1;
         assert_eq!(
-            sample(&mb, 1, true).unwrap().luma,
+            sample(&mb, 1, Some((1, 1))).unwrap().luma,
             Some(LumaResidual::Nonzero4x4 { nonzero: 1 })
         );
         mb.transform_8x8 = Some(true);
         assert_eq!(
-            sample(&mb, 1, true).unwrap().luma,
+            sample(&mb, 1, Some((1, 1))).unwrap().luma,
             Some(LumaResidual::Coded8x8 { coded: true })
         );
         mb.mode = Mode::IntraNxN;
@@ -365,7 +372,7 @@ mod tests {
         );
         for mode in [Mode::Pcm, Mode::Skip] {
             mb.mode = mode;
-            assert_eq!(sample(&mb, 1, true), None);
+            assert_eq!(sample(&mb, 1, Some((1, 1))), None);
         }
     }
 }

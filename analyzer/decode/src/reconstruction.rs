@@ -161,10 +161,13 @@ fn verify(block: &ReconstructionBlock, depth: u8, sampling: (u8, u8)) -> Result<
     let height = block.rect.height as usize;
     let len = n.saturating_mul(height);
     // 4:2:2 coding units are twice as tall as they are wide in the
-    // chroma planes. Individual HEVC transforms remain square.
+    // chroma planes. Individual transforms remain square.
     let direct = matches!(
         block.source,
-        ResidualSource::Pcm | ResidualSource::Skip | ResidualSource::NoTransformTree
+        ResidualSource::Pcm
+            | ResidualSource::Skip
+            | ResidualSource::NoTransformTree
+            | ResidualSource::Uncoded
     );
     let max = (1i64 << depth) - 1;
     let in_range = |v: &u16| i64::from(*v) <= max;
@@ -228,12 +231,15 @@ fn verify(block: &ReconstructionBlock, depth: u8, sampling: (u8, u8)) -> Result<
                 && dc.dequantized.get(dc.selected) == input
         };
         if n != 4
-            || !matches!(size, 4 | 16)
+            || !matches!(
+                (sampling, dc.columns, size),
+                ((1, 1), 2, 4) | ((1, 0), 2, 8) | ((0, 0), 4, 16)
+            )
             || !valid_scan(&dc.scan_to_raster, size, false)
             || dc.selected >= size
             || !routed
         {
-            return Err("Inconsistent AVC DC group");
+            return Err("Inconsistent DC group");
         }
     }
     Ok(())

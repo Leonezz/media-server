@@ -325,7 +325,6 @@ fn compare_all_visible_samples_in_display_order() {
 // native little-endian output in display order. Monochrome has no Cb/Cr.
 #[test]
 fn high10_reconstruction_matches_independent_display_order_samples() {
-    const INIT: u64 = 0xcbf29ce484222325;
     for (bytes, cabac, qp, expected) in [
         (
             include_bytes!("../../tests/fixtures/high10-cabac.264").as_slice(),
@@ -393,20 +392,158 @@ fn high10_reconstruction_matches_independent_display_order_samples() {
         }
         order.extend(decoder.drain());
         assert_eq!(order.len(), 6);
-        let mut hashes = [INIT; 3];
-        for id in order {
-            let pixels = pictures.remove(&id).unwrap();
-            for (hash, plane) in hashes.iter_mut().zip(&pixels.planes) {
-                for &value in plane.visible_rows().flatten() {
-                    assert!(value < 1024);
-                    for b in value.to_le_bytes() {
-                        *hash = (*hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-                    }
+        assert_eq!(visible_hashes(order, pictures), expected);
+    }
+}
+
+const INIT: u64 = 0xcbf29ce484222325;
+
+fn visible_hashes(
+    order: Vec<u32>,
+    mut pictures: BTreeMap<u32, std::sync::Arc<Pixels>>,
+) -> [u64; 3] {
+    let mut hashes = [INIT; 3];
+    for id in order {
+        let pixels = pictures.remove(&id).unwrap();
+        let depth = pixels.geometry.bit_depth;
+        for (hash, plane) in hashes.iter_mut().zip(&pixels.planes) {
+            for &value in plane.visible_rows().flatten() {
+                assert!(value < (1 << depth));
+                for &b in &value.to_le_bytes()[..if depth == 8 { 1 } else { 2 }] {
+                    *hash = (*hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
                 }
             }
         }
-        assert_eq!(hashes, expected);
     }
+    assert!(pictures.is_empty());
+    hashes
+}
+
+// libx264 testsrc2 at 50×35, 7 fps, keyint 18. CABAC at QP 26 (8-bit),
+// 3 (10-bit) and 0 (10-bit lossless with I_PCM), and CAVLC at QP 36.
+// Independent FFmpeg rawvideo goldens include the last chroma row.
+#[test]
+fn high422_prediction_residuals_and_filters_match_full_height_chroma() {
+    for (bytes, depth, cabac, pcm, expected) in [
+        (
+            include_bytes!("../../tests/fixtures/422-cabac.264").as_slice(),
+            8,
+            true,
+            false,
+            [0x4c78144f641f893d, 0x10df135c50d9375f, 0xfe0c7156f50d5e19],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/422-cavlc.264").as_slice(),
+            10,
+            false,
+            false,
+            [0x56dc978d94d4c2e3, 0xb991b05408c092bb, 0x8f0c17d81954bf5f],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/422-ten.264").as_slice(),
+            10,
+            true,
+            false,
+            [0xe2afbd07b0cb6541, 0x2f9bf9a087661ff4, 0x4bde60963e40897b],
+        ),
+        (
+            include_bytes!("../../tests/fixtures/422-lossless.264").as_slice(),
+            10,
+            true,
+            true,
+            [0xc8086aeccb5bffe3, 0x77da9e94253d55b7, 0xd78b020c6a7fb968],
+        ),
+    ] {
+        let units = stream(Bytes::from_static(bytes));
+        assert_eq!(units.len(), 6);
+        let mut decoder = Decoder::default();
+        let mut pictures = BTreeMap::new();
+        let mut order = Vec::new();
+        for (id, unit) in units.iter().enumerate() {
+            let slices = unit.slices();
+            let point = Capture {
+                blocks: true,
+                point: Some((9, 13)),
+            };
+            let frame = decoder.decode(id as u32, &slices, point, || false).unwrap();
+            assert_eq!(frame.pixels.geometry.bit_depth, depth);
+            for plane in &frame.pixels.planes[1..] {
+                assert_eq!((plane.crop.width, plane.crop.height), (25, 35));
+            }
+            if id == 0 {
+                assert_eq!(frame.slices[0].cabac, cabac);
+                let report = Decoder::default().inspect(0, &slices, 0, point, || false);
+                let observed = report.parsed.unwrap();
+                assert_eq!(observed.pixels, frame.pixels);
+                assert_eq!(observed.sample, frame.sample);
+                let sample = observed.sample.unwrap();
+                let cb = &sample.planes[1];
+                assert_eq!(cb.point, (4, 13));
+                if pcm {
+                    assert!(frame.slices[0].nonzero_cabac_alignment);
+                    assert_eq!(sample.unit.method, Method::Pcm);
+                    assert_eq!((cb.rect.width, cb.rect.height), (8, 16));
+                    let node = report
+                        .tree
+                        .find_by_path("body.symbols.macroblock[0].pcm_plane[1]")
+                        .unwrap();
+                    assert_eq!(node.span.effective_bits, 1280);
+                } else {
+                    let dc = cb.dc.as_ref().unwrap();
+                    assert_eq!((dc.columns, dc.selected), (2, 7));
+                    assert_eq!(dc.scan_to_raster, [0, 2, 1, 4, 6, 3, 5, 7]);
+                    assert_eq!(
+                        dc.scaled[7],
+                        cb.transform.as_ref().unwrap().dequantized.as_ref().unwrap()[0]
+                    );
+                    assert!(
+                        report
+                            .tree
+                            .find_by_path("body.symbols.macroblock[0].residual.residual_block[26]")
+                            .is_some()
+                    );
+                }
+            }
+            pictures.insert(frame.id, frame.pixels);
+            order.extend(frame.ready);
+        }
+        order.extend(decoder.drain());
+        assert_eq!(visible_hashes(order, pictures), expected);
+    }
+}
+
+#[test]
+fn pcm_alignment_exception_is_limited_to_the_last_spare_cabac_bit() {
+    let mut malformed = pcm();
+    let byte = malformed
+        .windows(5)
+        .position(|v| v == [0x65, 0x88, 0x84, 0xa0, 0xd0])
+        .unwrap()
+        + 4;
+    malformed[byte] |= 1;
+    let units = stream(malformed.into());
+    let slices = units[0].slices();
+    let err = Decoder::default()
+        .decode(0, &slices, Capture::default(), || false)
+        .unwrap_err();
+    assert!(
+        matches!(err, DecodeError::Macroblock{ source,.. } if matches!(*source,DecodeError::Invalid("pcm_alignment_zero_bit")))
+    );
+    let mut cabac = include_bytes!("../../tests/fixtures/422-lossless.264").to_vec();
+    let byte = cabac
+        .windows(6)
+        .position(|v| v == [0x65, 0x88, 0x84, 0xaf, 0xfe, 0xfd])
+        .unwrap()
+        + 5;
+    cabac[byte] |= 2;
+    let units = stream(cabac.into());
+    let slices = units[0].slices();
+    let err = Decoder::default()
+        .decode(0, &slices, Capture::default(), || false)
+        .unwrap_err();
+    assert!(
+        matches!(err, DecodeError::Macroblock{ source,.. } if matches!(*source,DecodeError::Invalid("pcm_alignment_zero_bit")))
+    );
 }
 
 #[test]
@@ -470,6 +607,33 @@ fn high10_qp_wrap_and_transform_bounds_use_the_active_depth() {
     assert!(p.check_level(131072).is_err());
     assert!(p.check_level(-131073).is_err());
     assert!(Precision::default().check_level(32768).is_err());
+}
+
+#[test]
+fn reference_samples_share_the_existing_420_storage_ceiling() {
+    use crate::sps::chroma_format_idc::ChromaFormatIdc;
+    let units = stream(Bytes::from_static(include_bytes!(
+        "../../tests/fixtures/422-ten.264"
+    )));
+    let slice = units[0].slices()[0];
+    let (_, source) = slice.parameters.parse_slice(slice.nal).unwrap();
+    let mut sps = source.clone();
+    sps.level_idc = 62;
+    sps.pic_width_in_mbs_minus1 = 511;
+    sps.pic_height_in_map_units_minus1 = 271;
+    sps.frame_cropping = None;
+    sps.max_num_ref_frames = 3;
+    assert!(Geometry::from_sps(&sps).is_ok());
+    sps.max_num_ref_frames = 4;
+    assert!(matches!(
+        Geometry::from_sps(&sps),
+        Err(DecodeError::Limit("reference sample storage"))
+    ));
+    sps.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma420;
+    sps.max_num_ref_frames = 5;
+    assert!(Geometry::from_sps(&sps).is_ok());
+    sps.max_num_ref_frames = u64::MAX;
+    assert!(Geometry::from_sps(&sps).is_err());
 }
 
 #[test]

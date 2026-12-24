@@ -75,6 +75,7 @@ pub(super) struct SliceData<'a> {
 }
 
 struct State {
+    nonzero_cabac_alignment: bool,
     qp: i8,
     address: usize,
     entropy: Entropy,
@@ -90,6 +91,7 @@ impl SliceData<'_> {
         let precision = self.pixels.geometry.precision();
         let qp = (26 + i64::from(self.pps.pic_init_qp_minus26) + h.slice_qp_delta) as i8;
         let mut state = State {
+            nonzero_cabac_alignment: false,
             qp,
             address: h.first_mb_in_slice as usize,
             entropy: Entropy::cavlc(precision),
@@ -129,7 +131,7 @@ impl SliceData<'_> {
             }
             Ok(())
         })?;
-        let nonzero_cabac_alignment = trailing(c, cabac)?;
+        let nonzero_cabac_alignment = trailing(c, cabac)? || state.nonzero_cabac_alignment;
         Ok(SliceInfo {
             kind: h.slice_type,
             cabac,
@@ -219,9 +221,10 @@ impl SliceData<'_> {
                 entropy.no_delta();
                 mb.pattern = 47;
                 mb.luma.fill(16);
-                mb.chroma_ac.fill([16; 4]);
+                mb.chroma_ac.fill([16; 8]);
                 mb.dc.fill(16);
-                pcm(c, at, self.pixels, probe.as_deref_mut())?;
+                state.nonzero_cabac_alignment |=
+                    pcm(c, at, self.pixels, probe.as_deref_mut(), cabac)?;
                 return entropy.restart_after_pcm(c);
             }
             let mut large_inter = false;
@@ -272,19 +275,18 @@ impl SliceData<'_> {
                 mb: &mut mb,
                 scaling: &state.scaling,
                 cabac,
-                colour,
+                geometry,
                 probe: probe.as_deref_mut(),
             }
             .read(c)?;
             if !mb.mode.intra() {
                 for (component, plane) in self.pixels.planes.iter_mut().enumerate() {
-                    let shift = usize::from(component != 0);
-                    let size = 16 >> shift;
-                    let rect = Rect::square(at.x >> shift, at.y >> shift, size);
+                    let grid = geometry.grid(component);
+                    let rect = grid.component(Rect::square(at.x, at.y, 16));
                     intra::add(
                         plane,
                         rect,
-                        size,
+                        grid,
                         &residual[component],
                         probe.as_mut().map(|p| &mut p.planes[component]),
                     );
@@ -322,37 +324,45 @@ fn pcm(
     at: Location<'_>,
     pixels: &mut Pixels,
     mut probe: Option<&mut Probe>,
-) -> Result<()> {
+    cabac: bool,
+) -> Result<bool> {
     let f = Syntax::F;
+    let mut nonzero = false;
     while !c.is_byte_aligned() {
         if c.bit(f.pcm_alignment_zero_bit)? {
-            return Err(c.field_error(f.pcm_alignment_zero_bit, Invalid("pcm_alignment_zero_bit")));
+            // x264 may set the spare low bit on a CABAC flush before
+            // I_PCM. Preserve the field and report it like a slice flush.
+            if !cabac || !c.is_byte_aligned() {
+                return Err(
+                    c.field_error(f.pcm_alignment_zero_bit, Invalid("pcm_alignment_zero_bit"))
+                );
+            }
+            nonzero = true;
         }
     }
     if let Some(p) = &mut probe {
         p.unit = Some(Unit::new(Rect::square(at.x, at.y, 16), 0, Method::Pcm));
     }
     for (component, plane) in pixels.planes.iter_mut().enumerate() {
-        let shift = usize::from(component != 0);
-        let x = at.x >> shift;
-        let y = at.y >> shift;
-        let size = 16 >> shift;
+        let grid = pixels.geometry.grid(component);
+        let rect = grid.component(Rect::square(at.x, at.y, 16));
+        let x = rect.x as usize;
+        let y = rect.y as usize;
         c.scope_indexed(f.pcm_plane, component as u32, |c| -> Result<()> {
-            for row in y..y + size {
+            for row in y..y + grid.height() {
                 let start = row * plane.width + x;
-                for sample in &mut plane.samples[start..start + size] {
+                for sample in &mut plane.samples[start..start + grid.width()] {
                     *sample = c.u16_bits(f.pcm_sample, u32::from(pixels.geometry.bit_depth))?;
                 }
             }
             Ok(())
         })?;
         if let Some(p) = &mut probe {
-            let rect = Rect::square(x, y, size);
             p.planes[component].rect = rect;
             p.planes[component].pre_filter = plane.region(rect);
         }
     }
-    Ok(())
+    Ok(nonzero)
 }
 
 fn trailing(c: &mut impl BitCursor, cabac: bool) -> Result<bool> {

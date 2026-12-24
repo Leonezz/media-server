@@ -55,7 +55,7 @@ fn token(
         (None, None) => 0,
     };
     let packed = if cat == Category::ChromaDc {
-        symbol(c, vlc::TOKEN[3])?
+        symbol(c, vlc::TOKEN[if size == 8 { 4 } else { 3 }])?
     } else if nc < 8 {
         let column = usize::from(nc >= 2) + usize::from(nc >= 4);
         symbol(c, vlc::TOKEN[column])?
@@ -158,7 +158,12 @@ pub(super) fn residual(
     let mut zeros = if count == levels.len() {
         0
     } else {
-        let row = count - 1 + if cat == Category::ChromaDc { 15 } else { 0 };
+        let base = match (cat, levels.len()) {
+            (Category::ChromaDc, 4) => 15,
+            (Category::ChromaDc, 8) => 18,
+            _ => 0,
+        };
+        let row = base + count - 1;
         c.scope(f.total_zeros, |c| -> Result<usize> {
             let zeros = symbol(c, vlc::TOTAL_ZEROS[row])?;
             value(c, zeros);

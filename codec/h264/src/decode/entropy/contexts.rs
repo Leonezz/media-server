@@ -1,5 +1,5 @@
 //! ITU-T H.264 (06/2026) arithmetic decoder parameters.
-//! Only frame coding for monochrome and 4:2:0 is present here.
+//! Frame coding for monochrome, 4:2:0 and 4:2:2.
 
 // Tables 9-12..9-21, 9-24. Columns: I, cabac_init_idc 0, 1, 2.
 // Each pair is (m, n) for the pre-context state. The unused contexts

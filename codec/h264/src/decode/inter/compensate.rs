@@ -88,20 +88,25 @@ impl Inter<'_> {
         unit.weighting = self.weights(resolved, pixels.geometry.precision().extra_bits)?;
         for (component, out) in pixels.planes.iter_mut().enumerate() {
             let chroma = component != 0;
-            let shift = usize::from(chroma);
-            let rect = unit.rect;
-            let x0 = rect.x as usize >> shift;
-            let y0 = rect.y as usize >> shift;
-            let width = rect.width as usize >> shift;
-            let height = rect.height as usize >> shift;
+            let grid = pixels.geometry.grid(component);
+            let rect = grid.component(unit.rect);
+            let x0 = rect.x as usize;
+            let y0 = rect.y as usize;
+            let width = rect.width as usize;
+            let height = rect.height as usize;
             let mut capture = probe.as_deref_mut().map(|p| &mut p.planes[component]);
             let weights = Blend::new(unit.weighting, component, resolved);
             let precision = if chroma { 3 } else { 2 };
             let denominator = 1u8 << precision;
             let inputs = resolved.map(|item| {
                 item.map(|(reference, motion)| {
-                    let base = motion.vector.map(|q| i32::from(q) >> precision);
-                    let phase = motion.vector.map(|q| (q as u8) & (denominator - 1));
+                    // Represent both axes in eighths for bilinear chroma.
+                    // With 4:2:2, one vertical quarter-pel spans two eighths.
+                    let [x, y] = motion.vector.map(i32::from);
+                    let displacement =
+                        [x << (precision - 2 - grid.x), y << (precision - 2 - grid.y)];
+                    let base = displacement.map(|q| q >> precision);
+                    let phase = displacement.map(|q| (q as u8) & (denominator - 1));
                     (reference, motion, base, phase)
                 })
             });

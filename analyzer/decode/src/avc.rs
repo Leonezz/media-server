@@ -138,7 +138,10 @@ fn present(
     Ok(DecodedVideoFrame {
         blocks,
         block_error: None,
-        layout: PlaneLayout::from_subsampling(geometry.plane_count() == 1, true, true),
+        layout: match geometry.chroma.subsampling() {
+            None => PlaneLayout::Monochrome,
+            Some((x, y)) => PlaneLayout::from_subsampling(false, x != 0, y != 0),
+        },
         source_bit_depth: geometry.bit_depth,
         matrix: YuvMatrix::from_cicp(picture.matrix_coefficients.unwrap_or(1), picture.full_range),
         width: geometry.crop.width,

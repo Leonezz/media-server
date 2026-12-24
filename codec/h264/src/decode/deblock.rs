@@ -236,9 +236,6 @@ pub(super) fn picture(
                 if edge == 0 && (if vertical { x } else { y }) == 0 {
                     continue;
                 }
-                if edge % 2 == 1 && q.transform_8x8 == Some(true) {
-                    continue;
-                }
                 let p = if edge == 0 { &blocks[addr - offset] } else { q };
                 if settings.disable_idc == 2 && p.slice_index != q.slice_index {
                     continue;
@@ -262,25 +259,36 @@ pub(super) fn picture(
                     continue;
                 }
                 for (component, plane) in pixels.planes.iter_mut().enumerate() {
-                    let chroma = component != 0;
-                    if chroma && edge % 2 == 1 {
+                    let grid = geometry.grid(component);
+                    let (across, along) = if vertical {
+                        (grid.x, grid.y)
+                    } else {
+                        (grid.y, grid.x)
+                    };
+                    // 4:2:2 retains all four horizontal chroma edges,
+                    // including when luma uses 8×8 transforms.
+                    let alternate = if component == 0 {
+                        q.transform_8x8 == Some(true)
+                    } else {
+                        across != 0
+                    };
+                    if alternate && edge % 2 == 1 {
                         continue;
                     }
                     let Some(t) = Threshold::new(settings, component, p, q, geometry.precision())
                     else {
                         continue;
                     };
-                    let shift = usize::from(chroma);
-                    for lane in 0..(16 >> shift) {
-                        let bs = strengths[lane >> (2 - shift)];
+                    for lane in 0..(16 >> along) {
+                        let bs = strengths[lane >> (2 - along)];
                         if bs == 0 {
                             continue;
                         }
-                        let rel = edge * (4 >> shift);
+                        let rel = edge * (4 >> across);
                         let (dx, dy) = if vertical { (rel, lane) } else { (lane, rel) };
                         let invocation = Lane {
-                            x: (x >> shift) + dx,
-                            y: (y >> shift) + dy,
+                            x: (x >> grid.x) + dx,
+                            y: (y >> grid.y) + dy,
                             vertical,
                             strength: bs,
                             order: (addr * 128 + usize::from(!vertical) * 64 + edge * 16 + lane)

@@ -90,6 +90,8 @@ pub struct Transform {
 /// Separately coded DC group. Each matrix records the output of its named step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DcGroup {
+    /// AVC has 2×2, 2×4 and 4×4 groups. VP8 has one 4×4 group.
+    pub columns: usize,
     pub scan_to_raster: Vec<u16>,
     pub levels: Vec<i32>,
     pub hadamard: Vec<i32>,

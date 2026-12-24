@@ -112,10 +112,7 @@ impl Sps {
         let depth = self.get_bit_depth_luma_minus8().unwrap_or(0);
         if !self.frame_mbs_only() {
             Some("field coding or MBAFF")
-        } else if matches!(
-            self.get_chroma_format_idc(),
-            Some(ChromaFormatIdc::Chroma422 | ChromaFormatIdc::Chroma444)
-        ) {
+        } else if self.get_chroma_format_idc() == Some(ChromaFormatIdc::Chroma444) {
             Some("chroma format")
         } else if depth > 2 || self.get_bit_depth_chroma_minus8().unwrap_or(0) != depth {
             Some("sample bit depth")
@@ -125,16 +122,13 @@ impl Sps {
     }
 
     // H.264 §7.4.2.1.1. A field pair doubles the vertical crop unit.
-    fn crop_units(&self) -> (u64, u64) {
-        let (x, y) = match self
+    pub(crate) fn crop_units(&self) -> (u64, u64) {
+        let (x, y) = self
             .get_chroma_format_idc()
             .unwrap_or(ChromaFormatIdc::Chroma420)
-        {
-            ChromaFormatIdc::Monochrome | ChromaFormatIdc::Chroma444 => (1, 1),
-            ChromaFormatIdc::Chroma420 => (2, 2),
-            ChromaFormatIdc::Chroma422 => (2, 1),
-        };
-        (x, y * (2 - self.frame_mbs_only_flag as u64))
+            .subsampling()
+            .unwrap_or((0, 0));
+        (1 << x, (2 - self.frame_mbs_only_flag as u64) << y)
     }
 
     pub fn get_video_height(&self) -> u64 {

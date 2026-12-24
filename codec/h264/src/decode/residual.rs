@@ -4,7 +4,7 @@
 use wire_codec::BitCursor;
 
 use super::{
-    Macroblock, Mode, PlaneSample, Rect, Result,
+    Geometry, Grid, Macroblock, Mode, PlaneSample, Rect, Result,
     entropy::{Category, Entropy, Neighbours, Syntax},
     neighbours::{Location, RASTER},
     probe::Probe,
@@ -19,7 +19,7 @@ pub(super) struct Blocks<'a, 'b> {
     pub mb: &'b mut Macroblock,
     pub scaling: &'a Scaling,
     pub cabac: bool,
-    pub colour: bool,
+    pub geometry: Geometry,
     pub probe: Option<&'b mut Probe>,
 }
 
@@ -31,9 +31,9 @@ fn counts(mb: &Macroblock, plane: usize) -> &[u8] {
     }
 }
 
-fn selected(p: &PlaneSample, stride: usize) -> usize {
+fn selected(p: &PlaneSample, grid: Grid) -> usize {
     let (x, y) = p.point;
-    (y as usize / 4 % stride) * stride + (x as usize / 4 % stride)
+    (y as usize % grid.height() / 4) * (grid.width() / 4) + x as usize % grid.width() / 4
 }
 
 impl<'a> Blocks<'a, '_> {
@@ -50,7 +50,8 @@ impl<'a> Blocks<'a, '_> {
                 intra,
             };
         }
-        let width = if plane == 0 { 4 } else { 2 };
+        let grid = self.geometry.grid(plane);
+        let width = grid.width() / 4;
         let current = counts(self.mb, plane);
         let left = if raster.is_multiple_of(width) {
             at.left.map(|m| counts(m, plane)[raster + width - 1])
@@ -59,7 +60,7 @@ impl<'a> Blocks<'a, '_> {
         };
         let top = if raster < width {
             at.top
-                .map(|m| counts(m, plane)[raster + width * (width - 1)])
+                .map(|m| counts(m, plane)[raster + width * (grid.height() / 4 - 1)])
         } else {
             Some(current[raster - width])
         };
@@ -79,20 +80,21 @@ impl<'a> Blocks<'a, '_> {
 
     fn dc(&mut self, c: &mut impl BitCursor, component: usize) -> Result<[i32; 16]> {
         let mut levels = [0; 16];
-        let (index, cat, width) = if component == 0 {
-            (0, Category::LumaDc, 4)
+        let grid = self.geometry.grid(component);
+        let (index, cat) = if component == 0 {
+            (0, Category::LumaDc)
         } else {
-            (16 + component as u32, Category::ChromaDc, 2)
+            (16 + component as u32, Category::ChromaDc)
         };
         let n = self.context(component, 0, true);
-        let list = &mut levels[..width * width];
+        let list = &mut levels[..grid.width() * grid.height() / 16];
         self.mb.dc[component] = self.entropy.residual(c, index, cat, n, list)?;
         if self.mb.dc[component] == 0 && self.probe.is_none() {
             return Ok([0; 16]);
         }
         let q = self.quant(component);
         let p = self.probe.as_mut().map(|p| &mut p.planes[component]);
-        let index = p.as_ref().map_or(0, |p| selected(p, width));
+        let index = p.as_ref().map_or(0, |p| selected(p, grid));
         q.dc(list, p, index)
     }
 
@@ -104,7 +106,8 @@ impl<'a> Blocks<'a, '_> {
         out: &mut [i32],
     ) -> Result<()> {
         let luma = component == 0;
-        let stride = if luma { 4 } else { 2 };
+        let grid = self.geometry.grid(component);
+        let stride = grid.width() / 4;
         let kind = if !luma {
             Category::ChromaAc
         } else if dc.is_some() {
@@ -112,7 +115,11 @@ impl<'a> Blocks<'a, '_> {
         } else {
             Category::Luma4
         };
-        let indices: &[usize] = if luma { &RASTER } else { &[0, 1, 2, 3] };
+        let indices: &[usize] = if luma {
+            &RASTER
+        } else {
+            &[0, 1, 2, 3, 4, 5, 6, 7][..stride * (grid.height() / 4)]
+        };
         for (i, &raster) in indices.iter().enumerate() {
             let coded = if luma {
                 self.mb.pattern & (1 << (i / 4)) != 0
@@ -126,7 +133,7 @@ impl<'a> Blocks<'a, '_> {
                 let index = if luma {
                     i + 1
                 } else {
-                    19 + (component - 1) * 4 + i
+                    19 + (component - 1) * indices.len() + i
                 };
                 count = self.entropy.residual(
                     c,
@@ -149,7 +156,7 @@ impl<'a> Blocks<'a, '_> {
                 .probe
                 .as_mut()
                 .map(|p| &mut p.planes[component])
-                .filter(|p| selected(p, stride) == raster);
+                .filter(|p| selected(p, grid) == raster);
             let data = q.block(&levels, dc.as_ref().map(|d| d[raster]), false, p)?;
             copy_block(out, 4 * stride, raster, 4, &data);
         }
@@ -208,8 +215,15 @@ impl<'a> Blocks<'a, '_> {
         let separate = matches!(self.mb.mode, Mode::Intra16(_));
         if let Some(probe) = &mut self.probe {
             for (component, plane) in probe.planes.iter_mut().enumerate() {
+                if component != 0 && self.mb.pattern < 16 {
+                    plane.rect = self
+                        .geometry
+                        .grid(component)
+                        .component(Rect::square(self.at.x, self.at.y, 16));
+                    continue;
+                }
                 let size = if component != 0 {
-                    if self.mb.pattern < 16 { 8 } else { 4 }
+                    4
                 } else if large {
                     8
                 } else if self.mb.mode.intra() || self.mb.pattern & 15 != 0 {
@@ -230,7 +244,7 @@ impl<'a> Blocks<'a, '_> {
                 } else {
                     self.small(c, 0, dc, &mut out[0])?;
                 }
-                if self.colour && self.mb.pattern >= 16 {
+                if self.geometry.plane_count() > 1 && self.mb.pattern >= 16 {
                     let cb = self.dc(c, 1)?;
                     let cr = self.dc(c, 2)?;
                     self.small(c, 1, Some(cb), &mut out[1])?;
@@ -240,10 +254,10 @@ impl<'a> Blocks<'a, '_> {
             })?;
         }
         if self.quant(0).bypass && self.mb.mode.intra() {
-            let planes = if self.colour { 3 } else { 1 };
+            let planes = self.geometry.plane_count();
             for (i, band) in out.iter_mut().enumerate().take(planes) {
                 let p = self.probe.as_mut().map(|p| &mut p.planes[i]);
-                dpcm(self.mb, i, band, p);
+                dpcm(self.mb, i, self.geometry.grid(i), band, p);
             }
         }
         Ok(out)
@@ -264,12 +278,13 @@ fn copy_block(out: &mut [i32], stride: usize, index: usize, width: usize, block:
 fn dpcm(
     mb: &Macroblock,
     component: usize,
+    grid: Grid,
     values: &mut [i32],
     mut capture: Option<&mut PlaneSample>,
 ) {
-    let stride = if component == 0 { 16 } else { 8 };
+    let stride = grid.width();
     let size = if component != 0 {
-        8
+        stride
     } else if matches!(mb.mode, Mode::Intra16(_)) {
         16
     } else if mb.transform_8x8 == Some(true) {
@@ -277,7 +292,8 @@ fn dpcm(
     } else {
         4
     };
-    for y in (0..stride).step_by(size) {
+    let height = if component != 0 { grid.height() } else { size };
+    for y in (0..grid.height()).step_by(height) {
         for x in (0..stride).step_by(size) {
             let vertical = if component != 0 {
                 match mb.chroma_mode {
@@ -299,8 +315,8 @@ fn dpcm(
             };
             if let Some(p) = &mut capture {
                 let px = p.rect.x as usize % stride;
-                let py = p.rect.y as usize % stride;
-                if (px / size, py / size) == (x / size, y / size)
+                let py = p.rect.y as usize % grid.height();
+                if (px / size, py / height) == (x / size, y / height)
                     && let Some(t) = &mut p.transform
                 {
                     let width = p.rect.width as usize;
@@ -311,7 +327,7 @@ fn dpcm(
                     t.before_dpcm = Some(before);
                 }
             }
-            for row in 0..size {
+            for row in 0..height {
                 for column in 0..size {
                     let pos = (y + row) * stride + x + column;
                     if vertical && row > 0 {

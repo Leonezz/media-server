@@ -238,6 +238,7 @@ fn reconstruction(plane: decode::PlaneSample, mode: Mode) -> ReconstructionBlock
         rect: rect(plane.rect),
         source,
         dc: plane.dc.map(|d| DcGroup {
+            columns: d.columns,
             scan_to_raster: widen(d.scan_to_raster),
             levels: d.levels,
             hadamard: d.hadamard,

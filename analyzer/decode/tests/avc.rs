@@ -1377,6 +1377,81 @@ fn high10_analysis_replays_native_values_across_seeks_and_subsampled_edges() {
 }
 
 #[test]
+fn high422_chroma_traces_reach_the_last_row_after_seeks() {
+    for (bytes, depth, pcm) in [
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/422-cabac.264").as_slice(),
+            8,
+            false,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/422-cavlc.264").as_slice(),
+            10,
+            false,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/422-ten.264").as_slice(),
+            10,
+            false,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/422-lossless.264").as_slice(),
+            10,
+            true,
+        ),
+    ] {
+        let source = ByteSource::from_bytes("422.h264", Bytes::from_static(bytes));
+        let session =
+            analyzer_inputs::Inputs::from_source(source, analyzer_inputs::formats::AVC_ANNEX_B)
+                .unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids.len(), 6);
+        let mut decoder = analyzer_decode::playback().video();
+        for i in [2, 0, 5, 1, 4, 3] {
+            let id = ids[i];
+            let frame = ready(decoder.decode_frame(&session, id));
+            assert_eq!(frame.layout, analyzer_playback::PlaneLayout::Yuv422);
+            assert_eq!(
+                (frame.width, frame.height, frame.source_bit_depth),
+                (50, 35, depth)
+            );
+            for (x, y) in [(9, 13), (49, 34)] {
+                let trace = decoder
+                    .trace_prediction(&session, id, &frame, (x, y), || false)
+                    .unwrap();
+                let filtered = trace.filters.unwrap();
+                for c in 1..=2 {
+                    assert_eq!(trace.inputs.planes[c].issue, None);
+                    let area = &filtered.planes[c];
+                    let v = area.output()[area.index_at((x >> 1, y)).unwrap()];
+                    assert_eq!(
+                        frame.component_at(Component::ALL[c], x, y),
+                        Some((v >> (depth - 8)) as u8)
+                    );
+                    let block = trace.reconstruction.planes[c].as_ref().unwrap();
+                    if i == 0 && x == 9 {
+                        if pcm {
+                            assert_eq!((block.rect.width, block.rect.height), (8, 16));
+                            assert!(block.dc.is_none());
+                        } else {
+                            let dc = block.dc.as_ref().unwrap();
+                            assert_eq!((dc.columns, dc.selected), (2, 7));
+                            assert_eq!(dc.scan_to_raster, [0, 2, 1, 4, 6, 3, 5, 7]);
+                            assert_eq!((dc.hadamard.len(), dc.dequantized.len()), (8, 8));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn thumbnail_skips_the_map_without_changing_b_frame_pixels() {
     let (session, [_, p, b]) = stream(CABAC);
     let mut decoder = analyzer_decode::playback().video();

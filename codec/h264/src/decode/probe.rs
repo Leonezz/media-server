@@ -143,6 +143,7 @@ pub struct Transform {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dc {
+    pub columns: usize,
     pub scan_to_raster: Vec<u8>,
     pub levels: Vec<i32>,
     /// Both subsequent stages are empty when raw levels bypass the transform.
@@ -228,9 +229,9 @@ impl Probe {
         let point = (x, y);
         let planes = (0..geometry.plane_count())
             .map(|i| {
-                let shift = usize::from(i != 0);
+                let grid = geometry.grid(i);
                 PlaneSample {
-                    point: (point.0 >> shift, point.1 >> shift),
+                    point: (point.0 >> grid.x, point.1 >> grid.y),
                     ..Default::default()
                 }
             })
