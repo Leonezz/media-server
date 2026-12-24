@@ -624,7 +624,6 @@ impl HevcSps {
     /// the grid and precision, not coding tools or reference availability.
     pub fn supports_reconstruction_format(&self) -> bool {
         !self.separate_colour_plane_flag
-            && matches!(self.bit_depth_luma.get(), 8 | 10 | 12)
             && (self.chroma_format_idc == HevcChromaFormatIdc::Monochrome
                 || self.bit_depth_chroma == self.bit_depth_luma)
     }

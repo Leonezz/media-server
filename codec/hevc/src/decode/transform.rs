@@ -66,7 +66,9 @@ fn inverse(input: &[i32], output: &mut [i32], n: usize, dst: bool, limit: i32, s
         return;
     }
     // Column pass followed by the separately clipped and rounded row pass.
-    let mut temp = [0; 1024];
+    // A 16-bit extended-precision coefficient fits in 22 magnitude bits.
+    // Each product fits in i32, but a 32-term sum can exceed it in either pass.
+    let mut temp = [0i64; 1024];
     let temp = &mut temp[..n * n];
     let basis = |k: usize| -> &[i32] { if dst { &DST[k] } else { &DCT[k * 32 / n][..n] } };
     for (k, row) in input.chunks_exact(n).enumerate() {
@@ -74,23 +76,24 @@ fn inverse(input: &[i32], output: &mut [i32], n: usize, dst: bool, limit: i32, s
         for (x, &v) in row.iter().enumerate() {
             if v != 0 {
                 for (y, &weight) in coeff.iter().enumerate() {
-                    temp[y * n + x] += v * weight;
+                    temp[y * n + x] += i64::from(v * weight);
                 }
             }
         }
     }
     for (row, out) in temp.chunks_exact(n).zip(output.chunks_exact_mut(n)) {
-        out.fill(round);
+        let mut sums = [i64::from(round); 32];
+        let sums = &mut sums[..n];
         for (k, &v) in row.iter().enumerate() {
-            let value = ((v + 64) >> 7).clamp(-limit, limit - 1);
+            let value = ((v + 64) >> 7).clamp(-i64::from(limit), i64::from(limit - 1)) as i32;
             if value != 0 {
-                for (dst, &weight) in out.iter_mut().zip(basis(k)) {
-                    *dst += value * weight;
+                for (dst, &weight) in sums.iter_mut().zip(basis(k)) {
+                    *dst += i64::from(value * weight);
                 }
             }
         }
-        for v in out {
-            *v >>= shift;
+        for (dst, &v) in out.iter_mut().zip(sums.iter()) {
+            *dst = (v >> shift) as i32;
         }
     }
 }
@@ -334,7 +337,7 @@ impl Frame<'_, '_> {
             let shift = (20 - depth).max(if ext.extended_precision { 11 } else { 0 });
             if skip {
                 for (dst, &v) in values.iter_mut().zip(scaled.iter()) {
-                    *dst = ((v << (5 + log)) + (1 << (shift - 1))) >> shift;
+                    *dst = (((i64::from(v) << (5 + log)) + (1 << (shift - 1))) >> shift) as i32;
                 }
             } else {
                 inverse(scaled, values, n, kind == TransformKind::Dst, limit, shift);
@@ -445,6 +448,22 @@ mod tests {
         inverse_colour(&mut input, 2, 32768, false);
         assert_eq!(input.each_ref().map(|p| p[0]), [6, 7, 17]);
         assert_eq!(input.each_ref().map(|p| p[1]), [-1, 32_768, 98_302]);
+    }
+
+    #[test]
+    fn full_width_extended_transform_preserves_both_accumulations() {
+        // For output (0,0), all first-column basis weights are positive.
+        // Saturate the first pass in both directions, then apply the
+        // complete second dot product without an intermediate i32 wrap.
+        let limit = 1 << 22;
+        let scale: i64 = DCT.iter().map(|row| i64::from(row[0])).sum();
+        for v in [-limit, limit - 1] {
+            let mut output = [0; 1024];
+            let sum = i64::from(v) * scale;
+            assert!(i32::try_from(sum).is_err());
+            inverse(&[v; 1024], &mut output, 32, false, limit, 11);
+            assert_eq!(i64::from(output[0]), (sum + 1024) >> 11);
+        }
     }
 
     #[test]

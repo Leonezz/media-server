@@ -836,8 +836,8 @@ mod plane_tests {
             color.to_bgra(ChannelView::ChromaU),
             [0, 0, 0, 255, 128, 128, 128, 255]
         );
-        for depth in 8..=14 {
-            let max = (1u16 << depth) - 1;
+        for depth in 8..=16 {
+            let max = u16::MAX >> (16 - depth);
             let center = 1u16 << (depth - 1);
             assert_eq!(
                 YuvMatrix::Bt709Full.rgb_at_depth([max, center, center], depth),
@@ -877,7 +877,7 @@ mod plane_tests {
             copy(u32::MAX, u32::MAX, 10, &[]),
             Err(PlaneError::Dimensions(..))
         ));
-        for depth in [0, 7, 15, u8::MAX] {
+        for depth in [0, 7, 17, u8::MAX] {
             assert!(matches!(copy(1,1,depth,&[1]),Err(PlaneError::Depth(d)) if d==depth));
         }
         for samples in [&[][..], &[1][..], &[1, 2, 3, 4][..]] {
@@ -886,7 +886,8 @@ mod plane_tests {
                 Err(PlaneError::Shape(Component::Y))
             ));
         }
-        for depth in 8..=14 {
+        assert!(copy(1, 1, 16, &[u16::MAX]).is_ok());
+        for depth in 8..16 {
             assert!(matches!(
                 copy(1, 1, depth, &[1 << depth]),
                 Err(PlaneError::Range { .. })

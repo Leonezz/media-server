@@ -292,7 +292,9 @@ impl Coding {
     }
 
     fn remainder(&self, c: &mut Cabac<'_>, rice: u32) -> Result<u32> {
-        if rice > 20 {
+        // A 16-bit extended-precision coefficient can have magnitude
+        // 2^22 and thus exceed 3 << 20 in (9-25), but never 3 << 21.
+        if rice > 21 {
             return Err(DecodeError::Invalid("coefficient Rice parameter"));
         }
         let field = Syntax::F.coeff_abs_level_remaining;

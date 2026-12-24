@@ -2442,3 +2442,104 @@ fn palette_decisions_match_native_samples_and_have_no_prediction() {
         "{reused_entry} {scaled_escape} {bypass_escape} {transposed}"
     );
 }
+
+#[test]
+fn extended_precision_seeks_keep_native_samples_filter_windows_and_prediction_scale() {
+    // HM 20.0 reconstruction at display position (17,33). POC 8 occurs
+    // second in decoding order for each random-access monochrome sample.
+    let point = (17, 33);
+    let mut inter = 0;
+    for (data, depth, poc, expected) in [
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/420-9.h265").as_slice(),
+            9,
+            0,
+            &[235][..],
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/422-11.h265").as_slice(),
+            11,
+            0,
+            &[909][..],
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/mono13.h265").as_slice(),
+            13,
+            8,
+            &[4723][..],
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/444-14.h265").as_slice(),
+            14,
+            0,
+            &[7420, 7165, 6864][..],
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/mono15.h265").as_slice(),
+            15,
+            3,
+            &[20426][..],
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/mono16.h265").as_slice(),
+            16,
+            8,
+            &[37410][..],
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/444-16.h265").as_slice(),
+            16,
+            0,
+            &[65534, 1, 65534][..],
+        ),
+    ] {
+        let (session, ids) = stream(data);
+        let mut decoder = analyzer_decode::playback().video();
+        assert!(!ids.is_empty());
+        let mut checked = false;
+        for id in ids.into_iter().rev() {
+            assert!(decoder.supports_thumbnail(&session, id));
+            let DecodeState::Ready(frame) = decoder.decode_frame(&session, id) else {
+                panic!("missing {depth}-bit frame {id:?}")
+            };
+            let thumb = decoder.decode_thumbnail(&session, id, || false);
+            assert_eq!(thumb.frame().unwrap().planes, frame.planes);
+            assert_eq!(frame.source_bit_depth(), depth);
+            let histogram = frame.yuv_histogram();
+            assert_eq!(histogram.bin_width, 1 << (depth - 6));
+            assert_eq!(histogram.y_bins.iter().sum::<u32>(), 64 * 64);
+            if session.picture_references(id).unwrap().poc == poc {
+                for (&component, &value) in Component::ALL.iter().zip(expected) {
+                    assert_eq!(frame.component_at(component, point.0, point.1), Some(value));
+                }
+                checked = true;
+            }
+            let trace = decoder
+                .trace_prediction(&session, id, &frame, point, || false)
+                .unwrap();
+            assert_eq!(trace.reconstruction.bit_depth, depth);
+            for &component in frame.layout().components() {
+                let c = component as usize;
+                let plane = &trace.inputs.planes[c];
+                assert_eq!(plane.issue, None);
+                for input in &plane.groups {
+                    if let InputKind::Inter {
+                        fractional_bits, ..
+                    } = input.kind
+                    {
+                        inter += 1;
+                        assert_eq!(fractional_bits, 2);
+                    }
+                }
+                let at = frame.component_point(component, point).unwrap();
+                let filter = &trace.filters.as_ref().unwrap().planes[c];
+                assert_eq!(
+                    Some(filter.output()[filter.index_at(at).unwrap()]),
+                    frame.component_sample(component, at)
+                );
+            }
+        }
+        assert!(checked);
+    }
+    assert!(inter > 0);
+}

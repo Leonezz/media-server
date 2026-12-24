@@ -76,7 +76,7 @@ pub(crate) fn avc_format() -> TrackCapabilityReason {
 pub(crate) fn hevc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_hevc_format"),
-        "Native HEVC analysis requires 8, 10 or 12 bits with a common depth and no separate colour planes",
+        "Native HEVC analysis requires 8–16 bits with a common depth and no separate colour planes",
     ))
 }
 pub(crate) fn opus_mapping(family: u8) -> TrackCapabilityReason {

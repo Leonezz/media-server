@@ -208,8 +208,8 @@ mod tests {
 
     #[test]
     fn normalize_full_range_and_identity_samples_before_transfer() {
-        for depth in 8..=14 {
-            let max = (1u16 << depth) - 1;
+        for depth in 8..=16 {
+            let max = u16::MAX >> (16 - depth);
             let center = 1u16 << (depth - 1);
             let rgb = color(12, 13, 0, true).renderer(depth);
             assert_eq!(rgb.rgb([0, 0, max]), (255, 0, 0));

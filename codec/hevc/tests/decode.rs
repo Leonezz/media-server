@@ -102,7 +102,7 @@ impl Observer for Evidence {
 }
 
 // FNV-1a over each visible plane in decode order. Goldens come from
-// FFmpeg's native rawvideo output (8-bit or little-endian 16-bit samples)
+// FFmpeg (unless another oracle is named), 8-bit or little-endian 16-bit,
 // reordered by ffprobe packet positions, independent of this POC tracker.
 fn update_planes(hashes: &mut [u64; 3], image: &Image) {
     let bytes = if image.bit_depth == 8 { 1 } else { 2 };
@@ -111,7 +111,7 @@ fn update_planes(hashes: &mut [u64; 3], image: &Image) {
         for y in area.y..area.y + area.height {
             let start = y * image.stride(c) + area.x;
             for &value in &image.planes[c][start..start + area.width] {
-                assert!(value < (1 << image.bit_depth));
+                assert!(u32::from(value) < (1 << image.bit_depth));
                 for &b in &value.to_le_bytes()[..bytes] {
                     *hash = (*hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
                 }
@@ -224,6 +224,64 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
             (65, 49),
             &[0, 3, 2, 1, 4],
             [0x864f0e0fb583043a, 0xf36e364dd11eeb62, 0xd93face421aa84ef],
+        ),
+        // HM 20.0 high-bit-depth build. Hash reconstructed and independently
+        // decoded output in the reference decoder's logged picture order.
+        (
+            include_bytes!("fixtures/420-9.h265").as_slice(),
+            Chroma420,
+            9,
+            (64, 64),
+            &[0],
+            [0x24af799efef1d790, 0x219242ffa0e4c970, 0x60229990dcd475a0],
+        ),
+        (
+            include_bytes!("fixtures/422-11.h265").as_slice(),
+            Chroma422,
+            11,
+            (64, 64),
+            &[0],
+            [0x5b590bb6b96a86ea, 0x8e08edf90010d30d, 0x79c95fd1f8db0d90],
+        ),
+        (
+            include_bytes!("fixtures/mono13.h265").as_slice(),
+            Monochrome,
+            13,
+            (64, 64),
+            &[0, 8, 4, 2, 1, 3, 6, 5, 7],
+            [0xdfe94164cd0d28d9, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/444-14.h265").as_slice(),
+            Chroma444,
+            14,
+            (64, 64),
+            &[0],
+            [0xe0ad6529cfe82b44, 0x6afa757081643083, 0x108a3a7252b786fd],
+        ),
+        (
+            include_bytes!("fixtures/mono15.h265").as_slice(),
+            Monochrome,
+            15,
+            (64, 64),
+            &[0, 1, 2, 3, 4],
+            [0x50128ecd8984c149, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/mono16.h265").as_slice(),
+            Monochrome,
+            16,
+            (64, 64),
+            &[0, 8, 4, 2, 1, 3, 6, 5, 7],
+            [0xfc48e313b594e2ca, INIT[1], INIT[2]],
+        ),
+        (
+            include_bytes!("fixtures/444-16.h265").as_slice(),
+            Chroma444,
+            16,
+            (64, 64),
+            &[0],
+            [0x90b2b490989bebcb, 0xdea6bd3e21021ac0, 0x90b2b490989bebcb],
         ),
         // HM 20.0 main-RExt with cross-component prediction enabled.
         // The reconstructed YUV written by HM also matches FFmpeg exactly.

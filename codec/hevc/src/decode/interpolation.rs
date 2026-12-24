@@ -1,6 +1,6 @@
 //! Fractional-sample interpolation and weighted prediction (§8.5.3.3).
-//! Keep signed intermediate values at 14-bit precision up to the final
-//! combination of lists; clip only at the component output.
+//! Keep signed intermediates until the final list combination. Even at
+//! depths above 12, interpolation retains at least two fractional bits.
 
 use super::{
     Frame, Image, Motion, Rect, Result,
@@ -24,6 +24,12 @@ const CHROMA: [[i16; 4]; 8] = [
     [-2, 16, 54, -4],
     [-2, 10, 58, -2],
 ];
+
+/// §8.5.3.3.2–4. Each filter has six coefficient bits. The first
+/// pass discards at most four of those bits, the second discards six.
+fn fractional_bits(depth: u8) -> u8 {
+    14 - depth.min(12)
+}
 
 struct Source {
     frame: u32,
@@ -77,7 +83,7 @@ impl Source {
         if self.phase == [0; 2] && taps.is_none() {
             let xx = ax.clamp(0, self.width as i32 - 1) as usize;
             let yy = ay.clamp(0, self.height as i32 - 1) as usize;
-            return i32::from(source[yy * self.width + xx]) << (14 - image.bit_depth);
+            return i32::from(source[yy * self.width + xx]) << fractional_bits(image.bit_depth);
         }
         let [horizontal, vertical] = self.weights;
         let left = ax - (horizontal.len() as i32 - 1) / 2;
@@ -109,7 +115,7 @@ impl Source {
                     });
                 }
             }
-            sum += (row >> (image.bit_depth - 8)) * i32::from(v);
+            sum += (row >> (6 - fractional_bits(image.bit_depth))) * i32::from(v);
         }
         sum >> 6
     }
@@ -131,7 +137,7 @@ impl Frame<'_, '_> {
         };
         let refs = [references(0)?, references(1)?];
         let max = self.image.max();
-        let precision = 14 - self.image.bit_depth;
+        let precision = fractional_bits(self.image.bit_depth);
         for plane in 0..self.image.component_count() {
             let grid = self.image.grid(plane);
             let area = grid.component(rect);
@@ -209,7 +215,7 @@ mod tests {
 
     #[test]
     fn every_fractional_phase_preserves_the_signed_native_precision_and_source_reads() {
-        for bit_depth in [8, 10, 12] {
+        for bit_depth in 8..=16 {
             let mut image = Image {
                 width: 16,
                 height: 16,
@@ -258,7 +264,7 @@ mod tests {
                                     weight += h * v;
                                     sum += h * i64::from(px);
                                 }
-                                acc += sum.div_euclid(1 << (bit_depth - 8))
+                                acc += sum.div_euclid(1 << (bit_depth - 8).min(4))
                                     * i64::from(row[0].weights[1]);
                             }
                             assert_eq!(weight, 64 * 64);
@@ -267,7 +273,7 @@ mod tests {
                                 assert_eq!(taps.len(), 1);
                                 assert_eq!(
                                     value,
-                                    i32::from(taps[0].sample.value) << (14 - bit_depth)
+                                    i32::from(taps[0].sample.value) << (14 - bit_depth.min(12))
                                 );
                             }
                         }
@@ -283,7 +289,10 @@ mod tests {
                 mv: [2, 0],
             };
             let src = Source::new(&image, 1, motion, 0);
-            assert_eq!(src.sample(&image, 4, 4, None), -704);
+            assert_eq!(
+                src.sample(&image, 4, 4, None),
+                -704 << bit_depth.saturating_sub(12)
+            );
         }
     }
 }

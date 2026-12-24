@@ -82,7 +82,7 @@ impl FilterCapture {
         let settings = self.settings.ok_or("Missing loop filter settings")?;
         let crop = map.picture_geometry().crop;
         let depth = reconstruction.bit_depth;
-        if !(8..=14).contains(&depth)
+        if !(8..=16).contains(&depth)
             || frame.source_bit_depth() != depth
             || reconstruction.layout != frame.layout()
         {
@@ -125,7 +125,8 @@ impl FilterCapture {
                 .ok_or("Missing visible component")?;
             let area = region.rect;
             let n = area.width as usize;
-            let valid = |v: &[u16]| v.len() == n * n && v.iter().all(|&v| v < 1 << depth);
+            let max = u16::MAX >> (16 - depth);
+            let valid = |v: &[u16]| v.len() == n * n && v.iter().all(|&v| v <= max);
             if n == 0
                 || area.width != area.height
                 || !valid(&region.pre_filter)

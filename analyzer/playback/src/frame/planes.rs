@@ -128,7 +128,7 @@ impl VideoPlanes {
         Ok(())
     }
 
-    /// Adopt tightly packed 9–14 bit storage directly from a decoder.
+    /// Adopt tightly packed 9–16 bit storage directly from a decoder.
     /// Padding and samples for absent components are not part of the view.
     pub fn try_from_wide(
         (width, height): (u32, u32),
@@ -138,7 +138,7 @@ impl VideoPlanes {
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Self, PlaneError> {
         Self::check_size(width, height)?;
-        if !(9..=14).contains(&depth) {
+        if !(9..=16).contains(&depth) {
             return Err(PlaneError::Depth(depth));
         }
         for component in Component::ALL {
@@ -214,7 +214,7 @@ impl VideoPlanes {
         Self::check_size(width, height)?;
         let mut storage = match depth {
             8 => Storage::Bytes(Default::default()),
-            9..=14 => Storage::Wide {
+            9..=16 => Storage::Wide {
                 depth,
                 data: Default::default(),
             },
@@ -242,7 +242,7 @@ impl VideoPlanes {
                     .next()
                     .filter(|r| r.len() == w as usize)
                     .ok_or(PlaneError::Shape(component))?;
-                if row.iter().any(|&v| v.into() >= 1u16 << depth) {
+                if depth < 16 && row.iter().any(|&v| v.into() > (u16::MAX >> (16 - depth))) {
                     return Err(PlaneError::Range { component, depth });
                 }
                 let values = row.iter().copied().map(Into::<u16>::into);
@@ -451,7 +451,13 @@ mod tests {
         .unwrap();
         assert_eq!(p.as_u16().unwrap()[0].as_ptr(), ptr);
         assert_eq!(p.alpha(), None);
-        for (depth, shape, value) in [(8, 0, 0), (15, 0, 0), (12, 1, 0), (12, 0, 4096)] {
+        for (depth, shape, value) in [
+            (8, 0, 0),
+            (17, 0, 0),
+            (15, 0, 32768),
+            (12, 1, 0),
+            (12, 0, 4096),
+        ] {
             assert!(
                 VideoPlanes::try_from_wide(
                     (3, 1),
