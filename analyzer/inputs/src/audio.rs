@@ -23,6 +23,7 @@ use wire_codec::{SyntaxTree, WireDecode, WireFrame, WireInspect, WireInspectWith
 
 mod demuxed;
 pub(crate) mod eac3;
+pub(crate) mod elementary;
 pub(crate) mod recorded;
 pub use demuxed::{DemuxedAudio, DemuxedRecord};
 
@@ -51,7 +52,7 @@ pub fn effective_audio_config(
         return Some(config);
     }
     if let Some(run) = containers.elementary.at(id) {
-        return Some(&run.info.config);
+        return run.info.config.media();
     }
     if let Some(packet) = containers.pcap.audio(id) {
         return Some(&packet.info.config);
@@ -256,8 +257,8 @@ const SYNCFRAME: Syntax = Syntax {
 /// The checked frame supplies its own clock. Do not infer it from the
 /// transport timescale or from a declaration on a different track.
 #[derive(Debug, Clone)]
-pub(crate) struct FrameInfo {
-    pub config: AudioConfig,
+pub(crate) struct FrameInfo<C = AudioConfig> {
+    pub config: C,
     pub rate: u32,
     pub samples: u32,
     pub channels: u8,
@@ -296,13 +297,13 @@ pub(crate) struct Framing {
 
 /// The header can still locate the next access unit after a checksum failure.
 /// Only a verified frame can establish decoder state.
-pub(crate) struct ParsedFrame {
-    pub info: FrameInfo,
+pub(crate) struct ParsedFrame<C = AudioConfig> {
+    pub info: FrameInfo<C>,
     pub checksum: Result<(), FrameError>,
 }
 
-impl ParsedFrame {
-    pub fn verified(self) -> Result<FrameInfo, FrameError> {
+impl<C> ParsedFrame<C> {
+    pub fn verified(self) -> Result<FrameInfo<C>, FrameError> {
         self.checksum?;
         Ok(self.info)
     }

@@ -43,6 +43,11 @@ pub(super) enum Local {
 }
 
 impl Mp4Description {
+    /// Valid for local playback without a transport or muxer configuration.
+    pub(crate) fn file_only(&self) -> bool {
+        self.local.is_some()
+    }
+
     pub fn eac3_config(&self) -> Option<&Eac3Config> {
         match self.local.as_ref()? {
             Local::Eac3(config) => Some(config),

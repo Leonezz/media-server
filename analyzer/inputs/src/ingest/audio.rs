@@ -11,7 +11,10 @@ use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, ClockDomain, CodecKind, FrameId, FrameKind,
     FrameTime, IndexObserver, IndexPhase, InputFormat, InspectTarget, MediaFrame, MediaTrack,
     PacketId, PacketRecord, SubUnit, SubUnitId, TrackId, TrackKind,
-    audio::{FrameInfo, Syntax, binding},
+    audio::{
+        FrameInfo, Syntax, binding,
+        elementary::{Config, Reader},
+    },
 };
 
 /// Only format changes need an entry. Bitrate changes in a VBR file do
@@ -27,7 +30,7 @@ enum Boundary {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Run {
-    pub info: FrameInfo,
+    pub info: FrameInfo<Config>,
     pub epoch: u64,
 }
 
@@ -46,7 +49,7 @@ impl Runs {
         }
     }
 
-    fn record(&mut self, id: FrameId, info: Option<FrameInfo>, clock: Option<(u32, u32)>) {
+    fn record(&mut self, id: FrameId, info: Option<FrameInfo<Config>>, clock: Option<(u32, u32)>) {
         let Some(info) = info else {
             self.0.insert(id, Boundary::Damaged(clock));
             return;
@@ -250,7 +253,7 @@ fn record_id(index: usize) -> AnalyzerResult<u32> {
 const MAX_LEADING_TAGS: usize = 128;
 
 pub(super) fn recognize(mut audio: &[u8], codec: &CodecKind, tagged: bool) -> bool {
-    let Some(framing) = binding(codec).and_then(|b| b.framing) else {
+    let Some(framing) = binding(codec).and_then(Reader::for_binding) else {
         return false;
     };
     if tagged {
@@ -268,7 +271,7 @@ pub(super) fn recognize(mut audio: &[u8], codec: &CodecKind, tagged: bool) -> bo
         }
     }
     // The extension still selects the reader for short or malformed data.
-    matches!((framing.length)(audio), Ok(Some(len)) if len > 0 && len <= audio.len())
+    matches!(framing.length(audio), Ok(Some(len)) if len > 0 && len <= audio.len())
 }
 
 pub(super) fn read(
@@ -280,7 +283,7 @@ pub(super) fn read(
 ) -> AnalyzerResult<IngestDraft> {
     let binding = binding(&codec).expect("registered elementary audio reader");
     let syntax = binding.sample.expect("elementary sample syntax");
-    let framing = binding.framing.expect("elementary frame boundary");
+    let framing = Reader::for_binding(binding).expect("elementary frame boundary");
     let bytes = source.as_slice();
     let mut start = 0;
     let end = bytes.len();
@@ -343,7 +346,7 @@ pub(super) fn read(
             stream.metadata(pos..end, crate::targets::ID3V1, "ID3v1")?;
             break;
         }
-        let len = match (framing.length)(remaining) {
+        let len = match framing.length(remaining) {
             Ok(Some(n)) if n > 0 => n.min(remaining.len()),
             Err(error) if stream.len() == 0 => {
                 return Err(error).ctx(AnalyzerError::RecordingHeader, |e| {
@@ -359,7 +362,7 @@ pub(super) fn read(
         };
         let index = stream.len();
         let range = pos..pos + len;
-        let parsed = (framing.parse)(source.slice_bytes(range.clone())?);
+        let parsed = framing.parse(source.slice_bytes(range.clone())?);
         let clock = parsed.as_ref().ok().map(|f| (f.info.rate, f.info.samples));
         if index == 0
             && let Some((rate, _)) = clock
@@ -499,6 +502,41 @@ mod tests {
                 assert_eq!(crc.value, wire_codec::SyntaxValue::Bool(i % 2 == 1));
             }
         }
+    }
+
+    #[test]
+    fn enhanced_groups_keep_the_clock_through_checksum_failures_and_stop_at_a_truncated_tail() {
+        const FILE: &[u8] = include_bytes!("../../../decode/tests/audio.mp4");
+        let movie = Inputs::from_bytes("audio.mp4", FILE.into(), None).unwrap();
+        let packet = movie
+            .frames
+            .iter()
+            .find(|f| f.track_id == movie.tracks[2].id && f.kind == FrameKind::Audio)
+            .unwrap();
+        let data = &FILE[packet.byte_range.clone()];
+        let mut damaged = data.to_vec();
+        *damaged.last_mut().unwrap() ^= 1;
+        let bytes = [data, &damaged, data, &data[..12]].concat();
+        let s = Inputs::from_bytes("misleading.ac3", bytes.into(), None).unwrap();
+        assert_eq!(s.format, formats::EAC3);
+        assert_eq!(s.frames.len(), 4);
+        for (i, f) in s.frames.iter().enumerate() {
+            assert_eq!(f.byte_range.start, i * data.len());
+            assert_eq!(s.frame_time(f.id).unwrap().micros(), i as i64 * 32000);
+            assert_eq!(s.audio_duration_us(f.id), (i < 3).then_some(32000));
+            assert_eq!(f.is_corrupted, i % 2 == 1);
+            assert_eq!(
+                s.sample_binding(f).discontinuity,
+                (i % 2 == 0).then_some(i as u64)
+            );
+            assert_eq!(s.audio_configuration(f.id), (i % 2 == 0).then_some(f.id));
+            assert!(crate::effective_audio_config(&s, f.id).is_none());
+        }
+        let raw = include_bytes!("../../../../codec/ac3/tests/surround.ac3");
+        assert_eq!(
+            crate::detect_format(raw, Some(std::path::Path::new("other.ec3"))),
+            formats::AC3
+        );
     }
 
     #[test]

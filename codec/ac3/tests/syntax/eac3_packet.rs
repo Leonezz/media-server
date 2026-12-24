@@ -184,3 +184,47 @@ fn dependent_channel_pairs_and_second_lfe_match_dec3_bit_order() {
     assert_eq!(map.status, NodeStatus::Invalid);
     assert_eq!(map.span.wire_bits(), 16);
 }
+
+#[test]
+fn elementary_boundaries_follow_the_next_primary_even_for_short_groups() {
+    let first = unit(0, 0, 2);
+    let dep = unit(1, 0, 2);
+    let stereo = unit(0, 1, 2);
+    let second = unit(0, 0, 3);
+    let group = [&first[..], &dep, &stereo].concat();
+    let tail = [&group[..], &second].concat();
+    for n in 0..6 {
+        assert_eq!(Eac3Packet::elementary_len(&first[..n]).unwrap(), None);
+    }
+    for n in 6..=first.len() {
+        assert_eq!(
+            Eac3Packet::elementary_len(&first[..n]).unwrap(),
+            Some(first.len())
+        );
+    }
+    assert_eq!(
+        Eac3Packet::elementary_len(&tail).unwrap(),
+        Some(group.len())
+    );
+    assert_eq!(
+        Eac3Packet::elementary_len(&tail[..first.len() + 6]).unwrap(),
+        Some(first.len() + dep.len())
+    );
+    assert_eq!(
+        Eac3Packet::elementary_len(&group).unwrap(),
+        Some(group.len())
+    );
+    let p = Eac3Packet::decode_exact(&tail[..group.len()]).unwrap();
+    assert_eq!((p.frames().len(), p.blocks()), (3, 3));
+    assert_eq!(
+        Eac3Packet::elementary_len(&second).unwrap(),
+        Some(second.len())
+    );
+    assert!(Eac3Packet::elementary_len(&dep).is_err());
+    assert!(Eac3Packet::elementary_len(&stereo).is_err());
+    let mut invalid = first.clone();
+    invalid[5] = 8 << 3;
+    assert!(Eac3Packet::elementary_len(&invalid).is_err());
+    let many = [&first[..], &dep.repeat(72)].concat();
+    assert!(Eac3Packet::elementary_len(&many).is_err());
+}
