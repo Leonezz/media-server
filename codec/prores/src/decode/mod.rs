@@ -8,7 +8,7 @@ use bytes::Bytes;
 use wire_codec::{BitCursor, ByteReader, FieldSpec, ScopeSpec, WireCodecError, WireDecodeWith};
 
 use crate::{
-    Alpha, Chroma, Component, Field, ProResError, ProResFrame, Slice,
+    Alpha, Chroma, Component, Field, Framing, ProResError, ProResFrame, Slice,
     error::{bounded, invalid},
 };
 use transform::Transform;
@@ -38,11 +38,21 @@ pub fn decode(
     raw: Bytes,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<DecodedFrame, ProResError> {
+    decode_with_framing(raw, Framing::Frame, cancelled)
+}
+
+/// Decode one record in the framing declared by the caller. All error
+/// offsets and component ranges refer to the supplied bytes.
+pub fn decode_with_framing(
+    raw: Bytes,
+    framing: Framing,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<DecodedFrame, ProResError> {
     if cancelled() {
         return Err(ProResError::Cancelled);
     }
     let mut reader = ByteReader::from_bytes(raw.clone());
-    let frame = ProResFrame::read_with(&mut reader, |h| {
+    let frame = ProResFrame::read_with(&mut reader, framing, |h| {
         let pixels = usize::from(h.horizontal_size) * usize::from(h.vertical_size);
         bounded("decoded pixels", pixels, MAX_PIXELS)
     })?;

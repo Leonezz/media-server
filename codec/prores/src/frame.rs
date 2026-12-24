@@ -1,6 +1,7 @@
 use bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, WireDecode, WireFrame, WireInspect, WireSchema,
+    ByteCursor, ByteReader, StructSchema, WireDecode, WireDecodeWith, WireFrame, WireInspect,
+    WireInspectWith, WireSchema,
 };
 
 use crate::{
@@ -11,6 +12,14 @@ use crate::{
 const PREFIX: usize = 8;
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 
+/// The enclosing format decides whether the length and identifier are
+/// present. A body is always bounded by the enclosing sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    Frame,
+    Body,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "prores_frame")]
 #[wire_transient(frame_identifier, hex)]
@@ -18,6 +27,7 @@ const MAX_FRAME: usize = 256 * 1024 * 1024;
 #[wire_scope(picture)]
 #[wire_transient(stuffing)]
 pub struct ProResFrame {
+    /// Physical record length, including the prefix only when present.
     pub frame_size: u32,
     pub header: FrameHeader,
     #[wire(skip)]
@@ -64,7 +74,25 @@ impl WireInspect for ProResFrame {
     type Error = ProResError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        Self::read_with(c, |_| Ok(()))
+        Self::decode_wire_with(c, Framing::Frame)
+    }
+}
+
+impl WireDecodeWith<Framing> for ProResFrame {
+    type Error = ProResError;
+    fn decode_with<B: Buf + Clone>(
+        r: &mut ByteReader<B>,
+        framing: Framing,
+    ) -> Result<Self, ProResError> {
+        Self::decode_wire_with(r, framing)
+    }
+}
+
+impl WireInspectWith<Framing> for ProResFrame {
+    type Error = ProResError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, framing: Framing) -> Result<Self, ProResError> {
+        Self::read_with(c, framing, |_| Ok(()))
     }
 }
 
@@ -73,11 +101,18 @@ impl ProResFrame {
     /// slice tables. Pure syntax inspection does not allocate these planes.
     pub(super) fn read_with(
         c: &mut impl ByteCursor,
+        framing: Framing,
         check: impl FnOnce(&FrameHeader) -> Result<(), ProResError>,
     ) -> Result<Self, ProResError> {
         let f = Self::F;
-        let frame_size = Self::prefix(c)?;
-        let body_len = frame_size as usize - PREFIX;
+        let (frame_size, prefix) = match framing {
+            Framing::Frame => (Self::prefix(c)?, PREFIX),
+            Framing::Body => {
+                bounded("frame body bytes", c.remaining(), MAX_FRAME - PREFIX)?;
+                (c.remaining() as u32, 0)
+            }
+        };
+        let body_len = frame_size as usize - prefix;
         // Keep a short prefix inspectable without ever borrowing a byte
         // from a following frame. Every declared extent must be consumed.
         c.sub_bytes(f.body, body_len.min(c.remaining()), |body| {
@@ -86,7 +121,7 @@ impl ProResFrame {
                 check(&h)?;
                 Ok::<_, ProResError>(h)
             })?;
-            let mut offset = PREFIX + usize::from(header.frame_header_size);
+            let mut offset = prefix + usize::from(header.frame_header_size);
             let mut pictures = Vec::with_capacity(header.order.pictures());
             for index in 0..header.order.pictures() {
                 let picture = body.scope_indexed(f.picture, index as u32, |c| {

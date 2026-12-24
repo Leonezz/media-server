@@ -286,3 +286,53 @@ fn limits_are_checked_before_reserving_a_frame_or_table() {
     assert_eq!(tail.len(), 49);
     assert_eq!(&tail[1..], ONE);
 }
+
+#[test]
+fn bounded_body_has_no_synthetic_prefix_and_all_offsets_start_at_its_first_byte() {
+    use codec_prores::Framing;
+    use wire_codec::{WireDecodeWith, WireInspectWith};
+    let raw = Bytes::from_static(&ONE[8..]);
+    let report = ProResFrame::inspect_bytes_with(raw.clone(), Framing::Body);
+    let frame = report.parsed.unwrap();
+    cover(&report.tree, raw.len());
+    assert_eq!(
+        frame,
+        ProResFrame::decode_with_exact(&raw[..], Framing::Body).unwrap()
+    );
+    assert_eq!(frame.frame_size as usize, raw.len());
+    let slice = &frame.pictures[0].slices[0];
+    assert_eq!(slice.luma.range(), 36..38);
+    assert_eq!(&raw[slice.cr.range()], &ONE[47..]);
+    assert!(report.tree.find_by_path("frame_size").is_none());
+    assert!(report.tree.find_by_path("frame_identifier").is_none());
+    field(&report.tree, "body.header.horizontal_size", 64, 16, 16);
+    field(
+        &report.tree,
+        "body.picture[0].slice[0].quantization_index",
+        248,
+        8,
+        5,
+    );
+    assert!(ProResFrame::decode_exact(raw.clone()).is_err());
+    assert!(ProResFrame::decode_with_exact(ONE, Framing::Body).is_err());
+    for n in 0..raw.len() {
+        let r = ProResFrame::inspect_bytes_with(raw.slice(..n), Framing::Body);
+        let inspect = r.parsed.unwrap_err();
+        let normal = ProResFrame::decode_with_exact(&raw[..n], Framing::Body).unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&inspect),
+            std::mem::discriminant(&normal)
+        );
+        assert!(!r.tree.diagnostics.is_empty(), "{n}");
+    }
+    let mut bad = raw.to_vec();
+    bad[0..2].copy_from_slice(&19u16.to_be_bytes());
+    let r = ProResFrame::inspect_bytes_with(Bytes::from(bad), Framing::Body);
+    assert!(r.parsed.is_err());
+    let range = r
+        .tree
+        .find_by_path("body.header.frame_header_size")
+        .unwrap();
+    assert_eq!(range.span.byte_range(), 0..2);
+    assert_eq!(range.status, NodeStatus::Invalid);
+}

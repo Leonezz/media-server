@@ -294,3 +294,15 @@ fn segmented_component_lookahead_uses_only_the_last_four_bytes() {
         assert!(Coefficients::decode_with_exact(raw, BlockLayout { blocks: n, ..ctx }).is_err());
     }
 }
+
+#[test]
+fn a_body_only_record_decodes_from_physical_component_offsets() {
+    use codec_prores::{Framing, decode::decode_with_framing};
+    let full = decode(Bytes::from_static(FLAT), &mut || false).unwrap();
+    let raw = Bytes::from_static(&FLAT[8..]);
+    let body = decode_with_framing(raw.clone(), Framing::Body, &mut || false).unwrap();
+    assert_eq!((body.y, body.cb, body.cr), (full.y, full.cb, full.cr));
+    assert_eq!(body.frame.header, full.frame.header);
+    assert_eq!(body.frame.pictures[0].slices[0].offset, 30);
+    assert!(decode(raw, &mut || false).is_err());
+}
