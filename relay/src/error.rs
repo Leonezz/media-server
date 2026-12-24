@@ -6,6 +6,7 @@ use dash_client::errors::DashClientError;
 use hls_client::errors::HlsClientError;
 use httpflv_client::errors::HttpFlvClientError;
 use httpfmp4_client::errors::HttpFmp4ClientError;
+use moq_client::errors::MoqClientError;
 use rtmp_client::errors::RtmpClientError;
 use rtsp_client::errors::RtspClientError;
 use stream_center::{errors::StreamCenterError, events::PublishError};
@@ -46,6 +47,10 @@ pub enum RelayError {
     Cmaf(#[from] CmafClientError),
     #[error("WebRTC transfer failed")]
     WebRtc(#[from] WebRtcClientError),
+    #[error("invalid MoQ certificate fingerprint list")]
+    InvalidMoqPins,
+    #[error("MoQ transfer failed")]
+    Moq(#[from] MoqClientError),
     #[error("stream center operation failed")]
     Center(#[from] StreamCenterError),
     #[error("local publication rejected a frame")]
@@ -89,6 +94,8 @@ impl Diagnostic for RelayError {
             Self::Dash(error) => return error.diagnostic(),
             Self::Cmaf(error) => return error.diagnostic(),
             Self::WebRtc(error) => return error.diagnostic(),
+            Self::InvalidMoqPins => reason!("relay.invalid_moq_pins"),
+            Self::Moq(error) => return error.diagnostic(),
             Self::Center(error) | Self::Close(error) => error.reason(),
             Self::Ingress(error) => error.reason(),
             Self::EmptySource => reason!("relay.empty_source"),

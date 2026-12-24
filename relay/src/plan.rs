@@ -3,6 +3,8 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+use moq_client::url::MoqTargetUrl;
+use moq_formats::primitives::TrackNamespace;
 use rtmp_client::url::RtmpTargetUrl;
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, Reason, reason};
@@ -13,6 +15,13 @@ use crate::{
 };
 
 pub const MAX_JOBS: usize = 64;
+
+/// A TCP service and a MoQ UDP socket can legitimately share a port.
+#[derive(Clone, Copy, Debug)]
+pub enum RelayListener {
+    Tcp(SocketAddr),
+    Moq(SocketAddr),
+}
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
@@ -63,6 +72,7 @@ impl Transfer {
     fn remote(&self) -> Remote<'_> {
         match self {
             Self::Pull(pull) => match &pull.remote {
+                Source::Moq(endpoint) => Remote::moq(&endpoint.target),
                 Source::Rtmp(target) => Remote::rtmp(target),
                 Source::Rtsp(target) => Remote::rtsp(target),
                 Source::HttpFlv(url)
@@ -72,6 +82,7 @@ impl Transfer {
                 | Source::Whep(url, _) => Remote::http(url),
             },
             Self::Push(push) => match &push.remote {
+                Destination::Moq(endpoint) => Remote::moq(&endpoint.target),
                 Destination::Rtmp(target) => Remote::rtmp(target),
                 Destination::Rtsp(target) => Remote::rtsp(target),
                 Destination::Cmaf(url, _) | Destination::Whip(url) => Remote::http(url),
@@ -86,6 +97,7 @@ enum Resource<'a> {
     Rtmp(&'a str, &'a str),
     Rtsp(&'a str),
     Http(&'a str),
+    Moq(&'a TrackNamespace),
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -124,6 +136,11 @@ impl<'a> Remote<'a> {
             target.port,
             Resource::Rtsp(target.request_uri.path()),
         )
+    }
+
+    fn moq(target: &'a MoqTargetUrl) -> Self {
+        // Both underlays publish to the same decoded namespace.
+        Self::new(&target.host, target.port, Resource::Moq(&target.namespace))
     }
 
     fn http(url: &'a url::Url) -> Self {
@@ -203,10 +220,18 @@ impl RelayPlan {
 
     /// Reject literal self-dials without performing DNS during validation.
     /// Recheck ephemeral and adopted ports once the host has bound them.
-    pub fn check_listener(&self, addr: SocketAddr) -> Result<(), PlanError> {
+    pub fn check_listener(&self, listener: RelayListener) -> Result<(), PlanError> {
+        let (addr, moq) = match listener {
+            RelayListener::Tcp(addr) => (addr, false),
+            RelayListener::Moq(addr) => (addr, true),
+        };
         for (_, route) in &self.jobs {
-            let Remote { host, port, .. } = route.remote();
-            if port != addr.port() {
+            let Remote {
+                host,
+                port,
+                resource,
+            } = route.remote();
+            if port != addr.port() || matches!(resource, Resource::Moq(_)) != moq {
                 continue;
             }
             let ip = host
@@ -274,15 +299,45 @@ mod tests {
     }
 
     #[test]
+    fn moq_underlays_share_decoded_stream_identity_but_not_tcp_listener_ports() {
+        let raw = "moqt://127.0.0.1:4443/moq/live/camera";
+        let wt = "wt://127.0.0.1:4443/moq/live/%63amera";
+        let push = transfer(false, "origin", raw);
+        let plan = RelayPlan::try_new(vec![("one".into(), push.clone())]).unwrap();
+        let addr = "127.0.0.1:4443".parse().unwrap();
+        plan.check_listener(RelayListener::Tcp(addr)).unwrap();
+        assert_eq!(
+            plan.check_listener(RelayListener::Moq(addr)),
+            Err(PlanError::LocalListener)
+        );
+        for (pull, expected) in [
+            (true, PlanError::Cycle),
+            (false, PlanError::DuplicateTarget),
+        ] {
+            let other = transfer(pull, "origin", wt);
+            assert_eq!(
+                RelayPlan::try_new(vec![("one".into(), push.clone()), ("two".into(), other)])
+                    .unwrap_err(),
+                expected
+            );
+        }
+        let tcp = transfer(true, "other", "rtsp://127.0.0.1:4443/live/camera");
+        RelayPlan::try_new(vec![("tcp".into(), tcp)])
+            .unwrap()
+            .check_listener(RelayListener::Moq(addr))
+            .unwrap();
+    }
+
+    #[test]
     fn reject_self_dials_but_allow_other_nodes_on_the_same_host() {
         for host in ["localhost", "127.0.0.1", "[::1]"] {
             let route = transfer(true, "a", &format!("rtsp://{host}:8554/live/camera"));
             let plan = RelayPlan::try_new(vec![("camera".into(), route)]).unwrap();
             assert!(matches!(
-                plan.check_listener("0.0.0.0:8554".parse().unwrap()),
+                plan.check_listener(RelayListener::Tcp("0.0.0.0:8554".parse().unwrap())),
                 Err(PlanError::LocalListener)
             ));
-            plan.check_listener("127.0.0.1:8555".parse().unwrap())
+            plan.check_listener(RelayListener::Tcp("127.0.0.1:8555".parse().unwrap()))
                 .unwrap();
         }
     }

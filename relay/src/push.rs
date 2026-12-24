@@ -81,6 +81,16 @@ impl Push {
         feedback: mpsc::Sender<Option<String>>,
     ) -> Result<(), RelayError> {
         match &self.remote {
+            Destination::Moq(endpoint) => {
+                let client = endpoint.client();
+                Box::pin(client.push_target(
+                    endpoint.target.clone(),
+                    rx,
+                    Some(controls),
+                    Some(feedback),
+                ))
+                .await?;
+            }
             Destination::Whip(url) => {
                 let client = crate::endpoint::webrtc_client(url, Default::default());
                 Box::pin(client.push_with_keyframe_notify(

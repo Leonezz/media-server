@@ -25,6 +25,9 @@ hls-client = { workspace = true }
 httpflv-client = { workspace = true }
 httpfmp4-client = { workspace = true }
 media-core = { workspace = true }
+moq-client = { workspace = true }
+moq-formats = { workspace = true }
+moq-proto = { workspace = true }
 rtmp-client = { workspace = true }
 rtsp-client = { workspace = true }
 stream-center = { workspace = true }

@@ -148,6 +148,9 @@ url = "rtmp://127.0.0.1:31935/live/out"
 - CMAF 转推须明确设置 `protocol = "cmaf"`，可选 `cmaf_method = "post"`（默认）或 `"put"`。本地源结束后排空分片并等待最终 2xx。上传尚未完成时出现的早期 2xx 视作失败。
 - WebRTC 使用 HTTP(S) 信令。拉流指定 `protocol = "whep"`，可选 `whep_mode = "client-offer"`（默认）或 `"server-offer"`。转推指定 `protocol = "whip"`，自动探测订阅轨道。WHIP 音频只支持 Opus，遇到 AAC 会报告 `webrtc.unsupported_whip_audio` 并停止任务。下游的 PLI/FIR 通过有界通道回传，等待下一帧期间仍可请求关键帧。
 - WebRTC 对回环地址和 `localhost` 使用本机候选地址。其他受信目标会收到从活动网卡收集的 ICE 候选地址，部署时需检查网络可达性和地址披露范围。
+- MoQ 原生 QUIC 使用 `moqt://`、`moq://` 或 `quic://`，默认 UDP 4443。WebTransport 使用 `wt://` 或显式设置 `protocol = "moq-wt"` 的 `https://`，默认 UDP 443。两种传输都按 `/route/app/stream` 解析，禁止把凭据放进 URL。相同主机、端口和解码后命名空间只允许一个转推任务。本机自连检查区分 UDP 和 TCP。
+- MoQ 默认使用系统信任根。自签名端点可以设置 `moq_cert_sha256_hashes`，内容是 1–16 个经可信渠道核对的 64 位十六进制叶证书 SHA-256 指纹。可同时配置轮换前后的指纹。显式空列表或无效值会在启动前拒绝。需要原生鉴权时可在受保护的任务配置里设置 `moq_token`，按类型 0 的 `USE_VALUE` 随命名空间请求发送，限 1–8192 字节且不含控制字符。
+- MoQ 拉流订阅实时目录与轨道。转推可设 `moq_publish_mode = "publish"`（默认逐轨发布）或 `"announce"`（先发布命名空间，再接受订阅）。需要从下游 YAMS 回传关键帧请求时使用 `"announce"`，这样接收端能在自己的视频订阅上发送 `REQUEST_UPDATE`。逐轨发布没有这条订阅通道。
 - RTSP 两个方向都可指定 `rtsp_transport = "tcp"`（默认交错 TCP）、`"udp"`（单播 RTP/RTCP）或 `"udp-fallback-tcp"`（优先 UDP，SETUP 遇到 461 时回退，拉流还处理 UDP 首包超时）。其他协议不接受该字段。RTSP 推送从本次订阅的配置探测轨道，再执行 ANNOUNCE、SETUP、RECORD。
 - 单节点最多 64 个任务，任务配置限制为 256 KiB。ID 允许 1–64 个 ASCII 字母、数字、点、下划线或短横线，作为公开诊断标识，不放密钥。远端 URL 上限 8192 字节。拒绝重复 ID、重复本地拉流发布名、重复远端发布目标以及已知映射构成的环。目标的查询参数不区分发布名。
 - [启动装配](../../yam_server/src/lib.rs)在绑定前检查明确指向本机监听的地址，取得动态或接管端口后再次检查。检查不解析 DNS 别名，也无法判断代理和其他节点内部的路由。静态部署仍需运营方保证全局无环。
@@ -167,6 +170,8 @@ url = "rtmp://127.0.0.1:31935/live/out"
 | `cmaf` | — | 支持 | `https://edge/cmaf/v1/live/camera` |
 | `whep` | 支持 | — | `https://origin/webrtc/v1/whep/live/camera` |
 | `whip` | — | 支持 | `https://edge/webrtc/v1/whip/live/camera` |
+| `moq-quic` | 支持 | 支持 | `moqt://origin:4443/moq/live/camera` |
+| `moq-wt` | 支持 | 支持 | `https://edge:4443/moq/live/camera` |
 
 地址以对端实际入口为准。明文监听使用 `http`，TLS 终止点使用 `https`。任务传递编码后的音视频帧，不替换编码。输入的轨道必须能由输出协议和封装表达。HLS 和 DASH 拉流沿用客户端可读取的清单与分片类型，直播结束后常驻任务会按退避策略重新请求。
 

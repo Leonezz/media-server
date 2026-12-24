@@ -80,7 +80,10 @@ impl Pull {
                     .map_err(|_| RelayError::MediaTimeout)??,
             );
             attempt.bound(publication.id());
-            let supports_feedback = matches!(self.remote, Source::Rtsp(_) | Source::Whep(..));
+            let supports_feedback = matches!(
+                self.remote,
+                Source::Rtsp(_) | Source::Whep(..) | Source::Moq(_)
+            );
             if !supports_feedback {
                 publication.ignore_control();
             }
@@ -113,6 +116,10 @@ impl Pull {
                     .client()
                     .pull_target(target.target.clone(), &mut sink, Some(&mut controls))
                     .await?;
+            }
+            Source::Moq(endpoint) => {
+                let client = endpoint.client();
+                Box::pin(client.pull_target(endpoint.target.clone(), sink, Some(controls))).await?;
             }
             Source::Whep(url, mode) => {
                 let client = crate::endpoint::webrtc_client(url, *mode);

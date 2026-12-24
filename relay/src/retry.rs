@@ -3,6 +3,9 @@ use std::time::Duration;
 use client_utils::errors::ClientUtilsError;
 use httpflv_client::errors::HttpFlvClientError;
 use media_core::delivery::DeliveryError;
+use moq_client::errors::{MoqClientError, PublishFailure};
+use moq_formats::transport::error_codes::RequestErrorCode;
+use moq_proto::{connection_driver::ConnectionClose, errors::MoqProtoError};
 use rtmp_client::errors::RtmpClientError;
 use rtsp_client::errors::RtspClientError;
 use stream_center::{errors::StreamCenterError, events::PublishError};
@@ -46,6 +49,44 @@ fn transport(error: &ClientUtilsError) -> bool {
     }
 }
 
+fn retry_moq(error: &MoqClientError) -> bool {
+    use ConnectionClose as Close;
+    use MoqClientError as Moq;
+    use RequestErrorCode as Request;
+
+    match error {
+        Moq::ClientUtils(error) => transport(error),
+        Moq::Proto(error) => matches!(error.as_ref(),
+            MoqProtoError::ConnectRejected(status) if retry_status(*status)),
+        Moq::RequestRejected { code } => matches!(
+            code,
+            Request::TrackDoesNotExist
+                | Request::GoingAway
+                | Request::TooFarBehind
+                | Request::Timeout
+                | Request::InternalError
+        ),
+        // No generic retry on transport codes. They include rejected
+        // certificates and pin mismatches, as well as protocol violations.
+        Moq::ConnectionClosed(close) => matches!(
+            close,
+            Close::UpstreamEnded
+                | Close::UpstreamFailed
+                | Close::ServerShutdown
+                | Close::Reset
+                | Close::IdleTimeout
+                | Close::SetupTimeout
+                | Close::SendBudget
+        ),
+        Moq::DnsResolution(_)
+        | Moq::NoAddresses
+        | Moq::Socket(_)
+        | Moq::Timeout(_)
+        | Moq::PublishFailed(PublishFailure::QueueFull) => true,
+        _ => false,
+    }
+}
+
 impl RelayError {
     pub(super) fn retryable(&self) -> bool {
         use HttpFlvClientError as Flv;
@@ -59,6 +100,7 @@ impl RelayError {
         use webrtc_client::errors::WebRtcClientError as Rtc;
 
         match self {
+            Self::Moq(error) => retry_moq(error),
             Self::Rtmp(Rtmp::ClientUtils(e))
             | Self::Rtsp(Rtsp::ClientUtils(e))
             | Self::HttpFlv(Flv::ClientUtils(e))
@@ -153,6 +195,25 @@ mod tests {
         assert!(rejected("NetStream.Play.StreamNotFound").retryable());
         assert!(!rejected("NetStream.Play.Rejected").retryable());
         assert!(!RelayError::CloseTimeout.retryable());
+    }
+
+    #[test]
+    fn moq_retries_availability_but_never_credentials_or_tls_failures() {
+        let rejected =
+            |code| RelayError::from(MoqClientError::RequestRejected { code }).retryable();
+        assert!(rejected(RequestErrorCode::TrackDoesNotExist));
+        assert!(!rejected(RequestErrorCode::Unauthorized));
+        assert!(!rejected(RequestErrorCode::ExpiredAuthToken));
+        let closed =
+            |reason| RelayError::from(MoqClientError::ConnectionClosed(reason)).retryable();
+        assert!(closed(ConnectionClose::ServerShutdown));
+        assert!(!closed(ConnectionClose::GrantExpired));
+        assert!(!closed(ConnectionClose::Transport(0x12a)));
+        let connect = |code| {
+            RelayError::from(MoqClientError::from(MoqProtoError::ConnectRejected(code))).retryable()
+        };
+        assert!(connect(503));
+        assert!(!connect(403));
     }
 
     #[test]

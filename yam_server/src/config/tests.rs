@@ -963,3 +963,62 @@ fn whep_offer_mode_only_applies_to_whep() {
     }
     assert!(cfg("whep", "unknown").is_err());
 }
+
+#[test]
+fn moq_relay_options_and_udp_listener_are_checked_before_dialing() {
+    let job = serde_json::json!({
+        "id":"edge", "direction":"push", "app":"live", "stream":"cam",
+        "url":"https://127.0.0.1:4443/moq/live/private-name", "protocol":"moq-wt",
+        "moq_publish_mode":"announce", "moq_token":"private-token",
+        "moq_cert_sha256_hashes":["AB".repeat(32), "ef".repeat(32)]
+    });
+    let cfg = |job: &serde_json::Value, moq: &str| {
+        let raw = serde_json::json!([job]).to_string();
+        load(
+            &[],
+            &[
+                ("YAM_ACCESS_MODE", "local-development"),
+                ("YAM_MOQ_ENABLE", moq),
+                ("YAM_MOQ_PORT", "4443"),
+                ("YAM_HTTP_PORT", "4443"),
+                ("YAM_RELAY_JOBS", &raw),
+            ],
+        )
+    };
+    cfg(&job, "false").unwrap().validate().unwrap();
+    let err = cfg(&job, "true").unwrap().validate().unwrap_err();
+    assert!(err.public_message().contains("relay.local_listener"));
+    assert!(!format!("{err:?} {}", err.public_message()).contains("private-"));
+    let mut raw = job.clone();
+    raw["url"] = "moqt://127.0.0.1/moq/live/cam".into();
+    raw["protocol"] = "moq-quic".into();
+    raw["moq_publish_mode"] = "publish".into();
+    cfg(&raw, "false").unwrap().validate().unwrap();
+    for (key, value) in [
+        ("direction", serde_json::json!("pull")),
+        ("protocol", serde_json::json!("moq-quic")),
+        ("protocol", serde_json::json!("whip")),
+        ("moq_publish_mode", serde_json::json!("invalid")),
+        ("moq_token", serde_json::json!("")),
+        ("moq_token", serde_json::json!("x".repeat(8193))),
+        ("moq_cert_sha256_hashes", serde_json::json!([])),
+        (
+            "moq_cert_sha256_hashes",
+            serde_json::json!(["00".repeat(32), "gg".repeat(32)]),
+        ),
+        (
+            "moq_cert_sha256_hashes",
+            serde_json::json!(["ab".repeat(31)]),
+        ),
+        (
+            "moq_cert_sha256_hashes",
+            serde_json::json!(vec!["ab".repeat(32); 17]),
+        ),
+    ] {
+        let mut invalid = job.clone();
+        invalid[key] = value;
+        let err = rejected(cfg(&invalid, "false"));
+        assert!(err.public_message().contains("relay.jobs"));
+        assert!(!format!("{err:?} {}", err.public_message()).contains("private-"));
+    }
+}

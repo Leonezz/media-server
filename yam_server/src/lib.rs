@@ -7,7 +7,7 @@ use http_server::{
 use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
 use stream_center::stream_center::StreamCenter;
-use stream_relay::RelayService;
+use stream_relay::{RelayListener, RelayService};
 use tokio::{
     net::TcpListener,
     signal,
@@ -222,21 +222,24 @@ impl Application {
             .into_iter()
             .flatten()
         {
-            config.check_relay_listener(
+            config.check_relay_listener(RelayListener::Tcp(
                 listener
                     .local_addr()
                     .map_err(|error| AppError::service("TCP", "local_address", error))?,
-            )?;
+            ))?;
         }
         let moq = if let Some(cfg) = config.moq() {
             let startup = CancellationToken::new();
-            Some(
-                moq_server::server::MoqServer::new(cfg.clone(), tx.clone(), auth.clone())
-                    .with_observability(obs_hub.clone())
-                    .prepare(&startup)
-                    .await
-                    .map_err(|error| AppError::service("MoQ", "prepare", error))?,
-            )
+            let server = moq_server::server::MoqServer::new(cfg.clone(), tx.clone(), auth.clone())
+                .with_observability(obs_hub.clone())
+                .prepare(&startup)
+                .await
+                .map_err(|error| AppError::service("MoQ", "prepare", error))?;
+            config.check_relay_listener(RelayListener::Moq(SocketAddr::new(
+                cfg.address,
+                server.bound_port(),
+            )))?;
+            Some(server)
         } else {
             None
         };

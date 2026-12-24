@@ -263,7 +263,18 @@ impl<T: WireTap> MoqClient<T> {
         sink: S,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
     ) -> MoqClientResult<MoqSessionReport> {
-        self.pull_loop(url, sink, control_rx).await
+        self.pull_target(MoqTargetUrl::parse(url)?, sink, control_rx)
+            .await
+    }
+
+    /// Subscribe to the namespace in an already parsed endpoint.
+    pub async fn pull_target<S: FrameSink>(
+        &self,
+        target: MoqTargetUrl,
+        sink: S,
+        control_rx: Option<mpsc::Receiver<ClientControl>>,
+    ) -> MoqClientResult<MoqSessionReport> {
+        self.pull_loop(target, sink, control_rx).await
     }
 
     pub async fn pull_with_moq_control<S: FrameSink>(
@@ -272,7 +283,8 @@ impl<T: WireTap> MoqClient<T> {
         sink: S,
         control_rx: Option<mpsc::Receiver<MoqControl>>,
     ) -> MoqClientResult<MoqSessionReport> {
-        self.pull_loop(url, sink, control_rx).await
+        self.pull_loop(MoqTargetUrl::parse(url)?, sink, control_rx)
+            .await
     }
 
     fn setup_deadline(&self) -> MoqClientResult<Instant> {
@@ -292,11 +304,10 @@ impl<T: WireTap> MoqClient<T> {
 
     async fn pull_loop<S: FrameSink, C: Into<MoqControl> + Send>(
         &self,
-        url: &str,
+        target: MoqTargetUrl,
         sink: S,
         mut control_rx: Option<mpsc::Receiver<C>>,
     ) -> MoqClientResult<MoqSessionReport> {
-        let target = MoqTargetUrl::parse(url)?;
         let setup_deadline = self.setup_deadline()?;
         let delivery =
             DeliveryDriver::new(sink, self.config.session.delivery, self.config.want_video)?;
@@ -385,10 +396,26 @@ impl<T: WireTap> MoqClient<T> {
         &self,
         url: &str,
         frame_rx: mpsc::Receiver<MediaFrame>,
+        control_rx: Option<mpsc::Receiver<ClientControl>>,
+        keyframe_req_tx: Option<mpsc::Sender<Option<String>>>,
+    ) -> MoqClientResult<MoqSessionReport> {
+        self.push_target(
+            MoqTargetUrl::parse(url)?,
+            frame_rx,
+            control_rx,
+            keyframe_req_tx,
+        )
+        .await
+    }
+
+    /// Publish using the exact namespace and transport path checked before dialing.
+    pub async fn push_target(
+        &self,
+        target: MoqTargetUrl,
+        frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
         keyframe_req_tx: Option<mpsc::Sender<Option<String>>>,
     ) -> MoqClientResult<MoqSessionReport> {
-        let target = MoqTargetUrl::parse(url)?;
         let setup_deadline = self.setup_deadline()?;
         let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::Push {
