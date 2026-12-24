@@ -41,40 +41,34 @@ fn check(
     depth: u8,
 ) {
     assert_eq!(
-        (frame.width, frame.height, frame.source_bit_depth),
+        (frame.width(), frame.height(), frame.source_bit_depth()),
         (width, height, depth)
     );
-    assert_eq!(frame.layout, PlaneLayout::Yuv420);
+    assert_eq!(frame.layout(), PlaneLayout::Yuv420);
     let n = (width * height) as usize;
     let step = if depth == 8 { 1 } else { 2 };
     let mut expected = bytes[index * n * 3 / 2 * step..][..n * 3 / 2 * step]
         .chunks_exact(step)
         .map(|pair| {
             if step == 1 {
-                pair[0]
+                u16::from(pair[0])
             } else {
-                (u16::from_le_bytes([pair[0], pair[1]]) >> (depth - 8)) as u8
+                u16::from_le_bytes([pair[0], pair[1]])
             }
         });
-    for (data, size) in [
-        (&frame.y_plane, n),
-        (&frame.u_plane, n / 4),
-        (&frame.v_plane, n / 4),
-    ] {
-        assert_eq!(data.len(), size);
+    let mut last = [0; 3];
+    for (c, size) in Component::ALL.into_iter().zip([n, n / 4, n / 4]) {
+        let mut samples = frame.planes.samples(c);
+        assert_eq!(samples.len(), size);
+        last[c as usize] = samples.next_back().unwrap();
         assert!(
-            data.iter().copied().eq(expected.by_ref().take(size)),
-            "frame {index}, depth {depth}"
+            samples
+                .chain([last[c as usize]])
+                .eq(expected.by_ref().take(size)),
+            "frame {index}, depth {depth}, {c:?}"
         );
     }
-    assert_eq!(
-        frame.yuv_at(width - 1, height - 1),
-        Some([
-            frame.y_plane[n - 1],
-            frame.u_plane[n / 4 - 1],
-            frame.v_plane[n / 4 - 1]
-        ])
-    );
+    assert_eq!(frame.yuv_at(width - 1, height - 1), Some(last));
 }
 #[test]
 fn previews_and_thumbnails_match_all_displays_after_random_access() {
@@ -189,8 +183,8 @@ fn native(data: &'static [u8], planes: &[u8], frames: std::ops::Range<u32>) {
         let frame = ready(c.decode_frame(&s, FrameId(i)));
         let map = frame.blocks.as_ref().unwrap();
         let probe = map.regions().unwrap();
-        let n = (frame.width * frame.height) as usize;
-        let depth = frame.source_bit_depth;
+        let n = (frame.width() * frame.height()) as usize;
+        let depth = frame.source_bit_depth();
         for component in Component::ALL {
             let step = if component == Component::Y { 1 } else { 2 };
             let offset = match component {
@@ -198,8 +192,8 @@ fn native(data: &'static [u8], planes: &[u8], frames: std::ops::Range<u32>) {
                 Component::Cb => n,
                 Component::Cr => n + n / 4,
             };
-            for y in 0..frame.height / step {
-                for x in 0..frame.width / step {
+            for y in 0..frame.height() / step {
+                for x in 0..frame.width() / step {
                     let point = (x * step, y * step);
                     let tr = probe.sample(point, component).unwrap_or_else(|e| {
                         panic!(
@@ -216,7 +210,7 @@ fn native(data: &'static [u8], planes: &[u8], frames: std::ops::Range<u32>) {
                     let r = b.rect;
                     let j = tr.selected;
                     let raw =
-                        i as usize * n * 3 / 2 + offset + (y * (frame.width / step) + x) as usize;
+                        i as usize * n * 3 / 2 + offset + (y * (frame.width() / step) + x) as usize;
                     assert_eq!(b.rect.y + j as u32 / r.width, y);
                     assert_eq!(
                         (i32::from(b.predictor[j]) + b.residual[j]).clamp(0, (1 << depth) - 1),
@@ -554,17 +548,15 @@ fn cancellation_and_damage_discard_advanced_state_and_recover_at_a_key() {
 // FNV-1a of the displayed planes from dav1d, after shifting to 8-bit
 // precision. Check each plane independently to catch UV order and stride.
 fn check_preview(frame: &DecodedVideoFrame, layout: PlaneLayout, expected: [u64; 3]) {
-    assert_eq!(frame.layout, layout);
-    for (component, plane) in
-        Component::ALL
-            .into_iter()
-            .zip([&frame.y_plane, &frame.u_plane, &frame.v_plane])
-    {
+    assert_eq!(frame.layout(), layout);
+    for component in Component::ALL {
+        let plane = frame.planes.samples(component);
         let (width, height) = layout
-            .dimensions(component, (frame.width, frame.height))
+            .dimensions(component, (frame.width(), frame.height()))
             .unwrap();
         assert_eq!(plane.len(), (width * height) as usize);
-        let hash = plane.iter().fold(0xcbf29ce484222325u64, |hash, &byte| {
+        let hash = plane.fold(0xcbf29ce484222325u64, |hash, sample| {
+            let byte = sample >> (frame.source_bit_depth() - 8);
             (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
         });
         assert_eq!(hash, expected[component as usize], "{component:?}");
@@ -584,7 +576,11 @@ fn high_444_preserves_native_coordinates_and_wire_positions() {
     let thumb = ready(c.decode_thumbnail(&s, id, || false));
     for display in [&frame, &thumb] {
         assert_eq!(
-            (display.width, display.height, display.source_bit_depth),
+            (
+                display.width(),
+                display.height(),
+                display.source_bit_depth()
+            ),
             (34, 26, 8)
         );
         check_preview(
@@ -667,10 +663,13 @@ fn native_monochrome_and_identity_keep_their_actual_planes_across_configuration_
         let id = FrameId(index);
         assert!(c.supports_thumbnail(&s, id));
         let frame = ready(c.decode_frame(&s, id));
-        assert_eq!(frame.layout, PlaneLayout::Monochrome);
-        assert_eq!(frame.source_bit_depth, depth);
-        assert_eq!(frame.y_plane, vec![81; 16 * 16]);
-        assert!(frame.u_plane.is_empty() && frame.v_plane.is_empty());
+        assert_eq!(frame.layout(), PlaneLayout::Monochrome);
+        assert_eq!(frame.source_bit_depth(), depth);
+        assert!(frame.planes.samples(Component::Y).eq([value; 16 * 16]));
+        assert!(
+            frame.planes.samples(Component::Cb).len() == 0
+                && frame.planes.samples(Component::Cr).len() == 0
+        );
         assert_eq!(frame.component_at(Component::Cb, 15, 15), None);
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
         assert_eq!(probe.plane_layout(), PlaneLayout::Monochrome);
@@ -687,7 +686,7 @@ fn native_monochrome_and_identity_keep_their_actual_planes_across_configuration_
     }
     let rgb = ready(c.decode_frame(&s, FrameId(1)));
     assert_eq!(
-        (rgb.layout, rgb.matrix),
+        (rgb.layout(), rgb.matrix),
         (PlaneLayout::Yuv444, YuvMatrix::Identity)
     );
     assert_eq!(rgb.yuv_at(15, 15), Some([81, 90, 240]));
@@ -703,7 +702,7 @@ fn professional_422_preserves_vertical_coordinates_through_cfl_superres_and_moti
     let mut c = playback().video();
     let frame = ready(c.decode_frame(&s, FrameId(0)));
     assert_eq!(
-        (frame.width, frame.height, frame.source_bit_depth),
+        (frame.width(), frame.height(), frame.source_bit_depth()),
         (160, 144, 10)
     );
     check_preview(
@@ -769,7 +768,7 @@ fn grain_is_measured_on_the_actual_display_plane() {
     ] {
         let s = ivf(&[key]);
         let frame = ready(playback().video().decode_frame(&s, FrameId(0)));
-        assert_eq!(frame.layout, layout);
+        assert_eq!(frame.layout(), layout);
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
         for (component, expected) in Component::ALL.into_iter().zip(values) {
             let trace = probe.sample((67, 49), component).unwrap();
@@ -778,10 +777,7 @@ fn grain_is_measured_on_the_actual_display_plane() {
                 "Film grain · display only"
             );
             assert_eq!(final_sample(&trace), expected);
-            assert_eq!(
-                frame.component_at(component, 67, 49),
-                Some((expected >> (frame.source_bit_depth - 8)) as u8)
-            );
+            assert_eq!(frame.component_at(component, 67, 49), Some(expected));
         }
     }
 }
@@ -1213,7 +1209,7 @@ fn check_origin(
     use wire_codec::{BitHit, BitPos, InspectFocus};
     let map = frame.blocks.as_ref().unwrap();
     let probe = map.regions().unwrap();
-    assert!(probe.origin((frame.width, 0)).is_none());
+    assert!(probe.origin((frame.width(), 0)).is_none());
     let origin = probe.origin(point).unwrap();
     assert_eq!(origin.bits, expected);
     assert_eq!(map.region_at(point.0, point.1).unwrap().unit, Some(owner));

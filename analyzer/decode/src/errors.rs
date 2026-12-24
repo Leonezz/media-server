@@ -20,6 +20,9 @@ pub(crate) enum VideoIssue {
     Propagated(u32),
     #[error("No picture decoder for {codec} {kind}. Bitstream inspection is available.")]
     Unsupported { codec: String, kind: &'static str },
+    #[context(from = analyzer_playback::PlaneError, diagnostic)]
+    #[error("Could not copy visible video samples")]
+    Planes,
     #[context(from = AnalyzerError, diagnostic)]
     #[error("Video sample data unavailable")]
     Data,
@@ -126,6 +129,7 @@ impl Diagnostic for VideoIssue {
             Self::Corrupted => reason!("video.corrupted"),
             Self::Propagated(gop) => reason!("video.propagated", gop = *gop),
             Self::Unsupported { .. } => reason!("video.unsupported"),
+            Self::Planes(source) => source.diagnostic_or("video.planes"),
             Self::Data(source) => source.diagnostic_or("video.data"),
             Self::Index(source) => source.diagnostic_or("video.index"),
             Self::Avc(source) => reason!(avc_failure(source).0),

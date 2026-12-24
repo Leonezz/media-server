@@ -6,7 +6,7 @@ use analyzer_core::{
     ReferenceTarget, SliceKind,
 };
 use analyzer_inputs::DecoderParameters;
-use analyzer_playback::{DecodedVideoFrame, PlaneLayout, YuvMatrix};
+use analyzer_playback::{DecodedVideoFrame, PlaneLayout, VideoPlanes, YuvMatrix};
 use codec_hevc::{
     decode::{AccessUnit, Capture, DecodeError, DecodedPicture, Decoder, Inspection, Segment},
     picture::ReferenceTarget as Target,
@@ -237,40 +237,33 @@ pub(super) fn preview(
 ) -> Result<DecodedVideoFrame, VideoIssue> {
     let image = decoded.image;
     let depth = image.bit_depth;
-    let mut data: [Vec<u8>; 3] = Default::default();
-    for (c, out) in data.iter_mut().take(image.component_count()).enumerate() {
-        let crop = image.component_crop(c);
-        out.reserve_exact(crop.width * crop.height);
-        for y in crop.y..crop.y + crop.height {
-            if y.is_multiple_of(32) && cancelled() {
-                return Err(VideoIssue::Cancelled);
-            }
-            let start = y * image.stride(c) + crop.x;
-            out.extend(
-                image.planes[c][start..start + crop.width]
-                    .iter()
-                    .map(|v| (v >> (depth - 8)) as u8),
-            );
-        }
-    }
-    let [y_plane, u_plane, v_plane] = data;
     // Preserve the existing BT.709 fallback for an unspecified matrix.
     let matrix = image.matrix_coeffs.filter(|&v| v != 2).unwrap_or(1);
     let (sub_w, sub_h) = image.chroma_format.sub_width_height_c(false);
+    let layout = PlaneLayout::from_subsampling(!image.has_chroma(), sub_w == 2, sub_h == 2);
+    let planes = VideoPlanes::try_from_rows(
+        (image.crop.width as u32, image.crop.height as u32),
+        layout,
+        depth,
+        |component| {
+            let c = component as usize;
+            let crop = image.component_crop(c);
+            let image = &image;
+            (crop.y..crop.y + crop.height).map(move |y| {
+                let start = y * image.stride(c) + crop.x;
+                &image.planes[c][start..start + crop.width]
+            })
+        },
+        cancelled,
+    )?;
     Ok(DecodedVideoFrame {
-        width: image.crop.width as u32,
-        height: image.crop.height as u32,
-        layout: PlaneLayout::from_subsampling(!image.has_chroma(), sub_w == 2, sub_h == 2),
+        planes,
         matrix: YuvMatrix::from_cicp(matrix, image.full_range),
-        source_bit_depth: depth,
         blocks: decoded.blocks.map(HevcBlockMap::new).map(|map| {
             let geometry = map.picture_geometry();
             crate::blocks::indexed(map, geometry, session, frame.id)
         }),
         block_error: None,
-        y_plane,
-        u_plane,
-        v_plane,
         pts_ms: frame.pts_ms,
         label: format!("{} (HEVC, {}-bit)", frame.summary, depth),
     })

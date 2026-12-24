@@ -146,6 +146,36 @@ fn compare_conditional_syntax_uses_paths_with_independent_origins() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn native_comparisons_catch_low_bit_changes_and_decline_mixed_units() {
+    let ten = "../decode/tests/vp9-10.ivf";
+    let twelve = "../decode/tests/vp9-12.ivf";
+    let compare = |right| {
+        report(&[
+            "compare",
+            "frames",
+            ten,
+            right,
+            "--left-record",
+            "0",
+            "--right-record",
+            "1",
+        ])
+    };
+    let r = compare(ten);
+    assert_eq!(r["data"]["native_comparison"], "sample_codes");
+    let y = &r["data"]["rows"][0];
+    // First two 66×50 luma planes in the FFmpeg raw yuv420p10le fixture.
+    assert_eq!(y["difference"]["changed"], 56);
+    assert_eq!(y["native_difference"]["changed"], 97);
+    assert_eq!(y["native_difference"]["max_abs"], 23.);
+    let mixed = compare(twelve);
+    assert_eq!(mixed["data"]["native_comparison"], "bit_depth_mismatch");
+    assert!(mixed["data"]["rows"][0]["native_difference"].is_null());
+    assert_eq!(mixed["data"]["rows"][0]["difference"]["samples"], 3300);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn decoded_comparisons_measure_each_plane_and_never_resample() {
     let r = report(&[
         "compare",

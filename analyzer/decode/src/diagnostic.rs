@@ -153,17 +153,19 @@ fn synthesize_yuv420_test_frame(
         }
     }
 
+    let samples = [y_plane, u_plane, v_plane];
     DecodedVideoFrame {
-        layout: analyzer_playback::PlaneLayout::Yuv420,
+        planes: analyzer_playback::VideoPlanes::try_from_rows(
+            (W, H),
+            analyzer_playback::PlaneLayout::Yuv420,
+            8,
+            |c| samples[c as usize].chunks_exact(if c as usize == 0 { w } else { uv_w }),
+            || false,
+        )
+        .unwrap(),
         blocks: None,
         block_error: None,
         matrix: analyzer_playback::frame::YuvMatrix::Bt709,
-        source_bit_depth: 8,
-        width: W,
-        height: H,
-        y_plane,
-        u_plane,
-        v_plane,
         pts_ms,
         label: label.to_owned(),
     }

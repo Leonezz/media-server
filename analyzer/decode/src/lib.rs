@@ -11,6 +11,9 @@ mod diagnostic;
 pub mod errors;
 mod filters;
 mod mp3;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_planes;
 pub use analyzer_playback::{frame, spectrum, traits};
 mod hevc;
 mod opus;
@@ -217,14 +220,7 @@ mod tests {
                 assert!(thumbnail.blocks.is_none());
                 for image in [preview, thumbnail] {
                     assert_eq!(image.pts_ms, s.frames[index as usize].pts_ms);
-                    assert!(
-                        image
-                            .y_plane
-                            .iter()
-                            .chain(&image.u_plane)
-                            .chain(&image.v_plane)
-                            .eq(expected)
-                    );
+                    assert!(image.planes.as_u8().unwrap().iter().flatten().eq(expected));
                 }
                 assert_eq!(
                     cursor.scan_pictures(s, id, || false).unwrap().unwrap(),
@@ -254,7 +250,7 @@ mod tests {
 
         let rgba = frame.to_rgba(ChannelView::LumaY);
         let bgra = frame.to_bgra(ChannelView::Rgb);
-        assert_eq!(rgba.len(), (frame.width * frame.height * 4) as usize);
+        assert_eq!(rgba.len(), (frame.width() * frame.height() * 4) as usize);
         assert_eq!(bgra.len(), rgba.len());
 
         let rgba_rgb = frame.to_rgba(ChannelView::ChromaV);
@@ -264,7 +260,7 @@ mod tests {
 
         let hist = frame.yuv_histogram();
         let sum_y: u32 = hist.y_bins.iter().sum();
-        assert_eq!(sum_y, frame.width * frame.height);
+        assert_eq!(sum_y, frame.width() * frame.height());
     }
 
     #[test]
@@ -337,7 +333,7 @@ mod tests {
             panic!("expected Ready real H.264 IDR decode");
         };
         assert_eq!(
-            (first_decoded.width, first_decoded.height),
+            (first_decoded.width(), first_decoded.height()),
             (W as u32, H as u32)
         );
         let p0 = first_decoded.probe_pixel(80, 48).unwrap();
@@ -374,7 +370,7 @@ mod tests {
             let DecodeState::Ready(frame) = decoder.decode_frame(&session, key.id) else {
                 panic!("expected picture for keyframe {}", key.id.0);
             };
-            assert_eq!((frame.width, frame.height), dimensions);
+            assert_eq!((frame.width(), frame.height()), dimensions);
             let map = frame.blocks.expect("macroblocks for current SPS");
             assert!(map.at(dimensions.0 - 1, dimensions.1 - 1).is_some());
             assert!(map.at(dimensions.0, 0).is_none());
@@ -433,7 +429,7 @@ mod tests {
         let DecodeState::Ready(f0) = hybrid.decode_frame(&session, first_idr.id) else {
             panic!("expected Ready decode for real AVC demo IDR");
         };
-        assert_eq!((f0.width, f0.height), (320, 192));
+        assert_eq!((f0.width(), f0.height()), (320, 192));
         assert!(f0.label.contains("H.264"), "label: {}", f0.label);
 
         let DecodeState::Ready(fp) = hybrid.decode_frame(&session, first_clean_p.id) else {
@@ -523,8 +519,8 @@ mod tests {
         let decoded = decoder.decode_frame(&capture, FrameId(0));
         assert_eq!(capture.frames[0].packet_ids.len(), 3);
         assert_eq!(
-            decoded.frame().unwrap().y_plane,
-            original.frame().unwrap().y_plane
+            decoded.frame().unwrap().planes,
+            original.frame().unwrap().planes
         );
 
         let stack = capture.resolve_lineage(analyzer_core::EntityAnchor::Frame(FrameId(0)));
@@ -841,8 +837,11 @@ mod tests {
                 ] {
                     if same {
                         let picture = result.frame().unwrap();
-                        assert_eq!(picture.y_plane[..32 * 64], [80; 32 * 64]);
-                        assert_eq!(picture.y_plane[32 * 64..], [160; 32 * 64]);
+                        assert_eq!(picture.planes.as_u8().unwrap()[0][..32 * 64], [80; 32 * 64]);
+                        assert_eq!(
+                            picture.planes.as_u8().unwrap()[0][32 * 64..],
+                            [160; 32 * 64]
+                        );
                     } else {
                         assert!(
                             matches!(result, DecodeState::Undecodable { missing_prereq, .. }

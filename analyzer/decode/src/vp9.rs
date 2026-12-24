@@ -7,7 +7,7 @@ use analyzer_core::{
     presentation::{ActionKind, DecodeAction, PictureId},
 };
 use analyzer_playback::{
-    BlockMap, DecodedVideoFrame, FrameError, PlaneLayout,
+    BlockMap, DecodedVideoFrame, FrameError, PlaneLayout, VideoPlanes,
     frame::YuvMatrix,
     regions::{PictureUse, PictureUses},
 };
@@ -316,7 +316,8 @@ impl Vp9Decoder {
                             &read.frame,
                             config.as_ref(),
                             observation.take(),
-                        ));
+                            stop,
+                        )?);
                         return Ok(actions.peek().is_none());
                     }
                 }
@@ -332,26 +333,24 @@ fn preview(
     frame: &Frame,
     config: Option<&VpCodecConfigurationRecord>,
     map: Option<Map>,
-) -> DecodedVideoFrame {
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<DecodedVideoFrame, VideoIssue> {
     let color = frame.color;
     let depth = color.bit_depth.as_u8();
-    let plane = |p: usize| {
-        let p = &frame.planes[p];
-        let mut out = Vec::with_capacity(p.width * p.height);
-        for row in p.visible() {
-            out.extend(row.iter().map(|v| (v >> (depth - 8)) as u8));
-        }
-        out
-    };
     let matrix = match color.color_space {
         Vp9ColorSpace::Unknown => config.map_or(2, |c| c.matrix_coefficients.as_u8()),
         space => space.to_cicp_triplet().2.as_u8(),
     };
-    DecodedVideoFrame {
-        layout: plane_layout(color),
+    Ok(DecodedVideoFrame {
+        planes: VideoPlanes::try_from_rows(
+            (frame.width as u32, frame.height as u32),
+            plane_layout(color),
+            depth,
+            |c| frame.planes[c as usize].visible(),
+            cancelled,
+        )?,
         blocks: map.map(BlockMap::new),
         block_error: None,
-        source_bit_depth: depth,
         matrix: YuvMatrix::from_cicp(
             matrix,
             color.color_space == Vp9ColorSpace::Srgb
@@ -359,12 +358,7 @@ fn preview(
                     c.video_full_range_flag
                 }),
         ),
-        width: frame.width as u32,
-        height: frame.height as u32,
-        y_plane: plane(0),
-        u_plane: plane(1),
-        v_plane: plane(2),
         pts_ms: record.pts_ms,
         label: format!("{} (VP9)", record.summary),
-    }
+    })
 }

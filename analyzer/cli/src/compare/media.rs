@@ -59,30 +59,34 @@ pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError
     };
     let a = frame(s.left, ids.left)?;
     let b = frame(s.right, ids.right)?;
-    if (a.width, a.height, a.layout, a.matrix) != (b.width, b.height, b.layout, b.matrix) {
+    if (a.width(), a.height(), a.layout(), a.matrix)
+        != (b.width(), b.height(), b.layout(), b.matrix)
+    {
         return Err(ProbeError::Unavailable(
             "video geometry, plane layout or color matrix differs",
         ));
     }
     let mut rows = Vec::new();
-    for (component, left, right) in [
-        (Component::Y, &a.y_plane, &b.y_plane),
-        (Component::Cb, &a.u_plane, &b.u_plane),
-        (Component::Cr, &a.v_plane, &b.v_plane),
-    ] {
-        let Some((w, h)) = a.layout.dimensions(component, (a.width, a.height)) else {
+    let da = a.source_bit_depth();
+    let db = b.source_bit_depth();
+    for component in Component::ALL {
+        let Some((w, h)) = a.layout().dimensions(component, (a.width(), a.height())) else {
             continue;
         };
-        if left.len() != right.len() || left.len() as u64 != u64::from(w) * u64::from(h) {
-            return Err(ProbeError::Unavailable("incomplete preview planes"));
-        }
-        let stats = offsets(
-            left.iter()
-                .zip(right)
-                .map(|(&x, &y)| f64::from(y) - f64::from(x)),
-        )?;
+        // Preserve the v1 preview statistics. Only like-depth codes have a
+        // common unit. Comparing unlike depths would invent a scale factor.
+        let pairs = || a.planes.samples(component).zip(b.planes.samples(component));
+        let preview =
+            offsets(pairs().map(|(x, y)| f64::from(y >> (db - 8)) - f64::from(x >> (da - 8))))?;
+        let native = if da != db {
+            Value::Null
+        } else if da == 8 {
+            preview.clone()
+        } else {
+            offsets(pairs().map(|(x, y)| f64::from(y) - f64::from(x)))?
+        };
         rows.push(
-            json!({"plane":a.component_name(component),"width":w,"height":h,"difference":stats}),
+            json!({"plane":a.component_name(component),"width":w,"height":h,"difference":preview,"native_difference":native}),
         );
     }
     Ok(Report::new(
@@ -90,8 +94,9 @@ pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError
         Some(s.left),
         ids.selection(),
         json!({
-        "measurement":"preview_u8","layout":a.layout,"matrix":format!("{:?}",a.matrix),
-        "left_bit_depth":a.source_bit_depth,"right_bit_depth":b.source_bit_depth,"rows":rows}),
+        "measurement":"preview_u8","layout":a.layout(),"matrix":format!("{:?}",a.matrix),
+        "left_bit_depth":da,"right_bit_depth":db,"rows":rows,
+        "native_comparison":if da == db { "sample_codes" } else { "bit_depth_mismatch" }}),
     ))
 }
 

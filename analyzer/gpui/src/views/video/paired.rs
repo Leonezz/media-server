@@ -131,6 +131,9 @@ pub(super) fn render(
         VideoComparison::Pinned(pinned) => {
             let point = available.and_then(|frame| {
                 let (x, y) = locked.ok_or(t!("pair_select"))?;
+                if frame.source_bit_depth() != current.source_bit_depth() || frame.matrix != current.matrix {
+                    return Err(t!("pair_format_mismatch"));
+                }
                 let target = frame.probe_pixel(x, y).ok_or(t!("pair_outside_pin"))?;
                 let sample = current.probe_pixel(x, y).ok_or(t!("pair_outside_current"))?;
                 Ok((
@@ -139,7 +142,7 @@ pub(super) fn render(
                         y_quarters: i64::from(y) * 4,
                         region: ReferenceRegion::Visible,
                     },
-                    t!("pair_delta", luma = target.luma_y, delta = i16::from(sample.luma_y) - i16::from(target.luma_y) : {:+}).into_owned(),
+                    t!("pair_delta", plane = frame.component_name(analyzer_playback::reconstruction::Component::Y), luma = target.luma_y, delta = i32::from(sample.luma_y) - i32::from(target.luma_y) : {:+}).into_owned(),
                 ))
             });
             let (marker, detail) = match point {
@@ -188,7 +191,7 @@ pub(super) fn render(
             };
             let sample = marker.and_then(|point| {
                 let frame = state?.frame()?;
-                point.nearest_sample(frame.width, frame.height)
+                point.nearest_sample(frame.width(), frame.height())
             });
             let action = if sample.is_some() {
                 t!("pair_source")
@@ -259,7 +262,7 @@ pub(super) fn render(
         .border_color(gpui::white().opacity(0.18))
         .overflow_hidden();
     if let (Some(frame), Some(img)) = (state.and_then(DecodeState::frame), pair.image.cloned()) {
-        let dims = (frame.width, frame.height);
+        let dims = (frame.width(), frame.height());
         let marker = projected;
         right = right.child(
             canvas(

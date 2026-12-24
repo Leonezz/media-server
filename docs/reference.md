@@ -290,7 +290,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./target/release/yams-probe tui --demo --record 8 --view audio
 ```
 
-- 视频面板用 `g` 输入 `pixel:326,325`，按方向键逐点移动，`c` 回到中心，`p` 切换分量。字符预览使用 8 位显示值。按 `r` 请求原始采样和预测过程，再按一次取消或收起。按 `s` 可沿有效来源回到语法树，没有位范围时只定位到编码单元或记录。
+- 视频面板用 `g` 输入 `pixel:326,325`，按方向键逐点移动，`c` 回到中心，`p` 切换分量。字符预览按原始位深映射灰阶，光标处显示原始分量值。按 `r` 请求重建证据和预测过程，再按一次取消或收起。按 `s` 可沿有效来源回到语法树，没有位范围时只定位到编码单元或记录。
 - 用 `Tab` 进入参考图面板，左右换切片，上下选参考项。第一次 `Enter` 选中配对，再按一次跟到参考图。候选列表和实际使用量分别显示，缺少观测时保留未知状态。
 - 音频面板用 `g` 输入 `sample:912,0`，定位到当前记录中通道 0 的第 912 号采样。左右移动，切换通道用上下键。`w` 切换波形和频谱，`+`、`-` 缩放窗口。详情面板用左右键选择来源，`Enter` 追到对应的编码字段。音频记录可能依赖之前的编码数据。
 
@@ -385,7 +385,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe video trace train-passage.mp4 --record 453 --xy 326,325 --depth 2 --format json
 ```
 
-- `--xy` 是可见亮度平面上的零基坐标。预览和 PNG 为 8 位，`native` 保留解码器的原始分量精度。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。
+- `--xy` 是可见亮度平面上的零基坐标。`samples` 给出可见画面的原位深分量值，`native` 提供已捕获的重建证据。`preview` 保留分量的高 8 位，RGB 和 PNG 由原位深样本转换到 8 位。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。64 个区间共用相同的高 6 位索引，`native_bin_width` 给出原位深下的区间宽度，`bin_width` 给出 8 位预览下的宽度。
 - `--mode candidates` 读取 AVC / HEVC 的参考列表。用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
 - VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
 - 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。损坏的图像可能仍有可用预览。`video frame --require-complete` 会报告损坏并跳过 PNG 写入，`data.written` 为 `false`，退出码为 5。
@@ -442,7 +442,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - `streams` 按媒体种类和出现顺序并排显示轨道属性。多轨文件可显式指定 `--left-track` 和 `--right-track`。`--left-init` 和 `--right-init` 各自提供初始化分片。
 - `timing` 在同类媒体中按 PTS、DTS 或实际到达时间找最近记录，偏差为右侧减左侧，单位为微秒。等距时取记录号较小者。不会自动平移两份文件的时间原点。超过 `--tolerance` 的行保留偏差并标为未匹配。无时钟的输入可选 `--align record` 按相同全局记录号精确匹配。
 - `fields` 和 `frames` 可显式选两条记录，省略右侧文件表示在同一份输入内比较。也可提供两份输入，仅指定左侧记录，让右侧按时钟匹配。上例的 `slice_type` 从 6 变为 5。字段比较保留各自的位坐标，支持 `--deep` 和 `--changes-only`。每侧最多比较 10,000 个语法节点，可用 `--layer` 和 `--path` 缩小范围。隐藏的文本、原始字节范围或不完整的字段不会被判定为相等。
-- `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。画面预览相等不能证明高位深原生像素完全相同。遇到重复时间段时，`compare audio` 可用 `--left-record` 和 `--right-record` 分别指定两边的起始音频包。
+- `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。位深相同时，`native_difference` 同时报告原始样本的差异。位深不同时该字段为 `null`，`native_comparison` 为 `bit_depth_mismatch`，此时只有 8 位 `difference` 可比。遇到重复时间段时，`compare audio` 可用 `--left-record` 和 `--right-record` 分别指定两边的起始音频包。
 
 #### 一次索引，多项分析
 
@@ -498,9 +498,9 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 各编码的预览与下钻范围如下。
 
-- [H.264 画面与预测](../analyzer/decode/src/avc.rs)　支持逐行 8 位单色和 4:2:0 画面，可检查多切片、CABAC 和 CAVLC、帧内与帧间预测、残差及去块滤波。锁定像素可追溯到所属切片和已记录的宏块语法。交错画面、高位深或不支持的采样格式仍保留语法和原始字节。
+- [H.264 画面与预测](../analyzer/decode/src/avc.rs)　支持逐行 8 至 14 位单色以及各分量等位深的 4:2:0、4:2:2 和 4:4:4 画面，可检查多切片、CABAC 和 CAVLC、帧内与帧间预测、残差及去块滤波。锁定像素可追溯到所属切片和已记录的宏块语法。交错画面、独立颜色平面或混合位深的彩色画面仍保留可解析的语法和原始字节。
 
-- [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs)　支持基础层 8、10、12 位 4:2:0，可检查 CTU、CU、预测候选、变换、残差和各滤波阶段的原位深样本。锁定像素可定位到所属切片段和已记录的语法。边界强度描述滤波输入，实际变化由样本对照确认。
+- [HEVC 画面与滤波](../analyzer/decode/src/hevc.rs)　支持基础层 8、10、12 位单色以及各分量等位深的 4:2:0、4:2:2 和 4:4:4，可检查 CTU、CU、预测候选、变换、残差和各滤波阶段的原位深样本。锁定像素可定位到所属切片段和已记录的语法。边界强度描述滤波输入，实际变化由样本对照确认。
 
 - [AAC-LC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs)　桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。Opus 预览支持单声道和立体声。遇到缺口时查看时间戳与提示，区分上下文补齐和原始声音。
 

@@ -273,7 +273,7 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
         }
         let (_, preview) = self.verified.as_ref().ok_or(Link::DecodeFailed)?;
         let preview = preview.as_ref().map_err(|&reason| reason)?;
-        if preview.layout != self.graph.layout
+        if preview.layout() != self.graph.layout
             || preview
                 .blocks
                 .as_ref()

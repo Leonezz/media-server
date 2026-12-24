@@ -543,8 +543,8 @@ fn scan_with(
         let mut hits = 0;
         let usage = ReferenceUsage::analyze(
             picture,
-            preview.width,
-            preview.height,
+            preview.width(),
+            preview.height(),
             |x, y| {
                 let cell = map.prediction_at(x, y)?;
                 if let Some(area) = region {

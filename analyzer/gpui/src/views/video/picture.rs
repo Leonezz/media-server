@@ -201,8 +201,8 @@ pub(super) fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoE
     let store = services.engine.read(cx);
     let cached_image = store.active_render_image();
     let decoded = store.active_decode_state().and_then(DecodeState::frame);
-    let dims = decoded.map(|f| (f.width, f.height)).unwrap_or_default();
-    let blocks = decoded.and_then(|frame| Some((frame.blocks.clone()?, frame.source_bit_depth)));
+    let dims = decoded.map(|f| (f.width(), f.height())).unwrap_or_default();
+    let blocks = decoded.and_then(|frame| Some((frame.blocks.clone()?, frame.source_bit_depth())));
     let paired = store.active_pair().is_some();
     let svc_release = services.clone();
     let vp = &services.viewport;

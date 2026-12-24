@@ -84,14 +84,23 @@ fn check_planes(session: &AnalysisSession, width: usize, height: usize, planes: 
             panic!("frame {id:?}: {state:?}")
         };
         assert_eq!(
-            (picture.width as usize, picture.height as usize),
+            (picture.width() as usize, picture.height() as usize),
             (width, height)
         );
         assert_eq!(picture.pts_ms, session.frame(id).unwrap().pts_ms);
         let expected = &planes[i * size..][..size];
-        assert!(picture.y_plane == expected[..n], "Y at {i}");
-        assert!(picture.u_plane == expected[n..n + n / 4], "Cb at {i}");
-        assert!(picture.v_plane == expected[n + n / 4..], "Cr at {i}");
+        assert!(
+            picture.planes.as_u8().unwrap()[0] == expected[..n],
+            "Y at {i}"
+        );
+        assert!(
+            picture.planes.as_u8().unwrap()[1] == expected[n..n + n / 4],
+            "Cb at {i}"
+        );
+        assert!(
+            picture.planes.as_u8().unwrap()[2] == expected[n + n / 4..],
+            "Cr at {i}"
+        );
         let map = picture.blocks.unwrap();
         let origin = map.region_at(0, 0).unwrap().unit.unwrap();
         let graph = session.presentation();

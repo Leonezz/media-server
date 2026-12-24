@@ -82,8 +82,8 @@ impl FilterCapture {
         let crop = map.picture_geometry().crop;
         let depth = reconstruction.bit_depth;
         if !(8..=14).contains(&depth)
-            || frame.source_bit_depth != depth
-            || reconstruction.layout != frame.layout
+            || frame.source_bit_depth() != depth
+            || reconstruction.layout != frame.layout()
         {
             return Err("Unexpected filter sample format");
         }
@@ -107,7 +107,7 @@ impl FilterCapture {
         };
         for component in Component::ALL {
             let region = &self.regions[component as usize];
-            if frame.layout.sampling(component).is_none()
+            if frame.layout().sampling(component).is_none()
                 && (!region.pre_filter.is_empty()
                     || !region.deblocked.is_empty()
                     || region.after_sao.is_some())
@@ -115,7 +115,7 @@ impl FilterCapture {
                 return Err("Unexpected samples for an absent component");
             }
         }
-        for &component in frame.layout.components() {
+        for &component in frame.layout().components() {
             let c = component as usize;
             let region = &self.regions[c];
             let area = region.rect;
@@ -148,7 +148,7 @@ impl FilterCapture {
                     }
                 }
                 let (u, v) = frame
-                    .layout
+                    .layout()
                     .visible_luma(component, crop, (x, y))
                     .ok_or("Filter position outside the preview")?;
                 let (bypass, sao_off) = if adaptive {
@@ -168,7 +168,7 @@ impl FilterCapture {
                 let shown = frame
                     .component_at(component, u, v)
                     .ok_or("Filter output outside the preview")?;
-                if output >> (depth - 8) != u16::from(shown) {
+                if output != shown {
                     return Err("Filtered sample disagrees with the displayed picture");
                 }
             }
@@ -221,7 +221,7 @@ mod tests {
         let valid = trace.filters.unwrap();
         let check = |change: fn(&mut FilterRegion)| {
             let mut capture =
-                FilterCapture::new(trace.coded, map.picture_geometry().crop, frame.layout);
+                FilterCapture::new(trace.coded, map.picture_geometry().crop, frame.layout());
             capture.settings = Some(valid.settings);
             capture.regions = valid.planes.clone();
             change(&mut capture.regions[1]);

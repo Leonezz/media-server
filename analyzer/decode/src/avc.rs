@@ -10,7 +10,7 @@ use analyzer_core::{
     AnalysisSession, ByteBacking, FrameId, FrameKind, InspectView, MediaFrame, SubUnit, SubUnitKind,
 };
 use analyzer_inputs::{AvcUnit, DecoderParameters};
-use analyzer_playback::{DecodedVideoFrame, FrameError, PlaneLayout, YuvMatrix};
+use analyzer_playback::{DecodedVideoFrame, FrameError, PlaneLayout, VideoPlanes, YuvMatrix};
 use codec_h264::{
     decode::{self, DecodedPicture, Decoder, Slice},
     nalu_type::NALUType,
@@ -108,6 +108,7 @@ fn present(
     target: &MediaFrame,
     mut picture: DecodedPicture,
     capture: Option<&mut Capture>,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<DecodedVideoFrame, VideoIssue> {
     if picture.id != target.id.0 {
         return Err("AVC decoder returned a different picture".into());
@@ -122,33 +123,22 @@ fn present(
         let geometry = map.picture_geometry();
         crate::blocks::indexed(map, geometry, session, target.id)
     });
-    let plane = |component: usize| {
-        picture
-            .pixels
-            .planes
-            .get(component)
-            .map(|p| {
-                p.visible_rows()
-                    .flatten()
-                    .map(|s| (s >> (geometry.bit_depth - 8)) as u8)
-                    .collect()
-            })
-            .unwrap_or_default()
+    let layout = match geometry.chroma.subsampling() {
+        None => PlaneLayout::Monochrome,
+        Some((x, y)) => PlaneLayout::from_subsampling(false, x != 0, y != 0),
     };
+    let planes = VideoPlanes::try_from_rows(
+        (geometry.crop.width, geometry.crop.height),
+        layout,
+        geometry.bit_depth,
+        |c| picture.pixels.planes[c as usize].visible_rows(),
+        cancelled,
+    )?;
     Ok(DecodedVideoFrame {
         blocks,
         block_error: None,
-        layout: match geometry.chroma.subsampling() {
-            None => PlaneLayout::Monochrome,
-            Some((x, y)) => PlaneLayout::from_subsampling(false, x != 0, y != 0),
-        },
-        source_bit_depth: geometry.bit_depth,
+        planes,
         matrix: YuvMatrix::from_cicp(picture.matrix_coefficients.unwrap_or(1), picture.full_range),
-        width: geometry.crop.width,
-        height: geometry.crop.height,
-        y_plane: plane(0),
-        u_plane: plane(1),
-        v_plane: plane(2),
         pts_ms: target.pts_ms,
         label: format!("{} (H.264, {}-bit)", target.summary, geometry.bit_depth),
     })
@@ -229,6 +219,7 @@ impl PictureDecoder for AvcDecoder {
                         frame,
                         decoded.ok_or("Missing AVC picture")?,
                         capture.take(),
+                        stop,
                     )?);
                 }
                 Ok(true)

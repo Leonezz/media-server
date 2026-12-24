@@ -6,7 +6,7 @@ use analyzer_core::{
     AnalysisSession, FrameId, MediaFrame,
     presentation::{ActionKind, PictureId},
 };
-use analyzer_playback::{BlockMap, DecodedVideoFrame, FrameError, frame::YuvMatrix};
+use analyzer_playback::{BlockMap, DecodedVideoFrame, FrameError, VideoPlanes, frame::YuvMatrix};
 use analyzer_playback::{
     PredictionError,
     dependencies::Point,
@@ -243,7 +243,12 @@ impl Vp8Decoder {
             let point = observation.ok_or("Missing selected VP8 sample")?;
             return Ok(Output::Point(pixels, Box::new(point)));
         }
-        Ok(Output::Display(display(record, &pixels, observation)))
+        Ok(Output::Display(display(
+            record,
+            &pixels,
+            observation,
+            cancelled,
+        )?))
     }
 }
 
@@ -251,22 +256,23 @@ fn display(
     record: &MediaFrame,
     picture: &Picture,
     observation: Option<Observation>,
-) -> DecodedVideoFrame {
-    let plane = |c| picture.visible(c).flatten().copied().collect();
-    DecodedVideoFrame {
-        layout: analyzer_playback::PlaneLayout::Yuv420,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<DecodedVideoFrame, VideoIssue> {
+    let planes = VideoPlanes::try_from_rows(
+        (picture.width, picture.height),
+        analyzer_playback::PlaneLayout::Yuv420,
+        8,
+        |c| picture.visible([Component::Y, Component::U, Component::V][c as usize]),
+        cancelled,
+    )?;
+    Ok(DecodedVideoFrame {
+        planes,
         blocks: observation.map(BlockMap::new),
         block_error: None,
-        source_bit_depth: 8,
         matrix: YuvMatrix::Bt601,
-        width: picture.width,
-        height: picture.height,
-        y_plane: plane(Component::Y),
-        u_plane: plane(Component::U),
-        v_plane: plane(Component::V),
         pts_ms: record.pts_ms,
         label: format!("{} (VP8)", record.summary),
-    }
+    })
 }
 
 // A point lookup always uses an isolated, bounded cursor. The preview
@@ -299,9 +305,9 @@ fn replay_point(
         || target.is_error_propagated
         || expected.block_error.is_some()
         || expected.pts_ms != target.pts_ms
-        || expected.layout != analyzer_playback::PlaneLayout::Yuv420
-        || expected.source_bit_depth != 8
-        || (expected.width, expected.height) != map.inspection.visible_size()
+        || expected.layout() != analyzer_playback::PlaneLayout::Yuv420
+        || expected.source_bit_depth() != 8
+        || (expected.width(), expected.height()) != map.inspection.visible_size()
     {
         return Err("Stale or damaged VP8 preview".into());
     }
@@ -315,7 +321,7 @@ fn replay_point(
     let Output::Point(pixels, sample) = output else {
         return Err("Missing VP8 point reconstruction".into());
     };
-    if (pixels.width, pixels.height) != (expected.width, expected.height)
+    if (pixels.width, pixels.height) != (expected.width(), expected.height())
         || sample.picture != map.picture
         || sample.unit != map.unit
         || sample.references != map.references
@@ -326,11 +332,11 @@ fn replay_point(
     {
         return Err("VP8 point replay disagrees with the displayed block".into());
     }
-    for (c, plane) in [
-        (Component::Y, &expected.y_plane),
-        (Component::U, &expected.u_plane),
-        (Component::V, &expected.v_plane),
-    ] {
+    let planes = expected.planes.as_u8().ok_or("Invalid VP8 sample depth")?;
+    for (c, plane) in [Component::Y, Component::U, Component::V]
+        .into_iter()
+        .zip(planes)
+    {
         let mut rows = plane.as_slice();
         for (index, row) in pixels.visible(c).enumerate() {
             if index.is_multiple_of(32) && cancelled() {

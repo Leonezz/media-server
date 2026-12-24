@@ -111,6 +111,48 @@ fn references_use_measured_coverage_and_keep_hidden_pictures() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn native_pixel_histogram_and_png_share_the_same_visible_picture() {
+    let input = "../decode/tests/vp9-10.ivf";
+    let data = &report(&[
+        "video",
+        "pixel",
+        input,
+        "--record",
+        "0",
+        "--xy",
+        "0,0",
+        "--component",
+        "cb",
+    ])["data"];
+    let samples = &data["samples"];
+    assert_eq!(samples["bit_depth"], 10);
+    assert_eq!(samples["value"], 891);
+    assert_eq!(samples["y"], 302);
+    assert_eq!(samples["cb"], 891);
+    assert_eq!(samples["cr"], 655);
+    assert_eq!(data["preview"]["bit_depth"], 8);
+    assert_eq!(data["preview"]["value"], 222);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.png");
+    report(&[
+        "video",
+        "frame",
+        input,
+        "--record",
+        "0",
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    let png = image::open(path).unwrap().to_rgba8();
+    assert_eq!(data["preview"]["rgb"], json!(&png.get_pixel(0, 0).0[..3]));
+    let bins = &report(&["video", "histogram", input, "--record", "0"])["data"];
+    assert_eq!(bins["bin_width"], 4);
+    assert_eq!(bins["native_bin_width"], 16);
+    assert_eq!(bins["y"].as_array().unwrap().len(), 64);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn displayed_png_pixels_and_histograms_match_and_writes_do_not_overwrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("frame.png");

@@ -66,7 +66,7 @@ pub(crate) fn aac_core_coder() -> TrackCapabilityReason {
 pub(crate) fn avc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_avc_format"),
-        "H.264 preview requires progressive 8-bit monochrome or 4:2:0",
+        "Native H.264 analysis requires progressive video with 8–14 bits per sample, matching depths for the coded components and no separate colour planes",
     ))
 }
 pub(crate) fn hevc_format() -> TrackCapabilityReason {

@@ -25,18 +25,23 @@ pub(super) fn probe(
         Plane::Cr => Component::Cr,
     };
     let component_xy = frame
-        .layout
+        .layout()
         .point(component, point)
         .ok_or(ProbeError::Unavailable("picture has no such component"))?;
-    let preview = frame
+    let pixel = frame
         .probe_pixel(point.0, point.1)
         .ok_or(ProbeError::Usage("point is outside picture"))?;
     report.selection["component"] = json!(plane);
-    report.data["preview"] = json!({"bit_depth":8,"component_xy":component_xy,
-        "value":frame.component_at(component,point.0,point.1),
-        "rgb":[preview.r,preview.g,preview.b],"y":preview.luma_y,
-        "cb":(!frame.u_plane.is_empty()).then_some(preview.chroma_u),
-        "cr":(!frame.v_plane.is_empty()).then_some(preview.chroma_v)});
+    let color = frame.layout() != analyzer_playback::PlaneLayout::Monochrome;
+    let codes = |depth: u8| {
+        let shift = frame.source_bit_depth() - depth;
+        let values = [pixel.luma_y, pixel.chroma_u, pixel.chroma_v].map(|v| v >> shift);
+        json!({"bit_depth":depth,"component_xy":component_xy,"value":values[component as usize],
+            "y":values[0],"cb":color.then_some(values[1]),"cr":color.then_some(values[2])})
+    };
+    report.data["samples"] = codes(frame.source_bit_depth());
+    report.data["preview"] = codes(8);
+    report.data["preview"]["rgb"] = json!([pixel.r, pixel.g, pixel.b]);
     let depth = q.depth.unwrap_or_default();
     if q.operation == Operation::Trace {
         report.selection["depth"] = depth.into();
@@ -70,7 +75,7 @@ pub(super) fn probe(
         if let Some(error) = sample.input_error {
             report.partial(json!({"code":reason(error)}));
         }
-        report.data["native"] = native_sample(&sample, frame.source_bit_depth);
+        report.data["native"] = native_sample(&sample, frame.source_bit_depth());
         if depth > 0 {
             report.partial(
                 json!({"code":"not_implemented","operation":"recursive_trace","available_depth":0}),

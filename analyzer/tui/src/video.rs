@@ -89,7 +89,7 @@ impl Video {
             .and_then(|p| p.state.frame())
             .filter(|_| self.owner.is_some())
             .ok_or("A decoded picture is required to inspect pixels")?;
-        if x >= frame.width || y >= frame.height {
+        if x >= frame.width() || y >= frame.height() {
             return Err("Pixel is outside the visible picture");
         }
         self.point = Some((x, y));
@@ -123,15 +123,15 @@ impl Video {
             // The pending decode can be restoring a marked position.
             return;
         };
-        if frame.layout.sampling(self.component).is_none() {
+        if frame.layout().sampling(self.component).is_none() {
             self.component = Component::Y;
         }
         if self
             .point
-            .is_none_or(|(x, y)| x >= frame.width || y >= frame.height)
+            .is_none_or(|(x, y)| x >= frame.width() || y >= frame.height())
         {
-            self.point = (frame.width > 0 && frame.height > 0)
-                .then_some((frame.width / 2, frame.height / 2));
+            self.point = (frame.width() > 0 && frame.height() > 0)
+                .then_some((frame.width() / 2, frame.height() / 2));
         }
     }
 
@@ -190,19 +190,19 @@ impl Video {
         }
         let frame = picture?.state.frame()?;
         let (x, y) = self.point?;
-        let step = (frame.height / 10).max(1);
+        let step = (frame.height() / 10).max(1);
         self.point = Some(match key {
             Left => (x.saturating_sub(1), y),
-            Right => ((x + 1).min(frame.width - 1), y),
+            Right => ((x + 1).min(frame.width() - 1), y),
             Up => (x, y.saturating_sub(1)),
-            Down => (x, (y + 1).min(frame.height - 1)),
+            Down => (x, (y + 1).min(frame.height() - 1)),
             Home => (0, y),
-            End => (frame.width - 1, y),
+            End => (frame.width() - 1, y),
             PageUp => (x, y.saturating_sub(step)),
-            PageDown => (x, y.saturating_add(step).min(frame.height - 1)),
-            Char('c') => (frame.width / 2, frame.height / 2),
+            PageDown => (x, y.saturating_add(step).min(frame.height() - 1)),
+            Char('c') => (frame.width() / 2, frame.height() / 2),
             Char('p') => {
-                let components = frame.layout.components();
+                let components = frame.layout().components();
                 let current = components.iter().position(|&c| c == self.component)?;
                 self.component = components[(current + 1) % components.len()];
                 self.replay.reconcile(Some(tab), self.point, self.component);
@@ -293,10 +293,10 @@ impl Video {
         if area.height >= 3 {
             let meta = format!(
                 "{}×{} · {} · {} bit · {}",
-                image.width,
-                image.height,
-                image.layout.label(),
-                image.source_bit_depth,
+                image.width(),
+                image.height(),
+                image.layout().label(),
+                image.source_bit_depth(),
                 image.matrix.label()
             );
             frame.render_widget(Line::styled(meta, DIM), area);
@@ -311,8 +311,10 @@ impl Video {
                 .component_at(self.component, point.0, point.1)
                 .map_or_else(|| "—".into(), |v| v.to_string());
             let text = format!(
-                "({},{}) · {plane} {sample} · 8-bit preview",
-                point.0, point.1
+                "({},{}) · {plane} {sample} · {} bit",
+                point.0,
+                point.1,
+                image.source_bit_depth()
             );
             frame.render_widget(Line::styled(text, ACCENT), footer);
         }
@@ -382,10 +384,10 @@ fn draw_plane(
     component: Component,
     point: Point,
 ) {
-    if area.is_empty() || image.width == 0 || image.height == 0 {
+    if area.is_empty() || image.width() == 0 || image.height() == 0 {
         return;
     }
-    let (width, height) = (u64::from(image.width), u64::from(image.height));
+    let (width, height) = (u64::from(image.width()), u64::from(image.height()));
     let cols = (u64::from(area.height) * 2 * width / height).clamp(1, u64::from(area.width));
     let rows = (cols * height / (2 * width)).clamp(1, u64::from(area.height));
     let left = area.x + (area.width - cols as u16) / 2;
@@ -413,7 +415,7 @@ fn draw_plane(
             line.push(if count == 0 {
                 '?'
             } else {
-                RAMP[sum * RAMP.len() / (count * 256)] as char
+                RAMP[sum * RAMP.len() / (count << image.source_bit_depth())] as char
             });
         }
         frame.render_widget(

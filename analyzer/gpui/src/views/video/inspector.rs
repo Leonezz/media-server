@@ -75,10 +75,10 @@ fn lens(frame: &DecodedVideoFrame, pixel: PixelSample, side: f32) -> impl IntoEl
 fn picture_format(frame: &DecodedVideoFrame) -> String {
     format!(
         "{} × {} · {} · {} bit",
-        frame.width,
-        frame.height,
-        frame.layout.label(),
-        frame.source_bit_depth
+        frame.width(),
+        frame.height(),
+        frame.layout().label(),
+        frame.source_bit_depth()
     )
 }
 
@@ -105,7 +105,7 @@ fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: Inspect
         .gap_y_1()
         .children(
             frame
-                .layout
+                .layout()
                 .components()
                 .iter()
                 .zip(values)
@@ -151,10 +151,10 @@ fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: Inspect
                 .child(note(format!("RGB ≈ {}, {}, {}", pixel.r, pixel.g, pixel.b)))
                 .child(note(format!(
                     "{} × {} · {} · {} bit",
-                    frame.width,
-                    frame.height,
-                    frame.layout.label(),
-                    frame.source_bit_depth
+                    frame.width(),
+                    frame.height(),
+                    frame.layout().label(),
+                    frame.source_bit_depth()
                 ))),
         );
     } else {
@@ -174,7 +174,7 @@ pub(crate) fn color_details(
     let mut fields = vec![
         (
             t!("stage_resolution"),
-            format!("{} × {}", frame.width, frame.height),
+            format!("{} × {}", frame.width(), frame.height()),
         ),
         (
             "RGB ≈".into(),
@@ -182,7 +182,7 @@ pub(crate) fn color_details(
         ),
     ];
     if frame.matrix != YuvMatrix::Identity
-        && let Some((u, v)) = frame.layout.point(Component::Cb, (x, y))
+        && let Some((u, v)) = frame.layout().point(Component::Cb, (x, y))
     {
         fields.push((t!("inspector_chroma_pos"), format!("({u}, {v})")));
     }
@@ -190,7 +190,11 @@ pub(crate) fn color_details(
         group().child(disclosure(
             "color-sampling",
             t!("inspector_color"),
-            format!("{} · {} bit", frame.layout.label(), frame.source_bit_depth),
+            format!(
+                "{} · {} bit",
+                frame.layout().label(),
+                frame.source_bit_depth()
+            ),
             stack()
                 .child(facts(layout, fields))
                 .child(note(color_conversion(frame))),
@@ -300,8 +304,8 @@ pub(crate) fn measurements(services: &AppServices, layout: InspectorLayout, cx: 
                 t!("pixel_current")
             }))
     };
-    if sampled.is_some() && frame.source_bit_depth != 8 {
-        let depth = t!("pixel_depth", depth = frame.source_bit_depth).into_owned();
+    if sampled.is_some() && frame.source_bit_depth() != 8 {
+        let depth = t!("pixel_depth", depth = frame.source_bit_depth()).into_owned();
         probe = probe.child(readout("pixel-depth", depth.clone()).child(note(depth)));
     }
     div().w_full().flex_none().flex().flex_col().child(probe)
@@ -454,7 +458,7 @@ impl StageContributor for BlockEvidenceContributor {
                 trace,
                 layout,
                 can_act,
-                depth: frame.source_bit_depth,
+                depth: frame.source_bit_depth(),
                 crop: map.picture_geometry().crop,
             };
             content = content.child(detail.render(overlay, visible_slice));
@@ -616,17 +620,19 @@ mod tests {
 
     #[test]
     fn lens_matches_visible_rgb_and_leaves_missing_neighbors_empty() {
+        let values = [[2u8, 5, 8, 11], [3, 6, 9, 12], [1, 4, 7, 10]];
         let frame = DecodedVideoFrame {
             blocks: None,
             block_error: None,
-            source_bit_depth: 8,
-            layout: PlaneLayout::Yuv444,
             matrix: YuvMatrix::Identity,
-            width: 2,
-            height: 2,
-            y_plane: vec![2, 5, 8, 11],
-            u_plane: vec![3, 6, 9, 12],
-            v_plane: vec![1, 4, 7, 10],
+            planes: analyzer_playback::VideoPlanes::try_from_rows(
+                (2, 2),
+                PlaneLayout::Yuv444,
+                8,
+                |c| values[c as usize].chunks(2),
+                || false,
+            )
+            .unwrap(),
             pts_ms: 0,
             label: String::new(),
         };

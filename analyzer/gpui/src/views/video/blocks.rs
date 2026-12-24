@@ -343,7 +343,7 @@ pub(super) fn overview(
     }
     let map = frame.blocks.as_ref()?.motion_grid()?;
     let step = sample_step(video.blocks, map.sampling());
-    let (w, h) = (frame.width, frame.height);
+    let (w, h) = (frame.width(), frame.height());
     if !dense(video.visible_pixels()?, step) {
         return None;
     }
@@ -357,7 +357,7 @@ pub(super) fn overview(
             let (x, y) = (center(x, cols, w), center(y, rows, h));
             let color = if video.blocks == BlockOverlay::Qp {
                 map.at(x, y)
-                    .and_then(|b| block_color(video.blocks, b, frame.source_bit_depth))
+                    .and_then(|b| block_color(video.blocks, b, frame.source_bit_depth()))
             } else {
                 map.prediction_at(x, y)
                     .and_then(|c| Band::at(video.blocks, c.mode, c.motion))
@@ -944,9 +944,12 @@ pub(super) fn readout(
         };
         if video.blocks == BlockOverlay::Qp {
             row = row.child("QP");
-            let low = -6 * frame.source_bit_depth.saturating_sub(8).min(8) as i8;
+            let low = -6 * frame.source_bit_depth().saturating_sub(8).min(8) as i8;
             for qp in [low, 12, 24, 36, 51] {
-                row = row.child(swatch(qp.to_string(), qp_color(qp, frame.source_bit_depth)));
+                row = row.child(swatch(
+                    qp.to_string(),
+                    qp_color(qp, frame.source_bit_depth()),
+                ));
             }
         }
         if video.blocks == BlockOverlay::Motion {
@@ -1270,7 +1273,7 @@ mod tests {
                 let sampled = Band::at(overlay, cell.mode, cell.motion).unwrap();
                 assert_eq!(sampled, band);
                 assert_eq!(
-                    block_color(overlay, block, frame.source_bit_depth),
+                    block_color(overlay, block, frame.source_bit_depth()),
                     Some(sampled.swatch().1)
                 );
             }

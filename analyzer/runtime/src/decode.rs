@@ -87,9 +87,9 @@ impl DecodedPicture {
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<SampleEvidence, PredictionError> {
         let frame = self.verified_picture(session)?;
-        if point.0 >= frame.width
-            || point.1 >= frame.height
-            || frame.layout.sampling(component).is_none()
+        if point.0 >= frame.width()
+            || point.1 >= frame.height()
+            || frame.layout().sampling(component).is_none()
         {
             return Err("Sample is outside the requested plane".into());
         }
@@ -165,8 +165,8 @@ impl RenderedPicture {
             session_id: self.key.session_id,
             frame_id: self.key.frame_id,
             decode_gen: self.key.decode_gen,
-            width: frame.map_or(0, |f| f.width),
-            height: frame.map_or(0, |f| f.height),
+            width: frame.map_or(0, |f| f.width()),
+            height: frame.map_or(0, |f| f.height()),
             corrupted: !matches!(&*self.picture.state, DecodeState::Ready(_)),
             error: match &*self.picture.state {
                 DecodeState::Undecodable { missing_prereq, .. } => Some(missing_prereq.to_string()),
@@ -316,8 +316,8 @@ impl DecodeJob {
                         tracing::trace_span!(target: "analyzer::perf", "Reference usage").entered();
                     if let Some((stats, references)) = ReferenceUsage::measure(
                         session.picture_references(key.frame_id),
-                        frame.width,
-                        frame.height,
+                        frame.width(),
+                        frame.height(),
                         |x, y| map.prediction_at(x, y),
                         cancelled,
                     ) {
@@ -343,7 +343,7 @@ impl DecodeJob {
                 let _convert = tracing::trace_span!(target: "analyzer::perf", "BGRA conversion",
                     width = frame.width, height = frame.height)
                 .entered();
-                RgbaImage::from_raw(frame.width, frame.height, frame.to_bgra(channel))
+                RgbaImage::from_raw(frame.width(), frame.height(), frame.to_bgra(channel))
             } else if !self.reference_only && key.action.is_none() && channel == ChannelView::Rgb {
                 crate::display::render(
                     &mut self.decoders.display,
@@ -1070,7 +1070,10 @@ mod tests {
                 let point = point.unwrap();
                 assert_eq!((point.x_quarters, point.y_quarters), (28 * 4, 30 * 4));
                 assert_eq!(point.region, ReferenceRegion::Visible);
-                assert_eq!(a.y_plane[32 * 64 + 32], b.y_plane[30 * 64 + 28]);
+                assert_eq!(
+                    a.planes.as_u8().unwrap()[0][32 * 64 + 32],
+                    b.planes.as_u8().unwrap()[0][30 * 64 + 28]
+                );
             } else {
                 // #5 lists #4, but this cell uses L0[1] (#3).
                 assert_eq!(ReferenceSlot::preferred(refs, cell).unwrap().index, 1);

@@ -1,3 +1,5 @@
+mod common;
+
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, SliceKind};
 use analyzer_decode::CodecBlocks;
 use analyzer_decode::{
@@ -412,7 +414,7 @@ fn explicit_biprediction_keeps_both_list_weights_and_the_combined_sample() {
         .trace_prediction(&session, id, &frame, (0, 0), || false)
         .unwrap();
     // FFmpeg raw Y = (16 + 176) / 2 + (4 + 12) / 2.
-    assert_eq!(frame.y_plane[0], 104);
+    assert_eq!(frame.planes.as_u8().unwrap()[0][0], 104);
     let Weighting::Explicit([Some(a), Some(b)]) = trace.unit.weighting else {
         panic!("expected L0 and L1")
     };
@@ -456,7 +458,7 @@ fn trace_explicit_weight_survives_zero_displacement_skip() {
     assert_eq!(block.source, ResidualSource::Skip);
     assert_eq!(
         block.predictor[0],
-        u16::from(reference.y_plane[32 * 64 + 32]) + 20
+        u16::from(reference.planes.as_u8().unwrap()[0][32 * 64 + 32]) + 20
     );
     assert_eq!(block.pre_filter, block.predictor);
     assert_eq!(block.residual, [0; 256]);
@@ -481,7 +483,10 @@ fn trace_explicit_weight_survives_zero_displacement_skip() {
     );
     assert_eq!((cb.offset, cr.offset), (0, 0));
     let index = 32 * 64 + 32;
-    assert_eq!(image.y_plane[index], reference.y_plane[index] + 20);
+    assert_eq!(
+        image.planes.as_u8().unwrap()[0][index],
+        reference.planes.as_u8().unwrap()[0][index] + 20
+    );
 }
 
 #[test]
@@ -648,9 +653,12 @@ fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
                 33, 38, 48, 53, 66, 71, 80, 85, 98, 103, 112, 117, 130, 135, 144, 149,
             ]
         };
-        assert_eq!(frame.y_plane[..16], expected_y);
-        assert_eq!(frame.u_plane[..8], [74, 79, 89, 94, 106, 111, 121, 126]);
-        assert_eq!(frame.v_plane, [160; 64]);
+        assert_eq!(frame.planes.as_u8().unwrap()[0][..16], expected_y);
+        assert_eq!(
+            frame.planes.as_u8().unwrap()[1][..8],
+            [74, 79, 89, 94, 106, 111, 121, 126]
+        );
+        assert_eq!(frame.planes.as_u8().unwrap()[2], [160; 64]);
         let trace = analyzer_decode::playback()
             .video()
             .trace_prediction(&session, id, &frame, (1, 1), || false)
@@ -988,7 +996,13 @@ fn reference_replay_counts_non_picture_records_and_delayed_output() {
     );
     assert_eq!(blocked, None);
     // Unbudgeted previews and thumbnails may still step farther.
-    assert_eq!(ready(decoder.decode_frame(&session, ids[2])).y_plane[0], 36);
+    assert_eq!(
+        ready(decoder.decode_frame(&session, ids[2]))
+            .planes
+            .as_u8()
+            .unwrap()[0][0],
+        36
+    );
 }
 
 #[test]
@@ -1006,17 +1020,18 @@ fn delayed_output_keeps_the_input_identity_across_a_long_gop() {
             } else {
                 decoder.decode_frame(&session, ids[i])
             });
-            assert_eq!((image.width, image.height), (32, 32));
+            assert_eq!((image.width(), image.height()), (32, 32));
             assert!(
-                image.y_plane.iter().all(|&y| y == 16 + order[i] * 10),
+                image.planes.as_u8().unwrap()[0]
+                    .iter()
+                    .all(|&y| y == 16 + order[i] * 10),
                 "wrong image at {i}, luma {}",
-                image.y_plane[0]
+                image.planes.as_u8().unwrap()[0][0]
             );
             assert!(
-                image
-                    .u_plane
+                image.planes.as_u8().unwrap()[1]
                     .iter()
-                    .chain(&image.v_plane)
+                    .chain(&image.planes.as_u8().unwrap()[2])
                     .all(|&v| v == 128)
             );
         }
@@ -1036,8 +1051,8 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
         (b, 2, 96, 26),
     ] {
         let frame = ready(decoder.decode_frame(&session, id));
-        assert_eq!((frame.width, frame.height), (62, 46));
-        assert_eq!(frame.y_plane, vec![y; 62 * 46]);
+        assert_eq!((frame.width(), frame.height()), (62, 46));
+        assert_eq!(frame.planes.as_u8().unwrap()[0], vec![y; 62 * 46]);
         assert_eq!(frame.block_error, None);
         let blocks = frame.blocks.unwrap();
         let picture = session.picture_references(id).unwrap();
@@ -1173,8 +1188,8 @@ fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
     for y in 2..64 {
         let src = (y - 2) * 64;
         assert_eq!(
-            &frame.y_plane[y * 64 + 4..(y + 1) * 64],
-            &first.y_plane[src..src + 60]
+            &frame.planes.as_u8().unwrap()[0][y * 64 + 4..(y + 1) * 64],
+            &first.planes.as_u8().unwrap()[0][src..src + 60]
         );
     }
 }
@@ -1186,11 +1201,11 @@ fn multi_slice_idr_preserves_pixels_and_binds_each_point_to_its_slice() {
     assert!(ready(decoder.decode_frame(&session, p)).blocks.is_some());
     assert_eq!(session.picture_references(multi).unwrap().slices.len(), 2);
     let frame = ready(decoder.decode_frame(&session, multi));
-    assert_eq!((frame.width, frame.height), (64, 64));
-    assert_eq!(frame.y_plane[..32 * 64], [80; 32 * 64]);
-    assert_eq!(frame.y_plane[32 * 64..], [160; 32 * 64]);
-    assert_eq!(frame.u_plane, [128; 32 * 32]);
-    assert_eq!(frame.v_plane, [128; 32 * 32]);
+    assert_eq!((frame.width(), frame.height()), (64, 64));
+    assert_eq!(frame.planes.as_u8().unwrap()[0][..32 * 64], [80; 32 * 64]);
+    assert_eq!(frame.planes.as_u8().unwrap()[0][32 * 64..], [160; 32 * 64]);
+    assert_eq!(frame.planes.as_u8().unwrap()[1], [128; 32 * 32]);
+    assert_eq!(frame.planes.as_u8().unwrap()[2], [128; 32 * 32]);
     assert_eq!(frame.block_error, None);
     let map = frame
         .motion_blocks::<analyzer_decode::AvcBlockMap>()
@@ -1294,8 +1309,8 @@ fn thumbnail_selection_follows_the_active_avc_format() {
     let middle = keys[1].id;
     assert!(decoder.supports_thumbnail(&session, middle));
     let full = ready(decoder.decode_frame(&session, middle));
-    assert_eq!(full.source_bit_depth, 10);
-    assert_eq!((full.width, full.height), (32, 32));
+    assert_eq!(full.source_bit_depth(), 10);
+    assert_eq!((full.width(), full.height()), (32, 32));
     assert!(full.blocks.is_some());
     let slice = session.picture_references(middle).unwrap().slices[0].sub_unit_id;
     let unit = session.sub_unit(slice).unwrap();
@@ -1318,10 +1333,8 @@ fn thumbnail_selection_follows_the_active_avc_format() {
         ));
     }
     let thumb = ready(decoder.decode_thumbnail(&session, middle, || false));
-    assert_eq!(thumb.source_bit_depth, 10);
-    assert_eq!(thumb.y_plane, full.y_plane);
-    assert_eq!(thumb.u_plane, full.u_plane);
-    assert_eq!(thumb.v_plane, full.v_plane);
+    assert_eq!(thumb.source_bit_depth(), 10);
+    assert_eq!(thumb.planes, full.planes);
     assert!(thumb.blocks.is_none());
 }
 
@@ -1354,8 +1367,8 @@ fn high10_analysis_replays_native_values_across_seeks_and_subsampled_edges() {
         for i in [2, 0, 5, 1] {
             let id = ids[i];
             let frame = ready(decoder.decode_frame(&session, id));
-            assert_eq!(frame.source_bit_depth, 10);
-            assert_eq!((frame.width, frame.height), (50, 34));
+            assert_eq!(frame.source_bit_depth(), 10);
+            assert_eq!((frame.width(), frame.height()), (50, 34));
             let trace = decoder
                 .trace_prediction(&session, id, &frame, (0, 0), || false)
                 .unwrap();
@@ -1365,10 +1378,7 @@ fn high10_analysis_replays_native_values_across_seeks_and_subsampled_edges() {
                 assert_eq!(trace.inputs.planes[c].issue, None);
                 let area = &filtered.planes[c];
                 let v = area.output()[area.index_at((0, 0)).unwrap()];
-                assert_eq!(
-                    frame.component_at(Component::ALL[c], 0, 0),
-                    Some((v >> 2) as u8)
-                );
+                assert_eq!(frame.component_at(Component::ALL[c], 0, 0), Some(v));
                 let block = trace.reconstruction.planes[c].as_ref().unwrap();
                 if i == 0 {
                     assert_eq!(block.predictor[0], 512);
@@ -1431,9 +1441,9 @@ fn high422_chroma_traces_reach_the_last_row_after_seeks() {
         for i in [2, 0, 5, 1, 4, 3] {
             let id = ids[i];
             let frame = ready(decoder.decode_frame(&session, id));
-            assert_eq!(frame.layout, analyzer_playback::PlaneLayout::Yuv422);
+            assert_eq!(frame.layout(), analyzer_playback::PlaneLayout::Yuv422);
             assert_eq!(
-                (frame.width, frame.height, frame.source_bit_depth),
+                (frame.width(), frame.height(), frame.source_bit_depth()),
                 (50, 35, depth)
             );
             for (x, y) in [(9, 13), (49, 34)] {
@@ -1445,10 +1455,7 @@ fn high422_chroma_traces_reach_the_last_row_after_seeks() {
                     assert_eq!(trace.inputs.planes[c].issue, None);
                     let area = &filtered.planes[c];
                     let v = area.output()[area.index_at((x >> 1, y)).unwrap()];
-                    assert_eq!(
-                        frame.component_at(Component::ALL[c], x, y),
-                        Some((v >> (depth - 8)) as u8)
-                    );
+                    assert_eq!(frame.component_at(Component::ALL[c], x, y), Some(v));
                     let block = trace.reconstruction.planes[c].as_ref().unwrap();
                     if i == 0 && x == 9 {
                         if pcm {
@@ -1513,7 +1520,19 @@ fn high_depth_analysis_preserves_precision_through_prediction_and_filtering() {
             let id = ids[index];
             assert!(decoder.supports_thumbnail(&session, id));
             let frame = ready(decoder.decode_frame(&session, id));
-            assert_eq!((frame.source_bit_depth, frame.layout), (depth, layout));
+            assert_eq!((frame.source_bit_depth(), frame.layout()), (depth, layout));
+            if index == 0 {
+                let mut wrong = frame.clone();
+                common::flip_low_bit(&mut wrong, Component::Y);
+                let code = |picture: &DecodedVideoFrame| picture.probe_pixel(0, 0).unwrap().luma_y;
+                assert_eq!(code(&wrong) ^ code(&frame), 1);
+                assert_eq!(code(&wrong) >> (depth - 8), code(&frame) >> (depth - 8));
+                assert!(
+                    decoder
+                        .trace_prediction(&session, id, &wrong, (0, 0), || false)
+                        .is_err()
+                );
+            }
             let point = if index == 0 { (0, 0) } else { (31, 31) };
             let trace = decoder
                 .trace_prediction(&session, id, &frame, point, || false)
@@ -1531,10 +1550,7 @@ fn high_depth_analysis_preserves_precision_through_prediction_and_filtering() {
                 let block = trace.reconstruction.planes[c].as_ref().unwrap();
                 let area = &filters.planes[c];
                 let value = area.output()[area.index_at((point.0 >> sx, point.1 >> sy)).unwrap()];
-                assert_eq!(
-                    frame.component_at(component, point.0, point.1),
-                    Some((value >> (depth - 8)) as u8)
-                );
+                assert_eq!(frame.component_at(component, point.0, point.1), Some(value));
                 if index == 0 {
                     assert_eq!(block.predictor[0], 1 << (depth - 1));
                 }
@@ -1579,9 +1595,9 @@ fn high444_replay_uses_all_three_full_resolution_grids() {
         for index in [2, 0, 5, 3, 1, 4] {
             let id = ids[index];
             let frame = ready(decoder.decode_frame(&session, id));
-            assert_eq!(frame.layout, analyzer_playback::PlaneLayout::Yuv444);
+            assert_eq!(frame.layout(), analyzer_playback::PlaneLayout::Yuv444);
             assert_eq!(
-                (frame.width, frame.height, frame.source_bit_depth),
+                (frame.width(), frame.height(), frame.source_bit_depth()),
                 (51, 35, depth)
             );
             for point in [(8, 13), (50, 34)] {
@@ -1618,7 +1634,7 @@ fn high444_replay_uses_all_three_full_resolution_grids() {
                     let v = area.output()[area.index_at(point).unwrap()];
                     assert_eq!(
                         frame.component_at(Component::ALL[c], point.0, point.1),
-                        Some((v >> (depth - 8)) as u8)
+                        Some(v)
                     );
                 }
             }
@@ -1687,9 +1703,7 @@ fn thumbnail_skips_the_map_without_changing_b_frame_pixels() {
     let _ = ready(decoder.decode_thumbnail(&session, p, || false));
     let frame = ready(decoder.decode_frame(&session, b));
     assert!(frame.blocks.is_some(), "{:?}", frame.block_error);
-    assert_eq!(thumbnail.y_plane, frame.y_plane);
-    assert_eq!(thumbnail.u_plane, frame.u_plane);
-    assert_eq!(thumbnail.v_plane, frame.v_plane);
+    assert_eq!(thumbnail.planes, frame.planes);
 }
 
 fn flv_video(tags: &[Vec<u8>]) -> AnalysisSession {
@@ -1735,8 +1749,11 @@ fn flv_tag_with_two_pictures_never_attributes_the_second_to_the_first() {
         ] {
             if valid {
                 let picture = ready(result);
-                assert_eq!(picture.y_plane[..32 * 64], [80; 32 * 64]);
-                assert_eq!(picture.y_plane[32 * 64..], [160; 32 * 64]);
+                assert_eq!(picture.planes.as_u8().unwrap()[0][..32 * 64], [80; 32 * 64]);
+                assert_eq!(
+                    picture.planes.as_u8().unwrap()[0][32 * 64..],
+                    [160; 32 * 64]
+                );
             } else {
                 assert!(
                     matches!(result, DecodeState::Undecodable { missing_prereq, .. } if missing_prereq.to_string().contains("multiple AVC pictures"))
@@ -1777,9 +1794,7 @@ fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
                 actual.block_error
             );
             if id == last {
-                assert_eq!(actual.y_plane, expected.y_plane);
-                assert_eq!(actual.u_plane, expected.u_plane);
-                assert_eq!(actual.v_plane, expected.v_plane);
+                assert_eq!(actual.planes, expected.planes);
                 // The encoded pictures match. The extra parameter sets change
                 // the owning unit IDs in these independent recordings.
                 assert_eq!(
@@ -1995,9 +2010,7 @@ fn damaged_preview_cannot_reuse_an_old_map_or_install_a_partial_reference() {
         panic!("the marked but decodable picture must remain viewable");
     };
     assert!(frame.blocks.is_none());
-    assert_eq!(frame.y_plane, clean.y_plane);
-    assert_eq!(frame.u_plane, clean.u_plane);
-    assert_eq!(frame.v_plane, clean.v_plane);
+    assert_eq!(frame.planes, clean.planes);
     assert!(matches!(
         cursor.decode_for_scan(&session, p, || false).0,
         DecodeState::Undecodable { .. }
@@ -2056,31 +2069,32 @@ fn monochrome_and_lossless_intra_keep_only_the_actual_samples_and_transform_step
         let id = session.frames.last().unwrap().id;
         let mut cursor = analyzer_decode::playback().video();
         let picture = ready(cursor.decode_frame(&session, id));
-        assert_eq!((picture.width, picture.height), (16, 16));
+        assert_eq!((picture.width(), picture.height()), (16, 16));
         let count = if data == MONO {
-            assert_eq!(picture.layout, PlaneLayout::Monochrome);
-            assert_eq!(picture.y_plane, [83; 256]);
-            assert!(picture.u_plane.is_empty() && picture.v_plane.is_empty());
+            assert_eq!(picture.layout(), PlaneLayout::Monochrome);
+            assert_eq!(picture.planes.as_u8().unwrap()[0], [83; 256]);
+            assert!(
+                picture.planes.samples(Component::Cb).len() == 0
+                    && picture.planes.samples(Component::Cr).len() == 0
+            );
             assert_eq!(picture.component_at(Component::Cb, 0, 0), None);
             1
         } else {
-            assert_eq!(picture.layout, PlaneLayout::Yuv420);
+            assert_eq!(picture.layout(), PlaneLayout::Yuv420);
             assert_eq!(picture.matrix, YuvMatrix::Bt709Full);
             assert!(
-                picture
-                    .y_plane
+                picture.planes.as_u8().unwrap()[0]
                     .iter()
                     .enumerate()
                     .all(|(i, &v)| v == 32 + 2 * (i % 16) as u8)
             );
             assert!(
-                picture
-                    .u_plane
+                picture.planes.as_u8().unwrap()[1]
                     .iter()
                     .enumerate()
                     .all(|(i, &v)| v == 72 + 2 * (i % 8) as u8)
             );
-            assert_eq!(picture.v_plane, [160; 64]);
+            assert_eq!(picture.planes.as_u8().unwrap()[2], [160; 64]);
             3
         };
         for point in [(0, 0), (7, 8), (15, 15)] {
@@ -2104,10 +2118,7 @@ fn monochrome_and_lossless_intra_keep_only_the_actual_samples_and_transform_step
                 let v = picture
                     .component_at(Component::ALL[c], point.0, point.1)
                     .unwrap();
-                assert_eq!(
-                    area.output()[area.index_at(selected).unwrap()],
-                    u16::from(v)
-                );
+                assert_eq!(area.output()[area.index_at(selected).unwrap()], v);
             }
             for c in count..3 {
                 assert!(trace.reconstruction.planes[c].is_err());

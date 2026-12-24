@@ -145,7 +145,7 @@ fn channels(
         ]);
     } else {
         choices.push((ChannelView::LumaY, "Y", t!("canvas_luma")));
-        if !frame.is_some_and(|f| f.layout == PlaneLayout::Monochrome) {
+        if !frame.is_some_and(|f| f.layout() == PlaneLayout::Monochrome) {
             choices.extend([
                 (ChannelView::ChromaU, "Cb", t!("canvas_cb")),
                 (ChannelView::ChromaV, "Cr", t!("canvas_cr")),

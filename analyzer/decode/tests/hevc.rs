@@ -1,3 +1,5 @@
+mod common;
+
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind};
 use analyzer_decode::CodecBlocks;
 use analyzer_decode::{
@@ -69,8 +71,8 @@ fn check_picture(
         DecodeState::Undecodable { missing_prereq, .. } => panic!("POC {poc}: {missing_prereq}"),
     };
     assert_eq!(frame.pts_ms, session.frame(id).unwrap().pts_ms);
-    assert_eq!((frame.width, frame.height), (94, 62));
-    assert_eq!(frame.source_bit_depth, 8);
+    assert_eq!((frame.width(), frame.height()), (94, 62));
+    assert_eq!(frame.source_bit_depth(), 8);
 
     // trace_headers gives the same SliceQpY on both segments. These PPSs
     // disable CU deltas, so every CU must carry that value, even after seeks.
@@ -126,14 +128,14 @@ fn check_picture(
 
     // FFmpeg reconstructs the source quadrants exactly, including both sides
     // of the slice boundary at y=32. Check every sample without a raw fixture.
-    assert_eq!(frame.y_plane.len(), 94 * 62);
-    for (i, &y) in frame.y_plane.iter().enumerate() {
+    assert_eq!(frame.planes.samples(Component::Y).len(), 94 * 62);
+    for (i, &y) in frame.planes.as_u8().unwrap()[0].iter().enumerate() {
         let expected = 20 + 15 * poc + 32 * u8::from(i % 94 >= 48) + 15 * u8::from(i / 94 >= 32);
         assert_eq!(y, expected, "POC {poc}, luma sample {i}");
     }
     for (channel, plane, value) in [
-        ("U", &frame.u_plane, 70 + 6 * poc),
-        ("V", &frame.v_plane, 180 - 9 * poc),
+        ("U", &frame.planes.as_u8().unwrap()[1], 70 + 6 * poc),
+        ("V", &frame.planes.as_u8().unwrap()[2], 180 - 9 * poc),
     ] {
         assert_eq!(plane.len(), 47 * 31);
         assert!(
@@ -202,8 +204,8 @@ fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
         );
     }
     // FFmpeg's reconstructed luma on the two sides of the SAO change.
-    assert_eq!(frame.y_plane[32], 103);
-    assert_eq!(frame.y_plane[32 * 64 + 32], 102);
+    assert_eq!(frame.planes.as_u8().unwrap()[0][32], 103);
+    assert_eq!(frame.planes.as_u8().unwrap()[0][32 * 64 + 32], 102);
     let mut replay = analyzer_decode::playback().video();
     // Cancel the one-slice IDR after deblocking. The next seek must not
     // inherit partially filtered planes or a masked set of CTU flags.
@@ -723,7 +725,7 @@ fn enhanced_flv_seeks_use_the_active_config_and_normalize_high_depth_planes() {
     let mut decoder = analyzer_decode::playback().video();
     for (index, width, depth, y, u, v) in [
         (3, 80, 8, 161, 80, 163),
-        (1, 64, 10, 100, 64, 183),
+        (1, 64, 10, 403, 257, 733),
         (3, 80, 8, 161, 80, 163),
     ] {
         let decoded = decoder.decode_frame(&session, FrameId(index));
@@ -731,12 +733,18 @@ fn enhanced_flv_seeks_use_the_active_config_and_normalize_high_depth_planes() {
             panic!("frame #{index}: {decoded:?}")
         };
         assert_eq!(
-            (frame.width, frame.height, frame.source_bit_depth),
+            (frame.width(), frame.height(), frame.source_bit_depth()),
             (width, 64, depth)
         );
-        assert_eq!(frame.y_plane, vec![y; width as usize * 64]);
-        assert_eq!(frame.u_plane, vec![u; width as usize * 16]);
-        assert_eq!(frame.v_plane, vec![v; width as usize * 16]);
+        for (c, value) in Component::ALL.into_iter().zip([y, u, v]) {
+            let count = width as usize * if c == Component::Y { 64 } else { 16 };
+            assert!(
+                frame
+                    .planes
+                    .samples(c)
+                    .eq(std::iter::repeat_n(value, count))
+            );
+        }
         let sample = frame.probe_pixel(width - 1, 63).unwrap();
         assert_eq!((sample.luma_y, sample.chroma_u, sample.chroma_v), (y, u, v));
         let trace = analyzer_decode::playback()
@@ -747,15 +755,10 @@ fn enhanced_flv_seeks_use_the_active_config_and_normalize_high_depth_planes() {
         let area = trace.visible_partition();
         assert_eq!((area.x + area.width, area.y + area.height), (width, 64));
         assert_eq!(trace.reconstruction.bit_depth, depth);
-        let native = if depth == 10 {
-            [403, 257, 733]
-        } else {
-            [161, 80, 163]
-        };
-        for (plane, value) in trace.reconstruction.planes.into_iter().zip(native) {
+        for (plane, value) in trace.reconstruction.planes.into_iter().zip([y, u, v]) {
             assert!(plane.unwrap().pre_filter.iter().all(|&v| v == value));
         }
-        for (region, value) in trace.filters.unwrap().planes.iter().zip(native) {
+        for (region, value) in trace.filters.unwrap().planes.iter().zip([y, u, v]) {
             assert!(region.output().iter().all(|&v| v == value));
         }
     }
@@ -868,7 +871,10 @@ fn small_merge_suppresses_l1_but_bipredicted_amvp_infers_its_zero_difference() {
         let reads = &trace.inputs.planes[0];
         assert_eq!(reads.issue, None);
         let expected = if y < 8 { 16 } else { 96 };
-        assert_eq!(frame.y_plane[(y * 16 + x) as usize], expected);
+        assert_eq!(
+            frame.planes.as_u8().unwrap()[0][(y * 16 + x) as usize],
+            expected
+        );
         assert_eq!(
             trace.reconstruction.planes[0].as_ref().unwrap().predictor[0],
             u16::from(expected)
@@ -1023,8 +1029,8 @@ fn trace_explicit_weight_matches_the_luma_change_in_a_skipped_unit() {
     assert_eq!((cb.offset, cr.offset), (0, 0));
     let index = 32 * 64 + 32;
     assert_eq!(
-        frame.y_plane[index],
-        reference.frame().unwrap().y_plane[index] + 20
+        frame.planes.as_u8().unwrap()[0][index],
+        reference.frame().unwrap().planes.as_u8().unwrap()[0][index] + 20
     );
 }
 
@@ -1151,7 +1157,7 @@ fn trace_open_gop_follows_the_selected_segment_and_rejects_inconsistent_replay()
             .trace_prediction(&session, ids[6], &image, (94, 61), || false)
             .is_err()
     );
-    image.y_plane[0] ^= 1;
+    common::flip_low_bit(&mut image, Component::Y);
     assert!(
         replay
             .trace_prediction(&session, ids[6], &image, (0, 0), || false)
@@ -1159,7 +1165,7 @@ fn trace_open_gop_follows_the_selected_segment_and_rejects_inconsistent_replay()
             .to_string()
             .contains("disagrees")
     );
-    image.y_plane[0] ^= 1;
+    common::flip_low_bit(&mut image, Component::Y);
     let recovered = replay
         .trace_prediction(&session, ids[6], &image, (0, 0), || false)
         .unwrap();
@@ -1464,16 +1470,14 @@ fn decoded_cu_quantizers_and_motion_match_x265_analysis() {
         panic!("missing thumbnail")
     };
     assert!(thumbnail.blocks.is_none());
-    assert_eq!(thumbnail.y_plane, predicted.y_plane);
-    assert_eq!(thumbnail.u_plane, predicted.u_plane);
-    assert_eq!(thumbnail.v_plane, predicted.v_plane);
+    assert_eq!(thumbnail.planes, predicted.planes);
 
     // FFmpeg reconstructs an exact translation throughout the overlap.
     for y in 2..64 {
         let src = (y - 2) * 64;
         assert_eq!(
-            &predicted.y_plane[y * 64 + 4..(y + 1) * 64],
-            &intra.y_plane[src..src + 60]
+            &predicted.planes.as_u8().unwrap()[0][y * 64 + 4..(y + 1) * 64],
+            &intra.planes.as_u8().unwrap()[0][src..src + 60]
         );
     }
 }
@@ -1692,12 +1696,15 @@ fn monochrome_seeks_and_point_replay_retain_only_luma() {
             panic!("missing monochrome frame {index}");
         };
         assert_eq!(
-            (frame.width, frame.height, frame.source_bit_depth),
+            (frame.width(), frame.height(), frame.source_bit_depth()),
             (65, 49, 12)
         );
-        assert_eq!(frame.layout, analyzer_playback::PlaneLayout::Monochrome);
-        assert_eq!(frame.y_plane.len(), 65 * 49);
-        assert!(frame.u_plane.is_empty() && frame.v_plane.is_empty());
+        assert_eq!(frame.layout(), analyzer_playback::PlaneLayout::Monochrome);
+        assert_eq!(frame.planes.samples(Component::Y).len(), 65 * 49);
+        assert!(
+            frame.planes.samples(Component::Cb).len() == 0
+                && frame.planes.samples(Component::Cr).len() == 0
+        );
         let trace = decoder
             .trace_prediction(&session, id, &frame, (64, 48), || false)
             .unwrap();
@@ -1737,11 +1744,11 @@ fn range_extension_seeks_trace_each_component_at_its_own_coordinates() {
                 panic!("missing {layout:?} frame {index}");
             };
             assert_eq!(
-                (frame.width, frame.height, frame.layout),
+                (frame.width(), frame.height(), frame.layout()),
                 (width, 49, layout)
             );
-            assert_eq!(frame.u_plane.len(), chroma_width * 49);
-            assert_eq!(frame.v_plane.len(), chroma_width * 49);
+            assert_eq!(frame.planes.samples(Component::Cb).len(), chroma_width * 49);
+            assert_eq!(frame.planes.samples(Component::Cr).len(), chroma_width * 49);
             for point in [(7, 2), (7, 6), (27, 21), (width - 1, 48)] {
                 let trace = decoder
                     .trace_prediction(&session, id, &frame, point, || false)
@@ -1756,15 +1763,7 @@ fn range_extension_seeks_trace_each_component_at_its_own_coordinates() {
                     assert_eq!(trace.inputs.planes[c].issue, None);
                     let filter = &trace.filters.as_ref().unwrap().planes[c];
                     let value = filter.output()[filter.index_at((x, y)).unwrap()];
-                    let (samples, stride) = match component {
-                        Component::Y => (&frame.y_plane, width as usize),
-                        Component::Cb => (&frame.u_plane, chroma_width),
-                        Component::Cr => (&frame.v_plane, chroma_width),
-                    };
-                    assert_eq!(
-                        (value >> 4) as u8,
-                        samples[y as usize * stride + x as usize]
-                    );
+                    assert_eq!(frame.component_at(component, point.0, point.1), Some(value));
                 }
             }
         }
@@ -1798,7 +1797,7 @@ fn thumbnail_selection_follows_the_active_hevc_format() {
     assert!(decoder.supports_thumbnail(&session, middle));
     let state = decoder.decode_frame(&session, middle);
     assert_eq!(
-        state.frame().unwrap().layout,
+        state.frame().unwrap().layout(),
         analyzer_playback::PlaneLayout::Yuv444
     );
     let slice = session.picture_references(middle).unwrap().slices[0].sub_unit_id;
@@ -1823,7 +1822,7 @@ fn thumbnail_selection_follows_the_active_hevc_format() {
     }
     let state = decoder.decode_thumbnail(&session, middle, || false);
     assert_eq!(
-        state.frame().unwrap().layout,
+        state.frame().unwrap().layout(),
         analyzer_playback::PlaneLayout::Yuv444
     );
 }
