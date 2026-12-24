@@ -187,6 +187,49 @@ fn open_mkv(data: &[&[u8]]) -> crate::AnalysisSession {
 }
 
 #[test]
+fn layered_hevc_uses_base_vcl_even_when_a_block_declares_sync() {
+    use codec_hevc::{hvcc::HevcDecoderConfigurationRecord, params::HevcSps};
+    use std::num::NonZeroU32;
+    use wire_codec::WireEncode;
+
+    let dim = NonZeroU32::new(64).unwrap();
+    let sps = HevcSps::minimal_main(dim, dim, Default::default());
+    let cfg = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+        vec![],
+        vec![sps.to_nalu().encode_to_bytes().unwrap()],
+        vec![],
+        &sps,
+    )
+    .unwrap();
+    let private = element(&[0x63, 0xa2], &cfg.encode_to_bytes().unwrap());
+    let t = tracks(&entry(1, 1, b"V_MPEGH/ISO/HEVC", &private));
+    let upper = b"\0\0\0\x03\x26\x09\x80";
+    let delta = b"\0\0\0\x03\x02\x01\x80";
+    let key = b"\0\0\0\x03\x26\x01\x80";
+    let first = block(&[b"\x81\0\0\x80".as_slice(), upper].concat());
+    let mixed = block(&[b"\x81\0\x28\x80".as_slice(), upper, delta].concat());
+    let restart = block(&[b"\x81\0\x50\x00".as_slice(), upper, key].concat());
+    let s = open_mkv(&[&t, CLUSTER, b"\xe7\x80", &first, &mixed, &restart]);
+    assert_eq!(s.frames.len(), 4);
+    let foreign = s.frame(FrameId(1)).unwrap();
+    assert_eq!(foreign.kind, FrameKind::Unit);
+    assert!(s.matroska_sample(FrameId(1)).unwrap().keyframe);
+    assert!(s.matroska_sample(FrameId(2)).unwrap().keyframe);
+    assert!(!s.matroska_sample(FrameId(3)).unwrap().keyframe);
+    assert_eq!(s.frame(FrameId(2)).unwrap().gop_index, 0);
+    assert_eq!(s.frame(FrameId(3)).unwrap().gop_index, 1);
+    assert_eq!(foreign.sub_units.len(), 1);
+    assert!(
+        s.sub_unit(foreign.sub_units[0])
+            .unwrap()
+            .label
+            .contains("layer 1")
+    );
+    assert_eq!(s.frame(FrameId(2)).unwrap().kind, FrameKind::VideoDelta);
+    assert_eq!(s.frame(FrameId(3)).unwrap().kind, FrameKind::VideoKey);
+}
+
+#[test]
 fn late_tracks_and_codec_state_keep_the_original_config_for_each_picture() {
     use crate::{EntityAnchor, SampleFraming, inspect_lineage_node};
 

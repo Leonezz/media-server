@@ -268,32 +268,50 @@ fn hevc_limit(c: &VideoConfig) -> Option<TrackCapabilityReason> {
     let VideoConfig::Hevc(hevc) = c else {
         return None;
     };
+    if hevc
+        .vps
+        .as_ref()
+        .is_some_and(|v| !codec_hevc::slice::BaseLayer::from_vps(v).present())
+    {
+        return Some(codecs::hevc_base_layer());
+    }
     let sps = hevc.sps.as_ref()?;
     (!sps.supports_reconstruction_format()).then(hevc_format)
 }
 fn index_sample(packet: Packet<'_>, hevc: bool) -> Outcome {
-    let mut damaged = false;
     match packet.framing {
         Framing::Unit if !packet.bytes.is_empty() => {
             let child = SubUnitId(packet.units.len() as u32);
             let (unit, kind) = index_nalu(child, packet.id, packet.start, &packet.bytes, hevc);
             packet.units.push(unit);
             packet.children.push(child);
-            return Outcome::new(kind, false);
+            Outcome::new(kind, false)
         }
-        Framing::Sample(Some(width)) => split_length_prefixed_sub_units(
-            packet.start,
-            &packet.bytes,
-            width,
-            hevc,
-            packet.id,
-            packet.units,
-            packet.children,
-            &mut damaged,
-        ),
-        Framing::Unit | Framing::Sample(None) => damaged = true,
+        Framing::Sample(Some(width)) => {
+            let sample = split_length_prefixed_sub_units(
+                packet.start,
+                &packet.bytes,
+                width,
+                hevc,
+                packet.id,
+                packet.units,
+                packet.children,
+            );
+            // The source retains its container flags. Only a layer-zero
+            // picture may participate in the reconstructed video timeline.
+            let kind = if !sample.hevc.is_layered() {
+                packet.kind
+            } else if sample.hevc.base_vcl().is_none() {
+                FrameKind::Unit
+            } else if sample.hevc.is_random_access(false) {
+                FrameKind::VideoKey
+            } else {
+                FrameKind::VideoDelta
+            };
+            Outcome::new(kind, sample.damaged)
+        }
+        Framing::Unit | Framing::Sample(None) => Outcome::new(packet.kind, true),
     }
-    Outcome::new(packet.kind, damaged)
 }
 #[derive(Debug, Default)]
 struct Avc;

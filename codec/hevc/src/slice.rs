@@ -8,6 +8,7 @@ mod sets;
 
 pub(crate) use parameters::{SlicePps, SliceSps};
 pub use references::{LongTermPic, ShortTermPic, SliceRps};
+#[cfg(feature = "decode")]
 pub(crate) use sets::reconstruction_limit;
 pub use sets::{BaseLayer, DecoderParameterSets, HevcParameterSets};
 

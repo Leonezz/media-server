@@ -1301,6 +1301,7 @@
   "overview_track_reason_unsupported_av1_format": "不支持该 AV1 档次、位深和色度采样组合",
   "overview_track_reason_unsupported_avc_format": "H.264 原生分析要求每个样本为 8 至 14 位，联合编码的分量须使用相同位深",
   "overview_track_reason_unsupported_entry": "不支持的样本描述 %{fourcc}",
+  "overview_track_reason_unsupported_hevc_base_layer": "预览 HEVC 需要当前码流包含可用的基础层",
   "overview_track_reason_unsupported_hevc_format": "HEVC 原生分析要求各分量统一使用 8 至 16 位，不支持独立颜色平面编码",
   "overview_track_reason_unsupported_opus_mapping": "预览不支持 Opus 声道映射族 %{family}",
   "overview_track_reason_unsupported_oti": "不支持的 esds OTI %{oti}",

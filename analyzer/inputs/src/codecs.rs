@@ -73,6 +73,12 @@ pub(crate) fn avc_format() -> TrackCapabilityReason {
         "Native H.264 analysis requires 8–14 bits per sample with matching depths for jointly coded components",
     ))
 }
+pub(crate) fn hevc_base_layer() -> TrackCapabilityReason {
+    TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+        Key::literal("unsupported_hevc_base_layer"),
+        "HEVC preview requires a base layer in this stream",
+    ))
+}
 pub(crate) fn hevc_format() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_hevc_format"),
@@ -128,6 +134,10 @@ mod tests {
             (
                 opus_mapping(42),
                 serde_json::json!({"kind":"unsupported_opus_mapping","family":42}),
+            ),
+            (
+                hevc_base_layer(),
+                serde_json::json!({"kind":"unsupported_hevc_base_layer"}),
             ),
             (
                 hevc_format(),

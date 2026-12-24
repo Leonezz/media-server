@@ -5,7 +5,7 @@ use codec_h26x::{LengthPrefixedNalu, length_prefixed_nalus};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
 };
-use codec_hevc::nalu::{HevcLayerId, HevcNaluHeader, HevcNaluType};
+use codec_hevc::nalu::{HevcAccessUnitHeaders, HevcLayerId, HevcNaluHeader, HevcNaluType};
 use tokio_util::bytes::Bytes;
 
 use crate::{
@@ -208,70 +208,99 @@ pub(crate) fn index_nalu(
     bytes: &[u8],
     is_hevc: bool,
 ) -> (SubUnit, FrameKind) {
-    let len = bytes.len();
-    let first = bytes[0];
-    let (kind, inspect_target, label, frame_kind) = if is_hevc {
-        let ty = HevcNaluType::from_header_byte(first);
-        let nal_type = ty.as_u8();
-        let mut label = hevc_nalu_label(ty, len);
-        let frame_kind = if let Ok(header) = HevcNaluHeader::from_prefix(bytes)
-            && header.layer_id != HevcLayerId::BASE
-        {
-            label = format!("{label} · layer {}", header.layer_id.get());
-            FrameKind::Script
-        } else if ty.is_parameter_set() {
-            FrameKind::Config
-        } else if ty.is_random_access() {
-            FrameKind::VideoKey
-        } else if ty.is_vcl() {
-            FrameKind::VideoDelta
+    NaluSample::default().index(id, frame_id, start, bytes, is_hevc)
+}
+
+#[derive(Default)]
+pub(crate) struct NaluSample {
+    pub damaged: bool,
+    pub hevc: HevcAccessUnitHeaders,
+}
+
+impl NaluSample {
+    fn index(
+        &mut self,
+        id: SubUnitId,
+        frame_id: FrameId,
+        start: usize,
+        bytes: &[u8],
+        is_hevc: bool,
+    ) -> (SubUnit, FrameKind) {
+        let len = bytes.len();
+        let first = bytes[0];
+        let (kind, inspect_target, label, frame_kind) = if is_hevc {
+            let ty = HevcNaluType::from_header_byte(first);
+            let nal_type = ty.as_u8();
+            let mut label = hevc_nalu_label(ty, len);
+            let header = match HevcNaluHeader::from_prefix(bytes) {
+                Ok(header) => {
+                    self.hevc.observe(header);
+                    Some(header)
+                }
+                Err(_) => {
+                    self.damaged = true;
+                    None
+                }
+            };
+            let frame_kind = if let Some(header) = header
+                && header.layer_id != HevcLayerId::BASE
+            {
+                label = format!("{label} · layer {}", header.layer_id.get());
+                FrameKind::Script
+            } else if ty.is_parameter_set() {
+                FrameKind::Config
+            } else if ty.is_random_access() {
+                FrameKind::VideoKey
+            } else if ty.is_vcl() {
+                FrameKind::VideoDelta
+            } else {
+                FrameKind::Script
+            };
+            (
+                SubUnitKind::Tagged {
+                    schema: crate::units::HEVC_NALU,
+                    code: nal_type,
+                },
+                crate::targets::HEVC_NALU,
+                label,
+                frame_kind,
+            )
         } else {
-            FrameKind::Script
+            let ty = NALUType::from_header_byte(first);
+            let nal_type = u8::from(ty);
+            let target = match ty {
+                NALUType::SPS => crate::targets::H264_SPS,
+                NALUType::PPS => crate::targets::H264_PPS,
+                _ => crate::targets::H264_NALU,
+            };
+            let frame_kind = match ty {
+                NALUType::SPS | NALUType::PPS | NALUType::SPSExtension => FrameKind::Config,
+                NALUType::IDRSlice => FrameKind::VideoKey,
+                _ if ty.is_vcl() => FrameKind::VideoDelta,
+                _ => FrameKind::Script,
+            };
+            (
+                SubUnitKind::Tagged {
+                    schema: crate::units::H264_NALU,
+                    code: nal_type,
+                },
+                target,
+                avc_nalu_label(ty, len),
+                frame_kind,
+            )
         };
         (
-            SubUnitKind::Tagged {
-                schema: crate::units::HEVC_NALU,
-                code: nal_type,
+            SubUnit {
+                id,
+                frame_id,
+                kind,
+                label,
+                byte_range: start..start + len,
+                inspect_target,
             },
-            crate::targets::HEVC_NALU,
-            label,
             frame_kind,
         )
-    } else {
-        let ty = NALUType::from_header_byte(first);
-        let nal_type = u8::from(ty);
-        let target = match ty {
-            NALUType::SPS => crate::targets::H264_SPS,
-            NALUType::PPS => crate::targets::H264_PPS,
-            _ => crate::targets::H264_NALU,
-        };
-        let frame_kind = match ty {
-            NALUType::SPS | NALUType::PPS | NALUType::SPSExtension => FrameKind::Config,
-            NALUType::IDRSlice => FrameKind::VideoKey,
-            _ if ty.is_vcl() => FrameKind::VideoDelta,
-            _ => FrameKind::Script,
-        };
-        (
-            SubUnitKind::Tagged {
-                schema: crate::units::H264_NALU,
-                code: nal_type,
-            },
-            target,
-            avc_nalu_label(ty, len),
-            frame_kind,
-        )
-    };
-    (
-        SubUnit {
-            id,
-            frame_id,
-            kind,
-            label,
-            byte_range: start..start + len,
-            inspect_target,
-        },
-        frame_kind,
-    )
+    }
 }
 
 pub trait SampleFraming {
@@ -337,7 +366,6 @@ impl SampleFraming for crate::AnalysisSession {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn split_length_prefixed_sub_units(
     payload_file_start: usize,
     payload: &Bytes,
@@ -346,28 +374,28 @@ pub(crate) fn split_length_prefixed_sub_units(
     frame_id: FrameId,
     sub_units: &mut crate::SnapshotVec<SubUnit>,
     out_ids: &mut Vec<SubUnitId>,
-    frame_corrupted: &mut bool,
-) {
+) -> NaluSample {
+    let mut sample = NaluSample::default();
     for unit in length_prefixed_nalus(payload, len_size) {
         let complete = matches!(unit, LengthPrefixedNalu::Complete(_));
         let range = match unit {
             LengthPrefixedNalu::Complete(range) => range,
             LengthPrefixedNalu::Empty(_) => {
-                *frame_corrupted = true;
+                sample.damaged = true;
                 continue;
             }
             LengthPrefixedNalu::Truncated(range) => {
-                *frame_corrupted = true;
+                sample.damaged = true;
                 range
             }
             LengthPrefixedNalu::TruncatedPrefix(_) | LengthPrefixedNalu::InvalidWidth(_) => {
-                *frame_corrupted = true;
+                sample.damaged = true;
                 break;
             }
         };
         if !range.is_empty() {
             let id = SubUnitId(sub_units.len() as u32);
-            let (mut unit, _) = index_nalu(
+            let (mut unit, _) = sample.index(
                 id,
                 frame_id,
                 payload_file_start + range.start,
@@ -384,6 +412,7 @@ pub(crate) fn split_length_prefixed_sub_units(
             out_ids.push(id);
         }
     }
+    sample
 }
 
 pub(crate) fn extract_avcc_ps_subunits(

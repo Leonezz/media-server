@@ -82,8 +82,12 @@ pub enum BaseLayer {
 }
 
 impl BaseLayer {
-    fn resolve(vps: Option<&HevcVps>, sps: &SliceSps, pps: &SlicePps) -> Self {
-        let multilayer = sps.sps_multilayer_extension_flag || pps.pps_multilayer_extension_flag;
+    /// Resolve availability when only VPS metadata is known.
+    pub fn from_vps(vps: &HevcVps) -> Self {
+        Self::resolve(Some(vps), false)
+    }
+
+    fn resolve(vps: Option<&HevcVps>, multilayer: bool) -> Self {
         match vps {
             Some(v) if !v.base_layer_available_flag => Self::Unavailable,
             Some(v) if !v.base_layer_internal_flag => Self::External,
@@ -148,7 +152,10 @@ impl HevcParameterSets {
     }
 
     pub(super) fn base_layer(&self, sps: &SliceSps, pps: &SlicePps) -> BaseLayer {
-        BaseLayer::resolve(self.selected_vps(sps).map(|v| v.parsed.as_ref()), sps, pps)
+        BaseLayer::resolve(
+            self.selected_vps(sps).map(|v| v.parsed.as_ref()),
+            sps.sps_multilayer_extension_flag || pps.pps_multilayer_extension_flag,
+        )
     }
 
     pub fn decoder_parameters(&self, pps_id: u8) -> Option<DecoderParameterSets<'_>> {

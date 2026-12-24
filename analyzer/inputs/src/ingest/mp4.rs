@@ -1159,6 +1159,24 @@ mod tests {
             None
         );
 
+        for (available, internal) in [(false, true), (true, false), (false, false)] {
+            let vps = codec_hevc::params::HevcVps {
+                base_layer_available_flag: available,
+                base_layer_internal_flag: internal,
+                ..Default::default()
+            };
+            assert_eq!(
+                limit(
+                    HevcVideoConfig {
+                        vps: Some(vps),
+                        ..Default::default()
+                    }
+                    .into()
+                ),
+                Some(crate::codecs::hevc_base_layer())
+            );
+        }
+
         let hevc = |sps| {
             limit(
                 HevcVideoConfig {
