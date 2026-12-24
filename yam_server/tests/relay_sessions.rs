@@ -7,6 +7,7 @@ use codec_common::{
     video::VideoCodecCommon,
 };
 use http_server::server::HttpServer;
+use moq_server::{config::MoqServerConfig, server::MoqServer};
 use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
 use rtsp_server::server::RtspServer;
 use server_utils::auth::AdmissionService;
@@ -18,8 +19,8 @@ use stream_center::{
     stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_relay::{
-    CmafMethod, EndpointOptions, Protocol, Pull, Push, RelayError, RtspTransportPreference,
-    SessionEnd, WhepSignalingMode,
+    CmafMethod, EndpointOptions, MoqPublishMode, Protocol, Pull, Push, RelayError,
+    RtspTransportPreference, SessionEnd, WhepSignalingMode,
 };
 use stream_types::StreamIdentifier;
 use tokio::{
@@ -81,6 +82,35 @@ impl Node {
                 Err(error) => panic!("unexpected describe failure: {error:?}"),
             }
         }
+    }
+
+    async fn endpoint(
+        &mut self,
+        scheme: &str,
+        name: &str,
+        options: &mut EndpointOptions,
+    ) -> String {
+        let url_scheme = match scheme {
+            "moq-quic" => "moqt",
+            "moq-wt" => "https",
+            _ => return self.serve(scheme, name).await,
+        };
+        let server = MoqServer::new(
+            MoqServerConfig {
+                address: Ipv4Addr::LOCALHOST.into(),
+                port: 0,
+                ..Default::default()
+            },
+            self.center.clone(),
+            AdmissionService::local_development(),
+        )
+        .prepare(self.tasks.cancellation())
+        .await
+        .unwrap();
+        let port = server.bound_port();
+        options.moq_cert_sha256_hashes = Some(server.cert_hashes_handle().current_sha256_hashes());
+        self.tasks.start(|stop| server.run_until(stop));
+        format!("{url_scheme}://127.0.0.1:{port}/moq/live/{name}")
     }
 
     async fn serve(&mut self, scheme: &str, name: &str) -> String {
@@ -234,13 +264,13 @@ async fn verify_feedback(edge: &Node, origin: &mut Publication) {
 async fn cascade(
     input_kind: &str,
     output_kind: &str,
-    input_options: EndpointOptions,
-    output_options: EndpointOptions,
+    mut input_options: EndpointOptions,
+    mut output_options: EndpointOptions,
 ) {
     let mut origin = Node::new();
     let middle = Node::new();
     let mut edge = Node::new();
-    let mut input = origin.serve(input_kind, "in").await;
+    let mut input = origin.endpoint(input_kind, "in", &mut input_options).await;
     let trace = if input_kind == "whep" {
         Some(
             negotiation::WhepTrace::observe(
@@ -253,7 +283,10 @@ async fn cascade(
     } else {
         None
     };
-    let output = edge.serve(output_kind, "out").await;
+    let output = edge.endpoint(output_kind, "out", &mut output_options).await;
+    let feedback = output_kind == "whip"
+        || (input_kind == "rtsp" && output_kind == "rtsp")
+        || output_options.moq_publish_mode == Some(MoqPublishMode::PublishNamespace);
     let mut publisher = origin.publish("in").await;
     let audio = if input_kind == "whep" {
         OpusConfig::default().into()
@@ -280,7 +313,7 @@ async fn cascade(
                 _ = live::feed(&publisher, audio) => unreachable!(),
                 _ = edge.verify_tracks(expected_audio) => {}
             }
-            if input_kind == "whep" || (input_kind == "rtsp" && output_kind == "rtsp") {
+            if feedback {
                 verify_feedback(&edge, &mut publisher).await;
             }
             assert_eq!(middle.ready("copy").await.subscriber_count, 1);
@@ -376,6 +409,39 @@ async fn hls_to_cmaf() {
 #[tokio::test]
 async fn dash_to_cmaf() {
     to_cmaf("dash", Protocol::Dash, CmafMethod::Post).await;
+}
+
+#[tokio::test]
+async fn moq_relays_between_raw_quic_and_webtransport_with_both_publication_modes() {
+    for (source, from, destination, to, mode) in [
+        (
+            "moq-quic",
+            Protocol::MoqQuic,
+            "moq-wt",
+            Protocol::MoqWt,
+            None,
+        ),
+        (
+            "moq-wt",
+            Protocol::MoqWt,
+            "moq-quic",
+            Protocol::MoqQuic,
+            Some(MoqPublishMode::PublishNamespace),
+        ),
+    ] {
+        let input = EndpointOptions {
+            protocol: Some(from),
+            ..Default::default()
+        };
+        let output = EndpointOptions {
+            protocol: Some(to),
+            moq_publish_mode: mode,
+            ..Default::default()
+        };
+        timeout(LIMIT, Box::pin(cascade(source, destination, input, output)))
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

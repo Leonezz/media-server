@@ -1,8 +1,8 @@
 //! Trusted local configuration only. Clients cannot select an outbound URL.
 use serde::Deserialize;
 use stream_relay::{
-    CmafMethod, Direction, EndpointOptions, MAX_JOBS, Protocol, Pull, Push, RelayPlan,
-    RtspTransportPreference, Transfer, WhepSignalingMode,
+    CmafMethod, Direction, EndpointOptions, MAX_JOBS, MoqPublishMode, Protocol, Pull, Push,
+    RelayPlan, RtspTransportPreference, Transfer, WhepSignalingMode,
 };
 use stream_types::StreamIdentifier;
 use yams_diagnostics::{Diagnostic, reason};
@@ -47,6 +47,22 @@ impl From<WhepMode> for WhepSignalingMode {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MoqMode {
+    Publish,
+    Announce,
+}
+
+impl From<MoqMode> for MoqPublishMode {
+    fn from(mode: MoqMode) -> Self {
+        match mode {
+            MoqMode::Publish => Self::PublishTracks,
+            MoqMode::Announce => Self::PublishNamespace,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobInput {
     id: String,
@@ -58,6 +74,9 @@ struct JobInput {
     rtsp_transport: Option<RtspTransport>,
     cmaf_method: Option<CmafMethod>,
     whep_mode: Option<WhepMode>,
+    moq_cert_sha256_hashes: Option<Vec<String>>,
+    moq_token: Option<String>,
+    moq_publish_mode: Option<MoqMode>,
 }
 
 impl RawAppConfig {
@@ -90,6 +109,9 @@ impl RawAppConfig {
                 rtsp_transport: input.rtsp_transport.map(Into::into),
                 cmaf_method: input.cmaf_method,
                 whep_mode: input.whep_mode.map(Into::into),
+                moq_cert_sha256_hashes: input.moq_cert_sha256_hashes,
+                moq_token: input.moq_token,
+                moq_publish_mode: input.moq_publish_mode.map(Into::into),
             };
             let transfer = match input.direction {
                 Direction::Pull => {

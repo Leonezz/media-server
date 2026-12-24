@@ -132,6 +132,16 @@ impl Push {
         codecs: PrimaryCodecs,
     ) -> Result<(), RelayError> {
         match &self.remote {
+            Destination::Moq(endpoint) => {
+                let client = endpoint.client();
+                Box::pin(client.push_target(
+                    endpoint.target.clone(),
+                    rx,
+                    Some(controls),
+                    Some(feedback),
+                ))
+                .await?;
+            }
             Destination::Whip(url) => {
                 let client = crate::endpoint::webrtc_client(url, Default::default());
                 let tracks = self.playback.tracks();

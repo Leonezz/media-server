@@ -1,6 +1,14 @@
 use std::{fmt, net::IpAddr};
 
 use client_utils::http::{DefaultHttpBackend, HttpClient};
+use moq_client::{
+    client::{MoqCertVerification, MoqClient, MoqClientConfig},
+    engine::MoqPublishMode,
+    errors::MoqClientError,
+    url::MoqTargetUrl,
+};
+use moq_formats::transport::params::AuthToken;
+use moq_proto::underlay_engine::MoqUnderlayKind;
 use rtmp_client::url::RtmpTargetUrl;
 use rtsp_client::{
     client::{RtspClient, RtspClientConfig},
@@ -36,6 +44,10 @@ pub enum Protocol {
     Cmaf,
     Whep,
     Whip,
+    #[serde(rename = "moq-quic")]
+    MoqQuic,
+    #[serde(rename = "moq-wt")]
+    MoqWt,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -58,6 +70,8 @@ impl Protocol {
             Self::Cmaf => "cmaf",
             Self::Whep => "whep",
             Self::Whip => "whip",
+            Self::MoqQuic => "moq-quic",
+            Self::MoqWt => "moq-wt",
         }
     }
 }
@@ -69,6 +83,9 @@ pub struct EndpointOptions {
     pub rtsp_transport: Option<RtspTransportPreference>,
     pub cmaf_method: Option<CmafMethod>,
     pub whep_mode: Option<WhepSignalingMode>,
+    pub moq_cert_sha256_hashes: Option<Vec<String>>,
+    pub moq_token: Option<String>,
+    pub moq_publish_mode: Option<MoqPublishMode>,
 }
 
 impl EndpointOptions {
@@ -76,9 +93,15 @@ impl EndpointOptions {
         let protocol = match url.scheme() {
             "rtmp" | "rtmps" => Protocol::Rtmp,
             "rtsp" | "rtsps" => Protocol::Rtsp,
+            "moq" | "moqt" | "quic" => Protocol::MoqQuic,
+            "wt" => Protocol::MoqWt,
+            "https" if self.protocol == Some(Protocol::MoqWt) => Protocol::MoqWt,
             "http" | "https" => {
                 let selected = self.protocol.unwrap_or(Protocol::HttpFlv);
-                if matches!(selected, Protocol::Rtmp | Protocol::Rtsp) {
+                if matches!(
+                    selected,
+                    Protocol::Rtmp | Protocol::Rtsp | Protocol::MoqQuic | Protocol::MoqWt
+                ) {
                     return Err(RelayError::InvalidOptions);
                 }
                 HttpClient::<DefaultHttpBackend>::new(Default::default(), url)?;
@@ -90,10 +113,77 @@ impl EndpointOptions {
             || (protocol != Protocol::Rtsp && self.rtsp_transport.is_some())
             || (protocol != Protocol::Cmaf && self.cmaf_method.is_some())
             || (protocol != Protocol::Whep && self.whep_mode.is_some())
+            || (!matches!(protocol, Protocol::MoqQuic | Protocol::MoqWt)
+                && (self.moq_cert_sha256_hashes.is_some()
+                    || self.moq_token.is_some()
+                    || self.moq_publish_mode.is_some()))
         {
             return Err(RelayError::InvalidOptions);
         }
         Ok(protocol)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct MoqEndpoint {
+    pub target: MoqTargetUrl,
+    verification: MoqCertVerification,
+    auth: Option<AuthToken>,
+    publish_mode: MoqPublishMode,
+}
+
+impl MoqEndpoint {
+    fn parse(raw: &str, options: EndpointOptions) -> Result<Self, RelayError> {
+        // The client validates and decodes the original segments before URL
+        // normalization could erase traversal or change the namespace.
+        let target = MoqTargetUrl::parse(raw)?;
+        let verification = match options.moq_cert_sha256_hashes {
+            None => MoqCertVerification::SystemRoots,
+            Some(pins) => {
+                if !(1..=16).contains(&pins.len())
+                    || pins
+                        .iter()
+                        .any(|pin| pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(RelayError::InvalidMoqPins);
+                }
+                MoqCertVerification::PinnedSha256Hex(pins)
+            }
+        };
+        let auth = match options.moq_token {
+            None => None,
+            Some(token) => {
+                if token.is_empty() || token.len() > 8192 || token.contains(char::is_control) {
+                    return Err(MoqClientError::InvalidCredential.into());
+                }
+                Some(AuthToken::UseValue {
+                    token_type: 0,
+                    token_value: token.into(),
+                })
+            }
+        };
+        Ok(Self {
+            target,
+            verification,
+            auth,
+            publish_mode: options.moq_publish_mode.unwrap_or_default(),
+        })
+    }
+
+    pub fn client(&self) -> MoqClient {
+        MoqClient::new(MoqClientConfig {
+            cert_verification: self.verification.clone(),
+            auth: self.auth.clone(),
+            publish_mode: self.publish_mode,
+            ..Default::default()
+        })
+    }
+
+    fn protocol(&self) -> Protocol {
+        match self.target.default_underlay() {
+            MoqUnderlayKind::RawQuic => Protocol::MoqQuic,
+            MoqUnderlayKind::WebTransport => Protocol::MoqWt,
+        }
     }
 }
 
@@ -194,6 +284,7 @@ pub(crate) enum Source {
     Hls(Url),
     Dash(Url),
     Whep(Url, WhepSignalingMode),
+    Moq(MoqEndpoint),
 }
 
 impl Pull {
@@ -216,6 +307,12 @@ impl Pull {
             Protocol::Hls => Source::Hls(url),
             Protocol::Dash => Source::Dash(url),
             Protocol::Whep => Source::Whep(url, options.whep_mode.unwrap_or_default()),
+            Protocol::MoqQuic | Protocol::MoqWt => {
+                if options.moq_publish_mode.is_some() {
+                    return Err(RelayError::InvalidOptions);
+                }
+                Source::Moq(MoqEndpoint::parse(remote, options)?)
+            }
             Protocol::Cmaf | Protocol::Whip => return Err(RelayError::UnsupportedProtocol),
         };
         Ok(Self { remote, local })
@@ -234,6 +331,7 @@ impl Pull {
             Source::Hls(_) => Protocol::Hls,
             Source::Dash(_) => Protocol::Dash,
             Source::Whep(..) => Protocol::Whep,
+            Source::Moq(ref endpoint) => endpoint.protocol(),
         }
     }
 }
@@ -260,6 +358,7 @@ pub(crate) enum Destination {
     Rtsp(RtspEndpoint),
     Cmaf(Url, CmafMethod),
     Whip(Url),
+    Moq(MoqEndpoint),
 }
 
 impl Push {
@@ -278,6 +377,9 @@ impl Push {
             Protocol::Rtsp => Destination::Rtsp(RtspEndpoint::parse(remote, &options)?),
             Protocol::Cmaf => Destination::Cmaf(url, options.cmaf_method.unwrap_or_default()),
             Protocol::Whip => Destination::Whip(url),
+            Protocol::MoqQuic | Protocol::MoqWt => {
+                Destination::Moq(MoqEndpoint::parse(remote, options)?)
+            }
             Protocol::HttpFlv
             | Protocol::HttpFmp4
             | Protocol::Hls
@@ -299,6 +401,7 @@ impl Push {
             Destination::Rtsp(_) => Protocol::Rtsp,
             Destination::Cmaf(..) => Protocol::Cmaf,
             Destination::Whip(_) => Protocol::Whip,
+            Destination::Moq(ref endpoint) => endpoint.protocol(),
         }
     }
 
@@ -371,6 +474,57 @@ mod tests {
             Push::try_new(long, "rtmp://host/live/k"),
             Err(RelayError::LocalNameTooLong)
         ));
+    }
+
+    #[test]
+    fn moq_uses_raw_path_validation_and_never_falls_back_to_http() {
+        let options = EndpointOptions {
+            protocol: Some(Protocol::MoqWt),
+            moq_cert_sha256_hashes: Some(vec!["ab".repeat(32)]),
+            moq_token: Some("secret-token".into()),
+            ..Default::default()
+        };
+        let url = "https://secret-host:4443/moq/live/secret-key";
+        assert_eq!(
+            Pull::try_new(url, id()).unwrap().protocol(),
+            Protocol::HttpFlv
+        );
+        let pull = Pull::try_with_options(url, id(), options.clone()).unwrap();
+        let push = Push::try_with_options(id(), url, options.clone()).unwrap();
+        assert_eq!(
+            (pull.protocol(), push.protocol()),
+            (Protocol::MoqWt, Protocol::MoqWt)
+        );
+        assert!(!format!("{pull:?} {push:?}").contains("secret"));
+        let Source::Moq(endpoint) = pull.remote else {
+            unreachable!()
+        };
+        let client = endpoint.client();
+        assert!(matches!(&client.config().auth,
+            Some(AuthToken::UseValue { token_type: 0, token_value }) if token_value.as_ref() == b"secret-token"));
+        assert!(!format!("{:?}", client.config()).contains("secret"));
+        for url in [
+            "https://host/moq/live/cam?token=secret",
+            "https://host/moq/../moq/live/cam",
+            "https://host/moq/live/%2e%2e",
+            "https://user@host/moq/live/cam",
+            "https://host/moq/live/cam/extra",
+            "http://host/moq/live/cam",
+            "moq://host/moq/live/cam",
+        ] {
+            assert!(Pull::try_with_options(url, id(), options.clone()).is_err());
+        }
+        for scheme in ["moqt", "moq", "quic"] {
+            let url = format!("{scheme}://host/moq/live/cam");
+            assert_eq!(
+                Pull::try_new(&url, id()).unwrap().protocol(),
+                Protocol::MoqQuic
+            );
+            assert_eq!(
+                Push::try_new(id(), &url).unwrap().protocol(),
+                Protocol::MoqQuic
+            );
+        }
     }
 
     #[test]

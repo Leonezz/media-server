@@ -6,6 +6,9 @@ use client_utils::{
 };
 use httpflv_client::errors::HttpFlvClientError;
 use media_core::delivery::DeliveryError;
+use moq_client::errors::{MoqClientError, PublishFailure};
+use moq_formats::transport::error_codes::{RequestErrorCode, StreamResetErrorCode};
+use moq_proto::{connection_driver::ConnectionClose, errors::MoqProtoError};
 use rtmp_client::errors::RtmpClientError;
 use rtsp_client::errors::RtspClientError;
 use stream_center::{errors::StreamCenterError, events::PublishError};
@@ -43,15 +46,19 @@ fn retry_status(status: u16) -> bool {
     matches!(status, 404 | 408 | 425 | 429 | 500 | 502..=504)
 }
 
+fn retry_resolve(error: &(dyn std::error::Error + 'static)) -> bool {
+    // lookup_host uses ErrorKind::Other for resolver failures on some platforms.
+    interrupted_transport(error)
+        || yams_diagnostics::find_source::<std::io::Error>(error)
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::Other)
+}
+
 fn transport(error: &ClientUtilsError) -> bool {
     match error {
-        // lookup_host uses ErrorKind::Other for resolver failures on some platforms.
         ClientUtilsError::Dial {
             stage: DialStage::Resolve,
             source,
-        } if matches!(source.as_ref(), ClientUtilsError::Io(e) if e.kind() == std::io::ErrorKind::Other) => {
-            true
-        }
+        } => retry_resolve(source.as_ref()),
         ClientUtilsError::Dial { source, .. } => transport(source),
         ClientUtilsError::HttpStatus { status, .. } => retry_status(*status),
         ClientUtilsError::TlsHandshake(error) => interrupted_transport(error),
@@ -62,6 +69,48 @@ fn transport(error: &ClientUtilsError) -> bool {
         | ClientUtilsError::Delivery(DeliveryError::Overloaded | DeliveryError::RecoveryTimeout) => {
             true
         }
+        _ => false,
+    }
+}
+
+fn retry_moq(error: &MoqClientError) -> bool {
+    use ConnectionClose as Close;
+    use MoqClientError as Moq;
+    use RequestErrorCode as Request;
+
+    match error {
+        Moq::ClientUtils(error) => transport(error),
+        Moq::Proto(error) => matches!(error.as_ref(),
+            MoqProtoError::ConnectRejected(status) if retry_status(*status)),
+        Moq::RequestRejected { code } => matches!(
+            code,
+            Request::TrackDoesNotExist
+                | Request::GoingAway
+                | Request::TooFarBehind
+                | Request::Timeout
+                | Request::InternalError
+        ),
+        // No generic retry on transport codes. They include rejected
+        // certificates and pin mismatches, as well as protocol violations.
+        Moq::ConnectionClosed(close) => matches!(
+            close,
+            Close::UpstreamEnded
+                | Close::UpstreamFailed
+                | Close::ServerShutdown
+                | Close::Reset
+                | Close::IdleTimeout
+                | Close::SetupTimeout
+                | Close::SendBudget
+        ),
+        Moq::DnsResolution(error) => retry_resolve(error),
+        Moq::Socket(error) => interrupted_transport(error),
+        // A stopped subgroup is not an acknowledged FIN. Open a fresh
+        // publication only for explicit delivery or lag signals.
+        Moq::PublishFailed(PublishFailure::StreamStopped { code, .. }) => matches!(
+            code,
+            StreamResetErrorCode::DeliveryTimeout | StreamResetErrorCode::TooFarBehind
+        ),
+        Moq::NoAddresses | Moq::Timeout(_) | Moq::PublishFailed(PublishFailure::QueueFull) => true,
         _ => false,
     }
 }
@@ -79,6 +128,7 @@ impl RelayError {
         use webrtc_client::errors::WebRtcClientError as Rtc;
 
         match self {
+            Self::Moq(error) => retry_moq(error),
             Self::Rtmp(Rtmp::ClientUtils(e))
             | Self::Rtsp(Rtsp::ClientUtils(e))
             | Self::HttpFlv(Flv::ClientUtils(e))
@@ -268,6 +318,66 @@ mod tests {
         assert!(RelayError::Rtmp(RtmpClientError::PlayBusy { stage: "play" }).retryable());
         assert!(!rejected("NetStream.Play.Rejected").retryable());
         assert!(!RelayError::Close(StreamCenterError::Closed).retryable());
+    }
+
+    #[test]
+    fn moq_stream_stops_and_socket_errors_preserve_retry_semantics() {
+        use moq_formats::{
+            primitives::{GroupId, SubgroupId, TrackAlias},
+            transport::error_codes::StreamResetErrorCode as Reset,
+        };
+        use moq_proto::moqt_engine::OutboundSubgroupKey;
+        use yams_diagnostics::ContextError;
+        let key = OutboundSubgroupKey {
+            track_alias: TrackAlias(1),
+            group_id: GroupId(2),
+            subgroup_id: SubgroupId(0),
+        };
+        for (code, retry) in [
+            (Reset::DeliveryTimeout, true),
+            (Reset::TooFarBehind, true),
+            (Reset::Cancelled, false),
+            (Reset::Extension(91), false),
+        ] {
+            let failure = PublishFailure::StreamStopped { code, key };
+            assert_eq!(
+                RelayError::from(MoqClientError::PublishFailed(failure)).retryable(),
+                retry
+            );
+        }
+        for (kind, retry) in [
+            (std::io::ErrorKind::HostUnreachable, true),
+            (std::io::ErrorKind::PermissionDenied, false),
+        ] {
+            let cause = || ContextError::new(std::io::Error::from(kind));
+            assert_eq!(
+                RelayError::from(MoqClientError::Socket(cause())).retryable(),
+                retry
+            );
+            assert_eq!(
+                RelayError::from(MoqClientError::DnsResolution(cause())).retryable(),
+                retry
+            );
+        }
+    }
+
+    #[test]
+    fn moq_retries_availability_but_never_credentials_or_tls_failures() {
+        let rejected =
+            |code| RelayError::from(MoqClientError::RequestRejected { code }).retryable();
+        assert!(rejected(RequestErrorCode::TrackDoesNotExist));
+        assert!(!rejected(RequestErrorCode::Unauthorized));
+        assert!(!rejected(RequestErrorCode::ExpiredAuthToken));
+        let closed =
+            |reason| RelayError::from(MoqClientError::ConnectionClosed(reason)).retryable();
+        assert!(closed(ConnectionClose::ServerShutdown));
+        assert!(!closed(ConnectionClose::GrantExpired));
+        assert!(!closed(ConnectionClose::Transport(0x12a)));
+        let connect = |code| {
+            RelayError::from(MoqClientError::from(MoqProtoError::ConnectRejected(code))).retryable()
+        };
+        assert!(connect(503));
+        assert!(!connect(403));
     }
 
     #[test]

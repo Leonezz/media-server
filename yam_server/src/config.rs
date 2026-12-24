@@ -13,7 +13,7 @@ use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
 use observability::{OtlpConfig, OtlpEndpoint};
 use rtmp_server::config::RtmpSessionConfig;
 use server_utils::auth::{AdmissionService, PlayIntent};
-use stream_relay::RelayPlan;
+use stream_relay::{RelayListener, RelayPlan};
 use webrtc_server::config::{ExplicitIps, WebRtcServerConfig};
 use yams_diagnostics::{Diagnostic, reason};
 
@@ -115,8 +115,8 @@ impl AppConfig {
         self
     }
 
-    pub(crate) fn check_relay_listener(&self, addr: SocketAddr) -> AppResult<()> {
-        self.relays.check_listener(addr).map_err(|error| {
+    pub(crate) fn check_relay_listener(&self, listener: RelayListener) -> AppResult<()> {
+        self.relays.check_listener(listener).map_err(|error| {
             let cause = error.diagnostic_or("relay.local_listener");
             input::invalid_source(
                 "relay.jobs",
@@ -182,7 +182,10 @@ impl AppConfig {
             ("http", &self.http_server),
         ];
         for (_, listener) in tcp.iter().filter(|(_, entry)| entry.enable) {
-            self.check_relay_listener(listener.config)?;
+            self.check_relay_listener(RelayListener::Tcp(listener.config))?;
+        }
+        if let Some(moq) = self.moq() {
+            self.check_relay_listener(RelayListener::Moq(SocketAddr::new(moq.address, moq.port)))?;
         }
         for (protocol, ip) in tcp
             .into_iter()

@@ -154,6 +154,46 @@ async fn pull_recovers_after_missing_source_and_disconnect_with_a_new_generation
 }
 
 #[tokio::test]
+async fn wrong_moq_pins_stop_both_underlays_without_claiming_a_publication() {
+    let node = Node::new();
+    let mut origin = Node::new();
+    let mut jobs = Vec::new();
+    for (id, protocol) in [("moq-quic", Protocol::MoqQuic), ("moq-wt", Protocol::MoqWt)] {
+        let mut options = EndpointOptions {
+            protocol: Some(protocol),
+            ..Default::default()
+        };
+        let url = origin.endpoint(id, "in", &mut options).await;
+        options.moq_cert_sha256_hashes = Some(vec!["00".repeat(32)]);
+        let pull = Pull::try_with_options(&url, stream(id), options).unwrap();
+        jobs.push((id.to_owned(), Transfer::Pull(pull)));
+    }
+    let service = RelayService::new(node.center.clone(), RelayPlan::try_new(jobs).unwrap());
+    let mut statuses = ["moq-quic", "moq-wt"].map(|id| (id, service.watch(id).unwrap()));
+    let stop = CancellationToken::new();
+    let check = async {
+        for (id, status) in &mut statuses {
+            let state = wait(status, JobPhase::Failed).await;
+            assert_eq!(state.last_error, Some("moq.transport"));
+            assert_eq!((state.attempts, state.retries), (1, 0));
+            assert!(state.publication.is_none());
+            assert!(matches!(
+                node.center.describe(&stream(id)).await,
+                Err(StreamCenterError::StreamNotFound(_))
+            ));
+        }
+        stop.cancel();
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(service.run_until(stop.clone()), check)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    tokio::join!(node.tasks.shutdown(), origin.tasks.shutdown());
+}
+
+#[tokio::test]
 async fn whip_rejects_aac_before_signaling_and_releases_the_subscription() {
     let node = Node::new();
     let publisher = node.publish("in").await;
@@ -299,10 +339,33 @@ async fn temporary_remote_publish_collision_recovers_without_replacing_the_incum
     .await;
 }
 
-async fn publish_collision(kind: &str, options: EndpointOptions, expected: &'static str) {
+#[tokio::test]
+async fn moq_retains_occupied_publications_then_recovers_on_both_underlays() {
+    for (kind, protocol, mode) in [
+        ("moq-quic", Protocol::MoqQuic, None),
+        (
+            "moq-wt",
+            Protocol::MoqWt,
+            Some(MoqPublishMode::PublishNamespace),
+        ),
+    ] {
+        publish_collision(
+            kind,
+            EndpointOptions {
+                protocol: Some(protocol),
+                moq_publish_mode: mode,
+                ..Default::default()
+            },
+            "moq.request_rejected",
+        )
+        .await;
+    }
+}
+
+async fn publish_collision(kind: &str, mut options: EndpointOptions, expected: &'static str) {
     let origin = Node::new();
     let mut edge = Node::new();
-    let url = edge.serve(kind, "out").await;
+    let url = edge.endpoint(kind, "out", &mut options).await;
     // The previous sender has ended locally, but its unpublish is still in transit.
     let incumbent = edge.publish("out").await;
     let source = origin.publish("in").await;
