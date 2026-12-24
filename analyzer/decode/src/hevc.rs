@@ -82,7 +82,7 @@ impl crate::video::PictureDecoder for HevcDecoder {
             decode_start(p).is_some() && !p.skipped_rasl() && p.missing_slot_count() == 0
         }) && session
             .hevc_decoder_parameters(id)
-            .is_some_and(|params| params.sequence.supports_reconstruction_format())
+            .is_some_and(|params| params.supports_reconstruction)
     }
 
     fn decode(

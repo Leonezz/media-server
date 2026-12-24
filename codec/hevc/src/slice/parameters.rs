@@ -396,7 +396,6 @@ impl SliceSps {
 #[wire_transient(pps_scc_extension_flag)]
 #[wire_transient(pps_extension_4bits)]
 #[wire_scope(pps_range_extension)]
-#[wire_transient(cross_component_prediction_enabled_flag)]
 #[wire_transient(diff_cu_chroma_qp_offset_depth)]
 #[wire_transient(chroma_qp_offset_list_len_minus1)]
 #[wire_scope(chroma_offset)]
@@ -428,6 +427,7 @@ pub(crate) struct SlicePps {
     pub(crate) pps_deblocking_filter_disabled_flag: bool,
     pub(crate) lists_modification_present_flag: bool,
     pub(crate) slice_segment_header_extension_present_flag: bool,
+    pub(crate) cross_component_prediction_enabled_flag: bool,
     pub(crate) chroma_qp_offset_list_enabled_flag: bool,
     pub(crate) sign_data_hiding_enabled_flag: bool,
     pub(crate) constrained_intra_pred_flag: bool,
@@ -570,7 +570,8 @@ impl SlicePps {
             self.log2_max_transform_skip_block_size_minus2 =
                 ue(b, f.log2_max_transform_skip_block_size_minus2, 3)? as u8;
         }
-        b.bit(f.cross_component_prediction_enabled_flag)?;
+        self.cross_component_prediction_enabled_flag =
+            b.bit(f.cross_component_prediction_enabled_flag)?;
         self.chroma_qp_offset_list_enabled_flag = b.bit(f.chroma_qp_offset_list_enabled_flag)?;
         if self.chroma_qp_offset_list_enabled_flag {
             self.chroma_depth = ue(b, f.diff_cu_chroma_qp_offset_depth, 3)? as u8;

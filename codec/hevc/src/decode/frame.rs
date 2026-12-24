@@ -29,14 +29,36 @@ impl Rect {
     pub fn contains(self, (x, y): (usize, usize)) -> bool {
         x.wrapping_sub(self.x) < self.width && y.wrapping_sub(self.y) < self.height
     }
+}
 
-    pub fn component(self, c: usize) -> Self {
-        let s = usize::from(c != 0);
-        Self {
-            x: self.x >> s,
-            y: self.y >> s,
-            width: self.width >> s,
-            height: self.height >> s,
+/// Log2 sample spacing in luma coordinates. A 4:2:2 grid has different
+/// spacing on its two axes, including for interpolation and filtering.
+#[derive(Clone, Copy)]
+pub(super) struct Grid {
+    pub x: usize,
+    pub y: usize,
+}
+
+impl Grid {
+    pub fn point(self, (x, y): (usize, usize)) -> (usize, usize) {
+        (x >> self.x, y >> self.y)
+    }
+
+    pub fn component(self, r: Rect) -> Rect {
+        Rect {
+            x: r.x >> self.x,
+            y: r.y >> self.y,
+            width: r.width >> self.x,
+            height: r.height >> self.y,
+        }
+    }
+
+    pub fn luma(self, r: Rect) -> Rect {
+        Rect {
+            x: r.x << self.x,
+            y: r.y << self.y,
+            width: r.width << self.x,
+            height: r.height << self.y,
         }
     }
 }
@@ -65,18 +87,24 @@ impl Image {
     }
 
     pub fn stride(&self, c: usize) -> usize {
-        self.width >> usize::from(c != 0)
+        self.width >> self.grid(c).x
+    }
+
+    pub fn component_crop(&self, c: usize) -> Rect {
+        self.grid(c).component(self.crop)
+    }
+
+    pub(super) fn grid(&self, c: usize) -> Grid {
+        let (w, h) = self.chroma_format.sub_width_height_c(false);
+        Grid {
+            x: usize::from(c != 0 && w == 2),
+            y: usize::from(c != 0 && h == 2),
+        }
     }
 
     pub(super) fn new(sps: &SliceSps, retained: usize) -> Result<Self> {
         let s = &sps.sps;
-        if !s.supports_reconstruction_format() {
-            return Err(DecodeError::Unsupported("sample format or bit depth"));
-        }
         let bit_depth = s.bit_depth_luma.get();
-        if sps.sps_scc_extension_flag {
-            return Err(DecodeError::Unsupported("screen content coding"));
-        }
         let width = s.pic_width_in_luma_samples.get() as usize;
         let height = s.pic_height_in_luma_samples.get() as usize;
         let unit = 1usize << sps.min_cb_log2;
@@ -91,9 +119,6 @@ impl Image {
             .checked_mul(height)
             .filter(|&v| v <= super::MAX_LUMA_SAMPLES && width <= 16_888 && height <= 16_888)
             .ok_or(DecodeError::Limit("coded dimensions"))?;
-        if retained > 16 || pixels * retained > 6 * super::MAX_LUMA_SAMPLES {
-            return Err(DecodeError::Limit("reference sample storage"));
-        }
         let chroma_format = s.chroma_format_idc;
         let (sub_w, sub_h) = chroma_format.sub_width_height_c(false);
         let (x, y) = s.conformance_window.map_or((0, 0), |w| {
@@ -107,6 +132,14 @@ impl Image {
         } else {
             pixels / (sub_w * sub_h) as usize
         };
+        // Keep the original six-picture 4:2:0 storage ceiling even when
+        // references now carry two full-resolution chroma planes.
+        if retained > 16
+            || pixels * retained > 6 * super::MAX_LUMA_SAMPLES
+            || (pixels + 2 * chroma_pixels) * retained > 9 * super::MAX_LUMA_SAMPLES
+        {
+            return Err(DecodeError::Limit("reference sample storage"));
+        }
         let crop = Rect {
             x,
             y,

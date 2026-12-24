@@ -140,26 +140,36 @@ impl ReconstructionCapture {
         }
     }
 
-    pub fn finish(self) -> Box<Reconstruction> {
+    pub fn finish(mut self) -> Box<Reconstruction> {
         Box::new(Reconstruction {
             layout: self.layout,
             bit_depth: self.depth,
-            planes: self.planes.map(|plane| {
-                let block = plane.ok_or("Decoder did not expose this reconstruction block")??;
-                verify(&block, self.depth)?;
+            planes: Component::ALL.map(|component| {
+                let block = self.planes[component as usize]
+                    .take()
+                    .ok_or("Decoder did not expose this reconstruction block")??;
+                let sampling = self.layout.sampling(component).ok_or("Absent component")?;
+                verify(&block, self.depth, sampling)?;
                 Ok(block)
             }),
         })
     }
 }
 
-fn verify(block: &ReconstructionBlock, depth: u8) -> Result<(), &'static str> {
+fn verify(block: &ReconstructionBlock, depth: u8, sampling: (u8, u8)) -> Result<(), &'static str> {
     let n = block.rect.width as usize;
-    let len = n * n;
+    let height = block.rect.height as usize;
+    let len = n.saturating_mul(height);
+    // 4:2:2 coding units are twice as tall as they are wide in the
+    // chroma planes. Individual HEVC transforms remain square.
+    let direct = matches!(
+        block.source,
+        ResidualSource::Pcm | ResidualSource::Skip | ResidualSource::NoTransformTree
+    );
     let max = (1i64 << depth) - 1;
     let in_range = |v: &u16| i64::from(*v) <= max;
     if !matches!(n, 4 | 8 | 16 | 32 | 64)
-        || block.rect.height != block.rect.width
+        || !(height == n || (direct && sampling == (1, 0) && height == 2 * n && height <= 64))
         || block.pre_filter.len() != len
         || !block.pre_filter.iter().all(in_range)
     {

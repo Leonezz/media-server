@@ -107,7 +107,7 @@ impl Observer for Evidence {
 fn update_planes(hashes: &mut [u64; 3], image: &Image) {
     let bytes = if image.bit_depth == 8 { 1 } else { 2 };
     for (c, hash) in hashes.iter_mut().take(image.component_count()).enumerate() {
-        let area = image.crop.component(c);
+        let area = image.component_crop(c);
         for y in area.y..area.y + area.height {
             let start = y * image.stride(c) + area.x;
             for &value in &image.planes[c][start..start + area.width] {
@@ -124,7 +124,7 @@ const INIT: [u64; 3] = [0xcbf29ce484222325; 3];
 
 #[test]
 fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
-    use HevcChromaFormatIdc::{Chroma420, Monochrome};
+    use HevcChromaFormatIdc::{Chroma420, Chroma422, Chroma444, Monochrome};
     for (bytes, format, depth, dims, pocs, goldens) in [
         (
             MAIN,
@@ -174,6 +174,56 @@ fn native_planes_and_point_replay_match_across_depths_and_segment_boundaries() {
             (65, 49),
             &[0, 3, 2, 1, 4],
             [0x82f28941f172027f, INIT[1], INIT[2]],
+        ),
+        // Independently varying luma, Cb and Cr gradients with B frames
+        // and a non-square crop. Values are hashed at source precision.
+        (
+            include_bytes!("fixtures/422-10.h265").as_slice(),
+            Chroma422,
+            10,
+            (66, 49),
+            &[0, 3, 2, 1, 4],
+            [0x6254622bee9512df, 0x76559c4af54468ab, 0x6a108d6ce3c51e14],
+        ),
+        (
+            include_bytes!("fixtures/422-12.h265").as_slice(),
+            Chroma422,
+            12,
+            (66, 49),
+            &[0, 3, 2, 1, 4],
+            [0xa959c9d603b3a641, 0x906699a6a977efa4, 0x07c6f0e897effa9a],
+        ),
+        (
+            include_bytes!("fixtures/422-8.h265").as_slice(),
+            Chroma422,
+            8,
+            (66, 49),
+            &[0, 3, 2, 1, 4],
+            [0x98d40e3e3bf2a21b, 0x7e950021fef6318f, 0x054b0ac33730c395],
+        ),
+        (
+            include_bytes!("fixtures/444-10.h265").as_slice(),
+            Chroma444,
+            10,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0x7d681bfba53b76da, 0x21721d81fd13337b, 0xd351444ea5d3f289],
+        ),
+        (
+            include_bytes!("fixtures/444-12.h265").as_slice(),
+            Chroma444,
+            12,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0x928c00b3114b3a2d, 0xb88aba70db1d9c22, 0x8411d44e4f511310],
+        ),
+        (
+            include_bytes!("fixtures/444-8.h265").as_slice(),
+            Chroma444,
+            8,
+            (65, 49),
+            &[0, 3, 2, 1, 4],
+            [0x864f0e0fb583043a, 0xf36e364dd11eeb62, 0xd93face421aa84ef],
         ),
     ] {
         let inputs = pictures(Bytes::from_static(bytes));
@@ -444,20 +494,58 @@ fn hevc_conformance_native_planes() {
             [0x1835d033727ba4b4, 0x8b4d66ef5a31f995, 0x0359136d350c8163],
         ),
     ] {
-        let inputs = pictures(Bytes::from(
-            fs::read(root.join(format!("{name}.bit"))).unwrap(),
-        ));
-        assert_eq!(inputs.len(), count, "{name}");
-        let mut decoder = Decoder::default();
-        let mut hashes = INIT;
-        for (i, input) in inputs.iter().enumerate() {
-            let frame = input
-                .decode(&mut decoder, i as u32, Capture::default())
-                .unwrap_or_else(|e| panic!("{name} frame {i}: {e:?}"));
-            update_planes(&mut hashes, &frame.image);
-        }
-        assert_eq!(hashes, expected, "{name}");
+        conformance_planes(root.join(format!("{name}.bit")), count, expected);
     }
+}
+
+#[test]
+#[ignore = "requires the H.265.1 range-extension files in YAMS_HEVC_REXT_DIR"]
+fn hevc_range_extension_native_planes() {
+    let root = PathBuf::from(std::env::var_os("YAMS_HEVC_REXT_DIR").unwrap());
+    for (name, count, expected) in [
+        (
+            "ADJUST_IPRED_ANGLE_A_RExt_Mitsubishi_1.bit",
+            3,
+            [0x5b9d6058b2bcaf51, 0xc4f7df49e979bfee, 0xb4ce6c75247dde68],
+        ),
+        (
+            "IPCM_A_RExt_NEC.bit",
+            1,
+            [0xb862898dabc44725, 0xc2a9aef003352b66, 0x5167f40931cb7afe],
+        ),
+        (
+            "IPCM_B_RExt_NEC.bit",
+            1,
+            [0x8bc132b70ed88f0b, 0xcc73f0d3edb52512, 0xe6bdd4593d09b0d5],
+        ),
+        (
+            "Main_422_10_A_RExt_Sony_1.bin",
+            24,
+            [0x5f242e633147b5fa, 0xb25c7df35e3fbfe3, 0xfd1d42e5a86cfab8],
+        ),
+        (
+            "Main_422_10_B_RExt_Sony_1.bin",
+            17,
+            [0x96a30f05735ffc82, 0xb1abcc5d7875ac5e, 0x9fb83451588c6d7a],
+        ),
+    ] {
+        conformance_planes(root.join(name), count, expected);
+    }
+}
+
+fn conformance_planes(path: PathBuf, count: usize, expected: [u64; 3]) {
+    let name = path.display();
+    let inputs = pictures(Bytes::from(fs::read(&path).unwrap()));
+    assert_eq!(inputs.len(), count, "{name}");
+    let mut decoder = Decoder::default();
+    let mut hashes = INIT;
+    for (i, input) in inputs.iter().enumerate() {
+        let frame = input
+            .decode(&mut decoder, i as u32, Capture::default())
+            .unwrap_or_else(|e| panic!("{name} frame {i}: {e:?}"));
+        update_planes(&mut hashes, &frame.image);
+    }
+    assert_eq!(hashes, expected, "{name}");
 }
 
 fn inspect_first(
@@ -608,7 +696,7 @@ fn interrupted_or_incomplete_pictures_cannot_publish_reference_updates() {
 }
 
 #[test]
-fn unsupported_sampling_still_exposes_the_original_slice_header() {
+fn full_resolution_chroma_preserves_the_original_slice_header() {
     let data = Bytes::from_static(include_bytes!("fixtures/chroma444.hevc"));
     let input = pictures(data).remove(0);
     let (nal, sets) = &input.0[0];
@@ -621,8 +709,11 @@ fn unsupported_sampling_still_exposes_the_original_slice_header() {
             .is_some()
     );
     assert!(report.tree.diagnostics.is_empty());
-    assert!(matches!(
-        input.decode(&mut Decoder::default(), 0, Capture::default()),
-        Err(DecodeError::Unsupported(_))
-    ));
+    let decoded = input
+        .decode(&mut Decoder::default(), 0, Capture::default())
+        .unwrap();
+    assert_eq!(decoded.image.chroma_format, HevcChromaFormatIdc::Chroma444);
+    for (plane, expected) in decoded.image.planes.iter().zip([174, 106, 144]) {
+        assert_eq!(plane, &vec![expected; 32 * 32]);
+    }
 }

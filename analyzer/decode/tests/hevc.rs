@@ -1712,6 +1712,66 @@ fn monochrome_seeks_and_point_replay_retain_only_luma() {
 }
 
 #[test]
+fn range_extension_seeks_trace_each_component_at_its_own_coordinates() {
+    use analyzer_playback::PlaneLayout::{Yuv422, Yuv444};
+    for (data, layout, width, chroma_width) in [
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/422-12.h265").as_slice(),
+            Yuv422,
+            66,
+            33,
+        ),
+        (
+            include_bytes!("../../../codec/hevc/tests/fixtures/444-12.h265").as_slice(),
+            Yuv444,
+            65,
+            65,
+        ),
+    ] {
+        let (session, ids) = stream(data);
+        let mut decoder = analyzer_decode::playback().video();
+        for index in [0, 4, 2, 1, 3] {
+            let id = ids[index];
+            assert!(decoder.supports_thumbnail(&session, id));
+            let DecodeState::Ready(frame) = decoder.decode_frame(&session, id) else {
+                panic!("missing {layout:?} frame {index}");
+            };
+            assert_eq!(
+                (frame.width, frame.height, frame.layout),
+                (width, 49, layout)
+            );
+            assert_eq!(frame.u_plane.len(), chroma_width * 49);
+            assert_eq!(frame.v_plane.len(), chroma_width * 49);
+            for point in [(7, 2), (7, 6), (27, 21), (width - 1, 48)] {
+                let trace = decoder
+                    .trace_prediction(&session, id, &frame, point, || false)
+                    .unwrap();
+                assert_eq!(trace.reconstruction.bit_depth, 12);
+                for component in Component::ALL {
+                    let c = component as usize;
+                    let block = trace.reconstruction.planes[c].as_ref().unwrap();
+                    let (x, y) = layout.point(component, point).unwrap();
+                    assert!(x.wrapping_sub(block.rect.x) < block.rect.width);
+                    assert!(y.wrapping_sub(block.rect.y) < block.rect.height);
+                    assert_eq!(trace.inputs.planes[c].issue, None);
+                    let filter = &trace.filters.as_ref().unwrap().planes[c];
+                    let value = filter.output()[filter.index_at((x, y)).unwrap()];
+                    let (samples, stride) = match component {
+                        Component::Y => (&frame.y_plane, width as usize),
+                        Component::Cb => (&frame.u_plane, chroma_width),
+                        Component::Cr => (&frame.v_plane, chroma_width),
+                    };
+                    assert_eq!(
+                        (value >> 4) as u8,
+                        samples[y as usize * stride + x as usize]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn thumbnail_selection_follows_the_active_hevc_format() {
     // libx265 4:4:4, a 32×32 red IDR with no informational SEI.
     // All three sequences reuse parameter set IDs on one track.
@@ -1735,8 +1795,12 @@ fn thumbnail_selection_follows_the_active_hevc_format() {
     let playback = analyzer_decode::playback();
     let mut decoder = playback.video();
     let middle = keys[1].id;
-    assert!(!decoder.supports_thumbnail(&session, middle));
-    assert!(decoder.decode_frame(&session, middle).frame().is_none());
+    assert!(decoder.supports_thumbnail(&session, middle));
+    let state = decoder.decode_frame(&session, middle);
+    assert_eq!(
+        state.frame().unwrap().layout,
+        analyzer_playback::PlaneLayout::Yuv444
+    );
     let slice = session.picture_references(middle).unwrap().slices[0].sub_unit_id;
     let unit = session.sub_unit(slice).unwrap();
     let inspect = playback.unit_inspector(&session, slice).unwrap();
@@ -1757,7 +1821,11 @@ fn thumbnail_selection_follows_the_active_hevc_format() {
             DecodeState::Ready(_)
         ));
     }
-    assert!(!decoder.supports_thumbnail(&session, middle));
+    let state = decoder.decode_thumbnail(&session, middle, || false);
+    assert_eq!(
+        state.frame().unwrap().layout,
+        analyzer_playback::PlaneLayout::Yuv444
+    );
 }
 
 #[test]

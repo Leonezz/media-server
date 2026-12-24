@@ -239,7 +239,7 @@ pub(super) fn preview(
     let depth = image.bit_depth;
     let mut data: [Vec<u8>; 3] = Default::default();
     for (c, out) in data.iter_mut().take(image.component_count()).enumerate() {
-        let crop = image.crop.component(c);
+        let crop = image.component_crop(c);
         out.reserve_exact(crop.width * crop.height);
         for y in crop.y..crop.y + crop.height {
             if y.is_multiple_of(32) && cancelled() {
@@ -256,14 +256,11 @@ pub(super) fn preview(
     let [y_plane, u_plane, v_plane] = data;
     // Preserve the existing BT.709 fallback for an unspecified matrix.
     let matrix = image.matrix_coeffs.filter(|&v| v != 2).unwrap_or(1);
+    let (sub_w, sub_h) = image.chroma_format.sub_width_height_c(false);
     Ok(DecodedVideoFrame {
         width: image.crop.width as u32,
         height: image.crop.height as u32,
-        layout: if image.has_chroma() {
-            PlaneLayout::Yuv420
-        } else {
-            PlaneLayout::Monochrome
-        },
+        layout: PlaneLayout::from_subsampling(!image.has_chroma(), sub_w == 2, sub_h == 2),
         matrix: YuvMatrix::from_cicp(matrix, image.full_range),
         source_bit_depth: depth,
         blocks: decoded.blocks.map(HevcBlockMap::new).map(|map| {

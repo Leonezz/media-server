@@ -72,6 +72,21 @@ pub struct DecoderParameterSets<'a> {
     pub pps: &'a HevcNalUnit,
     pub sequence: &'a crate::params::HevcSps,
     pub poc_lsb_bits: u32,
+    /// Whether the selected SPS and PPS use supported sample formats and
+    /// coding tools. Completeness of the reference pictures is independent.
+    pub supports_reconstruction: bool,
+}
+
+pub(crate) fn reconstruction_limit(sps: &SliceSps, pps: &SlicePps) -> Option<&'static str> {
+    if !sps.sps.supports_reconstruction_format() {
+        Some("sample format or bit depth")
+    } else if sps.sps_scc_extension_flag {
+        Some("screen content coding")
+    } else if pps.cross_component_prediction_enabled_flag {
+        Some("cross-component prediction")
+    } else {
+        None
+    }
 }
 
 impl HevcParameterSets {
@@ -89,6 +104,7 @@ impl HevcParameterSets {
             pps: &pps.nalu,
             sequence,
             poc_lsb_bits: sps.parsed.poc_lsb_bits,
+            supports_reconstruction: reconstruction_limit(&sps.parsed, &pps.parsed).is_none(),
         })
     }
 
@@ -1345,6 +1361,7 @@ mod tests {
     #[test]
     fn non_first_slice_uses_uncropped_ctb_geometry_and_the_referenced_sps() {
         let sets = separate_colour_planes(false);
+        assert!(!sets.decoder_parameters(2).unwrap().supports_reconstruction);
         let inspect = |data: &[u8]| HevcNalUnit::inspect_slice_with(data, &sets).tree;
         let segment = sets.parse_slice(&[2, 2, 0x35, 0x56, 0xa2, 0xee]).unwrap();
         assert_eq!(

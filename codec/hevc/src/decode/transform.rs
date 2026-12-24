@@ -78,7 +78,13 @@ impl Frame<'_, '_> {
             return ([16; 64], 16);
         }
         let side = n.min(8);
-        let size = n.ilog2() as usize - 2;
+        // Equations 7-50 and 7-51 derive the 32×32 chroma matrix and
+        // DC coefficient from the corresponding 16×16 list.
+        let size = if n == 32 && plane != 0 {
+            2
+        } else {
+            n.ilog2() as usize - 2
+        };
         let id = usize::from(inter) * 3 + plane;
         let lists = self
             .pps
@@ -104,7 +110,7 @@ impl Frame<'_, '_> {
             return y + offset;
         }
         let v = y + i32::from(self.coding.chroma_offsets[c - 1]) + i32::from(self.qp.chroma[c - 1]);
-        chroma_qp(v.clamp(-offset, 57)) + offset
+        chroma_qp(v.clamp(-offset, 57), self.image.chroma_format) + offset
     }
 
     pub(super) fn component(
@@ -124,12 +130,11 @@ impl Frame<'_, '_> {
                 self.residual(c, rect, plane, mode, bypass)
             })?;
         } else if let Some(w) = &mut self.watch
-            && rect.contains(w.component(plane))
+            && rect.contains(self.image.grid(plane).point(w.point))
         {
             w.observer.residual(Residual::Uncoded { c: plane, rect });
         }
-        let s = usize::from(plane != 0);
-        let luma = Rect::square(rect.x << s, rect.y << s, rect.width << s);
+        let luma = self.image.grid(plane).luma(rect);
         self.map.fill(luma, |cell| cell.ready |= 1 << plane);
         Ok(())
     }
@@ -172,7 +177,8 @@ impl Frame<'_, '_> {
         let extended_range = ext.extended_precision.then_some((depth + 6).max(15));
         let range = extended_range.unwrap_or(15);
         let limit = 1 << range;
-        let scan = Scan::for_block(n, plane, mode);
+        let grid = self.image.grid(plane);
+        let scan = Scan::for_block(n, grid.x == 0 && grid.y == 0, mode);
         let entropy = Coding {
             scan,
             n,
@@ -229,7 +235,7 @@ impl Frame<'_, '_> {
         let observe = self
             .watch
             .as_ref()
-            .is_some_and(|w| rect.contains(w.component(plane)));
+            .is_some_and(|w| rect.contains(grid.point(w.point)));
         let before = (observe && (rotate || rdpcm.is_some())).then(|| values.to_vec());
         if rotate {
             values.reverse();

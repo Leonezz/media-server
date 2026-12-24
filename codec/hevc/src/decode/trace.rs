@@ -12,13 +12,6 @@ pub struct Watch<'a> {
     pub observer: &'a mut dyn Observer,
 }
 
-impl Watch<'_> {
-    pub(super) fn component(&self, c: usize) -> (usize, usize) {
-        let shift = usize::from(c != 0);
-        (self.point.0 >> shift, self.point.1 >> shift)
-    }
-}
-
 pub trait Observer {
     fn prediction(&mut self, unit: Prediction);
     fn residual(&mut self, block: Residual<'_>);

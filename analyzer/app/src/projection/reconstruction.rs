@@ -139,7 +139,7 @@ impl MatrixField {
 pub struct BlockMatrix {
     pub stage: MatrixStage,
     pub choices: Vec<MatrixStage>,
-    pub side: usize,
+    pub columns: usize,
     pub values: Vec<i32>,
     pub selected: usize,
     /// Previous and next raster positions in sample or logical scan order.
@@ -291,7 +291,7 @@ fn sample_matrix(
     let side = block.rect.width as usize;
     let i = selection
         .sample
-        .filter(|&i| i < side * side)
+        .filter(|&i| i < block.pre_filter.len())
         .unwrap_or(locked);
     let x = block.rect.x as usize + i % side;
     let y = block.rect.y as usize + i / side;
@@ -338,11 +338,11 @@ fn sample_matrix(
     BlockMatrix {
         stage,
         choices,
-        side,
+        columns: side,
         values,
         selected: i,
         marker: Some(locked),
-        adjacent: raster_neighbors(i, side * side),
+        adjacent: raster_neighbors(i, block.pre_filter.len()),
         separate_dc: false,
         heading: t!("recon_sample", x = x, y = y).into_owned(),
         fields,
@@ -406,7 +406,7 @@ fn coefficient_matrix(
         return Some(BlockMatrix {
             stage,
             choices,
-            side,
+            columns: side,
             values: dc.levels.clone(),
             selected: i,
             marker: None,
@@ -430,7 +430,7 @@ fn coefficient_matrix(
         return Some(BlockMatrix {
             stage,
             choices,
-            side,
+            columns: side,
             values: if stage == Hadamard {
                 dc.hadamard.clone()
             } else {
@@ -506,7 +506,7 @@ fn coefficient_matrix(
     Some(BlockMatrix {
         stage,
         choices,
-        side,
+        columns: side,
         selected: i,
         marker: None,
         adjacent: scan_neighbors(&t.scan_to_raster, i),
@@ -622,6 +622,28 @@ mod tests {
     }
 
     #[test]
+    fn bottom_half_of_a_422_coding_unit_remains_selectable() {
+        let mut data = chroma();
+        data.layout = analyzer_playback::PlaneLayout::Yuv422;
+        let block = data.planes[1].as_mut().unwrap();
+        block.rect.height = 8;
+        block.source = ResidualSource::Skip;
+        block.dc = None;
+        block.pre_filter = (0..32).collect();
+        block.predictor = block.pre_filter.clone();
+        block.residual = vec![0; 32];
+        let selection = ReconstructionSelection::default()
+            .component(Component::Cb)
+            .cell(MatrixStage::PreFilter, 31);
+        let report = project_reconstruction(&data, (8, 0), selection).unwrap();
+        let samples = report.samples;
+        assert_eq!(samples.columns, 4);
+        assert_eq!(samples.selected, 31);
+        assert_eq!(samples.adjacent, [30, 0]);
+        assert_eq!(samples.values[31], 31);
+    }
+
+    #[test]
     fn chroma_subsampling_and_independent_sample_and_scan_positions() {
         let data = chroma();
         let at = |s| project_reconstruction(&data, (15, 5), s).unwrap();
@@ -661,7 +683,7 @@ mod tests {
         let dc = at(selected_input.stage(MatrixStage::DcOutput))
             .coefficients
             .unwrap();
-        assert_eq!((dc.side, dc.marker, dc.selected), (2, Some(1), 1));
+        assert_eq!((dc.columns, dc.marker, dc.selected), (2, Some(1), 1));
         assert_eq!(dc.values[dc.selected], coeff.values[0]);
         assert_eq!(dc.fields.len(), 2);
         assert_eq!(

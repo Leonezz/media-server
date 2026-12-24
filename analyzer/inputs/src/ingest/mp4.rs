@@ -1086,12 +1086,20 @@ mod tests {
         for depth in [HevcBitDepth::BIT8, HevcBitDepth::BIT10, HevcBitDepth::BIT12] {
             sps.bit_depth_luma = depth;
             sps.bit_depth_chroma = depth;
-            assert_eq!(hevc(sps), None);
+            for format in [
+                HevcChromaFormatIdc::Monochrome,
+                HevcChromaFormatIdc::Chroma420,
+                HevcChromaFormatIdc::Chroma422,
+                HevcChromaFormatIdc::Chroma444,
+            ] {
+                sps.chroma_format_idc = format;
+                assert_eq!(hevc(sps), None);
+            }
         }
         sps.bit_depth_luma = HevcBitDepth::BIT8;
         assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));
         sps.bit_depth_chroma = HevcBitDepth::BIT8;
-        sps.chroma_format_idc = HevcChromaFormatIdc::Chroma444;
+        sps.separate_colour_plane_flag = true;
         assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));
     }
 

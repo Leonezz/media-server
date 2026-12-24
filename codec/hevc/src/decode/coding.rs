@@ -4,8 +4,10 @@ use wire_codec::{BitOrder, BitSpan};
 
 use super::{
     Cabac, DecodeError, Frame, Mode, Origin, Rect, Result, Sao, SaoMerge, Syntax,
+    intra::ChromaModes,
     trace::{Decision, Prediction, Residual},
 };
+use crate::params::HevcChromaFormatIdc::{self, Chroma420, Chroma422, Chroma444};
 use crate::slice::{SliceType, parameters::Pcm};
 
 #[derive(Default)]
@@ -27,15 +29,19 @@ impl Qp {
 
 #[derive(Clone, Copy)]
 struct Tree {
-    chroma_mode: Option<u8>,
-    chroma_cbf: [bool; 2],
+    chroma_mode: Option<ChromaModes>,
+    // Cb then Cr, with a bottom transform for 4:2:2 leaves.
+    chroma_cbf: [[bool; 2]; 2],
     force_split: bool,
     max_depth: u8,
     depth: u8,
     bypass: bool,
 }
 
-pub(super) fn chroma_qp(q: i32) -> i32 {
+pub(super) fn chroma_qp(q: i32, format: HevcChromaFormatIdc) -> i32 {
+    if format != Chroma420 {
+        return q.min(51);
+    }
     match q {
         ..30 => q,
         30..=43 => [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37][(q - 30) as usize],
@@ -264,7 +270,7 @@ impl Frame<'_, '_> {
             rect,
             Tree {
                 chroma_mode,
-                chroma_cbf: [self.image.has_chroma(); 2],
+                chroma_cbf: [[self.image.has_chroma(), false]; 2],
                 force_split,
                 max_depth,
                 depth: 0,
@@ -280,7 +286,7 @@ impl Frame<'_, '_> {
         for plane in 0..self.image.component_count() {
             let depth = pcm.depths[usize::from(plane != 0)];
             let shift = self.image.bit_depth - depth;
-            let block = rect.component(plane);
+            let block = self.image.grid(plane).component(rect);
             let stride = self.image.stride(plane);
             let field = if plane == 0 {
                 f.pcm_sample_luma
@@ -327,9 +333,28 @@ impl Frame<'_, '_> {
         } else {
             false
         };
-        if log > 2 {
-            let [cb, cr] = tree.chroma_cbf;
-            tree.chroma_cbf = [cb && c.cbf_cb(depth)?, cr && c.cbf_cr(depth)?];
+        let format = self.image.chroma_format;
+        if log > 2 || format == Chroma444 {
+            let paired = format == Chroma422 && (!split || log == 3);
+            for (i, flags) in tree.chroma_cbf.iter_mut().enumerate() {
+                if !flags[0] {
+                    continue;
+                }
+                let flag = |c: &mut Cabac<'_>| {
+                    if i == 0 {
+                        c.cbf_cb(depth)
+                    } else {
+                        c.cbf_cr(depth)
+                    }
+                };
+                if paired {
+                    for (j, value) in flags.iter_mut().enumerate() {
+                        *value = c.group(Syntax::F.chroma_cbf, 2 * i + j, flag)?;
+                    }
+                } else {
+                    flags[0] = flag(c)?;
+                }
+            }
         }
         if split {
             if log <= self.sps.min_tb_log2 {
@@ -343,7 +368,7 @@ impl Frame<'_, '_> {
             }
             return Ok(());
         }
-        let chroma = tree.chroma_cbf.contains(&true);
+        let chroma = tree.chroma_cbf.iter().flatten().any(|&v| v);
         let mode = match self.map.cell(rect.x, rect.y).mode {
             Mode::Intra(m) => Some(m),
             _ => None,
@@ -360,16 +385,40 @@ impl Frame<'_, '_> {
                 self.delta_qp(c, chroma && !tree.bypass)?;
             }
             self.component(c, rect, 0, mode, luma, tree.bypass)?;
-            // Four 4×4 luma transforms share one 4×4 transform per chroma
-            // component. It is carried only by the bottom-right child.
-            if self.image.has_chroma() && (log > 2 || (rect.x & 4 != 0 && rect.y & 4 != 0)) {
-                let area = Rect::square((rect.x & !7) / 2, (rect.y & !7) / 2, (n / 2).max(4));
-                for (i, cbf) in tree.chroma_cbf.into_iter().enumerate() {
-                    self.component(c, area, i + 1, tree.chroma_mode, cbf, tree.bypass)?;
-                }
+            if self.image.has_chroma() {
+                self.chroma_transforms(c, rect, tree)?;
             }
             Ok(())
         })
+    }
+
+    fn chroma_transforms(&mut self, c: &mut Cabac<'_>, rect: Rect, tree: Tree) -> Result<()> {
+        // On subsampled grids four 4×4 luma transforms share the chroma
+        // transform(s) of their 8×8 parent, coded at the bottom-right child.
+        let grid = self.image.grid(1);
+        let parent = if rect.width == 4 && grid.x != 0 {
+            if rect.x & 4 == 0 || rect.y & 4 == 0 {
+                return Ok(());
+            }
+            Rect::square(rect.x - 4, rect.y - 4, 8)
+        } else {
+            rect
+        };
+        let area = grid.component(parent);
+        let mode = tree.chroma_mode.map(|m| m.at(parent));
+        for (i, flags) in tree.chroma_cbf.into_iter().enumerate() {
+            if area.width == area.height {
+                self.component(c, area, i + 1, mode, flags[0], tree.bypass)?;
+            } else {
+                for (j, cbf) in flags.into_iter().enumerate() {
+                    let block = Rect::square(area.x, area.y + j * area.width, area.width);
+                    c.group(Syntax::F.chroma_block, 2 * i + j, |c| {
+                        self.component(c, block, i + 1, mode, cbf, tree.bypass)
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn delta_qp(&mut self, c: &mut Cabac<'_>, chroma: bool) -> Result<()> {
