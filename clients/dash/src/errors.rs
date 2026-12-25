@@ -107,6 +107,10 @@ pub enum DashClientError {
     EmptyManifest,
     #[error("selected representation is missing <SegmentTemplate>")]
     MissingSegmentTemplate,
+    #[error(
+        "DASH playback does not support single-segment templates without duration or SegmentTimeline"
+    )]
+    UnsupportedSingleSegment,
     #[error("DASH manifest segment expansion exceeded budget of {limit} segments")]
     ManifestBudgetExceeded { limit: usize },
     #[error("missing DASH media segment (number {number})")]
@@ -134,6 +138,7 @@ impl Diagnostic for DashClientError {
             }
             Self::EmptyManifest => reason!("dash.empty_manifest"),
             Self::MissingSegmentTemplate => reason!("dash.missing_template"),
+            Self::UnsupportedSingleSegment => reason!("dash.unsupported_single_segment"),
             Self::ManifestBudgetExceeded { limit } => reason!("dash.segment_limit", limit = *limit),
             Self::MissingSegment { number } => reason!("dash.missing_segment", number = *number),
         })

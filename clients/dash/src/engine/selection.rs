@@ -2,6 +2,7 @@
 use dash_formats::types::{
     AdaptationSet, ContentType, Period, Representation, SegmentTemplate, TimingRequirements,
 };
+use url::Url;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::DashPullMode;
@@ -185,6 +186,43 @@ fn is_pure_audio_aset(a: &AdaptationSet) -> bool {
     is_audio_aset(a) && !is_video_aset(a) && !is_muxed_aset(a)
 }
 
+/// Check the inherited fields needed by this scheduler without copying a
+/// shared timeline or expanding repeats for every Representation.
+#[derive(Clone, Copy, Default)]
+struct TemplateSupport {
+    timing: TimingRequirements,
+    has_media: bool,
+    duration: Option<u64>,
+    has_timeline: bool,
+}
+
+impl TemplateSupport {
+    fn with_template(mut self, template: Option<&SegmentTemplate>) -> Self {
+        if let Some(tpl) = template {
+            self.timing = self.timing.with_template(Some(tpl));
+            if let Some(media) = &tpl.media {
+                self.has_media = !media.trim().is_empty();
+            }
+            self.duration = tpl.duration.or(self.duration);
+            self.has_timeline |= !tpl.timeline.is_empty();
+        }
+        self
+    }
+}
+
+fn matches_layer_path(root: &Url, reference: &str, wanted: &str) -> bool {
+    let Ok(url) = root.join(reference) else {
+        return false;
+    };
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    segments
+        .clone()
+        .zip(segments.skip(1))
+        .any(|(scope, id)| scope == "layers" && id == wanted)
+}
+
 fn select_track<'a>(
     period: &'a Period,
     sets: impl Iterator<Item = &'a AdaptationSet> + Clone,
@@ -193,36 +231,52 @@ fn select_track<'a>(
     // A known explicit request must report its own error. A preference absent
     // in this Period continues to use the normal automatic selection policy.
     if let Some(wanted) = preferred {
-        let needle = format!("layers/{wanted}/");
-        for aset in sets.clone() {
-            if let Some(rep) = aset.representations.iter().find(|r| {
-                r.id == wanted
-                    || r.base_url
-                        .as_deref()
-                        .is_some_and(|u| u.contains(&needle) || u == wanted)
-            }) {
-                return Selection::new(period, aset, rep).map(Some);
-            }
+        let mut candidates = sets
+            .clone()
+            .flat_map(|aset| aset.representations.iter().map(move |rep| (aset, rep)));
+        if let Some((aset, rep)) = candidates.clone().find(|(_, rep)| rep.id == wanted) {
+            return Selection::new(period, aset, rep).map(Some);
+        }
+        // Parse relative references against an empty path so only BaseURL's
+        // own path segments participate, never the host, query or fragment.
+        let root = Url::parse("https://dash.invalid/")?;
+        if let Some((aset, rep)) = candidates.find(|(_, rep)| {
+            rep.base_url
+                .as_deref()
+                .is_some_and(|base| base == wanted || matches_layer_path(&root, base, wanted))
+        }) {
+            return Selection::new(period, aset, rep).map(Some);
         }
     }
 
     // Preserve AdaptationSet order and rank usable renditions by bandwidth
     // within each set. Resolve and clone only the selected timeline.
-    let inherited = TimingRequirements::default().with_template(period.segment_template.as_ref());
+    let inherited = TemplateSupport::default().with_template(period.segment_template.as_ref());
+    let mut untimed = None;
     let mut rejected = None;
     for aset in sets {
-        let timing = inherited.with_template(aset.segment_template.as_ref());
+        let support = inherited.with_template(aset.segment_template.as_ref());
         let best = aset
             .representations
             .iter()
-            .filter(|rep| {
-                timing
-                    .with_template(rep.segment_template.as_ref())
-                    .is_sequential()
+            .filter_map(|rep| {
+                let candidate = support.with_template(rep.segment_template.as_ref());
+                if !candidate.has_media
+                    || !candidate.timing.is_sequential()
+                    || candidate.duration == Some(0)
+                {
+                    return None;
+                }
+                Some((candidate.duration.is_some() || candidate.has_timeline, rep))
             })
-            .max_by_key(|rep| rep.bandwidth);
-        if let Some(rep) = best {
-            return Selection::new(period, aset, rep).map(Some);
+            .max_by_key(|(timed, rep)| (*timed, rep.bandwidth));
+        if let Some((timed, rep)) = best {
+            if timed {
+                return Selection::new(period, aset, rep).map(Some);
+            }
+            // A live announcement may have no published timeline yet. Keep
+            // it only if no set has a schedulable alternative.
+            untimed.get_or_insert((aset, rep));
         }
         if rejected.is_none() {
             rejected = aset
@@ -233,7 +287,8 @@ fn select_track<'a>(
         }
     }
     // Surface a typed cause if none of the advertised choices can be scheduled.
-    rejected
+    untimed
+        .or(rejected)
         .map(|(aset, rep)| Selection::new(period, aset, rep))
         .transpose()
 }

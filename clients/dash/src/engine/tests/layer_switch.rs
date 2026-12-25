@@ -1,6 +1,135 @@
 use super::*;
 
 #[test]
+fn preferred_layer_matches_ids_across_sets_before_any_base_url_alias() {
+    let url = Url::parse("https://example.org/vod.mpd").unwrap();
+    let mpd = r#"<MPD profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT3S">
+      <Period><SegmentTemplate duration="1" media="$RepresentationID$-$Number$.m4s"/>
+        <AdaptationSet contentType="video"><Representation id="legacy" bandwidth="100"/></AdaptationSet>
+        <AdaptationSet contentType="video"><Representation id="other" bandwidth="300">
+          <BaseURL>players/main/</BaseURL>
+        </Representation></AdaptationSet>
+        <AdaptationSet contentType="video"><Representation id="main" bandwidth="200"/></AdaptationSet>
+      </Period></MPD>"#;
+    for alias in ["players/main/", "layers/main/", "main"] {
+        let xml = mpd.replace("players/main/", alias);
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("main".into()),
+            Default::default(),
+        )
+        .with_require_complete(true);
+        engine.schedule_manifest_at(&url, &xml, 0).unwrap();
+        take_segment(&mut engine, "/main-1.m4s");
+        assert!(engine.set_preferred_layer(None).unwrap());
+        take_segment(&mut engine, "/legacy-2.m4s");
+        assert!(engine.set_preferred_layer(Some("main".into())).unwrap());
+        take_segment(&mut engine, "/main-3.m4s");
+        assert_eq!(engine.next_action().unwrap(), DashAction::Finished);
+    }
+}
+
+#[test]
+fn preferred_layer_only_matches_complete_layer_path_segments() {
+    let url = Url::parse("https://example.org/vod.mpd").unwrap();
+    for (base, expected) in [
+        ("players/main/", "/legacy-1.m4s"),
+        ("layers/mainland/", "/legacy-1.m4s"),
+        ("https://layers/main/", "/legacy-1.m4s"),
+        ("//layers/main/", "/legacy-1.m4s"),
+        ("other/?next=/layers/main/", "/legacy-1.m4s"),
+        ("other/#/layers/main/", "/legacy-1.m4s"),
+        ("main", "/other-1.m4s"),
+        ("layers/main/", "/layers/main/other-1.m4s"),
+        (
+            "https://cdn.example.org/live/layers/main/instances/2/",
+            "/live/layers/main/instances/2/other-1.m4s",
+        ),
+    ] {
+        let xml = format!(
+            r#"<MPD profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT1S">
+              <Period><SegmentTemplate duration="1" media="$RepresentationID$-$Number$.m4s"/>
+                <AdaptationSet contentType="video"><Representation id="legacy" bandwidth="100"/></AdaptationSet>
+                <AdaptationSet contentType="video"><Representation id="other" bandwidth="300">
+                  <BaseURL>{base}</BaseURL>
+                </Representation></AdaptationSet>
+              </Period></MPD>"#
+        );
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("main".into()),
+            Default::default(),
+        );
+        engine.schedule_manifest_at(&url, &xml, 0).unwrap();
+        take_segment(&mut engine, expected);
+    }
+}
+
+#[test]
+fn automatic_selection_skips_unsupported_templates_and_rejected_switches_keep_the_queue() {
+    let url = Url::parse("https://example.org/vod.mpd").unwrap();
+    let xml = r#"<MPD profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+      <Period>
+        <AdaptationSet contentType="video">
+          <Representation id="file" bandwidth="500"><BaseURL>file.mp4</BaseURL></Representation>
+          <Representation id="one" bandwidth="400"><SegmentTemplate media="one.m4s"/></Representation>
+        </AdaptationSet>
+        <AdaptationSet contentType="video">
+          <SegmentTemplate duration="1"/>
+          <Representation id="missing" bandwidth="300"/>
+          <Representation id="main" bandwidth="200"><SegmentTemplate media="main-$Number$.m4s"/></Representation>
+        </AdaptationSet>
+      </Period></MPD>"#;
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    engine.schedule_manifest_at(&url, xml, 0).unwrap();
+    take_segment(&mut engine, "/main-1.m4s");
+    let queue = engine.queue.clone();
+    for (id, code) in [
+        ("file", "dash.missing_template"),
+        ("one", "dash.unsupported_single_segment"),
+        ("missing", "dash.missing_media_url"),
+    ] {
+        let error = engine.set_preferred_layer(Some(id.into())).unwrap_err();
+        assert_eq!(error.diagnostic().unwrap().code(), code);
+        assert_eq!(engine.queue, queue);
+        assert!(engine.preferred_layer.is_none());
+    }
+    take_segment(&mut engine, "/main-2.m4s");
+    assert_eq!(engine.next_action().unwrap(), DashAction::Finished);
+}
+
+#[test]
+fn an_untimed_live_window_can_wait_but_cannot_finish_as_empty_static_media() {
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let xml = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0"><AdaptationSet contentType="video">
+        <Representation id="zero" bandwidth="200"><SegmentTemplate duration="0" media="zero-$Number$.m4s"/></Representation>
+        <Representation id="main" bandwidth="100"><SegmentTemplate media="v-$Number$.m4s"/></Representation>
+      </AdaptationSet></Period></MPD>"#;
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    engine.schedule_manifest_at(&url, xml, 0).unwrap();
+    assert!(matches!(
+        engine.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+    let final_mpd = xml.replace(
+        r#"type="dynamic""#,
+        r#"type="static" mediaPresentationDuration="PT1S""#,
+    );
+    assert!(matches!(
+        engine.schedule_manifest_at(&url, &final_mpd, 0),
+        Err(DashClientError::UnsupportedSingleSegment)
+    ));
+    assert!(!engine.static_seen);
+    let published = final_mpd.replace(r#"media="v-"#, r#"duration="1" media="v-"#);
+    engine.schedule_manifest_at(&url, &published, 0).unwrap();
+    take_segment(&mut engine, "/v-1.m4s");
+    assert_eq!(engine.next_action().unwrap(), DashAction::Finished);
+}
+
+#[test]
 fn sequence_timing_is_checked_on_the_effective_layer_before_any_requests() {
     use dash_formats::errors::DashFormatError;
 

@@ -707,6 +707,11 @@ pub(super) fn expand_available_segments(
         ));
     }
     let Some(dur) = tpl.duration else {
+        // ISO/IEC 23009-1 §5.3.9.5.3 defines one media segment here.
+        // A static nonempty Period cannot use the live empty-window path.
+        if !is_live && period_dur != Some(0.0) {
+            return Err(DashClientError::UnsupportedSingleSegment);
+        }
         let pruned_after_play =
             !pre_period_start && period_closed && previous.is_some_and(|t| t.initial_sync_done);
         return Ok(SegmentWindow {

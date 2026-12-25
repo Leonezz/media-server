@@ -1,5 +1,42 @@
 use super::*;
 
+async fn pull_ordered_video(
+    responses: &[(&str, &[u8])],
+    preferred: Option<&str>,
+) -> (
+    dash_client::errors::DashClientResult<dash_client::client::DashPullReport>,
+    Vec<u64>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/manifest.mpd",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let (mut sink, mut rx) = frame_channel(64);
+    let client = DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+        preferred_layer: preferred.map(str::to_owned),
+        session: SessionOptions::ordered(),
+        ..Default::default()
+    });
+    let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            client_utils::http::serve_get_responses(listener, responses),
+            client.pull_into_sink(&url, &mut sink)
+        )
+    })
+    .await
+    .unwrap();
+    drop(sink);
+    let mut times = Vec::new();
+    while let Some(item) = rx.next().await {
+        if matches!(item.frame, MediaFrame::Video { .. }) {
+            times.push(item.frame.get_decode_timestamp_ns());
+        }
+    }
+    (result, times)
+}
+
 #[tokio::test]
 async fn ordered_sequence_is_rejected_before_fetch_or_delivers_all_four_regular_segments() {
     use dash_client::errors::DashClientError;
@@ -13,13 +50,7 @@ async fn ordered_sequence_is_rejected_before_fetch_or_delivers_all_four_regular_
         <Representation id="regular" bandwidth="100"><SegmentTemplate duration="1"/></Representation>
         <Representation id="sequence" bandwidth="200"><SegmentTemplate duration="2" k="2"/></Representation>
       </AdaptationSet></Period></MPD>"#;
-    for preferred in [Some("sequence".to_owned()), None] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = Url::parse(&format!(
-            "http://{}/manifest.mpd",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+    for preferred in [Some("sequence"), None] {
         let mut responses: Vec<(&str, &[u8])> = vec![("/manifest.mpd", manifest)];
         if preferred.is_none() {
             responses.extend([
@@ -30,27 +61,7 @@ async fn ordered_sequence_is_rejected_before_fetch_or_delivers_all_four_regular_
                 ("/regular-4.m4s", segments[3].as_ref()),
             ]);
         }
-        let (mut sink, mut rx) = frame_channel(64);
-        let client = DashClient::<NativeHttp1Backend>::new(DashClientConfig {
-            preferred_layer: preferred.clone(),
-            session: SessionOptions::ordered(),
-            ..Default::default()
-        });
-        let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client_utils::http::serve_get_responses(listener, &responses),
-                client.pull_into_sink(&url, &mut sink)
-            )
-        })
-        .await
-        .unwrap();
-        drop(sink);
-        let mut times = Vec::new();
-        while let Some(item) = rx.next().await {
-            if matches!(item.frame, MediaFrame::Video { .. }) {
-                times.push(item.frame.get_decode_timestamp_ns());
-            }
-        }
+        let (result, times) = pull_ordered_video(&responses, preferred).await;
         if preferred.is_some() {
             let error = result.unwrap_err();
             assert!(matches!(error, DashClientError::DashFormat(_)));
@@ -70,6 +81,71 @@ async fn ordered_sequence_is_rejected_before_fetch_or_delivers_all_four_regular_
             );
         }
     }
+}
+
+#[tokio::test]
+async fn ordered_auto_selection_delivers_four_segments_across_periods_and_final_reload() {
+    let (init, segments) = build_video_only_dash_segments(&[(10, 10); 4]);
+    let vod = r#"<MPD type="static" minBufferTime="PT1S" profiles="vod" mediaPresentationDuration="PT4S">
+      <Period id="p0"><AdaptationSet contentType="video">
+        <Representation id="four" bandwidth="300000">
+          <SegmentTemplate duration="1" endNumber="4" initialization="init.mp4" media="$RepresentationID$-$Number$.m4s"/>
+        </Representation>
+        <Representation id="one" bandwidth="200000">
+          <SegmentTemplate initialization="init.mp4" media="$RepresentationID$-$Number$.m4s"/>
+        </Representation>
+        <Representation id="main" bandwidth="100000">
+          <SegmentTemplate duration="1" initialization="init.mp4" media="$RepresentationID$-$Number$.m4s"/>
+        </Representation>
+      </AdaptationSet></Period></MPD>"#;
+    let two_periods = vod.replace(r#"endNumber="4""#, r#"endNumber="2""#).replace(
+        r#"<Period id="p0">"#,
+        r#"<Period id="first" duration="PT2S"><BaseURL>first/</BaseURL>
+          <AdaptationSet contentType="video"><Representation id="main" bandwidth="100000">
+            <SegmentTemplate duration="1" initialization="init.mp4" media="$RepresentationID$-$Number$.m4s"/>
+          </Representation></AdaptationSet>
+        </Period><Period id="p0" start="PT2S">"#,
+    );
+    let live = br#"<MPD type="dynamic" minBufferTime="PT1S" profiles="live" minimumUpdatePeriod="PT0.15S">
+      <Period id="p0"><AdaptationSet contentType="video"><Representation id="main" bandwidth="100000">
+        <SegmentTemplate initialization="init.mp4" media="$RepresentationID$-$Number$.m4s">
+          <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation></AdaptationSet></Period></MPD>"#;
+    let prefix: &[(&str, &[u8])] = &[
+        ("/init.mp4", &init),
+        ("/main-1.m4s", &segments[0]),
+        ("/main-2.m4s", &segments[1]),
+    ];
+    let tail: &[(&str, &[u8])] = &[("/main-3.m4s", &segments[2]), ("/main-4.m4s", &segments[3])];
+    let start = [("/manifest.mpd", vod.as_bytes())];
+    let first_period: &[(&str, &[u8])] = &[
+        ("/manifest.mpd", two_periods.as_bytes()),
+        ("/first/init.mp4", &init),
+        ("/first/main-1.m4s", &segments[0]),
+        ("/first/main-2.m4s", &segments[1]),
+    ];
+    let dynamic: &[(&str, &[u8])] = &[("/manifest.mpd", live)];
+    for responses in [
+        [&start[..], prefix, tail].concat(),
+        [first_period, prefix].concat(),
+        [dynamic, prefix, &start[..], tail].concat(),
+    ] {
+        let (result, times) = pull_ordered_video(&responses, None).await;
+        let report = result.unwrap();
+        assert_eq!(report.segments_fetched, 4);
+        assert_eq!(report.segments_skipped, 0);
+        assert_eq!(
+            times,
+            (0..40).map(|i| i * 100_000_000u64).collect::<Vec<_>>()
+        );
+    }
+    let (result, times) = pull_ordered_video(&start, Some("one")).await;
+    assert!(matches!(
+        result,
+        Err(dash_client::errors::DashClientError::UnsupportedSingleSegment)
+    ));
+    assert!(times.is_empty());
 }
 
 async fn pull_segment(
