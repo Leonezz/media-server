@@ -58,6 +58,10 @@ pub struct RtpIngestFrame {
 #[derive(Debug, Default)]
 pub struct RtpIngestOutput {
     pub frames: Vec<RtpIngestFrame>,
+    /// Source of the input packet admitted to the transport window by
+    /// this push. None for duplicates, discarded input and polls. A codec
+    /// can still reject the payload after transport admission.
+    pub accepted_ssrc: Option<u32>,
     /// Further ordered input is ready. In live operation the next deadline
     /// is immediate. At EOF call finish again after delivering this batch.
     pub more: bool,
@@ -271,14 +275,17 @@ impl RtpIngestTrackEngine {
             *self = next;
         }
         self.ssrc = Some(ssrc);
-        self.pkt_sequencer
+        let accepted = self
+            .pkt_sequencer
             .enqueue_with_reserved_bytes(packet, self.ordered_bytes)?;
         let mut ordered = self.pkt_sequencer.try_dump();
         ordered.extend(
             self.gap_watchdog
                 .observe_and_poll(now, &mut self.pkt_sequencer),
         );
-        Ok(self.feed_live(now, ordered))
+        let mut out = self.feed_live(now, ordered);
+        out.accepted_ssrc = accepted.then_some(ssrc);
+        Ok(out)
     }
 
     /// Advance the gap watchdog at `now`, flushing any buffered packets held behind an expired gap.
@@ -1013,13 +1020,18 @@ mod tests {
         let packet = |ssrc, seq, ts| rtp_packet(ssrc, seq, ts, 111, &[0xf8, 0, 0xfe]);
         ingress.push_rtp(now, packet(1, 300, 1_000_000)).unwrap();
         let first = ingress.push_rtp(now, packet(1, 301, 1_000_960)).unwrap();
+        assert_eq!(first.accepted_ssrc, Some(1));
         assert_eq!(
             first.frames[0].frame.get_presentation_timestamp_ns(),
             20_000_000
         );
-        ingress.push_rtp(now, packet(1, 303, 1_002_880)).unwrap();
+        let pending = ingress.push_rtp(now, packet(1, 303, 1_002_880)).unwrap();
+        assert_eq!(pending.accepted_ssrc, Some(1));
+        let duplicate = ingress.push_rtp(now, packet(1, 303, 1_002_880)).unwrap();
+        assert_eq!(duplicate.accepted_ssrc, None);
         assert!(ingress.poll_timeout().is_some());
         let changed = ingress.push_rtp(now, packet(2, 9, 400)).unwrap();
+        assert_eq!(changed.accepted_ssrc, Some(2));
         assert_eq!(
             changed
                 .frames
@@ -1030,13 +1042,9 @@ mod tests {
             20_000_000
         );
         assert!(ingress.poll_timeout().is_none());
-        assert!(
-            ingress
-                .push_rtp(now, packet(1, 302, 1_001_920))
-                .unwrap()
-                .frames
-                .is_empty()
-        );
+        let retired = ingress.push_rtp(now, packet(1, 302, 1_001_920)).unwrap();
+        assert!(retired.frames.is_empty());
+        assert_eq!(retired.accepted_ssrc, None);
         let next = ingress.push_rtp(now, packet(2, 10, 1360)).unwrap();
         assert_eq!(
             next.frames[0].frame.get_presentation_timestamp_ns(),

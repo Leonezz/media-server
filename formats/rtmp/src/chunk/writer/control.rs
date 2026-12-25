@@ -14,14 +14,28 @@ use crate::{
 
 // The receiver dispatches by header type. A mismatch can change the chunk
 // size on just one side and corrupt subsequent messages.
-pub(super) fn validate_protocol_control_type(message: &ChunkMessage) -> ChunkMessageResult<()> {
+pub(super) fn validate_protocol_control(message: &ChunkMessage) -> ChunkMessageResult<()> {
     let header_type = message.header.message_type_id;
     let body_control_type = match &message.chunk_message_body {
         RtmpChunkMessageBody::ProtocolControl(control) => Some(u8::from(control.message_type())),
         _ => None,
     };
     match body_control_type {
-        Some(expected) if header_type == expected => Ok(()),
+        Some(expected) if header_type == expected => {
+            // RTMP §5.4 routes all protocol control messages on the control
+            // stream, including those sent through the generic writer.
+            let csid = message.header.basic_header.chunk_stream_id();
+            let message_stream_id = message.header.message_stream_id;
+            if csid != u32::from(csid::PROTOCOL_CONTROL)
+                || message_stream_id != u32::from(PROTOCOL_CONTROL_MESSAGE_STREAM_ID)
+            {
+                return Err(ChunkMessageError::InvalidControlRoute {
+                    csid,
+                    message_stream_id,
+                });
+            }
+            Ok(())
+        }
         None if ProtocolControlMessageType::try_from(header_type).is_err() => Ok(()),
         _ => Err(ChunkMessageError::ProtocolControlTypeMismatch {
             header_type,

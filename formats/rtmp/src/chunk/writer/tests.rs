@@ -236,6 +236,43 @@ fn control_chunk(message_type_id: u8, chunk_message_body: RtmpChunkMessageBody) 
     }
 }
 
+fn assert_control_rejected(message: ChunkMessage) -> ChunkMessageError {
+    let mut writer = Writer::new();
+    writer.write_window_ack_size_message(100).unwrap();
+    let prefix = writer.buffer().to_vec();
+    let mut observed = 0;
+    let error = writer
+        .write_observed(message, amf_formats::Version::Amf0, Some(|_| observed += 1))
+        .unwrap_err();
+    assert_eq!(observed, 0);
+    assert_eq!(writer.buffer(), prefix);
+    assert_eq!(writer.get_bytes_written(), prefix.len() as u64);
+    assert_eq!(writer.chunk_size, ChunkSize::INITIAL.effective());
+
+    // CSID 2 must still inherit its type and length from the first window message.
+    writer.write_window_ack_size_message(200).unwrap();
+    assert_eq!(&writer.buffer()[prefix.len()..], &[0xc2, 0, 0, 0, 200]);
+    writer.write_video(Bytes::from_static(b"abc"), 0).unwrap();
+    let mut wire = writer.take_bytes();
+    let mut reader = Reader::new();
+    for (type_id, bytes) in [
+        (5, &100u32.to_be_bytes()[..]),
+        (5, &200u32.to_be_bytes()),
+        (9, b"abc"),
+    ] {
+        let (message, payload) = reader
+            .read_s2c_step(&mut wire, &HashMap::new(), true)
+            .unwrap()
+            .unwrap()
+            .completed
+            .unwrap();
+        assert_eq!(message.header.message_type_id, type_id);
+        assert_eq!(payload.unwrap(), bytes);
+    }
+    assert!(wire.is_empty());
+    error
+}
+
 #[test]
 fn mismatched_control_types_leave_output_and_compression_unchanged() {
     use crate::{
@@ -264,17 +301,7 @@ fn mismatched_control_types_leave_output_and_compression_unchanged() {
         (1, video, None),
         (1, user_control, None),
     ] {
-        let mut writer = Writer::new();
-        writer.write_window_ack_size_message(100).unwrap();
-        let prefix = writer.buffer().to_vec();
-        let mut observed = 0;
-        let error = writer
-            .write_observed(
-                control_chunk(type_id, body),
-                amf_formats::Version::Amf0,
-                Some(|_| observed += 1),
-            )
-            .unwrap_err();
+        let error = assert_control_rejected(control_chunk(type_id, body));
         assert!(matches!(
             error,
             ChunkMessageError::ProtocolControlTypeMismatch { header_type, body_control_type }
@@ -284,32 +311,37 @@ fn mismatched_control_types_leave_output_and_compression_unchanged() {
             error.diagnostic().unwrap().code(),
             "rtmp.control_type_mismatch"
         );
-        assert_eq!(observed, 0);
-        assert_eq!(writer.buffer(), prefix);
-        assert_eq!(writer.get_bytes_written(), prefix.len() as u64);
-        assert_eq!(writer.chunk_size, ChunkSize::INITIAL.effective());
+    }
+}
 
-        // CSID 2 must still inherit its type and length from the first window message.
-        writer.write_window_ack_size_message(200).unwrap();
-        assert_eq!(&writer.buffer()[prefix.len()..], &[0xc2, 0, 0, 0, 200]);
-        writer.write_video(Bytes::from_static(b"abc"), 0).unwrap();
-        let mut wire = writer.take_bytes();
-        let mut reader = Reader::new();
-        for (type_id, bytes) in [
-            (5, &100u32.to_be_bytes()[..]),
-            (5, &200u32.to_be_bytes()),
-            (9, b"abc"),
-        ] {
-            let (message, payload) = reader
-                .read_s2c_step(&mut wire, &HashMap::new(), true)
-                .unwrap()
-                .unwrap()
-                .completed
-                .unwrap();
-            assert_eq!(message.header.message_type_id, type_id);
-            assert_eq!(payload.unwrap(), bytes);
-        }
-        assert!(wire.is_empty());
+#[test]
+fn invalid_control_routes_do_not_switch_chunk_size_or_notify_observers() {
+    use crate::protocol_control::SetChunkSize;
+    use yams_diagnostics::Diagnostic;
+
+    for (csid, message_stream_id) in [(3, 0), (2, 1), (320, u32::MAX)] {
+        let mut message = control_chunk(
+            1,
+            RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(
+                SetChunkSize {
+                    chunk_size: ChunkSize::try_from(1).unwrap(),
+                },
+            )),
+        );
+        message.header.basic_header = ChunkBasicHeader::new(0, csid).unwrap();
+        message.header.message_stream_id = message_stream_id;
+        let error = assert_control_rejected(message);
+        assert!(matches!(
+            error,
+            ChunkMessageError::InvalidControlRoute {
+                csid: actual_csid,
+                message_stream_id: actual_stream,
+            } if (actual_csid, actual_stream) == (csid, message_stream_id)
+        ));
+        assert_eq!(
+            error.diagnostic().unwrap().code(),
+            "rtmp.invalid_control_route"
+        );
     }
 }
 

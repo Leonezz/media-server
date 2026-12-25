@@ -19,6 +19,10 @@ pub enum ChunkMessageError {
         header_type: u8,
         body_control_type: Option<u8>,
     },
+    #[error(
+        "RTMP protocol control requires CSID 2 and message stream 0, got CSID {csid} and message stream {message_stream_id}"
+    )]
+    InvalidControlRoute { csid: u32, message_stream_id: u32 },
     #[error("invalid chunk stream ID: {0}")]
     InvalidBasicHeader(u32),
     #[error("invalid chunk size: {0}")]
@@ -69,6 +73,12 @@ impl Diagnostic for ChunkMessageError {
                     Some(id) => reason.field("body_control_type", id),
                     None => reason.field("body_control_type", "non_control"),
                 }
+            }
+            Self::InvalidControlRoute {
+                csid,
+                message_stream_id,
+            } => {
+                reason!("rtmp.invalid_control_route", csid, message_stream_id)
             }
             Self::InvalidBasicHeader(csid) => reason!("rtmp.invalid_csid", csid),
             Self::InvalidChunkSize(chunk_size) => reason!("rtmp.invalid_chunk_size", chunk_size),

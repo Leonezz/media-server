@@ -376,6 +376,77 @@ fn aac_batches_resume_after_delivery_and_finish_once() {
 }
 
 #[test]
+fn aac_lineage_follows_the_accepted_source_even_when_old_packets_arrive_late() {
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+
+    let now = Instant::now();
+    let mut engine = aac_play_engine(now);
+    let mut tap = MemoryTap::new();
+    let mut send = |ssrc, pt: u8, seq, ts, marker, id, size: usize| {
+        let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(ssrc)
+            .sequence_number(seq)
+            .timestamp(ts)
+            .marker(marker)
+            .build();
+        let mut payload = vec![0, 16, 2, 136]; // 81 bytes, AU-Index 0
+        payload.resize(4 + size, id);
+        let raw = RtpTrivialPacket::new(header, payload.into())
+            .encode_to_bytes()
+            .unwrap();
+        engine
+            .process_inbound_track_packet(now, 0, false, raw, &mut tap)
+            .unwrap();
+    };
+    for i in 0..34u16 {
+        send(123, 98, 100 + i, u32::from(i) * 960, true, i as u8, 81);
+    }
+    // Reuse the old source's timestamp and sequence. The retired SSRC
+    // and an unnegotiated PT must not claim or reset the pending fragments.
+    send(456, 98, 101, 960, false, 201, 1);
+    send(123, 98, 401, 960, true, 202, 81);
+    send(789, 97, 102, 960, true, 203, 81);
+    send(456, 98, 102, 960, true, 201, 80);
+    assert!(engine.finish_ingest(now, &mut tap));
+
+    let events = tap.snapshot();
+    let sources: Vec<_> = events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            TapEvent::TransportUnit { id, .. } => Some(*id),
+            TapEvent::Qos(TapQosEvent::SequenceGap { .. }) => panic!("gap across RTP sources"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sources.len(), 38);
+    let mut audio = Vec::new();
+    while let Some(event) = engine.step(now, &mut tap).unwrap() {
+        if let RtspClientEvent::MediaFrame(item) = event
+            && let MediaFrame::Audio { payload, .. } = item.frame
+        {
+            audio.push((item.frame_seq, payload));
+        }
+    }
+    assert_eq!(audio.len(), 35);
+    let (last, payload) = audio.last().unwrap();
+    assert_eq!(payload.as_ref(), &[201; 81]);
+    let (units, missing) = events
+        .iter()
+        .find_map(|(_, e)| match e {
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                frame_seq,
+                units,
+                missing_fragments,
+                ..
+            }) if frame_seq == last => Some((units, *missing_fragments)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(units.as_slice(), &[sources[34], sources[37]]);
+    assert_eq!(missing, 0);
+}
+
+#[test]
 fn interleaved_aac_retains_aggregate_lineage_until_release_or_eof() {
     use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
 

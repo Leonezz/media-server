@@ -63,6 +63,15 @@ impl RtpMpeg4GenericSequencer {
         })
     }
 
+    fn abandon_packet(&mut self) {
+        if let Some(buffer) = &mut self.fragmentation_buffer {
+            buffer.discard();
+        }
+        if let Some(order) = &mut self.interleaving {
+            order.abandon_packet();
+        }
+    }
+
     fn on_fragmented(
         &mut self,
         rtp_header: RtpHeader,
@@ -164,14 +173,32 @@ impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
         if let Some(order) = &mut self.interleaving {
             order.observe_sequence(sequence);
         }
+        // A new AU cannot complete the preceding fragment, even when
+        // both packets have consecutive sequence numbers.
+        if self
+            .fragmentation_buffer
+            .as_ref()
+            .and_then(|buffer| buffer.pending_timestamp())
+            .is_some_and(|ts| ts != packet.header.timestamp)
+        {
+            self.abandon_packet();
+        }
         let packet = RtpMpeg4GenericPacket::decode_with_exact(
             packet.payload,
             (&self.params, &packet.header),
         )
+        .inspect_err(|_| self.abandon_packet())
         .ctx(RtpError::Mpeg4SequenceFailed, |e| {
             frame!("rtp.mpeg4_decode", sequence).with_reason(e.diagnostic())
         })?;
         self.process(packet)
+            .inspect_err(|e| {
+                // Rejecting an excessive reorder window is not evidence
+                // of loss and must not relax the next admission check.
+                if !matches!(e, RtpMpeg4Error::RtpError(RtpError::ReorderCapacity)) {
+                    self.abandon_packet();
+                }
+            })
             .ctx(RtpError::Mpeg4SequenceFailed, |e| {
                 frame!("rtp.mpeg4_sequence", sequence).with_reason(e.diagnostic())
             })
