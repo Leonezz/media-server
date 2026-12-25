@@ -1299,8 +1299,8 @@ async fn rist_ingest_conflict_does_not_crash_server_and_egress_handles_multiple_
     let (ctrl2_tx, mut ctrl2_rx) = tokio::sync::mpsc::channel(4);
     let url = format!("rist://{egress_addr}?profile=1");
     let u1 = url.clone();
-    let (tx1, _rx1) = mpsc::channel(128);
-    let (tx2, _rx2) = mpsc::channel(128);
+    let (tx1, mut rx1) = mpsc::channel(128);
+    let (tx2, mut rx2) = mpsc::channel(128);
     let t1 = tokio::spawn(async move {
         let mut s = TokioMpscMediaSink::new(tx1);
         RistClient::default()
@@ -1321,6 +1321,18 @@ async fn rist_ingest_conflict_does_not_crash_server_and_egress_handles_multiple_
     let r1 = t1.await.unwrap().unwrap();
     let r2 = t2.await.unwrap().unwrap();
     assert!(r1.packets_received > 0 && r2.packets_received > 0);
+    let mut got1 = 0usize;
+    while rx1.try_recv().is_ok() {
+        got1 += 1;
+    }
+    let mut got2 = 0usize;
+    while rx2.try_recv().is_ok() {
+        got2 += 1;
+    }
+    assert!(
+        got1 > 0 && got2 > 0,
+        "RIST pull must deliver frames before Stop without relying on EOF drain: got1={got1} got2={got2}"
+    );
 
     // RistPushSession Listener mode enforces connect timeout cleanly.
     let listener_url = RistTargetUrl::parse("rist://@127.0.0.1:0?profile=1").unwrap();
@@ -1345,5 +1357,88 @@ async fn rist_ingest_conflict_does_not_crash_server_and_egress_handles_multiple_
     stop.cancel();
     let _ = srv_task.await;
     let _ = egress_task.await;
+    let _ = c_task.await;
+}
+
+#[tokio::test]
+async fn srt_pull_delivers_frames_before_stop_without_eof_drain() {
+    let mut center = StreamCenter::new();
+    let stop = CancellationToken::new();
+    let c_stop = stop.clone();
+    let handle = center.handle();
+    let c_task = tokio::spawn(async move { center.run_until(c_stop.cancelled()).await });
+    let srv = PreparedSrtServer::bind(
+        SrtServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            latency_ms: 40,
+            ..Default::default()
+        },
+        handle.clone(),
+        AdmissionService::local_development(),
+        None,
+    )
+    .await
+    .unwrap();
+    let port = srv.bound_port();
+    let srv_task = tokio::spawn(srv.run_until(stop.clone()));
+
+    let pub_handle = handle
+        .publish(stream_center::events::PublishRequest::new(
+            stream_center::stream_source::PublishProtocol::SRT,
+            StreamIdentifier::new("live".into(), "srt_live_stop".into()).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let frames = sample_frames(20);
+    let feed = tokio::spawn(async move {
+        for _ in 0..8 {
+            for f in &frames {
+                let _ = pub_handle.send(f.clone()).await;
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+        }
+        let _ = pub_handle.close().await;
+    });
+
+    let play_url = format!(
+        "srt://127.0.0.1:{port}?mode=caller&streamid=#!::r=live/srt_live_stop,m=request&latency=40"
+    );
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+    let (tx, mut rx) = mpsc::channel(128);
+    let pull_task = tokio::spawn(async move {
+        let mut sink = TokioMpscMediaSink::new(tx);
+        SrtClient::new(SrtClientConfig::default())
+            .pull(&play_url, &mut sink, Some(&mut ctrl_rx))
+            .await
+    });
+
+    let mut received = 0usize;
+    timeout(Duration::from_secs(3), async {
+        while rx.recv().await.is_some() {
+            received += 1;
+            if received >= 5 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("SRT pull must emit frames to sink while upstream is still active");
+
+    ctrl_tx
+        .send(client_utils::sink::ClientControl::Stop)
+        .await
+        .unwrap();
+    let report = timeout(Duration::from_secs(2), pull_task)
+        .await
+        .expect("SRT pull must stop promptly after ClientControl::Stop")
+        .unwrap()
+        .unwrap();
+    assert!(report.frames_emitted >= 5);
+    assert!(received >= 5);
+
+    feed.abort();
+    stop.cancel();
+    let _ = srv_task.await;
     let _ = c_task.await;
 }

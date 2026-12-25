@@ -376,7 +376,7 @@ impl<T: WireTap> RistClient<T> {
                 let accept_udp = !backpressured || ts_chunks.len() < MAX_BACKPRESSURE_CHUNKS;
                 let deadline = tokio::time::Instant::from_std(engine.next_deadline(Instant::now()));
                 let acts = tokio::select! {
-                    prog = delivery.progress(), if backpressured => {
+                    prog = delivery.progress() => {
                         if prog? == DeliveryProgress::ConsumerClosed {
                             return Ok(());
                         }
@@ -608,7 +608,9 @@ impl<T: WireTap> RistClient<T> {
         };
 
         let upstream = session.until_stopped(&mut control_rx, read_body).await;
-        if !matches!(upstream, Ok(None)) {
+        if matches!(upstream, Ok(None)) {
+            delivery.flush_ready()?;
+        } else {
             let drained = session
                 .until_stopped(&mut control_rx, delivery.drain(false))
                 .await;
