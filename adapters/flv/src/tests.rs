@@ -224,6 +224,23 @@ fn initial_negative_cts_keeps_room_for_presentation_and_later_underflow_is_rejec
         .unwrap()
         .pop()
         .unwrap();
+    let mut nonzero_header = sequence.clone();
+    nonzero_header.set_decode_timestamp_ms(100);
+    let mut timed = FlvMuxState::default();
+    assert_eq!(output_ms(&mut timed, &nonzero_header, options), 0);
+    assert_eq!(output_ms(&mut timed, &frame, options), 20);
+    let metadata = MediaFrame::Metadata {
+        timestamp_nano: 105_000_000,
+        metadata: Box::default(),
+    };
+    assert_eq!(output_ms(&mut timed, &metadata, options), 25);
+    let mut scripted = FlvMuxState::default();
+    assert_eq!(output_ms(&mut scripted, &metadata, options), 0);
+    assert_eq!(output_ms(&mut scripted, &sequence, options), 0);
+    assert!(matches!(
+        scripted.mux(&frame, options),
+        Err(FlvAdapterError::BeforeFlvOrigin { .. })
+    ));
     first_video.mux(&sequence, options).unwrap();
     let tag = first_video.mux(&frame, options).unwrap().unwrap();
     let decoded = flv_tag_to_media_frames(tag, &mut FlvDemuxState::default()).unwrap();
@@ -240,6 +257,96 @@ fn initial_negative_cts_keeps_room_for_presentation_and_later_underflow_is_rejec
     ));
     frame.set_presentation_timestamp_ms(81);
     assert_eq!(output_ms(&mut first_video, &frame, options), 20);
+}
+
+#[test]
+fn startup_header_budget_does_not_discard_the_accepted_prefix() {
+    let options = FlvMuxOptions::STANDARD;
+    let mut output = FlvOutput::default();
+    let unsupported = MediaFrame::Metadata {
+        timestamp_nano: 1_000_000,
+        metadata: Box::new(StreamMetadata {
+            audio_codec: Some(AudioCodecCommon::OPUS),
+            ..Default::default()
+        }),
+    };
+    assert!(matches!(
+        output.push(unsupported, options),
+        Err(FlvAdapterError::UnsupportedAudioCodec(
+            AudioCodecCommon::OPUS
+        ))
+    ));
+    let script = |ms: u64| MediaFrame::Metadata {
+        timestamp_nano: ms * 1_000_000,
+        metadata: Box::default(),
+    };
+    assert!(output.push(script(1), options).unwrap().is_empty());
+    let oversized = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
+        layer_id: Some("x".repeat(1024 * 1024)),
+    };
+    assert!(matches!(
+        output.push(oversized, FlvMuxOptions::enhanced(false)),
+        Err(FlvAdapterError::StartupLimit { frames: 2, bytes }) if bytes > 1024 * 1024
+    ));
+    for i in 2..=256 {
+        assert!(output.push(script(i), options).unwrap().is_empty());
+    }
+    let error = output.push(script(257), options).unwrap_err();
+    assert!(matches!(
+        error,
+        FlvAdapterError::StartupLimit { frames: 257, .. }
+    ));
+    assert_eq!(error.diagnostic().unwrap().code(), "flv.startup_limit");
+    let tags = output.finish(options).unwrap();
+    assert_eq!(tags.len(), 256);
+    assert_eq!(tags[255].1.tag_header.timestamp, 255);
+}
+
+#[test]
+fn zero_rtmp_headers_stay_untimed_across_the_sign_boundary_and_rollover() {
+    use FLVTagType::{Audio, Script, Video};
+    let mut state = FlvDemuxState::default();
+    let sample = Bytes::from_static(b"\xaf\x01\x01");
+    let mut output = FlvMuxState::default();
+    let options = FlvMuxOptions::STANDARD;
+    for time in [0x7fff_fff0, 0x8000_0000, 0x8000_0010, 0xffff_fffe] {
+        let first = state.demux_body(Audio, time, sample.clone()).unwrap();
+        assert_eq!(first[0].get_decode_timestamp_ms(), u64::from(time));
+        if time != 0xffff_fffe {
+            assert_eq!(
+                output_ms(&mut output, &first[0], options),
+                time - 0x7fff_fff0
+            );
+        }
+        for (kind, bytes) in [
+            (Audio, b"\xaf\0\x11\x90".as_slice()),
+            (Audio, b"\x90mp4a\x11\x90"),
+            (Video, b"\x17\0\0\0\0\x01\x42\0\x1e\xff\xe0\0"),
+            (Video, b"\x90avc1\x01\x42\0\x1e\xff\xe0\0"),
+            (Script, b"\x02\0\x0aonMetaData\x08\0\0\0\0\0\0\x09"),
+        ] {
+            let config = state
+                .demux_body(kind, 0, Bytes::from_static(bytes))
+                .unwrap();
+            assert_eq!(config[0].get_decode_timestamp_ns(), 0);
+            assert_eq!(output_ms(&mut output, &config[0], options), 0);
+        }
+    }
+    let sample = state.demux_body(Audio, 0, sample).unwrap();
+    assert_eq!(sample[0].get_decode_timestamp_ms(), 1u64 << 32);
+    let fractional = state
+        .demux_body(
+            Audio,
+            0,
+            Bytes::from_static(b"\x97\x02\x07\xa1\x20\x01mp4a\x01"),
+        )
+        .unwrap();
+    assert_eq!(
+        fractional[0].get_decode_timestamp_ns(),
+        (1u64 << 32) * 1_000_000 + 500_000
+    );
 }
 
 #[test]

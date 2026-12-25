@@ -17,6 +17,7 @@ use flv_formats::tag::{
     video_tag_header::{AVCPacketType, CodecID, LegacyVideoTagHeader, VideoTagHeader},
 };
 use media_core::MediaFrame;
+use smallvec::{SmallVec, smallvec};
 use wire_codec::{NaluPackaging, WireCodecError, WireEncode, WireEncodeWith};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -96,6 +97,133 @@ impl FlvMuxOptions {
     }
 }
 
+/// File and HTTP delivery share startup ordering. A live script can overtake
+/// the first coded sample in an interleave queue. Hold that script and the
+/// following headers until their common time origin is known.
+#[derive(Debug, Default)]
+pub struct FlvOutput {
+    mux: FlvMuxState,
+    pending: Vec<(MediaFrame, FLVTag)>,
+    bytes: usize,
+}
+
+type OutputTags = SmallVec<[(MediaFrame, FLVTag); 1]>;
+
+impl FlvOutput {
+    const MAX_HEADERS: usize = 256;
+    const MAX_BYTES: usize = 1024 * 1024;
+
+    /// Return only frames that really emitted a tag. Untimed headers and every
+    /// frame following startup go through without an extra copy or allocation.
+    pub fn push(
+        &mut self,
+        frame: MediaFrame,
+        options: FlvMuxOptions,
+    ) -> FlvAdapterResult<OutputTags> {
+        if !matches!(self.mux.flv_origin, Some(FlvOrigin::Timed(_))) {
+            if !self.pending.is_empty() && !frame.is_metadata() && !frame.is_sequence_header() {
+                return self.drain(Some(frame), options);
+            }
+            if !self.pending.is_empty()
+                || (frame.is_metadata() && frame.get_decode_timestamp_ns() != 0)
+            {
+                // Validate the header under its own delivery options now.
+                // Only the timestamp depends on the eventual first sample.
+                if matches!(frame, MediaFrame::VideoConfig { .. }) {
+                    // An invalid or over-budget replacement must fence the
+                    // previous NAL width even when the candidate is discarded.
+                    self.mux.awaiting_config = true;
+                }
+                let mut mux = self.mux.clone();
+                let clock = OutputClock::Flv {
+                    origin_ms: frame.get_decode_timestamp_ms(),
+                };
+                if let Some(tag) = mux.mux_with_clock(&frame, options, clock)? {
+                    let frames = self.pending.len() + 1;
+                    let bytes = self
+                        .bytes
+                        .saturating_add(frame.retained_bytes())
+                        .saturating_add(size_of::<FLVTag>())
+                        .saturating_add(tag.tag_header.data_size as usize);
+                    if frames > Self::MAX_HEADERS || bytes > Self::MAX_BYTES {
+                        return Err(FlvAdapterError::StartupLimit { frames, bytes });
+                    }
+                    self.pending.push((frame, tag));
+                    self.bytes = bytes;
+                }
+                self.mux = mux;
+                return Ok(SmallVec::new());
+            }
+        }
+        match self.mux.mux(&frame, options)? {
+            Some(tag) => Ok(smallvec![(frame, tag)]),
+            None => Ok(SmallVec::new()),
+        }
+    }
+
+    /// HTTP still delivers script-only streams at clean EOF. File recorders
+    /// have no recording to publish without at least one coded sample.
+    pub fn finish(&mut self, options: FlvMuxOptions) -> FlvAdapterResult<OutputTags> {
+        if self.pending.is_empty() {
+            return Ok(SmallVec::new());
+        }
+        self.drain(None, options)
+    }
+
+    fn drain(
+        &mut self,
+        first: Option<MediaFrame>,
+        options: FlvMuxOptions,
+    ) -> FlvAdapterResult<OutputTags> {
+        // Recorders can skip an oversized NAL and retry the next sample.
+        // Keep the validated headers until the entire batch has a valid time.
+        let mut mux = self.mux.clone();
+        let first_ns = first.as_ref().map(|frame| {
+            frame
+                .get_decode_timestamp_ns()
+                .min(frame.get_presentation_timestamp_ns())
+        });
+        let origin = self
+            .pending
+            .iter()
+            .filter(|(frame, _)| frame.get_decode_timestamp_ns() != 0)
+            .map(|(frame, _)| frame.get_decode_timestamp_ms())
+            .chain(first_ns.map(|ns| ns / 1_000_000))
+            .chain(match mux.flv_origin {
+                Some(FlvOrigin::Configuration(ms)) => Some(ms),
+                _ => None,
+            })
+            .min()
+            .expect("the first deferred script is timed");
+        let clock = OutputClock::Flv { origin_ms: origin };
+        for (frame, tag) in &mut self.pending {
+            let ns = frame.get_decode_timestamp_ns();
+            if ns != 0 {
+                tag.tag_header.timestamp = clock.wire_ms(ns)?;
+            }
+        }
+        let mut sample = None;
+        mux.flv_origin = Some(FlvOrigin::Timed(origin));
+        if let Some(frame) = first
+            && let Some(tag) = mux.mux(&frame, options)?
+        {
+            sample = Some((frame, tag));
+        }
+        let mut output = OutputTags::from_vec(std::mem::take(&mut self.pending));
+        output.extend(sample);
+        if let Some(first_ns) = first_ns {
+            // Preserve order except for future scripts that overtook the
+            // first sample. Decoder headers must always precede the sample.
+            output.sort_by_key(|(frame, _)| {
+                frame.is_metadata() && frame.get_decode_timestamp_ns() > first_ns
+            });
+        }
+        self.mux = mux;
+        self.bytes = 0;
+        Ok(output)
+    }
+}
+
 /// One output stream has a single active video sequence header. A failed
 /// reconfiguration preserves the last committed plan but fences subsequent
 /// samples until the publisher identifies their configuration again.
@@ -105,7 +233,15 @@ pub struct FlvMuxState {
     awaiting_config: bool,
     inband_audio: Option<AudioConfig>,
     // Per output, shared by all tracks. RTMP messages retain their own epoch.
-    flv_origin_ms: Option<u64>,
+    flv_origin: Option<FlvOrigin>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FlvOrigin {
+    // A sequence header can precede its first sample. Keep this lead-in,
+    // but let that sample's signed CTS place presentation before the header.
+    Configuration(u64),
+    Timed(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -151,22 +287,27 @@ impl FlvMuxState {
     ) -> FlvAdapterResult<Option<FLVTag>> {
         // Replay may inject untimed sequence headers and metadata at zero,
         // even after the stream has started. A zero *sample* is timed.
-        let bootstrap = frame.get_decode_timestamp_ns() == 0
-            && !matches!(frame, MediaFrame::Audio { .. } | MediaFrame::Video { .. });
-        let origin_ms = if bootstrap {
-            0
-        } else {
-            // Keep the original sub-millisecond offset and leave room for
-            // the first video's signed composition time when PTS precedes DTS.
-            self.flv_origin_ms.unwrap_or_else(|| {
-                frame
-                    .get_decode_timestamp_ms()
-                    .min(frame.get_presentation_timestamp_ms())
-            })
+        if frame.get_decode_timestamp_ns() == 0
+            && (frame.is_sequence_header() || frame.is_metadata())
+        {
+            return self.mux_with_clock(frame, options, OutputClock::Flv { origin_ms: 0 });
+        }
+        let earliest_ms = frame
+            .get_decode_timestamp_ms()
+            .min(frame.get_presentation_timestamp_ms());
+        let origin_ms = match self.flv_origin {
+            None => earliest_ms,
+            Some(FlvOrigin::Configuration(ms)) => ms.min(earliest_ms),
+            Some(FlvOrigin::Timed(ms)) => ms,
         };
         let tag = self.mux_with_clock(frame, options, OutputClock::Flv { origin_ms })?;
-        if tag.is_some() && !bootstrap {
-            self.flv_origin_ms = Some(origin_ms);
+        if tag.is_some() && !matches!(self.flv_origin, Some(FlvOrigin::Timed(_))) {
+            self.flv_origin = Some(if frame.is_sequence_header() {
+                FlvOrigin::Configuration(origin_ms)
+            } else {
+                // Coded samples and real timed script data fix the output epoch.
+                FlvOrigin::Timed(origin_ms)
+            });
         }
         Ok(tag)
     }

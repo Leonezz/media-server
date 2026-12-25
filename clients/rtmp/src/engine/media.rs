@@ -5,6 +5,7 @@ use client_utils::{
     sink::SequencedMediaFrame,
     tap::{TapEvent, TapQosEvent, WireTap},
 };
+use flv_adapter::RtmpTag;
 use flv_formats::tag::flv_tag_header::FLVTagType;
 use media_core::MediaFrame;
 use rtmp_formats::{
@@ -14,7 +15,6 @@ use rtmp_formats::{
     },
     message::{RtmpMessageType, RtmpUserMessageBody},
 };
-use tokio_util::bytes::Bytes;
 use wire_codec::WireEncode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -126,26 +126,28 @@ impl RtmpClientEngine {
             RtmpUserMessageBody::Video { payload } => (FLVTagType::Video, payload),
             RtmpUserMessageBody::MetaData { payload } => (FLVTagType::Script, payload),
             RtmpUserMessageBody::Aggregate { payload } => {
-                for (index, tag) in flv_adapter::aggregate_tags(timestamp, payload).enumerate() {
-                    let (kind, timestamp, body) = tag.ctx(RtmpClientError::FlvFormat, |error| {
+                for (index, tag) in self
+                    .flv_demux_state
+                    .aggregate_tags(timestamp, payload)
+                    .enumerate()
+                {
+                    let tag = tag.ctx(RtmpClientError::FlvFormat, |error| {
                         frame!("rtmp.aggregate", index, timestamp_ms = timestamp)
                             .with_reason(error.diagnostic_or("rtmp.invalid_aggregate"))
                     })?;
-                    self.handle_inbound_media_tag(now, kind, timestamp, body, units, tap)?;
+                    self.handle_inbound_media_tag(now, tag, units, tap)?;
                 }
                 return Ok(());
             }
             _ => return Ok(()),
         };
-        self.handle_inbound_media_tag(now, kind, timestamp, payload, units, tap)
+        self.handle_inbound_media_tag(now, RtmpTag::new(kind, timestamp, payload), units, tap)
     }
 
     fn handle_inbound_media_tag<T: WireTap>(
         &mut self,
         now: Instant,
-        tag_type: FLVTagType,
-        timestamp_ms: u32,
-        payload: Bytes,
+        tag: RtmpTag,
         assembled_units: &ChunkUnits,
         tap: &mut T,
     ) -> RtmpClientResult<()> {
@@ -156,19 +158,20 @@ impl RtmpClientEngine {
             return Ok(());
         }
 
-        let payload_bytes = payload.len();
-        let frames = self
-            .flv_demux_state
-            .demux_body(tag_type, timestamp_ms, payload)
-            .ctx(RtmpClientError::FlvAdapter, |error| {
-                frame!(
-                    "rtmp.demux",
-                    tag_type = u8::from(tag_type),
-                    timestamp_ms,
-                    payload_bytes
-                )
-                .with_reason(error.diagnostic())
-            })?;
+        let (tag_type, timestamp_ms, payload_bytes) =
+            (tag.kind, tag.timestamp_ms, tag.payload.len());
+        let frames =
+            self.flv_demux_state
+                .demux_tag(tag)
+                .ctx(RtmpClientError::FlvAdapter, |error| {
+                    frame!(
+                        "rtmp.demux",
+                        tag_type = u8::from(tag_type),
+                        timestamp_ms,
+                        payload_bytes
+                    )
+                    .with_reason(error.diagnostic())
+                })?;
         for mut frame in frames {
             frame.set_ingested_at(now);
             let frame_seq = self.sequencer.next_frame_seq();
