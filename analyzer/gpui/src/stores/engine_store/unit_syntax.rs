@@ -237,7 +237,7 @@ mod tests {
             .unwrap()
             .regions()
             .unwrap()
-            .origin((264, 0))
+            .origin((264, 0).into())
             .unwrap();
         assert_eq!(origin.resolve(session).unwrap().frame_id, display);
         let path = reveal_origin(&mut store, origin);
@@ -645,7 +645,7 @@ mod tests {
             panic!("expected a redisplayed picture");
         };
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
-        let origin = probe.origin((129, 96)).unwrap();
+        let origin = probe.origin((129, 96).into()).unwrap();
         assert_eq!(origin.bits, 22184..22224);
         assert_eq!(origin.resolve(session).unwrap().frame_id, FrameId(1));
         let path = reveal_origin(&mut store, origin);
@@ -1318,6 +1318,40 @@ mod tests {
     }
 
     #[test]
+    fn av1_source_navigation_selects_the_component_owner() {
+        use analyzer_playback::{
+            DecodeState, VideoDecoder, prediction::TracePoint, reconstruction::Component,
+        };
+        let mut store = open(include_bytes!("../../../../decode/tests/av1-ref.ivf"));
+        let display = FrameId(2);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(display)));
+        let session = &store.active_tab().session;
+        let DecodeState::Ready(frame) = crate::playback().video().decode_frame(session, display)
+        else {
+            panic!("expected the AV1 reference picture");
+        };
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let origin = |component| {
+            probe
+                .origin(TracePoint {
+                    visible: (48, 32),
+                    component,
+                })
+                .unwrap()
+        };
+        let y = origin(Component::Y);
+        let cb = origin(Component::Cb);
+        assert_eq!(cb, origin(Component::Cr));
+        assert_eq!(cb.bits, 351..364);
+        let y_path = reveal_origin(&mut store, y);
+        let cb_path = reveal_origin(&mut store, cb);
+        assert!(cb_path.contains("block["), "{cb_path}");
+        assert_ne!(cb_path, y_path);
+    }
+
+    #[test]
     fn an_av1_redisplay_opens_the_one_bit_block_in_the_producing_obu() {
         use analyzer_playback::{DecodeState, VideoDecoder};
         let mut store = open(include_bytes!("../../../../decode/tests/av1-ref.ivf"));
@@ -1331,7 +1365,7 @@ mod tests {
             panic!("expected a redisplayed picture");
         };
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
-        let origin = probe.origin((127, 95)).unwrap();
+        let origin = probe.origin((127, 95).into()).unwrap();
         assert_eq!(origin.bits, 2932..2933);
         let graph = session.presentation();
         let picture = graph.picture(graph.displays()[4].target.unwrap()).unwrap();

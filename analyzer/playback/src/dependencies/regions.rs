@@ -232,7 +232,7 @@ impl RegionGraph {
             at,
             stage: Boundary::Display,
         };
-        let node = RegionNode::observe(session, source, address, 0, probe.origin(visible), sample)
+        let node = RegionNode::observe(session, source, address, 0, probe.origin(point), sample)
             .map_err(|reason| DependencyError::Region { frame: id, reason })?;
         if frame.component_at(component, visible.0, visible.1) != Some(node.value) {
             return Err(DependencyError::Reconstruction {

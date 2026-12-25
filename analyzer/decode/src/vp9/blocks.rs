@@ -4,7 +4,7 @@ use analyzer_playback::{
     BlockProbe, CodingRegion, PlaneLayout,
     dependencies::Point,
     model::{BlockRect, PictureGeometry},
-    prediction::UnitOrigin,
+    prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, SampleEvidence, Slot,
@@ -140,12 +140,12 @@ impl RegionProbe for Map {
         Some(<Self as super::PointReplay>::replay_point)
     }
 
-    fn origin(&self, point: Point) -> Option<UnitOrigin> {
+    fn origin(&self, point: TracePoint) -> Option<UnitOrigin> {
         Some(UnitOrigin {
             source_id: self.source.source_id,
             revision: self.source.revision,
             unit: self.unit,
-            bits: self.leaf(point)?.syntax_bits()?,
+            bits: self.leaf(point.visible)?.syntax_bits()?,
         })
     }
 

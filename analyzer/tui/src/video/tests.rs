@@ -392,6 +392,30 @@ fn independent_colour_plane_switches_the_visible_block_and_slice_before_replay()
 }
 
 #[test]
+fn av1_chroma_source_link_agrees_before_and_after_replay() {
+    let bytes = include_bytes!("../../../decode/tests/av1-ref.ivf");
+    let session = Inputs::from_bytes("test.ivf", bytes.as_slice().into(), None).unwrap();
+    let engine = selected(session, FrameId(2));
+    let tab = engine.active_tab();
+    let picture = decode(&engine, analyzer_decode::playback());
+    let mut video = Video::default();
+    video.locate(tab, Some(&picture), 48, 32).unwrap();
+    video.key(KeyCode::Char('p'), tab, Some(&picture), true);
+    for replay in [false, true] {
+        if replay {
+            video.key(KeyCode::Char('r'), tab, Some(&picture), true);
+            collect(&mut video, &engine);
+        }
+        let Some(AppCommand::RevealUnitSource(origin)) =
+            video.key(KeyCode::Char('s'), tab, Some(&picture), true)
+        else {
+            panic!("missing chroma origin");
+        };
+        assert_eq!(origin.bits, 351..364);
+    }
+}
+
+#[test]
 fn region_replay_changes_depth_only_when_requested_and_shows_hidden_inputs() {
     let bytes = include_bytes!("../../../decode/tests/vp9-refs.ivf");
     let session = Inputs::from_bytes("test.ivf", bytes.as_slice().into(), None).unwrap();

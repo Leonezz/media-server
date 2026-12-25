@@ -534,6 +534,29 @@ fn a_sample_above_the_full_recording_limit_is_still_verifiable() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn av1_chroma_trace_points_to_the_encoded_chroma_leaf() {
+    for component in ["cb", "cr"] {
+        let trace = report(&[
+            "video",
+            "trace",
+            "../decode/tests/av1-ref.ivf",
+            "--record",
+            "2",
+            "--xy",
+            "48,32",
+            "--component",
+            component,
+            "--depth",
+            "1",
+        ]);
+        let data = &trace["data"];
+        assert_eq!(data["origin"]["bits"], json!({"start":351,"end":364}));
+        assert_eq!(data["graph"]["nodes"][0]["origin"], data["origin"]);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn region_dependencies_use_hidden_producers_and_preserve_native_values() {
     let trace = report(&[
         "video",

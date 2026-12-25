@@ -3,6 +3,7 @@ use analyzer_core::{AnalysisEntity, AnalysisSession, FrameId, ViewKind, presenta
 use analyzer_playback::{
     dependencies::{Point, ReadRole},
     model::BlockRect,
+    prediction::TracePoint,
     reconstruction::{Component, ResidualSource},
     regions::{
         Displacement, EvidenceError, RegionDetails, RegionProbe, SampleEvidence, SampleRows,
@@ -300,10 +301,19 @@ pub(super) fn inspect(
     if video.locked.is_none() {
         return panel.child(block.child(note(t!("pixel_help"))));
     }
-    if let Some(origin) = probe.origin(point)
-        && origin
-            .resolve(&services.engine.read(cx).active_tab().session)
-            .is_some()
+    let layout = probe.plane_layout();
+    if !layout.components().contains(&video.region_component) {
+        video.region_component = Component::Y;
+        video.region_coefficient = 0;
+        video.region_input_page = 0;
+    }
+    let component = video.region_component;
+    if let Some(origin) = probe.origin(TracePoint {
+        visible: point,
+        component,
+    }) && origin
+        .resolve(&services.engine.read(cx).active_tab().session)
+        .is_some()
     {
         let svc = services.clone();
         block = block.child(
@@ -334,16 +344,9 @@ pub(super) fn inspect(
     let crop = map.picture_geometry().crop;
     let coded = probe.coded_luma((point.0 + crop.x, point.1 + crop.y));
     let viewport = services.viewport.clone();
-    let layout = probe.plane_layout();
     if layout != frame.layout() {
         return panel.child(note(t!("region_unverified")));
     }
-    if !layout.components().contains(&video.region_component) {
-        video.region_component = Component::Y;
-        video.region_coefficient = 0;
-        video.region_input_page = 0;
-    }
-    let component = video.region_component;
     let choices: Vec<_> = layout
         .components()
         .iter()

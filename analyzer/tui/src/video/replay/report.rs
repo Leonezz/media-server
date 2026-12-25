@@ -8,7 +8,7 @@ use analyzer_core::{AnalysisSession, FrameId};
 use analyzer_playback::{
     DecodeState,
     dependencies::{DependencyError, InputKind, Observation, Stage},
-    prediction::{PredictionTrace, UnitOrigin},
+    prediction::{PredictionTrace, TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::SampleEvidence,
 };
@@ -40,6 +40,10 @@ pub(super) fn read(request: Request, cancelled: impl Fn() -> bool) -> Outcome {
     };
     let point = target.point;
     let component = target.component;
+    let trace_point = TracePoint {
+        visible: point,
+        component,
+    };
     let (cx, cy) = frame
         .layout()
         .point(component, point)
@@ -59,7 +63,7 @@ pub(super) fn read(request: Request, cancelled: impl Fn() -> bool) -> Outcome {
     );
     if let Some(region) = map.regions() {
         let trace = picture.probe_region(&session, point, component, target.depth, cancelled)?;
-        report.origin = region.origin(point);
+        report.origin = region.origin(trace_point);
         if region.dependency_source().is_some() {
             report.add(
                 format!("Trace depth {} · d change depth", target.depth),
@@ -85,14 +89,7 @@ pub(super) fn read(request: Request, cancelled: impl Fn() -> bool) -> Outcome {
         }
         report.region(&trace.sample, frame.source_bit_depth());
     } else {
-        let trace = picture.trace_prediction(
-            &session,
-            analyzer_playback::prediction::TracePoint {
-                visible: point,
-                component,
-            },
-            cancelled,
-        )?;
+        let trace = picture.trace_prediction(&session, trace_point, cancelled)?;
         if trace.frame != target.frame || trace.visible != point || trace.source_id != target.source
         {
             return Err("Replay returned a different picture or position".into());

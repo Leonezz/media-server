@@ -1,6 +1,7 @@
 use analyzer_playback::{
     dependencies::Point,
     model::BlockRect,
+    prediction::TracePoint,
     reconstruction::{
         Component, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
     },
@@ -11,7 +12,7 @@ use codec_av1::decode::{
     tiles::{self, Leaf},
 };
 
-use super::{Map, mode, predict, transform};
+use super::{Map, SampleLocation, mode, predict, transform};
 
 const TX_NAMES: [&str; 16] = [
     "DCT_DCT",
@@ -131,13 +132,17 @@ impl Map {
         component: Component,
     ) -> Result<SampleEvidence, EvidenceError> {
         let h = &self.header;
-        if point.0 as usize >= h.upscaled_width || point.1 as usize >= h.height {
-            return Err(EvidenceError::OutsidePicture);
-        }
-        let output = self
-            .layout
-            .point(component, point)
-            .ok_or(EvidenceError::OutsidePicture)?;
+        let SampleLocation {
+            output,
+            coded: (x, y),
+            scale,
+            block: b,
+            tx,
+            ..
+        } = self.locate(TracePoint {
+            visible: point,
+            component,
+        })?;
         let s = self.inspection.samples.as_ref().map_err(|e| match e {
             SampleError::NotRequested => EvidenceError::NotCaptured,
             SampleError::Budget => EvidenceError::Budget,
@@ -145,12 +150,6 @@ impl Map {
             SampleError::MissingTransform => EvidenceError::Unverified,
         })?;
         let plane = component as usize;
-        let scale = self.scale(component);
-        let (x, y) = (scale.map_or(output.0, |k| k.coded(output.0)), output.1);
-        let (_, b, tx) = self
-            .inspection
-            .at(plane, x as usize, y as usize)
-            .ok_or(EvidenceError::Unverified)?;
         let rect = transform(tx);
         let selected = index(rect, (x, y));
         let cells: Vec<_> = positions(rect)

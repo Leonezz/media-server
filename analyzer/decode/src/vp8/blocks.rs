@@ -6,7 +6,7 @@ use analyzer_playback::{
     BlockProbe, CodingRegion,
     dependencies::Point,
     model::{BlockRect, PictureGeometry},
-    prediction::UnitOrigin,
+    prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, RegionReplay,
@@ -128,7 +128,8 @@ impl RegionProbe for Observation {
         })
     }
 
-    fn origin(&self, (x, y): Point) -> Option<UnitOrigin> {
+    fn origin(&self, point: TracePoint) -> Option<UnitOrigin> {
+        let (x, y) = point.visible;
         Some(UnitOrigin {
             source_id: self.source_id,
             revision: self.revision,

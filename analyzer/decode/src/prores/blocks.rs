@@ -7,7 +7,7 @@ use analyzer_playback::{
     BlockProbe, CodingRegion, PlaneLayout,
     dependencies::Point,
     model::{BlockRect, PictureGeometry},
-    prediction::UnitOrigin,
+    prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{
         Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, RegionReplay,
@@ -112,7 +112,8 @@ impl BlockProbe for Observation {
 }
 
 impl RegionProbe for Observation {
-    fn origin(&self, (x, y): Point) -> Option<UnitOrigin> {
+    fn origin(&self, point: TracePoint) -> Option<UnitOrigin> {
+        let (x, y) = point.visible;
         let range = self.frame.slice_at(x, y)?.slice.range();
         Some(UnitOrigin {
             source_id: self.source_id,

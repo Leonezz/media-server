@@ -221,8 +221,12 @@ pub trait RegionProbe: Send + Sync {
         Some(at)
     }
 
-    /// Physical span of a verified coding decision in the owning unit.
-    fn origin(&self, _point: Point) -> Option<crate::prediction::UnitOrigin> {
+    /// Physical span of the coding decision owning the selected component.
+    /// Never substitute an adjacent luma decision for an unmapped sample.
+    fn origin(
+        &self,
+        _point: crate::prediction::TracePoint,
+    ) -> Option<crate::prediction::UnitOrigin> {
         None
     }
     /// Return a worker entry point. Snapshot lookups never run the replay.

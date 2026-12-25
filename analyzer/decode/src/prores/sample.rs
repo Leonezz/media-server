@@ -4,6 +4,7 @@ use analyzer_playback::{
     BlockProbe, DecodedVideoFrame, PredictionError,
     dependencies::Point,
     model::BlockRect,
+    prediction::TracePoint,
     reconstruction::{
         Component, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
     },
@@ -35,7 +36,10 @@ pub(super) fn replay(
         .and_then(|b| b.native::<Observation>())
         .ok_or("Missing ProRes slice map")?;
     let unit = observation
-        .origin(point)
+        .origin(TracePoint {
+            visible: point,
+            component,
+        })
         .and_then(|origin| origin.resolve(session))
         .ok_or("Missing ProRes slice source")?;
     let target = session.frame(id).ok_or("Missing ProRes picture")?;

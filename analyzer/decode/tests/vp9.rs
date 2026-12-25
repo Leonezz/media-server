@@ -997,7 +997,7 @@ fn native_capture_budget_is_distinct_from_a_scan_and_from_a_decode_limit() {
     let s = open(include_bytes!("vp9-p1.ivf").as_slice());
     let scan = ready(cursor.decode_for_scan(&s, id, || false).0);
     let map = scan.blocks.as_ref().unwrap().regions().unwrap();
-    assert_eq!(map.origin((0, 0)).unwrap().bits, 171..2826);
+    assert_eq!(map.origin((0, 0).into()).unwrap().bits, 171..2826);
     assert!(matches!(
         map.sample((0, 0), Component::Cb),
         Err(EvidenceError::NotCaptured)
@@ -1010,7 +1010,7 @@ fn native_capture_budget_is_distinct_from_a_scan_and_from_a_decode_limit() {
     assert_eq!(f.yuv_at(3071, 1536), Some([127, 128, 128]));
     let map = f.blocks.as_ref().unwrap().regions().unwrap();
     assert!(map.details((3071, 1536)).is_some());
-    assert_eq!(map.origin((0, 0)).unwrap().bits, 249..254);
+    assert_eq!(map.origin((0, 0).into()).unwrap().bits, 249..254);
     assert!(matches!(
         map.sample((3071, 1536), Component::Cb),
         Err(EvidenceError::Budget)
@@ -1145,9 +1145,9 @@ fn locked_points_resolve_to_the_producers_exact_wire_block_even_on_redisplay() {
         let mut cursor = playback().video();
         let frame = ready(cursor.decode_frame(&s, FrameId(display)));
         let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
-        let origin = probe.origin(point).unwrap();
+        let origin = probe.origin(point.into()).unwrap();
         assert_eq!(origin.bits, expected);
-        assert!(probe.origin((frame.width(), 0)).is_none());
+        assert!(probe.origin((frame.width(), 0).into()).is_none());
         assert!(origin.resolve(&foreign).is_none());
         let mut newer = origin.clone();
         newer.revision = s.revision + 1;
@@ -1185,7 +1185,7 @@ fn unshifted_arithmetic_decisions_never_borrow_the_next_blocks_bits() {
     let point = (32, 16);
     assert!(probe.details(point).is_some());
     assert!(probe.sample(point, Component::Y).is_ok());
-    assert!(probe.origin(point).is_none());
+    assert!(probe.origin(point.into()).is_none());
     let unit = s.sub_unit(s.frames[1].sub_units[0]).unwrap();
     let inspect = playback().unit_inspector(&s, unit.id).unwrap();
     let view = inspect(&s, unit, None, &mut || false).unwrap();

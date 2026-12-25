@@ -58,7 +58,7 @@ pub fn probe_region(
             return Err(EvidenceError::Unverified.into());
         }
     }
-    // One cancellation observed inside a producer replay also cancels the
+    // One cancellation observed inside a point or producer replay cancels the
     // enclosing graph. Never publish that probe as a failed reference.
     let interrupted = std::cell::Cell::new(false);
     let mut stop = || {
@@ -72,7 +72,11 @@ pub fn probe_region(
         Ok(evidence) => evidence,
         Err(error @ (EvidenceError::NotCaptured | EvidenceError::Budget)) => {
             let replay = probe.sample_replay().ok_or(error)?;
-            replay(session, id, frame, visible, component, &mut stop)?
+            let result = replay(session, id, frame, visible, component, &mut stop);
+            if interrupted.get() {
+                return Err(PredictionError::Cancelled);
+            }
+            result?
         }
         Err(error) => return Err(error.into()),
     };
@@ -349,13 +353,16 @@ impl<F: Fn() -> bool> Producer<'_, F> {
         if source.bit_depth != graph.nodes[0].bit_depth {
             return Err(Link::InputMismatch);
         }
-        let project = |address, point, sample: &SampleEvidence| {
+        let project = |address: RegionAddress, point, sample: &SampleEvidence| {
             RegionNode::observe(
                 self.session,
                 source,
                 address,
                 depth,
-                probe.origin(point),
+                probe.origin(TracePoint {
+                    visible: point,
+                    component: address.component,
+                }),
                 sample,
             )
         };
@@ -605,17 +612,73 @@ mod tests {
     }
 
     #[test]
+    fn av1_origins_follow_the_component_transform_on_display_and_producer_replay() {
+        let id = FrameId(2);
+        let (session, frame) = display(AV1, id);
+        let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+        let mut producer = Producer {
+            session: &session,
+            replay: probe.dependency_source().unwrap().replay,
+            cancelled: &|| false,
+            cached: None,
+        };
+        // The small Y partitions use different arithmetic decisions. The
+        // chroma transform at (8, 8) belongs to a leaf with no physical bits.
+        for (component, visible, expected) in [
+            (Component::Y, (48, 32), Some(329..335)),
+            (Component::Cb, (48, 32), Some(351..364)),
+            (Component::Cr, (48, 32), Some(351..364)),
+            (Component::Cb, (8, 8), None),
+            (Component::Cr, (8, 8), None),
+        ] {
+            let point = TracePoint { visible, component };
+            let trace = probe_region(&session, id, &frame, point, Some(Limits::default()), || {
+                false
+            })
+            .unwrap();
+            let graph = trace.graph.unwrap().unwrap();
+            let root = &graph.nodes[0];
+            assert_eq!(root.origin.as_ref().map(|o| o.bits.clone()), expected);
+            let address = RegionAddress {
+                stage: Boundary::Reference,
+                ..root.address
+            };
+            let node = producer
+                .observe(
+                    &graph,
+                    address,
+                    1,
+                    std::iter::empty(),
+                    &mut CapturedReads::new(graph.limits.bytes),
+                )
+                .unwrap();
+            assert_eq!(node.origin, root.origin);
+        }
+    }
+
+    #[test]
     fn cancellation_is_distinct_from_missing_sample_evidence() {
         let id = FrameId(1);
         let (session, frame) = display(VP9, id);
-        for cancel_at in [0, 1, 3] {
+        let DecodeState::Ready(scan) = playback().video().decode_for_scan(&session, id, || false).0
+        else {
+            panic!("Missing scan picture")
+        };
+        for (picture, cancel_at, limits) in [
+            (&frame, 0, true),
+            (&frame, 1, true),
+            (&frame, 3, true),
+            (&scan, 1, false),
+            (&scan, 1, true),
+            (&scan, 3, true),
+        ] {
             let calls = Cell::new(0);
             let response = probe_region(
                 &session,
                 id,
-                &frame,
+                picture,
                 (80, 64).into(),
-                Some(Limits {
+                limits.then_some(Limits {
                     depth: 1,
                     ..Limits::default()
                 }),
@@ -627,7 +690,7 @@ mod tests {
             );
             assert!(
                 matches!(response, Err(PredictionError::Cancelled)),
-                "cancel at {cancel_at}"
+                "cancel at {cancel_at}, got {response:?}"
             );
         }
     }

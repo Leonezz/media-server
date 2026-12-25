@@ -2,6 +2,7 @@ use analyzer_core::AnalysisSession;
 use analyzer_playback::{
     DecodedVideoFrame,
     dependencies::{Limits, Link, Observation, Stage},
+    prediction::TracePoint,
     reconstruction::Component,
     regions::{EvidenceError, SampleEvidence},
 };
@@ -20,6 +21,10 @@ pub(super) fn probe(
     let point = q.xy.ok_or(ProbeError::Usage("expected --xy"))?;
     let plane = q.component.unwrap_or_default();
     let component = Component::from(plane);
+    let trace_point = TracePoint {
+        visible: point,
+        component,
+    };
     let pixel = frame
         .probe_pixel(point.0, point.1)
         .ok_or(ProbeError::Usage("point is outside picture"))?;
@@ -55,7 +60,7 @@ pub(super) fn probe(
         return Ok(());
     };
     if let Some(region) = blocks.regions() {
-        report.data["origin"] = json!(region.origin(point));
+        report.data["origin"] = json!(region.origin(trace_point));
         let limits = (q.operation == Operation::Trace).then_some(Limits {
             depth,
             ..Limits::default()
@@ -64,10 +69,7 @@ pub(super) fn probe(
             s,
             target.record,
             frame,
-            analyzer_playback::prediction::TracePoint {
-                visible: point,
-                component,
-            },
+            trace_point,
             limits,
             || false,
         );
@@ -102,16 +104,9 @@ pub(super) fn probe(
         return Ok(());
     }
     let playback = analyzer_decode::playback();
-    let trace = playback.video().trace_prediction(
-        s,
-        target.record,
-        frame,
-        analyzer_playback::prediction::TracePoint {
-            visible: point,
-            component,
-        },
-        || false,
-    )?;
+    let trace = playback
+        .video()
+        .trace_prediction(s, target.record, frame, trace_point, || false)?;
     if let Some(c) = trace.block.evidence.colour_plane {
         report.data["colour_plane_id"] = (c as u8).into();
         report.data["unit_id"] = json!(trace.slice);
