@@ -242,10 +242,16 @@ impl RtspServerEngine {
             ));
         }
         if !self.tls_control
-            && sdp
-                .media_description
+            && (sdp
+                .attributes
                 .iter()
-                .any(|m| m.media_line.protocol.is_savp())
+                .any(|a| matches!(a, sdp_formats::attributes::SDPAttribute::Crypto(_)))
+                || sdp.media_description.iter().any(|m| {
+                    m.media_line.protocol.is_savp()
+                        || m.attributes
+                            .iter()
+                            .any(|a| matches!(a, sdp_formats::attributes::SDPAttribute::Crypto(_)))
+                }))
         {
             return Err(rtsp_server_simple_response(
                 RtspStatus::UnsupportedTransport,

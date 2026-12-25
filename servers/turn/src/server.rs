@@ -10,7 +10,11 @@ use std::{
 use futures::{SinkExt, StreamExt};
 use iana_formats::protocol_numbers::ProtocolNumberStatic;
 use observability::ObservabilityHub;
-use server_utils::{auth::SharedStunProvider, dtls::ServerDtlsSession, tls::ServerTlsAcceptor};
+use server_utils::{
+    auth::SharedStunProvider,
+    dtls::ServerDtlsSession,
+    tls::{DynamicServerCertResolver, ServerTlsAcceptor},
+};
 use stun_server::auth::StunAuthenticator;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::task::{Id, JoinSet};
@@ -28,6 +32,7 @@ use turn_formats::{
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, log_task_exit};
 
 use crate::{
+    allocation_engine::RelayPeerPolicy,
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
     pending::{RelayAddresses, Reservations},
@@ -41,8 +46,10 @@ pub struct TurnServer {
     pending_tcp: PendingTcpConnections,
     auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
+    peer_policy: RelayPeerPolicy,
     tls: Option<ServerTlsAcceptor>,
     dtls_cert: Option<dimpl::DtlsCertificate>,
+    dtls_resolver: Option<Arc<DynamicServerCertResolver>>,
 }
 
 impl TurnServer {
@@ -53,13 +60,20 @@ impl TurnServer {
             pending_tcp: PendingTcpConnections::default(),
             auth: Arc::new(StunAuthenticator::new(auth)),
             obs_hub: ObservabilityHub::noop(),
+            peer_policy: RelayPeerPolicy::PublicOnly,
             tls: None,
             dtls_cert: None,
+            dtls_resolver: None,
         }
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
         self.obs_hub = obs_hub;
+        self
+    }
+
+    pub fn with_peer_policy(mut self, policy: RelayPeerPolicy) -> Self {
+        self.peer_policy = policy;
         self
     }
 
@@ -70,6 +84,11 @@ impl TurnServer {
 
     pub fn with_dtls(mut self, cert: dimpl::DtlsCertificate) -> Self {
         self.dtls_cert = Some(cert);
+        self
+    }
+
+    pub fn with_dtls_resolver(mut self, resolver: Arc<DynamicServerCertResolver>) -> Self {
+        self.dtls_resolver = Some(resolver);
         self
     }
 
@@ -96,8 +115,8 @@ impl TurnServer {
         socket: UdpSocket,
         shutdown: CancellationToken,
     ) -> TurnSessionResult<()> {
-        if let Some(cert) = self.dtls_cert.clone() {
-            return self.serve_dtls_udp(socket, cert, shutdown).await;
+        if self.dtls_resolver.is_some() || self.dtls_cert.is_some() {
+            return self.serve_dtls_udp(socket, shutdown).await;
         }
         let socket = Arc::new(socket);
         let local_addr = socket.local_addr()?;
@@ -152,7 +171,8 @@ impl TurnServer {
                     let (in_tx, in_rx) = mpsc::channel(32);
                     let (out_tx, mut out_rx) = mpsc::channel(32);
                     let mut session = Session::new(tuple, self.auth.clone(), self.relays, self.reservations.clone(), self.pending_tcp.clone(), out_tx, in_rx)
-                        .with_observability(self.obs_hub.clone());
+                        .with_observability(self.obs_hub.clone())
+                        .with_peer_policy(self.peer_policy);
                     let socket = socket.clone();
                     let task = tasks.spawn(async move {
                         let Some(reply) = session.process_message(&request).await? else {
@@ -195,17 +215,18 @@ impl TurnServer {
     async fn serve_dtls_udp(
         self,
         socket: UdpSocket,
-        cert: dimpl::DtlsCertificate,
         shutdown: CancellationToken,
     ) -> TurnSessionResult<()> {
-        const MAX_DTLS_PEERS: usize = 256;
-        const MAX_DTLS_PER_IP: usize = 16;
-        const DTLS_IDLE: Duration = Duration::from_secs(120);
+        const MAX_DTLS_HANDSHAKES: usize = 64;
+        const MAX_DTLS_HANDSHAKES_PER_IP: usize = 8;
+        const MAX_DTLS_ESTABLISHED: usize = 256;
+        const MAX_DTLS_ESTABLISHED_PER_IP: usize = 16;
 
         struct DtlsSlot {
             dtls: ServerDtlsSession,
             in_tx: Option<mpsc::Sender<Message>>,
             generation: Option<Id>,
+            created_at: Instant,
             last_seen: Instant,
         }
 
@@ -216,11 +237,11 @@ impl TurnServer {
         let mut tasks = JoinSet::new();
         let (dtls_out_tx, mut dtls_out_rx) = mpsc::channel::<(SocketAddr, Message)>(256);
         let mut failed_sessions = FailureCount::default();
+        let mut dtls_failures = FailureCount::default();
         let mut recv_buf = vec![0u8; 65536];
         let mut cleanup = tokio::time::interval(Duration::from_secs(1));
 
         let result = loop {
-            let now = Instant::now();
             let earliest = peers.values().filter_map(|p| p.dtls.next_timeout()).min();
             tokio::select! {
                 biased;
@@ -278,8 +299,14 @@ impl TurnServer {
                     self.reservations.expire(now);
                     self.pending_tcp.expire(now);
                     peers.retain(|_, slot| {
-                        !slot.dtls.is_closed()
-                            && now.saturating_duration_since(slot.last_seen) < DTLS_IDLE
+                        retain_dtls_slot(
+                            slot.dtls.is_connected(),
+                            slot.dtls.is_closed(),
+                            slot.in_tx.is_some(),
+                            slot.created_at,
+                            slot.last_seen,
+                            now,
+                        )
                     });
                 }
                 received = socket.recv_from(&mut recv_buf) => {
@@ -287,27 +314,102 @@ impl TurnServer {
                         Ok(pair) => pair,
                         Err(err) => break Err(err.into()),
                     };
+                    let now = Instant::now();
+                    let was_connected = peers.get(&peer).is_some_and(|s| s.dtls.is_connected());
                     let slot = if let Some(existing) = peers.get_mut(&peer) {
                         existing
                     } else {
-                        if peers.len() >= MAX_DTLS_PEERS
-                            || peers.keys().filter(|p| p.ip() == peer.ip()).count() >= MAX_DTLS_PER_IP
+                        let hs_total = peers.values().filter(|s| !s.dtls.is_connected()).count();
+                        let hs_per_ip = peers
+                            .iter()
+                            .filter(|(addr, s)| addr.ip() == peer.ip() && !s.dtls.is_connected())
+                            .count();
+                        if hs_per_ip >= MAX_DTLS_HANDSHAKES_PER_IP {
+                            if let Some(oldest) = peers
+                                .iter()
+                                .filter(|(addr, s)| addr.ip() == peer.ip() && !s.dtls.is_connected())
+                                .min_by_key(|(_, s)| s.created_at)
+                                .map(|(addr, _)| *addr)
+                            {
+                                peers.remove(&oldest);
+                            }
+                        } else if hs_total >= MAX_DTLS_HANDSHAKES
+                            && let Some(oldest) = peers
+                                .iter()
+                                .filter(|(_, s)| !s.dtls.is_connected())
+                                .min_by_key(|(_, s)| s.created_at)
+                                .map(|(addr, _)| *addr)
                         {
-                            continue;
+                            peers.remove(&oldest);
                         }
-                        let Ok(dtls) = ServerDtlsSession::new(cert.clone(), now) else {
+                        let cert = if let Some(ref resolver) = self.dtls_resolver {
+                            match resolver.current_dtls_certificate() {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    if let Some(count) = dtls_failures.record() {
+                                        log_failure!(DEBUG, "turn.dtls.cert", &err,
+                                            err.diagnostic_or("dtls.config"),
+                                            "TURNS DTLS certificate unavailable", count = count);
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else if let Some(ref c) = self.dtls_cert {
+                            c.clone()
+                        } else {
+                            continue;
+                        };
+                        let Ok(dtls) = ServerDtlsSession::new(cert, now) else {
                             continue;
                         };
                         peers.entry(peer).or_insert(DtlsSlot {
                             dtls,
                             in_tx: None,
                             generation: None,
+                            created_at: now,
                             last_seen: now,
                         })
                     };
                     slot.last_seen = now;
-                    let Ok(out) = slot.dtls.handle_packet(now, &recv_buf[..n]) else {
-                        peers.remove(&peer);
+                    let established_before = slot.dtls.is_connected() && !slot.dtls.is_closed();
+                    let out = match slot.dtls.handle_packet(now, &recv_buf[..n]) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            if let Some(count) = dtls_failures.record() {
+                                log_failure!(DEBUG, "turn.dtls.packet", &err,
+                                    err.diagnostic_or("dtls.packet"),
+                                    "TURNS DTLS packet rejected",
+                                    established = established_before,
+                                    count = count);
+                            }
+                            // RFC 6347 §4.1.2.7: drop invalid packets on established sessions
+                            // without tearing down the active DTLS session.
+                            if !established_before {
+                                peers.remove(&peer);
+                            }
+                            continue;
+                        }
+                    };
+                    let now_connected = slot.dtls.is_connected();
+                    if !was_connected && now_connected {
+                        let est_total = peers
+                            .iter()
+                            .filter(|(addr, s)| **addr != peer && s.dtls.is_connected())
+                            .count();
+                        let est_per_ip = peers
+                            .iter()
+                            .filter(|(addr, s)| {
+                                **addr != peer && addr.ip() == peer.ip() && s.dtls.is_connected()
+                            })
+                            .count();
+                        if est_total >= MAX_DTLS_ESTABLISHED || est_per_ip >= MAX_DTLS_ESTABLISHED_PER_IP {
+                            observability::counter!("yams_turn_dropped_total", "reason" => "dtls_capacity")
+                                .increment(1);
+                            peers.remove(&peer);
+                            continue;
+                        }
+                    }
+                    let Some(slot) = peers.get_mut(&peer) else {
                         continue;
                     };
                     for pkt in out.packets_to_send {
@@ -347,7 +449,8 @@ impl TurnServer {
                             sess_out_tx,
                             in_rx,
                         )
-                        .with_observability(self.obs_hub.clone());
+                        .with_observability(self.obs_hub.clone())
+                        .with_peer_policy(self.peer_policy);
                         let dtls_out_tx = dtls_out_tx.clone();
                         let task = tasks.spawn(async move {
                             let Some(reply) = session.process_message(&request).await? else {
@@ -392,30 +495,42 @@ impl TurnServer {
         stop: CancellationToken,
     ) -> TurnSessionResult<()> {
         let local_addr = listener.local_addr()?;
-        let capacity = Arc::new(tokio::sync::Semaphore::new(256));
+        // Separate control and RFC 6062 CONNECTION-BIND data semaphores so full control slots
+        // never deadlock data connection binds.
+        let control_capacity = Arc::new(tokio::sync::Semaphore::new(256));
+        let bind_capacity = Arc::new(tokio::sync::Semaphore::new(256));
         let reservations = self.reservations.clone();
         let pending_tcp = self.pending_tcp.clone();
+        let peer_policy = self.peer_policy;
         let tls = self.tls.clone();
         let tls_failures = Arc::new(std::sync::Mutex::new(FailureCount::default()));
         let sessions =
             server_utils::tcp::serve_tcp(listener, stop, move |socket, peer, shutdown| {
-                let permit = capacity.clone().try_acquire_owned();
                 let tuple = FiveTuple::new(
                     iana_formats::protocol_numbers::TCP::PROTOCOL,
                     local_addr,
                     peer,
                 );
-                let (relays, reservations, pending_tcp, auth, obs_hub) = (
+                let (
+                    relays,
+                    reservations,
+                    pending_tcp,
+                    auth,
+                    obs_hub,
+                    control_capacity,
+                    bind_capacity,
+                ) = (
                     self.relays,
                     self.reservations.clone(),
                     self.pending_tcp.clone(),
                     self.auth.clone(),
                     self.obs_hub.clone(),
+                    control_capacity.clone(),
+                    bind_capacity.clone(),
                 );
                 let tls = tls.clone();
                 let tls_failures = tls_failures.clone();
                 async move {
-                    let Ok(_permit) = permit else { return };
                     match tls {
                         Some(acceptor) => match acceptor.accept(socket, &shutdown).await {
                             Ok(tls_stream) => {
@@ -427,6 +542,9 @@ impl TurnServer {
                                     pending_tcp,
                                     auth,
                                     obs_hub,
+                                    peer_policy,
+                                    control_capacity,
+                                    bind_capacity,
                                     shutdown,
                                 )
                                 .await;
@@ -458,6 +576,9 @@ impl TurnServer {
                                 pending_tcp,
                                 auth,
                                 obs_hub,
+                                peer_policy,
+                                control_capacity,
+                                bind_capacity,
                                 shutdown,
                             )
                             .await;
@@ -478,6 +599,26 @@ impl TurnServer {
             }
         }
     }
+}
+
+const DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DTLS_IDLE: Duration = Duration::from_secs(120);
+
+fn retain_dtls_slot(
+    connected: bool,
+    closed: bool,
+    has_active_allocation: bool,
+    created_at: Instant,
+    last_seen: Instant,
+    now: Instant,
+) -> bool {
+    if closed {
+        return false;
+    }
+    if !connected {
+        return now.saturating_duration_since(created_at) < DTLS_HANDSHAKE_TIMEOUT;
+    }
+    has_active_allocation || now.saturating_duration_since(last_seen) < DTLS_IDLE
 }
 
 fn observe_udp_exit(
@@ -560,12 +701,27 @@ async fn run_tcp_or_bind<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     pending_tcp: PendingTcpConnections,
     auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
+    peer_policy: RelayPeerPolicy,
+    control_capacity: Arc<tokio::sync::Semaphore>,
+    bind_capacity: Arc<tokio::sync::Semaphore>,
     shutdown: CancellationToken,
 ) {
     let peer = tuple.remote_addr();
     tokio::select! {
         _ = shutdown.cancelled() => {}
-        result = handle_tcp_session(stream, tuple, addresses, reservations, pending_tcp, auth, obs_hub, shutdown.clone()) => {
+        result = handle_tcp_session(
+            stream,
+            tuple,
+            addresses,
+            reservations,
+            pending_tcp,
+            auth,
+            obs_hub,
+            peer_policy,
+            control_capacity,
+            bind_capacity,
+            shutdown.clone(),
+        ) => {
             if let Err(error) = result {
                 if matches!(error, TurnSessionError::Read(_)) {
                     log_failure!(DEBUG, "turn.tcp.session", &error, error.diagnostic_or("turn.session"),
@@ -588,6 +744,9 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     pending_tcp: PendingTcpConnections,
     auth: Arc<StunAuthenticator>,
     obs_hub: ObservabilityHub,
+    peer_policy: RelayPeerPolicy,
+    control_capacity: Arc<tokio::sync::Semaphore>,
+    bind_capacity: Arc<tokio::sync::Semaphore>,
     shutdown: CancellationToken,
 ) -> TurnSessionResult<()> {
     let mut framed = Framed::new(stream, MessageFramed);
@@ -611,7 +770,11 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         && req.message_class() == stun_formats::header::MessageClass::Request
         && req.message_method() == methods::CONNECTION_BIND
     {
-        let engine = crate::session_engine::TurnServerSessionEngine::new(tuple.clone());
+        let Ok(_bind_permit) = bind_capacity.try_acquire_owned() else {
+            return Ok(());
+        };
+        let engine = crate::session_engine::TurnServerSessionEngine::new(tuple.clone())
+            .with_peer_policy(peer_policy);
         let auth_req = match engine.build_auth_request(req, server_utils::auth::StunAction::Manage)
         {
             Ok(r) => r,
@@ -650,7 +813,12 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
                 return Ok(());
             }
         };
-        let mut entry = match pending_tcp.claim(cid, username.as_deref(), tuple.local_addr()) {
+        let mut entry = match pending_tcp.claim(
+            cid,
+            username.as_deref(),
+            tuple.local_addr(),
+            tuple.remote_addr().ip(),
+        ) {
             Ok(entry) => entry,
             Err(err) => {
                 let reply = err.into_error_response(
@@ -675,13 +843,22 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         let parts = framed.into_parts();
         let mut client_io = parts.io;
         if !parts.read_buf.is_empty() {
-            entry
-                .peer_stream
-                .write_all(&parts.read_buf)
-                .await
-                .ctx(TurnSessionError::Io, |e| {
-                    frame!("turn.connection_bind.prefix").with_reason(e.diagnostic())
-                })?;
+            const PREFIX_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+            tokio::select! {
+                _ = entry.cancel.cancelled() => return Ok(()),
+                _ = shutdown.cancelled() => return Ok(()),
+                res = tokio::time::timeout(
+                    PREFIX_WRITE_TIMEOUT,
+                    entry.peer_stream.write_all(&parts.read_buf),
+                ) => {
+                    res.ctx(TurnSessionError::Timeout, |_| {
+                        frame!("turn.connection_bind.prefix", timeout_s = PREFIX_WRITE_TIMEOUT.as_secs())
+                    })?
+                    .ctx(TurnSessionError::Io, |e| {
+                        frame!("turn.connection_bind.prefix").with_reason(e.diagnostic())
+                    })?;
+                }
+            }
         }
         tokio::select! {
             _ = entry.cancel.cancelled() => {}
@@ -693,6 +870,9 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         return Ok(());
     }
 
+    let Ok(_control_permit) = control_capacity.try_acquire_owned() else {
+        return Ok(());
+    };
     let (in_tx, in_rx) = mpsc::channel(32);
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
     let session = Session::new(
@@ -704,7 +884,8 @@ async fn handle_tcp_session<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         out_tx,
         in_rx,
     )
-    .with_observability(obs_hub);
+    .with_observability(obs_hub)
+    .with_peer_policy(peer_policy);
     if in_tx.send(first).await.is_err() {
         return Ok(());
     }
@@ -924,5 +1105,124 @@ mod tests {
             UdpDispatchDecision::RemovedClosed
         );
         assert!(!sessions.contains_key(&addr));
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_rejects_loopback_under_default_public_only_policy() {
+        use server_utils::auth::{
+            StunAuthFuture, StunAuthRequest, StunCredentialProvider, StunSecret,
+        };
+        use stun_formats::{
+            attributes::rfc8489::{Nonce, Realm, Username},
+            builder::Signing,
+            header::TransactionId,
+        };
+        use turn_formats::attributes::rfc8656::{RequestedTransport, XorPeerAddress};
+
+        #[derive(Debug)]
+        struct TestAuth;
+        impl StunCredentialProvider for TestAuth {
+            fn lookup<'a>(&'a self, _: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+                Box::pin(async {
+                    Ok(server_utils::auth::StunDecision::Verify(
+                        StunSecret::long_term_from_password("alice", "r", "n", "secret"),
+                    ))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv = TurnServer::new(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 0, 0, 0),
+            Arc::new(TestAuth),
+        );
+        let task = tokio::spawn(srv.from_tcp(listener).serve(stop.clone()));
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut framed = Framed::new(stream, MessageFramed);
+        let alloc =
+            stun_formats::message::Message::request(methods::ALLOCATE, TransactionId::new_random())
+                .attr(&RequestedTransport::new(
+                    iana_formats::protocol_numbers::TCP::PROTOCOL,
+                ))
+                .unwrap()
+                .attr(&Username("alice".into()))
+                .unwrap()
+                .attr(&Realm("r".into()))
+                .unwrap()
+                .attr(&Nonce("n".into()))
+                .unwrap()
+                .finish(Signing::fingerprint().with_long_term_integrity("alice", "r", "secret"))
+                .unwrap();
+        framed.send(alloc.into()).await.unwrap();
+        let Some(Ok(Message::Stun(alloc_resp))) = framed.next().await else {
+            panic!("expected allocate response");
+        };
+        assert_eq!(
+            alloc_resp.message_class(),
+            stun_formats::header::MessageClass::SuccessResponse
+        );
+
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let connect =
+            stun_formats::message::Message::request(methods::CONNECT, TransactionId::new_random())
+                .attr(&XorPeerAddress::new(peer_addr))
+                .unwrap()
+                .attr(&Username("alice".into()))
+                .unwrap()
+                .attr(&Realm("r".into()))
+                .unwrap()
+                .attr(&Nonce("n".into()))
+                .unwrap()
+                .finish(Signing::fingerprint().with_long_term_integrity("alice", "r", "secret"))
+                .unwrap();
+        framed.send(connect.into()).await.unwrap();
+        let Some(Ok(Message::Stun(connect_resp))) = framed.next().await else {
+            panic!("expected connect response");
+        };
+        assert_eq!(
+            connect_resp
+                .get_attr::<stun_formats::attributes::rfc8489::ErrorCode>()
+                .unwrap()
+                .unwrap()
+                .code,
+            403
+        );
+        stop.cancel();
+        let _ = task.await;
+    }
+
+    #[test]
+    fn dtls_idle_sweep_retains_active_allocation_and_expires_half_open_handshake() {
+        let now = Instant::now();
+        assert!(retain_dtls_slot(
+            true,
+            false,
+            true,
+            now,
+            now,
+            now + DTLS_IDLE + Duration::from_secs(60),
+        ));
+        assert!(!retain_dtls_slot(
+            true,
+            false,
+            false,
+            now,
+            now,
+            now + DTLS_IDLE,
+        ));
+        assert!(!retain_dtls_slot(
+            false,
+            false,
+            false,
+            now,
+            now + Duration::from_secs(9),
+            now + DTLS_HANDSHAKE_TIMEOUT,
+        ));
+        assert!(!retain_dtls_slot(true, true, true, now, now, now));
     }
 }

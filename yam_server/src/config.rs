@@ -95,6 +95,7 @@ pub struct AppConfig {
     pub(crate) rtsp_server: Service<SocketAddr>,
     pub(crate) rtsps_server: Service<TlsEndpointConfig>,
     pub(crate) webrtc_server: Service<WebRtcServerConfig>,
+    pub(crate) webrtc_ice_ca_cert: Option<PathBuf>,
     pub(crate) moq_server: Service<MoqServerConfig>,
     pub(crate) srt_server: Service<SrtServerConfig>,
     pub(crate) rist_server: Service<RistServerConfig>,
@@ -322,6 +323,55 @@ impl AppConfig {
             .enable
             .then_some(&self.webrtc_server.config)
     }
+
+    /// Asynchronously load and validate `webrtc_server.ice_ca_cert` during server `prepare()`.
+    pub async fn prepare_webrtc_ice_tls(&self) -> AppResult<ClientTlsConfig> {
+        let Some(path) = self.webrtc_ice_ca_cert.as_deref() else {
+            return Ok(self.webrtc_server.config.ice_tls.clone());
+        };
+        let invalid =
+            |msg: &'static str, code: yams_diagnostics::Reason, source| AppError::InvalidConfig {
+                field: "webrtc_server.ice_ca_cert".to_owned(),
+                origin: "configured",
+                reason: msg,
+                source: Some(yams_diagnostics::ContextError::with_frame(
+                    source,
+                    yams_diagnostics::frame!("config.value", field = "webrtc_server.ice_ca_cert")
+                        .with_reason(Some(code)),
+                )),
+            };
+        let bytes = server_utils::tls::read_pem_file(path, "webrtc_ice_ca_cert")
+            .await
+            .map_err(|error| {
+                let code = error.diagnostic().unwrap_or_else(|| reason!("io.failure"));
+                invalid("could not read CA certificate file", code, error)
+            })?;
+        let mut roots = RootCertStore::empty();
+        for entry in CertificateDer::pem_slice_iter(&bytes) {
+            let cert = entry.map_err(|_| {
+                invalid(
+                    "invalid PEM certificate",
+                    reason!("tls.invalid_chain"),
+                    server_utils::tls::ServerTlsError::EmptyChain,
+                )
+            })?;
+            roots.add(cert).map_err(|_| {
+                invalid(
+                    "invalid CA certificate",
+                    reason!("tls.invalid_chain"),
+                    server_utils::tls::ServerTlsError::EmptyChain,
+                )
+            })?;
+        }
+        if roots.is_empty() {
+            return Err(invalid(
+                "CA certificate file contains no certificates",
+                reason!("tls.empty_chain"),
+                server_utils::tls::ServerTlsError::EmptyChain,
+            ));
+        }
+        Ok(ClientTlsConfig::with_roots(Arc::new(roots)))
+    }
 }
 
 impl TryFrom<RawAppConfig> for AppConfig {
@@ -493,6 +543,10 @@ impl TryFrom<RawAppConfig> for AppConfig {
                 enable: raw.get("webrtc_server.enable", false)?,
                 config: raw.webrtc(any)?,
             },
+            webrtc_ice_ca_cert: raw
+                .value("webrtc_server.ice_ca_cert")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             moq_server: Service {
                 enable: raw.get("moq_server.enable", false)?,
                 config: raw.moq(any)?,
@@ -660,51 +714,6 @@ impl RawAppConfig {
         }
         let ice_tls = if ice_insecure {
             ClientTlsConfig::insecure()
-        } else if let Some(path) = ice_ca_cert {
-            use std::io::Read as _;
-            let file = std::fs::File::open(path).map_err(|error| {
-                let cause = error.diagnostic_or("io.failure");
-                self.invalid_value(
-                    "webrtc_server.ice_ca_cert",
-                    "could not read CA certificate file",
-                    error,
-                    cause,
-                )
-            })?;
-            let mut bytes = Vec::new();
-            file.take(1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|error| {
-                    let cause = error.diagnostic_or("io.failure");
-                    self.invalid_value(
-                        "webrtc_server.ice_ca_cert",
-                        "could not read CA certificate file",
-                        error,
-                        cause,
-                    )
-                })?;
-            if bytes.len() > 1024 * 1024 {
-                return Err(self.error(
-                    "webrtc_server.ice_ca_cert",
-                    "CA certificate file exceeds 1 MiB limit",
-                ));
-            }
-            let mut roots = RootCertStore::empty();
-            for entry in CertificateDer::pem_slice_iter(&bytes) {
-                let cert = entry.map_err(|_| {
-                    self.error("webrtc_server.ice_ca_cert", "invalid PEM certificate")
-                })?;
-                roots.add(cert).map_err(|_| {
-                    self.error("webrtc_server.ice_ca_cert", "invalid CA certificate")
-                })?;
-            }
-            if roots.is_empty() {
-                return Err(self.error(
-                    "webrtc_server.ice_ca_cert",
-                    "CA certificate file contains no certificates",
-                ));
-            }
-            ClientTlsConfig::with_roots(Arc::new(roots))
         } else {
             ClientTlsConfig::default()
         };

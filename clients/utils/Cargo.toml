@@ -12,6 +12,7 @@ crate-type = ["lib"]
 [features]
 test-support = []
 default = ["hyper-client", "media-sink"]
+dtls = ["dep:dimpl", "dep:p256", "dep:rcgen"]
 media-sink = ["dep:media-core", "dep:tracing"]
 hyper-client = [
     "dep:http",
@@ -24,7 +25,7 @@ hyper-client = [
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 base64 = { workspace = true }
-dimpl = { workspace = true }
+dimpl = { workspace = true, optional = true }
 futures = { workspace = true }
 http = { workspace = true, optional = true }
 http-body = { workspace = true, optional = true }
@@ -32,9 +33,9 @@ http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, optional = true, features = ["tokio", "client", "http1", "http2"] }
 md-5 = { workspace = true }
-p256 = { workspace = true }
+p256 = { workspace = true, optional = true }
 rand = { workspace = true }
-rcgen = { workspace = true }
+rcgen = { workspace = true, optional = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }

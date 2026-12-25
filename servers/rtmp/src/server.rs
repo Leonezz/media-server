@@ -63,7 +63,7 @@ impl RtmpServer {
         let tls_failures = std::sync::Arc::new(std::sync::Mutex::new(FailureCount::default()));
         serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {
             let peer_addr = tcp_stream.peer_addr().ok().or(Some(addr));
-            tracing::info!(
+            tracing::debug!(
                 "got new rtmp connection, addr: {}, peer addr: {:?}",
                 addr,
                 peer_addr

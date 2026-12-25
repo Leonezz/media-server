@@ -50,12 +50,6 @@ impl StunAttributeExt for ConnectionId {
     const ATTR_TYPE: u16 = ATTR_CONNECTION_ID;
 
     fn decode_value(value: &[u8], _tx_id: &TransactionId) -> StunMessageResult<Self> {
-        if value.len() != 4 {
-            return Err(StunMessageError::InvalidAttribute(format!(
-                "CONNECTION-ID expects 4 bytes, got {}",
-                value.len()
-            )));
-        }
         let mut reader = wire_codec::ByteReader::from_slice(value);
         Self::decode_wire(&mut reader)
     }
@@ -89,7 +83,16 @@ mod tests {
         );
 
         let short = ConnectionId::inspect_bytes(Bytes::copy_from_slice(&encoded[..3]));
-        assert!(short.parsed.is_err());
+        let inspect_err = short.parsed.unwrap_err();
+        let decode_err = ConnectionId::decode_value(&encoded[..3], &tx).unwrap_err();
+        assert!(matches!(
+            inspect_err,
+            StunMessageError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+        ));
+        assert!(matches!(
+            decode_err,
+            StunMessageError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+        ));
         assert_eq!(
             short.tree.find_by_path("id").unwrap().status,
             wire_codec::NodeStatus::Truncated

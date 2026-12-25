@@ -257,7 +257,10 @@ impl RtspClientEngine {
                 detail: "SRTP SDES requires rtsps:// TLS control".to_owned(),
             });
         }
-        let use_savpf = config.srtp == RtspSrtpPolicy::Required && target.is_tls;
+        let use_savpf = matches!(
+            config.srtp,
+            RtspSrtpPolicy::Required | RtspSrtpPolicy::PreferOnTls
+        ) && target.is_tls;
         let plan =
             build_announce_presentation_with_srtp(&target.request_uri, publish_tracks, use_savpf)?;
         Ok(Self::new_inner(

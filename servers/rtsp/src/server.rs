@@ -79,7 +79,7 @@ impl RtspServer {
         let tls = self.tls;
         let tls_failures = std::sync::Arc::new(std::sync::Mutex::new(FailureCount::default()));
         serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {
-            tracing::info!("got new rtsp connection, peer addr: {}", addr);
+            tracing::debug!("got new rtsp connection, peer addr: {}", addr);
             let center = self.center.clone();
             let auth = self.auth.clone();
             let playback = self.playback.clone();

@@ -9,7 +9,7 @@ use observability::ObservabilityHub;
 use server_utils::{
     auth::{AuthProtocol, RequestMeta, SharedStunProvider, StunAction, StunAuthRequest},
     dtls::ServerDtlsSession,
-    tls::ServerTlsAcceptor,
+    tls::{DynamicServerCertResolver, ServerTlsAcceptor},
 };
 use stun_formats::message::{Message, MessageFramed};
 use tokio::{
@@ -35,6 +35,7 @@ pub struct STUNServer {
     obs_hub: ObservabilityHub,
     tls: Option<ServerTlsAcceptor>,
     dtls_cert: Option<dimpl::DtlsCertificate>,
+    dtls_resolver: Option<Arc<DynamicServerCertResolver>>,
 }
 
 impl STUNServer {
@@ -47,6 +48,7 @@ impl STUNServer {
             obs_hub: ObservabilityHub::noop(),
             tls: None,
             dtls_cert: None,
+            dtls_resolver: None,
         }
     }
 
@@ -57,6 +59,11 @@ impl STUNServer {
 
     pub fn with_dtls(mut self, cert: dimpl::DtlsCertificate) -> Self {
         self.dtls_cert = Some(cert);
+        self
+    }
+
+    pub fn with_dtls_resolver(mut self, resolver: Arc<DynamicServerCertResolver>) -> Self {
+        self.dtls_resolver = Some(resolver);
         self
     }
 
@@ -82,8 +89,8 @@ impl STUNServer {
     }
 
     async fn run_udp(self, socket: UdpSocket, stop: CancellationToken) -> STUNSessionResult<()> {
-        if let Some(cert) = self.dtls_cert.clone() {
-            return self.run_dtls_udp(socket, cert, stop).await;
+        if self.dtls_resolver.is_some() || self.dtls_cert.is_some() {
+            return self.run_dtls_udp(socket, stop).await;
         }
         use std::collections::HashMap;
         let (obs, guard) = StunServerObs::register(&self.obs_hub, socket.local_addr()?, "udp");
@@ -155,18 +162,21 @@ impl STUNServer {
     async fn run_dtls_udp(
         self,
         socket: UdpSocket,
-        cert: dimpl::DtlsCertificate,
         stop: CancellationToken,
     ) -> STUNSessionResult<()> {
         use std::collections::HashMap;
         use std::time::Instant;
 
-        const MAX_DTLS_PEERS: usize = 256;
-        const MAX_DTLS_PER_IP: usize = 16;
+        const MAX_DTLS_HANDSHAKES: usize = 64;
+        const MAX_DTLS_HANDSHAKES_PER_IP: usize = 8;
+        const MAX_DTLS_ESTABLISHED: usize = 256;
+        const MAX_DTLS_ESTABLISHED_PER_IP: usize = 16;
+        const DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
         const DTLS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
         struct PeerSlot {
             session: ServerDtlsSession,
+            created_at: Instant,
             last_seen: Instant,
         }
 
@@ -180,7 +190,6 @@ impl STUNServer {
         let mut buf = [0u8; 4097];
 
         let result = loop {
-            let now = Instant::now();
             let earliest = peers_dtls
                 .values()
                 .filter_map(|p| p.session.next_timeout())
@@ -256,8 +265,14 @@ impl STUNServer {
                 _ = tick.tick() => {
                     let now = Instant::now();
                     peers_dtls.retain(|_, slot| {
-                        !slot.session.is_closed()
-                            && now.saturating_duration_since(slot.last_seen) < DTLS_IDLE_TIMEOUT
+                        if slot.session.is_closed() {
+                            return false;
+                        }
+                        if !slot.session.is_connected() {
+                            return now.saturating_duration_since(slot.created_at)
+                                < DTLS_HANDSHAKE_TIMEOUT;
+                        }
+                        now.saturating_duration_since(slot.last_seen) < DTLS_IDLE_TIMEOUT
                     });
                 }
                 recv = socket.recv_from(&mut buf) => {
@@ -269,15 +284,61 @@ impl STUNServer {
                         obs.on_discard(StunDiscardReason::Malformed);
                         continue;
                     }
+                    let now = Instant::now();
+                    let was_connected = peers_dtls
+                        .get(&peer)
+                        .is_some_and(|s| s.session.is_connected());
                     let slot = if let Some(existing) = peers_dtls.get_mut(&peer) {
                         existing
                     } else {
-                        let per_ip = peers_dtls.keys().filter(|addr| addr.ip() == peer.ip()).count();
-                        if peers_dtls.len() >= MAX_DTLS_PEERS || per_ip >= MAX_DTLS_PER_IP {
-                            observability::counter!("yams_stun_overload_total").increment(1);
-                            continue;
+                        let hs_total = peers_dtls
+                            .values()
+                            .filter(|s| !s.session.is_connected())
+                            .count();
+                        let hs_per_ip = peers_dtls
+                            .iter()
+                            .filter(|(addr, s)| {
+                                addr.ip() == peer.ip() && !s.session.is_connected()
+                            })
+                            .count();
+                        if hs_per_ip >= MAX_DTLS_HANDSHAKES_PER_IP {
+                            if let Some(oldest) = peers_dtls
+                                .iter()
+                                .filter(|(addr, s)| {
+                                    addr.ip() == peer.ip() && !s.session.is_connected()
+                                })
+                                .min_by_key(|(_, s)| s.created_at)
+                                .map(|(addr, _)| *addr)
+                            {
+                                peers_dtls.remove(&oldest);
+                            }
+                        } else if hs_total >= MAX_DTLS_HANDSHAKES
+                            && let Some(oldest) = peers_dtls
+                                .iter()
+                                .filter(|(_, s)| !s.session.is_connected())
+                                .min_by_key(|(_, s)| s.created_at)
+                                .map(|(addr, _)| *addr)
+                        {
+                            peers_dtls.remove(&oldest);
                         }
-                        let session = match ServerDtlsSession::new(cert.clone(), now) {
+                        let cert = if let Some(ref resolver) = self.dtls_resolver {
+                            match resolver.current_dtls_certificate() {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    if let Some(count) = dtls_failures.record() {
+                                        log_failure!(DEBUG, "stun.dtls.cert", &err,
+                                            err.diagnostic_or("dtls.config"),
+                                            "STUNS DTLS certificate unavailable", count = count);
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else if let Some(ref c) = self.dtls_cert {
+                            c.clone()
+                        } else {
+                            continue;
+                        };
+                        let session = match ServerDtlsSession::new(cert, now) {
                             Ok(s) => s,
                             Err(err) => {
                                 if let Some(count) = dtls_failures.record() {
@@ -290,12 +351,39 @@ impl STUNServer {
                         };
                         peers_dtls.entry(peer).or_insert(PeerSlot {
                             session,
+                            created_at: now,
                             last_seen: now,
                         })
                     };
                     slot.last_seen = now;
+                    let established_before =
+                        slot.session.is_connected() && !slot.session.is_closed();
                     match slot.session.handle_packet(now, &buf[..n]) {
                         Ok(out) => {
+                            let now_connected = slot.session.is_connected();
+                            if !was_connected && now_connected {
+                                let est_total = peers_dtls
+                                    .iter()
+                                    .filter(|(addr, s)| {
+                                        **addr != peer && s.session.is_connected()
+                                    })
+                                    .count();
+                                let est_per_ip = peers_dtls
+                                    .iter()
+                                    .filter(|(addr, s)| {
+                                        **addr != peer
+                                            && addr.ip() == peer.ip()
+                                            && s.session.is_connected()
+                                    })
+                                    .count();
+                                if est_total >= MAX_DTLS_ESTABLISHED
+                                    || est_per_ip >= MAX_DTLS_ESTABLISHED_PER_IP
+                                {
+                                    observability::counter!("yams_stun_overload_total").increment(1);
+                                    peers_dtls.remove(&peer);
+                                    continue;
+                                }
+                            }
                             for pkt in out.packets_to_send {
                                 if let Err(cause) = socket.send_to(&pkt, peer).await
                                     && let Some(count) = send_failures.record()
@@ -325,9 +413,15 @@ impl STUNServer {
                             if let Some(count) = dtls_failures.record() {
                                 log_failure!(DEBUG, "stun.dtls.packet", &err,
                                     err.diagnostic_or("dtls.packet"),
-                                    "STUNS DTLS handshake/record rejected", count = count);
+                                    "STUNS DTLS handshake/record rejected",
+                                    established = established_before,
+                                    count = count);
                             }
-                            peers_dtls.remove(&peer);
+                            // RFC 6347 §4.1.2.7: drop invalid packets on established sessions
+                            // without removing the session.
+                            if !established_before {
+                                peers_dtls.remove(&peer);
+                            }
                         }
                     }
                 }

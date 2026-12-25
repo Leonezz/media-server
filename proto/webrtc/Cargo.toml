@@ -24,7 +24,7 @@ tokio = { workspace = true, features = ["net", "sync", "io-util", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
 
-client-utils = { workspace = true, default-features = false }
+client-utils = { workspace = true, default-features = false, features = ["dtls"] }
 codec-common = { workspace = true }
 iana-formats = { workspace = true }
 ice-formats = { workspace = true }

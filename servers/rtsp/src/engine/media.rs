@@ -122,9 +122,7 @@ impl RtspTrackState {
         let fmtp = &plan.fmtp;
         let (srtp, mtu) = match plan.srtp {
             Some((profile, ref key_salt)) => {
-                let pair = SrtpContextPair::from_sdes_master(profile, key_salt).map_err(|_| {
-                    RtspServerError::InvalidTransport("invalid SRTP key material".to_owned())
-                })?;
+                let pair = SrtpContextPair::from_sdes_master(profile, key_salt)?;
                 (
                     Some(pair),
                     DEFAULT_RTSP_RTP_MTU.saturating_sub(profile.rtp_tag_len()),

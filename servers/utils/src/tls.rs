@@ -46,6 +46,8 @@ pub const MAX_PEM_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default validity window for ephemeral pure-Rust ECDSA P-256 certificates.
 pub const DEFAULT_EPHEMERAL_VALIDITY_DAYS: i64 = 13;
+/// Default maximum number of concurrent in-flight TLS handshakes per acceptor.
+pub const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 128;
 
 /// Validated PEM certificate chain and matching private key file paths.
 #[derive(Clone, PartialEq, Eq)]
@@ -147,6 +149,12 @@ pub enum ServerTlsError {
     #[context]
     #[error("TLS handshake I/O error")]
     HandshakeIo,
+    #[context]
+    #[error("TLS stream error")]
+    StreamRejected,
+    #[context]
+    #[error("TLS stream I/O error")]
+    StreamIo,
     #[error("TLS handshake cancelled")]
     Cancelled,
     #[context]
@@ -192,6 +200,8 @@ impl Diagnostic for ServerTlsError {
             Self::HandshakeEof => reason!("tls.handshake_eof"),
             Self::HandshakeRejected(_) => reason!("tls.handshake_rejected"),
             Self::HandshakeIo(src) => src.diagnostic_or("tls.handshake_io"),
+            Self::StreamRejected(_) => reason!("tls.stream_rejected"),
+            Self::StreamIo(src) => src.diagnostic_or("tls.stream_io"),
             Self::Cancelled => reason!("tls.cancelled"),
             Self::DtlsConfig(_) => reason!("dtls.config"),
             Self::DtlsPacket(_) => reason!("dtls.packet"),
@@ -307,6 +317,12 @@ impl ValidatedCertBundle {
         }
     }
 
+    /// Build a `dimpl::DtlsCertificate` for DTLS 1.2 servers.
+    ///
+    /// Note: `dimpl` 0.9.0 `DtlsCertificate` supports only a single DER leaf certificate
+    /// and private key (no intermediate CA chain field). DTLS servers therefore present
+    /// only `self.leaf_der`; deployments requiring an intermediate chain must use a
+    /// directly trusted issuer or upgrade once `dimpl` adds chain support.
     pub fn dtls_certificate(&self) -> DtlsCertificate {
         DtlsCertificate {
             certificate: self.leaf_der.clone(),
@@ -445,7 +461,15 @@ impl ValidatedCertBundle {
 pub struct DynamicServerCertResolver {
     active: ArcSwap<ValidatedCertBundle>,
     pem_source: Option<PemFiles>,
+    ephemeral: Option<EphemeralSpec>,
     provider: Arc<CryptoProvider>,
+}
+
+#[derive(Debug, Clone)]
+struct EphemeralSpec {
+    org_name: String,
+    san_names: Vec<String>,
+    validity: time::Duration,
 }
 
 impl DynamicServerCertResolver {
@@ -454,29 +478,182 @@ impl DynamicServerCertResolver {
         san_names: &[String],
         provider: Arc<CryptoProvider>,
     ) -> ServerTlsResult<Arc<Self>> {
-        let (bundle, pem_source) = match source {
+        let (bundle, pem_source, ephemeral) = match source {
             CertificateSource::Pem(files) => {
                 let (cert_pem, key_pem) = tokio::try_join!(
                     read_pem_file(&files.cert, "certificate"),
                     read_pem_file(&files.key, "private_key")
                 )?;
                 let bundle = ValidatedCertBundle::from_pem_slices(&cert_pem, &key_pem, &provider)?;
-                (bundle, Some(files.clone()))
+                (bundle, Some(files.clone()), None)
             }
-            CertificateSource::Ephemeral => (
-                ValidatedCertBundle::generate_ephemeral(
+            CertificateSource::Ephemeral => {
+                let spec = EphemeralSpec {
+                    org_name: "YAMS Media Server".to_owned(),
+                    san_names: san_names.to_vec(),
+                    validity: time::Duration::days(DEFAULT_EPHEMERAL_VALIDITY_DAYS),
+                };
+                let bundle = ValidatedCertBundle::generate_ephemeral(
                     &provider,
-                    "YAMS Media Server",
-                    san_names,
+                    &spec.org_name,
+                    &spec.san_names,
                     DEFAULT_EPHEMERAL_VALIDITY_DAYS,
-                )?,
-                None,
-            ),
+                )?;
+                (bundle, None, Some(spec))
+            }
         };
         Ok(Arc::new(Self {
             active: ArcSwap::from_pointee(bundle),
             pem_source,
+            ephemeral,
             provider,
+        }))
+    }
+
+    #[cfg(test)]
+    fn from_ephemeral_with_validity(
+        san_names: &[String],
+        validity: time::Duration,
+        provider: Arc<CryptoProvider>,
+    ) -> ServerTlsResult<Arc<Self>> {
+        let spec = EphemeralSpec {
+            org_name: "YAMS Media Server".to_owned(),
+            san_names: san_names.to_vec(),
+            validity,
+        };
+        let bundle = Self::build_ephemeral(&provider, &spec)?;
+        Ok(Arc::new(Self {
+            active: ArcSwap::from_pointee(bundle),
+            pem_source: None,
+            ephemeral: Some(spec),
+            provider,
+        }))
+    }
+
+    fn build_ephemeral(
+        provider: &CryptoProvider,
+        spec: &EphemeralSpec,
+    ) -> ServerTlsResult<ValidatedCertBundle> {
+        let key = PureRustP256Key::generate();
+        let names = if spec.san_names.is_empty() {
+            vec!["localhost".to_owned()]
+        } else {
+            spec.san_names.clone()
+        };
+        let mut params = CertificateParams::new(names).ctx(ServerTlsError::TlsConfig, |_| {
+            frame!("tls.ephemeral_params").with_reason(reason!("tls.config"))
+        })?;
+        if !params
+            .subject_alt_names
+            .iter()
+            .any(|s| matches!(s, SanType::IpAddress(IpAddr::V4(ip)) if *ip == Ipv4Addr::LOCALHOST))
+        {
+            params
+                .subject_alt_names
+                .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        }
+        if !params
+            .subject_alt_names
+            .iter()
+            .any(|s| matches!(s, SanType::IpAddress(IpAddr::V6(ip)) if *ip == Ipv6Addr::LOCALHOST))
+        {
+            params
+                .subject_alt_names
+                .push(SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        }
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::OrganizationName, &spec.org_name);
+        dn.push(DnType::CommonName, "localhost");
+        params.distinguished_name = dn;
+        params.is_ca = IsCa::NoCa;
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::minutes(10);
+        params.not_after = now + spec.validity;
+        let mut serial = [0u8; 16];
+        rand::rng().fill_bytes(&mut serial);
+        serial[0] &= 0x7F;
+        params.serial_number = Some(serial.to_vec().into());
+        let cert = params
+            .self_signed(&key)
+            .ctx(ServerTlsError::TlsConfig, |_| {
+                frame!("tls.ephemeral_sign").with_reason(reason!("tls.config"))
+            })?;
+        let leaf_der = cert.der().to_vec();
+        let private_key_der = key.private_key_pkcs8_der()?;
+        let signing_key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(private_key_der.clone().into()))
+            .ctx(ServerTlsError::InvalidKey, |_| {
+                frame!("tls.load_ephemeral_key").with_reason(reason!("tls.invalid_key"))
+            })?;
+        let certified_key = Arc::new(CertifiedKey::new(
+            vec![CertificateDer::from(leaf_der.clone())],
+            signing_key,
+        ));
+        ValidatedCertBundle::checked(certified_key, leaf_der, private_key_der)
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral.is_some()
+    }
+
+    /// Generate and atomically swap in a fresh ephemeral certificate.
+    pub fn rotate_ephemeral(&self) -> ServerTlsResult<()> {
+        let Some(spec) = &self.ephemeral else {
+            return Err(ServerTlsError::TlsConfig(
+                yams_diagnostics::ContextError::with_frame(
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "certificate resolver is not ephemeral",
+                    ),
+                    frame!("tls.rotate_ephemeral").with_reason(reason!("tls.config")),
+                ),
+            ));
+        };
+        let candidate = Self::build_ephemeral(&self.provider, spec)?;
+        self.active.store(Arc::new(candidate));
+        Ok(())
+    }
+
+    /// Spawn a background pre-expiry rotation task for ephemeral certificates.
+    /// Returns `None` for file-backed PEM resolvers.
+    pub fn spawn_ephemeral_rotation(
+        self: &Arc<Self>,
+        shutdown: CancellationToken,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.ephemeral.as_ref()?;
+        let resolver = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            loop {
+                let sleep_for = match resolver.active.load().remaining(SystemTime::now()) {
+                    Ok(remaining) => {
+                        let margin = (remaining / 3).min(Duration::from_secs(3 * 24 * 3600));
+                        remaining
+                            .saturating_sub(margin)
+                            .max(Duration::from_millis(50))
+                    }
+                    Err(_) => Duration::ZERO,
+                };
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+                if let Err(err) = resolver.rotate_ephemeral() {
+                    yams_diagnostics::log_failure!(
+                        WARN,
+                        "tls.rotate_ephemeral",
+                        &err,
+                        err.diagnostic_or("tls.config"),
+                        "Failed to rotate ephemeral server certificate"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                }
+            }
         }))
     }
 
@@ -579,6 +756,9 @@ impl ServerTlsConfig {
             rustls_config: Arc::new(tls_cfg),
             resolver,
             handshake_timeout: self.handshake_timeout,
+            handshake_limit: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_MAX_CONCURRENT_HANDSHAKES,
+            )),
         })
     }
 }
@@ -605,6 +785,7 @@ pub struct ServerTlsAcceptor {
     rustls_config: Arc<RustlsServerConfig>,
     resolver: Arc<DynamicServerCertResolver>,
     handshake_timeout: Duration,
+    handshake_limit: Arc<tokio::sync::Semaphore>,
 }
 
 impl fmt::Debug for ServerTlsAcceptor {
@@ -629,11 +810,29 @@ impl ServerTlsAcceptor {
         self.handshake_timeout
     }
 
+    pub fn with_max_concurrent_handshakes(mut self, max: usize) -> Self {
+        self.handshake_limit = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
+        self
+    }
+
     pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         io: S,
         shutdown: &CancellationToken,
     ) -> ServerTlsResult<RustlsServerStream<S>> {
+        let timeout_ms = u64::try_from(self.handshake_timeout.as_millis()).unwrap_or(u64::MAX);
+        let sleep = tokio::time::sleep(self.handshake_timeout);
+        tokio::pin!(sleep);
+        let _permit = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Err(ServerTlsError::Cancelled),
+            _ = &mut sleep => return Err(ServerTlsError::HandshakeTimeout { timeout_ms }),
+            permit = self.handshake_limit.clone().acquire_owned() => {
+                permit.ctx(ServerTlsError::TlsConfig, |_| {
+                    frame!("tls.handshake_limit").with_reason(reason!("tls.config"))
+                })?
+            }
+        };
         let conn = ServerConnection::new(self.rustls_config.clone())
             .ctx(ServerTlsError::TlsConfig, |_| {
                 frame!("tls.accept_init").with_reason(reason!("tls.config"))
@@ -646,9 +845,6 @@ impl ServerTlsAcceptor {
             tls_rx_staging: BytesMut::with_capacity(8192),
             eof: false,
         };
-        let timeout_ms = u64::try_from(self.handshake_timeout.as_millis()).unwrap_or(u64::MAX);
-        let sleep = tokio::time::sleep(self.handshake_timeout);
-        tokio::pin!(sleep);
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => Err(ServerTlsError::Cancelled),
@@ -729,50 +925,72 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsServerStream<S> {
         Pin::new(&mut self.io).poll_flush(cx)
     }
 
-    fn feed_staged_tls_rx(&mut self) -> Result<usize, ServerTlsError> {
+    fn feed_staged_tls_rx(&mut self, post_handshake: bool) -> Result<usize, ServerTlsError> {
         let mut total = 0;
         while !self.tls_rx_staging.is_empty() {
             let mut slice: &[u8] = &self.tls_rx_staging;
-            let n = self
-                .conn
-                .read_tls(&mut slice)
-                .ctx(ServerTlsError::HandshakeIo, |e| {
+            let read_res = self.conn.read_tls(&mut slice);
+            let n = if post_handshake {
+                read_res.ctx(ServerTlsError::StreamIo, |e| {
                     frame!("tls.read_record").with_reason(e.diagnostic())
-                })?;
+                })?
+            } else {
+                read_res.ctx(ServerTlsError::HandshakeIo, |e| {
+                    frame!("tls.read_record").with_reason(e.diagnostic())
+                })?
+            };
             if n == 0 {
                 break;
             }
             self.tls_rx_staging.advance(n);
             total += n;
-            self.conn
-                .process_new_packets()
-                .ctx(ServerTlsError::HandshakeRejected, |_| {
+            let proc_res = self.conn.process_new_packets();
+            if post_handshake {
+                proc_res.ctx(ServerTlsError::StreamRejected, |_| {
+                    frame!("tls.process_packets").with_reason(reason!("tls.stream_rejected"))
+                })?;
+            } else {
+                proc_res.ctx(ServerTlsError::HandshakeRejected, |_| {
                     frame!("tls.process_packets").with_reason(reason!("tls.handshake_rejected"))
                 })?;
+            }
         }
         Ok(total)
     }
 
-    fn poll_read_tls_rx(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, ServerTlsError>> {
+    fn poll_read_tls_rx(
+        &mut self,
+        cx: &mut Context<'_>,
+        post_handshake: bool,
+    ) -> Poll<Result<usize, ServerTlsError>> {
         if !self.tls_rx_staging.is_empty() {
-            let fed = self.feed_staged_tls_rx()?;
-            if fed > 0 {
+            let fed = self.feed_staged_tls_rx(post_handshake)?;
+            if fed > 0 || self.eof {
                 return Poll::Ready(Ok(fed));
             }
         }
+        if self.eof {
+            return Poll::Ready(Ok(0));
+        }
         let mut raw = [0u8; 8192];
         let mut rb = ReadBuf::new(&mut raw);
-        std::task::ready!(Pin::new(&mut self.io).poll_read(cx, &mut rb))
-            .ctx(ServerTlsError::HandshakeIo, |e| {
+        let read_res = std::task::ready!(Pin::new(&mut self.io).poll_read(cx, &mut rb));
+        if post_handshake {
+            read_res.ctx(ServerTlsError::StreamIo, |e| {
                 frame!("tls.read_socket").with_reason(e.diagnostic())
             })?;
+        } else {
+            read_res.ctx(ServerTlsError::HandshakeIo, |e| {
+                frame!("tls.read_socket").with_reason(e.diagnostic())
+            })?;
+        }
         let filled = rb.filled();
         if filled.is_empty() {
             self.eof = true;
             return Poll::Ready(Ok(0));
         }
         self.tls_rx_staging.extend_from_slice(filled);
-        Poll::Ready(self.feed_staged_tls_rx())
+        Poll::Ready(self.feed_staged_tls_rx(post_handshake))
     }
 
     fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<ServerTlsResult<()>> {
@@ -794,7 +1012,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsServerStream<S> {
                 continue;
             }
             if self.conn.wants_read() {
-                let n = std::task::ready!(self.poll_read_tls_rx(cx))?;
+                let n = std::task::ready!(self.poll_read_tls_rx(cx, false))?;
                 if n == 0 {
                     return Poll::Ready(Err(ServerTlsError::HandshakeEof));
                 }
@@ -808,7 +1026,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsServerStream<S> {
 fn tls_to_io_err(err: ServerTlsError) -> io::Error {
     match err {
         ServerTlsError::HandshakeEof => io::Error::new(io::ErrorKind::UnexpectedEof, err),
-        ServerTlsError::HandshakeRejected(_) => io::Error::new(io::ErrorKind::InvalidData, err),
+        ServerTlsError::HandshakeRejected(_) | ServerTlsError::StreamRejected(_) => {
+            io::Error::new(io::ErrorKind::InvalidData, err)
+        }
+        ServerTlsError::StreamIo(_) | ServerTlsError::HandshakeIo(_) => {
+            let kind = yams_diagnostics::find_source::<io::Error>(&err)
+                .map_or(io::ErrorKind::Other, io::Error::kind);
+            io::Error::new(kind, err)
+        }
         other => io::Error::other(other),
     }
 }
@@ -828,11 +1053,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RustlsServerStream<S> {
                     return Poll::Ready(Ok(()));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if self.eof {
+                    if self.eof && self.tls_rx_staging.is_empty() {
                         return Poll::Ready(Ok(()));
                     }
-                    let n = std::task::ready!(self.poll_read_tls_rx(cx)).map_err(tls_to_io_err)?;
-                    if n == 0 {
+                    let n = std::task::ready!(self.poll_read_tls_rx(cx, true))
+                        .map_err(tls_to_io_err)?;
+                    if n == 0 && self.tls_rx_staging.is_empty() {
                         return Poll::Ready(Ok(()));
                     }
                 }
@@ -848,7 +1074,7 @@ impl<S: AsyncWrite + AsyncRead + Unpin> AsyncWrite for RustlsServerStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.tls_tx_pos < self.tls_tx_buf.len() {
+        if self.conn.wants_write() || self.tls_tx_pos < self.tls_tx_buf.len() {
             std::task::ready!(self.poll_flush_tls_tx(cx))?;
         }
         let n = self.conn.writer().write(buf)?;
@@ -1083,5 +1309,133 @@ mod tests {
             .expect("expected TLS rejection");
         assert_eq!(err.diagnostic().unwrap().code(), "tls.handshake_rejected");
         client.await.unwrap();
+    }
+
+    #[allow(deprecated)]
+    #[tokio::test]
+    async fn ephemeral_rotation_and_handshake_limit_and_post_handshake_errors() {
+        // 1. Pre-expiry ephemeral rotation swaps active cert automatically.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let resolver = DynamicServerCertResolver::from_ephemeral_with_validity(
+            &["localhost".to_owned()],
+            // X.509 GeneralizedTime/UTCTime has 1-second resolution; use 2s validity so
+            // pre-expiry rotation triggers well before expiry (~1.3s).
+            time::Duration::seconds(2),
+            provider,
+        )
+        .unwrap();
+        let initial_fp = resolver.leaf_sha256_hex();
+        let stop = CancellationToken::new();
+        let rotator = resolver.spawn_ephemeral_rotation(stop.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while resolver.leaf_sha256_hex() == initial_fp {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("ephemeral cert must rotate before expiry");
+        stop.cancel();
+        let _ = rotator.await;
+
+        // 2. Handshake semaphore bounds concurrent in-flight handshakes.
+        let acceptor = ServerTlsConfig::new(CertificateSource::Ephemeral)
+            .with_handshake_timeout(Duration::from_millis(120))
+            .prepare()
+            .await
+            .unwrap()
+            .with_max_concurrent_handshakes(1);
+        let (s1, _c1) = duplex(1024);
+        let (s2, _c2) = duplex(1024);
+        let a1 = acceptor.clone();
+        let a2 = acceptor.clone();
+        let stop1 = stop.child_token();
+        let stop2 = CancellationToken::new();
+        let t1 = tokio::spawn(async move { a1.accept(s1, &stop1).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let t2 = tokio::spawn(async move { a2.accept(s2, &stop2).await });
+        let r2 = t2.await.unwrap();
+        assert!(matches!(r2, Err(ServerTlsError::HandshakeTimeout { .. })));
+        let _ = t1.await;
+
+        // 3. Post-handshake EOF does not truncate staged TLS bytes, and post-handshake garbage maps to StreamRejected.
+        let acceptor = ServerTlsConfig::new(CertificateSource::Ephemeral)
+            .with_handshake_timeout(Duration::from_secs(2))
+            .prepare()
+            .await
+            .unwrap();
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(rustls::pki_types::CertificateDer::from(
+                acceptor.resolver().active.load().leaf_der.clone(),
+            ))
+            .unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+        );
+        let mut client_conn = rustls::ClientConnection::new(
+            client_cfg,
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let (s_io, mut c_io) = duplex(64 * 1024);
+        let stop = CancellationToken::new();
+        let srv_task = tokio::spawn({
+            let a = acceptor.clone();
+            let stop = stop.clone();
+            async move { a.accept(s_io, &stop).await }
+        });
+        let mut client_buf = [0u8; 8192];
+        while client_conn.is_handshaking() {
+            while client_conn.wants_write() {
+                let mut out = Vec::new();
+                client_conn.write_tls(&mut out).unwrap();
+                c_io.write_all(&out).await.unwrap();
+            }
+            if client_conn.wants_read() {
+                let n = tokio::io::AsyncReadExt::read(&mut c_io, &mut client_buf)
+                    .await
+                    .unwrap();
+                let mut rd = &client_buf[..n];
+                client_conn.read_tls(&mut rd).unwrap();
+                client_conn.process_new_packets().unwrap();
+            }
+        }
+        // Flush final TLS 1.3 Finished flight after is_handshaking() flips to false.
+        while client_conn.wants_write() {
+            let mut out = Vec::new();
+            client_conn.write_tls(&mut out).unwrap();
+            c_io.write_all(&out).await.unwrap();
+        }
+        let mut srv = srv_task.await.unwrap().unwrap();
+        // Send valid app data and close underlying stream; stage bytes before polling read.
+        use std::io::Write as _;
+        client_conn.writer().write_all(b"staged-ok").unwrap();
+        let mut wire = Vec::new();
+        while client_conn.wants_write() {
+            client_conn.write_tls(&mut wire).unwrap();
+        }
+        srv.tls_rx_staging.extend_from_slice(&wire);
+        srv.eof = true;
+        let mut got = [0u8; 16];
+        let n = tokio::io::AsyncReadExt::read(&mut srv, &mut got)
+            .await
+            .unwrap();
+        assert_eq!(&got[..n], b"staged-ok");
+
+        // Post-handshake corrupt record must surface StreamRejected (not HandshakeRejected).
+        srv.eof = false;
+        srv.tls_rx_staging
+            .extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5]);
+        let err = tokio::io::AsyncReadExt::read(&mut srv, &mut got)
+            .await
+            .unwrap_err();
+        let inner = yams_diagnostics::find_source::<ServerTlsError>(&err).unwrap();
+        assert!(matches!(inner, ServerTlsError::StreamRejected(_)));
     }
 }

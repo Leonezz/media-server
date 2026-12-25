@@ -528,13 +528,7 @@ impl RtspClientEngine {
                     detail: "unsupported SDES SRTP suite".to_owned(),
                 }
             })?;
-            let pair =
-                SrtpContextPair::from_sdes_master(profile, &crypto.key_salt).map_err(|_| {
-                    RtspClientError::UnsupportedTransport {
-                        method: "SETUP",
-                        detail: "invalid SDES SRTP key length".to_owned(),
-                    }
-                })?;
+            let pair = SrtpContextPair::from_sdes_master(profile, &crypto.key_salt)?;
             (Some(pair), Some(profile))
         } else if requested_srtp && self.config.srtp == RtspSrtpPolicy::Required {
             return Err(RtspClientError::UnsupportedTransport {
@@ -891,11 +885,10 @@ impl RtspClientEngine {
         };
         let payload = if let Some(ref mut srtp) = track.srtp {
             let protected = if is_rtcp {
-                srtp.outbound.protect_rtcp(&payload)
+                srtp.outbound.protect_rtcp(&payload)?
             } else {
-                srtp.outbound.protect_rtp(&payload)
-            }
-            .map_err(|_| RtspClientError::Protocol("SRTP packet protection failed".to_owned()))?;
+                srtp.outbound.protect_rtp(&payload)?
+            };
             Bytes::from(protected)
         } else {
             payload

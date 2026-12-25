@@ -23,6 +23,7 @@ use yams_diagnostics::{
 
 use crate::{
     allocation::{Allocation, AllocationCommand, AllocationEvent, Delivery, try_datagram},
+    allocation_engine::RelayPeerPolicy,
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
     obs::TurnAllocationObs,
@@ -105,6 +106,11 @@ impl Session {
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
         self.obs_hub = obs_hub;
+        self
+    }
+
+    pub fn with_peer_policy(mut self, policy: RelayPeerPolicy) -> Self {
+        self.engine = self.engine.with_peer_policy(policy);
         self
     }
 
@@ -465,6 +471,7 @@ impl Session {
                     auth_username.clone(),
                     relay_ip,
                     plan.lifetime,
+                    self.engine.peer_policy(),
                     self.pending_tcp.clone(),
                 )?;
                 let relay_addr = alloc.relayed_transport_address();
@@ -474,6 +481,14 @@ impl Session {
                     .attr(&XorMappedAddress(self.engine.five_tuple().remote_addr()))?
                     .attr(&lifetime_attribute(plan.lifetime)?)?
                     .finish(Signing::fingerprint().with_optional_integrity_key(key))?;
+                let (alloc_obs, obs_guard) = TurnAllocationObs::register(
+                    &self.obs_hub,
+                    self.engine.five_tuple().remote_addr(),
+                    relay_addr,
+                    alloc.five_tuple(),
+                    alloc.current_expiry(),
+                );
+                let alloc = alloc.with_observability(alloc_obs);
                 self.engine.commit_allocate_with_transport(
                     auth_username,
                     TCP::PROTOCOL,
@@ -484,16 +499,21 @@ impl Session {
                 let event_tx = self.alloc_event_tx.clone();
                 self.allocations.insert(relay_family, command_tx);
                 self.workers.spawn(async move {
-                    if let Err(err) = alloc.run(command_rx, event_tx).await {
-                        log_failure!(
-                            WARN,
-                            "turn.tcp_allocation",
-                            &err,
-                            err.diagnostic_or("turn.allocation"),
-                            "TURN TCP relay stopped unexpectedly",
-                            family = relay_family.inner()
-                        );
-                    }
+                    let reason = match alloc.run(command_rx, event_tx).await {
+                        Ok(()) => "expired_or_closed",
+                        Err(err) => {
+                            log_failure!(
+                                WARN,
+                                "turn.tcp_allocation",
+                                &err,
+                                err.diagnostic_or("turn.allocation"),
+                                "TURN TCP relay stopped unexpectedly",
+                                family = relay_family.inner()
+                            );
+                            "error"
+                        }
+                    };
+                    obs_guard.close(reason);
                     relay_family
                 });
                 return Ok(response);
@@ -565,7 +585,9 @@ impl Session {
             allocation.five_tuple(),
             initial_expiry,
         );
-        let allocation = allocation.with_observability(alloc_obs);
+        let allocation = allocation
+            .with_observability(alloc_obs)
+            .with_peer_policy(self.engine.peer_policy());
 
         let (command_tx, command_rx) = mpsc::channel(256);
         let event_tx = self.alloc_event_tx.clone();

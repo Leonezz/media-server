@@ -220,6 +220,14 @@ pub enum TurnClientEvent {
         peer_addr: SocketAddr,
     },
     Closed,
+    ConnectFailed {
+        peer_addr: SocketAddr,
+        error: TurnClientError,
+    },
+    PermissionFailed {
+        peer_ip: IpAddr,
+        error: TurnClientError,
+    },
     Failed {
         error: TurnClientError,
     },
@@ -658,6 +666,14 @@ impl TurnClientEngine {
         };
 
         let operation = done.tag.operation();
+        let connect_peer = match done.tag {
+            TurnTxTag::Connect { peer_addr, .. } => Some(peer_addr),
+            _ => None,
+        };
+        let perm_ip = match done.tag {
+            TurnTxTag::CreatePermission { peer_ip, .. } => Some(peer_ip),
+            _ => None,
+        };
         let result = match done.response.message_class() {
             MessageClass::SuccessResponse => {
                 self.on_success_response(now, done.response, done.rtt, done.tag, &mut poll)
@@ -671,7 +687,11 @@ impl TurnClientEngine {
             if operation == TurnOperation::Allocate {
                 self.state = TurnClientState::Failed;
             }
-            poll.events.push(TurnClientEvent::Failed { error });
+            poll.events.push(match (connect_peer, perm_ip) {
+                (Some(peer_addr), _) => TurnClientEvent::ConnectFailed { peer_addr, error },
+                (_, Some(peer_ip)) => TurnClientEvent::PermissionFailed { peer_ip, error },
+                _ => TurnClientEvent::Failed { error },
+            });
         }
 
         poll
@@ -903,14 +923,24 @@ impl TurnClientEngine {
                     poll.transmits.push(transmit.bytes);
                 }
                 StunTxTimeoutEvent::TimedOut { tag, .. } => {
-                    if matches!(tag, TurnTxTag::Allocate { .. }) {
-                        self.state = TurnClientState::Failed;
+                    let error = TurnClientError::Timeout {
+                        operation: tag.operation(),
+                    };
+                    match tag {
+                        TurnTxTag::Allocate { .. } => {
+                            self.state = TurnClientState::Failed;
+                            poll.events.push(TurnClientEvent::Failed { error });
+                        }
+                        TurnTxTag::Connect { peer_addr, .. } => {
+                            poll.events
+                                .push(TurnClientEvent::ConnectFailed { peer_addr, error });
+                        }
+                        TurnTxTag::CreatePermission { peer_ip, .. } => {
+                            poll.events
+                                .push(TurnClientEvent::PermissionFailed { peer_ip, error });
+                        }
+                        _ => poll.events.push(TurnClientEvent::Failed { error }),
                     }
-                    poll.events.push(TurnClientEvent::Failed {
-                        error: TurnClientError::Timeout {
-                            operation: tag.operation(),
-                        },
-                    });
                 }
             }
         }

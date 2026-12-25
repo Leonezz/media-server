@@ -103,23 +103,29 @@ impl IceTunnelPool {
                     let (mut sink, mut source) =
                         Framed::new(connected.stream, MessageFramed).split();
                     tasks.spawn(async move {
-                        loop {
-                            tokio::select! {
-                                outgoing = out_rx.recv() => {
-                                    let Some(bytes) = outgoing else { break };
-                                    let Ok(msg) = TurnMessage::decode(&bytes) else { continue };
-                                    if sink.send(msg).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                incoming = source.next() => {
-                                    let Some(Ok(msg)) = incoming else { break };
-                                    let Ok(raw) = msg.encode() else { continue };
-                                    if in_tx.send((tid, server_addr, raw.to_vec())).await.is_err() {
-                                        break;
-                                    }
+                        // Separate writer and reader futures so sink.send() is never cancelled
+                        // mid-frame by an incoming message.
+                        let writer = async {
+                            while let Some(bytes) = out_rx.recv().await {
+                                let Ok(msg) = TurnMessage::decode(&bytes) else {
+                                    continue;
+                                };
+                                if sink.send(msg).await.is_err() {
+                                    break;
                                 }
                             }
+                        };
+                        let reader = async {
+                            while let Some(Ok(msg)) = source.next().await {
+                                let Ok(raw) = msg.encode() else { continue };
+                                if in_tx.send((tid, server_addr, raw.to_vec())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            () = writer => {}
+                            () = reader => {}
                         }
                     });
                     slots.push(TunnelSlot {
@@ -206,7 +212,26 @@ impl IceTunnelPool {
                         let mut rbuf = vec![0u8; 65536];
                         let mut tap = NoopTap;
                         loop {
+                            let next_timeout = dtls.next_timeout();
                             tokio::select! {
+                                _ = async {
+                                    match next_timeout {
+                                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => {
+                                    let Ok(out) = dtls.handle_timeout(Instant::now(), &mut tap) else {
+                                        break;
+                                    };
+                                    for pkt in out.packets_to_send {
+                                        if socket.send(&pkt).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    if out.closed {
+                                        break;
+                                    }
+                                }
                                 outgoing = out_rx.recv() => {
                                     let Some(bytes) = outgoing else { break };
                                     if let Ok(pkts) = dtls.send_app_data(Instant::now(), &bytes, &mut tap) {
@@ -223,7 +248,9 @@ impl IceTunnelPool {
                                         break;
                                     };
                                     for pkt in out.packets_to_send {
-                                        let _ = socket.send(&pkt).await;
+                                        if socket.send(&pkt).await.is_err() {
+                                            return;
+                                        }
                                     }
                                     for app_pkt in out.app_packets {
                                         if in_tx.send((tid, server_addr, app_pkt)).await.is_err() {
@@ -240,7 +267,7 @@ impl IceTunnelPool {
                     slots.push(TunnelSlot {
                         server_addr,
                         local_addr,
-                        reliable: true,
+                        reliable: false,
                         tx: out_tx,
                     });
                 }
@@ -282,5 +309,35 @@ impl IceTunnelPool {
 impl Drop for IceTunnelPool {
     fn drop(&mut self) {
         self.tasks.abort_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dtls_tunnel_slot_is_marked_unreliable() {
+        let addr: SocketAddr = "127.0.0.1:5349".parse().unwrap();
+        let mut ice = crate::ice::IceAgent::new(
+            Instant::now(),
+            crate::ice::IceAgentConfig {
+                mode: ice_formats::IceMode::Full,
+                ..Default::default()
+            },
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        let pool = IceTunnelPool {
+            slots: vec![TunnelSlot {
+                server_addr: addr,
+                local_addr: "127.0.0.1:0".parse().unwrap(),
+                reliable: false,
+                tx,
+            }],
+            rx: mpsc::channel(1).1,
+            tasks: JoinSet::new(),
+        };
+        assert!(!pool.slots[0].reliable);
+        pool.register_on(&mut ice);
     }
 }

@@ -580,8 +580,8 @@ async fn rtsps_sdes_srtp_tcp_udp_and_plain_udp_rejected() {
         if resp.starts_with("RTSP/1.0 200") {
             assert!(
                 resp.contains("a=crypto:1 AEAD_AES_128_GCM")
-                    && resp.contains("a=crypto:2 AES_CM_128_HMAC_SHA1_80"),
-                "missing SDES crypto offers in DESCRIBE SDP: {resp}"
+                    && !resp.contains("a=crypto:2 AES_CM_128_HMAC_SHA1_80"),
+                "expected single deterministic SDES crypto offer in DESCRIBE SDP: {resp}"
             );
             raw_stream = Some((tls, resp));
             break;
@@ -1122,6 +1122,7 @@ async fn stuns_turns_tls_dtls_and_rfc6062_relay_semantics() {
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
         Arc::new(TestTurnAuth),
     )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback)
     .with_dtls(pki.dtls_cert());
     let turn_dtls_task = tokio::spawn(turn_dtls_srv.from_udp(turn_udp_sock).serve(stop.clone()));
 
@@ -1164,6 +1165,7 @@ async fn stuns_turns_tls_dtls_and_rfc6062_relay_semantics() {
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
         Arc::new(TestTurnAuth),
     )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback)
     .with_tls(pki.acceptor(Vec::new()).await);
     let turn_tls_task = tokio::spawn(turn_tls_srv.from_tcp(turn_tcp_listener).serve(stop.clone()));
 
@@ -1268,6 +1270,7 @@ async fn webrtc_full_ice_relay_only_over_turns_tls_and_dtls() {
                 SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
                 Arc::new(TestTurnAuth),
             )
+            .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback)
             .with_dtls(pki.dtls_cert());
             tasks.start(|stop| srv.from_udp(sock).serve(stop));
             IceServerConfig::turn(format!("turns:{addr}?transport=udp"), "alice", "secret")
@@ -1280,6 +1283,7 @@ async fn webrtc_full_ice_relay_only_over_turns_tls_and_dtls() {
                 SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
                 Arc::new(TestTurnAuth),
             )
+            .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback)
             .with_tls(acceptor);
             tasks.start(|stop| srv.from_tcp(listener).serve(stop));
             IceServerConfig::turn(format!("turns:{addr}?transport=tcp"), "alice", "secret")

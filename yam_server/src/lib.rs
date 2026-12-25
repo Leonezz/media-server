@@ -74,6 +74,8 @@ struct Application {
     stop_protocols: CancellationToken,
     stop_center: CancellationToken,
     discovery: watch::Sender<ServerProtocolsInfo>,
+    cmaf_packager: Option<http_server::sessions::cmaf_packager::CmafPackagerManager>,
+    cert_rotations: Vec<tokio::task::AbortHandle>,
 }
 
 async fn bind_tcp(
@@ -205,6 +207,12 @@ fn withdraw(info: &mut ServerProtocolsInfo) {
 impl Drop for Application {
     fn drop(&mut self) {
         self.discovery.send_modify(withdraw);
+        for abort in &self.cert_rotations {
+            abort.abort();
+        }
+        if let Some(packager) = &self.cmaf_packager {
+            packager.shutdown();
+        }
         self.stop_protocols.cancel();
         self.stop_center.cancel();
     }
@@ -342,15 +350,14 @@ impl Application {
         };
 
         let webrtc = if config.webrtc_server.enable {
+            let mut webrtc_cfg = config.webrtc_server.config.clone();
+            webrtc_cfg.ice_tls = config.prepare_webrtc_ice_tls().await?;
             Some(
-                webrtc_server::server::WebRtcServer::new(
-                    config.webrtc_server.config.clone(),
-                    tx.clone(),
-                )
-                .with_observability(obs_hub.clone())
-                .prepare()
-                .await
-                .map_err(|error| AppError::service("WebRTC", "prepare", error))?,
+                webrtc_server::server::WebRtcServer::new(webrtc_cfg, tx.clone())
+                    .with_observability(obs_hub.clone())
+                    .prepare()
+                    .await
+                    .map_err(|error| AppError::service("WebRTC", "prepare", error))?,
             )
         } else {
             None
@@ -466,13 +473,36 @@ impl Application {
                 .map_err(|error| AppError::service("HTTPS", "prepare", error))
             })
             .transpose()?;
+        let shared_packager = (http_server.is_some() || https_server.is_some()).then(|| {
+            http_server::sessions::cmaf_packager::CmafPackagerManager::new(
+                config.cmaf_packager.clone(),
+            )
+        });
+        let shared_capacity = HttpServer::default_capacity();
         let mut app = Self {
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),
             stop_center: CancellationToken::new(),
             discovery,
+            cmaf_packager: shared_packager.clone(),
+            cert_rotations: Vec::new(),
         };
+        for acceptor in [&rtmps_tls, &rtsps_tls].into_iter().flatten() {
+            if let Some(handle) = acceptor
+                .resolver()
+                .spawn_ephemeral_rotation(app.stop_protocols.clone())
+            {
+                app.cert_rotations.push(handle.abort_handle());
+            }
+        }
+        if let Some((_, h3_resolver)) = &https_server
+            && let Some(handle) = h3_resolver
+                .clone()
+                .spawn_ephemeral_rotation(app.stop_protocols.clone())
+        {
+            app.cert_rotations.push(handle.abort_handle());
+        }
 
         let stop = app.stop_center.clone();
         startup.spawn(&mut app.center, "StreamCenter", async move {
@@ -592,7 +622,12 @@ impl Application {
         }
         if let Some(server) = http_server {
             let mut server = server
-                .with_cmaf_packager_config(config.cmaf_packager.clone())
+                .with_shared_cmaf_packager(
+                    shared_packager
+                        .clone()
+                        .expect("shared packager created when HTTP enabled"),
+                )
+                .with_capacity(shared_capacity.clone())
                 .with_playback(playback.clone())
                 .with_httpfmp4_config(config.httpfmp4_config)
                 .with_protocols_watch(endpoints.clone())
@@ -610,7 +645,12 @@ impl Application {
         }
         if let Some((server, h3_resolver)) = https_server {
             let mut server = server
-                .with_cmaf_packager_config(config.cmaf_packager)
+                .with_shared_cmaf_packager(
+                    shared_packager
+                        .clone()
+                        .expect("shared packager created when HTTPS enabled"),
+                )
+                .with_capacity(shared_capacity.clone())
                 .with_playback(playback)
                 .with_httpfmp4_config(config.httpfmp4_config)
                 .with_protocols_watch(endpoints)
@@ -625,7 +665,8 @@ impl Application {
                     h3_resolver,
                     server.context().clone(),
                 )
-                .map_err(|error| AppError::service("HTTP3", "prepare", error))?;
+                .map_err(|error| AppError::service("HTTP3", "prepare", error))?
+                .with_capacity(shared_capacity);
                 startup.spawn(
                     &mut app.protocols,
                     "HTTP3",
@@ -688,6 +729,9 @@ impl Application {
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         let protocol_deadline = deadline - SHUTDOWN_TIMEOUT / 5;
         self.stop_protocols.cancel();
+        if let Some(packager) = &self.cmaf_packager {
+            packager.shutdown();
+        }
         drain(
             &mut self.protocols,
             protocol_deadline,
@@ -695,6 +739,12 @@ impl Application {
             &mut result,
         )
         .await;
+        for abort in self.cert_rotations.drain(..) {
+            abort.abort();
+        }
+        if let Some(packager) = self.cmaf_packager.take() {
+            packager.shutdown_and_wait().await;
+        }
         self.stop_center.cancel();
         drain(&mut self.center, deadline, "center", &mut result).await;
 
@@ -958,6 +1008,8 @@ mod tests {
             stop_protocols: CancellationToken::new(),
             stop_center: CancellationToken::new(),
             discovery,
+            cmaf_packager: None,
+            cert_rotations: Vec::new(),
         };
         (app, read, info)
     }

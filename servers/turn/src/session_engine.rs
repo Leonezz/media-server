@@ -43,7 +43,7 @@ use turn_formats::{
 };
 
 use crate::{
-    allocation_engine::{DEFAULT_ALLOCATION_LIFETIME, MAX_ALLOCATION_LIFETIME},
+    allocation_engine::{DEFAULT_ALLOCATION_LIFETIME, MAX_ALLOCATION_LIFETIME, RelayPeerPolicy},
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
 };
@@ -137,6 +137,7 @@ pub struct TurnServerSessionEngine {
     // One successful Allocate per five-tuple. Keep the signed reply, never the key.
     allocate_reply: Option<StunMessage>,
     authenticated_username: Option<String>,
+    peer_policy: RelayPeerPolicy,
 }
 
 impl TurnServerSessionEngine {
@@ -147,7 +148,18 @@ impl TurnServerSessionEngine {
             allocated_transport: None,
             allocate_reply: None,
             authenticated_username: None,
+            peer_policy: RelayPeerPolicy::PublicOnly,
         }
+    }
+
+    pub fn with_peer_policy(mut self, policy: RelayPeerPolicy) -> Self {
+        self.peer_policy = policy;
+        self
+    }
+
+    #[inline]
+    pub fn peer_policy(&self) -> RelayPeerPolicy {
+        self.peer_policy
     }
 
     #[inline]
@@ -317,10 +329,16 @@ impl TurnServerSessionEngine {
         }
         let target = match (token, required, additional, even) {
             (Some(token), None, None, None) => AllocationTarget::Reserved(token),
-            (None, None, Some(extra), even)
-                if extra.family() == IPv6::ADDRESS_FAMILY
-                    && !even.is_some_and(|p| p.reserve_next_higher_port()) =>
-            {
+            (None, None, Some(extra), even) => {
+                if extra.family() != IPv4::ADDRESS_FAMILY && extra.family() != IPv6::ADDRESS_FAMILY
+                {
+                    return Err(TurnSessionError::UnsupportedAddressFamily(extra.family()));
+                }
+                if extra.family() != IPv6::ADDRESS_FAMILY
+                    || even.is_some_and(|p| p.reserve_next_higher_port())
+                {
+                    return Err(TurnSessionError::InvalidAllocate);
+                }
                 AllocationTarget::Dual {
                     even: even.is_some(),
                 }
@@ -329,6 +347,9 @@ impl TurnServerSessionEngine {
                 let family = family
                     .map(|item| item.family())
                     .unwrap_or(IPv4::ADDRESS_FAMILY);
+                if family != IPv4::ADDRESS_FAMILY && family != IPv6::ADDRESS_FAMILY {
+                    return Err(TurnSessionError::UnsupportedAddressFamily(family));
+                }
                 let ports = match even {
                     Some(p) if p.reserve_next_higher_port() => PortPolicy::EvenAndNext,
                     Some(_) => PortPolicy::Even,
@@ -452,6 +473,15 @@ impl TurnServerSessionEngine {
             .into());
         }
         let family = iana_formats::address_family::for_ip_address(&peer_ips[0]);
+        for &ip in &peer_ips {
+            if !self.peer_policy.check_ip(ip) {
+                return Err(TurnSessionError::Forbidden);
+            }
+            let ip_family = iana_formats::address_family::for_ip_address(&ip);
+            if ip_family != family {
+                return Err(TurnSessionError::PeerAddressFamilyNotMatch(ip_family));
+            }
+        }
         if !self.allocated_families.contains(&family) {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(family));
         }
@@ -494,6 +524,9 @@ impl TurnServerSessionEngine {
             })?
             .address();
 
+        if !self.peer_policy.check_addr(peer_addr) {
+            return Err(TurnSessionError::Forbidden);
+        }
         let family = iana_formats::address_family::for_address(&peer_addr);
         if !self.allocated_families.contains(&family) {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(family));
@@ -535,6 +568,9 @@ impl TurnServerSessionEngine {
             .transpose()?
             .ok_or(TurnSessionError::InvalidAllocate)?
             .address();
+        if !self.peer_policy.check_addr(peer_addr) {
+            return Err(TurnSessionError::Forbidden);
+        }
         let family = iana_formats::address_family::for_address(&peer_addr);
         if !self.allocated_families.contains(&family) {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(family));
@@ -579,7 +615,7 @@ impl TurnServerSessionEngine {
         };
         let peer = peer_addr.address();
         let family = iana_formats::address_family::for_address(&peer);
-        if !self.allocated_families.contains(&family) {
+        if !self.allocated_families.contains(&family) || !self.peer_policy.check_addr(peer) {
             return Ok(None);
         }
         Ok(Some(TurnSendPlan {
@@ -784,6 +820,76 @@ mod tests {
                 );
             }
             _ => panic!("expected 441 Wrong Credentials"),
+        }
+    }
+
+    #[test]
+    fn unknown_requested_address_family_returns_440_and_ssrf_returns_403() {
+        let mut engine = make_engine();
+        let unknown_req = StunMessage::request(methods::ALLOCATE, TransactionId::new_random())
+            .attr(&RequestedTransport::new(UDP::PROTOCOL))
+            .unwrap()
+            .attr(&RequestedAddressFamily::new(AddressFamily::from_wire(0x99)))
+            .unwrap()
+            .finish(Signing::default())
+            .unwrap();
+        let wire = unknown_req.encode().unwrap();
+        let decoded = StunMessage::decode(&wire).unwrap();
+        let err = match engine.prepare_allocate(&decoded) {
+            Err(e) => e,
+            Ok(_) => panic!("expected 440 UnsupportedAddressFamily"),
+        };
+        assert!(matches!(err, TurnSessionError::UnsupportedAddressFamily(_)));
+        let resp = err
+            .into_error_response(&decoded, Signing::fingerprint())
+            .unwrap();
+        assert_eq!(
+            resp.get_attr::<ErrorCode>().unwrap().unwrap().code,
+            turn_formats::error_codes::ADDRESS_FAMILY_NOT_SUPPORTED
+        );
+
+        let reply = StunMessage::success_response(&unknown_req)
+            .finish(Signing::default())
+            .unwrap();
+        engine.commit_allocate_with_transport(
+            Some("alice".into()),
+            TCP::PROTOCOL,
+            std::iter::once("93.184.216.10:49152".parse().unwrap()),
+            &reply,
+        );
+        for blocked in [
+            "127.0.0.1:80",
+            "169.254.169.254:80",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            let perm_req =
+                StunMessage::request(methods::CREATE_PERMISSION, TransactionId::new_random())
+                    .attr(&XorPeerAddress::new(addr))
+                    .unwrap()
+                    .finish(Signing::default())
+                    .unwrap();
+            assert!(matches!(
+                engine.prepare_create_permission(&perm_req),
+                Err(TurnSessionError::Forbidden)
+            ));
+            let conn_req = StunMessage::request(methods::CONNECT, TransactionId::new_random())
+                .attr(&XorPeerAddress::new(addr))
+                .unwrap()
+                .finish(Signing::default())
+                .unwrap();
+            assert!(matches!(
+                engine.prepare_connect(&conn_req),
+                Err(TurnSessionError::Forbidden)
+            ));
+            let send_ind = StunMessage::indication(methods::SEND, TransactionId::new_random())
+                .attr(&XorPeerAddress::new(addr))
+                .unwrap()
+                .attr(&Data::new(b"x".to_vec()))
+                .unwrap()
+                .finish(Signing::default())
+                .unwrap();
+            assert!(engine.prepare_send(&send_ind).unwrap().is_none());
         }
     }
 }

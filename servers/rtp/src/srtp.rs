@@ -109,6 +109,10 @@ pub enum SrtpError {
     Rollover,
     #[error("replayed packet")]
     Replay,
+    #[error("SRTP/SRTCP packet index exhausted; rekey required")]
+    KeyExhausted,
+    #[error("maximum tracked SRTP SSRCs ({limit}) exceeded")]
+    SsrcLimit { limit: usize },
     #[context]
     #[error("truncated RTP header")]
     Header,
@@ -134,6 +138,8 @@ impl Diagnostic for SrtpError {
             Self::Tag(_) => reason!("srtp.tag_length"),
             Self::Rollover => reason!("srtp.sequence"),
             Self::Replay => reason!("srtp.replay"),
+            Self::KeyExhausted => reason!("srtp.key_exhausted"),
+            Self::SsrcLimit { limit } => reason!("srtp.ssrc_limit", limit),
             Self::Header(_) => reason!("srtp.header"),
             Self::Truncated {
                 part,
@@ -158,6 +164,8 @@ const GCM_TAG_LEN: usize = 16;
 pub const MAX_RTP_TAG_LEN: usize = GCM_TAG_LEN;
 const SHA1_80_TAG_LEN: usize = 10;
 const SRTCP_E_FLAG: u32 = 0x8000_0000;
+/// Maximum number of distinct authenticated SSRCs tracked per `SrtpContext`.
+pub const MAX_TRACKED_SSRCS: usize = 64;
 
 /// Bidirectional SRTP/SRTCP cryptographic context for one media session or track.
 pub struct SrtpContextPair {
@@ -427,6 +435,12 @@ impl SrtpContext {
         self.profile.rtp_tag_len()
     }
 
+    /// Exact encrypted byte length for a plaintext RTP or RTCP packet of `plaintext_len`.
+    pub const fn protected_len(&self, plaintext_len: usize, is_rtcp: bool) -> usize {
+        let trailer = self.profile.rtp_tag_len() + if is_rtcp { 4 } else { 0 };
+        plaintext_len.saturating_add(trailer)
+    }
+
     pub fn from_master_key_salt(profile: SrtpProfile, master_key_salt: &[u8]) -> SrtpResult<Self> {
         let key_len = profile.key_len();
         let salt_len = profile.salt_len();
@@ -484,11 +498,18 @@ impl SrtpContext {
     pub fn protect_rtp(&mut self, rtp: &[u8]) -> SrtpResult<Vec<u8>> {
         let (header_len, seq, ssrc) = parse_rtp_header_meta(rtp)?;
 
-        let state = self.ssrc_states.entry(ssrc).or_default();
-        let roc = state.estimate_roc(seq).unwrap_or(state.roc);
-        state.update(seq, roc);
+        let roc = if let Some(state) = self.ssrc_states.get(&ssrc) {
+            state.estimate_roc(seq).ok_or(SrtpError::KeyExhausted)?
+        } else {
+            if self.ssrc_states.len() >= MAX_TRACKED_SSRCS {
+                return Err(SrtpError::SsrcLimit {
+                    limit: MAX_TRACKED_SSRCS,
+                });
+            }
+            0
+        };
 
-        match self.profile {
+        let protected = match self.profile {
             SrtpProfile::AeadAes128Gcm | SrtpProfile::AeadAes256Gcm => {
                 let nonce = build_gcm_srtp_nonce(&self.srtp_salt, ssrc, roc, seq);
                 let mut out = Vec::with_capacity(rtp.len() + GCM_TAG_LEN);
@@ -496,7 +517,7 @@ impl SrtpContext {
                 let (aad, payload) = out.split_at_mut(header_len);
                 let tag = self.srtp_gcm.encrypt(&nonce, aad, payload)?;
                 out.extend_from_slice(&tag);
-                Ok(out)
+                out
             }
             SrtpProfile::Aes128CmSha1_80 => {
                 let iv = build_ctr_srtp_iv(&self.srtp_salt, ssrc, roc, seq);
@@ -511,23 +532,30 @@ impl SrtpContext {
                 auth_input.extend_from_slice(&roc.to_be_bytes());
                 let full_tag = sha1_hmac(&self.srtp_auth_key, &auth_input);
                 out.extend_from_slice(&full_tag[..SHA1_80_TAG_LEN]);
-                Ok(out)
+                out
             }
-        }
+        };
+
+        self.ssrc_states.entry(ssrc).or_default().update(seq, roc);
+        Ok(protected)
     }
 
     /// Decrypt and authenticate an SRTP packet into plaintext RTP.
     pub fn unprotect_rtp(&mut self, srtp: &[u8]) -> SrtpResult<Vec<u8>> {
         let (header_len, seq, ssrc) = parse_rtp_header_meta(srtp)?;
 
-        let (roc, index) = {
-            let state = self.ssrc_states.entry(ssrc).or_default();
-            let roc = state.estimate_roc(seq).ok_or(SrtpError::Rollover)?;
-            let index = srtp_packet_index(roc, seq);
-            if !state.replay.check(index) {
-                return Err(SrtpError::Replay);
+        // Read-only lookup prior to length and authentication checks so unauthenticated
+        // packets can never grow `ssrc_states`.
+        let (roc, index) = match self.ssrc_states.get(&ssrc) {
+            Some(state) => {
+                let roc = state.estimate_roc(seq).ok_or(SrtpError::Rollover)?;
+                let index = srtp_packet_index(roc, seq);
+                if !state.replay.check(index) {
+                    return Err(SrtpError::Replay);
+                }
+                (roc, index)
             }
-            (roc, index)
+            None => (0, srtp_packet_index(0, seq)),
         };
 
         let plaintext = match self.profile {
@@ -576,6 +604,11 @@ impl SrtpContext {
             }
         };
 
+        if !self.ssrc_states.contains_key(&ssrc) && self.ssrc_states.len() >= MAX_TRACKED_SSRCS {
+            return Err(SrtpError::SsrcLimit {
+                limit: MAX_TRACKED_SSRCS,
+            });
+        }
         let state = self.ssrc_states.entry(ssrc).or_default();
         state.update(seq, roc);
         state.replay.update(index);
@@ -591,12 +624,16 @@ impl SrtpContext {
                 available: rtcp.len(),
             });
         }
+        // RFC 3711 §3.4: SRTCP index is a 31-bit unsigned integer (0..=0x7FFF_FFFF).
+        // Never wrap around to 0 and reuse nonces.
+        if self.srtcp_index >= SRTCP_E_FLAG {
+            return Err(SrtpError::KeyExhausted);
+        }
         let ssrc = u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]);
-        let index = self.srtcp_index & 0x7FFF_FFFF;
-        self.srtcp_index = self.srtcp_index.wrapping_add(1) & 0x7FFF_FFFF;
+        let index = self.srtcp_index;
         let e_and_index = (SRTCP_E_FLAG | index).to_be_bytes();
 
-        match self.profile {
+        let protected = match self.profile {
             SrtpProfile::AeadAes128Gcm | SrtpProfile::AeadAes256Gcm => {
                 let nonce = build_gcm_srtcp_nonce(&self.srtcp_salt, ssrc, index);
                 let mut aad = [0u8; 12];
@@ -608,7 +645,7 @@ impl SrtpContext {
                 let tag = self.srtcp_gcm.encrypt(&nonce, &aad, &mut out[8..])?;
                 out.extend_from_slice(&tag);
                 out.extend_from_slice(&e_and_index);
-                Ok(out)
+                out
             }
             SrtpProfile::Aes128CmSha1_80 => {
                 let iv = build_ctr_srtcp_iv(&self.srtcp_salt, ssrc, index);
@@ -621,9 +658,11 @@ impl SrtpContext {
 
                 let full_tag = sha1_hmac(&self.srtcp_auth_key, &out);
                 out.extend_from_slice(&full_tag[..SHA1_80_TAG_LEN]);
-                Ok(out)
+                out
             }
-        }
+        };
+        self.srtcp_index += 1;
+        Ok(protected)
     }
 
     /// Decrypt and authenticate an SRTCP packet into plaintext RTCP.
@@ -683,6 +722,13 @@ impl SrtpContext {
                     srtcp[..tag_start].to_vec()
                 };
 
+                if !self.srtcp_replay.contains_key(&ssrc)
+                    && self.srtcp_replay.len() >= MAX_TRACKED_SSRCS
+                {
+                    return Err(SrtpError::SsrcLimit {
+                        limit: MAX_TRACKED_SSRCS,
+                    });
+                }
                 self.srtcp_replay
                     .entry(ssrc)
                     .or_default()
@@ -730,6 +776,13 @@ impl SrtpContext {
                     cipher.apply_keystream(&mut out[8..]);
                 }
 
+                if !self.srtcp_replay.contains_key(&ssrc)
+                    && self.srtcp_replay.len() >= MAX_TRACKED_SSRCS
+                {
+                    return Err(SrtpError::SsrcLimit {
+                        limit: MAX_TRACKED_SSRCS,
+                    });
+                }
                 self.srtcp_replay
                     .entry(ssrc)
                     .or_default()
@@ -966,5 +1019,76 @@ mod tests {
         assert!(server.inbound.unprotect_rtp(&p_65535).is_err());
         assert!(server.inbound.unprotect_rtp(&p_0).is_err());
         assert!(server.inbound.unprotect_rtp(&p_1).is_err());
+    }
+
+    #[test]
+    fn unauthenticated_ssrcs_do_not_grow_state_and_authenticated_ssrcs_are_capped() {
+        let profile = SrtpProfile::AeadAes128Gcm;
+        let master: Vec<u8> = (0..profile.master_key_salt_len())
+            .map(|i| i as u8)
+            .collect();
+        let mut tx = SrtpContextPair::from_sdes_master(profile, &master).unwrap();
+        let mut rx = SrtpContextPair::from_sdes_master(profile, &master).unwrap();
+
+        // 1,000 forged packets with unique SSRCs must leave ssrc_states empty.
+        for ssrc in 1..=1000u32 {
+            let mut pkt = sample_rtp(1);
+            pkt[8..12].copy_from_slice(&ssrc.to_be_bytes());
+            pkt.extend_from_slice(&[0xaa; GCM_TAG_LEN]);
+            assert!(rx.inbound.unprotect_rtp(&pkt).is_err());
+        }
+        assert!(rx.inbound.ssrc_states.is_empty());
+
+        // Up to MAX_TRACKED_SSRCS valid authenticated SSRCs succeed; the next fails explicitly.
+        for ssrc in 1..=(MAX_TRACKED_SSRCS as u32) {
+            let mut pkt = sample_rtp(1);
+            pkt[8..12].copy_from_slice(&ssrc.to_be_bytes());
+            let srtp = tx.outbound.protect_rtp(&pkt).unwrap();
+            assert_eq!(rx.inbound.unprotect_rtp(&srtp).unwrap(), pkt);
+        }
+        assert_eq!(rx.inbound.ssrc_states.len(), MAX_TRACKED_SSRCS);
+
+        let mut extra_pkt = sample_rtp(1);
+        extra_pkt[8..12].copy_from_slice(&((MAX_TRACKED_SSRCS as u32) + 1).to_be_bytes());
+        assert!(matches!(
+            tx.outbound.protect_rtp(&extra_pkt),
+            Err(SrtpError::SsrcLimit {
+                limit: MAX_TRACKED_SSRCS
+            })
+        ));
+    }
+
+    #[test]
+    fn outbound_srtp_roc_and_srtcp_index_exhaustion_never_wrap() {
+        let profile = SrtpProfile::AeadAes128Gcm;
+        let master: Vec<u8> = (0..profile.master_key_salt_len())
+            .map(|i| i as u8)
+            .collect();
+        let mut tx = SrtpContextPair::from_sdes_master(profile, &master).unwrap();
+
+        // Force SRTP sender state to final 48-bit index (roc = u32::MAX, seq = 65535).
+        let rtp = sample_rtp(0);
+        let ssrc = u32::from_be_bytes([rtp[8], rtp[9], rtp[10], rtp[11]]);
+        tx.outbound.ssrc_states.insert(
+            ssrc,
+            SsrcState {
+                initialized: true,
+                roc: u32::MAX,
+                s_l: u16::MAX,
+                replay: ReplayWindow::default(),
+            },
+        );
+        assert!(matches!(
+            tx.outbound.protect_rtp(&rtp),
+            Err(SrtpError::KeyExhausted)
+        ));
+
+        // Force SRTCP index to 0x8000_0000 (31-bit space exhausted).
+        tx.outbound.srtcp_index = SRTCP_E_FLAG;
+        assert!(matches!(
+            tx.outbound.protect_rtcp(&sample_rtcp()),
+            Err(SrtpError::KeyExhausted)
+        ));
+        assert_eq!(tx.outbound.srtcp_index, SRTCP_E_FLAG);
     }
 }

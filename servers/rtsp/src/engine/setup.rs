@@ -396,22 +396,14 @@ pub fn build_describe_sdp_with_options(
         })
 }
 
-fn attach_sdes_crypto_offers(builder: SdpMediaBuilder) -> SdpMediaBuilder {
+pub(super) fn attach_sdes_crypto_offers(builder: SdpMediaBuilder) -> SdpMediaBuilder {
     let mut gcm_key = vec![0u8; SrtpProfile::AeadAes128Gcm.master_key_salt_len()];
     random_fill(&mut gcm_key);
-    let mut ctr_key = vec![0u8; SrtpProfile::Aes128CmSha1_80.master_key_salt_len()];
-    random_fill(&mut ctr_key);
-    builder
-        .attribute(SDPAttribute::Crypto(SdpCryptoAttribute::new(
-            1,
-            SrtpProfile::AeadAes128Gcm.sdes_suite_name(),
-            gcm_key,
-        )))
-        .attribute(SDPAttribute::Crypto(SdpCryptoAttribute::new(
-            2,
-            SrtpProfile::Aes128CmSha1_80.sdes_suite_name(),
-            ctr_key,
-        )))
+    builder.attribute(SDPAttribute::Crypto(SdpCryptoAttribute::new(
+        1,
+        SrtpProfile::AeadAes128Gcm.sdes_suite_name(),
+        gcm_key,
+    )))
 }
 
 fn select_supported_sdes_crypto(media: &SDPMediaDescription) -> Option<(SrtpProfile, Vec<u8>)> {

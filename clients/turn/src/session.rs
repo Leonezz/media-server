@@ -101,6 +101,7 @@ enum ControlIo {
     Dtls {
         socket: UdpSocket,
         dtls: Box<ClientDtlsEndpoint>,
+        pending_rx: VecDeque<Vec<u8>>,
     },
     Stream(Framed<TransportStream, MessageFramed>),
 }
@@ -121,7 +122,7 @@ impl ControlIo {
                         frame!("turn.control_send", bytes = bytes.len()).with_reason(e.diagnostic())
                     })?;
             }
-            Self::Dtls { socket, dtls } => {
+            Self::Dtls { socket, dtls, .. } => {
                 for pkt in dtls.send_app_data(Instant::now(), bytes, tap)? {
                     socket.send(&pkt).await.ctx(TurnClientError::Io, |e| {
                         frame!("turn.dtls_send", bytes = pkt.len()).with_reason(e.diagnostic())
@@ -151,7 +152,14 @@ impl ControlIo {
                 })?;
                 Ok((src, buf[..n].to_vec()))
             }
-            Self::Dtls { socket, dtls } => loop {
+            Self::Dtls {
+                socket,
+                dtls,
+                pending_rx,
+            } => loop {
+                if let Some(pkt) = pending_rx.pop_front() {
+                    return Ok((server_addr, pkt));
+                }
                 let n = socket.recv(buf).await.ctx(TurnClientError::Io, |e| {
                     frame!("turn.dtls_receive").with_reason(e.diagnostic())
                 })?;
@@ -159,7 +167,8 @@ impl ControlIo {
                 for pkt in out.packets_to_send {
                     let _ = socket.send(&pkt).await;
                 }
-                if let Some(pkt) = out.app_packets.into_iter().next() {
+                pending_rx.extend(out.app_packets);
+                if let Some(pkt) = pending_rx.pop_front() {
                     return Ok((server_addr, pkt));
                 }
                 if out.closed {
@@ -535,6 +544,7 @@ impl<T: WireTap> TurnClientSession<T> {
                 ControlIo::Dtls {
                     socket,
                     dtls: Box::new(dtls),
+                    pending_rx: VecDeque::new(),
                 }
             }
             TurnControlTransport::Tcp | TurnControlTransport::Tls => {
@@ -892,33 +902,28 @@ impl<T: WireTap> TurnClientSession<T> {
                     }
                 }
                 TurnClientEvent::Closed => return Ok(true),
-                TurnClientEvent::Failed { error } => {
-                    if let TurnClientError::Rejected {
-                        operation: TurnOperation::Connect,
-                        ..
-                    }
-                    | TurnClientError::Timeout {
-                        operation: TurnOperation::Connect,
-                    } = error
-                        && let Some((_, reply)) = self.pending_connects.pop_front()
-                    {
-                        let _ = reply.send(Err(error));
-                        continue;
-                    }
-                    if let TurnClientError::Rejected {
-                        operation: TurnOperation::CreatePermission,
-                        ..
-                    }
-                    | TurnClientError::Timeout {
-                        operation: TurnOperation::CreatePermission,
-                    } = error
-                        && let Some((_, reply)) = self.pending_perms.pop_front()
+                TurnClientEvent::ConnectFailed { peer_addr, error } => {
+                    if let Some(pos) = self
+                        .pending_connects
+                        .iter()
+                        .position(|(addr, _)| *addr == peer_addr)
+                        && let Some((_, reply)) = self.pending_connects.remove(pos)
                     {
                         let _ = reply.send(Err(error));
                         continue;
                     }
                     return Err(error);
                 }
+                TurnClientEvent::PermissionFailed { peer_ip, error } => {
+                    if let Some(pos) = self.pending_perms.iter().position(|(ip, _)| *ip == peer_ip)
+                        && let Some((_, reply)) = self.pending_perms.remove(pos)
+                    {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                    return Err(error);
+                }
+                TurnClientEvent::Failed { error } => return Err(error),
                 _ => {}
             }
         }
@@ -1132,5 +1137,70 @@ mod tests {
             };
             assert!(matches!(err, TurnClientError::InvalidTimeout), "{err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_connect_and_permission_failures_route_to_exact_caller() {
+        let server_addr: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let peer_a: SocketAddr = "93.184.216.1:4000".parse().unwrap();
+        let peer_b: SocketAddr = "93.184.216.2:4000".parse().unwrap();
+        let (tx_a, mut rx_a) = oneshot::channel();
+        let (tx_b, rx_b) = oneshot::channel();
+        let (p_tx_a, mut p_rx_a) = oneshot::channel();
+        let (p_tx_b, p_rx_b) = oneshot::channel();
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (inbound_tx, _inbound_rx) = mpsc::channel(4);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut session = TurnClientSession {
+            control: ControlIo::Udp(sock),
+            engine: TurnClientEngine::new(TurnClientConfig::new(server_addr, "u", "p")),
+            cmd_rx,
+            inbound_tx,
+            attempts_tx: None,
+            pending_connects: VecDeque::from([(peer_a, tx_a), (peer_b, tx_b)]),
+            pending_perms: VecDeque::from([(peer_a.ip(), p_tx_a), (peer_b.ip(), p_tx_b)]),
+            realm_nonce: Arc::new(Mutex::new((None, None))),
+            tap: NoopTap,
+            obs: TurnClientObs::noop(),
+            seq: TapSequencer::new(),
+            dropped: FailureCount::default(),
+        };
+        drop(cmd_tx);
+
+        // Out-of-order failure for peer_b must NOT reply to peer_a.
+        let poll = TurnClientPoll {
+            events: vec![
+                TurnClientEvent::ConnectFailed {
+                    peer_addr: peer_b,
+                    error: TurnClientError::Rejected {
+                        operation: TurnOperation::Connect,
+                        status: 403,
+                    },
+                },
+                TurnClientEvent::PermissionFailed {
+                    peer_ip: peer_b.ip(),
+                    error: TurnClientError::Rejected {
+                        operation: TurnOperation::CreatePermission,
+                        status: 403,
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        session
+            .dispatch_poll(Instant::now(), server_addr, poll)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx_b.await.unwrap(),
+            Err(TurnClientError::Rejected { status: 403, .. })
+        ));
+        assert!(rx_a.try_recv().is_err());
+        assert!(matches!(
+            p_rx_b.await.unwrap(),
+            Err(TurnClientError::Rejected { status: 403, .. })
+        ));
+        assert!(p_rx_a.try_recv().is_err());
     }
 }

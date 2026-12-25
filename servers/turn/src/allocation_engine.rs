@@ -20,12 +20,99 @@ use crate::{
 
 pub const DEFAULT_ALLOCATION_LIFETIME: Duration = Duration::from_mins(10);
 pub const MAX_ALLOCATION_LIFETIME: Duration = Duration::from_mins(60);
+/// Maximum number of distinct peer IP permissions tracked per TURN allocation.
+pub const MAX_PERMISSIONS_PER_ALLOCATION: usize = 64;
+
+/// SSRF guard controlling which peer addresses a TURN relay may permit, bind,
+/// connect to, send to, or accept connections/datagrams from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RelayPeerPolicy {
+    /// Production default: permit only globally routable unicast peer addresses.
+    #[default]
+    PublicOnly,
+    /// Explicit override (for tests or strictly local loopback deployments) that
+    /// allows loopback peers while still rejecting port 0, unspecified, broadcast,
+    /// multicast, private, link-local, CGNAT, ULA, documentation, benchmark, and reserved ranges.
+    AllowLoopback,
+}
+
+impl RelayPeerPolicy {
+    /// Check whether `ip` is permitted as a relay peer IP (e.g., `CREATE-PERMISSION`,
+    /// where RFC 8656 allows port 0 in `XOR-PEER-ADDRESS`).
+    pub fn check_ip(self, ip: IpAddr) -> bool {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                // Unconditionally reject unspecified / "this network" (0.0.0.0/8),
+                // multicast (224.0.0.0/4), reserved/broadcast (240.0.0.0/4),
+                // IETF protocol assignments (192.0.0.0/24), documentation (TEST-NET-1/2/3),
+                // and benchmarking (198.18.0.0/15).
+                if o[0] == 0
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || o[0] >= 240
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                    || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                    || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                    || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                    || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                {
+                    return false;
+                }
+                if v4.is_loopback() {
+                    return self == Self::AllowLoopback;
+                }
+                // Reject link-local (169.254.0.0/16), RFC 1918 private, and RFC 6598 CGNAT (100.64.0.0/10).
+                if v4.is_link_local()
+                    || v4.is_private()
+                    || (o[0] == 100 && (64..=127).contains(&o[1]))
+                {
+                    return false;
+                }
+                true
+            }
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                // Unconditionally reject unspecified (::), multicast (ff00::/8),
+                // documentation (2001:db8::/32), benchmarking (2001:2::/48),
+                // discard-only (100::/64), and deprecated site-local (fec0::/10).
+                if v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (s[0] == 0x2001 && s[1] == 0x0db8)
+                    || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+                    || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                    || (s[0] & 0xffc0) == 0xfec0
+                {
+                    return false;
+                }
+                if v6.is_loopback() {
+                    return self == Self::AllowLoopback;
+                }
+                // Reject deprecated IPv4-compatible IPv6 (::/96).
+                if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+                    return false;
+                }
+                // Reject link-local (fe80::/10) and RFC 4193 ULA (fc00::/7).
+                if v6.is_unicast_link_local() || v6.is_unique_local() {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    /// Check whether `addr` is permitted as a relay peer endpoint (rejects `port == 0`).
+    pub fn check_addr(self, addr: SocketAddr) -> bool {
+        addr.port() != 0 && self.check_ip(addr.ip())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TurnAllocationEngine {
     relayed_addr: SocketAddr,
     expiry: Instant,
     max_lifetime: Duration,
+    peer_policy: RelayPeerPolicy,
     permissions: HashMap<IpAddr, Permission>,
     channel_bindings: HashMap<u16, ChannelBinding>,
 }
@@ -36,9 +123,19 @@ impl TurnAllocationEngine {
             relayed_addr,
             expiry,
             max_lifetime: MAX_ALLOCATION_LIFETIME,
+            peer_policy: RelayPeerPolicy::PublicOnly,
             permissions: HashMap::new(),
             channel_bindings: HashMap::new(),
         }
+    }
+
+    pub fn with_peer_policy(mut self, policy: RelayPeerPolicy) -> Self {
+        self.peer_policy = policy;
+        self
+    }
+
+    pub fn peer_policy(&self) -> RelayPeerPolicy {
+        self.peer_policy
     }
 
     pub fn relayed_addr(&self) -> SocketAddr {
@@ -89,11 +186,22 @@ impl TurnAllocationEngine {
         peer_ips: &[IpAddr],
     ) -> TurnSessionResult<()> {
         let relay_family = iana_formats::address_family::for_address(&self.relayed_addr);
+        self.prune_expired(now);
+        let mut new_ips = std::collections::HashSet::new();
         for &ip in peer_ips {
             let peer_family = iana_formats::address_family::for_ip_address(&ip);
             if peer_family != relay_family {
                 return Err(TurnSessionError::PeerAddressFamilyNotMatch(peer_family));
             }
+            if !self.peer_policy.check_ip(ip) {
+                return Err(TurnSessionError::Forbidden);
+            }
+            if !self.permissions.contains_key(&ip) {
+                new_ips.insert(ip);
+            }
+        }
+        if self.permissions.len().saturating_add(new_ips.len()) > MAX_PERMISSIONS_PER_ALLOCATION {
+            return Err(TurnSessionError::InsufficientCapacity);
         }
         let exp = now + PERMISSION_LIFETIME;
         for &ip in peer_ips {
@@ -124,9 +232,18 @@ impl TurnAllocationEngine {
         if peer_family != relay_family {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(peer_family));
         }
+        if !self.peer_policy.check_addr(peer_addr) {
+            return Err(TurnSessionError::Forbidden);
+        }
 
         // Purge expired bindings before checking uniqueness
         self.prune_expired(now);
+
+        if !self.permissions.contains_key(&peer_addr.ip())
+            && self.permissions.len() >= MAX_PERMISSIONS_PER_ALLOCATION
+        {
+            return Err(TurnSessionError::InsufficientCapacity);
+        }
 
         if let Some(existing) = self.channel_bindings.get(&channel_number)
             && existing.peer() != peer_addr
@@ -162,9 +279,16 @@ impl TurnAllocationEngine {
 
     /// Check if client `SEND Indication` to `peer_addr` is permitted.
     pub fn is_peer_permitted(&self, now: Instant, peer_ip: IpAddr) -> bool {
-        self.permissions
-            .get(&peer_ip)
-            .is_some_and(|p| !p.expired_at(now))
+        self.peer_policy.check_ip(peer_ip)
+            && self
+                .permissions
+                .get(&peer_ip)
+                .is_some_and(|p| !p.expired_at(now))
+    }
+
+    /// Check if a concrete peer `SocketAddr` is permitted by both policy and active IP permission.
+    pub fn is_peer_addr_permitted(&self, now: Instant, peer_addr: SocketAddr) -> bool {
+        self.peer_policy.check_addr(peer_addr) && self.is_peer_permitted(now, peer_addr.ip())
     }
 
     /// Resolve an outbound `ChannelData` packet's target `SocketAddr` if bound and unexpired.
@@ -177,7 +301,8 @@ impl TurnAllocationEngine {
         if binding.expired_at(now) {
             return None;
         }
-        Some(binding.peer())
+        let peer = binding.peer();
+        self.peer_policy.check_addr(peer).then_some(peer)
     }
 
     /// Classify an inbound UDP datagram arriving on the relayed address from `peer_addr`.
@@ -190,7 +315,7 @@ impl TurnAllocationEngine {
         now: Instant,
         peer_addr: SocketAddr,
     ) -> Option<Option<u16>> {
-        if !self.is_peer_permitted(now, peer_addr.ip()) {
+        if !self.is_peer_addr_permitted(now, peer_addr) {
             return None;
         }
         let chan = self
@@ -234,8 +359,8 @@ mod tests {
     #[test]
     fn test_allocation_engine_permissions_channels_and_pruning() {
         let t0 = Instant::now();
-        let relay: SocketAddr = "203.0.113.10:50000".parse().unwrap();
-        let peer: SocketAddr = "198.51.100.20:60000".parse().unwrap();
+        let relay: SocketAddr = "93.184.216.10:50000".parse().unwrap();
+        let peer: SocketAddr = "93.184.216.20:60000".parse().unwrap();
         let mut eng = TurnAllocationEngine::new(relay, t0 + DEFAULT_ALLOCATION_LIFETIME);
 
         // Unauthorized peer dropped initially
@@ -264,5 +389,73 @@ mod tests {
             Duration::ZERO
         );
         assert!(eng.is_expired(t_after_perm));
+    }
+
+    #[test]
+    fn relay_peer_policy_blocks_ssrf_ranges_and_mapped_ipv6() {
+        let public = RelayPeerPolicy::PublicOnly;
+        let allow_lo = RelayPeerPolicy::AllowLoopback;
+
+        for blocked in [
+            "0.0.0.0:443",
+            "0.1.2.3:443",
+            "93.184.216.34:0",
+            "255.255.255.255:443",
+            "224.0.0.1:443",
+            "240.0.0.1:443",
+            "192.0.0.1:443",
+            "192.0.2.1:443",
+            "198.51.100.1:443",
+            "203.0.113.1:443",
+            "198.18.0.1:443",
+            "169.254.169.254:80",
+            "10.0.0.1:80",
+            "172.16.0.1:80",
+            "192.168.1.1:80",
+            "100.64.0.1:80",
+            "[::]:443",
+            "[::ffff:169.254.169.254]:80",
+            "[::ffff:10.0.0.1]:80",
+            "[fe80::1]:443",
+            "[fc00::1]:443",
+            "[fd12::1]:443",
+            "[2001:db8::1]:443",
+            "[ff02::1]:443",
+        ] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            assert!(!public.check_addr(addr), "PublicOnly allowed {addr}");
+            assert!(!allow_lo.check_addr(addr), "AllowLoopback allowed {addr}");
+        }
+
+        for loopback in ["127.0.0.1:8080", "[::1]:8080", "[::ffff:127.0.0.1]:8080"] {
+            let addr: SocketAddr = loopback.parse().unwrap();
+            assert!(!public.check_addr(addr), "PublicOnly allowed {addr}");
+            assert!(allow_lo.check_addr(addr), "AllowLoopback rejected {addr}");
+        }
+
+        assert!(public.check_addr("93.184.216.34:443".parse().unwrap()));
+        assert!(public.check_addr("[2606:2800:220:1:248:1893:25c8:1946]:443".parse().unwrap()));
+        // Port 0 allowed for IP-only checks (CREATE-PERMISSION).
+        assert!(public.check_ip("93.184.216.34".parse().unwrap()));
+        assert!(!public.check_ip("::ffff:127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn permissions_table_is_bounded_atomically() {
+        let t0 = Instant::now();
+        let relay: SocketAddr = "93.184.216.10:50000".parse().unwrap();
+        let mut eng = TurnAllocationEngine::new(relay, t0 + DEFAULT_ALLOCATION_LIFETIME);
+        for i in 1..=(MAX_PERMISSIONS_PER_ALLOCATION as u8) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 200, i));
+            eng.create_permissions(t0, &[ip]).unwrap();
+        }
+        assert_eq!(eng.permissions().len(), MAX_PERMISSIONS_PER_ALLOCATION);
+        let overflow_ip = IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 201, 1));
+        assert!(matches!(
+            eng.create_permissions(t0, &[overflow_ip]),
+            Err(TurnSessionError::InsufficientCapacity)
+        ));
+        assert_eq!(eng.permissions().len(), MAX_PERMISSIONS_PER_ALLOCATION);
+        assert!(!eng.is_peer_permitted(t0, overflow_ip));
     }
 }

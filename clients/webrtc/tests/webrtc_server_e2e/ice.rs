@@ -113,7 +113,8 @@ pub(super) async fn turn_relay_and_tcp() {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
         Arc::new(TurnLongTermAuth),
-    );
+    )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback);
 
     let turn_cfg = IceServerConfig::turn(format!("turn:{turn_addr}"), "alice", "turnpass");
     let mut env = TestWebRtcEnv::start(IceMode::Full, true, vec![turn_cfg], None).await;

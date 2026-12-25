@@ -19,14 +19,13 @@ pub async fn app_run(config: AppConfig, shutdown: CancellationToken) -> Result<(
     let tls_enabled = matches!(cert_source, CertificateSource::Pem(_));
     if tls_enabled {
         let acceptor = ServerTlsConfig::new(cert_source)
+            .with_alpn(vec![b"stun.nat-discovery".to_vec()])
             .with_san_names(vec!["localhost".to_owned()])
             .prepare()
             .await?;
         match config.protocol {
             Protocol::Tcp => server = server.with_tls(acceptor),
-            Protocol::Udp => {
-                server = server.with_dtls(acceptor.resolver().current_dtls_certificate()?)
-            }
+            Protocol::Udp => server = server.with_dtls_resolver(acceptor.resolver().clone()),
         }
     }
     let server = server.bind().await.ctx(AppError::Bind, |_| {

@@ -166,9 +166,7 @@ impl RtspClientEngine {
         let setup_url = track.setup_url.clone();
         let use_srtp = match self.config.srtp {
             RtspSrtpPolicy::Disabled => false,
-            RtspSrtpPolicy::PreferOnTls => {
-                self.role == DialogRole::Play && self.target.is_tls && track.crypto.is_some()
-            }
+            RtspSrtpPolicy::PreferOnTls => self.target.is_tls && track.crypto.is_some(),
             RtspSrtpPolicy::Required => {
                 if !self.target.is_tls || track.crypto.is_none() {
                     return Err(RtspClientError::UnsupportedTransport {

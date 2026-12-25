@@ -645,7 +645,8 @@ async fn turn_command_verifies_allocation_and_udp_echo() {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
         Arc::new(TestTurnAuth),
-    );
+    )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback);
     let stop = CancellationToken::new();
     let srv_task = tokio::spawn(turn_srv.from_udp(turn_sock).serve(stop.clone()));
 
@@ -728,6 +729,7 @@ async fn e2e_turn_tls_dtls_and_rfc6062_command() {
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
         Arc::new(TestTurnAuth),
     )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback)
     .with_dtls(dtls_cert);
     let dtls_task = tokio::spawn(dtls_srv.from_udp(dtls_sock).serve(stop.clone()));
 
@@ -738,6 +740,7 @@ async fn e2e_turn_tls_dtls_and_rfc6062_command() {
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
         Arc::new(TestTurnAuth),
     )
+    .with_peer_policy(turn_server::allocation_engine::RelayPeerPolicy::AllowLoopback)
     .with_tls(acceptor);
     let tls_task = tokio::spawn(tls_srv.from_tcp(tls_listener).serve(stop.clone()));
 

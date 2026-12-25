@@ -40,7 +40,9 @@ pub(super) struct TurnClientSlot {
 impl IcePoll {
     fn turn_result(&mut self, relay: usize, event: TurnClientEvent) {
         let error = match event {
-            TurnClientEvent::Failed { error } => error,
+            TurnClientEvent::Failed { error }
+            | TurnClientEvent::ConnectFailed { error, .. }
+            | TurnClientEvent::PermissionFailed { error, .. } => error,
             TurnClientEvent::Closed => TurnClientError::Closed,
             _ => return,
         };

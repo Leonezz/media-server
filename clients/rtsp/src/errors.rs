@@ -89,6 +89,10 @@ pub enum RtspClientError {
     #[error("rtp session error: {0}")]
     RtpSession(#[from] RtpSessionError),
 
+    #[context(from = rtp_session::srtp::SrtpError, diagnostic)]
+    #[error("SRTP processing failed")]
+    Srtp,
+
     #[error("rtp adapter error: {0}")]
     RtpAdapter(#[from] RtpAdapterError),
 
@@ -168,6 +172,7 @@ impl Diagnostic for RtspClientError {
             Self::Teardown(_) => reason!("rtsp.teardown"),
             Self::RtpFormat(e) => return e.diagnostic(),
             Self::RtpSession(e) => return e.diagnostic(),
+            Self::Srtp(e) => e.diagnostic_or("rtsp.srtp"),
             Self::RtpAdapter(e) => return e.diagnostic(),
             Self::Protocol(_) => reason!("rtsp.protocol"),
             Self::UnexpectedStatus { status, method } => {

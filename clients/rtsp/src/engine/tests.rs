@@ -1220,3 +1220,42 @@ fn unrepresentable_write_and_session_timeouts_do_not_panic() {
     assert_eq!(engine.poll_timeout(), None);
     assert_eq!(engine.handle_timeout(now, 1.0, &mut tap).unwrap(), None);
 }
+
+#[test]
+fn publish_prefer_on_tls_negotiates_savpf_with_sdes() {
+    let now = Instant::now();
+    let tracks = RtspPublishTracks::new(Some(VideoConfig::Vp8(Vp8VideoConfig::default())), None);
+    let mut engine = RtspClientEngine::new_publish(
+        RtspTargetUrl::parse("rtsps://127.0.0.1:322/live/secure").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        &tracks,
+        RtspClientEngineConfig {
+            srtp: RtspSrtpPolicy::PreferOnTls,
+            send_options: false,
+            ..Default::default()
+        },
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    )
+    .unwrap();
+    let sdp = &engine.presentation().unwrap().sdp_text;
+    assert!(sdp.contains("RTP/SAVPF"), "{sdp}");
+    assert!(sdp.contains("a=crypto:1 AEAD_AES_128_GCM"), "{sdp}");
+
+    let mut tap = MemoryTap::new();
+    engine.step(now, &mut tap).unwrap();
+    let _announce = drain_client_messages(&mut engine, now);
+    let ok = RtspResponse::builder(RtspStatus::OK)
+        .header(RtspHeader::CSeq, "1")
+        .unwrap()
+        .build()
+        .unwrap();
+    engine.feed_inbound(now, &encode_server_msg(RtspMessage::Response(ok)));
+    engine.step(now, &mut tap).unwrap();
+    let reqs = drain_client_messages(&mut engine, now);
+    let RtspMessage::Request(setup) = &reqs[0] else {
+        panic!("expected SETUP request");
+    };
+    let transport = setup.headers().get_unique(RtspHeader::Transport).unwrap();
+    assert!(transport.contains("RTP/SAVPF/TCP"), "{transport}");
+}

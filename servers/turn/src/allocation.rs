@@ -25,7 +25,7 @@ use turn_formats::channel_data::ChannelData;
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::{
-    allocation_engine::TurnAllocationEngine,
+    allocation_engine::{RelayPeerPolicy, TurnAllocationEngine},
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
     obs::TurnAllocationObs,
@@ -205,6 +205,11 @@ impl Allocation {
         self
     }
 
+    pub fn with_peer_policy(mut self, policy: RelayPeerPolicy) -> Self {
+        self.engine = self.engine.with_peer_policy(policy);
+        self
+    }
+
     pub fn five_tuple(&self) -> &FiveTuple {
         &self.fivetuple
     }
@@ -302,7 +307,7 @@ impl Allocation {
                             data,
                             require_no_fragment: _require_no_fragment,
                         } => {
-                            if !self.engine.is_peer_permitted(now, peer_addr.ip()) {
+                            if !self.engine.is_peer_addr_permitted(now, peer_addr) {
                                 self.obs.on_unauthorized_peer(peer_addr);
                                 continue;
                             }

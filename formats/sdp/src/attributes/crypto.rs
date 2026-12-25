@@ -85,31 +85,35 @@ impl SdpCryptoAttribute {
         c.record_str(f.suite, suite_str);
         c.record_str(f.ws2, &rest1[suite_str.len()..suite_str.len() + 1]);
 
-        let key_param = rest2.split(' ').next().unwrap_or(rest2);
-        let Some((method, b64_and_tail)) = key_param.split_once(':') else {
+        let Some((method, b64_and_tail)) = rest2.split_once(':') else {
             return Err(SDPError::InvalidAttributeLine("crypto.key_method"));
         };
         c.record_str(f.key_method, method);
-        c.record_str(f.colon, &key_param[method.len()..method.len() + 1]);
+        c.record_str(f.colon, &rest2[method.len()..method.len() + 1]);
         if !method.eq_ignore_ascii_case("inline") {
             return Err(SDPError::InvalidAttributeLine("crypto.key_method"));
         }
-        // Optional lifetime/MKI parameters separated by '|' are not currently accepted; fail closed.
-        if b64_and_tail.contains('|') {
+        // Fail closed on trailing whitespace, unsupported RFC 4568 session parameters,
+        // or lifetime/MKI suffixes ('|') without leaving unread cursor bytes.
+        if let Some(bad_idx) = b64_and_tail.find(|ch: char| ch.is_ascii_whitespace() || ch == '|') {
+            let valid_prefix = &b64_and_tail[..bad_idx];
+            if !valid_prefix.is_empty() {
+                c.record_str(f.inline_key_b64, valid_prefix);
+            }
             return Err(SDPError::InvalidAttributeLine("crypto.key_params"));
         }
         // Do not echo raw key material in errors or inspect labels.
         let key_salt = c
             .try_map_str(f.inline_key_b64, b64_and_tail, |b64| {
+                if b64.is_empty() {
+                    return Err(SDPError::InvalidAttributeLine("crypto.inline_key"));
+                }
                 STANDARD
                     .decode(b64)
                     .map(RedactedKey)
                     .map_err(|_| SDPError::InvalidAttributeLine("crypto.inline_key"))
             })?
             .0;
-        if key_salt.is_empty() {
-            return Err(SDPError::InvalidAttributeLine("crypto.inline_key"));
-        }
         Ok(Self {
             tag,
             suite: suite_str.to_owned(),
@@ -175,5 +179,19 @@ mod tests {
         assert!(!err.to_string().contains("PRIVATE_KEY"));
         let node = bad.tree.find_by_path("inline_key_b64").unwrap();
         assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+
+        // Trailing whitespace and unsupported RFC 4568 session parameters fail closed.
+        for rejected in [
+            format!("1 AEAD_AES_128_GCM inline:{b64} "),
+            format!("1 AEAD_AES_128_GCM inline:{b64} UNENCRYPTED_SRTP"),
+            format!("1 AEAD_AES_128_GCM inline:{b64} UNAUTHENTICATED_SRTP"),
+            format!("1 AEAD_AES_128_GCM inline:{b64}|2^20"),
+            "1 AEAD_AES_128_GCM inline:".to_owned(),
+        ] {
+            assert!(
+                SdpCryptoAttribute::parse_text(&rejected).is_err(),
+                "expected rejection for: {rejected:?}"
+            );
+        }
     }
 }

@@ -196,14 +196,11 @@ fn decode_address_family(name: &str, bytes: &[u8]) -> StunMessageResult<AddressF
             bytes.len()
         )));
     }
-    match bytes[0] {
-        0x01 => Ok(IPv4::ADDRESS_FAMILY),
-        0x02 => Ok(IPv6::ADDRESS_FAMILY),
-        other => Err(StunMessageError::InvalidAttribute(format!(
-            "invalid address family 0x{:02x} in {}",
-            other, name
-        ))),
-    }
+    Ok(match bytes[0] {
+        0x01 => IPv4::ADDRESS_FAMILY,
+        0x02 => IPv6::ADDRESS_FAMILY,
+        other => AddressFamily::from_wire(u16::from(other)),
+    })
 }
 
 /// `REQUESTED-ADDRESS-FAMILY` (0x0017, RFC 8656 Section 18.6)

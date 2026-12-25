@@ -1390,8 +1390,8 @@ fn tls_endpoints_reject_partial_pairs_and_non_loopback_local_dev_without_leaking
     cfg.admission().unwrap();
 }
 
-#[test]
-fn webrtc_ice_ca_cert_preflight_rejects_conflicts_missing_empty_and_malformed_pem() {
+#[tokio::test]
+async fn webrtc_ice_ca_cert_preflight_rejects_conflicts_missing_empty_and_malformed_pem() {
     let dir = std::env::temp_dir().join(format!("yams-ice-ca-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1418,7 +1418,9 @@ fn webrtc_ice_ca_cert_preflight_rejects_conflicts_missing_empty_and_malformed_pe
     assert!(!format!("{conflict:?} {}", conflict.public_message()).contains("PRIVATE_"));
 
     for path in [&missing_path, &empty_path, &bad_path] {
-        let err = rejected(load(&["--webrtc-ice-ca-cert", path.to_str().unwrap()], &[]));
+        // Synchronous TryFrom<RawAppConfig> performs no filesystem I/O.
+        let cfg = load(&["--webrtc-ice-ca-cert", path.to_str().unwrap()], &[]).unwrap();
+        let err = cfg.prepare_webrtc_ice_tls().await.unwrap_err();
         assert!(err.to_string().contains("webrtc_server.ice_ca_cert"));
         assert!(!format!("{err} {err:?} {}", err.public_message()).contains("PRIVATE_"));
     }

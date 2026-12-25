@@ -239,6 +239,14 @@ impl ClientDtlsEndpoint {
         Ok(self.drain_output(now, tap)?.packets_to_send)
     }
 
+    /// Verify the server certificate presented by `dimpl` during the DTLS handshake.
+    ///
+    /// Note: `dimpl` 0.9.0 surfaces only the peer's single leaf DER certificate via
+    /// `Output::PeerCert(&[u8])` and does not expose intermediate CA certificates from
+    /// the handshake message. Chain validation here therefore passes an empty
+    /// intermediates slice to `ServerCertVerifier::verify_server_cert`, meaning DTLS
+    /// peers must use certificates issued directly by a configured trust anchor until
+    /// `dimpl` exposes the full peer certificate chain.
     fn verify_peer_cert(&mut self, der: &[u8]) -> ClientUtilsResult<()> {
         if let Some(verifier) = &self.verifier {
             verifier

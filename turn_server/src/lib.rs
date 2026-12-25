@@ -151,13 +151,14 @@ pub async fn app_run(shutdown: CancellationToken) -> Result<(), AppError> {
     let mut server = TurnServer::new(ipv4, ipv6, account);
     if tls_enabled {
         let acceptor = ServerTlsConfig::new(cert_source)
+            .with_alpn(vec![b"stun.turn".to_vec(), b"stun.nat-discovery".to_vec()])
             .with_san_names(vec!["localhost".to_owned()])
             .prepare()
             .await?;
         if use_tcp {
             server = server.with_tls(acceptor);
         } else {
-            server = server.with_dtls(acceptor.resolver().current_dtls_certificate()?);
+            server = server.with_dtls_resolver(acceptor.resolver().clone());
         }
     }
     let transport = if use_tcp { "tcp" } else { "udp" };
