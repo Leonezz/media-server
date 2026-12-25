@@ -14,6 +14,11 @@ pub enum ChunkMessageError {
     UnexpectedFmt(u8),
     #[error("unknown message type: {type_id}")]
     UnknownMessageType { type_id: u8 },
+    #[error("RTMP message type {header_type} does not match the supplied body")]
+    ProtocolControlTypeMismatch {
+        header_type: u8,
+        body_control_type: Option<u8>,
+    },
     #[error("invalid chunk stream ID: {0}")]
     InvalidBasicHeader(u32),
     #[error("invalid chunk size: {0}")]
@@ -55,6 +60,16 @@ impl Diagnostic for ChunkMessageError {
             Self::Amf(ref e) => return e.diagnostic(),
             Self::UnexpectedFmt(fmt) => reason!("rtmp.invalid_fmt", fmt),
             Self::UnknownMessageType { type_id } => reason!("rtmp.unknown_message", type_id),
+            Self::ProtocolControlTypeMismatch {
+                header_type,
+                body_control_type,
+            } => {
+                let reason = reason!("rtmp.control_type_mismatch", header_type);
+                match body_control_type {
+                    Some(id) => reason.field("body_control_type", id),
+                    None => reason.field("body_control_type", "non_control"),
+                }
+            }
             Self::InvalidBasicHeader(csid) => reason!("rtmp.invalid_csid", csid),
             Self::InvalidChunkSize(chunk_size) => reason!("rtmp.invalid_chunk_size", chunk_size),
             Self::InvalidBandwidthLimit(kind) => reason!("rtmp.invalid_bandwidth_limit", kind),
