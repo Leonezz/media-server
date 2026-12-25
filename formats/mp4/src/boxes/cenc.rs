@@ -1,9 +1,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireCodecError,
     WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
-};
 };
 
 use super::streaming::read_nul_utf8;
@@ -191,8 +189,16 @@ impl WireInspect for SchemeTypeBox {
         let full_header = c.scope(f.full_header, |c| FullBoxHeader::decode_v0(c, FourCC::SCHM))?;
         let scheme_type = FourCC::from_be_u32(c.u32_be(f.scheme_type)?);
         let scheme_version = c.u32_be(f.scheme_version)?;
-        let scheme_uri = if full_header.flags & 1 != 0 {
-            Some(read_nul_utf8(c, f.scheme_uri, FourCC::SCHM, "scheme_uri")?)
+        let scheme_uri = if (full_header.flags & 0x0000_0001) != 0 {
+            let uri = read_nul_utf8(c, f.scheme_uri, FourCC::SCHM, "scheme_uri")?;
+            if c.has_remaining() {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SCHM,
+                    field: "scheme_uri",
+                    reason: "unexpected trailing bytes after NUL-terminated scheme_uri".to_owned(),
+                });
+            }
+            Some(uri)
         } else {
             None
         };

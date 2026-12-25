@@ -22,6 +22,8 @@ pub enum Scte35Error {
     InvalidHex(&'static str),
     #[error("SCTE-35 command or descriptor exceeds budget ({limit})")]
     BudgetExceeded { limit: usize },
+    #[error("encrypted SCTE-35 splice_info_section is not supported")]
+    EncryptedPacket,
 }
 
 impl Diagnostic for Scte35Error {
@@ -41,6 +43,7 @@ impl Diagnostic for Scte35Error {
             Self::CrcMismatch { .. } => reason!("scte35.crc_mismatch"),
             Self::InvalidHex(_) => reason!("scte35.invalid_hex"),
             Self::BudgetExceeded { limit } => reason!("scte35.budget", limit = *limit as u64),
+            Self::EncryptedPacket => reason!("scte35.encrypted_packet"),
         })
     }
 }

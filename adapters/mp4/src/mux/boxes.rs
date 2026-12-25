@@ -97,6 +97,18 @@ pub(super) fn build_fragmented_init_segment(
     let mut audio_track_id = None;
 
     if let Some(vcfg) = video_cfg {
+        if cenc.is_some()
+            && !matches!(
+                vcfg.codec,
+                codec_common::video::VideoCodecCommon::AVC
+                    | codec_common::video::VideoCodecCommon::HEVC
+            )
+        {
+            return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                "CENC is not supported for video codec {:?}",
+                vcfg.codec
+            )));
+        }
         let tid = next_track_id;
         next_track_id += 1;
         video_track_id = Some(tid);

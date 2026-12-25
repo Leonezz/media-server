@@ -27,7 +27,9 @@ use super::{
     },
 };
 use crate::{
-    cenc::{CencProtectionConfig, build_video_subsamples, encrypt_sample},
+    cenc::{
+        CencIvState, CencProtectionConfig, CencVideoParams, build_video_subsamples, encrypt_sample,
+    },
     errors::{Mp4AdapterError, Mp4AdapterResult},
 };
 
@@ -75,8 +77,8 @@ pub(crate) struct FragmentMux {
     pub(crate) pending_bytes: usize,
     pub(crate) base_ns: Option<u64>,
     pub(crate) cenc: Option<CencProtectionConfig>,
-    video_sample_seq: u64,
-    audio_sample_seq: u64,
+    video_iv: Option<CencIvState>,
+    audio_iv: Option<CencIvState>,
     pub(crate) stats: Mp4MuxStats,
 }
 
@@ -159,8 +161,8 @@ impl FragmentMux {
             pending_bytes: 0,
             base_ns: None,
             cenc: None,
-            video_sample_seq: 0,
-            audio_sample_seq: 0,
+            video_iv: None,
+            audio_iv: None,
             stats: Mp4MuxStats::default(),
         }
     }
@@ -172,6 +174,16 @@ impl FragmentMux {
             ));
         }
         cenc.validate()?;
+        if let Some(vcfg) = &self.video_cfg
+            && !matches!(vcfg.codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC)
+        {
+            return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                "CENC is not supported for video codec {:?}",
+                vcfg.codec
+            )));
+        }
+        self.video_iv = Some(CencIvState::from_config(&cenc, 0x01));
+        self.audio_iv = Some(CencIvState::from_config(&cenc, 0x02));
         self.cenc = Some(cenc);
         Ok(())
     }
@@ -427,8 +439,8 @@ impl FragmentMux {
             .peekable();
         let mut video_cursor = self.video.next_dts_ticks;
         let mut audio_cursor = self.audio.next_dts_ticks;
-        let mut video_seq = self.video_sample_seq;
-        let mut audio_seq = self.audio_sample_seq;
+        let mut video_iv = self.video_iv;
+        let mut audio_iv = self.audio_iv;
         let mut fragments = Vec::new();
         let mut payload_bytes = 0;
         let mut stats = self.stats;
@@ -445,7 +457,10 @@ impl FragmentMux {
             let mut video_start_ns = None;
             let mut audio_start_ns = None;
             if !video.is_empty() {
-                let video_codec = self.video_cfg.as_ref().map(|v| v.codec);
+                let (video_codec, video_cenc_params) = match self.video_cfg.as_ref() {
+                    Some(v) => (Some(v.codec), v.cenc_params.as_ref()),
+                    None => (None, None),
+                };
                 let track = prepare_track_fragment(
                     TrackSpec {
                         track_id: eff_video_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
@@ -453,13 +468,14 @@ impl FragmentMux {
                         decode_offset: offsets.video,
                         default_step_ticks: self.video_cadence.step_ticks(VIDEO_TIMESCALE),
                         video_codec,
+                        video_cenc_params,
                     },
                     base,
                     boundary.next_video.filter(|_| videos.peek().is_none()),
                     video,
                     video_cursor,
                     self.cenc.as_ref(),
-                    &mut video_seq,
+                    video_iv.as_mut(),
                     &mut payload,
                 )?;
                 video_cursor = track.next_dts_ticks;
@@ -480,13 +496,14 @@ impl FragmentMux {
                         decode_offset: offsets.audio,
                         default_step_ticks: cfg.default_sample_ticks,
                         video_codec: None,
+                        video_cenc_params: None,
                     },
                     base,
                     next_audio.filter(|_| audios.peek().is_none()),
                     audio,
                     audio_cursor,
                     self.cenc.as_ref(),
-                    &mut audio_seq,
+                    audio_iv.as_mut(),
                     &mut payload,
                 )?;
                 audio_cursor = track.next_dts_ticks;
@@ -522,8 +539,8 @@ impl FragmentMux {
             self.base_ns = Some(base);
             self.video.next_dts_ticks = video_cursor;
             self.audio.next_dts_ticks = audio_cursor;
-            self.video_sample_seq = video_seq;
-            self.audio_sample_seq = audio_seq;
+            self.video_iv = video_iv;
+            self.audio_iv = audio_iv;
             self.video.samples.drain(..video_samples);
             self.audio.samples.drain(..audio_samples);
             self.pending_bytes -= payload_bytes;
@@ -538,23 +555,24 @@ impl FragmentMux {
     }
 }
 
-struct TrackSpec {
+struct TrackSpec<'a> {
     track_id: u32,
     timescale: u32,
     decode_offset: i64,
     default_step_ticks: u32,
     video_codec: Option<VideoCodecCommon>,
+    video_cenc_params: Option<&'a CencVideoParams>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_track_fragment(
-    spec: TrackSpec,
+    spec: TrackSpec<'_>,
     base_ns: u64,
     next_dts_ns: Option<u64>,
     samples: &[BufferedSample],
     mut cursor: u64,
     cenc: Option<&CencProtectionConfig>,
-    sample_seq: &mut u64,
+    iv_state: Option<&mut CencIvState>,
     mdat_payload: &mut BytesMut,
 ) -> Mp4AdapterResult<TrackFragment> {
     let TrackSpec {
@@ -563,6 +581,7 @@ fn prepare_track_fragment(
         decode_offset,
         default_step_ticks,
         video_codec,
+        video_cenc_params,
     } = spec;
     let mut sample_points = Vec::with_capacity(samples.len());
     for sample in samples {
@@ -602,15 +621,23 @@ fn prepare_track_fragment(
     let negative_cts = ctts_info.as_ref().is_some_and(|(neg, _)| *neg);
     let mut senc_entries = Vec::new();
     let mut raw_subsamples: Vec<Vec<SampleEncryptionSubsample>> = Vec::new();
-    let mut use_subsamples = false;
+    let mut use_subsamples = video_codec.is_some() && cenc.is_some();
+    let mut iv_state = iv_state;
 
     for (idx, sample) in samples.iter().enumerate() {
         let len = u32::try_from(sample.payload.len()).map_err(|_| {
             Mp4AdapterError::InvalidFragment("fMP4 sample size exceeds u32::MAX".to_owned())
         })?;
         if let Some(cfg) = cenc {
-            *sample_seq = sample_seq.saturating_add(1);
-            let stored_iv = cfg.next_iv(track_id, *sample_seq);
+            let stored_iv = match iv_state.as_deref_mut() {
+                Some(state) => state.next_iv(cfg.per_sample_iv_size)?,
+                None if cfg.per_sample_iv_size == 0 => Bytes::new(),
+                None => {
+                    return Err(Mp4AdapterError::CencError(
+                        "missing CENC IV generator state".to_owned(),
+                    ));
+                }
+            };
             let cipher_iv = if cfg.per_sample_iv_size == 0 {
                 cfg.constant_iv.unwrap_or([0u8; 16]).to_vec()
             } else {
@@ -619,12 +646,18 @@ fn prepare_track_fragment(
             let is_video = video_codec.is_some();
             let (crypt, skip) = cfg.pattern_for(is_video);
             let subs = match video_codec {
-                Some(codec) => build_video_subsamples(&sample.payload, codec, 4),
+                Some(codec) => {
+                    let params = video_cenc_params.ok_or_else(|| {
+                        Mp4AdapterError::UnsupportedCodec(format!(
+                            "CENC subsample parsing is not supported for {codec:?}"
+                        ))
+                    })?;
+                    let built = build_video_subsamples(&sample.payload, codec, 4, params)?;
+                    use_subsamples = true;
+                    built
+                }
                 None => Vec::new(),
             };
-            if !subs.is_empty() {
-                use_subsamples = true;
-            }
             let mut buf = sample.payload.to_vec();
             encrypt_sample(
                 cfg.scheme, &cfg.key, &cipher_iv, crypt, skip, &mut buf, &subs,
@@ -659,12 +692,11 @@ fn prepare_track_fragment(
     {
         let mut sizes = Vec::with_capacity(senc_entries.len());
         for (i, entry) in senc_entries.iter_mut().enumerate() {
-            let mut subs = std::mem::take(&mut raw_subsamples[i]);
+            let subs = std::mem::take(&mut raw_subsamples[i]);
             if use_subsamples && subs.is_empty() {
-                subs.push(SampleEncryptionSubsample {
-                    bytes_of_clear_data: 0,
-                    bytes_of_protected_data: samples[i].payload.len() as u32,
-                });
+                return Err(Mp4AdapterError::CencError(
+                    "video CENC sample produced empty subsample table".to_owned(),
+                ));
             }
             let sz = entry.iv.len()
                 + if use_subsamples {

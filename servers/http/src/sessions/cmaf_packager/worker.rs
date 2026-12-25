@@ -5,10 +5,7 @@ use std::{
     time::Duration,
 };
 
-use mp4_adapter::{
-    cmaf::{CmafEvent, CmafSegmenter},
-    vod::VodSegmentInput,
-};
+use mp4_adapter::cmaf::{CmafEvent, CmafSegmenter};
 use mp4_formats::{boxes::EventMessageBox, header::FullBoxHeader};
 use observability::ObservabilityHub;
 use server_utils::playback::{Playback, SourceLease};
@@ -22,7 +19,7 @@ use crate::sessions::{
     lookahead::{
         Fmp4Profile, InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks,
     },
-    vod::VodArchiveManager,
+    vod::{VodArchiveManager, VodRecordingWriter},
 };
 
 use super::{
@@ -183,23 +180,38 @@ pub(super) async fn run_packager_loop(
             }
         };
 
-    let mut vod_recorder = vod_archive
-        .filter(|v| {
-            v.config().record_live_cmaf()
-                && options.preferred_layer().is_none()
-                && options.tracks() == TrackSelection::Auto
-        })
-        .map(|manager| LiveVodRecorder {
-            stream: guard.entry.publication.stream_id.clone(),
-            max_bytes: manager.config().max_recording_bytes().get(),
-            manager,
-            init_bytes: None,
-            codecs: None,
-            mime_type: "video/mp4",
-            segments: Vec::new(),
-            accumulated_bytes: 0,
-            overflowed: false,
-        });
+    let mut vod_recorder = if let Some(manager) = vod_archive.filter(|v| {
+        v.config().record_live_cmaf()
+            && options.preferred_layer().is_none()
+            && options.tracks() == TrackSelection::Auto
+    }) {
+        match manager
+            .begin_recording(&guard.entry.publication.stream_id)
+            .await
+        {
+            Ok(writer) => Some(LiveVodRecorder {
+                stream: guard.entry.publication.stream_id.clone(),
+                writer,
+                init_bytes: None,
+                codecs: None,
+                mime_type: "video/mp4",
+                key_uri: handle.config().key_uri().map(str::to_owned),
+                disabled: false,
+            }),
+            Err(err) => {
+                tracing::warn!(
+                    operation = "vod.begin",
+                    app = guard.entry.publication.stream_id.app(),
+                    stream = guard.entry.publication.stream_id.stream_name(),
+                    error_kind = ?err.kind(),
+                    "VOD recording disabled for this stream"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     guard.obs.on_connected(has_video, has_audio);
 
@@ -215,7 +227,7 @@ pub(super) async fn run_packager_loop(
         match segmenter.push_frame(&frame) {
             Ok(events) => {
                 if let Some(rec) = vod_recorder.as_mut() {
-                    rec.observe(&events);
+                    rec.observe(&events).await;
                 }
                 let _ = apply_events(handle, &guard.obs, events);
             }
@@ -262,7 +274,7 @@ pub(super) async fn run_packager_loop(
                         match segmenter.push_frame(&frame) {
                             Ok(events) => {
                                 if let Some(rec) = vod_recorder.as_mut() {
-                                    rec.observe(&events);
+                                    rec.observe(&events).await;
                                 }
                                 let active_parts = apply_events(handle, &guard.obs, events);
                                 if has_video
@@ -287,27 +299,27 @@ pub(super) async fn run_packager_loop(
                     Ok(None) => {
                         match segmenter.finish() {
                             Ok(events) => {
-                                if let Some(rec) = vod_recorder.as_mut() {
-                                    rec.observe(&events);
-                                }
                                 let (update, next, has_media_output) = {
                                     let mut win = handle
                                         .window()
                                         .write()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    let update = (!events.is_empty()).then(|| win.apply(events));
+                                    let update = (!events.is_empty())
+                                        .then(|| win.apply(events.clone()));
                                     win.mark_ended();
                                     (update, win.cursor, win.cursor.media_ready())
                                 };
                                 if let Some(update) = &update {
                                     guard.obs.on_output(update);
                                 }
-                                if let Some(rec) = vod_recorder.take() {
-                                    rec.finalize().await;
-                                }
                                 guard.exit = PackagerExit::Closed("eos");
                                 guard.obs.on_ended(next);
+                                // Notify live EOS before flushing/finalizing the VOD archive on disk.
                                 handle.notify_cursor(next);
+                                if let Some(mut rec) = vod_recorder.take() {
+                                    rec.observe(&events).await;
+                                    rec.finalize().await;
+                                }
                                 keep_after_eos = has_media_output
                                     && !handle.config().eos_grace().is_zero();
                             }
@@ -388,29 +400,22 @@ fn handle_timed_metadata(
 
 struct LiveVodRecorder {
     stream: stream_types::StreamIdentifier,
-    manager: Arc<VodArchiveManager>,
-    max_bytes: u64,
+    writer: VodRecordingWriter,
     init_bytes: Option<tokio_util::bytes::Bytes>,
     codecs: Option<String>,
     mime_type: &'static str,
-    segments: Vec<VodSegmentInput>,
-    accumulated_bytes: u64,
-    overflowed: bool,
+    key_uri: Option<String>,
+    disabled: bool,
 }
 
 impl LiveVodRecorder {
-    fn observe(&mut self, events: &[CmafEvent]) {
-        if self.overflowed {
+    async fn observe(&mut self, events: &[CmafEvent]) {
+        if self.disabled {
             return;
         }
         for event in events {
             match event {
                 CmafEvent::Init(init) => {
-                    let len = init.bytes.len() as u64;
-                    if len > self.max_bytes {
-                        self.overflowed = true;
-                        return;
-                    }
                     self.init_bytes = Some(init.bytes.clone());
                     self.codecs = init.codecs_attr();
                     self.mime_type = if init.has_video {
@@ -418,24 +423,28 @@ impl LiveVodRecorder {
                     } else {
                         "audio/mp4"
                     };
-                    self.accumulated_bytes = len;
                 }
                 CmafEvent::Segment(seg) => {
-                    let next = self
-                        .accumulated_bytes
-                        .saturating_add(seg.raw_moof_mdat.len() as u64);
-                    if next > self.max_bytes {
-                        self.overflowed = true;
-                        self.segments.clear();
+                    if let Err(err) = self
+                        .writer
+                        .append_segment(
+                            seg.start_ns,
+                            seg.duration_ns,
+                            seg.independent,
+                            &seg.archive_bytes,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            operation = "vod.append",
+                            app = self.stream.app(),
+                            stream = self.stream.stream_name(),
+                            error_kind = ?err.kind(),
+                            "stopping live-to-VOD recording after write failure"
+                        );
+                        self.disabled = true;
                         return;
                     }
-                    self.accumulated_bytes = next;
-                    self.segments.push(VodSegmentInput {
-                        start_ns: seg.start_ns,
-                        duration_ns: seg.duration_ns,
-                        independent: seg.independent,
-                        raw_moof_mdat: seg.raw_moof_mdat.clone(),
-                    });
                 }
                 CmafEvent::Part(_) => {}
             }
@@ -443,20 +452,19 @@ impl LiveVodRecorder {
     }
 
     async fn finalize(self) {
-        if self.overflowed || self.segments.is_empty() {
+        if self.disabled || !self.writer.has_segments() {
             return;
         }
         let Some(init) = self.init_bytes else {
             return;
         };
         if let Err(err) = self
-            .manager
-            .finalize_cmaf_recording(
-                &self.stream,
-                init,
-                &self.segments,
+            .writer
+            .finalize(
+                &init,
                 self.codecs.as_deref(),
                 self.mime_type,
+                self.key_uri.as_deref(),
             )
             .await
         {

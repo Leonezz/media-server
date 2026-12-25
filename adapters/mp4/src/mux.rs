@@ -93,6 +93,7 @@ pub(crate) struct MuxVideoConfig {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) selected_layer: Option<String>,
+    pub(crate) cenc_params: Option<crate::cenc::CencVideoParams>,
 }
 
 #[derive(Debug, Clone)]

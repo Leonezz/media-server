@@ -261,6 +261,11 @@ impl HttpFmp4DemuxEngine {
         }
     }
 
+    /// Forward an external manifest fallback constant IV (e.g. HLS `#EXT-X-KEY` `IV=`).
+    pub fn set_fallback_constant_iv(&mut self, iv: Option<[u8; 16]>) {
+        self.demux.set_fallback_constant_iv(iv);
+    }
+
     #[inline]
     pub fn boxes_received(&self) -> u64 {
         self.boxes_received

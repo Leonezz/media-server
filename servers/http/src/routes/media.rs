@@ -80,6 +80,8 @@ pub(crate) enum HlsAsset {
     MediaSegment(u64),
     PartialSegment(u64, u32),
     SubtitleSegment(u64),
+    SubtitleInitSegment,
+    SubtitleCmafSegment(u64),
 }
 
 pub(crate) struct Hls {
@@ -334,9 +336,19 @@ fn parse_hls_asset(
         "index.m3u8" => Ok(HlsAsset::MediaPlaylist),
         "subs.m3u8" => Ok(HlsAsset::SubtitlePlaylist),
         "init.mp4" => Ok(HlsAsset::InitSegment),
+        "sub_init.mp4" => Ok(HlsAsset::SubtitleInitSegment),
         other => {
             if let Some(msn) = parse_seg_m4s(other) {
                 return Ok(HlsAsset::MediaSegment(msn));
+            }
+            if let Some(num) = other
+                .strip_prefix("sub_seg_")
+                .and_then(|s| s.strip_suffix(".m4s"))
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                let msn = num.parse::<u64>().map_err(|_| ParamError::Target)?;
+                return Ok(HlsAsset::SubtitleCmafSegment(msn));
             }
             if let Some(num) = other
                 .strip_prefix("sub_")
@@ -452,6 +464,8 @@ impl FromRequestParts<HttpServerContext> for Hls {
                     | HlsAsset::MediaSegment(_)
                     | HlsAsset::PartialSegment(_, _)
                     | HlsAsset::SubtitleSegment(_)
+                    | HlsAsset::SubtitleInitSegment
+                    | HlsAsset::SubtitleCmafSegment(_)
             )
         {
             return Err(StatusCode::NOT_FOUND.into());

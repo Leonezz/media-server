@@ -145,9 +145,78 @@ impl WebVttDocument {
         <Self as TextInspect>::parse_text(input)
     }
 
+    /// Validate structural invariants before serializing to WebVTT text.
+    pub fn validate(&self) -> WebVttResult<()> {
+        if let Some(hdr) = &self.header
+            && (hdr.contains(['\r', '\n', '\0']) || hdr.contains("-->"))
+        {
+            return Err(WebVttError::InvalidField {
+                field: "header",
+                detail: "header must not contain newlines, NUL, or '-->'",
+            });
+        }
+        for block in &self.blocks {
+            let (field, body) = match block {
+                WebVttBlock::Note(t) => ("note", t.as_str()),
+                WebVttBlock::Style(t) => ("style", t.as_str()),
+                WebVttBlock::Region(t) => ("region", t.as_str()),
+            };
+            if body.contains('\0') || has_blank_line(body) {
+                return Err(WebVttError::InvalidField {
+                    field,
+                    detail: "block must not contain NUL or blank lines",
+                });
+            }
+        }
+        for cue in &self.cues {
+            if cue.end_ms < cue.start_ms {
+                return Err(WebVttError::ReversedCueTimes {
+                    start_ms: cue.start_ms,
+                    end_ms: cue.end_ms,
+                });
+            }
+            if let Some(id) = &cue.id
+                && (id.contains(['\r', '\n', '\0']) || id.contains("-->"))
+            {
+                return Err(WebVttError::InvalidField {
+                    field: "id",
+                    detail: "cue id must not contain newlines, NUL, or '-->'",
+                });
+            }
+            if let Some(settings) = &cue.settings
+                && (settings.contains(['\r', '\n', '\0']) || settings.contains("-->"))
+            {
+                return Err(WebVttError::InvalidField {
+                    field: "settings",
+                    detail: "cue settings must not contain newlines, NUL, or '-->'",
+                });
+            }
+            if cue.payload.contains('\0') || has_blank_line(&cue.payload) {
+                return Err(WebVttError::InvalidField {
+                    field: "payload",
+                    detail: "cue payload must not contain NUL or blank lines",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn try_to_vtt(&self) -> WebVttResult<String> {
+        self.validate()?;
+        Ok(self.to_string())
+    }
+
     pub fn to_vtt(&self) -> String {
         self.to_string()
     }
+}
+
+fn has_blank_line(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    text.split('\n')
+        .any(|line| line.strip_suffix('\r').unwrap_or(line).is_empty())
 }
 
 impl fmt::Display for WebVttDocument {
@@ -245,7 +314,6 @@ fn decode_webvtt_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> WebVttResult<WebVtt
                 break l;
             }
         };
-        let block_start_ptr = line;
         let mut lines = vec![line];
         while !rest.is_empty() {
             let (l, next) = next_line(rest);
@@ -257,25 +325,29 @@ fn decode_webvtt_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> WebVttResult<WebVtt
         }
 
         let first = lines[0];
+        let last_line = *lines.last().expect("non-empty block");
+        let block_start = first.as_ptr() as usize - full.as_ptr() as usize;
+        let block_end = last_line.as_ptr() as usize + last_line.len() - full.as_ptr() as usize;
+        let block_slice = &full[block_start..block_end];
         if first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t") {
             let body = if lines.len() == 1 {
                 first.strip_prefix("NOTE").unwrap_or("").trim().to_owned()
             } else {
                 lines[1..].join("\n")
             };
-            c.record_str_indexed(f.block, block_idx, block_start_ptr);
+            c.record_str_indexed(f.block, block_idx, block_slice);
             block_idx += 1;
             blocks.push(WebVttBlock::Note(body));
             continue;
         }
         if first == "STYLE" {
-            c.record_str_indexed(f.block, block_idx, block_start_ptr);
+            c.record_str_indexed(f.block, block_idx, block_slice);
             block_idx += 1;
             blocks.push(WebVttBlock::Style(lines[1..].join("\n")));
             continue;
         }
         if first == "REGION" {
-            c.record_str_indexed(f.block, block_idx, block_start_ptr);
+            c.record_str_indexed(f.block, block_idx, block_slice);
             block_idx += 1;
             blocks.push(WebVttBlock::Region(lines[1..].join("\n")));
             continue;
@@ -305,7 +377,7 @@ fn decode_webvtt_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> WebVttResult<WebVtt
             None => (rhs, ""),
         };
 
-        let cue = c.scope_str_indexed(f.cues, cue_idx, id_line.unwrap_or(timing_line), |sc| {
+        let cue = c.scope_str_indexed(f.cues, cue_idx, block_slice, |sc| {
             let id = id_line.map(|s| {
                 sc.record_str(cf.id, s);
                 s.to_owned()
@@ -394,7 +466,7 @@ impl WireEncode for WebVttDocument {
     type Error = WebVttError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> WebVttResult<()> {
-        let text = self.to_vtt();
+        let text = self.try_to_vtt()?;
         writer.write_slice(text.as_bytes());
         Ok(())
     }
@@ -447,6 +519,66 @@ mod tests {
         ));
         assert!(matches!(
             WebVttDocument::parse("WEBVTT\n\n00:05.000 --> 00:02.000\nhi\n"),
+            Err(WebVttError::ReversedCueTimes { .. })
+        ));
+    }
+
+    #[test]
+    fn webvtt_parent_spans_contain_all_children_and_validate_rejects_injection() {
+        let src = "WEBVTT\n\nNOTE line1\nline2\n\ncue-1\n00:01.000 --> 00:03.000 align:start\nHello\nWorld\n";
+        let rep = WebVttDocument::inspect_text(src);
+        assert!(rep.parsed.is_ok());
+        let note = rep
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == "block")
+            .expect("NOTE block node");
+        assert_eq!(&src[note.span.byte_range()], "NOTE line1\nline2");
+        let cue = rep.tree.find_by_path("cue[0]").expect("cue[0] scope");
+        let cue_range = cue.span.byte_range();
+        assert_eq!(
+            &src[cue_range.clone()],
+            "cue-1\n00:01.000 --> 00:03.000 align:start\nHello\nWorld"
+        );
+        for child_path in [
+            "cue[0].id",
+            "cue[0].start_ms",
+            "cue[0].arrow",
+            "cue[0].end_ms",
+            "cue[0].settings",
+        ] {
+            let child = rep.tree.find_by_path(child_path).expect(child_path);
+            let cr = child.span.byte_range();
+            assert!(
+                cr.start >= cue_range.start && cr.end <= cue_range.end,
+                "{child_path} ({cr:?}) escaped parent cue ({cue_range:?})"
+            );
+        }
+
+        // validate() catches reversed times, newline/arrow in id, and blank line in payload.
+        let mut bad = WebVttDocument {
+            header: None,
+            blocks: Vec::new(),
+            cues: vec![WebVttCue {
+                id: Some("bad\nid".to_owned()),
+                start_ms: 0,
+                end_ms: 1000,
+                settings: None,
+                payload: "ok".to_owned(),
+            }],
+        };
+        assert!(bad.validate().is_err());
+        bad.cues[0].id = Some("a --> b".to_owned());
+        assert!(bad.validate().is_err());
+        bad.cues[0].id = Some("ok".to_owned());
+        bad.cues[0].payload = "line1\n\nline2".to_owned();
+        assert!(bad.validate().is_err());
+        bad.cues[0].payload = "line1".to_owned();
+        bad.cues[0].end_ms = 0;
+        bad.cues[0].start_ms = 500;
+        assert!(matches!(
+            bad.validate(),
             Err(WebVttError::ReversedCueTimes { .. })
         ));
     }

@@ -14,6 +14,7 @@ yams-diagnostics = { workspace = true, features = ["macros"] }
 aes = { workspace = true }
 bytes = { workspace = true }
 ctr = { workspace = true }
+rand = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

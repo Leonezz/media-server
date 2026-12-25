@@ -262,6 +262,7 @@ impl Mp4MoovTrackInventory {
             include_video: video_track_id.is_some(),
             include_audio: audio_track_id.is_some(),
             cenc_keys: crate::cenc::CencKeyRing::default(),
+            fallback_constant_iv: None,
             include_subtitles: false,
         }
     }

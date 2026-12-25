@@ -9,9 +9,14 @@ use client_utils::tls::ClientTlsConfig;
 use http_server::sessions::{
     cmaf_packager::{CmafPackagerConfig, CmafPackagerConfigError},
     httpfmp4::session::HttpFmp4SessionConfig,
+    vod::VodArchiveConfig,
 };
 use moq_server::config::MoqServerConfig;
-use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
+use mp4_adapter::{
+    cenc::{CencKey, CencProtectionConfig, parse_kid_uuid},
+    cmaf::CmafSegmenterConfig,
+    live::FragmentMode,
+};
 use observability::{OtlpConfig, OtlpEndpoint};
 use rist_proto::RistProfile;
 use rist_server::{RistServerConfig, RistServerMode};
@@ -92,6 +97,7 @@ pub struct AppConfig {
     pub(crate) https_server: Service<HttpsEndpointConfig>,
     pub(crate) httpfmp4_config: HttpFmp4SessionConfig,
     pub(crate) cmaf_packager: CmafPackagerConfig,
+    pub(crate) vod_archive: Option<VodArchiveConfig>,
     pub(crate) rtsp_server: Service<SocketAddr>,
     pub(crate) rtsps_server: Service<TlsEndpointConfig>,
     pub(crate) webrtc_server: Service<WebRtcServerConfig>,
@@ -165,6 +171,11 @@ impl AppConfig {
 
     pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
         self.cmaf_packager = config;
+        self
+    }
+
+    pub fn with_vod_archive(mut self, config: VodArchiveConfig) -> Self {
+        self.vod_archive = Some(config);
         self
     }
 
@@ -521,6 +532,7 @@ impl TryFrom<RawAppConfig> for AppConfig {
             },
             httpfmp4_config: raw.httpfmp4()?,
             cmaf_packager: raw.cmaf_packager()?,
+            vod_archive: raw.vod_archive()?,
             rtsp_server: Service {
                 enable: raw.get("rtsp_server.enable", true)?,
                 config: SocketAddr::new(
@@ -562,6 +574,21 @@ impl TryFrom<RawAppConfig> for AppConfig {
             observability: raw.observability()?,
         })
     }
+}
+
+fn parse_hex_16(raw: &str) -> Option<[u8; 16]> {
+    let s = raw.trim();
+    if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 impl RawAppConfig {
@@ -616,7 +643,7 @@ impl RawAppConfig {
         let target_ns = target_ms.saturating_mul(1_000_000);
         let part_ns = part_ms.saturating_mul(1_000_000);
         let block_timeout = Duration::from_millis((target_ms.saturating_mul(3)).max(6_000));
-        CmafPackagerConfig::builder()
+        let mut config = CmafPackagerConfig::builder()
             .window_segments(window_segments)
             .idle_timeout(Duration::from_millis(idle_timeout_ms))
             .eos_grace(Duration::from_millis(eos_grace_ms))
@@ -665,7 +692,156 @@ impl RawAppConfig {
                         eos_grace_ms
                     ),
                 )
-            })
+            })?;
+        if let Some(cenc) = self.cmaf_cenc()? {
+            let key_uri = self
+                .value("http_server.cmaf_cenc_key_uri")
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            config = config.with_cenc(cenc, key_uri).map_err(|err| {
+                self.invalid_value(
+                    "http_server.cmaf_cenc_scheme",
+                    "invalid CMAF CENC configuration",
+                    err,
+                    reason!("cmaf.cenc_config"),
+                )
+            })?;
+        }
+        Ok(config)
+    }
+
+    fn cmaf_cenc(&self) -> AppResult<Option<CencProtectionConfig>> {
+        let scheme_raw = self
+            .value("http_server.cmaf_cenc_scheme")
+            .filter(|v| !v.is_empty());
+        let kid_raw = self
+            .value("http_server.cmaf_cenc_kid")
+            .filter(|v| !v.is_empty());
+        let key_raw = self
+            .value("http_server.cmaf_cenc_key_hex")
+            .filter(|v| !v.is_empty());
+        let iv_raw = self
+            .value("http_server.cmaf_cenc_constant_iv_hex")
+            .filter(|v| !v.is_empty());
+        let key_uri_raw = self
+            .value("http_server.cmaf_cenc_key_uri")
+            .filter(|v| !v.is_empty());
+
+        let any_set = scheme_raw.is_some()
+            || kid_raw.is_some()
+            || key_raw.is_some()
+            || iv_raw.is_some()
+            || key_uri_raw.is_some();
+        if !any_set {
+            return Ok(None);
+        }
+        let scheme = scheme_raw.ok_or_else(|| {
+            self.error(
+                "http_server.cmaf_cenc_scheme",
+                "cmaf_cenc_scheme is required when CENC options are set",
+            )
+        })?;
+        let kid_str = kid_raw.ok_or_else(|| {
+            self.error(
+                "http_server.cmaf_cenc_kid",
+                "cmaf_cenc_kid is required when CENC is enabled",
+            )
+        })?;
+        let key_str = key_raw.ok_or_else(|| {
+            self.error(
+                "http_server.cmaf_cenc_key_hex",
+                "cmaf_cenc_key_hex is required when CENC is enabled",
+            )
+        })?;
+        let kid = parse_kid_uuid(kid_str).map_err(|_| {
+            self.error(
+                "http_server.cmaf_cenc_kid",
+                "expected 32-hex-digit KID or UUID",
+            )
+        })?;
+        // Never echo secret key bytes in errors or logs.
+        let key_bytes = parse_hex_16(key_str).ok_or_else(|| {
+            self.error(
+                "http_server.cmaf_cenc_key_hex",
+                "expected exactly 32 hexadecimal digits",
+            )
+        })?;
+        let key = CencKey::new(kid, key_bytes);
+        let cfg = match scheme {
+            "cenc" => {
+                if iv_raw.is_some() {
+                    return Err(self.error(
+                        "http_server.cmaf_cenc_constant_iv_hex",
+                        "constant_iv is not valid for AES-128-CTR (cenc)",
+                    ));
+                }
+                CencProtectionConfig::cenc(key)
+            }
+            "cbcs" => {
+                let iv_str = iv_raw.ok_or_else(|| {
+                    self.error(
+                        "http_server.cmaf_cenc_constant_iv_hex",
+                        "cbcs requires a 32-hex-digit constant IV",
+                    )
+                })?;
+                let iv = parse_hex_16(iv_str).ok_or_else(|| {
+                    self.error(
+                        "http_server.cmaf_cenc_constant_iv_hex",
+                        "expected exactly 32 hexadecimal digits",
+                    )
+                })?;
+                CencProtectionConfig::cbcs(key, iv)
+            }
+            _ => {
+                return Err(self.error("http_server.cmaf_cenc_scheme", "expected `cenc` or `cbcs`"));
+            }
+        };
+        Ok(Some(cfg))
+    }
+
+    fn vod_archive(&self) -> AppResult<Option<VodArchiveConfig>> {
+        let root_raw = self
+            .value("http_server.vod_root_dir")
+            .filter(|v| !v.is_empty());
+        let has_other = self.value("http_server.vod_max_recording_bytes").is_some()
+            || self.value("http_server.vod_max_total_bytes").is_some()
+            || self.value("http_server.vod_record_live_cmaf").is_some();
+        let Some(root) = root_raw else {
+            if has_other {
+                return Err(self.error(
+                    "http_server.vod_root_dir",
+                    "vod_root_dir is required when VOD archive options are set",
+                ));
+            }
+            return Ok(None);
+        };
+        let default_rec = 512 * 1024 * 1024u64;
+        let default_total = 4 * 1024 * 1024 * 1024u64;
+        let max_rec_raw: u64 = self.get("http_server.vod_max_recording_bytes", default_rec)?;
+        let max_total_raw: u64 = self.get("http_server.vod_max_total_bytes", default_total)?;
+        let max_rec = std::num::NonZeroU64::new(max_rec_raw).ok_or_else(|| {
+            self.error(
+                "http_server.vod_max_recording_bytes",
+                "expected a positive byte limit",
+            )
+        })?;
+        let max_total = std::num::NonZeroU64::new(max_total_raw).ok_or_else(|| {
+            self.error(
+                "http_server.vod_max_total_bytes",
+                "expected a positive byte limit",
+            )
+        })?;
+        let record_live = self.get("http_server.vod_record_live_cmaf", false)?;
+        let cfg = VodArchiveConfig::try_new(PathBuf::from(root), max_rec, max_total, record_live)
+            .map_err(|err| {
+            self.invalid_value(
+                "http_server.vod_root_dir",
+                "invalid VOD archive configuration",
+                err,
+                reason!("vod.config"),
+            )
+        })?;
+        Ok(Some(cfg))
     }
 
     fn certificate_source(

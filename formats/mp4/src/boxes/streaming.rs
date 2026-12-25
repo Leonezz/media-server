@@ -588,7 +588,17 @@ impl WireInspect for EventMessageBox {
                 let scheme_id_uri =
                     read_nul_utf8(c, f.scheme_id_uri, FourCC::EMSG, "scheme_id_uri")?;
                 let value = read_nul_utf8(c, f.value, FourCC::EMSG, "value")?;
-                let timescale = c.u32_be(f.timescale)?;
+                let timescale = c.try_map_u32_be(f.timescale, |ts| {
+                    if ts == 0 {
+                        Err(Mp4FormatError::InvalidField {
+                            box_type: FourCC::EMSG,
+                            field: "timescale",
+                            reason: "emsg timescale must be non-zero".to_owned(),
+                        })
+                    } else {
+                        Ok(ts)
+                    }
+                })?;
                 let presentation_time = u64::from(c.u32_be(f.presentation_time)?);
                 let event_duration = c.u32_be(f.event_duration)?;
                 let id = c.u32_be(f.id)?;
@@ -605,7 +615,17 @@ impl WireInspect for EventMessageBox {
                 })
             }
             1 => {
-                let timescale = c.u32_be(f.timescale)?;
+                let timescale = c.try_map_u32_be(f.timescale, |ts| {
+                    if ts == 0 {
+                        Err(Mp4FormatError::InvalidField {
+                            box_type: FourCC::EMSG,
+                            field: "timescale",
+                            reason: "emsg timescale must be non-zero".to_owned(),
+                        })
+                    } else {
+                        Ok(ts)
+                    }
+                })?;
                 let presentation_time = c.u64_be(f.presentation_time)?;
                 let event_duration = c.u32_be(f.event_duration)?;
                 let id = c.u32_be(f.id)?;
@@ -647,6 +667,13 @@ impl WireEncode for EventMessageBox {
                 box_type: FourCC::EMSG,
                 field: "scheme_id_uri",
                 reason: "scheme_id_uri must not contain embedded NUL".to_owned(),
+            });
+        }
+        if self.timescale == 0 {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::EMSG,
+                field: "timescale",
+                reason: "emsg timescale must be non-zero".to_owned(),
             });
         }
         if self.value.contains('\0') {

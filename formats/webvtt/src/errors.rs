@@ -21,6 +21,11 @@ pub enum WebVttError {
     },
     #[error("WebVTT cue end {end_ms}ms precedes start {start_ms}ms")]
     ReversedCueTimes { start_ms: u64, end_ms: u64 },
+    #[error("invalid WebVTT field `{field}`: {detail}")]
+    InvalidField {
+        field: &'static str,
+        detail: &'static str,
+    },
 }
 
 impl Diagnostic for WebVttError {
@@ -43,6 +48,7 @@ impl Diagnostic for WebVttError {
                 }
             }
             Self::ReversedCueTimes { .. } => reason!("webvtt.reversed_cue_times"),
+            Self::InvalidField { field, .. } => reason!("webvtt.invalid_field", field = *field),
         })
     }
 }

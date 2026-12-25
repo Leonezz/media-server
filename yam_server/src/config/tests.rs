@@ -1472,3 +1472,46 @@ async fn mismatched_tls_key_pair_fails_preflight_without_leaking_key_material() 
     assert!(!rendered.contains("BEGIN PRIVATE KEY"));
     assert!(!rendered.contains(&b64.encode(&key_b.dtls_certificate().private_key)));
 }
+
+#[test]
+fn cmaf_cenc_and_vod_config_validate_and_redact_secret_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_HTTP_CMAF_CENC_SCHEME", "cenc"),
+            (
+                "YAM_HTTP_CMAF_CENC_KID",
+                "10203040-5060-7080-90a0-b0c0d0e0f001",
+            ),
+            (
+                "YAM_HTTP_CMAF_CENC_KEY_HEX",
+                "deadbeef0102030405060708090a0b0c",
+            ),
+            ("YAM_HTTP_VOD_ROOT_DIR", dir.path().to_str().unwrap()),
+            ("YAM_HTTP_VOD_RECORD_LIVE_CMAF", "true"),
+        ],
+    )
+    .unwrap();
+    assert!(cfg.cmaf_packager.cenc().is_some());
+    assert!(cfg.vod_archive.as_ref().unwrap().record_live_cmaf());
+    assert!(!format!("{:?}", cfg.cmaf_packager).contains("deadbeef"));
+
+    // Invalid key material never appears in error messages.
+    let err = rejected(load(
+        &[],
+        &[
+            ("YAM_HTTP_CMAF_CENC_SCHEME", "cenc"),
+            (
+                "YAM_HTTP_CMAF_CENC_KID",
+                "10203040-5060-7080-90a0-b0c0d0e0f001",
+            ),
+            ("YAM_HTTP_CMAF_CENC_KEY_HEX", "SUPER_SECRET_INVALID_KEY"),
+        ],
+    ));
+    assert!(!format!("{err} {err:?}").contains("SUPER_SECRET"));
+
+    // VOD options without vod_root_dir fail closed.
+    assert!(load(&[], &[("YAM_HTTP_VOD_RECORD_LIVE_CMAF", "true")]).is_err());
+}

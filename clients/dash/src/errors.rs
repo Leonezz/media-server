@@ -48,6 +48,8 @@ pub enum ManifestError {
     MissingMediaUrl,
     #[error("<SegmentBase> sidx box is missing or invalid")]
     InvalidSegmentIndex,
+    #[error("<SegmentBase> requires a static MPD")]
+    DynamicSegmentBase,
     #[error("reload delay exceeds the timer range")]
     ReloadOverflow,
 }
@@ -75,6 +77,7 @@ impl ManifestError {
             Self::DynamicRecording => "dash.dynamic_recording",
             Self::MissingMediaUrl => "dash.missing_media_url",
             Self::InvalidSegmentIndex => "dash.invalid_segment_index",
+            Self::DynamicSegmentBase => "dash.dynamic_segment_base",
             Self::ReloadOverflow => "dash.reload_overflow",
         }
     }

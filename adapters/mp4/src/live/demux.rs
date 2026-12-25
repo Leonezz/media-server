@@ -56,6 +56,8 @@ pub struct Fmp4StreamDemuxEngine {
     tracks: DemuxTracks,
     pending_moof: Option<PendingFragment>,
     allow_optional_empty_mdat: bool,
+    segment_base_ns: Option<u64>,
+    pending_v0_emsgs: Vec<mp4_formats::boxes::EventMessageBox>,
 }
 
 impl Fmp4StreamDemuxEngine {
@@ -70,6 +72,17 @@ impl Fmp4StreamDemuxEngine {
             tracks: DemuxTracks::default(),
             pending_moof: None,
             allow_optional_empty_mdat: false,
+            segment_base_ns: None,
+            pending_v0_emsgs: Vec::new(),
+        }
+    }
+
+    /// Update the fallback constant IV supplied by an external manifest (e.g. HLS `#EXT-X-KEY` `IV=`).
+    pub fn set_fallback_constant_iv(&mut self, iv: Option<[u8; 16]>) {
+        self.config.demux.fallback_constant_iv = iv;
+        self.tracks.set_fallback_constant_iv(iv);
+        if let Some(pending) = self.pending_moof.as_mut() {
+            pending.tracks.set_fallback_constant_iv(iv);
         }
     }
 
@@ -103,6 +116,8 @@ impl Fmp4StreamDemuxEngine {
     pub fn reset_timeline(&mut self) {
         self.pending_moof = None;
         self.allow_optional_empty_mdat = false;
+        self.segment_base_ns = None;
+        self.pending_v0_emsgs.clear();
         self.tracks.reset_timeline();
     }
 
@@ -312,7 +327,7 @@ impl Fmp4StreamDemuxEngine {
         payload_start: u64,
         payload: Bytes,
         out: &mut Vec<MediaFrame>,
-        sources: Option<&mut Vec<Option<SampleSource>>>,
+        mut sources: Option<&mut Vec<Option<SampleSource>>>,
     ) -> Mp4AdapterResult<()> {
         if box_type == FourCC::FTYP || box_type == FourCC::STYP {
             self.allow_optional_empty_mdat = false;
@@ -323,6 +338,9 @@ impl Fmp4StreamDemuxEngine {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "encountered ftyp/styp before fragment mdat".into(),
                 ));
+            }
+            if box_type == FourCC::STYP {
+                self.segment_base_ns = None;
             }
             let parsed = FileTypeBox::decode_exact(payload)?;
             if box_type == FourCC::FTYP || self.ftyp_brand.is_none() {
@@ -353,6 +371,8 @@ impl Fmp4StreamDemuxEngine {
             }
             self.pending_moof = None;
             self.allow_optional_empty_mdat = false;
+            self.segment_base_ns = None;
+            self.pending_v0_emsgs.clear();
             self.file_info = Some(file_info);
             self.tracks = tracks;
             out.extend(startup_frames);
@@ -377,6 +397,15 @@ impl Fmp4StreamDemuxEngine {
                 self.config.max_samples_per_fragment,
             )?;
             let pending = self.tracks.prepare_fragment(&moof, box_start, info)?;
+            if let Some(tfdt_ns) = pending.tracks.first_tfdt_ns(&moof) {
+                self.segment_base_ns.get_or_insert(tfdt_ns);
+                if !self.pending_v0_emsgs.is_empty() {
+                    let deferred = std::mem::take(&mut self.pending_v0_emsgs);
+                    for emsg in deferred {
+                        emit_emsg(emsg, Some(tfdt_ns), out, sources.as_deref_mut())?;
+                    }
+                }
+            }
             if total_samples == 0 || total_bytes == 0 {
                 self.tracks = pending.finish_empty();
                 self.allow_optional_empty_mdat = true;
@@ -403,37 +432,89 @@ impl Fmp4StreamDemuxEngine {
             return Ok(());
         }
 
-        if box_type == FourCC::EMSG {
-            let emsg = mp4_formats::boxes::EventMessageBox::decode_exact(payload)?;
-            let timescale = u128::from(emsg.timescale.max(1));
-            let ts_ns =
-                u128::from(emsg.presentation_time).saturating_mul(1_000_000_000) / timescale;
-            let duration_ns = (emsg.event_duration != u32::MAX).then(|| {
-                (u128::from(emsg.event_duration).saturating_mul(1_000_000_000) / timescale)
-                    .min(u128::from(u64::MAX)) as u64
-            });
-            out.push(MediaFrame::Metadata {
-                timestamp_nano: ts_ns.min(u128::from(u64::MAX)) as u64,
-                metadata: Box::new(media_core::StreamMetadata {
-                    timed_event: Some(media_core::TimedStreamEvent {
-                        scheme_id_uri: emsg.scheme_id_uri,
-                        value: emsg.value,
-                        id: emsg.id,
-                        duration_ns,
-                        message_data: emsg.message_data,
-                    }),
-                    ..Default::default()
-                }),
-            });
-            if let Some(sources) = sources {
-                sources.push(None);
+        if box_type == FourCC::SIDX {
+            let sidx = mp4_formats::boxes::SegmentIndexBox::decode_exact(payload)?;
+            if sidx.timescale == 0 {
+                return Err(Mp4AdapterError::InvalidFragment(
+                    "sidx timescale must be non-zero".into(),
+                ));
+            }
+            let base_ns = (u128::from(sidx.earliest_presentation_time)
+                .saturating_mul(1_000_000_000)
+                / u128::from(sidx.timescale))
+            .min(u128::from(u64::MAX)) as u64;
+            self.segment_base_ns = Some(base_ns);
+            if !self.pending_v0_emsgs.is_empty() {
+                let deferred = std::mem::take(&mut self.pending_v0_emsgs);
+                for emsg in deferred {
+                    emit_emsg(emsg, Some(base_ns), out, sources.as_deref_mut())?;
+                }
             }
             return Ok(());
         }
 
-        // Auxiliary boxes (`free`, `skip`, `sidx`, `prft`, `mfra`, `uuid`, etc.) are skipped safely.
+        if box_type == FourCC::EMSG {
+            let emsg = mp4_formats::boxes::EventMessageBox::decode_exact(payload)?;
+            if emsg.timescale == 0 {
+                return Err(Mp4AdapterError::InvalidFragment(
+                    "emsg timescale must be non-zero".into(),
+                ));
+            }
+            if emsg.full_header.version == 0 && self.segment_base_ns.is_none() {
+                const MAX_PENDING_EMSGS: usize = 64;
+                if self.pending_v0_emsgs.len() >= MAX_PENDING_EMSGS {
+                    return Err(Mp4AdapterError::InvalidFragment(
+                        "too many buffered emsg v0 boxes before moof/sidx".into(),
+                    ));
+                }
+                self.pending_v0_emsgs.push(emsg);
+                return Ok(());
+            }
+            let anchor = self.segment_base_ns;
+            emit_emsg(emsg, anchor, out, sources)?;
+            return Ok(());
+        }
+
+        // Auxiliary boxes (`free`, `skip`, `prft`, `mfra`, `uuid`, etc.) are skipped safely.
         Ok(())
     }
+}
+
+fn emit_emsg(
+    emsg: mp4_formats::boxes::EventMessageBox,
+    segment_base_ns: Option<u64>,
+    out: &mut Vec<MediaFrame>,
+    sources: Option<&mut Vec<Option<SampleSource>>>,
+) -> Mp4AdapterResult<()> {
+    let timescale = u128::from(emsg.timescale);
+    let raw_ns = u128::from(emsg.presentation_time).saturating_mul(1_000_000_000) / timescale;
+    let ts_ns = if emsg.full_header.version == 0 {
+        let base = u128::from(segment_base_ns.unwrap_or(0));
+        base.saturating_add(raw_ns)
+    } else {
+        raw_ns
+    };
+    let duration_ns = (emsg.event_duration != u32::MAX).then(|| {
+        (u128::from(emsg.event_duration).saturating_mul(1_000_000_000) / timescale)
+            .min(u128::from(u64::MAX)) as u64
+    });
+    out.push(MediaFrame::Metadata {
+        timestamp_nano: ts_ns.min(u128::from(u64::MAX)) as u64,
+        metadata: Box::new(media_core::StreamMetadata {
+            timed_event: Some(media_core::TimedStreamEvent {
+                scheme_id_uri: emsg.scheme_id_uri,
+                value: emsg.value,
+                id: emsg.id,
+                duration_ns,
+                message_data: emsg.message_data,
+            }),
+            ..Default::default()
+        }),
+    });
+    if let Some(sources) = sources {
+        sources.push(None);
+    }
+    Ok(())
 }
 
 fn count_moof_samples_and_bytes(

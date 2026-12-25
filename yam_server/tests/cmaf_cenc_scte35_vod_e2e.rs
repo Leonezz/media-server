@@ -52,9 +52,6 @@ use tokio_util::{bytes::Bytes, sync::CancellationToken};
 use url::Url;
 use wire_codec::WireDecode;
 
-#[path = "common/h264.rs"]
-mod h264;
-
 const TEST_KEY_BYTES: [u8; 16] = [
     0xA5, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
 ];
@@ -87,7 +84,7 @@ impl TestHttpEnv {
             .unwrap()
             .with_cmaf_packager_config(packager_cfg);
         if let Some(vod) = vod_cfg {
-            server = server.with_vod_archive(vod);
+            server = server.with_vod_archive(vod).unwrap();
         }
         let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
@@ -185,9 +182,10 @@ fn packager_config_with(
 }
 
 fn sample_video_and_audio(ts_ms: u64, fill: u8) -> (MediaFrame, MediaFrame) {
+    // Valid H.264 High IDR slice header prefix (matching codec/h264/src/picture.rs) + payload bytes.
     let mut idr_bytes = Vec::with_capacity(64);
-    idr_bytes.push(0x65);
-    idr_bytes.extend(std::iter::repeat_n(fill, 63));
+    idr_bytes.extend_from_slice(&[0x65, 0x88, 0x84, 0x00, 0xCF, 0xCC]);
+    idr_bytes.extend(std::iter::repeat_n(fill, 58));
     let idr = codec_h264::nalu::NalUnit::decode_exact(Bytes::from(idr_bytes)).unwrap();
     let video = MediaFrame::Video {
         frame_info: VideoFrameInfo::new(
@@ -214,10 +212,27 @@ fn sample_video_and_audio(ts_ms: u64, fill: u8) -> (MediaFrame, MediaFrame) {
 }
 
 fn sample_configs() -> (MediaFrame, MediaFrame) {
-    let (_, _, _, _, vcfg) = h264::make_test_video_config();
+    // Real libx264 High profile 128x96 H.264 avcC (matching codec/h264/src/picture.rs fixture).
+    let sps: &[u8] = &[
+        0x67, 0x64, 0x00, 0x0A, 0xAC, 0xD3, 0x08, 0x36, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04,
+        0x00, 0x00, 0x03, 0x00, 0xC8, 0x3C, 0x48, 0x94, 0xE0,
+    ];
+    let pps: &[u8] = &[0x68, 0xEA, 0xA3, 0xCB, 0x22, 0xC0];
+    let mut raw_avcc = Vec::new();
+    raw_avcc.extend_from_slice(&[0x01, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
+    raw_avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    raw_avcc.extend_from_slice(sps);
+    raw_avcc.push(0x01);
+    raw_avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    raw_avcc.extend_from_slice(pps);
+    let avcc =
+        codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::decode_exact(
+            Bytes::from(raw_avcc),
+        )
+        .unwrap();
     let v = MediaFrame::VideoConfig {
         timestamp_nano: 0,
-        config: Box::new(vcfg),
+        config: Box::new(codec_common::video::VideoConfig::from(avcc)),
         layer_id: None,
     };
     let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
@@ -236,6 +251,7 @@ fn sample_scte35(event_id: u32) -> Bytes {
             duration_flag: false,
             splice_immediate_flag: true,
             splice_time: None,
+            components: Vec::new(),
             break_duration: None,
             unique_program_id: 1,
             avail_num: 1,
@@ -468,7 +484,7 @@ async fn cenc_and_cbcs_hls_dash_encryption_decryption_analyzer_and_redaction_e2e
                 MediaFrame::Video {
                     payload: VideoFrameUnit::H264 { nal_units },
                     ..
-                } => hls_v_fills.push(nal_units[0].body[0]),
+                } => hls_v_fills.push(*nal_units[0].body.last().unwrap()),
                 MediaFrame::Audio { payload, .. } => hls_a_fills.push(payload[0]),
                 _ => {}
             }
@@ -499,7 +515,7 @@ async fn cenc_and_cbcs_hls_dash_encryption_decryption_analyzer_and_redaction_e2e
                 MediaFrame::Video {
                     payload: VideoFrameUnit::H264 { nal_units },
                     ..
-                } => dash_v_fills.push(nal_units[0].body[0]),
+                } => dash_v_fills.push(*nal_units[0].body.last().unwrap()),
                 MediaFrame::Audio { payload, .. } => dash_a_fills.push(payload[0]),
                 _ => {}
             }
@@ -954,13 +970,21 @@ async fn vod_archive_mfra_http_range_206_416_auth_and_hls_dash_byterange_e2e() {
         Some(format!("bytes 0-63/{}", archive_bytes.len()).as_str())
     );
 
-    // Invalid / reversed / out-of-bounds / multi-range -> 416.
-    for bad in [
-        "bytes=0-1,2-3",
-        "bytes=99999999-100000000",
-        "bytes=-0",
-        "bytes=50-10",
-    ] {
+    // RFC 9110 §14.1.2 / §14.2: unknown unit, multi-range, and reversed range are ignored (200 OK).
+    for ignored in ["items=0-5", "bytes=0-1,2-3", "bytes=50-10"] {
+        let (status, _, body) = raw_http(
+            env.port,
+            HttpMethod::Get,
+            "/vod/v1/live/vod_test/archive.cmfv",
+            &[auth_header, ("Range", ignored)],
+        )
+        .await;
+        assert_eq!(status, 200, "expected 200 for ignored Range: {ignored}");
+        assert_eq!(body.as_ref(), archive_bytes.as_slice());
+    }
+
+    // Out-of-bounds / zero-suffix valid byte-range requests -> 416.
+    for bad in ["bytes=99999999-100000000", "bytes=-0"] {
         let (status, headers, _) = raw_http(
             env.port,
             HttpMethod::Get,

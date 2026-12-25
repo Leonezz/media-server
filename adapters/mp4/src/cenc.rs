@@ -8,6 +8,8 @@ use aes::{
 };
 use bytes::Bytes;
 use codec_common::video::VideoCodecCommon;
+use codec_h264::slice::AvcParameterSets;
+use codec_hevc::slice::HevcParameterSets;
 use ctr::Ctr128BE;
 use mp4_formats::{
     boxes::{
@@ -17,6 +19,7 @@ use mp4_formats::{
     fourcc::FourCC,
     header::{FullBoxHeader, encode_box},
 };
+use rand::RngCore;
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
@@ -249,6 +252,7 @@ pub struct CencProtectionConfig {
     pub skip_byte_block: u8,
     pub per_sample_iv_size: u8,
     pub constant_iv: Option<[u8; 16]>,
+    pub iv_seed: Option<[u8; 8]>,
     pub pssh: Vec<ProtectionSystemSpecificHeaderBox>,
 }
 
@@ -263,6 +267,7 @@ impl CencProtectionConfig {
             skip_byte_block: 0,
             per_sample_iv_size: 8,
             constant_iv: None,
+            iv_seed: None,
             pssh,
         }
     }
@@ -277,8 +282,21 @@ impl CencProtectionConfig {
             skip_byte_block: 9,
             per_sample_iv_size: 0,
             constant_iv: Some(constant_iv),
+            iv_seed: None,
             pssh,
         }
+    }
+
+    pub fn with_per_sample_iv_size(mut self, size: u8) -> Self {
+        self.per_sample_iv_size = size;
+        self
+    }
+
+    /// Inject a deterministic 8-byte IV prefix seed (intended for reproducible tests).
+    /// When unset, every track instance generates an independent CSPRNG prefix.
+    pub fn with_iv_seed(mut self, seed: [u8; 8]) -> Self {
+        self.iv_seed = Some(seed);
+        self
     }
 
     pub fn with_pssh(mut self, pssh: Vec<ProtectionSystemSpecificHeaderBox>) -> Self {
@@ -290,6 +308,11 @@ impl CencProtectionConfig {
         if !matches!(self.per_sample_iv_size, 0 | 8 | 16) {
             return Err(Mp4AdapterError::CencError(
                 "per_sample_iv_size must be 0, 8, or 16".to_owned(),
+            ));
+        }
+        if self.scheme == CencScheme::Cenc && self.per_sample_iv_size == 0 {
+            return Err(Mp4AdapterError::CencError(
+                "AES-128-CTR (cenc) requires per_sample_iv_size of 8 or 16".to_owned(),
             ));
         }
         if self.per_sample_iv_size == 0 && self.constant_iv.is_none() {
@@ -339,23 +362,71 @@ impl CencProtectionConfig {
             pssh_boxes,
         })
     }
+}
 
-    pub(crate) fn next_iv(&self, track_id: u32, sample_seq: u64) -> Bytes {
-        match self.per_sample_iv_size {
-            0 => Bytes::new(),
+/// Per-track-instance IV counter state for non-repeating AES-128-CTR (`cenc`) nonces.
+///
+/// For 8-byte IVs, `iv[0..8]` advances from a unique 64-bit prefix while `Ctr128BE` counts blocks
+/// in the expanded low 64 bits `iv[8..16]`. For 16-byte IVs, `iv[0..8]` advances from the unique
+/// 64-bit prefix and `iv[8..16]` stays zero for within-sample AES-CTR block counting, ensuring
+/// adjacent >16B samples and separate track instances never share `(Key, IV, block_counter)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CencIvState {
+    base: u64,
+    next_seq: u64,
+    max_samples: u64,
+}
+
+impl CencIvState {
+    pub(crate) fn from_config(cfg: &CencProtectionConfig, domain: u8) -> Self {
+        let base = match cfg.iv_seed {
+            Some(seed) => u64::from_be_bytes(seed) ^ (u64::from(domain) << 56),
+            None => {
+                let mut raw = [0u8; 8];
+                rand::rng().fill_bytes(&mut raw);
+                u64::from_be_bytes(raw)
+            }
+        };
+        let max_samples = match cfg.per_sample_iv_size {
+            8 => u64::from(u32::MAX),
+            16 => u64::MAX,
+            _ => u64::MAX,
+        };
+        Self {
+            base,
+            next_seq: 0,
+            max_samples,
+        }
+    }
+
+    pub(crate) fn next_iv(&mut self, per_sample_iv_size: u8) -> Mp4AdapterResult<Bytes> {
+        match per_sample_iv_size {
+            0 => Ok(Bytes::new()),
             8 => {
-                let mut iv = [0u8; 8];
-                iv[0..4].copy_from_slice(&track_id.to_be_bytes());
-                iv[4..8].copy_from_slice(&(sample_seq as u32).to_be_bytes());
-                Bytes::copy_from_slice(&iv)
+                if self.next_seq >= self.max_samples {
+                    return Err(Mp4AdapterError::CencError(
+                        "CENC 8-byte per-sample IV counter exhausted".to_owned(),
+                    ));
+                }
+                let val = self.base.wrapping_add(self.next_seq);
+                self.next_seq += 1;
+                Ok(Bytes::copy_from_slice(&val.to_be_bytes()))
             }
             16 => {
+                let next = self.next_seq.checked_add(1).ok_or_else(|| {
+                    Mp4AdapterError::CencError(
+                        "CENC 16-byte per-sample IV counter exhausted".to_owned(),
+                    )
+                })?;
+                let hi = self.base.wrapping_add(self.next_seq);
+                self.next_seq = next;
                 let mut iv = [0u8; 16];
-                iv[0..4].copy_from_slice(&track_id.to_be_bytes());
-                iv[8..16].copy_from_slice(&sample_seq.to_be_bytes());
-                Bytes::copy_from_slice(&iv)
+                iv[0..8].copy_from_slice(&hi.to_be_bytes());
+                Ok(Bytes::copy_from_slice(&iv))
             }
-            _ => Bytes::new(),
+            other => Err(Mp4AdapterError::CencError(format!(
+                "unsupported per_sample_iv_size {other}"
+            ))),
         }
     }
 }
@@ -379,68 +450,172 @@ pub fn common_pssh(kids: &[[u8; 16]]) -> ProtectionSystemSpecificHeaderBox {
     }
 }
 
-/// Build AVC/HEVC length-prefixed NALU subsample ranges leaving length prefixes and NALU headers clear.
+/// Parameter-set snapshot needed to compute full clear VCL slice header lengths for CENC video tracks.
+#[derive(Debug, Clone)]
+pub enum CencVideoParams {
+    Avc(AvcParameterSets),
+    Hevc(HevcParameterSets),
+}
+
+fn push_clear_chunks(out: &mut Vec<SampleEncryptionSubsample>, mut clear: usize) {
+    while clear > usize::from(u16::MAX) {
+        out.push(SampleEncryptionSubsample {
+            bytes_of_clear_data: u16::MAX,
+            bytes_of_protected_data: 0,
+        });
+        clear -= usize::from(u16::MAX);
+    }
+    if clear > 0 {
+        out.push(SampleEncryptionSubsample {
+            bytes_of_clear_data: clear as u16,
+            bytes_of_protected_data: 0,
+        });
+    }
+}
+
+fn push_clear_and_protected(
+    out: &mut Vec<SampleEncryptionSubsample>,
+    mut clear: usize,
+    protected: usize,
+) -> Mp4AdapterResult<()> {
+    let prot_u32 = u32::try_from(protected)
+        .map_err(|_| Mp4AdapterError::CencError("protected subsample exceeds u32::MAX".into()))?;
+    while clear > usize::from(u16::MAX) {
+        out.push(SampleEncryptionSubsample {
+            bytes_of_clear_data: u16::MAX,
+            bytes_of_protected_data: 0,
+        });
+        clear -= usize::from(u16::MAX);
+    }
+    out.push(SampleEncryptionSubsample {
+        bytes_of_clear_data: clear as u16,
+        bytes_of_protected_data: prot_u32,
+    });
+    Ok(())
+}
+
+/// Build compliant AVC/HEVC length-prefixed NALU subsample ranges:
+/// - All non-VCL NALUs (SPS, PPS, VPS, AUD, SEI, etc.) stay 100% clear.
+/// - Adjacent clear spans are merged to minimize `saiz`/`senc` overhead.
+/// - Every VCL slice leaves its length prefix and complete parsed slice header in clear data.
+/// - Invalid framing, unsupported codecs, or unparseable slice headers fail closed with an error.
 pub fn build_video_subsamples(
     sample: &[u8],
     codec: VideoCodecCommon,
     nalu_len_size: u8,
-) -> Vec<SampleEncryptionSubsample> {
-    let hdr_len = match codec {
-        VideoCodecCommon::AVC => 1usize,
-        VideoCodecCommon::HEVC => 2usize,
-        _ => return Vec::new(),
-    };
+    params: &CencVideoParams,
+) -> Mp4AdapterResult<Vec<SampleEncryptionSubsample>> {
+    match (codec, params) {
+        (VideoCodecCommon::AVC, CencVideoParams::Avc(_))
+        | (VideoCodecCommon::HEVC, CencVideoParams::Hevc(_)) => {}
+        _ => {
+            return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                "CENC subsample parsing is not supported for {codec:?}"
+            )));
+        }
+    }
     let len_size = usize::from(nalu_len_size);
     if len_size == 0 || len_size > 4 {
-        return Vec::new();
+        return Err(Mp4AdapterError::CencError(format!(
+            "invalid NALU length size {nalu_len_size}, expected 1..=4"
+        )));
     }
+    let mut local_avc = None::<AvcParameterSets>;
+    let mut local_hevc = None::<HevcParameterSets>;
     let mut out = Vec::new();
+    let mut pending_clear = 0usize;
     let mut pos = 0usize;
-    while pos + len_size <= sample.len() {
+
+    while pos < sample.len() {
+        if pos + len_size > sample.len() {
+            return Err(Mp4AdapterError::CencError(
+                "truncated NALU length prefix in CENC video sample".to_owned(),
+            ));
+        }
         let mut nalu_len = 0usize;
         for &b in &sample[pos..pos + len_size] {
             nalu_len = (nalu_len << 8) | usize::from(b);
         }
-        let nalu_end = pos.saturating_add(len_size).saturating_add(nalu_len);
+        let nalu_start = pos + len_size;
+        let nalu_end = nalu_start.checked_add(nalu_len).ok_or_else(|| {
+            Mp4AdapterError::CencError("NALU length overflow in CENC video sample".to_owned())
+        })?;
         if nalu_len == 0 || nalu_end > sample.len() {
-            // Fall back to full-sample protection if framing is unexpected.
-            return Vec::new();
+            return Err(Mp4AdapterError::CencError(
+                "invalid NALU length prefix in CENC video sample".to_owned(),
+            ));
         }
+        let nalu = &sample[nalu_start..nalu_end];
         let total = len_size + nalu_len;
-        let base_clear = len_size + hdr_len.min(nalu_len);
-        if total <= base_clear || nalu_len <= hdr_len || base_clear > usize::from(u16::MAX) {
-            if total <= usize::from(u16::MAX) {
-                out.push(SampleEncryptionSubsample {
-                    bytes_of_clear_data: total as u16,
-                    bytes_of_protected_data: 0,
-                });
-            } else {
-                let mut rem = total;
-                while rem > usize::from(u16::MAX) {
-                    out.push(SampleEncryptionSubsample {
-                        bytes_of_clear_data: u16::MAX,
-                        bytes_of_protected_data: 0,
-                    });
-                    rem -= usize::from(u16::MAX);
+
+        match params {
+            CencVideoParams::Avc(initial_sets) => {
+                let nal_type = nalu[0] & 0x1F;
+                if matches!(nal_type, 7 | 8) {
+                    let sets = local_avc.get_or_insert_with(|| initial_sets.clone());
+                    sets.observe_bytes(Bytes::copy_from_slice(nalu));
                 }
-                out.push(SampleEncryptionSubsample {
-                    bytes_of_clear_data: rem as u16,
-                    bytes_of_protected_data: 0,
-                });
+                if !(1..=5).contains(&nal_type) {
+                    pending_clear += total;
+                } else if matches!(nal_type, 2..=4) {
+                    return Err(Mp4AdapterError::CencError(format!(
+                        "AVC data partition NAL type {nal_type} is not supported for CENC"
+                    )));
+                } else {
+                    let sets = local_avc.as_ref().unwrap_or(initial_sets);
+                    let (_, _, slice_hdr_len) = sets.slice_and_data(nalu).map_err(|e| {
+                        Mp4AdapterError::CencError(format!(
+                            "failed to parse AVC slice header for CENC subsamples: {e}"
+                        ))
+                    })?;
+                    let clear_in_nal = len_size + slice_hdr_len.min(nalu_len);
+                    let prot = total.saturating_sub(clear_in_nal);
+                    if prot == 0 {
+                        pending_clear += total;
+                    } else {
+                        push_clear_and_protected(&mut out, pending_clear + clear_in_nal, prot)?;
+                        pending_clear = 0;
+                    }
+                }
             }
-        } else {
-            let prot = nalu_end - (pos + base_clear);
-            out.push(SampleEncryptionSubsample {
-                bytes_of_clear_data: base_clear as u16,
-                bytes_of_protected_data: prot as u32,
-            });
+            CencVideoParams::Hevc(initial_sets) => {
+                if nalu_len < 2 {
+                    return Err(Mp4AdapterError::CencError(
+                        "truncated 2-byte HEVC NALU header in CENC video sample".to_owned(),
+                    ));
+                }
+                let nal_type = (nalu[0] >> 1) & 0x3F;
+                if matches!(nal_type, 32..=34) {
+                    let sets = local_hevc.get_or_insert_with(|| initial_sets.clone());
+                    sets.observe_bytes(Bytes::copy_from_slice(nalu));
+                }
+                if nal_type >= 32 {
+                    pending_clear += total;
+                } else {
+                    let sets = local_hevc.as_ref().unwrap_or(initial_sets);
+                    let (_, slice_hdr_len) = sets.slice_and_data(nalu).map_err(|e| {
+                        Mp4AdapterError::CencError(format!(
+                            "failed to parse HEVC slice header for CENC subsamples: {e}"
+                        ))
+                    })?;
+                    let clear_in_nal = len_size + slice_hdr_len.min(nalu_len);
+                    let prot = total.saturating_sub(clear_in_nal);
+                    if prot == 0 {
+                        pending_clear += total;
+                    } else {
+                        push_clear_and_protected(&mut out, pending_clear + clear_in_nal, prot)?;
+                        pending_clear = 0;
+                    }
+                }
+            }
         }
         pos = nalu_end;
     }
-    if pos < sample.len() {
-        return Vec::new();
+
+    if pending_clear > 0 {
+        push_clear_chunks(&mut out, pending_clear);
     }
-    out
+    Ok(out)
 }
 
 fn expand_iv_16(iv: &[u8]) -> Mp4AdapterResult<[u8; 16]> {
@@ -632,33 +807,85 @@ mod tests {
         let iv8 = [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02];
         let iv16 = [0x33; 16];
 
-        // Synthetic 4-byte length-prefixed AVC IDR NALU (200 bytes payload).
+        // Real libx264 High profile SPS/PPS + multi-NALU IDR sample with SEI + SPS + PPS + slice.
+        let sps: &[u8] = &[
+            0x67, 0x64, 0x00, 0x0A, 0xAC, 0xD3, 0x08, 0x36, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00,
+            0x04, 0x00, 0x00, 0x03, 0x00, 0xC8, 0x3C, 0x48, 0x94, 0xE0,
+        ];
+        let pps: &[u8] = &[0x68, 0xEA, 0xA3, 0xCB, 0x22, 0xC0];
+        let mut sets = AvcParameterSets::default();
+        assert!(sets.observe_bytes(Bytes::copy_from_slice(sps)));
+        assert!(sets.observe_bytes(Bytes::copy_from_slice(pps)));
+        let params = CencVideoParams::Avc(sets.clone());
+
+        let sei: &[u8] = &[0x06, 0x05, 0x04, 0xDE, 0xAD, 0xBE, 0xEF, 0x80];
+        let mut idr = vec![0x65, 0x88, 0x84, 0x00, 0xCF, 0xCC];
+        idr.extend(0..199u8);
+        let (_, _, hdr_len) = sets.slice_and_data(&idr).unwrap();
+
         let mut sample = Vec::new();
-        sample.extend_from_slice(&200u32.to_be_bytes());
-        sample.push(0x65);
-        for i in 0..199u8 {
-            sample.push(i);
+        for nal in [sei, sps, pps, idr.as_slice()] {
+            sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            sample.extend_from_slice(nal);
         }
-        let subs = build_video_subsamples(&sample, VideoCodecCommon::AVC, 4);
+        let prefix_clear = (4 + sei.len()) + (4 + sps.len()) + (4 + pps.len()) + 4 + hdr_len;
+        let prot_len = idr.len() - hdr_len;
+        let subs = build_video_subsamples(&sample, VideoCodecCommon::AVC, 4, &params).unwrap();
         assert_eq!(subs.len(), 1);
-        assert_eq!(subs[0].bytes_of_clear_data, 5);
-        assert_eq!(subs[0].bytes_of_protected_data, 199);
+        assert_eq!(usize::from(subs[0].bytes_of_clear_data), prefix_clear);
+        assert_eq!(subs[0].bytes_of_protected_data as usize, prot_len);
 
         let mut ct_cenc = sample.clone();
         encrypt_sample(CencScheme::Cenc, &key, &iv8, 0, 0, &mut ct_cenc, &subs).unwrap();
-        assert_eq!(&ct_cenc[..5], &sample[..5]);
-        assert_ne!(&ct_cenc[5..], &sample[5..]);
+        assert_eq!(&ct_cenc[..prefix_clear], &sample[..prefix_clear]);
+        assert_ne!(&ct_cenc[prefix_clear..], &sample[prefix_clear..]);
         decrypt_sample(CencScheme::Cenc, &key, &iv8, 0, 0, &mut ct_cenc, &subs).unwrap();
         assert_eq!(ct_cenc, sample);
 
         let mut ct_cbcs = sample.clone();
         encrypt_sample(CencScheme::Cbcs, &key, &iv16, 1, 9, &mut ct_cbcs, &subs).unwrap();
-        assert_eq!(&ct_cbcs[..5], &sample[..5]);
-        // First 16-byte protected block encrypted; blocks 1..10 clear; trailing < 16 bytes clear.
-        assert_ne!(&ct_cbcs[5..21], &sample[5..21]);
-        assert_eq!(&ct_cbcs[21..165], &sample[21..165]);
-        assert_eq!(&ct_cbcs[197..], &sample[197..]);
+        assert_eq!(&ct_cbcs[..prefix_clear], &sample[..prefix_clear]);
+        assert_ne!(
+            &ct_cbcs[prefix_clear..prefix_clear + 16],
+            &sample[prefix_clear..prefix_clear + 16]
+        );
+        assert_eq!(
+            &ct_cbcs[prefix_clear + 16..prefix_clear + 160],
+            &sample[prefix_clear + 16..prefix_clear + 160]
+        );
         decrypt_sample(CencScheme::Cbcs, &key, &iv16, 1, 9, &mut ct_cbcs, &subs).unwrap();
         assert_eq!(ct_cbcs, sample);
+    }
+
+    #[test]
+    fn cenc_iv_state_exhaustion_and_zero_iv_validation() {
+        let key = CencKey::new([0x02; 16], [0x33; 16]);
+        let invalid = CencProtectionConfig::cenc(key.clone()).with_per_sample_iv_size(0);
+        assert!(matches!(
+            invalid.validate(),
+            Err(Mp4AdapterError::CencError(_))
+        ));
+
+        let mut iv8 = CencIvState::from_config(&CencProtectionConfig::cenc(key.clone()), 1);
+        iv8.next_seq = u64::from(u32::MAX);
+        assert!(matches!(iv8.next_iv(8), Err(Mp4AdapterError::CencError(_))));
+
+        let cfg16 = CencProtectionConfig::cenc(key)
+            .with_per_sample_iv_size(16)
+            .with_iv_seed([0x10; 8]);
+        let mut iv16 = CencIvState::from_config(&cfg16, 1);
+        let a = iv16.next_iv(16).unwrap();
+        let b = iv16.next_iv(16).unwrap();
+        assert_eq!(&a[8..16], &[0u8; 8]);
+        assert_eq!(&b[8..16], &[0u8; 8]);
+        assert_eq!(
+            u64::from_be_bytes(a[0..8].try_into().unwrap()) + 1,
+            u64::from_be_bytes(b[0..8].try_into().unwrap())
+        );
+        iv16.next_seq = u64::MAX;
+        assert!(matches!(
+            iv16.next_iv(16),
+            Err(Mp4AdapterError::CencError(_))
+        ));
     }
 }

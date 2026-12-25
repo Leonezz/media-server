@@ -171,6 +171,14 @@ impl FragmentMux {
                 {
                     return Ok(Input::Ignored);
                 }
+                let codec = VideoCodecCommon::from(config.as_ref());
+                if self.cenc.is_some()
+                    && !matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC)
+                {
+                    return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                        "CENC is not supported for video codec {codec:?}"
+                    )));
+                }
                 let (entry, width, height, _) = encode_video_sample_entry(config)?;
                 if self
                     .video_cfg
@@ -182,12 +190,28 @@ impl FragmentMux {
                 if self.initialized() || !self.video.samples.is_empty() {
                     return Err(Mp4AdapterError::VideoConfigurationChanged);
                 }
+                let cenc_params = match &entry {
+                    mp4_formats::boxes::SampleEntry::Avc { avcc, .. } => {
+                        let rec = wire_codec::WireDecode::decode_exact(avcc.clone())?;
+                        Some(crate::cenc::CencVideoParams::Avc(
+                            codec_h264::slice::AvcParameterSets::from_avcc(&rec),
+                        ))
+                    }
+                    mp4_formats::boxes::SampleEntry::Hevc { hvcc, .. } => {
+                        let rec = wire_codec::WireDecode::decode_exact(hvcc.clone())?;
+                        Some(crate::cenc::CencVideoParams::Hevc(
+                            codec_hevc::slice::HevcParameterSets::from_hvcc(&rec),
+                        ))
+                    }
+                    _ => None,
+                };
                 self.video_cfg = Some(MuxVideoConfig {
-                    codec: VideoCodecCommon::from(config.as_ref()),
+                    codec,
                     entry,
                     width,
                     height,
                     selected_layer: layer_id.clone(),
+                    cenc_params,
                 });
                 Ok(Input::Configured)
             }

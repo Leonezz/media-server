@@ -78,6 +78,7 @@ impl SampleInterpreter {
             cenc,
             keys,
             None,
+            None,
         );
         state.needs_configuration |= initial.is_none();
         state.records = record_spans(track, payload, header_size);
@@ -144,7 +145,11 @@ impl SampleInterpreter {
         let mut candidate = self.track.clone();
         // Container declarations are kept separately, never promoted to
         // codec evidence. Use exactly the player's validated sample mapping.
-        let (config, frame) = candidate.build_frame(raw, sample, false, timeline_shift_ns, None)?;
+        let (config, frames) =
+            candidate.build_frame(raw, sample, false, timeline_shift_ns, None, false)?;
+        let frame = frames.into_iter().next().ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable("sample produced no frames".into())
+        })?;
         let configuration = config.and_then(|frame| Some((candidate.config_source()?, frame)));
         let source = candidate.source(SamplePayload::Data {
             span,

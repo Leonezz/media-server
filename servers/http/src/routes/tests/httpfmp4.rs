@@ -230,6 +230,7 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
         parts: Vec::new(),
         events: Vec::new(),
         bytes: Bytes::from_static(b"seg0"),
+        archive_bytes: Bytes::from_static(b"seg0"),
         raw_moof_mdat: Bytes::from_static(b"seg0"),
     });
     win.mark_ended();

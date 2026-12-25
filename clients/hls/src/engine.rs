@@ -859,6 +859,11 @@ impl HlsPullEngine {
             .progress
             .and_then(|p| p.samples.max_timestamp())
             .unwrap_or(0);
+        let pdt_anchor_ms = media
+            .segments
+            .iter()
+            .find_map(|s| s.program_date_time.as_deref())
+            .and_then(parse_rfc3339_unix_ms);
         let sc = &mut *self.sidecars;
         for dr in &media.date_ranges {
             let Some(hex) = dr
@@ -894,20 +899,55 @@ impl HlsPullEngine {
                     continue;
                 }
             };
-            let id = SpliceInfoSection::decode_exact(raw.clone())
-                .ok()
-                .and_then(|sec| match sec.command {
+            let parsed_section = match SpliceInfoSection::decode_exact(raw.clone()) {
+                Ok(sec) => Some(sec),
+                Err(err) => {
+                    if let Some(count) = sc.event_failures.record() {
+                        log_failure!(
+                            WARN,
+                            "hls.parse_scte35_daterange",
+                            &err,
+                            err.diagnostic_or("scte35.invalid_section"),
+                            "could not decode SCTE-35 section inside EXT-X-DATERANGE",
+                            count = count
+                        );
+                    }
+                    None
+                }
+            };
+            let id = parsed_section
+                .as_ref()
+                .and_then(|sec| match &sec.command {
                     SpliceCommand::SpliceInsert(ins) => Some(ins.splice_event_id),
                     _ => None,
                 })
                 .unwrap_or(0);
+            let scte_pts_ns = parsed_section.as_ref().and_then(|sec| {
+                let raw_pts = match &sec.command {
+                    SpliceCommand::SpliceInsert(ins) => ins.splice_time.and_then(|t| t.pts_time),
+                    SpliceCommand::TimeSignal(t) => t.pts_time,
+                    _ => None,
+                }?;
+                let adjusted = raw_pts.wrapping_add(sec.pts_adjustment) & ((1u64 << 33) - 1);
+                Some((u128::from(adjusted).saturating_mul(1_000_000_000) / 90_000) as u64)
+            });
+            let event_ts_ns = pdt_anchor_ms
+                .zip(parse_rfc3339_unix_ms(&dr.start_date))
+                .map(|(base_ms, start_ms)| {
+                    let delta_ns = i128::from(start_ms - base_ms).saturating_mul(1_000_000);
+                    i128::from(anchor_ns)
+                        .saturating_add(delta_ns)
+                        .clamp(0, i128::from(u64::MAX)) as u64
+                })
+                .or(scte_pts_ns)
+                .unwrap_or(anchor_ns);
             let duration_ns = dr
                 .duration
                 .or(dr.planned_duration)
                 .filter(|d| d.is_finite() && *d >= 0.0)
                 .map(|d| (d * 1_000_000_000.0).min(u64::MAX as f64) as u64);
             sc.pending_metadata.push_back(MediaFrame::Metadata {
-                timestamp_nano: anchor_ns,
+                timestamp_nano: event_ts_ns,
                 metadata: Box::new(StreamMetadata {
                     timed_event: Some(TimedStreamEvent {
                         scheme_id_uri: SCTE35_SCHEME_ID_URI.to_owned(),
@@ -1070,15 +1110,8 @@ impl HlsPullEngine {
                         PlaylistError::MasterOnAudio,
                     ));
                 }
-                if !self.has_cenc_keys()
-                    && let Some(key) = master
-                        .session_keys
-                        .iter()
-                        .find(|k| k.method != KeyMethod::None)
-                {
-                    return Err(HlsClientError::EncryptedStream {
-                        method: key.method.as_str().to_owned(),
-                    });
+                for key in &master.session_keys {
+                    validate_hls_key(key, self.has_cenc_keys())?;
                 }
                 let (primary_url, audio_url) =
                     resolve_master_targets(self.preferred_layer.as_deref(), fetched_url, &master)?;
@@ -1124,17 +1157,20 @@ impl HlsPullEngine {
                         PlaylistError::MissingEndList,
                     ));
                 }
-                if !self.has_cenc_keys()
-                    && let Some(key) = media
-                        .segments
-                        .iter()
-                        .flat_map(|s| s.keys.iter())
-                        .chain(media.trailing_keys.iter())
-                        .find(|k| k.method != KeyMethod::None)
+                let mut fallback_iv = None;
+                for key in media
+                    .segments
+                    .iter()
+                    .flat_map(|s| s.keys.iter())
+                    .chain(media.trailing_keys.iter())
                 {
-                    return Err(HlsClientError::EncryptedStream {
-                        method: key.method.as_str().to_owned(),
-                    });
+                    validate_hls_key(key, self.has_cenc_keys())?;
+                    if key.method != KeyMethod::None && key.iv.is_some() {
+                        fallback_iv = key.iv;
+                    }
+                }
+                if let Some(track) = self.track_mut(role) {
+                    track.demux.set_fallback_constant_iv(fallback_iv);
                 }
                 if self.is_variant_probe(role) {
                     return self.stage_candidate(role, fetched_url, &media);
@@ -1308,6 +1344,106 @@ impl HlsPullEngine {
             HlsTrackRole::Audio => self.audio.as_mut(),
         }
     }
+}
+
+fn validate_hls_key(
+    key: &hls_formats::types::EncryptionKey,
+    has_cenc_keys: bool,
+) -> HlsClientResult<()> {
+    match &key.method {
+        KeyMethod::None => Ok(()),
+        KeyMethod::SampleAesCtr | KeyMethod::SampleAes => {
+            if has_cenc_keys {
+                Ok(())
+            } else {
+                Err(HlsClientError::EncryptedStream {
+                    method: key.method.as_str().to_owned(),
+                })
+            }
+        }
+        KeyMethod::Aes128 | KeyMethod::Other(_) => Err(HlsClientError::UnsupportedKeyMethod {
+            method: key.method.as_str().to_owned(),
+        }),
+    }
+}
+
+/// Minimal RFC 3339 timestamp parser returning Unix epoch milliseconds without extra dependencies.
+fn parse_rfc3339_unix_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour >= 24
+        || min >= 60
+        || sec >= 60
+    {
+        return None;
+    }
+    let mut rest = s.get(19..)?;
+    let mut millis = 0i64;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut scale = 100i64;
+        for ch in frac.bytes().take(3) {
+            millis += i64::from(ch - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &after_dot[digits_len..];
+    }
+    let tz_offset_secs = if rest.eq_ignore_ascii_case("z") {
+        0i64
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.as_bytes()[0] == b'+' {
+            1i64
+        } else {
+            -1i64
+        };
+        let th: i64 = rest.get(1..3)?.parse().ok()?;
+        let tm: i64 = rest.get(4..6)?.parse().ok()?;
+        if th >= 24 || tm >= 60 {
+            return None;
+        }
+        sign * (th * 3600 + tm * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?
+        .checked_sub(tz_offset_secs)?;
+    total_secs.checked_mul(1_000)?.checked_add(millis)
+}
+
+/// Howard Hinnant's civil-from-days inverse converting UTC Gregorian date to days since 1970-01-01.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]

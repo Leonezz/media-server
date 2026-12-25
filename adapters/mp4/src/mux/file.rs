@@ -533,6 +533,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                         width,
                         height,
                         selected_layer: layer_id.clone(),
+                        cenc_params: None,
                     });
                     while let Some((info, payload)) = self.pending_video.pop_front() {
                         self.pending_bytes -= payload.len();

@@ -323,6 +323,10 @@ pub fn spawn_protocol_pull_source(
             Endpoint::Hls(ref url) => {
                 let mut http = build_http_config(&cfg.global)?;
                 http.connect_timeout = cfg.global.connect_timeout;
+                let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
+                for k in &cfg.global.cenc_keys {
+                    cenc_keys.insert(k.clone());
+                }
                 let client_cfg = HlsClientConfig {
                     session,
                     http,
@@ -330,6 +334,8 @@ pub fn spawn_protocol_pull_source(
                     extra_headers: parse_headers(&cfg.global.headers)?,
                     low_latency: !cfg.global.no_low_latency,
                     preferred_layer: cfg.layer.clone(),
+                    cenc_keys,
+                    pull_subtitles: cfg.global.pull_subtitles,
                     ..Default::default()
                 };
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
@@ -365,6 +371,10 @@ pub fn spawn_protocol_pull_source(
             Endpoint::Dash(ref url) => {
                 let mut http = build_http_config(&cfg.global)?;
                 http.connect_timeout = cfg.global.connect_timeout;
+                let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
+                for k in &cfg.global.cenc_keys {
+                    cenc_keys.insert(k.clone());
+                }
                 let client_cfg = DashClientConfig {
                     session,
                     http,
@@ -372,6 +382,8 @@ pub fn spawn_protocol_pull_source(
                     extra_headers: parse_headers(&cfg.global.headers)?,
                     low_latency: !cfg.global.no_low_latency,
                     preferred_layer: cfg.layer.clone(),
+                    cenc_keys,
+                    pull_subtitles: cfg.global.pull_subtitles,
                     ..Default::default()
                 };
                 let mut sink = TokioMpscMediaSink::new(frame_tx);

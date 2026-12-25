@@ -15,20 +15,27 @@ pub const SCTE35_SCHEME_ID_URI: &str = "urn:scte:scte35:2013:bin";
 pub const MAX_SCTE35_DESCRIPTORS: usize = 64;
 const CUEI_IDENTIFIER: u32 = u32::from_be_bytes(*b"CUEI");
 
-/// Compute MSB-first MPEG-2 CRC-32 (polynomial `0x04C11DB7`, init `0xFFFF_FFFF`, no final xor).
-pub fn mpeg2_crc32(data: &[u8]) -> u32 {
+/// Compute MSB-first MPEG-2 CRC-32 across non-contiguous slices.
+fn mpeg2_crc32_slices(slices: &[&[u8]]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte) << 24;
-        for _ in 0..8 {
-            if (crc & 0x8000_0000) != 0 {
-                crc = (crc << 1) ^ 0x04C1_1DB7;
-            } else {
-                crc <<= 1;
+    for slice in slices {
+        for &byte in *slice {
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                if (crc & 0x8000_0000) != 0 {
+                    crc = (crc << 1) ^ 0x04C1_1DB7;
+                } else {
+                    crc <<= 1;
+                }
             }
         }
     }
     crc
+}
+
+/// Compute MSB-first MPEG-2 CRC-32 (polynomial `0x04C11DB7`, init `0xFFFF_FFFF`, no final xor).
+pub fn mpeg2_crc32(data: &[u8]) -> u32 {
+    mpeg2_crc32_slices(&[data])
 }
 
 /// Format SCTE-35 binary section as uppercase `0x...` hex string for HLS `SCTE35-*` attributes.
@@ -179,6 +186,14 @@ impl BreakDuration {
     }
 }
 
+/// Component-level splice entry inside [`SpliceInsert`] when `program_splice_flag == false`.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "scte35_splice_insert_component")]
+pub struct SpliceInsertComponent {
+    pub component_tag: u8,
+    pub splice_time: Option<SpliceTime>,
+}
+
 /// SCTE-35 `splice_insert()` command (command type `0x05`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "scte35_splice_insert")]
@@ -195,6 +210,7 @@ pub struct SpliceInsert {
     pub duration_flag: bool,
     pub splice_immediate_flag: bool,
     pub splice_time: Option<SpliceTime>,
+    pub components: Vec<SpliceInsertComponent>,
     pub break_duration: Option<BreakDuration>,
     pub unique_program_id: u16,
     pub avail_num: u8,
@@ -204,6 +220,7 @@ pub struct SpliceInsert {
 impl SpliceInsert {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Scte35Result<Self> {
         let f = &Self::F;
+        let cf = &SpliceInsertComponent::F;
         let splice_event_id = c.u32_be(f.splice_event_id)?;
         let splice_event_cancel_indicator =
             c.msb_fields::<1, _, _, Scte35Error, _>(f.cancel_byte, |b| {
@@ -220,6 +237,7 @@ impl SpliceInsert {
                 duration_flag: false,
                 splice_immediate_flag: false,
                 splice_time: None,
+                components: Vec::new(),
                 break_duration: None,
                 unique_program_id: 0,
                 avail_num: 0,
@@ -240,13 +258,32 @@ impl SpliceInsert {
         } else {
             None
         };
+        let mut components = Vec::new();
         if !program_splice_flag {
             let count = usize::from(c.u8(f.component_count)?);
-            for _ in 0..count {
-                c.advance(f.reserved, 1)?;
-                if !splice_immediate_flag {
-                    let _ = c.scope(f.splice_time, SpliceTime::decode_wire)?;
-                }
+            let min_entry_bytes = if splice_immediate_flag { 1 } else { 2 };
+            let min_total = count.saturating_mul(min_entry_bytes);
+            if c.remaining() < min_total {
+                return Err(Scte35Error::LengthMismatch {
+                    declared: min_total,
+                    available: c.remaining(),
+                });
+            }
+            components.reserve(count);
+            for idx in 0..count {
+                let comp = c.scope_indexed(f.components, idx as u32, |sc| {
+                    let component_tag = sc.u8(cf.component_tag)?;
+                    let st = if !splice_immediate_flag {
+                        Some(sc.scope(cf.splice_time, SpliceTime::decode_wire)?)
+                    } else {
+                        None
+                    };
+                    Ok::<_, Scte35Error>(SpliceInsertComponent {
+                        component_tag,
+                        splice_time: st,
+                    })
+                })?;
+                components.push(comp);
             }
         }
         let break_duration = if duration_flag {
@@ -265,6 +302,7 @@ impl SpliceInsert {
             duration_flag,
             splice_immediate_flag,
             splice_time,
+            components,
             break_duration,
             unique_program_id,
             avail_num,
@@ -273,6 +311,12 @@ impl SpliceInsert {
     }
 
     fn encode_to(&self, w: &mut ByteWriter<'_>) -> Scte35Result<()> {
+        if self.program_splice_flag && !self.components.is_empty() {
+            return Err(Scte35Error::InvalidField {
+                field: "components",
+                reason: "components must be empty when program_splice_flag is true",
+            });
+        }
         w.write_u32_be(self.splice_event_id);
         w.write_u8((u8::from(self.splice_event_cancel_indicator) << 7) | 0x7F);
         if self.splice_event_cancel_indicator {
@@ -292,7 +336,22 @@ impl SpliceInsert {
             st.encode_to(w)?;
         }
         if !self.program_splice_flag {
-            w.write_u8(0);
+            let count =
+                u8::try_from(self.components.len()).map_err(|_| Scte35Error::InvalidField {
+                    field: "component_count",
+                    reason: "exceeds 255 components",
+                })?;
+            w.write_u8(count);
+            for comp in &self.components {
+                w.write_u8(comp.component_tag);
+                if !self.splice_immediate_flag {
+                    let st = comp.splice_time.unwrap_or(SpliceTime {
+                        time_specified_flag: false,
+                        pts_time: None,
+                    });
+                    st.encode_to(w)?;
+                }
+            }
         }
         if self.duration_flag {
             let bd = self.break_duration.ok_or(Scte35Error::InvalidField {
@@ -392,21 +451,38 @@ impl SpliceCommand {
     }
 }
 
+/// Component-level segmentation entry inside [`SegmentationDescriptor`] when `program_segmentation_flag == false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "scte35_segmentation_component")]
+#[wire_scope(pts_offset_bits)]
+#[wire_transient(reserved)]
+pub struct SegmentationComponent {
+    pub component_tag: u8,
+    #[wire(unit = "90kHz")]
+    pub pts_offset: u64,
+}
+
 /// SCTE-35 `segmentation_descriptor()` (tag `0x02`, identifier `"CUEI"`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "scte35_segmentation_descriptor")]
 #[wire_scope(cancel_byte)]
 #[wire_scope(flags_byte)]
 #[wire_scope(duration_bits)]
-#[wire_transient(program_segmentation_flag)]
 #[wire_transient(segmentation_duration_flag)]
-#[wire_transient(delivery_not_restricted_flag)]
+#[wire_transient(component_count)]
 #[wire_transient(reserved)]
 #[wire_transient(upid_length)]
 pub struct SegmentationDescriptor {
     #[wire(hex)]
     pub segmentation_event_id: u32,
     pub segmentation_event_cancel_indicator: bool,
+    pub program_segmentation_flag: bool,
+    pub delivery_not_restricted_flag: bool,
+    pub web_delivery_allowed_flag: Option<bool>,
+    pub no_regional_blackout_flag: Option<bool>,
+    pub archive_allowed_flag: Option<bool>,
+    pub device_restrictions: Option<u8>,
+    pub components: Vec<SegmentationComponent>,
     #[wire(unit = "90kHz")]
     pub segmentation_duration: Option<u64>,
     pub upid_type: u8,
@@ -414,11 +490,21 @@ pub struct SegmentationDescriptor {
     pub segmentation_type_id: u8,
     pub segment_num: u8,
     pub segments_expected: u8,
+    pub sub_segment_num: Option<u8>,
+    pub sub_segments_expected: Option<u8>,
 }
 
 impl SegmentationDescriptor {
+    fn supports_sub_segments(segmentation_type_id: u8) -> bool {
+        matches!(
+            segmentation_type_id,
+            0x30 | 0x32 | 0x34 | 0x36 | 0x38 | 0x3A | 0x44 | 0x46
+        )
+    }
+
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Scte35Result<Self> {
         let f = &Self::F;
+        let cf = &SegmentationComponent::F;
         let segmentation_event_id = c.u32_be(f.segmentation_event_id)?;
         let cancel = c.msb_fields::<1, _, _, Scte35Error, _>(f.cancel_byte, |b| {
             let v = b.bit(f.segmentation_event_cancel_indicator)?;
@@ -429,23 +515,73 @@ impl SegmentationDescriptor {
             return Ok(Self {
                 segmentation_event_id,
                 segmentation_event_cancel_indicator: true,
+                program_segmentation_flag: false,
+                delivery_not_restricted_flag: false,
+                web_delivery_allowed_flag: None,
+                no_regional_blackout_flag: None,
+                archive_allowed_flag: None,
+                device_restrictions: None,
+                components: Vec::new(),
                 segmentation_duration: None,
                 upid_type: 0,
                 upid: Bytes::new(),
                 segmentation_type_id: 0,
                 segment_num: 0,
                 segments_expected: 0,
+                sub_segment_num: None,
+                sub_segments_expected: None,
             });
         }
-        let (program_seg, has_dur, delivery_not_restricted) = c
-            .msb_fields::<1, _, _, Scte35Error, _>(f.flags_byte, |b| {
-                let p = b.bit(f.program_segmentation_flag)?;
-                let d = b.bit(f.segmentation_duration_flag)?;
-                let n = b.bit(f.delivery_not_restricted_flag)?;
+        let (
+            program_segmentation_flag,
+            has_dur,
+            delivery_not_restricted_flag,
+            web_delivery_allowed_flag,
+            no_regional_blackout_flag,
+            archive_allowed_flag,
+            device_restrictions,
+        ) = c.msb_fields::<1, _, _, Scte35Error, _>(f.flags_byte, |b| {
+            let p = b.bit(f.program_segmentation_flag)?;
+            let d = b.bit(f.segmentation_duration_flag)?;
+            let n = b.bit(f.delivery_not_restricted_flag)?;
+            if n {
                 let _ = b.u8_bits(f.reserved, 5)?;
-                Ok((p, d, n))
-            })?;
-        let _ = (program_seg, delivery_not_restricted);
+                Ok((p, d, n, None, None, None, None))
+            } else {
+                let web = b.bit(f.web_delivery_allowed_flag)?;
+                let no_blk = b.bit(f.no_regional_blackout_flag)?;
+                let archive = b.bit(f.archive_allowed_flag)?;
+                let dev = b.u8_bits(f.device_restrictions, 2)?;
+                Ok((p, d, n, Some(web), Some(no_blk), Some(archive), Some(dev)))
+            }
+        })?;
+        let mut components = Vec::new();
+        if !program_segmentation_flag {
+            let count = usize::from(c.u8(f.component_count)?);
+            let need = count.saturating_mul(6);
+            if c.remaining() < need {
+                return Err(Scte35Error::LengthMismatch {
+                    declared: need,
+                    available: c.remaining(),
+                });
+            }
+            components.reserve(count);
+            for idx in 0..count {
+                let comp = c.scope_indexed(f.components, idx as u32, |sc| {
+                    let component_tag = sc.u8(cf.component_tag)?;
+                    let pts_offset =
+                        sc.msb_fields::<5, _, _, Scte35Error, _>(cf.pts_offset_bits, |b| {
+                            let _ = b.u8_bits(cf.reserved, 7)?;
+                            Ok(b.bits(cf.pts_offset, 33)?)
+                        })?;
+                    Ok::<_, Scte35Error>(SegmentationComponent {
+                        component_tag,
+                        pts_offset,
+                    })
+                })?;
+                components.push(comp);
+            }
+        }
         let segmentation_duration = if has_dur {
             Some(
                 c.msb_fields::<5, _, _, Scte35Error, _>(f.duration_bits, |b| {
@@ -461,15 +597,33 @@ impl SegmentationDescriptor {
         let segmentation_type_id = c.u8(f.segmentation_type_id)?;
         let segment_num = c.u8(f.segment_num)?;
         let segments_expected = c.u8(f.segments_expected)?;
+        let (sub_segment_num, sub_segments_expected) =
+            if Self::supports_sub_segments(segmentation_type_id) && c.remaining() >= 2 {
+                (
+                    Some(c.u8(f.sub_segment_num)?),
+                    Some(c.u8(f.sub_segments_expected)?),
+                )
+            } else {
+                (None, None)
+            };
         Ok(Self {
             segmentation_event_id,
             segmentation_event_cancel_indicator: false,
+            program_segmentation_flag,
+            delivery_not_restricted_flag,
+            web_delivery_allowed_flag,
+            no_regional_blackout_flag,
+            archive_allowed_flag,
+            device_restrictions,
+            components,
             segmentation_duration,
             upid_type,
             upid,
             segmentation_type_id,
             segment_num,
             segments_expected,
+            sub_segment_num,
+            sub_segments_expected,
         })
     }
 
@@ -479,10 +633,75 @@ impl SegmentationDescriptor {
         if self.segmentation_event_cancel_indicator {
             return Ok(());
         }
+        if self.program_segmentation_flag && !self.components.is_empty() {
+            return Err(Scte35Error::InvalidField {
+                field: "components",
+                reason: "components must be empty when program_segmentation_flag is true",
+            });
+        }
         let has_dur = self.segmentation_duration.is_some();
-        let flags = 0x80u8 | (u8::from(has_dur) << 6) | 0x20u8 | 0x1Fu8;
+        let mut flags = (u8::from(self.program_segmentation_flag) << 7)
+            | (u8::from(has_dur) << 6)
+            | (u8::from(self.delivery_not_restricted_flag) << 5);
+        if self.delivery_not_restricted_flag {
+            flags |= 0x1F;
+        } else {
+            let web = self
+                .web_delivery_allowed_flag
+                .ok_or(Scte35Error::InvalidField {
+                    field: "web_delivery_allowed_flag",
+                    reason: "required when delivery_not_restricted_flag is false",
+                })?;
+            let no_blk = self
+                .no_regional_blackout_flag
+                .ok_or(Scte35Error::InvalidField {
+                    field: "no_regional_blackout_flag",
+                    reason: "required when delivery_not_restricted_flag is false",
+                })?;
+            let archive = self.archive_allowed_flag.ok_or(Scte35Error::InvalidField {
+                field: "archive_allowed_flag",
+                reason: "required when delivery_not_restricted_flag is false",
+            })?;
+            let dev = self.device_restrictions.ok_or(Scte35Error::InvalidField {
+                field: "device_restrictions",
+                reason: "required when delivery_not_restricted_flag is false",
+            })?;
+            if dev > 0x03 {
+                return Err(Scte35Error::InvalidField {
+                    field: "device_restrictions",
+                    reason: "exceeds 2 bits",
+                });
+            }
+            flags |=
+                (u8::from(web) << 4) | (u8::from(no_blk) << 3) | (u8::from(archive) << 2) | dev;
+        }
         w.write_u8(flags);
+        if !self.program_segmentation_flag {
+            let count =
+                u8::try_from(self.components.len()).map_err(|_| Scte35Error::InvalidField {
+                    field: "component_count",
+                    reason: "exceeds 255 components",
+                })?;
+            w.write_u8(count);
+            for comp in &self.components {
+                if comp.pts_offset >= (1u64 << 33) {
+                    return Err(Scte35Error::InvalidField {
+                        field: "pts_offset",
+                        reason: "exceeds 33 bits",
+                    });
+                }
+                w.write_u8(comp.component_tag);
+                w.write_u8(0xFE | (((comp.pts_offset >> 32) as u8) & 0x01));
+                w.write_u32_be(comp.pts_offset as u32);
+            }
+        }
         if let Some(dur) = self.segmentation_duration {
+            if dur >= (1u64 << 40) {
+                return Err(Scte35Error::InvalidField {
+                    field: "segmentation_duration",
+                    reason: "exceeds 40 bits",
+                });
+            }
             w.write_u8(((dur >> 32) & 0xFF) as u8);
             w.write_u32_be(dur as u32);
         }
@@ -496,6 +715,25 @@ impl SegmentationDescriptor {
         w.write_u8(self.segmentation_type_id);
         w.write_u8(self.segment_num);
         w.write_u8(self.segments_expected);
+        match (self.sub_segment_num, self.sub_segments_expected) {
+            (Some(ssn), Some(sse)) => {
+                if !Self::supports_sub_segments(self.segmentation_type_id) {
+                    return Err(Scte35Error::InvalidField {
+                        field: "sub_segment_num",
+                        reason: "not permitted for this segmentation_type_id",
+                    });
+                }
+                w.write_u8(ssn);
+                w.write_u8(sse);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(Scte35Error::InvalidField {
+                    field: "sub_segment_num",
+                    reason: "sub_segment_num and sub_segments_expected must both be set or unset",
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -533,8 +771,10 @@ impl SpliceDescriptor {
             if tag == 0x02 && ident == CUEI_IDENTIFIER {
                 let seg = sub.scope(f.segmentation, SegmentationDescriptor::decode_wire)?;
                 if sub.has_remaining() {
-                    let rem = sub.remaining();
-                    let _ = sub.bytes(f.descriptor_data, rem)?;
+                    return Err(Scte35Error::InvalidField {
+                        field: "descriptor_length",
+                        reason: "unexpected trailing bytes in segmentation_descriptor",
+                    });
                 }
                 Ok(Self::Segmentation(seg))
             } else {
@@ -678,11 +918,14 @@ impl WireInspect for SpliceInfoSection {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Scte35Result<Self> {
         let f = &Self::F;
-        let total_avail = c.remaining();
-        let mut raw_buf = vec![0u8; total_avail];
-        let peeked = c.peek_up_to(&mut raw_buf);
-        let raw_slice = &raw_buf[..peeked];
-
+        let mut hdr = [0u8; 3];
+        let hdr_peeked = c.peek_up_to(&mut hdr);
+        if hdr_peeked < 3 {
+            return Err(Scte35Error::LengthMismatch {
+                declared: 3,
+                available: hdr_peeked,
+            });
+        }
         let table_id = c.try_map_u8(f.table_id, |id| {
             if id == SCTE35_TABLE_ID {
                 Ok(id)
@@ -690,6 +933,13 @@ impl WireInspect for SpliceInfoSection {
                 Err(Scte35Error::InvalidTableId(id))
             }
         })?;
+        let peeked_section_len = usize::from(u16::from_be_bytes([hdr[1], hdr[2]]) & 0x0FFF);
+        if c.remaining() < 2 + peeked_section_len {
+            return Err(Scte35Error::LengthMismatch {
+                declared: peeked_section_len + 3,
+                available: c.remaining() + 1,
+            });
+        }
         let (section_syntax_indicator, private_indicator, sap_type, section_length) =
             c.msb_fields::<2, _, _, Scte35Error, _>(f.section_header, |b| {
                 let ssi = b.bit(f.section_syntax_indicator)?;
@@ -706,6 +956,18 @@ impl WireInspect for SpliceInfoSection {
         }
 
         let body_and_crc_len = section_length;
+        let crc_body_len = body_and_crc_len - 4;
+        let mut body_buf = vec![0u8; crc_body_len];
+        let body_peeked = c.peek_up_to(&mut body_buf);
+        let expected_crc = if body_peeked == crc_body_len {
+            mpeg2_crc32_slices(&[&hdr, &body_buf])
+        } else {
+            return Err(Scte35Error::LengthMismatch {
+                declared: section_length,
+                available: body_peeked + 4,
+            });
+        };
+
         let protocol_version = c.u8(f.protocol_version)?;
         let (encrypted_packet, encryption_algorithm, pts_adjustment) = c
             .msb_fields::<5, _, _, Scte35Error, _>(f.pts_header, |b| {
@@ -714,6 +976,9 @@ impl WireInspect for SpliceInfoSection {
                 let adj = b.bits(f.pts_adjustment, 33)?;
                 Ok((enc, alg, adj))
             })?;
+        if encrypted_packet {
+            return Err(Scte35Error::EncryptedPacket);
+        }
         let cw_index = c.u8(f.cw_index)?;
         let (tier, splice_command_length) =
             c.msb_fields::<3, _, _, Scte35Error, _>(f.tier_and_cmd_len, |b| {
@@ -734,12 +999,25 @@ impl WireInspect for SpliceInfoSection {
             });
         }
         let max_cmd_len = after_cmd_type - 6;
-        let command = if splice_command_length == 0x0FFF {
-            // Legacy unbounded splice command: cannot reliably separate descriptors if present,
-            // consume up to descriptor_loop_length + CRC_32? Per SCTE-35 §9.2, read descriptor loop at end.
-            c.sub_bytes(f.command, max_cmd_len, |sub| {
-                SpliceCommand::decode_with_type(sub, splice_command_type)
-            })?
+        let (command, actual_cmd_len) = if splice_command_length == 0x0FFF {
+            if !matches!(splice_command_type, 0x00 | 0x05 | 0x06 | 0x07) {
+                return Err(Scte35Error::InvalidField {
+                    field: "splice_command_length",
+                    reason: "unbounded 0x0FFF length is unsupported for this command type",
+                });
+            }
+            let before = c.remaining();
+            let cmd = c.scope(f.command, |sc| {
+                SpliceCommand::decode_with_type(sc, splice_command_type)
+            })?;
+            let consumed = before.saturating_sub(c.remaining());
+            if consumed > max_cmd_len {
+                return Err(Scte35Error::LengthMismatch {
+                    declared: consumed,
+                    available: max_cmd_len,
+                });
+            }
+            (cmd, consumed)
         } else {
             let cmd_len = usize::from(splice_command_length);
             if cmd_len > max_cmd_len {
@@ -748,26 +1026,20 @@ impl WireInspect for SpliceInfoSection {
                     available: max_cmd_len,
                 });
             }
-            c.sub_bytes(f.command, cmd_len, |sub| {
+            let cmd = c.sub_bytes(f.command, cmd_len, |sub| {
                 let cmd = SpliceCommand::decode_with_type(sub, splice_command_type)?;
                 if sub.has_remaining() {
                     let rem = sub.remaining();
                     let _ = sub.bytes(f.reserved, rem)?;
                 }
                 Ok::<_, Scte35Error>(cmd)
-            })?
+            })?;
+            (cmd, cmd_len)
         };
 
         let desc_loop_len = usize::from(c.u16_be(f.descriptor_loop_length)?);
-        let remaining_after_desc_len = body_and_crc_len
-            .saturating_sub(11)
-            .saturating_sub(if splice_command_length == 0x0FFF {
-                max_cmd_len
-            } else {
-                usize::from(splice_command_length)
-            })
-            .saturating_sub(2);
-        if desc_loop_len + 4 > remaining_after_desc_len {
+        let remaining_after_desc_len = body_and_crc_len - 11 - actual_cmd_len - 2;
+        if desc_loop_len + 4 != remaining_after_desc_len {
             return Err(Scte35Error::LengthMismatch {
                 declared: desc_loop_len + 4,
                 available: remaining_after_desc_len,
@@ -790,12 +1062,6 @@ impl WireInspect for SpliceInfoSection {
             Ok(out)
         })?;
 
-        let section_total_no_crc = 3 + body_and_crc_len - 4;
-        let expected_crc = if raw_slice.len() >= section_total_no_crc {
-            mpeg2_crc32(&raw_slice[..section_total_no_crc])
-        } else {
-            0
-        };
         let _crc = c.try_map_u32_be(f.crc_32, |actual| {
             if actual == expected_crc {
                 Ok(actual)
@@ -928,6 +1194,7 @@ mod tests {
                     time_specified_flag: true,
                     pts_time: Some(0x1_0000_1234),
                 }),
+                components: Vec::new(),
                 break_duration: Some(BreakDuration {
                     auto_return: true,
                     duration: 30 * 90_000,
@@ -986,12 +1253,21 @@ mod tests {
             SegmentationDescriptor {
                 segmentation_event_id: 77,
                 segmentation_event_cancel_indicator: false,
+                program_segmentation_flag: true,
+                delivery_not_restricted_flag: true,
+                web_delivery_allowed_flag: None,
+                no_regional_blackout_flag: None,
+                archive_allowed_flag: None,
+                device_restrictions: None,
+                components: Vec::new(),
                 segmentation_duration: Some(15 * 90_000),
                 upid_type: 0x09,
                 upid: Bytes::from_static(b"SIGNAL"),
                 segmentation_type_id: 0x34,
                 segment_num: 1,
                 segments_expected: 1,
+                sub_segment_num: None,
+                sub_segments_expected: None,
             },
         )]);
         let raw = section.encode_to_bytes().unwrap();
@@ -1008,5 +1284,137 @@ mod tests {
                     .iter()
                     .any(|n| n.name() == "segmentation_event_id")
         );
+    }
+
+    #[test]
+    fn scte35_component_loops_restrictions_unbounded_0fff_and_bounds_checks() {
+        // 1. Component-level SpliceInsert + SegmentationDescriptor with restrictions & sub-segments.
+        let sec = SpliceInfoSection::new(
+            123,
+            SpliceCommand::SpliceInsert(SpliceInsert {
+                splice_event_id: 0xAA,
+                splice_event_cancel_indicator: false,
+                out_of_network_indicator: false,
+                program_splice_flag: false,
+                duration_flag: false,
+                splice_immediate_flag: false,
+                splice_time: None,
+                components: vec![
+                    SpliceInsertComponent {
+                        component_tag: 1,
+                        splice_time: Some(SpliceTime {
+                            time_specified_flag: true,
+                            pts_time: Some(90_000),
+                        }),
+                    },
+                    SpliceInsertComponent {
+                        component_tag: 2,
+                        splice_time: Some(SpliceTime {
+                            time_specified_flag: false,
+                            pts_time: None,
+                        }),
+                    },
+                ],
+                break_duration: None,
+                unique_program_id: 9,
+                avail_num: 1,
+                avails_expected: 2,
+            }),
+        )
+        .with_descriptors(vec![SpliceDescriptor::Segmentation(
+            SegmentationDescriptor {
+                segmentation_event_id: 55,
+                segmentation_event_cancel_indicator: false,
+                program_segmentation_flag: false,
+                delivery_not_restricted_flag: false,
+                web_delivery_allowed_flag: Some(false),
+                no_regional_blackout_flag: Some(true),
+                archive_allowed_flag: Some(false),
+                device_restrictions: Some(2),
+                components: vec![SegmentationComponent {
+                    component_tag: 3,
+                    pts_offset: 0x1_0000_0005,
+                }],
+                segmentation_duration: Some(900_000),
+                upid_type: 0x09,
+                upid: Bytes::from_static(b"AD"),
+                segmentation_type_id: 0x34,
+                segment_num: 1,
+                segments_expected: 3,
+                sub_segment_num: Some(2),
+                sub_segments_expected: Some(4),
+            },
+        )]);
+        let raw = sec.encode_to_bytes().unwrap();
+        let rep = SpliceInfoSection::inspect_bytes(raw.clone());
+        assert_eq!(rep.parsed.unwrap(), sec);
+
+        // 2. Legacy splice_command_length == 0x0FFF works for TimeSignal with valid descriptors.
+        let ts_sec = SpliceInfoSection::new(
+            0,
+            SpliceCommand::TimeSignal(SpliceTime {
+                time_specified_flag: true,
+                pts_time: Some(180_000),
+            }),
+        );
+        let mut unbounded = ts_sec.encode_to_bytes().unwrap().to_vec();
+        // Overwrite 12-bit splice_command_length at bytes 12..14 to 0x0FFF and recompute CRC.
+        unbounded[11] |= 0x0F;
+        unbounded[12] = 0xFF;
+        let len_no_crc = unbounded.len() - 4;
+        let crc = mpeg2_crc32(&unbounded[..len_no_crc]);
+        unbounded[len_no_crc..].copy_from_slice(&crc.to_be_bytes());
+        let decoded = SpliceInfoSection::decode_exact(Bytes::from(unbounded.clone())).unwrap();
+        assert_eq!(decoded.command, ts_sec.command);
+
+        // 0x0FFF with PrivateCommand (0xFF) must be rejected.
+        let priv_sec = SpliceInfoSection::new(
+            0,
+            SpliceCommand::PrivateCommand {
+                identifier: 0x1122_3344,
+                private_bytes: Bytes::from_static(b"xyz"),
+            },
+        );
+        let mut bad_priv = priv_sec.encode_to_bytes().unwrap().to_vec();
+        bad_priv[11] |= 0x0F;
+        bad_priv[12] = 0xFF;
+        let n = bad_priv.len() - 4;
+        let crc = mpeg2_crc32(&bad_priv[..n]);
+        bad_priv[n..].copy_from_slice(&crc.to_be_bytes());
+        assert!(matches!(
+            SpliceInfoSection::decode_exact(Bytes::from(bad_priv)),
+            Err(Scte35Error::InvalidField {
+                field: "splice_command_length",
+                ..
+            })
+        ));
+
+        // 3. encrypted_packet == true is rejected cleanly.
+        let mut enc_sec = ts_sec.clone();
+        enc_sec.encrypted_packet = true;
+        let enc_raw = enc_sec.encode_to_bytes().unwrap();
+        assert!(matches!(
+            SpliceInfoSection::decode_exact(enc_raw),
+            Err(Scte35Error::EncryptedPacket)
+        ));
+
+        // 4. Short header declaring huge section_length fails without allocating.
+        let short = Bytes::from_static(&[0xFC, 0x0F, 0xFF, 0x00]);
+        assert!(matches!(
+            SpliceInfoSection::decode_exact(short),
+            Err(Scte35Error::LengthMismatch { .. })
+        ));
+
+        // 5. Trailing byte inside desc_loop mismatch rejected.
+        let mut bad_desc = raw.to_vec();
+        bad_desc[2] += 1;
+        bad_desc.insert(bad_desc.len() - 4, 0x00);
+        let n = bad_desc.len() - 4;
+        let crc = mpeg2_crc32(&bad_desc[..n]);
+        bad_desc[n..].copy_from_slice(&crc.to_be_bytes());
+        assert!(matches!(
+            SpliceInfoSection::decode_exact(Bytes::from(bad_desc)),
+            Err(Scte35Error::LengthMismatch { .. })
+        ));
     }
 }

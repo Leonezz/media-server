@@ -565,6 +565,7 @@ fn encrypted_hls_playlists_fail_fast_without_keys_and_deduplicate_scte35_dateran
             duration_flag: false,
             splice_immediate_flag: true,
             splice_time: None,
+            components: Vec::new(),
             break_duration: None,
             unique_program_id: 1,
             avail_num: 1,
@@ -598,4 +599,98 @@ fn encrypted_hls_playlists_fail_fast_without_keys_and_deduplicate_scte35_dateran
     e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &media_with_scte35)
         .unwrap();
     assert!(e.take_pending_metadata().is_none());
+}
+
+#[test]
+fn hls_rejects_aes128_even_with_cenc_keys_derives_event_timestamps_and_forwards_iv() {
+    use scte35_formats::{SpliceInsert, encode_hex_0x};
+
+    let media_url = Url::parse("http://example.com/live/index.m3u8").unwrap();
+    let mut cfg = Fmp4StreamDemuxConfig::default();
+    cfg.demux
+        .cenc_keys
+        .insert(mp4_adapter::cenc::CencKey::new([0x11; 16], [0x22; 16]));
+
+    for method in ["AES-128", "UNKNOWN-SCHEME"] {
+        let m3u8 = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD={method},URI=\"https://keys.example/k\"\n\
+#EXTINF:2.0,\nseg0.m4s\n"
+        );
+        let mut e = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+        assert!(matches!(
+            e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &m3u8),
+            Err(HlsClientError::UnsupportedKeyMethod { .. })
+        ));
+    }
+
+    // PDT + START-DATE offset produces non-zero event timestamp; SCTE-35 PTS fallback also works.
+    let section = SpliceInfoSection::new(
+        90_000,
+        SpliceCommand::SpliceInsert(SpliceInsert {
+            splice_event_id: 77,
+            splice_event_cancel_indicator: false,
+            out_of_network_indicator: true,
+            program_splice_flag: true,
+            duration_flag: false,
+            splice_immediate_flag: false,
+            splice_time: Some(scte35_formats::SpliceTime {
+                time_specified_flag: true,
+                pts_time: Some(180_000),
+            }),
+            components: Vec::new(),
+            break_duration: None,
+            unique_program_id: 1,
+            avail_num: 1,
+            avails_expected: 1,
+        }),
+    );
+    let hex = encode_hex_0x(&section.encode_to_bytes().unwrap());
+    let with_pdt = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-DATERANGE:ID=\"ad-pdt\",CLASS=\"scte35\",START-DATE=\"2026-01-01T00:00:05.000Z\",SCTE35-OUT={hex}\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00.000Z\n\
+#EXTINF:2.0,\nseg0.m4s\n"
+    );
+    let mut e = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    e.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &with_pdt)
+        .unwrap();
+    let media_core::MediaFrame::Metadata { timestamp_nano, .. } =
+        e.take_pending_metadata().unwrap()
+    else {
+        panic!("expected metadata");
+    };
+    assert_eq!(timestamp_nano, 5_000_000_000);
+
+    let without_pdt = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-DATERANGE:ID=\"ad-pts\",CLASS=\"scte35\",START-DATE=\"2026-01-01T00:00:05.000Z\",SCTE35-OUT={hex}\n\
+#EXTINF:2.0,\nseg0.m4s\n"
+    );
+    let mut e2 = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    e2.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &without_pdt)
+        .unwrap();
+    let media_core::MediaFrame::Metadata { timestamp_nano, .. } =
+        e2.take_pending_metadata().unwrap()
+    else {
+        panic!("expected metadata");
+    };
+    // (180_000 + 90_000) / 90_000 = 3s
+    assert_eq!(timestamp_nano, 3_000_000_000);
+
+    // Forward #EXT-X-KEY IV= into engine demux without error.
+    let with_iv = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"urn:test\",IV=0x0102030405060708090a0b0c0d0e0f10\n\
+#EXTINF:2.0,\nseg0.m4s\n";
+    let mut e3 = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg);
+    e3.schedule_playlist_for(HlsTrackRole::Primary, &media_url, with_iv)
+        .unwrap();
 }

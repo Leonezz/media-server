@@ -585,6 +585,13 @@ impl CmafPackagerHandle {
             .subtitle_language()
     }
 
+    pub fn subtitle_codec(&self) -> Option<&'static str> {
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .subtitle_codec()
+    }
+
     pub fn has_subtitles(&self) -> bool {
         self.window
             .read()

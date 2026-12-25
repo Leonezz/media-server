@@ -1401,10 +1401,16 @@ impl SampleEntry {
                 String::new()
             };
             let auxiliary_mime_types = if c.has_remaining() {
+                let rem = c.remaining();
                 let mut peek = [0u8; 8];
                 let n = c.peek_up_to(&mut peek);
-                // If remaining bytes begin with a `btrt` box header, skip auxiliary_mime_types.
-                if n >= 8 && &peek[4..8] == FourCC::BTRT.as_bytes() {
+                // ISO/IEC 14496-12 §12.6.3: `btrt` is a fixed 20-byte box (`00 00 00 14 "btrt"`),
+                // whereas `auxiliary_mime_types` is a NUL-terminated UTF-8 string.
+                let starts_with_btrt = n >= 8
+                    && rem >= 20
+                    && u32::from_be_bytes([peek[0], peek[1], peek[2], peek[3]]) == 20
+                    && &peek[4..8] == FourCC::BTRT.as_bytes();
+                if starts_with_btrt {
                     String::new()
                 } else {
                     read_cstr(

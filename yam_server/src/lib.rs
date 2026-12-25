@@ -633,6 +633,11 @@ impl Application {
                 .with_httpfmp4_config(config.httpfmp4_config)
                 .with_protocols_watch(endpoints.clone())
                 .with_observability(obs_hub.clone());
+            if let Some(vod) = config.vod_archive {
+                server = server
+                    .with_vod_archive(vod)
+                    .map_err(|error| AppError::service("HTTP", "prepare_vod", error))?;
+            }
             if let Some(handle) = &hashes {
                 let handle = handle.clone();
                 server = server

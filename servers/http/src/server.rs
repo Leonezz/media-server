@@ -93,8 +93,9 @@ async fn limit_request(
         .map_or("", |p| p.as_str());
     let media = Protocol::from_route(route);
     let sse = route == "/rest/v1/events/stream";
+    let is_vod = route == "/vod/v1/{app}/{stream}/{file}";
     let streaming = sse
-        || (route == "/vod/v1/{app}/{stream}/{file}" && req.method() == Method::GET)
+        || (is_vod && req.method() == Method::GET)
         || matches!(media, Some(Protocol::Flv | Protocol::Fmp4 | Protocol::Dash));
     // Axum GET handlers otherwise run the full subscription/profile for HEAD.
     if req.method() == Method::HEAD && (media.is_some() || sse || route == "/debug/pprof/profile") {
@@ -176,21 +177,21 @@ async fn limit_request(
         Body::new(LeasedBody {
             stream: Some((body, lease)),
             shutdown: shutdown.map(|stop| Box::pin(stop.cancelled_owned())),
-            dash_segment: media == Some(Protocol::Dash),
+            fail_on_shutdown: media == Some(Protocol::Dash) || is_vod,
         })
     }))
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("server shut down before the DASH segment completed")]
-struct InterruptedDashSegment;
+#[error("server shut down before the response transfer completed")]
+struct InterruptedTransfer;
 
 /// Release the stream and its permit together, even when the caller keeps
 /// the empty wrapper. Poll HTTP frames directly so trailers and hints survive.
 struct LeasedBody {
     stream: Option<(axum::body::Body, tokio::sync::OwnedSemaphorePermit)>,
     shutdown: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
-    dash_segment: bool,
+    fail_on_shutdown: bool,
 }
 impl http_body::Body for LeasedBody {
     type Data = axum::body::Bytes;
@@ -208,11 +209,11 @@ impl http_body::Body for LeasedBody {
             .as_mut()
             .is_some_and(|stop| stop.as_mut().poll(cx).is_ready())
         {
-            // EOF certifies the end of a DASH segment. A partial segment
-            // must fail on the wire even when observability is disabled.
+            // EOF certifies the end of a DASH segment or Content-Length VOD transfer.
+            // A partial transfer must fail on the wire even when observability is disabled.
             Poll::Ready(
-                this.dash_segment
-                    .then(|| Err(axum::Error::new(InterruptedDashSegment))),
+                this.fail_on_shutdown
+                    .then(|| Err(axum::Error::new(InterruptedTransfer))),
             )
         } else {
             Pin::new(&mut *body).poll_frame(cx)
@@ -321,11 +322,14 @@ impl HttpServer {
         self
     }
 
-    pub fn with_vod_archive(mut self, config: crate::sessions::vod::VodArchiveConfig) -> Self {
-        let manager = Arc::new(crate::sessions::vod::VodArchiveManager::new(config));
+    pub fn with_vod_archive(
+        mut self,
+        config: crate::sessions::vod::VodArchiveConfig,
+    ) -> std::io::Result<Self> {
+        let manager = Arc::new(crate::sessions::vod::VodArchiveManager::try_new(config)?);
         self.context.cmaf_packager.set_vod_archive(manager.clone());
         self.context.vod_archive = Some(manager);
-        self
+        Ok(self)
     }
 
     pub fn with_httpfmp4_config(mut self, config: HttpFmp4SessionConfig) -> Self {
@@ -1484,5 +1488,32 @@ mod tests {
 
         drop(resp1);
         assert_eq!(shared.available_streams(), 1);
+    }
+
+    #[tokio::test]
+    async fn leased_body_reports_interrupted_transfer_on_shutdown() {
+        use axum::body::Body;
+        use http_body::Body as _;
+        let body = Body::from_stream(futures::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().try_acquire_owned().unwrap();
+        let stop = CancellationToken::new();
+        let mut leased = LeasedBody {
+            stream: Some((body, permit)),
+            shutdown: Some(Box::pin(stop.clone().cancelled_owned())),
+            fail_on_shutdown: true,
+        };
+        stop.cancel();
+        let frame = futures::future::poll_fn(|cx| Pin::new(&mut leased).poll_frame(cx)).await;
+        let err = frame
+            .expect("expected error frame instead of clean EOF")
+            .expect_err("expected InterruptedTransfer error");
+        assert!(
+            err.into_inner().is::<InterruptedTransfer>(),
+            "expected InterruptedTransfer source"
+        );
+        assert_eq!(sem.available_permits(), 1);
     }
 }

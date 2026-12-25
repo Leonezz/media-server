@@ -86,6 +86,8 @@ pub enum HlsClientError {
     MissingPart { msn: u64, part: u32 },
     #[error("HLS stream is encrypted ({method}) and no CENC decryption keys were supplied")]
     EncryptedStream { method: String },
+    #[error("HLS encryption method {method} is not supported")]
+    UnsupportedKeyMethod { method: String },
 }
 
 pub type HlsClientResult<T> = Result<T, HlsClientError>;
@@ -123,6 +125,7 @@ impl Diagnostic for HlsClientError {
                 reason!("hls.missing_part", msn = *msn, part = *part)
             }
             Self::EncryptedStream { .. } => reason!("hls.encrypted_stream"),
+            Self::UnsupportedKeyMethod { .. } => reason!("hls.unsupported_key_method"),
         })
     }
 }

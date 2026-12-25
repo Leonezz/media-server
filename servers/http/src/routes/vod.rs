@@ -9,7 +9,6 @@ use axum::{
     http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::bytes::Bytes;
 
@@ -22,7 +21,7 @@ use stream_types::StreamIdentifier;
 use crate::{
     errors::{HttpServerError, HttpServerResult},
     server::HttpServerContext,
-    sessions::PlaybackLifetime,
+    sessions::{PlaybackLifetime, vod::is_safe_vod_name},
 };
 
 use super::media::{admit, single_header};
@@ -36,15 +35,6 @@ pub(crate) struct VodRequest {
     is_head: bool,
 }
 
-fn is_safe_vod_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 fn parse_vod_path(path: &str) -> Result<(StreamIdentifier, String), ParamError> {
     let tail = path.strip_prefix("/vod/v1/").ok_or(ParamError::Target)?;
     let parts: Vec<&str> = tail.split('/').collect();
@@ -54,10 +44,7 @@ fn parse_vod_path(path: &str) -> Result<(StreamIdentifier, String), ParamError> 
     let app = decode_segment(raw_app)?;
     let stream_name = decode_segment(raw_stream)?;
     let file = decode_segment(raw_file)?;
-    if !is_safe_vod_filename(&app)
-        || !is_safe_vod_filename(&stream_name)
-        || !is_safe_vod_filename(&file)
-    {
+    if !is_safe_vod_name(&app) || !is_safe_vod_name(&stream_name) || !is_safe_vod_name(&file) {
         return Err(ParamError::Target);
     }
     let stream = StreamIdentifier::new(app, stream_name).map_err(|_| ParamError::Target)?;
@@ -102,22 +89,31 @@ fn parse_single_byte_range(header_val: Option<&str>, total_len: u64) -> ParsedRa
     let Some(raw) = header_val else {
         return ParsedRange::Full;
     };
-    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
-        return ParsedRange::Unsatisfiable;
+    let trimmed = raw.trim();
+    // RFC 9110 §14.2: ignore unknown range units (case-insensitive `bytes=`).
+    let Some((unit, spec)) = trimmed.split_once('=') else {
+        return ParsedRange::Full;
     };
-    if spec.contains(',') || total_len == 0 {
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return ParsedRange::Full;
+    }
+    // RFC 9110 §14.1.2: servers that do not emit multipart/byteranges may ignore multi-range requests.
+    if spec.contains(',') {
+        return ParsedRange::Full;
+    }
+    if total_len == 0 {
         return ParsedRange::Unsatisfiable;
     }
     let Some((s_str, e_str)) = spec.split_once('-') else {
-        return ParsedRange::Unsatisfiable;
+        return ParsedRange::Full;
     };
     let s_str = s_str.trim();
     let e_str = e_str.trim();
     match (s_str.is_empty(), e_str.is_empty()) {
-        (true, true) => ParsedRange::Unsatisfiable,
+        (true, true) => ParsedRange::Full,
         (true, false) => {
             let Ok(suffix) = e_str.parse::<u64>() else {
-                return ParsedRange::Unsatisfiable;
+                return ParsedRange::Full;
             };
             if suffix == 0 {
                 return ParsedRange::Unsatisfiable;
@@ -130,7 +126,7 @@ fn parse_single_byte_range(header_val: Option<&str>, total_len: u64) -> ParsedRa
         }
         (false, true) => {
             let Ok(start) = s_str.parse::<u64>() else {
-                return ParsedRange::Unsatisfiable;
+                return ParsedRange::Full;
             };
             if start >= total_len {
                 return ParsedRange::Unsatisfiable;
@@ -142,9 +138,12 @@ fn parse_single_byte_range(header_val: Option<&str>, total_len: u64) -> ParsedRa
         }
         (false, false) => {
             let (Ok(start), Ok(end)) = (s_str.parse::<u64>(), e_str.parse::<u64>()) else {
-                return ParsedRange::Unsatisfiable;
+                return ParsedRange::Full;
             };
-            if start > end || start >= total_len {
+            if start > end {
+                return ParsedRange::Full;
+            }
+            if start >= total_len {
                 return ParsedRange::Unsatisfiable;
             }
             ParsedRange::Partial {
@@ -250,25 +249,69 @@ pub(crate) async fn serve(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
-    let limited = file.take(len);
-    let stream = futures::stream::try_unfold(limited, |mut reader| async move {
-        let mut buf = vec![0u8; VOD_CHUNK_BYTES];
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            return Ok::<_, std::io::Error>(None);
-        }
-        buf.truncate(n);
-        Ok(Some((Bytes::from(buf), reader)))
-    });
     let expires_at = vod_req.request.grant().expires_at;
+    let limited = file.take(len);
+    let stream =
+        futures::stream::try_unfold((limited, expires_at), |(mut reader, deadline)| async move {
+            let mut buf = vec![0u8; VOD_CHUNK_BYTES];
+            let read_res = if let Some(at) = deadline {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(at) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "VOD playback authorization expired mid-transfer",
+                        ));
+                    }
+                    res = reader.read(&mut buf) => res,
+                }
+            } else {
+                reader.read(&mut buf).await
+            };
+            let n = read_res?;
+            if n == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            buf.truncate(n);
+            Ok(Some((Bytes::from(buf), (reader, deadline))))
+        });
     let lifetime = PlaybackLifetime {
         expires_at,
         shutdown: None,
     };
-    let body = if let Some(at) = expires_at {
-        Body::from_stream(stream.take_until(tokio::time::sleep_until(at)))
-    } else {
-        Body::from_stream(stream)
-    };
+    let body = Body::from_stream(stream);
     Ok((status, Extension(lifetime), resp_headers, body).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vod_range_ignores_unknown_unit_and_multirange_per_rfc9110() {
+        assert_eq!(
+            parse_single_byte_range(Some("items=0-5"), 100),
+            ParsedRange::Full
+        );
+        assert_eq!(
+            parse_single_byte_range(Some("bytes=0-10, 20-30"), 100),
+            ParsedRange::Full
+        );
+        assert_eq!(
+            parse_single_byte_range(Some("bytes=20-10"), 100),
+            ParsedRange::Full
+        );
+        assert_eq!(
+            parse_single_byte_range(Some("BYTES=10-19"), 100),
+            ParsedRange::Partial { start: 10, end: 19 }
+        );
+        assert_eq!(
+            parse_single_byte_range(Some("bytes=100-120"), 100),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_single_byte_range(Some("bytes=-0"), 100),
+            ParsedRange::Unsatisfiable
+        );
+    }
 }

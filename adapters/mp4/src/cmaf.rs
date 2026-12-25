@@ -127,7 +127,9 @@ pub struct CmafSegment {
     pub events: Vec<EventMessageBox>,
     /// Shared complete segment bytes (`[styp]` followed by optional `emsg` and concatenated `raw_moof_mdat` chunks).
     pub bytes: Bytes,
-    /// Concatenated `[moof][mdat]` chunks without leading `styp`/`emsg` (for single-file VOD archives).
+    /// Optional `emsg` boxes concatenated ahead of `[moof][mdat]` chunks (for single-file VOD archives).
+    pub archive_bytes: Bytes,
+    /// Concatenated `[moof][mdat]` chunks without leading `styp`/`emsg`.
     pub raw_moof_mdat: Bytes,
 }
 
@@ -246,7 +248,7 @@ impl CmafSegmenter {
             .find_map(|(i, s)| s.gap_before.then_some(i))
         {
             self.flush_part(pending_init, Boundary::startup_cut(count), events)?;
-            self.finish_segment(true, events);
+            self.finish_segment(true, events)?;
         }
         Ok(())
     }
@@ -323,28 +325,30 @@ impl CmafSegmenter {
         Ok(())
     }
 
-    fn finish_segment(&mut self, gap: bool, events: &mut Vec<CmafEvent>) {
+    fn finish_segment(&mut self, gap: bool, events: &mut Vec<CmafEvent>) -> Mp4AdapterResult<()> {
         if self.segment.parts.is_empty() {
-            return;
+            return Ok(());
         }
         let segment = std::mem::take(&mut self.segment);
         let seg_events = std::mem::take(&mut self.pending_emsgs);
         let mut encoded_emsgs = Vec::with_capacity(seg_events.len());
         let mut emsg_bytes_len = 0usize;
         for ev in &seg_events {
-            if let Ok(b) = encode_box(FourCC::EMSG, ev) {
-                emsg_bytes_len += b.len();
-                encoded_emsgs.push(b);
-            }
+            let b = encode_box(FourCC::EMSG, ev)?;
+            emsg_bytes_len += b.len();
+            encoded_emsgs.push(b);
         }
         let mut raw_buf = BytesMut::with_capacity(segment.bytes);
+        let mut archive_buf = BytesMut::with_capacity(emsg_bytes_len + segment.bytes);
         let mut bytes = BytesMut::with_capacity(self.styp.len() + emsg_bytes_len + segment.bytes);
         bytes.extend_from_slice(&self.styp);
         for b in encoded_emsgs {
+            archive_buf.extend_from_slice(&b);
             bytes.extend_from_slice(&b);
         }
         for chunk in segment.chunks {
             raw_buf.extend_from_slice(&chunk);
+            archive_buf.extend_from_slice(&chunk);
             bytes.extend_from_slice(&chunk);
         }
         self.previous_end_ns = Some(segment.end_ns);
@@ -358,9 +362,11 @@ impl CmafSegmenter {
             parts: segment.parts,
             events: seg_events,
             bytes: bytes.freeze(),
+            archive_bytes: archive_buf.freeze(),
             raw_moof_mdat: raw_buf.freeze(),
         }));
         self.msn += 1;
+        Ok(())
     }
 
     /// Push one [`MediaFrame`] and collect any newly available init, parts and segments.
@@ -385,7 +391,7 @@ impl CmafSegmenter {
                     self.ensure_init(&mut pending_init, &mut events)?;
                     self.flush_part(&mut pending_init, self.cut_boundary(&next), &mut events)?;
                     if let Cut::Segment { gap } = cut {
-                        self.finish_segment(gap, &mut events);
+                        self.finish_segment(gap, &mut events)?;
                     }
                 }
                 self.mux.push(next);
@@ -406,7 +412,7 @@ impl CmafSegmenter {
         let mut pending_init = None;
         self.ensure_init(&mut pending_init, &mut events)?;
         self.flush_part(&mut pending_init, Boundary::default(), &mut events)?;
-        self.finish_segment(false, &mut events);
+        self.finish_segment(false, &mut events)?;
         if let Some(init) = pending_init {
             self.mux.commit_init(&init);
         }

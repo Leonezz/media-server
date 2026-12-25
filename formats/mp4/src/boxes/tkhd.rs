@@ -123,6 +123,25 @@ impl TrackHeaderBox {
         }
     }
 
+    pub fn default_subtitle(track_id: u32, duration: u64) -> Self {
+        Self {
+            full_header: FullBoxHeader::new(
+                0,
+                TrackHeaderFlags::ENABLED | TrackHeaderFlags::IN_MOVIE,
+            ),
+            creation_time: 0,
+            modification_time: 0,
+            track_id,
+            duration,
+            layer: 0,
+            alternate_group: 0,
+            volume: 0,
+            matrix: IDENTITY_MATRIX,
+            width_fixed: 0,
+            height_fixed: 0,
+        }
+    }
+
     #[inline]
     pub const fn is_enabled(&self) -> bool {
         (self.full_header.flags & TrackHeaderFlags::ENABLED) != 0

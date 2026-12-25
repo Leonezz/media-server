@@ -66,17 +66,18 @@ pub(crate) async fn serve(
                     _ => None,
                 };
                 let session_key = handle.hls_session_key();
-                let subtitle_uri = handle.has_subtitles().then(|| {
+                let subtitle_info = handle.has_subtitles().then(|| {
                     (
                         format!("{base}subs.m3u8{query_suffix}"),
                         handle.subtitle_language(),
+                        handle.subtitle_codec(),
                     )
                 });
                 Ok((
                     variant,
                     channels,
                     session_key,
-                    subtitle_uri,
+                    subtitle_info,
                     handle.master_guarantees_independent_segments(),
                 ))
             })
@@ -88,7 +89,7 @@ pub(crate) async fn serve(
                 media: Vec::new(),
                 variants: Vec::with_capacity(layers.len()),
             };
-            for (mut variant, channels, session_key, subtitle_uri, _) in layers {
+            for (mut variant, channels, session_key, subtitle_info, _) in layers {
                 if let Some(key) = session_key
                     && !master.session_keys.contains(&key)
                 {
@@ -113,7 +114,19 @@ pub(crate) async fn serve(
                     }
                     variant.audio = Some(group_id);
                 }
-                if let Some((sub_uri, lang)) = subtitle_uri {
+                if let Some((sub_uri, lang, sub_codec)) = subtitle_info {
+                    if sub_codec == Some("stpp") {
+                        variant.codecs = Some(match variant.codecs.take() {
+                            Some(existing) => {
+                                if existing.split(',').any(|c| c.trim() == "stpp") {
+                                    existing
+                                } else {
+                                    format!("{existing},stpp")
+                                }
+                            }
+                            None => "stpp".to_owned(),
+                        });
+                    }
                     let group_id = "subs".to_owned();
                     if !master.media.iter().any(|r| r.group_id == group_id) {
                         master.media.push(MediaRendition {
@@ -194,6 +207,11 @@ pub(crate) async fn serve(
             }
             let bytes = match asset {
                 HlsAsset::InitSegment => handle.get_init(grant).await?.bytes,
+                HlsAsset::SubtitleInitSegment => handle.get_subtitle_init(grant)?,
+                HlsAsset::SubtitleCmafSegment(msn) => {
+                    handle.wait_ready(grant).await?;
+                    handle.get_subtitle_cmaf(msn, grant)?
+                }
                 HlsAsset::MediaSegment(msn) => {
                     handle.wait_ready(grant).await?;
                     handle.get_segment(msn, grant)?
