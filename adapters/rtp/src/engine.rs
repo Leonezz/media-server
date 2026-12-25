@@ -1,7 +1,10 @@
 //! Pure Sans-I/O multi-codec RTP <-> `MediaFrame` track bridge engines shared across
 //! RTSP (`ANNOUNCE`/`PLAY`) and WebRTC (`WHIP`/`WHEP`).
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use codec_common::audio::{AudioConfig, AudioFormat, ChannelLayout, SampleFormat};
 use codec_common::errors::CodecCommonError;
@@ -55,6 +58,13 @@ pub struct RtpIngestFrame {
 #[derive(Debug, Default)]
 pub struct RtpIngestOutput {
     pub frames: Vec<RtpIngestFrame>,
+    /// Source of the input packet admitted to the transport window by
+    /// this push. None for duplicates, discarded input and polls. A codec
+    /// can still reject the payload after transport admission.
+    pub accepted_ssrc: Option<u32>,
+    /// Further ordered input is ready. In live operation the next deadline
+    /// is immediate. At EOF call finish again after delivering this batch.
+    pub more: bool,
     /// Recoverable per-packet failures, alongside other completed access units.
     pub rejected_packets: Vec<(u16, rtp_formats::errors::RtpError)>,
     /// Completed units rejected before configuration or clock updates, by RTP timestamp.
@@ -87,6 +97,9 @@ pub struct RtpIngestTrackEngine {
     retired_source: Option<(u32, Instant)>,
     latest_pts_ns: u64,
     pkt_sequencer: RtpTrivialSequencer,
+    ordered: VecDeque<RtpTrivialPacket>,
+    ordered_bytes: usize,
+    resume_at: Option<Instant>,
     gap_watchdog: SequencerGapWatchdog,
     depacketizer: Box<dyn RtpBufferedSequencer + Send>,
     clock_rate: u64,
@@ -140,6 +153,9 @@ impl RtpIngestTrackEngine {
             retired_source: None,
             latest_pts_ns: 0,
             pkt_sequencer: RtpTrivialSequencer::new_realtime(reorder_capacity.max(16)),
+            ordered: VecDeque::new(),
+            ordered_bytes: 0,
+            resume_at: None,
             gap_watchdog: SequencerGapWatchdog::new(max_gap_wait),
             depacketizer,
             clock_rate,
@@ -176,10 +192,29 @@ impl RtpIngestTrackEngine {
         self.last_dimensions
     }
 
-    /// Return the next monotonic deadline when a head-of-line sequence gap should be skipped.
+    /// Resume an incomplete batch immediately, or wait for a transport gap.
     #[inline]
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.gap_watchdog.next_timeout()
+        self.resume_at.or_else(|| self.gap_watchdog.next_timeout())
+    }
+
+    /// A driver waiting for its sink can defer this batch while continuing
+    /// to run protocol timers on the same track.
+    pub fn has_pending_batch(&self) -> bool {
+        !self.ordered.is_empty()
+    }
+
+    /// Visit the original RTP timestamps still needed by either reorder
+    /// window. Used on demand by observers retaining packet-to-frame links.
+    pub fn visit_pending_packet_timestamps(&self, mut visit: impl FnMut(u32)) {
+        for packet in &self.ordered {
+            visit(packet.header.timestamp);
+        }
+        self.pkt_sequencer
+            .pending_packet_timestamps()
+            .for_each(&mut visit);
+        self.depacketizer
+            .visit_pending_packet_timestamps(&mut visit);
     }
 
     /// Push a newly received (or RTX-recovered) RTP packet into the reorder buffer + depacketizer.
@@ -240,13 +275,17 @@ impl RtpIngestTrackEngine {
             *self = next;
         }
         self.ssrc = Some(ssrc);
-        self.pkt_sequencer.enqueue(packet)?;
+        let accepted = self
+            .pkt_sequencer
+            .enqueue_with_reserved_bytes(packet, self.ordered_bytes)?;
         let mut ordered = self.pkt_sequencer.try_dump();
         ordered.extend(
             self.gap_watchdog
                 .observe_and_poll(now, &mut self.pkt_sequencer),
         );
-        Ok(self.feed_ordered_packets(ordered))
+        let mut out = self.feed_live(now, ordered);
+        out.accepted_ssrc = accepted.then_some(ssrc);
+        Ok(out)
     }
 
     /// Advance the gap watchdog at `now`, flushing any buffered packets held behind an expired gap.
@@ -254,10 +293,10 @@ impl RtpIngestTrackEngine {
         let ordered = self
             .gap_watchdog
             .observe_and_poll(now, &mut self.pkt_sequencer);
-        if ordered.is_empty() {
+        if ordered.is_empty() && self.ordered.is_empty() {
             return Ok(RtpIngestOutput::default());
         }
-        Ok(self.feed_ordered_packets(ordered))
+        Ok(self.feed_live(now, ordered))
     }
 
     /// Skip sequence numbers permanently abandoned by NACK loss detection.
@@ -274,15 +313,30 @@ impl RtpIngestTrackEngine {
             self.gap_watchdog
                 .observe_and_poll(now, &mut self.pkt_sequencer),
         );
-        if ordered.is_empty() {
+        if ordered.is_empty() && self.ordered.is_empty() {
             return Ok(RtpIngestOutput::default());
         }
-        Ok(self.feed_ordered_packets(ordered))
+        Ok(self.feed_live(now, ordered))
+    }
+
+    fn feed_live(&mut self, now: Instant, ordered: Vec<RtpTrivialPacket>) -> RtpIngestOutput {
+        let out = self.feed_ordered_packets(ordered);
+        self.resume_at = out.more.then_some(now);
+        out
     }
 
     fn feed_ordered_packets(&mut self, packets: Vec<RtpTrivialPacket>) -> RtpIngestOutput {
         let mut out = RtpIngestOutput::default();
-        for pkt in packets {
+        let mut packets = packets.into_iter();
+        let mut remaining = self.depacketizer.output_batch_limit();
+        while let Some(pkt) = self
+            .ordered
+            .pop_front()
+            .inspect(|packet| {
+                self.ordered_bytes -= packet.encoded_len();
+            })
+            .or_else(|| packets.next())
+        {
             let sequence = pkt.header.sequence_number;
             let timestamp = pkt.header.timestamp;
             let ssrc = pkt.header.ssrc;
@@ -304,9 +358,51 @@ impl RtpIngestTrackEngine {
                 }
                 out.rejected_packets.push((sequence, error));
             }
+            // Keep a packet and the early AUs it unlocks atomic. Defer the
+            // unexpanded tail so a large repair cannot amplify the entire
+            // transport window into frames in a single turn.
+            if let Some(left) = &mut remaining {
+                let units = self.depacketizer.try_dump();
+                *left = left.saturating_sub(units.len().max(1));
+                self.emit_units(units, &mut out);
+                if *left == 0 {
+                    break;
+                }
+            }
         }
+        if remaining.is_none() {
+            let units = self.depacketizer.try_dump();
+            self.emit_units(units, &mut out);
+        }
+        for packet in packets {
+            self.ordered_bytes += packet.encoded_len();
+            self.ordered.push_back(packet);
+        }
+        out.more = self.has_pending_batch();
+        out
+    }
 
-        for item in self.depacketizer.try_dump() {
+    /// At a clean end of input both the transport window and the codec's
+    /// reordering window can contain complete, independently usable AUs.
+    /// Deliver each batch and repeat while `RtpIngestOutput::more` is set.
+    pub fn finish(&mut self) -> RtpIngestOutput {
+        let ordered = std::mem::replace(
+            &mut self.pkt_sequencer,
+            RtpTrivialSequencer::new_realtime(self.source_config.reorder_capacity.max(16)),
+        )
+        .finish();
+        self.gap_watchdog = SequencerGapWatchdog::new(self.source_config.max_gap_wait);
+        self.resume_at = None;
+        let mut out = self.feed_ordered_packets(ordered);
+        if !out.more {
+            let units = self.depacketizer.finish();
+            self.emit_units(units, &mut out);
+        }
+        out
+    }
+
+    fn emit_units(&mut self, units: Vec<RtpBufferItem>, out: &mut RtpIngestOutput) {
+        for item in units {
             let item_rtp_ts = item.rtp_timestamp();
             let inband =
                 match extract_inband_video_config(&item, self.last_inband_config_sig.as_deref()) {
@@ -388,8 +484,6 @@ impl RtpIngestTrackEngine {
                 .with_video_layer(self.layer_id.clone());
             out.frames.push(from_packet(frame));
         }
-
-        out
     }
 
     /// Build the same validated payload reader used by [`Self::from_sdp`].
@@ -435,13 +529,8 @@ impl RtpIngestTrackEngine {
                 if params.constant_duration.is_none() {
                     params.constant_duration = asc.output_samples_per_frame().map(u64::from);
                 }
-                let initial_buf = if params.max_displacement.unwrap_or(0) > 0 {
-                    10
-                } else {
-                    1
-                };
                 Ok((
-                    Box::new(RtpMpeg4GenericSequencer::new(*params, 10_000, initial_buf)),
+                    Box::new(RtpMpeg4GenericSequencer::try_from(*params)?),
                     audio(format, AudioConfig::AAC(asc)),
                 ))
             }
@@ -931,13 +1020,18 @@ mod tests {
         let packet = |ssrc, seq, ts| rtp_packet(ssrc, seq, ts, 111, &[0xf8, 0, 0xfe]);
         ingress.push_rtp(now, packet(1, 300, 1_000_000)).unwrap();
         let first = ingress.push_rtp(now, packet(1, 301, 1_000_960)).unwrap();
+        assert_eq!(first.accepted_ssrc, Some(1));
         assert_eq!(
             first.frames[0].frame.get_presentation_timestamp_ns(),
             20_000_000
         );
-        ingress.push_rtp(now, packet(1, 303, 1_002_880)).unwrap();
+        let pending = ingress.push_rtp(now, packet(1, 303, 1_002_880)).unwrap();
+        assert_eq!(pending.accepted_ssrc, Some(1));
+        let duplicate = ingress.push_rtp(now, packet(1, 303, 1_002_880)).unwrap();
+        assert_eq!(duplicate.accepted_ssrc, None);
         assert!(ingress.poll_timeout().is_some());
         let changed = ingress.push_rtp(now, packet(2, 9, 400)).unwrap();
+        assert_eq!(changed.accepted_ssrc, Some(2));
         assert_eq!(
             changed
                 .frames
@@ -948,13 +1042,9 @@ mod tests {
             20_000_000
         );
         assert!(ingress.poll_timeout().is_none());
-        assert!(
-            ingress
-                .push_rtp(now, packet(1, 302, 1_001_920))
-                .unwrap()
-                .frames
-                .is_empty()
-        );
+        let retired = ingress.push_rtp(now, packet(1, 302, 1_001_920)).unwrap();
+        assert!(retired.frames.is_empty());
+        assert_eq!(retired.accepted_ssrc, None);
         let next = ingress.push_rtp(now, packet(2, 10, 1360)).unwrap();
         assert_eq!(
             next.frames[0].frame.get_presentation_timestamp_ns(),

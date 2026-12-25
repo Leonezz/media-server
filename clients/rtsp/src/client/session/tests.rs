@@ -465,7 +465,6 @@ async fn cancellation_returns_err_cancelled_and_stop_skips_teardown_when_outboun
 }
 
 async fn complete_play_handshake(peer: &mut DuplexStream, buf: &mut BytesMut) {
-    assert_eq!(read_next_rtsp_request(peer, buf).await, "DESCRIBE");
     let sdp = "v=0\r\n\
 o=- 0 0 IN IP4 0.0.0.0\r\n\
 s=live/test\r\n\
@@ -474,6 +473,11 @@ a=control:*\r\n\
 m=video 0 RTP/AVP 96\r\n\
 a=rtpmap:96 VP8/90000\r\n\
 a=control:control=video\r\n";
+    play_handshake_with_sdp(peer, buf, sdp).await;
+}
+
+async fn play_handshake_with_sdp(peer: &mut DuplexStream, buf: &mut BytesMut, sdp: &str) {
+    assert_eq!(read_next_rtsp_request(peer, buf).await, "DESCRIBE");
     let describe = format!(
         "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Base: rtsp://127.0.0.1:8554/live/test\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",
         sdp.len(),
@@ -753,6 +757,67 @@ async fn a_backpressured_player_still_maintains_the_rtsp_session() {
         result,
         Err(RtspClientError::ClientUtils(ClientUtilsError::Cancelled))
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interleaved_aac_drains_through_a_slow_sink_only_at_clean_play_eof() {
+    let sdp = "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=live/test\r\nt=0 0\r\na=control:*\r\n\
+        m=audio 0 RTP/AVP 98\r\na=rtpmap:98 MPEG4-GENERIC/48000/2\r\n\
+        a=fmtp:98 streamtype=5;profile-level-id=1;mode=AAC-hbr;config=1194;sizeLength=13;indexLength=3;indexDeltaLength=3;constantDuration=960;maxDisplacement=6720;de-interleaveBufferSize=4\r\n\
+        a=control:control=audio\r\n";
+    for truncated in [false, true] {
+        let config = RtspClientConfig {
+            engine: RtspClientEngineConfig {
+                send_options: false,
+                transport: RtspTransportPreference::TcpInterleaved,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (client_io, mut server_io) = duplex(16384);
+        let mut session = build_duplex_session(client_io, &config, None);
+        let mut media = SlowDrainPullMedia {
+            capacity: 1,
+            buffered: 0,
+            delivered: 0,
+            step_delay: Duration::from_millis(10),
+            finish_delay: Duration::ZERO,
+        };
+        let server = async {
+            play_handshake_with_sdp(&mut server_io, &mut BytesMut::new(), sdp).await;
+            // One column of five AUs. Only AU 0 can be released before EOF.
+            server_io
+                .write_all(&[
+                    b'$', 0, 0, 29, 0x80, 0xe2, 0, 100, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80, 0, 8, 0, 9,
+                    0, 9, 0, 9, 0, 9, 0, 2, 4, 6, 8,
+                ])
+                .await
+                .unwrap();
+            if truncated {
+                server_io.write_all(&[b'$', 0, 0]).await.unwrap();
+            }
+            drop(server_io);
+        };
+        let mut tap = NoopTap;
+        let mut controls = None;
+        let (result, ()) = tokio::join!(
+            session.drive(&config, &mut tap, &mut media, &mut controls),
+            server
+        );
+        if truncated {
+            assert!(matches!(
+                result,
+                Err(RtspClientError::UnexpectedEof(
+                    "partial_message_or_interleaved_frame"
+                ))
+            ));
+            assert_eq!(media.delivered, 2); // configuration and AU 0
+        } else {
+            assert!(matches!(result, Ok(Exit::Complete)));
+            assert_eq!(media.delivered, 6); // configuration and five complete AUs
+        }
+        assert_eq!(media.buffered, 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]
