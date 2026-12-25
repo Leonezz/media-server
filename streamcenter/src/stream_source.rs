@@ -13,8 +13,8 @@ use crate::{
     delivery::{Account, MediaBudget, SubscriberRetention},
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        IngressFrame, LayerSelectionResult, PublicationKey, PublishRequest, SubscriptionId,
-        TrackSnapshot,
+        IngressFrame, LayerSelectionResult, PublicationKey, PublicationTracks, PublishRequest,
+        SubscriptionId, TrackSnapshot,
     },
     gop::MediaFrame,
     mix_queue::MixQueue,
@@ -133,6 +133,10 @@ impl StreamSource {
                 .with_av_sync_tolerance(Duration::from_millis(80)),
             obs,
         }
+    }
+
+    pub(crate) fn observe_tracks(&self) -> PublicationTracks {
+        PublicationTracks(self.timeline.tracks.subscribe())
     }
 
     pub fn key(&self) -> PublicationKey {

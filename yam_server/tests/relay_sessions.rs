@@ -10,7 +10,7 @@ use http_server::server::HttpServer;
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
 use rtsp_server::server::RtspServer;
-use server_utils::auth::AdmissionService;
+use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::{
     errors::StreamCenterError,
     events::{Publication, PublishRequest, StreamDescription, SubscribeRequest},
@@ -36,10 +36,16 @@ use webrtc_server::{
 #[path = "../../servers/utils/tests/support/services.rs"]
 mod services_owner;
 use services_owner::ServiceTasks;
+#[path = "relay_sessions/demand.rs"]
+mod demand;
 #[path = "common/live.rs"]
 mod live;
+#[path = "common/http.rs"]
+mod loopback;
 #[path = "relay_sessions/negotiation.rs"]
 mod negotiation;
+#[path = "relay_sessions/runtime.rs"]
+mod runtime;
 #[path = "relay_sessions/supervised.rs"]
 mod supervised;
 
@@ -50,6 +56,7 @@ fn stream(key: &str) -> StreamIdentifier {
 }
 
 struct Node {
+    playback: Playback,
     center: StreamCenterHandle,
     tasks: ServiceTasks,
 }
@@ -58,6 +65,7 @@ impl Node {
     fn new() -> Self {
         let center = StreamCenter::new();
         Self {
+            playback: Playback::default(),
             center: center.handle(),
             tasks: ServiceTasks::new(center),
         }
@@ -106,7 +114,8 @@ impl Node {
         )
         .prepare(self.tasks.cancellation())
         .await
-        .unwrap();
+        .unwrap()
+        .with_playback(self.playback.clone());
         let port = server.bound_port();
         options.moq_cert_sha256_hashes = Some(server.cert_hashes_handle().current_sha256_hashes());
         self.tasks.start(|stop| server.run_until(stop));
@@ -129,11 +138,13 @@ impl Node {
                     },
                     center,
                     auth,
-                );
+                )
+                .with_playback(self.playback.clone());
                 self.tasks.start(|stop| server.run_until(stop));
             }
             "rtsp" => {
-                let server = RtspServer::new(listener, center, auth);
+                let server =
+                    RtspServer::new(listener, center, auth).with_playback(self.playback.clone());
                 self.tasks.start(|stop| server.run_until(stop));
             }
             "whep" | "whip" => {
@@ -150,6 +161,7 @@ impl Node {
                 .prepare()
                 .await
                 .unwrap();
+                let server = server.with_playback(self.playback.clone());
                 let signaling = server.signaling();
                 self.tasks.start(|stop| server.run_until(stop));
                 let server = HttpServer::try_new(listener, center, Some(signaling), auth).unwrap();
@@ -170,7 +182,8 @@ impl Node {
                     .unwrap();
                 let server = HttpServer::try_new(listener, center, None, auth)
                     .unwrap()
-                    .with_cmaf_packager_config(config);
+                    .with_cmaf_packager_config(config)
+                    .with_playback(self.playback.clone());
                 self.tasks.start(|stop| server.run_until(stop));
                 let path = match scheme {
                     "http" => format!("live_stream/v1/live/{name}.flv"),

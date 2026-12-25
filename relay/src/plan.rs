@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    time::Duration,
 };
 
 use moq_client::url::MoqTargetUrl;
@@ -29,6 +30,10 @@ pub enum RelayListener {
 pub enum PlanError {
     #[error("too many relay jobs")]
     Capacity,
+    #[error("on-demand activation requires a Pull route")]
+    DemandDirection,
+    #[error("relay idle timeout must be between 1 millisecond and 1 hour")]
+    IdleTimeout,
     #[error("invalid relay job ID")]
     InvalidId,
     #[error("duplicate relay job ID")]
@@ -47,6 +52,8 @@ impl Diagnostic for PlanError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::Capacity => reason!("relay.capacity", limit = MAX_JOBS),
+            Self::DemandDirection => reason!("relay.demand_direction"),
+            Self::IdleTimeout => reason!("relay.idle_timeout"),
             Self::InvalidId => reason!("relay.invalid_id"),
             Self::DuplicateId => reason!("relay.duplicate_id"),
             Self::DuplicateSource => reason!("relay.duplicate_source"),
@@ -167,32 +174,100 @@ impl<'a> Remote<'a> {
     }
 }
 
-/// Static jobs are operator-authorized exact routes. Their remote locations
-/// and signed query strings never become public stream attributes.
-#[derive(Debug, Default)]
+/// Only the operator supplies endpoints. Runtime commands carry bounded IDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Activation {
+    #[default]
+    Always,
+    Manual,
+    OnDemand,
+}
+
+pub(crate) fn validate_id(id: &str) -> Result<(), PlanError> {
+    if matches!(id, "" | "." | "..")
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(PlanError::InvalidId);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
 pub struct RelayPlan {
-    pub(crate) jobs: Vec<(String, Transfer)>,
+    pub(crate) idle: Duration,
+    pub(crate) routes: Vec<(String, Transfer, Activation)>,
+}
+
+impl Default for RelayPlan {
+    fn default() -> Self {
+        Self {
+            routes: Vec::new(),
+            idle: Duration::from_millis(Self::DEFAULT_IDLE_TIMEOUT_MS),
+        }
+    }
 }
 
 impl RelayPlan {
+    pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 15_000;
+
+    pub fn try_with_idle_timeout(mut self, idle: Duration) -> Result<Self, PlanError> {
+        if !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&idle) {
+            return Err(PlanError::IdleTimeout);
+        }
+        self.idle = idle;
+        Ok(self)
+    }
+
     pub fn try_new(jobs: Vec<(String, Transfer)>) -> Result<Self, PlanError> {
-        if jobs.len() > MAX_JOBS {
+        Self::try_with_activation(
+            jobs.into_iter()
+                .map(|(id, t)| (id, t, Activation::Always))
+                .collect(),
+        )
+    }
+
+    pub fn try_with_activation(
+        routes: Vec<(String, Transfer, Activation)>,
+    ) -> Result<Self, PlanError> {
+        if routes.len() > MAX_JOBS {
             return Err(PlanError::Capacity);
         }
         let mut ids = HashSet::new();
-        let mut sources = HashMap::new();
-        let mut targets = HashMap::new();
-        for (id, transfer) in &jobs {
-            if id.is_empty()
-                || id.len() > 64
-                || !id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-            {
-                return Err(PlanError::InvalidId);
+        for (id, transfer, activation) in &routes {
+            validate_id(id)?;
+            if *activation == Activation::OnDemand && !matches!(transfer, Transfer::Pull(_)) {
+                return Err(PlanError::DemandDirection);
             }
             if !ids.insert(id) {
                 return Err(PlanError::DuplicateId);
+            }
+        }
+        // Manual routes may be mutually exclusive. Check their actual
+        // combination atomically with existing reservations on activation.
+        Self::check_routes(
+            routes
+                .iter()
+                .filter(|(_, _, a)| *a != Activation::Manual)
+                .map(|(_, t, _)| t),
+        )?;
+        Ok(Self {
+            routes,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn check_routes<'a>(
+        routes: impl Iterator<Item = &'a Transfer>,
+    ) -> Result<(), PlanError> {
+        let mut sources = HashMap::new();
+        let mut targets = HashMap::new();
+        for (index, transfer) in routes.enumerate() {
+            if index >= MAX_JOBS {
+                return Err(PlanError::Capacity);
             }
             match transfer {
                 Transfer::Pull(pull) => {
@@ -222,15 +297,15 @@ impl RelayPlan {
                 current = upstream;
             }
         }
-        Ok(Self { jobs })
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.jobs.is_empty()
+        self.routes.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.jobs.len()
+        self.routes.len()
     }
 
     /// Reject literal self-dials without performing DNS during validation.
@@ -240,7 +315,7 @@ impl RelayPlan {
             RelayListener::Tcp(addr) => (addr, false),
             RelayListener::Moq(addr) => (addr, true),
         };
-        for (index, (_, route)) in self.jobs.iter().enumerate() {
+        for (index, (_, route, _)) in self.routes.iter().enumerate() {
             let Remote {
                 host,
                 port,

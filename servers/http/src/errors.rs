@@ -37,6 +37,9 @@ pub enum HttpServerError {
     #[error("CMAF packaging failed")]
     Packager(#[from] CmafPackagerError),
     #[context]
+    #[error("invalid relay control request")]
+    RelayBody,
+    #[context]
     #[error("WebRTC signaling request body failed")]
     SignalingBody,
     #[context]
@@ -73,7 +76,11 @@ fn flv_status(value: &HttpFlvSessionError) -> StatusCode {
         HttpFlvSessionError::Forbidden => StatusCode::FORBIDDEN,
         Center(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
         Center(
-            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+            StreamCenterError::Busy
+            | StreamCenterError::Closed
+            | StreamCenterError::Delivery(_)
+            | StreamCenterError::Source(_)
+            | StreamCenterError::PublicationChanged,
         )
         | HttpFlvSessionError::ControlTimeout(_)
         | HttpFlvSessionError::LookaheadOverflow(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -104,7 +111,11 @@ fn fmp4_status(value: &HttpFmp4SessionError) -> StatusCode {
         E::Forbidden => StatusCode::FORBIDDEN,
         E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
         E::StreamCenterError(
-            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+            StreamCenterError::Busy
+            | StreamCenterError::Closed
+            | StreamCenterError::Delivery(_)
+            | StreamCenterError::Source(_)
+            | StreamCenterError::PublicationChanged,
         )
         | E::ControlTimeout(_)
         | E::LookaheadOverflow(_)
@@ -148,7 +159,11 @@ fn packager_status(value: &CmafPackagerError) -> StatusCode {
         )
         | E::NotFound => StatusCode::NOT_FOUND,
         E::StreamCenterError(
-            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+            StreamCenterError::Busy
+            | StreamCenterError::Closed
+            | StreamCenterError::Delivery(_)
+            | StreamCenterError::PublicationChanged
+            | StreamCenterError::Source(_),
         )
         | E::ControlTimeout(_)
         | E::SubscribeTimeout(_)
@@ -175,7 +190,9 @@ pub(crate) fn signaling_status(error: &WebRtcSignalingError) -> StatusCode {
         WebRtcSignalingError::Conflict(_) => StatusCode::CONFLICT,
         WebRtcSignalingError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
         WebRtcSignalingError::PreconditionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
-        WebRtcSignalingError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        WebRtcSignalingError::Unavailable | WebRtcSignalingError::SourceUnavailable(_) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         WebRtcSignalingError::OutcomeUnknown => StatusCode::SERVICE_UNAVAILABLE,
         WebRtcSignalingError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -197,7 +214,7 @@ impl HttpServerError {
             Self::Fmp4(error) => fmp4_status(error),
             Self::Ingest(error) => ingest_status(error),
             Self::Packager(error) => packager_status(error),
-            Self::SignalingBody(source) => {
+            Self::SignalingBody(source) | Self::RelayBody(source) => {
                 if find_source::<http_body_util::LengthLimitError>(source).is_some() {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else if find_source::<tokio::time::error::Elapsed>(source).is_some() {
@@ -249,6 +266,7 @@ impl HttpServerError {
                 err.diagnostic_or("cmaf.subscribe_timeout")
             }
             Self::Packager(_) => reason!("cmaf.package"),
+            Self::RelayBody(e) => e.diagnostic_or("relay.invalid_request"),
             Self::SignalingBody(_) => match self.status() {
                 StatusCode::PAYLOAD_TOO_LARGE => reason!("http.body_limit"),
                 StatusCode::REQUEST_TIMEOUT => reason!("http.body_timeout"),
@@ -429,6 +447,10 @@ mod tests {
             (
                 WebRtcSignalingError::InvalidDescription as fn(_) -> _,
                 StatusCode::BAD_REQUEST,
+            ),
+            (
+                WebRtcSignalingError::SourceUnavailable as fn(_) -> _,
+                StatusCode::SERVICE_UNAVAILABLE,
             ),
             (
                 WebRtcSignalingError::Internal as fn(_) -> _,

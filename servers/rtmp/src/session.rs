@@ -4,7 +4,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use server_utils::auth::AdmissionService;
+use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -39,6 +39,7 @@ pub struct RtmpSession {
     failed_requests: FailureCount,
     center: StreamCenterHandle,
     obs: RtmpSessionObs,
+    playback: Playback,
     auth: AdmissionService,
     connection: Option<server_utils::auth::VerifiedConnection>,
     grant: Option<server_utils::auth::Grant>,
@@ -65,9 +66,15 @@ impl RtmpSession {
             center,
             obs: RtmpSessionObs::noop(),
             auth,
+            playback: Playback::default(),
             connection: None,
             grant: None,
         }
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn with_observability(

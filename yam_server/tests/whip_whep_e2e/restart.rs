@@ -1,7 +1,10 @@
 //! Migrate a live publisher to a new ICE socket while reusing the SRTP context.
 use super::{
     http::{extract_header, send_http_request, send_http_request_with_headers, wait_for_session},
-    peer::{establish_ice_dtls_srtp_client, offer_with_fingerprint, parse_answer_ice_and_port},
+    peer::{
+        WHEP_OFFER, WHIP_OFFER, establish_ice_dtls_srtp_client, offer_with_fingerprint,
+        parse_answer_ice_and_port,
+    },
     services,
 };
 use tokio::time::{Duration, sleep};
@@ -51,7 +54,7 @@ pub(super) async fn migrate_publisher() {
 
     // 1. Establish WHIP publisher
     let whip_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
-    let whip_offer = offer_with_fingerprint(&whip_cert.sha256_fingerprint);
+    let whip_offer = offer_with_fingerprint(WHIP_OFFER, &whip_cert.sha256_fingerprint);
     let (status, whip_head, whip_answer) = send_http_request(
         http_port,
         "POST",
@@ -86,7 +89,7 @@ pub(super) async fn migrate_publisher() {
 
     // 2. Establish WHEP subscriber
     let whep_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
-    let whep_offer = offer_with_fingerprint(&whep_cert.sha256_fingerprint);
+    let whep_offer = offer_with_fingerprint(&WHEP_OFFER, &whep_cert.sha256_fingerprint);
     let (status, _, whep_answer) = send_http_request(
         http_port,
         "POST",

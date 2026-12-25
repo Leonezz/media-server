@@ -287,6 +287,10 @@ impl RtspServerEngine {
         }
     }
 
+    pub(crate) fn buffered_input_len(&self) -> usize {
+        self.in_buf.len()
+    }
+
     #[inline]
     pub(crate) fn partial_input(&self) -> Option<u64> {
         (!self.in_buf.is_empty()).then_some(self.input_generation)

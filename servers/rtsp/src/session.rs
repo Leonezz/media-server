@@ -4,10 +4,11 @@ use std::{io, net::SocketAddr, time::Instant};
 use rtp_session::clock::ClockAnchor;
 use server_utils::auth::AdmissionService;
 use server_utils::auth::{AuthorizedRequest, DescribeIntent, PublishIntent};
+use server_utils::playback::{LiveSubscription, Playback, SourceLease};
 use stream_center::{
     control::StreamControl,
     errors::StreamCenterResult,
-    events::{NegotiationSnapshot, Publication, ResourceLifetime, Subscription},
+    events::{NegotiationSnapshot, Publication, ResourceLifetime},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
 };
@@ -29,12 +30,23 @@ mod udp;
 use udp::UdpTracks;
 
 const TCP_READ_SCRATCH_LEN: usize = 16 * 1024;
+// FIN also means a client finished sending a pipeline and is awaiting replies.
+// Allow local lookups to finish, but bound all remaining source waits together.
+const HALF_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 const UDP_READ_SCRATCH_LEN: usize = 65536;
 const EGRESS_BATCH_CAP: usize = 1;
 
 // Use the same monotonic clock for the Sans-I/O engine and its Tokio timers.
 fn engine_now() -> Instant {
     tokio::time::Instant::now().into_std()
+}
+
+fn advance_tcp_write(engine: &mut RtspServerEngine, written: usize) -> io::Result<()> {
+    if written == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    engine.on_outbound_written(engine_now(), written);
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -46,8 +58,9 @@ enum ActiveRtspRole {
         negotiation: Box<NegotiationSnapshot>,
         selected_layer: Option<String>,
         description: AuthorizedRequest<DescribeIntent>,
+        source: Option<SourceLease>,
     },
-    Playing(Subscription),
+    Playing(LiveSubscription),
 }
 
 // A control deadline or server shutdown can interrupt TEARDOWN or rollback
@@ -82,6 +95,7 @@ impl RoleRelease {
 /// Single-loop async Tokio TCP/UDP & `StreamCenter` driver around [`RtspServerEngine`].
 pub struct RtspSession<IO = TcpStream> {
     center: StreamCenterHandle,
+    playback: Playback,
     reader: ReadHalf<IO>,
     writer: WriteHalf<IO>,
     peer_addr: SocketAddr,
@@ -92,6 +106,7 @@ pub struct RtspSession<IO = TcpStream> {
     obs: RtspSessionObs,
     auth: AdmissionService,
     expires_at: Option<tokio::time::Instant>,
+    read_eof_deadline: Option<Instant>,
     control_failures: control::ControlFailures,
     keyframe_failures: FailureCount,
 }
@@ -112,6 +127,7 @@ where
         engine.obs_session_id = Some(obs.session_id().to_owned());
         Self {
             center,
+            playback: Playback::default(),
             reader,
             writer,
             peer_addr,
@@ -122,9 +138,15 @@ where
             obs,
             auth,
             expires_at: None,
+            read_eof_deadline: None,
             control_failures: Default::default(),
             keyframe_failures: Default::default(),
         }
+    }
+
+    pub fn with_playback(mut self, playback: Playback) -> Self {
+        self.playback = playback;
+        self
     }
 
     pub fn with_observability(mut self, obs: RtspSessionObs) -> Self {
@@ -206,6 +228,16 @@ where
                 write_deadline = None;
             }
             let input = self.engine.partial_input();
+            if self.read_eof_deadline.is_some() && !resume_input {
+                if input.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated RTSP frame",
+                    )
+                    .into());
+                }
+                break;
+            }
             if input != partial_frame {
                 partial_frame = input;
                 frame_deadline = input.map(|_| now + std::time::Duration::from_secs(10));
@@ -242,15 +274,8 @@ where
                     Err(err) => return Err(err.into()),
                 },
                 res = self.writer.write(self.engine.out_buf()), if has_tcp_outbound => {
-                    let n = res?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "rtsp tcp write returned 0 bytes",
-                        ).into());
-                    }
+                    advance_tcp_write(&mut self.engine, res?)?;
                     write_deadline=None;
-                    self.engine.on_outbound_written(engine_now(),n);
                 }
                 outcome = self.udp_tracks.send(self.engine.next_udp()) => {
                     if let Some(packet) = self.engine.pop_outbound_udp() {
@@ -398,10 +423,7 @@ where
     async fn flush_tcp(&mut self) -> io::Result<()> {
         while self.engine.has_pending_outbound() {
             let n = self.writer.write(self.engine.out_buf()).await?;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            self.engine.on_outbound_written(engine_now(), n);
+            advance_tcp_write(&mut self.engine, n)?;
         }
         self.writer.flush().await
     }

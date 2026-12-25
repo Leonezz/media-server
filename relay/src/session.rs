@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use media_core::MediaFrame;
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::PublicationId,
+    events::{PublicationId, PublicationTracks},
 };
 use stream_types::EndpointInfo;
 use tokio::{
@@ -212,7 +212,9 @@ impl Attempt {
             s.phase = JobPhase::Waiting;
             s.session_id = None;
             s.publication = None;
+            s.claiming = false;
             s.samples = 0;
+            s.tracks = None;
             s.retry_at = None;
         });
         Self {
@@ -233,10 +235,20 @@ impl Attempt {
         }
     }
 
-    pub(crate) fn bound(&mut self, id: PublicationId) {
+    pub(crate) fn claiming(&self) {
+        if let Some(status) = &self.status {
+            status.send_modify(|s| s.claiming = true);
+        }
+    }
+
+    pub(crate) fn bound(&mut self, id: PublicationId, tracks: Option<PublicationTracks>) {
         self.publication = Some(id);
         if let Some(status) = &self.status {
-            status.send_modify(|s| s.publication = Some(id));
+            status.send_modify(|s| {
+                s.claiming = false;
+                s.publication = Some(id);
+                s.tracks = tracks;
+            });
         }
     }
 

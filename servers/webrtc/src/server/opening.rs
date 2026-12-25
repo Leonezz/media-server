@@ -15,7 +15,8 @@ use webrtc_signaling::{
 
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rand::Rng;
-use server_utils::auth::AuthProtocol;
+use sdp_formats::session::Sdp;
+use server_utils::{auth::AuthProtocol, playback::LiveSubscription};
 use stream_center::{
     events::{
         NegotiationSnapshot, PublishRequest, RevisionPolicy, StreamTrackIds, SubscribeRequest,
@@ -35,8 +36,8 @@ use crate::{
     errors::{WebRtcServerError, WebRtcServerResult, check_whep_audio, signaling_error},
     ice::{IceAgent, IceAgentConfig, IceRole},
     negotiate::{
-        NegotiateParams, NegotiatedSession, SessionRole, WhepMsidConfig, WhepOfferParams,
-        generate_whep_offer, negotiate_sdp,
+        NegotiatedSession, PreparedClientOffer, ServerDescriptionParams, SessionRole,
+        WhepMsidConfig, generate_whep_offer,
     },
     obs::WebRtcSessionObs,
     session::{SessionCommand, SessionNotify, StreamHandle, WebRtcSession},
@@ -169,10 +170,14 @@ pub(super) struct SessionFactory<'a> {
 }
 
 impl SessionFactory<'_> {
-    fn new_session_ice(&self, offer: Option<&str>, session_tag: u32) -> IceAgent {
+    fn new_session_ice(
+        &self,
+        offer: Option<&PreparedClientOffer<'_>>,
+        session_tag: u32,
+    ) -> IceAgent {
         // Full ICE controls when offering or answering an ICE-Lite peer.
         let initial_role = if self.server.config.ice_mode == IceMode::Full
-            && offer.is_none_or(sdp_contains_ice_lite)
+            && offer.is_none_or(PreparedClientOffer::ice_lite)
         {
             IceRole::Controlling
         } else {
@@ -251,11 +256,10 @@ impl SessionFactory<'_> {
         }
         let stream_id = intent.stream;
 
-        let ice = self.new_session_ice(Some(&req.offer_sdp), tag);
-
-        let negotiated = negotiate_sdp(NegotiateParams {
-            role: SessionRole::WhipPublish,
-            offer_sdp: &req.offer_sdp,
+        let sdp = Sdp::parse(&req.offer_sdp)?;
+        let offer = PreparedClientOffer::prepare(&sdp, SessionRole::WhipPublish)?;
+        let ice = self.new_session_ice(Some(&offer), tag);
+        let negotiated = offer.answer(ServerDescriptionParams {
             local_ufrag: ice.local_ufrag(),
             local_pwd: ice.local_pwd(),
             cert_fingerprint: &self.cert.sha256_fingerprint,
@@ -356,16 +360,33 @@ impl SessionFactory<'_> {
         }
         let stream_id = intent.stream;
 
-        let options = intent.options;
-        let desc = self
-            .server
-            .center
-            .describe_layer(&stream_id, options.preferred_layer())
-            .await?;
+        let sdp = req.offer_sdp.as_deref().map(Sdp::parse).transpose()?;
+        let offer = sdp
+            .as_ref()
+            .map(|sdp| PreparedClientOffer::prepare(sdp, SessionRole::WhepPlay))
+            .transpose()?;
+        let options = if let Some(offer) = &offer {
+            let caps = offer.playback_capabilities()?;
+            intent
+                .options
+                .negotiate(caps.audio, caps.video)
+                .map_err(|_| WebRtcProtoError::NoCompatibleWhepTracks {
+                    video: caps.video,
+                    audio: caps.audio,
+                })?
+                .options()
+        } else {
+            intent.options
+        };
+        let (desc, source) = tokio::select! {
+            biased;
+            _ = grant.expired() => return Err(WebRtcServerError::Forbidden),
+            result = self.server.playback.describe(&self.server.center,&stream_id, &options) => result?,
+        };
 
         let session_id = Uuid::new_v4().to_string();
 
-        let ice = self.new_session_ice(req.offer_sdp.as_deref(), tag);
+        let ice = self.new_session_ice(offer.as_ref(), tag);
 
         let video = desc.snapshot.video;
         let audio = desc.snapshot.audio;
@@ -415,21 +436,20 @@ impl SessionFactory<'_> {
             preferred_video_codec: video.codec(),
         };
 
-        let negotiated = match req.offer_sdp.as_deref() {
-            Some(offer_sdp) => match negotiate_sdp(NegotiateParams {
-                role: SessionRole::WhepPlay,
-                offer_sdp,
-                local_ufrag: ice.local_ufrag(),
-                local_pwd: ice.local_pwd(),
-                cert_fingerprint: &self.cert.sha256_fingerprint,
-                candidate_ips: self.candidate_ips,
-                udp_port: self.udp_sockets.port,
-                tcp_port: self.tcp_port,
-                ice_mode: self.server.config.ice_mode,
-                has_video,
-                has_audio,
-                whep_msid,
-            }) {
+        let params = ServerDescriptionParams {
+            local_ufrag: ice.local_ufrag(),
+            local_pwd: ice.local_pwd(),
+            cert_fingerprint: &self.cert.sha256_fingerprint,
+            candidate_ips: self.candidate_ips,
+            udp_port: self.udp_sockets.port,
+            tcp_port: self.tcp_port,
+            ice_mode: self.server.config.ice_mode,
+            has_video,
+            has_audio,
+            whep_msid,
+        };
+        let negotiated = match offer {
+            Some(offer) => match offer.answer(params) {
                 Err(WebRtcProtoError::NoCompatibleWhepTracks { video, audio })
                     if (unknown_video && video) || (unknown_audio && audio && !needs_video) =>
                 {
@@ -437,18 +457,7 @@ impl SessionFactory<'_> {
                 }
                 result => result?,
             },
-            None => generate_whep_offer(WhepOfferParams {
-                local_ufrag: ice.local_ufrag(),
-                local_pwd: ice.local_pwd(),
-                cert_fingerprint: &self.cert.sha256_fingerprint,
-                candidate_ips: self.candidate_ips,
-                udp_port: self.udp_sockets.port,
-                tcp_port: self.tcp_port,
-                ice_mode: self.server.config.ice_mode,
-                has_video,
-                has_audio,
-                whep_msid,
-            })?,
+            None => generate_whep_offer(params)?,
         };
 
         crate::engine::validate_media(&negotiated)?;
@@ -474,7 +483,12 @@ impl SessionFactory<'_> {
         if grant.is_expired() {
             return Err(WebRtcServerError::Forbidden);
         }
-        let subscription = self.server.center.subscribe(request).await?;
+        let subscription = tokio::select! {
+            biased;
+            _ = grant.expired() => return Err(WebRtcServerError::Forbidden),
+            result = self.server.playback.register(&self.server.center, request) => result?,
+        };
+        let subscription = LiveSubscription::try_new(subscription, source)?;
 
         let reply = WhepPlayResponse {
             session_id: session_id.clone(),
@@ -505,10 +519,6 @@ impl SessionFactory<'_> {
         }
         Ok((ready, reply))
     }
-}
-
-fn sdp_contains_ice_lite(sdp: &str) -> bool {
-    sdp.lines().any(|line| line.trim() == "a=ice-lite")
 }
 
 fn map_server_error_to_signaling(err: WebRtcServerError) -> WebRtcSignalingError {

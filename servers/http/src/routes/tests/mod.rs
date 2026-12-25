@@ -94,10 +94,27 @@ fn cmaf_router(
     auth: AdmissionService,
     observability: ObservabilityHub,
 ) -> Router {
+    playback_router(
+        handle,
+        cmaf_packager,
+        auth,
+        observability,
+        Default::default(),
+    )
+}
+
+fn playback_router(
+    handle: &StreamCenterHandle,
+    cmaf_packager: CmafPackagerManager,
+    auth: AdmissionService,
+    observability: ObservabilityHub,
+    playback: server_utils::playback::Playback,
+) -> Router {
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
-        relay_status_getter: None,
+        relays: None,
+        playback,
         stream_center: handle.clone(),
         signaling: None,
         observability,
@@ -117,7 +134,8 @@ pub(super) fn router(
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
-        relay_status_getter: None,
+        relays: None,
+        playback: Default::default(),
         stream_center: center.handle(),
         signaling: Some(bus),
         observability: ObservabilityHub::noop(),
@@ -417,7 +435,8 @@ async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offe
     let app = HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
-        relay_status_getter: None,
+        relays: None,
+        playback: Default::default(),
         stream_center: StreamCenter::new().handle(),
         signaling: Some(bus),
         observability: ObservabilityHub::noop(),
@@ -1223,7 +1242,76 @@ async fn relay_list_requires_node_wide_management_and_never_accepts_a_target() {
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
         let write = fetch(Method::POST, "/rest/v1/relays").await.unwrap();
-        assert_eq!(write.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(write.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn relay_creation_reauthorizes_the_concrete_template_and_never_exposes_a_url() {
+    use server_utils::auth::ManagementAction;
+
+    #[derive(Debug)]
+    struct OneTemplate;
+    impl AccessPolicy for OneTemplate {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            use ManagementAction::*;
+            let allowed = match input.action {
+                Action::Management(CreateRelay) => true,
+                Action::Management(InstantiateRelay { id, template }) => {
+                    id == "job" && template == "approved"
+                }
+                Action::Management(StopRelay(id)) => id == "job",
+                _ => false,
+            };
+            Ok(if allowed {
+                Decision::Allow(Approval::default())
+            } else {
+                Decision::Deny
+            })
+        }
+    }
+    let center = StreamCenter::new();
+    let app = cmaf_router(
+        &center.handle(),
+        Default::default(),
+        AdmissionService::new(Arc::new(Policy::default()), Arc::new(OneTemplate)),
+        ObservabilityHub::noop(),
+    );
+    for (path, body, status) in [
+        (
+            "",
+            r#"{"id":"job","template":"other"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "",
+            r#"{"id":"another","template":"approved"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "",
+            r#"{"id":"job","template":"approved"}"#,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "",
+            r#"{"id":"job","id":"other","template":"approved"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/job/stop", "", StatusCode::PRECONDITION_REQUIRED),
+        ("/other/stop", "", StatusCode::FORBIDDEN),
+        ("/job/start", "", StatusCode::FORBIDDEN),
+    ] {
+        let mut req = request(
+            Method::POST,
+            &format!("/rest/v1/relays{path}"),
+            Body::from(body),
+        );
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer approved".parse().unwrap());
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), status);
     }
 }
 
@@ -1245,7 +1333,8 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
     let app = HttpServer::build_router(HttpServerContext {
         protocols_info,
         moq_cert_hashes_getter: Some(Arc::new(|| vec!["ab".repeat(32)])),
-        relay_status_getter: None,
+        relays: None,
+        playback: Default::default(),
         stream_center: StreamCenter::new().handle(),
         signaling: None,
         observability: ObservabilityHub::noop(),
@@ -1280,5 +1369,69 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
             serde_json::json!({"enabled": false, "port": 0, "webtransport_path": "", "cert_sha256_hashes": []})
         };
         assert_eq!(json, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_authorized_playback_can_acquire_a_source_and_expiry_cancels_the_wait() {
+    use server_utils::playback::{Playback, SourceProvider, SourceReply};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Waiting(Arc<AtomicUsize>);
+    impl SourceProvider for Waiting {
+        fn retain(
+            &self,
+            _: &stream_center::events::PublicationKey,
+        ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
+        {
+            panic!("initial playback must acquire by authorized stream")
+        }
+
+        fn acquire<'a>(
+            &'a self,
+            stream: &'a StreamIdentifier,
+            tracks: TrackSelection,
+        ) -> SourceReply<'a> {
+            assert_eq!(stream.stream_name(), "cam");
+            assert_eq!(tracks, TrackSelection::VideoOnly);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+    }
+    let center = StreamCenter::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = |auth| {
+        playback_router(
+            &center.handle(),
+            Default::default(),
+            auth,
+            ObservabilityHub::noop(),
+            Playback::new(Waiting(calls.clone())),
+        )
+    };
+    let policy = Arc::new(Policy::default());
+    let denied = app(AdmissionService::new(policy.clone(), policy));
+    let approved = app(AdmissionService::new(
+        Arc::new(ShortGrant),
+        Arc::new(ShortGrant),
+    ));
+    for uri in [
+        "/live_stream/v1/live/cam.flv?tracks=video",
+        "/fmp4/v1/live/cam.mp4?tracks=video",
+    ] {
+        let req = || request(Method::GET, uri, Body::empty());
+        let before = calls.load(Ordering::SeqCst);
+        assert_eq!(
+            denied.clone().oneshot(req()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            approved.clone().oneshot(req()).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
     }
 }

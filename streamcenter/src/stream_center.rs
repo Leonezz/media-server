@@ -415,6 +415,7 @@ impl StreamCenter {
             self.reply_bytes.clone(),
         );
         let key = source.key();
+        let tracks = source.observe_tracks();
         obs.on_published(key.id);
         let abort = self.sources.spawn(async move { source.run().await });
         let task_id = abort.id();
@@ -436,6 +437,7 @@ impl StreamCenter {
         self.event_sender.published(&key.stream_id);
         let _ = result_sender.send(Ok(Publication {
             key,
+            tracks,
             center: Arc::downgrade(&self.event_sender),
             frames,
             control,

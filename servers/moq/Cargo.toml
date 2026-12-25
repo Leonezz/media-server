@@ -34,7 +34,7 @@ moq-adapter = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }
 observability = { workspace = true }
-server-utils = { workspace = true }
+server-utils = { workspace = true, features = ["playback"] }
 stream-center = { workspace = true }
 utils = { workspace = true }
 wire-codec = { workspace = true }

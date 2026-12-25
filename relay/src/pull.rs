@@ -10,6 +10,7 @@ use httpfmp4_client::client::HttpFmp4Client;
 use rtmp_client::client::RtmpClient;
 use stream_center::{
     control::StreamControl,
+    errors::StreamCenterError,
     events::{Publication, PublishRequest},
     stream_center::StreamCenterHandle,
     stream_source::PublishProtocol,
@@ -72,13 +73,14 @@ impl Pull {
                 self.local.clone(),
             );
             request.endpoint = attempt.endpoint();
+            attempt.claiming();
             let publication = media_by(
                 attempt.deadline,
                 "publish",
                 owner.acquire(center.publish(request)),
             )
             .await??;
-            attempt.bound(publication.id());
+            attempt.bound(publication.id(), Some(publication.observe_tracks()));
             let supports_feedback = matches!(
                 self.remote,
                 Source::Rtsp(_) | Source::Whep(..) | Source::Moq(_)
@@ -167,7 +169,7 @@ async fn forward(
         let next_frame = async {
             loop {
                 tokio::select! {
-                    item = frames.next() => break item,
+                    item = frames.next() => break Ok::<_, StreamCenterError>(item),
                     control = publication.recv_control(), if supports_feedback => {
                         match control {
                             Some(StreamControl::RequestKeyFrame | StreamControl::RequestLayerKeyFrame { .. }) => {
@@ -182,7 +184,7 @@ async fn forward(
                 }
             }
         };
-        next = media_by(attempt.deadline, "upstream", next_frame).await?;
+        next = media_by(attempt.deadline, "upstream", next_frame).await??;
     }
     if attempt.samples == 0 {
         return Err(RelayError::EmptySource);
