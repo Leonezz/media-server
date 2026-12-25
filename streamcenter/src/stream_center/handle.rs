@@ -325,6 +325,30 @@ impl StreamCenterHandle {
         }
     }
 
+    /// Arm a one-shot, per-name wakeup synchronously, before checking the
+    /// current publication. A wakeup is not a claim: recheck the identity.
+    /// Dropping the future returns the listener slot, even before first poll.
+    pub fn publication_arrival<'a>(
+        &'a self,
+        id: &'a StreamIdentifier,
+    ) -> StreamCenterResult<impl Future<Output = StreamCenterResult<()>> + Send + 'a> {
+        if !Self::accepts_identifier(id) {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
+        let (tx, arrivals) = match self.0.as_ref() {
+            Dispatch::Registry { tx, arrivals, .. } => (tx, arrivals),
+            #[cfg(feature = "test-support")]
+            Dispatch::Proxy(_) => return Err(StreamCenterError::Closed),
+        };
+        let mut interest = arrivals.listen(id)?;
+        Ok(async move {
+            tokio::select! {
+                _ = tx.closed() => Err(StreamCenterError::Closed),
+                changed = interest.wake.changed() => changed.map_err(|_| StreamCenterError::Closed),
+            }
+        })
+    }
+
     pub async fn describe(
         &self,
         stream_id: &StreamIdentifier,

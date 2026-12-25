@@ -19,7 +19,7 @@ use crate::{
 };
 
 use super::manifest::{
-    SEGMENT_HEADERS, bind_window, collect_layers, instance_base, select_publication,
+    ManifestScope, SEGMENT_HEADERS, bind_window, collect_layers, instance_base, select_publication,
 };
 use super::media::{Hls, HlsAsset, format_playback_query_suffix};
 
@@ -101,7 +101,8 @@ pub(crate) async fn serve(
                     .cmaf_packager
                     .resolve_by_instance(&request, instance_id)?,
                 None => {
-                    let (selection, _) = select_publication(&ctx, &request).await?;
+                    let (selection, _) =
+                        select_publication(&ctx, &request, ManifestScope::SingleWindow).await?;
                     ctx.cmaf_packager
                         .get_or_start_for_publication(
                             &request,

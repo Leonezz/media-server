@@ -38,6 +38,14 @@ fn engine_now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
+fn advance_tcp_write(engine: &mut RtspServerEngine, written: usize) -> io::Result<()> {
+    if written == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    engine.on_outbound_written(engine_now(), written);
+    Ok(())
+}
+
 #[derive(Debug)]
 enum ActiveRtspRole {
     Idle,
@@ -180,8 +188,13 @@ where
         let mut tcp_scratch = vec![0u8; TCP_READ_SCRATCH_LEN];
         let mut udp_scratch = vec![0u8; UDP_READ_SCRATCH_LEN];
         let mut egress_batch = Vec::with_capacity(EGRESS_BATCH_CAP);
-        self.event_loop(&mut tcp_scratch, &mut udp_scratch, &mut egress_batch)
+        match self
+            .event_loop(&mut tcp_scratch, &mut udp_scratch, &mut egress_batch)
             .await
+        {
+            Err(RtspServerError::GracefulExit) => Ok(()),
+            result => result,
+        }
     }
 
     async fn event_loop(
@@ -251,15 +264,8 @@ where
                     Err(err) => return Err(err.into()),
                 },
                 res = self.writer.write(self.engine.out_buf()), if has_tcp_outbound => {
-                    let n = res?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "rtsp tcp write returned 0 bytes",
-                        ).into());
-                    }
+                    advance_tcp_write(&mut self.engine, res?)?;
                     write_deadline=None;
-                    self.engine.on_outbound_written(engine_now(),n);
                 }
                 outcome = self.udp_tracks.send(self.engine.next_udp()) => {
                     if let Some(packet) = self.engine.pop_outbound_udp() {
@@ -407,10 +413,7 @@ where
     async fn flush_tcp(&mut self) -> io::Result<()> {
         while self.engine.has_pending_outbound() {
             let n = self.writer.write(self.engine.out_buf()).await?;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            self.engine.on_outbound_written(engine_now(), n);
+            advance_tcp_write(&mut self.engine, n)?;
         }
         self.writer.flush().await
     }

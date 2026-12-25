@@ -4,6 +4,7 @@ use stream_relay::{
     Activation, ControlError, DemandError, JobPhase, RelayPlan, RelayService, Transfer,
 };
 use stream_types::TrackSelection;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{task::JoinSet, time::Instant};
 
 use super::*;
@@ -19,6 +20,141 @@ pub(super) fn service(edge: &Node, url: &str, idle_ms: u64) -> RelayService {
     .try_with_idle_timeout(Duration::from_millis(idle_ms))
     .unwrap();
     RelayService::new(edge.center.clone(), plan)
+}
+
+#[tokio::test]
+async fn local_publisher_wins_during_connect_and_after_terminal_refusal() {
+    for denied in [false, true] {
+        let edge = Node::new();
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}/live.flv", upstream.local_addr().unwrap());
+        let service = service(&edge, &url, 50);
+        let mut monitor = service.watch("source").unwrap();
+        let demand = service.demand();
+        let stop = CancellationToken::new();
+        let check = async {
+            let stream = stream("out");
+            let first = demand.acquire(&stream, TrackSelection::Auto);
+            tokio::pin!(first);
+            let (mut connection, _) = tokio::select! {
+                _ = &mut first => panic!("no source yet"),
+                incoming = upstream.accept() => incoming.unwrap(),
+            };
+            if denied {
+                let mut bytes = [0; 1024];
+                assert!(connection.read(&mut bytes).await.unwrap() > 0);
+                connection
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    (&mut first).await,
+                    Err(DemandError::Failed {
+                        code: "http.status"
+                    })
+                ));
+            }
+            let local = edge.publish("out").await;
+            if !denied {
+                let lease = timeout(Duration::from_secs(1), &mut first)
+                    .await
+                    .expect("a stalled upstream must not hide local arrival")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(lease.key(), local.key());
+            }
+            let another = demand
+                .acquire(&stream, TrackSelection::Auto)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(another.key(), local.key());
+            assert_eq!(monitor.demand(), Some(0));
+            if denied {
+                assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+            } else {
+                monitor
+                    .wait_for(|s| s.phase == JobPhase::Dormant)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(
+                edge.center.describe(&stream).await.unwrap().key(),
+                *local.key()
+            );
+            local.close().await.unwrap();
+            stop.cancel();
+        };
+        let (result, ()) = timeout(LIMIT, async {
+            tokio::join!(service.run_until(stop.clone()), check)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        edge.tasks.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn previous_generation_cannot_redial_or_release_the_next_generation() {
+    let mut origin = Node::new();
+    let edge = Node::new();
+    let url = origin.serve("rtmp", "in").await;
+    let service = service(&edge, &url, 40);
+    let demand = service.demand();
+    let mut monitor = service.watch("source").unwrap();
+    let stop = CancellationToken::new();
+    let check = async {
+        let stream = stream("out");
+        let source = origin.publish("in").await;
+        let first = super::supervised::feed_until(&source, async {
+            demand
+                .acquire(&stream, TrackSelection::VideoOnly)
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await;
+        source.close().await.unwrap();
+        timeout(
+            Duration::from_secs(2),
+            monitor.wait_for(|s| s.phase == JobPhase::Dormant),
+        )
+        .await
+        .expect("a bound lease cannot request a new generation")
+        .unwrap();
+        assert_eq!(monitor.snapshot().attempts, 1);
+        assert_eq!(monitor.demand(), Some(0));
+        let next = origin.publish("in").await;
+        super::supervised::feed_until(&next, async {
+            let second = demand
+                .acquire(&stream, TrackSelection::VideoOnly)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(first.key(), second.key());
+            drop(first);
+            sleep(Duration::from_millis(100)).await;
+            assert_eq!(monitor.demand(), Some(1));
+            assert_eq!(monitor.snapshot().publication, Some(second.key().id));
+            drop(second);
+            monitor
+                .wait_for(|s| s.phase == JobPhase::Dormant)
+                .await
+                .unwrap();
+        })
+        .await;
+        next.close().await.unwrap();
+        stop.cancel();
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(service.run_until(stop.clone()), check)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
 }
 
 #[tokio::test]
@@ -269,6 +405,55 @@ async fn one_hundred_cold_viewers_can_all_register_on_the_same_generation() {
 }
 
 #[tokio::test]
+async fn http_flv_can_play_a_local_publisher_after_a_terminal_upstream_denial() {
+    use httpflv_client::errors::HttpFlvClientError;
+    let mut edge = Node::new();
+    let viewer = Node::new();
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_url = format!("http://{}/input.flv", upstream.local_addr().unwrap());
+    let monitor = edge.on_demand(&upstream_url);
+    let pull = Pull::try_new(&edge.serve("http", "out").await, stream("out")).unwrap();
+    let deny = async {
+        let (mut conn, _) = upstream.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(conn.read(&mut request).await.unwrap() > 0);
+        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (first, ()) = timeout(LIMIT, async {
+        tokio::join!(
+            Box::pin(pull.run(&viewer.center, CancellationToken::new())),
+            deny
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        first,
+        Err(RelayError::HttpFlv(
+            HttpFlvClientError::UnexpectedHttpStatus { status: 503 }
+        ))
+    ));
+    assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+    let local = edge.publish("out").await;
+    let stop = CancellationToken::new();
+    super::supervised::feed_until(&local, async {
+        let (played, ()) = tokio::join!(Box::pin(pull.run(&viewer.center, stop.clone())), async {
+            viewer.verify_media().await;
+            assert_eq!(monitor.demand(), Some(0));
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+            stop.cancel();
+        });
+        assert_eq!(played.unwrap().end, SessionEnd::Stopped);
+    })
+    .await;
+    local.close().await.unwrap();
+    tokio::join!(edge.tasks.shutdown(), viewer.tasks.shutdown());
+}
+
+#[tokio::test]
 async fn rtmp_flv_and_fmp4_share_one_upstream_until_the_last_body_drops() {
     let mut origin = Node::new();
     let mut edge = Node::new();
@@ -335,6 +520,60 @@ async fn rtmp_flv_and_fmp4_share_one_upstream_until_the_last_body_drops() {
         b.tasks.shutdown(),
         c.tasks.shutdown()
     );
+}
+
+async fn send_describe(url: &str) -> tokio::net::TcpStream {
+    let authority = url
+        .strip_prefix("rtsp://")
+        .unwrap()
+        .split_once('/')
+        .unwrap()
+        .0;
+    let mut peer = tokio::net::TcpStream::connect(authority).await.unwrap();
+    peer.write_all(
+        format!("DESCRIBE {url} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    peer
+}
+
+#[tokio::test]
+async fn closing_an_rtsp_describe_cancels_only_that_waiter_before_the_open_timeout() {
+    let mut edge = Node::new();
+    let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut monitor = edge.on_demand(&format!(
+        "rtmp://{}/live/stalled",
+        upstream.local_addr().unwrap()
+    ));
+    let url = edge.serve("rtsp", "out").await;
+    timeout(Duration::from_secs(2), async {
+        let (mut first, second) = tokio::join!(send_describe(&url), send_describe(&url));
+        let (_stalled, _) = upstream.accept().await.unwrap();
+        while monitor.demand() != Some(2) {
+            tokio::task::yield_now().await;
+        }
+        // A small pipelined request must not prevent detection of FIN.
+        first
+            .write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+            .await
+            .unwrap();
+        drop(first);
+        while monitor.demand() != Some(1) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(monitor.snapshot().phase, JobPhase::Connecting);
+        drop(second);
+        monitor
+            .wait_for(|s| s.phase == JobPhase::Dormant)
+            .await
+            .unwrap();
+        assert_eq!(monitor.demand(), Some(0));
+        assert_eq!(monitor.snapshot().attempts, 1);
+    })
+    .await
+    .expect("RTSP disconnect must not wait for the five-second source deadline");
+    edge.tasks.shutdown().await;
 }
 
 #[tokio::test]
@@ -533,6 +772,88 @@ async fn moq_underlays_share_one_pull_and_count_sessions_not_track_aliases() {
         edge.tasks.shutdown(),
         quic_view.tasks.shutdown(),
         wt_view.tasks.shutdown()
+    );
+}
+
+#[tokio::test]
+async fn old_rtsp_description_cannot_keep_a_republished_cascade_alive() {
+    use futures::StreamExt;
+    use rtsp_formats::{RtspMessage, RtspMessageFramed, consts::status::RtspStatus};
+    use tokio_util::codec::Framed;
+
+    async fn describe(url: &str) -> Framed<tokio::net::TcpStream, RtspMessageFramed> {
+        let mut peer = Framed::new(send_describe(url).await, RtspMessageFramed::default());
+        let RtspMessage::Response(reply) = peer.next().await.unwrap().unwrap() else {
+            panic!("expected RTSP DESCRIBE response");
+        };
+        assert_eq!(reply.status(), RtspStatus::OK);
+        assert_eq!(reply.headers().cseq(), Some(1));
+        peer
+    }
+
+    let (mut origin, mut middle, mut edge) = (Node::new(), Node::new(), Node::new());
+    let mut parent = middle.on_demand(&origin.serve("rtmp", "in").await);
+    let mut leaf = edge.on_demand(&middle.serve("rtmp", "out").await);
+    let url = edge.serve("rtsp", "out").await;
+    let first = origin.publish("in").await;
+    let mut stale = super::supervised::feed_until(&first, describe(&url)).await;
+    let old_edge = leaf.snapshot().publication.unwrap();
+    let old_middle = parent.snapshot().publication.unwrap();
+    assert_eq!(leaf.demand(), Some(1));
+    assert_eq!(parent.demand(), Some(1));
+    // The viewer has not sent PLAY or closed its control connection. EOS
+    // must invalidate its interest at both hops without a speculative redial.
+    first.close().await.unwrap();
+    timeout(LIMIT, async {
+        for job in [&mut leaf, &mut parent] {
+            job.wait_for(|s| s.phase == JobPhase::Dormant)
+                .await
+                .unwrap();
+            assert_eq!(job.snapshot().attempts, 1);
+            assert_eq!(job.demand(), Some(0));
+        }
+    })
+    .await
+    .unwrap();
+
+    let fresh = origin.publish("in").await;
+    super::supervised::feed_until(&fresh, async {
+        let current = describe(&url).await;
+        assert_ne!(leaf.snapshot().publication.unwrap(), old_edge);
+        assert_ne!(parent.snapshot().publication.unwrap(), old_middle);
+        assert_eq!(leaf.demand(), Some(1));
+        assert_eq!(origin.ready("in").await.subscriber_count, 1);
+        drop(current);
+        for job in [&mut leaf, &mut parent] {
+            job.wait_for(|s| s.phase == JobPhase::Dormant)
+                .await
+                .unwrap();
+            assert_eq!(job.snapshot().attempts, 2);
+            assert_eq!(job.demand(), Some(0));
+        }
+        while origin.ready("in").await.subscriber_count != 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        // Prove the first control connection outlived the second generation.
+        stale
+            .get_mut()
+            .write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+            .await
+            .unwrap();
+        let RtspMessage::Response(reply) = stale.next().await.unwrap().unwrap() else {
+            panic!("expected RTSP OPTIONS response");
+        };
+        assert_eq!(reply.status(), RtspStatus::OK);
+        assert_eq!(reply.headers().cseq(), Some(2));
+        assert_eq!(leaf.snapshot().attempts, 2);
+    })
+    .await;
+    drop(stale);
+    fresh.close().await.unwrap();
+    tokio::join!(
+        origin.tasks.shutdown(),
+        middle.tasks.shutdown(),
+        edge.tasks.shutdown()
     );
 }
 

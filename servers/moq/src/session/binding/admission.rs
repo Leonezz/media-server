@@ -21,7 +21,7 @@ use stream_center::{
     stream_center::StreamCenterHandle,
     stream_source::{PlayProtocol, PublishProtocol},
 };
-use stream_types::{EndpointInfo, PlaybackOptions, StreamIdentifier};
+use stream_types::{EndpointInfo, PlaybackOptions, StreamIdentifier, TrackSelection};
 use yams_diagnostics::{frame, log_task_exit, reason};
 const MAX_ADMISSIONS: usize = 32;
 
@@ -407,8 +407,15 @@ impl Admission {
             MoqtSessionEvent::SubscribeRequested { request, .. }
                 if current.is_none() && SourceNeed::for_subscribe(request) == SourceNeed::Live =>
             {
+                // Only the first alias determines source readiness. Keep the
+                // center subscription broad for later aliases on this session.
+                let tracks = match standard_track(&request.track.name)? {
+                    MoqStandardTrackKind::Audio => TrackSelection::AudioOnly,
+                    MoqStandardTrackKind::Video => TrackSelection::VideoOnly,
+                    MoqStandardTrackKind::Catalog => TrackSelection::Auto,
+                };
                 playback
-                    .acquire(&intent.stream, intent.options.tracks())
+                    .acquire(&intent.stream, tracks)
                     .await
                     .map_err(|err| Rejection::subscription(err, "moq.acquire_source"))?
             }

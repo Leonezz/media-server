@@ -3,7 +3,9 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use stream_center::{
-    errors::StreamCenterError, events::PublicationKey, stream_center::StreamCenterHandle,
+    errors::StreamCenterError,
+    events::{PublicationId, PublicationKey},
+    stream_center::StreamCenterHandle,
 };
 use stream_types::{StreamIdentifier, TrackSelection};
 use tokio::{
@@ -13,7 +15,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-use super::{Job, JobPhase, JobStatus, ServiceError};
+use super::{Job, JobPhase, JobStatus, WorkerExit};
 
 const OPEN: Duration = Duration::from_secs(5);
 const WAITERS: usize = 256;
@@ -102,12 +104,12 @@ impl DemandCoordinator {
                 .waiters
                 .try_acquire()
                 .map_err(|_| StreamCenterError::Busy)?;
-            demand
-                .registrations
-                .acquire()
-                .await
-                .map_err(|_| StreamCenterError::Closed)
+            demand.registration().await
         })
+    }
+
+    pub fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
+        self.routes.contains_key(stream)
     }
 
     /// Join an already bound live publication without initiating a lookup
@@ -126,7 +128,7 @@ impl DemandCoordinator {
             // The center can expose a new publication just before the worker
             // receives its publish reply. Do not classify it as an unrelated
             // publisher and leave a live consumer without an interest.
-            if view.phase == JobPhase::Connecting && view.publication.is_none() {
+            if view.claiming && view.publication.is_none() {
                 result = Err(StreamCenterError::Busy);
                 return false;
             }
@@ -143,10 +145,13 @@ impl DemandCoordinator {
                 result = Err(StreamCenterError::PublicationChanged);
                 return false;
             }
-            usage.enter();
+            usage.retain(key.id);
             result = Ok(Some(DemandLease {
                 key: key.clone(),
-                _interest: Some(Interest(route.demand.clone())),
+                _interest: Some(Interest {
+                    owner: route.demand.clone(),
+                    generation: Some(key.id),
+                }),
             }));
             true
         });
@@ -176,6 +181,43 @@ impl DemandCoordinator {
 }
 
 impl Route {
+    // An independent publisher never contributes to demand. A center reply
+    // racing our own Publish must not expose that generation without a lease.
+    async fn local(
+        &self,
+        center: &StreamCenterHandle,
+        stream: &StreamIdentifier,
+    ) -> Result<Option<DemandLease>, DemandError> {
+        // acquire already holds the caller's waiter permit. Only charge the
+        // center command here, including probes during backoff and failure.
+        let _slot = self.demand.registration().await?;
+        match center.describe(stream).await {
+            Ok(local) => Ok(Some(DemandLease {
+                key: local.key(),
+                _interest: None,
+            })),
+            Err(StreamCenterError::StreamNotFound(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn wait_for_local(
+        &self,
+        center: &StreamCenterHandle,
+        stream: &StreamIdentifier,
+    ) -> Result<DemandLease, DemandError> {
+        // One listener per route. Every caller also waits on the worker, so
+        // confirmation of our claim immediately cancels this lookup.
+        let _listener = self.demand.listener.lock().await;
+        loop {
+            let arrival = center.publication_arrival(stream)?;
+            if let Some(local) = self.local(center, stream).await? {
+                return Ok(local);
+            }
+            arrival.await?;
+        }
+    }
+
     async fn acquire(
         &self,
         center: &StreamCenterHandle,
@@ -183,74 +225,79 @@ impl Route {
         tracks: TrackSelection,
     ) -> Result<DemandLease, DemandError> {
         let mut status = self.status.clone();
-        let interest = {
-            // Serialize the first local miss only. Never wait for upstream
-            // I/O under this lock. A second caller must see the reservation.
+        let mut interest = {
             let _probe = self.demand.probe.lock().await;
             status.has_changed().map_err(|_| DemandError::Closed)?;
-            let vacant = self.demand.usage.borrow().count == 0
+            let vacant = self.demand.usage.borrow().count() == 0
                 && matches!(status.borrow().phase, JobPhase::Pending | JobPhase::Dormant);
-            if vacant {
-                match center.describe(stream).await {
-                    Ok(local) => {
-                        return Ok(DemandLease {
-                            key: local.key(),
-                            _interest: None,
-                        });
-                    }
-                    Err(StreamCenterError::StreamNotFound(_)) => {}
-                    Err(error) => return Err(error.into()),
-                }
+            if vacant && let Some(local) = self.local(center, stream).await? {
+                return Ok(local);
             }
             self.demand.enter()
         };
         loop {
-            // Once interest is registered, no new retirement can begin. If
-            // one already won, only the next generation may satisfy us.
-            let ready = {
-                let usage = self.demand.usage.borrow();
-                let view = status.borrow_and_update();
-                match view.phase {
-                    JobPhase::Failed => {
-                        return Err(DemandError::Failed {
-                            code: view.last_error.unwrap_or("relay.failed"),
+            let view = status.borrow_and_update().clone();
+            let retiring = self.demand.usage.borrow().retiring;
+            match view.phase {
+                JobPhase::Failed => {
+                    // A terminal upstream decision is not a ban on an
+                    // independent publisher taking the same local name.
+                    if !view.claiming
+                        && let Some(local) = self.local(center, stream).await?
+                        && view.publication != Some(local.key.id)
+                    {
+                        return Ok(local);
+                    }
+                    return Err(DemandError::Failed {
+                        code: view.last_error.unwrap_or("relay.failed"),
+                    });
+                }
+                JobPhase::Stopped if !retiring => return Err(DemandError::Closed),
+                JobPhase::Delivering
+                    if !retiring
+                        && ((tracks.audio() && view.audio_sample)
+                            || (tracks.video() && view.video_key)) =>
+                {
+                    if tracks == TrackSelection::Auto
+                        && !(view.audio_sample && view.video_key)
+                        && let Some(at) = view.playable_since.map(|start| start + DISCOVERY)
+                        && Instant::now() < at
+                    {
+                        tokio::select! {
+                            _ = sleep_until(at) => {}
+                            changed = status.changed() => changed.map_err(|_| DemandError::Closed)?,
+                        }
+                        continue;
+                    }
+                    if let Some(id) = view.publication
+                        && interest.bind(&status, id)
+                    {
+                        return Ok(DemandLease {
+                            key: PublicationKey {
+                                stream_id: stream.clone(),
+                                id,
+                            },
+                            _interest: Some(interest),
                         });
                     }
-                    JobPhase::Stopped if !usage.retiring => return Err(DemandError::Closed),
-                    JobPhase::Delivering
-                        if !usage.retiring
-                            && ((tracks.audio() && view.audio_sample)
-                                || (tracks.video() && view.video_key)) =>
-                    {
-                        let until = if tracks == TrackSelection::Auto
-                            && !(view.audio_sample && view.video_key)
-                        {
-                            view.playable_since.map(|start| start + DISCOVERY)
-                        } else {
-                            None
-                        };
-                        view.publication.map(|id| (id, until))
-                    }
-                    _ => None,
                 }
-            };
-            if let Some((id, until)) = ready {
-                if let Some(at) = until
-                    && Instant::now() < at
+                JobPhase::Connecting | JobPhase::Backoff
+                    if !retiring
+                        && !view.claiming
+                        && (view.phase == JobPhase::Backoff || view.publication.is_none()) =>
                 {
                     tokio::select! {
-                        _ = sleep_until(at) => {}
-                        changed = status.changed() => changed.map_err(|_|DemandError::Closed)?,
+                        biased;
+                        change = status.changed() => change.map_err(|_|DemandError::Closed)?,
+                        local = self.wait_for_local(center, stream) => {
+                            if !status.has_changed().map_err(|_|DemandError::Closed)? {
+                                return local;
+                            }
+                        }
                     }
                     continue;
                 }
-                return Ok(DemandLease {
-                    key: PublicationKey {
-                        stream_id: stream.clone(),
-                        id,
-                    },
-                    _interest: Some(interest),
-                });
+                _ => {}
             }
             status.changed().await.map_err(|_| DemandError::Closed)?;
         }
@@ -271,14 +318,21 @@ impl DemandLease {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Usage {
-    pub(super) count: usize,
+    waiting: usize,
+    bound: Option<(PublicationId, usize)>,
     idle_at: Option<Instant>,
     retiring: bool,
 }
 
 impl Usage {
-    fn enter(&mut self) {
-        self.count += 1;
+    pub(super) fn count(&self) -> usize {
+        self.waiting + self.bound.map_or(0, |(_, count)| count)
+    }
+
+    fn retain(&mut self, id: PublicationId) {
+        let (current, count) = self.bound.get_or_insert((id, 0));
+        debug_assert_eq!(*current, id);
+        *count += 1;
         self.idle_at = None;
     }
 }
@@ -287,19 +341,50 @@ pub(super) struct Demand {
     idle: Duration,
     usage: watch::Sender<Usage>,
     probe: Mutex<()>,
+    listener: Mutex<()>,
     waiters: Semaphore,
     registrations: Semaphore,
 }
 
-struct Interest(Arc<Demand>);
+struct Interest {
+    owner: Arc<Demand>,
+    generation: Option<PublicationId>,
+}
+
+impl Interest {
+    fn bind(&mut self, status: &watch::Receiver<JobStatus>, id: PublicationId) -> bool {
+        self.owner.usage.send_if_modified(|usage| {
+            let view = status.borrow();
+            if usage.retiring || view.phase != JobPhase::Delivering || view.publication != Some(id)
+            {
+                return false;
+            }
+            usage.waiting -= 1;
+            usage.retain(id);
+            self.generation = Some(id);
+            true
+        })
+    }
+}
 
 impl Drop for Interest {
     fn drop(&mut self) {
-        self.0.usage.send_modify(|usage| {
-            usage.count -= 1;
-            if usage.count == 0 {
-                usage.idle_at = Some(Instant::now() + self.0.idle);
+        self.owner.usage.send_if_modified(|usage| {
+            if let Some(id) = self.generation {
+                let Some((current, count)) = &mut usage.bound else {
+                    return false;
+                };
+                if *current != id {
+                    return false;
+                }
+                *count -= 1;
+            } else {
+                usage.waiting -= 1;
             }
+            if usage.count() == 0 {
+                usage.idle_at = Some(Instant::now() + self.owner.idle);
+            }
+            true
         });
     }
 }
@@ -310,9 +395,17 @@ impl Demand {
             idle,
             usage: watch::Sender::new(Usage::default()),
             probe: Mutex::new(()),
+            listener: Mutex::new(()),
             waiters: Semaphore::new(WAITERS),
             registrations: Semaphore::new(REGISTRATIONS),
         }
+    }
+
+    async fn registration(&self) -> Result<SemaphorePermit<'_>, StreamCenterError> {
+        self.registrations
+            .acquire()
+            .await
+            .map_err(|_| StreamCenterError::Closed)
     }
 
     pub(super) fn subscribe(&self) -> watch::Receiver<Usage> {
@@ -320,8 +413,25 @@ impl Demand {
     }
 
     fn enter(self: &Arc<Self>) -> Interest {
-        self.usage.send_modify(Usage::enter);
-        Interest(self.clone())
+        self.usage.send_modify(|usage| {
+            usage.waiting += 1;
+            usage.idle_at = None;
+        });
+        Interest {
+            owner: self.clone(),
+            generation: None,
+        }
+    }
+
+    pub(super) fn has_waiters(&self) -> bool {
+        self.usage.borrow().waiting != 0
+    }
+
+    // Once the attempt has released its claim, only unbound waiters may
+    // cause a retry. A late Drop for this generation must be a no-op.
+    pub(super) fn end_generation(&self) {
+        self.usage
+            .send_if_modified(|usage| usage.bound.take().is_some());
     }
 
     async fn expire(&self, changes: &mut watch::Receiver<Usage>) {
@@ -331,7 +441,7 @@ impl Demand {
                 tokio::select! {
                     _ = sleep_until(at) => {
                         if self.usage.send_if_modified(|usage| {
-                            if usage.count != 0 || usage.idle_at != Some(at) { return false; }
+                            if usage.count() != 0 || usage.idle_at != Some(at) { return false; }
                             usage.retiring = true;
                             true
                         }) { return; }
@@ -349,7 +459,7 @@ impl Demand {
         job: &Job,
         center: &StreamCenterHandle,
         stop: &CancellationToken,
-    ) -> Result<(), ServiceError> {
+    ) -> WorkerExit {
         let mut changes = self.subscribe();
         loop {
             job.status.send_modify(|view| {
@@ -364,26 +474,25 @@ impl Demand {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => {
-                    job.status.send_modify(|s| s.phase = JobPhase::Stopped);
-                    return Ok(());
+                    return WorkerExit::Stopped;
                 }
-                _ = changes.wait_for(|usage| usage.count > 0) => {}
+                _ = changes.wait_for(|usage| usage.waiting > 0) => {}
             }
             let active_stop = stop.child_token();
             let active = job.run_active(center, &active_stop);
             tokio::pin!(active);
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
-                result = &mut active => return result,
+                result = &mut active => result,
                 _ = self.expire(&mut changes) => {
                     active_stop.cancel();
                     // Never overlap two claims on this local name. A terminal
                     // failure, including unconfirmed release, stays terminal.
-                    active.await?;
-                    if stop.is_cancelled() || job.status.borrow().phase == JobPhase::Failed {
-                        return Ok(());
-                    }
+                    active.await
                 }
+            };
+            if stop.is_cancelled() || !matches!(result, WorkerExit::Stopped) {
+                return result;
             }
         }
     }
@@ -405,6 +514,7 @@ mod tests {
         let stream = StreamIdentifier::new("live".into(), "cam".into()).unwrap();
         let (tx, status) = watch::channel(JobStatus {
             phase: JobPhase::Connecting,
+            claiming: true,
             ..Default::default()
         });
         let demand = Arc::new(Demand::new(Duration::from_millis(100)));
@@ -417,6 +527,51 @@ mod tests {
             routes: Arc::new(HashMap::from([(stream.clone(), route)])),
         };
         (coordinator, tx, demand, stream)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_probe_shares_registration_slots_but_charges_a_waiter_only_once() {
+        use stream_center::{events::PublishRequest, stream_source::PublishProtocol};
+        let (mut coordinator, status, demand, stream) = setup();
+        let mut center = StreamCenter::new();
+        coordinator.center = center.handle();
+        let stop = CancellationToken::new();
+        let stopped = stop.clone();
+        let worker = tokio::spawn(async move { center.run_until(stopped.cancelled()).await });
+        let local = coordinator
+            .center
+            .publish(PublishRequest::new(PublishProtocol::RTMP, stream.clone()))
+            .await
+            .unwrap();
+        status.send_modify(|s| {
+            s.phase = JobPhase::Dormant;
+            s.claiming = false;
+        });
+        let mut slots = Vec::new();
+        for _ in 0..REGISTRATIONS {
+            slots.push(coordinator.registration(&stream).unwrap().await.unwrap());
+        }
+        let others = demand
+            .waiters
+            .try_acquire_many((WAITERS - 1) as u32)
+            .unwrap();
+        let probe = || coordinator.acquire(&stream, TrackSelection::Auto);
+        assert!(timeout(Duration::from_millis(50), probe()).await.is_err());
+        assert_eq!(demand.waiters.available_permits(), 1);
+        let mut pending = Box::pin(probe());
+        assert!(poll!(&mut pending).is_pending());
+        assert_eq!(demand.waiters.available_permits(), 0);
+        assert_eq!(demand.usage.borrow().count(), 0);
+        drop(slots.pop().unwrap());
+        let lease = pending.await.unwrap().unwrap();
+        assert_eq!(lease.key(), local.key());
+        assert_eq!(demand.waiters.available_permits(), 1);
+        assert_eq!(demand.registrations.available_permits(), 1);
+        assert_eq!(demand.usage.borrow().count(), 0);
+        drop((lease, slots, others));
+        local.close().await.unwrap();
+        stop.cancel();
+        worker.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -445,7 +600,7 @@ mod tests {
         assert!(poll!(&mut next).is_pending());
         drop(active.pop());
         let permit = next.await.unwrap();
-        assert_eq!(demand.usage.borrow().count, 0);
+        assert_eq!(demand.usage.borrow().count(), 0);
         assert!(demand.usage.borrow().idle_at.is_none());
         drop((permit, active, rest));
         assert_eq!(demand.registrations.available_permits(), REGISTRATIONS);
@@ -463,13 +618,15 @@ mod tests {
             coordinator.retain(&key),
             Err(StreamCenterError::Busy)
         ));
+        status.send_modify(|s| s.claiming = false);
+        assert!(coordinator.retain(&key).unwrap().is_none());
         status.send_modify(|s| s.publication = Some(key.id));
         drop(status);
         assert!(matches!(
             coordinator.retain(&key),
             Err(StreamCenterError::Closed)
         ));
-        assert_eq!(demand.usage.borrow().count, 0);
+        assert_eq!(demand.usage.borrow().count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -483,16 +640,16 @@ mod tests {
             assert!(poll!(&mut request).is_pending());
             pending.push(request);
         }
-        assert_eq!(demand.usage.borrow().count, WAITERS);
+        assert_eq!(demand.usage.borrow().count(), WAITERS);
         assert!(matches!(
             coordinator.acquire(&stream, TrackSelection::Auto).await,
             Err(DemandError::Busy)
         ));
         let last = pending.pop().unwrap();
         drop(pending);
-        assert_eq!(demand.usage.borrow().count, 1);
+        assert_eq!(demand.usage.borrow().count(), 1);
         assert!(matches!(last.await, Err(DemandError::Timeout(_))));
-        assert_eq!(demand.usage.borrow().count, 0);
+        assert_eq!(demand.usage.borrow().count(), 0);
         assert_eq!(demand.waiters.available_permits(), WAITERS);
     }
 
@@ -545,6 +702,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_waiter_for_another_track_survives_the_end_of_a_bound_generation() {
+        let (coordinator, status, demand, stream) = setup();
+        status.send_modify(|s| {
+            s.phase = JobPhase::Delivering;
+            s.claiming = false;
+            s.publication = Some(PublicationId::default());
+            s.audio_sample = true;
+        });
+        let audio = coordinator
+            .acquire(&stream, TrackSelection::AudioOnly)
+            .await
+            .unwrap()
+            .unwrap();
+        let video = coordinator.acquire(&stream, TrackSelection::VideoOnly);
+        tokio::pin!(video);
+        assert!(poll!(&mut video).is_pending());
+        assert_eq!(demand.usage.borrow().count(), 2);
+        status.send_modify(|s| s.phase = JobPhase::Releasing);
+        demand.end_generation();
+        drop(audio);
+        assert!(demand.has_waiters());
+        assert_eq!(demand.usage.borrow().count(), 1);
+        assert!(demand.usage.borrow().idle_at.is_none());
+        assert!(poll!(&mut video).is_pending());
+        status.send_modify(|s| {
+            s.phase = JobPhase::Delivering;
+            s.video_key = true;
+            s.audio_sample = false;
+        });
+        let lease = video.await.unwrap().unwrap();
+        assert!(!demand.has_waiters());
+        assert_eq!(demand.usage.borrow().count(), 1);
+        drop(lease);
+        assert_eq!(demand.usage.borrow().count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn retirement_wins_before_reentry_and_audio_cannot_satisfy_video() {
         let (coordinator, status, demand, stream) = setup();
         let mut usage = demand.subscribe();
@@ -566,7 +760,7 @@ mod tests {
             id: PublicationId::default(),
         };
         let extra = coordinator.retain(&key).unwrap().unwrap();
-        assert_eq!(usage.borrow().count, 1);
+        assert_eq!(usage.borrow().count(), 1);
         assert!(usage.borrow().idle_at.is_none());
         drop(extra);
         demand.expire(&mut usage).await;
@@ -574,7 +768,7 @@ mod tests {
             coordinator.retain(&key),
             Err(StreamCenterError::PublicationChanged)
         ));
-        assert_eq!(usage.borrow().count, 0);
+        assert_eq!(usage.borrow().count(), 0);
         let next = coordinator.acquire(&stream, TrackSelection::VideoOnly);
         tokio::pin!(next);
         assert!(poll!(&mut next).is_pending());
@@ -592,11 +786,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(usage.borrow().count, 2);
+        assert_eq!(usage.borrow().count(), 2);
         status.send_modify(|s| s.video_key = true);
         let lease = next.await.unwrap().unwrap();
         assert_eq!(lease.key(), other.key());
         drop((other, lease));
-        assert_eq!(usage.borrow().count, 0);
+        assert_eq!(usage.borrow().count(), 0);
     }
 }

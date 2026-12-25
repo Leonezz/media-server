@@ -32,6 +32,12 @@ pub trait SourceProvider: Send + Sync {
         None
     }
 
+    /// Read-only routing check for admission before a possible cold start.
+    /// Providers with a limited set of names must report unmapped streams.
+    fn is_mapped(&self, _stream: &StreamIdentifier) -> bool {
+        true
+    }
+
     /// Hold this exact existing generation. Never start a new source.
     fn retain(&self, key: &PublicationKey) -> StreamCenterResult<Option<SourceLease>>;
 
@@ -119,6 +125,12 @@ impl Playback {
     ) -> StreamCenterResult<Subscription> {
         let _slot = self.registration(request.stream_id()).await?;
         center.subscribe(request).await
+    }
+
+    pub fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|provider| provider.is_mapped(stream))
     }
 
     /// Keep a known live generation for a newly committed consumer.

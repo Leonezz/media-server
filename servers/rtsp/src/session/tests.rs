@@ -1017,6 +1017,44 @@ fn request_rejections_preserve_the_source_and_hide_credential_data() {
     assert_eq!(error.reason().code(), "request.duplicate_parameter");
 }
 
+#[tokio::test]
+async fn describe_preserves_pipelined_control_in_request_order() {
+    let center = spawn_stream_center();
+    let publisher = video_source(&center).await;
+    let (io, mut peer) = tokio::io::duplex(64 * 1024);
+    let mut session = RtspSession::new(
+        center,
+        io,
+        "127.0.0.1:50000".parse().unwrap(),
+        AdmissionService::local_development(),
+    );
+    let next = b"OPTIONS * RTSP/1.0\r\nCSeq: 2\r\n\r\n";
+    peer.write_all(next).await.unwrap();
+    session
+        .respond(control(RtspMethod::Describe, "source").build().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(session.engine.buffered_input_len(), next.len());
+    session.drain_engine().await.unwrap();
+    session.flush_tcp().await.unwrap();
+    let mut client = Framed::new(peer, RtspMessageFramed::default());
+    for cseq in [1, 2] {
+        let RtspMessage::Response(reply) =
+            tokio::time::timeout(Duration::from_secs(1), client.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected control response")
+        };
+        assert_eq!(reply.headers().cseq(), Some(cseq));
+        assert_eq!(reply.status(), RtspStatus::OK);
+    }
+    session.cleanup_stream_role().await.unwrap();
+    publisher.close().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
     use server_utils::{
