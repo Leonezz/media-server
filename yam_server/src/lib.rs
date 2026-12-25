@@ -1057,8 +1057,11 @@ mod tests {
         }
 
         let upstream = TcpListener::bind((LOCAL, 0)).await.unwrap();
-        let jobs = serde_json::json!([{"id":"camera","activation":"manual","direction":"pull","app":"live","stream":"out",
-            "url":format!("http://{}/sensitive?token=sensitive",upstream.local_addr().unwrap())}]);
+        let jobs = ["camera", "alternate"].map(|template| serde_json::json!({
+            "id": template, "activation":"manual", "direction":"pull", "app":"live", "stream":"out",
+            "url":format!("http://{}/sensitive/{template}?token=sensitive",upstream.local_addr().unwrap())
+        }));
+        let jobs = serde_json::Value::Array(jobs.into());
         let new = r#"{"id":"demo","template":"camera"}"#;
         for enabled in [false, true] {
             let cfg = AppConfig::load_with_env(Default::default(), |k| match k {
@@ -1109,6 +1112,7 @@ mod tests {
                 );
                 let created = call(port, "POST", "", new, None, 200).await;
                 assert_eq!(created["managed"], true);
+                assert_eq!(created["template"], "camera");
                 let original = created["revision"].as_str().unwrap();
                 let (mut peer, _) = upstream.accept().await.unwrap();
                 let mut header = Vec::new();
@@ -1119,9 +1123,23 @@ mod tests {
                     call(port, "POST", "", new, None, 200).await["revision"],
                     original
                 );
+                // The two routes share all public media fields. A controller
+                // that lost its POST reply must be able to reconcile by GET.
+                call(
+                    port,
+                    "POST",
+                    "",
+                    r#"{"id":"demo","template":"alternate"}"#,
+                    None,
+                    409,
+                )
+                .await;
+                let found = call(port, "GET", "/demo", "", None, 200).await;
+                assert_eq!(found["revision"], original);
+                assert_eq!(found["template"], "camera");
                 assert_eq!(
-                    call(port, "GET", "/demo", "", None, 200).await["revision"],
-                    original
+                    call(port, "GET", "", "", None, 200).await[0]["template"],
+                    "camera"
                 );
                 call(port, "POST", "/demo/stop", "", None, 428).await;
                 call(port, "DELETE", "/demo", "", Some("not-a-revision"), 400).await;
@@ -1132,6 +1150,7 @@ mod tests {
                     std::io::ErrorKind::UnexpectedEof
                 );
                 let restarted = call(port, "POST", "/demo/start", "", Some(original), 200).await;
+                assert_eq!(restarted["template"], "camera");
                 let current = restarted["revision"].as_str().unwrap();
                 assert_ne!(original, current);
                 call(port, "DELETE", "/demo", "", Some(original), 412).await;
@@ -1195,6 +1214,8 @@ mod tests {
             let initial = get().await;
             assert_eq!(initial.len(), 2);
             assert_eq!(initial[0]["id"], "camera");
+            assert_eq!(initial[0]["managed"], false);
+            assert_eq!(initial[0].get("template"), Some(&serde_json::Value::Null));
             assert_eq!(initial[0]["direction"], "pull");
             assert_eq!(initial[0]["protocol"], "httpflv");
             assert_eq!(initial[0]["phase"], "connecting");
