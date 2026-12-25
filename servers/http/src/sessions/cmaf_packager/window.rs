@@ -211,7 +211,7 @@ impl CmafWindow {
         let dash_event = DashEvent {
             id: Some(ev.id.to_string()),
             presentation_time: Some(ns_to_ms_round(ts_ns)),
-            duration: ev.duration_ns.map(|ns| ns / 1_000_000),
+            duration: ev.duration_ns.map(ns_to_ms_round),
             content: Some(base64::engine::general_purpose::STANDARD.encode(&ev.message_data)),
         };
         let max_events = self.window_segments.saturating_mul(4).max(8);
@@ -985,16 +985,21 @@ mod tests {
             },
         );
         window.record_scte35_event(
-            100_000_000,
+            100_900_000,
             &TimedStreamEvent {
                 scheme_id_uri: SCTE35_SCHEME_ID_URI.to_owned(),
                 value: "1".to_owned(),
                 id: 7,
-                duration_ns: Some(500_000_000),
+                duration_ns: Some(500_900_000),
                 message_data: Bytes::from_static(&[0xFC, 0x00]),
             },
         );
         window.push_segment(segment(0, 0, 2_000_000_000));
+        assert_eq!(
+            window.scte35_events[0].dash_event.presentation_time,
+            Some(101)
+        );
+        assert_eq!(window.scte35_events[0].dash_event.duration, Some(501));
         let sub_pl = window.render_hls_subtitle_playlist("inst/", "").unwrap();
         let sub_m3u8 = sub_pl.try_to_m3u8().unwrap();
         assert!(sub_m3u8.contains("#EXT-X-MAP:URI=\"inst/sub_init.mp4\""));

@@ -3,8 +3,7 @@ use std::{collections::VecDeque, time::Duration};
 
 use super::{
     HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MIN_RELOAD_DELAY, PendingReload,
-    PlaylistProgress, SegmentKey, Step, parse_key_kid, segments::SegmentPlan, strip_hls_query,
-    with_ll_hls_query,
+    PlaylistProgress, SegmentKey, Step, segments::SegmentPlan, strip_hls_query, with_ll_hls_query,
 };
 use crate::errors::{HlsClientError, HlsClientResult, PlaylistError};
 use hls_formats::{
@@ -213,7 +212,7 @@ impl HlsTrackState {
 
         self.last_media = Some((fetched_url.clone(), media.clone()));
 
-        // Bind each segment's effective `#EXT-X-KEY` (KID + explicit or MSN-derived IV)
+        // Bind each segment's effective `#EXT-X-KEY` (method + explicit IV)
         // in playlist order so key rotation never overwrites earlier segments.
         self.segment_keys.retain(|&seq, _| seq >= min_window_msn);
         let mut active_key: Option<SegmentKey> = None;
@@ -224,7 +223,6 @@ impl HlsTrackState {
                 } else {
                     Some(SegmentKey {
                         method: key.method.clone(),
-                        kid: parse_key_kid(key.uri.as_deref()),
                         explicit_iv: key.iv,
                     })
                 };
@@ -241,7 +239,6 @@ impl HlsTrackState {
             } else {
                 Some(SegmentKey {
                     method: key.method.clone(),
-                    kid: parse_key_kid(key.uri.as_deref()),
                     explicit_iv: key.iv,
                 })
             };

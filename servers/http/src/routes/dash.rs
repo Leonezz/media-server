@@ -209,12 +209,14 @@ fn build_mpd(
                 if raw_pt < pto {
                     if let Some(dur) = aligned.duration {
                         let end = raw_pt.saturating_add(dur);
-                        if end < pto {
+                        if end <= pto {
                             continue;
                         }
                         aligned.duration = Some(end - pto);
+                        aligned.presentation_time = Some(0);
+                    } else {
+                        continue;
                     }
-                    aligned.presentation_time = Some(0);
                 } else {
                     aligned.presentation_time = Some(raw_pt - pto);
                 }
@@ -673,6 +675,12 @@ mod tests {
                 content: Some("AQID".to_owned()),
             },
             DashEvent {
+                id: Some("end_at_pto".to_owned()),
+                presentation_time: Some(9_000),
+                duration: Some(1_000),
+                content: Some("AwQ=".to_owned()),
+            },
+            DashEvent {
                 id: Some("overlap".to_owned()),
                 presentation_time: Some(9_000),
                 duration: Some(3_000),
@@ -689,6 +697,12 @@ mod tests {
                 presentation_time: Some(9_999),
                 duration: None,
                 content: Some("Cg==".to_owned()),
+            },
+            DashEvent {
+                id: Some("instant_at_pto".to_owned()),
+                presentation_time: Some(10_000),
+                duration: None,
+                content: Some("Cw==".to_owned()),
             },
         ];
         ended_snap.has_inband_scte35 = true;
@@ -713,7 +727,7 @@ mod tests {
         assert_eq!(events[1].id.as_deref(), Some("inside"));
         assert_eq!(events[1].presentation_time, Some(2_000));
         assert_eq!(events[1].duration, Some(3_000));
-        assert_eq!(events[2].id.as_deref(), Some("instant_edge"));
+        assert_eq!(events[2].id.as_deref(), Some("instant_at_pto"));
         assert_eq!(events[2].presentation_time, Some(0));
         assert_eq!(events[2].duration, None);
 
@@ -726,7 +740,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            live_mpd.periods[0].event_streams[0].events[2].presentation_time,
+            live_mpd.periods[0].event_streams[0].events[3].presentation_time,
             Some(12_000)
         );
     }

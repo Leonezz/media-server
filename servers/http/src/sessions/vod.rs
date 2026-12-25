@@ -264,34 +264,31 @@ impl VodArchiveManager {
             .saturating_add(new_total);
     }
 
-    async fn cleanup_failed_finalize(
+    fn reconcile_failed_finalize(
         &self,
         dir: &Path,
         stream: &StreamIdentifier,
         reserved_extra: u64,
-        archive_written: bool,
-        playlist_written: bool,
+        touched_live: bool,
     ) {
-        if !archive_written && !playlist_written {
+        if !touched_live {
             self.rollback_reservation(reserved_extra);
             return;
         }
-        if playlist_written {
-            remove_if_exists_async(&dir.join(VOD_HLS_PLAYLIST_FILENAME), "vod.cleanup_playlist")
-                .await;
+        match stream_disk_bytes(dir) {
+            Ok(actual) => self.commit_stream_bytes(stream, reserved_extra, actual),
+            Err(err) => {
+                // Preserve the existing ledger entry when disk reconciliation fails rather
+                // than silently dropping the stream's accounted bytes to zero.
+                tracing::warn!(
+                    operation = "vod.reconcile_stream_bytes",
+                    error_kind = ?err.kind(),
+                    error = %err,
+                    "failed to reconcile VOD stream bytes after finalize failure; preserving existing ledger entry"
+                );
+                self.rollback_reservation(reserved_extra);
+            }
         }
-        if archive_written {
-            remove_if_exists_async(&dir.join(VOD_ARCHIVE_FILENAME), "vod.cleanup_archive").await;
-        }
-        let actual = stream_disk_bytes(dir).unwrap_or_else(|err| {
-            tracing::warn!(
-                operation = "vod.reconcile_stream_bytes",
-                error_kind = ?err.kind(),
-                "failed to reconcile VOD stream bytes after finalize failure"
-            );
-            0
-        });
-        self.commit_stream_bytes(stream, reserved_extra, actual);
     }
 
     /// Start streaming finished CMAF segments to a temp file inside `<root>/<app>/<stream>/`.
@@ -357,15 +354,11 @@ impl VodArchiveManager {
         }
         let dir = self.validate_and_prepare_dir_sync(stream)?;
         let reserved_extra = self.reserve_for_stream_with_held(stream, total, 0)?;
-        let mut archive_written = false;
-        let mut playlist_written = false;
         let result = async {
-            write_atomic(&dir, VOD_ARCHIVE_FILENAME, &archive.bytes).await?;
-            archive_written = true;
-            write_atomic(&dir, VOD_HLS_PLAYLIST_FILENAME, playlist.as_bytes()).await?;
-            playlist_written = true;
-            write_atomic(&dir, VOD_DASH_MPD_FILENAME, mpd.as_bytes()).await?;
-            Ok::<(), io::Error>(())
+            let archive_tmp = write_temp_file(&dir, VOD_ARCHIVE_FILENAME, &archive.bytes)
+                .await
+                .map_err(|err| (err, false))?;
+            commit_with_manifests(&dir, archive_tmp, playlist.as_bytes(), mpd.as_bytes()).await
         }
         .await;
         match result {
@@ -373,15 +366,8 @@ impl VodArchiveManager {
                 self.commit_stream_bytes(stream, reserved_extra, total);
                 Ok(())
             }
-            Err(err) => {
-                self.cleanup_failed_finalize(
-                    &dir,
-                    stream,
-                    reserved_extra,
-                    archive_written,
-                    playlist_written,
-                )
-                .await;
+            Err((err, touched_live)) => {
+                self.reconcile_failed_finalize(&dir, stream, reserved_extra, touched_live);
                 Err(err)
             }
         }
@@ -516,10 +502,7 @@ impl VodRecordingWriter {
             ".{VOD_ARCHIVE_FILENAME}.tmp-{}",
             Uuid::now_v7().simple()
         ));
-        let final_archive = self.dir.join(VOD_ARCHIVE_FILENAME);
-        let mut archive_renamed = false;
-        let mut playlist_written = false;
-        let result = async {
+        let write_archive = async {
             let mut body_file = self
                 .file
                 .take()
@@ -543,15 +526,19 @@ impl VodRecordingWriter {
             out.sync_all().await?;
             drop(out);
             drop(body_file);
-
-            tokio::fs::rename(&tmp_archive, &final_archive).await?;
-            archive_renamed = true;
-            write_atomic(&self.dir, VOD_HLS_PLAYLIST_FILENAME, playlist.as_bytes()).await?;
-            playlist_written = true;
-            write_atomic(&self.dir, VOD_DASH_MPD_FILENAME, mpd.as_bytes()).await?;
             Ok::<(), io::Error>(())
         }
         .await;
+        let result = match write_archive {
+            Ok(()) => {
+                commit_with_manifests(&self.dir, tmp_archive, playlist.as_bytes(), mpd.as_bytes())
+                    .await
+            }
+            Err(err) => {
+                remove_if_exists_async(&tmp_archive, "vod.cleanup_archive_temp").await;
+                Err((err, false))
+            }
+        };
 
         match result {
             Ok(()) => {
@@ -561,17 +548,13 @@ impl VodRecordingWriter {
                 self.reserved_bytes = 0;
                 Ok(())
             }
-            Err(err) => {
-                remove_if_exists_async(&tmp_archive, "vod.cleanup_archive_temp").await;
-                self.manager
-                    .cleanup_failed_finalize(
-                        &self.dir,
-                        &self.stream,
-                        additional,
-                        archive_renamed,
-                        playlist_written,
-                    )
-                    .await;
+            Err((err, touched_live)) => {
+                self.manager.reconcile_failed_finalize(
+                    &self.dir,
+                    &self.stream,
+                    additional,
+                    touched_live,
+                );
                 Err(err)
             }
         }
@@ -901,10 +884,9 @@ pub fn build_dash_segment_base_mpd(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-async fn write_atomic(dir: &Path, filename: &str, data: &[u8]) -> io::Result<()> {
+async fn write_temp_file(dir: &Path, filename: &str, data: &[u8]) -> io::Result<PathBuf> {
     let tmp_name = format!(".{filename}.tmp-{}", Uuid::now_v7().simple());
     let tmp_path = dir.join(tmp_name);
-    let final_path = dir.join(filename);
     let write_res = async {
         let mut file = tokio::fs::File::create(&tmp_path).await?;
         file.write_all(data).await?;
@@ -914,30 +896,112 @@ async fn write_atomic(dir: &Path, filename: &str, data: &[u8]) -> io::Result<()>
     }
     .await;
     if let Err(err) = write_res {
-        if let Err(rm_err) = tokio::fs::remove_file(&tmp_path).await
-            && rm_err.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                operation = "vod.cleanup_temp",
-                error_kind = ?rm_err.kind(),
-                "failed to remove temporary VOD file after write error"
-            );
-        }
+        remove_if_exists_async(&tmp_path, "vod.cleanup_temp").await;
         return Err(err);
     }
-    if let Err(err) = tokio::fs::rename(&tmp_path, &final_path).await {
-        if let Err(rm_err) = tokio::fs::remove_file(&tmp_path).await
-            && rm_err.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                operation = "vod.cleanup_temp",
-                error_kind = ?rm_err.kind(),
-                "failed to remove temporary VOD file after rename error"
-            );
+    Ok(tmp_path)
+}
+
+async fn backup_existing_file(final_path: &Path, backup_path: &Path) -> io::Result<bool> {
+    match tokio::fs::symlink_metadata(final_path).await {
+        Ok(meta) if meta.is_file() => match tokio::fs::hard_link(final_path, backup_path).await {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                tokio::fs::rename(final_path, backup_path).await?;
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        },
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Stage both manifest temp files before replacing any live file, back up any existing
+/// regular files, and restore/unlink in reverse order if a later rename fails.
+async fn commit_with_manifests(
+    dir: &Path,
+    archive_tmp: PathBuf,
+    playlist: &[u8],
+    mpd: &[u8],
+) -> Result<(), (io::Error, bool)> {
+    let playlist_tmp = match write_temp_file(dir, VOD_HLS_PLAYLIST_FILENAME, playlist).await {
+        Ok(path) => path,
+        Err(err) => {
+            remove_if_exists_async(&archive_tmp, "vod.cleanup_archive_temp").await;
+            return Err((err, false));
         }
-        return Err(err);
+    };
+    let mpd_tmp = match write_temp_file(dir, VOD_DASH_MPD_FILENAME, mpd).await {
+        Ok(path) => path,
+        Err(err) => {
+            remove_if_exists_async(&playlist_tmp, "vod.cleanup_temp").await;
+            remove_if_exists_async(&archive_tmp, "vod.cleanup_archive_temp").await;
+            return Err((err, false));
+        }
+    };
+
+    let staged = [
+        (VOD_ARCHIVE_FILENAME, archive_tmp),
+        (VOD_HLS_PLAYLIST_FILENAME, playlist_tmp),
+        (VOD_DASH_MPD_FILENAME, mpd_tmp),
+    ];
+    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged.len());
+    let mut iter = staged.into_iter();
+    while let Some((filename, tmp_path)) = iter.next() {
+        let final_path = dir.join(filename);
+        let backup_path = dir.join(format!(".{filename}.bak-{}", Uuid::now_v7().simple()));
+        let has_backup = match backup_existing_file(&final_path, &backup_path).await {
+            Ok(backed_up) => backed_up,
+            Err(err) => {
+                rollback_committed(committed).await;
+                remove_if_exists_async(&tmp_path, "vod.cleanup_temp").await;
+                for (_, rem) in iter {
+                    remove_if_exists_async(&rem, "vod.cleanup_temp").await;
+                }
+                return Err((err, true));
+            }
+        };
+        if has_backup {
+            committed.push((final_path.clone(), Some(backup_path)));
+        }
+        if let Err(err) = tokio::fs::rename(&tmp_path, &final_path).await {
+            rollback_committed(committed).await;
+            remove_if_exists_async(&tmp_path, "vod.cleanup_temp").await;
+            for (_, rem) in iter {
+                remove_if_exists_async(&rem, "vod.cleanup_temp").await;
+            }
+            return Err((err, true));
+        }
+        if !has_backup {
+            committed.push((final_path, None));
+        }
+    }
+
+    for (_, backup) in committed {
+        if let Some(backup_path) = backup {
+            remove_if_exists_async(&backup_path, "vod.cleanup_backup").await;
+        }
     }
     Ok(())
+}
+
+async fn rollback_committed(mut committed: Vec<(PathBuf, Option<PathBuf>)>) {
+    while let Some((final_path, backup)) = committed.pop() {
+        match backup {
+            Some(backup_path) => {
+                if let Err(err) = tokio::fs::rename(&backup_path, &final_path).await {
+                    tracing::warn!(
+                        operation = "vod.restore_backup",
+                        error_kind = ?err.kind(),
+                        "failed to restore previous VOD file after finalize failure"
+                    );
+                }
+            }
+            None => remove_if_exists_async(&final_path, "vod.cleanup_live").await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1191,6 +1255,52 @@ mod tests {
         let ok_dir = dir.join("live").join("ok");
         let disk_total = stream_disk_bytes(&ok_dir).unwrap();
         assert_eq!(big_mgr.used_bytes(), disk_total);
+
+        // 4. Overwriting an existing archive restores prior archive.cmfv and manifest.mpd if index.m3u8 rename fails.
+        let prev_archive = std::fs::read(ok_dir.join(VOD_ARCHIVE_FILENAME)).unwrap();
+        let prev_mpd = std::fs::read(ok_dir.join(VOD_DASH_MPD_FILENAME)).unwrap();
+        let prev_playlist = ok_dir.join(VOD_HLS_PLAYLIST_FILENAME);
+        let prev_playlist_len = std::fs::metadata(&prev_playlist).unwrap().len();
+        std::fs::remove_file(&prev_playlist).unwrap();
+        std::fs::create_dir(&prev_playlist).unwrap();
+        let expected_after_rm = disk_total - prev_playlist_len;
+        big_mgr.commit_stream_bytes(&sid_ok, 0, expected_after_rm);
+        let mut w_overwrite = big_mgr.begin_recording(&sid_ok).await.unwrap();
+        w_overwrite
+            .append_segment(0, 1_000_000_000, true, &seg)
+            .await
+            .unwrap();
+        assert!(
+            w_overwrite
+                .finalize(&init, Some("avc1.64000a"), "video/mp4", None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(ok_dir.join(VOD_ARCHIVE_FILENAME)).unwrap(),
+            prev_archive
+        );
+        assert_eq!(
+            std::fs::read(ok_dir.join(VOD_DASH_MPD_FILENAME)).unwrap(),
+            prev_mpd
+        );
+        assert_eq!(big_mgr.used_bytes(), expected_after_rm);
+
+        // 5. If stream_disk_bytes fails during failed-finalize reconciliation, existing ledger bytes are preserved.
+        let missing_dir = dir.join("live").join("missing-as-file");
+        std::fs::write(&missing_dir, b"not-a-dir").unwrap();
+        let sid_keep = StreamIdentifier::new("live".into(), "keep".into()).unwrap();
+        big_mgr.commit_stream_bytes(&sid_keep, 0, 123);
+        let extra = big_mgr.reserve_for_stream(&sid_keep, 200).unwrap();
+        assert_eq!(extra, 77);
+        assert_eq!(big_mgr.used_bytes(), expected_after_rm + 200);
+        // `missing_dir/archive.cmfv` yields ENOTDIR on Unix, exercising the Err branch of stream_disk_bytes.
+        big_mgr.reconcile_failed_finalize(&missing_dir, &sid_keep, extra, true);
+        assert_eq!(big_mgr.used_bytes(), expected_after_rm + 123);
+        assert_eq!(
+            big_mgr.ledger.lock().unwrap().per_stream.get(&sid_keep),
+            Some(&123)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

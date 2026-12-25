@@ -358,14 +358,20 @@ impl RenditionProgress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SegmentKey {
     pub(crate) method: KeyMethod,
-    pub(crate) kid: Option<[u8; 16]>,
     pub(crate) explicit_iv: Option<[u8; 16]>,
 }
 
 impl SegmentKey {
-    pub(crate) fn effective_iv(&self, msn: u64) -> [u8; 16] {
-        self.explicit_iv
-            .unwrap_or_else(|| u128::from(msn).to_be_bytes())
+    /// RFC 8216 §4.3.2.4 defines MSN-derived IVs strictly for `METHOD=AES-128`.
+    /// `SAMPLE-AES` / `SAMPLE-AES-CTR` must rely on explicit `IV=` or container `senc`/`tenc`.
+    pub(crate) fn effective_iv(&self, msn: u64) -> Option<[u8; 16]> {
+        self.explicit_iv.or_else(|| match self.method {
+            KeyMethod::Aes128 => Some(u128::from(msn).to_be_bytes()),
+            KeyMethod::None
+            | KeyMethod::SampleAes
+            | KeyMethod::SampleAesCtr
+            | KeyMethod::Other(_) => None,
+        })
     }
 }
 
@@ -805,7 +811,7 @@ impl HlsPullEngine {
             .chain(media.trailing_keys.iter())
         {
             // Subtitle segments are fetched and parsed as plaintext WebVTT with no decryption path.
-            validate_hls_key(key, false)?;
+            validate_hls_key(key, None)?;
         }
         let sc = &mut *self.sidecars;
         sc.subtitle_end_list = media.end_list;
@@ -1142,7 +1148,7 @@ impl HlsPullEngine {
                     ));
                 }
                 for key in &master.session_keys {
-                    validate_hls_key(key, self.has_cenc_keys())?;
+                    validate_hls_key(key, Some(&self.demux_config.demux.cenc_keys))?;
                 }
                 let (primary_url, audio_url) =
                     resolve_master_targets(self.preferred_layer.as_deref(), fetched_url, &master)?;
@@ -1194,7 +1200,7 @@ impl HlsPullEngine {
                     .flat_map(|s| s.keys.iter())
                     .chain(media.trailing_keys.iter())
                 {
-                    validate_hls_key(key, self.has_cenc_keys())?;
+                    validate_hls_key(key, Some(&self.demux_config.demux.cenc_keys))?;
                 }
                 if self.is_variant_probe(role) {
                     return self.stage_candidate(role, fetched_url, &media);
@@ -1372,18 +1378,24 @@ impl HlsPullEngine {
 
 fn validate_hls_key(
     key: &hls_formats::types::EncryptionKey,
-    has_cenc_keys: bool,
+    cenc_keys: Option<&mp4_adapter::cenc::CencKeyRing>,
 ) -> HlsClientResult<()> {
     match &key.method {
         KeyMethod::None => Ok(()),
         KeyMethod::SampleAesCtr | KeyMethod::SampleAes => {
-            if has_cenc_keys {
-                Ok(())
-            } else {
-                Err(HlsClientError::EncryptedStream {
+            let Some(ring) = cenc_keys.filter(|ring| !ring.is_empty()) else {
+                return Err(HlsClientError::EncryptedStream {
                     method: key.method.as_str().to_owned(),
-                })
+                });
+            };
+            if let Some(kid) = parse_key_kid(key.uri.as_deref())
+                && ring.get(&kid).is_none()
+            {
+                return Err(HlsClientError::EncryptedStream {
+                    method: key.method.as_str().to_owned(),
+                });
             }
+            Ok(())
         }
         KeyMethod::Aes128 | KeyMethod::Other(_) => Err(HlsClientError::UnsupportedKeyMethod {
             method: key.method.as_str().to_owned(),

@@ -163,7 +163,20 @@ impl SelectedTrack {
         read_sample_tables: bool,
     ) -> Mp4AdapterResult<Self> {
         let (frag, index) = track_defaults(moov, trak, read_sample_tables);
-        let initial_slot = frag.description_slot(index)?;
+        let default_slot = frag.description_slot(index)?;
+        let initial_slot = if descriptions.get(default_slot).is_some_and(Option::is_some) {
+            default_slot
+        } else {
+            descriptions
+                .iter()
+                .position(Option::is_some)
+                .ok_or_else(|| {
+                    Mp4AdapterError::InvalidSampleTable(format!(
+                        "subtitle track {} has no supported stsd entries",
+                        frag.track_id
+                    ))
+                })?
+        };
         let count = descriptions.len();
         Ok(Self::from_entries(
             moov,
@@ -1736,4 +1749,50 @@ fn compute_duration_ns(
     u64::try_from(end).map_err(|_| {
         Mp4AdapterError::InvalidSampleTable("movie duration exceeds u64 nanoseconds".into())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subtitle::CmafSubtitleSegmenter;
+    use media_core::SubtitleFormat;
+    use mp4_formats::header::BoxHeader;
+
+    #[test]
+    fn subtitle_active_slot_skips_unsupported_leading_stsd_entry() {
+        let seg =
+            CmafSubtitleSegmenter::new(SubtitleFormat::WebVtt, Some("eng".to_owned())).unwrap();
+        let init = seg.init_segment().unwrap();
+        let ftyp_header = BoxHeader::decode_prefix(init.clone()).unwrap().0;
+        let moov_bytes = init
+            .slice(ftyp_header.header_size as usize + ftyp_header.payload_size.unwrap() as usize..);
+        let moov_header = BoxHeader::decode_prefix(moov_bytes.clone()).unwrap().0;
+        let mut moov = MovieBox::decode_exact(moov_bytes.slice(
+            moov_header.header_size as usize
+                ..moov_header.header_size as usize + moov_header.payload_size.unwrap() as usize,
+        ))
+        .unwrap();
+        let wvtt_entry = moov.tracks[0].mdia.minf.stbl.stsd.entries[0].clone();
+        moov.tracks[0].mdia.minf.stbl.stsd.entries = vec![
+            SampleEntry::Unknown {
+                format: FourCC::new(*b"tx3g"),
+                data_reference_index: 1,
+                payload: Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 1]),
+            },
+            wvtt_entry,
+        ];
+        let trak = &moov.tracks[0];
+        let descs = decode_subtitle_track(trak).unwrap().unwrap();
+        assert!(descs[0].is_none());
+        assert!(descs[1].is_some());
+        let selected = SelectedTrack::new_subtitle(&moov, trak, descs, true).unwrap();
+        assert_eq!(selected.active_slot, 1);
+        assert!(matches!(
+            selected.description(),
+            DecodedTrackConfig::Subtitle {
+                format: SubtitleFormat::WebVtt,
+                ..
+            }
+        ));
+    }
 }

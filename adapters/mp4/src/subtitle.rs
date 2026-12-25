@@ -50,6 +50,29 @@ static TTML_XML_FIELD: FieldDescriptor = FieldDescriptor {
     owner: None,
 };
 
+fn is_xml_ws(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n')
+}
+
+fn skip_xml_misc(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches(is_xml_ws);
+        if let Some(rest) = s.strip_prefix("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return s;
+            };
+            s = &rest[end + 3..];
+        } else if let Some(rest) = s.strip_prefix("<?") {
+            let Some(end) = rest.find("?>") else {
+                return s;
+            };
+            s = &rest[end + 2..];
+        } else {
+            return s;
+        }
+    }
+}
+
 fn starts_with_tt_element(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("<tt") else {
         return false;
@@ -58,19 +81,22 @@ fn starts_with_tt_element(s: &str) -> bool {
 }
 
 fn looks_like_ttml_document(text: &str) -> bool {
-    let s = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
-    let after_decl = if let Some(rest) = s.strip_prefix("<?xml") {
-        if !rest.starts_with([' ', '\t', '\r', '\n']) {
-            return false;
-        }
-        let Some(end) = rest.find("?>") else {
-            return true;
-        };
-        rest[end + 2..].trim_start()
-    } else {
-        s
-    };
-    starts_with_tt_element(after_decl)
+    let mut s = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Keep duplicate leading BOMs visible as TTML candidates so XmlReader rejects them.
+    s = s.trim_start_matches(is_xml_ws);
+    if text.starts_with('\u{feff}')
+        && let Some(rest) = s.strip_prefix('\u{feff}')
+    {
+        s = rest.trim_start_matches(is_xml_ws);
+    }
+    if let Some(rest) = s.strip_prefix("<?xml")
+        && rest.starts_with(is_xml_ws)
+        && !rest.contains("?>")
+    {
+        return true;
+    }
+    s = skip_xml_misc(s);
+    starts_with_tt_element(s)
 }
 
 fn trim_leading_raw_bytes(raw: &[u8]) -> &[u8] {
@@ -100,7 +126,20 @@ fn validate_ttml_payload(raw: &[u8]) -> Mp4AdapterResult<Option<String>> {
     if !looks_like_ttml_document(text) {
         return Ok(None);
     }
-    let candidate = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    // Preserve a duplicate BOM so XmlReader::new handles the single optional BOM
+    // and rejects duplicate/misplaced BOMs instead of stripping twice.
+    let candidate = match text.strip_prefix('\u{feff}') {
+        Some(rest) if !rest.trim_start_matches(is_xml_ws).starts_with('\u{feff}') => {
+            let trimmed = rest.trim_start_matches(is_xml_ws);
+            if trimmed.len() == rest.len() {
+                text
+            } else {
+                trimmed
+            }
+        }
+        Some(_) => text,
+        None => text.trim_start_matches(is_xml_ws),
+    };
     let field = FieldSpec::from_static(&TTML_XML_FIELD);
     let mut cursor = PlainTextReader::new(candidate);
     let mut xml = XmlReader::new(candidate, MAX_TTML_XML_DEPTH, field, field);
@@ -633,6 +672,16 @@ mod tests {
             "{bare_rendered}"
         );
 
+        let with_comment_and_pi = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- note --><?xml-stylesheet type=\"text/xsl\" href=\"s.xsl\"?><tt xmlns=\"{TTML_NAMESPACE}\"><body><div><p>With misc</p></div></body></tt>"
+        );
+        let misc_rendered = render_single_ttml(with_comment_and_pi.as_bytes()).unwrap();
+        assert!(
+            misc_rendered.contains(&with_comment_and_pi),
+            "{misc_rendered}"
+        );
+        assert!(!misc_rendered.contains("&lt;!--"), "{misc_rendered}");
+
         for malformed in [
             b"<tt><unclosed>".as_slice(),
             b"<tt xmlns=\"http://www.w3.org/ns/ttml\"/> <evil/>",
@@ -641,6 +690,10 @@ mod tests {
             b"<tt xmlns=\"http://evil.example/ns\"><body/></tt>",
             b"<?xml version=\"1.0\"",
             b"<tt\xff\xfe",
+            "\u{feff}\u{feff}<tt/>".as_bytes(),
+            "\u{feff} \u{feff}<tt/>".as_bytes(),
+            "\u{feff}\u{feff}<?xml version=\"1.0\"?><tt/>".as_bytes(),
+            b"<!-- note --><?xml version=\"1.0\"?><tt/>",
         ] {
             let err = render_single_ttml(malformed).unwrap_err();
             assert!(

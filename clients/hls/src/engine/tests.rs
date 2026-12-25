@@ -741,25 +741,64 @@ fn hls_binds_key_kid_and_iv_per_segment_across_rotation_and_rejects_encrypted_su
 
     let keys = &eng.primary.segment_keys;
     let k10 = keys.get(&10).expect("seg 10 key");
-    assert_eq!(k10.kid, Some(kid1));
-    assert_eq!(k10.effective_iv(10), iv1);
+    assert_eq!(k10.effective_iv(10), Some(iv1));
 
     let k11 = keys.get(&11).expect("seg 11 key");
-    assert_eq!(k11.kid, Some(kid2));
-    assert_eq!(k11.effective_iv(11), iv2);
+    assert_eq!(k11.effective_iv(11), Some(iv2));
 
-    // Omitted IV derives from the segment's MSN rather than reusing iv2.
+    // Omitted IV on SAMPLE-AES (CBCS) MUST return None (no fabricated MSN IV).
     let k12 = keys.get(&12).expect("seg 12 key");
-    assert_eq!(k12.kid, Some(kid2));
-    assert_eq!(k12.effective_iv(12), 12u128.to_be_bytes());
+    assert_eq!(k12.effective_iv(12), None);
 
     // METHOD=NONE clears the active key for seg 13.
     assert!(!keys.contains_key(&13));
 
     // Trailing key binds to MSN 14 without clobbering seg 10..12.
     let k14 = keys.get(&14).expect("trailing msn 14 key");
-    assert_eq!(k14.kid, Some(kid3));
-    assert_eq!(k14.effective_iv(14), iv3);
+    assert_eq!(k14.effective_iv(14), Some(iv3));
+
+    // SAMPLE-AES-CTR (CENC) without IV= also returns None; only AES-128 derives MSN IV.
+    let cenc_no_iv = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:20\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"urn:mpeg:cenc:kid:{}\"\n\
+#EXTINF:2.0,\nseg_20.m4s\n",
+        mp4_adapter::cenc::format_kid_uuid(&kid1),
+    );
+    let mut cenc_eng = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+    cenc_eng
+        .schedule_playlist_for(HlsTrackRole::Primary, &media_url, &cenc_no_iv)
+        .unwrap();
+    assert_eq!(
+        cenc_eng
+            .primary
+            .segment_keys
+            .get(&20)
+            .unwrap()
+            .effective_iv(20),
+        None
+    );
+    assert_eq!(
+        SegmentKey {
+            method: KeyMethod::Aes128,
+            explicit_iv: None,
+        }
+        .effective_iv(20),
+        Some(20u128.to_be_bytes())
+    );
+
+    // Declared urn:mpeg:cenc:kid: absent from a non-empty keyring fails closed.
+    let missing_kid = [0x99u8; 16];
+    let unknown_kid_m3u8 = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"urn:mpeg:cenc:kid:{}\"\n\
+#EXTINF:2.0,\nseg_0.m4s\n",
+        mp4_adapter::cenc::format_kid_uuid(&missing_kid),
+    );
+    let mut missing_eng = HlsPullEngine::new(HlsPullMode::StandardSegments, None, cfg.clone());
+    assert!(matches!(
+        missing_eng.schedule_playlist_for(HlsTrackRole::Primary, &media_url, &unknown_kid_m3u8),
+        Err(HlsClientError::EncryptedStream { ref method }) if method == "SAMPLE-AES-CTR"
+    ));
 
     // Encrypted subtitle playlists must fail closed even when CENC keys are supplied.
     let sub_url = Url::parse("https://example.com/live/sub.m3u8").unwrap();
