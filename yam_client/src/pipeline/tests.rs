@@ -1250,3 +1250,42 @@ fn source_report_bytes_received_distinguishes_unavailable_from_measured_zero() {
         serde_json::json!(128)
     );
 }
+
+#[test]
+fn configure_webrtc_interfaces_keeps_loopback_local_and_binds_lan_hosts() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use webrtc_client::client::WebRtcClientConfig;
+
+    let localhost = configure_webrtc_interfaces(
+        WebRtcClientConfig::default(),
+        "http://localhost:18080/webrtc/v1/whep/live/cam",
+    );
+    assert_eq!(localhost.bind_address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(
+        localhost.candidate_ips,
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+    );
+
+    let v4_loopback = configure_webrtc_interfaces(
+        WebRtcClientConfig::default(),
+        "http://127.0.0.1:18080/webrtc/v1/whip/live/cam",
+    );
+    assert_eq!(v4_loopback.bind_address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    let v6_loopback = configure_webrtc_interfaces(
+        WebRtcClientConfig::default(),
+        "http://[::1]:18080/webrtc/v1/whep/live/cam",
+    );
+    assert_eq!(v6_loopback.bind_address, IpAddr::V6(Ipv6Addr::LOCALHOST));
+    assert_eq!(
+        v6_loopback.candidate_ips,
+        vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]
+    );
+
+    let lan = configure_webrtc_interfaces(
+        WebRtcClientConfig::default(),
+        "http://192.168.5.120:18080/webrtc/v1/whep/live/cam",
+    );
+    assert_eq!(lan.bind_address, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert!(!lan.candidate_ips.is_empty());
+}

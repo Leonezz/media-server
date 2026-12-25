@@ -496,15 +496,18 @@ pub fn spawn_protocol_pull_source(
             Endpoint::Whep(ref url) => {
                 let http = build_http_config(&cfg.global)?;
                 let ice_servers = parse_ice_servers(&cfg.ice_servers)?;
-                let client_cfg = WebRtcClientConfig {
-                    session,
-                    http,
-                    ice_servers,
-                    transport_policy: map_ice_policy(cfg.ice_policy),
-                    whep_mode: map_whep_mode(cfg.whep_mode),
-                    ice_timeout: cfg.global.idle_timeout,
-                    ..Default::default()
-                };
+                let client_cfg = crate::pipeline::configure_webrtc_interfaces(
+                    WebRtcClientConfig {
+                        session,
+                        http,
+                        ice_servers,
+                        transport_policy: map_ice_policy(cfg.ice_policy),
+                        whep_mode: map_whep_mode(cfg.whep_mode),
+                        ice_timeout: cfg.global.idle_timeout,
+                        ..Default::default()
+                    },
+                    url,
+                );
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, ctrl_rx) = mpsc::channel::<WebRtcControl>(16);
                 let _stopper = spawn_cancel_bridge(

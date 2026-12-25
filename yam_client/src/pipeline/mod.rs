@@ -24,6 +24,35 @@ pub(crate) fn validate_timeout(name: &str, duration: Duration) -> ClientResult<(
         ))
     })
 }
+
+/// Keep loopback WebRTC endpoints on loopback sockets while binding non-loopback
+/// targets to active host interfaces (avoiding Linux `EINVAL` when sending from
+/// `127.0.0.1` to a LAN or remote address).
+pub(crate) fn configure_webrtc_interfaces(
+    mut config: webrtc_client::client::WebRtcClientConfig,
+    raw_url: &str,
+) -> webrtc_client::client::WebRtcClientConfig {
+    let Ok(url) = url::Url::parse(raw_url) else {
+        return config;
+    };
+    let Some(host) = url.host_str() else {
+        return config;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return config;
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        let canonical = ip.to_canonical();
+        if canonical.is_loopback() {
+            if canonical.is_ipv6() {
+                config.bind_address = canonical;
+                config.candidate_ips = vec![canonical];
+            }
+            return config;
+        }
+    }
+    config.with_auto_host_interfaces()
+}
 use sinks::{
     recording::{PreparedRecording, publish_recordings},
     stats::StatsSnapshot,
