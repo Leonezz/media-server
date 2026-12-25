@@ -159,7 +159,11 @@ fn packager_status(value: &CmafPackagerError) -> StatusCode {
         )
         | E::NotFound => StatusCode::NOT_FOUND,
         E::StreamCenterError(
-            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+            StreamCenterError::Busy
+            | StreamCenterError::Closed
+            | StreamCenterError::Delivery(_)
+            | StreamCenterError::PublicationChanged
+            | StreamCenterError::Source(_),
         )
         | E::ControlTimeout(_)
         | E::SubscribeTimeout(_)

@@ -4,7 +4,10 @@ use http_server::config::{
     RelayCommand, RelayJobInfo, RelayManagement, RelayRejection, RelayRejectionKind, RelayReply,
 };
 use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
-use stream_center::errors::StreamCenterError;
+use stream_center::{
+    errors::{StreamCenterError, StreamCenterResult},
+    events::PublicationKey,
+};
 use stream_relay::{
     ControlError, DemandCoordinator, DemandError, Direction, JobMonitor, JobPhase, PlanError,
     RelayHandle, RelayService,
@@ -26,6 +29,17 @@ pub fn relay_playback(service: &RelayService) -> Playback {
 struct Sources(DemandCoordinator);
 
 impl SourceProvider for Sources {
+    fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
+        self.0.is_mapped(stream)
+    }
+
+    fn retain(&self, key: &PublicationKey) -> StreamCenterResult<Option<SourceLease>> {
+        Ok(self
+            .0
+            .retain(key)?
+            .map(|lease| SourceLease::new(key.clone(), lease)))
+    }
+
     fn acquire<'a>(
         &'a self,
         stream: &'a StreamIdentifier,

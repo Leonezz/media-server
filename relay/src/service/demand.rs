@@ -87,6 +87,56 @@ impl DemandCoordinator {
         self.routes.is_empty()
     }
 
+    pub fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
+        self.routes.contains_key(stream)
+    }
+
+    /// Join an already bound live publication without initiating a lookup
+    /// or a dial. Exact assets and historical reads must not even call this.
+    pub fn retain(&self, key: &PublicationKey) -> Result<Option<DemandLease>, StreamCenterError> {
+        let Some(route) = self.routes.get(&key.stream_id) else {
+            return Ok(None);
+        };
+        route
+            .status
+            .has_changed()
+            .map_err(|_| StreamCenterError::Closed)?;
+        let mut result = Ok(None);
+        route.demand.usage.send_if_modified(|usage| {
+            let view = route.status.borrow();
+            // The center can expose a new publication just before the worker
+            // receives its publish reply. Do not classify it as an unrelated
+            // publisher and leave a live consumer without an interest.
+            if view.claiming && view.publication.is_none() {
+                result = Err(StreamCenterError::Busy);
+                return false;
+            }
+            if view.publication != Some(key.id) {
+                // A local publisher can already own a mapped name. The center
+                // still enforces the requested generation at registration.
+                if matches!(view.phase, JobPhase::Delivering | JobPhase::Releasing) {
+                    result = Err(StreamCenterError::PublicationChanged);
+                }
+                return false;
+            }
+            if usage.retiring || !matches!(view.phase, JobPhase::Connecting | JobPhase::Delivering)
+            {
+                result = Err(StreamCenterError::PublicationChanged);
+                return false;
+            }
+            usage.retain(key.id);
+            result = Ok(Some(DemandLease {
+                key: key.clone(),
+                _interest: Some(Interest {
+                    owner: route.demand.clone(),
+                    generation: Some(key.id),
+                }),
+            }));
+            true
+        });
+        result
+    }
+
     /// None means ordinary local playback. A mapped stream always returns
     /// a generation to pin, even when a local publisher was already present.
     pub async fn acquire(
@@ -516,6 +566,28 @@ mod tests {
         (coordinator, tx, demand, stream)
     }
 
+    #[tokio::test]
+    async fn retaining_a_generation_requires_a_confirmed_and_open_owner() {
+        let (coordinator, status, demand, stream) = setup();
+        let key = PublicationKey {
+            stream_id: stream,
+            id: PublicationId::default(),
+        };
+        assert!(matches!(
+            coordinator.retain(&key),
+            Err(StreamCenterError::Busy)
+        ));
+        status.send_modify(|s| s.claiming = false);
+        assert!(coordinator.retain(&key).unwrap().is_none());
+        status.send_modify(|s| s.publication = Some(key.id));
+        drop(status);
+        assert!(matches!(
+            coordinator.retain(&key),
+            Err(StreamCenterError::Closed)
+        ));
+        assert_eq!(demand.usage.borrow().count(), 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn waiter_limits_and_deadlines_are_independent_of_the_worker() {
         let (coordinator, _status, demand, stream) = setup();
@@ -722,7 +794,17 @@ mod tests {
                 .unwrap()
                 .unwrap(),
         );
+        let key = first.key().clone();
+        let extra = coordinator.retain(&key).unwrap().unwrap();
+        assert_eq!(usage.borrow().count(), 1);
+        assert!(usage.borrow().idle_at.is_none());
+        drop(extra);
         demand.expire(&mut usage).await;
+        assert!(matches!(
+            coordinator.retain(&key),
+            Err(StreamCenterError::PublicationChanged)
+        ));
+        assert_eq!(usage.borrow().count(), 0);
         let next = coordinator.acquire(&stream, TrackSelection::VideoOnly);
         tokio::pin!(next);
         assert!(poll!(&mut next).is_pending());

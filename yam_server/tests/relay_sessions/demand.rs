@@ -264,6 +264,7 @@ async fn first_viewers_share_one_dial_and_idle_reentry_pins_the_right_generation
             .unwrap()
             .unwrap();
         assert_eq!(ordinary.key().id, local.id());
+        assert!(demand.retain(ordinary.key()).unwrap().is_none());
         assert_eq!(monitor.demand(), Some(0));
         drop(ordinary);
         local.close().await.unwrap();
@@ -324,6 +325,11 @@ async fn first_viewers_share_one_dial_and_idle_reentry_pins_the_right_generation
                 .unwrap()
                 .unwrap();
             assert_ne!(fresh.key(), &first);
+            assert!(matches!(
+                demand.retain(&first),
+                Err(StreamCenterError::PublicationChanged)
+            ));
+            assert_eq!(monitor.demand(), Some(1));
             assert_eq!(monitor.snapshot().attempts, 2);
             assert!(matches!(
                 edge.center
@@ -695,5 +701,70 @@ async fn rtsp_and_whep_keep_the_same_live_source_across_negotiation() {
         edge.tasks.shutdown(),
         rtsp_view.tasks.shutdown(),
         whep_view.tasks.shutdown()
+    );
+}
+
+#[tokio::test]
+async fn hls_and_dash_share_one_upstream_until_the_packager_goes_idle() {
+    let mut origin = Node::new();
+    let mut edge = Node::new();
+    let (a, b) = (Node::new(), Node::new());
+    let url = origin.serve("rtmp", "in").await;
+    let mut monitor = edge.on_demand(&url);
+    let master = edge.serve("hls", "out").await;
+    let base = master.strip_suffix("/hls/v1/live/out/master.m3u8").unwrap();
+    let input = |url: &str, protocol| {
+        Pull::try_with_options(
+            url,
+            stream("out"),
+            EndpointOptions {
+                protocol: Some(protocol),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let hls = input(&master, Protocol::Hls);
+    let dash = input(
+        &format!("{base}/dash/v1/live/out/manifest.mpd"),
+        Protocol::Dash,
+    );
+    let publisher = origin.publish("in").await;
+    let stop = CancellationToken::new();
+    super::supervised::feed_until(&publisher, async {
+        origin.ready("in").await;
+        let verify = async {
+            tokio::join!(a.verify_media(), b.verify_media());
+            assert_eq!(monitor.snapshot().attempts, 1);
+            assert_eq!(origin.ready("in").await.subscriber_count, 1);
+            assert_eq!(edge.ready("out").await.subscriber_count, 1);
+            stop.cancel();
+        };
+        let (a, b, ()) = tokio::join!(
+            Box::pin(async { hls.run(&a.center, stop.clone()).await.expect("HLS") }),
+            Box::pin(async { dash.run(&b.center, stop.clone()).await.expect("DASH") }),
+            verify,
+        );
+        assert_eq!(a.end, SessionEnd::Stopped);
+        assert_eq!(b.end, SessionEnd::Stopped);
+        // The HTTP requests ended. The shared segmenter still owns a live slot.
+        assert_eq!(monitor.demand(), Some(1));
+        monitor
+            .wait_for(|s| s.phase == JobPhase::Dormant)
+            .await
+            .unwrap();
+        assert_eq!(monitor.demand(), Some(0));
+        assert!(matches!(
+            edge.center.describe(&stream("out")).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+    })
+    .await;
+    publisher.close().await.unwrap();
+    tokio::join!(
+        origin.tasks.shutdown(),
+        edge.tasks.shutdown(),
+        a.tasks.shutdown(),
+        b.tasks.shutdown()
     );
 }

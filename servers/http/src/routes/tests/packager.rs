@@ -76,6 +76,338 @@ async fn packager_event(hub: &ObservabilityHub, kind: &str, instance: Option<&st
     .unwrap()
 }
 
+const UNPINNED_MANIFESTS: [&str; 3] = [
+    "/hls/v1/live/cold/master.m3u8?tracks=video",
+    "/hls/v1/live/cold/index.m3u8?tracks=video",
+    "/dash/v1/live/cold/manifest.mpd?tracks=video",
+];
+
+#[tokio::test]
+async fn full_packager_rejects_cold_and_already_published_misses_before_source_access() {
+    use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stream_center::errors::{StreamCenterError, StreamCenterResult};
+
+    struct Source(Arc<AtomicUsize>);
+    impl SourceProvider for Source {
+        fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
+            matches!(stream.stream_name(), "cold" | "active")
+        }
+
+        fn retain(
+            &self,
+            key: &stream_center::events::PublicationKey,
+        ) -> StreamCenterResult<Option<SourceLease>> {
+            if self.is_mapped(&key.stream_id) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                return Ok(Some(SourceLease::new(key.clone(), ())));
+            }
+            Ok(None)
+        }
+        fn acquire<'a>(&'a self, _: &'a StreamIdentifier, _: TrackSelection) -> SourceReply<'a> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(StreamCenterError::Busy) })
+        }
+    }
+
+    let (center, task) = spawn_center();
+    let manager = CmafPackagerManager::new(
+        CmafPackagerConfig::builder()
+            .max_packagers(1)
+            .build()
+            .unwrap(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = super::playback_router(
+        &center,
+        manager.clone(),
+        AdmissionService::local_development(),
+        ObservabilityHub::noop(),
+        Playback::new(Source(calls.clone())),
+    );
+    let sid = StreamIdentifier::new("live".into(), "active".into()).unwrap();
+    let mut publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    publisher.ignore_control();
+    send_first_part(&mut publisher).await;
+    let active = "/hls/v1/live/active/index.m3u8?tracks=video";
+    read_window_response(&app, active).await;
+    assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+    // Another track selection on the same generation cannot supersede it.
+    for path in UNPINNED_MANIFESTS
+        .into_iter()
+        .chain(["/hls/v1/live/active/index.m3u8?tracks=audio"])
+    {
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    read_window_response(&app, active).await;
+    assert_eq!(manager.active_packager_count(), 1);
+    let missing = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/unmapped/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Repeated 503s must not retain a live relay and restart its idle timer.
+    let sid = StreamIdentifier::new("live".into(), "cold".into()).unwrap();
+    let relay = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    for path in UNPINNED_MANIFESTS {
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    relay.close().await.unwrap();
+    publisher.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !std::str::from_utf8(&read_window_response(&app, active).await)
+            .unwrap()
+            .contains("#EXT-X-ENDLIST")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // An ended window is reclaimable. Failed admission must leave it intact.
+    let response = app
+        .clone()
+        .oneshot(request(Method::GET, UNPINNED_MANIFESTS[0], Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    read_window_response(&app, active).await;
+    manager.shutdown_and_wait().await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn unpinned_manifests_reselect_a_retiring_publication_before_starting_a_worker() {
+    use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
+    use stream_center::{
+        errors::{StreamCenterError, StreamCenterResult},
+        events::PublicationKey,
+        stream_center::StreamCenterHandle,
+    };
+    struct Retiring {
+        center: StreamCenterHandle,
+        old: std::sync::Mutex<Option<Publication>>,
+    }
+    impl SourceProvider for Retiring {
+        fn retain(&self, key: &PublicationKey) -> StreamCenterResult<Option<SourceLease>> {
+            assert_eq!(self.old.lock().unwrap().as_ref().unwrap().key(), key);
+            Err(StreamCenterError::PublicationChanged)
+        }
+        fn acquire<'a>(
+            &'a self,
+            stream: &'a StreamIdentifier,
+            tracks: TrackSelection,
+        ) -> SourceReply<'a> {
+            assert_eq!(tracks, TrackSelection::VideoOnly);
+            Box::pin(async move {
+                let old = self.old.lock().unwrap().take().unwrap();
+                old.close().await?;
+                let mut fresh = self
+                    .center
+                    .publish(PublishRequest::new(PublishProtocol::RTMP, stream.clone()))
+                    .await?;
+                fresh.ignore_control();
+                send_first_part(&mut fresh).await;
+                Ok(Some(SourceLease::new(fresh.key().clone(), fresh)))
+            })
+        }
+    }
+    for path in UNPINNED_MANIFESTS {
+        let (center, task) = spawn_center();
+        let manager = CmafPackagerManager::default();
+        let sid = StreamIdentifier::new("live".into(), "cold".into()).unwrap();
+        // A is still addressable by instance. B was opened by another
+        // protocol and retires without ever creating a CMAF window.
+        let mut a = center
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
+            .await
+            .unwrap();
+        a.ignore_control();
+        send_first_part(&mut a).await;
+        let local = cmaf_router(
+            &center,
+            manager.clone(),
+            AdmissionService::local_development(),
+            ObservabilityHub::noop(),
+        );
+        let playlist = UNPINNED_MANIFESTS[1];
+        let body = read_window_response(&local, playlist).await;
+        let id = std::str::from_utf8(&body)
+            .unwrap()
+            .split_once("instances/")
+            .unwrap()
+            .1
+            .split('/')
+            .next()
+            .unwrap();
+        let init_path = format!("/hls/v1/live/cold/instances/{id}/init.mp4?tracks=video");
+        let a_init = read_window_response(&local, &init_path).await;
+        let part_path = format!("/hls/v1/live/cold/instances/{id}/part_0_0.m4s?tracks=video");
+        let a_part = read_window_response(&local, &part_path).await;
+        a.close().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !std::str::from_utf8(&read_window_response(&local, playlist).await)
+                .unwrap()
+                .contains("#EXT-X-ENDLIST")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let old = center
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
+            .await
+            .unwrap();
+        let key = old.key().clone();
+        let app = super::playback_router(
+            &center,
+            manager.clone(),
+            AdmissionService::local_development(),
+            ObservabilityHub::noop(),
+            Playback::new(Retiring {
+                center: center.clone(),
+                old: std::sync::Mutex::new(Some(old)),
+            }),
+        );
+        let current = read_window_response(&app, path).await;
+        assert!(
+            !std::str::from_utf8(&current).unwrap().contains(id),
+            "{path} selected A"
+        );
+        let desc = center.describe(&sid).await.unwrap();
+        assert_ne!(desc.key(), key);
+        assert_eq!(desc.subscriber_count, 1);
+        assert_eq!(manager.active_packager_count(), 2);
+        assert_eq!(read_window_response(&app, &init_path).await, a_init);
+        assert_eq!(read_window_response(&app, &part_path).await, a_part);
+        manager.shutdown_and_wait().await;
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn only_live_windows_retain_a_source_and_cached_assets_never_reacquire_it() {
+    use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    struct Source {
+        key: stream_center::events::PublicationKey,
+        owners: Arc<Semaphore>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl SourceProvider for Source {
+        fn retain(
+            &self,
+            key: &stream_center::events::PublicationKey,
+        ) -> stream_center::errors::StreamCenterResult<Option<SourceLease>> {
+            assert_eq!(key, &self.key);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let owner = self.owners.clone().try_acquire_owned().unwrap();
+            Ok(Some(SourceLease::new(self.key.clone(), owner)))
+        }
+
+        fn acquire<'a>(&'a self, _: &'a StreamIdentifier, _: TrackSelection) -> SourceReply<'a> {
+            panic!("existing local publication and historical assets must not dial")
+        }
+    }
+    let (center, task) = spawn_center();
+    let manager = CmafPackagerManager::default();
+    let sid = StreamIdentifier::new("live".into(), "on-demand".into()).unwrap();
+    let mut publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid.clone()))
+        .await
+        .unwrap();
+    publisher.ignore_control();
+    send_first_part(&mut publisher).await;
+    let owners = Arc::new(Semaphore::new(4));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = super::playback_router(
+        &center,
+        manager.clone(),
+        AdmissionService::local_development(),
+        ObservabilityHub::noop(),
+        Playback::new(Source {
+            key: publisher.key().clone(),
+            owners: owners.clone(),
+            calls: calls.clone(),
+        }),
+    );
+    let master = "/hls/v1/live/on-demand/master.m3u8?tracks=video";
+    let mpd = "/dash/v1/live/on-demand/manifest.mpd?tracks=video";
+    let playlist = "/hls/v1/live/on-demand/index.m3u8?tracks=video";
+    let first = String::from_utf8(read_window_response(&app, playlist).await.to_vec()).unwrap();
+    let id = first
+        .split_once("instances/")
+        .unwrap()
+        .1
+        .split('/')
+        .next()
+        .unwrap();
+    assert_eq!(owners.available_permits(), 3);
+    for path in [master, mpd] {
+        let body = String::from_utf8(read_window_response(&app, path).await.to_vec()).unwrap();
+        assert!(body.contains(id));
+        assert_eq!(owners.available_permits(), 3);
+    }
+    assert_eq!(manager.active_packager_count(), 1);
+    let before = calls.load(Ordering::SeqCst);
+    assert_eq!(before, 1, "a manifest refresh re-acquired the live lease");
+    publisher.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while owners.available_permits() != 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(manager.active_packager_count(), 1);
+    for path in [master, mpd, playlist] {
+        read_window_response(&app, path).await;
+    }
+    for protocol in ["hls", "dash"] {
+        let path = format!("/{protocol}/v1/live/on-demand/instances/{id}/init.mp4?tracks=video");
+        read_window_response(&app, &path).await;
+    }
+    let pinned = format!("/hls/v1/live/on-demand/instances/{id}/index.m3u8?tracks=video");
+    let data = read_window_response(&app, &pinned).await;
+    assert!(
+        std::str::from_utf8(&data)
+            .unwrap()
+            .contains("#EXT-X-ENDLIST")
+    );
+    manager.shutdown_and_wait().await;
+    assert_eq!(calls.load(Ordering::SeqCst), before);
+    task.abort();
+}
+
 #[tokio::test]
 async fn packager_identity_survives_protocol_order_republish_and_disabled_observation() {
     const HLS: &str = "/hls/v1/live/shared/master.m3u8?tracks=video";

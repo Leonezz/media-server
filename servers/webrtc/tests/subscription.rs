@@ -349,6 +349,14 @@ struct ReservedSource(
     Arc<std::sync::atomic::AtomicUsize>,
 );
 impl SourceProvider for ReservedSource {
+    fn retain(
+        &self,
+        _: &stream_center::events::PublicationKey,
+    ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
+    {
+        panic!("initial playback must acquire by authorized stream")
+    }
+
     fn acquire<'a>(
         &'a self,
         stream: &'a StreamIdentifier,
@@ -369,6 +377,14 @@ async fn whep_waits_for_the_receivable_tracks_and_answers_only_those_sections() 
 
     struct Observe(tokio::sync::mpsc::Sender<TrackSelection>);
     impl SourceProvider for Observe {
+        fn retain(
+            &self,
+            _: &stream_center::events::PublicationKey,
+        ) -> stream_center::errors::StreamCenterResult<Option<server_utils::playback::SourceLease>>
+        {
+            panic!("initial playback must acquire by authorized stream")
+        }
+
         fn acquire<'a>(
             &'a self,
             _: &'a StreamIdentifier,

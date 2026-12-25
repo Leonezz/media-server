@@ -18,7 +18,9 @@ use crate::{
     server::{HttpServerContext, delivery::WindowRequest},
 };
 
-use super::manifest::{SEGMENT_HEADERS, bind_window, collect_layers, instance_base};
+use super::manifest::{
+    ManifestScope, SEGMENT_HEADERS, bind_window, collect_layers, instance_base, select_publication,
+};
 use super::media::{Hls, HlsAsset, format_playback_query_suffix};
 
 const MIME_M3U8: &str = "application/vnd.apple.mpegurl";
@@ -99,10 +101,12 @@ pub(crate) async fn serve(
                     .cmaf_packager
                     .resolve_by_instance(&request, instance_id)?,
                 None => {
+                    let (selection, _) =
+                        select_publication(&ctx, &request, ManifestScope::SingleWindow).await?;
                     ctx.cmaf_packager
                         .get_or_start_for_publication(
                             &request,
-                            None,
+                            Some(&selection),
                             &ctx.stream_center,
                             &ctx.observability,
                         )

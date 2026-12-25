@@ -142,6 +142,111 @@ async fn hls_simulcast_master_routes_layer_variants() {
     center_task.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn live_manifest_reopens_an_idle_layer_after_a_silent_layer_times_out() {
+    for path in [
+        "/hls/v1/live/idle/master.m3u8?tracks=video",
+        "/dash/v1/live/idle/manifest.mpd?tracks=video",
+    ] {
+        let (center, task) = spawn_center();
+        let manager = CmafPackagerManager::new(
+            CmafPackagerConfig::builder()
+                .idle_timeout(Duration::from_secs(4))
+                .build()
+                .unwrap(),
+        );
+        let app = cmaf_app(&center, &manager);
+        let sid = StreamIdentifier::new("live".into(), "idle".into()).unwrap();
+        let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid.clone());
+        req.track_ids = StreamTrackIds {
+            simulcast_rids: vec!["h".into(), "l".into()],
+            announced_video_codec: Some(VideoCodecCommon::VP8),
+            complete: true,
+            ..Default::default()
+        };
+        let mut publisher = center.publish(req).await.unwrap();
+        publisher.ignore_control();
+        publisher
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(
+                    Vp8VideoConfig {
+                        width: Some(320),
+                        height: Some(180),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+                layer_id: Some("l".into()),
+            })
+            .await
+            .unwrap();
+        for ts in [0, 150_000_000, 300_000_000, 360_000_000] {
+            let mut frame_info = VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if ts == 0 {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts),
+            );
+            frame_info.layer_id = Some("l".into());
+            publisher
+                .send(MediaFrame::Video {
+                    frame_info,
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: vp8_sample(ts == 0, (320, 180)),
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        let get = |path: &str| {
+            app.clone()
+                .oneshot(request(Method::GET, path, Body::empty()))
+        };
+        let low = get("/hls/v1/live/idle/layers/l/index.m3u8?tracks=video")
+            .await
+            .unwrap();
+        assert_eq!(low.status(), StatusCode::OK);
+        let body = to_bytes(low.into_body(), 64 * 1024).await.unwrap();
+        let low_id = std::str::from_utf8(&body)
+            .unwrap()
+            .split_once("instances/")
+            .unwrap()
+            .1
+            .split('/')
+            .next()
+            .unwrap();
+
+        // Both windows are live at selection. While the first (silent)
+        // variant is initializing, the second one reaches its idle deadline.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let silent = tokio::spawn(get("/hls/v1/live/idle/layers/h/index.m3u8?tracks=video"));
+        while manager.active_packager_count() != 2 {
+            assert!(!silent.is_finished());
+            tokio::task::yield_now().await;
+        }
+        let result = get(path).await.unwrap();
+        assert_eq!(
+            silent.await.unwrap().unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(result.status(), StatusCode::OK, "{path}");
+        let body = to_bytes(result.into_body(), 64 * 1024).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(
+            body.contains("layers/l/instances/") && !body.contains(low_id),
+            "{body}"
+        );
+        assert_eq!(center.describe(&sid).await.unwrap().key(), *publisher.key());
+        publisher.close().await.unwrap();
+        manager.shutdown_and_wait().await;
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn simulcast_audio_only_query_propagation_encoded_rid_eos_grace_and_error_precedence() {
     #[derive(Debug)]
