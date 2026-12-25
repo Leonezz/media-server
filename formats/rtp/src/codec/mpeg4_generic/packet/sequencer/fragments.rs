@@ -24,6 +24,10 @@ impl RtpMpeg4GenericFragmentationBuffer {
         self.current.as_ref().map(|item| item.timestamp)
     }
 
+    pub(super) fn discard(&mut self) {
+        self.current = None;
+    }
+
     pub fn new(capacity: usize) -> Self {
         Self {
             current: None,

@@ -299,12 +299,13 @@ impl Stream for HttpFlvBodyStream {
                     return Poll::Ready(Some(Err(err.into())));
                 }
                 Poll::Ready(Ok(None)) => {
-                    let trailing = this.engine.flush_trailing(&this.obs, Instant::now());
-                    this.teardown("stream_closed");
-                    return match trailing {
-                        Some(chunk) => Poll::Ready(Some(Ok(chunk))),
-                        None => Poll::Ready(None),
-                    };
+                    let trailing = this.engine.finish(&mut this.obs, Instant::now());
+                    this.teardown(if trailing.is_err() {
+                        "mux_error"
+                    } else {
+                        "stream_closed"
+                    });
+                    return Poll::Ready(trailing.transpose());
                 }
             }
         }
@@ -494,6 +495,75 @@ mod tests {
             .unwrap();
         assert_eq!(&chunk[..3], b"FLV");
         assert!(chunk.len() > 13);
+        publisher.close().await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replayed_metadata_does_not_date_the_cached_gop_but_live_updates_keep_their_time() {
+        let mut center = StreamCenter::new();
+        let handle = center.handle();
+        let task = tokio::spawn(async move { center.run().await.unwrap() });
+        let id = StreamIdentifier::new("live".into(), "metadata".into()).unwrap();
+        let publisher = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+            .await
+            .unwrap();
+        let subscribe = || session(&handle, &id, Some("tracks=video")).into_body_stream();
+        let mut early = subscribe().await.unwrap();
+        let mut source = flv_adapter::FlvDemuxState::default();
+        for (time, data) in [
+            (0, b"\x17\0\0\0\0\x01\x42\0\x1e\xff\xe0\0".as_slice()),
+            (1000, b"\x17\x01\0\0\0\0\0\0\x02\x65\x88"),
+        ] {
+            let mut frames = source
+                .demux_body(FLVTagType::Video, time, Bytes::from_static(data))
+                .unwrap();
+            publisher.send(frames.pop().unwrap()).await.unwrap();
+        }
+        // Live script delivery can overtake the keyframe, which is still
+        // waiting for a possible audio track in the source's interleave queue.
+        let update = |ms: u64| MediaFrame::Metadata {
+            timestamp_nano: ms * 1_000_000,
+            metadata: Box::new(StreamMetadata {
+                video_codec: Some(VideoCodecCommon::AVC),
+                ..Default::default()
+            }),
+        };
+        publisher.send(update(1200)).await.unwrap();
+        let next_tags = |mut data: Bytes| {
+            let mut tags = Vec::new();
+            while !data.is_empty() {
+                let (tag, rest) = FLVTag::decode_prefix(data).unwrap();
+                tags.push((tag.tag_header.tag_type, tag.tag_header.timestamp));
+                data = rest.slice(4..);
+            }
+            tags
+        };
+        async fn next(body: &mut HttpFlvBodyStream) -> Bytes {
+            tokio::time::timeout(Duration::from_secs(1), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        }
+        use FLVTagType::{Script, Video};
+        let header_len = FLVHeader::LEN + 4;
+        // The HTTP coalescing timer can flush the configuration separately.
+        let mut live = next_tags(next(&mut early).await.slice(header_len..));
+        while live.len() < 3 {
+            live.extend(next_tags(next(&mut early).await));
+        }
+        assert_eq!(live, [(Video, 0), (Video, 0), (Script, 200)]);
+        publisher.send(update(1300)).await.unwrap();
+        // The live subscriber also acts as a barrier for the metadata update.
+        assert_eq!(next_tags(next(&mut early).await), [(Script, 300)]);
+        let mut late = subscribe().await.unwrap();
+        let replay = next(&mut late).await;
+        assert_eq!(
+            next_tags(replay.slice(header_len..)),
+            [(Script, 0), (Video, 0), (Video, 0)]
+        );
         publisher.close().await.unwrap();
         task.abort();
     }

@@ -541,6 +541,51 @@ fn aggregate_frames_retain_their_shared_chunk_lineage_and_relative_time() {
 }
 
 #[test]
+fn first_aggregate_keeps_an_interleaved_audio_sample_before_wrap() {
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/clock").unwrap(),
+        RtmpClientMode::play(),
+        Default::default(),
+        now,
+    );
+    engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
+    // Video 50, audio 30, video 70. Renormalizing to 5 crosses zero
+    // backwards and forwards without reversing either track on its own.
+    let aggregate = Bytes::from_static(
+        b"\x09\0\0\x0b\0\0\x32\0\0\0\0\x17\x01\0\0\0\0\0\0\x02\x65\x88\0\0\0\x16\
+          \x08\0\0\x03\0\0\x1e\0\0\0\0\xaf\x01\x01\0\0\0\x0e\
+          \x09\0\0\x0b\0\0\x46\0\0\0\0\x27\x01\0\0\0\0\0\0\x02\x41\x80\0\0\0\x16",
+    );
+    for (time, message) in [
+        (5, RtmpUserMessageBody::Aggregate { payload: aggregate }),
+        (
+            26,
+            RtmpUserMessageBody::Audio {
+                payload: Bytes::from_static(b"\xaf\x01\x02"),
+            },
+        ),
+    ] {
+        engine
+            .handle_inbound_media(now, time, message, &ChunkUnits::new(), &mut NoopTap)
+            .unwrap();
+    }
+    let wrap = 1u64 << 32;
+    for (is_audio, time) in [
+        (false, wrap + 5),
+        (true, wrap - 15),
+        (false, wrap + 25),
+        (true, wrap + 26),
+    ] {
+        let Some(RtmpClientEvent::MediaFrame(item)) = engine.events.pop_front() else {
+            panic!("missing aggregate or following sample");
+        };
+        assert_eq!(item.frame.is_audio(), is_audio);
+        assert_eq!(item.frame.get_decode_timestamp_ms(), time);
+    }
+}
+
+#[test]
 fn aggregate_and_ordinary_messages_share_one_play_clock_until_reset() {
     use rtmp_formats::{
         chunk::reader::Reader,

@@ -7,8 +7,13 @@ use std::collections::{HashMap, HashSet};
 use codec_common::audio::{AudioCodecCommon, AudioConfig, AudioFormat};
 use flv_formats::tag::{
     FLVTag,
+    audio_tag_header::AudioTagHeader,
+    enhanced::{
+        ex_audio::ex_audio_header::AudioPacketType, ex_video::ex_video_header::VideoPacketType,
+    },
     flv_tag_body::{FLVTagBody, FLVTagBodyWithFilter},
     flv_tag_header::{FLVTagHeader, FLVTagType},
+    video_tag_header::VideoTagHeader,
 };
 use media_core::MediaFrame;
 use smallvec::{SmallVec, smallvec};
@@ -17,6 +22,7 @@ use wire_codec::WireDecodeWith;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
+    RtmpTag, aggregate,
     errors::{FlvAdapterError, FlvAdapterResult},
     metadata,
 };
@@ -94,15 +100,46 @@ impl FlvDemuxState {
         }
     }
 
-    /// Decode an RTMP message body or a renormalized Aggregate sub-message.
-    /// RTMP §4 gives the first timestamp an unsigned, arbitrary epoch. Extend
-    /// adjacent values with RFC 1982 arithmetic, including late interleaved tags.
+    /// Decode an ordinary RTMP message body.
     pub fn demux_body(
         &mut self,
         tag_type: FLVTagType,
         timestamp: u32,
         payload: Bytes,
     ) -> FlvAdapterResult<SmallVec<[MediaFrame; 1]>> {
+        self.demux_tag(RtmpTag::new(tag_type, timestamp, payload))
+    }
+
+    /// Read Aggregate sub-messages in wire order. The caller can deliver a
+    /// valid prefix and keep per-message diagnostics and chunk provenance.
+    pub fn aggregate_tags(
+        &self,
+        timestamp_ms: u32,
+        payload: Bytes,
+    ) -> impl Iterator<Item = FlvAdapterResult<RtmpTag>> + use<> {
+        let initial_reference_ms = match self.rtmp_dts_ms {
+            None => aggregate::initial_reference(timestamp_ms, &payload),
+            Some(_) => None,
+        };
+        aggregate::aggregate_tags(timestamp_ms, payload).map(move |tag| {
+            tag.map(|(kind, timestamp_ms, payload)| RtmpTag {
+                kind,
+                timestamp_ms,
+                payload,
+                initial_reference_ms,
+            })
+        })
+    }
+
+    /// RTMP §4 gives the first timestamp an unsigned, arbitrary epoch. Extend
+    /// adjacent values with RFC 1982 arithmetic, including late interleaved tags.
+    pub fn demux_tag(&mut self, tag: RtmpTag) -> FlvAdapterResult<SmallVec<[MediaFrame; 1]>> {
+        let RtmpTag {
+            kind: tag_type,
+            timestamp_ms: timestamp,
+            payload,
+            initial_reference_ms,
+        } = tag;
         let tag_header = FLVTagHeader {
             tag_type,
             data_size: payload.len().try_into().map_err(|source| {
@@ -125,7 +162,12 @@ impl FlvDemuxState {
                 .with_reason(err.diagnostic())
             },
         )?;
-        let dts_ms = match self.rtmp_dts_ms {
+        // A replay header at zero has no position in the publisher's clock.
+        // Classify it before serial arithmetic, including at the half range.
+        if timestamp == 0 && is_bootstrap(&body_with_filter.body) {
+            return self.decode_at(body_with_filter.body, 0);
+        }
+        let dts_ms = match self.rtmp_dts_ms.or(initial_reference_ms) {
             None => u64::from(timestamp),
             Some(previous_ms) => {
                 let delta = timestamp.wrapping_sub(previous_ms as u32) as i32;
@@ -173,6 +215,30 @@ impl FlvDemuxState {
             .get(&track_id)
             .and_then(|(_, width)| *width)
             .unwrap_or(self.default_nalu_size_length)
+    }
+}
+
+fn is_bootstrap(body: &FLVTagBody) -> bool {
+    match body {
+        FLVTagBody::Script { .. } => true,
+        FLVTagBody::Audio { header, .. } => match header {
+            AudioTagHeader::Legacy(header) => header.is_sequence_header(),
+            AudioTagHeader::Enhanced(header) => {
+                matches!(
+                    header.packet_type,
+                    AudioPacketType::SequenceStart | AudioPacketType::MultichannelConfig
+                ) && header.packet_mod_ex.timestamp_nano.unwrap_or_default() == 0
+            }
+        },
+        FLVTagBody::Video { header, .. } => match header {
+            VideoTagHeader::Legacy(header) => header.is_sequence_header(),
+            VideoTagHeader::Enhanced(header) => {
+                matches!(
+                    header.packet_type,
+                    VideoPacketType::SequenceStart | VideoPacketType::Metadata
+                ) && header.packet_mod_ex.timestamp_nano.unwrap_or_default() == 0
+            }
+        },
     }
 }
 

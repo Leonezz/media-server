@@ -76,6 +76,8 @@ pub enum FlvAdapterError {
         bytes: usize,
         source: TryFromIntError,
     },
+    #[error("FLV startup would retain {frames} headers ({bytes} bytes) before the first sample")]
+    StartupLimit { frames: usize, bytes: usize },
     #[error("FLV {tag_type:?} tag exceeds the 24-bit data size with at least {bytes} bytes")]
     TagTooLarge { tag_type: FLVTagType, bytes: usize },
     #[error("FLV timestamp {timestamp_ms} ms precedes stream origin {origin_ms} ms")]
@@ -176,6 +178,11 @@ impl Diagnostic for FlvAdapterError {
             Self::BodyLengthOverflow { bytes, .. } => {
                 Some(reason!("flv.body_length", bytes = *bytes, max = u32::MAX))
             }
+            Self::StartupLimit { frames, bytes } => Some(reason!(
+                "flv.startup_limit",
+                frames = *frames,
+                bytes = *bytes
+            )),
             Self::TagTooLarge { tag_type, bytes } => Some(reason!(
                 "flv.tag_too_large",
                 tag_type = u8::from(*tag_type),

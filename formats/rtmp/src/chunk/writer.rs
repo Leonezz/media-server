@@ -115,7 +115,7 @@ impl Writer {
     where
         F: FnMut(RawOutboundChunk),
     {
-        control::validate_protocol_control_type(&value)?;
+        control::validate_protocol_control(&value)?;
 
         // The control message itself still uses the old size, including
         // continuations. Commit the change only after writing every chunk.
