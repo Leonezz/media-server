@@ -180,3 +180,15 @@ pub enum ProtocolControlMessage {
     WindowAckSize(WindowAckSize),
     SetPeerBandwidth(SetPeerBandwidth),
 }
+
+impl ProtocolControlMessage {
+    pub(crate) fn message_type(&self) -> ProtocolControlMessageType {
+        match self {
+            Self::SetChunkSize(_) => ProtocolControlMessageType::SetChunkSize,
+            Self::Abort(_) => ProtocolControlMessageType::Abort,
+            Self::Ack(_) => ProtocolControlMessageType::Acknowledgement,
+            Self::WindowAckSize(_) => ProtocolControlMessageType::WindowAckSize,
+            Self::SetPeerBandwidth(_) => ProtocolControlMessageType::SetPeerBandwidth,
+        }
+    }
+}

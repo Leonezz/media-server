@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Instant,
 };
@@ -43,30 +43,52 @@ enum ClientTrackPipeline {
 
 type LineagePackets = SmallVec<[(u16, TapUnitId); 4]>;
 
-/// Bounded per-track FIFO ring mapping `rtp_timestamp -> [(seq, TapUnitId)]` when `WireTap::ENABLED`.
+/// Keep recent packet groups for frame assembly, plus the sources of units
+/// still held by the transport or codec. Only consulted with WireTap enabled.
 #[derive(Debug, Default)]
 struct TrackLineageRing {
-    entries: VecDeque<(u32, LineagePackets)>,
+    entries: BTreeMap<u32, LineagePackets>,
+    recent: VecDeque<u32>,
+    prune_at: usize,
 }
 
 impl TrackLineageRing {
-    fn record(&mut self, rtp_ts: u32, seq: u16, unit_id: TapUnitId) {
-        if let Some((_, list)) = self.entries.iter_mut().find(|(ts, _)| *ts == rtp_ts) {
+    fn record(
+        &mut self,
+        rtp_ts: u32,
+        seq: u16,
+        unit_id: TapUnitId,
+        pipeline: &ClientTrackPipeline,
+    ) {
+        if let Some(list) = self.entries.get_mut(&rtp_ts) {
             if !list.iter().any(|(s, _)| *s == seq) {
                 list.push((seq, unit_id));
             }
             return;
         }
-        if self.entries.len() >= LINEAGE_TIMESTAMP_RING_CAP {
-            self.entries.pop_front();
+        if self.recent.len() == LINEAGE_TIMESTAMP_RING_CAP {
+            self.recent.pop_front();
         }
-        let mut list = SmallVec::new();
-        list.push((seq, unit_id));
-        self.entries.push_back((rtp_ts, list));
+        // Snapshot on eviction, before the new packet can release a whole
+        // batch. Geometric pruning amortizes scans of large AAC windows and
+        // bounds history by twice the recent and pending timestamp counts.
+        if self.entries.len() >= self.prune_at.max(LINEAGE_TIMESTAMP_RING_CAP) {
+            let mut keep: HashSet<_> = self.recent.iter().copied().collect();
+            if let ClientTrackPipeline::Ingest(ingest) = pipeline {
+                ingest.visit_pending_packet_timestamps(|ts| {
+                    keep.insert(ts);
+                });
+            }
+            self.entries.retain(|ts, _| keep.contains(ts));
+            self.prune_at = self.entries.len() * 2;
+        }
+        self.recent.push_back(rtp_ts);
+        self.entries
+            .insert(rtp_ts, smallvec::smallvec![(seq, unit_id)]);
     }
 
     fn resolve(&self, rtp_ts: u32) -> (SmallVec<[TapUnitId; 4]>, u16) {
-        let Some((_, raw_list)) = self.entries.iter().find(|(ts, _)| *ts == rtp_ts) else {
+        let Some(raw_list) = self.entries.get(&rtp_ts) else {
             return (SmallVec::new(), 0);
         };
         if raw_list.len() <= 1 {
@@ -109,13 +131,15 @@ pub(super) struct ClientTrackState {
 }
 
 impl ClientTrackState {
-    pub(super) fn deadline(&self) -> Instant {
+    pub(super) fn deadline(&self, sink_ready: bool) -> Instant {
         let rtcp = self.rtp_engine.poll_timeout();
         match &self.pipeline {
-            ClientTrackPipeline::Ingest(ingest) => ingest
-                .poll_timeout()
-                .map_or(rtcp, |watchdog| rtcp.min(watchdog)),
-            ClientTrackPipeline::Egress(_) => rtcp,
+            ClientTrackPipeline::Ingest(ingest) if sink_ready || !ingest.has_pending_batch() => {
+                ingest
+                    .poll_timeout()
+                    .map_or(rtcp, |watchdog| rtcp.min(watchdog))
+            }
+            _ => rtcp,
         }
     }
 
@@ -166,8 +190,12 @@ impl RtspClientEngine {
             }
 
             let flushed = match self.tracks[idx].pipeline {
-                ClientTrackPipeline::Ingest(ref mut ingest) => Some(ingest.poll_watchdog(now)?),
-                ClientTrackPipeline::Egress(_) => None,
+                ClientTrackPipeline::Ingest(ref mut ingest)
+                    if self.read_idle_since.is_some() || !ingest.has_pending_batch() =>
+                {
+                    Some(ingest.poll_watchdog(now)?)
+                }
+                _ => None,
             };
             if let Some(out) = flushed
                 && !out.frames.is_empty()
@@ -179,14 +207,18 @@ impl RtspClientEngine {
         Ok(())
     }
 
-    /// Called after the last queued UDP datagram at a clean play EOF.
-    pub(crate) fn finish_ingest<T: WireTap>(&mut self, now: Instant, tap: &mut T) {
+    /// Drain one batch after the last datagram at a clean EOF. Return true
+    /// once all tracks have finished so delivery can close after their events.
+    pub(crate) fn finish_ingest<T: WireTap>(&mut self, now: Instant, tap: &mut T) -> bool {
+        let mut finished = true;
         for idx in 0..self.tracks.len() {
             if let ClientTrackPipeline::Ingest(ingest) = &mut self.tracks[idx].pipeline {
                 let out = ingest.finish();
+                finished &= !out.more;
                 self.emit_ingested_frames(now, idx, out, tap);
             }
         }
+        finished
     }
 
     pub(super) fn send_bye<T: WireTap>(&mut self, now: Instant, tap: &mut T) {
@@ -674,7 +706,9 @@ impl RtspClientEngine {
             }
 
             let unit_id = self.tap_seq.next_unit_id();
-            track.lineage.record(pkt.header.timestamp, seq, unit_id);
+            track
+                .lineage
+                .record(pkt.header.timestamp, seq, unit_id, &track.pipeline);
             tap.on_event(
                 now,
                 TapEvent::TransportUnit {

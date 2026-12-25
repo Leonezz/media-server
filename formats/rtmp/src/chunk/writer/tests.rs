@@ -222,6 +222,97 @@ fn chunk_size_preserves_all_31_bits_and_only_caps_the_effective_size() {
     }
 }
 
+fn control_chunk(message_type_id: u8, chunk_message_body: RtmpChunkMessageBody) -> ChunkMessage {
+    ChunkMessage {
+        header: ChunkMessageCommonHeader {
+            basic_header: ChunkBasicHeader::new(0, 2).unwrap(),
+            timestamp: 0,
+            message_length: 0,
+            message_type_id,
+            message_stream_id: 0,
+            extended_timestamp_enabled: false,
+        },
+        chunk_message_body,
+    }
+}
+
+#[test]
+fn mismatched_control_types_leave_output_and_compression_unchanged() {
+    use crate::{
+        protocol_control::{Acknowledgement, SetChunkSize},
+        user_control::UserControlEvent,
+    };
+    use yams_diagnostics::Diagnostic;
+
+    let set_size = || {
+        RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(SetChunkSize {
+            chunk_size: ChunkSize::try_from(1).unwrap(),
+        }))
+    };
+    let ack = RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::Ack(Acknowledgement {
+        sequence_number: 0,
+    }));
+    let video = RtmpChunkMessageBody::RtmpUserMessage(Box::new(RtmpUserMessageBody::Video {
+        payload: Bytes::from_static(&[0, 0, 0, 1]),
+    }));
+    let user_control =
+        RtmpChunkMessageBody::UserControl(UserControlEvent::StreamBegin { stream_id: 1 });
+    for (type_id, body, expected) in [
+        (3, set_size(), Some(1)),
+        (1, ack, Some(3)),
+        (9, set_size(), Some(1)),
+        (1, video, None),
+        (1, user_control, None),
+    ] {
+        let mut writer = Writer::new();
+        writer.write_window_ack_size_message(100).unwrap();
+        let prefix = writer.buffer().to_vec();
+        let mut observed = 0;
+        let error = writer
+            .write_observed(
+                control_chunk(type_id, body),
+                amf_formats::Version::Amf0,
+                Some(|_| observed += 1),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ChunkMessageError::ProtocolControlTypeMismatch { header_type, body_control_type }
+                if header_type == type_id && body_control_type == expected
+        ));
+        assert_eq!(
+            error.diagnostic().unwrap().code(),
+            "rtmp.control_type_mismatch"
+        );
+        assert_eq!(observed, 0);
+        assert_eq!(writer.buffer(), prefix);
+        assert_eq!(writer.get_bytes_written(), prefix.len() as u64);
+        assert_eq!(writer.chunk_size, ChunkSize::INITIAL.effective());
+
+        // CSID 2 must still inherit its type and length from the first window message.
+        writer.write_window_ack_size_message(200).unwrap();
+        assert_eq!(&writer.buffer()[prefix.len()..], &[0xc2, 0, 0, 0, 200]);
+        writer.write_video(Bytes::from_static(b"abc"), 0).unwrap();
+        let mut wire = writer.take_bytes();
+        let mut reader = Reader::new();
+        for (type_id, bytes) in [
+            (5, &100u32.to_be_bytes()[..]),
+            (5, &200u32.to_be_bytes()),
+            (9, b"abc"),
+        ] {
+            let (message, payload) = reader
+                .read_s2c_step(&mut wire, &HashMap::new(), true)
+                .unwrap()
+                .unwrap()
+                .completed
+                .unwrap();
+            assert_eq!(message.header.message_type_id, type_id);
+            assert_eq!(payload.unwrap(), bytes);
+        }
+        assert!(wire.is_empty());
+    }
+}
+
 #[test]
 fn generic_writer_applies_chunk_size_after_the_last_control_byte() {
     use crate::protocol_control::SetChunkSize;
@@ -231,19 +322,12 @@ fn generic_writer_applies_chunk_size_after_the_last_control_byte() {
     let message = SetChunkSize::decode_exact(&[0u8, 0, 0, 1][..]).unwrap();
     writer
         .write(
-            ChunkMessage {
-                header: ChunkMessageCommonHeader {
-                    basic_header: ChunkBasicHeader::new(0, 2).unwrap(),
-                    timestamp: 0,
-                    message_length: 4,
-                    message_type_id: 1,
-                    message_stream_id: 0,
-                    extended_timestamp_enabled: false,
-                },
-                chunk_message_body: RtmpChunkMessageBody::ProtocolControl(
-                    ProtocolControlMessage::SetChunkSize(message),
-                ),
-            },
+            control_chunk(
+                1,
+                RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(
+                    message,
+                )),
+            ),
             amf_formats::Version::Amf0,
         )
         .unwrap();

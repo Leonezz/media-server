@@ -161,6 +161,9 @@ impl RtpMpeg4GenericSequencer {
 impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
     fn enqueue(&mut self, packet: crate::packet::RtpTrivialPacket) -> Result<(), RtpError> {
         let sequence = packet.header.sequence_number;
+        if let Some(order) = &mut self.interleaving {
+            order.observe_sequence(sequence);
+        }
         let packet = RtpMpeg4GenericPacket::decode_with_exact(
             packet.payload,
             (&self.params, &packet.header),
@@ -180,6 +183,21 @@ impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
             .drain(..)
             .map(|item| RtpBufferItem::Audio(RtpBufferAudioItem::AAC(item)))
             .collect()
+    }
+
+    fn output_batch_limit(&self) -> Option<usize> {
+        Some(ReassemblyBudget::MAX_PACKETS)
+    }
+
+    fn visit_pending_packet_timestamps(&self, visit: &mut dyn FnMut(u32)) {
+        if let Some(order) = &self.interleaving {
+            order.visit_pending_packet_timestamps(visit);
+        }
+        if let Some(buffer) = &self.fragmentation_buffer
+            && let Some(timestamp) = buffer.pending_timestamp()
+        {
+            visit(timestamp);
+        }
     }
 
     fn finish(&mut self) -> Vec<RtpBufferItem> {
