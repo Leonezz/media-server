@@ -29,6 +29,10 @@ pub fn relay_playback(service: &RelayService) -> Playback {
 struct Sources(DemandCoordinator);
 
 impl SourceProvider for Sources {
+    fn is_mapped(&self, stream: &StreamIdentifier) -> bool {
+        self.0.is_mapped(stream)
+    }
+
     fn retain(&self, key: &PublicationKey) -> StreamCenterResult<Option<SourceLease>> {
         Ok(self
             .0
@@ -74,7 +78,8 @@ fn project(job: JobMonitor) -> RelayJobInfo {
         demand: job.demand(),
         id: job.id,
         revision: job.revision,
-        managed: job.managed,
+        managed: job.template.is_some(),
+        template: job.template,
         direction: match job.direction {
             Direction::Pull => "pull",
             Direction::Push => "push",

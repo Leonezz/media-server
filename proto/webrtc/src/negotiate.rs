@@ -29,7 +29,7 @@ mod tracks;
 pub use answer::{apply_client_offer_answer, apply_whep_answer};
 pub use codec::whip_audio_codec;
 pub use offer::{build_whep_client_offer, build_whip_client_offer, generate_whep_offer};
-pub use respond::{negotiate_sdp, negotiate_whep_server_offer_as_client};
+pub use respond::{PreparedClientOffer, negotiate_sdp, negotiate_whep_server_offer_as_client};
 
 #[cfg(test)]
 mod tests;
@@ -224,7 +224,7 @@ pub struct NegotiateParams<'a> {
     pub whep_msid: WhepMsidConfig,
 }
 
-pub struct WhepOfferParams<'a> {
+pub struct ServerDescriptionParams<'a> {
     pub local_ufrag: &'a str,
     pub local_pwd: &'a str,
     pub cert_fingerprint: &'a str,

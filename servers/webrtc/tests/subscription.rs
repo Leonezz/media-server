@@ -346,6 +346,7 @@ async fn cancelled_setup_releases_a_pending_slot_without_waiting_for_the_source(
 struct ReservedSource(
     stream_center::events::PublicationKey,
     Arc<tokio::sync::Semaphore>,
+    Arc<std::sync::atomic::AtomicUsize>,
 );
 impl SourceProvider for ReservedSource {
     fn retain(
@@ -362,6 +363,7 @@ impl SourceProvider for ReservedSource {
         _: stream_types::TrackSelection,
     ) -> SourceReply<'a> {
         assert_eq!(stream, &self.0.stream_id);
+        self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             let permit = self.1.clone().try_acquire_owned().unwrap();
             Ok(Some(SourceLease::new(self.0.clone(), permit)))
@@ -375,16 +377,23 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
         let (tx, _center) = start_center();
         let publisher = publish(&tx).await;
         let slot = Arc::new(tokio::sync::Semaphore::new(1));
-        let playback = Playback::new(ReservedSource(publisher.key().clone(), slot.clone()));
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let playback = Playback::new(ReservedSource(
+            publisher.key().clone(),
+            slot.clone(),
+            starts.clone(),
+        ));
         let (bus, _server) =
             start_with_playback(tx.clone(), CancellationToken::new(), playback).await;
-        for _ in 0..3 {
-            let malformed = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
-            assert!(
-                open_play(&bus, request(Some(malformed.into())))
-                    .await
-                    .is_err()
-            );
+        for malformed in [
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".into(),
+            client_offer(true, true) + "a=rtpmap:111 PRIVATE/48000/2\r\n",
+        ] {
+            assert!(matches!(
+                open_play(&bus, request(Some(malformed))).await,
+                Err(WebRtcSignalingError::InvalidDescription(_))
+            ));
+            assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert_eq!(slot.available_permits(), 1);
             assert!(
                 tx.describe(&stream_id())
@@ -395,9 +404,17 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
             );
         }
 
+        let incompatible = play_request(Some(client_offer(false, true)), Some("tracks=video"));
+        assert!(matches!(
+            open_play(&bus, incompatible).await,
+            Err(WebRtcSignalingError::BadRequest(_))
+        ));
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
         // Drop the response before the dispatcher starts the abandoned call.
         assert!(open_play(&bus, request(None)).now_or_never().is_none());
         let mut abandoned = bus.play(request(None)).await.unwrap();
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
         let (_reply, lease) = abandoned.take_reply().unwrap();
         wait_for_subscribers(&tx, 1).await;
         assert_eq!(slot.available_permits(), 0);
