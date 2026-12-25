@@ -541,6 +541,13 @@ impl Av1Obu {
     fn decode_framing<C: ByteCursor>(c: &mut C) -> Av1CodecResult<Self> {
         let (header, size) = Self::envelope(c)?;
         let payload = c.bytes(Self::payload_field(header.obu_type), size)?;
+        if C::TRACING && header.obu_type == Av1ObuType::Metadata {
+            // The optional interpretation owns its own diagnostics. A broken
+            // metadata OBU must not hide the following frame or change framing.
+            let start = c.current_byte_offset() - size;
+            let report = crate::metadata::inspect(payload.clone());
+            c.mount_subtree_here(start as u32, report.tree);
+        }
         Ok(Self { header, payload })
     }
 

@@ -1,0 +1,13 @@
+[package]
+name = "codec-video-metadata"
+description = "Registered video user data and dynamic HDR metadata shared by AV1 and H.26x"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+wire-codec = { workspace = true }

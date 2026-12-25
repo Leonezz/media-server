@@ -490,6 +490,7 @@ impl HevcAccessUnitHeaders {
 /// Zero-copy ITU-T H.265 NAL unit (`2`-byte header + EBSP body [`Bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "hevc_nalu")]
+#[wire_opaque(unspecified_payload, rename = "ebsp_payload")]
 pub struct HevcNalUnit {
     pub header: HevcNaluHeader,
     #[wire(rename = "ebsp_payload")]
@@ -532,7 +533,20 @@ impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
         let f = &Self::F;
         let header = HevcNaluHeader::decode_wire(c)?;
         let start = c.current_byte_offset();
-        let payload = c.remaining_bytes(f.payload);
+        // Unspecified NAL units can carry other vendors' data. Require all
+        // transport discriminants and the RPU prefix before interpreting it.
+        let mut prefix = [0];
+        let dolby = header.nal_unit_type == HevcNaluType::Unspecified(62)
+            && header.layer_id == HevcLayerId::BASE
+            && header.temporal_id_plus1 == HevcTemporalIdPlus1::TID0
+            && c.peek_up_to(&mut prefix) == 1
+            && prefix[0] == codec_video_metadata::dovi::NAL_PREFIX;
+        let field = if matches!(header.nal_unit_type, HevcNaluType::Unspecified(_)) && !dolby {
+            f.unspecified_payload
+        } else {
+            f.payload
+        };
+        let payload = c.remaining_bytes(field);
         if C::TRACING {
             // The header has already been consumed. Trace just the known RBSP
             // prefix, leaving the full EBSP (including any tail) accessible.
@@ -558,6 +572,7 @@ impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
                     codec_h26x::inspect_sei(&payload)
                 }
                 HevcNaluType::AudNut => codec_h26x::inspect_aud(&payload, true),
+                _ if dolby => codec_video_metadata::dovi::inspect_nalu(&payload).tree,
                 _ if is_base_slice(header) => inspect_slice(&payload, header, sets),
                 _ => return Ok(Self { header, payload }),
             };

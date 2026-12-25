@@ -32,6 +32,14 @@ pub trait BitCursor: BitRead {
         self.read_bits(count)
     }
 
+    /// Preserve a contiguous bit range without materializing an integer or a buffer.
+    /// The logical count excludes emulation prevention bytes and the endpoints
+    /// need not be byte aligned.
+    #[inline(always)]
+    fn bit_range(&mut self, _field: FieldSpec, count: u32) -> WireCodecResult<()> {
+        self.skip_bits(count)
+    }
+
     #[inline(always)]
     fn u8_bits(&mut self, _field: FieldSpec, count: u32) -> WireCodecResult<u8> {
         self.read_u8(count)

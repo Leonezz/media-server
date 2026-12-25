@@ -423,6 +423,20 @@ impl BitstreamView {
         let partial_msg = view.coverage_summary().map(|summary| {
             let entries = summary.coverage.omitted_entries;
             let ranges = summary.coverage.omitted_ranges;
+            let opaque = summary.coverage.opaque_ranges;
+            if opaque > 0 {
+                let mut message = t!("bitstream_partial_opaque", count = opaque).into_owned();
+                if ranges > 0 {
+                    message.push_str(&format!(
+                        " · {}",
+                        t!("bitstream_partial_folded", count = entries)
+                    ));
+                }
+                if view.expansion_limited() || summary.coverage.budget_exhausted {
+                    message.push_str(&format!(" · {}", t!("bitstream_partial_limited_output")));
+                }
+                return message;
+            }
             if view.expansion_limited() {
                 return t!(
                     "bitstream_partial_limited",

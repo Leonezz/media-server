@@ -324,18 +324,26 @@ impl CoverageSummary {
         let Coverage {
             omitted_entries,
             omitted_ranges,
+            opaque_ranges,
             budget_exhausted,
             ..
         } = self.coverage;
         let omitted = (omitted_ranges > 0)
             .then(|| format!("{omitted_entries} entries omitted across {omitted_ranges} range(s)"));
         let budget = budget_exhausted.then_some("inspection output budget exhausted");
-        let facts = [omitted.as_deref(), budget]
+        let opaque = (opaque_ranges > 0).then(|| format!("{opaque_ranges} uninterpreted range(s)"));
+        let facts = [omitted.as_deref(), opaque.as_deref(), budget]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join("; ");
         let verdict = match (self.decode, budget_exhausted) {
+            (DecodeState::Ok, _) if opaque_ranges > 0 => {
+                "raw data retained without validating its internal syntax"
+            }
+            (DecodeState::Failed, _) if opaque_ranges > 0 => {
+                "some data is uninterpreted and the record has a parse error"
+            }
             (DecodeState::Ok, false) => "all entries decoded and validated; expand on demand",
             (DecodeState::Ok, true) => "decode succeeded, not media corruption",
             (DecodeState::Failed, _) if omitted_ranges > 0 => {
@@ -393,6 +401,8 @@ fn format_tree_text(tree: &SyntaxTree, coverage: Option<CoverageSummary>) -> Str
             } else {
                 " (omitted; expand to inspect)".to_owned()
             }
+        } else if node.is_opaque() {
+            " (opaque)".to_owned()
         } else {
             node.meaning
                 .as_ref()
@@ -676,7 +686,18 @@ mod tests {
             omitted_ranges,
             budget_exhausted,
             root_ok: true,
+            opaque_ranges: 0,
         };
+        let mixed = CoverageSummary {
+            coverage: Coverage {
+                opaque_ranges: 1,
+                ..partial(2, false)
+            },
+            decode: DecodeState::Ok,
+        }
+        .line();
+        assert!(mixed.contains("1 uninterpreted") && mixed.contains("100 entries omitted"));
+        assert!(!mixed.contains("all entries decoded"));
         for (ranges, budget) in [(1, false), (0, true), (2, true)] {
             let failed = CoverageSummary {
                 coverage: partial(ranges, budget),

@@ -9,6 +9,7 @@ pub mod decode;
 pub mod errors;
 pub mod frame;
 pub mod headers;
+pub mod metadata;
 pub mod obu;
 pub mod seq;
 

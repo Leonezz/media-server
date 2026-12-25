@@ -10,6 +10,7 @@ use syn::{
 enum ItemRole {
     Stored,
     Transient,
+    Opaque,
     Scope,
     Computed,
 }
@@ -48,6 +49,7 @@ impl SchemaItem {
         match self.role {
             ItemRole::Stored => quote!(::wire_codec::FieldRole::Stored),
             ItemRole::Transient => quote!(::wire_codec::FieldRole::Transient),
+            ItemRole::Opaque => quote!(::wire_codec::FieldRole::Opaque),
             ItemRole::Scope => quote!(::wire_codec::FieldRole::Scope),
             ItemRole::Computed => quote!(::wire_codec::FieldRole::Computed),
         }
@@ -55,7 +57,9 @@ impl SchemaItem {
 
     fn handle_type_tokens(&self) -> TokenStream2 {
         match self.role {
-            ItemRole::Stored | ItemRole::Transient => quote!(::wire_codec::FieldSpec),
+            ItemRole::Stored | ItemRole::Transient | ItemRole::Opaque => {
+                quote!(::wire_codec::FieldSpec)
+            }
             ItemRole::Scope => quote!(::wire_codec::ScopeSpec),
             ItemRole::Computed => quote!(::wire_codec::ComputedSpec),
         }
@@ -63,7 +67,7 @@ impl SchemaItem {
 
     fn handle_ctor_tokens(&self, desc_expr: TokenStream2) -> TokenStream2 {
         match self.role {
-            ItemRole::Stored | ItemRole::Transient => {
+            ItemRole::Stored | ItemRole::Transient | ItemRole::Opaque => {
                 quote!(::wire_codec::FieldSpec::from_static(#desc_expr))
             }
             ItemRole::Scope => quote!(::wire_codec::ScopeSpec::from_static(#desc_expr)),
@@ -317,12 +321,13 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///     fallback. Discriminants and shared framing stay explicit on the enum.
 ///   - `#[wire_scope(ident, rename = "...", doc = "...")]`
 ///   - `#[wire_transient(ident, rename = "...", hex, binary, fourcc, unit = "...", doc = "...")]`
+///   - `#[wire_opaque(ident, rename = "...", doc = "...")]`
 ///   - `#[wire_computed(ident, rename = "...", unit = "...", doc = "...")]`
 /// - Struct fields (named & tuple):
 ///   - `#[wire(rename = "...", name = "...", hex, binary, fourcc, unit = "...", doc = "...", skip)]`
 #[proc_macro_derive(
     WireSchema,
-    attributes(wire, wire_scope, wire_transient, wire_computed)
+    attributes(wire, wire_scope, wire_transient, wire_opaque, wire_computed)
 )]
 pub fn derive_wire_schema(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -366,6 +371,8 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
             extra_items.push(parse_extra_attr(attr, ItemRole::Scope)?);
         } else if attr.path().is_ident("wire_transient") {
             extra_items.push(parse_extra_attr(attr, ItemRole::Transient)?);
+        } else if attr.path().is_ident("wire_opaque") {
+            extra_items.push(parse_extra_attr(attr, ItemRole::Opaque)?);
         } else if attr.path().is_ident("wire_computed") {
             extra_items.push(parse_extra_attr(attr, ItemRole::Computed)?);
         }
