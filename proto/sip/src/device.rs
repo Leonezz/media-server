@@ -59,6 +59,7 @@ pub struct Gb28181DeviceEngine {
     cseq: u32,
     sn: u32,
     digest_nc: u32,
+    register_auth_attempts: u8,
     registered: bool,
     pending_media: Option<ActiveDeviceMedia>,
     pending_passive_invite: Option<SipMessage>,
@@ -75,6 +76,7 @@ impl Gb28181DeviceEngine {
             cseq: 1,
             sn: 1,
             digest_nc: 0,
+            register_auth_attempts: 0,
             registered: false,
             pending_media: None,
             pending_passive_invite: None,
@@ -106,6 +108,9 @@ impl Gb28181DeviceEngine {
         authorization: Option<String>,
         expires: Option<u32>,
     ) -> SipProtoResult<SipMessage> {
+        if authorization.is_none() {
+            self.register_auth_attempts = 0;
+        }
         let cseq = self.next_cseq();
         let uri = SipUri::parse(&format!(
             "sip:{}@{}",
@@ -230,9 +235,20 @@ impl Gb28181DeviceEngine {
             SipStartLine::Response { status_code, .. } => {
                 let cseq = msg.cseq()?;
                 if cseq.method == SipMethod::Register {
-                    if *status_code == 401
-                        && let Some(challenge) = msg.www_authenticate()?
-                    {
+                    if *status_code == 401 {
+                        let Some(challenge) = msg.www_authenticate()? else {
+                            return Err(SipProtoError::AuthFailed {
+                                reason: "SIP 401 missing WWW-Authenticate",
+                            });
+                        };
+                        let stale_retry =
+                            challenge.stale == Some(true) && self.register_auth_attempts == 1;
+                        if self.register_auth_attempts > 0 && !stale_retry {
+                            return Err(SipProtoError::AuthFailed {
+                                reason: "SIP REGISTER digest credentials rejected",
+                            });
+                        }
+                        self.register_auth_attempts += 1;
                         self.digest_nc = self.digest_nc.wrapping_add(1).max(1);
                         let nc = format!("{:08x}", self.digest_nc);
                         let mut cnonce_bytes = [0u8; 8];
@@ -255,7 +271,13 @@ impl Gb28181DeviceEngine {
                         let reg = self.build_register(Some(auth), None)?;
                         return Ok(vec![Gb28181DeviceEvent::Send(reg)]);
                     }
+                    if (400..700).contains(status_code) {
+                        return Err(SipProtoError::AuthFailed {
+                            reason: "SIP REGISTER rejected by server",
+                        });
+                    }
                     if (200..300).contains(status_code) {
+                        self.register_auth_attempts = 0;
                         self.registered = true;
                         return Ok(vec![Gb28181DeviceEvent::Registered]);
                     }

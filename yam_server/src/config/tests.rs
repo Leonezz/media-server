@@ -1515,3 +1515,52 @@ fn cmaf_cenc_and_vod_config_validate_and_redact_secret_key() {
     // VOD options without vod_root_dir fail closed.
     assert!(load(&[], &[("YAM_HTTP_VOD_RECORD_LIVE_CMAF", "true")]).is_err());
 }
+
+#[test]
+fn rtsp_multicast_accepts_nested_toml_section_and_env_vars_and_rejects_unknown_keys() {
+    let path = std::env::temp_dir().join(format!("yam-mcast-{}.toml", std::process::id()));
+    let args = ["--config", path.to_str().unwrap()];
+    std::fs::write(
+        &path,
+        r#"[rtsp_server]
+enable = true
+port = 18554
+
+[rtsp_server.multicast]
+enable = true
+base_group = "239.255.88.10"
+group_count = 4
+base_port = 20000
+ttl = 2
+interface = "127.0.0.1"
+loopback = true
+"#,
+    )
+    .unwrap();
+    let cfg = load(&args, &[]).unwrap();
+    assert!(cfg.rtsp_multicast.is_some());
+
+    // Environment variable uses underscores for nested dotted keys.
+    let disabled = load(&args, &[("YAM_RTSP_MULTICAST_ENABLE", "false")]).unwrap();
+    assert!(disabled.rtsp_multicast.is_none());
+
+    // Unknown key inside [rtsp_server.multicast] is rejected with the full dotted path.
+    std::fs::write(
+        &path,
+        r#"[rtsp_server]
+enable = true
+
+[rtsp_server.multicast]
+enable = true
+bogus = 1
+"#,
+    )
+    .unwrap();
+    let err = rejected(load(&args, &[]));
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        err.public_message().contains("rtsp_server.multicast.bogus"),
+        "{}",
+        err.public_message()
+    );
+}

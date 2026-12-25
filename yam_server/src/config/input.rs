@@ -132,7 +132,11 @@ fn environment_key(section: &str, name: &str) -> String {
         ("logger", _) => format!("YAM_LOG_{name}"),
         ("observability", "service_name") => "OTEL_SERVICE_NAME".to_owned(),
         ("observability", _) => format!("YAM_{name}"),
-        _ => format!("YAM_{}_{name}", section.trim_end_matches("_server")),
+        _ => format!(
+            "YAM_{}_{}",
+            section.trim_end_matches("_server"),
+            name.replace('.', "_")
+        ),
     }
     .to_ascii_uppercase()
 }
@@ -216,7 +220,23 @@ impl RawAppConfig {
         let mut fields = BTreeMap::new();
         let mut field = |key: &'static str, arg: Option<String>| -> AppResult<()> {
             let (section, name) = key.split_once('.').expect("static section.field key");
-            let from_file = file.get_mut(section).and_then(|table| table.remove(name));
+            let from_file = file.get_mut(section).and_then(|table| {
+                if let Some(val) = table.remove(name) {
+                    return Some(val);
+                }
+                let (sub, leaf) = name.split_once('.')?;
+                let entry = table.get_mut(sub)?;
+                let (val, remove_sub) = match &mut entry.kind {
+                    config::ValueKind::Table(subtable) => {
+                        (subtable.remove(leaf), subtable.is_empty())
+                    }
+                    _ => return None,
+                };
+                if remove_sub {
+                    table.remove(sub);
+                }
+                val
+            });
             if file.get(section).is_some_and(|table| table.is_empty()) {
                 file.remove(section);
             }
@@ -465,9 +485,16 @@ impl RawAppConfig {
         field("observability.jaeger_url", cli.jaeger_url)?;
         if let Some((section, table)) = file.into_iter().next() {
             let key = table
-                .keys()
-                .min()
-                .map(|key| format!("{section}.{key}"))
+                .iter()
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(k, v)| match &v.kind {
+                    config::ValueKind::Table(subtable) => subtable
+                        .keys()
+                        .min()
+                        .map(|sk| format!("{section}.{k}.{sk}"))
+                        .unwrap_or_else(|| format!("{section}.{k}")),
+                    _ => format!("{section}.{k}"),
+                })
                 .unwrap_or(section);
             return Err(invalid(&key, "file", "unknown field or section"));
         }

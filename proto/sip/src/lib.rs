@@ -371,4 +371,80 @@ mod tests {
         let closed = srv.poll_timeouts(now + Duration::from_secs(6));
         assert!(closed.iter().any(|e| matches!(e, Gb28181ServerEvent::MediaDialogClosed { call_id, .. } if call_id == &dlg.call_id)));
     }
+
+    #[test]
+    fn register_stops_after_rejected_digest_and_allows_single_stale_retry() {
+        let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
+        let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
+        let make_dev = || {
+            Gb28181DeviceEngine::new(Gb28181DeviceConfig {
+                device_id: dev_id.clone(),
+                channel_id: ch_id.clone(),
+                password: "wrong".to_owned(),
+                server_id: srv_id.clone(),
+                server_domain: "3402000000".to_owned(),
+                local_host: "127.0.0.1".to_owned(),
+                local_port: 5061,
+                transport: "UDP".to_owned(),
+                expires_secs: 3600,
+                keepalive_interval: Duration::from_secs(30),
+                manufacturer: "YAMS".to_owned(),
+                model: "Cam".to_owned(),
+            })
+        };
+        let challenge = |cseq: u32, stale: bool| {
+            let stale_attr = if stale { ", stale=true" } else { "" };
+            SipMessage::response(401, "Unauthorized")
+                .with_header("CSeq", format!("{cseq} REGISTER"))
+                .with_header(
+                    "WWW-Authenticate",
+                    format!(
+                        "Digest realm=\"3402000000\", nonce=\"n{cseq}\", algorithm=MD5{stale_attr}"
+                    ),
+                )
+        };
+
+        let mut dev = make_dev();
+        let _ = dev.build_register(None, None).unwrap();
+        // First 401 sends Digest REGISTER.
+        let evs = dev.handle_message(challenge(1, false)).unwrap();
+        assert!(matches!(evs.as_slice(), [Gb28181DeviceEvent::Send(_)]));
+        // Second non-stale 401 rejects instead of looping forever.
+        assert!(matches!(
+            dev.handle_message(challenge(2, false)),
+            Err(SipProtoError::AuthFailed { .. })
+        ));
+
+        // Stale=true permits exactly one retry, then fails on a third 401.
+        let mut dev_stale = make_dev();
+        let _ = dev_stale.build_register(None, None).unwrap();
+        assert!(matches!(
+            dev_stale
+                .handle_message(challenge(1, false))
+                .unwrap()
+                .as_slice(),
+            [Gb28181DeviceEvent::Send(_)]
+        ));
+        assert!(matches!(
+            dev_stale
+                .handle_message(challenge(2, true))
+                .unwrap()
+                .as_slice(),
+            [Gb28181DeviceEvent::Send(_)]
+        ));
+        assert!(matches!(
+            dev_stale.handle_message(challenge(3, true)),
+            Err(SipProtoError::AuthFailed { .. })
+        ));
+
+        // 403 Forbidden fails immediately.
+        let mut dev_403 = make_dev();
+        let _ = dev_403.build_register(None, None).unwrap();
+        let forbidden = SipMessage::response(403, "Forbidden").with_header("CSeq", "1 REGISTER");
+        assert!(matches!(
+            dev_403.handle_message(forbidden),
+            Err(SipProtoError::AuthFailed { .. })
+        ));
+    }
 }

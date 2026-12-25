@@ -97,7 +97,9 @@ impl<B: HttpClientBackend> OnvifClient<B, NoopTap> {
             ));
         }
         if cfg.device_url.scheme() == "onvif" {
-            let _ = cfg.device_url.set_scheme("http");
+            let rest = &cfg.device_url.as_str()["onvif://".len()..];
+            cfg.device_url = Url::parse(&format!("http://{rest}"))
+                .map_err(|_| OnvifClientError::InvalidUrl("invalid onvif:// URL"))?;
         }
         if cfg.device_url.path().is_empty() || cfg.device_url.path() == "/" {
             cfg.device_url.set_path("/onvif/device_service");
@@ -525,5 +527,18 @@ mod tests {
                 .make_security_token(&Url::parse("https://cam.local:8443/onvif/media2").unwrap())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn onvif_scheme_normalizes_to_http_and_extracts_credentials() {
+        let cfg =
+            OnvifClientConfig::new(Url::parse("onvif://admin:secret@192.168.5.120:18090").unwrap());
+        let client = OnvifClient::<DefaultHttpBackend>::try_new(cfg).unwrap();
+        assert_eq!(
+            client.cfg.device_url.as_str(),
+            "http://192.168.5.120:18090/onvif/device_service"
+        );
+        assert_eq!(client.cfg.username.as_deref(), Some("admin"));
+        assert_eq!(client.cfg.password.as_deref(), Some("secret"));
     }
 }
