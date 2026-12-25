@@ -86,6 +86,8 @@ mod tests {
                 port: 8000,
             },
             moq: Default::default(),
+            srt: Default::default(),
+            rist: Default::default(),
             monitoring: None,
         };
         let server = HttpServer::try_new(

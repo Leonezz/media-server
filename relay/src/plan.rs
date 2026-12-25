@@ -24,6 +24,8 @@ pub const MAX_JOBS: usize = 64;
 pub enum RelayListener {
     Tcp(SocketAddr),
     Moq(SocketAddr),
+    Srt(SocketAddr),
+    Rist(SocketAddr),
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -84,6 +86,8 @@ impl Transfer {
                 Source::Moq(endpoint) => Remote::moq(&endpoint.target),
                 Source::Rtmp(target) => Remote::rtmp(target),
                 Source::Rtsp(target) => Remote::rtsp(target),
+                Source::Srt(target) => Remote::srt(target),
+                Source::Rist(target) => Remote::rist(target),
                 Source::HttpFlv(url)
                 | Source::HttpFmp4(url)
                 | Source::Hls(url)
@@ -94,6 +98,8 @@ impl Transfer {
                 Destination::Moq(endpoint) => Remote::moq(&endpoint.target),
                 Destination::Rtmp(target) => Remote::rtmp(target),
                 Destination::Rtsp(target) => Remote::rtsp(target),
+                Destination::Srt(target) => Remote::srt(target),
+                Destination::Rist(target) => Remote::rist(target),
                 Destination::Cmaf(url, _) | Destination::Whip(url) => Remote::http(url),
             },
         }
@@ -107,6 +113,8 @@ enum Resource<'a> {
     Rtsp(Vec<Cow<'a, [u8]>>),
     Http(Vec<Cow<'a, [u8]>>),
     Moq(&'a TrackNamespace),
+    Srt(Option<&'a str>),
+    Rist(Option<&'a str>),
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -163,6 +171,22 @@ impl<'a> Remote<'a> {
         // Both underlays publish to the same decoded namespace.
         let (host, port) = target.socket_lookup_target();
         Self::new(host, port, Resource::Moq(target.namespace()))
+    }
+
+    fn srt(target: &'a srt_proto::SrtTargetUrl) -> Self {
+        Self::new(
+            &target.host,
+            target.port,
+            Resource::Srt(target.stream_id.as_deref()),
+        )
+    }
+
+    fn rist(target: &'a rist_proto::RistTargetUrl) -> Self {
+        Self::new(
+            &target.host,
+            target.port,
+            Resource::Rist(target.stream_path.as_deref()),
+        )
     }
 
     fn http(url: &'a url::Url) -> Self {
@@ -311,9 +335,11 @@ impl RelayPlan {
     /// Reject literal self-dials without performing DNS during validation.
     /// Recheck ephemeral and adopted ports once the host has bound them.
     pub fn check_listener(&self, listener: RelayListener) -> Result<(), PlanError> {
-        let (addr, moq) = match listener {
-            RelayListener::Tcp(addr) => (addr, false),
-            RelayListener::Moq(addr) => (addr, true),
+        let (addr, kind) = match listener {
+            RelayListener::Tcp(addr) => (addr, 0u8),
+            RelayListener::Moq(addr) => (addr, 1u8),
+            RelayListener::Srt(addr) => (addr, 2u8),
+            RelayListener::Rist(addr) => (addr, 3u8),
         };
         for (index, (_, route, _)) in self.routes.iter().enumerate() {
             let Remote {
@@ -321,7 +347,13 @@ impl RelayPlan {
                 port,
                 resource,
             } = route.remote();
-            if port != addr.port() || matches!(resource, Resource::Moq(_)) != moq {
+            let res_kind = match resource {
+                Resource::Moq(_) => 1u8,
+                Resource::Srt(_) => 2u8,
+                Resource::Rist(_) => 3u8,
+                Resource::Rtmp(..) | Resource::Rtsp(_) | Resource::Http(_) => 0u8,
+            };
+            if port != addr.port() || res_kind != kind {
                 continue;
             }
             let listener = addr.ip().to_canonical();

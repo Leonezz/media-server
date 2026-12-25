@@ -56,3 +56,5 @@ rtsp-formats.workspace = true
 sdp-formats.workspace = true
 stun-formats.workspace = true
 turn-formats.workspace = true
+srt-formats.workspace = true
+rist-formats.workspace = true

@@ -84,7 +84,7 @@ pub enum LiveCaptureError {
     #[error("{} does not match the URL scheme", .protocol.label())]
     ProtocolSchemeMismatch { protocol: LiveProtocol },
     #[error(
-        "unsupported protocol scheme (supported: HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, RTMP, RTSP, MoQ)"
+        "unsupported protocol scheme (supported: HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, RTMP, RTSP, MoQ, SRT, RIST)"
     )]
     UnsupportedScheme,
     #[error("{}", .0.issue())]
@@ -172,6 +172,12 @@ pub enum CaptureFailure {
     #[context]
     #[error("MoQ capture failed")]
     Moq,
+    #[context]
+    #[error("SRT capture failed")]
+    Srt,
+    #[context]
+    #[error("RIST capture failed")]
+    Rist,
 }
 
 impl Diagnostic for CaptureFailure {
@@ -199,7 +205,9 @@ impl Diagnostic for CaptureFailure {
             | Self::Dash(source)
             | Self::Rtmp(source)
             | Self::Rtsp(source)
-            | Self::Moq(source) => source.diagnostic_or("capture.pull"),
+            | Self::Moq(source)
+            | Self::Srt(source)
+            | Self::Rist(source) => source.diagnostic_or("capture.pull"),
         })
     }
 }

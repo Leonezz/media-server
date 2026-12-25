@@ -1,0 +1,29 @@
+[package]
+name = "srt-client"
+description = "SRT v1.5 Caller/Listener/Rendezvous pull and push client with WireTap redaction and MPEG-TS lineage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[features]
+default = []
+
+[dependencies]
+bytes = { workspace = true }
+client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
+media-core = { workspace = true }
+mpegts-adapter = { workspace = true }
+mpegts-client = { workspace = true, default-features = false }
+srt-formats = { workspace = true }
+srt-proto = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }

@@ -146,6 +146,8 @@ impl TestServer {
                     webtransport_path: "/moq".into(),
                     cert_sha256_hashes: initial_hashes,
                 },
+                srt: Default::default(),
+                rist: Default::default(),
                 monitoring: None,
             })
             .with_moq_cert_hashes_getter(Arc::new(move || cert_hashes.current_sha256_hashes()));

@@ -146,6 +146,16 @@ impl Pull {
                     .pull(url, &mut sink, Some(&mut controls))
                     .await?;
             }
+            Source::Srt(target) => {
+                srt_client::SrtClient::default()
+                    .pull_target(target.clone(), &mut sink, Some(&mut controls))
+                    .await?;
+            }
+            Source::Rist(target) => {
+                rist_client::RistClient::default()
+                    .pull_target(target.clone(), &mut sink, Some(&mut controls))
+                    .await?;
+            }
         }
         Ok(())
     }

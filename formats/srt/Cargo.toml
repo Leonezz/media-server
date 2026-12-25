@@ -1,0 +1,14 @@
+[package]
+name = "srt-formats"
+description = "Pure Sans-I/O SRT v1.5 packet, HSv5 handshake, HaiCrypt KM, control CIF, and streamid wire syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true }

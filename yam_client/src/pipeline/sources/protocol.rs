@@ -257,6 +257,69 @@ pub fn spawn_protocol_pull_source(
                     })),
                 })
             }
+            Endpoint::Srt(ref target) => {
+                let client_cfg = srt_client::SrtClientConfig {
+                    session,
+                    read_idle_timeout: cfg.global.idle_timeout,
+                    ..Default::default()
+                };
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let _stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx,
+                    ClientControl::Stop,
+                );
+                let report = srt_client::SrtClient::new(client_cfg)
+                    .with_tap(tap)
+                    .pull_target(target.clone(), &mut sink, Some(&mut ctrl_rx))
+                    .await?;
+                Ok(SourceReport {
+                    kind: "srt".into(),
+                    target: Some(cfg.target.display),
+                    frames_emitted: report.frames_emitted,
+                    bytes_received: Some(report.bytes_received),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: Some(serde_json::json!({
+                        "encrypted": report.encrypted,
+                        "latency_ms": report.latency_ms,
+                        "packets_received": report.packets_received,
+                        "cc_discontinuities": report.cc_discontinuities,
+                    })),
+                })
+            }
+            Endpoint::Rist(ref target) => {
+                let client_cfg = rist_client::RistClientConfig {
+                    session,
+                    read_idle_timeout: cfg.global.idle_timeout,
+                    ..Default::default()
+                };
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let _stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx,
+                    ClientControl::Stop,
+                );
+                let report = rist_client::RistClient::new(client_cfg)
+                    .with_tap(tap)
+                    .pull_target(target.clone(), &mut sink, Some(&mut ctrl_rx))
+                    .await?;
+                Ok(SourceReport {
+                    kind: "rist".into(),
+                    target: Some(cfg.target.display),
+                    frames_emitted: report.frames_emitted,
+                    bytes_received: Some(report.bytes_received),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: Some(serde_json::json!({
+                        "packets_received": report.packets_received,
+                        "repaired_packets": report.repaired_packets,
+                        "cc_discontinuities": report.cc_discontinuities,
+                    })),
+                })
+            }
             Endpoint::Hls(ref url) => {
                 let mut http = build_http_config(&cfg.global)?;
                 http.connect_timeout = cfg.global.connect_timeout;

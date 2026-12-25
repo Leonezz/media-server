@@ -1,0 +1,148 @@
+//! Top-level SRT packet (`Data` or `Control`) with unified `WireDecode`/`WireInspect`/`WireEncode`.
+
+use bytes::{Buf, Bytes};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
+
+use crate::{
+    control::SrtControlCif,
+    errors::{SrtFormatError, SrtFormatResult},
+    header::{ControlPacketHeader, DataPacketHeader},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "srt_data_packet")]
+pub struct SrtDataPacket {
+    pub header: DataPacketHeader,
+    pub payload: Bytes,
+}
+
+impl SrtDataPacket {
+    pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
+        let header = cursor.scope(Self::F.header, DataPacketHeader::decode_wire)?;
+        let len = cursor.remaining();
+        let payload = cursor.bytes(Self::F.payload, len)?;
+        Ok(Self { header, payload })
+    }
+}
+
+impl WireEncode for SrtDataPacket {
+    type Error = SrtFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> SrtFormatResult<()> {
+        writer.transaction(|w| {
+            self.header.encode(w)?;
+            w.write_slice(&self.payload);
+            Ok(())
+        })
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        16 + self.payload.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "srt_control_packet")]
+pub struct SrtControlPacket {
+    pub header: ControlPacketHeader,
+    pub cif: SrtControlCif,
+}
+
+impl SrtControlPacket {
+    pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
+        let header = cursor.scope(Self::F.header, ControlPacketHeader::decode_wire)?;
+        let cif = cursor.scope(Self::F.cif, |c| {
+            SrtControlCif::decode_for(header.control_type, c)
+        })?;
+        Ok(Self { header, cif })
+    }
+}
+
+impl WireEncode for SrtControlPacket {
+    type Error = SrtFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> SrtFormatResult<()> {
+        writer.transaction(|w| {
+            self.header.encode(w)?;
+            self.cif.encode(w)?;
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "srt_packet", variant_scopes)]
+pub enum SrtPacket {
+    Data(SrtDataPacket),
+    Control(SrtControlPacket),
+}
+
+impl SrtPacket {
+    pub fn dst_socket_id(&self) -> u32 {
+        match self {
+            Self::Data(p) => p.header.dst_socket_id,
+            Self::Control(p) => p.header.dst_socket_id,
+        }
+    }
+
+    pub fn timestamp_us(&self) -> u32 {
+        match self {
+            Self::Data(p) => p.header.timestamp_us,
+            Self::Control(p) => p.header.timestamp_us,
+        }
+    }
+
+    pub fn is_control(&self) -> bool {
+        matches!(self, Self::Control(_))
+    }
+
+    pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
+        let mut first = [0u8; 1];
+        if cursor.peek_up_to(&mut first) == 0 {
+            return Err(SrtFormatError::Truncated {
+                needed: 16,
+                available: 0,
+            });
+        }
+        if (first[0] & 0x80) != 0 {
+            Ok(Self::Control(
+                cursor.scope(Self::F.control, SrtControlPacket::decode_wire)?,
+            ))
+        } else {
+            Ok(Self::Data(
+                cursor.scope(Self::F.data, SrtDataPacket::decode_wire)?,
+            ))
+        }
+    }
+}
+
+impl WireInspect for SrtPacket {
+    type Error = SrtFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
+        Self::decode_wire(cursor)
+    }
+}
+
+impl WireDecode for SrtPacket {
+    type Error = SrtFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for SrtPacket {
+    type Error = SrtFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> SrtFormatResult<()> {
+        match self {
+            Self::Data(p) => p.encode(writer),
+            Self::Control(p) => p.encode(writer),
+        }
+    }
+}

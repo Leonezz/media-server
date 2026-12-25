@@ -1,0 +1,14 @@
+[package]
+name = "rist-formats"
+description = "Pure Sans-I/O RIST (VSF TR-06-1 / TR-06-2) GRE-over-UDP and RTCP APP Range NACK wire syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
+yams-diagnostics = { workspace = true }

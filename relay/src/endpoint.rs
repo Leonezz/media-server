@@ -48,6 +48,8 @@ pub enum Protocol {
     MoqQuic,
     #[serde(rename = "moq-wt")]
     MoqWt,
+    Srt,
+    Rist,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -72,6 +74,8 @@ impl Protocol {
             Self::Whip => "whip",
             Self::MoqQuic => "moq-quic",
             Self::MoqWt => "moq-wt",
+            Self::Srt => "srt",
+            Self::Rist => "rist",
         }
     }
 }
@@ -95,6 +99,8 @@ impl EndpointOptions {
             "rtsp" | "rtsps" => Protocol::Rtsp,
             "moq" | "moqt" | "quic" => Protocol::MoqQuic,
             "wt" => Protocol::MoqWt,
+            "srt" => Protocol::Srt,
+            "rist" => Protocol::Rist,
             "https" if self.protocol == Some(Protocol::MoqWt) => Protocol::MoqWt,
             "http" | "https" => {
                 let selected = self.protocol.unwrap_or(Protocol::HttpFlv);
@@ -261,7 +267,14 @@ fn validate(local: &StreamIdentifier, raw: &str) -> Result<Url, RelayError> {
     {
         return Err(RelayError::InvalidEndpoint);
     }
-    let url = Url::parse(raw)?;
+    let normalized;
+    let to_parse = if raw.starts_with("srt://") && raw.contains("streamid=#!::") {
+        normalized = raw.replace("streamid=#!::", "streamid=%23!::");
+        normalized.as_str()
+    } else {
+        raw
+    };
+    let url = Url::parse(to_parse)?;
     if url.host().is_none() || url.port() == Some(0) || url.fragment().is_some() {
         return Err(RelayError::InvalidEndpoint);
     }
@@ -285,6 +298,8 @@ pub(crate) enum Source {
     Dash(Url),
     Whep(Url, WhepSignalingMode),
     Moq(MoqEndpoint),
+    Srt(srt_proto::SrtTargetUrl),
+    Rist(rist_proto::RistTargetUrl),
 }
 
 impl Pull {
@@ -313,6 +328,8 @@ impl Pull {
                 }
                 Source::Moq(MoqEndpoint::parse(remote, options)?)
             }
+            Protocol::Srt => Source::Srt(srt_proto::SrtTargetUrl::parse(remote)?),
+            Protocol::Rist => Source::Rist(rist_proto::RistTargetUrl::parse(remote)?),
             Protocol::Cmaf | Protocol::Whip => return Err(RelayError::UnsupportedProtocol),
         };
         Ok(Self { remote, local })
@@ -332,6 +349,8 @@ impl Pull {
             Source::Dash(_) => Protocol::Dash,
             Source::Whep(..) => Protocol::Whep,
             Source::Moq(ref endpoint) => endpoint.protocol(),
+            Source::Srt(_) => Protocol::Srt,
+            Source::Rist(_) => Protocol::Rist,
         }
     }
 }
@@ -359,6 +378,8 @@ pub(crate) enum Destination {
     Cmaf(Url, CmafMethod),
     Whip(Url),
     Moq(MoqEndpoint),
+    Srt(srt_proto::SrtTargetUrl),
+    Rist(rist_proto::RistTargetUrl),
 }
 
 impl Push {
@@ -380,6 +401,8 @@ impl Push {
             Protocol::MoqQuic | Protocol::MoqWt => {
                 Destination::Moq(MoqEndpoint::parse(remote, options)?)
             }
+            Protocol::Srt => Destination::Srt(srt_proto::SrtTargetUrl::parse(remote)?),
+            Protocol::Rist => Destination::Rist(rist_proto::RistTargetUrl::parse(remote)?),
             Protocol::HttpFlv
             | Protocol::HttpFmp4
             | Protocol::Hls
@@ -402,6 +425,8 @@ impl Push {
             Destination::Cmaf(..) => Protocol::Cmaf,
             Destination::Whip(_) => Protocol::Whip,
             Destination::Moq(ref endpoint) => endpoint.protocol(),
+            Destination::Srt(_) => Protocol::Srt,
+            Destination::Rist(_) => Protocol::Rist,
         }
     }
 
@@ -553,5 +578,25 @@ mod tests {
             ),
             Err(RelayError::InvalidOptions)
         ));
+    }
+
+    #[test]
+    fn srt_streamid_syntax_and_rist_endpoints_are_accepted() {
+        let srt_url = "srt://127.0.0.1:9000?streamid=#!::r=live/test,m=request";
+        let pull = Pull::try_new(srt_url, id()).unwrap();
+        let push = Push::try_new(id(), srt_url).unwrap();
+        assert_eq!(
+            (pull.protocol(), push.protocol()),
+            (Protocol::Srt, Protocol::Srt)
+        );
+        assert!(!format!("{pull:?} {push:?}").contains("live/test"));
+
+        let rist_url = "rist://127.0.0.1:9002?profile=main";
+        let pull = Pull::try_new(rist_url, id()).unwrap();
+        let push = Push::try_new(id(), rist_url).unwrap();
+        assert_eq!(
+            (pull.protocol(), push.protocol()),
+            (Protocol::Rist, Protocol::Rist)
+        );
     }
 }

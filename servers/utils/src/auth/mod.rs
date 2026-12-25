@@ -43,6 +43,8 @@ pub enum AuthProtocol {
     Whep,
     WebRtcResource,
     Moq,
+    Srt,
+    Rist,
     Stun,
     Turn,
     Management,

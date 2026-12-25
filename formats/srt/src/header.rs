@@ -1,0 +1,301 @@
+//! SRT 16-byte Data and Control packet headers with bit-level `WireInspect`.
+
+use bytes::Buf;
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
+    WireEncode, WireInspect, WireSchema,
+};
+
+use crate::{
+    errors::{SrtFormatError, SrtFormatResult},
+    seq::{MsgNumber, SeqNumber},
+};
+
+pub const SRT_HEADER_LEN: usize = 16;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[repr(u8)]
+pub enum PacketPosition {
+    Middle = 0b00,
+    Last = 0b01,
+    First = 0b10,
+    #[default]
+    Solo = 0b11,
+}
+
+impl PacketPosition {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            0b00 => Self::Middle,
+            0b01 => Self::Last,
+            0b10 => Self::First,
+            _ => Self::Solo,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[repr(u8)]
+pub enum KeySpec {
+    #[default]
+    Unencrypted = 0b00,
+    Even = 0b01,
+    Odd = 0b10,
+    InvalidOrBoth = 0b11,
+}
+
+impl KeySpec {
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            0b00 => Self::Unencrypted,
+            0b01 => Self::Even,
+            0b10 => Self::Odd,
+            _ => Self::InvalidOrBoth,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+pub enum ControlType {
+    Handshake,
+    KeepAlive,
+    Ack,
+    Nak,
+    CongestionWarning,
+    Shutdown,
+    AckAck,
+    DropReq,
+    PeerError,
+    UserDefined,
+    Unknown(u16),
+}
+
+impl ControlType {
+    #[inline]
+    pub const fn from_wire(raw: u16) -> Self {
+        match raw & 0x7FFF {
+            0x0000 => Self::Handshake,
+            0x0001 => Self::KeepAlive,
+            0x0002 => Self::Ack,
+            0x0003 => Self::Nak,
+            0x0004 => Self::CongestionWarning,
+            0x0005 => Self::Shutdown,
+            0x0006 => Self::AckAck,
+            0x0007 => Self::DropReq,
+            0x0008 => Self::PeerError,
+            0x7FFF => Self::UserDefined,
+            other => Self::Unknown(other),
+        }
+    }
+
+    #[inline]
+    pub const fn to_wire(self) -> u16 {
+        match self {
+            Self::Handshake => 0x0000,
+            Self::KeepAlive => 0x0001,
+            Self::Ack => 0x0002,
+            Self::Nak => 0x0003,
+            Self::CongestionWarning => 0x0004,
+            Self::Shutdown => 0x0005,
+            Self::AckAck => 0x0006,
+            Self::DropReq => 0x0007,
+            Self::PeerError => 0x0008,
+            Self::UserDefined => 0x7FFF,
+            Self::Unknown(v) => v & 0x7FFF,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "srt_data_header")]
+#[wire_scope(flags_and_seq)]
+#[wire_transient(is_control)]
+pub struct DataPacketHeader {
+    pub seq_number: SeqNumber,
+    pub position: PacketPosition,
+    pub in_order: bool,
+    pub encryption: KeySpec,
+    pub retransmitted: bool,
+    pub msg_number: MsgNumber,
+    pub timestamp_us: u32,
+    pub dst_socket_id: u32,
+}
+
+impl DataPacketHeader {
+    pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
+        let (seq_number, position, in_order, encryption, retransmitted, msg_number) = cursor
+            .msb_fields::<8, _, _, _, _>(Self::F.flags_and_seq, |bc| {
+                let _is_control = bc.try_map_bits(Self::F.is_control, 1, |raw| {
+                    if raw != 0 {
+                        Err(SrtFormatError::InvalidControl(
+                            "expected data packet flag F=0",
+                        ))
+                    } else {
+                        Ok(false)
+                    }
+                })?;
+                let seq_raw = bc.u32_bits(Self::F.seq_number, 31)?;
+                let pos = PacketPosition::from_bits(bc.u8_bits(Self::F.position, 2)?);
+                let in_order = bc.bit(Self::F.in_order)?;
+                let enc = KeySpec::from_bits(bc.u8_bits(Self::F.encryption, 2)?);
+                let rexmit = bc.bit(Self::F.retransmitted)?;
+                let msg_raw = bc.u32_bits(Self::F.msg_number, 26)?;
+                Ok::<_, SrtFormatError>((
+                    SeqNumber::from_masked(seq_raw),
+                    pos,
+                    in_order,
+                    enc,
+                    rexmit,
+                    MsgNumber::from_masked(msg_raw),
+                ))
+            })?;
+        let timestamp_us = cursor.u32_be(Self::F.timestamp_us)?;
+        let dst_socket_id = cursor.u32_be(Self::F.dst_socket_id)?;
+        Ok(Self {
+            seq_number,
+            position,
+            in_order,
+            encryption,
+            retransmitted,
+            msg_number,
+            timestamp_us,
+            dst_socket_id,
+        })
+    }
+
+    pub fn encode_to_array(&self) -> [u8; SRT_HEADER_LEN] {
+        let mut out = [0u8; SRT_HEADER_LEN];
+        out[0..4].copy_from_slice(&(self.seq_number.get() & 0x7FFF_FFFF).to_be_bytes());
+        let word1 = ((self.position as u32) << 30)
+            | (u32::from(self.in_order) << 29)
+            | ((self.encryption as u32) << 27)
+            | (u32::from(self.retransmitted) << 26)
+            | (self.msg_number.get() & 0x03FF_FFFF);
+        out[4..8].copy_from_slice(&word1.to_be_bytes());
+        out[8..12].copy_from_slice(&self.timestamp_us.to_be_bytes());
+        out[12..16].copy_from_slice(&self.dst_socket_id.to_be_bytes());
+        out
+    }
+
+    pub fn with_encryption_and_rexmit(mut self, encryption: KeySpec, retransmitted: bool) -> Self {
+        self.encryption = encryption;
+        self.retransmitted = retransmitted;
+        self
+    }
+}
+
+impl WireInspect for DataPacketHeader {
+    type Error = SrtFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
+        Self::decode_wire(cursor)
+    }
+}
+
+impl WireDecode for DataPacketHeader {
+    type Error = SrtFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for DataPacketHeader {
+    type Error = SrtFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> SrtFormatResult<()> {
+        writer.write_slice(&self.encode_to_array());
+        Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        SRT_HEADER_LEN
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "srt_control_header")]
+#[wire_scope(flags_and_type)]
+#[wire_transient(is_control)]
+pub struct ControlPacketHeader {
+    pub control_type: ControlType,
+    pub subtype: u16,
+    pub type_specific_info: u32,
+    pub timestamp_us: u32,
+    pub dst_socket_id: u32,
+}
+
+impl ControlPacketHeader {
+    pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
+        let (control_type, subtype) =
+            cursor.msb_fields::<4, _, _, _, _>(Self::F.flags_and_type, |bc| {
+                let _is_control = bc.try_map_bits(Self::F.is_control, 1, |raw| {
+                    if raw == 0 {
+                        Err(SrtFormatError::InvalidControl(
+                            "expected control packet flag F=1",
+                        ))
+                    } else {
+                        Ok(true)
+                    }
+                })?;
+                let ctype = ControlType::from_wire(bc.u16_bits(Self::F.control_type, 15)?);
+                let subtype = bc.u16_bits(Self::F.subtype, 16)?;
+                Ok::<_, SrtFormatError>((ctype, subtype))
+            })?;
+        let type_specific_info = cursor.u32_be(Self::F.type_specific_info)?;
+        let timestamp_us = cursor.u32_be(Self::F.timestamp_us)?;
+        let dst_socket_id = cursor.u32_be(Self::F.dst_socket_id)?;
+        Ok(Self {
+            control_type,
+            subtype,
+            type_specific_info,
+            timestamp_us,
+            dst_socket_id,
+        })
+    }
+
+    pub fn encode_to_array(&self) -> [u8; SRT_HEADER_LEN] {
+        let mut out = [0u8; SRT_HEADER_LEN];
+        let word0 = 0x8000_0000u32
+            | (u32::from(self.control_type.to_wire()) << 16)
+            | u32::from(self.subtype);
+        out[0..4].copy_from_slice(&word0.to_be_bytes());
+        out[4..8].copy_from_slice(&self.type_specific_info.to_be_bytes());
+        out[8..12].copy_from_slice(&self.timestamp_us.to_be_bytes());
+        out[12..16].copy_from_slice(&self.dst_socket_id.to_be_bytes());
+        out
+    }
+}
+
+impl WireInspect for ControlPacketHeader {
+    type Error = SrtFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
+        Self::decode_wire(cursor)
+    }
+}
+
+impl WireDecode for ControlPacketHeader {
+    type Error = SrtFormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for ControlPacketHeader {
+    type Error = SrtFormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> SrtFormatResult<()> {
+        writer.write_slice(&self.encode_to_array());
+        Ok(())
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        SRT_HEADER_LEN
+    }
+}

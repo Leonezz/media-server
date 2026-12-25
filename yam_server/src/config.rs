@@ -11,8 +11,13 @@ use http_server::sessions::{
 use moq_server::config::{CertificateSource, MoqServerConfig};
 use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
 use observability::{OtlpConfig, OtlpEndpoint};
+use rist_proto::RistProfile;
+use rist_server::{RistServerConfig, RistServerMode};
 use rtmp_server::config::{ChunkSize, RtmpSessionConfig};
 use server_utils::auth::{AdmissionService, PlayIntent};
+use srt_formats::KmKeyLen;
+use srt_proto::Passphrase;
+use srt_server::SrtServerConfig;
 use stream_relay::{RelayListener, RelayPlan};
 use webrtc_server::config::{ExplicitIps, WebRtcServerConfig};
 use yams_diagnostics::{Diagnostic, reason};
@@ -67,6 +72,8 @@ pub struct AppConfig {
     pub(crate) rtsp_server: Service<SocketAddr>,
     pub(crate) webrtc_server: Service<WebRtcServerConfig>,
     pub(crate) moq_server: Service<MoqServerConfig>,
+    pub(crate) srt_server: Service<SrtServerConfig>,
+    pub(crate) rist_server: Service<RistServerConfig>,
     pub(crate) observability: ObservabilitySection,
 }
 
@@ -156,6 +163,8 @@ impl AppConfig {
             self.rtsp_server.enable,
             self.webrtc_server.enable,
             self.moq_server.enable,
+            self.srt_server.enable,
+            self.rist_server.enable,
             !self.relays.is_empty(),
         ]
         .into_iter()
@@ -187,12 +196,23 @@ impl AppConfig {
         if let Some(moq) = self.moq() {
             self.check_relay_listener(RelayListener::Moq(SocketAddr::new(moq.address, moq.port)))?;
         }
+        if let Some(srt) = self.srt() {
+            self.check_relay_listener(RelayListener::Srt(SocketAddr::new(srt.address, srt.port)))?;
+        }
+        if let Some(rist) = self.rist() {
+            self.check_relay_listener(RelayListener::Rist(SocketAddr::new(
+                rist.address,
+                rist.port,
+            )))?;
+        }
         for (protocol, ip) in tcp
             .into_iter()
             .filter(|(_, listener)| listener.enable)
             .map(|(name, listener)| (name, listener.config.ip()))
             .chain(self.webrtc().map(|s| ("webrtc", s.address)))
             .chain(self.moq().map(|s| ("moq", s.address)))
+            .chain(self.srt().map(|s| ("srt", s.address)))
+            .chain(self.rist().map(|s| ("rist", s.address)))
         {
             service.check_listener(ip).map_err(|error| {
                 let cause = error
@@ -231,6 +251,14 @@ impl AppConfig {
 
     pub fn moq(&self) -> Option<&MoqServerConfig> {
         self.moq_server.enable.then_some(&self.moq_server.config)
+    }
+
+    pub fn srt(&self) -> Option<&SrtServerConfig> {
+        self.srt_server.enable.then_some(&self.srt_server.config)
+    }
+
+    pub fn rist(&self) -> Option<&RistServerConfig> {
+        self.rist_server.enable.then_some(&self.rist_server.config)
     }
 
     pub fn webrtc(&self) -> Option<&WebRtcServerConfig> {
@@ -378,6 +406,14 @@ impl TryFrom<RawAppConfig> for AppConfig {
             moq_server: Service {
                 enable: raw.get("moq_server.enable", false)?,
                 config: raw.moq(any)?,
+            },
+            srt_server: Service {
+                enable: raw.get("srt_server.enable", false)?,
+                config: raw.srt(any)?,
+            },
+            rist_server: Service {
+                enable: raw.get("rist_server.enable", false)?,
+                config: raw.rist(any)?,
             },
             observability: raw.observability()?,
         })
@@ -590,6 +626,76 @@ impl RawAppConfig {
             },
             idle_timeout,
         })
+    }
+
+    fn srt(&self, address: IpAddr) -> AppResult<SrtServerConfig> {
+        let defaults = SrtServerConfig::default();
+        let passphrase = match self
+            .value("srt_server.passphrase")
+            .filter(|v| !v.is_empty())
+        {
+            None => None,
+            Some(raw_pass) => Some(Passphrase::try_new(raw_pass).map_err(|_| {
+                self.error("srt_server.passphrase", "passphrase must be 10..=79 bytes")
+            })?),
+        };
+        let key_len_bytes: usize = self.get("srt_server.pbkeylen", defaults.key_len.as_bytes())?;
+        let key_len = KmKeyLen::from_bytes(key_len_bytes)
+            .map_err(|_| self.error("srt_server.pbkeylen", "expected 16, 24, or 32"))?;
+        let cfg = SrtServerConfig {
+            address: self.get("srt_server.address", address)?,
+            port: self.get("srt_server.port", defaults.port)?,
+            default_app: self.get("srt_server.default_app", defaults.default_app)?,
+            default_stream: self
+                .value("srt_server.default_stream")
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
+            require_encryption: self.get("srt_server.require_encryption", passphrase.is_some())?,
+            passphrase,
+            key_len,
+            latency_ms: self.get("srt_server.latency_ms", defaults.latency_ms)?,
+            max_sessions: self.get("srt_server.max_sessions", defaults.max_sessions)?,
+            idle_timeout: Duration::from_millis(self.get(
+                "srt_server.idle_timeout_ms",
+                defaults.idle_timeout.as_millis() as u64,
+            )?),
+            tlpktdrop: self.get("srt_server.tlpktdrop", defaults.tlpktdrop)?,
+        };
+        cfg.validate()
+            .map_err(|_| self.error("srt_server", "invalid SRT server configuration"))?;
+        Ok(cfg)
+    }
+
+    fn rist(&self, address: IpAddr) -> AppResult<RistServerConfig> {
+        let defaults = RistServerConfig::default();
+        let profile = match self.value("rist_server.profile").unwrap_or("main") {
+            "simple" | "0" => RistProfile::Simple,
+            "main" | "1" => RistProfile::Main,
+            _ => return Err(self.error("rist_server.profile", "expected simple or main")),
+        };
+        let mode = match self.value("rist_server.mode").unwrap_or("ingest") {
+            "ingest" => RistServerMode::Ingest,
+            "egress" => RistServerMode::Egress,
+            _ => return Err(self.error("rist_server.mode", "expected ingest or egress")),
+        };
+        let cfg = RistServerConfig {
+            address: self.get("rist_server.address", address)?,
+            port: self.get("rist_server.port", defaults.port)?,
+            profile,
+            mode,
+            app: self.get("rist_server.app", defaults.app)?,
+            stream: self.get("rist_server.stream", defaults.stream)?,
+            virt_dst_port: self.get("rist_server.virt_dst_port", defaults.virt_dst_port)?,
+            buffer_ms: self.get("rist_server.buffer_ms", defaults.buffer_ms)?,
+            max_sessions: self.get("rist_server.max_sessions", defaults.max_sessions)?,
+            idle_timeout: Duration::from_millis(self.get(
+                "rist_server.idle_timeout_ms",
+                defaults.idle_timeout.as_millis() as u64,
+            )?),
+        };
+        cfg.validate()
+            .map_err(|_| self.error("rist_server", "invalid RIST server configuration"))?;
+        Ok(cfg)
     }
 
     fn observability(&self) -> AppResult<ObservabilitySection> {

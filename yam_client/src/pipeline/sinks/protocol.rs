@@ -294,6 +294,76 @@ pub fn spawn_protocol_push_sink(
                     })),
                 })
             }
+            Endpoint::Srt(ref target) => {
+                let mut push = srt_client::SrtPushSession::connect(
+                    target.clone(),
+                    srt_client::SrtClientConfig {
+                        session,
+                        read_idle_timeout: cfg.global.idle_timeout,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let mut frames_consumed = 0u64;
+                let mut bytes_sent = 0u64;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        maybe = frame_rx.recv() => {
+                            let Some(frame) = maybe else { break; };
+                            bytes_sent += frame.payload_bytes_len() as u64;
+                            push.send_frame(&frame).await?;
+                            frames_consumed += 1;
+                        }
+                    }
+                }
+                let encrypted = push.is_encrypted();
+                push.finish().await?;
+                Ok(SinkReport {
+                    kind: "srt-push".into(),
+                    target: Some(cfg.target.display),
+                    frames_consumed,
+                    bytes_sent,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    stats: None,
+                    detail: Some(serde_json::json!({ "encrypted": encrypted })),
+                })
+            }
+            Endpoint::Rist(ref target) => {
+                let mut push = rist_client::RistPushSession::connect(
+                    target.clone(),
+                    rist_client::RistClientConfig {
+                        session,
+                        read_idle_timeout: cfg.global.idle_timeout,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                let mut frames_consumed = 0u64;
+                let mut bytes_sent = 0u64;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        maybe = frame_rx.recv() => {
+                            let Some(frame) = maybe else { break; };
+                            bytes_sent += frame.payload_bytes_len() as u64;
+                            push.send_frame(&frame).await?;
+                            frames_consumed += 1;
+                        }
+                    }
+                }
+                let rexmit = push.rexmit_packets();
+                push.finish().await?;
+                Ok(SinkReport {
+                    kind: "rist-push".into(),
+                    target: Some(cfg.target.display),
+                    frames_consumed,
+                    bytes_sent,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    stats: None,
+                    detail: Some(serde_json::json!({ "rexmit_packets": rexmit })),
+                })
+            }
             Endpoint::HttpFlv(_)
             | Endpoint::Httpfmp4(_)
             | Endpoint::HttpTs(_)

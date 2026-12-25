@@ -190,6 +190,8 @@ pub enum ProtocolChoice {
     Httpts,
     Udpts,
     Rtpts,
+    Srt,
+    Rist,
     Hls,
     Dash,
     Cmaf,

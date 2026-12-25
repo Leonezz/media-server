@@ -109,7 +109,7 @@ jobs:
           cargo test --target-dir "$MIN_TARGET" -p media-standards --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features --features xml
-          for package in ivf-formats id3-formats matroska-formats ogg-formats mpegts-formats; do
+          for package in ivf-formats id3-formats matroska-formats ogg-formats mpegts-formats srt-formats rist-formats; do
             check_deps "$package" 'codec-[a-z0-9-]+|media-core|stream-center|tokio|tokio-util|analyzer-[a-z-]+' --no-default-features
             cargo test --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
@@ -132,12 +132,12 @@ jobs:
           check_deps server-utils 'stream-relay|[a-z0-9-]+-client' --no-default-features --features playback
           cargo check -p server-utils --no-default-features --features playback
           check_deps stream-relay 'yam_client|yam_server|[a-z0-9-]+-server|server-utils|analyzer-[a-z0-9-]+'
-          for package in client-utils rtmp-client rtsp-client httpflv-client httpfmp4-client mpegts-client hls-client dash-client cmaf-client webrtc-client moq-client; do
+          for package in client-utils rtmp-client rtsp-client httpflv-client httpfmp4-client mpegts-client hls-client dash-client cmaf-client webrtc-client moq-client srt-client rist-client; do
             check_deps "$package" 'stream-center|stream-relay'
           done
           check_deps stream-center 'stream-relay|client-utils|[a-z0-9-]+-client'
           for package in http-server rtmp-server rtsp-server webrtc-server moq-server; do
-            check_deps "$package" 'stream-relay|rtmp-client|rtsp-client|httpflv-client|httpfmp4-client|mpegts-client|hls-client|dash-client|cmaf-client|webrtc-client|moq-client'
+            check_deps "$package" 'stream-relay|rtmp-client|rtsp-client|httpflv-client|httpfmp4-client|mpegts-client|hls-client|dash-client|cmaf-client|webrtc-client|moq-client|srt-client|rist-client'
           done
           cargo check --target-dir "$MIN_TARGET" -p stream-relay --no-default-features
           cargo check -p stream-relay
@@ -224,10 +224,10 @@ jobs:
           for package in flv-adapter rtp-adapter moq-adapter mp4-adapter mpegts-adapter webrtc-proto; do
             check_deps "$package" 'stream-center'
           done
-          for package in httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client; do
+          for package in httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client srt-client rist-client; do
             cargo check --target-dir "$MIN_TARGET" -p "$package" --no-default-features
           done
-          for package in rtp-session webrtc-proto httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client; do
+          for package in rtp-session webrtc-proto srt-proto rist-proto httpflv-client httpfmp4-client mpegts-client cmaf-client hls-client dash-client webrtc-client srt-client rist-client; do
             cargo check -p "$package"
           done
       - run: cargo check --workspace --all-targets

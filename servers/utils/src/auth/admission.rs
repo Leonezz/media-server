@@ -522,6 +522,8 @@ async fn authorize_request<T: Intent>(
                 | AuthProtocol::Rtmp
                 | AuthProtocol::Moq
                 | AuthProtocol::CmafIngest
+                | AuthProtocol::Srt
+                | AuthProtocol::Rist
         ),
         Action::Play(_) => matches!(
             meta.protocol,
@@ -533,6 +535,8 @@ async fn authorize_request<T: Intent>(
                 | AuthProtocol::Rtsp
                 | AuthProtocol::Rtmp
                 | AuthProtocol::Moq
+                | AuthProtocol::Srt
+                | AuthProtocol::Rist
         ),
         Action::Describe(_) => meta.protocol == AuthProtocol::Rtsp,
         Action::Management(_) => meta.protocol == AuthProtocol::Management,

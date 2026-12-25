@@ -348,6 +348,29 @@ impl RawAppConfig {
         )?;
         field("moq_server.setup_timeout_ms", None)?;
         field("moq_server.idle_timeout_ms", None)?;
+        field("srt_server.enable", None)?;
+        field("srt_server.address", None)?;
+        field("srt_server.port", None)?;
+        field("srt_server.default_app", None)?;
+        field("srt_server.default_stream", None)?;
+        field("srt_server.passphrase", None)?;
+        field("srt_server.require_encryption", None)?;
+        field("srt_server.pbkeylen", None)?;
+        field("srt_server.latency_ms", None)?;
+        field("srt_server.max_sessions", None)?;
+        field("srt_server.idle_timeout_ms", None)?;
+        field("srt_server.tlpktdrop", None)?;
+        field("rist_server.enable", None)?;
+        field("rist_server.address", None)?;
+        field("rist_server.port", None)?;
+        field("rist_server.profile", None)?;
+        field("rist_server.mode", None)?;
+        field("rist_server.app", None)?;
+        field("rist_server.stream", None)?;
+        field("rist_server.virt_dst_port", None)?;
+        field("rist_server.buffer_ms", None)?;
+        field("rist_server.max_sessions", None)?;
+        field("rist_server.idle_timeout_ms", None)?;
         field(
             "observability.otlp_enable",
             cli.otlp_enable

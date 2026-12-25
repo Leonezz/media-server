@@ -50,8 +50,12 @@ mpegts-adapter = { workspace = true }
 mpegts-client = { workspace = true }
 mpegts-formats = { workspace = true }
 rtmp-client = { workspace = true }
+rist-client = { workspace = true }
+rist-proto = { workspace = true }
 rtp-formats = { workspace = true }
 rtsp-client = { workspace = true }
+srt-client = { workspace = true }
+srt-proto = { workspace = true }
 turn-client = { workspace = true }
 webrtc-client = { workspace = true }
 webrtc-proto = { workspace = true }

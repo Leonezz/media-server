@@ -51,6 +51,14 @@ pub enum RelayError {
     InvalidMoqPins,
     #[error("MoQ transfer failed")]
     Moq(#[from] MoqClientError),
+    #[error("SRT transfer failed")]
+    Srt(#[from] srt_client::SrtClientError),
+    #[error("SRT protocol error")]
+    SrtProto(#[from] srt_proto::SrtProtoError),
+    #[error("RIST transfer failed")]
+    Rist(#[from] rist_client::RistClientError),
+    #[error("RIST protocol error")]
+    RistProto(#[from] rist_proto::RistProtoError),
     #[error("stream center operation failed")]
     Center(#[from] StreamCenterError),
     #[error("local publication rejected a frame")]
@@ -99,6 +107,10 @@ impl Diagnostic for RelayError {
             Self::WebRtc(error) => return error.diagnostic(),
             Self::InvalidMoqPins => reason!("relay.invalid_moq_pins"),
             Self::Moq(error) => return error.diagnostic(),
+            Self::Srt(error) => return error.diagnostic(),
+            Self::SrtProto(error) => return error.diagnostic(),
+            Self::Rist(error) => return error.diagnostic(),
+            Self::RistProto(error) => return error.diagnostic(),
             Self::Center(error) | Self::Close(error) => error.reason(),
             Self::Ingress(error) => error.reason(),
             Self::EmptySource => reason!("relay.empty_source"),
