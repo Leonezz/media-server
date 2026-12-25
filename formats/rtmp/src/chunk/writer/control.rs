@@ -1,5 +1,6 @@
-use super::{ChunkMessageResult, RtmpChunkMessageBody, Writer, csid};
+use super::{ChunkMessage, ChunkMessageResult, RtmpChunkMessageBody, Writer, csid};
 use crate::{
+    chunk::errors::ChunkMessageError,
     protocol_control::{
         AbortMessage, Acknowledgement, ChunkSize, ProtocolControlMessage,
         ProtocolControlMessageType, SetChunkSize, SetPeerBandWidthLimitType, SetPeerBandwidth,
@@ -10,6 +11,24 @@ use crate::{
         consts::{USER_CONTROL_MESSAGE_STREAM_ID, USER_CONTROL_MESSAGE_TYPE},
     },
 };
+
+// The receiver dispatches by header type. A mismatch can change the chunk
+// size on just one side and corrupt subsequent messages.
+pub(super) fn validate_protocol_control_type(message: &ChunkMessage) -> ChunkMessageResult<()> {
+    let header_type = message.header.message_type_id;
+    let body_control_type = match &message.chunk_message_body {
+        RtmpChunkMessageBody::ProtocolControl(control) => Some(u8::from(control.message_type())),
+        _ => None,
+    };
+    match body_control_type {
+        Some(expected) if header_type == expected => Ok(()),
+        None if ProtocolControlMessageType::try_from(header_type).is_err() => Ok(()),
+        _ => Err(ChunkMessageError::ProtocolControlTypeMismatch {
+            header_type,
+            body_control_type,
+        }),
+    }
+}
 
 impl Writer {
     pub fn write_set_chunk_size(&mut self, chunk_size: ChunkSize) -> ChunkMessageResult<()> {
@@ -92,20 +111,11 @@ impl Writer {
         &mut self,
         message: ProtocolControlMessage,
     ) -> ChunkMessageResult<()> {
-        let kind = match &message {
-            ProtocolControlMessage::SetChunkSize(_) => ProtocolControlMessageType::SetChunkSize,
-            ProtocolControlMessage::Abort(_) => ProtocolControlMessageType::Abort,
-            ProtocolControlMessage::Ack(_) => ProtocolControlMessageType::Acknowledgement,
-            ProtocolControlMessage::WindowAckSize(_) => ProtocolControlMessageType::WindowAckSize,
-            ProtocolControlMessage::SetPeerBandwidth(_) => {
-                ProtocolControlMessageType::SetPeerBandwidth
-            }
-        };
         self.write_message(
             csid::PROTOCOL_CONTROL,
             PROTOCOL_CONTROL_MESSAGE_STREAM_ID.into(),
             0,
-            kind.into(),
+            message.message_type().into(),
             RtmpChunkMessageBody::ProtocolControl(message),
             amf_formats::Version::Amf0,
         )
