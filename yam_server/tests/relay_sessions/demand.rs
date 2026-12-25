@@ -97,6 +97,77 @@ async fn local_publisher_wins_during_connect_and_after_terminal_refusal() {
 }
 
 #[tokio::test]
+async fn an_interrupted_live_pull_reports_its_cause_once_without_redialing() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for truncated in [true, false] {
+        let edge = Node::new();
+        let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!(
+            "http://{}/in.flv?token=private-input",
+            origin.local_addr().unwrap()
+        );
+        let relay = service(&edge, &url, 100);
+        let mut monitor = relay.watch("source").unwrap();
+        let demand = relay.demand();
+        let stop = CancellationToken::new();
+        let check = async {
+            let id = stream("out");
+            let first = demand.acquire(&id, TrackSelection::AudioOnly);
+            tokio::pin!(first);
+            let (mut conn, _) = tokio::select! {
+                _ = &mut first => panic!("no samples yet"),
+                incoming = origin.accept() => incoming.unwrap(),
+            };
+            assert!(conn.read(&mut [0; 1024]).await.unwrap() > 0);
+            // FLV header, AAC AudioSpecificConfig, one coded audio packet.
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\n\r\n\
+                FLV\x01\x04\0\0\0\x09\0\0\0\0\
+                \x08\0\0\x04\0\0\0\0\0\0\0\xaf\0\x12\x10\0\0\0\x0f\
+                \x08\0\0\x06\0\0\0\0\0\0\0\xaf\x01\xfc\x10\x20\x30\0\0\0\x11",
+            )
+            .await
+            .unwrap();
+            let _viewer = first.await.unwrap().unwrap();
+            assert_eq!(monitor.demand(), Some(1));
+            if truncated {
+                conn.write_all(&[8, 0, 0]).await.unwrap();
+            }
+            conn.shutdown().await.unwrap();
+            let state = monitor
+                .wait_for(|s| s.phase == JobPhase::Dormant)
+                .await
+                .unwrap();
+            assert_eq!(state.last_error, truncated.then_some("flv.unexpected_eof"));
+            assert_eq!(
+                (state.attempts, state.retries, monitor.demand()),
+                (1, 0, Some(0))
+            );
+            stop.cancel();
+        };
+        let (result, ()) = timeout(LIMIT, async {
+            tokio::join!(relay.run_until(stop.clone()), check)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        edge.tasks.shutdown().await;
+    }
+    let output = logs.contents();
+    assert_eq!(output.matches("relay.interrupted").count(), 1, "{output}");
+    for field in ["flv.unexpected_eof", "buffered", "session_id", "job_id"] {
+        assert!(output.contains(field), "{output}");
+    }
+    assert!(!output.contains("private-input"));
+}
+
+#[tokio::test]
 async fn previous_generation_cannot_redial_or_release_the_next_generation() {
     let mut origin = Node::new();
     let edge = Node::new();
