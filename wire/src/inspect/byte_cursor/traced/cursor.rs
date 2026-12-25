@@ -929,6 +929,12 @@ impl ByteCursor for InspectByteReader {
         self.pos
     }
 
+    fn mount_subtree_with(&mut self, base_byte_offset: u32, build: impl FnOnce() -> SyntaxTree) {
+        if !self.silent && !self.builder.output_omitted() {
+            self.mount_subtree_here(base_byte_offset, build());
+        }
+    }
+
     fn mount_subtree_here(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
         if self.silent {
             return;

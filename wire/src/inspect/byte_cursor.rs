@@ -372,6 +372,11 @@ pub trait ByteCursor {
     #[inline(always)]
     fn mount_subtree_here(&mut self, _base_byte_offset: u32, _subtree: SyntaxTree) {}
 
+    /// Interpret bytes already consumed by this cursor. The callback must be
+    /// observational only. Plain, folded and exhausted cursors never run it.
+    #[inline(always)]
+    fn mount_subtree_with(&mut self, _base_byte_offset: u32, _build: impl FnOnce() -> SyntaxTree) {}
+
     #[inline(always)]
     fn attach_decoded_to_last(&mut self, _label: &'static str, _bytes: Bytes, _tree: SyntaxTree) {}
 

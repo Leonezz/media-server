@@ -597,8 +597,9 @@ impl Av1Obu {
             // The optional interpretation owns its own diagnostics. A broken
             // metadata OBU must not hide the following frame or change framing.
             let start = c.current_byte_offset() - size;
-            let report = crate::metadata::inspect(payload.clone());
-            c.mount_subtree_here(start as u32, report.tree);
+            c.mount_subtree_with(start as u32, || {
+                crate::metadata::inspect(payload.clone()).tree
+            });
         }
         Ok(Self { header, payload })
     }

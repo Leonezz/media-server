@@ -294,6 +294,8 @@ fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing()
     let cll = [0x2a, 6, 1, 3, 0xe8, 1, 0x90, 0x80];
     for (prefix, reason) in [
         (&[][..], None),
+        (&[0x2a, 1, 5], Some("syntax_diagnostic")),
+        (&[0x2a, 2, 5, 0], Some("syntax_diagnostic")),
         (
             &[0x2a, 6, 4, 0xff, 0x42, 0xfc, 0x12, 0x80],
             Some("opaque_payload"),
@@ -339,9 +341,14 @@ fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing()
                 assert_eq!(tree["omitted_ranges"], 0);
                 assert_eq!(tree["budget_exhausted"], false);
             } else {
+                let (name, status) = match prefix {
+                    [0x2a, 1, 5] => ("trailing_one_bit", "Truncated"),
+                    [0x2a, 2, 5, 0] => ("trailing_one_bit", "Invalid"),
+                    _ => ("application_version", "Truncated"),
+                };
                 assert!(
                     rows.iter()
-                        .any(|r| r["name"] == "application_version" && r["status"] == "Truncated")
+                        .any(|r| r["name"] == name && r["status"] == status)
                 );
             }
         } else {

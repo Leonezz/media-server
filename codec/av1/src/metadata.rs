@@ -264,10 +264,14 @@ impl WireInspectWith<Trailing> for Av1Metadata {
             | MetadataType::Scalability
             | MetadataType::Private(_)
             | MetadataType::Reserved(_) => {
-                // Other metadata types can end mid-byte. Without that syntax,
-                // the boundary between data and trailing bits is unknown.
-                c.remaining_bytes(f.uninterpreted_metadata);
-                return Ok(Self::Other(kind));
+                // The stop bit can share the last data byte. Keep the exact
+                // boundary opaque, but never borrow a set bit from the type.
+                if c.remaining() >= trailing.0 {
+                    c.remaining_bytes(f.uninterpreted_metadata);
+                    return Ok(Self::Other(kind));
+                }
+                // An empty or all-zero tail fails the common stop-bit check.
+                Self::Other(kind)
             }
         };
         c.msb_bits(f.trailing_bits, c.remaining(), |b| {
@@ -460,6 +464,77 @@ mod tests {
                     .any(|d| d.node_id == field.id && d.span == field.span)
             );
         }
+    }
+
+    #[test]
+    fn opaque_metadata_still_requires_a_stop_bit_before_the_next_obu() {
+        for kind in [0, 3, 5, 6, 32] {
+            for (tail, status) in [
+                (&[][..], NodeStatus::Truncated),
+                (&[0, 0][..], NodeStatus::Invalid),
+            ] {
+                let mut bytes = vec![0x2a, 1 + tail.len() as u8, kind];
+                bytes.extend_from_slice(tail);
+                let unit = Av1Obu::decode_exact(&bytes[..]).unwrap();
+                let parsed = unit.metadata().unwrap_err();
+                let payload = inspect(unit.payload);
+                for error in [parsed, payload.parsed.unwrap_err()] {
+                    match error {
+                        Av1CodecError::Wire(wire_codec::WireCodecError::UnexpectedEof {
+                            ..
+                        }) => assert_eq!(status, NodeStatus::Truncated),
+                        Av1CodecError::InvalidTrailingBits {
+                            field: "trailing_one_bit",
+                        } => assert_eq!(status, NodeStatus::Invalid),
+                        other => panic!("unexpected opaque metadata error {other:?}"),
+                    }
+                }
+                let node = payload.tree.find_by_path("trailing_one_bit").unwrap();
+                assert_eq!(node.status, status);
+                assert_eq!(node.span.start, BitPos::from_byte(1));
+                assert!(
+                    payload
+                        .tree
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.node_id == node.id)
+                );
+                let end = bytes.len();
+                bytes.extend_from_slice(CLL);
+                let raw = Bytes::from(bytes);
+                let plain = Av1ObuStream::decode_exact(raw.clone()).unwrap();
+                let framed = Av1ObuStream::inspect_bytes(raw);
+                assert_eq!(framed.parsed.unwrap().info, plain.info);
+                let field = framed
+                    .tree
+                    .find_by_path("obu[0].metadata_obu.trailing_bits.trailing_one_bit")
+                    .unwrap();
+                assert_eq!(field.status, status);
+                assert_eq!(field.span.start, BitPos::from_byte(3));
+                assert!(
+                    framed
+                        .tree
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.node_id == field.id && d.span.end <= BitPos::from_byte(end))
+                );
+                assert_eq!(
+                    framed
+                        .tree
+                        .find_by_path("obu[1].metadata_obu.metadata_hdr_cll.max_cll")
+                        .unwrap()
+                        .span
+                        .start,
+                    BitPos::from_byte(end + 3)
+                );
+            }
+        }
+        // The last data bit and the stop bit can share a byte.
+        let raw = Bytes::from_static(&[5, 0x91, 0, 0]);
+        let report = inspect(raw);
+        assert_eq!(report.parsed.unwrap(), Av1Metadata::Other(5));
+        assert_eq!(report.tree.coverage().opaque_ranges, 1);
+        assert!(report.tree.diagnostics.is_empty());
     }
 
     #[test]

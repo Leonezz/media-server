@@ -534,3 +534,26 @@ impl InspectByteReader {
         Ok(())
     }
 }
+
+#[test]
+fn optional_subtrees_stop_building_when_the_parent_omits_output() {
+    #[derive(crate::WireSchema)]
+    #[wire_transient(byte)]
+    struct Record;
+
+    let bytes = Bytes::from_static(&[7, 8]);
+    let mut plain = ByteReader::from_bytes(bytes.clone());
+    plain.mount_subtree_with(0, || panic!("plain parser built an inspection"));
+    let mut traced = InspectByteReader::new_root(Record::SCHEMA.root, bytes);
+    traced.silent = true;
+    assert_eq!(traced.u8(Record::F.byte).unwrap(), 7);
+    traced.mount_subtree_with(0, || panic!("folded range built an inspection"));
+    traced.silent = false;
+    traced.builder.omit_output();
+    assert_eq!(traced.u8(Record::F.byte).unwrap(), 8);
+    traced.mount_subtree_with(1, || panic!("exhausted parent built an inspection"));
+    assert_eq!(traced.remaining(), 0);
+    let report = traced.finish(Ok::<_, WireCodecError>(()));
+    assert!(report.parsed.is_ok());
+    assert!(report.tree.coverage().budget_exhausted);
+}
