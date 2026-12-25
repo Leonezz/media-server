@@ -80,6 +80,8 @@ pub enum RtpError {
         #[source]
         source: wire_codec::TextFieldError,
     },
+    #[error("invalid FEC/RED packet: {0}")]
+    FecPacket(&'static str),
     #[error("unknown rtcp payload type: {0}")]
     UnknownRtcpPayloadType(u8),
     #[error("wrong payload type: {0}")]
@@ -277,6 +279,7 @@ impl Diagnostic for RtpError {
             } => source
                 .diagnostic_or("rtx.invalid_parameter")
                 .field("parameter", parameter),
+            Self::FecPacket(_) => reason!("rtp.fec_packet"),
             Self::UnknownRtcpPayloadType(pt) => reason!("rtcp.unknown_type", pt),
             Self::WrongPayloadType(_) => reason!("rtp.wrong_type"),
             Self::UnknownSdesType(kind) => reason!("rtcp.unknown_sdes", kind),

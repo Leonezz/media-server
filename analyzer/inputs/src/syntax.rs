@@ -52,7 +52,13 @@ pub mod targets {
     pub const OPUS_PACKET: InspectTarget = InspectTarget::named("OpusPacket");
     pub const RTP_PACKET: InspectTarget = InspectTarget::named("RtpPacket");
     pub const RTP_H264_PACKET: InspectTarget = InspectTarget::named("RtpH264Packet");
+    pub const RTP_RED_PACKET: InspectTarget = InspectTarget::named("RtpRedPacket");
+    pub const RTP_ULPFEC_PACKET: InspectTarget = InspectTarget::named("RtpUlpFecPacket");
+    pub const RTP_FLEXFEC_PACKET: InspectTarget = InspectTarget::named("RtpFlexFecPacket");
     pub const RTCP_COMPOUND: InspectTarget = InspectTarget::named("RtcpCompound");
+    pub const SCTP_PACKET: InspectTarget = InspectTarget::named("SctpPacket");
+    pub const SFRAME_PACKET: InspectTarget = InspectTarget::named("SFramePacket");
+    pub const WS_FRAME: InspectTarget = InspectTarget::named("WsFrame");
     pub const STUN_MESSAGE: InspectTarget = InspectTarget::named("StunMessage");
     pub const TURN_CHANNEL_DATA: InspectTarget = InspectTarget::named("TurnChannelData");
     pub const RTSP_REQUEST: InspectTarget = InspectTarget::named("RtspRequest");
@@ -133,7 +139,13 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::RTP_PACKET
         | crate::targets::RTP_H264_PACKET
         | crate::targets::RTP_MP2T
+        | crate::targets::RTP_RED_PACKET
+        | crate::targets::RTP_ULPFEC_PACKET
+        | crate::targets::RTP_FLEXFEC_PACKET
         | crate::targets::RTCP_COMPOUND
+        | crate::targets::SCTP_PACKET
+        | crate::targets::SFRAME_PACKET
+        | crate::targets::WS_FRAME
         | crate::targets::RTSP_INTERLEAVED
         | crate::targets::TURN_CHANNEL_DATA
         | crate::targets::STUN_MESSAGE
@@ -239,7 +251,13 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::IVF_FRAME => "IVF",
         crate::targets::OGG_PAGE => "Ogg",
         crate::targets::RTP_PACKET | crate::targets::RTP_H264_PACKET => "RTP",
+        crate::targets::RTP_RED_PACKET => "RED",
+        crate::targets::RTP_ULPFEC_PACKET => "ULPFEC",
+        crate::targets::RTP_FLEXFEC_PACKET => "FLEXFEC",
         crate::targets::RTCP_COMPOUND => "RTCP",
+        crate::targets::SCTP_PACKET => "SCTP",
+        crate::targets::SFRAME_PACKET => "SFrame",
+        crate::targets::WS_FRAME => "WS",
         crate::targets::STUN_MESSAGE => "STUN",
         crate::targets::TURN_CHANNEL_DATA => "TURN",
         crate::targets::RTSP_REQUEST | crate::targets::RTSP_RESPONSE => "RTSP",

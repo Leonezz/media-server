@@ -1,7 +1,9 @@
 //! Bidirectional RTX across a deliberately missing H.264 FU-A fragment.
 use super::{
     http::{extract_header, send_http_request, wait_for_session},
-    peer::{establish_ice_dtls_srtp_client, parse_answer_ice_and_port},
+    peer::{
+        establish_ice_dtls_srtp_client, is_srtcp_packet, is_srtp_packet, parse_answer_ice_and_port,
+    },
     services,
 };
 use tokio::time::Duration;
@@ -228,7 +230,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             .expect("timed out waiting for WHIP RTCP NACK from server")
             .unwrap();
         let raw_rtcp = &recv_buf[..n];
-        if !(raw_rtcp.len() >= 2 && (192..=223).contains(&raw_rtcp[1])) {
+        if !is_srtcp_packet(raw_rtcp) {
             continue;
         }
         let plain_rtcp = whip_srtp.inbound.unprotect_rtcp(raw_rtcp).unwrap();
@@ -313,7 +315,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             continue;
         };
         let raw = &recv_buf[..n];
-        if raw.len() >= 2 && (192..=223).contains(&raw[1]) {
+        if !is_srtp_packet(raw) {
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
@@ -375,7 +377,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             .expect("timed out waiting for WHEP outbound RTX packet")
             .unwrap();
         let raw = &recv_buf[..n];
-        if raw.len() >= 2 && (192..=223).contains(&raw[1]) {
+        if !is_srtp_packet(raw) {
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();

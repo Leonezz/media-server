@@ -22,12 +22,14 @@ use yams_diagnostics::FailureCount;
 
 use crate::{
     demux::{DemuxKind, demux_packet},
-    dtls::{DtlsPollResult, DtlsSession},
+    dtls::{DtlsPollResult, DtlsSession, DtlsVersion},
     errors::{WebRtcProtoError, WebRtcProtoResult},
     ice::{IceAgent, IceCredentials, IceEvent, IceFailure, IcePoll},
     srtp::SrtpContextPair,
     transport::TransportId,
 };
+
+const MAX_PENDING_APP_PACKETS: usize = 256;
 
 #[cfg(test)]
 mod tests;
@@ -193,6 +195,7 @@ pub enum TransportEvent<'a> {
     Established {
         protocol_version: &'static str,
         profile: SrtpProfile,
+        dtls_version: DtlsVersion,
         peer_fingerprint: &'a str,
         peer_cert_len: Option<usize>,
         keying_material: &'a [u8],
@@ -244,6 +247,7 @@ pub struct TransportEngine {
     regather: bool,
     transmits: VecDeque<Transmit>,
     received: VecDeque<ReceivedMedia>,
+    received_app_data: VecDeque<Bytes>,
 }
 
 impl TransportEngine {
@@ -260,7 +264,12 @@ impl TransportEngine {
             regather: false,
             transmits: VecDeque::new(),
             received: VecDeque::new(),
+            received_app_data: VecDeque::new(),
         }
+    }
+
+    pub fn dtls_version(&self) -> Option<DtlsVersion> {
+        self.dtls.version()
     }
 
     pub fn ice(&self) -> &IceAgent {
@@ -331,6 +340,23 @@ impl TransportEngine {
 
     pub fn pop_received(&mut self) -> Option<ReceivedMedia> {
         self.received.pop_front()
+    }
+
+    pub fn pop_received_app_data(&mut self) -> Option<Bytes> {
+        self.received_app_data.pop_front()
+    }
+
+    /// Encrypt and queue one DTLS application-data datagram (e.g. SCTP packet).
+    pub fn send_app_data(&mut self, now: Instant, data: &[u8]) -> WebRtcProtoResult<bool> {
+        if !self.dtls.is_connected() || self.closed || self.ice.selected_pair().is_none() {
+            return Ok(false);
+        }
+        let poll = self.dtls.send_application_data(now, data)?;
+        let mut queued = false;
+        for packet in poll.outgoing_packets {
+            queued |= self.queue(now, Bytes::from(packet), false, None);
+        }
+        Ok(queued)
     }
 
     /// A server offer has no authenticated DTLS peer until its answer commits.
@@ -601,6 +627,11 @@ impl TransportEngine {
         for packet in poll.outgoing_packets {
             self.queue(now, Bytes::from(packet), false, fallback);
         }
+        for app in poll.app_data {
+            if self.received_app_data.len() < MAX_PENDING_APP_PACKETS {
+                self.received_app_data.push_back(app);
+            }
+        }
         if poll.closed {
             self.terminate(CloseReason::CloseNotify, observe);
         } else if let Some((material, profile)) = poll.srtp_keys {
@@ -621,9 +652,11 @@ impl TransportEngine {
                 profile,
                 self.dtls.is_server(),
             )?);
+            let dtls_version = self.dtls.version().unwrap_or(DtlsVersion::Dtls12);
             observe(TransportEvent::Established {
                 protocol_version: "DTLS 1.2",
                 profile,
+                dtls_version,
                 peer_fingerprint,
                 peer_cert_len: self.dtls.peer_cert_len(),
                 keying_material: &material,

@@ -262,6 +262,14 @@ pub enum TapTransportKind {
         src_port: Option<u16>,
         dst_port: Option<u16>,
     },
+    Sctp {
+        local_port: u16,
+        remote_port: u16,
+    },
+    WebSocketFrame {
+        opcode: u8,
+        fin: bool,
+    },
 }
 
 /// The first unit identifies a logical demux stream in the session-wide

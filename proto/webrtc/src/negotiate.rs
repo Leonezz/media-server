@@ -28,7 +28,11 @@ mod tracks;
 
 pub use answer::{apply_client_offer_answer, apply_whep_answer};
 pub use codec::whip_audio_codec;
-pub use offer::{build_whep_client_offer, build_whip_client_offer, generate_whep_offer};
+pub use offer::{
+    build_whep_client_offer, build_whep_client_offer_with_extensions, build_whip_client_offer,
+    build_whip_client_offer_with_extensions, generate_whep_offer,
+    generate_whep_offer_with_extensions,
+};
 pub use respond::{
     PreparedClientOffer, WhepCapabilities, negotiate_sdp, negotiate_whep_server_offer_as_client,
 };
@@ -42,6 +46,44 @@ pub enum SessionRole {
     WhipPublish,
     /// WHEP client plays media from server (Server Answer/Offer is `sendonly`, Client Offer/Answer is `recvonly`).
     WhepPlay,
+}
+
+/// Negotiated WebRTC DataChannel (`m=application ... UDP/DTLS/SCTP webrtc-datachannel`, RFC 8841).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedDataChannel {
+    pub mid: String,
+    pub local_sctp_port: u16,
+    pub remote_sctp_port: u16,
+    pub max_message_size: u64,
+}
+
+/// Negotiated video Forward Error Correction scheme (`RED+ULPFEC` or `FlexFEC-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegotiatedVideoFec {
+    RedUlpFec {
+        red_pt: u8,
+        ulpfec_pt: u8,
+    },
+    FlexFec {
+        payload_type: u8,
+        ssrc: u32,
+        remote_ssrc: Option<u32>,
+        repair_window_us: u64,
+    },
+}
+
+/// Negotiated audio redundancy (`audio/red`, RFC 2198).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiatedAudioFec {
+    pub red_pt: u8,
+}
+
+/// Optional DataChannel and FEC extensions requested when creating an offer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OfferExtensions {
+    pub datachannel: bool,
+    pub video_fec: bool,
+    pub audio_red: bool,
 }
 
 /// Negotiated RFC 4588 RTX stream associated with a primary media track (`FID` pair).
@@ -196,6 +238,9 @@ pub struct NegotiatedSession {
     pub msid_semantic: MsidSemantic,
     pub video: Option<NegotiatedTrack<RtpVideoCodec>>,
     pub audio: Option<NegotiatedTrack<RtpAudioCodec>>,
+    pub video_fec: Option<NegotiatedVideoFec>,
+    pub audio_fec: Option<NegotiatedAudioFec>,
+    pub datachannel: Option<NegotiatedDataChannel>,
     pub answer_sdp: String,
 }
 
@@ -345,6 +390,9 @@ pub struct ClientNegotiatedSession {
     pub msid_semantic: MsidSemantic,
     pub video: Option<NegotiatedTrack<RtpVideoCodec>>,
     pub audio: Option<NegotiatedTrack<RtpAudioCodec>>,
+    pub video_fec: Option<NegotiatedVideoFec>,
+    pub audio_fec: Option<NegotiatedAudioFec>,
+    pub datachannel: Option<NegotiatedDataChannel>,
 }
 
 impl fmt::Debug for ClientNegotiatedSession {

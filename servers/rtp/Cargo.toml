@@ -16,6 +16,7 @@ aes-gcm = { workspace = true }
 ctr = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 iana-formats = { workspace = true }
@@ -23,6 +24,3 @@ observability = { workspace = true }
 rtp-formats = { workspace = true }
 utils = { workspace = true }
 wire-codec = { workspace = true }
-
-[dev-dependencies]
-tokio-util = { workspace = true }

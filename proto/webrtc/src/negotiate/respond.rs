@@ -5,30 +5,33 @@ use rand::Rng;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec};
 use sdp_formats::{
     attributes::{extension::SdpAttributeExtension, media_direction::MediaDirection},
-    session::{RtpPayload, SDPMediaDescription, SDPMediaType, Sdp},
+    session::{RtpPayload, SDPMediaDescription, SDPMediaProtocol, SDPMediaType, Sdp},
 };
 use webrtc_formats::sdp_extension::{
     rfc8830::{Msid, MsidSemantic},
+    rfc8841::{MaxMessageSize, SctpPort},
     rfc8843::Mid,
 };
 
 use super::{
-    ClientNegotiatedSession, NegotiateParams, NegotiatedExtMap, NegotiatedRtx, NegotiatedSession,
-    NegotiatedTrack, ServerDescriptionParams, SessionRole, WhepClientAnswerParams, WhepMsidConfig,
+    ClientNegotiatedSession, NegotiateParams, NegotiatedAudioFec, NegotiatedDataChannel,
+    NegotiatedExtMap, NegotiatedRtx, NegotiatedSession, NegotiatedTrack, NegotiatedVideoFec,
+    ServerDescriptionParams, SessionRole, WhepClientAnswerParams, WhepMsidConfig,
     build_local_candidates,
     codec::{
-        match_first_video_in_media, match_opus, match_rtx_for_pt, match_video_codec, rtp_payloads,
-        unsupported_whip_audio,
+        match_audio_red, match_first_video_in_media, match_flexfec, match_opus, match_red_ulpfec,
+        match_rtx_for_pt, match_video_codec, rtp_payloads, unsupported_whip_audio,
     },
     media::{LocalDescription, build_rejected_media, direction, has_rtcp_rsize},
     remote::{RemoteKind, RemoteTransport},
     tracks::{
-        collect_tracks_msid_semantic, extract_media_msids, extract_media_ssrcs,
-        extract_simulcast_info, remote_msid_semantic, resolve_outbound_msids,
+        collect_tracks_msid_semantic, extract_fec_fr_ssrc, extract_media_msids,
+        extract_media_ssrcs, extract_simulcast_info, remote_msid_semantic, resolve_outbound_msids,
     },
 };
 use crate::{
     errors::{WebRtcProtoError, WebRtcProtoResult},
+    sctp::{DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_SCTP_PORT},
     types::IceMode,
 };
 
@@ -89,6 +92,9 @@ struct Response {
     rtcp_rsize: bool,
     video: Option<NegotiatedTrack<RtpVideoCodec>>,
     audio: Option<NegotiatedTrack<RtpAudioCodec>>,
+    video_fec: Option<NegotiatedVideoFec>,
+    audio_fec: Option<NegotiatedAudioFec>,
+    datachannel: Option<NegotiatedDataChannel>,
     msid_semantic: MsidSemantic,
 }
 
@@ -122,13 +128,13 @@ impl Answerer<'_> {
         payloads: &[RtpPayload<'_>],
         mid: &str,
         cname: &str,
-    ) -> Option<NegotiatedTrack<RtpVideoCodec>> {
+    ) -> Option<(NegotiatedTrack<RtpVideoCodec>, Option<NegotiatedVideoFec>)> {
         let (pt, codec, fmtp) = match self {
             Self::WhipServer => match_video_codec(payloads, None),
             Self::WhepServer(config) => match_video_codec(payloads, config.preferred_video_codec),
             Self::WhepClient => match_first_video_in_media(payloads),
         }?;
-        let ssrc: u32 = rand::rng().random_range(100_000..u32::MAX - 2);
+        let ssrc: u32 = rand::rng().random_range(100_000..u32::MAX - 3);
         let (remote_ssrc, remote_rtx_ssrc) = extract_media_ssrcs(media);
         let rtx = match_rtx_for_pt(payloads, pt, u64::from(codec.clock_rate())).map(
             |(payload_type, rtx_time_ms)| NegotiatedRtx {
@@ -138,25 +144,40 @@ impl Answerer<'_> {
                 rtx_time_ms,
             },
         );
+        let video_fec = if let Some((payload_type, repair_window_us)) = match_flexfec(payloads) {
+            let remote_fec_ssrc = extract_fec_fr_ssrc(media, remote_ssrc);
+            Some(NegotiatedVideoFec::FlexFec {
+                payload_type,
+                ssrc: ssrc.wrapping_add(2),
+                remote_ssrc: remote_fec_ssrc,
+                repair_window_us,
+            })
+        } else {
+            match_red_ulpfec(payloads)
+                .map(|(red_pt, ulpfec_pt)| NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt })
+        };
         let (rids, simulcast, simulcast_layers) = if matches!(self, Self::WhipServer) {
             extract_simulcast_info(media)
         } else {
             Default::default()
         };
-        Some(NegotiatedTrack {
-            mid: mid.to_owned(),
-            payload_type: pt,
-            clock_rate: codec.clock_rate(),
-            ssrc,
-            remote_ssrc,
-            codec,
-            fmtp,
-            rtx,
-            msids: self.msids(media, mid, remote_ssrc, cname),
-            rids,
-            simulcast,
-            simulcast_layers,
-        })
+        Some((
+            NegotiatedTrack {
+                mid: mid.to_owned(),
+                payload_type: pt,
+                clock_rate: codec.clock_rate(),
+                ssrc,
+                remote_ssrc,
+                codec,
+                fmtp,
+                rtx,
+                msids: self.msids(media, mid, remote_ssrc, cname),
+                rids,
+                simulcast,
+                simulcast_layers,
+            },
+            video_fec,
+        ))
     }
 
     fn audio(
@@ -165,23 +186,27 @@ impl Answerer<'_> {
         payloads: &[RtpPayload<'_>],
         mid: &str,
         cname: &str,
-    ) -> Option<NegotiatedTrack<RtpAudioCodec>> {
+    ) -> Option<(NegotiatedTrack<RtpAudioCodec>, Option<NegotiatedAudioFec>)> {
         let (pt, fmtp) = match_opus(payloads)?;
         let (remote_ssrc, _) = extract_media_ssrcs(media);
-        Some(NegotiatedTrack {
-            mid: mid.to_owned(),
-            payload_type: pt,
-            clock_rate: RtpAudioCodec::Opus.default_clock_rate(),
-            ssrc: rand::rng().random_range(100_000..u32::MAX),
-            remote_ssrc,
-            codec: RtpAudioCodec::Opus,
-            fmtp,
-            rtx: None,
-            msids: self.msids(media, mid, remote_ssrc, cname),
-            rids: Vec::new(),
-            simulcast: None,
-            simulcast_layers: Vec::new(),
-        })
+        let audio_fec = match_audio_red(payloads, pt).map(|red_pt| NegotiatedAudioFec { red_pt });
+        Some((
+            NegotiatedTrack {
+                mid: mid.to_owned(),
+                payload_type: pt,
+                clock_rate: RtpAudioCodec::Opus.default_clock_rate(),
+                ssrc: rand::rng().random_range(100_000..u32::MAX),
+                remote_ssrc,
+                codec: RtpAudioCodec::Opus,
+                fmtp,
+                rtx: None,
+                msids: self.msids(media, mid, remote_ssrc, cname),
+                rids: Vec::new(),
+                simulcast: None,
+                simulcast_layers: Vec::new(),
+            },
+            audio_fec,
+        ))
     }
 
     fn respond(
@@ -196,6 +221,11 @@ impl Answerer<'_> {
                 track: Box<NegotiatedTrack<RtpCodec>>,
                 caps: NegotiatedExtMap,
                 mid: String,
+                video_fec: Option<NegotiatedVideoFec>,
+                audio_fec: Option<NegotiatedAudioFec>,
+            },
+            DataChannel {
+                dc: NegotiatedDataChannel,
             },
             Rejected {
                 media: &'a SDPMediaDescription,
@@ -207,6 +237,9 @@ impl Answerer<'_> {
         let mut extensions = NegotiatedExtMap::default();
         let mut video = None;
         let mut audio = None;
+        let mut video_fec = None;
+        let mut audio_fec = None;
+        let mut datachannel = None;
         let mut accepted_count = 0usize;
         let (mut missing_video, mut missing_audio) = (false, false);
         let mut all_rtcp_rsize = true;
@@ -227,6 +260,46 @@ impl Answerer<'_> {
                 .find_map(|a| Mid::try_from_attr(a).ok())
                 .map(|m| m.0)
                 .unwrap_or_else(|| idx.to_string());
+            // A bundled-only offer can use port zero before its BUNDLE group
+            // is accepted. Port zero in an answer always rejects that section.
+            let is_bundle_only = media.attributes.iter().any(|a| a.name() == "bundle-only");
+            let active = direction(offer, media) != MediaDirection::Inactive
+                && (media.media_line.port.port != 0 || is_bundle_only);
+            if media.media_line.media_type == SDPMediaType::Application {
+                if active
+                    && datachannel.is_none()
+                    && matches!(media.media_line.protocol, SDPMediaProtocol::UdpDtlsSctp)
+                    && media
+                        .media_line
+                        .format
+                        .iter()
+                        .any(|f| f == "webrtc-datachannel")
+                {
+                    let remote_sctp_port = media
+                        .attributes
+                        .iter()
+                        .find_map(|a| SctpPort::try_from_attr(a).ok())
+                        .map(|p| p.0)
+                        .unwrap_or(DEFAULT_SCTP_PORT);
+                    let remote_max = media
+                        .attributes
+                        .iter()
+                        .find_map(|a| MaxMessageSize::try_from_attr(a).ok())
+                        .map(|m| m.0)
+                        .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
+                    let dc = NegotiatedDataChannel {
+                        mid: mid.clone(),
+                        local_sctp_port: DEFAULT_SCTP_PORT,
+                        remote_sctp_port,
+                        max_message_size: DEFAULT_MAX_MESSAGE_SIZE.min(remote_max),
+                    };
+                    datachannel = Some(dc.clone());
+                    pending.push(PendingSection::DataChannel { dc });
+                } else {
+                    pending.push(PendingSection::Rejected { media, mid });
+                }
+                continue;
+            }
             let matched = match (&media.media_line.media_type, payloads.as_deref()) {
                 // A valid single-kind offer can arrive before the matching
                 // source track. Inspect that section using the same PT rules
@@ -245,9 +318,10 @@ impl Answerer<'_> {
                 }
                 (SDPMediaType::Video, Some(payloads)) if has_video && video.is_none() => self
                     .video(media, payloads, &mid, &local.cname)
-                    .map(|track| {
+                    .map(|(track, vf)| {
                         video = Some(track.clone());
-                        track.map_codec(RtpCodec::Video)
+                        video_fec = vf;
+                        (track.map_codec(RtpCodec::Video), vf, None)
                     }),
                 (SDPMediaType::Audio, Some(payloads)) if has_audio && audio.is_none() => {
                     let selected = self.audio(media, payloads, &mid, &local.cname);
@@ -259,14 +333,15 @@ impl Answerer<'_> {
                     {
                         return Err(WebRtcProtoError::UnsupportedWhipAudio(codec));
                     }
-                    selected.map(|track| {
+                    selected.map(|(track, af)| {
                         audio = Some(track.clone());
-                        track.map_codec(RtpCodec::Audio)
+                        audio_fec = af;
+                        (track.map_codec(RtpCodec::Audio), None, af)
                     })
                 }
                 _ => None,
             };
-            if let Some(track) = matched {
+            if let Some((track, vf, af)) = matched {
                 let caps = NegotiatedExtMap::for_media(offer, media, track.payload_type);
                 extensions.merge(&caps);
                 accepted_count += 1;
@@ -275,6 +350,8 @@ impl Answerer<'_> {
                     track: Box::new(track),
                     caps,
                     mid,
+                    video_fec: vf,
+                    audio_fec: af,
                 });
             } else {
                 pending.push(PendingSection::Rejected { media, mid });
@@ -293,11 +370,30 @@ impl Answerer<'_> {
             rtcp_rsize,
         };
         let mut sections = Vec::with_capacity(pending.len());
-        let mut bundle_mids = Vec::with_capacity(accepted_count);
+        let mut bundle_mids =
+            Vec::with_capacity(accepted_count + usize::from(datachannel.is_some()));
         for item in pending {
             match item {
-                PendingSection::Accepted { track, caps, mid } => {
-                    sections.push(local.media(&track, direction, &caps, bundle_mids.is_empty()));
+                PendingSection::Accepted {
+                    track,
+                    caps,
+                    mid,
+                    video_fec: vf,
+                    audio_fec: af,
+                } => {
+                    sections.push(local.media_with_fec(
+                        &track,
+                        direction,
+                        &caps,
+                        bundle_mids.is_empty(),
+                        vf,
+                        af,
+                    ));
+                    bundle_mids.push(mid);
+                }
+                PendingSection::DataChannel { dc } => {
+                    let mid = dc.mid.clone();
+                    sections.push(local.datachannel(&dc, bundle_mids.is_empty()));
                     bundle_mids.push(mid);
                 }
                 PendingSection::Rejected { media, mid } => {
@@ -306,7 +402,7 @@ impl Answerer<'_> {
             }
         }
         super::validate_bundle(video.as_ref(), audio.as_ref())?;
-        if video.is_none() && audio.is_none() {
+        if video.is_none() && audio.is_none() && datachannel.is_none() {
             if missing_video || missing_audio {
                 return Err(WebRtcProtoError::NoCompatibleWhepTracks {
                     video: missing_video,
@@ -331,6 +427,9 @@ impl Answerer<'_> {
             rtcp_rsize,
             video,
             audio,
+            video_fec,
+            audio_fec,
+            datachannel,
             msid_semantic,
         })
     }
@@ -444,6 +543,9 @@ impl<'a> PreparedClientOffer<'a> {
             msid_semantic: response.msid_semantic,
             video: response.video,
             audio: response.audio,
+            video_fec: response.video_fec,
+            audio_fec: response.audio_fec,
+            datachannel: response.datachannel,
             answer_sdp: response.sdp,
         })
     }
@@ -485,5 +587,8 @@ pub fn negotiate_whep_server_offer_as_client(
         msid_semantic: response.msid_semantic,
         video: response.video,
         audio: response.audio,
+        video_fec: response.video_fec,
+        audio_fec: response.audio_fec,
+        datachannel: response.datachannel,
     })
 }

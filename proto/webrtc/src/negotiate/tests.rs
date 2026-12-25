@@ -1250,3 +1250,111 @@ fn rtcp_rsize_is_negotiated_only_when_every_accepted_section_supports_it() {
     apply_whep_answer(&mut srv_one, &ans_one).unwrap();
     assert!(cli_one.rtcp_rsize && srv_one.rtcp_rsize);
 }
+
+#[test]
+fn datachannel_bundle_and_fec_offer_answer_roundtrip() {
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let cli_fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+    let srv_fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+
+    let mut whip_cli = build_whip_client_offer_with_extensions(
+        WhipClientOfferParams {
+            local_ufrag: "cliU",
+            local_pwd: "cliPassword123456789012",
+            cert_fingerprint: cli_fp,
+            local_candidates: &[],
+            stream_id: "cam",
+            video_codec: Some(RtpVideoCodec::H264),
+            video_fmtp: None,
+            enable_video_rtx: true,
+            simulcast_layers: &[],
+            audio_codec: Some(RtpAudioCodec::Opus),
+            enable_trickle: false,
+        },
+        OfferExtensions {
+            datachannel: true,
+            video_fec: true,
+            audio_red: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        whip_cli
+            .local_sdp
+            .contains("m=application 9 UDP/DTLS/SCTP webrtc-datachannel")
+    );
+    assert!(whip_cli.local_sdp.contains("a=sctp-port:5000"));
+    assert!(whip_cli.local_sdp.contains("a=max-message-size:"));
+    assert!(whip_cli.local_sdp.contains("flexfec-03/90000"));
+    assert!(whip_cli.local_sdp.contains("red/48000/2"));
+
+    let whip_srv = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &whip_cli.local_sdp,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword123456789012",
+        cert_fingerprint: srv_fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    assert!(whip_srv.datachannel.is_some());
+    assert!(matches!(
+        whip_srv.video_fec,
+        Some(NegotiatedVideoFec::FlexFec {
+            payload_type: 118,
+            ..
+        })
+    ));
+    assert_eq!(whip_srv.audio_fec, Some(NegotiatedAudioFec { red_pt: 63 }));
+    assert!(whip_srv.rtcp_rsize);
+    assert!(whip_srv.answer_sdp.contains("a=group:BUNDLE 0 1 2"));
+
+    apply_client_offer_answer(&mut whip_cli, &whip_srv.answer_sdp).unwrap();
+    assert!(whip_cli.datachannel.is_some());
+    assert!(matches!(
+        whip_cli.video_fec,
+        Some(NegotiatedVideoFec::FlexFec {
+            payload_type: 118,
+            ..
+        })
+    ));
+    assert_eq!(whip_cli.audio_fec, Some(NegotiatedAudioFec { red_pt: 63 }));
+
+    // Also verify RED+ULPFEC fallback when FlexFEC is absent.
+    let red_ulpfec_offer = SAMPLE_OFFER
+        .replace("SAVPF 96 102 103", "SAVPF 96 102 103 116 117")
+        .replace(
+            "a=rtpmap:103 rtx/90000\r\n",
+            "a=rtpmap:103 rtx/90000\r\na=rtpmap:116 red/90000\r\na=rtpmap:117 ulpfec/90000\r\n",
+        );
+    let red_ans = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &red_ulpfec_offer,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword123456789012",
+        cert_fingerprint: srv_fp,
+        candidate_ips: &ips,
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    assert_eq!(
+        red_ans.video_fec,
+        Some(NegotiatedVideoFec::RedUlpFec {
+            red_pt: 116,
+            ulpfec_pt: 117,
+        })
+    );
+    assert!(red_ans.answer_sdp.contains("a=rtpmap:116 red/90000"));
+    assert!(red_ans.answer_sdp.contains("a=rtpmap:117 ulpfec/90000"));
+}

@@ -175,7 +175,7 @@ impl RtpTrackEngine {
     ) {
         self.rtcp_context.on_rtp_packet_received(packet, now);
         self.loss_detector
-            .on_packet_received(packet.header.sequence_number);
+            .on_packet_received_at(packet.header.sequence_number, now);
         self.rx_bytes.add_at(bytes as u64, now);
     }
 

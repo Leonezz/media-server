@@ -57,9 +57,15 @@ pub struct DeliveryStats {
     pub last_sequence: u64,
 }
 
+mod data;
 mod negotiation;
 mod ownership;
 
+pub(crate) use data::DataChannelHub;
+pub use data::{
+    DATA_SUBSCRIBER_QUEUE_CAP, MAX_DATA_MESSAGE_BYTES, PublishDataError, SlowDataSubscriberPolicy,
+    TimedDataMessage, TimedDataPayload,
+};
 pub(crate) use negotiation::SubscribeCondition;
 pub use negotiation::{NegotiationSnapshot, RevisionPolicy};
 pub(crate) use ownership::Registration;
@@ -71,6 +77,7 @@ pub use lifetime::ResourceLifetime;
 pub(crate) use lifetime::ResourceOwner;
 pub use ownership::{
     Publication, PublicationTracks, PublishError, PublishRequest, SubscribeRequest, Subscription,
+    SubscriptionEvent,
     TryRecvError,
 };
 

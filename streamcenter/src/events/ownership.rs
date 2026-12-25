@@ -4,7 +4,10 @@ use std::{
 };
 use stream_types::{EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier};
 
-use super::{IngressSender, NegotiationSnapshot, ResourceLifetime};
+use super::{
+    DataChannelHub, IngressSender, NegotiationSnapshot, PublishDataError, ResourceLifetime,
+    TimedDataMessage,
+};
 use crate::{
     delivery::MediaReceiver,
     stream_center::{Cleanup, CleanupTicket, Dispatch},
@@ -171,6 +174,7 @@ pub struct Publication {
     pub(crate) center: Center,
     pub(crate) frames: IngressSender,
     pub(crate) tracks: PublicationTracks,
+    pub(crate) data_hub: DataChannelHub,
     pub(crate) lifetime: ResourceLifetime,
     pub(crate) ticket: Weak<CleanupTicket>,
     pub(crate) control: mpsc::Receiver<StreamControl>,
@@ -204,9 +208,15 @@ impl Publication {
         self.control.close();
     }
 
+    /// Fan out a bounded timed DataChannel message without entering `GopQueue` or blocking A/V.
+    pub fn send_data_message(&self, msg: TimedDataMessage) -> Result<usize, PublishDataError> {
+        self.data_hub.publish(std::time::Instant::now(), msg)
+    }
+
     /// The registry holds the name until it has joined the source and closed its probe.
     pub async fn close(self) -> StreamCenterResult<()> {
         self.lifetime.begin_close();
+        self.data_hub.close();
         if let (Some(center), Some(ticket)) = (self.center.upgrade(), self.ticket.upgrade()) {
             center.cleanup(Cleanup::Stop(self.key, self.frames), ticket);
         } else {
@@ -242,10 +252,12 @@ pub(crate) struct Registration {
     pub(crate) center: Center,
     pub(crate) cleanup_center: Center,
     pub(crate) ticket: Weak<CleanupTicket>,
+    pub(crate) data_hub: DataChannelHub,
 }
 impl Registration {
     fn remove(&mut self) {
         self.lifetime.begin_close();
+        self.data_hub.unsubscribe(self.id);
         if let (Some(ticket), Some(center)) = (
             std::mem::take(&mut self.ticket).upgrade(),
             self.cleanup_center.upgrade(),
@@ -267,6 +279,7 @@ pub struct Subscription {
     pub(crate) publication_trace: observability::PublicationTrace,
     pub(crate) registration: Registration,
     pub(crate) frames: MediaReceiver,
+    pub(crate) data_rx: mpsc::Receiver<TimedDataMessage>,
     pub(crate) control: mpsc::Sender<StreamControl>,
     pub(crate) tracks: PublicationTracks,
     pub(crate) snapshot: TrackSnapshot,
@@ -367,6 +380,29 @@ impl Subscription {
         self.frames.poll_recv(cx)
     }
 
+    /// Receive the next timed DataChannel message on this subscription's sidecar queue.
+    pub async fn recv_data(&mut self) -> Option<TimedDataMessage> {
+        self.data_rx.recv().await
+    }
+
+    pub fn try_recv_data(&mut self) -> Result<TimedDataMessage, mpsc::error::TryRecvError> {
+        self.data_rx.try_recv()
+    }
+
+    /// Receive either a media frame (preferred) or a sidecar DataChannel message.
+    pub async fn recv_media_or_data(&mut self) -> SubscriptionEvent {
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(res) = self.frames.poll_recv(cx) {
+                return Poll::Ready(SubscriptionEvent::Media(res));
+            }
+            if let Poll::Ready(Some(msg)) = self.data_rx.poll_recv(cx) {
+                return Poll::Ready(SubscriptionEvent::Data(msg));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
     pub fn request_keyframe(&self) -> StreamCenterResult<()> {
         self.try_control(StreamControl::RequestKeyFrame)
     }
@@ -450,6 +486,13 @@ impl Subscription {
         self.registration.remove();
         self.registration.lifetime.released().await
     }
+}
+
+/// Result of waiting concurrently on media frames and sidecar DataChannel messages.
+#[derive(Debug)]
+pub enum SubscriptionEvent {
+    Media(StreamCenterResult<Option<MediaFrame>>),
+    Data(TimedDataMessage),
 }
 
 impl futures::Stream for Subscription {

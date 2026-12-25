@@ -6,7 +6,7 @@ use codec_common::video::VideoCodecCommon;
 use media_core::MediaFrame;
 use rtp_formats::{packet::RtpTrivialPacket, payload_types::RtpAudioCodec};
 use smallvec::SmallVec;
-use webrtc_proto::negotiate::whip_audio_codec;
+use webrtc_proto::negotiate::{NegotiatedVideoFec, whip_audio_codec};
 
 use super::{
     WebRtcClientEngine,
@@ -168,6 +168,21 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let more = track.has_pending();
         let wall_now = self.clock_anchor.wall_at(now);
         for mut packet in packets {
+            if !frame.video
+                && let ClientMedia::Publish(tx) = &mut self.media
+                && let Some(red) = tx.audio_red_tx.as_mut()
+            {
+                let before = red.stats().fec_bytes_tx;
+                if let Ok(wrapped) = red.wrap(&packet) {
+                    packet = wrapped;
+                    let added = red.stats().fec_bytes_tx.saturating_sub(before);
+                    if added > 0
+                        && let Some(a) = &self.negotiated.audio
+                    {
+                        self.mux_engine.record_fec_tx(a.ssrc, added);
+                    }
+                }
+            }
             let result = self
                 .attach_rtp_header_extensions(&mut packet, wall_now, rid, false)
                 .and_then(|()| self.send_rtp_packet(now, &packet, true, false));
@@ -177,6 +192,24 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     frame.all_sent &= sent;
                     if let Some(id) = maybe_id {
                         frame.units.push(id);
+                    }
+                    if sent
+                        && frame.video
+                        && let ClientMedia::Publish(tx) = &mut self.media
+                        && let Some(fec_tx) = tx.video_fec_tx.as_mut()
+                        && let Ok(Some(mut repair)) = fec_tx.on_media_packet(&packet)
+                    {
+                        let repair_len = repair.encoded_len() as u64;
+                        if self
+                            .attach_rtp_header_extensions(&mut repair, wall_now, rid, false)
+                            .is_ok()
+                            && self
+                                .send_rtp_packet(now, &repair, false, false)
+                                .is_ok_and(|(ok, _)| ok)
+                            && let Some(v) = &self.negotiated.video
+                        {
+                            self.mux_engine.record_fec_tx(v.ssrc, repair_len);
+                        }
                     }
                 }
                 Err(err) => {
@@ -244,7 +277,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let video = tx
             .layers
             .iter()
-            .any(|l| l.egress.ssrc() == pkt.header.ssrc || l.rtx_ssrc == Some(pkt.header.ssrc));
+            .any(|l| l.egress.ssrc() == pkt.header.ssrc || l.rtx_ssrc == Some(pkt.header.ssrc))
+            || matches!(
+                self.negotiated.video_fec,
+                Some(NegotiatedVideoFec::FlexFec { ssrc, .. }) if ssrc == pkt.header.ssrc
+            );
         let mid = if video {
             self.negotiated.video.as_ref().map(|v| v.mid.as_str())
         } else {

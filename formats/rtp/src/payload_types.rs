@@ -4,9 +4,9 @@ use std::{fmt, str::FromStr};
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use iana_formats::media_types::{
     AUDIO_AC3, AUDIO_MPA, AUDIO_MPEG4_GENERIC, AUDIO_OPUS, MediaTypeInfo, MediaTypeStatic,
-    SUBTYPE_AC3, SUBTYPE_AV1, SUBTYPE_H264, SUBTYPE_H265, SUBTYPE_MPA, SUBTYPE_MPEG4_GENERIC,
-    SUBTYPE_OPUS, SUBTYPE_RTX, SUBTYPE_VP8, SUBTYPE_VP9, VIDEO_AV1, VIDEO_H264, VIDEO_H265,
-    VIDEO_VP8, VIDEO_VP9,
+    SUBTYPE_AC3, SUBTYPE_AV1, SUBTYPE_FLEXFEC, SUBTYPE_H264, SUBTYPE_H265, SUBTYPE_MPA,
+    SUBTYPE_MPEG4_GENERIC, SUBTYPE_OPUS, SUBTYPE_RED, SUBTYPE_RTX, SUBTYPE_ULPFEC, SUBTYPE_VP8,
+    SUBTYPE_VP9, VIDEO_AV1, VIDEO_H264, VIDEO_H265, VIDEO_VP8, VIDEO_VP9,
 };
 
 use crate::{errors::RtpError, rtcp::payload_types::RtcpPayloadType};
@@ -33,6 +33,12 @@ pub const RTP_ENCODING_MPEG4_GENERIC: &str = SUBTYPE_MPEG4_GENERIC;
 pub const RTP_ENCODING_AAC_ALIAS: &str = "aac";
 /// RFC 4588 RTP Retransmission Payload Format IANA media subtype (`"rtx"`).
 pub const RTP_ENCODING_RTX: &str = SUBTYPE_RTX;
+/// RFC 2198 redundant encoding media subtype (`"red"`).
+pub const RTP_ENCODING_RED: &str = SUBTYPE_RED;
+/// RFC 5109 ULPFEC media subtype (`"ulpfec"`).
+pub const RTP_ENCODING_ULPFEC: &str = SUBTYPE_ULPFEC;
+/// RFC 8627 FlexFEC-03 media subtype (`"flexfec-03"`).
+pub const RTP_ENCODING_FLEXFEC: &str = SUBTYPE_FLEXFEC;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

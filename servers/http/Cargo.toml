@@ -58,6 +58,7 @@ webrtc-signaling = { workspace = true }
 ice-formats = { workspace = true }
 server-utils = { workspace = true, features = ["tcp-server", "playback", "tls-server"] }
 wire-codec = { workspace = true }
+ws-formats = { workspace = true }
 
 [dev-dependencies]
 metrics.workspace = true

@@ -395,6 +395,7 @@ impl StreamCenter {
             return;
         };
         let (frames, frame_receiver) = IngressSender::channel();
+        let data_hub = crate::events::DataChannelHub::new();
         let (signal_sender, signal_receiver) =
             mpsc::channel(self.limits.source_requests + self.limits.subscriptions_per_source + 1);
         let (publisher_control_sender, control) = mpsc::channel(64);
@@ -408,6 +409,7 @@ impl StreamCenter {
         let mut source = StreamSource::new(
             request,
             frame_receiver,
+            data_hub.clone(),
             signal_receiver,
             publisher_control_sender,
             source_obs,
@@ -440,6 +442,7 @@ impl StreamCenter {
             tracks,
             center: Arc::downgrade(&self.event_sender),
             frames,
+            data_hub,
             control,
             lifetime: ticket.lifetime.clone(),
             ticket: Arc::downgrade(&ticket),

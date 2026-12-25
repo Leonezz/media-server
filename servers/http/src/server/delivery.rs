@@ -28,12 +28,18 @@ impl Protocol {
     pub(crate) const PLAYBACK: [Self; 4] = [Self::Flv, Self::Fmp4, Self::Hls, Self::Dash];
 
     pub(super) fn from_route(route: &str) -> Option<Self> {
-        match route.split('/').nth(1)? {
+        let mut parts = route.split('/').skip(1);
+        match parts.next()? {
             "live_stream" => Some(Self::Flv),
             "fmp4" => Some(Self::Fmp4),
             "hls" => Some(Self::Hls),
             "dash" => Some(Self::Dash),
             "cmaf" => Some(Self::CmafIngest),
+            "ws" if parts.next() == Some("v1") => match parts.next()? {
+                "flv" => Some(Self::Flv),
+                "fmp4" => Some(Self::Fmp4),
+                _ => None,
+            },
             _ => None,
         }
     }

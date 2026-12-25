@@ -2,7 +2,8 @@
 use super::{
     http::{extract_header, send_http_request, send_http_request_with_headers, wait_for_session},
     peer::{
-        WHEP_OFFER, WHIP_OFFER, establish_ice_dtls_srtp_client, offer_with_fingerprint,
+        WHEP_OFFER, WHIP_OFFER, establish_ice_dtls_srtp_client, is_srtp_packet,
+        offer_with_fingerprint,
         parse_answer_ice_and_port,
     },
     services,
@@ -188,7 +189,7 @@ pub(super) async fn migrate_publisher() {
             .unwrap()
             .unwrap();
         let pkt = &rx_buf[..n];
-        if pkt.len() >= 2 && (192..=223).contains(&pkt[1]) {
+        if !is_srtp_packet(pkt) {
             continue;
         }
         let decrypted = whep_srtp.inbound.unprotect_rtp(pkt).unwrap();

@@ -10,6 +10,7 @@ const DEFAULT_MAX_NACK_AGE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, Default)]
 struct MissingSeqState {
+    detected_at: Option<Instant>,
     first_nack_at: Option<Instant>,
     last_nack_at: Option<Instant>,
     retries: u8,
@@ -31,6 +32,8 @@ pub struct LossDetector {
     max_window: u16,
     max_retries: u8,
     max_age: Duration,
+    nack_holdoff: Duration,
+    nacks_suppressed: u64,
     missing: BTreeMap<u16, MissingSeqState>,
 }
 
@@ -42,6 +45,8 @@ impl LossDetector {
             max_window: max_window.max(16),
             max_retries: DEFAULT_MAX_NACK_RETRIES,
             max_age: DEFAULT_MAX_NACK_AGE,
+            nack_holdoff: Duration::ZERO,
+            nacks_suppressed: 0,
             missing: BTreeMap::new(),
         }
     }
@@ -51,8 +56,33 @@ impl LossDetector {
         self
     }
 
+    /// Delay the initial NACK for a freshly opened gap to give FEC a chance to recover it first.
+    pub fn with_nack_holdoff(mut self, holdoff: Duration) -> Self {
+        self.nack_holdoff = holdoff;
+        self
+    }
+
+    #[inline]
+    pub fn set_nack_holdoff(&mut self, holdoff: Duration) {
+        self.nack_holdoff = holdoff;
+    }
+
+    #[inline]
+    pub fn nacks_suppressed(&self) -> u64 {
+        self.nacks_suppressed
+    }
+
     /// Record an incoming primary RTP sequence number and return `true` if a new sequence gap opened.
     pub fn on_packet_received(&mut self, seq: u16) -> bool {
+        self.on_packet_received_impl(seq, None)
+    }
+
+    /// Record an incoming primary RTP sequence number together with arrival time `now`.
+    pub fn on_packet_received_at(&mut self, seq: u16, now: Instant) -> bool {
+        self.on_packet_received_impl(seq, Some(now))
+    }
+
+    fn on_packet_received_impl(&mut self, seq: u16, now: Option<Instant>) -> bool {
         if !self.initialized {
             self.initialized = true;
             self.highest_seq = seq;
@@ -74,7 +104,10 @@ impl LossDetector {
                 for offset in 1..gap {
                     self.missing
                         .entry(self.highest_seq.wrapping_add(offset))
-                        .or_default();
+                        .or_insert(MissingSeqState {
+                            detected_at: now,
+                            ..Default::default()
+                        });
                     opened_gap = true;
                 }
             }
@@ -92,6 +125,19 @@ impl LossDetector {
     /// Returns `true` if `original_seq` was actively missing in the loss window.
     pub fn on_rtx_repaired(&mut self, original_seq: u16) -> bool {
         self.missing.remove(&original_seq).is_some()
+    }
+
+    /// Mark `seq` as recovered by FEC (RED / ULPFEC / FlexFEC).
+    /// Increments `nacks_suppressed` if recovery arrived before any NACK was emitted.
+    pub fn on_fec_repaired(&mut self, seq: u16) -> bool {
+        if let Some(state) = self.missing.remove(&seq) {
+            if state.first_nack_at.is_none() {
+                self.nacks_suppressed = self.nacks_suppressed.saturating_add(1);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn prune_old(&mut self) {
@@ -157,7 +203,14 @@ impl LossDetector {
         let mut due = Vec::new();
         for (&seq, state) in &mut self.missing {
             let ready = match state.last_nack_at {
-                None => true,
+                None => {
+                    if self.nack_holdoff.is_zero() {
+                        true
+                    } else {
+                        let detected = *state.detected_at.get_or_insert(now);
+                        now.saturating_duration_since(detected) >= self.nack_holdoff
+                    }
+                }
                 Some(prev) => {
                     state.retries < max_retries
                         && now.saturating_duration_since(prev) >= min_interval
@@ -321,5 +374,41 @@ mod tests {
         let flushed = watchdog.observe_and_poll(t0 + Duration::from_millis(165), &mut sequencer);
         assert_eq!(flushed.len(), 1);
         assert_eq!(flushed[0].header.sequence_number, 22);
+    }
+
+    #[test]
+    fn test_nack_holdoff_suppresses_nack_when_fec_recovers_in_time() {
+        let t0 = Instant::now();
+        let holdoff = Duration::from_millis(20);
+        let cooldown = Duration::from_millis(50);
+        let mut detector = LossDetector::new(128).with_nack_holdoff(holdoff);
+
+        detector.on_packet_received_at(10, t0);
+        // 11 lost, 12 arrives at t0.
+        assert!(detector.on_packet_received_at(12, t0));
+        // Inside holdoff window: no NACK emitted yet.
+        assert!(
+            detector
+                .poll_nacks_with_abandoned(t0 + Duration::from_millis(10), cooldown)
+                .nacks
+                .is_empty()
+        );
+        // FEC repairs 11 before holdoff expires -> NACK suppressed!
+        assert!(detector.on_fec_repaired(11));
+        assert_eq!(detector.nacks_suppressed(), 1);
+        assert_eq!(detector.missing_count(), 0);
+
+        // 13 lost, 14 arrives at t0 + 30ms; no FEC arrives -> NACK fires after holdoff.
+        let t1 = t0 + Duration::from_millis(30);
+        assert!(detector.on_packet_received_at(14, t1));
+        assert!(
+            detector
+                .poll_nacks_with_abandoned(t1 + Duration::from_millis(10), cooldown)
+                .nacks
+                .is_empty()
+        );
+        let out = detector.poll_nacks_with_abandoned(t1 + holdoff, cooldown);
+        assert_eq!(out.nacks.len(), 1);
+        assert_eq!(detector.nacks_suppressed(), 1);
     }
 }

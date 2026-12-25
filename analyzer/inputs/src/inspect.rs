@@ -26,14 +26,21 @@ use rtp_formats::{
 use rtsp_formats::{
     interleaved::RtspInterleavedPacket, request::RtspRequest, response::RtspResponse,
 };
-use sdp_formats::session::Sdp;
+use sdp_formats::{attributes::extension::SdpExtensionInspector, session::Sdp};
+use sframe_formats::SFramePacket;
 use stun_formats::message::Message as StunMessage;
 use tokio_util::bytes::Bytes;
 use turn_formats::channel_data::ChannelData as TurnChannelData;
-use wire_codec::{
-    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, WireInspect,
-    WireInspectWith, WireSchema,
+use webrtc_formats::{
+    dcep::{DcepMessage, PPID_DCEP},
+    sctp::{SctpChunk, SctpDataChunk, SctpPacket},
+    sdp_extension::rfc8841::WebRtcSdpInspector,
 };
+use wire_codec::{
+    InspectReport, InspectTextReader, SyntaxTree, TextCursor, TextInspect, TextInspectWith,
+    WireInspect, WireInspectWith, WireSchema,
+};
+use ws_formats::WsFrame;
 
 use crate::{
     ByteBacking, FrameKind, PayloadKind,
@@ -211,10 +218,24 @@ fn inspect_builtin(
         crate::targets::RTP_H264_PACKET => {
             from_report(&slice, RtpH264Packet::inspect_bytes(slice.clone()))
         }
+        crate::targets::RTP_RED_PACKET => {
+            inspect_rtp_with_child::<rtp_formats::codec::red::RedPacket>(&slice)
+        }
+        crate::targets::RTP_ULPFEC_PACKET => {
+            inspect_rtp_with_child::<rtp_formats::codec::ulpfec::UlpFecPacket>(&slice)
+        }
+        crate::targets::RTP_FLEXFEC_PACKET => {
+            inspect_rtp_with_child::<rtp_formats::codec::flexfec::FlexFecPacket>(&slice)
+        }
         crate::targets::RTCP_COMPOUND => from_report(
             &slice,
             RtcpCompoundPacket::inspect_bytes_with(slice.clone(), RtcpValidationMode::ReducedSize),
         ),
+        crate::targets::SCTP_PACKET => inspect_sctp_packet(&slice),
+        crate::targets::SFRAME_PACKET => {
+            from_report(&slice, SFramePacket::inspect_bytes(slice.clone()))
+        }
+        crate::targets::WS_FRAME => from_report(&slice, WsFrame::inspect_bytes(slice.clone())),
         crate::targets::STUN_MESSAGE => {
             from_report(&slice, StunMessage::inspect_bytes(slice.clone()))
         }
@@ -226,7 +247,7 @@ fn inspect_builtin(
         }
         crate::targets::RTSP_REQUEST => inspect_text_bytes::<RtspRequest>(&slice),
         crate::targets::RTSP_RESPONSE => inspect_text_bytes::<RtspResponse>(&slice),
-        crate::targets::SDP_SESSION => inspect_text_bytes::<Sdp>(&slice),
+        crate::targets::SDP_SESSION => inspect_sdp_bytes(&slice),
         crate::targets::TRICKLE_ICE_SDPFRAG => {
             inspect_text_bytes::<webrtc_formats::sdp_extension::rfc8840::TrickleIceSdpFrag>(&slice)
         }
@@ -625,6 +646,112 @@ fn transcript_tree(bytes: &[u8]) -> SyntaxTree {
         index += 1;
     }
     reader.finish(Ok::<_, std::convert::Infallible>(())).tree
+}
+
+fn inspect_rtp_with_child<T: WireInspect>(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>)
+where
+    T::Error: From<wire_codec::WireCodecError>,
+{
+    let report = RtpTrivialPacket::inspect_bytes(slice.clone());
+    let Ok(packet) = &report.parsed else {
+        return from_report(slice, report);
+    };
+    let mut tree = report.tree;
+    let Some(payload) = tree.nodes.iter().find(|node| {
+        node.parent == Some(wire_codec::NodeId(0))
+            && node.desc == RtpTrivialPacket::F.payload.descriptor()
+    }) else {
+        return (
+            slice.clone(),
+            tree,
+            Some("RTP payload node unavailable".into()),
+        );
+    };
+    let parent = payload.id;
+    let byte_shift = payload.span.start.byte;
+    let (child, error) = trace(T::inspect_bytes(packet.payload.clone()));
+    if let Err(err) = tree.try_graft(
+        parent,
+        wire_codec::Graft::Selected {
+            tree: &child,
+            roots: &[wire_codec::NodeId(0)],
+            byte_shift,
+        },
+    ) {
+        tree.output_budget_exhausted = true;
+        return (slice.clone(), tree, Some(err.to_string()));
+    }
+    (slice.clone(), tree, error)
+}
+
+fn inspect_sctp_packet(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
+    let report = SctpPacket::inspect_bytes(slice.clone());
+    let Ok(pkt) = &report.parsed else {
+        return from_report(slice, report);
+    };
+    let mut tree = report.tree;
+    let mut first_err = None;
+    let user_data_nodes: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|n| n.desc == SctpDataChunk::F.user_data.descriptor())
+        .map(|n| (n.id, n.span.start.byte))
+        .collect();
+    let mut data_idx = 0usize;
+    for chunk in &pkt.chunks {
+        if let SctpChunk::Data(data) = chunk {
+            if let Some(&(parent, byte_shift)) = user_data_nodes.get(data_idx)
+                && data.ppid == PPID_DCEP
+            {
+                let (child, err) = trace(DcepMessage::inspect_bytes(data.user_data.clone()));
+                if let Err(graft_err) = tree.try_graft(
+                    parent,
+                    wire_codec::Graft::Selected {
+                        tree: &child,
+                        roots: &[wire_codec::NodeId(0)],
+                        byte_shift,
+                    },
+                ) {
+                    tree.output_budget_exhausted = true;
+                    first_err = first_err.or_else(|| Some(graft_err.to_string()));
+                } else {
+                    first_err = first_err.or(err);
+                }
+            }
+            data_idx += 1;
+        }
+    }
+    (slice.clone(), tree, first_err)
+}
+
+struct CombinedSdpInspector;
+
+impl SdpExtensionInspector for CombinedSdpInspector {
+    fn inspect_extension_attr<'a>(
+        &self,
+        name: &'a str,
+        value: Option<&'a str>,
+        c: &mut InspectTextReader<'a>,
+    ) {
+        WebRtcSdpInspector.inspect_extension_attr(name, value, c);
+    }
+
+    fn inspect_fmtp_params<'a>(
+        &self,
+        fmt: u8,
+        encoding_name: Option<&str>,
+        params: &'a str,
+        c: &mut InspectTextReader<'a>,
+    ) -> bool {
+        rtp_formats::codec::RtpFmtpSdpInspector.inspect_fmtp_params(fmt, encoding_name, params, c)
+    }
+}
+
+fn inspect_sdp_bytes(buf: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
+    match std::str::from_utf8(buf) {
+        Ok(text) => from_report(buf, Sdp::inspect_text_with(text, &CombinedSdpInspector)),
+        Err(err) => (buf.clone(), SyntaxTree::default(), Some(err.to_string())),
+    }
 }
 
 fn inspect_text_bytes<T: TextInspect>(buf: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
@@ -1095,6 +1222,188 @@ mod tests {
             wvtt_view.tree.nodes.iter().any(|n| n.name() == "payload"),
             "expected payload node in WebVttSample"
         );
+    }
+
+    #[test]
+    fn inspects_sctp_dcep_sframe_ws_sdp_and_flexfec_trees() {
+        use rtp_formats::{
+            codec::flexfec::generate_flexfec,
+            header::{PayloadType, RtpHeaderBuilder},
+        };
+        use webrtc_formats::{
+            dcep::{DataChannelOpen, DcepChannelType},
+            sctp::SctpInitChunk,
+        };
+        use wire_codec::{BitHit, BitPos, WireEncode};
+
+        let make_session = |bytes: Bytes| {
+            crate::Inputs::from_assembled(
+                crate::ByteSource::from_bytes("ext_test.bin", bytes),
+                crate::InputFormat::UNKNOWN,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        let inspect = |target, label, bytes: Bytes| {
+            let range = 0..bytes.len();
+            let sess = make_session(bytes);
+            inspect_target_bytes(
+                &sess,
+                target,
+                label,
+                ByteBacking::StreamSlice {
+                    outer_range: range.clone(),
+                    layer_range: range,
+                },
+                None,
+            )
+            .unwrap()
+        };
+
+        // SCTP + grafted DCEP Open
+        let open_bytes = DcepMessage::Open(DataChannelOpen {
+            channel_type: DcepChannelType::Reliable,
+            priority: 256,
+            reliability_parameter: 0,
+            label: "meta".into(),
+            protocol: "json".into(),
+        })
+        .encode_to_bytes()
+        .unwrap();
+        let sctp_raw = SctpPacket {
+            src_port: 5000,
+            dst_port: 5000,
+            verification_tag: 0x1122_3344,
+            checksum: 0,
+            chunks: vec![SctpChunk::Data(SctpDataChunk {
+                unordered: false,
+                beginning: true,
+                ending: true,
+                tsn: 1,
+                stream_id: 0,
+                stream_seq: 0,
+                ppid: PPID_DCEP,
+                user_data: open_bytes,
+            })],
+        }
+        .encode_with_checksum()
+        .unwrap();
+        let sctp_view = inspect(crate::targets::SCTP_PACKET, "sctp", sctp_raw);
+        assert_eq!(sctp_view.error_message, None);
+        assert!(
+            sctp_view
+                .tree
+                .nodes
+                .iter()
+                .any(|n| n.name() == "open" || n.name() == "label")
+        );
+
+        // SCTP INIT cookie redaction check
+        let init_raw = SctpPacket {
+            src_port: 5000,
+            dst_port: 5000,
+            verification_tag: 0,
+            checksum: 0,
+            chunks: vec![SctpChunk::Init(SctpInitChunk {
+                initiate_tag: 7,
+                a_rwnd: 65535,
+                num_outbound_streams: 16,
+                num_inbound_streams: 16,
+                initial_tsn: 42,
+                params: vec![webrtc_formats::sctp::SctpInitParam::StateCookie(
+                    webrtc_formats::sctp::RedactedCookie(Bytes::from_static(
+                        b"SUPER_SECRET_COOKIE",
+                    )),
+                )],
+            })],
+        }
+        .encode_with_checksum()
+        .unwrap();
+        let init_view = inspect(crate::targets::SCTP_PACKET, "sctp-init", init_raw);
+        assert!(!format!("{:?}", init_view.tree).contains("SUPER_SECRET_COOKIE"));
+
+        // SFrame packet inspect + header bit spans
+        let sframe_raw = Bytes::from_static(&[0x92, 0x01, 0x02, 0xDE, 0xAD, 0xBE, 0xEF]);
+        let sf_view = inspect(crate::targets::SFRAME_PACKET, "sframe", sframe_raw);
+        assert_eq!(sf_view.error_message, None);
+        assert!(
+            sf_view
+                .tree
+                .find_by_path("config_byte.x_extended_kid")
+                .is_some()
+        );
+
+        // WS frame mask key redaction + bit hit
+        let ws_raw = WsFrame::new(
+            true,
+            ws_formats::WsOpcode::Binary,
+            Bytes::from_static(b"FLV"),
+            Some([0x12, 0x34, 0x56, 0x78]),
+        )
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+        let ws_view = inspect(crate::targets::WS_FRAME, "ws", ws_raw);
+        assert_eq!(ws_view.error_message, None);
+        assert!(!format!("{:?}", ws_view.tree).contains("12345678"));
+        let fin_id = ws_view.tree.find_by_path("header.byte0.fin").unwrap().id;
+        assert_eq!(
+            ws_view.tree.node_at_bit(BitPos::from_total_bits(0, 0)),
+            BitHit::Node(fin_id)
+        );
+
+        // Combined SDP inspector expands both RFC 8841 sctp-port and flexfec-03 fmtp.
+        let sdp = concat!(
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 118\r\nc=IN IP4 0.0.0.0\r\n",
+            "a=rtpmap:96 H264/90000\r\na=rtpmap:118 flexfec-03/90000\r\n",
+            "a=fmtp:118 repair-window=200000\r\n",
+            "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n",
+            "a=sctp-port:5000\r\na=max-message-size:65536\r\n",
+        );
+        let sdp_view = inspect(
+            crate::targets::SDP_SESSION,
+            "sdp",
+            Bytes::from_static(sdp.as_bytes()),
+        );
+        assert_eq!(sdp_view.error_message, None);
+        let sdp_names: Vec<&str> = sdp_view
+            .tree
+            .preorder_ids()
+            .into_iter()
+            .filter_map(|id| sdp_view.tree.get(id).map(|n| n.name()))
+            .collect();
+        assert!(sdp_names.contains(&"sdp_sctp_port"), "{sdp_names:?}");
+        assert!(sdp_names.contains(&"repair_window_us"), "{sdp_names:?}");
+
+        // RTP + grafted FlexFEC-03
+        let p0 = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(PayloadType::try_from(96).unwrap())
+                .sequence_number(10)
+                .timestamp(90_000)
+                .ssrc(0x5555)
+                .build(),
+            Bytes::from_static(b"hello"),
+        );
+        let fec = generate_flexfec(0x5555, &[&p0]).unwrap();
+        let fec_rtp = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(PayloadType::try_from(118).unwrap())
+                .sequence_number(1)
+                .timestamp(90_000)
+                .ssrc(0x6666)
+                .build(),
+            fec.encode_to_bytes().unwrap(),
+        )
+        .encode_to_bytes()
+        .unwrap();
+        let fec_view = inspect(crate::targets::RTP_FLEXFEC_PACKET, "flexfec", fec_rtp);
+        assert_eq!(fec_view.error_message, None);
+        assert!(fec_view.tree.nodes.iter().any(|n| n.name() == "sn_base"));
     }
 }
 

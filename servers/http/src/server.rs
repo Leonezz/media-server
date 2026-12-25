@@ -78,6 +78,15 @@ impl Capacity {
         self.streams.available_permits()
     }
 }
+/// Transferred into a `101 Switching Protocols` response extension so `limit_request`
+/// hands ownership of the acquired semaphore permit to the upgraded WebSocket task.
+#[derive(Clone)]
+pub(crate) struct UpgradePermitSender(
+    pub  Arc<
+        std::sync::Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::OwnedSemaphorePermit>>>,
+    >,
+);
+
 async fn limit_request(
     axum::extract::State(capacity): axum::extract::State<Capacity>,
     mut req: axum::extract::Request,
@@ -103,6 +112,7 @@ async fn limit_request(
     }
     let lane = match (req.method(), route) {
         (&Method::GET, "/debug/pprof/profile") => capacity.profile,
+        (&Method::GET, "/webrtc/v1/resource/{session_id}/ws") => capacity.control,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}/layer") => capacity.control,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}" | "/rest/v1/relays/{id}")
         | (&Method::POST, "/rest/v1/relays/{id}/stop") => capacity.delete,
@@ -124,7 +134,7 @@ async fn limit_request(
     // Cancel below media_response so that a shutdown before headers is still
     // one HTTP result. Use the same listener signal while streaming the body.
     let shutdown = req.extensions().get::<CancellationToken>().cloned();
-    let response = if let Some(stop) = &shutdown {
+    let mut response = if let Some(stop) = &shutdown {
         // Use the same decision as the responder even if shutdown drops
         // the request future while a dispatcher is starting a mutation.
         let decision = (route.starts_with("/webrtc/v1/resource/")
@@ -167,6 +177,15 @@ async fn limit_request(
     } else {
         next.run(req).await
     };
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(UpgradePermitSender(slot)) = response.extensions_mut().remove()
+            && let Ok(mut guard) = slot.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(lease);
+        }
+        return Ok(response);
+    }
     if !streaming
         || !response.status().is_success()
         || response.body().size_hint().exact().is_some()
@@ -455,7 +474,9 @@ impl HttpServer {
                 "/live_stream/v1/{app}/{stream}",
                 get(routes::httpflv::serve),
             )
+            .route("/ws/v1/flv/{app}/{stream}", get(routes::ws::serve_flv))
             .route("/fmp4/v1/{app}/{stream}", get(routes::httpfmp4::serve_pull))
+            .route("/ws/v1/fmp4/{app}/{stream}", get(routes::ws::serve_fmp4))
             .route(
                 "/cmaf/v1/{app}/{stream}",
                 post(routes::cmaf::serve_ingest).put(routes::cmaf::serve_ingest),
@@ -507,6 +528,10 @@ impl HttpServer {
                 .route(
                     "/webrtc/v1/resource/{session_id}/layer",
                     patch(routes::whep::select_layer).delete(routes::whep::reset_layer),
+                )
+                .route(
+                    "/webrtc/v1/resource/{session_id}/ws",
+                    get(routes::ws::serve_webrtc_ws),
                 )
         } else {
             router
@@ -638,7 +663,8 @@ impl HttpServer {
                     .timer(TokioTimer::new())
                     .header_read_timeout(Duration::from_secs(10))
                     .max_buf_size(64 * 1024)
-                    .serve_connection(TokioIo::new(socket), service);
+                    .serve_connection(TokioIo::new(socket), service)
+                    .with_upgrades();
                 tokio::pin!(conn);
                 tokio::select! {
                     result = &mut conn => result,
@@ -795,7 +821,9 @@ async fn media_response(
     if let Some(request) = signaling {
         request.on_status(resp.status());
     }
-    if let Some(request) = pending {
+    if let Some(request) = pending
+        && resp.status() != StatusCode::SWITCHING_PROTOCOLS
+    {
         resp = span.in_scope(|| egress::observe_response(resp, request, started, shutdown));
     }
     resp

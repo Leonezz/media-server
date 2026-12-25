@@ -86,6 +86,8 @@ pub enum MoqFormatError {
     InvalidCatalogJson(#[from] serde_json::Error),
     #[error("unsupported MSF catalog version {0}")]
     CatalogVersion(u32),
+    #[error("unsupported SFrame cipher suite {0:#06x}")]
+    UnsupportedSFrameCipherSuite(u16),
     #[error("deltaUpdate flag must be true")]
     NotDelta,
     #[error("missing MSF track for {action} at index {index}")]
@@ -170,6 +172,9 @@ impl Diagnostic for MoqFormatError {
                 reason!("moq.catalog_json", line = e.line(), column = e.column())
             }
             Self::CatalogVersion(version) => reason!("moq.catalog_version", version = *version),
+            Self::UnsupportedSFrameCipherSuite(id) => {
+                reason!("moq.sframe_cipher_suite", cipher_suite = *id)
+            }
             Self::NotDelta => reason!("moq.not_delta"),
             Self::MissingTrack { action, index } => {
                 reason!("moq.missing_track", action = *action, index = *index)

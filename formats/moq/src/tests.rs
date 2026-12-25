@@ -11,8 +11,8 @@ use crate::{
     errors::MoqFormatError,
     loc::{AudioLevel, LocHeaderView, LocProperty, VideoFrameMarking},
     msf::{
-        MsfCatalog, MsfCatalogDelta, MsfCatalogDocument, MsfPackaging, MsfStreamMapping, MsfTrack,
-        MsfTrackClone, MsfTrackRemoveRef, MsfTrackRole,
+        MsfCatalog, MsfCatalogDelta, MsfCatalogDocument, MsfPackaging, MsfSFrameConfig,
+        MsfStreamMapping, MsfTrack, MsfTrackClone, MsfTrackRemoveRef, MsfTrackRole,
     },
     primitives::{
         FullTrackName, GroupId, Location, ObjectId, PublisherPriority, RequestId, SubgroupId,
@@ -414,6 +414,10 @@ fn test_msf_catalog_snapshot_and_delta_evolution() {
                 samplerate: None,
                 channel_config: None,
                 init_data: None,
+                sframe: Some(MsfSFrameConfig {
+                    cipher_suite: 0x0001,
+                    key_id: 7,
+                }),
                 render_group: Some(1),
                 alt_group: Some(1),
                 depends: vec![],
@@ -455,6 +459,7 @@ fn test_msf_catalog_snapshot_and_delta_evolution() {
             samplerate: Some(48_000),
             channel_config: Some("2".to_owned()),
             init_data: None,
+            sframe: None,
             render_group: Some(1),
             alt_group: None,
             depends: vec![],
@@ -496,6 +501,18 @@ fn test_msf_catalog_snapshot_and_delta_evolution() {
         })
         .unwrap();
     assert_eq!(parsed.tracks.len(), 2);
+
+    // Reject unsupported SFrame cipher suite IDs on catalog parse.
+    let mut bad = snap;
+    bad.tracks[0].sframe = Some(MsfSFrameConfig {
+        cipher_suite: 0x0099,
+        key_id: 1,
+    });
+    let bad_json = MsfCatalogDocument::Snapshot(bad).to_json_vec().unwrap();
+    assert!(matches!(
+        MsfCatalogDocument::from_json_slice(&bad_json),
+        Err(MoqFormatError::UnsupportedSFrameCipherSuite(0x0099))
+    ));
 }
 
 #[test]

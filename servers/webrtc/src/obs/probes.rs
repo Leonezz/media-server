@@ -603,6 +603,35 @@ impl WebRtcSessionObs {
         }
     }
 
+    #[inline]
+    pub fn on_fec_recovered(&self, count: u64) {
+        if count > 0 {
+            observability::counter!("yams_webrtc_fec_recovered_packets_total").increment(count);
+        }
+    }
+
+    #[inline]
+    pub fn on_dtls_version(&self, version: &'static str) {
+        observability::counter!("yams_webrtc_dtls_established_total", "version" => version)
+            .increment(1);
+    }
+
+    #[inline]
+    pub fn on_datachannel_rx(&self, bytes: usize) {
+        observability::counter!("yams_webrtc_datachannel_messages_total", "direction" => "rx")
+            .increment(1);
+        observability::counter!("yams_webrtc_datachannel_bytes_total", "direction" => "rx")
+            .increment(bytes as u64);
+    }
+
+    #[inline]
+    pub fn on_datachannel_tx(&self, bytes: usize) {
+        observability::counter!("yams_webrtc_datachannel_messages_total", "direction" => "tx")
+            .increment(1);
+        observability::counter!("yams_webrtc_datachannel_bytes_total", "direction" => "tx")
+            .increment(bytes as u64);
+    }
+
     pub fn on_pli_rx(&mut self, now: Instant, media_ssrc: u32) {
         observability::counter!(
             "yams.webrtc.rtcp_feedback_total",

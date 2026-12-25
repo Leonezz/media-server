@@ -8,6 +8,7 @@ use client_utils::{
 use rtp_adapter::engine::RtpIngestOutput;
 use rtp_formats::{header::decode_transport_wide_cc, packet::RtpTrivialPacket};
 use rtp_session::mux::InboundRtxResult;
+use webrtc_proto::negotiate::NegotiatedVideoFec;
 
 use super::{
     WebRtcClientEngine, WebRtcClientEvent,
@@ -158,30 +159,121 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             return Ok(());
         }
 
+        let pt = rtp_pkt.header.payload_type();
+
+        // Handle inbound FlexFEC-03 parity packets.
+        if let Some(NegotiatedVideoFec::FlexFec { payload_type, .. }) = self.negotiated.video_fec
+            && pt == payload_type
+            && let (Some(v), Some(video)) = (&self.negotiated.video, &mut rx.video)
+            && let Some(fec_rx) = video.fec_rx.as_mut()
+            && let Ok(recovered) = fec_rx.on_flexfec_packet(&rtp_pkt)
+        {
+            self.mux_engine
+                .record_fec_rx(v.ssrc, rtp_pkt.encoded_len() as u64, 0);
+            for rec in recovered {
+                self.mux_engine.mark_fec_repaired(
+                    v.ssrc,
+                    rec.header.ssrc,
+                    rec.header.sequence_number,
+                );
+                let out = video.ingest.push_rtp(now, rec)?;
+                video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+            }
+            return Ok(());
+        }
+
+        // Handle inbound video RED/ULPFEC encapsulation.
+        let mut video_recovered = Vec::new();
+        let rtp_pkt = if let Some(NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }) =
+            self.negotiated.video_fec
+            && pt == red_pt
+            && let (Some(v), Some(video)) = (&self.negotiated.video, &mut rx.video)
+            && let Some(fec_rx) = video.fec_rx.as_mut()
+        {
+            let Ok((primary, recovered)) = fec_rx.on_red_packet(&rtp_pkt, Some(ulpfec_pt)) else {
+                return Ok(());
+            };
+            video_recovered = recovered;
+            let Some(primary) = primary else {
+                self.mux_engine
+                    .record_fec_rx(v.ssrc, rtp_pkt.encoded_len() as u64, 0);
+                for rec in video_recovered {
+                    self.mux_engine.mark_fec_repaired(
+                        v.ssrc,
+                        rec.header.ssrc,
+                        rec.header.sequence_number,
+                    );
+                    let out = video.ingest.push_rtp(now, rec)?;
+                    video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+                }
+                return Ok(());
+            };
+            primary
+        } else {
+            rtp_pkt
+        };
+
+        // Handle inbound audio/red redundancy.
+        if let Some(af) = self.negotiated.audio_fec
+            && rtp_pkt.header.payload_type() == af.red_pt
+            && let (Some(a), Some(audio)) = (&self.negotiated.audio, &mut rx.audio)
+            && let Some(fec_rx) = audio.fec_rx.as_mut()
+        {
+            let Ok((primary, recovered)) = fec_rx.on_red_packet(&rtp_pkt, None) else {
+                return Ok(());
+            };
+            for rec in recovered {
+                self.mux_engine
+                    .record_fec_rx(a.ssrc, rec.payload.len() as u64, 1);
+                let out = audio.ingest.push_rtp(now, rec)?;
+                audio.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+            }
+            if let Some(prim) = primary {
+                audio.remote_ssrc = Some(prim.header.ssrc);
+                self.mux_engine
+                    .record_remote_rtp_for_receiver(a.ssrc, &prim, now);
+                let out = audio.ingest.push_rtp(now, prim)?;
+                audio.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+            }
+            return Ok(());
+        }
+
         let remote = rtp_pkt.header.ssrc;
         let pt = rtp_pkt.header.payload_type();
-        let (local_ssrc, is_video) = if let (Some(v), Some(video)) =
+        let (local_ssrc, is_video, need_keyframe) = if let (Some(v), Some(video)) =
             (&self.negotiated.video, &mut rx.video)
             && pt == v.payload_type
         {
             let local = v.ssrc;
-            if video.remote_ssrc != Some(remote) {
+            let need_keyframe = if video.remote_ssrc != Some(remote) {
                 video.remote_ssrc = Some(remote);
                 if !self.mux_engine.has_track(remote) {
                     self.mux_engine
                         .add_track(remote, u64::from(v.clock_rate), 2_000_000, None, 1);
+                    if self.negotiated.video_fec.is_some() {
+                        self.mux_engine
+                            .set_nack_holdoff(remote, std::time::Duration::from_millis(15));
+                    }
                 }
-                self.request_initial_keyframe(now);
+                true
+            } else {
+                false
+            };
+            if let Some(fec_rx) = video.fec_rx.as_mut() {
+                video_recovered.extend(fec_rx.on_media_packet(&rtp_pkt));
             }
-            (local, true)
+            (local, true, need_keyframe)
         } else if let (Some(a), Some(audio)) = (&self.negotiated.audio, &mut rx.audio)
             && pt == a.payload_type
         {
             audio.remote_ssrc = Some(remote);
-            (a.ssrc, false)
+            (a.ssrc, false, false)
         } else {
             return Ok(());
         };
+        if need_keyframe {
+            self.request_initial_keyframe(now);
+        }
 
         self.mux_engine
             .record_remote_rtp_for_receiver(local_ssrc, &rtp_pkt, now);
@@ -204,6 +296,15 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             self.maybe_send_video_nack(now)?;
         }
         if let Some(track) = self.media.receive_track(is_video) {
+            for rec in video_recovered {
+                self.mux_engine.mark_fec_repaired(
+                    local_ssrc,
+                    rec.header.ssrc,
+                    rec.header.sequence_number,
+                );
+                let out = track.ingest.push_rtp(now, rec)?;
+                track.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+            }
             let out = track.ingest.push_rtp(now, rtp_pkt)?;
             track.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
         }

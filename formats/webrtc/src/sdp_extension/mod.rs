@@ -6,6 +6,7 @@ pub mod rfc8285;
 pub mod rfc8445;
 pub mod rfc8830;
 pub mod rfc8840;
+pub mod rfc8841;
 pub mod rfc8843;
 pub mod rfc8851;
 pub mod rfc8853;

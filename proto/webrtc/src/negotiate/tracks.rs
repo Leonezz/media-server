@@ -188,3 +188,18 @@ pub(super) fn extract_media_ssrcs(media: &SDPMediaDescription) -> (Option<u32>, 
         .map(|s| s.id);
     (first_ssrc, None)
 }
+
+pub(super) fn extract_fec_fr_ssrc(
+    media: &SDPMediaDescription,
+    primary_ssrc: Option<u32>,
+) -> Option<u32> {
+    media.attributes.iter().find_map(|attr| {
+        let group = SsrcGroup::try_from_attr(attr).ok()?;
+        if group.semantics == SsrcGroupSemantics::FecFr && group.ssrcs.len() == 2 {
+            let matches_primary = primary_ssrc.is_none_or(|p| p == group.ssrcs[0]);
+            matches_primary.then_some(group.ssrcs[1])
+        } else {
+            None
+        }
+    })
+}

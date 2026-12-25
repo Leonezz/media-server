@@ -104,7 +104,7 @@ pub(super) async fn establish_ice_dtls_srtp_client(
         server_pwd.as_bytes()
     ));
 
-    // 2. DTLS 1.2 client handshake
+    // 2. DTLS client handshake (auto-negotiates DTLS 1.3)
     let mut dtls = DtlsSession::new_client(client_cert.dtls_cert, Instant::now()).unwrap();
     let first = dtls.handle_timeout(Instant::now()).unwrap();
     for pkt in first.outgoing_packets {
@@ -132,4 +132,22 @@ pub(super) async fn establish_ice_dtls_srtp_client(
     let (km, profile) = srtp_keys.expect("client exported SRTP keys");
     let srtp = webrtc_server::srtp::from_dimpl_dtls_keying_material(&km, profile, false).unwrap();
     (sock, srtp)
+}
+
+pub(super) fn is_srtp_packet(raw: &[u8]) -> bool {
+    raw.len() >= 2
+        && matches!(
+            webrtc_server::demux::demux_packet(raw),
+            webrtc_server::demux::DemuxKind::RtpOrRtcp
+        )
+        && !(192..=223).contains(&raw[1])
+}
+
+pub(super) fn is_srtcp_packet(raw: &[u8]) -> bool {
+    raw.len() >= 2
+        && matches!(
+            webrtc_server::demux::demux_packet(raw),
+            webrtc_server::demux::DemuxKind::RtpOrRtcp
+        )
+        && (192..=223).contains(&raw[1])
 }

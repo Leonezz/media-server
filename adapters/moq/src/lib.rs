@@ -586,6 +586,7 @@ mod tests {
                 samplerate: None,
                 channel_config: None,
                 init_data: None,
+                sframe: None,
                 render_group: Some(1),
                 alt_group: None,
                 depends: vec![],

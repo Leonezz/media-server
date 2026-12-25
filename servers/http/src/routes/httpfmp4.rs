@@ -11,8 +11,13 @@ use super::media::{Fmp4, live_response};
 pub(crate) async fn serve_pull(
     State(ctx): State<HttpServerContext>,
     shutdown: Option<Extension<CancellationToken>>,
-    Fmp4(request): Fmp4,
+    fmp4: Fmp4,
+    req: axum::extract::Request,
 ) -> HttpServerResult<Response> {
+    if super::ws::is_ws_upgrade_request(req.headers()) {
+        return super::ws::serve_fmp4(State(ctx), shutdown, fmp4, req).await;
+    }
+    let Fmp4(request) = fmp4;
     let shutdown = shutdown.map(|Extension(stop)| stop);
     let session = HttpFmp4Session::new(ctx.httpfmp4_config, ctx.stream_center, request)
         .with_playback(ctx.playback)

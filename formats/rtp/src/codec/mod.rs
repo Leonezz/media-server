@@ -1,5 +1,6 @@
 #[cfg(feature = "codecs")]
 pub mod av1;
+pub mod flexfec;
 #[cfg(feature = "codecs")]
 mod fmtp;
 #[cfg(feature = "codecs")]
@@ -16,7 +17,9 @@ pub mod mp2t;
 pub mod mpeg4_generic;
 #[cfg(feature = "codecs")]
 pub mod opus;
+pub mod red;
 pub mod rtx;
+pub mod ulpfec;
 #[cfg(feature = "codecs")]
 pub mod vp8;
 #[cfg(feature = "codecs")]

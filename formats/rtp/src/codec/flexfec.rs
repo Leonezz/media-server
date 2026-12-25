@@ -1,0 +1,598 @@
+//! RFC 8627 `flexfec-03` wire syntax, `WireInspect`, `fmtp`, XOR generation, and recovery.
+
+use std::{fmt, str::FromStr};
+
+use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect,
+    WireDecode, WireEncode, WireInspect, WireSchema,
+};
+
+use super::fmtp_syntax::pairs;
+use crate::{errors::RtpError, packet::RtpTrivialPacket};
+
+/// Parsed RFC 8627 §5.1 `a=fmtp:<pt> repair-window=<microseconds>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "flexfec_fmtp")]
+pub struct FlexFecFmtp {
+    pub repair_window_us: u64,
+}
+
+impl TextInspect for FlexFecFmtp {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let mut repair_window_us: Option<u64> = None;
+        pairs(cursor, |c, pair| {
+            if !pair.has_equals {
+                return Ok(());
+            }
+            if pair.key.eq_ignore_ascii_case("repair-window") {
+                let val = c.try_map_str(Self::F.repair_window_us, pair.value, |s| {
+                    let n: u64 = s
+                        .parse()
+                        .map_err(|_| RtpError::FecPacket("invalid FlexFEC repair-window"))?;
+                    if n == 0 {
+                        return Err(RtpError::FecPacket(
+                            "FlexFEC repair-window must be non-zero",
+                        ));
+                    }
+                    Ok(n)
+                })?;
+                repair_window_us = Some(val);
+            } else {
+                pair.unknown(c);
+            }
+            Ok::<_, RtpError>(())
+        })?;
+        let repair_window_us = repair_window_us.ok_or(RtpError::FecPacket(
+            "missing FlexFEC repair-window parameter",
+        ))?;
+        Ok(Self { repair_window_us })
+    }
+}
+
+impl FromStr for FlexFecFmtp {
+    type Err = RtpError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_text(s)
+    }
+}
+
+impl fmt::Display for FlexFecFmtp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "repair-window={}", self.repair_window_us)
+    }
+}
+
+/// RFC 8627 §4.2.2 packet mask (`F=0` flexible cascaded 15/46/109-bit mask, `F=1` 2D grid).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlexFecMask {
+    Flexible {
+        sn_base: u16,
+        mask_bits: u128,
+        bit_len: u8,
+    },
+    Grid {
+        sn_base: u16,
+        m_columns: u8,
+        n_rows: u8,
+    },
+}
+
+impl FlexFecMask {
+    pub fn protected_sequences(&self) -> Vec<u16> {
+        match *self {
+            Self::Flexible {
+                sn_base,
+                mask_bits,
+                bit_len,
+            } => {
+                let mut out = Vec::new();
+                for i in 0..u32::from(bit_len) {
+                    if (mask_bits >> (u32::from(bit_len) - 1 - i)) & 1 == 1 {
+                        out.push(sn_base.wrapping_add(i as u16));
+                    }
+                }
+                out
+            }
+            Self::Grid {
+                sn_base,
+                m_columns,
+                n_rows,
+            } => {
+                let cols = u16::from(m_columns).max(1);
+                let rows = u16::from(n_rows).max(1);
+                let mut out = Vec::with_capacity(usize::from(cols) * usize::from(rows));
+                for r in 0..rows {
+                    for c in 0..cols {
+                        out.push(sn_base.wrapping_add(r * cols + c));
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "flexfec_packet")]
+#[wire_scope(header_flags)]
+#[wire_scope(mask)]
+#[wire_scope(mask_word)]
+#[wire_transient(reserved_24)]
+#[wire_transient(sn_base)]
+#[wire_transient(m_columns)]
+#[wire_transient(n_rows)]
+#[wire_transient(k_bit)]
+#[wire_transient(mask_bits, hex)]
+pub struct FlexFecPacket {
+    pub r_bit: bool,
+    pub f_bit: bool,
+    pub p_recovery: bool,
+    pub x_recovery: bool,
+    pub cc_recovery: u8,
+    pub m_recovery: bool,
+    pub pt_recovery: u8,
+    pub length_recovery: u16,
+    #[wire(hex)]
+    pub ts_recovery: u32,
+    pub ssrc_count: u8,
+    #[wire(hex)]
+    pub protected_ssrc: u32,
+    #[wire(skip)]
+    pub mask: FlexFecMask,
+    pub repair_payload: Bytes,
+}
+
+impl FlexFecPacket {
+    pub fn protected_sequences(&self) -> Vec<u16> {
+        self.mask.protected_sequences()
+    }
+
+    pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, RtpError> {
+        let (r_bit, f_bit, p_recovery, x_recovery, cc_recovery, m_recovery, pt_recovery) =
+            cursor.msb_fields::<2, _, _, _, _>(Self::F.header_flags, |bc| {
+                let r = bc.bit(Self::F.r_bit)?;
+                if r {
+                    return Err(RtpError::FecPacket(
+                        "FlexFEC retransmission R bit must be 0",
+                    ));
+                }
+                let f = bc.bit(Self::F.f_bit)?;
+                let p = bc.bit(Self::F.p_recovery)?;
+                let x = bc.bit(Self::F.x_recovery)?;
+                let cc = bc.u8_bits(Self::F.cc_recovery, 4)?;
+                let m = bc.bit(Self::F.m_recovery)?;
+                let pt = bc.u8_bits(Self::F.pt_recovery, 7)?;
+                Ok::<_, RtpError>((r, f, p, x, cc, m, pt))
+            })?;
+        let length_recovery = cursor.u16_be(Self::F.length_recovery)?;
+        let ts_recovery = cursor.u32_be(Self::F.ts_recovery)?;
+        let ssrc_count = cursor.try_map_u8(Self::F.ssrc_count, |n| {
+            if n != 1 {
+                Err(RtpError::FecPacket("FlexFEC ssrc_count must be 1"))
+            } else {
+                Ok(n)
+            }
+        })?;
+        cursor.try_map_bytes(Self::F.reserved_24, 3, |b| {
+            if b[0] != 0 || b[1] != 0 || b[2] != 0 {
+                Err(RtpError::FecPacket("FlexFEC reserved 24 bits must be 0"))
+            } else {
+                Ok(())
+            }
+        })?;
+        let protected_ssrc = cursor.u32_be(Self::F.protected_ssrc)?;
+        let mask = cursor.scope(Self::F.mask, |mc| {
+            let sn_base = mc.u16_be(Self::F.sn_base)?;
+            if f_bit {
+                let m_columns = mc.u8(Self::F.m_columns)?;
+                let n_rows = mc.u8(Self::F.n_rows)?;
+                Ok::<_, RtpError>(FlexFecMask::Grid {
+                    sn_base,
+                    m_columns,
+                    n_rows,
+                })
+            } else {
+                let (k0, m0) = mc.msb_fields::<2, _, _, _, _>(Self::F.mask_word, |bc| {
+                    let k = bc.bit(Self::F.k_bit)?;
+                    let bits = bc.u16_bits(Self::F.mask_bits, 15)?;
+                    Ok::<_, RtpError>((k, bits))
+                })?;
+                if !k0 {
+                    Ok(FlexFecMask::Flexible {
+                        sn_base,
+                        mask_bits: u128::from(m0),
+                        bit_len: 15,
+                    })
+                } else {
+                    let (k1, m1) = mc.msb_fields::<4, _, _, _, _>(Self::F.mask_word, |bc| {
+                        let k = bc.bit(Self::F.k_bit)?;
+                        let bits = bc.u32_bits(Self::F.mask_bits, 31)?;
+                        Ok::<_, RtpError>((k, bits))
+                    })?;
+                    if !k1 {
+                        let combined = (u128::from(m0) << 31) | u128::from(m1);
+                        Ok(FlexFecMask::Flexible {
+                            sn_base,
+                            mask_bits: combined,
+                            bit_len: 46,
+                        })
+                    } else {
+                        let (k2, m2) = mc.msb_fields::<8, _, _, _, _>(Self::F.mask_word, |bc| {
+                            let k = bc.bit(Self::F.k_bit)?;
+                            let bits = bc.bits(Self::F.mask_bits, 63)?;
+                            Ok::<_, RtpError>((k, bits))
+                        })?;
+                        if k2 {
+                            return Err(RtpError::FecPacket("FlexFEC mask exceeds 109 bits"));
+                        }
+                        let combined =
+                            (u128::from(m0) << 94) | (u128::from(m1) << 63) | u128::from(m2);
+                        Ok(FlexFecMask::Flexible {
+                            sn_base,
+                            mask_bits: combined,
+                            bit_len: 109,
+                        })
+                    }
+                }
+            }
+        })?;
+        let rem = cursor.remaining();
+        let repair_payload = cursor.bytes(Self::F.repair_payload, rem)?;
+        Ok(Self {
+            r_bit,
+            f_bit,
+            p_recovery,
+            x_recovery,
+            cc_recovery,
+            m_recovery,
+            pt_recovery,
+            length_recovery,
+            ts_recovery,
+            ssrc_count,
+            protected_ssrc,
+            mask,
+            repair_payload,
+        })
+    }
+
+    pub fn encode_to_bytes(&self) -> Result<Bytes, RtpError> {
+        let mut buf = BytesMut::with_capacity(32 + self.repair_payload.len());
+        self.encode(&mut ByteWriter::new(&mut buf))?;
+        Ok(buf.freeze())
+    }
+}
+
+impl WireInspect for FlexFecPacket {
+    type Error = RtpError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_wire(cursor)
+    }
+}
+
+impl WireDecode for FlexFecPacket {
+    type Error = RtpError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for FlexFecPacket {
+    type Error = RtpError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.r_bit {
+            return Err(RtpError::FecPacket("FlexFEC R bit must be 0"));
+        }
+        if self.ssrc_count != 1 {
+            return Err(RtpError::FecPacket("FlexFEC ssrc_count must be 1"));
+        }
+        let f_bit = matches!(self.mask, FlexFecMask::Grid { .. });
+        let b0 = (u8::from(f_bit) << 6)
+            | (u8::from(self.p_recovery) << 5)
+            | (u8::from(self.x_recovery) << 4)
+            | (self.cc_recovery & 0x0F);
+        let b1 = (u8::from(self.m_recovery) << 7) | (self.pt_recovery & 0x7F);
+        writer.write_u8(b0);
+        writer.write_u8(b1);
+        writer.write_u16_be(self.length_recovery);
+        writer.write_u32_be(self.ts_recovery);
+        writer.write_u8(1);
+        writer.write_slice(&[0, 0, 0]);
+        writer.write_u32_be(self.protected_ssrc);
+        match self.mask {
+            FlexFecMask::Grid {
+                sn_base,
+                m_columns,
+                n_rows,
+            } => {
+                writer.write_u16_be(sn_base);
+                writer.write_u8(m_columns);
+                writer.write_u8(n_rows);
+            }
+            FlexFecMask::Flexible {
+                sn_base,
+                mask_bits,
+                bit_len,
+            } => {
+                writer.write_u16_be(sn_base);
+                match bit_len {
+                    15 => {
+                        writer.write_u16_be((mask_bits & 0x7FFF) as u16);
+                    }
+                    46 => {
+                        let m0 = ((mask_bits >> 31) & 0x7FFF) as u16;
+                        let m1 = (mask_bits & 0x7FFF_FFFF) as u32;
+                        writer.write_u16_be(0x8000 | m0);
+                        writer.write_u32_be(m1);
+                    }
+                    109 => {
+                        let m0 = ((mask_bits >> 94) & 0x7FFF) as u16;
+                        let m1 = ((mask_bits >> 63) & 0x7FFF_FFFF) as u32;
+                        let m2 = (mask_bits & 0x7FFF_FFFF_FFFF_FFFF) as u64;
+                        writer.write_u16_be(0x8000 | m0);
+                        writer.write_u32_be(0x8000_0000 | m1);
+                        writer.write_u64_be(m2);
+                    }
+                    _ => return Err(RtpError::FecPacket("invalid FlexFEC flexible mask width")),
+                }
+            }
+        }
+        writer.write_slice(&self.repair_payload);
+        Ok(())
+    }
+}
+
+fn xor_slice(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d ^= *s;
+    }
+}
+
+/// Generate a FlexFEC-03 repair packet protecting `media_packets` (all sharing `protected_ssrc`).
+pub fn generate_flexfec(
+    protected_ssrc: u32,
+    media_packets: &[&RtpTrivialPacket],
+) -> Result<FlexFecPacket, RtpError> {
+    if media_packets.is_empty() {
+        return Err(RtpError::FecPacket(
+            "cannot generate FlexFEC from empty group",
+        ));
+    }
+    let sn_base = media_packets[0].header.sequence_number;
+    let mut max_off = 0u16;
+    let mut max_len = 0usize;
+    for pkt in media_packets {
+        if pkt.header.ssrc != protected_ssrc {
+            return Err(RtpError::FecPacket("FlexFEC group mixes SSRCs"));
+        }
+        let raw = pkt.encode_to_bytes()?;
+        if raw.len() < 12 {
+            return Err(RtpError::FecPacket("RTP packet shorter than 12 bytes"));
+        }
+        let post_fixed = &raw[12..];
+        let off = pkt.header.sequence_number.wrapping_sub(sn_base);
+        if off >= 109 {
+            return Err(RtpError::FecPacket("FlexFEC sequence span exceeds 109"));
+        }
+        max_off = max_off.max(off);
+        max_len = max_len.max(post_fixed.len());
+    }
+    let bit_len: u8 = if max_off < 15 {
+        15
+    } else if max_off < 46 {
+        46
+    } else {
+        109
+    };
+    let mut mask_bits = 0u128;
+    let mut p_rec = false;
+    let mut x_rec = false;
+    let mut cc_rec = 0u8;
+    let mut m_rec = false;
+    let mut pt_rec = 0u8;
+    let mut ts_rec = 0u32;
+    let mut len_rec = 0u16;
+    let mut repair = vec![0u8; max_len];
+    for pkt in media_packets {
+        let raw = pkt.encode_to_bytes()?;
+        let post_fixed = &raw[12..];
+        let off = pkt.header.sequence_number.wrapping_sub(sn_base) as u32;
+        mask_bits |= 1u128 << (u32::from(bit_len) - 1 - off);
+        p_rec ^= (raw[0] & 0x20) != 0;
+        x_rec ^= (raw[0] & 0x10) != 0;
+        cc_rec ^= raw[0] & 0x0F;
+        m_rec ^= (raw[1] & 0x80) != 0;
+        pt_rec ^= raw[1] & 0x7F;
+        ts_rec ^= pkt.header.timestamp;
+        len_rec ^= post_fixed.len() as u16;
+        xor_slice(&mut repair, post_fixed);
+    }
+    Ok(FlexFecPacket {
+        r_bit: false,
+        f_bit: false,
+        p_recovery: p_rec,
+        x_recovery: x_rec,
+        cc_recovery: cc_rec,
+        m_recovery: m_rec,
+        pt_recovery: pt_rec,
+        length_recovery: len_rec,
+        ts_recovery: ts_rec,
+        ssrc_count: 1,
+        protected_ssrc,
+        mask: FlexFecMask::Flexible {
+            sn_base,
+            mask_bits,
+            bit_len,
+        },
+        repair_payload: Bytes::from(repair),
+    })
+}
+
+/// Recover a single missing packet on `fec.protected_ssrc` if exactly one protected sequence is absent.
+pub fn recover_flexfec(
+    fec: &FlexFecPacket,
+    received: &[&RtpTrivialPacket],
+) -> Result<Option<RtpTrivialPacket>, RtpError> {
+    let protected = fec.protected_sequences();
+    if protected.is_empty() {
+        return Ok(None);
+    }
+    let mut missing_seq = None;
+    let mut present = Vec::with_capacity(protected.len());
+    for seq in protected {
+        if let Some(pkt) = received
+            .iter()
+            .copied()
+            .find(|p| p.header.ssrc == fec.protected_ssrc && p.header.sequence_number == seq)
+        {
+            present.push(pkt);
+        } else if missing_seq.is_none() {
+            missing_seq = Some(seq);
+        } else {
+            return Ok(None);
+        }
+    }
+    let Some(target_seq) = missing_seq else {
+        return Ok(None);
+    };
+    let mut p_rec = fec.p_recovery;
+    let mut x_rec = fec.x_recovery;
+    let mut cc_rec = fec.cc_recovery;
+    let mut m_rec = fec.m_recovery;
+    let mut pt_rec = fec.pt_recovery;
+    let mut ts_rec = fec.ts_recovery;
+    let mut len_rec = fec.length_recovery;
+    let mut payload_buf = fec.repair_payload.to_vec();
+    for pkt in present {
+        let raw = pkt.encode_to_bytes()?;
+        if raw.len() < 12 {
+            return Err(RtpError::FecPacket("RTP packet shorter than 12 bytes"));
+        }
+        let post_fixed = &raw[12..];
+        p_rec ^= (raw[0] & 0x20) != 0;
+        x_rec ^= (raw[0] & 0x10) != 0;
+        cc_rec ^= raw[0] & 0x0F;
+        m_rec ^= (raw[1] & 0x80) != 0;
+        pt_rec ^= raw[1] & 0x7F;
+        ts_rec ^= pkt.header.timestamp;
+        len_rec ^= post_fixed.len() as u16;
+        if post_fixed.len() > payload_buf.len() {
+            return Err(RtpError::FecPacket(
+                "FlexFEC media packet exceeds repair payload",
+            ));
+        }
+        xor_slice(&mut payload_buf, post_fixed);
+    }
+    let target_len = usize::from(len_rec);
+    if target_len > payload_buf.len() {
+        return Err(RtpError::FecPacket(
+            "FlexFEC recovered length exceeds repair payload",
+        ));
+    }
+    payload_buf.truncate(target_len);
+    let mut full = Vec::with_capacity(12 + target_len);
+    full.push(0x80 | (u8::from(p_rec) << 5) | (u8::from(x_rec) << 4) | (cc_rec & 0x0F));
+    full.push((u8::from(m_rec) << 7) | (pt_rec & 0x7F));
+    full.extend_from_slice(&target_seq.to_be_bytes());
+    full.extend_from_slice(&ts_rec.to_be_bytes());
+    full.extend_from_slice(&fec.protected_ssrc.to_be_bytes());
+    full.extend_from_slice(&payload_buf);
+    Ok(Some(RtpTrivialPacket::decode_exact(Bytes::from(full))?))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::header::{
+        PayloadType, RtpHeaderBuilder, RtpHeaderExtension, RtpHeaderExtensionEntry,
+    };
+    use wire_codec::{TextInspect, WireDecode, WireInspect};
+
+    use super::*;
+
+    fn mk(ssrc: u32, seq: u16, ts: u32, payload: &'static [u8]) -> RtpTrivialPacket {
+        let pt = PayloadType::try_from(96u8).unwrap();
+        RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(pt)
+                .sequence_number(seq)
+                .timestamp(ts)
+                .ssrc(ssrc)
+                .build(),
+            Bytes::from_static(payload),
+        )
+    }
+
+    #[test]
+    fn flexfec_generate_inspect_recover_and_fmtp() {
+        let p0 = mk(0xCAFE, 200, 9000, b"alpha");
+        let p1 = mk(0xCAFE, 201, 12000, b"bravo-pkt");
+        let p2 = mk(0xCAFE, 220, 15000, b"charlie"); // offset 20 => 46-bit cascaded mask
+        let fec = generate_flexfec(0xCAFE, &[&p0, &p1, &p2]).unwrap();
+        let raw = fec.encode_to_bytes().unwrap();
+        let rep = FlexFecPacket::inspect_bytes(raw);
+        let parsed = rep.parsed.unwrap();
+        assert_eq!(parsed.protected_sequences(), vec![200, 201, 220]);
+        assert_eq!(
+            rep.tree
+                .find_by_path("protected_ssrc")
+                .unwrap()
+                .span
+                .byte_range(),
+            12..16
+        );
+        assert_eq!(
+            rep.tree
+                .find_by_path("mask.sn_base")
+                .unwrap()
+                .span
+                .byte_range(),
+            16..18
+        );
+        assert!(rep.tree.find_by_path("mask.mask_word.k_bit").is_some());
+
+        let rec = recover_flexfec(&parsed, &[&p0, &p2]).unwrap().unwrap();
+        assert_eq!(rec.header.ssrc, 0xCAFE);
+        assert_eq!(rec.header.sequence_number, 201);
+        assert_eq!(rec.payload.as_ref(), b"bravo-pkt");
+
+        // Verify RFC 8285 mid extension survives FlexFEC recovery.
+        let ext = RtpHeaderExtension::from_one_byte_entries(&[RtpHeaderExtensionEntry {
+            id: 1,
+            payload: Bytes::from_static(b"0"),
+        }])
+        .unwrap();
+        let p_ext = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(PayloadType::try_from(96u8).unwrap())
+                .sequence_number(202)
+                .timestamp(13_500)
+                .ssrc(0xCAFE)
+                .extension(ext)
+                .build(),
+            Bytes::from_static(b"ext-media"),
+        );
+        let fec_ext = generate_flexfec(0xCAFE, &[&p0, &p_ext]).unwrap();
+        let rec_ext = recover_flexfec(&fec_ext, &[&p0]).unwrap().unwrap();
+        assert_eq!(rec_ext.header.sequence_number, 202);
+        assert_eq!(
+            rec_ext.header.get_extension_payload(1).as_deref(),
+            Some(b"0".as_slice())
+        );
+        assert_eq!(rec_ext.payload.as_ref(), b"ext-media");
+
+        // R=1 rejected.
+        let mut bad = fec.encode_to_bytes().unwrap().to_vec();
+        bad[0] |= 0x80;
+        assert!(FlexFecPacket::decode_exact(Bytes::from(bad)).is_err());
+
+        let fmtp = FlexFecFmtp::inspect_text("repair-window=200000");
+        assert_eq!(fmtp.parsed.unwrap().repair_window_us, 200_000);
+        assert!(FlexFecFmtp::parse_text("repair-window=0").is_err());
+    }
+}

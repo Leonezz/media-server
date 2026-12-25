@@ -517,9 +517,11 @@ impl InspectLabel for SDPRangedPort {}
 pub enum SDPMediaProtocol {
     #[default]
     UDP, // udp
-    RtpAvp,   // RTP/AVP
-    RtpSAvp,  // RTP/SAVP
-    RtpSAvpF, // RTP/SAVPF
+    RtpAvp,      // RTP/AVP
+    RtpSAvp,     // RTP/SAVP
+    RtpSAvpF,    // RTP/SAVPF
+    UdpDtlsSctp, // UDP/DTLS/SCTP
+    DtlsSctp,    // DTLS/SCTP
     Other(String),
 }
 
@@ -539,6 +541,8 @@ impl fmt::Display for SDPMediaProtocol {
                 Self::RtpAvp => "RTP/AVP",
                 Self::RtpSAvp => "RTP/SAVP",
                 Self::RtpSAvpF => "RTP/SAVPF",
+                Self::UdpDtlsSctp => "UDP/DTLS/SCTP",
+                Self::DtlsSctp => "DTLS/SCTP",
                 Self::Other(str) => str,
             }
         )
@@ -552,6 +556,8 @@ impl From<&str> for SDPMediaProtocol {
             "RTP/AVP" => Self::RtpAvp,
             "RTP/SAVP" => Self::RtpSAvp,
             "RTP/SAVPF" => Self::RtpSAvpF,
+            "UDP/DTLS/SCTP" => Self::UdpDtlsSctp,
+            "DTLS/SCTP" => Self::DtlsSctp,
             other => Self::Other(other.to_owned()),
         }
     }

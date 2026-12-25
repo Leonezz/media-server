@@ -9,6 +9,7 @@ pub(crate) mod relays;
 pub mod vod;
 pub mod whep;
 pub mod whip;
+pub mod ws;
 
 mod manifest;
 pub(crate) mod media;

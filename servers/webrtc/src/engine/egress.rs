@@ -4,7 +4,8 @@ use webrtc_signaling::WebRtcSelectLayerResponse;
 
 use codec_common::video::VideoCodecCommon;
 use rtp_adapter::{RtpEgressTrackEngine, sdp::RtpTrackSpec};
-use rtp_formats::packet::RtpTrivialPacket;
+use rtp_formats::{header::PayloadType, packet::RtpTrivialPacket};
+use rtp_session::fec::{AudioRedSender, VideoFecMode, VideoFecSender};
 use stream_center::{
     events::LayerSelectionResult,
     gop::{CodedVideoTiming, MediaFrame},
@@ -13,11 +14,13 @@ use stream_center::{
 use super::WebRtcPeerEngine;
 use crate::{
     errors::{WebRtcServerResult, check_whep_audio},
-    negotiate::{NegotiatedSession, SessionRole},
+    negotiate::{NegotiatedSession, NegotiatedVideoFec, SessionRole},
     obs::WebRtcSessionObs,
 };
 
 pub(super) const WEBRTC_MTU: usize = 1200;
+const RED_HEADER_OVERHEAD: usize = 12;
+const DEFAULT_VIDEO_FEC_GROUP: usize = 4;
 struct PendingEgress {
     ingested_at: Option<Instant>,
     is_video: bool,
@@ -30,6 +33,8 @@ pub(super) struct WhepEgress {
     outbound_twcc_seq: u16,
     video_packetizer: Option<RtpEgressTrackEngine>,
     audio_packetizer: Option<RtpEgressTrackEngine>,
+    video_fec_tx: Option<VideoFecSender>,
+    audio_red_tx: Option<AudioRedSender>,
     available_layers: Vec<String>,
     active_layer: Option<String>,
     target_layer: Option<String>,
@@ -55,33 +60,81 @@ impl WhepEgress {
         }
         let mut egress = Self::default();
         if let Some(v) = &negotiated.video {
+            let red_overhead = if matches!(
+                negotiated.video_fec,
+                Some(NegotiatedVideoFec::RedUlpFec { .. })
+            ) {
+                RED_HEADER_OVERHEAD
+            } else {
+                0
+            };
             egress.video_packetizer = Some(
                 RtpTrackSpec::negotiated(v.codec, v.payload_type, v.clock_rate, v.fmtp.as_deref())?
                     .packetizer(
                         v.ssrc,
                         negotiated.extmap.packetizer_mtu(
-                            WEBRTC_MTU,
+                            WEBRTC_MTU.saturating_sub(red_overhead),
                             &v.mid,
                             None,
                             v.rtx.is_some(),
                         )?,
                     )?,
             );
+            egress.video_fec_tx = match negotiated.video_fec {
+                Some(NegotiatedVideoFec::FlexFec {
+                    payload_type, ssrc, ..
+                }) => PayloadType::try_from(payload_type).ok().map(|pt| {
+                    VideoFecSender::new(
+                        VideoFecMode::FlexFec {
+                            payload_type: pt,
+                            fec_ssrc: ssrc,
+                            next_seq: 1,
+                        },
+                        DEFAULT_VIDEO_FEC_GROUP,
+                    )
+                }),
+                Some(NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }) => {
+                    match (
+                        PayloadType::try_from(red_pt),
+                        PayloadType::try_from(ulpfec_pt),
+                    ) {
+                        (Ok(red_pt), Ok(ulpfec_pt)) => Some(VideoFecSender::new(
+                            VideoFecMode::RedUlpFec { red_pt, ulpfec_pt },
+                            DEFAULT_VIDEO_FEC_GROUP,
+                        )),
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
             (egress.available_layers, egress.target_layer) = initial_layers;
             if !egress.available_layers.is_empty() {
                 egress.observe_layers(obs, false);
             }
         }
         if let Some(a) = &negotiated.audio {
+            let red_overhead = if negotiated.audio_fec.is_some() {
+                RED_HEADER_OVERHEAD
+            } else {
+                0
+            };
             egress.audio_packetizer = Some(
                 RtpTrackSpec::negotiated(a.codec, a.payload_type, a.clock_rate, a.fmtp.as_deref())?
                     .packetizer(
                         a.ssrc,
-                        negotiated
-                            .extmap
-                            .packetizer_mtu(WEBRTC_MTU, &a.mid, None, false)?,
+                        negotiated.extmap.packetizer_mtu(
+                            WEBRTC_MTU.saturating_sub(red_overhead),
+                            &a.mid,
+                            None,
+                            false,
+                        )?,
                     )?,
             );
+            egress.audio_red_tx = negotiated.audio_fec.and_then(|af| {
+                PayloadType::try_from(af.red_pt)
+                    .ok()
+                    .map(|pt| AudioRedSender::new(pt, WEBRTC_MTU, 1))
+            });
         }
         Ok(egress)
     }
@@ -104,6 +157,7 @@ impl WhepEgress {
         }
         if negotiated.video.is_none() {
             self.video_packetizer = None;
+            self.video_fec_tx = None;
             self.available_layers.clear();
             self.active_layer = None;
             self.target_layer = None;
@@ -112,6 +166,7 @@ impl WhepEgress {
         }
         if negotiated.audio.is_none() {
             self.audio_packetizer = None;
+            self.audio_red_tx = None;
         }
     }
 
@@ -264,6 +319,20 @@ impl WebRtcPeerEngine {
         let more = track.has_pending();
         let wall_now = self.clock_anchor.wall_at(now);
         for mut rtp in packets {
+            if !frame.is_video
+                && let Some(red) = self.egress.audio_red_tx.as_mut()
+            {
+                let before = red.stats().fec_bytes_tx;
+                if let Ok(wrapped) = red.wrap(&rtp) {
+                    rtp = wrapped;
+                    let added = red.stats().fec_bytes_tx.saturating_sub(before);
+                    if added > 0
+                        && let Some(a) = &self.negotiated.audio
+                    {
+                        self.mux_engine.record_fec_tx(a.ssrc, added);
+                    }
+                }
+            }
             if let Err(err) = self
                 .attach_rtp_header_extensions(&mut rtp, wall_now)
                 .and_then(|()| self.send_rtp_packet(now, &rtp, true))
@@ -272,6 +341,20 @@ impl WebRtcPeerEngine {
                     track.cancel_pending();
                 }
                 return Err(err);
+            }
+            if frame.is_video
+                && let Some(fec_tx) = self.egress.video_fec_tx.as_mut()
+                && let Ok(Some(mut repair)) = fec_tx.on_media_packet(&rtp)
+            {
+                let repair_len = repair.encoded_len() as u64;
+                if self
+                    .attach_rtp_header_extensions(&mut repair, wall_now)
+                    .is_ok()
+                    && self.send_rtp_packet(now, &repair, false).is_ok()
+                    && let Some(v) = &self.negotiated.video
+                {
+                    self.mux_engine.record_fec_tx(v.ssrc, repair_len);
+                }
             }
         }
         if more {
@@ -301,7 +384,12 @@ impl WebRtcPeerEngine {
             .video
             .as_ref()
             .filter(|v| {
-                v.ssrc == pkt.header.ssrc || v.rtx.is_some_and(|r| r.ssrc == pkt.header.ssrc)
+                v.ssrc == pkt.header.ssrc
+                    || v.rtx.is_some_and(|r| r.ssrc == pkt.header.ssrc)
+                    || matches!(
+                        self.negotiated.video_fec,
+                        Some(NegotiatedVideoFec::FlexFec { ssrc, .. }) if ssrc == pkt.header.ssrc
+                    )
             })
             .map(|v| v.mid.as_str())
             .or_else(|| {

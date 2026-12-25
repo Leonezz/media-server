@@ -138,6 +138,20 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
         sink: &mut S,
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> HttpFmp4ClientResult<HttpFmp4PullReport> {
+        if matches!(url.scheme(), "ws" | "wss") {
+            return crate::ws::pull_ws(
+                url,
+                &self.config.http,
+                &self.config.session,
+                self.config.demux,
+                self.config.read_idle_timeout,
+                &self.config.extra_headers,
+                self.tap,
+                sink,
+                control_rx,
+            )
+            .await;
+        }
         let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 1);
         headers.push(("Accept".to_owned(), "video/mp4, */*".to_owned()));
         headers.extend(self.config.extra_headers.iter().cloned());

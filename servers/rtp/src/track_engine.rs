@@ -75,6 +75,11 @@ pub struct RtpTrackEngine {
     fir_rx_count: u64,
     outbound_rtx: Option<OutboundRtxConfig>,
     inbound_rtx: Option<InboundRtxState>,
+    fec_packets_rx: u64,
+    fec_bytes_rx: u64,
+    fec_repaired_pkts: u64,
+    fec_packets_tx: u64,
+    fec_bytes_tx: u64,
     rtcp_rsize: bool,
 }
 
@@ -131,8 +136,32 @@ impl RtpTrackEngine {
             fir_rx_count: 0,
             outbound_rtx: None,
             inbound_rtx: None,
+            fec_packets_rx: 0,
+            fec_bytes_rx: 0,
+            fec_repaired_pkts: 0,
+            fec_packets_tx: 0,
+            fec_bytes_tx: 0,
             rtcp_rsize: false,
         }
+    }
+
+    pub fn set_nack_holdoff(&mut self, holdoff: Duration) {
+        self.loss_detector.set_nack_holdoff(holdoff);
+    }
+
+    pub(crate) fn repair_loss_fec(&mut self, seq: u16) -> bool {
+        self.loss_detector.on_fec_repaired(seq)
+    }
+
+    pub(crate) fn record_fec_rx(&mut self, bytes: u64, repaired: u64) {
+        self.fec_packets_rx = self.fec_packets_rx.saturating_add(1);
+        self.fec_bytes_rx = self.fec_bytes_rx.saturating_add(bytes);
+        self.fec_repaired_pkts = self.fec_repaired_pkts.saturating_add(repaired);
+    }
+
+    pub(crate) fn record_fec_tx(&mut self, bytes: u64) {
+        self.fec_packets_tx = self.fec_packets_tx.saturating_add(1);
+        self.fec_bytes_tx = self.fec_bytes_tx.saturating_add(bytes);
     }
 
     pub fn set_rtcp_rsize(&mut self, enabled: bool) {
@@ -513,6 +542,10 @@ impl RtpTrackEngine {
             rtx_bytes_rx: rtx.map_or(0, |r| r.bytes_rx),
             rtx_repaired_pkts: rtx.map_or(0, |r| r.repaired_pkts),
             rtx_padding_pkts: rtx.map_or(0, |r| r.padding_pkts),
+            fec_packets_rx: self.fec_packets_rx,
+            fec_bytes_rx: self.fec_bytes_rx,
+            fec_repaired_pkts: self.fec_repaired_pkts,
+            nack_suppressed_by_fec: self.loss_detector.nacks_suppressed(),
         }
     }
 
@@ -543,6 +576,8 @@ impl RtpTrackEngine {
             rtx_payload_type: rtx.map(|r| r.rtx_payload_type.into()),
             rtx_packets_tx: rtx.map_or(0, |r| r.packets_tx),
             rtx_bytes_tx: rtx.map_or(0, |r| r.bytes_tx),
+            fec_packets_tx: self.fec_packets_tx,
+            fec_bytes_tx: self.fec_bytes_tx,
         }
     }
 }
