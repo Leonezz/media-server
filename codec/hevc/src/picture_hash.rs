@@ -2,12 +2,72 @@
 //! The message length distinguishes one and three components without
 //! guessing an active SPS. Reconstruction checks the actual component count.
 
-use codec_h26x::{SeiPayload, SeiReader, SeiRemainder};
+use codec_h26x::{SeiError, SeiPayload, SeiReader, SeiRemainder};
 use wire_codec::{
     BitCursor, InspectLabel, SyntaxTree, WireCodecError, WireCodecResult, WireSchema,
 };
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 const TYPE: u32 = 132;
+
+/// Only a failure attributable to payload 132 is evidence of a bad hash.
+/// Keep the original message or framing error available to diagnostics.
+#[derive(Debug, thiserror::Error)]
+pub enum SuffixError {
+    #[error("invalid decoded picture hash in message {index}")]
+    Invalid {
+        index: u32,
+        #[source]
+        source: WireCodecError,
+    },
+    #[error("incomplete HEVC suffix scan")]
+    Incomplete(#[source] SeiError),
+    #[error("HEVC suffix scan exceeds byte budget")]
+    Limit(#[source] WireCodecError),
+    #[error("HEVC suffix scan cancelled")]
+    Cancelled,
+}
+
+impl From<SeiError> for SuffixError {
+    fn from(error: SeiError) -> Self {
+        match error {
+            SeiError::Message {
+                index,
+                kind: TYPE,
+                source,
+            } => Self::Invalid { index, source },
+            SeiError::Limit(source) => Self::Limit(source),
+            SeiError::Cancelled => Self::Cancelled,
+            error => Self::Incomplete(error),
+        }
+    }
+}
+
+impl Diagnostic for SuffixError {
+    fn diagnostic(&self) -> Option<Reason> {
+        let (index, kind, source) = match self {
+            Self::Invalid { index, source } => (*index, TYPE, source),
+            Self::Incomplete(SeiError::Message {
+                index,
+                kind,
+                source,
+            }) => (*index, *kind, source),
+            Self::Limit(source)
+            | Self::Incomplete(SeiError::Framing(source) | SeiError::Limit(source)) => {
+                return source.diagnostic();
+            }
+            Self::Incomplete(SeiError::Cancelled) | Self::Cancelled => {
+                return Some(reason!("hevc.cancelled"));
+            }
+        };
+        Some(
+            source
+                .diagnostic()?
+                .field("message_index", index)
+                .field("payload_type", kind),
+        )
+    }
+}
 
 #[derive(InspectLabel)]
 #[inspect(table = "hevc.hash_type", spec = media_standards::H265_V10, clause = "Annex D.3.20")]
@@ -110,10 +170,14 @@ impl PictureHashSei {
 
     /// Input is one complete suffix SEI EBSP after its NAL unit header.
     /// Returns whether this NAL contained a decoded picture hash message.
-    pub fn read_suffix(&mut self, ebsp: &[u8]) -> WireCodecResult<bool> {
+    pub fn read_suffix(
+        &mut self,
+        ebsp: &[u8],
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, SuffixError> {
         let mut candidate = *self;
         let mut found = false;
-        codec_h26x::visit_sei(ebsp, |b, message| {
+        codec_h26x::visit_sei(ebsp, cancelled, |b, message| {
             found |= message.kind == TYPE;
             candidate.message(b, message)
         })?;
@@ -206,7 +270,7 @@ mod tests {
             0x50, 1, 132, 13, 2, 0, 5, 0x61, 0x5f, 0, 1, 0x2a, 0, 0, 3, 1, 0x27, 0xbd, 0x80,
         ];
         let mut state = PictureHashSei::default();
-        assert!(state.read_suffix(&nal[2..]).unwrap());
+        assert!(state.read_suffix(&nal[2..], &mut || false).unwrap());
         let sums = [0x5615fu32, 0x12a00, 0x127bd];
         assert_eq!(
             state.declaration(),
@@ -262,7 +326,7 @@ mod tests {
         data.extend(digest);
         data.extend([132, 3, 55, 0xa4, 0xb5, 0x80]);
         let mut state = PictureHashSei::default();
-        assert!(state.read_suffix(&data).unwrap());
+        assert!(state.read_suffix(&data, &mut || false).unwrap());
         assert_eq!(
             state.declaration(),
             Some(Declaration::Known(PictureHash::Md5(
@@ -289,9 +353,67 @@ mod tests {
         assert_eq!(rest.span.byte_range(), 22..24);
         assert!(tree.diagnostics.is_empty());
         let mut reserved = PictureHashSei::default();
-        assert!(reserved.read_suffix(&data[19..]).unwrap());
+        assert!(reserved.read_suffix(&data[19..], &mut || false).unwrap());
         assert_eq!(reserved.declaration(), Some(Declaration::Reserved(55)));
-        assert!(!reserved.read_suffix(&[42, 1, 7, 0x80]).unwrap());
+        assert!(
+            !reserved
+                .read_suffix(&[42, 1, 7, 0x80], &mut || false)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn suffix_scan_is_bounded_independently_of_the_inspection_tree() {
+        let mut state = PictureHashSei::default();
+        let mut data = [42, 1, 0x55].repeat(4097);
+        data.extend([132, 3, 1, 0x12, 0x34, 0x80]);
+        let mut polls = 0;
+        assert!(matches!(
+            state.read_suffix(&data, &mut || {
+                polls += 1;
+                polls == 2
+            }),
+            Err(SuffixError::Cancelled)
+        ));
+        assert_eq!(state.declaration(), None);
+        assert!(state.read_suffix(&data, &mut || false).unwrap());
+        assert_eq!(
+            state.declaration(),
+            Some(Declaration::Known(PictureHash::Crc(
+                Components::Monochrome(0x1234)
+            )))
+        );
+        let original = state.declaration();
+        let other = [132, 3, 1, 0x12, 0x34, 5, 16, 1, 0x80];
+        assert!(matches!(
+            state.read_suffix(&other, &mut || false),
+            Err(SuffixError::Incomplete(SeiError::Message {
+                index: 1,
+                kind: 5,
+                source: WireCodecError::UnexpectedEof { .. }
+            }))
+        ));
+        assert!(matches!(
+            state.read_suffix(&[132], &mut || false),
+            Err(SuffixError::Invalid {
+                index: 0,
+                source: WireCodecError::UnexpectedEof { .. }
+            })
+        ));
+        assert!(matches!(
+            state.read_suffix(&[5], &mut || false),
+            Err(SuffixError::Incomplete(SeiError::Message { kind: 5, .. }))
+        ));
+        assert!(matches!(
+            state.read_suffix(&[0x80], &mut || false),
+            Err(SuffixError::Incomplete(SeiError::Framing(_)))
+        ));
+        let huge = vec![0; wire_codec::DEFAULT_MAX_WIRE_FRAME_LEN + 1];
+        assert!(matches!(
+            state.read_suffix(&huge, &mut || false),
+            Err(SuffixError::Limit(WireCodecError::LengthOverflow { .. }))
+        ));
+        assert_eq!(state.declaration(), original);
     }
 
     #[test]
@@ -299,7 +421,10 @@ mod tests {
         let crc = [132, 3, 1, 0x12, 0x34, 0x80];
         for end in 0..crc.len() {
             let mut state = PictureHashSei::default();
-            assert!(state.read_suffix(&crc[..end]).is_err(), "end={end}");
+            assert!(
+                state.read_suffix(&crc[..end], &mut || false).is_err(),
+                "end={end}"
+            );
             assert!(state.declaration().is_none());
             assert!(
                 !inspect_suffix(&crc[..end]).diagnostics.is_empty(),
@@ -311,16 +436,19 @@ mod tests {
         assert_eq!(field.status, NodeStatus::Truncated);
         assert_eq!(field.span.byte_range(), 3..4);
         let mut state = PictureHashSei::default();
-        assert!(state.read_suffix(&crc).unwrap());
+        assert!(state.read_suffix(&crc, &mut || false).unwrap());
         let saved = state.declaration();
-        assert!(state.read_suffix(&crc).unwrap());
+        assert!(state.read_suffix(&crc, &mut || false).unwrap());
         for invalid in [
             &[132, 3, 1, 0x12, 0x35, 0x80][..],
             &[132, 2, 1, 7, 42, 1, 0x5f, 0x80],
         ] {
             assert!(matches!(
-                state.read_suffix(invalid),
-                Err(WireCodecError::InvalidData(_))
+                state.read_suffix(invalid, &mut || false),
+                Err(SuffixError::Invalid {
+                    index: 0,
+                    source: WireCodecError::InvalidData(_)
+                })
             ));
             assert_eq!(state.declaration(), saved);
         }

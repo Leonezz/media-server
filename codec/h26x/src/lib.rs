@@ -347,7 +347,7 @@ impl InspectLabel for PictureType {
 /// Inspect the escaped AUD body following the one- or two-byte NAL header.
 pub fn inspect_aud(ebsp: &[u8], is_hevc: bool) -> SyntaxTree {
     inspect_rbsp(Aud::SCHEMA.root, ebsp, |c| {
-        check_inspection_len(ebsp)?;
+        check_ebsp_len(ebsp.len())?;
         let field = if is_hevc {
             Aud::F.pic_type
         } else {
@@ -393,14 +393,41 @@ pub enum SeiRemainder {
     Opaque,
 }
 
+/// Only a decoded payload type can attribute a failure to a message.
+/// The SEI envelope and the optional tree have independent limits.
+#[derive(Debug, thiserror::Error)]
+pub enum SeiError {
+    #[error("{0}")]
+    Framing(#[from] WireCodecError),
+    #[error("SEI message {index}, payload type {kind}: {source}")]
+    Message {
+        index: u32,
+        kind: u32,
+        #[source]
+        source: WireCodecError,
+    },
+    #[error("SEI byte budget exceeded")]
+    Limit(#[source] WireCodecError),
+    #[error("SEI scan cancelled")]
+    Cancelled,
+}
+
+enum SeiMode<'a> {
+    Inspect,
+    Visit(&'a mut dyn FnMut() -> bool),
+}
+
 /// Visit selected messages without building a tree or interpreting unrelated
 /// payloads. The envelope always consumes the rest of the bounded message.
 /// Commit collected values only after the entire RBSP has been accepted.
 pub fn visit_sei(
     ebsp: &[u8],
+    cancelled: &mut dyn FnMut() -> bool,
     visit: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
-) -> WireCodecResult<()> {
-    wire_codec::decode_rbsp(ebsp, |c| read_sei(c, ebsp, &[], visit))
+) -> Result<(), SeiError> {
+    wire_codec::decode_rbsp(ebsp, |c| {
+        read_sei(c, ebsp, &[], SeiMode::Visit(cancelled), visit)
+    })
 }
 
 /// Inspect all SEI messages in an escaped NAL body, without the NAL header.
@@ -419,12 +446,18 @@ pub fn inspect_sei_with(
     mut decode: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
 ) -> SyntaxTree {
     inspect_rbsp(Sei::SCHEMA.root, ebsp, |c| {
-        read_sei(c, ebsp, extra_names, |c, message| match message.kind {
-            4 => codec_video_metadata::registered(c).map(|_| SeiRemainder::Opaque),
-            5 => user_data::unregistered(c, message.size).map(|_| SeiRemainder::Opaque),
-            137 | 144 => hdr(c, message.kind).map(|_| SeiRemainder::Opaque),
-            _ => decode(c, message),
-        })
+        read_sei(
+            c,
+            ebsp,
+            extra_names,
+            SeiMode::Inspect,
+            |c, message| match message.kind {
+                4 => codec_video_metadata::registered(c).map(|_| SeiRemainder::Opaque),
+                5 => user_data::unregistered(c, message.size).map(|_| SeiRemainder::Opaque),
+                137 | 144 => hdr(c, message.kind).map(|_| SeiRemainder::Opaque),
+                _ => decode(c, message),
+            },
+        )
     })
     .tree
 }
@@ -433,9 +466,10 @@ fn read_sei(
     c: &mut SeiReader<'_>,
     ebsp: &[u8],
     extra_names: &[(u32, &'static str)],
+    mut mode: SeiMode<'_>,
     mut decode: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
-) -> WireCodecResult<()> {
-    check_inspection_len(ebsp)?;
+) -> Result<(), SeiError> {
+    check_ebsp_len(ebsp.len()).map_err(SeiError::Limit)?;
     // A byte-aligned message cannot start at the final stop bit. Find the
     // last nonzero octet once, avoiding quadratic scans on empty messages.
     // Validate the stop and alignment bits separately, even if malformed.
@@ -456,14 +490,26 @@ fn read_sei(
         if c.output_omitted() {
             return invalid.map_or(Ok(()), Err);
         }
-        if index == 4096 {
-            return Err(WireCodecError::InvalidData(
-                "SEI message inspection limit exceeded",
-            ));
+        // Visiting uses constant space. Each message consumes at least two
+        // bytes of the bounded RBSP, even for an empty payload.
+        match &mut mode {
+            SeiMode::Inspect if index == 4096 => {
+                return Err(
+                    WireCodecError::InvalidData("SEI message inspection limit exceeded").into(),
+                );
+            }
+            SeiMode::Visit(cancelled) if index % 256 == 0 => {
+                if cancelled() {
+                    return Err(SeiError::Cancelled);
+                }
+            }
+            _ => {}
         }
         let mut at_boundary = false;
+        let mut payload_type = None;
         let result = c.scope_indexed(Sei::F.message, index, |c| {
             let kind = extended_value(c, Sei::F.payload_type, extra_names)?;
+            payload_type = Some(kind);
             let size = extended_value(c, Sei::F.payload_size, &[])?;
             let start = c.logical_bits_read();
             let result = c.with_rbsp_bytes(size as usize, |c| {
@@ -473,7 +519,15 @@ fn read_sei(
             result
         });
         if let Err(err) = result {
-            if !at_boundary {
+            let err = match payload_type {
+                Some(kind) => SeiError::Message {
+                    index,
+                    kind,
+                    source: err,
+                },
+                None => SeiError::Framing(err),
+            };
+            if !at_boundary || matches!(mode, SeiMode::Visit(_)) {
                 return Err(err);
             }
             invalid.get_or_insert(err);
@@ -482,7 +536,7 @@ fn read_sei(
     }
     trailing_bits(c, 7)?;
     if index == 0 {
-        return Err(WireCodecError::InvalidData("missing SEI message"));
+        return Err(WireCodecError::InvalidData("missing SEI message").into());
     }
     invalid.map_or(Ok(()), Err)
 }
@@ -520,10 +574,11 @@ fn payload(
     parsed.map(|_| ())
 }
 
-fn check_inspection_len(ebsp: &[u8]) -> WireCodecResult<()> {
-    if ebsp.len() > DEFAULT_MAX_WIRE_FRAME_LEN {
+/// Check the physical NAL body size before materializing fragmented bytes.
+pub fn check_ebsp_len(bytes: usize) -> WireCodecResult<()> {
+    if bytes > DEFAULT_MAX_WIRE_FRAME_LEN {
         return Err(WireCodecError::LengthOverflow {
-            value: ebsp.len(),
+            value: bytes,
             max: DEFAULT_MAX_WIRE_FRAME_LEN,
         });
     }

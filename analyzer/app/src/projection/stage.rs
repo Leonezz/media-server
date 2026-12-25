@@ -31,6 +31,8 @@ pub fn picture_hash_label(check: &PictureHashCheck) -> String {
             .into_owned()
         }
         PictureHashCheck::Invalid(_) => t!("picture_hash_invalid").into_owned(),
+        PictureHashCheck::Incomplete(_) => t!("picture_hash_incomplete").into_owned(),
+        PictureHashCheck::Limit(_) => t!("picture_hash_limit").into_owned(),
         PictureHashCheck::Unsupported { hash_type } => {
             t!("picture_hash_unsupported", method = hash_type).into_owned()
         }

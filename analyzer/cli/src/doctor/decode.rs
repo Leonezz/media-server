@@ -65,6 +65,12 @@ fn verification(check: PictureHashCheck, f: &MediaFrame, out: &mut DecodeCoverag
             at: error.frame_id(),
             reason: error.diagnostic_or("picture_hash.invalid").code(),
         },
+        PictureHashCheck::Incomplete(error) => {
+            Outcome::Unavailable(Availability::UnverifiedPictureHash, Some(*error))
+        }
+        PictureHashCheck::Limit(error) => {
+            Outcome::Unavailable(Availability::BudgetExceeded, Some(*error))
+        }
         PictureHashCheck::Unsupported { .. } => {
             Outcome::Unavailable(Availability::UnverifiedPictureHash, None)
         }

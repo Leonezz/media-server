@@ -2162,6 +2162,148 @@ fn picture_hash_checks_filtered_native_planes_before_crop_and_keeps_decode_order
     }
 }
 
+fn suffix_diagnostic(
+    error: &analyzer_playback::FrameError,
+    unit: &analyzer_core::SubUnit,
+) -> DiagnosticReport {
+    assert_eq!(error.stage(), "hevc.picture_hash");
+    assert_eq!(error.frame_id(), unit.frame_id);
+    let report = DiagnosticReport::capture(error);
+    let context = report
+        .frames()
+        .iter()
+        .find(|c| c.operation() == "hevc.suffix")
+        .unwrap();
+    for (key, value) in [
+        ("unit_id", u64::from(unit.id.0)),
+        ("offset", unit.byte_range.start as u64),
+        ("bytes", unit.byte_range.len() as u64),
+    ] {
+        assert!(
+            context
+                .fields()
+                .iter()
+                .any(|f| f.key == key && f.value == Value::Unsigned(value)),
+            "{key} in {report}"
+        );
+    }
+    assert!(context.location().file().ends_with("hash.rs"));
+    report
+}
+
+#[test]
+fn picture_hash_must_follow_all_the_slices_and_report_its_own_location() {
+    use analyzer_playback::PictureHashCheck;
+    let original = include_bytes!("../../../codec/hevc/tests/fixtures/slices.h265");
+    let (mut session, ids) = with_first_suffix(
+        original,
+        &[1, 132, 7, 1, 0x48, 0x2b, 0x2d, 0x92, 0xb8, 0x1f, 0x80],
+    );
+    // Annex B closes the access unit at its suffix. Exercise an inconsistent
+    // index by attributing the existing suffix to the following picture.
+    let suffix = session.frames[ids[0].0 as usize].sub_units.pop().unwrap();
+    session.sub_units[suffix.0 as usize].frame_id = ids[1];
+    session.frames[ids[1].0 as usize].sub_units.push(suffix);
+    let mut cursor = analyzer_decode::playback().video();
+    let DecodeState::Ready(frame) = cursor.decode_frame(&session, ids[1]) else {
+        panic!("suffix placement must not suppress the preview");
+    };
+    let Some(PictureHashCheck::Invalid(reason)) = frame.picture_hash else {
+        panic!("expected an invalid binding, got {:?}", frame.picture_hash);
+    };
+    let unit = session.sub_unit(suffix).unwrap();
+    let report = suffix_diagnostic(&reason, unit);
+    assert_eq!(report.code(), "hevc.hash_order");
+    assert!(report.reason().unwrap().fields().iter().any(
+        |f| f.key == "suffix_start" && f.value == Value::Unsigned(unit.byte_range.start as u64)
+    ));
+}
+
+#[test]
+fn picture_hash_scan_preflights_the_suffix_before_materializing_the_body() {
+    use analyzer_playback::PictureHashCheck;
+    let original = include_bytes!("../../../codec/hevc/tests/fixtures/slices.h265");
+    let (mut session, ids) = with_first_suffix(original, &[1, 5, 16, 0x41, 0x80]);
+    let suffix = *session.frame(ids[0]).unwrap().sub_units.last().unwrap();
+    let unit = &mut session.sub_units[suffix.0 as usize];
+    let max = wire_codec::DEFAULT_MAX_WIRE_FRAME_LEN;
+    unit.byte_range.end = unit.byte_range.start + codec_hevc::nalu::HevcNaluHeader::LEN + max + 1;
+    let mut cursor = analyzer_decode::playback().video();
+    let DecodeState::Ready(frame) = cursor.decode_frame(&session, ids[0]) else {
+        panic!("budgeted suffix must not suppress the preview");
+    };
+    let Some(PictureHashCheck::Limit(reason)) = frame.picture_hash else {
+        panic!("expected the suffix byte limit");
+    };
+    let report = suffix_diagnostic(&reason, session.sub_unit(suffix).unwrap());
+    assert_eq!(report.code(), "wire.length_overflow");
+    assert!(
+        matches!(find_source::<wire_codec::WireCodecError>(&*reason),
+        Some(wire_codec::WireCodecError::LengthOverflow {value, max: limit}) if *value == max + 1 && *limit == max)
+    );
+}
+
+#[test]
+fn unrelated_truncation_after_a_picture_hash_keeps_the_failing_message_context() {
+    use analyzer_playback::PictureHashCheck;
+    let original = include_bytes!("../../../codec/hevc/tests/fixtures/slices.h265");
+    let (session, ids) = with_first_suffix(
+        original,
+        &[
+            1, 132, 7, 1, 0x48, 0x2b, 0x2d, 0x92, 0xb8, 0x1f, 5, 16, 0x41, 0x80,
+        ],
+    );
+    let mut cursor = analyzer_decode::playback().video();
+    let DecodeState::Ready(frame) = cursor.decode_frame(&session, ids[0]) else {
+        panic!("expected a preview");
+    };
+    let Some(PictureHashCheck::Incomplete(reason)) = frame.picture_hash else {
+        panic!("expected an incomplete suffix");
+    };
+    let unit = session
+        .sub_unit(*session.frame(ids[0]).unwrap().sub_units.last().unwrap())
+        .unwrap();
+    let report = suffix_diagnostic(&reason, unit);
+    assert_eq!(report.code(), "wire.unexpected_eof");
+    assert!(matches!(
+        find_source::<wire_codec::WireCodecError>(&*reason),
+        Some(wire_codec::WireCodecError::UnexpectedEof { .. })
+    ));
+    for (key, value) in [("message_index", 1), ("payload_type", 5)] {
+        assert!(
+            report
+                .reason()
+                .unwrap()
+                .fields()
+                .iter()
+                .any(|f| f.key == key && f.value == Value::Unsigned(value))
+        );
+    }
+}
+
+#[test]
+fn duplicate_and_reserved_suffixes_do_not_take_ownership_of_a_component_error() {
+    use analyzer_playback::PictureHashCheck;
+    let bytes = include_bytes!("../../../codec/hevc/tests/fixtures/slices.h265");
+    let (session, ids) = with_first_suffix(
+        bytes,
+        &[
+            1, 132, 3, 1, 0x48, 0x2b, 0x80, 0, 0, 1, 0x50, 1, 132, 3, 1, 0x48, 0x2b, 0x80, 0, 0, 1,
+            0x50, 1, 132, 1, 99, 0x80,
+        ],
+    );
+    let mut cursor = analyzer_decode::playback().video();
+    let DecodeState::Ready(frame) = cursor.decode_frame(&session, ids[0]) else {
+        panic!("expected a preview");
+    };
+    let Some(PictureHashCheck::Invalid(reason)) = frame.picture_hash else {
+        panic!("expected a component count error");
+    };
+    let units = session.sub_units_of(ids[0]);
+    let report = suffix_diagnostic(&reason, units[units.len() - 3]);
+    assert_eq!(report.code(), "hevc.hash_components");
+}
+
 #[test]
 fn invalid_picture_hash_preserves_both_the_preview_and_the_typed_source() {
     use analyzer_playback::PictureHashCheck;
@@ -2182,36 +2324,41 @@ fn invalid_picture_hash_preserves_both_the_preview_and_the_typed_source() {
         let Some(PictureHashCheck::Invalid(reason)) = frame.picture_hash else {
             panic!("expected a metadata error");
         };
-        assert_eq!(reason.stage(), "hevc.picture_hash");
-        assert_eq!(reason.frame_id(), ids[0]);
+        let unit = session
+            .sub_unit(*session.frame(ids[0]).unwrap().sub_units.last().unwrap())
+            .unwrap();
+        let report = suffix_diagnostic(&reason, unit);
         match (suffix[0], suffix[2]) {
             (1, 7) => {
                 assert!(matches!(
                     find_source::<WireCodecError>(&*reason),
                     Some(WireCodecError::UnexpectedEof { .. })
                 ));
-                let report = DiagnosticReport::capture(&*reason);
                 assert_eq!(report.code(), "wire.unexpected_eof");
-                let context = report
-                    .frames()
-                    .iter()
-                    .find(|c| c.operation() == "hevc.suffix")
-                    .unwrap();
-                let unit = session
-                    .sub_unit(*session.frame(ids[0]).unwrap().sub_units.last().unwrap())
-                    .unwrap();
-                assert!(context.fields().iter().any(
-                    |f| f.key == "unit_id" && f.value == Value::Unsigned(u64::from(unit.id.0))
-                ));
-                assert!(context.fields().iter().any(|f| f.key == "offset"
-                    && f.value == Value::Unsigned(unit.byte_range.start as u64)));
-                assert!(context.location().file().ends_with("hash.rs"));
             }
-            (1, 3) => assert!(matches!(
-                find_source::<DecodeError>(&*reason),
-                Some(DecodeError::Invalid(_))
-            )),
-            _ => assert!(reason.summary().contains("temporal ID")),
+            (1, 3) => {
+                assert!(matches!(
+                    find_source::<DecodeError>(&*reason),
+                    Some(DecodeError::HashComponents {
+                        expected: 3,
+                        actual: 1
+                    })
+                ));
+                assert_eq!(report.code(), "hevc.hash_components");
+            }
+            _ => {
+                assert_eq!(report.code(), "hevc.hash_temporal_id");
+                for (key, value) in [("expected", 0), ("actual", 1)] {
+                    assert!(
+                        report
+                            .reason()
+                            .unwrap()
+                            .fields()
+                            .iter()
+                            .any(|f| f.key == key && f.value == Value::Unsigned(value))
+                    );
+                }
+            }
         }
         let DecodeState::Ready(next) = cursor.decode_frame(&session, ids[1]) else {
             panic!("a metadata error must not damage the next reference");

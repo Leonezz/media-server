@@ -53,6 +53,14 @@ pub(crate) fn picture_hash(check: &PictureHashCheck) -> Value {
         PictureHashCheck::Invalid(error) => {
             json!({"status":"invalid","stage":error.stage(),"cause":error.diagnostic_or("picture_hash.invalid").code()})
         }
+        PictureHashCheck::Incomplete(error) | PictureHashCheck::Limit(error) => {
+            let status = if matches!(check, PictureHashCheck::Limit(_)) {
+                "budget_exceeded"
+            } else {
+                "incomplete"
+            };
+            json!({"status":status,"stage":error.stage(),"cause":error.diagnostic_or("picture_hash.incomplete").code()})
+        }
     }
 }
 
@@ -87,6 +95,8 @@ pub(super) fn run(
                 PictureHashCheck::Compared { .. } => "picture_hash_mismatch",
                 PictureHashCheck::Unsupported { .. } => "picture_hash_unsupported",
                 PictureHashCheck::Invalid(_) => "picture_hash_invalid",
+                PictureHashCheck::Incomplete(_) => "picture_hash_incomplete",
+                PictureHashCheck::Limit(_) => "picture_hash_budget_exceeded",
             };
             report.partial(json!({"code":code,"record":target.record}));
         }

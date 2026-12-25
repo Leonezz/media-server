@@ -62,8 +62,14 @@ pub(crate) enum VideoIssue {
     #[error("Could not reconstruct ProRes frame")]
     ProRes,
     #[context]
-    #[error("Invalid HEVC suffix SEI")]
+    #[error("HEVC suffix scan incomplete")]
     HevcSuffix,
+    #[context]
+    #[error("Invalid HEVC picture hash declaration")]
+    HevcHash,
+    #[context]
+    #[error("HEVC suffix exceeds the scan budget")]
+    HevcSuffixLimit,
     #[context(from = codec_hevc::decode::DecodeError, diagnostic)]
     #[error("{}", hevc_failure(.0))]
     Hevc,
@@ -180,6 +186,8 @@ impl Diagnostic for VideoIssue {
             Self::Vp9(source) => reason!(vp9_failure(source).0),
             Self::Vp8(source) => reason!(vp8_failure(source).0),
             Self::HevcSuffix(source) => source.diagnostic_or("hevc.suffix"),
+            Self::HevcHash(source) => source.diagnostic_or("hevc.hash_invalid"),
+            Self::HevcSuffixLimit(source) => source.diagnostic_or("hevc.suffix_limit"),
             Self::Hevc(source) => source.diagnostic_or("hevc.decoder"),
             Self::Partition(source) => source.diagnostic_or("video.partition"),
             Self::ProRes(source) => source.diagnostic_or("prores.decoder"),

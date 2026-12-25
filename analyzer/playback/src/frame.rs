@@ -292,7 +292,12 @@ pub enum PictureHashCheck {
     Unsupported {
         hash_type: u8,
     },
+    /// The declaration or its binding to this picture is invalid.
     Invalid(Box<crate::FrameError>),
+    /// A suffix could not be fully examined. No invalid hash was established.
+    Incomplete(Box<crate::FrameError>),
+    /// The suffix exceeded the bounded scan before a verdict was possible.
+    Limit(Box<crate::FrameError>),
 }
 
 impl PictureHashCheck {

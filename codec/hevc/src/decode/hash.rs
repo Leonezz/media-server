@@ -52,7 +52,10 @@ impl Image {
         mut compute: impl FnMut(usize) -> Result<T>,
     ) -> Result<Components<bool>> {
         if hashes.as_slice().len() != self.component_count() {
-            return Err(DecodeError::Invalid("decoded picture hash component count"));
+            return Err(DecodeError::HashComponents {
+                expected: self.component_count(),
+                actual: hashes.as_slice().len(),
+            });
         }
         Ok(match hashes {
             Components::Monochrome(y) => Components::Monochrome(compute(0)? == *y),
@@ -202,7 +205,10 @@ mod tests {
         let wrong = PictureHash::Crc(Components::Colour([49371, 0, 0]));
         assert!(matches!(
             image.verify_picture_hash(&wrong, &mut || panic!("no samples needed")),
-            Err(DecodeError::Invalid(_))
+            Err(DecodeError::HashComponents {
+                expected: 1,
+                actual: 3
+            })
         ));
         image.planes[0].pop();
         assert!(matches!(
