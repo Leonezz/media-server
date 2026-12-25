@@ -432,19 +432,22 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 selected_layer: selected_layer.clone(),
                 tracks: effective.tracks(),
             };
-            let lease_idx = if let Some(idx) = multicast.iter().position(|l| l.matches(&key)) {
-                idx
-            } else {
-                let acquired = registry.join_or_create(
-                    key,
-                    &[spec],
-                    negotiation.as_ref().clone(),
-                    effective.options(),
-                )?;
-                multicast.push(acquired);
-                multicast.len() - 1
+            let (lease_idx, mut newly_acquired) =
+                if let Some(idx) = multicast.iter().position(|l| l.matches(&key)) {
+                    (Some(idx), None)
+                } else {
+                    let acquired = registry.join_or_create(
+                        key,
+                        &[spec],
+                        negotiation.as_ref().clone(),
+                        effective.options(),
+                    )?;
+                    (None, Some(acquired))
+                };
+            let lease = match lease_idx {
+                Some(idx) => &multicast[idx],
+                None => newly_acquired.as_ref().expect("newly acquired lease"),
             };
-            let lease = &multicast[lease_idx];
             let Some(assign) = lease.assignment(plan.control_uri()) else {
                 return Err(RtspServerError::SetupRejected(RtspStatus::NotFound));
             };
@@ -459,7 +462,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 },
                 uniform_random_f64(0.5, 1.5),
             )?;
-            self.expires_at = auth_mcast.grant().expires_at;
+            if let Some(acquired) = newly_acquired.take() {
+                multicast.push(acquired);
+            }
+            self.expires_at = match (self.expires_at, auth_mcast.grant().expires_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let commit = staged.commit();
             self.obs
                 .attach_track(commit.track_obs, &commit.server_transport);
@@ -551,7 +560,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             ));
         }
         if !multicast.is_empty() {
-            let mut leases = std::mem::take(multicast);
             let negotiation = negotiation.clone();
             let description = description.clone();
             let play = self
@@ -570,6 +578,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             {
                 return Err(AuthError::forbidden("invalid RTSP multicast grant").into());
             }
+            if self.engine.mode() != RtspEngineMode::PlaySetup {
+                return Ok(rtsp_server_simple_response(
+                    RtspStatus::MethodNotValidInThisState,
+                ));
+            }
+            let ActiveRtspRole::Described { multicast, .. } = &mut self.role else {
+                return Ok(rtsp_server_simple_response(
+                    RtspStatus::MethodNotValidInThisState,
+                ));
+            };
+            let mut leases = std::mem::take(multicast);
             self.expires_at = match (self.expires_at, grant.expires_at) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),

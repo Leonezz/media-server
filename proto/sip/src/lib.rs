@@ -182,8 +182,16 @@ mod tests {
         .unwrap();
         let bad = SipAuthHeader::parse(&bad_hdr).unwrap();
         assert!(
-            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &bad)
-                .is_err()
+            mgr.verify(
+                now,
+                "REGISTER",
+                "sip:3402000000",
+                "",
+                "34020000001320000001",
+                "right",
+                &bad
+            )
+            .is_err()
         );
 
         // Replay protection: valid qop=auth succeeds at nc=00000001, rejects duplicate nc, accepts nc=00000002.
@@ -201,12 +209,28 @@ mod tests {
         )
         .unwrap();
         assert!(
-            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &ok1)
-                .is_ok()
+            mgr.verify(
+                now,
+                "REGISTER",
+                "sip:3402000000",
+                "",
+                "34020000001320000001",
+                "right",
+                &ok1
+            )
+            .is_ok()
         );
         assert!(
-            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &ok1)
-                .is_err()
+            mgr.verify(
+                now,
+                "REGISTER",
+                "sip:3402000000",
+                "",
+                "34020000001320000001",
+                "right",
+                &ok1
+            )
+            .is_err()
         );
 
         // Expired nonce returns NonceExpired so server sends stale=true.
@@ -215,6 +239,7 @@ mod tests {
             mgr.verify(
                 expired_now,
                 "REGISTER",
+                "sip:3402000000",
                 "",
                 "34020000001320000001",
                 "right",
@@ -230,12 +255,28 @@ mod tests {
         ))
         .unwrap();
         assert!(
-            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &gb_ok)
-                .is_ok()
+            mgr.verify(
+                now,
+                "REGISTER",
+                "sip:3402000000",
+                "",
+                "34020000001320000001",
+                "right",
+                &gb_ok
+            )
+            .is_ok()
         );
         // Single-use GB 35114 nonce replay must be rejected.
         assert!(matches!(
-            mgr.verify(now, "REGISTER", "", "34020000001320000001", "right", &gb_ok),
+            mgr.verify(
+                now,
+                "REGISTER",
+                "sip:3402000000",
+                "",
+                "34020000001320000001",
+                "right",
+                &gb_ok
+            ),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
@@ -249,6 +290,7 @@ mod tests {
             mgr.verify(
                 now,
                 "REGISTER",
+                "sip:3402000000",
                 "",
                 "34020000001320000001",
                 "right",
@@ -393,9 +435,10 @@ mod tests {
                 model: "Cam".to_owned(),
             })
         };
-        let challenge = |cseq: u32, stale: bool| {
+        let challenge = |call_id: &str, cseq: u32, stale: bool| {
             let stale_attr = if stale { ", stale=true" } else { "" };
             SipMessage::response(401, "Unauthorized")
+                .with_header("Call-ID", call_id)
                 .with_header("CSeq", format!("{cseq} REGISTER"))
                 .with_header(
                     "WWW-Authenticate",
@@ -406,45 +449,342 @@ mod tests {
         };
 
         let mut dev = make_dev();
-        let _ = dev.build_register(None, None).unwrap();
+        let reg1 = dev.build_register(None, None).unwrap();
+        let cid = reg1.call_id().unwrap().to_owned();
         // First 401 sends Digest REGISTER.
-        let evs = dev.handle_message(challenge(1, false)).unwrap();
+        let evs = dev.handle_message(challenge(&cid, 1, false)).unwrap();
         assert!(matches!(evs.as_slice(), [Gb28181DeviceEvent::Send(_)]));
         // Second non-stale 401 rejects instead of looping forever.
         assert!(matches!(
-            dev.handle_message(challenge(2, false)),
+            dev.handle_message(challenge(&cid, 2, false)),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
         // Stale=true permits exactly one retry, then fails on a third 401.
         let mut dev_stale = make_dev();
-        let _ = dev_stale.build_register(None, None).unwrap();
+        let reg_s = dev_stale.build_register(None, None).unwrap();
+        let cid_s = reg_s.call_id().unwrap().to_owned();
         assert!(matches!(
             dev_stale
-                .handle_message(challenge(1, false))
+                .handle_message(challenge(&cid_s, 1, false))
                 .unwrap()
                 .as_slice(),
             [Gb28181DeviceEvent::Send(_)]
         ));
         assert!(matches!(
             dev_stale
-                .handle_message(challenge(2, true))
+                .handle_message(challenge(&cid_s, 2, true))
                 .unwrap()
                 .as_slice(),
             [Gb28181DeviceEvent::Send(_)]
         ));
         assert!(matches!(
-            dev_stale.handle_message(challenge(3, true)),
+            dev_stale.handle_message(challenge(&cid_s, 3, true)),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
         // 403 Forbidden fails immediately.
         let mut dev_403 = make_dev();
-        let _ = dev_403.build_register(None, None).unwrap();
-        let forbidden = SipMessage::response(403, "Forbidden").with_header("CSeq", "1 REGISTER");
+        let reg_403 = dev_403.build_register(None, None).unwrap();
+        let cid_403 = reg_403.call_id().unwrap().to_owned();
+        let forbidden = SipMessage::response(403, "Forbidden")
+            .with_header("Call-ID", cid_403)
+            .with_header("CSeq", "1 REGISTER");
         assert!(matches!(
             dev_403.handle_message(forbidden),
             Err(SipProtoError::AuthFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn digest_rejects_algorithm_qop_downgrade_and_uri_mismatch() {
+        use crate::digest::{DigestParams, compute_digest_response};
+        let now = Instant::now();
+        let mut mgr = DigestChallengeManager::new(
+            "3402000000",
+            DigestAlgorithm::Sha256,
+            Duration::from_secs(30),
+        );
+        let ch = SipAuthHeader::parse(&mgr.issue_challenge(now, false)).unwrap();
+        let nonce = ch.nonce.as_deref().unwrap();
+        let user = "34020000001320000001";
+        let req_uri = "sip:34020000002000000001@3402000000";
+
+        // Downgrade SHA-256 -> MD5 must fail even with a valid MD5 response.
+        let md5_resp = compute_digest_response(DigestParams {
+            algorithm: DigestAlgorithm::Md5,
+            username: user,
+            realm: "3402000000",
+            password: "secret",
+            method: "REGISTER",
+            uri: req_uri,
+            nonce,
+            qop: Some("auth"),
+            nc: Some("00000001"),
+            cnonce: Some("abc"),
+        })
+        .unwrap();
+        let algo_downgrade = SipAuthHeader::parse(&format!(
+            "Digest username=\"{user}\", realm=\"3402000000\", nonce=\"{nonce}\", uri=\"{req_uri}\", response=\"{md5_resp}\", algorithm=MD5, qop=auth, nc=00000001, cnonce=\"abc\""
+        ))
+        .unwrap();
+        assert!(matches!(
+            mgr.verify(
+                now,
+                "REGISTER",
+                req_uri,
+                "",
+                user,
+                "secret",
+                &algo_downgrade
+            ),
+            Err(SipProtoError::AuthFailed { .. })
+        ));
+
+        // Omitting algorithm against SHA-256 challenge must fail.
+        let algo_omitted = SipAuthHeader::parse(&format!(
+            "Digest username=\"{user}\", realm=\"3402000000\", nonce=\"{nonce}\", uri=\"{req_uri}\", response=\"{md5_resp}\", qop=auth, nc=00000001, cnonce=\"abc\""
+        ))
+        .unwrap();
+        assert!(matches!(
+            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &algo_omitted),
+            Err(SipProtoError::AuthFailed { .. })
+        ));
+
+        // Downgrade qop="auth" -> None must fail even with matching SHA-256 response.
+        let no_qop_resp = compute_digest_response(DigestParams {
+            algorithm: DigestAlgorithm::Sha256,
+            username: user,
+            realm: "3402000000",
+            password: "secret",
+            method: "REGISTER",
+            uri: req_uri,
+            nonce,
+            qop: None,
+            nc: None,
+            cnonce: None,
+        })
+        .unwrap();
+        let qop_downgrade = SipAuthHeader::parse(&format!(
+            "Digest username=\"{user}\", realm=\"3402000000\", nonce=\"{nonce}\", uri=\"{req_uri}\", response=\"{no_qop_resp}\", algorithm=SHA-256"
+        ))
+        .unwrap();
+        assert!(matches!(
+            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &qop_downgrade),
+            Err(SipProtoError::AuthFailed { .. })
+        ));
+
+        // Mismatched Digest uri vs SIP Request-URI must fail.
+        let wrong_uri_hdr = build_digest_authorization(
+            &ch,
+            user,
+            "secret",
+            "REGISTER",
+            "sip:attacker.example.com",
+            "00000001",
+            "abc",
+        )
+        .unwrap();
+        let wrong_uri = SipAuthHeader::parse(&wrong_uri_hdr).unwrap();
+        assert!(matches!(
+            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &wrong_uri),
+            Err(SipProtoError::AuthFailed { .. })
+        ));
+
+        // Matching algorithm, qop=auth, and Request-URI must succeed.
+        let valid_hdr =
+            build_digest_authorization(&ch, user, "secret", "REGISTER", req_uri, "00000001", "abc")
+                .unwrap();
+        let valid = SipAuthHeader::parse(&valid_hdr).unwrap();
+        assert!(
+            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &valid)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn device_config_and_digest_params_redact_password_in_debug() {
+        use crate::digest::DigestParams;
+        let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
+        let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
+        let cfg = Gb28181DeviceConfig {
+            device_id: dev_id,
+            channel_id: ch_id,
+            password: "TOP_SECRET_PASSWORD_XYZ".to_owned(),
+            server_id: srv_id,
+            server_domain: "3402000000".to_owned(),
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 5061,
+            transport: "UDP".to_owned(),
+            expires_secs: 3600,
+            keepalive_interval: Duration::from_secs(30),
+            manufacturer: "YAMS".to_owned(),
+            model: "Cam".to_owned(),
+        };
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains("TOP_SECRET_PASSWORD_XYZ"));
+        assert!(cfg_dbg.contains("<redacted>"));
+
+        let params = DigestParams {
+            algorithm: DigestAlgorithm::Sha256,
+            username: "u",
+            realm: "r",
+            password: "TOP_SECRET_PASSWORD_XYZ",
+            method: "REGISTER",
+            uri: "sip:r",
+            nonce: "n",
+            qop: Some("auth"),
+            nc: Some("00000001"),
+            cnonce: Some("c"),
+        };
+        let params_dbg = format!("{params:?}");
+        assert!(!params_dbg.contains("TOP_SECRET_PASSWORD_XYZ"));
+        assert!(params_dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn device_state_machine_matches_register_id_resets_nc_preserves_unregister_and_verifies_bye() {
+        let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
+        let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
+        let mut dev = Gb28181DeviceEngine::new(Gb28181DeviceConfig {
+            device_id: dev_id.clone(),
+            channel_id: ch_id.clone(),
+            password: "pw".to_owned(),
+            server_id: srv_id.clone(),
+            server_domain: "3402000000".to_owned(),
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 5061,
+            transport: "UDP".to_owned(),
+            expires_secs: 3600,
+            keepalive_interval: Duration::from_secs(30),
+            manufacturer: "YAMS".to_owned(),
+            model: "Cam".to_owned(),
+        });
+        let reg1 = dev.build_register(None, Some(0)).unwrap();
+        let call_id = reg1.call_id().unwrap().to_owned();
+        let cseq1 = reg1.cseq().unwrap().number;
+
+        // Mismatched Call-ID or CSeq 401 must be ignored without consuming register_auth_attempts.
+        let wrong_call = SipMessage::response(401, "Unauthorized")
+            .with_header("Call-ID", "other-call")
+            .with_header("CSeq", format!("{cseq1} REGISTER"))
+            .with_header(
+                "WWW-Authenticate",
+                "Digest realm=\"3402000000\", nonce=\"n1\", qop=\"auth\", algorithm=MD5",
+            );
+        assert!(dev.handle_message(wrong_call).unwrap().is_empty());
+
+        let wrong_cseq = SipMessage::response(401, "Unauthorized")
+            .with_header("Call-ID", &call_id)
+            .with_header("CSeq", format!("{} REGISTER", cseq1 + 99))
+            .with_header(
+                "WWW-Authenticate",
+                "Digest realm=\"3402000000\", nonce=\"n1\", qop=\"auth\", algorithm=MD5",
+            );
+        assert!(dev.handle_message(wrong_cseq).unwrap().is_empty());
+
+        // Matching 401 preserves Expires: 0 on unregistration retry.
+        let chal1 = SipMessage::response(401, "Unauthorized")
+            .with_header("Call-ID", &call_id)
+            .with_header("CSeq", format!("{cseq1} REGISTER"))
+            .with_header(
+                "WWW-Authenticate",
+                "Digest realm=\"3402000000\", nonce=\"n1\", qop=\"auth\", algorithm=MD5",
+            );
+        let evs1 = dev.handle_message(chal1).unwrap();
+        let Gb28181DeviceEvent::Send(reg2) = &evs1[0] else {
+            panic!("expected retry REGISTER");
+        };
+        assert_eq!(reg2.expires(), Some(0));
+        assert_eq!(
+            reg2.authorization().unwrap().unwrap().nc.as_deref(),
+            Some("00000001")
+        );
+
+        // Stale=true nonce refresh resets nc back to 00000001 and still preserves Expires: 0.
+        let cseq2 = reg2.cseq().unwrap().number;
+        let chal_stale = SipMessage::response(401, "Unauthorized")
+            .with_header("Call-ID", &call_id)
+            .with_header("CSeq", format!("{cseq2} REGISTER"))
+            .with_header(
+                "WWW-Authenticate",
+                "Digest realm=\"3402000000\", nonce=\"n2\", qop=\"auth\", algorithm=MD5, stale=true",
+            );
+        let evs2 = dev.handle_message(chal_stale).unwrap();
+        let Gb28181DeviceEvent::Send(reg3) = &evs2[0] else {
+            panic!("expected stale retry REGISTER");
+        };
+        assert_eq!(reg3.expires(), Some(0));
+        assert_eq!(
+            reg3.authorization().unwrap().unwrap().nc.as_deref(),
+            Some("00000001")
+        );
+
+        // 200 OK for Expires: 0 unregister keeps registered == false.
+        let cseq3 = reg3.cseq().unwrap().number;
+        let ok_unreg = SipMessage::response(200, "OK")
+            .with_header("Call-ID", &call_id)
+            .with_header("CSeq", format!("{cseq3} REGISTER"));
+        dev.handle_message(ok_unreg).unwrap();
+        assert!(!dev.is_registered());
+
+        // Incoming BYE with mismatched Call-ID returns 481 without stopping active media.
+        use sip_formats::{Gb28181Sdp, SipStartLine, SipUri};
+        let sdp = Gb28181Sdp::new_live(
+            ch_id.as_str(),
+            "127.0.0.1",
+            30_000,
+            GbMediaTransport::Udp,
+            "0000000001",
+            false,
+        );
+        let invite = SipMessage::request(
+            SipMethod::Invite,
+            SipUri::parse(&format!("sip:{ch_id}@127.0.0.1:5061")).unwrap(),
+        )
+        .with_header("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-i")
+        .with_header("From", "<sip:34020000002000000001@3402000000>;tag=s1")
+        .with_header("To", format!("<sip:{ch_id}@3402000000>"))
+        .with_header("Call-ID", "active-call-1")
+        .with_header("CSeq", "1 INVITE")
+        .with_body("Application/SDP", sdp.to_wire_string());
+        dev.handle_message(invite).unwrap();
+
+        let bad_bye = SipMessage::request(
+            SipMethod::Bye,
+            SipUri::parse(&format!("sip:{ch_id}@127.0.0.1:5061")).unwrap(),
+        )
+        .with_header("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-b1")
+        .with_header("From", "<sip:34020000002000000001@3402000000>;tag=s1")
+        .with_header("To", format!("<sip:{ch_id}@3402000000>;tag=dev-tag-1"))
+        .with_header("Call-ID", "wrong-call-999")
+        .with_header("CSeq", "2 BYE");
+        let bye_evs = dev.handle_message(bad_bye).unwrap();
+        assert!(
+            !bye_evs
+                .iter()
+                .any(|e| matches!(e, Gb28181DeviceEvent::StopMedia { .. }))
+        );
+        assert!(matches!(
+            &bye_evs[0],
+            Gb28181DeviceEvent::Send(resp)
+                if matches!(resp.start_line, SipStartLine::Response { status_code: 481, .. })
+        ));
+
+        let good_bye = SipMessage::request(
+            SipMethod::Bye,
+            SipUri::parse(&format!("sip:{ch_id}@127.0.0.1:5061")).unwrap(),
+        )
+        .with_header("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-b2")
+        .with_header("From", "<sip:34020000002000000001@3402000000>;tag=s1")
+        .with_header("To", format!("<sip:{ch_id}@3402000000>;tag=dev-tag-1"))
+        .with_header("Call-ID", "active-call-1")
+        .with_header("CSeq", "3 BYE");
+        let ok_bye_evs = dev.handle_message(good_bye).unwrap();
+        assert!(ok_bye_evs.iter().any(
+            |e| matches!(e, Gb28181DeviceEvent::StopMedia { call_id } if call_id == "active-call-1")
         ));
     }
 }

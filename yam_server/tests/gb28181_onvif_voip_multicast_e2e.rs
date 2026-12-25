@@ -884,6 +884,221 @@ async fn rtsp_udp_ip_multicast_shared_broadcaster_auth_and_teardown() {
 }
 
 #[tokio::test]
+async fn rtsp_multicast_unauthenticated_play_preserves_lease_for_retry() {
+    #[derive(Debug)]
+    struct RequireTokenOnPlay;
+
+    impl Authenticator for RequireTokenOnPlay {
+        fn authenticate<'a>(&'a self, req: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(async move {
+                let is_play = req
+                    .rtsp
+                    .is_some_and(|line| line.method.eq_ignore_ascii_case("PLAY"));
+                if is_play {
+                    let ok = matches!(
+                        req.credential,
+                        server_utils::auth::AuthCredential::Bearer(tok) if tok == "valid-token"
+                    );
+                    if !ok {
+                        return Err(AuthError::unauthorized("missing play token"));
+                    }
+                }
+                Ok(Identity {
+                    subject: Subject::Internal("mcast-user".into()),
+                    expires_at: None,
+                })
+            })
+        }
+    }
+
+    impl AccessPolicy for RequireTokenOnPlay {
+        fn evaluate(&self, _input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            Ok(Decision::Allow(Approval::default()))
+        }
+    }
+
+    let center = StreamCenter::new();
+    let tx = center.handle();
+    let mut tasks = ServiceTasks::new(center);
+    let auth = AdmissionService::new(Arc::new(RequireTokenOnPlay), Arc::new(RequireTokenOnPlay));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let rtsp_port = listener.local_addr().unwrap().port();
+    let group_base = Ipv4Addr::new(239, 255, 46, 1);
+    let srv = RtspServer::new(listener, tx.clone(), auth)
+        .with_multicast(RtspMulticastConfig::loopback_test(group_base, 28_000));
+    tasks.start(|stop| srv.run_until(stop));
+
+    let stream_id = StreamIdentifier::new("live".to_owned(), "mcast_auth".to_owned()).unwrap();
+    let publication = tx
+        .publish(PublishRequest::new(PublishProtocol::RTMP, stream_id))
+        .await
+        .unwrap();
+    publication
+        .send(MediaFrame::audio_config(0, AudioConfig::G711(G711Config::pcma())).unwrap())
+        .await
+        .unwrap();
+    let pub_stop = CancellationToken::new();
+    let pub_stop_c = pub_stop.clone();
+    let pub_task = tokio::spawn(async move {
+        let mut idx = 0u64;
+        while !pub_stop_c.is_cancelled() {
+            if publication
+                .send(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::G711ALawLogarithmicPCM,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz8000,
+                        SampleFormat::U8,
+                        ChannelLayout::Mono,
+                        idx * 40_000_000,
+                    ),
+                    payload: Bytes::from(vec![0xD5u8; 320]),
+                })
+                .await
+                .is_err()
+            {
+                break;
+            }
+            idx += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = publication.close().await;
+    });
+
+    async fn send_rtsp(stream: &mut tokio::net::TcpStream, req: &str) -> String {
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let mut out = Vec::new();
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+                .await
+                .expect("RTSP response timeout")
+                .unwrap();
+            assert!(n > 0, "RTSP connection closed unexpectedly");
+            out.extend_from_slice(&buf[..n]);
+            if let Some(pos) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&out[..pos]).unwrap();
+                let cl = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if out.len() >= pos + 4 + cl {
+                    return String::from_utf8(out[..pos + 4 + cl].to_vec()).unwrap();
+                }
+            }
+        }
+    }
+
+    let mut tcp = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, rtsp_port))
+        .await
+        .unwrap();
+    let base_url = format!("rtsp://127.0.0.1:{rtsp_port}/live/mcast_auth");
+    let desc = send_rtsp(
+        &mut tcp,
+        &format!("DESCRIBE {base_url} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"),
+    )
+    .await;
+    assert!(desc.starts_with("RTSP/1.0 200 OK"), "{desc}");
+    let control = desc
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("a=control:")
+                .filter(|c| !c.is_empty() && *c != "*")
+        })
+        .expect("track control URI")
+        .trim()
+        .to_owned();
+    let setup_url = if control.starts_with("rtsp://") {
+        control
+    } else {
+        format!("{base_url}/{control}")
+    };
+
+    let setup = send_rtsp(
+        &mut tcp,
+        &format!("SETUP {setup_url} RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP;multicast\r\n\r\n"),
+    )
+    .await;
+    assert!(setup.starts_with("RTSP/1.0 200 OK"), "{setup}");
+    let session = setup
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("session")
+                .then(|| v.trim().split(';').next().unwrap().trim().to_owned())
+        })
+        .expect("Session header");
+    let transport = setup
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("transport").then(|| v.trim())
+        })
+        .expect("Transport header");
+    let group_ip: Ipv4Addr = transport
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("destination="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let rtp_port: u16 = transport
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("port="))
+        .unwrap()
+        .split('-')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let rx_std = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, rtp_port)).unwrap();
+    rx_std.set_nonblocking(true).unwrap();
+    rx_std
+        .join_multicast_v4(&group_ip, &Ipv4Addr::LOCALHOST)
+        .unwrap();
+    let rx = UdpSocket::from_std(rx_std).unwrap();
+
+    // 1. Unauthenticated PLAY -> 401 Unauthorized (MUST preserve multicast lease!).
+    let play_unauth = send_rtsp(
+        &mut tcp,
+        &format!("PLAY {base_url} RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n"),
+    )
+    .await;
+    assert!(play_unauth.starts_with("RTSP/1.0 401"), "{play_unauth}");
+
+    // 2. Authenticated PLAY -> 200 OK and MUST still deliver multicast RTP packets.
+    let play_auth = send_rtsp(
+        &mut tcp,
+        &format!(
+            "PLAY {base_url} RTSP/1.0\r\nCSeq: 4\r\nSession: {session}\r\nAuthorization: Bearer valid-token\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(play_auth.starts_with("RTSP/1.0 200 OK"), "{play_auth}");
+
+    let mut rtp_buf = [0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(4), rx.recv_from(&mut rtp_buf))
+        .await
+        .expect("authenticated retry after 401 must still receive multicast RTP")
+        .unwrap();
+    assert!(n > 12, "expected valid RTP packet, got {n} bytes");
+
+    let _ = send_rtsp(
+        &mut tcp,
+        &format!("TEARDOWN {base_url} RTSP/1.0\r\nCSeq: 5\r\nSession: {session}\r\n\r\n"),
+    )
+    .await;
+    pub_stop.cancel();
+    let _ = pub_task.await;
+    tasks.shutdown().await;
+}
+
+#[tokio::test]
 async fn onvif_ws_discovery_soap_ws_security_ssrf_guard_ptz_and_rtsp_pull() {
     let center = StreamCenter::new();
     let tx = center.handle();

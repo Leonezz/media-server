@@ -72,6 +72,29 @@ mod tests {
             extract_sip_frame(bad.as_bytes()),
             Err(SipFormatError::ContentLengthTooLarge { .. })
         ));
+
+        let conflicting = "SIP/2.0 200 OK\r\nContent-Length: 4\r\nl: 10\r\n\r\nabcd";
+        assert!(matches!(
+            extract_sip_frame(conflicting.as_bytes()),
+            Err(SipFormatError::InvalidHeader {
+                header: "Content-Length"
+            })
+        ));
+        assert!(matches!(
+            SipMessage::parse_text(conflicting),
+            Err(SipFormatError::InvalidHeader {
+                header: "Content-Length"
+            })
+        ));
+
+        let identical = "SIP/2.0 200 OK\r\nContent-Length: 4\r\nl: 4\r\n\r\nabcd";
+        assert_eq!(
+            extract_sip_frame(identical.as_bytes()).unwrap(),
+            SipFrameStatus::Frame {
+                len: identical.len()
+            }
+        );
+        assert_eq!(SipMessage::parse_text(identical).unwrap().body, "abcd");
     }
 
     #[test]

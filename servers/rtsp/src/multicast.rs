@@ -33,7 +33,7 @@ use tokio::{net::UdpSocket, sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use utils::random::{random_u32, uniform_random_f64};
 use wire_codec::WireEncode;
-use yams_diagnostics::{Diagnostic, log_failure};
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure, reason};
 
 use crate::errors::{RtspServerError, RtspServerResult};
 
@@ -481,6 +481,8 @@ struct BroadcasterTrack {
     sockets: TrackSockets,
     packetizer: RtpEgressTrackEngine,
     rtcp: RtpTrackEngine,
+    rtp_send_failures: FailureCount,
+    rtcp_send_failures: FailureCount,
 }
 
 fn bind_multicast_track_sockets(
@@ -550,6 +552,8 @@ fn prepare_broadcaster_tracks(
             sockets: sock,
             packetizer,
             rtcp,
+            rtp_send_failures: FailureCount::default(),
+            rtcp_send_failures: FailureCount::default(),
         });
     }
     Ok(out)
@@ -694,10 +698,75 @@ impl MulticastBroadcaster {
                 _ = tokio::time::sleep_until(next_rtcp) => {
                     let now = tokio::time::Instant::now().into_std();
                     for track in &mut self.tracks {
-                        if let Ok(compound) = track.rtcp.build_rtcp_report(now, 1.0, Vec::new())
-                            && let Ok(bytes) = compound.encode_to_bytes()
-                        {
-                            let _ = track.sockets.rtcp_sock.send_to(&bytes, track.rtcp_dest).await;
+                        match track.rtcp.prepare_report(now, 1.0, Vec::new()) {
+                            Ok(report) => match report.packet.encode_to_bytes() {
+                                Ok(bytes) => {
+                                    let sent = match track
+                                        .sockets
+                                        .rtcp_sock
+                                        .send_to(&bytes, track.rtcp_dest)
+                                        .await
+                                    {
+                                        Ok(n) if n == bytes.len() => true,
+                                        Ok(short) => {
+                                            if let Some(count) = track.rtcp_send_failures.record() {
+                                                tracing::warn!(
+                                                    operation = "rtsp.multicast.rtcp_send",
+                                                    code = "rtsp.multicast_rtcp_short_send",
+                                                    slot = self.slot,
+                                                    written = short,
+                                                    expected = bytes.len(),
+                                                    count,
+                                                    "RTSP multicast RTCP SR short send"
+                                                );
+                                            }
+                                            false
+                                        }
+                                        Err(error) => {
+                                            if let Some(count) = track.rtcp_send_failures.record() {
+                                                log_failure!(
+                                                    WARN,
+                                                    "rtsp.multicast.rtcp_send",
+                                                    &error,
+                                                    reason!("rtsp.multicast_rtcp_send"),
+                                                    "RTSP multicast RTCP SR send failed",
+                                                    slot = self.slot,
+                                                    count = count
+                                                );
+                                            }
+                                            false
+                                        }
+                                    };
+                                    track.rtcp.finish_report(report, now, sent);
+                                }
+                                Err(error) => {
+                                    track.rtcp.finish_report(report, now, false);
+                                    if let Some(count) = track.rtcp_send_failures.record() {
+                                        log_failure!(
+                                            WARN,
+                                            "rtsp.multicast.rtcp_encode",
+                                            &error,
+                                            error.diagnostic_or("rtsp.multicast_rtcp_encode"),
+                                            "RTSP multicast RTCP SR encode failed",
+                                            slot = self.slot,
+                                            count = count
+                                        );
+                                    }
+                                }
+                            },
+                            Err(error) => {
+                                if let Some(count) = track.rtcp_send_failures.record() {
+                                    log_failure!(
+                                        DEBUG,
+                                        "rtsp.multicast.rtcp_prepare",
+                                        &error,
+                                        error.diagnostic_or("rtsp.multicast_rtcp_prepare"),
+                                        "RTSP multicast RTCP SR prepare failed",
+                                        slot = self.slot,
+                                        count = count
+                                    );
+                                }
+                            }
                         }
                     }
                     let members = self.state_rx.borrow().active_members;
@@ -778,8 +847,37 @@ impl MulticastBroadcaster {
                 Ok(packets) => {
                     for pkt in packets {
                         if let Ok(raw) = pkt.encode_to_bytes() {
-                            track.rtcp.on_outbound_rtp(now, &pkt);
-                            let _ = track.sockets.rtp_tx.send_to(&raw, track.rtp_dest).await;
+                            match track.sockets.rtp_tx.send_to(&raw, track.rtp_dest).await {
+                                Ok(n) if n == raw.len() => {
+                                    track.rtcp.on_outbound_rtp(now, &pkt);
+                                }
+                                Ok(short) => {
+                                    if let Some(count) = track.rtp_send_failures.record() {
+                                        tracing::warn!(
+                                            operation = "rtsp.multicast.rtp_send",
+                                            code = "rtsp.multicast_rtp_short_send",
+                                            slot = self.slot,
+                                            written = short,
+                                            expected = raw.len(),
+                                            count,
+                                            "RTSP multicast RTP short send"
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Some(count) = track.rtp_send_failures.record() {
+                                        log_failure!(
+                                            WARN,
+                                            "rtsp.multicast.rtp_send",
+                                            &error,
+                                            reason!("rtsp.multicast_rtp_send"),
+                                            "RTSP multicast RTP send failed",
+                                            slot = self.slot,
+                                            count = count
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -804,17 +902,37 @@ impl MulticastBroadcaster {
         for track in &mut self.tracks {
             if let Ok(bye) = track.rtcp.build_bye(now, Some("group closed".to_owned()))
                 && let Ok(bytes) = bye.encode_to_bytes()
-            {
-                let _ = track
+                && let Err(error) = track
                     .sockets
                     .rtcp_sock
                     .send_to(&bytes, track.rtcp_dest)
-                    .await;
+                    .await
+                && let Some(count) = track.rtcp_send_failures.record()
+            {
+                log_failure!(
+                    WARN,
+                    "rtsp.multicast.bye_send",
+                    &error,
+                    reason!("rtsp.multicast_bye_send"),
+                    "RTSP multicast RTCP BYE send failed",
+                    slot = self.slot,
+                    count = count
+                );
             }
-            let _ = track
+            if let Err(error) = track
                 .sockets
                 .rtcp_sock
-                .leave_multicast_v4(self.group_ip, self.interface);
+                .leave_multicast_v4(self.group_ip, self.interface)
+            {
+                log_failure!(
+                    DEBUG,
+                    "rtsp.multicast.leave",
+                    &error,
+                    reason!("rtsp.multicast_leave"),
+                    "RTSP multicast socket leave failed",
+                    slot = self.slot
+                );
+            }
         }
         if let Some(sub) = subscription
             && let Err(error) = sub.close().await

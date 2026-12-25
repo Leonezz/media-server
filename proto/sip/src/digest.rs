@@ -79,7 +79,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DigestParams<'a> {
     pub algorithm: DigestAlgorithm,
     pub username: &'a str,
@@ -91,6 +91,21 @@ pub struct DigestParams<'a> {
     pub qop: Option<&'a str>,
     pub nc: Option<&'a str>,
     pub cnonce: Option<&'a str>,
+}
+
+impl std::fmt::Debug for DigestParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestParams")
+            .field("algorithm", &self.algorithm)
+            .field("username", &self.username)
+            .field("realm", &self.realm)
+            .field("password", &"<redacted>")
+            .field("method", &self.method)
+            .field("uri", &self.uri)
+            .field("qop", &self.qop)
+            .field("nc", &self.nc)
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn compute_digest_response(p: DigestParams<'_>) -> SipProtoResult<String> {
@@ -144,6 +159,7 @@ struct NonceEntry {
     expires_at: Instant,
     last_nc: u32,
     used: bool,
+    qop_required: bool,
 }
 
 /// Server-side Digest nonce tracker with CSPRNG nonces, replay protection, expiration, and bounded eviction.
@@ -212,6 +228,7 @@ impl DigestChallengeManager {
                 expires_at: now + self.nonce_ttl,
                 last_nc: 0,
                 used: false,
+                qop_required: true,
             },
         );
         let stale_str = if stale { ", stale=true" } else { "" };
@@ -222,10 +239,12 @@ impl DigestChallengeManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn verify(
         &mut self,
         now: Instant,
         method: &str,
+        request_uri: &str,
         body: &str,
         expected_username: &str,
         password: &str,
@@ -285,6 +304,11 @@ impl DigestChallengeManager {
                 reason: "username, realm, or uri mismatch",
             });
         }
+        if uri != request_uri {
+            return Err(SipProtoError::AuthFailed {
+                reason: "digest uri does not match request-uri",
+            });
+        }
         let parsed_nc = match auth.qop.as_deref() {
             Some("auth") => {
                 let nc_str = auth.nc.as_deref().ok_or(SipProtoError::AuthFailed {
@@ -307,6 +331,11 @@ impl DigestChallengeManager {
                 Some(nc_val)
             }
             None => {
+                if entry_copy.qop_required {
+                    return Err(SipProtoError::AuthFailed {
+                        reason: "server challenge requires qop=auth",
+                    });
+                }
                 if entry_copy.used {
                     return Err(SipProtoError::AuthFailed {
                         reason: "replayed single-use nonce",
@@ -321,6 +350,11 @@ impl DigestChallengeManager {
             }
         };
         let algorithm = DigestAlgorithm::parse(auth.algorithm.as_deref())?;
+        if algorithm != self.algorithm {
+            return Err(SipProtoError::AuthFailed {
+                reason: "digest algorithm does not match server challenge",
+            });
+        }
         let expected = compute_digest_response(DigestParams {
             algorithm,
             username,

@@ -259,19 +259,23 @@ pub struct DtmfToneEvent {
 pub struct RtpDtmfSequencer {
     clock_rate: u32,
     active: Option<DtmfToneEvent>,
-    completed_ts: VecDeque<u32>,
+    completed: VecDeque<(u32, u8)>,
     max_history: usize,
     ready: VecDeque<DtmfToneEvent>,
+    max_ready: usize,
 }
 
 impl RtpDtmfSequencer {
+    const MAX_READY_EVENTS: usize = 64;
+
     pub fn new(clock_rate: u32) -> Self {
         Self {
             clock_rate,
             active: None,
-            completed_ts: VecDeque::with_capacity(32),
+            completed: VecDeque::with_capacity(32),
             max_history: 32,
             ready: VecDeque::new(),
+            max_ready: Self::MAX_READY_EVENTS,
         }
     }
 
@@ -283,15 +287,15 @@ impl RtpDtmfSequencer {
     pub fn push(&mut self, pkt: &RtpTrivialPacket) -> RtpResult<Option<DtmfToneEvent>> {
         let payload = DtmfEventPayload::decode_exact(pkt.payload.clone())?;
         let ts = pkt.header.timestamp;
-        if self.completed_ts.contains(&ts) {
+        if self.completed.contains(&(ts, payload.event)) {
             return Ok(None);
         }
         let mut emitted = None;
         if let Some(prev) = self.active
             && (prev.rtp_timestamp != ts || prev.event != payload.event)
         {
-            self.mark_completed(prev.rtp_timestamp);
-            self.ready.push_back(prev);
+            self.mark_completed(prev.rtp_timestamp, prev.event);
+            self.push_ready(prev);
             emitted = Some(prev);
             self.active = None;
         }
@@ -307,8 +311,8 @@ impl RtpDtmfSequencer {
         };
         if payload.end {
             self.active = None;
-            self.mark_completed(ts);
-            self.ready.push_back(current);
+            self.mark_completed(ts, payload.event);
+            self.push_ready(current);
             emitted = Some(current);
         } else {
             self.active = Some(current);
@@ -320,11 +324,19 @@ impl RtpDtmfSequencer {
         self.ready.pop_front()
     }
 
-    fn mark_completed(&mut self, ts: u32) {
-        if self.completed_ts.len() == self.max_history {
-            self.completed_ts.pop_front();
+    fn push_ready(&mut self, event: DtmfToneEvent) {
+        if self.ready.len() >= self.max_ready {
+            self.ready.pop_front();
         }
-        self.completed_ts.push_back(ts);
+        self.ready.push_back(event);
+    }
+
+    fn mark_completed(&mut self, ts: u32, event: u8) {
+        let key = (ts, event);
+        if self.completed.len() == self.max_history {
+            self.completed.pop_front();
+        }
+        self.completed.push_back(key);
     }
 }
 
@@ -468,5 +480,75 @@ mod tests {
         assert_eq!(events[0].volume_dbm0, 8);
         assert_eq!(events[0].duration_ticks, 800);
         assert!(events[0].end);
+    }
+
+    #[test]
+    fn dtmf_sequencer_same_timestamp_event_change_emits_end() {
+        let pt: PayloadType = 126u8.try_into().unwrap();
+        let make_pkt = |seq: u16, ts: u32, event: u8, end: bool, dur: u16| {
+            let mut hdr = RtpHeaderBuilder::new(pt).ssrc(0x55).build();
+            hdr.sequence_number = seq;
+            hdr.timestamp = ts;
+            let payload = DtmfEventPayload::new(event, end, 10, dur)
+                .unwrap()
+                .encode_to_bytes()
+                .unwrap();
+            RtpTrivialPacket::new(hdr, payload)
+        };
+
+        let mut seq = RtpDtmfSequencer::new(8_000);
+        // Active event 1 at ts=8000 superseded by event 2 at the same ts=8000.
+        assert_eq!(seq.push(&make_pkt(1, 8_000, 1, false, 160)).unwrap(), None);
+        let superseded = seq
+            .push(&make_pkt(2, 8_000, 2, false, 160))
+            .unwrap()
+            .expect("superseded event 1 should be emitted");
+        assert_eq!(superseded.event, 1);
+        assert!(!superseded.end);
+
+        let end2 = seq
+            .push(&make_pkt(3, 8_000, 2, true, 480))
+            .unwrap()
+            .expect("event 2 E=1 at the same timestamp must not be dropped");
+        assert_eq!(end2.event, 2);
+        assert!(end2.end);
+        assert_eq!(end2.duration_ticks, 480);
+
+        // Redundant E=1 for event 2 is still deduplicated, while a distinct event 3 still emits E=1.
+        assert_eq!(seq.push(&make_pkt(4, 8_000, 2, true, 480)).unwrap(), None);
+        let end3 = seq
+            .push(&make_pkt(5, 8_000, 3, true, 320))
+            .unwrap()
+            .expect("new event 3 E=1 at completed timestamp must still emit");
+        assert_eq!(end3.event, 3);
+        assert!(end3.end);
+    }
+
+    #[test]
+    fn dtmf_sequencer_caps_ready_queue_dropping_oldest() {
+        let pt: PayloadType = 126u8.try_into().unwrap();
+        let mut seq = RtpDtmfSequencer::new(8_000);
+        let total = RtpDtmfSequencer::MAX_READY_EVENTS + 10;
+        for i in 0..total {
+            let mut hdr = RtpHeaderBuilder::new(pt).ssrc(0x77).build();
+            hdr.sequence_number = i as u16;
+            hdr.timestamp = 8_000 + (i as u32) * 160;
+            let payload = DtmfEventPayload::new((i % 16) as u8, true, 10, 160)
+                .unwrap()
+                .encode_to_bytes()
+                .unwrap();
+            let pkt = RtpTrivialPacket::new(hdr, payload);
+            assert!(seq.push(&pkt).unwrap().is_some());
+        }
+        let mut drained = Vec::new();
+        while let Some(ev) = seq.pop_event() {
+            drained.push(ev);
+        }
+        assert_eq!(drained.len(), RtpDtmfSequencer::MAX_READY_EVENTS);
+        assert_eq!(drained[0].rtp_timestamp, 8_000 + 10 * 160);
+        assert_eq!(
+            drained.last().unwrap().rtp_timestamp,
+            8_000 + ((total - 1) as u32) * 160
+        );
     }
 }

@@ -456,6 +456,17 @@ impl RtpTrackSpec {
 
     /// Locate a validated RFC 4733 `telephone-event` payload type inside an audio `m=` section.
     pub fn find_telephone_event(media: &SDPMediaDescription) -> Option<(u8, u32)> {
+        Self::find_telephone_event_with_fmtp(media).map(|(pt, rate, _)| (pt, rate))
+    }
+
+    /// Locate a validated RFC 4733 `telephone-event` payload type, clock rate, and parsed `fmtp`.
+    pub fn find_telephone_event_with_fmtp(
+        media: &SDPMediaDescription,
+    ) -> Option<(
+        u8,
+        u32,
+        Option<rtp_formats::codec::telephone_event::TelephoneEventFmtp>,
+    )> {
         if media.media_line.media_type != SDPMediaType::Audio {
             return None;
         }
@@ -472,13 +483,14 @@ impl RtpTrackSpec {
             {
                 return None;
             }
-            if let Some(fmtp) = candidate.fmtp
-                && <rtp_formats::codec::telephone_event::TelephoneEventFmtp as TextInspect>::parse_text(&fmtp.params)
-                    .is_err()
-            {
-                return None;
-            }
-            Some((map.payload_type, map.clock_rate as u32))
+            let parsed_fmtp = match candidate.fmtp {
+                Some(fmtp) => Some(
+                    <rtp_formats::codec::telephone_event::TelephoneEventFmtp as TextInspect>::parse_text(&fmtp.params)
+                        .ok()?,
+                ),
+                None => None,
+            };
+            Some((map.payload_type, map.clock_rate as u32, parsed_fmtp))
         })
     }
 

@@ -12,7 +12,7 @@ use crate::{
     errors::{SipProtoError, SipProtoResult},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Gb28181DeviceConfig {
     pub device_id: GbDeviceId,
     pub channel_id: GbDeviceId,
@@ -26,6 +26,25 @@ pub struct Gb28181DeviceConfig {
     pub keepalive_interval: Duration,
     pub manufacturer: String,
     pub model: String,
+}
+
+impl std::fmt::Debug for Gb28181DeviceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gb28181DeviceConfig")
+            .field("device_id", &self.device_id)
+            .field("channel_id", &self.channel_id)
+            .field("password", &"<redacted>")
+            .field("server_id", &self.server_id)
+            .field("server_domain", &self.server_domain)
+            .field("local_host", &self.local_host)
+            .field("local_port", &self.local_port)
+            .field("transport", &self.transport)
+            .field("expires_secs", &self.expires_secs)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .field("manufacturer", &self.manufacturer)
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -54,12 +73,19 @@ pub enum Gb28181DeviceEvent {
     },
 }
 
+struct PendingRegister {
+    call_id: String,
+    cseq: u32,
+    expires: Option<u32>,
+}
+
 pub struct Gb28181DeviceEngine {
     cfg: Gb28181DeviceConfig,
     cseq: u32,
     sn: u32,
     digest_nc: u32,
     register_auth_attempts: u8,
+    pending_register: Option<PendingRegister>,
     registered: bool,
     pending_media: Option<ActiveDeviceMedia>,
     pending_passive_invite: Option<SipMessage>,
@@ -77,6 +103,7 @@ impl Gb28181DeviceEngine {
             sn: 1,
             digest_nc: 0,
             register_auth_attempts: 0,
+            pending_register: None,
             registered: false,
             pending_media: None,
             pending_passive_invite: None,
@@ -112,6 +139,7 @@ impl Gb28181DeviceEngine {
             self.register_auth_attempts = 0;
         }
         let cseq = self.next_cseq();
+        let call_id = format!("reg-{}@{}", self.cfg.device_id, self.cfg.local_host);
         let uri = SipUri::parse(&format!(
             "sip:{}@{}",
             self.cfg.server_id, self.cfg.server_domain
@@ -135,10 +163,7 @@ impl Gb28181DeviceEngine {
                 "To",
                 format!("<sip:{}@{}>", self.cfg.device_id, self.cfg.server_domain),
             )
-            .with_header(
-                "Call-ID",
-                format!("reg-{}@{}", self.cfg.device_id, self.cfg.local_host),
-            )
+            .with_header("Call-ID", call_id.clone())
             .with_header("CSeq", format!("{cseq} REGISTER"))
             .with_header(
                 "Contact",
@@ -155,6 +180,11 @@ impl Gb28181DeviceEngine {
         if let Some(auth) = authorization {
             msg = msg.with_header("Authorization", auth);
         }
+        self.pending_register = Some(PendingRegister {
+            call_id,
+            cseq,
+            expires,
+        });
         Ok(msg)
     }
 
@@ -235,6 +265,15 @@ impl Gb28181DeviceEngine {
             SipStartLine::Response { status_code, .. } => {
                 let cseq = msg.cseq()?;
                 if cseq.method == SipMethod::Register {
+                    let Some(pending) = self.pending_register.as_ref() else {
+                        return Ok(Vec::new());
+                    };
+                    if msg.call_id() != Some(pending.call_id.as_str())
+                        || cseq.number != pending.cseq
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let pending_expires = pending.expires;
                     if *status_code == 401 {
                         let Some(challenge) = msg.www_authenticate()? else {
                             return Err(SipProtoError::AuthFailed {
@@ -249,7 +288,11 @@ impl Gb28181DeviceEngine {
                             });
                         }
                         self.register_auth_attempts += 1;
-                        self.digest_nc = self.digest_nc.wrapping_add(1).max(1);
+                        if challenge.stale == Some(true) {
+                            self.digest_nc = 1;
+                        } else {
+                            self.digest_nc = self.digest_nc.wrapping_add(1).max(1);
+                        }
                         let nc = format!("{:08x}", self.digest_nc);
                         let mut cnonce_bytes = [0u8; 8];
                         rand::RngCore::fill_bytes(&mut rand::rng(), &mut cnonce_bytes);
@@ -268,17 +311,19 @@ impl Gb28181DeviceEngine {
                             &nc,
                             &cnonce,
                         )?;
-                        let reg = self.build_register(Some(auth), None)?;
+                        let reg = self.build_register(Some(auth), pending_expires)?;
                         return Ok(vec![Gb28181DeviceEvent::Send(reg)]);
                     }
                     if (400..700).contains(status_code) {
+                        self.pending_register = None;
                         return Err(SipProtoError::AuthFailed {
                             reason: "SIP REGISTER rejected by server",
                         });
                     }
                     if (200..300).contains(status_code) {
                         self.register_auth_attempts = 0;
-                        self.registered = true;
+                        self.pending_register = None;
+                        self.registered = pending_expires != Some(0);
                         return Ok(vec![Gb28181DeviceEvent::Registered]);
                     }
                 }
@@ -296,7 +341,16 @@ impl Gb28181DeviceEngine {
                 }
                 SipMethod::Bye => {
                     let call_id = msg.call_id().unwrap_or_default().to_owned();
+                    if self.active_call_id.as_deref() != Some(call_id.as_str()) {
+                        return Ok(vec![Gb28181DeviceEvent::Send(device_reply(
+                            &msg,
+                            481,
+                            "Call/Transaction Does Not Exist",
+                            &self.active_to_tag,
+                        ))]);
+                    }
                     self.pending_media = None;
+                    self.pending_passive_invite = None;
                     self.active_call_id = None;
                     Ok(vec![
                         Gb28181DeviceEvent::Send(device_reply(

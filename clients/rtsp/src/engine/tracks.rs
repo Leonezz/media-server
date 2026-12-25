@@ -896,7 +896,7 @@ impl RtspClientEngine {
                 .push_back(RtspClientEvent::MediaFrame(SequencedMediaFrame {
                     frame_seq,
                     received_at: now,
-                    frame: RtpIngestTrackEngine::dtmf_event_to_frame(ev, 0),
+                    frame: RtpIngestTrackEngine::dtmf_event_to_frame(ev.event, ev.timestamp_nano),
                 }));
         }
     }

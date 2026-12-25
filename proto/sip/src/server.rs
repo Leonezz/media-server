@@ -251,9 +251,18 @@ impl Gb28181ServerEngine {
                     })]);
                 }
                 Some(auth) => {
+                    let request_uri = match &msg.start_line {
+                        SipStartLine::Request { uri, .. } => uri.to_string(),
+                        SipStartLine::Response { .. } => {
+                            return Err(SipProtoError::InvalidState {
+                                action: "REGISTER expected request line",
+                            });
+                        }
+                    };
                     if let Err(err) = self.digest.verify(
                         now,
                         "REGISTER",
+                        &request_uri,
                         &msg.body,
                         device_id.as_str(),
                         password,

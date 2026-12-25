@@ -1066,3 +1066,163 @@ fn srtp_enqueue_checks_encrypted_budget_before_mutating_srtcp_index() {
     };
     assert_eq!(verifier.unprotect_rtp(il.payload()).unwrap(), raw2.as_ref());
 }
+
+#[test]
+fn egress_dtmf_waits_behind_pending_sample_and_respects_queue_capacity() {
+    use codec_common::audio::{
+        AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+    };
+    use stream_center::gop::MediaFrame;
+    use tokio_util::bytes::Bytes;
+
+    let sdp = "v=0\r\n\
+o=- 0 0 IN IP4 127.0.0.1\r\n\
+s=DtmfOrderTest\r\n\
+c=IN IP4 127.0.0.1\r\n\
+t=0 0\r\n\
+m=audio 0 RTP/AVP 0 101\r\n\
+a=rtpmap:0 PCMU/8000/1\r\n\
+a=rtpmap:101 telephone-event/8000\r\n\
+a=fmtp:101 0-16\r\n\
+a=control:streamid=0\r\n";
+
+    let mut engine = RtspServerEngine::new(ClockAnchor::now());
+    engine
+        .set_presentation(
+            sdp.parse().unwrap(),
+            "rtsp://127.0.0.1/live/dtmf".parse().unwrap(),
+            RtspDirection::Play,
+        )
+        .unwrap();
+    let setup_req = RtspRequest::builder(
+        RtspMethod::Setup,
+        "rtsp://127.0.0.1/live/dtmf/streamid=0"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "1")
+    .unwrap()
+    .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;interleaved=0-1")
+    .unwrap()
+    .build()
+    .unwrap();
+    let now = Instant::now();
+    let _ = engine
+        .prepare_setup(&setup_req)
+        .unwrap()
+        .stage(now, 0x1234, "dtmf-sess".to_owned(), None, 1.0)
+        .unwrap()
+        .commit();
+    engine.mark_playing(false);
+
+    // Queue a multi-batch PCMU sample (1400 MTU => >32 packets for 64 KiB of PCMU audio).
+    let big_audio = MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::G711MULawLogarithmicPCM,
+            FrameType::CodedFrames,
+            SampleRate::Hz8000,
+            SampleFormat::U8,
+            ChannelLayout::Mono,
+            0,
+        ),
+        payload: Bytes::from(vec![0xFFu8; 64 * 1024]),
+    };
+    engine.push_egress_frame(now, big_audio).unwrap();
+    assert!(
+        engine.has_pending_sample(),
+        "audio sample must span multiple batches"
+    );
+
+    // Push DTMF while audio sample is still pending — must wait behind ALL audio packets.
+    let dtmf = MediaFrame::Metadata {
+        timestamp_nano: 80_000_000,
+        metadata: Box::new(stream_center::metadata::StreamMetadata {
+            dtmf: Some(stream_center::metadata::DtmfEventInfo {
+                event: 5,
+                volume_dbm0: 10,
+                duration_ticks: 160,
+                clock_rate: 8_000,
+                end: true,
+            }),
+            ..Default::default()
+        }),
+    };
+    engine.push_egress_frame(now, dtmf).unwrap();
+
+    // Drain everything over TCP completions and verify strictly monotonic sequence numbers
+    // with ALL audio packets (PT=0) emitted before ANY DTMF packet (PT=101).
+    let mut seqs_and_pts = Vec::new();
+    let mut codec = RtspMessageFramed::default();
+    loop {
+        let mut buf = BytesMut::from(engine.out_buf());
+        if !buf.is_empty() {
+            engine.on_outbound_written(now, buf.len());
+            while let Some(msg) = codec.decode(&mut buf).unwrap() {
+                if let RtspMessage::Interleaved(ilv) = msg
+                    && ilv.channel_id == 0
+                {
+                    let pkt = RtpTrivialPacket::decode_exact(ilv.payload().clone()).unwrap();
+                    seqs_and_pts.push((pkt.header.sequence_number, pkt.header.payload_type()));
+                }
+            }
+            assert!(buf.is_empty());
+        }
+        if !engine.has_pending_sample() {
+            break;
+        }
+        engine.resume_egress(now).unwrap();
+    }
+    let first_dtmf = seqs_and_pts
+        .iter()
+        .position(|(_, pt)| *pt == 101)
+        .expect("DTMF packets emitted");
+    assert!(
+        first_dtmf > 32,
+        "DTMF must wait until all audio batches finish"
+    );
+    assert!(seqs_and_pts[..first_dtmf].iter().all(|(_, pt)| *pt == 0));
+    assert!(seqs_and_pts[first_dtmf..].iter().all(|(_, pt)| *pt == 101));
+    for pair in seqs_and_pts.windows(2) {
+        assert_eq!(
+            pair[1].0,
+            pair[0].0.wrapping_add(1),
+            "sequence must remain strictly contiguous"
+        );
+    }
+
+    // Saturate queue past can_buffer_batch() (512 KiB) and verify DTMF does NOT mutate
+    // next_sequence or tear down the session.
+    let next_seq_before = seqs_and_pts.last().unwrap().0.wrapping_add(1);
+    engine.out_buf.extend(std::iter::repeat_n(0u8, 520 * 1024));
+    assert!(!engine.can_buffer_batch());
+    let dtmf2 = MediaFrame::Metadata {
+        timestamp_nano: 160_000_000,
+        metadata: Box::new(stream_center::metadata::StreamMetadata {
+            dtmf: Some(stream_center::metadata::DtmfEventInfo {
+                event: 9,
+                volume_dbm0: 10,
+                duration_ticks: 160,
+                clock_rate: 8_000,
+                end: true,
+            }),
+            ..Default::default()
+        }),
+    };
+    engine.push_egress_frame(now, dtmf2).unwrap();
+    assert!(engine.has_pending_sample());
+    assert!(!engine.can_resume_egress());
+    engine.out_buf.clear();
+    assert!(engine.can_resume_egress());
+    engine.resume_egress(now).unwrap();
+    let mut after = BytesMut::from(engine.out_buf());
+    engine.on_outbound_written(now, after.len());
+    let first_after = match codec.decode(&mut after).unwrap().unwrap() {
+        RtspMessage::Interleaved(ilv) => {
+            RtpTrivialPacket::decode_exact(ilv.payload().clone()).unwrap()
+        }
+        other => panic!("expected interleaved packet, got {other:?}"),
+    };
+    assert_eq!(first_after.header.payload_type(), 101);
+    assert_eq!(first_after.header.sequence_number, next_seq_before);
+}

@@ -310,6 +310,21 @@ impl WhipIngress {
         let Some((_, seq)) = self.dtmf.as_mut() else {
             return;
         };
+        if let Some(expected_ssrc) = self.remote_audio_ssrc
+            && packet.header.ssrc != expected_ssrc
+        {
+            if let Some(count) = self.rejected_audio.record() {
+                tracing::debug!(
+                    operation = "whip.dtmf",
+                    code = "rtp.ssrc_mismatch",
+                    ssrc = packet.header.ssrc,
+                    expected_ssrc,
+                    count,
+                    "WHIP rejected RFC 4733 DTMF packet with mismatched SSRC"
+                );
+            }
+            return;
+        }
         match seq.push(&packet) {
             Ok(Some(ev)) => {
                 let ts_ns = self.session_media_epoch.map_or(0, |epoch| {

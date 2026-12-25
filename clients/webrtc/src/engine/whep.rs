@@ -58,7 +58,10 @@ impl RecvTrack {
                 SequencedMediaFrame {
                     frame_seq,
                     received_at: now,
-                    frame: rtp_adapter::engine::RtpIngestTrackEngine::dtmf_event_to_frame(ev, 0),
+                    frame: rtp_adapter::engine::RtpIngestTrackEngine::dtmf_event_to_frame(
+                        ev.event,
+                        ev.timestamp_nano,
+                    ),
                 },
             )));
         }

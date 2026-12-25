@@ -97,7 +97,12 @@ impl<B: HttpClientBackend> OnvifClient<B, NoopTap> {
             ));
         }
         if cfg.device_url.scheme() == "onvif" {
-            let rest = &cfg.device_url.as_str()["onvif://".len()..];
+            let Some(rest) = cfg.device_url.as_str().strip_prefix("onvif://") else {
+                return Err(OnvifClientError::InvalidUrl("expected onvif:// URL"));
+            };
+            if rest.is_empty() || rest.starts_with('/') {
+                return Err(OnvifClientError::InvalidUrl("invalid onvif:// URL"));
+            }
             cfg.device_url = Url::parse(&format!("http://{rest}"))
                 .map_err(|_| OnvifClientError::InvalidUrl("invalid onvif:// URL"))?;
         }
@@ -106,10 +111,16 @@ impl<B: HttpClientBackend> OnvifClient<B, NoopTap> {
         }
         // Extract optional URL userinfo into WS-Security fields and strip from request URLs.
         if cfg.username.is_none() && !cfg.device_url.username().is_empty() {
-            cfg.username = Some(cfg.device_url.username().to_owned());
+            cfg.username = Some(
+                percent_decode_strict(cfg.device_url.username())
+                    .map_err(OnvifClientError::InvalidUrl)?,
+            );
         }
-        if cfg.password.is_none() {
-            cfg.password = cfg.device_url.password().map(ToOwned::to_owned);
+        if cfg.password.is_none()
+            && let Some(raw_pass) = cfg.device_url.password()
+        {
+            cfg.password =
+                Some(percent_decode_strict(raw_pass).map_err(OnvifClientError::InvalidUrl)?);
         }
         let _ = cfg.device_url.set_username("");
         let _ = cfg.device_url.set_password(None);
@@ -451,6 +462,41 @@ fn format_iso_utc(epoch_secs: u64) -> String {
     )
 }
 
+fn percent_decode_strict(input: &str) -> Result<String, &'static str> {
+    if !input.as_bytes().contains(&b'%') {
+        return Ok(input.to_owned());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return Err("invalid percent-encoding in URL credentials");
+            }
+            let hi =
+                hex_digit(bytes[idx + 1]).ok_or("invalid percent-encoding in URL credentials")?;
+            let lo =
+                hex_digit(bytes[idx + 2]).ok_or("invalid percent-encoding in URL credentials")?;
+            out.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in URL credentials")
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,5 +586,33 @@ mod tests {
         );
         assert_eq!(client.cfg.username.as_deref(), Some("admin"));
         assert_eq!(client.cfg.password.as_deref(), Some("secret"));
+
+        // Percent-decoded credentials (%40, %3A, %20).
+        let enc_cfg = OnvifClientConfig::new(
+            Url::parse("onvif://user%40dom:p%3Ass%20word@192.168.5.120:18090").unwrap(),
+        );
+        let enc_client = OnvifClient::<DefaultHttpBackend>::try_new(enc_cfg).unwrap();
+        assert_eq!(enc_client.cfg.username.as_deref(), Some("user@dom"));
+        assert_eq!(enc_client.cfg.password.as_deref(), Some("p:ss word"));
+
+        // Malformed onvif URLs without `//` or with empty host must fail cleanly without panicking.
+        for bad in [
+            "onvif:",
+            "onvif:a",
+            "onvif:/192.168.1.1",
+            "onvif://",
+            "onvif:///192.168.1.1",
+            "onvif://admin%ZZ:pass@192.168.5.120:18090",
+            "onvif://admin:bad%2@192.168.5.120:18090",
+            "onvif://admin:bad%FF@192.168.5.120:18090",
+        ] {
+            if let Ok(url) = Url::parse(bad) {
+                assert!(
+                    OnvifClient::<DefaultHttpBackend>::try_new(OnvifClientConfig::new(url))
+                        .is_err(),
+                    "expected invalid URL rejection for {bad}"
+                );
+            }
+        }
     }
 }

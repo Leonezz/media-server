@@ -793,6 +793,13 @@ impl SipMessage {
                         }
                         Ok::<_, SipFormatError>((parsed as u64, parsed))
                     })?;
+                    if let Some(prev) = content_length
+                        && prev != cl
+                    {
+                        return Err(SipFormatError::InvalidHeader {
+                            header: "Content-Length",
+                        });
+                    }
                     content_length = Some(cl);
                 } else if !value.is_empty() {
                     hc.record_str(f.header_value, value);
@@ -897,7 +904,7 @@ pub fn extract_sip_frame(buf: &[u8]) -> SipFormatResult<SipFrameStatus> {
     }
     let header_str =
         std::str::from_utf8(&buf[..sep_pos]).map_err(|_| SipFormatError::InvalidUtf8)?;
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     for (idx, line) in header_str.split("\r\n").skip(1).enumerate() {
         if idx >= MAX_SIP_HEADERS {
             return Err(SipFormatError::TooManyHeaders {
@@ -919,11 +926,18 @@ pub fn extract_sip_frame(buf: &[u8]) -> SipFormatResult<SipFrameStatus> {
                         limit: MAX_SIP_CONTENT_LENGTH,
                     });
                 }
-                content_length = cl;
+                if let Some(prev) = content_length
+                    && prev != cl
+                {
+                    return Err(SipFormatError::InvalidHeader {
+                        header: "Content-Length",
+                    });
+                }
+                content_length = Some(cl);
             }
         }
     }
-    let total = sep_pos + 4 + content_length;
+    let total = sep_pos + 4 + content_length.unwrap_or(0);
     if buf.len() < total {
         Ok(SipFrameStatus::NeedMoreData)
     } else {

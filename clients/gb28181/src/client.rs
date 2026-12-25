@@ -22,6 +22,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use wire_codec::{TextInspect, WireEncode};
+use yams_diagnostics::FailureCount;
 
 use crate::errors::{Gb28181ClientError, Gb28181ClientResult};
 
@@ -72,9 +73,16 @@ impl Gb28181TargetUrl {
         let device_id = if url.username().is_empty() {
             default_dev
         } else {
-            GbDeviceId::try_new(url.username())?
+            let decoded_user =
+                percent_decode_strict(url.username()).map_err(Gb28181ClientError::InvalidTarget)?;
+            GbDeviceId::try_new(&decoded_user)?
         };
-        let password = url.password().map(ToOwned::to_owned);
+        let password = match url.password() {
+            Some(raw_pass) => {
+                Some(percent_decode_strict(raw_pass).map_err(Gb28181ClientError::InvalidTarget)?)
+            }
+            None => None,
+        };
         let path_seg = url.path().trim_matches('/');
         let server_id = if path_seg.is_empty() {
             default_server
@@ -166,11 +174,25 @@ impl SipTransport {
 
     async fn recv(&mut self, scratch: &mut [u8]) -> Gb28181ClientResult<SipMessage> {
         match self {
-            Self::Udp(sock, _) => {
-                let (n, _) = sock.recv_from(scratch).await?;
-                let text = std::str::from_utf8(&scratch[..n])
-                    .map_err(|_| sip_formats::SipFormatError::InvalidUtf8)?;
-                Ok(SipMessage::parse_text(text)?)
+            Self::Udp(sock, expected_peer) => {
+                let mut unexpected = FailureCount::default();
+                loop {
+                    let (n, from) = sock.recv_from(scratch).await?;
+                    if from.ip() != expected_peer.ip() {
+                        if let Some(count) = unexpected.record() {
+                            tracing::debug!(
+                                %from,
+                                expected = %expected_peer.ip(),
+                                count,
+                                "ignoring UDP SIP datagram from unexpected peer IP"
+                            );
+                        }
+                        continue;
+                    }
+                    let text = std::str::from_utf8(&scratch[..n])
+                        .map_err(|_| sip_formats::SipFormatError::InvalidUtf8)?;
+                    return Ok(SipMessage::parse_text(text)?);
+                }
             }
             Self::Tcp { stream, buf } => loop {
                 if let SipFrameStatus::Frame { len } = extract_sip_frame(buf)? {
@@ -455,20 +477,42 @@ async fn stream_ps_rtp(
             MediaTx::Tcp(stream)
         }
         GbMediaTransport::TcpPassive => {
+            let expected_peer_ip: IpAddr = media
+                .remote_ip
+                .parse()
+                .map_err(|_| Gb28181ClientError::InvalidTarget("invalid remote media IP"))?;
             let listener = passive_listener.ok_or(Gb28181ClientError::InvalidTarget(
                 "missing passive TCP listener for TcpActive offer",
             ))?;
-            let (stream, _) = tokio::select! {
-                biased;
-                _ = stop.cancelled() => return Ok(Gb28181PushReport::default()),
-                res = tokio::time::timeout(MEDIA_ACCEPT_TIMEOUT, listener.accept()) => {
-                    res.map_err(|_| {
-                        Gb28181ClientError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "GB28181 passive TCP media accept timed out",
-                        ))
-                    })??
+            let deadline = tokio::time::Instant::now() + MEDIA_ACCEPT_TIMEOUT;
+            let mut rejected = FailureCount::default();
+            let stream = loop {
+                let (stream, peer) = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(Gb28181PushReport::default()),
+                    res = tokio::time::timeout_at(deadline, listener.accept()) => {
+                        res.map_err(|_| {
+                            Gb28181ClientError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "GB28181 passive TCP media accept timed out",
+                            ))
+                        })??
+                    }
+                };
+                if peer.ip() != expected_peer_ip {
+                    if let Some(count) = rejected.record() {
+                        tracing::warn!(
+                            call_id = %media.call_id,
+                            %peer,
+                            expected = %expected_peer_ip,
+                            count,
+                            "rejected GB28181 passive TCP media connection from unexpected peer IP"
+                        );
+                    }
+                    drop(stream);
+                    continue;
                 }
+                break stream;
             };
             MediaTx::Tcp(stream)
         }
@@ -508,4 +552,68 @@ async fn stream_ps_rtp(
         }
     }
     Ok(report)
+}
+
+fn percent_decode_strict(input: &str) -> Result<String, &'static str> {
+    if !input.as_bytes().contains(&b'%') {
+        return Ok(input.to_owned());
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return Err("invalid percent-encoding in URL credentials");
+            }
+            let hi =
+                hex_digit(bytes[idx + 1]).ok_or("invalid percent-encoding in URL credentials")?;
+            let lo =
+                hex_digit(bytes[idx + 2]).ok_or("invalid percent-encoding in URL credentials")?;
+            out.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in URL credentials")
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_url_percent_decodes_credentials_and_rejects_malformed_escapes() {
+        let parsed = Gb28181TargetUrl::parse(
+            "sip://34020000001180000001:p%40ss%3A%20word@127.0.0.1:5060/34020000002000000001",
+        )
+        .unwrap();
+        assert_eq!(parsed.device_id.as_str(), "34020000001180000001");
+        assert_eq!(parsed.password.as_deref(), Some("p@ss: word"));
+
+        let enc_user = Gb28181TargetUrl::parse(
+            "sip://%334020000001180000001:ok@127.0.0.1:5060/34020000002000000001",
+        )
+        .unwrap();
+        assert_eq!(enc_user.device_id.as_str(), "34020000001180000001");
+
+        for bad in [
+            "sip://34020000001180000001:bad%ZZ@127.0.0.1:5060/34020000002000000001",
+            "sip://34020000001180000001:bad%2@127.0.0.1:5060/34020000002000000001",
+            "sip://34020000001180000001:bad%FF@127.0.0.1:5060/34020000002000000001",
+        ] {
+            assert!(Gb28181TargetUrl::parse(bad).is_err(), "{bad}");
+        }
+    }
 }
