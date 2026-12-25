@@ -2,10 +2,9 @@
 
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use sdp_formats::{
-    attributes::{extension::SdpAttributeExtension, media_direction::MediaDirection},
+    attributes::media_direction::MediaDirection,
     session::{RtpPayload, SDPMediaDescription, SDPMediaProtocol, SDPMediaType, Sdp},
 };
-use webrtc_formats::sdp_extension::rfc8843::Mid;
 use yams_diagnostics::SourceLocation;
 
 use super::{
@@ -72,13 +71,13 @@ fn accepted_media<'a, C>(
             continue;
         }
         let direction = direction(answer, media);
-        if matches!(direction, MediaDirection::Inactive)
-            || media
-                .attributes
-                .iter()
-                .find_map(|a| Mid::try_from_attr(a).ok())
-                .is_some_and(|mid| mid.0 != offered.mid)
-        {
+        if matches!(direction, MediaDirection::Inactive) {
+            continue;
+        }
+        let mid = super::parse_unique_mid(media, "accepted media section")?.ok_or_else(|| {
+            WebRtcProtoError::Negotiation("accepted media section missing a=mid".into())
+        })?;
+        if mid != offered.mid {
             continue;
         }
         return Ok(Some(AcceptedMedia {
@@ -111,22 +110,10 @@ fn accepted_datachannel(
         {
             continue;
         }
-        let mut mids = media
-            .attributes
-            .iter()
-            .filter(|a| a.name().eq_ignore_ascii_case("mid"))
-            .map(Mid::try_from_attr);
-        let Some(first_mid) = mids.next() else {
-            return Err(WebRtcProtoError::Negotiation(
-                "accepted datachannel section missing a=mid".into(),
-            ));
-        };
-        let mid = first_mid?.0;
-        if mids.next().is_some() {
-            return Err(WebRtcProtoError::Negotiation(
-                "accepted datachannel section contains duplicate a=mid".into(),
-            ));
-        }
+        let mid =
+            super::parse_unique_mid(media, "accepted datachannel section")?.ok_or_else(|| {
+                WebRtcProtoError::Negotiation("accepted datachannel section missing a=mid".into())
+            })?;
         if mid != offered.mid {
             continue;
         }

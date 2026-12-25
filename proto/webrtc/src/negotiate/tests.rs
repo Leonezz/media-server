@@ -1730,3 +1730,92 @@ fn sdp_fail_closed_duplicates_bundle_audio_red_mid_dc_only_and_simulcast_fec_fr(
     }
     assert!(!used.contains(&srv_a.ssrc));
 }
+
+#[test]
+fn accepted_media_and_datachannel_attrs_fail_closed_and_unbundled_offer_works() {
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let (client, server) = pending_offers();
+    let good = recvonly_answer(9, 9, "");
+
+    // Missing, duplicate, malformed, or wrong-case a=mid on active media answers fail closed.
+    for bad in [
+        good.replace("a=mid:0\r\n", ""),
+        good.replace("a=mid:0\r\n", "a=mid:0\r\na=mid:0\r\n"),
+        good.replace("a=mid:0\r\n", "a=mid:\r\n"),
+        good.replace("a=mid:0\r\n", "a=MID:0\r\n"),
+        good.replace("a=mid:1\r\n", ""),
+        good.replace("a=mid:1\r\n", "a=mid:1\r\na=mid:2\r\n"),
+    ] {
+        let mut c = client.clone();
+        let mut s = server.clone();
+        assert!(apply_client_offer_answer(&mut c, &bad).is_err());
+        assert!(apply_whep_answer(&mut s, &bad).is_err());
+        assert!(c.remote_ufrag.is_empty() && s.remote_ufrag.is_empty());
+    }
+
+    // Rejected (port 0) or inactive audio section omitting a=mid is still accepted.
+    let rejected_no_mid = good
+        .replace("m=audio 9", "m=audio 0")
+        .replace("a=mid:1\r\n", "");
+    let inactive_no_mid = good
+        .replacen("a=recvonly", "a=inactive", 1)
+        .replace("a=mid:1\r\n", "");
+    for ok_ans in [rejected_no_mid, inactive_no_mid] {
+        let mut c = client.clone();
+        apply_client_offer_answer(&mut c, &ok_ans).unwrap();
+        assert!(c.video.is_some() && c.audio.is_none());
+    }
+
+    // Case-insensitive sctp-port / max-message-size fail closed on wrong-case or mixed-case duplicates.
+    let dc_offer = format!(
+        "{}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+         c=IN IP4 0.0.0.0\r\n\
+         a=mid:2\r\n\
+         a=sctp-port:5000\r\n\
+         a=max-message-size:65536\r\n",
+        client
+            .local_sdp
+            .replace("a=group:BUNDLE 0 1", "a=group:BUNDLE 0 1 2")
+    );
+    let call_whip = |offer: &str| {
+        negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: offer,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword12345678901234",
+            cert_fingerprint: fp,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+    };
+    for bad_dc in [
+        dc_offer.replace("a=sctp-port:5000", "a=SCTP-PORT:5000"),
+        dc_offer.replace(
+            "a=sctp-port:5000\r\n",
+            "a=sctp-port:5000\r\na=SCTP-PORT:5001\r\n",
+        ),
+        dc_offer.replace("a=max-message-size:65536", "a=Max-Message-Size:65536"),
+        dc_offer.replace(
+            "a=max-message-size:65536\r\n",
+            "a=max-message-size:65536\r\na=MAX-MESSAGE-SIZE:1024\r\n",
+        ),
+        dc_offer.replace("a=mid:2\r\n", "a=mid:2\r\na=mid:3\r\n"),
+        dc_offer.replace("a=mid:2\r\n", "a=mid:\r\n"),
+    ] {
+        assert!(call_whip(&bad_dc).is_err());
+    }
+
+    // Valid RFC 8866 unbundled offer omitting BUNDLE and a=mid still negotiates cleanly.
+    let unbundled = SAMPLE_OFFER
+        .replace("a=group:BUNDLE 0 1\r\n", "")
+        .replace("a=mid:0\r\n", "")
+        .replace("a=mid:1\r\n", "");
+    let ans = call_whip(&unbundled).unwrap();
+    assert_eq!(ans.video.unwrap().mid, "0");
+    assert_eq!(ans.audio.unwrap().mid, "1");
+}

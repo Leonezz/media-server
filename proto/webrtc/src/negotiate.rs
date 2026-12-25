@@ -458,6 +458,29 @@ pub(super) fn effective_max_message_size(peer_max: u64) -> u64 {
     }
 }
 
+pub(super) fn parse_unique_mid(
+    media: &sdp_formats::session::SDPMediaDescription,
+    section: &str,
+) -> crate::errors::WebRtcProtoResult<Option<String>> {
+    use sdp_formats::attributes::extension::SdpAttributeExtension;
+    use webrtc_formats::sdp_extension::rfc8843::Mid;
+    let mut mids = media
+        .attributes
+        .iter()
+        .filter(|a| a.name().eq_ignore_ascii_case("mid"))
+        .map(Mid::try_from_attr);
+    let Some(first_mid) = mids.next() else {
+        return Ok(None);
+    };
+    let mid = first_mid?.0;
+    if mids.next().is_some() {
+        return Err(crate::errors::WebRtcProtoError::Negotiation(format!(
+            "{section} contains duplicate a=mid"
+        )));
+    }
+    Ok(Some(mid))
+}
+
 pub(super) fn parse_datachannel_attrs(
     media: &sdp_formats::session::SDPMediaDescription,
     default_port: u16,
@@ -468,24 +491,20 @@ pub(super) fn parse_datachannel_attrs(
     let mut port = None;
     let mut max_size = None;
     for attr in &media.attributes {
-        match attr.name() {
-            "sctp-port" => {
-                if port.is_some() {
-                    return Err(crate::errors::WebRtcProtoError::Negotiation(
-                        "duplicate a=sctp-port attribute".into(),
-                    ));
-                }
-                port = Some(SctpPort::try_from_attr(attr)?.0);
+        if attr.name().eq_ignore_ascii_case("sctp-port") {
+            if port.is_some() {
+                return Err(crate::errors::WebRtcProtoError::Negotiation(
+                    "duplicate a=sctp-port attribute".into(),
+                ));
             }
-            "max-message-size" => {
-                if max_size.is_some() {
-                    return Err(crate::errors::WebRtcProtoError::Negotiation(
-                        "duplicate a=max-message-size attribute".into(),
-                    ));
-                }
-                max_size = Some(MaxMessageSize::try_from_attr(attr)?.0);
+            port = Some(SctpPort::try_from_attr(attr)?.0);
+        } else if attr.name().eq_ignore_ascii_case("max-message-size") {
+            if max_size.is_some() {
+                return Err(crate::errors::WebRtcProtoError::Negotiation(
+                    "duplicate a=max-message-size attribute".into(),
+                ));
             }
-            _ => {}
+            max_size = Some(MaxMessageSize::try_from_attr(attr)?.0);
         }
     }
     Ok((

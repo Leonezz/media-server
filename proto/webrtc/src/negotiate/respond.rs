@@ -4,13 +4,10 @@
 use rand::Rng;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec};
 use sdp_formats::{
-    attributes::{extension::SdpAttributeExtension, media_direction::MediaDirection},
+    attributes::media_direction::MediaDirection,
     session::{RtpPayload, SDPMediaDescription, SDPMediaProtocol, SDPMediaType, Sdp},
 };
-use webrtc_formats::sdp_extension::{
-    rfc8830::{Msid, MsidSemantic},
-    rfc8843::Mid,
-};
+use webrtc_formats::sdp_extension::rfc8830::{Msid, MsidSemantic};
 
 use super::{
     ClientNegotiatedSession, NegotiateParams, NegotiatedAudioFec, NegotiatedDataChannel,
@@ -284,11 +281,7 @@ impl Answerer<'_> {
             .zip(&remote.payloads)
             .enumerate()
         {
-            let mid = media
-                .attributes
-                .iter()
-                .find_map(|a| Mid::try_from_attr(a).ok())
-                .map(|m| m.0)
+            let mid = super::parse_unique_mid(media, "offer media section")?
                 .unwrap_or_else(|| idx.to_string());
             // A bundled-only offer can use port zero before its BUNDLE group
             // is accepted. Port zero in an answer always rejects that section.
